@@ -352,7 +352,17 @@ pub fn parse_aurora_recording_filename(file_name: &str) -> Option<(Option<u32>, 
 /// None/Some(0) selects all games, including untagged imports. A real game view
 /// never inherits another game's recording or a desktop/untagged clip.
 pub fn recording_in_scope(name: &std::ffi::OsStr, wanted: Option<u32>) -> Option<(Option<u32>, Option<u64>)> {
-    if !is_clip_path(Path::new(name)) { return None; }
+    // Same reserved publication names as the recording manager: even a
+    // fully formed container under a stage name is not a saved clip.
+    let path = Path::new(name);
+    if path.file_name()? != name || !is_clip_path(path)
+        || name.as_encoded_bytes().starts_with(b".")
+    { return None; }
+    let stem = path.file_stem()?.as_encoded_bytes();
+    if [b".part".as_slice(), b".tmp".as_slice()].into_iter()
+        .any(|suffix| stem.get(stem.len().saturating_sub(suffix.len())..)
+            .is_some_and(|end| end.eq_ignore_ascii_case(suffix)))
+    { return None; }
     let parsed = name.to_str().and_then(parse_aurora_recording_filename);
     let app = parsed.and_then(|(app, _)| app);
     if wanted.filter(|id| *id != 0).is_some_and(|id| app != Some(id)) { return None; }
@@ -924,6 +934,83 @@ pub fn clip_has_media_payload<R: std::io::Read + std::io::Seek>(r: &mut R) -> bo
             for _ in 1..n { value = (value << 8) | word(r, 1)?; }
             Some((value, !tag && value == (1u64 << (7*n)) - 1))
         }
+        // Check the complete outer EBML element bounds, including siblings
+        // after the first payload. Known later clusters can be skipped by
+        // their bounded lengths; unknown-sized clusters require a bounded
+        // child walk until a segment-level sibling or EOF. This is not a
+        // decoder and never reads the encoded sample body.
+        fn ebml_payload(r: &mut (impl std::io::Read + std::io::Seek), file_end: u64) -> Option<bool> {
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum Level { Root, Segment, Cluster, BlockGroup }
+            #[derive(Clone, Copy)]
+            struct Frame { level: Level, end: u64, indefinite: bool }
+            let segment_child = |tag| matches!(tag,
+                0x114d9b74 | 0x1549a966 | 0x1654ae6b | 0x1f43b675 |
+                0x1c53bb6b | 0x1941a469 | 0x1043a770 | 0x1254c367);
+            let mut frames = vec![Frame { level: Level::Root, end: file_end, indefinite: false }];
+            let (mut pos, mut header_seen, mut segment_seen, mut payload_seen) = (0u64, false, false, false);
+            for _ in 0..4096 {
+                while frames.len() > 1 && pos == frames.last()?.end { frames.pop(); }
+                let parent = *frames.last()?;
+                if pos == file_end { return Some(header_seen && segment_seen && payload_seen); }
+                if pos > parent.end { return None; }
+                r.seek(SeekFrom::Start(pos)).ok()?;
+                let (tag, _) = vint(r, true)?;
+                let (size, indefinite) = vint(r, false)?;
+                let payload = r.stream_position().ok()?;
+                if payload > parent.end { return None; }
+                if parent.level == Level::Cluster && parent.indefinite && segment_child(tag) {
+                    // The next recognized segment child closes an indefinite
+                    // cluster without consuming that sibling's header.
+                    frames.pop();
+                    continue;
+                }
+                let nested = match (parent.level, tag) {
+                    (Level::Root, 0x18538067) if header_seen && !segment_seen => {
+                        segment_seen = true; Some(Level::Segment)
+                    }
+                    (Level::Root, 0x18538067) => return None,
+                    (Level::Segment, 0x1f43b675) => Some(Level::Cluster),
+                    (Level::Cluster, 0xa0) => Some(Level::BlockGroup),
+                    _ => None,
+                };
+                let end = if indefinite {
+                    if !matches!(nested, Some(Level::Segment | Level::Cluster)) { return None; }
+                    parent.end
+                } else { payload.checked_add(size)? };
+                if payload > end || end > parent.end || end <= pos { return None; }
+                if parent.level == Level::Root && tag == 0x1a45dfa3 {
+                    if indefinite || header_seen || segment_seen { return None; }
+                    header_seen = true;
+                }
+                if let Some(level) = nested {
+                    // After one verified block, a later finite cluster's
+                    // complete declared extent is enough for this metadata
+                    // gate; avoid walking every sample of a huge recording.
+                    if level == Level::Cluster && payload_seen && !indefinite {
+                        pos = end;
+                    } else {
+                        frames.push(Frame { level, end, indefinite });
+                        pos = payload;
+                    }
+                } else {
+                    if matches!((parent.level, tag), (Level::Cluster, 0xa3) | (Level::BlockGroup, 0xa1)) {
+                        // Require nonzero track VINT, signed timecode, flags,
+                        // and at least one sample byte inside that block.
+                        if size <= 4 { return None; }
+                        let first = word(r, 1)? as u8;
+                        let track_len = first.leading_zeros() as usize + 1;
+                        if track_len > 8 || track_len as u64 + 3 >= size { return None; }
+                        let mut track = u64::from(first & !(1 << (8 - track_len)));
+                        for _ in 1..track_len { track = (track << 8) | word(r, 1)?; }
+                        if track == 0 { return None; }
+                        payload_seen = true;
+                    }
+                    pos = end;
+                }
+            }
+            None // no complete bounded outer witness
+        }
         fn mp4_box(r: &mut (impl std::io::Read + std::io::Seek), pos: u64, limit: u64)
             -> Option<(u64, u64, u64)>
         {
@@ -1152,16 +1239,16 @@ pub fn clip_has_media_payload<R: std::io::Read + std::io::Seek>(r: &mut R) -> bo
             }
             Some(false)
         }
-        let mut limit = r.seek(SeekFrom::End(0)).ok()?;
+        let limit = r.seek(SeekFrom::End(0)).ok()?;
         r.seek(SeekFrom::Start(0)).ok()?;
-        let ebml = word(r, 4)? == 0x1a45dfa3;
-        let (mut pos, mut level, mut brand) = (0u64, 0, false);
+        if word(r, 4)? == 0x1a45dfa3 { return ebml_payload(r, limit); }
+        let (mut pos, mut brand) = (0u64, false);
         let mut movie = None;
         let mut media = Vec::new();
         let mut fragments = Vec::new();
         for _ in 0..4096 {
             if pos == limit {
-                if ebml || !brand { return Some(false); }
+                if !brand { return Some(false); }
                 let movie: Movie = movie?;
                 let media_bytes = media.iter().try_fold(0u64, |sum, &(start, end)| sum.checked_add(end - start))?;
                 if media_bytes == 0 { return Some(false); }
@@ -1180,44 +1267,73 @@ pub fn clip_has_media_payload<R: std::io::Read + std::io::Seek>(r: &mut R) -> bo
                 }
                 return Some(false);
             }
-            r.seek(SeekFrom::Start(pos)).ok()?;
-            if ebml {
-                let (tag, _) = vint(r, true)?;
-                let (size, indefinite) = vint(r, false)?;
-                let payload = r.stream_position().ok()?;
-                let end = if indefinite {
-                    if !matches!(tag, 0x18538067 | 0x1f43b675) { return None; }
-                    limit
-                } else { payload.checked_add(size)? };
-                if payload > end || end > limit { return None; }
-                match (level, tag) {
-                    (0, 0x18538067) | (1, 0x1f43b675) | (2, 0xa0) => {
-                        level += 1; pos = payload; limit = end;
-                    }
-                    (2, 0xa3) | (3, 0xa1) if end - payload > 4 => return Some(true),
-                    _ => pos = end,
+            let (kind, payload, end) = mp4_box(r, pos, limit)?;
+            match u32::try_from(kind).ok()?.to_be_bytes() {
+                tag if tag == *b"ftyp" => {
+                    if brand || end - payload < 8 || (end - payload) % 4 != 0 { return None; }
+                    brand = true;
                 }
-            } else {
-                let (kind, payload, end) = mp4_box(r, pos, limit)?;
-                match u32::try_from(kind).ok()?.to_be_bytes() {
-                    tag if tag == *b"ftyp" => {
-                        if brand || end - payload < 8 || (end - payload) % 4 != 0 { return None; }
-                        brand = true;
-                    }
-                    tag if tag == *b"moov" => {
-                        if movie.is_some() { return None; }
-                        movie = Some(movie_header(r, payload, end)?);
-                    }
-                    tag if tag == *b"mdat" && end > payload => media.push((payload, end)),
-                    tag if tag == *b"moof" => fragments.push((kind, payload, end)),
-                    _ => {}
+                tag if tag == *b"moov" => {
+                    if movie.is_some() { return None; }
+                    movie = Some(movie_header(r, payload, end)?);
                 }
-                pos = end;
+                tag if tag == *b"mdat" && end > payload => media.push((payload, end)),
+                tag if tag == *b"moof" => fragments.push((kind, payload, end)),
+                _ => {}
             }
+            pos = end;
         }
         None
     }
     inspect(r) == Some(true)
+}
+
+// All observations used for one recording row must be from one stable
+// generation before/open/after the read. Atime may change simply by reading.
+// This is metadata correlation, not an account/publication permission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RecordingScanStamp {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    unix: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    created: u64,
+}
+
+impl RecordingScanStamp {
+    fn read(meta: &fs::Metadata) -> Option<Self> {
+        if crate::is_symlink_or_reparse(meta) || !meta.is_file() || meta.len() == 0 {
+            return None;
+        }
+        Some(Self {
+            len: meta.len(), modified: meta.modified().ok()?,
+            #[cfg(unix)]
+            unix: {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+            },
+            #[cfg(windows)]
+            created: {
+                use std::os::windows::fs::MetadataExt;
+                meta.creation_time()
+            },
+        })
+    }
+
+    fn current(self, opened: &fs::File, path: &Path) -> bool {
+        opened.metadata().ok().and_then(|m| Self::read(&m)) == Some(self)
+            && fs::symlink_metadata(path).ok().and_then(|m| Self::read(&m)) == Some(self)
+    }
+
+    #[cfg(unix)]
+    fn thumbnail_not_older(self, thumb: &fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        // The existing producer key contains inode, len and mtime (not
+        // ctime). Reject a matched old key after a same-mtime source edit.
+        !crate::is_symlink_or_reparse(thumb) && thumb.is_file() && thumb.len() > 0
+            && (thumb.ctime(), thumb.ctime_nsec()) >= (self.unix.2, self.unix.3)
+    }
 }
 
 /// Safely enumerate local Aurora game recording clips (`aurora_clip_<app_id>_*.{mp4,mkv}`,
@@ -1276,15 +1392,10 @@ pub fn scan_recordings_dir(
     let mut seen = HashSet::new();
     for entry in entries {
         let path = entry.path();
-        if !is_clip_path(&path) {
-            continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if crate::is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() == 0 {
-            continue;
-        }
+        let Some((app_id, timestamp)) = path.file_name()
+            .and_then(|name| recording_in_scope(name, filter_app_id)) else { continue; };
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue; };
+        let Some(stamp) = RecordingScanStamp::read(&meta) else { continue; };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let file = {
             use rustix::fs::{Mode, OFlags, open};
@@ -1300,20 +1411,13 @@ pub fn scan_recordings_dir(
         let file = fs::File::open(&path).ok();
         let Some(mut file) = file else { continue; };
         let Ok(fmeta) = file.metadata() else { continue };
-        if crate::is_symlink_or_reparse(&fmeta) || !fmeta.is_file() || fmeta.len() != meta.len() { continue; }
+        if RecordingScanStamp::read(&fmeta) != Some(stamp) { continue; }
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if (fmeta.dev(), fmeta.ino()) != (meta.dev(), meta.ino()) { continue; }
-        }
-
-        let Some((app_id, timestamp)) = path.file_name().and_then(|name| recording_in_scope(name, filter_app_id)) else { continue; };
-        if !clip_has_media_payload(&mut file) { continue; }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if !seen.insert((fmeta.dev(), fmeta.ino())) { continue; }
-        }
+        if seen.contains(&(stamp.unix.0, stamp.unix.1)) { continue; }
+        // Check the pathname before inspecting the body, even after a
+        // descriptor was successfully opened. A replacement gets its own
+        // next scan; no stale metadata is carried to it.
+        if !stamp.current(&file, &path) || !clip_has_media_payload(&mut file) { continue; }
         let captured_epoch_secs = timestamp.unwrap_or_else(|| mtime_epoch_secs(&meta));
         let game_name = match app_id {
             Some(id_num) => format!("App {id_num}"),
@@ -1332,10 +1436,19 @@ pub fn scan_recordings_dir(
             if fs::symlink_metadata(&cache).is_ok_and(|m| !crate::is_symlink_or_reparse(&m) && m.is_dir()) {
                 let thumb = cache.join(format!("thumb_{}_{}_{}_{}_{}.jpg", fmeta.dev(), fmeta.ino(),
                     fmeta.len(), fmeta.mtime(), fmeta.mtime_nsec()));
-                if fs::symlink_metadata(&thumb).is_ok_and(|m| !crate::is_symlink_or_reparse(&m) && m.is_file() && m.len() > 0) {
+                if fs::symlink_metadata(&thumb).is_ok_and(|m| stamp.thumbnail_not_older(&m)) {
                     item.thumbnail_path = Some(thumb);
                 }
             }
+        }
+        // Payload, duration and thumbnail lookup can take time. Only
+        // publish a row if the open descriptor and visible name still
+        // identify the initial full stamp. Deduplicate on admission, not
+        // a failed earlier alias.
+        if !stamp.current(&file, &item.file_path) { continue; }
+        #[cfg(unix)]
+        {
+            if !seen.insert((stamp.unix.0, stamp.unix.1)) { continue; }
         }
         items.push(item);
     }
@@ -2510,6 +2623,107 @@ mod tests {
     }
 
     #[test]
+    fn w52_recording_scope_rejects_stages_even_with_supported_extension() {
+        use std::ffi::OsStr;
+        for name in [
+            ".aurora_clip_42_100.mkv", ".aurora_clip_42_100.part.mkv",
+            "aurora_replay_42_100.part.mkv", "aurora_clip_42_100.TMP.mp4",
+            "clip.part.webm", "nested/aurora_clip_42_100.mp4", "ring_100_001.ts",
+        ] {
+            assert_eq!(recording_in_scope(OsStr::new(name), None), None, "{name}");
+            assert_eq!(recording_in_scope(OsStr::new(name), Some(42)), None, "{name}");
+        }
+        assert_eq!(recording_in_scope(OsStr::new("aurora_clip_42_100_trim_1_3.mp4"), Some(42)),
+            Some((Some(42), Some(100))));
+        assert_eq!(recording_in_scope(OsStr::new("aurora_replay_42_101.mkv"), Some(42)),
+            Some((Some(42), Some(101))));
+        assert_eq!(recording_in_scope(OsStr::new("import.webm"), None), Some((None, None)));
+        assert!(recording_in_scope(OsStr::new("import.webm"), Some(42)).is_none());
+    }
+
+    #[test]
+    fn w52_recording_stamp_retires_same_length_change_and_replacement() {
+        use std::time::Duration;
+        let root = TempMediaDir::new("w52-stamp");
+        let path = root.write_file("clip.mp4", b"synthetic");
+        let opened = fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let old_time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        opened.set_times(fs::FileTimes::new().set_modified(old_time)).unwrap();
+        let before = RecordingScanStamp::read(&opened.metadata().unwrap()).unwrap();
+        assert!(before.current(&opened, &path));
+        // Same descriptor and length, changed generation. Deliberate
+        // explicit test time avoids coarse filesystem clock assumptions.
+        opened.set_times(fs::FileTimes::new().set_modified(old_time + Duration::from_secs(2))).unwrap();
+        assert!(!before.current(&opened, &path));
+        let after = RecordingScanStamp::read(&opened.metadata().unwrap()).unwrap();
+        assert!(after.current(&opened, &path));
+        fs::rename(&path, root.path().join("prior.mp4")).unwrap();
+        let replacement = root.write_file("clip.mp4", b"synthetic");
+        assert_eq!(replacement, path);
+        assert!(!after.current(&opened, &path));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let thumb = root.write_file("thumb.jpg", b"synthetic");
+            let meta = fs::symlink_metadata(thumb).unwrap();
+            let mut stamp = after;
+            stamp.unix.2 = meta.ctime();
+            stamp.unix.3 = meta.ctime_nsec();
+            assert!(stamp.thumbnail_not_older(&meta));
+            stamp.unix.2 += 1;
+            assert!(!stamp.thumbnail_not_older(&meta), "same mtime key cannot bless older ctime thumbnail");
+        }
+    }
+
+    #[test]
+    fn w52_recording_ebml_checks_bounded_siblings_after_first_block() {
+        use std::io::Cursor;
+        let valid = |bytes: &[u8]| clip_has_media_payload(&mut Cursor::new(bytes));
+        let header = [0x1a, 0x45, 0xdf, 0xa3, 0x80];
+        let segment_unknown = [0x18, 0x53, 0x80, 0x67, 0xff];
+        // One structural block: track 1, two-byte timecode, flags, sample byte.
+        let block = [0xa3, 0x85, 0x81, 0, 0, 0, 1];
+        let cluster = [0x1f, 0x43, 0xb6, 0x75, 0x87];
+        let whole = [&header[..], &segment_unknown, &cluster, &block].concat();
+        assert!(valid(&whole));
+        let finite_segment = [0x18, 0x53, 0x80, 0x67, 0x8c];
+        assert!(valid(&[&header[..], &finite_segment, &cluster, &block].concat()));
+        let truncated_next = [0x1f, 0x43, 0xb6, 0x75, 0x87, 0xa3];
+        assert!(!valid(&[whole.as_slice(), &truncated_next].concat()));
+        let cluster_unknown = [0x1f, 0x43, 0xb6, 0x75, 0xff];
+        let indefinite = [&header[..], &segment_unknown, &cluster_unknown, &block].concat();
+        assert!(valid(&indefinite));
+        assert!(valid(&[indefinite.as_slice(), &cluster, &block].concat()));
+        assert!(!valid(&[indefinite.as_slice(), &[0xa3, 0x85, 0x81]].concat()),
+            "first complete sample cannot mask a truncated next block");
+        let invalid_track = [0xa3, 0x85, 0x01, 0, 0, 0, 1];
+        assert!(!valid(&[&header[..], &segment_unknown, &cluster, &invalid_track].concat()));
+        // The bounded outer probe does not claim decoder/ownership validity.
+        assert!(!valid(&[&header[..], &segment_unknown, &cluster[..4]].concat()));
+    }
+
+    #[test]
+    fn w52_recording_huge_duration_does_not_wrap_or_round_past_limit() {
+        use std::io::Cursor;
+        let movie = |scale: u32, ticks: u64| {
+            let mut mvhd = vec![0; 32];
+            mvhd[0] = 1;
+            mvhd[20..24].copy_from_slice(&scale.to_be_bytes());
+            mvhd[24..32].copy_from_slice(&ticks.to_be_bytes());
+            mp4_fixture_box(b"moov", &mp4_fixture_box(b"mvhd", &mvhd))
+        };
+        let max = u64::from(u32::MAX);
+        assert_eq!(clip_duration_secs(&mut Cursor::new(movie(1, max))), Some(u32::MAX));
+        assert_eq!(clip_trim_limit_ms(&mut Cursor::new(movie(1, max))), Some(max * 1000));
+        for ticks in [max + 1, u64::MAX] {
+            assert_eq!(clip_duration_secs(&mut Cursor::new(movie(1, ticks))), None);
+            assert_eq!(clip_trim_limit_ms(&mut Cursor::new(movie(1, ticks))), None);
+        }
+        assert_eq!(clip_trim_limit_ms(&mut Cursor::new(movie(1000, 29_999))), Some(29_999));
+        assert_eq!(clip_duration_secs(&mut Cursor::new(movie(1000, 29_999))), Some(30));
+    }
+
+    #[test]
     fn g17_media_manager_indexes_trimmed_clip_without_duplicating_or_mutating_source() {
         let tmp = TempMediaDir::new("trim-index");
         let source_bytes = indexed_movie(4, 1);
@@ -2558,7 +2772,10 @@ mod tests {
         let clip_a = tmp.write_file("recordings/aurora_clip_70300_1700000100.mp4", &indexed_movie(2, 0));
         let replay_a = tmp.write_file("recordings/aurora_replay_70300_1700000200.mkv", &indexed_movie(2, 1));
         let _clip_b = tmp.write_file("recordings/aurora_clip_553420_1700000300.mp4", &indexed_movie(2, 2));
-        let _hidden_part = tmp.write_file("recordings/.aurora_clip_70300_1700000400.part.mkv", b"part");
+        let _hidden_part = tmp.write_file("recordings/.aurora_clip_70300_1700000400.part.mkv", &indexed_movie(2, 5));
+        // A valid-looking finished stage container is still not published.
+        let _visible_part = tmp.write_file("recordings/aurora_clip_70300_1700000400.part.mkv", &indexed_movie(2, 6));
+        let _visible_tmp = tmp.write_file("recordings/aurora_replay_70300_1700000400.tmp.mp4", &indexed_movie(2, 7));
         let _ring_seg = tmp.write_file("recordings/.ring/ring_1000_000001.ts", b"ts-seg");
         let outside_clip = tmp.write_file("outside/escape.mp4", b"outside-mp4");
 
