@@ -1544,6 +1544,34 @@ fn hud_segment_width(
     label + hud_value_width(segment, stable, measure)
 }
 
+// The tessellator may move a galley origin outward by half a physical
+// pixel after we measured its ink. Use the same inset when allocating the
+// text and at the true clip edge, including for right-aligned values.
+fn hud_raster_guard(pixels_per_point: f32) -> f32 {
+    0.5 / pixels_per_point.max(0.25) + 0.001
+}
+
+fn hud_fit_row_font(
+    preferred: f32,
+    pixels_per_point: f32,
+    room: egui::Vec2,
+    mut ink_size: impl FnMut(f32) -> egui::Vec2,
+) -> f32 {
+    let mut size = preferred;
+    let min_size = preferred.min(5.0);
+    let px_step = (1.0 / pixels_per_point.max(0.25)).max(0.25);
+    loop {
+        let ink = ink_size(size);
+        if (ink.x <= room.x && ink.y <= room.y) || size <= min_size {
+            return size;
+        }
+        let ratio = (room.x / ink.x.max(1.0)).min(room.y / ink.y.max(1.0));
+        // A ratio very close to one can land on the same hinted face
+        // repeatedly. Advance by a real pixel step, then remeasure.
+        size = (size * ratio).min(size - px_step).max(min_size);
+    }
+}
+
 /// Wrap whole readings, not their glyphs or units. Normal-width geometry
 /// remains unchanged; narrow viewports grow only by the necessary rows.
 fn reflow_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout, viewport: Rect, corner: HudCorner) {
@@ -1581,8 +1609,9 @@ fn reflow_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout, viewport: Re
         }
         (widest, longest)
     });
-    let needed_width = widest + 2.0;
-    if bar && had_plot && longest_row > (hud_text_rect(layout).width() - 2.0).max(0.0) {
+    let gutter = 2.0_f32.max(2.0 * hud_raster_guard(ctx.pixels_per_point()));
+    let needed_width = widest + gutter;
+    if bar && had_plot && longest_row > (hud_text_rect(layout).width() - gutter).max(0.0) {
         // Lay out the same full-width readings with or without history.
         // The plot can move below those rows, not force them to wrap.
         layout.bar_plot_below = true;
@@ -1598,7 +1627,7 @@ fn reflow_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout, viewport: Re
         }
     }
 
-    let room = (hud_text_rect(layout).width() - 2.0).max(0.0);
+    let room = (hud_text_rect(layout).width() - gutter).max(0.0);
     if !layout.bar_plot_below && (longest_row <= room || layout.rows.iter().all(|r| r.segments.len() <= 1)) {
         return;
     }
@@ -1692,43 +1721,48 @@ fn paint_layout_contents(p: &Painter, layout: &PerfHudLayout, snapshot: &PerfHud
     let sep_color = HUD_SEPARATOR_COLOR;
     let label_gap = (4.0 * scale).round();
     let group_gap = ((if bar { 14.0 } else { 10.0 }) * scale).round();
-    let text = hud_text_rect(layout);
+    let clip = hud_text_rect(layout);
+    let ppp = p.pixels_per_point();
+    let guard = hud_raster_guard(ppp);
+    let text = clip.shrink2(vec2(guard, 0.0));
     let row_h = if bar {
         text.height() / layout.rows.len().max(1) as f32
     } else {
         layout.row_height.min(text.height() / layout.rows.len().max(1) as f32)
     };
-    // Never stack lines over the plot or draw at near-zero font sizes.
+    let ink_h = (row_h - 2.0 * guard).max(0.0);
+    let width = (clip.width() - 2.0_f32.max(2.0 * guard)).max(0.0);
     let font = FontId::monospace(layout.font_size.min((0.8 * row_h).floor()));
-    if text.is_positive() && font.size >= 5.0 {
-        let clipped = p.with_clip_rect(text);
+    if text.is_positive() && font.size >= 5.0 && ink_h > 0.0 && width > 0.0 {
+        let clipped = p.with_clip_rect(clip);
         for (idx, row) in layout.rows.iter().enumerate() {
-            // Retain bounded fitting for whole numeric values after reflow.
-            // A free-text field still ellipsizes rather than shrinking every reading.
-            let mut font = font.clone();
-            let mut label_gap = label_gap;
-            let mut group_gap = group_gap;
-            let room = (text.width() - 2.0).max(0.0);
-            let row_width = |font: &FontId, label_gap, group_gap, stable| {
+            // Leave a physical pixel between independently snapped galleys.
+            let px = 1.0 / ppp.max(0.25);
+            let row_gaps = |size| {
+                let ratio: f32 = size / font.size;
+                ((label_gap * ratio).max(px), (group_gap * ratio).max(px))
+            };
+            let row_ink = |size, stable| {
+                let font = FontId::monospace(size);
+                let (label_gap, group_gap) = row_gaps(size);
+                let mut height = 0.0_f32;
                 let mut measure = |text: &str, color| {
-                    hud_galley_bounds(&clipped.layout_no_wrap(text.to_owned(), font.clone(), color)).width()
+                    let bounds = hud_galley_bounds(&clipped.layout_no_wrap(text.to_owned(), font.clone(), color));
+                    height = height.max(bounds.height());
+                    bounds.width()
                 };
                 let separator_w = if bar { measure("|", sep_color) } else { 0.0 };
-                row.segments.iter().map(|seg| {
+                let width = row.segments.iter().map(|seg| {
                     hud_segment_width(seg, label_gap, stable, &mut measure)
-                }).sum::<f32>() + row.segments.len().saturating_sub(1) as f32 * (group_gap + separator_w)
+                }).sum::<f32>() + row.segments.len().saturating_sub(1) as f32 * (group_gap + separator_w);
+                vec2(width, height)
             };
-            // If a very tight row cannot afford padding, keep the real text
-            // rather than shrinking to satisfy a non-data width hint.
-            let stable = row_width(&font, label_gap, group_gap, true) <= room;
-            for _ in 0..4 {
-                let needed = row_width(&font, label_gap, group_gap, stable);
-                if needed <= room || needed <= 0.0 || font.size <= 5.0 { break; }
-                let ratio = (room / needed).clamp(5.0 / font.size, 1.0);
-                font.size *= ratio;
-                label_gap *= ratio;
-                group_gap *= ratio;
-            }
+            // Prefer the real reading to a reservation hint on a tight row.
+            let stable_ink = row_ink(font.size, true);
+            let stable = stable_ink.x <= width && stable_ink.y <= ink_h;
+            let size = hud_fit_row_font(font.size, ppp, vec2(width, ink_h), |size| row_ink(size, stable));
+            let (label_gap, group_gap) = row_gaps(size);
+            let font = FontId::monospace(size);
             let separator = bar.then(|| clipped.layout_no_wrap("|".to_owned(), font.clone(), sep_color));
             let cy = text.top() + row_h * (idx as f32 + 0.5);
             let mut x = text.left();
@@ -1736,7 +1770,7 @@ fn paint_layout_contents(p: &Painter, layout: &PerfHudLayout, snapshot: &PerfHud
                 if i > 0 {
                     if let Some(g) = &separator {
                         x += group_gap * 0.5;
-                        if x + hud_galley_bounds(g).width() <= text.right() && hud_galley_bounds(g).height() <= row_h {
+                        if x + hud_galley_bounds(g).width() <= text.right() && hud_galley_bounds(g).height() <= ink_h {
                             paint_hud_galley(&clipped, x, cy, g.clone(), sep_color);
                         }
                         x += hud_galley_bounds(g).width() + group_gap * 0.5;
@@ -1760,7 +1794,7 @@ fn paint_layout_contents(p: &Painter, layout: &PerfHudLayout, snapshot: &PerfHud
                     continue;
                 }
                 let mut value = clipped.layout_no_wrap(seg.value.clone(), font.clone(), color);
-                if hud_galley_bounds(&value).width() > value_room || hud_galley_bounds(&value).height() > row_h {
+                if hud_galley_bounds(&value).width() > value_room || hud_galley_bounds(&value).height() > ink_h {
                     // Geometry is not missing telemetry. Free text may elide,
                     // but an impossible numeric fit must omit the entire
                     // metric rather than substitute a fake unknown/partial value.
@@ -1768,7 +1802,7 @@ fn paint_layout_contents(p: &Painter, layout: &PerfHudLayout, snapshot: &PerfHud
                     value = ellipsize_hud_text(&clipped, &seg.value, &font, color, value_room);
                 }
                 let value_ink = hud_galley_bounds(&value);
-                if value_ink.width() > value_room || value_ink.height() > row_h {
+                if value_ink.width() > value_room || value_ink.height() > ink_h {
                     continue;
                 }
                 let width = value_ink.width();
@@ -1779,13 +1813,13 @@ fn paint_layout_contents(p: &Painter, layout: &PerfHudLayout, snapshot: &PerfHud
                 };
                 let label_room = (room - value_cell_width - label_gap).max(0.0);
                 let label = if let Some(label) = text_label {
-                    (hud_galley_bounds(&label).height() <= row_h).then_some(label)
+                    (hud_galley_bounds(&label).height() <= ink_h).then_some(label)
                 } else if label_room > 0.0 {
                     let mut label = clipped.layout_no_wrap(seg.label.clone(), font.clone(), label_color);
                     if hud_galley_bounds(&label).width() > label_room {
                         label = ellipsize_hud_text(&clipped, &seg.label, &font, label_color, label_room);
                     }
-                    (hud_galley_bounds(&label).width() <= label_room && hud_galley_bounds(&label).height() <= row_h).then_some(label)
+                    (hud_galley_bounds(&label).width() <= label_room && hud_galley_bounds(&label).height() <= ink_h).then_some(label)
                 } else {
                     None
                 };
@@ -2923,6 +2957,87 @@ mod tests {
                 assert_eq!(readout("Measured GPU frequency"), expected_clock, "{level:?} {factor}: {texts:?}");
                 if fan != Some(100_000) || level < PerfOverlayLevel::DetailVertical {
                     assert!(!texts.contains(&"100000 RPM"), "{texts:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_hud_dpr_fit_crosses_a_hinted_plateau_and_fits_height() {
+        let size = hud_fit_row_font(12.0, 1.42, vec2(99.9, 12.0), |s| {
+            vec2(if s >= 11.35 { 100.0 } else { 94.0 }, 11.0)
+        });
+        assert!((11.29..11.35).contains(&size), "{size}");
+
+        let size = hud_fit_row_font(12.0, 1.5, vec2(100.0, 10.5), |s| vec2(70.0, s + 1.0));
+        assert!((8.5..=9.5).contains(&size), "{size}");
+        assert_eq!(hud_fit_row_font(12.0, 1.5, vec2(1.0, 1.0), |_| vec2(30.0, 20.0)), 5.0);
+    }
+
+    #[test]
+    fn w52_hud_dpr_snapped_ink_preserves_real_extremes_beside_low_battery_notice() {
+        let ctx = egui::Context::default();
+        let mut snap = sample_snapshot();
+        snap.push_frametime(10_000.0);
+        snap.cpu_temp_c = None;
+        snap.gpu_temp_c = None;
+        snap.host_sensors = Some(HudSensorReadout {
+            gpu_clock_hz: Some(3_456_789_123), ..Default::default()
+        });
+        snap.battery_percent = Some(7.0);
+
+        for ppp in [1.0_f32, 1.25, 1.42, 1.5] {
+            let viewport = Rect::from_min_size(pos2(9.125, 7.625), vec2(1000.0, 800.0) / ppp);
+            for locale in [HudLocale::En, HudLocale::ZhCn, HudLocale::Es, HudLocale::Fr, HudLocale::Ru] {
+                for level in PerfOverlayLevel::ALL.into_iter().filter(|v| v.is_visible()) {
+                    let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
+                    raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        let vp = ui.ctx().content_rect().intersect(ui.clip_rect());
+                        let critical = Rect::from_min_size(vp.min + vec2(3.5, 4.25), vec2(270.0, 34.0));
+                        let level_notice = Rect::from_min_size(critical.left_bottom() + vec2(0.0, 4.0), vec2(170.0, 28.0));
+                        let footer = Rect::from_min_max(pos2(vp.left(), vp.bottom() - 20.0), vp.max);
+                        crate::shell::set_steam_chrome_footprint(ui.ctx(), footer, 1.5, None, false);
+                        let layout = with_native_passive_hud_paint(ui, Some(critical), Some(level_notice), || {
+                            paint_perf_hud_with_observation(ui.ctx(), level, &snap, HudCorner::TopLeft,
+                                locale, None, false).unwrap()
+                        });
+                        assert!(vp.expand(0.001).contains_rect(layout.panel_rect));
+                        assert!(!layout.panel_rect.intersect(critical).is_positive());
+                        assert!(!layout.panel_rect.intersect(level_notice).is_positive());
+                        let (label, fan) = (label_for!(locale.lang(), t!("Fan speed")), MISSING_METRIC);
+                        if level >= PerfOverlayLevel::DetailVertical {
+                            assert!(layout.rows.iter().flat_map(|r| &r.segments)
+                                .any(|seg| seg.label == label && seg.value == fan && seg.tone == MetricTone::Muted));
+                        }
+                        if let Some(plot) = layout.sparkline_rect {
+                            assert!(!hud_text_rect(&layout).intersect(plot).is_positive());
+                        }
+                    });
+                    out.textures_delta.clear();
+                    assert!((out.pixels_per_point - ppp).abs() < 0.001);
+                    let mut painted = Vec::<(&str, Rect)>::new();
+                    for shape in &out.shapes {
+                        let Shape::Text(t) = &shape.shape else { continue };
+                        let ppp = out.pixels_per_point;
+                        let origin = vec2((t.pos.x * ppp).round(), (t.pos.y * ppp).round()) / ppp;
+                        let ink = t.galley.mesh_bounds.translate(origin);
+                        if ink.is_positive() {
+                            assert!(shape.clip_rect.expand(0.002).contains_rect(ink),
+                                "{level:?} {locale:?} {ppp}: {:?}", t.galley.text());
+                            assert!(painted.iter().all(|(_, prev)| !prev.shrink(0.002).intersect(ink).is_positive()),
+                                "{level:?} {locale:?} {ppp}: {:?}", t.galley.text());
+                            painted.push((t.galley.text(), ink));
+                        }
+                    }
+                    let has = |needle| painted.iter().any(|(text, _)| *text == needle);
+                    assert!(has("60"));
+                    assert_eq!(has("10000.0 ms"), level != PerfOverlayLevel::FpsOnly);
+                    assert_eq!(has("3456.789123 MHz"), level >= PerfOverlayLevel::DetailVertical);
+                    if level != PerfOverlayLevel::FpsOnly {
+                        assert!(has("42% --") && has("88% --"));
+                        assert!(painted.iter().any(|(text, _)| text.starts_with("7% ")));
+                    }
                 }
             }
         }
