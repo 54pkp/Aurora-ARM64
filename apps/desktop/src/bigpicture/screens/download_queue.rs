@@ -714,6 +714,46 @@ fn steam_cancel_layout(card: egui::Rect, scale: f32, state: QueueVisualState) ->
     Some(SteamCancelLayout { scale: s, title, divider_y, metrics, warning, keep, stop })
 }
 
+// The shared callout's three-line elision is suitable for short notices, not
+// informed consent to remove a download. Use its exact chrome and measure the
+// complete warning before making Stop available at this geometry.
+fn cancel_warning_galley(p: &egui::Painter, rect: egui::Rect, text: &str, s: f32)
+    -> (f32, std::sync::Arc<egui::Galley>) {
+    use super::super::steam_skin::SpTypography;
+    let icon_width = p.layout_no_wrap(icons::WARNING.to_owned(), w::font(16.0 * s), SpPalette::AMBER).size().x;
+    let left = rect.left() + 14.0 * s + icon_width + 10.0 * s;
+    let width = (rect.right() - left - 12.0 * s).max(1.0);
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(),
+        w::font(SpTypography::ACTIVITY_META * s), SpPalette::HIGH_EMPHASIS, width);
+    job.wrap.break_anywhere = true;
+    (left, p.layout_job(job))
+}
+
+fn fitted_cancel_warning(p: &egui::Painter, card: egui::Rect, scale: f32, state: QueueVisualState, text: &str)
+    -> Option<(SteamCancelLayout, f32, std::sync::Arc<egui::Galley>)> {
+    let mut requested = sanitize_scale(scale);
+    // Keep the configured appearance at ordinary sizes. At a constrained
+    // viewport use the existing legal compact scale before refusing consent.
+    for _ in 0..16 {
+        let mut layout = steam_cancel_layout(card, requested, state)?;
+        let s = layout.scale;
+        let (left, galley) = cancel_warning_galley(p, layout.warning, text, s);
+        let room = layout.stop.top() - layout.warning.top() - 12.0 * s;
+        let need = galley.size().y + 4.0 * s;
+        if !galley.elided && left + galley.size().x <= layout.warning.right() - 12.0 * s + 0.01
+            && need <= room + 0.01 {
+            layout.warning.max.y = layout.warning.top() + layout.warning.height().max(need);
+            let text_rect = egui::Align2::LEFT_CENTER.anchor_size(pos2(left, layout.warning.center().y), galley.size());
+            if layout.warning.contains_rect(text_rect) && p.clip_rect().contains_rect(layout.warning) {
+                return Some((layout,left,galley));
+            }
+        }
+        if s <= 0.5 { break; }
+        requested = (s * 0.85).max(0.5);
+    }
+    None
+}
+
 fn cancel_buttons_visible(keep: egui::Rect, stop: egui::Rect, clip: egui::Rect) -> bool {
     keep.is_positive() && stop.is_positive()
         && clip.contains_rect(keep) && clip.contains_rect(stop)
@@ -811,7 +851,8 @@ fn review_stop_input(
     }
     let clip = clip.intersect(ui.clip_rect()).intersect(ctx.content_rect());
     let frame = ctx.cumulative_frame_nr();
-    let visible = !moved && super::super::recording_full_rect(rect, clip);
+    let visible = !moved && ui.is_enabled() && !ui.input(super::re5_download_scroll_active)
+        && super::super::recording_full_rect(rect, clip);
     let prior = ctx.data(|d| d.get_temp::<StopContact>(key));
     let continuous = visible && prior.is_some_and(|p| p.continues(frame, rect, clip));
     let (down, released, pointer_busy) = ui.input(|i| {
@@ -963,7 +1004,13 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
         let chrome = sp_modal_dialog_shell(ui, screen, modal_rect, 1.0, s);
         let card = chrome.content_rect;
         let clip = card.intersect(screen);
-        let Some(placement) = steam_cancel_layout(card, s, state) else {
+        let p = ui.painter().with_clip_rect(clip);
+        let fitted = fitted_cancel_warning(&p, card, s, state, warning);
+        let (placement, warning_text) = match fitted {
+            Some((layout,left,galley)) => (Some(layout), Some((left,galley))),
+            None => (steam_cancel_layout(card,s,state), None),
+        };
+        let Some(placement) = placement else {
             // At an unusably small size, do not register invisible actions.
             // The outside gesture and physical Back still dismiss the review.
             if chrome.dismissed_outside {
@@ -1049,23 +1096,39 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
             }
         }
 
-        sp_warning_callout(&p, placement.warning, warning, matches!(review.target, Target::Active { .. }), s);
+        let full_warning = warning_text.is_some();
+        let destructive = matches!(review.target, Target::Active { .. });
+        if let Some((left,galley)) = warning_text {
+            sp_warning_callout(&p, placement.warning, "", destructive, s);
+            let pos = egui::Align2::LEFT_CENTER.anchor_size(pos2(left,placement.warning.center().y),galley.size()).min;
+            p.with_clip_rect(placement.warning.intersect(clip)).galley(pos,galley,SpPalette::HIGH_EMPHASIS);
+        } else {
+            // Even on a tiny viewport a safe dismissal remains usable; never
+            // paint a clipped warning as consent, nor register a hidden Stop.
+            sp_warning_callout(&p, placement.warning, t!("Unavailable"), destructive, s);
+        }
         let (back_rect, accept_rect) = (placement.keep, placement.stop);
         // Do not register even a partially clipped destructive button. The
         // focus primitive permits A on a sliver; the full review does not.
         if cancel_buttons_visible(back_rect, accept_rect, clip) {
             super::super::qa_state::record_focus_label(back, back_rect, t!("Cancel"));
-            super::super::qa_state::record_focus_label(accept, accept_rect, label);
             let keep = sp_button(ui, &mut bp.focus, back, back_rect, clip, None, t!("Cancel"), SpButtonKind::Neutral, None, s);
-            let controller = bp.focus.controller_press_on(accept);
-            let cancel = sp_button(ui, &mut bp.focus, accept, accept_rect, clip, Some(icons::TRASH), label, SpButtonKind::Danger, None, s);
+            let controller = full_warning && bp.focus.controller_press_on(accept);
+            let cancel = full_warning.then(|| {
+                super::super::qa_state::record_focus_label(accept, accept_rect, label);
+                sp_button(ui, &mut bp.focus, accept, accept_rect, clip, Some(icons::TRASH), label, SpButtonKind::Danger, None, s)
+            });
             let primary = |hit: &super::Hit| hit.response.as_ref()
                 .is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
             let moved = bp.focus.moved;
             let dismiss = keep_requested(first, moved, keep.activated, primary(&keep), chrome.dismissed_outside);
-            let (stop, clicked) = review_stop_input(
-                ui, accept.with("contact"), accept_rect, clip, moved, controller, &cancel,
-            );
+            let (stop, clicked) = if let Some(cancel) = cancel.as_ref() {
+                review_stop_input(ui, accept.with("contact"), accept_rect, clip,
+                    moved || f.stick_scroll != 0.0, controller, cancel)
+            } else {
+                ui.ctx().data_mut(|d|d.remove::<StopContact>(accept.with("contact")));
+                (false,false)
+            };
             match cancel_decision(first, moved, dismiss, stop, controller, clicked) {
                 Some(CancelDecision::Dismiss) => { bp.back(f.now); }
                 Some(CancelDecision::StopTransfer) if ui.ctx().current_pass_index() == 0 => {
@@ -1162,7 +1225,8 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
     let (accept_rect, cancel) = button(bp, ui, f, accept, pos2(left, y), btn_w, Some(icons::TRASH), label, Kind::Danger, None);
     super::super::qa_state::record_focus_label(accept, accept_rect, label);
     let (stop, clicked) = review_stop_input(
-        ui, accept.with("contact"), accept_rect, ui.clip_rect(), bp.focus.moved, controller, &cancel,
+        ui, accept.with("contact"), accept_rect, ui.clip_rect(),
+        bp.focus.moved || f.stick_scroll != 0.0, controller, &cancel,
     );
     match cancel_decision(first, bp.focus.moved, keep.activated, stop, controller, clicked) {
         Some(CancelDecision::Dismiss) => { bp.back(f.now); }
@@ -1175,7 +1239,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
     y - top + 116.0 * s
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Outcome {
     Failed,
     Canceled,
@@ -1221,6 +1285,13 @@ fn failed_detail(d: &DownloadStatus) -> String {
     if metrics.bytes_line.is_empty() { reason } else { format!("{}  {}", reason, metrics.bytes_line) }
 }
 
+fn result_focus_key(owner: SteamId, login: u64, id: AppId, result: Outcome, manage: bool) -> Id {
+    // Same real result can regain focus after Back, but the separate contact
+    // below expires across page visits. A new account/result never inherits it.
+    Id::unique(("bp-dl-done",owner,login,id,result,manage))
+}
+fn result_contact_key(row:Id,visit:u64)->Id {row.with(("result-contact",visit))}
+
 pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, d: &DownloadStatus, y: &mut f32) {
     let id = d.app_id;
     let state = &f.app.state;
@@ -1244,7 +1315,9 @@ pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, d: &DownloadSt
     let pad = if steam_skin { (24.0 * vs).min(f.view.width() * 0.12) } else { f.pad };
     let left = f.view.left() + pad;
     let width = (f.view.width() - 2.0 * pad).max(1.0);
-    let key = Id::unique(("bp-dl-done", state.steam_id, id, manage));
+    let key = result_focus_key(state.steam_id,state.launch_epoch,id,result,manage);
+    let contact=result_contact_key(key,bp.page_focus_epoch);
+    let controller = bp.focus.controller_press_on(key);
     let activated = if steam_skin {
         use super::super::steam_skin_views as ssv;
         let row_h = (ssv::DOWNLOADS_ROW_HEIGHT_CSS * vs).max(min_row_height(vs));
@@ -1298,12 +1371,15 @@ pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, d: &DownloadSt
             );
         }
         *y = rect.bottom() + 6.0 * vs;
-        hit.activated
+        review_stop_input(ui,contact,rect,f.view,
+            bp.focus.moved || f.stick_scroll != 0.0 || !available(bp,ui,f),controller,&hit).0
     } else {
         let row_h = min_row_height(f.s);
         let rect = egui::Rect::from_min_size(pos2(left, *y), egui::vec2(width, row_h));
         super::super::qa_state::record_focus_label(key, rect, &name);
-        let activated = super::compact_row(bp, ui, f, key, rect, icon, &name, label).activated;
+        let hit = super::compact_row(bp, ui, f, key, rect, icon, &name, label);
+        let activated = review_stop_input(ui,contact,rect,f.view,
+            bp.focus.moved || f.stick_scroll != 0.0 || !available(bp,ui,f),controller,&hit).0;
         *y = rect.bottom() + 10.0 * f.s;
         activated
     };
@@ -1326,7 +1402,7 @@ pub(super) fn result_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, d: &DownloadSt
             w::font(if steam_skin { 14.0 * vs } else { 20.0 * vs }),
             warn_col,
             (width - 36.0 * vs).max(1.0),
-            4,
+            usize::MAX,
         );
         if steam_skin {
             let panel = egui::Rect::from_min_max(
@@ -2131,6 +2207,43 @@ mod tests {
         }
         let tiny = egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(90.0, 80.0));
         assert!(steam_cancel_layout(tiny, 1.5, QueueVisualState::Active).is_none());
+    }
+
+    #[test]
+    fn w51_cancel_warning_is_measured_in_full_before_destructive_action() {
+        let ctx=egui::Context::default();
+        let screen=egui::Rect::from_min_size(pos2(0.0,0.0),egui::vec2(1280.0,720.0));
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()}, |ui| {
+            let text="Synthetic notice line one.\nSynthetic notice line two.\nSynthetic notice line three.\nSynthetic notice line four.";
+            for (w,h) in [(1280.0,720.0),(852.0,480.0),(500.0,320.0)] {
+                let view=egui::Rect::from_min_size(pos2(0.0,0.0),egui::vec2(w,h));
+                for scale in [1.0,1.25,1.42,1.5] {
+                    let card=d01_cancel_modal_rect(view,scale,true);
+                    let p=ui.painter().with_clip_rect(view);
+                    let (layout,left,galley)=fitted_cancel_warning(&p,card,scale,QueueVisualState::Active,text)
+                        .expect("full four-line warning fits the supported viewport");
+                    assert!(!galley.elided && galley.rows.len() >= 4);
+                    let r=egui::Align2::LEFT_CENTER.anchor_size(pos2(left,layout.warning.center().y),galley.size());
+                    assert!(layout.warning.contains_rect(r) && layout.warning.bottom() < layout.stop.top());
+                }
+            }
+            let tiny=egui::Rect::from_min_size(pos2(0.0,0.0),egui::vec2(90.0,80.0));
+            assert!(fitted_cancel_warning(ui.painter(),tiny,1.5,QueueVisualState::Active,text).is_none());
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w51_result_focus_cannot_cross_login_visit_or_terminal_state() {
+        let id=result_focus_key(2,3,17,Outcome::Completed,false);
+        assert_ne!(result_contact_key(id,4),result_contact_key(id,6));
+        assert_eq!(id,result_focus_key(2,3,17,Outcome::Completed,false));
+        for other in [result_focus_key(2,5,17,Outcome::Completed,false),
+            result_focus_key(2,3,17,Outcome::Canceled,false),
+            result_focus_key(2,3,17,Outcome::Failed,true),
+            result_focus_key(3,3,17,Outcome::Completed,false)] {
+            assert_ne!(id,other);
+        }
     }
 
     #[test]

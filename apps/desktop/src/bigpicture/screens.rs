@@ -16593,8 +16593,9 @@ struct Re5DownloadMenu {
     last_seen: u64,
 }
 
-// An ordinary lower-row menu must retain exactly the identity and commands
-// which were offered on its opening frame, not an index into a new queue.
+// Every ordinary download menu, including the current hero, retains exactly
+// the identity and commands offered on its opening frame. A pending hero can
+// keep its row key across queue reordering and active jobs across pause.
 #[derive(Clone, PartialEq)]
 struct Re5LowerMenuLease {
     identity: Id,
@@ -16602,13 +16603,14 @@ struct Re5LowerMenuLease {
     target: Id,
     app: Option<AppId>,
     opened: u64,
+    primary: Option<(Re5DownloadAction, String)>,
     options: Vec<(Re5DownloadAction, String)>,
 }
 
 impl Re5LowerMenuLease {
     fn capture(identity: Id, scope: Id, menu: Re5DownloadMenu, row: &Re5DownloadRow) -> Self {
         Self { identity, scope, target: row.key, app: row.app, opened: menu.opened,
-            options: row.options.clone() }
+            primary: row.primary.clone(), options: row.options.clone() }
     }
 
     fn permits(&self, current: &Self) -> bool {
@@ -17506,14 +17508,94 @@ fn take_re5_download_review_wheel_y(input: &mut egui::InputState, options: egui:
 }
 
 // Preserve the normal 46 CSS row. Compact only when necessary and never
-// trade a huge menu for a permanently unreachable bottom command.
+// trade a huge menu for a permanently unreachable bottom command. A measured
+// wrapped label raises the row floor so ordinary commands remain readable.
+#[cfg(test)]
 fn re5_ordinary_menu_geometry(height: f32, scale: f32, count: usize) -> (f32, f32, usize) {
-    let header = (40.0 * scale).min((height - paint::MIN_HIT_TARGET_PX).max(0.0));
+    re5_ordinary_menu_geometry_measured(height,scale,count,paint::MIN_HIT_TARGET_PX,0.0)
+}
+
+fn re5_ordinary_menu_geometry_measured(height: f32, scale: f32, count: usize, row_min:f32, header_min:f32)
+    -> (f32,f32,usize) {
+    let header = (40.0 * scale).max(header_min).min((height - paint::MIN_HIT_TARGET_PX).max(0.0));
     let available = (height - header - (20.0 * scale).min((height - header - paint::MIN_HIT_TARGET_PX).max(0.0))).max(0.0);
-    let normal = (46.0 * scale).max(paint::MIN_HIT_TARGET_PX);
-    let row = normal.min((available / count.max(1) as f32).max(paint::MIN_HIT_TARGET_PX));
+    let row_min=row_min.max(paint::MIN_HIT_TARGET_PX);
+    let normal = (46.0 * scale).max(row_min);
+    let row = normal.min((available / count.max(1) as f32).max(row_min));
     let shown = ((available + 0.001) / row).floor() as usize;
     (header, row, shown.min(count))
+}
+
+fn re5_menu_galley(p:&egui::Painter,label:&str,font:egui::FontId,ink:Color32,width:f32)
+    -> std::sync::Arc<egui::Galley> {
+    let mut job=egui::text::LayoutJob::simple(label.to_owned(),font,ink,width.max(1.0));
+    job.wrap.break_anywhere=true;
+    p.layout_job(job)
+}
+
+fn re5_paint_ordinary_menu_row(p:&egui::Painter,r:Rect,label:&str,focused:bool,enabled:bool,
+    high_contrast:bool,s:f32) {
+    use super::steam_ui::modals::zoo;
+    use super::steam_skin::SpPalette;
+    let pad=zoo::CONTEXT_MENU_PAD_CSS*s;
+    let width=(r.width()-2.0*pad).max(1.0);
+    let font=w::font(16.0*s);
+    if !label.contains('\n') && paint::text_width(p,label,font.clone())<=width {
+        zoo::paint_context_menu_row(p,r,label,focused,enabled,high_contrast,s);
+        return;
+    }
+    let fill=if focused&&enabled {if high_contrast{Color32::WHITE}else{zoo::CONTEXT_MENU_FOCUSED_BG}}
+        else {zoo::CONTEXT_MENU_BG};
+    let ink=if !enabled {SpPalette::GREYNEUTRAL_10}
+        else if focused {if high_contrast{Color32::BLACK}else{zoo::CONTEXT_MENU_FOCUSED_INK}}
+        else {zoo::CONTEXT_MENU_IDLE_INK};
+    p.rect_filled(r,egui::CornerRadius::ZERO,fill);
+    let galley=re5_menu_galley(p,label,font,ink,width);
+    let origin=Align2::LEFT_CENTER.anchor_size(pos2(r.left()+pad,r.center().y),galley.size()).min;
+    p.with_clip_rect(r.intersect(p.clip_rect())).galley(origin,galley,ink);
+}
+
+// Menu commands need the same visible option through contact down/up. A
+// wheel, touch drag, changing identity or moving modal window retires that
+// contact. Directional A is also a fresh press on the already painted cell.
+#[derive(Clone)]
+struct Re5MenuOptionContact {
+    frame:u64, rect:Rect, clip:Rect, action:Option<Re5DownloadAction>, label:String,
+    down:Option<super::RecordingContactDown>,
+}
+
+impl Re5MenuOptionContact {
+    fn continues(&self,frame:u64,rect:Rect,clip:Rect,action:Option<Re5DownloadAction>,label:&str)->bool {
+        self.frame.checked_add(1)==Some(frame)&&self.rect==rect&&self.clip==clip
+            &&self.action==action&&self.label==label
+    }
+}
+
+fn re5_ordinary_option_intent(ui:&Ui,id:Id,rect:Rect,clip:Rect,action:Option<Re5DownloadAction>,
+    label:&str,shown:bool,scrolling:bool,moved:bool,controller:bool,hit:&Hit)->bool {
+    let context=ui.ctx();
+    if context.current_pass_index()!=0 || context.will_discard(){return false;}
+    let key=id.with(("ordinary-option-contact",context.viewport_id()));
+    let frame=context.cumulative_frame_nr();
+    let clip=clip.intersect(ui.clip_rect()).intersect(context.content_rect());
+    let live=shown&&!scrolling&&ui.is_enabled()&&super::recording_full_rect(rect,clip);
+    let prior=context.data(|d|d.get_temp::<Re5MenuOptionContact>(key));
+    let continuous=live&&prior.as_ref().is_some_and(|old|old.continues(frame,rect,clip,action,label));
+    let (down,released,busy)=ui.input(|i|{
+        let busy=i.pointer.primary_down()||i.pointer.primary_pressed()||i.pointer.primary_released()
+            ||i.events.iter().any(|e|matches!(e,egui::Event::Touch{..}));
+        let (down,released)=super::recording_contact_edges(&i.events,rect,
+            prior.as_ref().filter(|_|continuous&&!moved&&!controller).and_then(|old|old.down),
+            continuous&&!moved&&!controller);
+        (down,released,busy)
+    });
+    context.data_mut(|d|{
+        if live&&!(controller&&busy){
+            d.insert_temp(key,Re5MenuOptionContact{frame,rect,clip,action,label:label.to_owned(),down});
+        }else{d.remove::<Re5MenuOptionContact>(key);}
+    });
+    let click=released&&hit.response.as_ref().is_some_and(|r|r.clicked_by(egui::PointerButton::Primary));
+    continuous&&!moved&&(click||(controller&&!busy&&hit.activated))
 }
 
 fn re5_ordinary_menu_first(first: usize, focus: Option<usize>, shown: usize, count: usize) -> usize {
@@ -17531,6 +17613,7 @@ fn re5_download_menu_ui(
     bp: &mut BigPicture,
     ui: &Ui,
     menu_key: bool,
+    stick_scrolling: bool,
     s: f32,
     row: &Re5DownloadRow,
     menu: Re5DownloadMenu,
@@ -17542,13 +17625,20 @@ fn re5_download_menu_ui(
     let items = re5_download_menu_entries(row, has_explicit_back);
     let screen = ui.max_rect().intersect(ui.clip_rect());
     let ordinary = row.detail.is_none();
+    let scrolling = stick_scrolling || ui.input(re5_download_scroll_active);
+    let width = (660.0 * s).min(screen.width() * 0.90);
+    let title_galley = ordinary.then(||re5_menu_galley(ui.painter(),&row.title,w::font_bold(16.0*s),
+        Color32::WHITE,(width-28.0*s).max(1.0)));
+    let title_needed=title_galley.as_ref().map_or(0.0,|g|g.size().y+8.0*s);
     let (header_h, h, shown) = if ordinary {
-        re5_ordinary_menu_geometry(screen.height(), s, items.len())
+        let label_width=(width-2.0*zoo::CONTEXT_MENU_PAD_CSS*s).max(1.0);
+        let label_min=items.iter().map(|(_,label)|re5_menu_galley(ui.painter(),label,w::font(16.0*s),
+            Color32::WHITE,label_width).size().y+12.0*s).fold(paint::MIN_HIT_TARGET_PX,f32::max);
+        re5_ordinary_menu_geometry_measured(screen.height(),s,items.len(),label_min,title_needed)
     } else {
         (40.0 * s, (46.0 * s).max(paint::MIN_HIT_TARGET_PX), items.len())
     };
     let room = (screen.height() - 20.0 * s - header_h - h * shown as f32).max(0.0);
-    let width = (660.0 * s).min(screen.width() * 0.90);
     let detail_ink = Color32::from_rgb(220, 222, 223);
     let detail = row.detail.as_ref().map(|text| ui.painter().layout(
         text.clone(), w::font(13.0 * s), detail_ink, (width - 28.0 * s).max(1.0),
@@ -17575,8 +17665,16 @@ fn re5_download_menu_ui(
     let shell = zoo::paint_d01_modal_shell(ui, screen, card, 1.0, s, ui.is_enabled());
     let clip = card.intersect(screen);
     let p = ui.painter().with_clip_rect(clip);
-    paint::line(&p, pos2(card.left() + 14.0 * s, card.top() + header_h * 0.5), Align2::LEFT_CENTER,
-        &row.title, w::font_bold(16.0 * s), Color32::WHITE, (card.width() - 28.0 * s).max(0.0));
+    let title_complete=!ordinary||title_galley.as_ref().is_some_and(|g|!g.elided&&title_needed<=header_h+0.01);
+    let title_pos=pos2(card.left()+14.0*s,card.top()+header_h*0.5);
+    if let Some(galley)=title_galley.filter(|g|g.rows.len()>1) {
+        let header=Rect::from_min_size(card.min,vec2(card.width(),header_h));
+        let origin=Align2::LEFT_CENTER.anchor_size(title_pos,galley.size()).min;
+        p.with_clip_rect(header.intersect(clip)).galley(origin,galley,Color32::WHITE);
+    }else{
+        paint::line(&p,title_pos,Align2::LEFT_CENTER,&row.title,w::font_bold(16.0*s),
+            Color32::WHITE,(card.width()-28.0*s).max(0.0));
+    }
 
     let frame = ui.ctx().cumulative_frame_nr();
     let input_pass = ui.ctx().current_pass_index() == 0;
@@ -17700,15 +17798,21 @@ fn re5_download_menu_ui(
         let index = i as f32 - first as f32;
         let r = Rect::from_min_max(pos2(card.left(), options_top + index * h),
             pos2(card.right(), options_top + (index + 1.0) * h));
+        let controller=ordinary&&bp.focus.controller_press_on(id);
         let hit = downloads_focus_item(&mut bp.focus, ui, id, r, options_clip, label);
         if i == 0 { bp.preferred = Some(id); }
         if hit.focused { bp.focus.hide_ring(); }
         let back = action.is_none() || is_back_action(action);
-        let enabled = (back || ready) && options_clip.contains_rect(r);
+        let enabled=(back||(ready&&title_complete))&&options_clip.contains_rect(r);
         if r.intersects(options_clip) {
-            zoo::paint_context_menu_row(&options_p, r, label, hit.focused, enabled, high_contrast, s);
+            if ordinary{re5_paint_ordinary_menu_row(&options_p,r,label,hit.focused,enabled,high_contrast,s);}
+            else{zoo::paint_context_menu_row(&options_p,r,label,hit.focused,enabled,high_contrast,s);}
         }
-        if enabled && settled_window && !window_moved && !fresh && outcome == Re5DownloadMenuOutcome::Open && hit.activated && !bp.focus.moved
+        let activated=if ordinary{
+            re5_ordinary_option_intent(ui,id,r,options_clip,action,label,enabled,
+                scrolling||window_moved,bp.focus.moved,controller,&hit)
+        }else{hit.activated};
+        if enabled && settled_window && !window_moved && !fresh && outcome == Re5DownloadMenuOutcome::Open && activated && !bp.focus.moved
             && (back || review.is_none() || (input_pass && !review_gesture && page_step == 0))
         {
             choice = action;
@@ -17739,6 +17843,7 @@ fn re5_download_menu(
         bp,
         ui,
         menu_key,
+        f.stick_scroll != 0.0,
         s,
         row,
         menu,
@@ -18835,13 +18940,13 @@ fn steam_downloads(
     }
     if let (Some(row), Some(open)) = (menu_row, menu) {
         // Detail/held review has its own ticket + page checks and deliberate
-        // multi-step transitions. Ordinary lower rows instead freeze the
-        // whole offered action set and queue identity from their opening.
+        // multi-step transitions. All other menus freeze the offered action
+        // set and queue/worker identity from their opening, including hero.
         let former = ui.data(|d| d.get_temp::<Re5LowerMenuLease>(lower_menu_key))
             .filter(|old| old.target == open.target && old.opened == open.opened);
         // A pending row can move to the hero with the SAME row key. The
         // opening lower-row lease still owns that menu until it closes.
-        let ordinary_lower = former.is_some() || (hero_key_opt != Some(row.key) && row.detail.is_none());
+        let ordinary_lower = former.is_some() || row.detail.is_none();
         let current = Re5LowerMenuLease::capture(lower_menu_identity, action_scope, open, row);
         let permitted = !ordinary_lower || open.opened == frame
             || former.as_ref().is_some_and(|old| old.permits(&current));
@@ -19414,6 +19519,75 @@ mod re5_download_tests {
         assert_eq!(re5_lower_menu_return(&opened, identity, [(Some(7), Id::new("other")), (Some(42), result)]), Some(result));
         assert_eq!(re5_lower_menu_return(&opened, Id::new("new login"), [(Some(42), result)]), None);
         assert_eq!(re5_lower_menu_return(&opened, identity, [(Some(42), result), (Some(42), row_key)]), None);
+    }
+
+    #[test]
+    fn w51_hero_menu_lease_retires_pause_and_pending_target_reorder() {
+        let row_key=Id::new("same current hero");
+        let identity=Id::new("same owner/login/visit");
+        let menu=Re5DownloadMenu{target:row_key,opened:8,last_seen:8};
+        let mut row=Re5DownloadRow::new(row_key,Some(42),"Synthetic".into(),String::new());
+        row.primary=Some((Re5DownloadAction::Pause(42),"Pause".into()));
+        row.option(Re5DownloadAction::Stop(42,false,false),"Cancel");
+        let opened=Re5LowerMenuLease::capture(identity,Id::new("active job 7"),menu,&row);
+        row.primary=Some((Re5DownloadAction::Resume(42),"Resume".into()));
+        assert!(!opened.permits(&Re5LowerMenuLease::capture(identity,Id::new("active job 7"),menu,&row)));
+        assert!(!opened.permits(&Re5LowerMenuLease::capture(identity,Id::new("paused job 7"),menu,&row)));
+        row.primary=None; row.options.clear();
+        row.option(Re5DownloadAction::Move(0,1),"Move down");
+        let first=Re5LowerMenuLease::capture(identity,Id::new("queue 42,43,44"),menu,&row);
+        // Same command ordinal, same hero identity, but now slot1 is another app.
+        let other=Re5LowerMenuLease::capture(identity,Id::new("queue 42,44,43"),menu,&row);
+        assert!(!first.permits(&other));
+    }
+
+    #[test]
+    fn w51_ordinary_menu_contact_scroll_cannot_turn_release_into_command() {
+        use egui::{Modifiers,MouseWheelSource,MouseWheelUnit,TouchPhase};
+        let ctx=egui::Context::default();
+        let view=Rect::from_min_size(pos2(0.0,0.0),vec2(800.0,480.0));
+        let r=Rect::from_min_size(pos2(60.0,120.0),vec2(400.0,68.0));
+        let id=Id::new("synthetic menu option");
+        let action=Some(Re5DownloadAction::Move(0,1));
+        let point=r.center();
+        let pointer=|pressed| egui::Event::PointerButton{pos:point,button:egui::PointerButton::Primary,
+            pressed,modifiers:Modifiers::NONE};
+        let wheel=egui::Event::MouseWheel{unit:MouseWheelUnit::Point,delta:vec2(0.0,-40.0),
+            phase:TouchPhase::Move,source:MouseWheelSource::Wheel,modifiers:Modifiers::NONE};
+        let mut focus=super::super::focus::Focus::default();
+        for (time,events,scrolling,want) in [
+            (1.0,vec![],false,false),
+            (1.1,vec![egui::Event::PointerMoved(point),pointer(true)],false,false),
+            (1.2,vec![pointer(false),wheel],true,false),
+            (1.3,vec![],false,false),
+            (1.4,vec![egui::Event::PointerMoved(point),pointer(true)],false,false),
+            (1.5,vec![pointer(false)],false,true),
+        ] {
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(view),time:Some(time),events,..Default::default()},|ui|{
+                focus.begin(ui,None,false);
+                let hit=downloads_focus_item(&mut focus,ui,id,r,view,"Move down");
+                assert_eq!(re5_ordinary_option_intent(ui,id,r,view,action,"Move down",true,scrolling,false,false,&hit),want);
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w51_ordinary_menu_wrap_floor_keeps_long_commands_and_window_reachable() {
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(500.0,420.0));
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            let label="Synthetic long translated option with complete wording ".repeat(3);
+            for s in [1.0,1.25,1.42,1.5] {
+                let g=re5_menu_galley(ui.painter(),&label,w::font(16.0*s),Color32::WHITE,360.0);
+                assert!(!g.elided && g.rows.len()>1);
+                let needed=g.size().y+12.0*s;
+                let (header,row,shown)=re5_ordinary_menu_geometry_measured(420.0,s,6,needed,0.0);
+                assert!(row>=needed&&shown>0&&header+row*shown as f32<=420.01);
+                assert!(re5_ordinary_menu_first(0,Some(5),shown,6)+shown>5);
+            }
+        });
+        out.textures_delta.clear();
     }
 
     #[test]
@@ -20299,7 +20473,7 @@ mod re5_download_tests {
                 bp.focus.current = Some(key.with((control.0, control.1, at)));
                 bp.focus.begin(ui, None, press);
                 let menu = Re5DownloadMenu { target: key, opened: at, last_seen: frame };
-                let action = re5_download_menu_ui(&mut bp, ui, false, 1.5, &row, menu, false, |_| false, |_| false);
+                let action = re5_download_menu_ui(&mut bp, ui, false, false, 1.5, &row, menu, false, |_| false, |_| false);
                 let state = ui.data(|d| d.get_temp::<Re5DownloadReview>(re5_download_review_key(false)));
                 result = Some((action, state.map(|r| r.page)));
             });
@@ -20388,7 +20562,7 @@ mod re5_download_tests {
                         bp.focus.current = Some(key_step1.with(("options", 0usize, frame)));
                         bp.focus.begin(ui, None, true); // Same-frame A must not activate.
                         let (outcome, action) = re5_download_menu_ui(
-                            &mut bp, ui, false, 1.0, &idle_row, menu.unwrap(), false,
+                            &mut bp, ui, false, false, 1.0, &idle_row, menu.unwrap(), false,
                             |_| false, stays_open,
                         );
                         assert_eq!((outcome, action), (Re5DownloadMenuOutcome::Open, None));
@@ -20396,7 +20570,7 @@ mod re5_download_tests {
                     1 => {
                         bp.focus.begin(ui, Some(Dir::Down), false);
                         let (outcome, action) = re5_download_menu_ui(
-                            &mut bp, ui, false, 1.0, &idle_row, menu.unwrap(), false,
+                            &mut bp, ui, false, false, 1.0, &idle_row, menu.unwrap(), false,
                             |_| false, stays_open,
                         );
                         assert_eq!((outcome, action), (Re5DownloadMenuOutcome::Open, None));
@@ -20404,7 +20578,7 @@ mod re5_download_tests {
                     2 => {
                         bp.focus.begin(ui, None, true); // Activate Review location.
                         let (outcome, action) = re5_download_menu_ui(
-                            &mut bp, ui, false, 1.0, &idle_row, menu.unwrap(), false,
+                            &mut bp, ui, false, false, 1.0, &idle_row, menu.unwrap(), false,
                             |_| false, stays_open,
                         );
                         assert_eq!(outcome, Re5DownloadMenuOutcome::Advance);
@@ -20424,7 +20598,7 @@ mod re5_download_tests {
                         guard_bp.focus.current = Some(key_step2.with(("options", 1usize, frame)));
                         guard_bp.focus.begin(ui, None, true);
                         let (same_frame_outcome, same_frame_action) = re5_download_menu_ui(
-                            &mut guard_bp, ui, false, 1.0, &review_row, kept, true, is_back, |_| false,
+                            &mut guard_bp, ui, false, false, 1.0, &review_row, kept, true, is_back, |_| false,
                         );
                         assert_eq!((same_frame_outcome, same_frame_action), (Re5DownloadMenuOutcome::Open, None));
                     }
@@ -20433,7 +20607,7 @@ mod re5_download_tests {
                         assert_eq!(menu.unwrap().opened, advanced_frame);
                         bp.focus.begin(ui, None, false);
                         let (outcome, action) = re5_download_menu_ui(
-                            &mut bp, ui, false, 1.0, &review_row, menu.unwrap(), true, is_back, |_| false,
+                            &mut bp, ui, false, false, 1.0, &review_row, menu.unwrap(), true, is_back, |_| false,
                         );
                         assert_eq!((outcome, action), (Re5DownloadMenuOutcome::Open, None));
                         assert_eq!(bp.focus.current, Some(key_step2.with(("options", 0usize, advanced_frame))));
@@ -20442,7 +20616,7 @@ mod re5_download_tests {
                         // Move Down to Confirm and queue (i=1).
                         bp.focus.begin(ui, Some(Dir::Down), false);
                         let (outcome, action) = re5_download_menu_ui(
-                            &mut bp, ui, false, 1.0, &review_row, menu.unwrap(), true, is_back, |_| false,
+                            &mut bp, ui, false, false, 1.0, &review_row, menu.unwrap(), true, is_back, |_| false,
                         );
                         assert_eq!((outcome, action), (Re5DownloadMenuOutcome::Open, None));
                         assert_eq!(bp.focus.current, Some(key_step2.with(("options", 1usize, advanced_frame))));
@@ -20451,7 +20625,7 @@ mod re5_download_tests {
                         // Activate Confirm and queue -> menu closes and focus returns to stable row key.
                         bp.focus.begin(ui, None, true);
                         let (outcome, action) = re5_download_menu_ui(
-                            &mut bp, ui, false, 1.0, &review_row, menu.unwrap(), true, is_back, |_| false,
+                            &mut bp, ui, false, false, 1.0, &review_row, menu.unwrap(), true, is_back, |_| false,
                         );
                         assert_eq!(outcome, Re5DownloadMenuOutcome::Close);
                         assert_eq!(action, Some(Re5DownloadAction::Manage(391540)));
@@ -20469,7 +20643,7 @@ mod re5_download_tests {
                         bp.focus.current = Some(key_step1.with(("options", 0usize, frame)));
                         bp.focus.begin(ui, None, false);
                         let (outcome, action) = re5_download_menu_ui(
-                            &mut bp, ui, false, 1.0, &idle_row, menu.unwrap(), false,
+                            &mut bp, ui, false, false, 1.0, &idle_row, menu.unwrap(), false,
                             |_| false, stays_open,
                         );
                         assert_eq!((outcome, action), (Re5DownloadMenuOutcome::Open, None));
@@ -20477,7 +20651,7 @@ mod re5_download_tests {
                     7 => {
                         bp.focus.begin(ui, Some(Dir::Down), false); // -> Review location (i=1)
                         let (outcome, action) = re5_download_menu_ui(
-                            &mut bp, ui, false, 1.0, &idle_row, menu.unwrap(), false,
+                            &mut bp, ui, false, false, 1.0, &idle_row, menu.unwrap(), false,
                             |_| false, stays_open,
                         );
                         assert_eq!((outcome, action), (Re5DownloadMenuOutcome::Open, None));
@@ -20485,7 +20659,7 @@ mod re5_download_tests {
                     8 => {
                         bp.focus.begin(ui, Some(Dir::Down), false); // -> Remove task / AskRemove (i=2)
                         let (outcome, action) = re5_download_menu_ui(
-                            &mut bp, ui, false, 1.0, &idle_row, menu.unwrap(), false,
+                            &mut bp, ui, false, false, 1.0, &idle_row, menu.unwrap(), false,
                             |_| false, stays_open,
                         );
                         assert_eq!((outcome, action), (Re5DownloadMenuOutcome::Open, None));
@@ -20493,7 +20667,7 @@ mod re5_download_tests {
                     9 => {
                         bp.focus.begin(ui, None, true); // Activate AskRemove -> stays open in-place.
                         let (outcome, action) = re5_download_menu_ui(
-                            &mut bp, ui, false, 1.0, &idle_row, menu.unwrap(), false,
+                            &mut bp, ui, false, false, 1.0, &idle_row, menu.unwrap(), false,
                             |_| false, stays_open,
                         );
                         assert_eq!(outcome, Re5DownloadMenuOutcome::Advance);
@@ -20512,7 +20686,7 @@ mod re5_download_tests {
                     10 => {
                         bp.focus.begin(ui, None, false); // Repaint Step::Removing -> focus on Back (i=0)
                         let (outcome, action) = re5_download_menu_ui(
-                            &mut bp, ui, false, 1.0, &remove_row, menu.unwrap(), true, is_back, |_| false,
+                            &mut bp, ui, false, false, 1.0, &remove_row, menu.unwrap(), true, is_back, |_| false,
                         );
                         assert_eq!((outcome, action), (Re5DownloadMenuOutcome::Open, None));
                         assert_eq!(bp.focus.current, Some(key_step2.with(("options", 0usize, advanced_frame))));
@@ -20520,7 +20694,7 @@ mod re5_download_tests {
                     11 => {
                         bp.focus.begin(ui, Some(Dir::Down), false); // -> Remove task confirm (i=1)
                         let (outcome, action) = re5_download_menu_ui(
-                            &mut bp, ui, false, 1.0, &remove_row, menu.unwrap(), true, is_back, |_| false,
+                            &mut bp, ui, false, false, 1.0, &remove_row, menu.unwrap(), true, is_back, |_| false,
                         );
                         assert_eq!((outcome, action), (Re5DownloadMenuOutcome::Open, None));
                         assert_eq!(bp.focus.current, Some(key_step2.with(("options", 1usize, advanced_frame))));
@@ -20528,7 +20702,7 @@ mod re5_download_tests {
                     12 => {
                         bp.focus.begin(ui, None, true); // Confirm Remove -> menu closes, focus on row.key.
                         let (outcome, action) = re5_download_menu_ui(
-                            &mut bp, ui, false, 1.0, &remove_row, menu.unwrap(), true, is_back, |_| false,
+                            &mut bp, ui, false, false, 1.0, &remove_row, menu.unwrap(), true, is_back, |_| false,
                         );
                         assert_eq!(outcome, Re5DownloadMenuOutcome::Close);
                         assert_eq!(action, Some(Re5DownloadAction::Stop(391540, false, false)));
