@@ -6308,7 +6308,7 @@ impl Library {
     }
 
     fn commit_shortcut_properties_with(&mut self, expected: &ShortcutPropertyDraft,
-        values: ShortcutPropertyValues,
+        mut values: ShortcutPropertyValues,
         persist: impl FnOnce(&ShortcutPropertyBook, &ShortcutPropertyBook) -> Result<(), &'static str>,
     ) -> Result<egui::Id, &'static str> {
         if self.shortcut_property_draft(expected.owner, expected.key).as_ref() != Some(expected) {
@@ -12018,6 +12018,58 @@ mod themed_library_tests {
         assert_eq!(projected.exe, "/synthetic/unique game.exe");
         assert_eq!(projected.start_dir, "/synthetic/working dir");
         assert_eq!(projected.launch_options, single.args);
+    }
+
+    #[test]
+    fn w52_owned_shortcut_property_cover_normalizes_before_persist_and_keeps_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let cover = dir.path().join("synthetic cover.png");
+        std::fs::write(&cover, b"\x89PNG\r\n\x1a\n").unwrap();
+        let normalized = cover.to_string_lossy().into_owned();
+
+        let mut library = Library::default();
+        library.account = Some(7);
+        let game = CustomGame {
+            name: "Synthetic cover".into(),
+            exe: "/synthetic/demo.exe".into(),
+            owner_account_id: Some(7),
+            ..Default::default()
+        };
+        let key = game.key();
+        library.custom.push(game);
+        let original = library.shortcut_property_draft(7, key).unwrap();
+        let mut changed = original.values.clone();
+        changed.cover = Some(Some(format!("  \"{normalized}\"  ")));
+
+        assert_eq!(
+            library.commit_shortcut_properties_with(&original, changed.clone(), |before, after| {
+                assert!(before.records.is_empty());
+                let record = &after.records[&original.entity];
+                assert_eq!(record.values.cover, Some(Some(normalized.clone())));
+                Err("synthetic persist failure")
+            }),
+            Err("synthetic persist failure")
+        );
+        assert_eq!(library.shortcut_property_draft(7, key), Some(original.clone()));
+        assert_eq!(
+            library.commit_shortcut_properties_with(&original, changed.clone(), |_, after| {
+                assert_eq!(after.records[&original.entity].values.cover, Some(Some(normalized.clone())));
+                Ok(())
+            }),
+            Ok(key)
+        );
+        let saved = library.shortcut_property_draft(7, key).unwrap();
+        assert_eq!(saved.values.cover, Some(Some(normalized)));
+        assert_eq!(saved.revision, original.revision + 1);
+        assert_eq!(
+            library.commit_shortcut_properties_with(&saved, changed, |_, _| panic!("normalized no-op must not persist")),
+            Ok(key)
+        );
+        let mut clear = saved.values.clone();
+        clear.cover = Some(None);
+        assert!(library.commit_shortcut_properties_with(&original, clear.clone(), |_, _| panic!("stale draft must not persist")).is_err());
+        assert_eq!(library.commit_shortcut_properties_with(&saved, clear, |_, _| Ok(())), Ok(key));
+        assert_eq!(library.shortcut_property_draft(7, key).unwrap().values.cover, Some(None));
     }
 
     #[test]
