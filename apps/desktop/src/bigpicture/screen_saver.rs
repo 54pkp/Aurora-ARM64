@@ -22,6 +22,9 @@ struct Scope {
     local: u64,
     library: u64,
     on_ac: bool,
+    // Automatic only: exact contiguous AC/Battery observation generation.
+    // A loss/reacquisition or A -> B -> A change cannot keep the old idle.
+    power_generation: u64,
     minutes: u16,
     kind: Kind,
 }
@@ -234,6 +237,17 @@ pub(super) fn consume_pad_wake(ctx: &Context, press: Press) -> bool {
     owned
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn automatic_power_policy(
+    observed: Option<(super::system::power::IdlePowerSource, u64)>,
+    minutes_for: impl FnOnce(bool) -> u16,
+) -> Option<(bool, u64, u16)> {
+    let (source, generation) = observed?;
+    if generation == 0 { return None; }
+    let on_ac = source == super::system::power::IdlePowerSource::Ac;
+    Some((on_ac, generation, minutes_for(on_ac)))
+}
+
 fn automatic_due(minutes: u16, idle: u64, stable: Duration) -> bool {
     let needed = u64::from(minutes) * 60;
     minutes != 0 && idle >= needed && stable.as_secs() >= needed
@@ -284,7 +298,10 @@ fn clear_wake_edges(bp: &mut super::BigPicture, ui: &mut Ui, reset_pad: bool) {
 fn scope(app: &crate::app::SteamApp, ctx: &Context, kind: Kind) -> Option<Scope> {
     use super::{Page, Playback, Tab, focus_arbitrator::ForegroundLayer};
     let bp = &app.bigpicture;
-    let owner = crate::offline_ui::session_owner(&app.state)?;
+    let Some(owner) = crate::offline_ui::session_owner(&app.state) else {
+        super::system::SystemStatus::retire_saver_power_origin(ctx);
+        return None;
+    };
     if !crate::odin_session::is_drm_session() || ctx.viewport_id() != ViewportId::ROOT
         || !super::handoff::focused(ctx) || super::qa_state::ui_enabled(ctx)
         || app.demo || app.exiting || !app.state.online() || app.state.launch_epoch == 0
@@ -303,21 +320,40 @@ fn scope(app: &crate::app::SteamApp, ctx: &Context, kind: Kind) -> Option<Scope>
         || bp.game_gear_menu.is_some() || bp.library_filter_drawer.is_some() || bp.shortcut_picker.is_some()
         || bp.magnifier_active || bp.guide_chord_sheet || bp.video_on || bp.embedded.is_some()
         || bp.store_shot_view.is_some() || bp.sys_status.battery_alert()
-    { return None; }
-    match kind {
-        Kind::Automatic if !matches!(bp.page(), Page::Tab(Tab::Home | Tab::Library)) => return None,
-        Kind::Preview if !super::settings::saver_customization_root(bp)
-            || bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Settings) => return None,
-        _ => {}
+    {
+        super::system::SystemStatus::retire_saver_power_origin(ctx);
+        return None;
     }
-    let on_ac = bp.sys_status.on_ac_power()?;
+    let wake_epoch = saver_wake_epoch();
+    let (on_ac, power_generation, minutes) = match kind {
+        Kind::Automatic => {
+            if !matches!(bp.page(), Page::Tab(Tab::Home | Tab::Library)) {
+                super::system::SystemStatus::retire_saver_power_origin(ctx);
+                return None;
+            }
+            automatic_power_policy(super::system::SystemStatus::saver_power_origin(ctx, owner,
+                app.state.launch_epoch, app.state.playing_revision, bp.page_focus_epoch, wake_epoch),
+                |on_ac| super::system::display_ergonomics::saver_minutes(ctx, on_ac))?
+        }
+        Kind::Preview => {
+            // Explicit preview retains its original gate and never spends
+            // an automatic source ticket/idle window.
+            super::system::SystemStatus::retire_saver_power_origin(ctx);
+            if !super::settings::saver_customization_root(bp)
+                || bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Settings) {
+                return None;
+            }
+            let on_ac = bp.sys_status.on_ac_power()?;
+            (on_ac, 0, super::system::display_ergonomics::saver_minutes(ctx, on_ac))
+        }
+    };
     // A game can start and end between launcher draws. The actor's actual
     // play revision prevents an old eligible_since from spanning that gap.
     // A full wake/reconnect cycle may finish before another ROOT draw.
     Some(Scope { owner, login: app.state.launch_epoch, playing_revision: app.state.playing_revision,
-        wake_epoch: saver_wake_epoch(), visit: bp.page_focus_epoch,
-        apps: app.apps_rev, local: app.local_rev, library: bp.library_cache_rev, on_ac,
-        minutes: super::system::display_ergonomics::saver_minutes(ctx, on_ac), kind })
+        wake_epoch, visit: bp.page_focus_epoch,
+        apps: app.apps_rev, local: app.local_rev, library: bp.library_cache_rev, on_ac, power_generation,
+        minutes, kind })
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -400,7 +436,10 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
         scope(app, &ctx, kind).filter(|s| s.wake_epoch == wake_epoch
             && (s.kind != Kind::Preview || preview.or(saver.preview_ticket)
                 .is_some_and(|t| Some(t.origin) == origin)))
-    } else { None };
+    } else {
+        super::system::SystemStatus::retire_saver_power_origin(&ctx);
+        None
+    };
     let queued = app.bigpicture.queued.iter().any(|p| ordinary(*p));
     let interaction = edge || held || queued || saver.wake;
     let timeout = saver.started.is_some_and(|t| kind == Kind::Preview
@@ -568,7 +607,7 @@ mod tests {
     fn w49_saver_scope_changes_revoke_previous_session_and_policy() {
         let a = Scope { owner: 42, login: 1, playing_revision: 10, wake_epoch: 1, visit: 1,
             apps: 1, local: 1, library: 1,
-            on_ac: true, minutes: 5, kind: Kind::Automatic };
+            on_ac: true, power_generation: 1, minutes: 5, kind: Kind::Automatic };
         assert_ne!(a, Scope { owner: 43, ..a });
         assert_ne!(a, Scope { login: 2, ..a });
         // GameStarted followed by GameStopped even if no in-game UI drew.
@@ -577,15 +616,49 @@ mod tests {
         assert_ne!(a, Scope { apps: 2, ..a });
         assert_ne!(a, Scope { library: 2, ..a });
         assert_ne!(a, Scope { on_ac: false, ..a });
+        assert_ne!(a, Scope { power_generation: 2, ..a });
         assert_ne!(a, Scope { minutes: 0, ..a });
         assert_ne!(a, Scope { kind: Kind::Preview, ..a });
+    }
+
+    #[test]
+    fn w52_saver_automatic_profile_requires_exact_power_and_full_new_idle_after_source_edge() {
+        use super::super::system::power::IdlePowerSource::{Ac, Battery};
+        let off_on_battery = |on_ac| if on_ac { 5 } else { 0 };
+        let off_on_ac = |on_ac| if on_ac { 0 } else { 30 };
+        assert_eq!(automatic_power_policy(None, |_| panic!("unknown must not select a profile")), None);
+        assert_eq!(automatic_power_policy(Some((Ac, 0)), |_| panic!("unproved generation")), None);
+        assert_eq!(automatic_power_policy(Some((Battery, 1)), off_on_battery), Some((false, 1, 0)));
+        assert_eq!(automatic_power_policy(Some((Ac, 1)), off_on_ac), Some((true, 1, 0)));
+        let a = automatic_power_policy(Some((Ac, 1)), off_on_battery).unwrap();
+        let now = Instant::now();
+        let scope = Scope { owner: 42, login: 1, playing_revision: 10, wake_epoch: 4, visit: 1,
+            apps: 1, local: 1, library: 1, on_ac: a.0, power_generation: a.1, minutes: a.2, kind: Kind::Automatic };
+        let mut saver = Saver::default();
+        saver.start_scope(Some(scope), now);
+        let due = now + Duration::from_secs(300);
+        assert!(automatic_due(scope.minutes, 300, saver.stable_for(due)));
+        let battery = automatic_power_policy(Some((Battery, 2)), off_on_ac).unwrap();
+        let switched = Scope { on_ac: battery.0, power_generation: battery.1, minutes: battery.2, ..scope };
+        assert!(saver.scope_lost(Some(switched)));
+        saver.start_scope(Some(switched), due);
+        assert!(!automatic_due(switched.minutes, 3600, saver.stable_for(due + Duration::from_secs(1799))));
+        assert!(automatic_due(switched.minutes, 3600, saver.stable_for(due + Duration::from_secs(1800))));
+        assert!(saver.scope_lost(None), "missing source revokes both pending and active interval");
+        let returned = Scope { power_generation: 3, ..scope };
+        saver.start_scope(None, due);
+        assert!(saver.scope_lost(Some(returned)));
+        saver.start_scope(Some(returned), due);
+        assert!(!automatic_due(returned.minutes, 9999, saver.stable_for(due)));
+        assert!(saver.scope_lost(Some(Scope { power_generation: 4, ..returned })),
+            "same shown source after A-B-A readback still resets the window");
     }
 
     #[test]
     fn w52_saver_game_roundtrip_before_next_draw_restarts_real_eligible_window() {
         let now = Instant::now();
         let a = Scope { owner: 42, login: 1, playing_revision: 10, wake_epoch: 1, visit: 1,
-            apps: 1, local: 1, library: 1, on_ac: true, minutes: 5, kind: Kind::Automatic };
+            apps: 1, local: 1, library: 1, on_ac: true, power_generation: 1, minutes: 5, kind: Kind::Automatic };
         let mut saver = Saver::default();
         saver.start_scope(Some(a), now);
         let returned = now + Duration::from_secs(600);
@@ -626,7 +699,7 @@ mod tests {
         let later = start + Duration::from_secs(80);
         let earlier = start + Duration::from_secs(70);
         let scope = Scope { owner: 42, login: 1, playing_revision: 10, wake_epoch: 4,
-            visit: 1, apps: 1, local: 1, library: 1, on_ac: true, minutes: 1, kind: Kind::Automatic };
+            visit: 1, apps: 1, local: 1, library: 1, on_ac: true, power_generation: 1, minutes: 1, kind: Kind::Automatic };
         let mut saver = Saver::default();
         saver.start_scope(Some(scope), start);
         saver.last_auto_sample = Some((later, 70));

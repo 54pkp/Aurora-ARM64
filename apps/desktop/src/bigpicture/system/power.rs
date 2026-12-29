@@ -554,7 +554,7 @@ impl IdlePowerSource {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn parse_idle_power_source(raw: &str) -> Option<IdlePowerSource> {
+pub(super) fn parse_idle_power_source(raw: &str) -> Option<IdlePowerSource> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "online" | "on-line" | "on" | "ac" | "connected" | "1" => Some(IdlePowerSource::Ac),
         "offline" | "off-line" | "off" | "battery" | "disconnected" | "0" => {
