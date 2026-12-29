@@ -1357,6 +1357,10 @@ fn evidence_sequence(phase: NativePerfPhase) -> Option<u64> {
     }
 }
 
+fn native_phase_uses_receipt_clock(phase: NativePerfPhase, clock_release: bool) -> bool {
+    evidence_sequence(phase).is_some() || (clock_release && phase == NativePerfPhase::Restored)
+}
+
 fn ticket_can_report(phase: NativePerfPhase, request_id: u64) -> bool {
     phase != NativePerfPhase::Selected && evidence_sequence(phase) != Some(0)
         && (request_id != 0 || matches!(phase, NativePerfPhase::Ready | NativePerfPhase::NextLaunch
@@ -1400,13 +1404,25 @@ impl<T: Copy + Eq> NativePerfLane<T> {
         incoming: Option<NativePerfFeedback<T>>,
         observed_at: Option<Instant>,
     ) -> Option<bool> {
+        self.publish_with_receipt_clock(context, selected, incoming, observed_at, false)
+    }
+
+    fn publish_with_receipt_clock(
+        &mut self,
+        context: NativePerfContext,
+        selected: T,
+        incoming: Option<NativePerfFeedback<T>>,
+        observed_at: Option<Instant>,
+        clock_release: bool,
+    ) -> Option<bool> {
         let Some(incoming) = incoming else {
             let changed = self.feedback.is_some() || self.ready_after_edit;
             self.retire(false);
             return Some(changed);
         };
         let ticket = incoming.ticket;
-        let proof_at = evidence_sequence(incoming.phase).and(observed_at);
+        let proof_at = native_phase_uses_receipt_clock(incoming.phase, clock_release)
+            .then_some(observed_at).flatten();
         if ticket.context != context || ticket.connection_generation == 0
             || ticket.output_generation == 0 || ticket.resource_generation == 0
             || !ticket_can_report(incoming.phase, ticket.request_id)
@@ -1589,19 +1605,23 @@ fn publish_native_perf<T: Copy + Eq>(
     observed_at: Option<Instant>,
     field: fn(&PerformanceProfile) -> T,
     lane: fn(&mut NativePerfUi) -> &mut NativePerfLane<T>,
+    clock_release: bool,
 ) -> bool {
     let Some(changed) = ctx.data_mut(|d| {
         let id = egui::Id::unique(NATIVE_PERF_UI_KEY);
         let mut state = d.get_temp::<NativePerfUi>(id)?;
         if state.context != Some(context) { return None; }
         let selection = state.selected?;
-        let changed = lane(&mut state).publish_at(context, field(&selection), incoming, observed_at)?;
+        let changed = lane(&mut state).publish_with_receipt_clock(
+            context, field(&selection), incoming, observed_at, clock_release,
+        )?;
         if changed { d.insert_temp(id, state); }
         Some(changed)
     }) else { return false };
     if changed {
         ctx.request_repaint();
-        if let Some(at) = observed_at.filter(|_| incoming.is_some_and(|f| evidence_sequence(f.phase).is_some())) {
+        if let Some(at) = observed_at.filter(|_| incoming.is_some_and(|f|
+            native_phase_uses_receipt_clock(f.phase, clock_release))) {
             // One wake for each accepted new proof. A duplicate or replay into
             // another context can never extend that original deadline.
             ctx.request_repaint_after(NATIVE_RENDER_FRESH.saturating_sub(at.elapsed()));
@@ -1617,7 +1637,7 @@ pub(crate) fn publish_native_half_rate_at(
     incoming: Option<(NativePerfFeedback<bool>, Instant)>,
 ) -> bool {
     publish_native_perf(ctx, context, incoming.map(|v| v.0), incoming.map(|v| v.1),
-        |p| p.half_rate_shading, |s| &mut s.half_rate)
+        |p| p.half_rate_shading, |s| &mut s.half_rate, true)
 }
 
 #[cfg(test)]
@@ -1634,7 +1654,7 @@ pub(crate) fn publish_native_scaling(
     context: NativePerfContext,
     incoming: Option<NativePerfFeedback<ScalingMode>>,
 ) -> bool {
-    let accepted = publish_native_perf(ctx, context, incoming, None, |p| p.scaling_mode, |s| &mut s.scaling);
+    let accepted = publish_native_perf(ctx, context, incoming, None, |p| p.scaling_mode, |s| &mut s.scaling, false);
     if accepted && incoming.is_none() {
         ctx.data_mut(|d| {
             let id = egui::Id::unique(NATIVE_PERF_UI_KEY);
@@ -1723,7 +1743,7 @@ pub(crate) fn publish_native_frame_pacing_at(
     incoming: Option<(NativePerfFeedback<FpsLimit>, Instant)>,
 ) -> bool {
     publish_native_perf(ctx, context, incoming.map(|v| v.0), incoming.map(|v| v.1),
-        |p| p.fps_limit, |s| &mut s.frame_pacing)
+        |p| p.fps_limit, |s| &mut s.frame_pacing, false)
 }
 
 /// The current authoritative foreground disappeared, independently of
@@ -1927,6 +1947,55 @@ fn disabled_native_toggle(rows: &mut DrawerRows<'_>, icon: &str, label: &str,
     body.paint(&painter, rect, icon, selected, rows.ui.opacity());
 }
 
+// Scope is part of the proof: opening a different game that inherits the
+// same Global preset must not display another game's receipt.
+fn rate_receipt_context(
+    context: Option<NativePerfContext>, active_app: Option<AppId>, current_view: bool, live_scope: bool,
+) -> Option<NativePerfContext> {
+    context.filter(|scope| current_view && live_scope && Some(scope.app) == active_app)
+}
+
+fn tearing_control_caption(
+    edited: bool, future_only: bool, selected: bool, launch_opt_in: Option<bool>,
+    observation: Option<crate::overlay::TearingView>,
+) -> &'static str {
+    use crate::overlay::TearingView;
+    // The launch authorization is frozen: turning on now cannot mint it.
+    // Turning off may instead restore an already owned hint without restarting.
+    if selected && launch_opt_in == Some(false) {
+        return t!("Restart the game to apply launch preferences.");
+    }
+    if edited && !future_only {
+        return native_phase_caption(NativePerfPhase::Selected);
+    }
+    match observation {
+        // The renderer authenticated sending a hint, not the resulting scanout.
+        Some(TearingView::EnableSent) => t!("Enable hint sent to game surface"),
+        Some(TearingView::RestoreSent) => t!("Restore hint sent to game surface"),
+        Some(TearingView::Pending) => t!("Waiting for a runtime receipt"),
+        Some(TearingView::Rejected) => t!("The current request was rejected"),
+        // No ticket isn't evidence that the running process was authorized
+        // for this feature, or that a restart would solve an arbitrary failure.
+        Some(TearingView::Unconfirmed) => t!("Not confirmed"),
+        None if future_only => t!("Can apply on the next game start"),
+        None => t!("Not confirmed"),
+    }
+}
+
+fn half_rate_control_caption(phase: NativePerfPhase) -> &'static str {
+    if phase == NativePerfPhase::NextLaunch {
+        // This is a renderer admission receipt for this exact choice, not an
+        // inference from the environment or advertised Vulkan capabilities.
+        t!("Restart the game to apply launch preferences.")
+    } else {
+        native_phase_caption(phase)
+    }
+}
+
+fn can_prepare_rate_preferences(native_host: bool, authenticated: bool, running_inherits: bool) -> bool {
+    native_host && authenticated && !running_inherits
+}
+
 fn unavailable_half_rate_reason(native_build: bool, running: Option<AppId>,
     selected: Option<AppId>, phase: NativePerfPhase) -> &'static str {
     if !native_build {
@@ -1936,7 +2005,7 @@ fn unavailable_half_rate_reason(native_build: bool, running: Option<AppId>,
     } else if running != selected {
         t!("Return to game")
     } else {
-        native_phase_caption(phase)
+        half_rate_control_caption(phase)
     }
 }
 
@@ -3825,9 +3894,9 @@ impl Panel {
             let scope = self.store.active_scope(active_app);
             let mut fps_receipt = None;
             let mut half_rate_receipt = None;
+            let running = f.app.state.playing.filter(|&id| id != 0);
+            let live_scope = running.is_some() && self.store.scope_applies_live(scope, running);
             if steam_skin {
-                let running = f.app.state.playing.filter(|&id| id != 0);
-                let live_scope = running.is_some() && self.store.scope_applies_live(scope, running);
                 let help_scope = PerfLaunchHelpScope {
                     owner: f.app.state.steam_id, login: f.app.state.launch_epoch,
                     app: active_app, running, revision: f.app.state.playing_revision,
@@ -3882,18 +3951,37 @@ impl Panel {
                 }
             }
 
-            if let Some(next) = tearing_with_help(rows, step, profile.allow_tearing) {
-                changed |= self.store.update_active(active_app, |p| p.allow_tearing = next);
-            }
+            let login = f.app.state.launch_epoch;
+            let authenticated = !isolated && !f.app.exiting && login != 0 && f.app.state.steam_id != 0
+                && f.app.state.phase == client::state::Phase::LoggedIn
+                && !matches!(f.app.state.link, client::Link::Reconnecting { .. });
+            let rate_context = rate_receipt_context(native_context, active_app,
+                authenticated && rows.active && !rows.ui.ctx().will_discard() && f.app.state.launching.is_none(),
+                live_scope);
+            // Preselection writes the normal profile only; do not use it to
+            // bypass current-runtime admission (including another game's
+            // running profile which inherits this same default).
+            let prepare_rate = can_prepare_rate_preferences(native_system_power, authenticated, live_scope);
+            let tearing_edited = tearing_with_help(rows, step, profile.allow_tearing)
+                .is_some_and(|next| self.store.update_active(active_app, |p| p.allow_tearing = next));
+            changed |= tearing_edited;
+            let tearing_receipt = if steam_skin && native_system_power && authenticated {
+                let selected = self.store.active_profile(active_app).allow_tearing;
+                let launch_opt_in = rate_context.and_then(|context|
+                    client::perf_profile::managed_launch_tearing_preference(context, login));
+                let observation = rate_context.filter(|_| !tearing_edited)
+                    .map(|context| crate::overlay::wayland_tearing_view(rows.ui.ctx(), context, login));
+                // Profile selection, a launch authorization and hint submission
+                // are distinct even in the very frame a switch is edited.
+                Some((selected, tearing_control_caption(tearing_edited, prepare_rate, selected, launch_opt_in, observation)))
+            } else { None };
 
             let extra = self.active_extra(active_app);
-            // A user's unrelated detail page cannot borrow a running game's
-            // admission, even if the two resolve to the same global profile.
             let owns_native = native_context.is_some_and(|context| Some(context.app) == active_app);
-            let (half_edit, half_phase) = if owns_native {
+            let (half_edit, half_phase) = if rate_context.is_some() {
                 native.half_rate.view(extra.half_rate_shading)
             } else { (false, NativePerfPhase::Unavailable) };
-            let half_rate_capable = if steam_skin { half_edit }
+            let half_rate_capable = if steam_skin { half_edit || prepare_rate }
                 else { !client::odin_sway_direct_resolution() && is_gamescope_session() };
             if half_rate_capable {
                 let edited = qa_toggle(rows, step, qa_id("perf-profile-half-rate-shading"),
@@ -3901,7 +3989,11 @@ impl Panel {
                     .is_some_and(|next| self.update_active_extra(active_app, |e| e.half_rate_shading = next));
                 changed |= edited;
                 if steam_skin {
-                    half_rate_receipt = Some(native_phase_caption(if edited { NativePerfPhase::Selected } else { half_phase }));
+                    half_rate_receipt = Some(if prepare_rate {
+                        native_phase_caption(NativePerfPhase::NextLaunch)
+                    } else {
+                        half_rate_control_caption(if edited { NativePerfPhase::Selected } else { half_phase })
+                    });
                 }
             } else if steam_skin {
                 let reason = unavailable_half_rate_reason(
@@ -4117,7 +4209,15 @@ impl Panel {
                 // Retain the actual feedback and Odin extension, but do not
                 // interleave their extra height before the four stock controls.
                 if let Some(receipt) = fps_receipt { compact_perf_note(rows, &receipt); }
-                if let Some(receipt) = half_rate_receipt { rows.note(receipt); }
+                if let Some((selected, receipt)) = tearing_receipt {
+                    // The checkbox is the preference, not the current observation.
+                    let setting = if selected { t!("On") } else { t!("Off") };
+                    compact_perf_note(rows, &format!("{} · {}: {setting} · {receipt}",
+                        t!("Allow tearing"), t!("Launch preference")));
+                }
+                if let Some(receipt) = half_rate_receipt {
+                    compact_perf_note(rows, &format!("{}: {receipt}", t!("Half-rate shading")));
+                }
                 if native_system_power { native_tdp_controls(rows, profile_available); }
             }
 
@@ -8212,6 +8312,63 @@ mod tests {
         assert!(!receipt.saved_changed && receipt.cache_cleared);
         assert_eq!(receipt.power_request, None);
         assert!(!panel.can_reset_profile(game));
+    }
+
+    #[test]
+    fn w52_rate_preferences_never_borrow_the_running_games_receipt() {
+        let scope = NativePerfContext { owner: 17, app: 41, playing_revision: 3 };
+        assert_eq!(rate_receipt_context(Some(scope), Some(41), true, true), Some(scope));
+        for (active, alive, live) in [(Some(42), true, true), (None, true, true),
+            (Some(41), false, true), (Some(41), true, false)] {
+            assert!(rate_receipt_context(Some(scope), active, alive, live).is_none());
+        }
+        for native in [false, true] {
+            for login in [false, true] {
+                for inherits in [false, true] {
+                    assert_eq!(can_prepare_rate_preferences(native, login, inherits), native && login && !inherits);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_tearing_observation_is_not_preference_or_physical_scanout_proof() {
+        use crate::overlay::TearingView::*;
+        assert_eq!(tearing_control_caption(false, false, true, None, None), t!("Not confirmed"));
+        assert_eq!(tearing_control_caption(true, true, true, None, None), t!("Can apply on the next game start"));
+        assert_eq!(tearing_control_caption(false, false, true, Some(true), Some(Pending)), t!("Waiting for a runtime receipt"));
+        assert_eq!(tearing_control_caption(false, false, true, None, Some(Rejected)), t!("The current request was rejected"));
+        assert_eq!(tearing_control_caption(false, false, true, Some(true), Some(EnableSent)), t!("Enable hint sent to game surface"));
+        assert_eq!(tearing_control_caption(false, false, false, Some(true), Some(RestoreSent)), t!("Restore hint sent to game surface"));
+        assert_eq!(tearing_control_caption(true, false, false, Some(true), Some(EnableSent)),
+            native_phase_caption(NativePerfPhase::Selected));
+        assert_eq!(tearing_control_caption(true, false, true, Some(false), None),
+            t!("Restart the game to apply launch preferences."));
+        assert_eq!(tearing_control_caption(false, false, false, Some(false), None), t!("Not confirmed"));
+        assert_eq!(half_rate_control_caption(NativePerfPhase::NextLaunch),
+            t!("Restart the game to apply launch preferences."));
+        assert_eq!(half_rate_control_caption(NativePerfPhase::Partial { sequence: 7 }),
+            t!("Only partly applied to this game"));
+    }
+
+    #[test]
+    fn w52_half_rate_restore_uses_original_receipt_clock_and_rejects_replay() {
+        let scope = NativePerfContext { owner: 17, app: 41, playing_revision: 3 };
+        let receipt = NativePerfFeedback {
+            ticket: NativePerfTicket {
+                context: scope, connection_generation: 4, output_generation: 5,
+                resource_generation: 6, request_id: 7,
+            },
+            desired: false, phase: NativePerfPhase::Restored,
+        };
+        let mut lane = NativePerfLane::default();
+        let at = Instant::now();
+        assert_eq!(lane.publish_with_receipt_clock(scope, false, Some(receipt), Some(at), true), Some(true));
+        assert_eq!(lane.view_at(false, at), (true, NativePerfPhase::Restored));
+        assert_eq!(lane.publish_with_receipt_clock(scope, false, Some(receipt), Some(Instant::now()), true), Some(false));
+        assert_eq!(lane.proof_observed_at, Some(at));
+        assert_eq!(lane.view_at(false, at + NATIVE_RENDER_FRESH), (false, NativePerfPhase::Unavailable));
+        assert!(!native_phase_uses_receipt_clock(NativePerfPhase::Restored, false));
     }
 
     #[test]
