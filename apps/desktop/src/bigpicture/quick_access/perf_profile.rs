@@ -527,15 +527,14 @@ fn fps_rail_step_base_current(ctx: &egui::Context, selected: u32) -> Option<bool
             || before.owner != frame.owner || before.profile != frame.profile {
             return None;
         }
-        // Compare against what this drawer actually painted. A successful
-        // edit of that rail can explain the next value, but an external or
-        // late change must settle before a relative step can use it.
+        // An accepted edit supersedes the pre-edit paint of that frame.
+        // A late readback of the old cap must retire the held input, not
+        // replay the same step. Without an immediate echo, use the paint.
         before.fps.map(|paint| {
-            paint.selected == selected
-                || data.get_temp::<FpsRailEditEcho>(fps_rail_edit_echo_id()).is_some_and(|echo| {
-                    echo.frame == before.number && echo.owner == before.owner
-                        && echo.selected == selected
-                })
+            let expected = data.get_temp::<FpsRailEditEcho>(fps_rail_edit_echo_id())
+                .filter(|echo| echo.frame == before.number && echo.owner == before.owner)
+                .map_or(paint.selected, |echo| echo.selected);
+            selected == expected
         })
     })
 }
@@ -8589,6 +8588,15 @@ mod tests {
         assert_eq!(frame(2, other, false, f, 1, vec![key(true, true)], false), None);
         assert_eq!(frame(2, other, false, f, 0, vec![key(false, false)], false), None);
         assert_eq!(frame(2, other, false, f, 1, vec![key(true, false)], false), Some(FpsLimit::Fps45));
+        assert_eq!(frame(2, other, false, f, 1, vec![key(true, true)], true), Some(FpsLimit::Fps45),
+            "a proposal without an accepted edit leaves the painted base in force");
+        assert_eq!(frame(2, other, false, f, 1, vec![key(true, true)], false), None,
+            "after an accepted edit the older painted cap cannot renew a held key");
+        assert_eq!(frame(2, other, false, FpsLimit::Fps45, 1, vec![key(true, true)], false), None,
+            "catching up to the accepted cap cannot reacquire a retired hold");
+        assert_eq!(frame(2, other, false, FpsLimit::Fps45, 0, vec![key(false, false)], false), None);
+        assert_eq!(frame(2, other, false, FpsLimit::Fps45, 1, vec![key(true, false)], true), Some(FpsLimit::Fps60),
+            "a fresh key after release can edit the now-settled readback");
     }
 
     #[test]
