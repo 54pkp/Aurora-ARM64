@@ -2504,24 +2504,29 @@ fn paint_footer_chrome_with_text(
 
     let ordered: Vec<_> = prompts.iter().filter(|i| i.align_left)
         .chain(prompts.iter().filter(|i| !i.align_left)).collect();
-    let left_count = ordered.iter().filter(|i| i.align_left).count();
     // The stock painter returns the glyph plus 5 CSS px of padding above
     // and below. A height-capped footer can fit the whole glyph and caption
     // but not those margins. Measure the actual ink in that case as well.
     let half_item = (SpMetrics::FOOTER_GLYPH_HEIGHT * 0.5 + 5.0) * s;
     let fits_height = cy - half_item >= inner.top() && cy + half_item <= inner.bottom();
-    let label_galleys: Vec<_> = ordered.iter().map(|i| (!i.label.is_empty())
+    let mut label_galleys: Vec<_> = ordered.iter().map(|i| (!i.label.is_empty())
         .then(||p.layout_job(footer_label_job(i.label,s,text_factor.max(1.0))))).collect();
     let measures: Vec<_> = ordered.iter().zip(&label_galleys).map(|(i, galley)| {
         let min = glyphs::measure_prompt_item_inset(p,glyph_for(i),"",family,s,item_inset);
         let natural = galley.as_ref().map_or(min,|g|
             min+8.0*s+primitives::chrome_galley_bounds(g).width());
-        let face = matches!(glyph_for(i), SteamGlyph::FaceConfirm | SteamGlyph::FaceBack
-            | SteamGlyph::KeyCap("Enter" | "Esc" | "Escape" | "Return"));
+        let face = matches!(glyph_for(i), SteamGlyph::FaceConfirm | SteamGlyph::FaceBack | SteamGlyph::DpadHoriz
+            | SteamGlyph::KeyCap("Enter" | "Esc" | "Escape" | "Return" | "←/→" | "←" | "→"));
         (min, natural, face)
     }).collect();
-    let slots = footer_flow::legend(inner.width(), item_gap, &measures, left_count);
-    for (((item, (min, natural, _)), (a,b)), galley) in ordered.into_iter().zip(measures).zip(slots).zip(label_galleys) {
+    let keep = footer_flow::retained_hints(inner.width(), &measures);
+    let left_count = keep.iter().take_while(|&&index| ordered[index].align_left).count();
+    let visible_measures: Vec<_> = keep.iter().map(|&index| measures[index]).collect();
+    let slots = footer_flow::legend(inner.width(), item_gap, &visible_measures, left_count);
+    for (index, (a,b)) in keep.into_iter().zip(slots) {
+        let item = ordered[index];
+        let (min, natural, _) = measures[index];
+        let galley = label_galleys[index].take();
         let slot = Rect::from_min_max(pos2(inner.left()+a,bar_rect.top()),
             pos2(inner.left()+b,bar_rect.bottom()));
         if !slot.is_positive() { continue; }
@@ -2661,7 +2666,32 @@ mod footer_flow {
         Some(slots)
     }
 
-    /// One slot per original hint. Preserve normal geometry while it fits,
+    /// If even the stock glyphs cannot coexist, fold optional decorations
+    /// before losing full-size Confirm/Back/Adjust ink. Preserve the source index
+    /// (and the real Press lookup) instead of compacting the action list.
+    pub(super) fn retained_hints(w: f32, measures: &[(f32, f32, bool)]) -> Vec<usize> {
+        let all = 0..measures.len();
+        if !w.is_finite() || !measures.iter().any(|m| m.2)
+            || measures.iter().map(|m| m.0).sum::<f32>() <= w
+        {
+            return all.collect();
+        }
+
+        let mut room = (w - measures.iter().filter(|m| m.2).map(|m| m.1).sum::<f32>()).max(0.0);
+        all.filter(|&i| {
+            let (min, _, face) = measures[i];
+            if face {
+                true
+            } else if min <= room {
+                room -= min;
+                true
+            } else {
+                false
+            }
+        }).collect()
+    }
+
+    /// One slot per retained hint. Preserve normal geometry while it fits,
     /// then take space from captions before touching the glyph budget.
     pub(super) fn legend(
         w: f32,
@@ -2704,7 +2734,7 @@ mod footer_flow {
             if face {priority_sum+=prefix+rest;} else {prefix_sum+=prefix;other_sum+=rest;}
         }
         let ratio=|room:f32,need:f32|(room/need.max(f32::EPSILON)).clamp(0.0,1.0);
-        // Confirm/Back are the actual navigation actions. Retain their real
+        // Confirm/Back and a focused horizontal adjustment are primary. Retain their real
         // full labels before distributing optional long contextual copy; all
         // hints still retain their own ordered glyph and original index.
         let priority_fit=ratio(text_room,priority_sum);
@@ -2766,6 +2796,26 @@ mod footer_flow {
             assert!(r.iter().zip(m).all(|(&(a,b),(min,_,_))| b-a >= min-0.01));
             assert!((r[2].1-r[2].0-55.0).abs()<0.01);
             assert!((r[3].1-r[3].0-54.0).abs()<0.01);
+        }
+
+        #[test]
+        fn w52_under_glyph_pressure_folds_optional_and_preserves_confirm_back() {
+            for scale in [1.0, 1.15, 1.25, 1.42, 1.5] {
+                let m = [(35.0, 140.0, false), (40.0, 300.0, false),
+                    (24.0, 55.0, true), (24.0, 54.0, true)];
+                let m = m.map(|(min, full, face)| (min * scale, full * scale, face));
+                let w = 116.0 * scale;
+                let keep = retained_hints(w, &m);
+                assert_eq!(keep, [2, 3]);
+                let visible: Vec<_> = keep.iter().map(|&i| m[i]).collect();
+                let slots = legend(w, 16.0 * scale, &visible, 0);
+                for ((a, b), &id) in slots.iter().zip(&keep) {
+                    assert!((b - a - m[id].1).abs() < 0.01);
+                    assert!(*a >= 0.0 && *b <= w);
+                }
+                assert!(slots[0].1 <= slots[1].0);
+                assert_eq!(retained_hints(200.0 * scale, &m), [0, 1, 2, 3]);
+            }
         }
 
         #[test]
