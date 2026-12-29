@@ -222,6 +222,108 @@ fn read_audio_footer(ctx: &egui::Context, row: egui::Id, visit: u64, opened: u64
     } else { (false, false) })
 }
 
+// The actual Display/TextScale row owns this proof. A settings-wide scale
+// readback or a saved focus id cannot authorize a direction by itself.
+#[derive(Clone, Copy)]
+struct SettingsScaleFooterStamp {
+    pass: settings_paint::SettingsPaintPass,
+    row: egui::Id,
+    section: usize,
+    visit: u64,
+    opened: u64,
+    directions: (bool, bool),
+}
+
+fn settings_scale_footer_key(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new(("w52-settings-scale-footer", ctx.viewport_id()))
+}
+
+fn clear_scale_footer(ctx: &egui::Context) {
+    let key = settings_scale_footer_key(ctx);
+    ctx.data_mut(|data| data.remove::<SettingsScaleFooterStamp>(key));
+}
+
+fn scale_footer_row(section: usize, key: &str, kind: host::dropdowns::WideSliderKind) -> bool {
+    use host::dropdowns::WideSliderKind::{TextScale, ViewScale};
+    matches!((section, key, kind), (host::DISPLAY, "gen-scale", ViewScale)
+        | (host::DISPLAY | host::ACCESSIBILITY, "disp-acc-text-scale", TextScale))
+}
+
+fn scale_footer_directions(allowed: bool, fraction: Option<f32>, (at_start, at_end): (bool, bool),
+    track: egui::Rect, clip: egui::Rect) -> (bool, bool)
+{
+    let finite = [track.min.x, track.min.y, track.max.x, track.max.y,
+        clip.min.x, clip.min.y, clip.max.x, clip.max.y].into_iter().all(f32::is_finite);
+    if !allowed || !fraction.is_some_and(|v| (0.0..=1.0).contains(&v)) || !finite
+        || !track.is_positive() || !clip.is_positive() || !clip.contains_rect(track)
+    {
+        return (false, false);
+    }
+    (!at_start, !at_end)
+}
+
+fn publish_scale_footer(ctx: &egui::Context, row: egui::Id, section: usize, visit: u64, opened: u64,
+    directions: (bool, bool))
+{
+    let pass = settings_paint::SettingsPaintPass::current(ctx);
+    let key = settings_scale_footer_key(ctx);
+    ctx.data_mut(|data| data.insert_temp(key, SettingsScaleFooterStamp {
+        pass, row, section, visit, opened, directions,
+    }));
+}
+
+fn read_scale_footer(ctx: &egui::Context, row: egui::Id, section: usize, visit: u64, opened: u64)
+    -> Option<(bool, bool)>
+{
+    if ctx.viewport_id() != egui::ViewportId::ROOT || ctx.will_discard() { return None; }
+    let key = settings_scale_footer_key(ctx);
+    let pass = settings_paint::SettingsPaintPass::current(ctx);
+    ctx.data(|data| data.get_temp::<SettingsScaleFooterStamp>(key))
+        .filter(|s| s.pass == pass && s.row == row && s.section == section
+            && s.visit == visit && s.opened == opened)
+        .map(|s| s.directions)
+}
+
+#[cfg(test)]
+#[test]
+fn w52_settings_scale_footer_only_reports_exact_current_rendered_steps() {
+    use egui::{Id, Rect, pos2, vec2};
+    use host::dropdowns::WideSliderKind::{TextScale, ViewScale};
+    assert!(scale_footer_row(host::DISPLAY, "gen-scale", ViewScale));
+    assert!(scale_footer_row(host::ACCESSIBILITY, "disp-acc-text-scale", TextScale));
+    assert!(!scale_footer_row(host::INTERFACE, "gen-scale", ViewScale));
+    assert!(!scale_footer_row(host::DISPLAY, "disp-auto-ui-scale", ViewScale));
+    for scale in [1.0, 1.15, 1.25, 1.42, 1.5] {
+        let track = Rect::from_min_size(pos2(70.0, 80.0), vec2(140.0, 24.0) * scale);
+        let clip = track.expand(2.0);
+        let steps = |enabled, fraction, ends, clip|
+            scale_footer_directions(enabled, fraction, ends, track, clip);
+        assert_eq!(steps(true, Some(0.0), (true, false), clip), (false, true));
+        assert_eq!(steps(true, Some(1.0), (false, true), clip), (true, false));
+        assert_eq!(steps(true, Some(0.5), (false, false), clip), (true, true));
+        assert_eq!(steps(false, Some(0.5), (false, false), clip), (false, false));
+        assert_eq!(steps(true, Some(0.5), (false, false), clip.with_max_y(track.center().y)), (false, false));
+    }
+    let ctx = egui::Context::default();
+    let row = Id::unique(("bp-set-row", host::DISPLAY, "gen-scale"));
+    ctx.run_ui(egui::RawInput::default(), |ui| {
+        let ctx = ui.ctx();
+        publish_scale_footer(ctx, row, host::DISPLAY, 5, 11, (true, false));
+        assert_eq!(read_scale_footer(ctx, row, host::DISPLAY, 5, 11), Some((true, false)));
+        assert_eq!(read_scale_footer(ctx, row, host::DISPLAY, 6, 11), None);
+        assert_eq!(read_scale_footer(ctx, row, host::DISPLAY, 5, 12), None);
+        assert_eq!(read_scale_footer(ctx, row, host::ACCESSIBILITY, 5, 11), None);
+        assert_eq!(read_scale_footer(ctx, row.with("old"), host::DISPLAY, 5, 11), None);
+    }).textures_delta.clear();
+    ctx.run_ui(egui::RawInput::default(), |ui| {
+        let ctx = ui.ctx();
+        assert_eq!(read_scale_footer(ctx, row, host::DISPLAY, 5, 11), None);
+        publish_scale_footer(ctx, row, host::DISPLAY, 5, 11, (false, false));
+        clear_scale_footer(ctx);
+        assert_eq!(read_scale_footer(ctx, row, host::DISPLAY, 5, 11), None);
+    }).textures_delta.clear();
+}
+
 #[cfg(test)]
 #[test]
 fn w30_settings_audio_adjust_requires_actual_complete_range_and_available_direction() {
@@ -4331,6 +4433,9 @@ mod row_renderer {
                         };
                         // Only retain a static title when QA is enabled; never clone a live value.
                         let qa_title = paint::qa_choice_label(&label);
+                        let scale_slider = wide_slider.filter(|slider| steam_skin && steam_launcher
+                            && super::scale_footer_row(section, &key, slider.kind));
+                        let mut scale_footer = None;
                         let entry = dropdowns::ChoiceEntry {
                             key, label, note, value, at_start, at_end, slider_fraction, wide_slider, step,
                         };
@@ -4346,8 +4451,23 @@ mod row_renderer {
                                         reveal = Some((row.0, a, b));
                                     }
                                 }
+                                if let Some(slider) = scale_slider && row.1.focused {
+                                    let track = dropdowns::settings_wide_slider_track(row.2, slider.kind, control_scale).0;
+                                    let clip = row_clip.intersect(body_input.clip).intersect(child.ctx().content_rect());
+                                    let pointer_edge = child.input(|i| i.pointer.primary_pressed()
+                                        || i.pointer.primary_down() || i.pointer.primary_released());
+                                    let ready = body_input.active && !body_input.scrolling && child.is_enabled()
+                                        && !pointer_edge && body_input.visible(rect, Some(track))
+                                        && dropdowns::settings_wide_slider_can_edit(slider, skin_overlay, slider_fraction);
+                                    scale_footer = Some((row.0, super::scale_footer_directions(
+                                        ready, slider_fraction, (at_start, at_end), track, clip)));
+                                }
                                 row
                             });
+                        if let Some((id, steps)) = scale_footer {
+                            super::publish_scale_footer(child.ctx(), id, section, bp.page_focus_epoch,
+                                bp.page_since.to_bits(), if next_step.is_none() { steps } else { (false, false) });
+                        }
                         y = next_y;
                         if next_step.is_some() { picked_step = next_step; }
                     }
@@ -5897,6 +6017,7 @@ mod columns {
             let steam_launcher = !bp.in_game();
             let ctx = &ui.ctx().clone();
             super::clear_audio_footer(ctx); // even early return/another same-pass layout retires old rows
+            super::clear_scale_footer(ctx);
             let screen = ctx.content_rect();
             let ppp = ctx.pixels_per_point();
             let section = bp.settings.section;
@@ -6768,6 +6889,15 @@ mod page_session {
             if self.in_game() || self.settings.section != AUDIO || !self.w21_settings_body_confirm_scope()
                 || !crate::bigpicture::handoff::focused(ctx) { return None; }
             super::read_audio_footer(ctx, self.focus.current?, self.page_focus_epoch, self.page_since.to_bits())
+        }
+
+        /// Current-pass focused Display/TextScale range: no Select, plus the
+        /// real horizontal step capabilities available on the painted row.
+        pub(in crate::bigpicture) fn settings_scale_footer_adjust(&self, ctx: &egui::Context) -> Option<(bool, bool)> {
+            if self.in_game() || !self.w21_settings_body_confirm_scope()
+                || !crate::bigpicture::handoff::focused(ctx) { return None; }
+            super::read_scale_footer(ctx, self.focus.current?, self.settings.section,
+                self.page_focus_epoch, self.page_since.to_bits())
         }
 
         /// Current-pass exact Storage copy capability, in order X (uninstall)

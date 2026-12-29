@@ -3085,29 +3085,22 @@ fn apply_settings_storage_footer(hints: &mut Vec<(Press, String)>, ticket: Optio
     }
 }
 
-// These exact range rows have Left/Right and pointer pick handlers but no
-// Select action. A/Enter on a not-yet-visible range only reveals it (see
-// settings/dropdowns.rs); don't advertise Select for the fully painted range.
-fn settings_scale_range_selected(bp: &BigPicture, ui: &Ui) -> bool {
-    if bp.in_game() || !ui.is_enabled() || !bp.w21_settings_body_confirm_scope()
-        || !super::super::handoff::focused(ui.ctx())
-        || super::settings_paint::settings_scale_readback(ui.ctx()).is_none()
-    {
-        return false;
+fn apply_settings_scale_footer(hints: &mut Vec<(Press, String)>, steps: Option<(bool, bool)>, pad: bool) {
+    let Some((left, right)) = steps else { return; };
+    let Some(index) = hints.iter().position(|(press, _)| *press == Press::A) else { return; };
+    if !left && !right {
+        hints.remove(index);
+        return;
     }
-    let focus = bp.focus.reader_visible_focus(ui.ctx());
-    use super::super::settings::{ACCESSIBILITY, DISPLAY};
-    [DISPLAY, ACCESSIBILITY].into_iter().any(|section| {
-        bp.settings.is_section(section) && is_settings_scale_range_focus(section, focus)
-    })
-}
-
-fn is_settings_scale_range_focus(section: usize, focus: Option<Id>) -> bool {
-    use super::super::settings::{ACCESSIBILITY, DISPLAY};
-    // Interface uses the same key for a real picker, not the Display range.
-    (section == DISPLAY && focus == Some(Id::unique(("bp-set-row", section, "gen-scale"))))
-        || (matches!(section, DISPLAY | ACCESSIBILITY)
-            && focus == Some(Id::unique(("bp-set-row", section, "disp-acc-text-scale"))))
+    let direction = if right { Dir::Right } else { Dir::Left };
+    // Controller artwork identifies the horizontal pad. At an endpoint the
+    // visible arrow qualifies that group to the one real stepping direction.
+    let label = if pad && left != right {
+        format!("{} {}", if left { "←" } else { "→" }, t!("Adjust"))
+    } else {
+        t!("Adjust").into()
+    };
+    hints[index] = (Press::Move(direction), label);
 }
 
 fn apply_settings_audio_footer(hints: &mut Vec<(Press, String)>, step: Option<(bool, bool)>) {
@@ -3268,9 +3261,7 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
     {
         apply_settings_audio_footer(&mut hints, bp.settings_audio_footer_adjust(ui.ctx()));
         apply_settings_storage_footer(&mut hints, storage_ticket);
-        if settings_scale_range_selected(bp, ui) {
-            hints.retain(|(press, _)| *press != Press::A);
-        }
+        apply_settings_scale_footer(&mut hints, bp.settings_scale_footer_adjust(ui.ctx()), pad_mode);
     }
     if matches!(page, Page::Tab(Tab::Downloads)) && !bp.in_game() && !drawer_open && !modal_open
     {
@@ -3360,6 +3351,7 @@ pub(crate) fn draw_footer_items(
     let storage_ticket = (base_bindings && page == Page::Settings)
         .then(|| bp.settings_storage_footer(ui.ctx())).flatten();
     let storage_page = base_bindings && bp.storage_shortcut_page();
+    let scale_steps = base_bindings.then(|| bp.settings_scale_footer_adjust(ui.ctx())).flatten();
     let keyboard_delete = base_bindings && ((page.library_field() && bp.library_search_open)
         || bp.profile.active_text_mut(&page).is_some());
     let flash_press = bp
@@ -3375,6 +3367,10 @@ pub(crate) fn draw_footer_items(
             let glyph = if let Some(keycap) = editor_footer_keycap(&page, *press, base_bindings && steam_skin && !pad_mode)
                 .or_else(|| settings_storage_keycap(*press, storage_ticket, base_bindings && steam_skin && !pad_mode)) {
                 SteamGlyph::KeyCap(keycap)
+            } else if !pad_mode && matches!(press, Press::Move(Dir::Left | Dir::Right))
+                && let Some((left, right)) = scale_steps && left != right
+            {
+                SteamGlyph::KeyCap(if left { "←" } else { "→" })
             } else if !pad_mode && *press == Press::X && keyboard_delete {
                 SteamGlyph::KeyCap("Backspace")
             } else {
@@ -3452,7 +3448,7 @@ pub(crate) fn draw_footer_items(
         // cannot choose left vs right or acquire an audio route ticket.
         // The actual slider track retains its native pointer interaction.
         if base_bindings && matches!(press, Press::Move(Dir::Left | Dir::Right))
-            && bp.settings_audio_footer_adjust(ui.ctx()).is_some() { continue; }
+            && (bp.settings_audio_footer_adjust(ui.ctx()).is_some() || scale_steps.is_some()) { continue; }
         // Storage's touch footer is just another request on this same fully
         // painted row and frame. No stale/hidden button may queue an X/Y edge.
         if storage_page && matches!(press, Press::X | Press::Y)
@@ -3496,18 +3492,23 @@ pub(crate) fn draw_footer_items(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn w52_scale_footer_omits_select_only_for_the_native_range_rows() {
-        use super::super::super::settings::{ACCESSIBILITY, DISPLAY, INTERFACE};
-        use super::{is_settings_scale_range_focus, Id};
-        let focus = |section, key: &str| Some(Id::unique(("bp-set-row", section, key)));
-        assert!(is_settings_scale_range_focus(DISPLAY, focus(DISPLAY, "gen-scale")));
-        assert!(!is_settings_scale_range_focus(INTERFACE, focus(INTERFACE, "gen-scale")));
-        assert!(is_settings_scale_range_focus(DISPLAY, focus(DISPLAY, "disp-acc-text-scale")));
-        assert!(is_settings_scale_range_focus(ACCESSIBILITY, focus(ACCESSIBILITY, "disp-acc-text-scale")));
-        for focus in [None, focus(DISPLAY, "disp-auto-ui-scale"),
-            focus(DISPLAY, "disp-scale-save"), focus(DISPLAY, "disp-scale-cancel"),
-            focus(INTERFACE, "gen-scale")] {
-            assert!(!is_settings_scale_range_focus(DISPLAY, focus));
+    fn w52_scale_footer_preserves_real_select_and_qualifies_one_way_adjust() {
+        let base = [(Press::A, "Select".to_owned()), (Press::B, "Back".to_owned())];
+        for pad in [true, false] {
+            let mut hints = base.to_vec();
+            apply_settings_scale_footer(&mut hints, None, pad);
+            assert_eq!(hints, base);
+            for (steps, direction, arrow) in [((true, false), Dir::Left, '←'),
+                ((false, true), Dir::Right, '→')]
+            {
+                let mut hints = base.to_vec();
+                apply_settings_scale_footer(&mut hints, Some(steps), pad);
+                assert_eq!([hints[0].0, hints[1].0], [Press::Move(direction), Press::B]);
+                assert_eq!(hints[0].1.starts_with(arrow), pad);
+            }
+            let mut hints = base.to_vec();
+            apply_settings_scale_footer(&mut hints, Some((false, false)), pad);
+            assert_eq!(hints.as_slice(), &base[1..]);
         }
     }
 

@@ -2515,8 +2515,8 @@ fn paint_footer_chrome_with_text(
         let min = glyphs::measure_prompt_item_inset(p,glyph_for(i),"",family,s,item_inset);
         let natural = galley.as_ref().map_or(min,|g|
             min+8.0*s+primitives::chrome_galley_bounds(g).width());
-        let face = matches!(glyph_for(i), SteamGlyph::FaceConfirm | SteamGlyph::FaceBack
-            | SteamGlyph::KeyCap("Enter" | "Esc" | "Escape" | "Return"));
+        let face = matches!(glyph_for(i), SteamGlyph::FaceConfirm | SteamGlyph::FaceBack | SteamGlyph::DpadHoriz
+            | SteamGlyph::KeyCap("Enter" | "Esc" | "Escape" | "Return" | "←/→" | "←" | "→"));
         (min, natural, face)
     }).collect();
     let keep = footer_flow::retained_hints(inner.width(), &measures);
@@ -2667,7 +2667,7 @@ mod footer_flow {
     }
 
     /// If even the stock glyphs cannot coexist, fold optional decorations
-    /// before losing full-size Confirm/Back ink. Preserve the source index
+    /// before losing full-size Confirm/Back/Adjust ink. Preserve the source index
     /// (and the real Press lookup) instead of compacting the action list.
     pub(super) fn retained_hints(w: f32, measures: &[(f32, f32, bool)]) -> Vec<usize> {
         let all = 0..measures.len();
@@ -2734,7 +2734,7 @@ mod footer_flow {
             if face {priority_sum+=prefix+rest;} else {prefix_sum+=prefix;other_sum+=rest;}
         }
         let ratio=|room:f32,need:f32|(room/need.max(f32::EPSILON)).clamp(0.0,1.0);
-        // Confirm/Back are the actual navigation actions. Retain their real
+        // Confirm/Back and a focused horizontal adjustment are primary. Retain their real
         // full labels before distributing optional long contextual copy; all
         // hints still retain their own ordered glyph and original index.
         let priority_fit=ratio(text_room,priority_sum);
