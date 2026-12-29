@@ -565,7 +565,7 @@ impl GroupInviteUi {
             || !bp.chat_visible(ticket.target, ui.ctx())
             || !ticket.live(&f.app.state, GroupInviteLogin::from_frame(f))
             || self.presentation(&f.app.state, ticket, active).0 != phase
-            || bp.focus.moved || bp.osk.composing() {
+            || bp.focus.moved || bp.osk.composing() || bp.drafts.reader_edge_retired() {
             self.retire_operation(id);
             return;
         }
@@ -579,10 +579,18 @@ impl GroupInviteUi {
             self.retire_operation(id);
             return;
         };
-        let new_operation = self.new_operation(id, r.interact_rect, frame, focused, hit);
+        let held = ui.ctx().input(|i| i.pointer.any_down()
+            || i.key_down(egui::Key::Enter) || i.key_down(egui::Key::Space));
+        // A row first painted while an old confirmation is held cannot arm
+        // the later release. A previously neutral presentation can still
+        // accept its actual current controller/pointer activation.
+        let new_operation = self.new_operation(id, r.interact_rect, frame, focused, hit || held);
         let released = self.tap.release(ui, &[(id, r.interact_rect)]);
-        if !new_operation || (r.clicked_by(egui::PointerButton::Primary)
+        if !hit || !new_operation || (r.clicked_by(egui::PointerButton::Primary)
             && released != Some(id)) { return; }
+        // Composer input is evaluated before the transcript. A reviewed
+        // invitation owns this frame's confirmation, not the editable draft.
+        bp.drafts.retire_chat_handoff();
         match phase {
             1 => {
                 // A fresh explicit Resolve, including after an unknown write,
@@ -1629,7 +1637,7 @@ impl InviteGuard {
 
     // A release from the previous card must not accept a different game/lobby
     // or a new action after ownership, account or live presence changed.
-    fn already_presented(&mut self, action: Id, frame: u64) -> bool {
+    fn presented_with_neutral(&mut self, action: Id, frame: u64, neutral: bool) -> bool {
         if let Some((previous, first, last)) = self.presented
             && previous == action && (frame == last || last.checked_add(1) == Some(frame))
         {
@@ -1637,8 +1645,13 @@ impl InviteGuard {
             return frame > first;
         }
         self.tap = super::chat_emoticons::VisibleTap::default();
-        self.presented = Some((action, frame, frame));
+        self.presented = neutral.then_some((action, frame, frame));
         false
+    }
+
+    #[cfg(test)]
+    fn already_presented(&mut self, action: Id, frame: u64) -> bool {
+        self.presented_with_neutral(action, frame, true)
     }
 
     fn reset_input(&mut self) {
@@ -1696,6 +1709,7 @@ fn restore_focus_after_invite(bp: &mut BigPicture, has_history: bool, prior: Opt
     };
     // The old invite's confirmation/pointer contact belongs to the retired
     // row, never the restored message/composer or a replacement invite.
+    bp.drafts.retire_chat_handoff();
     bp.focus.take_press();
     bp.focus.retire_drawer_pointer_for_repaint();
     bp.focus.current = Some(target);
@@ -2105,9 +2119,16 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
         bp.preferred = Some(super::chat_history_id());
     }
     let first_pass = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
-    let can_act = first_pass && !bp.focus.moved && !bp.osk.composing();
-    let stable = first_pass && guard.already_presented(
-        invite_action_layout(key, main_rect, secondary_rect), ui.ctx().cumulative_frame_nr());
+    let can_act = first_pass && !bp.focus.moved && !bp.osk.composing()
+        && !bp.drafts.reader_edge_retired();
+    let held = ui.ctx().input(|i| i.pointer.any_down()
+        || i.key_down(egui::Key::Enter) || i.key_down(egui::Key::Space));
+    let neutral = can_act && !held && !hit.activated && !secondary_hit.activated;
+    if first_pass && !can_act {
+        guard.reset_input();
+    }
+    let stable = can_act && guard.presented_with_neutral(
+        invite_action_layout(key, main_rect, secondary_rect), ui.ctx().cumulative_frame_nr(), neutral);
     let released = if can_act && stable {
         guard.tap.release(ui, &[(key, main_rect), (secondary_key, secondary_rect)])
     } else {
@@ -2122,31 +2143,45 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
         };
         guard.record(id, next_decision);
         guard.focus_keys = None;
-        bp.drafts.cancel_confirmation();
+        guard.reset_input();
         restore_focus_after_invite(bp, area.height() >= 40.0 * s, guard.history_focus);
         ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
         ui.ctx().request_repaint();
         return false;
     }
     if can_act && stable && super::chat_emoticons::current_popup_activation(&hit, key, released) {
-        guard.record(id, InviteDecision::Accepted);
-        ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
-        bp.drafts.cancel_confirmation();
+        bp.drafts.retire_chat_handoff();
+        guard.reset_input();
         anchor_invite(bp, key);
         let follow = bp.chat_follow;
         let focus = guard.history_focus.unwrap_or(if follow { super::chat_input_id() } else { super::chat_history_id() });
         let sc = bp.scroller(&format!("chat-{target:?}"));
         let reader = ReaderReturn { scope, through: None, via: key, focus, follow, position: sc.pos, target_position: sc.target };
-        ui.ctx().data_mut(|d| d.insert_temp(return_key(bp.in_game()), reader));
-        match invite_destination(&card, status) {
-            InviteTarget::Friend(from) => {
-                fold_invite_loop(&mut bp.stack, from);
-                bp.open(Page::Friend(from), f.now);
+        let destination = match invite_destination(&card, status) {
+            InviteTarget::Friend(from) => Page::Friend(from),
+            InviteTarget::Game(app) => Page::Game(app),
+            InviteTarget::Store(app) => Page::StoreApp(app),
+        };
+        if let Page::Friend(from) = &destination {
+            // The friend round trip changes stack depth, so keep the original
+            // order (fold before open/remember/arrive), but only after the
+            // real draft-parking gate permits leaving the current chat.
+            if !bp.try_chat_navigation(None) {
+                ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
+                return false;
             }
-            InviteTarget::Game(app) => bp.open(Page::Game(app), f.now),
-            InviteTarget::Store(app) => bp.open(Page::StoreApp(app), f.now),
+            fold_invite_loop(&mut bp.stack, *from);
         }
-        return true;
+        bp.open(destination.clone(), f.now);
+        let navigated = bp.page() == destination;
+        if navigated {
+            // Do not publish a false accepted decision or stale return
+            // bookmark if PIN/navigation/draft parking denied the route.
+            guard.record(id, InviteDecision::Accepted);
+            ui.ctx().data_mut(|d| d.insert_temp(return_key(bp.in_game()), reader));
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
+        return navigated;
     }
     ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
     false
@@ -3070,6 +3105,53 @@ mod tests {
         assert!(!guard.already_presented(shifted, 7));
         guard.reset_input();
         assert!(!guard.already_presented(shifted, 7));
+    }
+
+    #[test]
+    fn w52_quick_voice_output_reflow_requires_actual_neutral_presentation() {
+        let old = Id::unique("synthetic-old-invite");
+        let next = Id::unique("synthetic-new-invite");
+        let mut guard = InviteGuard::default();
+        assert!(!guard.presented_with_neutral(old, 1, false));
+        assert!(!guard.presented_with_neutral(old, 2, false));
+        assert!(!guard.presented_with_neutral(old, 3, true));
+        assert!(!guard.presented_with_neutral(old, 3, false));
+        assert!(guard.presented_with_neutral(old, 4, false));
+        assert!(!guard.presented_with_neutral(next, 4, false));
+        assert!(!guard.presented_with_neutral(next, 5, false));
+        assert!(!guard.presented_with_neutral(next, 6, true));
+        assert!(guard.presented_with_neutral(next, 7, false));
+        guard.reset_input();
+        assert!(!guard.presented_with_neutral(next, 8, false));
+    }
+
+    #[test]
+    fn w52_quick_voice_output_narrow_localized_invitation_keeps_decisions_separate() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            for (scale, label, action, decline) in [
+                (1.0, "Fixture invitation with a very long title", "View game details", "Decline"),
+                (1.25, "合成游戏邀请：很长的显示名称与消息", "查看游戏详情", "忽略邀请"),
+                (1.5, "Синтетическое приглашение с длинным названием", "Просмотреть сведения об игре", "Отклонить приглашение"),
+            ] {
+                let title = label.repeat(6);
+                let area = Rect::from_min_size(pos2(10.0, 10.0), vec2(320.0, 740.0));
+                let layout = steam_invite_layout(ui.painter(), area, scale, &title, action, decline)
+                    .expect("both decisions fit the tall, narrow reader");
+                let (preview, Some(decision)) = layout.main_text.bounds(layout.primary)
+                    else { panic!("primary decision missing") };
+                assert!(area.contains_rect(layout.primary) && area.contains_rect(layout.secondary));
+                assert!(!layout.primary.intersect(layout.secondary).is_positive());
+                assert!(layout.primary.contains_rect(preview) && layout.primary.contains_rect(decision));
+                assert!(!preview.intersect(decision).is_positive());
+                let action_text = layout.main_text.action.as_ref().unwrap();
+                assert_eq!(action_text.job.text, action);
+                assert!(!action_text.elided);
+                assert_eq!(layout.secondary_text.label.job.text, decline);
+                assert!(!layout.secondary_text.label.elided);
+            }
+        }).textures_delta.clear();
     }
 
     #[test]

@@ -315,8 +315,12 @@ struct ChatOverlayOpener {
 pub(super) fn restore_overlay_focus(bp: &mut super::BigPicture, target: ChatTarget, overlay: ChatOverlay) {
     let focus = bp.drafts.take_overlay_opener(target, bp.page_focus_epoch, overlay)
         .unwrap_or_else(super::screens::chat_input_id);
-    // Restoration is not activation of the original row.
+    // Retire the input owner as well as the focus row. Back can run
+    // before the reader paints; the old Enter/release must not send on the
+    // same conversation after the restored composer becomes visible.
+    bp.drafts.retire_chat_handoff();
     let _ = bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
     bp.focus.redirect_direction(focus);
     bp.preferred = Some(focus);
 }
@@ -836,7 +840,7 @@ impl Drafts {
         true
     }
 
-    fn reader_edge_retired(&self) -> bool {
+    pub(super) fn reader_edge_retired(&self) -> bool {
         self.composer_edge_retired() || self.reader_needs_paint || self.reader_wait_for_neutral
             || self.retired_reader_frame.zip(self.wake.as_ref())
             .is_some_and(|(frame, ctx)| frame == ctx.cumulative_frame_nr())
@@ -952,6 +956,15 @@ impl Drafts {
         }
     }
 
+    /// Transferring a visible chat action back to the reader is not a new
+    /// confirmation. Reuse the existing reader fence until a neutral
+    /// presentation has retired the old physical gesture, even on the same
+    /// owner/room/visit. The draft and its cursor are not edited.
+    pub(super) fn retire_chat_handoff(&mut self) {
+        self.retire_action_frame();
+        self.reader_wait_for_neutral = true;
+    }
+
     /// Physical edit/IME routes are evaluated before the picker paints.
     fn emoticon_input_recent(&self) -> bool {
         self.quick_picker.is_some() || self.emoticon_input.as_ref().is_some_and(|(ctx, seen)| {
@@ -1051,10 +1064,7 @@ impl Drafts {
     pub(super) fn close_quick_chat(&mut self, ctx: &egui::Context) {
         if self.quick_picker.take().is_some() {
             self.observe_emoticon_input(ctx);
-            self.retire_action_frame();
-            // Wait through the release/neutral frame as well. A held Enter
-            // that closed the chooser must not become a composer submission.
-            self.reader_wait_for_neutral = true;
+            self.retire_chat_handoff();
         }
     }
 
@@ -1546,6 +1556,73 @@ mod tests {
             assert_eq!(bp.osk.caret, 2);
             assert!(bp.osk.selected_all);
             assert!(bp.drafts.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn w52_quick_voice_output_overlay_close_retires_old_enter_through_neutral_reader() {
+        use super::super::{BigPicture, Page, screens};
+        for (target, overlay) in [(Friend(2), ChatOverlay::Keyboard),
+            (Group(3, 4), ChatOverlay::Emoticons)]
+        {
+            let mut bp = BigPicture::default();
+            bp.stack.push(Page::Chat(target));
+            bp.drafts.owner = 1;
+            bp.drafts.target = Some(target);
+            bp.drafts.text = "合成 English 日本語 👩‍👩‍👧‍👧".into();
+            let original = bp.drafts.text.clone();
+            let ctx = egui::Context::default();
+            let mut state = client::State::default();
+            state.steam_id = 1;
+            state.phase = client::state::Phase::LoggedIn;
+            state.launch_epoch = 7;
+            state.link = client::Link::Online;
+            let history = screens::chat_history_id();
+            let visit = bp.page_focus_epoch;
+            let key = |pressed, repeat| egui::Event::Key {
+                key: egui::Key::Enter, physical_key: None, pressed, repeat,
+                modifiers: egui::Modifiers::NONE,
+            };
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                bp.drafts.observe_reader(ui.ctx(), &state, 10, visit, target, true);
+                bp.drafts.remember_overlay_opener(target, visit, overlay, Some(history));
+            }).textures_delta.clear();
+            for (step, events) in [(0, vec![key(true, false)]),
+                (1, vec![key(true, true)]), (2, vec![key(false, false)])]
+            {
+                ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                    // Group fixture also changes authenticated generation
+                    // while the old Enter is still held. The parked text
+                    // remains scoped; the old event cannot authorize either.
+                    let login = if matches!(target, Group(..)) && step > 0 { 11 } else { 10 };
+                    bp.drafts.observe_reader(ui.ctx(), &state, login, visit, target, true);
+                    bp.drafts.render_connected(target, true);
+                    if step == 0 {
+                        bp.drafts.request(target);
+                        assert!(bp.drafts.pending.is_some(), "synthetic prepaint old edge");
+                        restore_overlay_focus(&mut bp, target, overlay);
+                        assert_eq!(bp.focus.current, Some(history));
+                    }
+                    bp.drafts.request(target);
+                    assert!(bp.drafts.take_send(1, target, true, false).is_none());
+                    assert_eq!(bp.drafts.text, original);
+                    assert_eq!(bp.focus.current, Some(history));
+                }).textures_delta.clear();
+            }
+            ctx.run_ui(egui::RawInput { events: vec![key(true, false)], ..Default::default() }, |ui| {
+                let login = if matches!(target, Group(..)) { 11 } else { 10 };
+                bp.drafts.observe_reader(ui.ctx(), &state, login, visit, target, true);
+                bp.drafts.render_connected(target, true);
+                bp.drafts.request(target);
+                let (command, restored) = bp.drafts.take_send(1, target, true, false)
+                    .expect("fresh explicit edge after neutral frame");
+                assert_eq!(restored, original);
+                match target {
+                    Friend(id) => assert!(matches!(command, client::Command::SendMessage { to, .. } if to == id)),
+                    Group(group, room) => assert!(matches!(command, client::Command::SendGroupMessage { group_id, chat_id, .. }
+                        if group_id == group && chat_id == room)),
+                }
+            }).textures_delta.clear();
         }
     }
 
