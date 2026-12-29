@@ -37,7 +37,7 @@ pub(crate) mod remote_play;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) mod odin;
 mod osk;
-#[cfg(target_os = "linux")]
+#[cfg(any(test, target_os = "linux"))]
 mod osk_draft_text;
 pub(crate) mod osk_prefs;
 #[cfg(any(test, target_os = "linux"))]
@@ -7779,6 +7779,18 @@ fn observe_accessibility_reader_boundary(
     Effect::Cancel
 }
 
+fn accessibility_reader_output_generation(status: &system::SystemStatus) -> u64 {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { status.controls.qam_output_generation() }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        // This host has no native QAM output-generation source. Keep the
+        // existing no-generation boundary; link/locale retirement still runs.
+        let _ = status;
+        0
+    }
+}
+
 fn publish_accessibility_reader_boundary(ctx: &egui::Context, link: client::Link, output_generation: u64) {
     dispatch_accessibility_reader(observe_accessibility_reader_boundary(
         ctx,
@@ -8129,7 +8141,7 @@ mod reader_boundary_tests {
 pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     install_accessibility_reader_retained_pass(ui.ctx());
     publish_accessibility_reader_boundary(
-        ui.ctx(), app.state.link, app.bigpicture.sys_status.controls.qam_output_generation(),
+        ui.ctx(), app.state.link, accessibility_reader_output_generation(&app.bigpicture.sys_status),
     );
     // Sample the real view before PIN/account reconciliation or input can
     // dismiss a privacy owner during the first (possibly discarded) pass.
@@ -8200,7 +8212,7 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     // If a boundary changed while this pass was being built, discard its
     // labels and wait for a fresh retained paint, never relabel old text.
     publish_accessibility_reader_boundary(
-        ui.ctx(), app.state.link, bp.sys_status.controls.qam_output_generation(),
+        ui.ctx(), app.state.link, accessibility_reader_output_generation(&bp.sys_status),
     );
     // Same-pass setting edits must retire an old queued utterance immediately.
     let mut speech_settings = bp.settings.ensure_accessibility_loaded().reader_settings();
