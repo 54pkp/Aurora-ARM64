@@ -88,6 +88,21 @@ fn frame_follows(previous: Option<FrameIdentity>, next: FrameIdentity) -> bool {
         previous.is_none_or(|(old_epoch,old_seq,old_commit,old_pts)|
             epoch==old_epoch && seq>old_seq && commit>old_commit && pts>old_pts)
 }
+fn monotonic_start_ns() -> io::Result<u64> {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: CLOCK_MONOTONIC, with one initialized writable timespec.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if ts.tv_sec < 0 || !(0..1_000_000_000).contains(&ts.tv_nsec) {
+        return Err(invalid());
+    }
+    (ts.tv_sec as u64)
+        .checked_mul(1_000_000_000)
+        .and_then(|ns| ns.checked_add(ts.tv_nsec as u64))
+        .filter(|&ns| ns != 0)
+        .ok_or_else(invalid)
+}
 impl Meta {
     fn identity(self) -> FrameIdentity { (self.epoch,self.seq,self.commit,self.pts_ns) }
 }
@@ -99,8 +114,9 @@ struct Sequence {
     published: bool,
 }
 impl Sequence {
-    fn admit(&mut self, eligible: Eligible, m: Meta) -> Option<u64> {
+    fn admit(&mut self, eligible: Eligible, started_at_ns: u64, m: Meta) -> Option<u64> {
         if m.epoch != eligible.epoch || m.width != eligible.width || m.height != eligible.height
+            || started_at_ns == 0 || m.pts_ns <= started_at_ns
             || self.outstanding.is_some()
             || !frame_follows(self.last.map(Meta::identity), m.identity())
         { return None; }
@@ -485,7 +501,7 @@ struct State {
     registry_done: bool,
     probed: bool,
     eligible: Option<Eligible>,
-    active: bool,
+    started_at_ns: Option<u64>,
     live: Arc<AtomicBool>,
     sequence: Sequence,
     pending: Option<(Meta, File)>,
@@ -541,15 +557,18 @@ impl Dispatch<Capture, ()> for State {
         if s.proxy.as_ref() != Some(proxy) { s.revoke(); return; }
         match event {
             Notice::Eligible { epoch_hi, epoch_lo, app_id, game_pid, width, height }
-                if s.probed && !s.active && s.eligible.is_none() && app_id == s.app && game_pid == s.pid => {
+                if s.probed && s.started_at_ns.is_none() && s.eligible.is_none() && app_id == s.app && game_pid == s.pid => {
                 s.eligible = Eligible::new(join(epoch_hi, epoch_lo), width, height);
                 if s.eligible.is_none() { s.revoke(); }
             }
             Notice::Frame { epoch_hi, epoch_lo, seq_hi, seq_lo, commit_hi, commit_lo,
-                pts_hi, pts_lo, width, height, stride, format, fd } if s.active => {
+                pts_hi, pts_lo, width, height, stride, format, fd } => {
                 let m = Meta { epoch: join(epoch_hi, epoch_lo), seq: join(seq_hi, seq_lo),
                     commit: join(commit_hi, commit_lo), pts_ns: join(pts_hi, pts_lo), width, height, stride, format };
-                let Some(bytes) = s.eligible.and_then(|eligible| s.sequence.admit(eligible, m)) else {
+                let Some((eligible, started_at_ns)) = s.eligible.zip(s.started_at_ns) else {
+                    s.revoke(); return;
+                };
+                let Some(bytes) = s.sequence.admit(eligible, started_at_ns, m) else {
                     s.revoke(); return;
                 };
                 match snapshot_file(fd, bytes) {
@@ -632,7 +651,7 @@ impl Work {
         conn.display().sync(&handle, ());
         let mut s = State { app: self.key.app, pid: candidate.scene.view.pid,
             global: None, proxy: None, registry_done: false, probed: false,
-            eligible: None, active: false, live: self.live.clone(),
+            eligible: None, started_at_ns: None, live: self.live.clone(),
             sequence: Sequence::default(), pending: None };
         let limit = Instant::now() + START_TIMEOUT;
         while !s.registry_done {
@@ -669,17 +688,20 @@ impl Work {
             while let Ok(command) = self.incoming.try_recv() {
                 if !is_live(&self.live, &self.heartbeat) { break; }
                 match command {
-                    Command::Start { epoch, frames: tx } if !s.active && epoch == eligible.epoch => {
+                    Command::Start { epoch, frames: tx } if s.started_at_ns.is_none() && epoch == eligible.epoch => {
                         if !same(rt.block_on(recording_scope::inspect_capture(self.key, &peer))) { s.revoke(); return Err(invalid()); }
                         pump(&conn, &mut queue, &mut s)?;
                         if !is_live(&self.live, &self.heartbeat) { break; }
                         let (hi, lo) = pair(epoch);
+                        // The compositor stamps actual buffer commits in
+                        // CLOCK_MONOTONIC. Recheck this request's boundary
+                        // before accepting any fd, even for the first frame.
+                        s.started_at_ns = Some(monotonic_start_ns()?);
                         proxy.start(hi, lo);
-                        s.active = true;
                         frames = Some(tx);
                         start_deadline = Some(Instant::now() + START_TIMEOUT);
                     }
-                    Command::Release(seq) if s.active && s.sequence.release(seq) => {
+                    Command::Release(seq) if s.started_at_ns.is_some() && s.sequence.release(seq) => {
                         if !is_live(&self.live,&self.heartbeat){break;}
                         let (hi, lo) = pair(seq);
                         proxy.release(hi, lo);
@@ -716,7 +738,7 @@ impl Work {
         }
         // Disconnect also revokes; the explicit stop is best effort on local
         // cancellation, never reuses a revoked epoch.
-        if s.active {
+        if s.started_at_ns.is_some() {
             let (hi, lo) = pair(eligible.epoch);
             proxy.stop(hi, lo);
         }
@@ -737,8 +759,8 @@ mod tests {
         let e = Eligible::new(a.epoch, a.width, a.height).unwrap();
         assert_eq!(join(pair(a.epoch).0, pair(a.epoch).1), a.epoch);
         let mut s = Sequence::default();
-        assert_eq!(s.admit(e, a), Some(1228800));
-        assert!(s.admit(e, Meta { seq: 2, commit: 3, pts_ns: 4, ..a }).is_none());
+        assert_eq!(s.admit(e, 1, a), Some(1228800));
+        assert!(s.admit(e, 1, Meta { seq: 2, commit: 3, pts_ns: 4, ..a }).is_none());
         assert!(!s.release(2)); assert!(!s.release(1));
         assert!(s.publish(1)); assert!(!s.publish(1));
         assert!(s.release(1)); assert!(!s.release(1));
@@ -746,11 +768,31 @@ mod tests {
             Meta { seq: 2, commit: 3, pts_ns: 3, ..a }, Meta { seq: 2, commit: 3, pts_ns: 5, width: 639, ..a },
             Meta { seq: 2, commit: 3, pts_ns: 5, format: 0, ..a },
             Meta { seq: 2, commit: 3, pts_ns: 5, stride: u32::MAX, ..a }] {
-            assert!(s.admit(e, m).is_none());
+            assert!(s.admit(e, 1, m).is_none());
         }
-        assert!(s.admit(e, Meta { seq: 2, commit: 3, pts_ns: 4, format: AR24, ..a }).is_some());
+        assert!(s.admit(e, 1, Meta { seq: 2, commit: 3, pts_ns: 4, format: AR24, ..a }).is_some());
         assert!(Eligible::new(0, 640, 480).is_none());
         assert!(frame_size(16384, 16384, 65536, XR24).is_none());
+    }
+    #[test]
+    fn w52_capture_rejects_pre_start_and_boundary_timestamp_before_admitting_fd() {
+        let a = meta();
+        let e = Eligible::new(a.epoch, a.width, a.height).unwrap();
+        let start = 200;
+        let mut seq = Sequence::default();
+        for pts_ns in [199, 200] {
+            assert!(seq.admit(e, start, Meta { pts_ns, ..a }).is_none());
+            assert!(seq.last.is_none());
+            assert!(!seq.publish(a.seq));
+            assert!(!seq.release(a.seq));
+        }
+        assert!(seq.admit(e, 0, Meta { pts_ns: 201, ..a }).is_none());
+        assert!(seq.admit(e, start, Meta { pts_ns: 201, ..a }).is_some());
+        assert!(seq.publish(a.seq));
+        assert!(seq.release(a.seq));
+        let next = Meta { seq: 2, commit: 3, pts_ns: 201, ..a };
+        assert!(seq.admit(e, start, next).is_none());
+        assert!(seq.admit(e, start, Meta { pts_ns: 202, ..next }).is_some());
     }
     // Synthetic anonymous sealed memfd only: no game/session/actual image I/O.
     fn synthetic_file(size: u64, seal: bool) -> File {
@@ -785,7 +827,7 @@ mod tests {
         let live = Arc::new(AtomicBool::new(true));
         let f = synthetic_file(64, true);
         let mut s = State { app: 7, pid: 100, global: None, proxy: None, registry_done: true,
-            probed: true, eligible: Eligible::new(m.epoch, m.width, m.height), active: true,
+            probed: true, eligible: Eligible::new(m.epoch, m.width, m.height), started_at_ns: Some(1),
             live: live.clone(), sequence: Sequence::default(),
             pending: Some((m, snapshot_file(readonly(&f), 64).unwrap())) };
         s.revoke();
@@ -977,9 +1019,9 @@ mod tests {
         let mut frame=fixture_frame(&binding);
         frame.commands=commands;
         let mut state=State{app:7,pid:20,global:None,proxy:None,registry_done:true,probed:true,
-            eligible:Some(binding.eligible),active:true,live:binding.live.clone(),
+            eligible:Some(binding.eligible),started_at_ns:Some(1),live:binding.live.clone(),
             sequence:Sequence::default(),pending:None};
-        assert!(state.sequence.admit(binding.eligible,meta()).is_some());
+        assert!(state.sequence.admit(binding.eligible,1,meta()).is_some());
         let (sender,receiver)=mpsc::sync_channel(1);
         state.publish(&sender,frame).unwrap();
         assert!(incoming.try_recv().is_err());
@@ -1013,9 +1055,9 @@ mod tests {
             frame.commands=commands;
             let m=meta();
             let mut state=State{app:7,pid:20,global:None,proxy:None,registry_done:true,probed:true,
-                eligible:Some(binding.eligible),active:true,live:binding.live.clone(),
+                eligible:Some(binding.eligible),started_at_ns:Some(1),live:binding.live.clone(),
                 sequence:Sequence::default(),pending:None};
-            assert!(state.sequence.admit(binding.eligible,m).is_some());
+            assert!(state.sequence.admit(binding.eligible,1,m).is_some());
             let (sender,receiver)=mpsc::sync_channel(0);
             let _receiver=if disconnected {drop(receiver);None}else{Some(receiver)};
             assert!(state.publish(&sender,frame).is_err());
