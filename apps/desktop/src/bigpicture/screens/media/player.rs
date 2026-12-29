@@ -383,6 +383,47 @@ impl RailRange {
     fn shifted(self, base: f64, seconds: f64) -> f64 {
         (base + seconds).clamp(0.0, self.duration)
     }
+
+    fn seek_position(self, requested: f64) -> f64 {
+        // The slider's endpoint is exclusive for decode. Keep the
+        // request one native PTS tick inside, just as local seek does
+        // for the nominal duration.
+        requested.clamp(0.0, (self.duration - 0.000_001).max(0.0))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ProvedPlaybackTail {
+    verified: Version,
+    nominal_bits: u64,
+    end: f64,
+}
+
+impl ProvedPlaybackTail {
+    fn timeline(
+        witness: &mut Option<Self>,
+        verified: Version,
+        pts: f64,
+        nominal: f64,
+        terminal: Option<f64>,
+    ) -> Option<RailRange> {
+        let presented = RailRange::from_presented(pts, nominal, terminal)?;
+        if let Some(end) = terminal.filter(|end| *end > 0.0) {
+            *witness = Some(Self { verified, nominal_bits: nominal.to_bits(), end });
+        }
+        if let Some(tail) = *witness {
+            if tail.verified == verified && tail.nominal_bits == nominal.to_bits()
+                && presented.position <= tail.end
+            {
+                // Keep the actual decoded end through seek/replay of this
+                // same verified source. Container duration may include a
+                // tail for which the decoder has no picture.
+                return RailRange::from_readback(presented.position, tail.end);
+            }
+            *witness = None;
+        }
+        Some(presented)
+    }
 }
 
 fn playback_readback_ms(seconds: f64, duration: f64) -> String {
@@ -600,6 +641,7 @@ pub(super) struct Session {
     // The last rendered presentation or explicit authorized seek target.
     // The interpolated audio clock is not a resumable picture witness.
     resume_anchor: f64,
+    proved_tail: Option<ProvedPlaybackTail>,
     selection_played: bool,
     closing: Option<Instant>,
     notice: Option<PlaybackNotice>,
@@ -758,6 +800,7 @@ impl Session {
             publication, cancelled, initial: Some(InitialCheck { deadline, receipt }), verified: None,
             recheck: None, play_on_frame: selection.is_none(),
             resume_anchor: selection.as_ref().map_or(0.0,|p| p.key.range.start_ms as f64/1000.0),
+            proved_tail: None,
             selection_played: false, closing: None, notice: None,
             seek_draft: None, volume_draft: None,
             seek_pointer: Default::default(), volume_pointer: Default::default(),
@@ -834,6 +877,7 @@ impl Session {
             if self.verified == Some(current) {
                 return Ready;
             }
+            self.proved_tail = None;
             // A pause alone can keep buffered audio from the retired proof.
             // Advance the decode epoch on active playback so no old PCM plays.
             if !self.player.is_paused() && self.player.status() != video::Status::Ended {
@@ -856,6 +900,7 @@ impl Session {
     }
 
     fn stop(&mut self, notice: Option<PlaybackNotice>) {
+        self.proved_tail = None;
         self.seek_draft = None;
         self.volume_draft = None;
         self.seek_pointer = Default::default();
@@ -916,7 +961,7 @@ impl Session {
                     ButtonIntent::SkipBack | ButtonIntent::SkipForward => {
                         if let Some(timeline) = timeline {
                             let delta = if intent == ButtonIntent::SkipBack { -5.0 } else { 5.0 };
-                            self.resume_anchor = timeline.shifted(timeline.position, delta);
+                            self.resume_anchor = timeline.seek_position(timeline.shifted(timeline.position, delta));
                             self.player.seek(self.resume_anchor);
                         }
                     }
@@ -926,7 +971,7 @@ impl Session {
             }
             PlaybackAction::Seek(position) => {
                 if let Some(timeline) = timeline.filter(|_| position.is_finite()) {
-                    self.resume_anchor = position.clamp(0.0, timeline.duration);
+                    self.resume_anchor = timeline.seek_position(position);
                     self.player.seek(self.resume_anchor);
                 }
             }
@@ -1461,8 +1506,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
 
     // Until a frame is genuinely submitted, a requested seek target or
     // interpolated clock is not display evidence. EOF is the one exact end.
-    let timeline = presented_pts.and_then(|pts| RailRange::from_presented(
-        pts, s.player.duration(), (s.player.status() == video::Status::Ended).then(||s.player.position()),
+    let nominal_duration = s.player.duration();
+    let terminal = (s.player.status() == video::Status::Ended).then(|| s.player.position());
+    let timeline = presented_pts.zip(proof).and_then(|(pts, proof)| ProvedPlaybackTail::timeline(
+        &mut s.proved_tail, proof.verified, pts, nominal_duration, terminal,
     ));
     let audio = proof.is_some() && s.player.has_audio();
     let center_y = layout.ordinary_buttons_top();
@@ -1602,7 +1649,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                         let seek_command = matches!(action, PlaybackAction::Seek(_) |
                             PlaybackAction::Button(ButtonIntent::SkipBack | ButtonIntent::SkipForward | ButtonIntent::Pause));
                         let same_duration = !seek_command || timeline.is_some_and(|range|
-                            range.duration.to_bits() == s.player.duration().to_bits());
+                            nominal_duration.to_bits() == s.player.duration().to_bits()
+                                && range.duration <= nominal_duration);
                         if proof.is_some() && latest == proof && same_duration {
                             s.playback_action(action, timeline);
                         }
@@ -1957,6 +2005,33 @@ mod tests{
         assert_eq!(actual.pointer_target(axis, axis.left()), Some(0.0));
         assert_eq!(actual.pointer_target(axis, axis.center().x), Some(duration * 0.5));
         assert_eq!(actual.pointer_target(axis, axis.right()), Some(duration));
+    }
+
+    #[test]
+    fn w52_proved_local_tail_bounds_seek_without_fabricating_picture_time() {
+        let mut witness = None;
+        let verified = Version(1, 2, 3, 4, 5);
+        let replacement = Version(1, 2, 3, 4, 6);
+        let nominal = 8.0;
+        let terminal = 7.25;
+        let axis = Rect::from_min_max(pos2(8.0, 4.0), pos2(1032.0, 44.0));
+        let first = ProvedPlaybackTail::timeline(&mut witness, verified, 0.037, nominal, None).unwrap();
+        assert_eq!(first.position, 0.037, "nonzero first picture is not relabelled zero");
+        assert_eq!(first.duration, nominal, "never guess a terminal from a normal frame");
+        let tail = ProvedPlaybackTail::timeline(&mut witness, verified, 7.24, nominal, Some(terminal)).unwrap();
+        assert_eq!(tail.position, terminal);
+        let pointer_end = tail.pointer_target(axis, axis.right()).unwrap();
+        assert_eq!(pointer_end, terminal);
+        for target in [pointer_end, tail.shifted(7.24, 5.0)] {
+            assert_eq!((tail.seek_position(target) * 1_000_000.0).round() as u64, 7_249_999);
+        }
+        let replay = ProvedPlaybackTail::timeline(&mut witness, verified, 0.037, nominal, None).unwrap();
+        assert_eq!(replay.position, 0.037);
+        assert_eq!(replay.duration, terminal);
+        let next = ProvedPlaybackTail::timeline(&mut witness, replacement, 0.037, nominal, None).unwrap();
+        assert_eq!(next.duration, nominal);
+        assert!(witness.is_none());
+        assert!(ProvedPlaybackTail::timeline(&mut witness, verified, 7.24, nominal, Some(7.1)).is_none());
     }
 
     #[test]
