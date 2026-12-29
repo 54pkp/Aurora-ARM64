@@ -338,13 +338,26 @@ impl Profile {
 
     #[allow(clippy::too_many_arguments)]
     fn groups_list(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, name: &str, mine: bool, common: bool) {
-        if self.lists_requested.insert((id, Section::Groups, 0)) {
+        if super::profile_session_live(ctx.state) && self.lists_requested.insert((id, Section::Groups, 0)) {
             ctx.send(Command::LoadGroups { steam_id: id });
         }
         let title = if common { t!("Groups in Common").to_string() } else if mine { t!("Your groups").to_string() } else { t!("{name}'s groups", name = name) };
         ui.add(egui::Label::new(w::text_bold(title, 24.0, t.text)).wrap());
         let data = if common {
-            resolve_common_groups(self.page_data(ctx, id).map(|res| res.map(|p| p.common_groups)))
+            match self.page_data(ctx, id) {
+                super::sidebar::ProfilePageReadout::Ready(page) if page.common_groups.is_some() =>
+                    resolve_common_groups::<_, String>(Some(Ok(page.common_groups))),
+                super::sidebar::ProfilePageReadout::Failed(error) if error == "private" => Some(Err(error)),
+                super::sidebar::ProfilePageReadout::Ready(_) => {
+                    ui.label(w::text(t!("Could not load groups in common"), 14.0, t.text));
+                    self.page_read_notice(ui, t, ctx, id, &super::sidebar::ProfilePageReadout::Unconfirmed);
+                    return;
+                }
+                readout => {
+                    self.page_read_notice(ui, t, ctx, id, &readout);
+                    return;
+                }
+            }
         } else {
             ctx.state.groups.get(&id).cloned()
         };
