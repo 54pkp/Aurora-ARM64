@@ -546,6 +546,7 @@ pub struct ControllerPage {
     community_items: Vec<CommunityLayout>,
     community_next: Option<CommunityCursor>,
     downloading_req: Option<(LayoutRequest, u64)>,
+    download_ticket: Option<client::CommunityDownload>,
     editor_app: Option<AppId>,
     editor_doc: Option<LayoutDocument>,
     editor_title: String,
@@ -567,6 +568,21 @@ fn a_mismatched_layout_receipt_cannot_clear_the_visible_report() {
     page.on_event(&client::Event::ControllerLayoutDownloaded { key, result: Ok(BindingChoice::Community(10)) });
     assert!(page.downloading_req.is_none());
     assert_eq!(page.inspected_app, Some(7));
+}
+
+#[test]
+fn w52_public_layout_ids_do_not_prove_a_successful_download() {
+    let key = LayoutRequest { account: 1, app_id: 7, request_id: 5 };
+    let mut page = ControllerPage {
+        owner: Some(1), selected_app: Some(7), inspected_app: Some(7),
+        downloading_req: Some((key, 9)),
+        download_ticket: Some(client::CommunityDownload::capture(key, 9, 1, 12)),
+        ..Default::default()
+    };
+    page.on_event(&client::Event::ControllerLayoutDownloaded { key, result: Ok(BindingChoice::Community(9)) });
+    assert_eq!(page.inspected_app, Some(7));
+    assert!(page.community_error.is_some());
+    assert!(page.downloading_req.is_none() && page.download_ticket.is_none());
 }
 
 #[test]
@@ -724,11 +740,16 @@ impl ControllerPage {
         }
     }
 
+    fn clear_download(&mut self) {
+        self.downloading_req = None;
+        self.download_ticket = None;
+    }
+
     // A newer local selection or reset supersedes this game's pending apply.
     // Other games may still finish a previously requested download.
     fn supersede_download(&mut self, app_id: AppId) {
         if self.downloading_req.is_some_and(|(req, _)| req.app_id == app_id) {
-            self.downloading_req = None;
+            self.clear_download();
         }
     }
 
@@ -745,7 +766,7 @@ impl ControllerPage {
             return false;
         }
         // Only retire the local callback. The requested download may finish.
-        self.downloading_req = None;
+        self.clear_download();
         true
     }
 
@@ -830,7 +851,7 @@ impl ControllerPage {
                 self.inspector_loading = false;
                 self.community_req = None;
                 self.community_loading = false;
-                self.downloading_req = None;
+                self.clear_download();
                 self.community_items.clear();
                 self.community_next = None;
                 self.community_app = None;
@@ -883,6 +904,7 @@ impl ControllerPage {
                 if self.downloading_req.is_some_and(|(req, _)| req == *key) =>
             {
                 let Some((_, requested)) = self.downloading_req.take() else { return };
+                let ticket = self.download_ticket.take();
                 match result {
                     Ok(choice) => {
                         if choice != &BindingChoice::Community(requested) || key.account == 0
@@ -890,7 +912,12 @@ impl ControllerPage {
                         {
                             return;
                         }
-                        client::set_app_binding(key.app_id, choice.clone());
+                        if !ticket.is_some_and(|ticket| ticket.apply(self.owner.unwrap_or_default(), *key, choice)) {
+                            if self.selected_app == Some(key.app_id) {
+                                self.community_error = Some(t!("Settings changed or could not be saved. Go back and reopen.").to_string());
+                            }
+                            return;
+                        }
                         self.layout_changed(key.app_id);
                         if self.selected_app == Some(key.app_id) {
                             self.community_error = None;
@@ -1798,7 +1825,9 @@ impl ControllerPage {
                     let account = model::account_id(ctx.state.steam_id);
                     let key = self.next_request(account, app_id);
                     self.downloading_req = Some((key, id));
-                    ctx.send(Command::DownloadControllerLayout { key, id });
+                    let ticket = client::CommunityDownload::capture(key, id, ctx.state.steam_id, ctx.state.launch_epoch);
+                    self.download_ticket = Some(ticket.clone());
+                    ctx.send(Command::DownloadControllerLayout { ticket });
                 }
             }
         });

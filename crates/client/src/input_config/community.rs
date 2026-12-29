@@ -346,38 +346,41 @@ pub(super) async fn download_text(conn: &Connection, id: u64, app_id: Option<App
     Ok(text)
 }
 
+// Full Steam identity, login epoch and transport generation (zero is a valid first transport).
+type DownloadScope = (model::SteamId, u64, u64);
+
 // One admitted in-flight cache write per real account/game. A replacement
 // invalidates the older worker even when the on-disk bytes happen to be equal.
 #[derive(Default)]
 struct DownloadBook {
-    latest: BTreeMap<(u32, AppId), (u64, Arc<()>)>,
+    latest: BTreeMap<(u32, AppId), (u64, Arc<DownloadScope>)>,
 }
 
 impl DownloadBook {
-    fn begin(&mut self, key: LayoutRequest, id: u64) -> Result<Arc<()>, String> {
+    fn begin(&mut self, key: LayoutRequest, id: u64, scope: DownloadScope) -> Result<Arc<DownloadScope>, String> {
         let target = (key.account, key.app_id);
-        if key.account == 0 || key.app_id == 0 || key.request_id == 0 || id == 0
+        if scope.1 == 0 || model::account_id(scope.0) != key.account || key.account == 0 || key.app_id == 0 || key.request_id == 0 || id == 0
             || self.latest.get(&target).is_some_and(|(old, _)| *old >= key.request_id)
             || (!self.latest.contains_key(&target) && self.latest.len() >= 128)
         {
             return Err("community layout request is stale or unavailable".into());
         }
-        let lease = Arc::new(());
+        let lease = Arc::new(scope);
         self.latest.insert(target, (key.request_id, lease.clone()));
         Ok(lease)
     }
 
-    fn current(&self, key: LayoutRequest, lease: &Arc<()>) -> bool {
+    fn current(&self, key: LayoutRequest, lease: &Arc<DownloadScope>) -> bool {
         self.latest.get(&(key.account, key.app_id))
             .is_some_and(|(id, live)| *id == key.request_id && Arc::ptr_eq(live, lease))
     }
 
-    fn end(&mut self, key: LayoutRequest, lease: &Arc<()>) {
+    fn end(&mut self, key: LayoutRequest, lease: &Arc<DownloadScope>) {
         if self.current(key, lease) { self.latest.remove(&(key.account, key.app_id)); }
     }
 
-    fn retire(&mut self, account: u32) {
-        if account != 0 { self.latest.retain(|(who, _), _| *who != account); }
+    fn retire(&mut self, scope: DownloadScope) {
+        self.latest.retain(|_, (_, stamp)| **stamp != scope);
     }
 }
 
@@ -387,19 +390,20 @@ fn downloads() -> &'static Mutex<DownloadBook> {
     DOWNLOADS.get_or_init(|| Mutex::new(DownloadBook::default()))
 }
 
-pub(super) fn retire_downloads(account: u32) {
-    downloads().lock().unwrap_or_else(|e| e.into_inner()).retire(account);
+pub(super) fn retire_downloads(scope: DownloadScope) {
+    downloads().lock().unwrap_or_else(|e| e.into_inner()).retire(scope);
 }
 
-struct DownloadLease {
+pub(crate) struct DownloadLease {
     key: LayoutRequest,
-    stamp: Arc<()>,
+    id: u64,
+    stamp: Arc<DownloadScope>,
 }
 
 impl DownloadLease {
-    fn begin(key: LayoutRequest, id: u64) -> Result<Self, String> {
-        let stamp = downloads().lock().unwrap_or_else(|e| e.into_inner()).begin(key, id)?;
-        Ok(Self {key, stamp})
+    fn begin(key: LayoutRequest, id: u64, scope: DownloadScope) -> Result<Self, String> {
+        let stamp = downloads().lock().unwrap_or_else(|e| e.into_inner()).begin(key, id, scope)?;
+        Ok(Self { key, id, stamp })
     }
 
     // No lock across a network await. The final local compare-and-publish is
@@ -419,12 +423,88 @@ impl Drop for DownloadLease {
     }
 }
 
-pub(crate) async fn download(conn: &Connection, key: LayoutRequest, id: u64) -> Result<BindingChoice, String> {
-    let lease = DownloadLease::begin(key, id)?;
+/// Immutable click intent. Only the actor can attach a successful download
+/// lease. An event containing merely the same public IDs cannot authorize apply.
+#[derive(Clone)]
+pub struct CommunityDownload {
+    key: LayoutRequest,
+    id: u64,
+    owner: model::SteamId,
+    login: u64,
+    revision: u64,
+    preferences: u64,
+    receipt: Arc<OnceLock<DownloadLease>>,
+}
+
+impl CommunityDownload {
+    pub fn capture(key: LayoutRequest, id: u64, owner: model::SteamId, login: u64) -> Self {
+        Self { key, id, owner, login, revision: super::selection(key.app_id).0,
+            preferences: crate::preferences_revision(), receipt: Arc::new(OnceLock::new()) }
+    }
+
+    pub(crate) fn key(&self) -> LayoutRequest { self.key }
+
+    fn valid_for(&self, owner: model::SteamId, login: u64, revision: u64, preferences: u64) -> bool {
+        owner != 0 && login != 0 && self.key.account == model::account_id(owner)
+            && self.owner == owner && self.login == login && self.revision == revision
+            && self.preferences == preferences && self.receipt.get().is_none()
+    }
+
+    // Reserve before spawn. A delayed first poll can only inspect this lease,
+    // never re-register an old task in a new connection's download book.
+    pub(crate) fn reserve(&self, scope: DownloadScope) -> Result<DownloadLease, String> {
+        if !self.valid_for(scope.0, scope.1, super::selection(self.key.app_id).0, crate::preferences_revision()) {
+            return Err("community layout session or selection changed; reopen and retry".into());
+        }
+        DownloadLease::begin(self.key, self.id, scope)
+    }
+
+    fn may_start(&self, book: &DownloadBook, lease: &DownloadLease) -> bool {
+        self.key == lease.key && self.id == lease.id
+            && (self.owner, self.login) == (lease.stamp.0, lease.stamp.1)
+            && book.current(self.key, &lease.stamp)
+    }
+
+    pub fn apply(&self, owner: model::SteamId, key: LayoutRequest, choice: &BindingChoice) -> bool {
+        let book = downloads().lock().unwrap_or_else(|e| e.into_inner());
+        let mut selections = super::bindings_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let applied = self.apply_in(owner, key, choice, &book, &mut selections, crate::preferences_revision());
+        drop(selections);
+        drop(book);
+        if applied { crate::preferences_changed(); }
+        applied
+    }
+
+    fn apply_in(&self, owner: model::SteamId, key: LayoutRequest, choice: &BindingChoice,
+        book: &DownloadBook, selections: &mut super::Selections, preferences: u64) -> bool {
+        let Some(lease) = self.receipt.get() else { return false };
+        if self.owner != owner || self.key != key || choice != &BindingChoice::Community(self.id)
+            || !book.current(key, &lease.stamp) || self.preferences != preferences
+            || selections.revisions.get(&key.app_id).copied().unwrap_or(0) != self.revision {
+            return false;
+        }
+        super::update_selection(selections, key.app_id, choice.clone());
+        true
+    }
+}
+
+pub(crate) async fn download(conn: &Connection, ticket: CommunityDownload, lease: DownloadLease)
+    -> Result<BindingChoice, String> {
+    let CommunityDownload { key, id, .. } = ticket;
+    if !ticket.may_start(&downloads().lock().unwrap_or_else(|e| e.into_inner()), &lease) {
+        return Err("community layout request changed; reopen and retry".into());
+    }
     let version = CommunityCacheVersion::capture(key, id)?;
+    if version.selected.0 != ticket.revision || version.preferences != ticket.preferences {
+        return Err("community layout selection changed; reopen and retry".into());
+    }
     let text = download_text(conn, id, Some(key.app_id)).await?;
     let doc = LayoutDocument::parse(&text).map_err(|err| err.to_string())?;
-    lease.publish(version, &doc)
+    let choice = lease.publish(version, &doc)?;
+    // Keep the exact reservation live through the UI callback. Retirement or
+    // replacement after the cache write still invalidates the pending apply.
+    ticket.receipt.set(lease).map_err(|_| "duplicate community layout receipt".to_string())?;
+    Ok(choice)
 }
 
 #[cfg(test)]
@@ -571,27 +651,90 @@ mod tests {
     }
 
     #[test]
+    fn w52_first_poll_after_reconnect_never_reacquires_a_reused_request() {
+        let key = LayoutRequest { account: 7, app_id: 41, request_id: 10 };
+        let ticket = CommunityDownload {
+            key, id: 9, owner: 7, login: 14, revision: 0, preferences: 17,
+            receipt: Arc::new(OnceLock::new()),
+        };
+        let mut book = DownloadBook::default();
+        let old = DownloadLease { key, id: 9, stamp: book.begin(key, 9, (7, 14, 0)).unwrap() };
+        assert!(ticket.may_start(&book, &old));
+        book.retire((7, 14, 0));
+        let new = DownloadLease { key, id: 9, stamp: book.begin(key, 9, (7, 15, 2)).unwrap() };
+        assert!(!ticket.may_start(&book, &old));
+        assert!(!ticket.may_start(&book, &new));
+        assert!(book.current(key, &new.stamp));
+        let fresh = CommunityDownload { login: 15, receipt: Arc::new(OnceLock::new()), ..ticket };
+        assert!(fresh.may_start(&book, &new));
+    }
+
+    #[test]
+    fn w52_click_before_dispatch_and_receipt_after_selection_aba_are_both_guarded() {
+        let key = LayoutRequest { account: 7, app_id: 41, request_id: 10 };
+        let ticket = CommunityDownload {
+            key, id: 9, owner: 7, login: 14, revision: 0, preferences: 17,
+            receipt: Arc::new(OnceLock::new()),
+        };
+        assert!(ticket.valid_for(7, 14, 0, 17));
+        assert!(!ticket.valid_for(7, 15, 0, 17));
+        assert!(!ticket.valid_for((1u64 << 32) | 7, 14, 0, 17));
+        assert!(!ticket.valid_for(8, 14, 0, 17));
+        assert!(!ticket.valid_for(7, 14, 2, 17));
+        assert!(!ticket.valid_for(7, 14, 0, 18));
+
+        let mut book = DownloadBook::default();
+        let stamp = book.begin(key, 9, (7, 14, 0)).unwrap();
+        let mut state = super::super::Selections::default();
+        let choice = BindingChoice::Community(9);
+        assert!(!ticket.apply_in(7, key, &choice, &book, &mut state, 17), "bare success event");
+        let callback = ticket.clone();
+        assert!(ticket.receipt.set(DownloadLease { key, id: 9, stamp }).is_ok());
+        assert!(!callback.apply_in(7, key, &choice, &book, &mut state, 18));
+        assert!(!callback.apply_in(7, key, &BindingChoice::Community(8), &book, &mut state, 17));
+        assert!(state.choices.is_empty() && state.revisions.is_empty());
+        super::super::update_selection(&mut state, key.app_id, BindingChoice::Community(12));
+        super::super::update_selection(&mut state, key.app_id, BindingChoice::Auto);
+        assert!(!callback.apply_in(7, key, &choice, &book, &mut state, 17));
+        assert!(state.choices.is_empty());
+        assert_eq!(state.revisions[&key.app_id], 2);
+
+        let mut unchanged = super::super::Selections::default();
+        assert!(callback.apply_in(7, key, &choice, &book, &mut unchanged, 17));
+        assert!(!callback.apply_in(7, key, &choice, &book, &mut unchanged, 17));
+        assert_eq!(unchanged.choices[&key.app_id], choice);
+        assert_eq!(unchanged.revisions[&key.app_id], 1);
+        book.retire((7, 14, 0));
+        let _new = book.begin(key, 9, (7, 15, 2)).unwrap();
+        assert!(!callback.apply_in(7, key, &choice, &book, &mut Default::default(), 17));
+    }
+
+    #[test]
     fn w52_download_reservation_rejects_older_duplicate_and_retires_only_its_scope() {
         let mut book = DownloadBook::default();
         let a = LayoutRequest { account: 7, app_id: 41, request_id: 10 };
         let b = LayoutRequest { request_id: 11, ..a };
         let other = LayoutRequest { account: 8, ..a };
         let other_game = LayoutRequest { app_id: 73, ..a };
-        let old = book.begin(a, 9).unwrap();
-        assert!(book.begin(a, 10).is_err(), "same request cannot be rebound to another id");
-        let latest = book.begin(b, 9).unwrap();
+        let scope = (7, 13, 0);
+        let old = book.begin(a, 9, scope).unwrap();
+        assert!(book.begin(a, 10, scope).is_err(), "same request cannot be rebound to another id");
+        let latest = book.begin(b, 9, scope).unwrap();
         assert!(!book.current(a, &old));
-        assert!(book.begin(a, 9).is_err());
+        assert!(book.begin(a, 9, scope).is_err());
         book.end(a, &old);
         assert!(book.current(b, &latest), "old worker drop cannot retire replacement");
-        let other_stamp = book.begin(other, 9).unwrap();
-        let game_stamp = book.begin(other_game, 9).unwrap();
-        book.retire(a.account);
+        let other_stamp = book.begin(other, 9, (8, 13, 0)).unwrap();
+        let game_stamp = book.begin(other_game, 9, scope).unwrap();
+        book.retire(scope);
         assert!(!book.current(b, &latest) && !book.current(other_game, &game_stamp));
         assert!(book.current(other, &other_stamp));
-        let fresh = book.begin(a, 9).unwrap();
+        let fresh = book.begin(a, 9, (7, 14, 2)).unwrap();
+        book.retire(scope);
+        book.retire((7, 14, 1));
+        book.end(a, &old);
         assert!(!book.current(a, &old) && book.current(a, &fresh));
-        assert!(book.begin(LayoutRequest { request_id: 0, ..a }, 9).is_err());
+        assert!(book.begin(LayoutRequest { request_id: 0, ..a }, 9, scope).is_err());
     }
 
     #[test]

@@ -17,7 +17,7 @@ use vdf::controller::MAX_BYTES;
 
 mod storage;
 pub(crate) mod community;
-pub use community::{CommunityCursor, CommunityLayout, CommunityPage, LayoutRequest};
+pub use community::{CommunityCursor, CommunityDownload, CommunityLayout, CommunityPage, LayoutRequest};
 
 /// Pads we read through XInput, best match first.
 const TYPES: &[&str] = &[
@@ -367,12 +367,12 @@ pub fn inspection_is_current(ticket: &InspectionTicket) -> bool {
     inspection_book().lock().unwrap_or_else(|e| e.into_inner()).current(ticket)
         && ticket.selection_current()
 }
-pub fn retire_inspections(owner: u64, login: u64) {
+pub fn retire_inspections(owner: u64, login: u64, generation: u64) {
     inspection_book().lock().unwrap_or_else(|e| e.into_inner()).retire(owner,login);
     // The actor's existing connection retirement also retires downloads
     // already in flight for that account; it never grants a new request.
     if owner != 0 && login != 0 {
-        community::retire_downloads(model::account_id(owner));
+        community::retire_downloads((owner, login, generation));
     }
 }
 // Resolution is only a candidate. A real, current launch must bind it and
@@ -844,14 +844,18 @@ pub fn set_app_bindings(map: BTreeMap<AppId, BindingChoice>) {
 
 pub fn set_app_binding(app_id: AppId, choice: BindingChoice) {
     let mut guard = bindings_lock().lock().unwrap_or_else(|e| e.into_inner());
+    update_selection(&mut guard, app_id, choice);
+    drop(guard);
+    crate::preferences_changed();
+}
+
+fn update_selection(guard: &mut Selections, app_id: AppId, choice: BindingChoice) {
     if matches!(choice, BindingChoice::Auto) {
         guard.choices.remove(&app_id);
     } else {
         guard.choices.insert(app_id, choice);
     }
     *guard.revisions.entry(app_id).or_default() += 1;
-    drop(guard);
-    crate::preferences_changed();
 }
 
 pub fn app_binding(app_id: AppId) -> BindingChoice {
