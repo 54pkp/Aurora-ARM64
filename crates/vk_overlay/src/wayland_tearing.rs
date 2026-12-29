@@ -2,13 +2,15 @@
 //! The implicit layer borrows application surfaces. It must never create a
 //! tearing-control object on them, change their present modes, or turn this
 //! observation into a successful setter. Ticket/scope authorization stays at ingress.
+use crate::frame_pacing::{ACTIVE_WINDOW, ClockSample};
 use crate::vk_abi::{
     VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_FIFO_RELAXED_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR,
     VK_PRESENT_MODE_MAILBOX_KHR,
 };
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NativeMode {
@@ -70,12 +72,12 @@ pub(super) struct Source {
 struct Tracker {
     last_sequence: u64,
     active: usize,
-    candidate: Option<(u64, Source)>,
-    last: Option<(NativeModeWitness, Source, Instant)>,
+    candidate: Option<(u64, Source, ClockSample)>,
+    last: Option<(NativeModeWitness, Source, ClockSample)>,
 }
 
 impl Tracker {
-    fn start(&mut self, source: Option<Source>) -> Option<u64> {
+    fn start(&mut self, source: Option<Source>, at: ClockSample) -> Option<u64> {
         self.last = None;
         self.candidate = None;
         // Saturation is terminal: never recycle a sequence even at wraparound.
@@ -84,19 +86,21 @@ impl Tracker {
         if self.active == 0 {
             self.candidate = source
                 .filter(|s| s.local != 0 && s.chain != 0)
-                .map(|s| (seq, s));
+                .map(|s| (seq, s, at));
         }
         self.active += 1;
         Some(seq)
     }
 
-    fn finish(&mut self, sequence: u64, accepted: bool, current_local: u64, at: Instant) {
+    fn finish(&mut self, sequence: u64, accepted: bool, current_local: u64, at: ClockSample) {
         self.active -= 1;
         if self.active != 0 {
             return;
         }
-        let Some((seq, source)) = self.candidate.take() else { return };
-        if seq != sequence || !accepted || current_local != source.local {
+        let Some((seq, source, began)) = self.candidate.take() else { return };
+        if seq != sequence || !accepted || current_local != source.local
+            || !at.continuous_age(began).is_some_and(|age| age < ACTIVE_WINDOW)
+        {
             return;
         }
         self.last = Some((NativeModeWitness {
@@ -108,7 +112,7 @@ impl Tracker {
     }
 
     fn invalidate(&mut self, matches: impl Fn(&Source) -> bool) {
-        if self.candidate.is_some_and(|(_, s)| matches(&s)) {
+        if self.candidate.is_some_and(|(_, s, _)| matches(&s)) {
             self.candidate = None;
         }
         if self.last.is_some_and(|(_, s, _)| matches(&s)) {
@@ -116,11 +120,13 @@ impl Tracker {
         }
     }
 
-    fn read(&self, local: u64, chain: u64, at: Instant) -> Option<NativeModeWitness> {
+    fn read(&mut self, local: u64, chain: u64, at: ClockSample) -> Option<NativeModeWitness> {
         let (witness, _, accepted_at) = self.last?;
-        (local == witness.local && chain == witness.chain
-            && at.checked_duration_since(accepted_at)? < Duration::from_millis(1500))
-            .then_some(witness)
+        if !at.continuous_age(accepted_at).is_some_and(|age| age < ACTIVE_WINDOW) {
+            self.last = None;
+            return None;
+        }
+        (local == witness.local && chain == witness.chain).then_some(witness)
     }
 }
 
@@ -129,15 +135,14 @@ static TRACKER: LazyLock<Mutex<Tracker>> = LazyLock::new(|| Mutex::new(Tracker::
 pub(super) struct Submit(Option<u64>);
 
 pub(super) fn begin(source: Option<Source>) -> Submit {
-    Submit(TRACKER.lock().ok().and_then(|mut s| s.start(source)))
+    Submit(TRACKER.lock().ok().and_then(|mut s| s.start(source, ClockSample::now())))
 }
 
 impl Submit {
     pub(super) fn finish(mut self, accepted: bool, current_local: u64) -> Option<NativeModeWitness> {
-        let at = Instant::now();
         let seq = self.0.take()?;
         let mut s = TRACKER.lock().ok()?;
-        s.finish(seq, accepted, current_local, at);
+        s.finish(seq, accepted, current_local, ClockSample::now());
         s.last.map(|(w, _, _)| w).filter(|w| w.submit_sequence == seq)
     }
 }
@@ -145,7 +150,7 @@ impl Submit {
 impl Drop for Submit {
     fn drop(&mut self) {
         if let Some(seq) = self.0.take() && let Ok(mut s) = TRACKER.lock() {
-            s.finish(seq, false, 0, Instant::now());
+            s.finish(seq, false, 0, ClockSample::now());
         }
     }
 }
@@ -167,9 +172,9 @@ pub(super) fn retire_instance(instance: usize) {
 /// record says nothing about who requested the mode, VBlank, or physical scanout.
 pub(crate) fn native_mode_readback(local: u64, chain: u64) -> Option<NativeModeWitness> {
     if local == 0 || chain == 0 || !crate::net::is_enabled() { return None; }
-    let s = TRACKER.lock().ok()?;
+    let mut s = TRACKER.lock().ok()?;
     (local == crate::net::shared().connection_generation())
-        .then(|| s.read(local, chain, Instant::now())).flatten()
+        .then(|| s.read(local, chain, ClockSample::now())).flatten()
 }
 
 #[cfg(test)]
@@ -195,18 +200,18 @@ mod tests {
 
     #[test]
     fn driver_accepted_and_same_connection_chain_and_fresh_only() {
-        let now = Instant::now();
+        let now = ClockSample::now();
         let mut t = Tracker::default();
-        let a = t.start(Some(source(10))).unwrap();
+        let a = t.start(Some(source(10)), now).unwrap();
         assert_eq!(t.read(5, 10, now), None);
         t.finish(a, true, 5, now);
         assert_eq!(t.read(5, 10, now).unwrap().submit_sequence, a);
         assert_eq!(t.read(6, 10, now), None);
         assert_eq!(t.read(5, 11, now), None);
-        assert_eq!(t.read(5, 10, now + Duration::from_millis(1500)), None);
+        assert_eq!(t.read(5, 10, now.advanced(ACTIVE_WINDOW, ACTIVE_WINDOW)), None);
         for (target, accepted, generation) in [(Some(source(10)), false, 5),
                                                (Some(source(10)), true, 6), (None, true, 5)] {
-            let b = t.start(target).unwrap();
+            let b = t.start(target, now).unwrap();
             assert!(b > a);
             t.finish(b, accepted, generation, now);
             assert!(t.read(5, 10, now).is_none());
@@ -215,20 +220,46 @@ mod tests {
 
     #[test]
     fn overlapping_retired_and_replaced_submits_do_not_republish() {
-        let now = Instant::now();
+        let now = ClockSample::now();
         let mut t = Tracker::default();
-        let a = t.start(Some(source(10))).unwrap();
-        let b = t.start(Some(source(11))).unwrap();
+        let a = t.start(Some(source(10)), now).unwrap();
+        let b = t.start(Some(source(11)), now).unwrap();
         t.finish(b, true, 5, now);
         t.finish(a, true, 5, now);
         assert!(t.read(5, 10, now).is_none() && t.read(5, 11, now).is_none());
-        let a = t.start(Some(source(10))).unwrap();
+        let a = t.start(Some(source(10)), now).unwrap();
         t.invalidate(|s| s.chain == 10);
         t.finish(a, true, 5, now);
         assert!(t.read(5, 10, now).is_none());
-        let b = t.start(Some(source(11))).unwrap();
+        let b = t.start(Some(source(11)), now).unwrap();
         t.finish(b, true, 5, now);
         t.invalidate(|s| s.device == 7);
         assert!(t.read(5, 11, now).is_none());
+    }
+
+    #[test]
+    fn w52_timed_out_or_suspended_present_never_republishes_borrowed_mode() {
+        let now = ClockSample::now();
+        let resumed = now.advanced(Duration::from_millis(1), Duration::from_secs(4));
+        let mut tracker = Tracker::default();
+        let a = tracker.start(Some(source(10)), now).unwrap();
+        tracker.finish(a, true, 5, now);
+        assert!(tracker.read(5, 10, resumed).is_none());
+        assert!(tracker.read(5, 10, now).is_none()); // Never resurrect that witness.
+
+        let a = tracker.start(Some(source(10)), now).unwrap();
+        tracker.finish(a, true, 5, resumed);
+        assert!(tracker.read(5, 10, resumed).is_none());
+
+        let fresh = Source { device: 8, instance: 11, ..source(20) };
+        let b = tracker.start(Some(fresh), resumed).unwrap();
+        tracker.invalidate(|s| s.device == 7);
+        tracker.finish(b, true, 5, resumed);
+        assert_eq!(tracker.read(5, 20, resumed).unwrap().submit_sequence, b);
+        let expired = resumed.advanced(ACTIVE_WINDOW, ACTIVE_WINDOW);
+        assert!(tracker.read(5, 20, expired).is_none());
+        let c = tracker.start(Some(fresh), resumed).unwrap();
+        tracker.finish(c, true, 5, expired);
+        assert!(tracker.read(5, 20, expired).is_none());
     }
 }
