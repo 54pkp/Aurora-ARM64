@@ -237,6 +237,7 @@ impl LocalInventory {
 // Detail copy distinguishes incomplete evidence from a check with no match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DetailLocalInstall {
+    Pending,
     Verified,
     NotFound,
     Incomplete,
@@ -246,6 +247,7 @@ enum DetailLocalInstall {
 impl DetailLocalInstall {
     fn label(self) -> &'static str {
         match self {
+            Self::Pending => t!("Checking local installation…"),
             Self::Verified => t!("Local installation verified"),
             Self::NotFound => t!("No local installation found"),
             Self::Incomplete => t!("Local installation verification incomplete"),
@@ -269,6 +271,11 @@ impl LocalInventoryCache {
     fn snapshot(&self, app: AppId) -> Option<&LocalInventory> {
         self.key.as_ref().filter(|(a, _)| *a == app)?;
         self.result.as_ref()
+    }
+
+    fn pending(&self, app: AppId) -> bool {
+        !self.ready && self.key.as_ref().is_some_and(|(active, _)| *active == app)
+            && self.waiting.as_ref().is_some_and(|(epoch, _)| *epoch == self.epoch)
     }
 
     fn invalidate(&mut self, app: AppId) {
@@ -367,6 +374,7 @@ fn detail_failure_label(failure: WorkshopItemFailure) -> &'static str {
 #[derive(Default)]
 pub(crate) struct History {
     local_inventory: LocalInventoryCache,
+    list_geometry: Option<ListGeometryWitness>,
     owner: SteamId,
     language: &'static str,
     disconnected: bool,
@@ -950,6 +958,7 @@ impl History {
         self.list_anchor = None;
         self.restore_on_list = false;
         self.history_focus_index = None;
+        self.list_geometry = None;
         self.list_activation = ListActivation::default();
         self.pager_activation = ListActivation::default();
     }
@@ -1580,7 +1589,11 @@ impl History {
 
     fn detail_local_install(&self, app: AppId, id: u64) -> DetailLocalInstall {
         let Some(inventory) = self.local_inventory.snapshot(app) else {
-            return DetailLocalInstall::RecordsUnverified;
+            return if self.local_inventory.pending(app) {
+                DetailLocalInstall::Pending
+            } else {
+                DetailLocalInstall::RecordsUnverified
+            };
         };
         match inventory.state(id) {
             Some(true) => DetailLocalInstall::Verified,
@@ -1792,6 +1805,41 @@ struct ListRowScope {
     epoch: u64, page_epoch: u64, revision: u64, item: u64,
     subscription: Option<bool>, bounds: Rect, clip: Rect,
 }
+// Keep geometry separate from input receipts: a previously visible controller
+// row can need reveal without changing its catalog receipt, index or ID.
+#[derive(Clone, Copy)]
+struct ListGeometryWitness {
+    scope: ListRowScope,
+    frame: u64,
+    content_top: f32,
+    scale: f32,
+}
+
+impl ListGeometryWitness {
+    fn needs_reveal(self, next: Self) -> bool {
+        let (a, b) = (self.scope, next.scope);
+        if (a.owner, a.app, a.tab, a.page, a.epoch, a.page_epoch, a.revision, a.item)
+            != (b.owner, b.app, b.tab, b.page, b.epoch, b.page_epoch, b.revision, b.item)
+            || self.frame.checked_add(1) != Some(next.frame)
+            || !a.clip.contains_rect(a.bounds)
+            || !b.clip.is_positive() || !b.clip.is_finite()
+            || !b.bounds.is_positive() || !b.bounds.is_finite()
+            || b.clip.contains_rect(b.bounds)
+        {
+            return false;
+        }
+
+        let changed = |a: f32, b: f32| (a - b).abs() > 0.5;
+        self.scale != next.scale
+            || changed(a.bounds.width(), b.bounds.width())
+            || changed(a.bounds.height(), b.bounds.height())
+            || changed(a.clip.height(), b.clip.height())
+            // Exclude the page's scroll translation, but include reflow of
+            // preceding rows, a new status banner, and responsive wrapping.
+            || changed(a.bounds.top() - self.content_top, b.bounds.top() - next.content_top)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ListObservation {
     scope: ListRowScope,
@@ -1857,6 +1905,26 @@ fn reveal_list_bounds(bp:&mut BigPicture, f:&Frame, top:f32, bounds:Rect, clip:R
     let offset=(clip.top()-f.view.top()).max(0.0);
     bp.scroller("page").reveal(bounds.top()-top-offset,bounds.bottom()-top-offset,clip.height(),12.0*f.s);
 }
+fn recover_reflowed_list_row(
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id, layout: ListGeometryWitness,
+) {
+    if bp.focus.current != Some(id) || bp.focus.by_pointer || bp.focus.moved
+        || !bp.workshop.list_geometry.is_some_and(|previous| previous.needs_reveal(layout))
+        || ui.input(|input| input.smooth_scroll_delta.y != 0.0
+            || input.pointer.primary_down() || input.pointer.primary_released()
+            || input.events.iter().any(|e| matches!(e, egui::Event::Touch { .. })))
+    {
+        return;
+    }
+    // Just reveal the same row. No old A, pager proof, or pointer contact
+    // can open another target while this layout is being reconciled.
+    recover_list_focus(bp, id);
+    bp.workshop.list_activation.begin(layout.frame, false);
+    bp.workshop.pager_activation.begin(layout.frame, false);
+    reveal_list_bounds(bp, f, layout.content_top, layout.scope.bounds, layout.scope.clip);
+    ui.ctx().request_repaint();
+}
+
 fn history_page_for_index(index:usize)->u32 {
     1+(index as u64/CATALOG_PAGE_SIZE).min(u64::from(u32::MAX-1)) as u32
 }
@@ -3073,6 +3141,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             bp.workshop.list_activation.begin(ui.ctx().cumulative_frame_nr(),list_active);
             let clip=f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
             let mut focused_anchor=None;
+            let mut focused_geometry = None;
             if failed {
                 caption(ui, f, &mut y, &format!("{} · {}", t!("Last Workshop check failed."), t!("Refresh")));
             } else if loading {
@@ -3118,9 +3187,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     let scope=ListRowScope{owner,app,tab,page:page_num,epoch:f.app.state.launch_epoch,
                         page_epoch:bp.page_focus_epoch,revision,item:entry.id,
                         subscription:bp.workshop.is_subscribed_in_view(app,entry.id),bounds,clip};
+                    let geometry = ListGeometryWitness {
+                        scope, frame: ui.ctx().cumulative_frame_nr(), content_top: top, scale: s,
+                    };
+                    if list_active {
+                        recover_reflowed_list_row(bp, ui, f, row_id, geometry);
+                    }
                     let controller=bp.recording_fresh_a&&bp.focus.controller_press_on(row_id)&&!bp.focus.moved;
                     let hit=workshop_item_row(bp,ui,f,row_id,bounds,&label,&hint,layout);
                     if hit.focused {
+                        if list_active && !bp.focus.by_pointer {
+                            focused_geometry = Some(geometry);
+                        }
                         focused_anchor=Some(CatalogFocus{tab,page:page_num,revision,index,
                             anchor:ListAnchor{owner,app,item:entry.id,neighbor:adjacent_neighbor(&ids,entry.id)}});
                     }
@@ -3193,6 +3271,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 }
             }
             if !loading || focused_anchor.is_some() {bp.workshop.catalog_focus=focused_anchor;}
+            if ui.ctx().current_pass_index() == 0 {
+                bp.workshop.list_geometry = focused_geometry
+                    .filter(|_| bp.page() == Page::Workshop(owner, app, None));
+            }
             y - top + 24.0 * s
         }
         WorkshopTab::History => {
@@ -3261,6 +3343,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             let mut first_item=!reveal_focus;
             let mut activated=None;
             bp.workshop.history_focus_index=None;
+            let mut focused_geometry = None;
             for (index,&id) in ids.iter().enumerate().skip((page - 1) as usize * CATALOG_PAGE_SIZE as usize).take(CATALOG_PAGE_SIZE as usize) {
                 let (label, hint) = if let Some(item) = bp.workshop.detail(app, id) {
                     (format_item_label(id, &item.title), item.summary())
@@ -3277,10 +3360,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 let scope=ListRowScope{owner,app,tab:WorkshopTab::History,page,epoch:f.app.state.launch_epoch,
                     page_epoch:bp.page_focus_epoch,revision:0,item:id,
                     subscription:bp.workshop.is_subscribed_in_view(app,id),bounds,clip};
+                let geometry = ListGeometryWitness {
+                    scope, frame: ui.ctx().cumulative_frame_nr(), content_top: top, scale: s,
+                };
+                if list_active {
+                    recover_reflowed_list_row(bp, ui, f, item_key, geometry);
+                }
                 let controller=bp.recording_fresh_a&&bp.focus.controller_press_on(item_key)&&!bp.focus.moved;
                 let hit=workshop_item_row(bp,ui,f,item_key,bounds,&label,hint,layout);
                 let anchor=ListAnchor{owner,app,item:id,neighbor:adjacent_neighbor(&ids,id)};
                 if hit.focused {
+                    if list_active && !bp.focus.by_pointer {
+                        focused_geometry = Some(geometry);
+                    }
                     bp.workshop.list_anchor=Some(anchor);
                     bp.workshop.history_focus_index=Some(index);
                     if reveal_focus {reveal_list_bounds(bp,f,top,bounds,clip);}
@@ -3293,6 +3385,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     }
                 }
                 y+=bounds.height()+(10.0*s).max(6.0);
+            }
+            if ui.ctx().current_pass_index() == 0 {
+                bp.workshop.list_geometry = focused_geometry;
             }
             let activated=activated.filter(|anchor|!ui.ctx().will_discard()&&bp.page()==Page::Workshop(owner,app,None)
                 && ids.contains(&anchor.item)&&!bp.workshop.blocked.contains_key(&(app,anchor.item)));
@@ -4843,6 +4938,41 @@ mod tests {
     }
 
     #[test]
+    fn w52_workshop_scale_reveal_requires_the_previously_visible_exact_row() {
+        let clip = Rect::from_min_size(pos2(10.0, 20.0), vec2(420.0, 260.0));
+        let bounds = Rect::from_min_size(pos2(20.0, 160.0), vec2(400.0, 60.0));
+        for tab in [WorkshopTab::Browse, WorkshopTab::Subscribed, WorkshopTab::History] {
+            let scope = ListRowScope { owner: 41, app: 11, tab, page: 2, epoch: 7, page_epoch: 4,
+                revision: 5, item: 17, subscription: Some(true), bounds, clip };
+            let old = ListGeometryWitness { scope, frame: 11, content_top: -120.0, scale: 1.0 };
+            let narrow = Rect::from_min_size(pos2(10.0, 20.0), vec2(300.0, 210.0));
+            let reflow = ListGeometryWitness {
+                scope: ListRowScope {
+                    bounds: Rect::from_min_size(pos2(20.0, 216.0), vec2(280.0, 92.0)),
+                    clip: narrow, ..scope
+                },
+                frame: 12, scale: 1.5, ..old
+            };
+            assert!(old.needs_reveal(reflow));
+            let scroll_only = ListGeometryWitness {
+                scope: ListRowScope { bounds: bounds.translate(vec2(0.0, -220.0)), ..scope },
+                content_top: old.content_top - 220.0, frame: 12, ..old
+            };
+            assert!(!old.needs_reveal(scroll_only));
+            assert!(!old.needs_reveal(ListGeometryWitness { frame: 13, ..reflow }));
+            assert!(!old.needs_reveal(ListGeometryWitness {
+                scope: ListRowScope { item: 18, ..reflow.scope }, ..reflow
+            }));
+            assert!(!old.needs_reveal(ListGeometryWitness {
+                scope: ListRowScope { app: 12, ..reflow.scope }, ..reflow
+            }));
+            assert!(!old.needs_reveal(ListGeometryWitness {
+                scope: ListRowScope { page_epoch: 9, ..reflow.scope }, ..reflow
+            }));
+        }
+    }
+
+    #[test]
     fn w52_workshop_pager_rejects_old_contact_after_page_or_receipt_change() {
         let bounds=Rect::from_min_size(pos2(10.0,20.0),vec2(120.0,72.0));
         let clip=Rect::from_min_size(pos2(0.0,0.0),vec2(800.0,600.0));
@@ -5177,6 +5307,27 @@ mod tests {
 
         h.local_inventory.invalidate(11);
         assert_eq!(h.detail_local_install(11, 7), DetailLocalInstall::RecordsUnverified);
+        assert_eq!(h.is_subscribed_in_view(11, 7), Some(true));
+    }
+
+    #[test]
+    fn w52_workshop_local_probe_pending_is_limited_to_the_exact_app_and_epoch() {
+        let mut h = History::default();
+        h.bind(41);
+        h.fixture_item(&detail());
+        h.local_inventory.key = Some((11, PathBuf::from("fixture-library")));
+        let (_tx, rx) = mpsc::channel();
+        h.local_inventory.waiting = Some((h.local_inventory.epoch, rx));
+        assert_eq!(h.detail_local_install(11, 7), DetailLocalInstall::Pending);
+        assert_eq!(h.detail_local_install(12, 7), DetailLocalInstall::RecordsUnverified);
+        assert_eq!(h.is_subscribed_in_view(11, 7), Some(true));
+
+        h.local_inventory.invalidate(11);
+        assert_eq!(h.detail_local_install(11, 7), DetailLocalInstall::RecordsUnverified);
+        h.local_inventory.waiting = None;
+        h.local_inventory.ready = true;
+        h.local_inventory.result = Some(LocalInventory::default());
+        assert_eq!(h.detail_local_install(11, 7), DetailLocalInstall::NotFound);
         assert_eq!(h.is_subscribed_in_view(11, 7), Some(true));
     }
 
