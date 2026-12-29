@@ -428,8 +428,9 @@ struct LevelStepFrame {
 
 // D-pad stepping is routed using the previous draw's logical focus ID.
 // Refresh that ID for traversal, but never apply its step to a replacement
-// endpoint or newly displaced rail in this paint. Keep the check stable
-// across multiple passes of the same egui frame.
+// endpoint or newly displaced rail in this paint. A missing intervening
+// draw explicitly retires the previous paint; it is not a first observation.
+// Keep the check stable across multiple passes of the same egui frame.
 fn observe_level_step(ui: &Ui, id: Id, frame: u64, painted: Option<LevelStepTarget>) -> bool {
     let key = ui.id().with("qam-quick-level-step").with(id);
     ui.ctx().data_mut(|data| {
@@ -437,7 +438,11 @@ fn observe_level_step(ui: &Ui, id: Id, frame: u64, painted: Option<LevelStepTarg
             if old.frame == frame {
                 old.prior
             } else {
-                (old.frame.checked_add(1) == Some(frame)).then_some(old.painted)
+                Some(if old.frame.checked_add(1) == Some(frame) {
+                    old.painted
+                } else {
+                    None
+                })
             }
         });
         data.insert_temp(key, LevelStepFrame { frame, painted, prior });
@@ -2065,6 +2070,74 @@ mod tests {
         assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, None);
         assert_eq!(h.focus.current, Some(volume));
         assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, Some(QuickSettingsSectionIntent::SetVolume(57)));
+    }
+
+    #[test]
+    fn w51_qam_step_after_missing_paint_requires_a_new_visible_target() {
+        // The input router can still hold the last logical Volume ID while
+        // the drawer is not drawn. The exact production renderer must reject
+        // that old step even if the new observation has the same display name.
+        for scale in [1.42_f32, 1.42 * 1.25, 1.42 * 1.50, 1.42 * 1.30] {
+            for replace_endpoint in [false, true] {
+                let ctx = egui::Context::default();
+                let h = RevealHarness::new(true, 280.0, 420.0);
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+                let pane = Rect::from_min_size(
+                    egui::pos2(300.0, 100.0), vec2(420.0, 280.0 * scale),
+                );
+                let volume = row_id("volume");
+                let mut focus = Focus::default();
+                let mut frame = |render: bool, endpoint: Option<u64>, step: i32| {
+                    let mut intent = None;
+                    let mut proof = None;
+                    ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        if !render { return; }
+                        focus.current = Some(volume);
+                        focus.begin(ui, None, true);
+                        let scope = QuickSettingsDragScope {
+                            account: 1, login: 2, launch_epoch: 3, game: Some(4),
+                            launch_revision: 5, drawer: 6, visit: 1, page_visit: 7,
+                            configure: Some(8), viewport: ctx.viewport_id(),
+                            pixels_per_point: ctx.pixels_per_point().to_bits(), bounds: pane,
+                        };
+                        (_, intent) = draw_scoped_quick_settings_sections(
+                            ui, &mut focus, Some(volume), step, pane, pane, pane.top(),
+                            scale, true, false, Place::Page, &h.model, h.availability,
+                            QuickSettingsDragTargets {
+                                scope: Some(scope), volume: endpoint, ..Default::default()
+                            },
+                        );
+                        assert!(focus.exists(volume));
+                        proof = painted_level(&ctx, "volume").map(|p| p.endpoint);
+                    }).textures_delta.clear();
+                    (intent, proof)
+                };
+                let name = "Same synthetic USB-C output name";
+                let old = observe_qam_endpoint(&ctx, "output", Some(&(1_u64, name)));
+                assert!(old.is_some());
+                assert_eq!(frame(true, old, 0), (None, old));
+                assert_eq!(frame(true, old, 1),
+                    (Some(QuickSettingsSectionIntent::SetVolume(57)), old));
+
+                // The whole QAM renderer misses a frame; there is no new slider
+                // paint, even though the supplied logical step item survives.
+                assert_eq!(frame(false, old, 0), (None, None));
+                let current = if replace_endpoint {
+                    assert_eq!(observe_qam_endpoint::<(u64, &str)>(&ctx, "output", None), None);
+                    let new = observe_qam_endpoint(&ctx, "output", Some(&(2_u64, name)));
+                    assert_ne!(new, old);
+                    new
+                } else {
+                    old
+                };
+                assert!(current.is_some());
+                assert_eq!(frame(true, current, 1), (None, current),
+                    "returning paint cannot spend a step routed from the retired row");
+                assert_eq!(frame(true, current, 1),
+                    (Some(QuickSettingsSectionIntent::SetVolume(57)), current),
+                    "the freshly observed visible endpoint remains adjustable");
+            }
+        }
     }
 
     #[test]
