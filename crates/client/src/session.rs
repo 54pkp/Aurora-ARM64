@@ -4230,19 +4230,39 @@ fn error_chain_has_transient_io(err: &(dyn std::error::Error + 'static)) -> bool
 }
 
 fn is_transient_boot_net_error(e: &net::Error) -> bool {
+    use net::ErrorClass;
+    use std::io::ErrorKind;
+
+    // A connect error alone is not a transient failure. In particular, an
+    // opaque TLS error or generic clock/certificate text does not justify
+    // advancing a round. Prefer the existing typed transport/rejection split.
+    let terminal_cause = |mut error: &(dyn std::error::Error + 'static)| {
+        loop {
+            if is_transient_boot_tls_clock_message(&error.to_string())
+                || error.downcast_ref::<std::io::Error>().is_some_and(|io| matches!(
+                    io.kind(), ErrorKind::InvalidData | ErrorKind::InvalidInput
+                        | ErrorKind::PermissionDenied | ErrorKind::Unsupported,
+                ))
+            {
+                return true;
+            }
+            let Some(source) = error.source() else { return false };
+            error = source;
+        }
+    };
+
     match e {
         net::Error::NoServers | net::Error::Timeout | net::Error::Disconnected => true,
-        net::Error::Io(io_err) => is_transient_boot_io_error(io_err),
+        net::Error::Io(io_err) => !terminal_cause(io_err) && is_transient_boot_io_error(io_err),
         net::Error::Http(http_err) => {
-            http_err.is_connect()
-                || http_err.is_timeout()
-                || error_chain_has_transient_io(http_err)
-                || is_transient_boot_tls_clock_message(&http_err.to_string())
+            http_err.status().is_none()
+                && !terminal_cause(http_err)
+                && (http_err.is_timeout() || error_chain_has_transient_io(http_err))
         }
         net::Error::WebSocket(ws_err) => {
-            error_chain_has_transient_io(ws_err)
-                || is_transient_dns_or_network_message(&ws_err.to_string())
-                || is_transient_boot_tls_clock_message(&ws_err.to_string())
+            matches!(e.classify(), ErrorClass::Timeout | ErrorClass::TransportDrop)
+                && !terminal_cause(ws_err)
+                && error_chain_has_transient_io(ws_err)
         }
         net::Error::Decode(_) | net::Error::Truncated | net::Error::EResult(_, _) => false,
     }
@@ -4394,10 +4414,24 @@ where
     Fut: std::future::Future<Output = Result<T, Error>>,
 {
     loop {
-        match cmds.login_wait(next, connect()).await? {
+        let deadline = retry.deadline;
+        // Keep the same absolute budget for discovery, dials and backoff.
+        // login_wait still checks commands before polling a dial or timer.
+        let step = async {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(net::Error::Timeout.into());
+            }
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => Err(net::Error::Timeout.into()),
+                result = connect() => result,
+            }
+        };
+        match cmds.login_wait(next, step).await? {
             Ok(conn) => return Ok(conn),
             Err(err) => {
-                let Some(delay) = retry.next_delay(&err, tokio::time::Instant::now()) else {
+                let now = tokio::time::Instant::now();
+                let Some(delay) = retry.next_delay(&err, now) else {
                     return Err(err);
                 };
                 tracing::info!(
@@ -4407,7 +4441,7 @@ where
                 );
                 let wait_step = async {
                     tokio::select! {
-                        _ = tokio::time::sleep(delay) => false,
+                        _ = tokio::time::sleep_until(now + delay) => false,
                         res = clock_rx.changed() => res.is_ok(),
                     }
                 };
@@ -4518,13 +4552,19 @@ mod initial_connect_retry_tests {
         assert_eq!(slow.next_delay(&dns, start + Duration::from_secs(23)), Some(Duration::from_millis(1500)));
         assert_eq!(slow.next_delay(&dns, start + Duration::from_millis(24_500)), None);
 
-        // Cold-boot unsynced clock TLS certificate verify error is retried within budget.
-        let tls_clock_err = Error::Net(net::Error::Io(std::io::Error::other(
-            "TLS error: native-tls error: error:0A000086:SSL routines:tls_post_process_server_certificate:certificate verify failed",
-        )));
-        assert!(is_transient_boot_connect_error(&tls_clock_err));
+        // Certificate/name/protocol failures cannot be converted to a retry
+        // just because a wrapper contains a clock or transient network phrase.
         let mut tls_retry = InitialConnectRetry::new(start);
-        assert_eq!(tls_retry.next_delay(&tls_clock_err, start), Some(Duration::from_millis(1500)));
+        for (kind, detail) in [
+            (ErrorKind::Other, "TLS error: certificate verify failed: certificate is not yet valid"),
+            (ErrorKind::InvalidData, "hostname mismatch: temporary failure in name resolution"),
+            (ErrorKind::InvalidData, "malformed upgrade: no route to host"),
+        ] {
+            let rejection = Error::Net(net::Error::Io(std::io::Error::new(kind, detail)));
+            assert!(!is_transient_boot_connect_error(&rejection));
+            assert_eq!(tls_retry.next_delay(&rejection, start), None);
+        }
+        assert_eq!(tls_retry.attempt, 0);
 
         // Non-transient error does not retry or consume attempts.
         let mut auth_check = InitialConnectRetry::new(start);
@@ -4589,6 +4629,95 @@ mod initial_connect_retry_tests {
             assert!(err.to_string().contains("No address associated with hostname"));
             assert!(next.is_none());
         });
+    }
+
+    #[tokio::test]
+    async fn boot_transport_timeout_reaches_the_next_bounded_candidate_round() {
+        let (_tx, mut cmds) = test_commands();
+        let mut next = None;
+        const DELAYS: &[Duration] = &[Duration::from_millis(5)];
+        let mut retry = InitialConnectRetry::with_schedule(
+            tokio::time::Instant::now(), Duration::from_secs(2), DELAYS, 3,
+        );
+        let exhausted = ["a", "b", "c", "d"].map(String::from);
+        let tail = ["e", "f"].map(String::from);
+        let attempted = std::cell::RefCell::new(Vec::new());
+        let mut rounds = 0;
+        let winner = connect_with_boot_retry(&mut cmds, &mut next, &mut retry, || {
+            let candidates = if rounds == 0 { exhausted.as_slice() } else { tail.as_slice() };
+            let attempted = &attempted;
+            rounds += 1;
+            async move {
+                first_cm(candidates, Duration::ZERO, |candidate| {
+                    attempted.borrow_mut().push(candidate.to_owned());
+                    std::future::ready(if candidate == "e" { Ok(()) } else { Err(net::Error::Timeout) })
+                }).await.map_err(Error::from)
+            }
+        }).await;
+        assert!(winner.is_ok());
+        assert_eq!(rounds, 2);
+        assert_eq!(attempted.into_inner(), ["a", "b", "c", "d", "e"].map(String::from));
+        assert!(next.is_none());
+    }
+
+    #[tokio::test]
+    async fn boot_budget_cancels_an_inflight_transport() {
+        use std::cell::Cell;
+        struct Dropped<'a>(&'a Cell<usize>);
+        impl Drop for Dropped<'_> {
+            fn drop(&mut self) { self.0.set(self.0.get() + 1); }
+        }
+
+        let (_tx, mut cmds) = test_commands();
+        let mut next = None;
+        const DELAYS: &[Duration] = &[Duration::from_millis(5)];
+        let mut retry = InitialConnectRetry::with_schedule(
+            tokio::time::Instant::now(), Duration::from_millis(100), DELAYS, 3,
+        );
+        let mut attempts = 0;
+        let dropped = Cell::new(0);
+        let result = tokio::time::timeout(Duration::from_secs(2),
+            connect_with_boot_retry(&mut cmds, &mut next, &mut retry, || {
+                attempts += 1;
+                let guard = Dropped(&dropped);
+                async move {
+                    let _guard = guard;
+                    std::future::pending::<Result<(), Error>>().await
+                }
+            }),
+        ).await.expect("boot deadline must drop the pending transport");
+        assert!(matches!(result, Err(Error::Net(net::Error::Timeout))));
+        assert_eq!(attempts, 1);
+        assert_eq!(dropped.get(), 1);
+        assert_eq!(retry.attempt, 0);
+        assert!(next.is_none());
+    }
+
+    #[tokio::test]
+    async fn expired_boot_budget_does_not_start_transport_or_replace_queued_cancel() {
+        for cancel in [false, true] {
+            let (tx, mut cmds) = test_commands();
+            let mut next = None;
+            if cancel {
+                assert!(tx.send(Queued::new(Command::CancelLogin, &cmds.cloud)).is_ok());
+            }
+            let mut retry = InitialConnectRetry::with_schedule(
+                tokio::time::Instant::now(), Duration::ZERO, &[], 3,
+            );
+            let result = connect_with_boot_retry(
+                &mut cmds, &mut next, &mut retry,
+                || -> std::future::Ready<Result<(), Error>> {
+                    panic!("expired or canceled budget must not invoke the dial")
+                },
+            ).await;
+            if cancel {
+                assert!(result.is_err());
+                assert!(matches!(next, Some(Command::CancelLogin)));
+            } else {
+                assert!(matches!(result, Err(Error::Net(net::Error::Timeout))));
+                assert!(next.is_none());
+            }
+        }
     }
 
     #[test]
@@ -8305,16 +8434,14 @@ mod reconnect_backoff_tests {
                             tokio::time::sleep(Duration::from_millis(20)).await;
                             assert!(notify_clock_stepped_on(&tx2, 5_155_145));
                         });
-                        std::future::ready(Err(Error::Net(net::Error::Io(std::io::Error::other(
-                            "TLS error: certificate verify failed: certificate is not yet valid",
-                        )))))
+                        std::future::ready(Err(Error::Net(net::Error::Timeout)))
                     } else {
                         std::future::ready(Ok("reconnected-after-clock-step"))
                     }
                 }),
             )
             .await
-            .expect("clock step must cancel the 30s TLS backoff sleep immediately")
+            .expect("clock step must cancel the 30s transport backoff sleep immediately")
             .expect("second attempt after clock step should succeed");
             assert_eq!(result, "reconnected-after-clock-step");
             assert_eq!(attempts, 2);
