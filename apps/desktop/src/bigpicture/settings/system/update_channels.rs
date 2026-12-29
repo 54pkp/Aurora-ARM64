@@ -9,7 +9,7 @@ use hardware_info::UpdateChannel as Channel;
 mod managed;
 mod providers;
 use managed::{Lookup, Readbacks};
-use providers::NativePort;
+use providers::{InstalledOs, NativePort};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const CACHE_MAX_AGE: Duration = Duration::from_secs(300);
@@ -576,6 +576,41 @@ fn channel_row(
     choice(target.key(), target.label(), note, value, locked, locked, step)
 }
 
+fn os_channel_row(
+    state: &Shared, epoch: u64, managed: Option<ManagedStatus>, lookup: Lookup,
+    installed: Option<&InstalledOs>, now: Instant,
+) -> Row {
+    if managed.as_ref().filter(|status| status.belongs_to(Target::Os))
+        .and_then(|status| status.current(now)).is_none()
+        && let Some(image) = installed.and_then(|os| os.image.as_ref())
+    {
+        let reason = steam_system_text(
+            "From the booted image; update choices are not verified",
+            "Image en cours ; choix de mise à jour non vérifiés",
+            "Imagen en uso; opciones de actualización sin verificar",
+            "Из загруженного образа; параметры обновления не подтверждены",
+            "来自当前启动镜像；更新选项尚未验证",
+        );
+        return choice(OS_ROW, Target::Os.label(), reason, image.tag.clone(), true, true,
+            step_act(|_, _, _, _| {}));
+    }
+    channel_row(state, Target::Os, epoch, managed, lookup, now)
+}
+
+fn installed_os_version_label() -> &'static str {
+    steam_system_text(
+        "Installed OS version", "Version du système installé", "Versión del sistema instalado",
+        "Установленная версия ОС", "已安装操作系统版本",
+    )
+}
+
+fn booted_os_image_label() -> &'static str {
+    steam_system_text(
+        "Booted OS image", "Image système en cours", "Imagen del sistema en uso",
+        "Загруженный образ ОС", "当前启动的系统镜像",
+    )
+}
+
 fn steam_client_channel_row() -> Row {
     // Neither the signed Aurora release feed nor the Armada system reader
     // can speak for Steam. Keep a separate inactive choice row with a reason,
@@ -705,6 +740,7 @@ pub(super) struct UpdateRows {
 }
 
 struct RowProjection {
+    installed_os: Option<InstalledOs>,
     os: Option<ManagedStatus>,
     client: Option<ManagedStatus>,
     os_epoch: u64,
@@ -736,7 +772,7 @@ pub(super) fn rows(ctx: &egui::Context) -> UpdateRows {
         state.cached_badge_deadline(now, current_wake_epoch())
     });
     let now = Instant::now();
-    let (os, client, os_epoch, client_epoch, os_lookup, client_lookup,
+    let (installed_os, os, client, os_epoch, client_epoch, os_lookup, client_lookup,
         retry_os, retry_client, managed_wake, cache, running, seen_request, preview, resolution) = {
         let mut value = lock(&state);
         let frame = ctx.cumulative_frame_nr();
@@ -748,6 +784,7 @@ pub(super) fn rows(ctx: &egui::Context) -> UpdateRows {
         value.last_frame = Some(frame);
         if focused { value.refresh_managed(now); }
         (
+            value.native.installed_os(now).cloned(),
             value.status(Target::Os).cloned(),
             value.status(Target::Client).cloned(),
             value.catalog_epoch(Target::Os),
@@ -788,7 +825,7 @@ pub(super) fn rows(ctx: &egui::Context) -> UpdateRows {
         }
     }
     project_rows(&state, now, RowProjection {
-        os, client, os_epoch, client_epoch, os_lookup, client_lookup, retry_os, retry_client,
+        installed_os, os, client, os_epoch, client_epoch, os_lookup, client_lookup, retry_os, retry_client,
         cache, running, seen_request, preview, resolution,
     })
 }
@@ -882,17 +919,25 @@ fn os_update_rows(state: &Shared, now: Instant, status: Option<&ManagedStatus>,
 
 fn project_rows(state: &Shared, now: Instant, projection: RowProjection) -> UpdateRows {
     let RowProjection {
-        os, client, os_epoch, client_epoch, os_lookup, client_lookup, retry_os, retry_client,
+        installed_os, os, client, os_epoch, client_epoch, os_lookup, client_lookup, retry_os, retry_client,
         cache, running, seen_request, preview, resolution,
     } = projection;
     let mut out = UpdateRows {
         updates: os_update_rows(state, now, os.as_ref(), os_epoch, os_lookup, retry_os),
         beta: vec![
-            channel_row(state, Target::Os, os_epoch, os.clone(), os_lookup, now),
+            os_channel_row(state, os_epoch, os.clone(), os_lookup, installed_os.as_ref(), now),
             steam_client_channel_row(),
         ],
         maintenance: vec![channel_row(state, Target::Client, client_epoch, client.clone(), client_lookup, now)],
     };
+    if let Some(installed) = installed_os {
+        // Do not label an installed version as an available update or attach
+        // a preview/action to these observational fields.
+        out.maintenance.push(info(installed_os_version_label(), installed.version));
+        if let Some(image) = installed.image {
+            out.maintenance.push(info(booted_os_image_label(), image.reference));
+        }
+    }
     // Aurora's own read/update controls belong only to its separate
     // maintenance group. The OS control is already in the primary row above.
     if retry_client {
@@ -980,7 +1025,7 @@ fn project_rows(state: &Shared, now: Instant, projection: RowProjection) -> Upda
 #[cfg(test)]
 pub(super) fn unavailable_fixture_rows() -> UpdateRows {
     project_rows(&Shared::default(), Instant::now(), RowProjection {
-        os: None, client: None, os_epoch: 1, client_epoch: 2,
+        installed_os: None, os: None, client: None, os_epoch: 1, client_epoch: 2,
         os_lookup: Lookup::NoOsAdapter, client_lookup: Lookup::ManualArchive,
         retry_os: true, retry_client: true, cache: t!("Unknown").into(),
         running: None, seen_request: 0, preview: None, resolution: None,
@@ -1043,6 +1088,7 @@ mod tests {
         ] {
             let reviewed = if target == Target::Os { os.clone() } else { client.clone() };
             let groups = project_rows(&state, now, RowProjection {
+                installed_os: None,
                 os: Some(os.clone()), client: Some(client.clone()), os_epoch: 7, client_epoch: 9,
                 os_lookup: Lookup::Ready, client_lookup: Lookup::Ready,
                 retry_os: true, retry_client: true, cache: t!("Unknown").into(),
@@ -1146,7 +1192,7 @@ mod tests {
         assert!(matches!(ready, Row::Choice { step, .. } if step.menu.is_some()));
 
         let groups = project_rows(&shared, now, RowProjection {
-            os: None, client: Some(client), os_epoch: 0, client_epoch: 8,
+            installed_os: None, os: None, client: Some(client), os_epoch: 0, client_epoch: 8,
             os_lookup: Lookup::WaitingForReader, client_lookup: Lookup::Checking,
             retry_os: false, retry_client: false, cache: t!("Unknown").into(),
             running: None, seen_request: 0, preview: None, resolution: None,
@@ -1156,6 +1202,35 @@ mod tests {
             if value == lookup_note(Lookup::WaitingForReader)));
         assert!(!groups.maintenance.iter().any(|row|
             matches!(row, Row::Button { key, .. } if key == "sys-client-review-release")));
+    }
+
+    #[test]
+    fn installed_os_projects_read_only_when_the_signed_feed_is_missing() {
+        let now = Instant::now();
+        let state = Shared::default();
+        let observed = InstalledOs {
+            version: "44 · 20261211.61f7c3c".into(),
+            image: Some(providers::InstalledImage {
+                tag: "testing".into(), reference: "ghcr.io/armada-os/armada:testing".into(),
+            }),
+        };
+        let groups = project_rows(&state, now, RowProjection {
+            installed_os: Some(observed.clone()),
+            os: None, client: None, os_epoch: 0, client_epoch: 0,
+            os_lookup: Lookup::NoOsAdapter, client_lookup: Lookup::ManualArchive,
+            retry_os: true, retry_client: true, cache: t!("Unknown").into(),
+            running: None, seen_request: 0, preview: None, resolution: None,
+        });
+        assert!(matches!(&groups.beta[0], Row::Choice { key, value, at_start: true, at_end: true, step, .. } if key == OS_ROW && value == "testing" && step.menu.is_none()));
+        assert!(matches!(&groups.beta[1], Row::Choice { key, step, .. }
+            if key == "sys-steam-update-channel" && step.menu.is_none()));
+        assert!(groups.maintenance.iter().any(|row| matches!(row, Row::Info { label, value }
+            if label == installed_os_version_label() && value == &observed.version)));
+        assert!(groups.maintenance.iter().any(|row| matches!(row, Row::Info { label, value }
+            if label == booted_os_image_label() && value == "ghcr.io/armada-os/armada:testing")));
+        assert!(!groups.updates.iter().any(|row| matches!(row, Row::Button { key, .. } if key == OS_REVIEW_ROW)));
+        assert!(matches!(&groups.updates[1], Row::Info { value, .. } if value == lookup_note(Lookup::NoOsAdapter)));
+        assert!(state.lock().unwrap().preview.is_none());
     }
 
     #[test]

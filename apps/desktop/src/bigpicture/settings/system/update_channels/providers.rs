@@ -6,6 +6,139 @@ use std::time::{Duration, Instant};
 
 const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const UNAVAILABLE_INTERVAL: Duration = Duration::from_secs(5);
+const INSTALLED_OS_MAX_AGE: Duration = Duration::from_secs(20);
+
+/// Facts observed from the running system, never a managed update receipt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct InstalledOs {
+    pub(super) version: String,
+    pub(super) image: Option<InstalledImage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct InstalledImage {
+    pub(super) tag: String,
+    pub(super) reference: String,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+mod installed {
+    use super::InstalledImage;
+
+    pub(super) fn version(release: &str) -> Option<String> {
+        fn field<'a>(release: &'a str, key: &str) -> Option<&'a str> {
+            let mut matches = release.lines().filter_map(|line| {
+                let (k, v) = line.split_once('=')?;
+                (k == key).then_some(v)
+            });
+            let value = matches.next()?;
+            if matches.next().is_some() { return None; }
+            let value = if let Some(quoted) = value.strip_prefix('"') {
+                quoted.strip_suffix('"')?
+            } else { value };
+            super::super::valid_version(value).then_some(value)
+        }
+        match (field(release, "VERSION_ID"), field(release, "IMAGE_VERSION")) {
+            (Some(release), Some(image)) if release != image => Some(format!("{release} · {image}")),
+            (Some(value), _) | (_, Some(value)) => Some(value.to_owned()),
+            (None, None) => None,
+        }
+    }
+
+    fn token(value: &str, limit: usize) -> bool {
+        value.len() <= limit && value.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    }
+
+    fn serial(value: &str) -> bool {
+        value.parse::<u32>().is_ok_and(|n| n.to_string() == value)
+    }
+
+    fn checksum(value: &str) -> bool {
+        value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+
+    pub(super) fn deployment_name(value: &str) -> bool {
+        value.split_once('.').is_some_and(|(commit, number)| checksum(commit) && serial(number))
+    }
+
+    pub(super) fn boot_arg(cmdline: &str) -> Option<(&str, &str)> {
+        let mut args = cmdline.split_whitespace().filter_map(|a| a.strip_prefix("ostree="));
+        let path = args.next()?;
+        if args.next().is_some() { return None; }
+        let mut parts = path.strip_prefix("/ostree/")?.split('/');
+        if !matches!(parts.next()?, "boot.0" | "boot.1") { return None; }
+        let stateroot = parts.next()?;
+        let boot_checksum = parts.next()?;
+        let index = parts.next()?;
+        (parts.next().is_none() && token(stateroot, 64) && checksum(boot_checksum) && serial(index))
+            .then_some((path, stateroot))
+    }
+
+    pub(super) fn image(origin: &str) -> Option<InstalledImage> {
+        let mut in_origin = false;
+        let mut reference = None;
+        for line in origin.lines().map(str::trim) {
+            if line.starts_with('[') {
+                in_origin = line == "[origin]";
+            } else if in_origin
+                && let Some((key, value)) = line.split_once('=')
+                && key.trim() == "container-image-reference"
+            {
+                if reference.replace(value.trim()).is_some() {
+                    return None; // ambiguous local origin
+                }
+            }
+        }
+        let value = reference?;
+        let value = [
+            "ostree-image-signed:docker://",
+            "ostree-unverified-image:docker://",
+            "ostree-unverified-registry:",
+            "docker://",
+        ].iter().find_map(|prefix| value.strip_prefix(*prefix)).unwrap_or(value);
+        let provenance = value.strip_prefix("ghcr.io/armada-os/armada:")?;
+        let tag = if let Some((tag, digest)) = provenance.split_once("@sha256:") {
+            if !checksum(digest) { return None; }
+            tag
+        } else { provenance };
+        token(tag, 64).then(|| InstalledImage { tag: tag.to_owned(), reference: value.to_owned() })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn booted_os_version_is_not_an_update_candidate_or_guessed_channel() {
+            assert_eq!(version("VERSION_ID=44\nIMAGE_VERSION=\"20261211.61f7c3c\"\n"),
+                Some("44 · 20261211.61f7c3c".to_owned()));
+            assert_eq!(version("VERSION_ID=\"44\"\n"), Some("44".to_owned()));
+            assert_eq!(version("VERSION_ID=43\nVERSION_ID=44\nIMAGE_VERSION=$FAKE\n"), None);
+            let origin = "[origin]\ncontainer-image-reference=ostree-unverified-registry:ghcr.io/armada-os/armada:testing\n";
+            let observed = image(origin).unwrap();
+            assert_eq!(observed.tag, "testing");
+            assert_eq!(observed.reference, "ghcr.io/armada-os/armada:testing");
+            assert!(image(&origin.replace("armada-os/armada", "armada-os/other")).is_none());
+            assert!(image(&origin.replace("[origin]", "[next]")).is_none());
+            assert!(image(&origin.replace(":testing", "@sha256:0123")).is_none());
+            assert!(image(&format!("{origin}container-image-reference=ghcr.io/armada-os/armada:stable\n")).is_none());
+        }
+
+        #[test]
+        fn ostree_boot_target_is_exact_and_cannot_be_replaced_by_a_default() {
+            let hash = "e".repeat(64);
+            let target = format!("/ostree/boot.1/default/{hash}/0");
+            let args = format!("quiet ostree={target} rw");
+            assert_eq!(boot_arg(&args), Some((target.as_str(), "default")));
+            assert!(boot_arg(&format!("{args} ostree={target}")).is_none());
+            assert!(boot_arg(&args.replace("/default/", "/../")).is_none());
+            assert!(boot_arg(&args.replace("/0 rw", "/0/other rw")).is_none());
+            assert!(deployment_name(&format!("{hash}.1")));
+            assert!(!deployment_name("default.1"));
+        }
+    }
+}
 
 struct Verified {
     peer: Peer,
@@ -18,11 +151,17 @@ struct Verified {
     source: String,
 }
 
+struct Inspection {
+    signed: Result<Verified, Lookup>,
+    installed_os: Option<InstalledOs>,
+}
+
 #[derive(Default)]
 struct Source {
     verified: Option<Verified>,
+    installed_os: Option<Observation<InstalledOs>>,
     absent: Option<Lookup>,
-    scan: Option<(Instant, Receiver<Result<Verified, Lookup>>)>,
+    scan: Option<(Instant, Receiver<Inspection>)>,
     retired_scan: bool,
     due: Option<Instant>,
     request: Option<Ticket>,
@@ -72,6 +211,7 @@ impl Source {
 
     fn retire(&mut self) {
         self.verified = None;
+        self.installed_os = None;
         self.request = None;
         self.reply = None;
         self.due = None;
@@ -100,7 +240,10 @@ impl Source {
                     } else {
                         // Discovery that predates issuance cannot answer a new ticket.
                         let delayed = if predated { self.request.take() } else { None };
-                        self.finish_scan(if expired { Err(Lookup::TimedOut) } else { result }, now);
+                        self.installed_os = if !expired && target == Target::Os {
+                            result.installed_os.map(|value| Observation { seen: now, value })
+                        } else { None };
+                        self.finish_scan(if expired { Err(Lookup::TimedOut) } else { result.signed }, now);
                         if let Some(ticket) = delayed
                             && self.verified.as_ref().is_some_and(|v| v.peer == ticket.peer)
                         {
@@ -114,6 +257,7 @@ impl Source {
                     if std::mem::take(&mut self.retired_scan) {
                         self.due = Some(now);
                     } else {
+                        self.installed_os = None;
                         self.finish_scan(Err(Lookup::Refused), now);
                     }
                 }
@@ -123,6 +267,7 @@ impl Source {
                     {
                         // Leave the receiver attached until the one worker exits;
                         // repeated retries cannot fan out blocked workers.
+                        self.installed_os = None;
                         self.finish_scan(Err(Lookup::TimedOut), now);
                     }
                 }
@@ -142,11 +287,15 @@ impl Source {
     fn start_scan(&mut self, target: Target, now: Instant) {
         let (tx, rx) = std::sync::mpsc::channel();
         if std::thread::Builder::new().name(format!("aurora-read-provider-{}", target.index()))
-            .spawn(move || { let _ = tx.send(linux::inspect(target)); }).is_ok()
+            .spawn(move || {
+                let installed_os = (target == Target::Os).then(linux::inspect_installed).flatten();
+                let _ = tx.send(Inspection { signed: linux::inspect(target), installed_os });
+            }).is_ok()
         {
             self.scan = Some((now, rx));
             if self.verified.is_none() { self.absent = Some(Lookup::Checking); }
         } else {
+            self.installed_os = None;
             self.finish_scan(Err(Lookup::Refused), now);
         }
     }
@@ -181,6 +330,11 @@ impl NativePort {
             // outcome from that visit before re-adopting a source.
             source.retire();
         }
+    }
+
+    pub(super) fn installed_os(&self, now: Instant) -> Option<&InstalledOs> {
+        let observed = self.sources[Target::Os.index()].installed_os.as_ref()?;
+        super::fresh(now, observed.seen, INSTALLED_OS_MAX_AGE).then_some(&observed.value)
     }
 
     pub(super) fn still_observed(&self, target: Target, status: &ManagedStatus) -> bool {
@@ -284,7 +438,7 @@ mod lifecycle_tests {
     #[test]
     fn w52_recheck_shows_waiting_for_retiring_reader_without_claiming_another_lane() {
         let now = Instant::now();
-        let (tx, rx) = std::sync::mpsc::channel::<Result<Verified, Lookup>>();
+        let (tx, rx) = std::sync::mpsc::channel::<Inspection>();
         let mut port = NativePort::default();
         let target = Target::Os;
         port.sources[target.index()].scan = Some((now, rx));
@@ -302,7 +456,7 @@ mod lifecycle_tests {
         port.refresh(retry + Duration::from_millis(200));
         assert_eq!(port.pending_phase(target), Some(Lookup::WaitingForReader));
         assert_eq!(port.sources[target.index()].scan.as_ref().map(|(start, _)| *start), Some(now));
-        tx.send(Err(Lookup::Invalid)).map_err(|_| ()).unwrap();
+        tx.send(Inspection { signed: Err(Lookup::Invalid), installed_os: None }).map_err(|_| ()).unwrap();
         port.refresh(retry + Duration::from_millis(400));
         assert_eq!(port.pending_phase(target), None);
         let source = &port.sources[target.index()];
@@ -318,16 +472,40 @@ mod lifecycle_tests {
         let target = Target::Os;
         port.sources[target.index()].scan = Some((now, rx));
         port.reprobe(target, now + Duration::from_millis(10));
-        tx.send(Ok(Verified {
-            peer: super::super::managed::fake_peer(target, 1),
-            revision: 1, expires: now + TIMEOUT, current: Channel::Beta,
-            allowed: vec![Channel::Beta], candidate: Some("1.2.3".into()),
-            deployment: "fixture".into(), source: "fixture".into(),
-        })).map_err(|_| ()).unwrap();
+        tx.send(Inspection {
+            signed: Ok(Verified {
+                peer: super::super::managed::fake_peer(target, 1),
+                revision: 1, expires: now + TIMEOUT, current: Channel::Beta,
+                allowed: vec![Channel::Beta], candidate: Some("1.2.3".into()),
+                deployment: "fixture".into(), source: "fixture".into(),
+            }),
+            installed_os: Some(InstalledOs { version: "fixture".into(), image: None }),
+        }).map_err(|_| ()).unwrap();
         port.refresh(now + Duration::from_millis(20));
         let source = &port.sources[target.index()];
         assert_eq!(source.absent, Some(Lookup::Paused));
         assert!(source.verified.is_none() && source.reply.is_none());
+        assert!(port.installed_os(now + Duration::from_millis(20)).is_none());
+    }
+
+    #[test]
+    fn installed_only_scan_never_binds_a_verified_contact() {
+        let now = Instant::now();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut port = NativePort::default();
+        let target = Target::Os;
+        port.sources[target.index()].scan = Some((now, rx));
+        tx.send(Inspection {
+            signed: Err(Lookup::NoOsAdapter),
+            installed_os: Some(InstalledOs { version: "44".into(), image: None }),
+        }).map_err(|_| ()).unwrap();
+        port.refresh(now + Duration::from_millis(20));
+        assert_eq!(port.installed_os(now + Duration::from_millis(20)).unwrap().version, "44");
+        assert!(matches!(port.contact(target), Contact::Unavailable(_)));
+        assert!(port.take_readback(target).is_none());
+        assert!(port.installed_os(now + Duration::from_secs(21)).is_none());
+        port.suspend();
+        assert!(port.installed_os(now + Duration::from_millis(21)).is_none());
     }
 }
 
@@ -432,6 +610,44 @@ mod linux {
         File::open(path)?.take(16_385).read_to_string(&mut content)?;
         if content.len() > 16_384 { return Err(io::ErrorKind::InvalidData.into()); }
         Ok(content)
+    }
+
+    /// No commands, user overrides, sockets or bus activation. Follow only
+    /// the kernel's boot-selected OSTree link, not the first/staged deployment.
+    pub(super) fn inspect_installed() -> Option<InstalledOs> {
+        const RELEASE: &str = "usr/lib/os-release";
+        const RELEASE_LIMIT: u64 = 16_384;
+        let release = trusted_file(&Path::new("/").join(RELEASE), RELEASE_LIMIT).ok()?;
+        let version = installed::version(&release)?;
+        let image = (|| {
+            let cmdline = proc_text("/proc/cmdline").ok()?;
+            let (arg, stateroot) = installed::boot_arg(&cmdline)?;
+            let sysroot = Path::new("/sysroot");
+            let boot_link = sysroot.join(arg.strip_prefix('/')?);
+            let selected = || {
+                // Check the link chain, then trusted_file checks the canonical
+                // deployment ancestors and the exact opened files separately.
+                for ancestor in boot_link.ancestors() {
+                    let meta = std::fs::symlink_metadata(ancestor).ok()?;
+                    if meta.uid() != 0 || (!meta.is_symlink() && (!meta.is_dir() || meta.mode() & 0o022 != 0)) {
+                        return None;
+                    }
+                }
+                std::fs::canonicalize(&boot_link).ok()
+            };
+            let root = selected()?;
+            let deployments = sysroot.join("ostree/deploy").join(stateroot).join("deploy");
+            let name = root.strip_prefix(deployments).ok()?.to_str()?;
+            if !installed::deployment_name(name)
+                || trusted_file(&root.join(RELEASE), RELEASE_LIMIT).ok()? != release
+            {
+                return None;
+            }
+            let origin = trusted_file(&root.with_file_name(format!("{name}.origin")), RELEASE_LIMIT).ok()?;
+            if selected().as_ref() != Some(&root) { return None; }
+            installed::image(&origin)
+        })();
+        Some(InstalledOs { version, image })
     }
 
     fn os_generation(service: &OsService) -> Option<u64> {
