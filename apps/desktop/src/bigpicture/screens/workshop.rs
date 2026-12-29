@@ -4763,10 +4763,10 @@ mod tests {
     fn w51_detail_header_retains_bounded_long_identity_status_and_size_at_every_scale() {
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            // A real sanitized 96-character title with no whitespace forces
+            // A real sanitized 120-character title with no whitespace forces
             // the compact high-scale header to exceed the former 3-line cap.
             let name = title(&"W".repeat(120));
-            assert_eq!(name.chars().count(), 96);
+            assert_eq!(name.chars().count(), 120);
             let header = format!("{} · 1.2 GB", format_detail_header(74, "Subscription unknown", &name));
             for scale in [1.0, 1.25, 1.42, 1.5] {
                 let galley = workshop_detail_header_layout(ui.painter(), 240.0, scale, &header, egui::Color32::WHITE);
