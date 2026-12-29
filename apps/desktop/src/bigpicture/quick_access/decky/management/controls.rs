@@ -479,7 +479,7 @@ pub(super) fn list(
         t!("Checking…").to_owned()
     } else if let Some(list) = updates.candidates {
         if list.is_empty() {
-            t!("Up to date").to_owned()
+            t!("No results").to_owned()
         } else {
             format!("{}", list.len())
         }
@@ -502,7 +502,7 @@ pub(super) fn list(
         rows.note(t!("Could not check Decky Store for updates."));
     } else if let Some(candidates) = updates.candidates {
         if candidates.is_empty() {
-            rows.note(t!("All installed plugins are up to date."));
+            rows.note(t!("No results"));
         } else {
             for (idx, candidate) in candidates.iter().enumerate() {
                 let transition = format!(
