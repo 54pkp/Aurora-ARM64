@@ -663,6 +663,14 @@ fn note_target_change(
     }
 }
 
+// Explicit invalidation retires the previously observed endpoint identity
+// immediately, even if the next sample later reuses the same path/type.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn retire_target_evidence(endpoints: &mut Option<Vec<String>>, generation: &std::sync::atomic::AtomicU64) {
+    note_target_change(endpoints.as_deref(), None, generation);
+    *endpoints = None;
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) mod diagnostics {
     use super::*;
@@ -750,8 +758,7 @@ pub(crate) mod diagnostics {
             c.wake_epoch = epoch;
             c.sampled = None;
             c.superseded = c.pending;
-            note_target_change(c.endpoints.as_deref(), None, &TARGET_GENERATION);
-            c.endpoints = None;
+            retire_target_evidence(&mut c.endpoints, &TARGET_GENERATION);
             c.status = Status::default();
         }
         // No bus, sysfs or service check on the frame thread.
@@ -784,8 +791,7 @@ pub(crate) mod diagnostics {
             }).is_err() {
                 c.pending = false;
                 c.sampled = Some(Instant::now());
-                note_target_change(c.endpoints.as_deref(), None, &TARGET_GENERATION);
-                c.endpoints = None;
+                retire_target_evidence(&mut c.endpoints, &TARGET_GENERATION);
                 c.status = Status::default();
             }
         }
@@ -800,6 +806,7 @@ pub(crate) mod diagnostics {
         let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
         c.sampled = None;
         c.superseded = c.pending;
+        retire_target_evidence(&mut c.endpoints, &TARGET_GENERATION);
         c.status = Status::default();
     }
 
@@ -877,6 +884,21 @@ mod tests {
         note_target_change(Some(&ds5), None, &generation);
         note_target_change(None, None, &generation);
         assert_eq!(generation.load(Ordering::Acquire), 3);
+    }
+
+    #[test]
+    fn w52_target_invalidation_retires_known_evidence_once_and_same_path_is_a_new_read() {
+        use std::sync::atomic::{AtomicU64,Ordering};
+        let generation=AtomicU64::new(14);
+        let previous=vec!["synthetic-owner/path ds5".to_owned()];
+        let mut endpoints=Some(previous.clone());
+        retire_target_evidence(&mut endpoints,&generation);
+        assert!(endpoints.is_none());
+        assert_eq!(generation.load(Ordering::Acquire),15);
+        retire_target_evidence(&mut endpoints,&generation);
+        assert_eq!(generation.load(Ordering::Acquire),15);
+        note_target_change(endpoints.as_deref(),Some(&previous),&generation);
+        assert_eq!(generation.load(Ordering::Acquire),16);
     }
 
     #[test]

@@ -854,6 +854,25 @@ fn reader_generation(id: &str) -> Option<u32> {
     client::ActionSetSummary::input_action_device_generation(id).filter(|g| *g != 0)
 }
 
+// An explicitly selected wizard gyro may never adopt a newly materialized
+// generation on the same ID. Keep the generic observer's existing behavior.
+fn wizard_generation_current(host: Option<TestOrigin>, expected: Option<u32>, current: Option<u32>) -> bool {
+    if host == Some(TestOrigin::WizardGyro) { expected == current }
+    else { expected.is_none_or(|generation| current == Some(generation)) }
+}
+
+fn wizard_disconnect_exit(read_only:bool,host:Option<TestOrigin>,disconnected:bool)->bool {
+    disconnected && (read_only || host==Some(TestOrigin::WizardGyro))
+}
+
+fn wizard_gyro_selection_current(presented:&View,current:&View)->bool{
+    if presented.host!=Some(TestOrigin::WizardGyro){return true;}
+    current.host==presented.host && !presented.disconnected && !current.disconnected
+        && presented.generation==current.generation && presented.transport==current.transport
+        && presented.bound.as_ref().zip(current.bound.as_ref()).is_some_and(|(a,b)|Arc::ptr_eq(a,b))
+        && presented.gyro_report.zip(current.gyro_report).is_some_and(|(a,b)|a.same_stream(b))
+}
+
 impl From<&DetectedController> for ProbeAddress {
     fn from(p: &DetectedController) -> Self {
         Self { pad: Device::from(p), transport: p.connection, generation: reader_generation(&p.id) }
@@ -1056,7 +1075,8 @@ impl View {
         if let Some(pad) = same.next() {
             return (same.next().is_none() && bound.matches(pad) && transport_matches(pad)
                 && bound.has_gyro == pad.has_gyro && addressable(pads, pad)
-                && self.generation.is_none_or(|g| reader_generation(&pad.id) == Some(g))).then_some((pad, false));
+                && ((self.host!=Some(TestOrigin::WizardGyro)&&self.generation.is_none())
+                    || wizard_generation_current(self.host,self.generation,reader_generation(&pad.id)))).then_some((pad, false));
         }
         if self.exact_gyro_instance || self.host.is_some_and(TestOrigin::pins_instance) { return None; }
         // A changed instance ID has no stable meaning for external USB/Bluetooth twins.
@@ -1183,6 +1203,7 @@ impl View {
         } else if !chosen_id.is_empty()
             && match_count == 0
             && !self.exact_gyro_instance
+            && self.host != Some(TestOrigin::WizardGyro)
             && self.detail_visit.is_none()
             && !self.stale
             && self.live.is_none()
@@ -1194,6 +1215,8 @@ impl View {
         } else {
             // Reconnection requires a new explicit selection, even if a
             // recycled slot, device path or SDL instance ID looks familiar.
+            let wizard_attempt_lost=self.host==Some(TestOrigin::WizardGyro)
+                && (self.motion_capture.started()||self.motion_capture.failure_at(now).is_some());
             self.disconnected = true;
             self.bound = None;
             self.generation = None;
@@ -1207,7 +1230,8 @@ impl View {
             self.probe_key_edge = false;
             self.live = None;
             if let Some(details) = &mut self.details { *details = details::Tracking::default(); }
-            self.motion_capture.stop();
+            if wizard_attempt_lost { self.motion_capture.retire(MotionFailure::Lost); }
+            else { self.motion_capture.stop(); }
             self.gyro_scope = None;
             self.gyro_report = None;
             self.seen = Buttons::default();
@@ -1993,10 +2017,9 @@ fn input_test_at_with_clock(
         // clock inside this acquisition and do not draw an expired generation
         // even when no controller observation has woken the reader yet.
         let observed_at = observation_clock();
-        let generation_lost = reader.generation.is_some_and(|expected| {
-            let bound = reader.bound.as_deref().unwrap_or(&test.pad);
-            reader_generation(&bound.id) != Some(expected)
-        });
+        let bound = reader.bound.as_deref().unwrap_or(&test.pad);
+        let generation_lost = (reader.host==Some(TestOrigin::WizardGyro)||reader.generation.is_some())
+            && !wizard_generation_current(reader.host,reader.generation,reader_generation(&bound.id));
         if !reader.disconnected && (generation_lost || reader.detail_visit.as_ref().is_some_and(|visit| {
             !visit.matches_generation(&test.pad.id, client::ActionSetSummary::input_action_device_generation)
         })) {
@@ -2043,7 +2066,7 @@ fn input_test_at_with_clock(
         test.gyro_calibrator=GyroCalibrator::with_prior_bias(test.gyro_scope.is_some(),actual_bias);
     }
     let back_key = presses.iter().any(|(p, key)| *p == Press::B && *key);
-    test.leaving |= view.exit || back_key || (test.read_only && view.disconnected);
+    test.leaving |= view.exit || back_key || wizard_disconnect_exit(test.read_only,view.host,view.disconnected);
     let can_calibrate = !test.read_only && !test.leaving && !pad_back && !view.disconnected
         && view.held.is_none() && test.gyro_scope.is_some()
         && view.gyro_report.is_some_and(|stamp| stamp.is_fresh_at(observation_now));
@@ -2130,6 +2153,7 @@ fn input_test_at_with_clock(
         let now = observation_clock();
         let report = reader.gyro_report;
         let current = test.gyro_scope.is_some() && reader.gyro_scope == test.gyro_scope
+            && wizard_gyro_selection_current(&view,&reader)
             && reader.bound.as_ref().is_some_and(|b| reader.generation == reader_generation(&b.id))
             && !reader.disconnected && reader.held.is_none() && !reader.exit
             && report.is_some_and(|stamp| stamp.is_fresh_at(now));
@@ -2167,8 +2191,14 @@ fn input_test_at_with_clock(
                     let device=reader.bound.as_ref().map(|device|device.id.as_str());
                     let scope=test.gyro_scope.as_ref();
                     let applied=reader.motion_capture.is_live_at(observation_clock())
-                        && device.zip(scope).is_some_and(|(device,scope)|verified_gyro_candidate(prior,bias,
-                            ||scoped_gyro_bias(device,scope),||apply_gyro_calibration(scope,bias)));
+                        && wizard_gyro_selection_current(&view,&reader)
+                        && device.zip(scope).is_some_and(|(device,scope)| {
+                            let same_generation=||view.host!=Some(TestOrigin::WizardGyro)
+                                || reader_generation(device)==reader.generation;
+                            same_generation() && verified_gyro_candidate(prior,bias,
+                                ||scoped_gyro_bias(device,scope),||apply_gyro_calibration(scope,bias))
+                                && same_generation()
+                        });
                     if applied { reader.motion_capture.stop(); }
                     else {
                         // Keep only the last authoritative bias of this scope.
@@ -2207,6 +2237,13 @@ fn input_test_at_with_clock(
             visit.restore_focus(bp, ui.ctx(), lost);
         } else if lost {
             focus_refresh(bp);
+            if view.host==Some(TestOrigin::WizardGyro) {
+                // The quiet release barrier completed. Restore the actual
+                // wizard Refresh row, not a replacement's old visual focus.
+                bp.focus.take_press();
+                bp.focus.by_pointer=false;
+                bp.scroller("rows").pos=0.0;
+            }
         } else if let Some(id) = view.rebound_focus {
             bp.focus.current = Some(id);
             bp.settings.last_focus = Some(id);
@@ -2591,6 +2628,38 @@ mod selection_tests {
             view.ingest_pads(&chosen, std::slice::from_ref(&next), false, now);
             assert!(view.disconnected && view.bound.is_none() && view.rebound_focus.is_none());
         }
+    }
+
+    #[test]
+    fn w52_pinned_gyro_wizard_retires_even_recycled_identity_and_exits_on_disconnect() {
+        use client::pads::{GyroReportSource,GyroReportStamp};
+        let host=Some(TestOrigin::WizardGyro);
+        assert!(wizard_generation_current(host,Some(7),Some(7)));
+        assert!(!wizard_generation_current(host,Some(7),Some(8)));
+        assert!(!wizard_generation_current(host,None,Some(8)));
+        assert!(wizard_generation_current(None,None,Some(8)));
+        assert!(wizard_disconnect_exit(false,host,true));
+        assert!(!wizard_disconnect_exit(false,Some(TestOrigin::ExistingRoot),true));
+        let now=Instant::now();
+        let pad=odin_deck("sdl-synthetic#ip=odin-0");
+        let chosen=Device::from(&pad);
+        let report=GyroReportStamp{source:GyroReportSource::OdinEvdev,generation:7,timestamp_ns:1,received_at:now};
+        let mut view=View{host,bound:Some(Arc::new(chosen.clone())),generation:Some(7),
+            transport:Some(pad.connection),gyro_report:Some(report),..View::default()};
+        let presented=view.clone();
+        assert!(wizard_gyro_selection_current(&presented,&view));
+        let mut changed=view.clone();
+        changed.bound=Some(Arc::new(chosen.clone()));
+        assert!(!wizard_gyro_selection_current(&presented,&changed));
+        changed=view.clone();
+        changed.gyro_report=Some(GyroReportStamp{generation:8,..report});
+        assert!(!wizard_gyro_selection_current(&presented,&changed));
+        assert!(view.motion_capture.start(Some(report),now));
+        view.ingest_pads(&chosen,&[],false,now);
+        assert!(view.disconnected && view.bound.is_none() && view.gyro_scope.is_none());
+        assert_eq!(view.motion_capture.failure_at(now),Some(MotionFailure::Lost));
+        assert!(view.motion_capture.take(now).is_none());
+        assert!(!wizard_gyro_selection_current(&presented,&view));
     }
 
     #[test]
