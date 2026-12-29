@@ -919,6 +919,8 @@ pub(crate) enum EthernetStatus {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct EthernetRoutes {
+    /// The interface of the selected, witnessed Ethernet route group.
+    pub(crate) device: Option<String>,
     pub(crate) ipv4: String,
     pub(crate) gateway4: String,
     pub(crate) ipv6: Option<(std::net::Ipv6Addr, u8)>,
@@ -980,6 +982,7 @@ pub(super) fn ethernet_samples(raw: &str) -> Option<Vec<EthernetSample>> {
             activation,
             state: sample.state?,
             routes: EthernetRoutes {
+                device: None,
                 ipv4: sample.detail.ip4_address,
                 gateway4: sample.detail.gateway,
                 ipv6: sample.ipv6.address,
@@ -1008,6 +1011,9 @@ pub(super) fn project_ethernet(
             (_, false, _) | (30, _, None) => Disconnected,
             (100, true, Some(_)) => {
                 let mut scoped = sample.routes;
+                // Carry the same carrier/activation-witnessed interface with
+                // the candidate. Only the selected route group can expose it.
+                scoped.device = Some(sample.device);
                 if witness.ip4.is_none() {
                     scoped.ipv4.clear();
                 }
@@ -1113,6 +1119,7 @@ mod w49_ethernet_projection_tests {
         let online = project_ethernet(sample.clone(), vec![proof.clone()]).unwrap();
         assert_eq!(online.status, EthernetStatus::Connected);
         let route = online.routes.unwrap();
+        assert_eq!(route.device.as_deref(), Some("eth-fixture"));
         assert_eq!(route.ipv4, "192.0.2.10/24");
         assert_eq!(route.gateway4, "192.0.2.1");
         assert_eq!(route.ipv6.unwrap().0.to_string(), "2001:db8::2");
@@ -1142,6 +1149,56 @@ mod w49_ethernet_projection_tests {
             .replace("2001:db8::", "2001:db8:1::")
             .replace("fe80::1", "fe80::2");
         ethernet_samples(&format!("{WIFI}{WIRED}{usb}")).unwrap()
+    }
+
+    #[test]
+    fn w52_ethernet_scope_follows_the_selected_lease_even_with_identical_link_local_ips() {
+        let eth_record = WIRED.replace("2001:db8::2/64", "fe80::17%eth-fixture/64")
+            .replace("IP6.GATEWAY:fe80::1", "IP6.GATEWAY:fe80::1%eth-fixture")
+            .replace("IP6.DNS[1]:2001:db8::53",
+                "IP6.DNS[1]:fe80::53%eth-fixture\nIP6.DNS[2]:2001:db8::53");
+        let usb_record = eth_record.replace("eth-fixture", "usb-fixture")
+            .replace("Devices/5", "Devices/6")
+            .replace("ActiveConnection/8", "ActiveConnection/12");
+        // The same numeric address, gateway and DNS also exist on Wi-Fi.
+        // An explicitly wrong zone in the USB DNS record must be discarded.
+        let raw = format!("{WIFI}IP6.ADDRESS[1]:fe80::17/64\nIP6.GATEWAY:fe80::1\n\
+            IP6.DNS[1]:fe80::53\n{usb_record}IP6.DNS[3]:fe80::99%wlan-fixture\n{eth_record}");
+        let samples = ethernet_samples(&raw).unwrap();
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].device, "eth-fixture");
+        assert_eq!(samples[1].device, "usb-fixture");
+        assert!(samples.iter().all(|sample| sample.routes.device.is_none()));
+
+        let mut eth = witness(true, [4, 4]);
+        eth.default6 = true;
+        let mut usb = witness(true, [4, 4]);
+        usb.default4 = false;
+        usb.ip4 = Some("/org/freedesktop/NetworkManager/IP4Config/11".into());
+        usb.ip6 = Some("/org/freedesktop/NetworkManager/IP6Config/21".into());
+        let project = |eth, usb| project_ethernet(samples.clone(), vec![eth, usb]).unwrap();
+        let assert_local = |routes: EthernetRoutes, expected_device| {
+            assert_eq!(routes.device.as_deref(), Some(expected_device));
+            assert_eq!(routes.ipv6, Some(("fe80::17".parse().unwrap(), 64)));
+            assert_eq!(routes.gateway6, Some("fe80::1".parse().unwrap()));
+            assert_eq!(routes.dns, ["192.0.2.53", "fe80::53", "2001:db8::53"]);
+        };
+        assert_local(project(eth.clone(), usb.clone()).routes.unwrap(), "eth-fixture");
+
+        usb.default6 = true;
+        assert!(project(eth.clone(), usb.clone()).routes.is_none());
+        eth.default6 = false;
+        // Two different IPv4/IPv6 default owners are still ambiguous.
+        assert!(project(eth.clone(), usb.clone()).routes.is_none());
+        eth.default4 = false;
+        assert_local(project(eth.clone(), usb.clone()).routes.unwrap(), "usb-fixture");
+
+        usb.ip6 = None;
+        assert!(project(eth.clone(), usb).routes.is_none());
+        let retired = witness(false, [4, 4]);
+        let local_only = project(eth, retired).routes.unwrap();
+        assert_eq!(local_only.device.as_deref(), Some("eth-fixture"));
+        assert_eq!(local_only.gateway6, None);
     }
 
     #[test]
