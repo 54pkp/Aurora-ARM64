@@ -10038,7 +10038,7 @@ mod tests {
         let a = Id::new(("synthetic-detail", 1u64, 4u64, 10u32));
         let b = Id::new(("synthetic-detail", 1u64, 4u64, 11u32));
         for scale in [1.0, 1.42, 1.5] {
-            let mut frame = |scope, offset, inhibit, events| {
+            let mut frame = |scope, offset: f32, inhibit, events| {
                 let mut result = (None, Rect::NOTHING);
                 let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), focused: true, events, ..Default::default()
