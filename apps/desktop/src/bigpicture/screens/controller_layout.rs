@@ -29,6 +29,8 @@ use client::pads::action_layers::{
 };
 use client::pads::emulation::FaceButtonLayout;
 use client::pads::{NativeBindingGroup,NativeMenuPage,NativeMenuBinding,NativeSource,NativeTarget,NativeEndpoint,NativeAxisGroup,ScopedAxisTuning,NativeDpadMode,ScopedGyroMode};
+use client::pads::{NativeCommandEdit, NativeCommandProgram};
+mod command_editor;
 use client::pads::templates::{self, ControllerTemplateId, GameControllerLayout, PersonalScope,
     PersonalDevice, PersonalOrigin, PersonalContent, PersonalTemplate};
 use client::{BindingChoice, LayoutDocument};
@@ -3206,6 +3208,11 @@ fn native_saved_target(cfg:&GameControllerConfig,identity:Option<&serde_json::Va
     let scope=identity?;
     cfg.native_bindings.iter().find(|g|&g.scope==scope)?.entries.get(&source).copied()
 }
+fn native_saved_program<'a>(cfg:&'a GameControllerConfig,identity:Option<&serde_json::Value>,
+    source:NativeSource)->Option<&'a NativeCommandProgram>{
+    let scope=identity?;
+    cfg.native_bindings.iter().find(|g|&g.scope==scope)?.commands.get(&source)
+}
 fn save_native_target(app:AppId,expected:&GameControllerConfig,identity:&serde_json::Value,source:NativeSource,
     target:Option<NativeTarget>)->bool{
     save_native_edit(app,expected,|groups|NativeBindingGroup::set(app,groups,identity,source,target))
@@ -3461,6 +3468,42 @@ impl ConfigReview {
         let old = native_menu(&self.expected, Some(identity), page);
         let next = next_menu(self.kind, old, &menu_sources(page, Some(identity)), index)?;
         virtual_menu_loss(old, next.as_ref())
+    }
+
+    fn native_command_draft(&self)->Option<command_editor::Draft> {
+        let ReviewKind::Native(source,gear)=self.kind else{return None;};
+        let identity=self.native_scope.as_ref()?;
+        if identity.get("scope_version")?.as_u64()!=Some(2) || self.endpoint.is_none(){return None;}
+        let group=self.expected.native_bindings.iter().find(|g|&g.scope==identity);
+        let program=group.and_then(|g|g.commands.get(&source));
+        if !gear && program.is_none(){return None;}
+        if group.is_some_and(|g|g.menus.values().any(|menu|menu.source==Some(source))){return None;}
+        command_editor::Draft::new(group.and_then(|g|g.entries.get(&source).copied()),program)
+    }
+
+    fn native_command_current(&self,bp:&BigPicture,f:&Frame,scope:Visit,saved:&BindingChoice,
+        selected:Option<&NativeEndpoint>)->bool {
+        if !matches!(self.kind,ReviewKind::Native(..)) || self.scope!=scope || visit(bp,f,scope.game)!=Some(scope)
+            || self.saved!=*saved || f.app.state.steam_id!=scope.owner || overview_busy(f,scope.game)
+            || client::app_binding(scope.game)!=*saved || client::ActionSetSummary::selection_revision(scope.game)!=self.revision
+            || self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision())
+            || controller_config(scope.game)!=self.expected {return false;}
+        let snapshot=client::poll_controllers();
+        let endpoint=selected_endpoint(&snapshot,selected);
+        endpoint.is_some() && endpoint==self.endpoint
+            && snapshot.controllers.iter().map(CalDevice::from_pad).collect::<Option<Vec<_>>>().as_ref()==Some(&self.devices)
+            && self.native_scope.as_ref().is_some_and(|s|s.get("scope_version").and_then(|v|v.as_u64())==Some(2))
+    }
+
+    fn apply_native_commands(&self,bp:&BigPicture,f:&Frame,scope:Visit,saved:&BindingChoice,
+        selected:Option<&NativeEndpoint>,edit:NativeCommandEdit)->bool {
+        let ReviewKind::Native(source,_)=self.kind else{return false;};
+        let Some(identity)=self.native_scope.as_ref() else{return false;};
+        if !self.native_command_current(bp,f,scope,saved,selected)
+            || client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game)!=self.document
+            || native_ui_scope(bp,f,scope,saved,&self.expected,&self.devices,self.endpoint.as_ref()).as_ref()!=Some(identity)
+        {return false;}
+        save_native_edit(scope.game,&self.expected,|groups|NativeBindingGroup::set_commands(scope.game,groups,identity,source,edit))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4032,6 +4075,7 @@ pub(in crate::bigpicture) struct Picker {
     calibration_restore: Option<(cfg_paint::ConfiguratorNavTab, usize)>,
     summary_set: usize,
     config_review:Option<ConfigReview>,
+    command_draft:Option<command_editor::Draft>,
     virtual_menu_confirm: Option<VirtualMenuConfirm>,
     overview_axis_proposal:Option<usize>,
     native_view_cache:Option<NativeViewCache>,
@@ -4321,7 +4365,14 @@ impl Picker {
         // An observation can expire between painting and activation. Never
         // present an action-set menu consisting solely of Cancel.
         if kind==ReviewKind::ActionSet && review.action_indices().is_empty(){return;}
+        let native_draft=review.native_command_draft();
+        if let ReviewKind::Native(source,gear)=kind
+            && review.native_scope.as_ref().and_then(|s|s.get("scope_version")).and_then(|v|v.as_u64())==Some(2)
+            && (gear || native_saved_program(&review.expected,review.native_scope.as_ref(),source).is_some())
+            && native_draft.is_none()
+        { self.record_controller_save(false);return; }
         self.switch(View::ConfigChoice);
+        self.command_draft=native_draft;
         self.config_review=Some(review);
     }
     fn open_painted_action_set_review(
@@ -4655,7 +4706,7 @@ impl Picker {
             self.private_set_return = None;
             self.private_set_status = None;
         }
-        if view != View::ConfigChoice { self.overview_axis_proposal=None; }
+        if view != View::ConfigChoice { self.overview_axis_proposal=None; self.command_draft=None; }
         if matches!(view, View::Browse | View::Closed) {
             self.catalog_search = CatalogSearch::default();
         }
@@ -4807,6 +4858,8 @@ impl Picker {
             return true;
         }
         if self.view==View::ConfigChoice {
+            if self.command_draft.as_mut().is_some_and(command_editor::Draft::back){return true;}
+            self.command_draft=None;
             let review=self.config_review.take();
             let origin=review.as_ref().map(|r|r.origin);
             let action_return=review.as_ref().and_then(|r| {
@@ -6513,8 +6566,10 @@ fn draw_steam_configurator_editor(
             cfg_paint::paint_binding_row_card_icon(&body_painter,card,cs,false,Some(ic),family,label,reason,false,State::Disabled,State::Disabled);
             *y+=card_h+card_gap;return false;
         }
-        let value=native_saved_target(cfg,native_identity.as_ref(),source).map_or_else(
-            ||source.inherited_label(),NativeTarget::label);
+        let program=native_saved_program(cfg,native_identity.as_ref(),source);
+        let command_label=program.map(|p|format!("{} ({})",t!("Commands"),p.commands.len()));
+        let value=command_label.as_deref().unwrap_or_else(||native_saved_target(cfg,native_identity.as_ref(),source).map_or_else(
+            ||source.inherited_label(),NativeTarget::label));
         let (primary,gear)=paint_binding_icon(bp,y,index,ic,label,value,false);
         if (primary || gear) && !bp.focus.moved {
             let Some((_,origin))=native_card(active_tab,index,gear) else{return false;};
@@ -9768,6 +9823,58 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     }
     if picker.view==View::ConfigChoice {
         use crate::bigpicture::steam_ui::primitives::{self,SpDropdownOutcome};
+        if let Some(mut draft)=picker.command_draft.take(){
+            let mut close=false;
+            if let Some(review)=picker.config_review.as_ref()
+                && review.native_command_current(bp,f,scope,&saved,picker.native_endpoint.as_ref())
+            {
+                let source=match review.kind{ReviewKind::Native(source,_)=>source,_=>unreachable!()};
+                let live=!draft.changed() && review.native_scope.as_ref()
+                    .is_some_and(|id_scope|client::pads::native_binding_written(id,id_scope,source));
+                let status=if draft.changed(){t!("Not saved")}
+                    else if live{t!("Virtual pad write observed; game consumption unverified.")}
+                    else{t!("Saved layout does not confirm output. No current virtual pad write observed.")};
+                let label=format!("{} · {}",draft.mode_label(),status);
+                paint::wrapped(ui.painter(),f.view.left_top()+vec2(f.pad,12.0*s),&label,
+                    w::font(16.0*s),f.t.text_dim,(f.view.width()-2.0*f.pad).max(1.0),3);
+                let (title,rows,selected_row)=draft.options();
+                let refs:Vec<_>=rows.iter().map(|(_,name)|name.as_str()).collect();
+                let owner=Id::unique(("bp-native-command-draft",scope.owner,id,scope.opened,epoch,draft.revision()));
+                let actual_pass=ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard();
+                let action_allowed=draft.allow_pass(actual_pass);
+                if !action_allowed { bp.focus.take_press(); }
+                match primitives::sp_dropdown_overlay_owned(ui,&mut bp.focus,f.view,title,&refs,
+                    selected_row,s,owner,review.origin.id(scope,epoch),false){
+                    SpDropdownOutcome::Cancelled if action_allowed=>{close=!draft.back();}
+                    SpDropdownOutcome::Selected(i) if action_allowed && ready
+                        && ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard() && i<rows.len()=>{
+                        match draft.choose(rows[i].0){
+                            command_editor::Decision::Continue=>{}
+                            command_editor::Decision::Cancel|command_editor::Decision::Unchanged=>{close=true;}
+                            command_editor::Decision::Save(edit)=>{
+                                // Exactly the existing actual input owner,
+                                // freshly sampled roster, scope and CAS writer.
+                                let current=editor_input_roster(&client::poll_controllers());
+                                let apply=||picker.apply_roster_current(current.as_ref())
+                                    && review.apply_native_commands(bp,f,scope,&saved,picker.native_endpoint.as_ref(),edit);
+                                let ok=match (input.as_ref(),wake){
+                                    (Some(src),Some(stamp))=>src.if_current(stamp,apply).unwrap_or(false),
+                                    (None,None)=>apply(),_=>false,
+                                };
+                                if !ok{f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into()));}
+                                picker.record_controller_save(ok);
+                                close=true;
+                            }
+                        }
+                    }
+                    _=>{}
+                }
+            }else{close=true;bp.focus.take_press();bp.focus.moved=true;}
+            if close{picker.back();}else{picker.command_draft=Some(draft);}
+            ui.ctx().request_repaint();
+            bp.settings.layout=picker;
+            return Some(f.view.height());
+        }
         if let Some(review)=picker.config_review.as_ref() {
             if let ReviewKind::Axis(field)=review.kind{
                 let snapshot=client::poll_controllers();

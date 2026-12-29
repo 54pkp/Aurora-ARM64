@@ -41,7 +41,7 @@ impl ActionSetSummary {
             // Renaming an unmapped document is still allowed. An existing
             // ordinary bank without an exact current V2 endpoint must not be
             // silently hidden or copied to a guessed device.
-            let related = groups.iter().any(|g| !g.entries.is_empty()
+            let related = groups.iter().any(|g| g.has_ordinary_bindings()
                 && ["account", "game", "choice", "layout_sha256"].iter()
                     .all(|k| g.scope.get(*k) == old_base.get(*k)));
             return if related { Err("native binding endpoint not verified") } else { Ok(groups.to_vec()) };
@@ -61,11 +61,11 @@ impl ActionSetSummary {
         }
         let mut next = groups.to_vec();
         for (prior, later) in scopes {
-            let Some(source) = groups.iter().find(|g| g.scope == prior && !g.entries.is_empty()) else { continue; };
+            let Some(source) = groups.iter().find(|g| g.scope == prior && g.has_ordinary_bindings()) else { continue; };
             if groups.iter().any(|g| g.scope == later) { return Err("destination native binding already exists"); }
             // Menus, axis calibration, rear programs and activation receipts
             // have independent owners. They are not carried by a title edit.
-            next.push(NativeBindingGroup { scope: later, entries: source.entries.clone(), menus: NativeMenus::new() });
+            next.push(NativeBindingGroup { scope: later, entries: source.entries.clone(), commands: source.commands.clone(), menus: NativeMenus::new() });
         }
         if !NativeBindingGroup::validate(app, &next) { return Err("native binding bank exceeds limit"); }
         Ok(next)
@@ -97,7 +97,10 @@ mod tests {
         expected["index"] = serde_json::json!(1);
         let source = NativeSource::ROWS[0];
         let target = NativeTarget::CHOICES[0];
-        let original = NativeBindingGroup { scope: scoped, entries: BTreeMap::from([(source,target)]), menus: NativeMenus::new() };
+        let program = NativeCommandProgram { commands: vec![NativeCommand { id: 1, target: NativeTarget::B,
+            activator: NativeActivator::LongPress { hold_ms: 300 }, subcommands: vec![NativeTarget::Y] }] };
+        let original = NativeBindingGroup { scope: scoped, entries: BTreeMap::from([(source,target)]),
+            commands: BTreeMap::from([(NativeSource::RtSoft, program)]), menus: NativeMenus::new() };
         let mut foreign = original.clone();
         foreign.scope["device"]["generation"] = serde_json::json!(2);
         let groups = vec![original.clone(), foreign.clone()];
@@ -105,7 +108,15 @@ mod tests {
         assert_eq!(&next[..2], &groups);
         assert_eq!(next[2].scope, expected);
         assert_eq!(next[2].entries, original.entries);
+        assert_eq!(next[2].commands, original.commands);
         assert!(next[2].menus.is_empty());
+        let mut only_commands = original.clone();
+        only_commands.entries.clear();
+        let command_only = ActionSetSummary::title_rename_native_groups(app, &key, "Drive", &old, &new,
+            &a, &b, &[only_commands.clone()]).unwrap();
+        assert!(command_only[1].entries.is_empty());
+        assert_eq!(command_only[1].commands, only_commands.commands);
+        assert_eq!(command_only[1].scope, expected);
         let mut no_endpoint=a.clone();
         no_endpoint.as_object_mut().unwrap().remove("device");
         let mut later_no_endpoint=no_endpoint.clone();

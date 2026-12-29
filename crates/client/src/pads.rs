@@ -18,6 +18,9 @@ mod shm;
 pub use crate::input_config::active_game_app_id;
 pub use crate::input_config::{GameControllerRuntimeConfig, RearProgramGroup, paddle_binding_readback};
 pub use crate::input_config::{NativeBindingGroup,NativeMenuPage,NativeMenuBinding,NativeSource,NativeTarget,native_binding_written,NativeAxisGroup,ScopedAxisTuning,NativeDpadMode,GyroBehaviorMode as ScopedGyroMode,ScopedGyroGate,selected_gyro_scope,gyro_device_scope};
+pub use crate::input_config::{NativeActivator, NativeCommand, NativeCommandBank, NativeCommandEdit,
+    NativeCommandProgram, MAX_NATIVE_COMMANDS, MAX_NATIVE_SUBCOMMANDS};
+mod native_commands;
 /// Exact single connection, supplied by the native SDL producer. A slot/name
 /// alone is not an address; a new hot-plug generation must be selected again.
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -2759,9 +2762,15 @@ impl NativeMenuGate {
 #[derive(Default)]
 struct NativeSourceGate {
     menu:NativeMenuGate,
-    lease: Option<(u64,u64,u64,u64)>,
+    lease: Option<((u64,u64,u64,u64),Option<u32>)>,
+    scopes: Option<(serde_json::Value,Option<serde_json::Value>)>,
+    admitted_sources: u32,
     held_at_change:u32,
     previous:Option<crate::vpad::VirtualPadState>,
+    reset_receipts:bool,
+    last_sample: Option<ActionDeviceInstant>,
+    clocks: [native_commands::SourceClock; 20],
+    contributions: [native_commands::Targets; 20],
 }
 #[derive(Clone,Copy,Default,Debug,PartialEq,Eq)]
 struct NativeProjection {
@@ -2774,45 +2783,107 @@ impl NativeProjection {
         if self.full_rt {output.rt=u8::MAX;}
     }
 }
+
+type NativeProgramRoute<'a> = ((u64,u64,u64,u64), Option<u32>,
+    Option<(&'a serde_json::Value,Option<&'a serde_json::Value>)>,
+    &'a std::collections::BTreeMap<NativeSource,NativeTarget>, &'a NativeCommandBank);
+
 impl NativeSourceGate {
-    /// Report only a new edge uniquely attributable to this binding, never a
-    /// physical/paddle/gyro collision or first sample on a replacement vpad.
-    fn introduced(&self,route:&crate::input_config::NativeRoute,raw:u32,unmapped:crate::vpad::VirtualPadState,
-        written:crate::vpad::VirtualPadState)->u32 {
-        let Some(previous)=self.previous else{return 0;};
-        let active=raw & !self.held_at_change;
-        let mut sources=0;
-        for (&source,&target) in &route.entries {
-            if active & source.bit()==0 || route.entries.iter().any(|(&other,&v)|other!=source && v==target && active & other.bit()!=0){continue;}
-            let edge=match target {
-                NativeTarget::Lt=>unmapped.lt<255 && previous.lt<255 && written.lt==255,
-                NativeTarget::Rt=>unmapped.rt<255 && previous.rt<255 && written.rt==255,
-                _=>target.mask() & !previous.buttons & !unmapped.buttons & written.buttons!=0
-            };
-            if edge{sources |= source.bit();}
+    /// Each source contributes an independent target mask. Report only a
+    /// newly introduced actual kernel edge unique to one source, never an
+    /// existing physical/paddle/gyro/menu or other native source contribution.
+    fn introduced_targets(&self, unmapped:crate::vpad::VirtualPadState,
+        written:crate::vpad::VirtualPadState)->[Option<NativeTarget>;20] {
+        let mut witnesses = [None;20];
+        let Some(previous)=self.previous else{return witnesses;};
+        for (i, &outputs) in self.contributions.iter().enumerate() {
+            for target in NativeTarget::CHOICES {
+                if !outputs.has(target) || self.contributions.iter().enumerate()
+                    .any(|(j, other)| j != i && other.has(target)) { continue; }
+                let edge=match target {
+                    NativeTarget::Lt=>unmapped.lt<255 && previous.lt<255 && written.lt==255,
+                    NativeTarget::Rt=>unmapped.rt<255 && previous.rt<255 && written.rt==255,
+                    _=>target.mask() & !previous.buttons & !unmapped.buttons & written.buttons!=0
+                };
+                if edge { witnesses[i] = Some(target); break; }
+            }
         }
-        sources
+        witnesses
     }
+
+    #[cfg(test)]
     fn project(&mut self, route:Option<((u64,u64,u64,u64),&std::collections::BTreeMap<NativeSource,NativeTarget>)>, down:u32)->NativeProjection {
-        let Some((lease,entries))=route else{*self=Self::default();return Default::default();};
-        if self.lease!=Some(lease) {
+        let empty = NativeCommandBank::new();
+        self.project_programs(route.map(|(lease, entries)| (lease,None,None,entries,&empty)), down, 0, ActionDeviceInstant::now())
+    }
+
+    fn project_programs(&mut self, route:Option<NativeProgramRoute<'_>>, physical:u32, reserved:u32,
+        now:ActionDeviceInstant)->NativeProjection {
+        let Some((generation,device,scopes,entries,commands))=route else {
+            *self=Self::default();return Default::default();
+        };
+        let lease=(generation,device);
+        // A stale/missing poll or wake may not advance a paused hold/repeat
+        // or preserve a previous double tap. Require real lift/re-arm.
+        let command_bits=commands.keys().fold(0,|bits,source|bits|source.bit());
+        let mapped=entries.keys().fold(command_bits,|bits,source|bits|source.bit());
+        let logical=physical & !reserved;
+        let held=logical | (physical & command_bits);
+        let scope_changed=match (&self.scopes,scopes) {
+            (Some((prior,old)),Some((now,legacy)))=>prior!=now || old.as_ref()!=legacy,
+            (None,None)=>false,_=>true
+        };
+        let gap = !commands.is_empty() && self.last_sample.is_some_and(|at| now.checked_duration_since(at)
+            .is_none_or(|age| age > ActionDeviceDuration::from_millis(250)));
+        self.reset_receipts=self.lease!=Some(lease) || scope_changed || gap;
+        if self.reset_receipts {
             self.previous=None;
             self.lease=Some(lease);
-            // Already held before a lease/rebind must be released first.
-            self.held_at_change=down;
+            self.scopes=scopes.map(|(current,legacy)|(current.clone(),legacy.cloned()));
+            self.clocks=Default::default();
+            self.held_at_change=held;
         }
-        self.held_at_change &= down;
-        let active=down & !self.held_at_change;
+        self.last_sample=Some(now);
+        // Per-source admission can disappear even while the same endpoint's
+        // other mappings survive. A re-admitted held source is not a new
+        // edge. Preserve the old simple masked-menu behavior, but program
+        // clocks require real physical release across a reservation.
+        self.held_at_change |= (mapped & !self.admitted_sources) & held;
+        self.held_at_change |= physical & reserved & command_bits;
+        self.held_at_change &= held;
+        self.admitted_sources=mapped;
+        let active=logical & !self.held_at_change;
+        self.contributions=Default::default();
         let mut out=NativeProjection::default();
-        for (&source,&target) in entries {
-            // Remove only the original physical stick click. R5, rear paddles,
-            // and other mappings that independently produce that bit survive.
+        let mut all=native_commands::Targets::default();
+        for source in NativeSource::ROWS {
+            let entry=entries.get(&source);
+            let program=commands.get(&source);
+            let idx=source as usize;
+            if entry.is_none() && program.is_none() {
+                self.clocks[idx]=Default::default();
+                continue;
+            }
+            // Remove only the original physical stick click. The existing
+            // paddle/rear/menu/gyro/other-source contributions remain separate.
             match source { NativeSource::LeftStickClick=>out.consumed_buttons|=0x0040,
                 NativeSource::RightStickClick=>out.consumed_buttons|=0x0080,_=>{} }
-            if active & source.bit()==0 {continue;}
-            match target { NativeTarget::Lt=>out.full_lt=true,NativeTarget::Rt=>out.full_rt=true,
-                _=>out.buttons |= target.mask() }
+            let down=active & source.bit()!=0;
+            let admitted=(reserved | self.held_at_change) & source.bit()==0;
+            let mut targets=native_commands::Targets::default();
+            if !admitted { self.clocks[idx]=Default::default(); }
+            else if let Some(program)=program {
+                // A malformed bank is already rejected before routing; never
+                // fall through to a legacy target on an explicit program.
+                targets=self.clocks[idx].sample(program,down,now);
+            } else {
+                self.clocks[idx]=Default::default();
+                if down && let Some(&target)=entry { targets.add(target); }
+            }
+            self.contributions[idx]=targets;
+            all.union(targets);
         }
+        out.buttons=all.buttons;out.full_lt=all.lt;out.full_rt=all.rt;
         out
     }
 }
@@ -7011,6 +7082,7 @@ mod platform {
                 if let Some(imu) = pair.aux.imu.as_mut() { imu.discard_report(); }
                 for o in &mut pads {
                     o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
+                    o.native_source_gate=Default::default();
                     o.gyro_endpoint.revoke();
                     o.r5 = Default::default();
                     o.aim.retire_live();
@@ -7764,8 +7836,9 @@ mod platform {
                             && (!r.menus.is_empty() || o.native_source_gate.menu.claimed!=0))
                             .and_then(|r|native_endpoint.map(|e|((r.generation,e.generation()),&r.menus)));
                         let menu=o.native_source_gate.menu.project(menu_route,raw,menu_held,sticks,native_pads);
-                        let raw=raw & !menu.reserved;
-                        let mut native=o.native_source_gate.project(native_route.as_ref().map(|r|(r.generation,&r.entries)),raw);
+                        let mut native=o.native_source_gate.project_programs(native_route.as_ref().map(|r|
+                            (r.generation,r.command_device_generation(),Some(r.command_scopes()),&r.entries,&r.commands)),
+                            raw,menu.reserved,Instant::now());
                         native.consumed_buttons|=menu.consumed;
                         let mut base=if native.consumed_buttons!=0 {
                             build_virtual_pad_state(physical_buttons & !native.consumed_buttons,paddles,sticks,triggers,&pad_cal,&ergo,
@@ -7931,10 +8004,15 @@ mod platform {
                             route_current,revoked,written.is_ok(),!link_failed,
                             crate::input_config::revoke_native_source_receipts);
                         if receipt_route_live {
+                            if o.native_source_gate.reset_receipts {
+                                crate::input_config::revoke_native_source_receipts(&device_id);
+                            }
                             if let Some(route)=native_route.as_ref() {
                                 if !projected && matches!(written,Ok(true)) {
                                     // A simultaneous gyro transition is not evidence for this binding.
-                                    route.receipt(o.native_source_gate.introduced(route,raw,witness_base,vstate));
+                                    let edges=o.native_source_gate.introduced_targets(witness_base,vstate);
+                                    route.receipt(super::NativeSource::ROWS.into_iter().zip(edges)
+                                        .filter_map(|(source,target)| target.map(|target|(source,target))));
                                 }
                                 o.native_source_gate.previous=written.as_ref().ok().map(|_|vstate);
                             }
@@ -9454,6 +9532,62 @@ mod w25_native_sample_tests {
         let neutral = gate.project(Some((rev, &new)), 0, 0, sticks, [Default::default(); 2]);
         assert_eq!(neutral.sticks, 0);
         assert_eq!(gate.project(Some((rev, &new)), right, right, sticks, [Default::default(); 2]).input.buttons, T::B.mask());
+    }
+
+    #[test]
+    fn w52_native_command_gate_or_contributions_and_unique_receipts_rearm_on_exact_scope_loss() {
+        use NativeSource as S;use NativeTarget as T;
+        let start=ActionDeviceInstant::now();
+        let at=|ms|start+ActionDeviceDuration::from_millis(ms);
+        let entries=std::collections::BTreeMap::from([(S::RtSoft,T::A)]);
+        let program=|id,target,subcommands,activator|NativeCommandProgram{
+            commands:vec![NativeCommand{id,target,subcommands,activator}]};
+        let commands=NativeCommandBank::from([
+            (S::LtSoft,program(1,T::A,vec![T::B],NativeActivator::Press)),
+            (S::LeftPadClick,program(2,T::Rt,vec![],NativeActivator::LongPress{hold_ms:300})),
+        ]);
+        let first=serde_json::json!({"device":"one","set":"Default"});
+        let changed=serde_json::json!({"device":"one","set":"Changed"});
+        let lease=(1,2,3,4);
+        let r7=Some((lease,Some(7),Some((&first,None)),&entries,&commands));
+        let r8=Some((lease,Some(8),Some((&first,None)),&entries,&commands));
+        let changed_route=Some((lease,Some(8),Some((&changed,None)),&entries,&commands));
+        let mut gate=NativeSourceGate::default();
+        let left=S::LtSoft.bit();let right=S::RtSoft.bit();let long=S::LeftPadClick.bit();
+        assert_eq!(gate.project_programs(r7,left,0,at(0)).buttons,0);
+        gate.project_programs(r7,0,0,at(10));
+        gate.previous=Some(crate::vpad::VirtualPadState::default());
+        let both=gate.project_programs(r7,left|right,0,at(20));
+        assert_eq!(both.buttons,T::A.mask()|T::B.mask());
+        let mut actual=crate::vpad::VirtualPadState::default();both.apply(&mut actual);
+        // Only B is unique to the left source; right's A is shared, never
+        // mistaken for a second successful source receipt.
+        let witnesses=gate.introduced_targets(Default::default(),actual);
+        assert_eq!(witnesses[S::LtSoft as usize],Some(T::B));
+        assert_eq!(witnesses[S::RtSoft as usize],None);
+        gate.previous=Some(actual);
+        let only_right=gate.project_programs(r7,right,0,at(30));
+        assert_eq!(only_right.buttons,T::A.mask());
+        gate.project_programs(r7,long,0,at(40));
+        assert!(!gate.project_programs(r7,long,0,at(190)).full_rt);
+        assert!(gate.project_programs(r7,long,0,at(340)).full_rt);
+        assert!(!gate.project_programs(r8,long,0,at(350)).full_rt);
+        assert!(!gate.project_programs(r8,long,0,at(500)).full_rt);
+        gate.project_programs(r8,0,0,at(510));
+        assert_eq!(gate.project_programs(r8,left,0,at(520)).buttons,T::A.mask()|T::B.mask());
+        assert_eq!(gate.project_programs(changed_route,left,0,at(530)).buttons,0);
+        gate.project_programs(changed_route,0,0,at(540));
+        gate.project_programs(changed_route,left,left,at(550));
+        assert_eq!(gate.project_programs(changed_route,left,0,at(560)).buttons,0);
+        gate.project_programs(changed_route,0,0,at(570));
+        assert_ne!(gate.project_programs(changed_route,left,0,at(580)).buttons,0);
+        // Lost observation, explicit route revocation and held re-entry all
+        // return neutral until a physical release.
+        assert_eq!(gate.project_programs(changed_route,left,0,at(900)).buttons,0);
+        assert_eq!(gate.project_programs(None,left,0,at(910)).buttons,0);
+        assert_eq!(gate.project_programs(changed_route,left,0,at(920)).buttons,0);
+        gate.project_programs(changed_route,0,0,at(930));
+        assert_ne!(gate.project_programs(changed_route,left,0,at(940)).buttons,0);
     }
 
     #[test]
