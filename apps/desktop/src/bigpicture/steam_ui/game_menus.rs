@@ -5940,6 +5940,47 @@ fn dlc_content_identity(
     key
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct DlcPayloadReadout {
+    installed: bool,
+    disk_bytes: Option<u64>,
+    saved_enabled: bool,
+}
+
+fn dlc_payload_readout(
+    child: AppId,
+    has_copy: bool,
+    has_catalog_depot: bool,
+    depots: &[local::manage::InstalledDepot],
+    snap: &crate::builtin::library::GameManageSnapshot,
+) -> DlcPayloadReadout {
+    let mut installed = false;
+    let mut total = Some(0u64);
+    for depot in depots.iter().filter(|depot| has_copy && depot.dlc_app == Some(child)) {
+        let proven = depot.depot != 0 && depot.manifest != 0
+            && depots.iter().filter(|other| other.depot == depot.depot).count() == 1;
+        installed |= proven;
+        total = total.and_then(|sum| {
+            (proven && depot.size > 0).then(|| sum.checked_add(depot.size)).flatten()
+        });
+    }
+    let saved_enabled = !snap.disabled_dlc.contains(&child)
+        && (!has_copy || !has_catalog_depot || installed || snap.enabled_dlc.contains(&child));
+    // Steam's DLC row describes bytes on disk. Neither catalog estimates nor
+    // queued, downloading or verifying bytes from the parent can support it.
+    DlcPayloadReadout { installed, disk_bytes: total.filter(|&bytes| bytes > 0), saved_enabled }
+}
+
+fn dlc_payload_row_id(app: AppId, child: AppId) -> Id {
+    Id::unique(("bp-manage-dlc", app, child))
+}
+
+fn retire_dlc_payload_input(ctx: &egui::Context, id: Id) {
+    // A gesture first revealed on this row must not survive hiding/locking it,
+    // even when both passes happen in the same frame.
+    ctx.data_mut(|data| { data.remove::<CompleteRowInput>(id.with("complete-row-input")); });
+}
+
 fn dlc_review_text(p: &egui::Painter, detail: &str, width: f32, s: f32) -> (f32, std::sync::Arc<egui::Galley>) {
     let offset = 24.0 * s + paint::text_width(p, icons::WARNING, w::font(16.0 * s));
     let mut job = egui::text::LayoutJob::simple(detail.to_owned(),
@@ -9676,8 +9717,16 @@ fn draw_properties_inner(
                 pending_focus = Some(Id::unique(("bp-manage-dlc-cancel", id)));
                 ui.ctx().request_repaint();
             }
+            // The short dispatch acknowledgement can clear before the parent
+            // finishes queue, update or verify work. Keep the DLC edit controls
+            // read-only until there is a new safe review opportunity.
+            let dlc_busy = snap.dlc_pending || op_busy || defer_copy;
+            let online = f.app.state.online();
+            let owner = identity::viewer(&f.app.state).filter(|_| has_manage_snapshot && !f.app.demo);
+            let rows_read_only = dlc_busy || owner.is_none();
+            let apply_locked = rows_read_only || !online;
             let presentation = content.with((bp.page_focus_epoch, ui.ctx().viewport_id(),
-                i18n::language().code(), f.app.state.online(), defer_copy, offline_apply));
+                i18n::language().code(), online, dlc_busy));
             if odin_body {
                 y = paint_properties_subheading(ui, clip, left, y, width, &t!("DLC ({n})", n = dlcs.len()), card_sub_h, s);
             } else {
@@ -9706,62 +9755,40 @@ fn draw_properties_inner(
             } else {
                 for (dlc_id, dlc_name) in &dlcs {
                     let dlc_id = *dlc_id;
-                    let target = Id::unique(("bp-manage-dlc", id, dlc_id));
+                    let target = dlc_payload_row_id(id, dlc_id);
                     let item_h = if odin_body { card_detail_h } else { row_h };
                     let item_step = if odin_body { card_detail_h + card_gap } else { row_h };
                     let rect = Rect::from_min_size(pos2(left, y), vec2(width, item_h));
-                    if !clip.intersects(rect) {
-                        if !snap.dlc_pending {
-                            bp.focus.item(ui, target, rect, clip, Place::Page);
-                        }
+                    if !rows_read_only && !clip.intersects(rect) {
+                        retire_dlc_payload_input(ui.ctx(), target);
+                        bp.focus.item(ui, target, rect, clip, Place::Page);
                         y += item_step;
                         continue;
                     }
                     let has_content = owned
                         .as_ref()
                         .is_some_and(|o| o.depots.iter().any(|x| x.dlc_app == Some(dlc_id)));
-                    let is_installed = bp
-                        .manage
-                        .installed_depots
-                        .iter()
-                        .any(|x| x.dlc_app == Some(dlc_id));
-                    if snap.dlc_pending {
-                        // Editable desired state is not the installed receipt.
-                        // While the download request is unresolved, all rows
-                        // retain truthful status but no Toggle or activation.
-                        let status = if is_installed {
-                            t!("Installed")
-                        } else if has_content {
-                            t!("Not installed")
-                        } else {
-                            t!("Busy")
-                        };
+                    let readout = dlc_payload_readout(dlc_id, installed.is_some(), has_content,
+                        &bp.manage.installed_depots, &snap);
+                    let sub = readout.disk_bytes.map(|bytes| format!("{}: {}", t!("Size on disk"), ui::bytes(bytes)));
+                    if rows_read_only {
+                        retire_dlc_payload_input(ui.ctx(), target);
+                        // A pending preference is neither saved nor installed. Keep
+                        // the read-back for this child distinct from the parent task.
+                        let status = if owner.is_none() { t!("Unknown") }
+                            else if readout.saved_enabled { t!("Enabled") }
+                            else { t!("Disabled") };
+                        let label = sub.as_deref().map_or_else(|| status.to_owned(), |size| format!("{status} · {size}"));
                         paint_locked_property(ui, &mut bp.focus, target, rect, clip,
-                            dlc_name, status, odin_body, s);
+                            dlc_name, &label, odin_body, s);
                         y += item_step;
                         continue;
                     }
-                    let on=bp.manage.dlc_draft.as_ref().map_or(!snap.disabled_dlc.contains(&dlc_id),|d|d.desired(dlc_id,is_installed,has_content,installed.is_some()));
-                    let size: u64 = owned
-                        .as_ref()
-                        .map(|o| {
-                            o.depots
-                                .iter()
-                                .filter(|x| x.dlc_app == Some(dlc_id))
-                                .filter_map(|x| {
-                                    x.manifest(crate::builtin::library::display_branch(
-                                        &snap.branch,
-                                        &bp.manage.installed_build.1,
-                                    ))
-                                    .filter(|m| m.0 != 0)
-                                    .map(|m| m.1)
-                                })
-                                .fold(0u64, u64::saturating_add)
-                        })
-                        .unwrap_or(0);
-                    let sub = (size > 0).then(|| ui::bytes(size));
-                    let row_scope=identity::viewer(&f.app.state).filter(|_|!f.app.demo&&!snap.dlc_pending&&property_view_clear(bp,ui,id,false))
-                        .map(|owner|presentation.with((owner,f.app.state.launch_epoch,id,bp.page_since.to_bits(),dlc_id,on)));
+                    let on = bp.manage.dlc_draft.as_ref().map_or(readout.saved_enabled,
+                        |d| d.desired(dlc_id, readout.installed, has_content, installed.is_some()));
+                    let row_scope = owner.filter(|_| property_view_clear(bp, ui, id, false))
+                        .map(|owner| presentation.with((owner, f.app.state.launch_epoch, id,
+                            bp.page_since.to_bits(), dlc_id, on)));
                     let toggled = guarded_complete_property_row(ui,&mut bp.focus,target,rect,clip,row_scope,|ui,focus| if odin_body {
                         paint_properties_card_toggle(
                             ui, focus, target, rect, clip,
@@ -9783,10 +9810,14 @@ fn draw_properties_inner(
                     let dlc_apply_id = Id::unique(("bp-manage-dlc-apply", id));
                     let can_confirm=bp.manage.frozen_dlc.as_ref().is_some_and(|r|r.has_choices());
                     let local_only=can_confirm && bp.manage.frozen_dlc.as_ref().is_some_and(|r|!r.has_file_changes());
-                    let dlc_label = if snap.dlc_pending {t!("Download requested")} else if bp.manage.dlc_plan.is_some()&&bp.manage.frozen_dlc.is_none() {t!("Unavailable")} else if defer_copy {
+                    let dlc_label = if snap.dlc_pending {
+                        t!("Download requested")
+                    } else if dlc_busy {
                         t!("Busy")
-                    } else if offline_apply {
+                    } else if !online {
                         t!("Go online to apply changes")
+                    } else if owner.is_none() || bp.manage.dlc_plan.is_some() && bp.manage.frozen_dlc.is_none() {
+                        t!("Unavailable")
                     } else if local_only {
                         t!("Save")
                     } else {
@@ -9861,7 +9892,7 @@ fn draw_properties_inner(
                             s,
                         );
                         let confirm_id=Id::unique(("bp-manage-dlc-confirm",id));
-                        let review_scope=bp.manage.frozen_dlc.as_ref().filter(|_|!snap.dlc_pending&&!defer_copy&&!offline_apply
+                        let review_scope=bp.manage.frozen_dlc.as_ref().filter(|_|!apply_locked
                             &&property_view_clear(bp,ui,id,false)).map(|frozen|presentation.with((frozen.draft.scope.owner,frozen.draft.scope.epoch,
                             frozen.draft.scope.visit,id,&frozen.target_depots,&frozen.installed_depots,&frozen.choices,
                             &frozen.request.branch,&frozen.request.language,&frozen.request.platform,frozen.release)));
@@ -9870,7 +9901,8 @@ fn draw_properties_inner(
                                 ui,focus,confirm_id,confirm_rect,clip,Some(icons::DOWNLOAD),dlc_label,
                                 SpButtonKind::InstallBlue,None,s).activated)
                         } else {
-                            let reason = if !can_confirm && !freeze_failed && !snap.dlc_pending {
+                            retire_dlc_payload_input(ui.ctx(), confirm_id);
+                            let reason = if !can_confirm && !freeze_failed && !apply_locked {
                                 t!("No DLC changes to apply.")
                             } else {
                                 dlc_label
@@ -9905,26 +9937,21 @@ fn draw_properties_inner(
                             pos2(left, y),
                             vec2(width.min(280.0 * s), paint::row_height(48.0, s)),
                         );
-                        let apply_scope=identity::viewer(&f.app.state).filter(|_|!snap.dlc_pending&&!f.app.demo
-                            &&property_view_clear(bp,ui,id,false)).map(|owner|presentation.with((owner,id,bp.page_since.to_bits(),f.app.state.launch_epoch)));
-                        if snap.dlc_pending {
+                        let apply_scope = owner.filter(|_| !apply_locked && property_view_clear(bp, ui, id, false))
+                            .map(|owner| presentation.with((owner, id, bp.page_since.to_bits(), f.app.state.launch_epoch)));
+                        if apply_locked {
+                            retire_dlc_payload_input(ui.ctx(), dlc_apply_id);
                             paint_locked_dlc_action(ui, &mut bp.focus, dlc_apply_id, btn_rect, clip, dlc_label, s);
                         } else if guarded_complete_property_row(ui,&mut bp.focus,dlc_apply_id,btn_rect,clip,apply_scope,|ui,focus|primitives::sp_button(
                             ui,focus,dlc_apply_id,btn_rect,clip,Some(icons::DOWNLOAD),dlc_label,
-                            if defer_copy||offline_apply{SpButtonKind::Neutral}else{SpButtonKind::InstallBlue},None,s).activated)
+                            SpButtonKind::InstallBlue,None,s).activated)
                         {
-                            if defer_copy||snap.dlc_pending {
-                                manage::notify_locked(bp, f, manage::busy_message());
-                            } else if offline_apply {
-                                manage::notify_locked(bp, f, t!("Go online to apply changes"));
-                            } else {
-                                let plan=manage::review_dlc(bp,f,id,g,owned.as_ref(),&dlcs,&snap);
-                                ui.ctx().data_mut(|d| d.insert_temp(review_key, content));
-                                manage::remember_review_row(bp, f.app.state.steam_id, id, dlc_apply_id);
-                                bp.manage.dlc_plan = Some(plan);
-                                pending_focus = Some(Id::unique(("bp-manage-dlc-cancel", id)));
-                                ui.ctx().request_repaint();
-                            }
+                            let plan=manage::review_dlc(bp,f,id,g,owned.as_ref(),&dlcs,&snap);
+                            ui.ctx().data_mut(|d| d.insert_temp(review_key, content));
+                            manage::remember_review_row(bp, f.app.state.steam_id, id, dlc_apply_id);
+                            bp.manage.dlc_plan = Some(plan);
+                            pending_focus = Some(Id::unique(("bp-manage-dlc-cancel", id)));
+                            ui.ctx().request_repaint();
                         }
                         y = btn_rect.bottom() + 14.0 * s;
                     }
@@ -10308,6 +10335,57 @@ mod tests {
         assert_ne!(moved, selected);
         app.depots[0].manifests[0].1 += 1;
         assert_ne!(selected, key(&state, &app));
+    }
+
+    #[test]
+    fn w52_dlc_payload_keeps_sibling_disk_bytes_and_saved_choices_separate() {
+        use crate::builtin::library::GameManageSnapshot;
+        let mut snap = GameManageSnapshot::default();
+        snap.enabled_dlc.insert(7);
+        snap.disabled_dlc.insert(8);
+        let depot = |depot, manifest, size, dlc_app| local::manage::InstalledDepot {
+            depot, manifest, size, dlc_app,
+        };
+        let rows = [
+            depot(10, 1, 100_000, None), // parent files
+            depot(11, 1, 1024, Some(7)),
+            depot(12, 1, 512, Some(7)),
+            depot(13, 1, 32, Some(8)),    // files present, preference disabled
+            depot(14, 1, 0, Some(9)),    // zero also represents missing manifest size
+            depot(15, 0, 4096, Some(10)), // no valid file receipt
+        ];
+        let read = |child, has_copy, declared| dlc_payload_readout(child, has_copy, declared, &rows, &snap);
+        assert_eq!(read(7, true, true), DlcPayloadReadout { installed: true, disk_bytes: Some(1536), saved_enabled: true });
+        assert_eq!(read(8, true, true), DlcPayloadReadout { installed: true, disk_bytes: Some(32), saved_enabled: false });
+        assert_eq!(read(9, true, true), DlcPayloadReadout { installed: true, disk_bytes: None, saved_enabled: true });
+        assert_eq!(read(10, true, true), DlcPayloadReadout { installed: false, disk_bytes: None, saved_enabled: false });
+        assert_eq!(read(11, true, false), DlcPayloadReadout { installed: false, disk_bytes: None, saved_enabled: true });
+        assert_eq!(read(7, false, true).disk_bytes, None, "no copy must not inherit old depot bytes");
+        let ambiguous = [depot(42, 1, 10, Some(7)), depot(42, 1, 10, Some(8))];
+        assert_eq!(dlc_payload_readout(7, true, true, &ambiguous, &snap).disk_bytes, None);
+    }
+
+    #[test]
+    fn w52_dlc_payload_retired_gesture_cannot_move_to_a_sibling_or_other_parent() {
+        let ctx = egui::Context::default();
+        let row = dlc_payload_row_id(50, 51);
+        let sibling = dlc_payload_row_id(50, 52);
+        let other_parent = dlc_payload_row_id(60, 51);
+        assert_ne!(row, sibling);
+        assert_ne!(row, other_parent);
+        let scope = Id::new(("synthetic-dlc", 50, 51));
+        let mut input = CompleteRowInput::default();
+        assert!(!input.observe(Some(scope), 1, false, false, false, false));
+        assert!(input.observe(Some(scope), 2, true, true, false, false));
+        assert!(input.pointer_press);
+        ctx.data_mut(|data| data.insert_temp(row.with("complete-row-input"), input));
+        retire_dlc_payload_input(&ctx, row);
+        for id in [row, sibling, other_parent] {
+            let mut gate = ctx.data(|data| data.get_temp::<CompleteRowInput>(id.with("complete-row-input")))
+                .unwrap_or_default();
+            assert!(!gate.observe(Some(scope.with(id)), 3, false, false, true, false));
+            assert!(!gate.pointer_press, "a stale release cannot edit a DLC row");
+        }
     }
 
     #[test]
@@ -10754,6 +10832,90 @@ mod tests {
 
     // Exercise the same manage::page entry as the launcher in the existing isolated demo process.
     // Only Cancel / Back is ever sent to a review, never Accept on the destructive row.
+    // Uses the existing isolated demo transport of wave7_draw_properties_multiframe.
+    fn w52_dlc_payload_busy_fixture(app: &mut crate::app::SteamApp, id: AppId, first: AppId, second: AppId) {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        use model::DownloadPhase;
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ctx.set_pixels_per_point(1.5);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let view = screen.shrink2(vec2(0.0, 48.0));
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.sync_skin_with_ctx(&ctx);
+        bp.open(Page::GameManage(id), 0.0);
+        let first_key = dlc_payload_row_id(id, first);
+        let second_key = dlc_payload_row_id(id, second);
+        let apply = Id::unique(("bp-manage-dlc-apply", id));
+        let old_name = std::mem::replace(&mut app.state.apps.as_mut().unwrap().get_mut(&first).unwrap().name,
+            format!("00 {}", "Synthetic DLC with a very long title ".repeat(6)));
+        let old_link = std::mem::replace(&mut app.state.link, client::Link::Online);
+        let old_queue = std::mem::take(&mut app.state.download_queue);
+        let old_status = app.state.downloads.remove(&id);
+
+        let tick = |app: &mut crate::app::SteamApp, bp: &mut BigPicture, accept: bool, events: Vec<egui::Event>| {
+            let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
+                focused: true, events, ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, accept);
+                let mut actions = Vec::new();
+                let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                    s: 1.0, view, pad: 24.0, now, x: false, y: false, lb: false, rb: false,
+                    lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                let top = view.top() - bp.scroller("page").pos;
+                manage::page(bp, ui, &mut f, top, id);
+                let pref = bp.preferred.unwrap_or(GamePropertiesTab::Dlc.id());
+                bp.focus.end(&[pref], pref);
+                assert!(actions.is_empty(), "the isolated DLC fixture never dispatches work");
+            }).textures_delta.clear();
+        };
+        tick(app, &mut bp, false, vec![]);
+        bp.manage.property_tab = GamePropertiesTab::Dlc;
+        bp.focus.current = Some(first_key);
+        tick(app, &mut bp, false, vec![]);
+        tick(app, &mut bp, false, vec![]);
+        assert!(bp.focus.exists(first_key) && bp.focus.exists(second_key));
+        assert_eq!(bp.focus.current, Some(first_key));
+        let pos = bp.focus.focused().expect("long synthetic DLC card").0.center();
+        assert!(view.contains(pos));
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        let touch = |phase| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None,
+        };
+        tick(app, &mut bp, false, vec![touch(egui::TouchPhase::Start), pointer(true)]);
+        let before = bp.manage.dlc_draft.as_ref().unwrap().clone();
+        for phase in [None, Some(DownloadPhase::Downloading), Some(DownloadPhase::Verifying)] {
+            if let Some(phase) = phase {
+                app.state.download_queue.clear();
+                app.state.downloads.insert(id, model::DownloadStatus {
+                    app_id: id, phase, downloaded: 100, download_total: 200, disk_done: 300, disk_total: 400,
+                    ..Default::default()
+                });
+            } else {
+                app.state.download_queue.push(id);
+            }
+            tick(app, &mut bp, true, vec![]);
+            assert!(!bp.focus.exists(first_key) && !bp.focus.exists(second_key) && !bp.focus.exists(apply));
+        }
+        app.state.downloads.get_mut(&id).unwrap().phase = DownloadPhase::Done;
+        tick(app, &mut bp, false, vec![touch(egui::TouchPhase::End), pointer(false)]);
+        let after = bp.manage.dlc_draft.as_ref().unwrap();
+        assert_eq!((&after.enabled, &after.disabled), (&before.enabled, &before.disabled));
+        assert!(bp.focus.exists(first_key) && bp.focus.exists(second_key) && bp.manage.dlc_plan.is_none());
+        app.state.link = client::Link::Offline;
+        tick(app, &mut bp, true, vec![]);
+        assert!(!bp.focus.exists(apply) && bp.manage.dlc_plan.is_none());
+
+        app.state.link = old_link;
+        app.state.download_queue = old_queue;
+        app.state.downloads.remove(&id);
+        if let Some(old) = old_status { app.state.downloads.insert(id, old); }
+        app.state.apps.as_mut().unwrap().get_mut(&first).unwrap().name = old_name;
+    }
+
     fn wave21b_review_and_shortcut_cancel(app: &mut crate::app::SteamApp, id: AppId, move_dest: &std::path::Path) {
         use crate::bigpicture::{shortcuts, steam_skin_switch::ActiveSkin, Tab};
         // Exercise the InstalledFiles receipt row on the isolated demo client. ARM64
@@ -10793,6 +10955,7 @@ mod tests {
             assert!(apps.insert(child, model::OwnedApp { app_id: child, parent: Some(id), kind: "dlc".into(),
                 name: format!("fixture DLC {child}"), ..Default::default() }).is_none());
         }
+        w52_dlc_payload_busy_fixture(app, id, fixture_dlc[0], fixture_dlc[1]);
         for skin in ActiveSkin::ALL {
             for ((w, h), dpi) in [((1280.0, 720.0), 1.0), ((1920.0, 1080.0), 1.0),
                 ((1280.0, 720.0), 1.5), ((1920.0, 1080.0), 1.5)] {
