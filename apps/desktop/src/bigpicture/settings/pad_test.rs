@@ -842,15 +842,32 @@ fn backend_feedback(id: &str) -> Option<client::pads::haptics::PulseFeedback> {
 }
 
 #[derive(Clone, PartialEq)]
-pub(super) struct ProbeAddress { pad: Device, transport: client::ConnectionKind }
+pub(super) struct ProbeAddress {
+    pad: Device,
+    transport: client::ConnectionKind,
+    generation: Option<u32>,
+}
+
+// Anonymous routes have no generation. Once the backend has identified an
+// instance, never fall back to its reusable name/id when that proof is lost.
+fn reader_generation(id: &str) -> Option<u32> {
+    client::ActionSetSummary::input_action_device_generation(id).filter(|g| *g != 0)
+}
 
 impl From<&DetectedController> for ProbeAddress {
-    fn from(p: &DetectedController) -> Self { Self { pad: Device::from(p), transport: p.connection } }
+    fn from(p: &DetectedController) -> Self {
+        Self { pad: Device::from(p), transport: p.connection, generation: reader_generation(&p.id) }
+    }
 }
 
 impl ProbeAddress {
+    fn matches(&self, p: &DetectedController) -> bool {
+        self.pad.matches(p) && self.pad.has_gyro == p.has_gyro && self.transport == p.connection
+            && self.generation == reader_generation(&p.id)
+    }
+
     fn dispatch(&self, pads: &[DetectedController], enabled: bool, send: impl FnOnce(&str)) -> bool {
-        if enabled && pads.iter().any(|p| self.pad.matches(p) && self.pad.has_gyro == p.has_gyro && self.transport == p.connection
+        if enabled && pads.iter().any(|p| self.matches(p)
             && p.has_rumble && addressable(pads, p)
             && owned_target(&self.pad).is_none_or(profile_allows_probe))
         {
@@ -864,7 +881,7 @@ impl ProbeAddress {
 
     fn tally(&self, ctx: &Context) -> ProbeTally {
         ctx.data(|d| d.get_temp::<(Self, ProbeTally)>(Self::receipt_id()))
-            .filter(|(bound, _)| bound == self).map(|(_, tally)| tally).unwrap_or_default()
+            .filter(|(bound, _)| bound == self && self.generation == reader_generation(&self.pad.id)).map(|(_, tally)| tally).unwrap_or_default()
     }
 
     fn request_with(&self, ctx: &Context, now: Instant, pads: &[DetectedController],
@@ -899,8 +916,7 @@ impl ProbeAddress {
         ctx.data_mut(|d| {
             let id = Self::receipt_id();
             if let Some((bound, _)) = d.get_temp::<(Self, ProbeTally)>(id)
-                && !pads.iter().any(|p| bound.pad.matches(p) && p.has_rumble
-                    && bound.pad.has_gyro == p.has_gyro && p.connection == bound.transport && addressable(pads, p))
+                && !pads.iter().any(|p| bound.matches(p) && p.has_rumble && addressable(pads, p))
             { d.remove::<(Self, ProbeTally)>(id); }
         });
     }
@@ -940,7 +956,10 @@ struct View {
     motion_back: bool,
     seen: Buttons,
     disconnected: bool,
-    armed: Vec<Arc<Device>>,
+    armed: Vec<Arc<ProbeAddress>>,
+    generation: Option<u32>,
+    rebound_focus: Option<Id>,
+    host: Option<TestOrigin>,
     held: Option<(String, Instant)>,
     exit: bool,
     opening: Option<Buttons>,
@@ -999,6 +1018,21 @@ fn probe_ready(read_only: bool, leaving: bool, endpoint: bool, enabled: bool,
 }
 
 impl View {
+    // Called on the UI copy. Never grant a rounded value a new timestamp or
+    // alter the callback's watermark just because the screen repainted.
+    fn refresh_motion_display(&mut self, now: Instant) -> Option<Duration> {
+        if self.details.is_some() { return None; }
+        if let Some(stamp) = self.gyro_report.filter(|stamp| stamp.is_fresh_at(now)) {
+            return Some(client::pads::GYRO_REPORT_MAX_AGE - now.duration_since(stamp.received_at));
+        }
+        self.gyro_report = None;
+        self.gyro_scope = None;
+        if let Some(live) = &mut self.live {
+            live.has_motion = false;
+        }
+        None
+    }
+
     fn record_probe_attempt(&mut self, now: Instant, dispatched: Option<ProbeTally>) {
         self.last_probe = Some(now);
         self.pulse_requested = dispatched.is_some();
@@ -1021,9 +1055,10 @@ impl View {
         let mut same = pads.iter().filter(|p| !is_sysfs(p.backend) && p.id.trim() == bound.id.trim());
         if let Some(pad) = same.next() {
             return (same.next().is_none() && bound.matches(pad) && transport_matches(pad)
-                && bound.has_gyro == pad.has_gyro && addressable(pads, pad)).then_some((pad, false));
+                && bound.has_gyro == pad.has_gyro && addressable(pads, pad)
+                && self.generation.is_none_or(|g| reader_generation(&pad.id) == Some(g))).then_some((pad, false));
         }
-        if self.exact_gyro_instance { return None; }
+        if self.exact_gyro_instance || self.host.is_some_and(TestOrigin::pins_instance) { return None; }
         // A changed instance ID has no stable meaning for external USB/Bluetooth twins.
         // Only the launcher's source-bound primary Odin stream has a trusted composite mark.
         let profile = owned_target(self.bound.as_ref()?)?;
@@ -1077,7 +1112,8 @@ impl View {
         };
         if let Some((pad, rebound)) = self.resolve(chosen, pads) {
             if rebound {
-                *self = Self { selected_back_only: self.selected_back_only,
+                *self = Self { selected_back_only: self.selected_back_only, host: self.host,
+                    rebound_focus: Some(Id::unique(("bp-set-row", CONTROLLER, controller_test_row_key(pad)))),
                     details: self.details.is_some().then(details::Tracking::default), ..Self::default() };
             }
             if self.bound.is_none() {
@@ -1089,6 +1125,7 @@ impl View {
                     self.motion_reason = MotionReason::VirtualXbox360 { target_profile: "xb360".into() };
                 }
                 self.bound = Some(Arc::new(next));
+                self.generation = reader_generation(&pad.id);
             }
             self.transport = Some(pad.connection);
             self.has_rumble = pad.has_rumble;
@@ -1117,8 +1154,9 @@ impl View {
             pending.0 &= pressed.0;
             self.seen.0 |= pressed.0 & !pending.0;
             self.gyro_report = pad.live.raw_gyro_report.filter(|stamp|
-                !self.selected_back_only && pad.has_gyro && pad.live.has_motion && stamp.is_fresh_at(now));
-            let scope = self.gyro_report
+                self.details.is_none() && pad.has_gyro && pad.live.has_motion && stamp.is_fresh_at(now)
+                    && pad.live.raw_gyro.iter().all(|v| v.is_finite()));
+            let scope = self.gyro_report.filter(|_| !self.selected_back_only)
                 .and_then(|_| gyro_calibration_snapshot(&pad.id).map(|(scope, _)| scope));
             if self.gyro_scope != scope {
                 if self.motion_capture.started() || self.motion_capture.failure_at(now).is_some() {
@@ -1158,6 +1196,8 @@ impl View {
             // recycled slot, device path or SDL instance ID looks familiar.
             self.disconnected = true;
             self.bound = None;
+            self.generation = None;
+            self.rebound_focus = None;
             self.transport = None;
             self.has_rumble = false;
             self.probe_count = 0;
@@ -1186,7 +1226,7 @@ impl View {
         if self.live.is_some() || self.disconnected {
             for p in pads.iter().filter(|p| !self.selected_back_only || self.bound.as_ref().is_some_and(|d| d.matches(p))) {
                 if p.live.raw_buttons & back == 0 && unique(p) && !self.armed.iter().any(|d| d.matches(p)) {
-                    self.armed.push(Arc::new(Device::from(p)));
+                    self.armed.push(Arc::new(ProbeAddress::from(p)));
                 }
             }
         }
@@ -1220,7 +1260,8 @@ impl View {
             .is_some_and(|(old, new)| old.compare_at(new, now));
         // Idle identical sensor values should not repaint merely because the report id changed.
         // The capture watermark and scope still wake an active calibration or revocation.
-        if previous.gyro_report.is_some() && self.gyro_report.is_some() {
+        if previous.gyro_report.is_some_and(|old| old.is_fresh_at(now)
+            && self.gyro_report.is_some_and(|new| new.same_stream(old))) {
             previous.gyro_report = self.gyro_report;
         }
         renewed || *self != previous
@@ -1243,23 +1284,21 @@ pub(super) struct Test {
 
 impl Test {
     fn begin(
-        mut pad: Device,
-        transport: client::ConnectionKind,
-        label: String,
+        request: TestRequest,
         ctx: &Context,
         swap: bool,
         rt: &tokio::runtime::Handle,
-        origin: TestOrigin,
-        detail_visit: Option<super::controller::DeviceDetailTestVisit>,
     ) -> Self {
+        let TestRequest { mut pad, transport, generation, display_name: label, origin, detail_visit, .. } = request;
         let read_only = origin.read_only();
-        let address = ProbeAddress { pad: pad.clone(), transport };
+        let address = ProbeAddress { pad: pad.clone(), transport, generation };
         let tally = address.tally(ctx);
         // Starting inspection of another controller ends the previous selection epoch.
         if tally.last.is_none() {
             ctx.data_mut(|d| d.remove::<(ProbeAddress, ProbeTally)>(ProbeAddress::receipt_id()));
         }
         let shared = Arc::new(Mutex::new(View { transport: Some(transport), selected_back_only: read_only,
+            host: Some(origin), generation,
             details: (origin == TestOrigin::CalibrationReadOnly).then(details::Tracking::default),
             detail_visit,
             last_probe: tally.last, pulse_requested: tally.last.is_some(), probe_count: tally.count,
@@ -1410,7 +1449,7 @@ pub(super) fn rows(bp: &BigPicture, devices: &DetectionSnapshot) -> Vec<Row> {
 pub(super) fn annotate_test_rows(ctx: &Context, rows: &mut [Row]) {
     for row in rows {
         if let Row::Button { label, act: Act::TestController(request), .. } = row {
-            let address = ProbeAddress { pad: request.pad.clone(), transport: request.transport };
+            let address = ProbeAddress { pad: request.pad.clone(), transport: request.transport, generation: request.generation };
             *label = address.annotate(ctx, std::mem::take(label));
         }
     }
@@ -1423,6 +1462,7 @@ use super::controller_calibration_active;
 pub(super) struct TestRequest {
     pad: Device,
     transport: client::ConnectionKind,
+    generation: Option<u32>,
     display_name: String,
     row_id: Id,
     origin: TestOrigin,
@@ -1442,6 +1482,7 @@ impl TestRequest {
         Self {
             pad: Device::from(item),
             transport: item.connection,
+            generation: reader_generation(&item.id),
             display_name: controller_label(item),
             row_id: Id::unique(("bp-set-row", CONTROLLER, key.as_str())),
             origin,
@@ -1462,9 +1503,8 @@ fn activate_with(
     begin: impl FnOnce(TestRequest) -> Test,
 ) -> bool {
     let from_calibration = request.origin != TestOrigin::ExistingRoot;
-    if bp.playback != Playback::Idle || bp.in_game() || bp.settings.input_test.is_some()
-        || bp.page() != Page::Settings || bp.settings.section != CONTROLLER
-        || bp.menu.is_some() || bp.quick_access.is_some() || bp.launch_dialog
+    if bp.settings.input_test.is_some() || !super::controller::controller_calibration_scope(bp)
+        || bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Settings)
         || !match request.detail_visit.as_ref() {
             Some(visit) => request.origin == TestOrigin::CalibrationReadOnly && visit.matches_host(bp, ctx),
             None => request.origin.allows_panel(current_controller_panel(bp)),
@@ -1480,7 +1520,9 @@ fn activate_with(
             .is_some_and(|pad| request.pad.matches(pad) && pad.connection == request.transport)
     });
     if !exact || !request.pad.available(&snapshot.controllers)
-        || !snapshot.controllers.iter().any(|p| request.pad.matches(p) && p.connection == request.transport)
+        || request.generation != reader_generation(&request.pad.id)
+        || !snapshot.controllers.iter().any(|p| request.pad.matches(p) && p.connection == request.transport
+            && request.pad.has_gyro == p.has_gyro)
         || (request.origin == TestOrigin::WizardGyro &&
         !wizard_gyro_device(&snapshot, configured_global_target()).is_ok_and(|p| request.pad.matches(p))) {
         bp.settings.controller_cache = None;
@@ -1505,8 +1547,7 @@ pub(super) fn activate(
     swap: bool, rt: &tokio::runtime::Handle,
 ) {
     if activate_with(bp, ctx, request, client::poll_controllers, |request| {
-        Test::begin(request.pad, request.transport, request.display_name, ctx, swap, rt,
-            request.origin, request.detail_visit)
+        Test::begin(request, ctx, swap, rt)
     }) {
         ctx.request_repaint();
     }
@@ -1583,6 +1624,7 @@ pub(super) fn wizard_gyro_rows(bp: &BigPicture, devices: &DetectionSnapshot) -> 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(in crate::bigpicture) struct LayoutGyroChoice {
     device: Device,
+    generation: Option<u32>,
     transport: client::ConnectionKind,
     pub(in crate::bigpicture) label: String,
     pub(in crate::bigpicture) unavailable: Option<String>,
@@ -1592,12 +1634,13 @@ pub(in crate::bigpicture) struct LayoutGyroChoice {
 impl LayoutGyroChoice {
     pub(in crate::bigpicture) fn focus_id(&self, stem: Id) -> Id {
         stem.with((self.device.id.as_str(), self.device.backend, self.device.vendor, self.device.product,
-            format!("{:?}", self.transport)))
+            self.device.name.as_str(), self.device.has_gyro, self.generation, format!("{:?}", self.transport)))
     }
 
     fn selected<'a>(&self, devices: &'a DetectionSnapshot) -> Option<&'a DetectedController> {
         devices.controllers.iter().find(|p| self.device.matches(p) && self.device.has_gyro == p.has_gyro
-            && self.transport == p.connection && addressable(&devices.controllers, p))
+            && self.transport == p.connection && self.generation == reader_generation(&p.id)
+            && addressable(&devices.controllers, p))
     }
 }
 
@@ -1606,7 +1649,7 @@ pub(in crate::bigpicture) fn layout_gyro_choices(devices: &DetectionSnapshot) ->
     let eligible: Vec<_> = devices.controllers.iter().filter(|p| addressable(&devices.controllers, p)).collect();
     let global = configured_global_target();
     eligible.iter().enumerate().map(|(index, &pad)| LayoutGyroChoice {
-        device: Device::from(pad), transport: pad.connection,
+        device: Device::from(pad), transport: pad.connection, generation: reader_generation(&pad.id),
         label: t!("Controller {number} · {name}", number = index + 1, name = controller_label(pad)),
         unavailable: wizard_motion_gate(pad, &eligible, global).err(),
     }).collect()
@@ -1654,7 +1697,7 @@ impl LayoutGyroCalibration {
         let mut cal = GyroCalibrator::with_prior_bias(true, bias);
         cal.start().map_err(|_| t!("Gyro calibration is unavailable.").to_owned())?;
         let mut view = View {
-            transport: Some(pad.connection), exact_gyro_instance: true,
+            transport: Some(pad.connection), exact_gyro_instance: true, generation: choice.generation,
             bound: Some(Arc::new(Device::from(pad))), gyro_scope: Some(scope.clone()),
             gyro_report: report, ..View::default()
         };
@@ -1683,7 +1726,9 @@ impl LayoutGyroCalibration {
     pub(in crate::bigpicture) fn tick(&mut self, ctx: &Context, authorize: impl FnOnce(&mut dyn FnMut() -> bool) -> bool) {
         if self.status != LayoutGyroState::Sampling {
             if self.status == LayoutGyroState::Applied
-                && scoped_gyro_bias(&self.device.id, &self.scope) != Some(self.cal.bias())
+                && (self.source.lock().unwrap_or_else(|e| e.into_inner()).0.generation != reader_generation(&self.device.id)
+                    || configured_global_target() != self.virtual_target
+                    || scoped_gyro_bias(&self.device.id, &self.scope) != Some(self.cal.bias()))
             {
                 self.status = LayoutGyroState::Lost;
             }
@@ -1694,7 +1739,8 @@ impl LayoutGyroCalibration {
         let now = Instant::now();
         let (view, observed) = &mut *lock;
         let same_source = view.gyro_scope.as_ref() == Some(&self.scope)
-            && virtual_target == self.virtual_target;
+            && virtual_target == self.virtual_target
+            && view.generation == reader_generation(&self.device.id);
         let prior=self.cal.bias();
         self.status = if let Some(reason) = layout_gyro_invalid_at(
             now, self.started, *observed, same_source, view.disconnected,
@@ -1709,6 +1755,7 @@ impl LayoutGyroCalibration {
                 if attempted { return false; }
                 attempted=true;
                 verified=view.motion_capture.is_live_at(Instant::now())
+                    && view.generation == reader_generation(&self.device.id)
                     && verified_gyro_candidate(prior,bias,
                         ||scoped_gyro_bias(&self.device.id,&self.scope),
                         ||apply_gyro_calibration(&self.scope,bias));
@@ -1939,16 +1986,20 @@ fn input_test_at_with_clock(
 
     let calibration_panel = current_controller_panel(bp) == Some(super::controller_wizard::Panel::Tests)
         && !bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Settings);
-    let (view, pad_probe, pad_back, observation_now) = {
+    let (mut view, pad_probe, pad_back, observation_now) = {
         let test = bp.settings.input_test.as_ref().unwrap();
         let mut reader = test.shared.lock().unwrap_or_else(|e| e.into_inner());
         // A publication may arrive after the frame's action clock. Sample its
         // clock inside this acquisition and do not draw an expired generation
         // even when no controller observation has woken the reader yet.
         let observed_at = observation_clock();
-        if !reader.disconnected && reader.detail_visit.as_ref().is_some_and(|visit| {
+        let generation_lost = reader.generation.is_some_and(|expected| {
+            let bound = reader.bound.as_deref().unwrap_or(&test.pad);
+            reader_generation(&bound.id) != Some(expected)
+        });
+        if !reader.disconnected && (generation_lost || reader.detail_visit.as_ref().is_some_and(|visit| {
             !visit.matches_generation(&test.pad.id, client::ActionSetSummary::input_action_device_generation)
-        }) {
+        })) {
             reader.ingest_pads(&test.pad, &[], swap, observed_at);
         }
         let edge = std::mem::take(&mut reader.probe_key_edge);
@@ -1958,11 +2009,23 @@ fn input_test_at_with_clock(
     let details_host_live = view.detail_visit.as_ref().map_or(calibration_panel, |visit| {
         visit.matches_host(bp, ui.ctx())
     });
-    if view.details.is_some() && !details_host_live {
+    let host_lost = view.detail_visit.is_none() && view.host.is_some_and(|origin| {
+        !super::controller::controller_calibration_scope(bp)
+            || !origin.allows_panel(current_controller_panel(bp))
+            || bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Settings)
+    });
+    if host_lost || (view.details.is_some() && !details_host_live) {
         finish_input_test(bp, ui);
         return true;
     }
     let test = bp.settings.input_test.as_mut().unwrap();
+    let current_calibration = client::controller_settings().calibration;
+    if test._subscription.is_some() {
+        if let Some(delay) = view.refresh_motion_display(observation_now) {
+            ui.ctx().request_repaint_after(delay);
+        }
+        test.calibration = current_calibration.clamped();
+    }
     if let Some(bound) = &view.bound && test.pad.id != bound.id {
         test.pad.id.clone_from(&bound.id);
         test.pad.has_gyro = bound.has_gyro;
@@ -1999,7 +2062,6 @@ fn input_test_at_with_clock(
         failure,
     });
     // Never authorize a pulse from the calibration snapshot captured on entry.
-    let current_calibration = client::controller_settings().calibration;
     let enabled = current_calibration.rumble_enabled;
     let endpoint = !view.disconnected && view.has_rumble && view.live.is_some()
         && view.transport.is_some() && test._subscription.is_some()
@@ -2050,11 +2112,11 @@ fn input_test_at_with_clock(
         && let (Some(bound), Some(transport)) = (&view.bound, view.transport) {
         // Never hold the reader mutex across a backend call. request() repolls
         // the actual endpoint, transport, target capability and rumble switch.
-        let address = ProbeAddress { pad: (**bound).clone(), transport };
+        let address = ProbeAddress { pad: (**bound).clone(), transport, generation: view.generation };
         let dispatched = address.request_at(ui.ctx(), now);
         let mut current = test.shared.lock().unwrap_or_else(|e| e.into_inner());
-        if !current.disconnected && current.has_rumble && current.bound.as_ref() == Some(bound)
-            && current.transport == Some(transport) {
+        if !current.disconnected && current.has_rumble && current.bound.as_ref().is_some_and(|b| Arc::ptr_eq(b, bound))
+            && current.transport == Some(transport) && current.generation == view.generation {
             current.record_probe_attempt(now, dispatched);
         } else if dispatched.is_some() {
             // The reader may have observed an unplug between polling and dispatch return.
@@ -2068,6 +2130,7 @@ fn input_test_at_with_clock(
         let now = observation_clock();
         let report = reader.gyro_report;
         let current = test.gyro_scope.is_some() && reader.gyro_scope == test.gyro_scope
+            && reader.bound.as_ref().is_some_and(|b| reader.generation == reader_generation(&b.id))
             && !reader.disconnected && reader.held.is_none() && !reader.exit
             && report.is_some_and(|stamp| stamp.is_fresh_at(now));
         let cancel = test.leaving || pad_back || reader.motion_back || !current;
@@ -2144,6 +2207,10 @@ fn input_test_at_with_clock(
             visit.restore_focus(bp, ui.ctx(), lost);
         } else if lost {
             focus_refresh(bp);
+        } else if let Some(id) = view.rebound_focus {
+            bp.focus.current = Some(id);
+            bp.settings.last_focus = Some(id);
+            bp.settings.rows_paused = None;
         }
         finish_input_test(bp, ui);
     } else if test.leaving {
@@ -2260,7 +2327,7 @@ mod selection_tests {
         let mut second = original.clone();
         second.id = "pad-2".into();
         let choice = LayoutGyroChoice {
-            device: Device::from(&original), transport: original.connection,
+            device: Device::from(&original), transport: original.connection, generation: None,
             label: "Twin".into(), unavailable: None,
         };
         assert_eq!(choice.selected(&DetectionSnapshot {
@@ -2420,6 +2487,113 @@ mod selection_tests {
     }
 
     #[test]
+    fn w51_replacement_never_inherits_an_armed_or_held_back_button() {
+        let now = Instant::now();
+        for (swap, back) in [(false, 0x2000), (true, 0x1000)] {
+            let selected = detected("selected", "Pad", "SDL3", 0);
+            let chosen = Device::from(&selected);
+            let mut second = detected("same-id", "Twin", "SDL3", 0);
+            let mut view = View::default();
+            view.ingest_pads(&chosen, &[selected.clone(), second.clone()], swap, now);
+            second.live.raw_buttons = back;
+            view.ingest_pads(&chosen, &[selected.clone(), second.clone()], swap, now);
+            assert!(view.held.is_some());
+            second.connection = ConnectionKind::Wireless;
+            view.ingest_pads(&chosen, &[selected.clone(), second.clone()], swap, now + HOLD);
+            assert!(!view.exit && view.held.is_none() && !view.disconnected);
+            second.live.raw_buttons = 0;
+            view.ingest_pads(&chosen, &[selected.clone(), second.clone()], swap, now + HOLD);
+            second.live.raw_buttons = back;
+            view.ingest_pads(&chosen, &[selected.clone(), second.clone()], swap, now + HOLD);
+            view.ingest_pads(&chosen, &[selected, second], swap, now + HOLD * 2);
+            assert!(view.exit);
+        }
+    }
+
+    #[test]
+    fn w51_expired_generation_invalidates_input_probe_receipt_and_gyro_choice() {
+        let now = Instant::now();
+        let pad = odin_deck("w51-offline-reader");
+        let chosen = Device::from(&pad);
+        let pads = std::slice::from_ref(&pad);
+        let mut view = View::default();
+        view.ingest_pads(&chosen, pads, false, now);
+        view.generation = Some(71);
+        view.pulse_requested = true;
+        view.ingest_pads(&chosen, pads, false, now);
+        assert!(view.disconnected && view.live.is_none() && !view.pulse_requested);
+        let address = ProbeAddress { generation: Some(71), ..ProbeAddress::from(&pad) };
+        let ctx = Context::default();
+        ctx.data_mut(|d| d.insert_temp(ProbeAddress::receipt_id(),
+            (address.clone(), ProbeTally { count: 2, last: Some(now), interval_ms: None })));
+        assert_eq!(address.tally(&ctx).count, 0);
+        assert!(!address.dispatch(pads, true, |_| panic!("expired connection")));
+        let choice = LayoutGyroChoice {
+            device: chosen, generation: Some(71), transport: pad.connection,
+            label: "Pad".into(), unavailable: None,
+        };
+        let snapshot = DetectionSnapshot { controllers: vec![pad], ..Default::default() };
+        assert!(choice.selected(&snapshot).is_none());
+    }
+
+    #[test]
+    fn w51_motion_display_expires_without_another_publication() {
+        let now = Instant::now();
+        let mut pad = odin_deck("w51-offline-motion");
+        pad.live.has_motion = true;
+        pad.live.raw_gyro_report = Some(client::pads::GyroReportStamp {
+            source: client::pads::GyroReportSource::OdinEvdev,
+            generation: 31, timestamp_ns: 17, received_at: now,
+        });
+        let mut reader = View { selected_back_only: true, ..View::default() };
+        let chosen = Device::from(&pad);
+        reader.ingest_pads(&chosen, std::slice::from_ref(&pad), false, now);
+        let mut frame = reader.clone();
+        let ttl = client::pads::GYRO_REPORT_MAX_AGE;
+        assert_eq!(frame.refresh_motion_display(now), Some(ttl));
+        assert!(frame.live.as_ref().unwrap().has_motion && frame.gyro_scope.is_none());
+        assert_eq!(frame.refresh_motion_display(now + ttl), None);
+        assert!(!frame.live.as_ref().unwrap().has_motion && frame.gyro_report.is_none());
+        assert!(reader.gyro_report.is_some());
+        // The first identical value after the display has expired must wake it.
+        let stamp = pad.live.raw_gyro_report.as_mut().unwrap();
+        stamp.timestamp_ns += 1;
+        stamp.received_at = now + ttl;
+        assert!(reader.ingest_pads(&chosen, &[pad], false, now + ttl));
+    }
+
+    #[test]
+    fn w51_gyro_tester_retires_when_its_wizard_is_no_longer_open() {
+        let ctx = Context::default();
+        let mut bp = BigPicture::default();
+        bp.open(Page::Settings, 1.0);
+        bp.settings.section = CONTROLLER;
+        let test = example();
+        let reader = test.shared.clone();
+        reader.lock().unwrap().host = Some(TestOrigin::WizardGyro);
+        bp.settings.input_test = Some(test);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(input_test_at(&mut bp, ui, &Theme::default(), 1.0, &[], false, Instant::now()));
+        });
+        output.textures_delta.clear();
+        assert!(bp.settings.input_test.is_none() && reader.lock().unwrap().retired);
+    }
+
+    #[test]
+    fn w51_wizard_never_follows_a_different_primary_instance() {
+        let now = Instant::now();
+        let first = odin_deck("sdl-1#ip=odin-0");
+        let next = odin_deck("sdl-2#ip=odin-0");
+        let chosen = Device::from(&first);
+        for origin in [TestOrigin::WizardObserve, TestOrigin::WizardGyro] {
+            let mut view = View { host: Some(origin), selected_back_only: origin.read_only(), ..View::default() };
+            view.ingest_pads(&chosen, std::slice::from_ref(&first), false, now);
+            view.ingest_pads(&chosen, std::slice::from_ref(&next), false, now);
+            assert!(view.disconnected && view.bound.is_none() && view.rebound_focus.is_none());
+        }
+    }
+
+    #[test]
     fn same_owned_interface_rebinds_and_starts_a_clean_observation_epoch() {
         let now = Instant::now();
         let a = odin_deck("sdl-1#ip=odin-0");
@@ -2441,6 +2615,7 @@ mod selection_tests {
         view.ingest_pads(&chosen, std::slice::from_ref(&b), false, now);
         assert!(!view.disconnected && !view.pulse_requested);
         assert_eq!(view.bound.as_ref().unwrap().id, b.id);
+        assert_eq!(view.rebound_focus, Some(TestRequest::for_pad(&b, TestOrigin::ExistingRoot, None).row_id));
         assert_eq!(view.live.as_ref().unwrap().paddles, [false, true, false, false]);
         assert_eq!(view.seen.0, 0); // held on rebind is not a fresh press
         assert_eq!(view.motion_capture.take(now), None);
@@ -2541,7 +2716,7 @@ mod selection_tests {
         ));
         assert!(view.live.is_some());
         assert_eq!(view.armed.len(), 1);
-        assert!(view.armed[0].backend == "SDL3");
+        assert!(view.armed[0].pad.backend == "SDL3");
 
         // Disconnect clears live/seen/opening; a reconnected same-id pad stays disconnected but can arm Back hold to exit.
         assert!(view.ingest_pads(&chosen, &[detected("pad-1", "Xbox", "sysfs", 0)], false, t0 + Duration::from_millis(50)));
@@ -2682,7 +2857,7 @@ mod selection_tests {
         assert_eq!(view.seen.0, 0);
         assert!(view.opening.is_none() && view.held.is_none() && !view.exit);
         assert_eq!(view.armed.len(), 1);
-        assert_eq!(view.armed[0].id, "pad-2");
+        assert_eq!(view.armed[0].pad.id, "pad-2");
     }
 
     #[test]
@@ -2727,7 +2902,7 @@ mod selection_tests {
         assert!(view.disconnected && view.live.is_none());
         assert_eq!(view.motion_reason, MotionReason::HardwareUnavailable);
         assert_eq!(view.armed.len(), 1);
-        assert_eq!(view.armed[0].id, "pad-2");
+        assert_eq!(view.armed[0].pad.id, "pad-2");
 
         // pad-3 keeping Back held cannot trigger exit because it never reported neutral.
         assert!(!view.ingest_pads(

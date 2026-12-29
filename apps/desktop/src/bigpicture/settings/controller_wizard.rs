@@ -42,6 +42,12 @@ impl TestOrigin {
         matches!(self, Self::CalibrationReadOnly | Self::WizardObserve)
     }
 
+    // The read-only stick test and the selected gyro wizard belong to
+    // explicit steps. Neither may follow an automatic composite replacement.
+    pub(super) fn pins_instance(self) -> bool {
+        matches!(self, Self::WizardObserve | Self::WizardGyro)
+    }
+
     pub(super) fn allows_panel(self, current: Option<Panel>) -> bool {
         match self {
             Self::ExistingRoot => current.is_none(),
@@ -311,6 +317,14 @@ mod tests {
         }
         assert_eq!(p.next(), None);
         assert!(Bindings.card_for(i18n::Lang::English).example.contains("X → Space"));
+    }
+
+    #[test]
+    fn w51_wizard_steps_pin_even_a_matching_replacement_composite() {
+        assert!(TestOrigin::WizardObserve.pins_instance());
+        assert!(TestOrigin::WizardGyro.pins_instance());
+        assert!(!TestOrigin::ExistingRoot.pins_instance());
+        assert!(!TestOrigin::CalibrationReadOnly.pins_instance());
     }
 
     #[test]
