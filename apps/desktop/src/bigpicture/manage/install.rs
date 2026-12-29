@@ -1678,16 +1678,134 @@ enum Retirement {
     Loading(std::sync::mpsc::Receiver<Result<local::manage::ReviewedRetirement,String>>),
     Ready(local::manage::ReviewedRetirement),
     Running(std::sync::mpsc::Receiver<Result<PathBuf,String>>),
-    Checking(PathBuf), Verifying(PathBuf,std::sync::mpsc::Receiver<Result<local::odin_storage::UninstallResidue,local::odin_storage::StorageError>>),
-    Failed(String), Complete(PathBuf),
+    Checking(PathBuf, RetirementScan),
+    Verifying(PathBuf, u64, Instant, std::sync::mpsc::Receiver<Result<local::odin_storage::UninstallResidue,local::odin_storage::StorageError>>),
+    ReadbackUnavailable(PathBuf), UnknownReceipt(Option<RetirementScan>),
+    Failed(String), Complete(PathBuf,u64),
 }
+
+#[derive(Clone, Copy)]
+struct RetirementScan { baseline: u64, since: Instant }
+impl RetirementScan {
+    fn observed(self, revision: u64) -> bool { revision != self.baseline }
+    fn expired(self, now: Instant) -> bool {
+        now.saturating_duration_since(self.since) >= Duration::from_secs(20)
+    }
+}
+
+fn retirement_owner_matches(owner:model::SteamId,epoch:u64,current:model::SteamId,current_epoch:u64,logged_in:bool)->bool {
+    logged_in && owner!=0 && epoch!=0 && owner==current && epoch==current_epoch
+}
+
+fn retirement_readback_matches(panel_revision:u64, current_revision:u64, complete:bool,
+    selected:(&Path,&Path), before:&CopyRows, after:&CopyRows, manifest:bool, directory:bool)->bool {
+    panel_revision==current_revision &&
+        local::storage_ops::selected_copy_reconciled(complete,selected,before,after,manifest,directory)
+}
+
+type RetirementJournal = Arc<std::sync::Mutex<Vec<RetirePanel>>>;
+
+fn retirement_journal(ctx: &egui::Context) -> RetirementJournal {
+    let key = Id::new(("retirement-readback-journal", ctx.viewport_id()));
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<RetirementJournal>(key).clone())
+}
+
 pub(super) struct RetirePanel {
     owner:model::SteamId, epoch:u64, visit:(u64,u64), game:model::InstalledGame,
     volume:local::odin_storage::LibraryId, before:CopyRows,
     before_volumes:Vec<(PathBuf,local::odin_storage::LibraryId)>, state:Retirement, fresh:bool,
+    dispatched: bool,
+    hidden_visit: Option<(u64,u64)>,
+    disclosure: RetirementDisclosure,
 }
 impl RetirePanel {
-    pub(super) fn committed(&self)->bool {matches!(self.state,Retirement::Running(_))}
+    pub(super) fn committed(&self)->bool { self.dispatched }
+    fn terminal(&self) -> bool {
+        matches!(self.state, Retirement::Complete(..) | Retirement::Failed(_))
+    }
+    fn same_owner(&self, f: &Frame) -> bool {
+        retirement_owner_matches(self.owner,self.epoch,f.app.state.steam_id,f.app.state.launch_epoch,
+            !f.app.demo && !f.app.exiting && f.app.state.phase==client::state::Phase::LoggedIn)
+    }
+    fn exact_volumes(&self, f:&Frame) -> bool {
+        local::odin_storage::scanned_library(&self.game.library).as_ref() == Ok(&self.volume)
+            && self.before_volumes.iter().all(|(lib,v)| f.app.local.libraries.contains(lib)
+                && local::odin_storage::scanned_library(lib).as_ref() == Ok(v))
+    }
+    fn request_readback(&mut self, f: &mut Frame) {
+        if let Retirement::ReadbackUnavailable(path) = &self.state {
+            self.state = Retirement::Checking(path.clone(), RetirementScan { baseline:f.app.local_rev, since:Instant::now() });
+            self.fresh=true;
+            f.actions.push(extensions::Action::ReloadLocal);
+        }
+    }
+    fn poll_committed(&mut self, f:&mut Frame, ctx:&egui::Context) {
+        use std::sync::mpsc::TryRecvError;
+        if !self.dispatched || !self.same_owner(f) { return; }
+        let id = self.game.app_id;
+        let now = Instant::now();
+        let revision = f.app.local_rev;
+        let mut next = None;
+        match &self.state {
+            Retirement::Running(rx) => match rx.try_recv() {
+                Ok(Ok(path)) => {
+                    f.actions.push(extensions::Action::ReloadLocal);
+                    next = Some(Retirement::Checking(path, RetirementScan { baseline:revision, since:now }));
+                }
+                Ok(Err(e)) => {
+                    f.actions.push(extensions::Action::ReloadLocal);
+                    next = Some(Retirement::Failed(retirement_error(&e)));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    f.actions.push(extensions::Action::ReloadLocal);
+                    next = Some(Retirement::UnknownReceipt(Some(RetirementScan { baseline:revision,since:now })));
+                }
+                Err(TryRecvError::Empty) => {}
+            },
+            Retirement::Checking(path, scan) => {
+                let rows = copy_rows(f,id);
+                if scan.observed(revision) && local::storage_ops::selected_copy_reconciled(
+                    f.app.local.incomplete_scans.is_empty() && self.exact_volumes(f),
+                    (&self.game.library,&self.game.install_dir), &self.before, &rows, false, false)
+                {
+                    let (tx,rx) = std::sync::mpsc::channel();
+                    let (v,dir,repaint) = (self.volume.clone(),self.game.install_dir.clone(),ctx.clone());
+                    if std::thread::Builder::new().name("aurora-retirement-readback".into()).spawn(move||{
+                        let _=tx.send(local::odin_storage::uninstall_residue_selected(&v,id,&dir));
+                        repaint.request_repaint_of(egui::ViewportId::ROOT);
+                    }).is_ok() {
+                        next=Some(Retirement::Verifying(path.clone(),revision,now,rx));
+                    } else { next=Some(Retirement::ReadbackUnavailable(path.clone())); }
+                } else if scan.expired(now) { next=Some(Retirement::ReadbackUnavailable(path.clone())); }
+            },
+            Retirement::Verifying(path, checked_rev, since, rx) => match rx.try_recv() {
+                Ok(Ok(left)) if retirement_readback_matches(*checked_rev,revision,
+                    f.app.local.incomplete_scans.is_empty() && self.exact_volumes(f),
+                    (&self.game.library,&self.game.install_dir), &self.before, &copy_rows(f,id),
+                    left.manifest,left.install_dir) => next=Some(Retirement::Complete(path.clone(),revision)),
+                Err(TryRecvError::Empty) if now.saturating_duration_since(*since)<Duration::from_secs(20) => {},
+                _ => next=Some(Retirement::ReadbackUnavailable(path.clone())),
+            },
+            Retirement::UnknownReceipt(Some(scan)) if scan.observed(revision) || scan.expired(now) =>
+                next=Some(Retirement::UnknownReceipt(None)),
+            Retirement::Complete(path, verified_rev) if *verified_rev!=revision
+                || !f.app.local.incomplete_scans.is_empty() || !self.exact_volumes(f) => {
+                if *verified_rev!=revision && local::storage_ops::selected_copy_reconciled(
+                    f.app.local.incomplete_scans.is_empty() && self.exact_volumes(f),
+                    (&self.game.library,&self.game.install_dir),&self.before,&copy_rows(f,id),false,false)
+                {
+                    // A new real inventory sample needs a new residue
+                    // witness, not an automatic destructive dispatch.
+                    next=Some(Retirement::Checking(path.clone(),RetirementScan { baseline:*verified_rev,since:now }));
+                } else {next=Some(Retirement::ReadbackUnavailable(path.clone()));}
+            },
+            _ => {}
+        }
+        if let Some(next)=next { self.state=next;self.fresh=true;ctx.request_repaint(); }
+        if matches!(self.state, Retirement::Running(_) | Retirement::Checking(..) | Retirement::Verifying(..) | Retirement::UnknownReceipt(Some(_))) {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
     pub(super) fn open(bp:&BigPicture,f:&Frame,id:AppId,opened:Option<(model::InstalledGame,Option<local::odin_storage::LibraryId>)>,
         ctx:&egui::Context)->Option<Self>{
         let (game,volume)=opened?; let volume=volume?;
@@ -1707,9 +1825,57 @@ impl RetirePanel {
         }).ok()?;
         Some(Self{owner:f.app.state.steam_id,epoch:f.app.state.launch_epoch,
             visit:(bp.page_focus_epoch,bp.page_since.to_bits()),game,volume,before,before_volumes,
-            state:Retirement::Loading(rx),fresh:true})
+            state:Retirement::Loading(rx),fresh:true,dispatched:false,hidden_visit:None,
+            disclosure:RetirementDisclosure::default()})
     }
 }
+fn stash_retirement(ctx:&egui::Context, panel:RetirePanel) {
+    if !panel.dispatched { return; }
+    let journal=retirement_journal(ctx);
+    if let Ok(mut rows)=journal.lock() {
+        rows.push(panel);
+    };
+}
+
+// Postcommit receiver and exact original copy are independent of ManageState:
+// slot reselection after a successful unregister can reset the whole view.
+pub(super) fn resume_retirement(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,id:AppId) -> bool {
+    let journal=retirement_journal(ui.ctx());
+    let Ok(mut rows)=journal.lock() else { return true; };
+    rows.retain(|p| p.same_owner(f));
+    let visit=(bp.page_focus_epoch,bp.page_since.to_bits());
+    let hide=bp.manage.retire_hide.take();
+    for p in rows.iter_mut() {
+        if let Some((_,hidden))=hide.filter(|(app,_)| *app==p.game.app_id) {
+            p.hidden_visit=Some(hidden);
+        }
+        p.poll_committed(f,ui.ctx());
+    }
+    // Never substitute another selected copy's identity. The result card
+    // identifies the original copy itself, even when the scanner removed it.
+    let has_receipt=rows.iter().any(|p|p.game.app_id==id);
+    let selected = rows.iter().position(|p| p.game.app_id==id
+        && (p.hidden_visit!=Some(visit) || bp.manage.confirm_uninstall));
+    if let Some(index)=selected {
+        let mut panel=rows.remove(index);
+        if panel.visit!=visit || panel.hidden_visit==Some(visit) {
+            panel.fresh=true;panel.visit=visit;panel.hidden_visit=None;
+            panel.disclosure=RetirementDisclosure::default();
+        }
+        bp.manage.retire=Some(panel);
+        bp.manage.retire_visible=Some((id,visit));
+        bp.manage.confirm_uninstall=true;
+    }
+    has_receipt
+}
+
+pub(super) fn preserve_retirement_view(bp:&mut BigPicture,ctx:&egui::Context) {
+    if let Some(panel)=bp.manage.retire.take() {
+        if panel.dispatched { stash_retirement(ctx,panel); }
+        else { bp.manage.retire=Some(panel); }
+    }
+}
+
 // Legacy properties hides Uninstall for a non-primary copy. Render this scoped
 // review inside the `Installed Files` panel (never shifting `draw_properties` top).
 #[derive(Clone, PartialEq)]
@@ -1815,7 +1981,7 @@ pub(super) fn secondary_retirement_row(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,id
 }
 fn retirement_error(detail:&str)->String{
     if let Some((_,retained))=detail.split_once(" Recovery: "){
-        return format!("{}: {}",t!("Some library files could not be read. Check the drive and rescan."),retained);
+        return format!("{}: {}",t!("Some library files could not be read. Check the drive and rescan."),retirement_display_path(Path::new(retained)));
     }
     match detail {
         "Cannot verify exclusive ownership of the selected installation."=>t!("Cannot verify exclusive ownership of the selected installation.").into(),
@@ -1844,14 +2010,11 @@ pub(super) fn retirement(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,id:A
     let Some(mut panel)=bp.manage.retire.take() else{
         bp.manage.cancel_inline_confirm(&mut bp.focus);ui.ctx().request_repaint();return f.view.height();
     };
-    if id!=panel.game.app_id || f.app.state.steam_id!=panel.owner || f.app.state.launch_epoch!=panel.epoch
+    if id!=panel.game.app_id || !panel.same_owner(f)
         || panel.visit!=(bp.page_focus_epoch,bp.page_since.to_bits()) {
-        // If already dispatched, never retarget it or show private paths to a new account.
-        if let Retirement::Running(rx)=&panel.state {
-            if matches!(rx.try_recv(),Err(TryRecvError::Empty)){bp.manage.retire=Some(panel);ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));return f.view.height();}
-            f.actions.push(extensions::Action::ReloadLocal);
-        }
+        if panel.dispatched && panel.same_owner(f) { stash_retirement(ui.ctx(),panel); }
         bp.manage.confirm_uninstall=false;
+        bp.manage.retire_visible=None;
         return f.view.height();
     }
     let exact=local::odin_storage::scanned_library(&panel.game.library).as_ref()==Ok(&panel.volume);
@@ -1874,31 +2037,7 @@ pub(super) fn retirement(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,id:A
             Ok(Ok(review))=>next=Some(Retirement::Ready(review)),Ok(Err(e))=>next=Some(Retirement::Failed(retirement_error(&e))),
             Err(TryRecvError::Disconnected)=>next=Some(Retirement::Failed(t!("Busy").into())),_=>{}
         },
-        Retirement::Running(rx)=>match rx.try_recv(){
-            Ok(Ok(path))=>{ f.actions.push(extensions::Action::ReloadLocal);next=Some(Retirement::Checking(path)); }
-            Ok(Err(e))=>{ f.actions.push(extensions::Action::ReloadLocal);next=Some(Retirement::Failed(retirement_error(&e))); }
-            Err(TryRecvError::Disconnected)=>{f.actions.push(extensions::Action::ReloadLocal);next=Some(Retirement::Failed(t!("Recheck storage").into()));},_=>{}
-        },
-        Retirement::Checking(path)=>{
-            if local::storage_ops::selected_copy_reconciled(scanned&&exact&&same_volumes,
-                (&panel.game.library,&panel.game.install_dir),&panel.before,&now,false,false){
-                let(tx,rx)=std::sync::mpsc::channel();
-                let (v,dir,ctx)=(panel.volume.clone(),panel.game.install_dir.clone(),ui.ctx().clone());
-                if std::thread::Builder::new().name("aurora-retirement-readback".into()).spawn(move||{
-                    let _=tx.send(local::odin_storage::uninstall_residue_selected(&v,id,&dir));
-                    ctx.request_repaint_of(egui::ViewportId::ROOT);
-                }).is_ok(){next=Some(Retirement::Verifying(path.clone(),rx));}
-                else{next=Some(Retirement::Failed(t!("Recheck storage").into()));}
-            }
-        },
-        Retirement::Verifying(path,rx)=>match rx.try_recv(){
-            Ok(Ok(left)) if local::storage_ops::selected_copy_reconciled(scanned&&exact&&same_volumes,
-                (&panel.game.library,&panel.game.install_dir),&panel.before,&now,left.manifest,left.install_dir)=>{
-                    next=Some(Retirement::Complete(path.clone()));
-                }
-            Err(TryRecvError::Empty)=>{}
-            _=>{next=Some(Retirement::Failed(format!("{}: {}",t!("Recheck storage"),path.display())));}
-        },_=>{}
+        _=>{}
     }
     if let Some(next)=next{panel.state=next;panel.fresh=true;}
     let fresh=std::mem::take(&mut panel.fresh);
@@ -1929,55 +2068,104 @@ pub(super) fn retirement(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,id:A
     };
     let cancel=Id::unique(("bp-manage-uninst-cancel",id));
     if fresh{begin_fresh_confirm_focus(&mut bp.focus,ui,cancel,&mut bp.preferred);}
-    let path = format!("{}: {}",t!("Uninstall"),panel.game.install_dir.display());
-    let manifest = format!("{}/steamapps/appmanifest_{id}.acf",panel.game.library.display());
+    let source_visible = exact && same_volumes && (!panel.dispatched
+        || bp.installation(f.app,id).is_some_and(|g|integrity_selected_copy_matches(g,&panel.game))
+        || local::storage_ops::selected_copy_reconciled(scanned,
+            (&panel.game.library,&panel.game.install_dir),&panel.before,&now,false,false));
+    let path = format!("{}: {}", t!("Uninstall"), retirement_display_path(&panel.game.install_dir));
+    let manifest = retirement_display_path(&panel.game.library.join("steamapps").join(format!("appmanifest_{id}.acf")));
     let warning = t!("Only this copy is unregistered. Its files, saves and manifest are retained on this drive; no space is freed.");
     let mut modal_ui = ui.new_child(egui::UiBuilder::new().max_rect(action_clip));
     modal_ui.set_clip_rect(action_clip);
     let ui = if steam_skin { &modal_ui } else { ui };
-    let mut disclosure_visible = true;
+    let mut disclosure_visible = !steam_skin && source_visible;
+    let mut next_page = None;
     if steam_skin {
-        let actions = if matches!(&panel.state, Retirement::Ready(_) | Retirement::Checking(_) | Retirement::Failed(_)) { 2 } else { 1 };
-        let footer = retirement_footer_top(action_clip, f.s, actions).max(y);
-        let p = ui.painter().with_clip_rect(action_clip.intersect(Rect::from_min_max(
-            pos2(left,y),pos2(left+width,footer))));
-        let ink = super::super::steam_skin::SpPalette::GREYNEUTRAL_12;
-        // Keep the verified outcome or failure visible before the controls;
-        // a retained long path cannot push either the status or Rescan out.
-        let status = match &panel.state {
+        let ready_or_rescan=matches!(&panel.state, Retirement::Ready(_) | Retirement::ReadbackUnavailable(_) | Retirement::UnknownReceipt(_) | Retirement::Failed(_));
+        let actions=if ready_or_rescan {3}else{2};
+        let footer=retirement_footer_top(action_clip,f.s,actions).max(y);
+        let ink=super::super::steam_skin::SpPalette::GREYNEUTRAL_12;
+        let status = if !source_visible { Some(t!("The selected installation changed. Recheck storage.")) } else { match &panel.state {
             Retirement::Loading(_) | Retirement::Running(_) | Retirement::Verifying(..) => Some(t!("Checking…")),
-            Retirement::Checking(_) => Some(t!("Awaiting a complete library rescan.")),
-            Retirement::Complete(_) => Some(t!("Selected copy removed; other installations verified.")),
+            Retirement::Checking(..) => Some(t!("Awaiting a complete library rescan.")),
+            Retirement::Complete(..) => Some(t!("Selected copy removed; other installations verified.")),
+            Retirement::ReadbackUnavailable(_) => Some(t!("Recheck storage")),
+            Retirement::UnknownReceipt(_) => Some(t!("Unknown")),
             Retirement::Failed(reason) => Some(reason.as_str()),
             Retirement::Ready(_) => None,
-        };
-        if let Some(status) = status {
-            y = retirement_copy_path_at(ui, &p, left, y, width, f.s, ink, cancel.with("status"), status);
+        }};
+        let mut text=String::new();
+        if let Some(status)=status {text.push_str(status);text.push_str("\n\n");}
+        if source_visible {
+            text.push_str(&path);text.push_str("\n\n");text.push_str(&manifest);text.push_str("\n\n");
+            text.push_str(warning);
+            let retained=match &panel.state {
+                Retirement::Checking(p,_) | Retirement::Verifying(p,..) | Retirement::ReadbackUnavailable(p) | Retirement::Complete(p,_)=>Some(p),
+                _=>None,
+            };
+            if let Some(path)=retained {text.push_str("\n\n");text.push_str(&format!("{}: {}",t!("Location"),retirement_display_path(path)));}
         }
-        y = retirement_copy_path_at(ui, &p, left, y, width, f.s, ink, cancel.with("path"), &path);
-        y = retirement_copy_path_at(ui, &p, left, y, width, f.s, ink, cancel.with("manifest"), &manifest);
-        let mut paragraph = egui::text::LayoutJob::simple(warning.to_owned(), w::font(17.0*f.s), ink, width.max(1.0));
-        paragraph.wrap.break_anywhere = true;
-        let warning_layout = p.layout_job(paragraph);
-        let bottom = y + warning_layout.size().y;
-        disclosure_visible = bottom <= footer;
-        p.galley(pos2(left,y),warning_layout,ink);
-        y = (bottom+8.0*f.s).min(footer);
-    } else {
+        let page_h=(24.0*f.s).max(16.0);
+        let body=action_clip.intersect(Rect::from_min_max(pos2(left,y+page_h),pos2(left+width,footer)));
+        let p=ui.painter().with_clip_rect(body);
+        let mut job=egui::text::LayoutJob::simple(text.clone(), w::font(17.0*f.s),ink,body.width().max(1.0));
+        job.wrap.break_anywhere=true;
+        let galley=p.layout_job(job);
+        let pages=retirement_disclosure_pages(&galley,body);
+        let witness=Id::new(("retirement-disclosure",panel.owner,panel.epoch,id,panel.visit))
+            .with((&panel.game.library,&panel.game.install_dir, &text,
+                f.s.to_bits(),ui.ctx().pixels_per_point().to_bits(),body.width().to_bits(),body.height().to_bits(),
+                std::mem::discriminant(&panel.state),i18n::language().code()));
+        let eligible=source_visible && action_ready && ui.is_enabled() && !ui.ctx().will_discard()
+            && ui.ctx().current_pass_index()==0 && !fresh;
+        disclosure_visible=panel.disclosure.present(witness,pages.len(),ui.ctx().cumulative_frame_nr(),eligible);
+        if let Some(&(from,to))=pages.get(panel.disclosure.page) {
+            paint::line(ui.painter(),pos2(left,y),Align2::LEFT_TOP,
+                &format!("{}/{}",panel.disclosure.page+1,pages.len()),w::font(14.0*f.s),ink,width);
+            p.with_clip_rect(body.intersect(Rect::from_min_max(body.min,
+                pos2(body.right(),body.top()+to-from))))
+                .galley(pos2(body.left(),body.top()-from),galley,ink);
+            if pages.len()>1 { next_page=Some(cancel.with(("read-next",witness,panel.disclosure.page))); }
+            if eligible && !disclosure_visible && (
+                !panel.disclosure.seen[panel.disclosure.page] || panel.disclosure.seen.iter().all(|v|*v))
+            { ui.ctx().request_repaint(); }
+        }
+        y=footer;
+    } else if source_visible {
         repair_text_at(ui,f,left,&mut y,width,&path);
         repair_text_at(ui,f,left,&mut y,width,&manifest);
         repair_text_at(ui,f,left,&mut y,width,warning);
     }
-    let running=panel.committed();
+    let committed=panel.committed();
+    let terminal=panel.terminal();
     let cancel_visible = !steam_skin || retirement_affirmative_ready(true,action_clip,left,y,width,f.s);
-    if (!fresh && !running && dismissed_outside)
-        || repair_row_at(bp,ui,f,left,&mut y,width,cancel,if matches!(panel.state,Retirement::Failed(_)|Retirement::Complete(_)){t!("Done")}else{t!("Cancel")},!fresh&&!running&&cancel_visible,false){
-        bp.manage.cancel_inline_confirm(&mut bp.focus);ui.ctx().request_repaint();return f.view.height();
+    if (!fresh && dismissed_outside)
+        || repair_row_at(bp,ui,f,left,&mut y,width,cancel,if terminal{t!("Done")}else if committed{t!("Back")}else{t!("Cancel")},!fresh&&cancel_visible,false)
+    {
+        if committed {
+            bp.manage.retire_visible=Some((id,panel.visit));
+            if !terminal || dismissed_outside {
+                panel.hidden_visit=Some(panel.visit);
+                stash_retirement(ui.ctx(),panel);
+            }
+        }
+        bp.manage.cancel_inline_confirm(&mut bp.focus);
+        ui.ctx().request_repaint();return f.view.height();
+    }
+    if let Some(next)=next_page {
+        let visible=retirement_affirmative_ready(action_ready,action_clip,left,y,width,f.s);
+        if repair_row_at(bp,ui,f,left,&mut y,width,next,t!("Next"),!fresh&&visible,false) {
+            panel.disclosure.next();
+            bp.focus.take_press();
+            ui.ctx().request_repaint();
+            disclosure_visible=false;
+        }
     }
     match &panel.state {
         Retirement::Ready(_)=>{
             let row_ready = !steam_skin || retirement_affirmative_ready(action_ready&&disclosure_visible,action_clip,left,y,width,f.s);
-            let hit = repair_row_at(bp,ui,f,left,&mut y,width,cancel.with("retain"),t!("Unregister this copy and retain files"),idle&&!fresh&&row_ready,true);
+            let retain=cancel.with(("retain",panel.disclosure.key,disclosure_visible));
+            let hit = repair_row_at(bp,ui,f,left,&mut y,width,retain,t!("Unregister this copy and retain files"),idle&&!fresh&&row_ready&&!ui.ctx().will_discard()&&!panel.dispatched,true);
             if hit {
                 if panel.volume.check_launch(&panel.game.install_dir).is_err() {
                     panel.state=Retirement::Failed(t!("The selected installation changed. Recheck storage.").into());
@@ -1987,26 +2175,40 @@ pub(super) fn retirement(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,id:A
                         let(tx,rx)=std::sync::mpsc::channel();let repaint=ui.ctx().clone();
                         if std::thread::Builder::new().name("aurora-retain-selected".into()).spawn(move||{
                             let _=tx.send(review.retain_and_unregister());repaint.request_repaint_of(egui::ViewportId::ROOT);
-                        }).is_ok(){panel.state=Retirement::Running(rx);}
+                        }).is_ok(){panel.state=Retirement::Running(rx);panel.dispatched=true;}
                     }
                 }
                 panel.fresh=true;
                 ui.ctx().request_repaint();
             }
         },
-        Retirement::Checking(path)|Retirement::Complete(path)=>{
-            let done=matches!(&panel.state,Retirement::Complete(_));
-            if !steam_skin {
-                repair_text_at(ui,f,left,&mut y,width,if done{t!("Selected copy removed; other installations verified.")}else{t!("Awaiting a complete library rescan.")});
-                repair_text_at(ui,f,left,&mut y,width,&path.display().to_string());
-            }
+        Retirement::ReadbackUnavailable(_)=>{
             let row_ready = !steam_skin || retirement_affirmative_ready(action_ready,action_clip,left,y,width,f.s);
-            if !done && repair_row_at(bp,ui,f,left,&mut y,width,cancel.with("rescan"),t!("Rescan libraries"),!fresh&&row_ready,false) {
+            if repair_row_at(bp,ui,f,left,&mut y,width,cancel.with("retry-readback"),t!("Rescan libraries"),!fresh&&row_ready,false) {
+                panel.request_readback(f);
+                ui.ctx().request_repaint();
+            }
+        }
+        Retirement::Checking(..) | Retirement::Verifying(..) | Retirement::Complete(..) => {
+            if !steam_skin {
+                repair_text_at(ui,f,left,&mut y,width,if source_visible && matches!(panel.state,Retirement::Complete(..)){
+                    t!("Selected copy removed; other installations verified.")
+                }else{t!("Awaiting a complete library rescan.")});
+            }
+        }
+        Retirement::UnknownReceipt(scan) => {
+            if !steam_skin {repair_text_at(ui,f,left,&mut y,width,t!("Unknown"));}
+            let row_ready = !steam_skin || retirement_affirmative_ready(action_ready,action_clip,left,y,width,f.s);
+            if repair_row_at(bp,ui,f,left,&mut y,width,cancel.with("unknown-rescan"),t!("Rescan libraries"),
+                !fresh&&row_ready&&scan.is_none(),false)
+            {
+                panel.state=Retirement::UnknownReceipt(Some(RetirementScan {baseline:f.app.local_rev,since:Instant::now()}));
                 f.actions.push(extensions::Action::ReloadLocal);
+                ui.ctx().request_repaint();
             }
         }
         Retirement::Failed(e)=>{
-            if !steam_skin { repair_text_at(ui,f,left,&mut y,width,e); }
+            if !steam_skin && source_visible { repair_text_at(ui,f,left,&mut y,width,e); }
             let row_ready = !steam_skin || retirement_affirmative_ready(action_ready,action_clip,left,y,width,f.s);
             if repair_row_at(bp,ui,f,left,&mut y,width,cancel.with("retry-scan"),t!("Rescan libraries"),!fresh&&row_ready,false) {
                 f.actions.push(extensions::Action::ReloadLocal);
@@ -2016,7 +2218,13 @@ pub(super) fn retirement(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,id:A
         _ => {},
     }
     if steam_skin && !action_ready { bp.focus.take_press(); }
-    bp.manage.retire=Some(panel);(y-top).max(f.view.height())
+    if panel.dispatched {
+        bp.manage.retire_visible=Some((id,panel.visit));
+        stash_retirement(ui.ctx(),panel);
+    } else {
+        bp.manage.retire=Some(panel);
+    }
+    (y-top).max(f.view.height())
 }
 
 type RepairPlan = local::manage::ScopedRepairPlan<local::odin_storage::LibraryId>;
@@ -2052,6 +2260,75 @@ impl RepairPanel {
         self.confirming=false;
     }
 }
+#[derive(Default)]
+struct RetirementDisclosure {
+    key: Option<Id>,
+    page: usize,
+    seen: Vec<bool>,
+    last: Option<(u64,usize)>,
+}
+impl RetirementDisclosure {
+    fn present(&mut self,key:Id,pages:usize,frame:u64,eligible:bool)->bool {
+        if self.key!=Some(key) || self.seen.len()!=pages {
+            self.key=Some(key);self.page=0;self.seen=vec![false;pages];self.last=None;
+        }
+        if !eligible {
+            self.seen.fill(false);
+            self.last=None;
+            return false;
+        }
+        let already=pages>0 && self.seen.iter().all(|v|*v);
+        let consecutive=self.last.is_some_and(|(prior,p)|
+            prior.checked_add(1)==Some(frame) && p==self.page);
+        if eligible && pages>0 && consecutive {
+            self.seen[self.page]=true;
+        }
+        self.last=eligible.then_some((frame,self.page));
+        already && eligible && consecutive
+    }
+    fn next(&mut self) {
+        if !self.seen.is_empty() { self.page=(self.page+1)%self.seen.len(); }
+        self.last=None;
+    }
+}
+
+fn retirement_display_path(path:&Path)->String {
+    if let Some(text)=path.to_str() {
+        return text.chars().map(|c| match c {
+            '\\' => "\\\\".to_owned(),
+            c if c.is_control() || matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}') =>
+                format!("\\u{{{:x}}}",c as u32),
+            c=>c.to_string(),
+        }).collect();
+    }
+    path.as_os_str().as_encoded_bytes().iter().map(|b| match *b {
+        b'\\' => "\\\\".to_owned(),
+        0x20..=0x7e => (*b as char).to_string(),
+        _=>format!("\\x{b:02x}"),
+    }).collect()
+}
+
+// Page only whole measured visual rows, never credit clipped content.
+fn retirement_disclosure_pages(galley:&egui::Galley, body:Rect)->Vec<(f32,f32)> {
+    if !body.is_finite() || !body.is_positive() || galley.rows.is_empty() {return Vec::new();}
+    let mut pages=Vec::new();
+    let mut start=None;
+    let mut end=0.0;
+    for row in &galley.rows {
+        let rect=row.rect();
+        if !rect.is_finite() || rect.height()>body.height()
+            || rect.left() < -0.01 || rect.right()>body.width()+0.01 {return Vec::new();}
+        let top=*start.get_or_insert(rect.top());
+        if rect.bottom()-top>body.height()+0.01 {
+            pages.push((top,end));
+            start=Some(rect.top());
+        }
+        end=rect.bottom();
+    }
+    if let Some(top)=start { pages.push((top,end)); }
+    pages
+}
+
 // Match the actual Focus hit geometry. A partially clipped affirmative row
 // cannot dispatch even if Focus has retained its id from a preceding frame.
 fn retirement_row_height(scale: f32) -> f32 { (54.0 * scale).max(44.0) }
@@ -2060,6 +2337,7 @@ fn retirement_footer_top(clip: Rect, scale: f32, actions: usize) -> f32 {
     clip.bottom() - 12.0 * scale - actions as f32 * (retirement_row_height(scale) + 6.0 * scale)
 }
 
+#[cfg(test)]
 fn retirement_copy_path_at(
     ui: &Ui, p: &egui::Painter, x: f32, y: f32, width: f32, s: f32,
     ink: egui::Color32, id: Id, full: &str,
@@ -2421,6 +2699,97 @@ mod tests {
             assert!(!secondary_retirement_continuous(Some(&prior), 9, &changed));
         }
         assert!(!secondary_retirement_continuous(None, 9, &target));
+    }
+
+    #[test]
+    fn w52_retirement_readback_requires_new_inventory_and_matching_residue_revision() {
+        let t=Instant::now();
+        let scan=RetirementScan{baseline:8,since:t};
+        assert!(!scan.observed(8));
+        assert!(scan.observed(9));
+        assert!(!scan.expired(t+Duration::from_secs(19)));
+        assert!(scan.expired(t+Duration::from_secs(20)));
+        let a=(PathBuf::from("/a"),PathBuf::from("/a/common/game"));
+        let b=(PathBuf::from("/b"),PathBuf::from("/b/common/game"));
+        let before=vec![a.clone(),b.clone()];
+        let after=vec![b.clone()];
+        for (checked,current,complete,manifest,dir,expected) in [
+            (9,9,true,false,false,true),(8,9,true,false,false,false),
+            (9,9,false,false,false,false),(9,9,true,true,false,false),(9,9,true,false,true,false),
+        ] {
+            assert_eq!(retirement_readback_matches(checked,current,complete,
+                (&a.0,&a.1),&before,&after,manifest,dir),expected);
+        }
+        assert!(!retirement_readback_matches(9,9,true,(&a.0,&a.1),&before,&vec![],false,false));
+        assert!(!retirement_owner_matches(7,11,7,12,true));
+        assert!(!retirement_owner_matches(7,11,8,11,true));
+        assert!(!retirement_owner_matches(7,11,7,11,false));
+        assert!(retirement_owner_matches(7,11,7,11,true));
+    }
+
+    #[test]
+    fn w52_retirement_journal_owns_original_receiver_after_view_reset() {
+        let (copy,game)=w30_verify_fixture(3);
+        let (tx,rx)=std::sync::mpsc::channel();
+        let ctx=egui::Context::default();
+        let panel=RetirePanel{owner:copy.owner,epoch:copy.epoch,visit:(1,1),
+            before:vec![(game.library.clone(),game.install_dir.clone())],
+            before_volumes:vec![(game.library.clone(),copy.volume.clone())],
+            game,volume:copy.volume,state:Retirement::Running(rx),fresh:true,
+            dispatched:true,hidden_visit:Some((1,1)),disclosure:RetirementDisclosure::default()};
+        stash_retirement(&ctx,panel);
+        let _reset=ManageState::default();
+        tx.send(Ok(PathBuf::from("/synthetic-retained"))).unwrap();
+        let journal=retirement_journal(&ctx);
+        let mut rows=journal.lock().unwrap();
+        assert_eq!(rows.len(),1);
+        let parked=rows.pop().unwrap();
+        assert!(parked.committed());
+        assert_eq!(parked.hidden_visit,Some((1,1)));
+        assert_eq!(parked.owner,7);
+        assert_eq!(parked.epoch,11);
+        let Retirement::Running(rx)=parked.state else {panic!("original receiver lost")};
+        assert_eq!(rx.try_recv().unwrap().unwrap(),PathBuf::from("/synthetic-retained"));
+        // No actual worker, local scan, or retain/unregister invoked.
+    }
+
+    #[test]
+    fn w52_retirement_controller_disclosure_pages_and_fresh_scope() {
+        let ctx=egui::Context::default();
+        let a=PathBuf::from(format!("/fixture/{}/middle-A/{}/tail","prefix".repeat(20),"suffix".repeat(20)));
+        let b=PathBuf::from(format!("/fixture/{}/middle-B/{}/tail","prefix".repeat(20),"suffix".repeat(20)));
+        assert_ne!(retirement_display_path(&a),retirement_display_path(&b));
+        assert!(!retirement_display_path(Path::new("/fixture/a\nb\u{202e}c")).contains('\n'));
+        for scale in [1.0,1.25,1.42,1.5] {
+            let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(960.0,540.0));
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                let body=Rect::from_min_size(pos2(0.0,0.0),vec2(220.0*scale,58.0*scale));
+                let mut job=egui::text::LayoutJob::simple(retirement_display_path(&a),
+                    w::font(17.0*scale),egui::Color32::WHITE,body.width());
+                job.wrap.break_anywhere=true;
+                let galley=ui.painter().layout_job(job);
+                let pages=retirement_disclosure_pages(&galley,body);
+                assert!(pages.len()>1);
+                assert_eq!(pages.first().unwrap().0,galley.rows.first().unwrap().rect().top());
+                assert_eq!(pages.last().unwrap().1,galley.rows.last().unwrap().rect().bottom());
+                assert!(pages.iter().all(|(a,b)| b-a<=body.height()+0.01));
+                assert!(galley.rows.iter().all(|row| pages.iter().any(|(a,b)|
+                    row.rect().top()>=*a-0.01 && row.rect().bottom()<=*b+0.01)));
+                let p=Id::new((scale.to_bits(),&a));
+                let mut d=RetirementDisclosure::default();
+                let mut frame=1;
+                for page in 0..pages.len() {
+                    assert!(!d.present(p,pages.len(),frame,true));
+                    assert!(!d.present(p,pages.len(),frame+1,true));
+                    if page+1<pages.len(){d.next();}
+                    frame+=2;
+                }
+                assert!(d.present(p,pages.len(),frame,true));
+                assert!(!d.present(Id::new((scale.to_bits(),&b)),pages.len(),frame+1,true));
+                assert!(!d.present(p,pages.len(),frame+2,false));
+            });
+            out.textures_delta.clear();
+        }
     }
 
     #[test]
