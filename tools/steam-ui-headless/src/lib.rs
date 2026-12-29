@@ -32,7 +32,7 @@ mod qam_lane_c_verify;
 mod scene;
 #[allow(dead_code)]
 #[path = "../../../apps/desktop/src/bigpicture/steam_skin.rs"]
-mod steam_skin;
+pub(crate) mod steam_skin;
 
 use atlas::TexturePixels;
 
@@ -55,8 +55,14 @@ pub(crate) mod desktop_perf_hud_level;
 mod bigpicture {
     pub(crate) use crate::desktop_frame_pacer as frame_pacer;
     pub(crate) use crate::desktop_perf_hud_level as perf_hud_layout;
+    pub(crate) use crate::steam_skin;
 }
 
+// This render-only crate shares animation and its tests, not the desktop's
+// input owner or resume monitor. No stand-in input source is installed.
+macro_rules! with_desktop_tab_motion_boundary {
+    ($($item:item)*) => {};
+}
 #[path = "../../../apps/desktop/src/bigpicture/ui_motion.rs"]
 #[allow(dead_code)]
 mod ui_motion;
