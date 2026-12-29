@@ -2662,6 +2662,232 @@ struct ShortcutPrefixChoice {
     history: Option<shortcut_launch_history::Target>,
 }
 
+/// Opaque read-only presentation identity; never authorizes cloud actions.
+#[derive(Clone)]
+pub(crate) struct InitialCloudConflictKey {
+    owner: SteamId,
+    epoch: u64,
+    app: AppId,
+    turn: u64,
+    read: u64,
+    review: Arc<()>,
+}
+
+impl InitialCloudConflictKey {
+    pub(crate) fn current(
+        state: &client::State, owner: SteamId, epoch: u64,
+        app: AppId, read: u64, review: &Arc<()>,
+    ) -> Option<Self> {
+        use client::state::CurrentCloudPresentation::Conflict;
+        if owner == 0 || epoch == 0 || app == 0 || read == 0
+            || owner != state.steam_id || epoch != state.launch_epoch
+            || state.account == "demo"
+            || state.current_cloud_presentation(app) != Some(Conflict)
+        {
+            return None;
+        }
+        let stamp = state.cloud_readout_stamp(app)?;
+        let report = state.cloud.get(&app)?;
+        if stamp.owner != owner || stamp.epoch != epoch || stamp.app_id != app
+            || stamp.turn == 0 || stamp.quota_read != read || !stamp.quota_finished
+            || report.finished == 0 || report.uploaded != 0 || report.downloaded != 0
+            || report.review_changed || !report.errors.is_empty() || report.conflicts.is_empty()
+            || !report.review.as_ref().is_some_and(|token| Arc::ptr_eq(token, review))
+            || crate::bigpicture::cloud_conflict::verified_origin(state, report) != Some(None)
+        {
+            return None;
+        }
+        Some(Self { owner, epoch, app, turn: stamp.turn, read, review: review.clone() })
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        (self.owner, self.epoch, self.app, self.turn, self.read)
+            == (other.owner, other.epoch, other.app, other.turn, other.read)
+            && Arc::ptr_eq(&self.review, &other.review)
+    }
+
+    fn still_current(&self, state: &client::State) -> bool {
+        Self::current(state, self.owner, self.epoch, self.app, self.read, &self.review)
+            .is_some_and(|current| self.same(&current))
+    }
+}
+
+#[derive(Default)]
+struct InitialCloudConflictNotices {
+    pending: BTreeMap<AppId, InitialCloudConflictKey>,
+    seen: HashMap<AppId, (SteamId, u64, u64)>,
+}
+
+impl InitialCloudConflictNotices {
+    fn retire(&mut self, state: &client::State) {
+        self.pending.retain(|_, key| key.still_current(state));
+        self.seen.retain(|_, (owner, epoch, _)| *owner == state.steam_id
+            && *epoch == state.launch_epoch);
+    }
+
+    fn observe(&mut self, state: &client::State, owner: SteamId, epoch: u64,
+        app: AppId, read: u64, review: &Arc<()>,
+    ) {
+        self.retire(state);
+        let Some(key) = InitialCloudConflictKey::current(state, owner, epoch, app, read, review)
+        else { return; };
+        if self.seen.insert(app, (owner, epoch, key.turn)) == Some((owner, epoch, key.turn)) {
+            return;
+        }
+        self.pending.insert(app, key);
+    }
+
+    fn take_for_display(&mut self, state: &client::State,
+        covered: Option<&InitialCloudConflictKey>,
+    ) -> usize {
+        if self.pending.is_empty() { return 0; }
+        self.retire(state);
+        // A consumed or modal-covered turn stays seen, even when its modal
+        // closes. A different App or newer paired turn is not suppressed.
+        std::mem::take(&mut self.pending).into_values()
+            .filter(|key| !covered.is_some_and(|modal| modal.same(key)))
+            .count()
+    }
+}
+
+#[cfg(test)]
+mod w52_initial_cloud_conflict_tests {
+    use super::*;
+    use client::{Event, Link, State};
+
+    fn logged_in() -> State {
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+        state.apply(&Event::Link(Link::Online));
+        state
+    }
+
+    fn conflict(app: AppId) -> model::CloudReport {
+        model::CloudReport {
+            app_id: app, finished: 1, review: Some(Arc::new(())),
+            conflicts: vec![model::CloudConflict {
+                name: "synthetic".into(), local_size: 4, local_time: 1,
+                cloud_time: 2, cloud_size: 8,
+            }],
+            files: vec![model::CloudFile {
+                name: "synthetic".into(), raw: "synthetic".into(),
+                size: 8, size_reported: true, time: 2,
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn apply_check(state: &mut State, read: u64, report: &model::CloudReport) {
+        let app_id = report.app_id;
+        state.apply(&Event::CloudSyncing { app_id });
+        state.apply(&Event::CloudQuotaReadStarted { owner: 7, epoch: 9, app_id, read });
+        if let Some(review) = &report.review {
+            state.apply(&Event::CloudReviewOrigin {
+                owner: 7, epoch: 9, app_id, report: review.clone(), origin: None,
+            });
+        }
+        state.apply(&Event::CloudReport { report: report.clone(), held_launch: None });
+        // Unknown quota is not a failed check or a missing terminal receipt.
+        state.apply(&Event::CloudQuotaReadFinished { owner: 7, epoch: 9, app_id, read, limit: None });
+    }
+
+    fn observe(notices: &mut InitialCloudConflictNotices, state: &State,
+        read: u64, report: &model::CloudReport)
+    {
+        notices.observe(state, 7, 9, report.app_id, read, report.review.as_ref().unwrap());
+    }
+
+    #[test]
+    fn notice_deduplicates_each_exact_turn_and_keeps_apps_independent() {
+        let mut state = logged_in();
+        let mut notices = InitialCloudConflictNotices::default();
+        let a = conflict(42);
+        let b = conflict(43);
+        apply_check(&mut state, 11, &a);
+        apply_check(&mut state, 12, &b);
+        // Normal untyped CloudReport is not sufficient to enqueue any notice.
+        assert_eq!(notices.take_for_display(&state, None), 0);
+        observe(&mut notices, &state, 11, &a);
+        observe(&mut notices, &state, 11, &a);
+        observe(&mut notices, &state, 12, &b);
+        let a_modal = InitialCloudConflictKey::current(&state, 7, 9, 42, 11,
+            a.review.as_ref().unwrap()).unwrap();
+        // Foreground A suppresses only A; the background B still notifies.
+        assert_eq!(notices.take_for_display(&state, Some(&a_modal)), 1);
+        observe(&mut notices, &state, 11, &a);
+        observe(&mut notices, &state, 12, &b);
+        assert_eq!(notices.take_for_display(&state, None), 0);
+        let next = conflict(42);
+        apply_check(&mut state, 13, &next);
+        observe(&mut notices, &state, 11, &a);
+        observe(&mut notices, &state, 13, &next);
+        // A former A modal cannot suppress a new A turn.
+        assert_eq!(notices.take_for_display(&state, Some(&a_modal)), 1);
+        observe(&mut notices, &state, 13, &next);
+        assert_eq!(notices.take_for_display(&state, None), 0);
+    }
+
+    #[test]
+    fn notice_rejects_wrong_identity_unknown_failure_changed_and_transfer() {
+        let mut state = logged_in();
+        let mut notices = InitialCloudConflictNotices::default();
+        let a = conflict(42);
+        apply_check(&mut state, 11, &a);
+        let token = a.review.as_ref().unwrap();
+        notices.observe(&state, 8, 9, 42, 11, token);
+        notices.observe(&state, 7, 8, 42, 11, token);
+        notices.observe(&state, 7, 9, 43, 11, token);
+        notices.observe(&state, 7, 9, 42, 10, token);
+        notices.observe(&state, 7, 9, 42, 11, &Arc::new(()));
+        assert_eq!(notices.take_for_display(&state, None), 0);
+        for (read, mutate) in [
+            (12, 0), (13, 1), (14, 2), (15, 3), (16, 4), (17, 5), (18, 6)
+        ] {
+            let mut bad = conflict(42);
+            match mutate {
+                0 => bad.finished = 0,
+                1 => bad.errors.push((String::new(), "fixture failure".into())),
+                2 => bad.review_changed = true,
+                3 => bad.uploaded = 1,
+                4 => bad.downloaded = 1,
+                5 => bad.conflicts.clear(),
+                _ => bad.errors.push((String::new(), "Cloud operation was cancelled.".into())),
+            }
+            apply_check(&mut state, read, &bad);
+            observe(&mut notices, &state, read, &bad);
+            assert_eq!(notices.take_for_display(&state, None), 0);
+        }
+    }
+
+    #[test]
+    fn notice_retires_before_display_on_disconnect_switch_or_new_begin() {
+        let mut state = logged_in();
+        let mut notices = InitialCloudConflictNotices::default();
+        let a = conflict(42);
+        apply_check(&mut state, 11, &a);
+        observe(&mut notices, &state, 11, &a);
+        state.apply(&Event::CloudSyncing { app_id: 42 });
+        assert_eq!(notices.take_for_display(&state, None), 0);
+        let b = conflict(43);
+        apply_check(&mut state, 12, &b);
+        observe(&mut notices, &state, 12, &b);
+        state.apply(&Event::Link(Link::Offline));
+        assert_eq!(notices.take_for_display(&state, None), 0);
+        state.apply(&Event::Link(Link::Online));
+        observe(&mut notices, &state, 12, &b);
+        assert_eq!(notices.take_for_display(&state, None), 0);
+        let mut state = logged_in();
+        let c = conflict(44);
+        apply_check(&mut state, 13, &c);
+        observe(&mut notices, &state, 13, &c);
+        state.apply(&Event::LoggedIn { steam_id: 8, account: "other fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 8, epoch: 10 });
+        state.apply(&Event::Link(Link::Online));
+        assert_eq!(notices.take_for_display(&state, None), 0);
+    }
+}
+
 #[derive(Default)]
 pub struct Library {
     pending_dlc: BTreeMap<u64,FrozenDlcReview>,
@@ -2773,6 +2999,7 @@ pub struct Library {
     /// Launch waiting on a Steam Cloud conflict choice.
     cloud_hold: Option<CloudHold>,
     cloud_toast_turns: HashMap<AppId, (SteamId, u64, u64)>,
+    initial_cloud_conflicts: InitialCloudConflictNotices,
     flags: Option<super::settings::SharedFlags>,
     /// Present only after a scan was blocked by the local update window.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2890,6 +3117,13 @@ impl Extension for Library {
     }
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        if matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
+            | client::Event::LaunchEpoch { .. } | client::Event::Link(_)
+            | client::Event::Connecting | client::Event::ConnectionError { .. }
+            | client::Event::LoginCancelled | client::Event::LoginFailed(_))
+        {
+            self.initial_cloud_conflicts.retire(ctx.state);
+        }
         #[cfg(all(target_os="linux",target_arch="aarch64"))]
         {
             let context=if let client::Event::LaunchEpoch{owner,epoch}=event {
@@ -3259,6 +3493,9 @@ impl Extension for Library {
                     hold.cancel_rejected = true;
                     hold.cancel_wait = None;
                 }
+            }
+            client::Event::CloudInitialConflictCheck { owner, epoch, app_id, read, review } => {
+                self.initial_cloud_conflicts.observe(ctx.state, *owner, *epoch, *app_id, *read, review);
             }
             client::Event::CloudReport { report, held_launch } => {
                 // A legacy AppID report cannot retire a choice or authorize a launch.
@@ -8663,6 +8900,18 @@ impl Library {
             (MainAction::Busy { paused: true, .. }, _) => ctx.send(Command::ResumeDownload { app_id: id }),
             (MainAction::Busy { verifying: false, .. }, _) => ctx.send(Command::PauseDownload { app_id: id }),
             _ => {}
+        }
+    }
+
+    /// Called after the native foreground has had its current render pass.
+    /// Action::Toast uses the existing private feedback route; no save
+    /// names, account, or transfer-success language is emitted.
+    pub(crate) fn publish_initial_cloud_conflicts(
+        &mut self, ctx: &mut Ctx, covered: Option<&InitialCloudConflictKey>, allowed: bool,
+    ) {
+        let count = self.initial_cloud_conflicts.take_for_display(ctx.state, covered);
+        if allowed {
+            for _ in 0..count { ctx.toast(t!("Steam Cloud conflict")); }
         }
     }
 
