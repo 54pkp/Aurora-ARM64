@@ -3496,19 +3496,36 @@ fn source_trim_receipt(job: &TrimJob, owner: u64, view_game: AppId, cancelled: &
         && job.key.range.end_ms<=asset.duration_ms).then_some(asset)
 }
 
+fn trim_output_admission<Q>(
+    root: Option<PathBuf>, quota: impl FnOnce(&Path) -> Result<Q, &'static str>,
+) -> Result<(PathBuf, Q), &'static str> {
+    let root = root.ok_or_else(|| t!("Local recording directory is unavailable"))?;
+    let admitted = quota(&root).map_err(|message| match message {
+        "Recording is busy" => t!("Recording is busy"),
+        "Recording directory changed" => t!("Recording directory changed"),
+        other => other,
+    })?;
+    Ok((root, admitted))
+}
+
 fn start_recording_trim(app: &mut SteamApp, ctx: &egui::Context, view_game: AppId, page_epoch: u64,
-    draft: TrimModalState, key: TrimReviewKey) -> Option<u64>
+    draft: TrimModalState, key: TrimReviewKey) -> Result<u64, &'static str>
 {
-    let origin = trim_visit(app, view_game, page_epoch)?;
-    if app.recording_trim.is_pending() || !draft.reviewed || draft.review_key().as_ref() != Some(&key)
-        || app.recording_trim.unconfirmed_for(origin.owner, &key).is_some()
+    let source_changed = t!("Clip source changed before export");
+    let origin = trim_visit(app, view_game, page_epoch).ok_or(source_changed)?;
+    if app.recording_trim.is_pending() { return Err(t!("Recording is busy")); }
+    if !draft.reviewed || draft.review_key().as_ref() != Some(&key) || !key.current()
         || key.source.file_name().and_then(|name|
             local::media_manager::recording_in_scope(name, Some(view_game))).is_none()
     {
-        return None;
+        return Err(source_changed);
     }
-    let root = recording::default_recordings_dir()?;
-    let admitted_quota = RecordingManager::try_trim_quota(&root).ok()?;
+    if app.recording_trim.unconfirmed_for(origin.owner, &key).is_some() {
+        return Err(t!("Clip save not confirmed"));
+    }
+    let (root, admitted_quota) = trim_output_admission(
+        recording::default_recordings_dir(), RecordingManager::try_trim_quota,
+    )?;
     let owner = origin.owner;
     let uid = origin.uid;
     let (tx, rx) = oneshot::channel();
@@ -3562,7 +3579,7 @@ fn start_recording_trim(app: &mut SteamApp, ctx: &egui::Context, view_game: AppI
         if current() { reply.send(result); }
     });
     ctx.request_repaint_of(egui::ViewportId::ROOT);
-    Some(job_id)
+    Ok(job_id)
 }
 
 fn reconcile_recording_trim(app: &mut SteamApp, mut pending: PendingRecordingTrim, worker_closed: bool)
@@ -3955,6 +3972,7 @@ pub(in crate::bigpicture) struct Gallery {
     pending: Option<oneshot::Receiver<Reply>>,
     pending_passive_scan: bool,
     pending_recording_focus: bool,
+    pending_trim_focus: bool,
     album: Option<Album>,
     page_paint: Option<Arc<MediaPagePaint>>,
     card_thumbs: CardThumbCache,
@@ -4724,7 +4742,7 @@ impl Gallery {
     /// D01 context menu overlay, or fullscreen preview without exiting the Media page,
     /// clearing any armed destructive flag and scheduling focus restoration to the triggering control (Q-P0-4).
     pub(crate) fn dismiss_active_dialog_or_fullscreen(&mut self) -> bool {
-        self.trim_focus_job = None;
+        self.retire_trim_navigation();
         // The rest of this input batch still belongs to the dismissed child.
         if self.d01_cancel_edge || self.trim_child_return_edge { return true; }
         if self.cancel_playback() { return true; }
@@ -4894,6 +4912,19 @@ impl Gallery {
         self.step=0;self.page_step=0;self.select_index=None;
         self.d01_cancel_edge=true;
         true
+    }
+
+    fn retire_trim_navigation(&mut self) {
+        self.trim_focus_job = None;
+        if self.pending_trim_stamp.take().is_some() {
+            self.pending_focus_clip = None;
+        }
+        // Publication has its own verified terminal receipt. Cancelling the
+        // one-shot gallery scan never cancels or rolls back a saved clip.
+        if std::mem::take(&mut self.pending_trim_focus) {
+            self.pending = None;
+            self.refresh = true;
+        }
     }
 
     fn take_trim_focus_job(&mut self, job_id: u64) -> bool {
@@ -5105,6 +5136,7 @@ impl Gallery {
         }
         // Ignore a scan started before the save and scan the new file's scope.
         self.pending = None;
+        self.pending_trim_focus = false;
         self.pending_trim_stamp = None;
         self.pending_focus_clip = Some(path);
         // The existing authenticated explicit export-output focus takes priority.
@@ -5204,6 +5236,7 @@ impl Gallery {
         self.pending = None;
         self.pending_passive_scan = false;
         self.pending_recording_focus = false;
+        self.pending_trim_focus = false;
         self.album = None;
         self.page_paint = None;
         self.texture = None;
@@ -5268,15 +5301,16 @@ impl Gallery {
             self.cancel_recording_focus();
         }
         // Retire before a pending scan's early return: picking A, then B,
-        // then A again is not the interaction that started the old job.
+        // then A again cannot reuse the old job or its output-focus scan.
         if toggle || cycle_sort || set_tab.is_some_and(|tab| tab != self.tab)
             || self.step != 0 || self.page_step != 0 || self.select_index.is_some()
         {
-            self.trim_focus_job = None;
+            self.retire_trim_navigation();
         }
         // Keep the modal's original item stable, including against an album reply
         // already in flight when it opened. Account/game changes must still retire it.
         if !fresh && self.has_open_confirm() {
+            self.retire_trim_navigation();
             if self.pending.take().is_some() { self.refresh = true; }
             self.step = 0;
             self.page_step = 0;
@@ -5428,6 +5462,7 @@ impl Gallery {
             self.pending = None;
             self.pending_passive_scan = false;
             self.pending_recording_focus = false;
+            self.pending_trim_focus = false;
             self.explicit_replay = None;
             self.pending_d01_refresh = None;
             ctx.request_repaint();
@@ -5511,6 +5546,7 @@ impl Gallery {
         self.pending = Some(rx);
         self.pending_passive_scan = passive;
         self.pending_recording_focus = explicit.is_some() || arrival.is_some();
+        self.pending_trim_focus = trim_stamp.is_some() && focus_clip.is_some();
         self.pending_d01_refresh = option_target.as_ref().map(|_| refresh);
         let ctx = ctx.clone();
         app._rt.spawn_blocking(move || {
@@ -5674,8 +5710,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         || ui.input(|input| input.pointer.any_down() || input.pointer.any_pressed()
             || input.pointer.any_released() || input.smooth_scroll_delta != egui::Vec2::ZERO
             || input.key_down(egui::Key::Enter) || input.key_down(egui::Key::Space));
-    if bp.focus.moved { bp.media.trim_focus_job = None; }
-    if handling_input { bp.media.cancel_recording_focus(); }
+    if handling_input {
+        bp.media.cancel_recording_focus();
+    }
+    let confirm_press = bp.focus.current.is_some_and(|target| bp.focus.controller_press_on(target));
+    if bp.focus.moved || (!trim_child_return && (handling_input || confirm_press)) {
+        bp.media.retire_trim_navigation();
+    }
 
     // A page/account/launch/private-boundary change invalidates an explicit
     // navigation even while its original Gallery worker is in flight.
@@ -6367,11 +6408,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 && let Some(current) = bp.media.trim.as_ref().and_then(TrimModalState::review_key)
                 && draft_key.as_ref() == Some(&current) && exact_review_ready(bp.media.trim_review.as_ref(), &current)
             {
-                if let Some(draft) = bp.media.trim.clone()
-                    && let Some(admitted) = start_recording_trim(f.app, ui.ctx(), id, bp.page_focus_epoch,
-                        draft, current)
-                {
-                    bp.media.finish_trim_submission(&mut bp.focus, admitted);
+                if let Some(draft) = bp.media.trim.clone() {
+                    match start_recording_trim(f.app, ui.ctx(), id, bp.page_focus_epoch, draft, current) {
+                        Ok(admitted) => bp.media.finish_trim_submission(&mut bp.focus, admitted),
+                        Err(reason) => {
+                            // This was a refusal before any job existed, not
+                            // an in-flight export or a saved clip. Keep the
+                            // exact draft and require another visible review.
+                            if let Some(trim) = bp.media.trim.as_mut() {
+                                trim.record_presentation(frame, false);
+                            }
+                            f.app.toast(f.now, reason, "");
+                        }
+                    }
                     ui.ctx().request_repaint();
                 }
             } else if let Some(t) = bp.media.trim.as_mut() {
@@ -11287,6 +11336,53 @@ mod tests {
         assert!(!gallery.take_trim_focus_job(16));
         assert!(gallery.take_trim_focus_job(17));
         assert!(!gallery.take_trim_focus_job(17));
+    }
+
+    #[test]
+    fn w52_trim_admission_rejection_stays_distinct_from_a_cold_manager() {
+        let never = |_: &Path| -> Result<Option<()>, &'static str> { panic!("no root, no quota call") };
+        assert_eq!(trim_output_admission(None, never),
+            Err(t!("Local recording directory is unavailable")));
+        let root = PathBuf::from("synthetic-recordings");
+        assert_eq!(trim_output_admission(Some(root.clone()), |actual| {
+            assert_eq!(actual, root.as_path());
+            Err::<Option<()>, _>("Recording is busy")
+        }), Err(t!("Recording is busy")));
+        assert_eq!(trim_output_admission(Some(root.clone()), |_| Err::<Option<()>, _>("Recording directory changed")),
+            Err(t!("Recording directory changed")));
+        assert_eq!(trim_output_admission(Some(root.clone()), |_| Ok::<Option<()>, _>(None)),
+            Ok((root, None)), "a cold manager still resolves quota on the worker");
+    }
+
+    #[test]
+    fn w52_trim_output_focus_retires_queued_and_in_flight_results_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut job, terminal) = w18_trim_fixture(dir.path());
+        let pending = job.pending.as_ref().unwrap();
+        let (passive_tx, passive_rx) = oneshot::channel::<Reply>();
+        let mut gallery = Gallery {
+            trim_focus_job: Some(pending.job.job_id),
+            pending_focus_clip: Some(pending.job.key.source.clone()),
+            pending_trim_stamp: Some(pending.job.key.stamp),
+            pending: Some(passive_rx),
+            ..Default::default()
+        };
+        gallery.retire_trim_navigation();
+        assert!(gallery.trim_focus_job.is_none());
+        assert!(gallery.pending_trim_stamp.is_none() && gallery.pending_focus_clip.is_none());
+        assert!(!passive_tx.is_closed(), "not a trim-output scan");
+        assert!(job.is_pending(), "gallery navigation never cancels the export itself");
+
+        let (old_tx, old_rx) = oneshot::channel::<Reply>();
+        gallery.pending = Some(old_rx);
+        gallery.pending_trim_focus = true;
+        assert!(!gallery.dismiss_active_dialog_or_fullscreen());
+        assert!(old_tx.is_closed(), "the old scan cannot install over the next selection");
+        assert!(!gallery.pending_trim_focus && gallery.pending.is_none() && gallery.refresh);
+        assert!(job.is_pending());
+        assert!(terminal.send(TrimTerminal::Failed("synthetic terminal")).is_ok());
+        let (_, result) = job.take_terminal(Some(7), 99, dir.path()).unwrap();
+        assert!(matches!(result, TrimTerminal::Failed("synthetic terminal")));
     }
 
     #[test]
