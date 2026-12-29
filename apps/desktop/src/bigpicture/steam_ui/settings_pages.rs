@@ -2960,13 +2960,19 @@ mod row_renderer {
                             else { matrix_complete=false; continue; };
                         let ink = steam_skin_settings::COLOR_SETTING_LABEL;
                         let note_ink = steam_skin_settings::COLOR_SETTING_SECONDARY;
-                        let label_g = layout_wrapped(&q,label,field_label_font.clone(),ink,
+                        let label_g = layout_wrapped(&q,&label,field_label_font.clone(),ink,
                             geom.label.width(),usize::MAX);
                         // Disabled cells retain their specific reason, with full text wrapping.
                         // Enabled event semantics remain available from each cell's hover help.
                         let mut reasons = Vec::new();
-                        if !popup.enabled { reasons.push(format!("{}: {}",t!("Pop-ups"),popup.note)); }
-                        if !sound.enabled && (popup.enabled || sound.note != popup.note) {
+                        if popup.mixed {
+                            reasons.push(popup.note.clone());
+                        } else if !popup.enabled {
+                            reasons.push(format!("{}: {}",t!("Pop-ups"),popup.note));
+                        }
+                        if sound.mixed {
+                            reasons.push(sound.note.clone());
+                        } else if !sound.enabled && (popup.mixed || popup.enabled || sound.note != popup.note) {
                             reasons.push(format!("{}: {}",t!("Play sound"),sound.note));
                         }
                         let note_g = (!reasons.is_empty()).then(|| layout_wrapped(&q,&reasons.join("\n"),
@@ -2993,13 +2999,29 @@ mod row_renderer {
                             }
                             let track = primitives::toggle_track_rect(rect,control_scale);
                             let track = track.translate(vec2(rect.center().x-track.center().x,0.0));
-                            let phase = crate::bigpicture::steam_ui::game_menus::mt38_direct_toggle_phase(
-                                &child,id.with("sp-switch"),track,q.clip_rect(),cell.on,reduced_motion||!cell.enabled,
-                            );
-                            if cell.enabled {
-                                primitives::sp_toggle(&q,track,cell.on,hit.focused,phase,control_scale);
+                            if cell.mixed {
+                                // An indeterminate action, never an Off switch. The
+                                // wrapped label above and the reader give both saved bits.
+                                let alpha = if !cell.enabled { 30 } else if hit.focused { 72 } else { 48 };
+                                q.rect_filled(track, paint::radius(track.height() * 0.5),
+                                    Color32::from_white_alpha(alpha));
+                                let half = (track.width() * 0.18).min(6.0 * control_scale);
+                                q.line_segment([track.center() - vec2(half,0.0), track.center() + vec2(half,0.0)],
+                                    egui::Stroke::new((2.0 * control_scale).max(1.0),
+                                        if cell.enabled { ink } else { note_ink }));
+                                if let Some(response) = &hit.response {
+                                    response.widget_info(|| egui::WidgetInfo::labeled(
+                                        egui::Role::Button, cell.enabled && child.is_enabled(), &cell.label));
+                                }
                             } else {
-                                steam_skin_settings::paint_locked_settings_toggle(&q,track,cell.on);
+                                let phase = crate::bigpicture::steam_ui::game_menus::mt38_direct_toggle_phase(
+                                    &child,id.with("sp-switch"),track,q.clip_rect(),cell.on,reduced_motion||!cell.enabled,
+                                );
+                                if cell.enabled {
+                                    primitives::sp_toggle(&q,track,cell.on,hit.focused,phase,control_scale);
+                                } else {
+                                    steam_skin_settings::paint_locked_settings_toggle(&q,track,cell.on);
+                                }
                             }
                             if !cell.note.is_empty() && let Some(response) = hit.response.as_ref() {
                                 response.clone().on_hover_text(&cell.note);
