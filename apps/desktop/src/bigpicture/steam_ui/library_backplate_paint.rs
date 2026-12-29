@@ -210,7 +210,18 @@ pub(crate) fn paint_library_rail(
     let cx = origin.x + RECENT_REFERENCE_WIDTH * s * 0.5;
     let left = origin.x + 77.0 * s;
     let right = origin.x + 1277.5 * s;
-    let width = right - left;
+    let rail_clip = Rect::from_min_max(pos2(left, origin.y + 40.0*s),
+        pos2(right, origin.y + 98.0*s)).intersect(p.clip_rect());
+    let visible = rail_clip.is_positive();
+    // The visual rail and the action clip must agree about the visible
+    // horizontal interval. Keep the fixed bumper badges outside this rail.
+    let (shown_left, shown_right) = if visible {
+        (rail_clip.left(), rail_clip.right())
+    } else {
+        (left, right)
+    };
+    let width = shown_right - shown_left;
+    if !width.is_finite() || width <= 0.0 { return; }
     let pad = 16.0 * s;
     let gap = 2.0 * s;
     let inner_gap = 7.5 * s;
@@ -240,18 +251,72 @@ pub(crate) fn paint_library_rail(
     let total = labels.iter().map(|l| l.4).sum::<f32>() + gap * (tabs.len() - 1) as f32;
     let reveal = reveal.min(tabs.len() - 1);
     let prefix = labels[..reveal].iter().map(|l| l.4 + gap).sum::<f32>();
-    let max_scroll = (total - width).max(0.);
-    let target = (prefix + labels[reveal].4 * 0.5 - width * 0.5).clamp(0., max_scroll);
-    let scroll = if reduced_motion {
-        target
+    let max_scroll = (total - width).max(0.0);
+    let selected_w = labels[reveal].4;
+    let target = if selected_w > width {
+        prefix // At least preserve the start of a single oversized label.
     } else {
-        p.ctx().animate_value_with_time(p.layer_id().id.with("re5-library-rail-scroll"), target, 0.18)
-            .clamp(0., max_scroll)
+        prefix + selected_w * 0.5 - width * 0.5
+    }.clamp(0.0, max_scroll);
+
+    #[derive(Clone, Copy)]
+    struct RailMotion {
+        layout: egui::Id,
+        frame: u64,
+        started: f64,
+        from: f32,
+        to: f32,
+    }
+
+    impl RailMotion {
+        const SECONDS: f64 = 0.18;
+
+        fn at(self, now: f64) -> f32 {
+            if self.from == self.to { return self.to; }
+            let t = ((now - self.started) / Self::SECONDS).clamp(0.0, 1.0) as f32;
+            self.from + (self.to - self.from) * (t * (2.0 - t))
+        }
+    }
+
+    let ctx = p.ctx();
+    let id = p.layer_id().id.with(("w52-library-rail-scroll", ctx.viewport_id()));
+    let layout = egui::Id::new((shown_left.to_bits(), shown_right.to_bits(), s.to_bits(),
+        tabs.iter().zip(&labels).map(|(tab, item)| (tab.category as u8, item.4.to_bits()))
+            .collect::<Vec<_>>()));
+    let now = ctx.input(|i| i.time);
+    let frame = ctx.cumulative_frame_nr();
+    let settled = RailMotion { layout, frame, started: now, from: target, to: target };
+    let last = ctx.data(|d| d.get_temp::<RailMotion>(id));
+    let motion = if reduced_motion || !visible || !now.is_finite() || max_scroll == 0.0 {
+        settled
+    } else if let Some(old) = last.filter(|old| old.layout == layout && old.started.is_finite()
+        && now >= old.started && frame >= old.frame && frame <= old.frame.saturating_add(1))
+    {
+        if old.to == target {
+            RailMotion { frame, ..old }
+        } else {
+            // Reverse from what this same input clock actually painted.
+            RailMotion { from: old.at(now), ..settled }
+        }
+    } else {
+        // A different set, viewport or scale has no prior visual coordinates.
+        settled
     };
-    let mut x = if total <= width { cx - total * 0.5 } else { left - scroll };
+    let scroll = motion.at(now).clamp(0.0, max_scroll);
+    ctx.data_mut(|d| d.insert_temp(id, motion));
+    if !reduced_motion && visible && motion.from != motion.to
+        && now < motion.started + RailMotion::SECONDS
+    {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+            (motion.started + RailMotion::SECONDS - now).min(1.0 / 120.0),
+        ));
+    }
+    let mut x = if max_scroll == 0.0 {
+        (cx - total * 0.5).clamp(shown_left, (shown_right - total).max(shown_left))
+    } else {
+        shown_left - scroll
+    };
     let cy = origin.y + 69.0 * s;
-    let rail_clip = Rect::from_min_max(pos2(left, origin.y + 40.0*s),
-        pos2(right, origin.y + 98.0*s)).intersect(p.clip_rect());
     let painter = p.with_clip_rect(rail_clip);
     for (i, (label, count, label_w, _count_w, item_w)) in labels.into_iter().enumerate() {
         let pill = Rect::from_min_size(pos2(x, cy - 17.0*s), vec2(item_w, 34.0*s));
@@ -1508,6 +1573,62 @@ mod tests {
                 });
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_library_rail_reveals_clipped_ends_and_reverses_without_an_old_scroll_pose() {
+        let screen = Rect::from_min_size(pos2(20.0, 20.0), vec2(1430.0, 650.0));
+        let origin = pos2(50.0, 40.0);
+        let categories = [
+            RecentRailCategory::SteamOsCompatible, RecentRailCategory::AllGames,
+            RecentRailCategory::Installed, RecentRailCategory::Favorites,
+            RecentRailCategory::Collections, RecentRailCategory::NonSteam,
+            RecentRailCategory::Soundtracks, RecentRailCategory::RemotePlay,
+        ];
+        let tabs = categories.map(|category| RailTab {
+            category, label: "Long translated library category", count: Some(12345),
+        });
+        let ctx = egui::Context::default();
+        let crop = Rect::from_min_max(pos2(444.0, 80.0), pos2(818.0, 138.0));
+        let sample = |time, reveal, reduced, clip| {
+            let mut hits = Vec::new();
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(time),
+                    ..Default::default() },
+                |ui| {
+                    let painter = ui.painter().with_clip_rect(clip);
+                    paint_library_rail(
+                        &painter, origin, 1.0, &tabs, 3, reveal, GlyphFamily::SteamDeck,
+                        [SteamGlyph::Lb, SteamGlyph::Rb], reduced, false,
+                        |index, hit, actual_clip| {
+                            assert_eq!(actual_clip, clip);
+                            hits.push(hit);
+                            index == reveal
+                        },
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            assert_eq!(hits.len(), tabs.len());
+            assert!(hits.windows(2).all(|w| w[0].right() <= w[1].left()));
+            hits
+        };
+
+        let first = sample(1.0, 0, false, crop);
+        assert!(crop.expand(0.01).contains_rect(first[0]));
+        assert_eq!(sample(2.0, 7, false, crop), first);
+        let in_flight = sample(2.09, 7, false, crop);
+        assert!(in_flight[0].left() < first[0].left());
+        let reversed = sample(2.09, 0, false, crop);
+        assert_eq!(reversed, in_flight);
+        let returning = sample(2.14, 0, false, crop);
+        assert!(returning[0].left() > reversed[0].left());
+        let immediately_last = sample(2.15, 7, true, crop);
+        assert!(crop.expand(0.01).contains_rect(immediately_last[7]));
+        assert_eq!(sample(2.16, 7, false, crop), immediately_last);
+        let smaller = Rect::from_min_max(pos2(460.0, 80.0), pos2(806.0, 138.0));
+        let after_geometry_change = sample(2.17, 7, false, smaller);
+        assert!(smaller.expand(0.01).contains_rect(after_geometry_change[7]));
     }
 
     #[test]

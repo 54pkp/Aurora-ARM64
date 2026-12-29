@@ -162,11 +162,13 @@ pub(super) fn paint_tab_bar(
     if !primitives::rect_is_finite(rect) || !rect.is_positive() || tabs.is_empty() {
         return;
     }
-    let rect = rect.intersect(p.clip_rect());
-    if !rect.is_positive() {
+    // The band is in layout space. A scrolling clip only masks its ink
+    // and pointer hits; it must not recenter or resize the logical lanes.
+    let clipped = rect.intersect(p.clip_rect());
+    if !clipped.is_positive() {
         return;
     }
-    let p = &p.with_clip_rect(rect);
+    let p = &p.with_clip_rect(clipped);
     let s = primitives::sanitize_scale(scale);
     let library = style == SpTabStyle::Library;
     let standard_h = (32.0 * s).min(rect.height());
@@ -277,7 +279,7 @@ pub(super) fn paint_tab_bar(
             pos2(pill_rect.right(), cy + hit_h * 0.5),
         ).intersect(rect);
         x = right + fit.gap;
-        let TabState { focused, glow } = state(idx, hit_rect, rect);
+        let TabState { focused, glow } = state(idx, hit_rect, clipped);
 
         let selected = idx == active_idx;
         if focused {
@@ -595,7 +597,7 @@ pub(super) fn paint_detail_tab_strip(
 
         let pp = p.with_clip_rect(clipped.intersect(hit_rect));
         let side = pad.min(0.16 * width);
-        let full = (width - 2.0 * side).max(1.0);
+        let full = (width - 2.0 * side).max(0.0);
         let badge = addon.as_ref().filter(|a| {
             a.index == i && full >= (detail_status_badge_width(a, style) + 14.0 * s).min(wanted[i])
         });
@@ -604,19 +606,32 @@ pub(super) fn paint_detail_tab_strip(
         let dot_w = if dot { 11.0 * s } else { 0.0 };
         let count = count[i].as_ref().filter(|(_, w)| full - badge_w - dot_w - w - inset >= 28.0 * s);
         let count_w = count.map_or(0.0, |(_, w)| w + inset);
-        let limit = (full - badge_w - dot_w - count_w).max(1.0);
+        let limit = (full - badge_w - dot_w - count_w).max(0.0);
         let label = &labels[i];
-        let stock_label = stock_tabs.then(|| detail_stock_tab_label(&pp, label, font.clone(), ink, limit, s));
-        let measured = if let Some(galley) = &stock_label {
-            galley.size().x
-        } else {
-            pp.layout_no_wrap(label.clone(), font.clone(), ink).size().x
-        }.min(limit);
+        let galley = (limit > 0.0 && !label.is_empty()).then(|| {
+            if stock_tabs {
+                detail_stock_tab_label(&pp, label, font.clone(), ink, limit, s)
+            } else {
+                paint::layout_line(&pp, label, font.clone(), ink, limit)
+            }
+        });
+        let measured = galley.as_ref().map_or(0.0, |g| g.size().x.min(limit));
         let mut tx = face.center().x - 0.5 * (measured + count_w + dot_w + badge_w);
-        if let Some(galley) = stock_label {
-            paint::line_galley(&pp, pos2(tx, y), Align2::LEFT_CENTER, label, galley, ink);
-        } else {
-            paint::line(&pp, pos2(tx, y), Align2::LEFT_CENTER, label, font.clone(), ink, limit);
+        if let Some(galley) = galley.filter(|_| measured > 0.0) {
+            // A single wide glyph/ellipsis may still exceed the wrap width.
+            // Give it a separate ink clip so it cannot overlap real suffixes.
+            let label_lane = Rect::from_min_max(
+                pos2(tx, face.top()),
+                pos2(tx + measured, face.bottom()),
+            );
+            paint::line_galley(
+                &pp.with_clip_rect(label_lane),
+                pos2(tx, y),
+                Align2::LEFT_CENTER,
+                label,
+                galley,
+                ink,
+            );
         }
         tx += measured;
         if let Some((value, w)) = count {
@@ -706,6 +721,89 @@ mod w37_tab_band_tests {
                 }
                 output.textures_delta.clear();
             }
+        }
+    }
+
+    #[test]
+    fn w52_tab_band_clips_without_recentring_active_or_focused_lanes() {
+        use egui::epaint::Shape;
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(20.0, 15.0), vec2(940.0, 500.0));
+        let labels = ["Installed titles", "A long translated category", "Collections", "Non-Steam"];
+        let tabs = labels.map(|label| SpTabItem {
+            id: Id::new(label), label, count: Some(121), unread_dot: false,
+        });
+        for scale in [0.85, 1.0, 1.25, 1.42, 1.5] {
+            let band = Rect::from_min_size(pos2(70.0, 80.0), vec2(632.0, 58.0 * scale));
+            let cropped = Rect::from_min_max(
+                band.min + vec2(105.0, 9.0),
+                band.max - vec2(50.0, 0.0),
+            );
+            let sample = |clip: Rect, active, focus| {
+                let mut hits = Vec::new();
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                    ..Default::default() }, |ui| {
+                    let painter = ui.painter().with_clip_rect(clip);
+                    paint_tab_bar(
+                        &painter, band, &tabs, active, GlyphFamily::SteamDeck, scale,
+                        None, SpTabStyle::Standard, false, [SteamGlyph::Lb, SteamGlyph::Rb],
+                        |i, rect, actual_clip| {
+                            assert_eq!(actual_clip, band.intersect(clip));
+                            hits.push(rect);
+                            TabState { focused: i == focus, glow: 0.0 }
+                        },
+                    );
+                });
+                let faces: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG
+                        || r.fill == SpPalette::SURFACE_TRANSLUCENT_15 => {
+                            assert_eq!(shape.clip_rect, band.intersect(clip));
+                            Some((r.rect.center(), r.fill))
+                        }
+                    _ => None,
+                }).collect();
+                out.textures_delta.clear();
+                assert_eq!(faces.len(), 2);
+                assert!(faces.contains(&(hits[active].center(), SpPalette::SURFACE_TRANSLUCENT_15)));
+                assert!(faces.contains(&(hits[focus].center(), SpPalette::FOCUS_BG)));
+                hits
+            };
+            let original = sample(band, 1, 2);
+            assert_eq!(sample(cropped, 2, 1), original);
+            assert_eq!(sample(cropped, 1, 2), original);
+        }
+    }
+
+    #[test]
+    fn w52_detail_tab_label_uses_its_own_ink_clip() {
+        use egui::epaint::Shape;
+
+        let ctx = egui::Context::default();
+        let labels = ["Activity long label", "Your stuff", "Community", "Game info"];
+        let tabs = labels.map(|label| SpTabItem {
+            id: Id::new(label), label, count: None, unread_dot: false,
+        });
+        for native_rail in [true, false] {
+            let strip = Rect::from_min_size(pos2(101.0, 100.0), vec2(245.0, 68.0));
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                paint_detail_tab_strip(
+                    ui.painter(), strip, strip, &tabs, 0, GlyphFamily::Xbox,
+                    DetailTabStyle { scale: 1.5, high_contrast: false, native_rail },
+                    None, |_, _, _| TabState::default(),
+                );
+            });
+            let text: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                Shape::Text(t) if t.galley.job.text == "ACTIVITY LONG LABEL" => {
+                    Some(shape.clip_rect)
+                }
+                _ => None,
+            }).collect();
+            out.textures_delta.clear();
+            assert_eq!(text.len(), 1);
+            assert!(strip.contains_rect(text[0]));
+            assert!(text[0].height() < strip.height());
+            assert!(text[0].width() < strip.width() / 4.0);
         }
     }
 
