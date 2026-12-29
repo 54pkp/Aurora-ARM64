@@ -1725,11 +1725,28 @@ pub(super) fn appearance_rows(bp: &mut BigPicture, f: &mut Frame) -> Vec<Row> {
 }
 
 #[cfg(target_os = "linux")]
-type CompatCatalog = Vec<client::runtime_config::DiscoveredTool>;
+type CompatCatalogScope = (model::SteamId, u64, u64, u64);
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, PartialEq, Eq)]
+struct CompatCatalogOwner {
+    scope: CompatCatalogScope,
+    show_all: bool,
+    saved: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct CompatCatalog {
+    owner: CompatCatalogOwner,
+    at: Instant,
+    sequence: u64,
+    registry: client::runtime_config::GlobalCompatCatalog,
+}
 
 #[cfg(target_os = "linux")]
 fn compatibility_settings_scope(bp: &BigPicture, frame: &Frame<'_>)
-    -> Option<(model::SteamId, u64, u64, u64)>
+    -> Option<CompatCatalogScope>
 {
     (bp.settings.section == COMPATIBILITY && listed_dropdown_root(bp)
         && frame.app.compatibility_controls_writable())
@@ -1738,16 +1755,40 @@ fn compatibility_settings_scope(bp: &BigPicture, frame: &Frame<'_>)
 }
 
 #[cfg(target_os = "linux")]
-fn compatibility_catalog(ctx: &egui::Context) -> CompatCatalog {
-    let key = Id::new(("w41-compatibility-catalog", ctx.viewport_id()));
-    if let Some((at, tools)) = ctx.data(|data| data.get_temp::<(Instant, CompatCatalog)>(key))
-        && at.elapsed() < Duration::from_secs(5)
-    {
-        return tools;
+fn compatibility_catalog_for_owner(cached: Option<CompatCatalog>, owner: CompatCatalogOwner,
+    opened: bool, now: Instant, discover: impl FnOnce() -> client::runtime_config::GlobalCompatCatalog)
+    -> Option<CompatCatalog>
+{
+    if opened {
+        // ListedDropdown refreshes its callback each identical repaint. Keep
+        // the exact presented registry for this open visit, even after the
+        // usual cache TTL. A same-label replacement must not become the new
+        // callback's authority. A lost/changed owner retires the whole sheet.
+        return cached.filter(|snapshot| snapshot.owner==owner);
     }
-    let tools = client::runtime_config::discovered_tools();
-    ctx.data_mut(|data| data.insert_temp(key, (Instant::now(), tools.clone())));
-    tools
+    if let Some(cached)=cached
+        && cached.owner==owner
+        && now.checked_duration_since(cached.at).is_some_and(|age|age<Duration::from_secs(5))
+    {
+        return Some(cached);
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT:AtomicU64=AtomicU64::new(1);
+    Some(CompatCatalog{owner,at:now,sequence:NEXT.fetch_add(1,Ordering::Relaxed),registry:discover()})
+}
+
+#[cfg(target_os = "linux")]
+fn compatibility_catalog(bp:&BigPicture,ctx:&egui::Context,owner:CompatCatalogOwner)->Option<CompatCatalog>{
+    let key=Id::new(("w41-compatibility-catalog",ctx.viewport_id()));
+    let opened=bp.settings.listed_dropdown.opened.as_ref().is_some_and(|(origin,_)|
+        origin.section==COMPATIBILITY && origin.row==Id::unique(("bp-set-row",COMPATIBILITY,"compat-tool")));
+    let cached=ctx.data(|data|data.get_temp::<CompatCatalog>(key));
+    let result=compatibility_catalog_for_owner(cached,owner,opened,Instant::now(),
+        client::runtime_config::discovered_global_compat_catalog);
+    if let Some(snapshot)=result.as_ref(){
+        ctx.data_mut(|data|data.insert_temp(key,snapshot.clone()));
+    }
+    result
 }
 
 #[cfg(target_os = "linux")]
@@ -1758,7 +1799,8 @@ fn compatibility_catalog_label(tool: &client::runtime_config::DiscoveredTool) ->
 
 #[cfg(target_os = "linux")]
 fn global_tool_choices(tools: &[client::runtime_config::DiscoveredTool], saved: Option<&str>,
-    show_all: bool, arm64: bool) -> Vec<client::runtime_config::DiscoveredTool>
+    show_all: bool, arm64: bool, registered: impl Fn(&client::runtime_config::DiscoveredTool)->bool)
+    -> Vec<client::runtime_config::DiscoveredTool>
 {
     use client::runtime_config::{CompatToolOrigin, named_compat_tool_eligibility, tool_name_matches};
     let valve_version = |tool: &client::runtime_config::DiscoveredTool| {
@@ -1767,6 +1809,7 @@ fn global_tool_choices(tools: &[client::runtime_config::DiscoveredTool], saved: 
     };
     let eligible: Vec<_> = tools.iter().filter(|&tool| {
         named_compat_tool_eligibility(tools, &tool.name, arm64).is_ok_and(|entry| entry == tool)
+            && registered(tool)
     }).collect();
     let newest = eligible.iter().filter_map(|tool| valve_version(tool)).max();
     eligible.into_iter().filter(|tool| show_all
@@ -1777,11 +1820,12 @@ fn global_tool_choices(tools: &[client::runtime_config::DiscoveredTool], saved: 
 }
 
 #[cfg(target_os = "linux")]
-fn confirm_global_tool(tools: &[client::runtime_config::DiscoveredTool],
-    shown: &client::runtime_config::DiscoveredTool, arm64: bool) -> Option<String>
-{
-    let live = client::runtime_config::named_compat_tool_eligibility(tools, &shown.name, arm64).ok()?;
-    (live == shown).then(|| live.name.clone())
+fn confirm_global_tool(fresh:&client::runtime_config::GlobalCompatCatalog,
+    presented:&client::runtime_config::GlobalCompatCatalog,
+    shown:&client::runtime_config::DiscoveredTool,arm64:bool)->Option<String>{
+    let (row,registration)=presented.eligible_registration(&shown.name,arm64).ok()?;
+    if row!=shown{return None;}
+    fresh.confirm_registration(shown,registration,arm64)
 }
 
 #[cfg(target_os = "linux")]
@@ -1793,10 +1837,16 @@ pub(super) fn compatibility_rows(bp: &mut BigPicture, frame: &Frame<'_>, ctx: &e
     let show_all = frame.app.compatibility_show_all();
     let enabled = scope.is_some() && show_all.is_some();
     let arm64 = cfg!(target_arch = "aarch64");
-    let tools = if enabled { compatibility_catalog(ctx) } else { Vec::new() };
     let saved = if enabled { client::proton_override() } else { None };
-    let live = saved.as_deref().and_then(|name| named_compat_tool_eligibility(&tools, name, arm64).ok());
-    let projected = global_tool_choices(&tools, saved.as_deref(), show_all.unwrap_or(false), arm64);
+    let catalog=scope.zip(show_all).and_then(|(scope,show_all)|compatibility_catalog(bp,ctx,
+        CompatCatalogOwner{scope,show_all,saved:saved.clone()}));
+    let empty=client::runtime_config::GlobalCompatCatalog::default();
+    let registry=catalog.as_ref().map(|snapshot|&snapshot.registry).unwrap_or(&empty);
+    let tools=&registry.tools;
+    let live=saved.as_deref().and_then(|name|registry.eligible_registration(name,arm64).ok().map(|(tool,_)|tool));
+    let registered=|tool:&client::runtime_config::DiscoveredTool|
+        registry.eligible_registration(&tool.name,arm64).is_ok_and(|(row,_)|row==tool);
+    let projected=global_tool_choices(tools,saved.as_deref(),show_all.unwrap_or(false),arm64,registered);
     let selected = if saved.is_none() { Some(0) } else {
         live.and_then(|tool| projected.iter().position(|item| item == tool)).map(|i| i + 1)
     };
@@ -1807,14 +1857,16 @@ pub(super) fn compatibility_rows(bp: &mut BigPicture, frame: &Frame<'_>, ctx: &e
     };
     let note = if !enabled {
         t!("Compatibility preferences are unavailable.").to_owned()
+    } else if catalog.is_none(){
+        t!("Compatibility selection changed. Open the list again.").to_owned()
     } else if saved.is_some() && live.is_none() {
-        let reason = match named_compat_tool_eligibility(&tools, saved.as_deref().unwrap_or_default(), arm64) {
+        let reason = match named_compat_tool_eligibility(tools, saved.as_deref().unwrap_or_default(), arm64) {
             Err(CompatToolEligibilityError::IncompatibleArchitecture) => t!("The saved tool is not compatible with this device."),
             _ => t!("Saved Proton is unavailable"),
         };
         reason.to_owned()
     } else if projected.is_empty() && saved.is_none() {
-        if show_all == Some(false) && !global_tool_choices(&tools, None, true, arm64).is_empty() {
+        if show_all == Some(false) && !global_tool_choices(tools, None, true, arm64, registered).is_empty() {
             t!("Turn on Show all to see more compatibility tools.").to_owned()
         } else {
             t!("No installed Proton versions found.").to_owned()
@@ -1823,7 +1875,7 @@ pub(super) fn compatibility_rows(bp: &mut BigPicture, frame: &Frame<'_>, ctx: &e
         // Only eligible tool IDs go into the interactive list. Architecture
         // exclusions are recognizable on the card, without a selectable proxy.
         let mut excluded = tools.iter().filter(|tool| matches!(
-            named_compat_tool_eligibility(&tools, &tool.name, arm64),
+            named_compat_tool_eligibility(tools, &tool.name, arm64),
             Err(CompatToolEligibilityError::IncompatibleArchitecture),
         ));
         excluded.next().map(|tool| {
@@ -1835,10 +1887,11 @@ pub(super) fn compatibility_rows(bp: &mut BigPicture, frame: &Frame<'_>, ctx: &e
             }
         }).unwrap_or_default()
     } else { String::new() };
-    let can_open = enabled && (!projected.is_empty() || saved.is_some());
-    let step = if can_open {
-        let keys = std::iter::once(("automatic".to_owned(), t!("Automatic").to_owned()))
-            .chain(projected.iter().map(|tool| (format!("tool:{}", tool.name), compatibility_catalog_label(tool))))
+    let step = if let Some(catalog)=catalog.filter(|_|enabled && (!projected.is_empty() || saved.is_some())){
+        // Opaque catalog sequence binds this actual presentation, not a path,
+        // command, argument list or other private installation information.
+        let keys=std::iter::once((format!("automatic:{}",catalog.sequence),t!("Automatic").to_owned()))
+            .chain(projected.iter().map(|tool|(format!("tool:{}:{}",catalog.sequence,tool.name),compatibility_catalog_label(tool))))
             .collect::<Vec<_>>();
         keyed_menu_step(keys, selected, move |bp, frame, ctx, change| {
             let ChoiceChange::Pick(index) = change else { return; };
@@ -1849,18 +1902,28 @@ pub(super) fn compatibility_rows(bp: &mut BigPicture, frame: &Frame<'_>, ctx: &e
                 frame.actions.push(Action::Toast(t!("Compatibility selection changed. Open the list again.").into()));
                 return;
             }
-            if Some(index) == selected { return; }
+            if index == 0 && Some(index) == selected { return; }
             let choice = if index == 0 { None } else {
                 let Some(shown) = projected.get(index - 1) else { return; };
-                let fresh = client::runtime_config::discovered_tools();
-                let Some(name) = confirm_global_tool(&fresh, shown, arm64) else {
-                    let key = Id::new(("w41-compatibility-catalog", ctx.viewport_id()));
-                    ctx.data_mut(|data| data.remove::<(Instant, CompatCatalog)>(key));
-                    frame.actions.push(Action::Toast(t!("The selected compatibility tool is no longer available.").into()));
+                let fresh=client::runtime_config::discovered_global_compat_catalog();
+                let Some(name)=confirm_global_tool(&fresh,&catalog.registry,shown,arm64) else {
+                    let key=Id::new(("w41-compatibility-catalog",ctx.viewport_id()));
+                    ctx.data_mut(|data|data.remove::<CompatCatalog>(key));
+                    frame.actions.push(Action::Toast(t!("Compatibility selection changed. Open the list again.").into()));
+                    ctx.request_repaint();
                     return;
                 };
                 Some(name)
             };
+            // The fresh registry observation is read-only; the original
+            // scope, prior saved preference and CAS still own the write.
+            if compatibility_settings_scope(bp,frame)!=scope
+                || frame.app.compatibility_show_all()!=show_all || client::proton_override()!=saved {
+                frame.actions.push(Action::Toast(t!("Compatibility selection changed. Open the list again.").into()));
+                ctx.request_repaint();
+                return;
+            }
+            if Some(index) == selected { return; }
             if frame.app.commit_compatibility_default(&saved, choice).is_err() {
                 frame.actions.push(Action::Toast(t!("Could not save settings.").into()));
             } else {
@@ -1892,7 +1955,7 @@ pub(super) fn compatibility_rows(bp: &mut BigPicture, frame: &Frame<'_>, ctx: &e
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn w41_global_catalog_filters_legacy_and_never_confirms_an_off_arch_removed_or_ambiguous_option() {
-    use client::runtime_config::{CompatToolOrigin, DiscoveredTool};
+    use client::runtime_config::{CompatToolOrigin, DiscoveredTool, named_compat_tool_eligibility};
     let valve = |name: &str, arm64| DiscoveredTool {
         name: name.to_owned(), display: name.to_owned(), origin: CompatToolOrigin::ValveProton, arm64,
     };
@@ -1900,15 +1963,47 @@ fn w41_global_catalog_filters_legacy_and_never_confirms_an_off_arch_removed_or_a
     let old = valve("proton_9-arm64", true);
     let x86 = valve("proton_11", false);
     let entries = vec![modern.clone(), old.clone(), x86.clone()];
-    assert_eq!(global_tool_choices(&entries, None, false, true), [modern.clone()]);
-    assert_eq!(global_tool_choices(&entries, Some(&old.name), false, true), [modern.clone(), old.clone()]);
-    assert_eq!(global_tool_choices(&entries, Some(&x86.name), true, true), [modern.clone(), old]);
-    assert!(global_tool_choices(&[], None, true, true).is_empty());
-    assert_eq!(confirm_global_tool(&entries, &modern, true).as_deref(), Some(modern.name.as_str()));
-    assert_eq!(confirm_global_tool(&entries[1..], &modern, true), None);
-    assert_eq!(confirm_global_tool(&entries, &x86, true), None);
-    let alias = valve("4628740", true);
-    assert_eq!(confirm_global_tool(&[modern.clone(), alias], &modern, true), None);
+    assert_eq!(global_tool_choices(&entries, None, false, true, |_|true), [modern.clone()]);
+    assert_eq!(global_tool_choices(&entries, Some(&old.name), false, true, |_|true), [modern.clone(), old.clone()]);
+    assert_eq!(global_tool_choices(&entries, Some(&x86.name), true, true, |_|true), [modern.clone(), old.clone()]);
+    assert!(global_tool_choices(&[], None, true, true, |_|true).is_empty());
+    assert_eq!(named_compat_tool_eligibility(&entries,&modern.name,true).ok(),Some(&modern));
+    assert!(named_compat_tool_eligibility(&entries[1..],&modern.name,true).is_err());
+    assert!(named_compat_tool_eligibility(&entries,&x86.name,true).is_err());
+    let alias=valve("4628740",true);
+    assert!(global_tool_choices(&[modern.clone(),alias],None,true,true, |_|true).is_empty());
+    // A label-only entry never hides the next real registered choice.
+    assert_eq!(global_tool_choices(&entries,None,false,true,|t|t==&old),[old]);
+    // Full confirmation assertions, including all existing wrong-arch,
+    // removal and alias cases, use opaque real-shape synthetic witnesses
+    // in runtime_config::tests, not fabricated public registration fields.
+}
+
+#[cfg(all(test,target_os="linux"))]
+#[test]
+fn w52_global_compat_catalog_keeps_opening_identity_and_retires_changed_owner(){
+    use client::runtime_config::GlobalCompatCatalog;
+    let now=Instant::now();
+    let owner=CompatCatalogOwner{scope:(17,11,2,3),show_all:false,saved:Some("old".into())};
+    let original=compatibility_catalog_for_owner(None,owner.clone(),false,now,GlobalCompatCatalog::default).unwrap();
+    let late=now+Duration::from_secs(9);
+    let still_open=compatibility_catalog_for_owner(Some(original.clone()),owner.clone(),true,late,
+        ||panic!("open picker must not substitute fresh registry")).unwrap();
+    assert_eq!(still_open.sequence,original.sequence);
+    assert_eq!(still_open.at,original.at);
+    for changed in [CompatCatalogOwner{show_all:true,..owner.clone()},
+        CompatCatalogOwner{saved:None,..owner.clone()},
+        CompatCatalogOwner{scope:(17,12,2,3),..owner.clone()},
+        CompatCatalogOwner{scope:(17,11,2,4),..owner.clone()}] {
+        assert!(compatibility_catalog_for_owner(Some(original.clone()),changed,true,late,
+            ||panic!("changed owner must retire, not discover")).is_none());
+    }
+    assert!(compatibility_catalog_for_owner(None,owner.clone(),true,late,
+        ||panic!("missing opening witness must retire")).is_none());
+    let reopened=compatibility_catalog_for_owner(Some(original.clone()),owner,false,late,
+        GlobalCompatCatalog::default).unwrap();
+    assert_ne!(reopened.sequence,original.sequence);
+    assert_eq!(reopened.at,late);
 }
 
 /// Keyboard trigger setting is a single-field transaction. A failed write
