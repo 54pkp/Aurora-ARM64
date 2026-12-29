@@ -481,9 +481,10 @@ pub(in crate::bigpicture) fn capture(
         } else {
             let left = presses.iter().any(|(press, _)| *press == Press::Move(Dir::Left));
             let right = presses.iter().any(|(press, _)| *press == Press::Move(Dir::Right));
+            let lateral_ready = left != right && ctx.current_pass_index() == 0
+                && !ctx.will_discard() && handoff::focused(ctx);
             let lateral = bp.settings.layout_view.active.as_ref().and_then(|view| {
-                if left == right || ctx.cumulative_frame_nr() <= view.phase_frame
-                    || ctx.current_pass_index() != 0 || !handoff::focused(ctx) { return None; }
+                if !lateral_ready || ctx.cumulative_frame_nr() <= view.phase_frame { return None; }
                 let focused = bp.focus.current?;
                 if focused == view.scope.surface_id(ViewSurface::Desktop) && right {
                     Some(view.scope.surface_id(ViewSurface::Gamepad))
@@ -501,7 +502,15 @@ pub(in crate::bigpicture) fn capture(
                 presses.clear();
                 ctx.request_repaint();
             } else {
-                presses.retain(|(press, _)| matches!(press, Press::A | Press::Move(Dir::Up | Dir::Down) | Press::Scroll(_)));
+                // Keep the shared geometry navigation for the read-only diagram:
+                // adjacent lower callout lanes are different columns, not tabs.
+                // Never let a simultaneous A activate Back or select another view.
+                presses.retain(|(press, _)| match press {
+                    Press::Move(Dir::Left | Dir::Right) => lateral_ready,
+                    Press::A => !left && !right,
+                    Press::Move(Dir::Up | Dir::Down) | Press::Scroll(_) => true,
+                    _ => false,
+                });
             }
         }
     }
@@ -1550,6 +1559,64 @@ mod tests {
         back.textures_delta.clear();
     }
 
+
+    #[test]
+    fn w52_view_lower_callout_lateral_navigation_stays_read_only() {
+        for scale in [1.42, 1.5] {
+            let ctx = Context::default();
+            ui::install_fonts(&ctx);
+            let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+            let choice = BindingChoice::Auto;
+            let doc = LayoutDocument::parse(r#""controller_mappings" {
+                "controller_type" "controller_neptune"
+                "group" { "id" "1" "mode" "gyroscope" }
+                "preset" { "id" "0" "name" "Gamepad" "group_source_bindings" { "1" "gyro active" } }
+            }"#).unwrap();
+            let original = doc.write();
+            let selection = ViewSelection::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+            let input = || RawInput { screen_rect: Some(screen), ..Default::default() };
+            let mut opened = ctx.run_ui(input(), |ui| {
+                assert!(begin(&mut bp, ui.ctx(), origin.clone(), &choice, "Synthetic deck", Some(&doc)));
+            });
+            opened.textures_delta.clear();
+            let view = bp.settings.layout_view.active.as_ref().unwrap();
+            let scope = view.scope;
+            let snapshot = view.snapshot.clone();
+            let (left, gyro) = view_only::lower_navigation_fixture_ids(scope, selection);
+            bp.focus.current = Some(left);
+            let mut first = ctx.run_ui(input(), |ui| {
+                bp.focus.begin(ui, None, false);
+                assert!(draw_active(&mut bp, ui, Some(&origin), &choice, 64.0, 50.0, 1792.0, scale).is_some());
+                assert!(bp.focus.exists(left) && bp.focus.exists(gyro));
+            });
+            first.textures_delta.clear();
+            for (dir, expected) in [(Dir::Right, gyro), (Dir::Left, left)] {
+                let mut moved = ctx.run_ui(input(), |ui| {
+                    let mut batch = vec![(Press::Move(dir), false), (Press::A, false), (Press::X, false)];
+                    assert!(capture(&mut bp, ui.ctx(), &mut batch, true));
+                    assert_eq!(batch, [(Press::Move(dir), false)]);
+                    bp.focus.begin(ui, Some(dir), false);
+                    assert!(draw_active(&mut bp, ui, Some(&origin), &choice, 64.0, 50.0, 1792.0, scale).is_some());
+                    assert_eq!(bp.focus.current, Some(expected));
+                    let view = bp.settings.layout_view.active.as_ref().unwrap();
+                    assert_eq!(view.selection, selection);
+                    assert_eq!(view.snapshot, snapshot);
+                });
+                moved.textures_delta.clear();
+            }
+            let mut back = ctx.run_ui(input(), |ui| {
+                let mut batch = vec![(Press::Move(Dir::Right), false), (Press::B, false), (Press::A, false)];
+                assert!(capture(&mut bp, ui.ctx(), &mut batch, true) && batch.is_empty());
+                assert!(!is_open(&bp));
+                assert_eq!(bp.focus.current, Some(opener_id(42)));
+                let scroll = bp.scroller("page");
+                assert_eq!((scroll.pos, scroll.target), (28.0, 40.0));
+            });
+            back.textures_delta.clear();
+            assert_eq!(doc.write(), original);
+        }
+    }
 
     #[test]
     fn w50_view_read_deadline_retires_without_freeing_the_outstanding_lane() {

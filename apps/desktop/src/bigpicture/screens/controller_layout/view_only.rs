@@ -692,6 +692,14 @@ fn deck_key(p: &egui::Painter, rect: Rect, key: DeckKey, s: f32) {
     }
 }
 
+#[cfg(test)]
+pub(super) fn lower_navigation_fixture_ids(scope: ReadOnlyVisit, selection: ViewSelection) -> (Id, Id) {
+    (
+        DiagramFocus::id(scope, selection, 3, 0, t!("Left Stick")),
+        DiagramFocus::id(scope, selection, 4, 0, t!("Gyro")),
+    )
+}
+
 /// Column height follows actual wrapped galleys; nothing can enter a
 /// neighbour lane. The complete focusable binding list below remains intact.
 fn paint_deck_lines(ui: &Ui, p: &egui::Painter, x: f32, top: f32, width: f32, s: f32,
