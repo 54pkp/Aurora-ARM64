@@ -6146,6 +6146,10 @@ fn paint_properties_card_toggle_mode(
             paint::line(&p, pos2(text_x, rect.center().y), Align2::LEFT_CENTER,
                 label, w::font(SpTypography::FIELD_LABEL * s), ink, text_w);
         }
+        if ui.is_visible() {
+            crate::shell::protect_visible_form_field(ui.ctx(),
+                Some(visible.intersect(p.clip_rect())), Some(track.intersect(p.clip_rect())));
+        }
     }
     hit.activated
 }
@@ -6292,6 +6296,9 @@ fn paint_properties_card_dropdown_mode(
         paint::line(&p, pos2(well.left() + inner_pad, well.center().y), Align2::LEFT_CENTER,
             value, w::font(SpTypography::FIELD_LABEL * s), well_ink,
             (well_w - 2.0 * inner_pad - 3.0 * glyph).max(1.0));
+        if ui.is_visible() {
+            crate::shell::protect_visible_form_field(ui.ctx(), Some(visible.intersect(p.clip_rect())), None);
+        }
     }
     hit.activated
 }
@@ -6313,6 +6320,9 @@ fn paint_properties_card_action(
     }
     paint_properties_action_face(ui, rect, clip, label, sub, btn_label.unwrap_or(label),
         danger, hit.focused, true, true, s);
+    if ui.is_visible() {
+        crate::shell::protect_visible_form_field(ui.ctx(), Some(rect.intersect(clip).intersect(ui.clip_rect())), None);
+    }
     hit.activated
 }
 

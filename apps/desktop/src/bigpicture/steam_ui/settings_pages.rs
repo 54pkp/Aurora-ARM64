@@ -4422,6 +4422,10 @@ mod row_renderer {
                     && (!(section == STORAGE && storage_details::first_readout_key(key)) || hit.focused)
                 {
                     steam_skin_settings::paint_settings_field_card(&q, r, hit.focused, row_scale);
+                    if steam_launcher && child.is_visible() {
+                        crate::shell::protect_visible_form_field(child.ctx(),
+                            Some(r.intersect(row_clip).intersect(q.clip_rect())), None);
+                    }
                 }
                 if hit.focused {
                     bp.settings.last_row_index = Some(row_idx);
@@ -5659,9 +5663,13 @@ mod row_renderer {
                             } else {
                                 steam_skin_settings::paint_locked_settings_toggle(&q, geom.track, on);
                             }
-                            if section == SYSTEM && key == "sys-clock-24h" && steam_launcher {
-                                crate::shell::protect_visible_clock_toggle(q.ctx(),
-                                    geom.track.intersect(shown).intersect(q.clip_rect()));
+                            if steam_launcher && child.is_visible() {
+                                let visible_track = geom.track.intersect(shown).intersect(q.clip_rect());
+                                if section == SYSTEM && key == "sys-clock-24h" {
+                                    crate::shell::protect_visible_clock_toggle(q.ctx(), visible_track);
+                                } else {
+                                    crate::shell::protect_visible_form_field(q.ctx(), None, Some(visible_track));
+                                }
                             }
                             steam_skin_settings::paint_settings_toggle_text(
                                 &q, geom.label, label_g, note_g, (label_col, note_col), s,
