@@ -597,8 +597,19 @@ pub(super) fn qualify_top_rates(
     (qualified, drawn)
 }
 
-fn reviewed_transfer_metrics(
-    sample: TransferReadback, state: QueueVisualState, network_rate: Option<&str>,
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn observed_review_rates(
+    sample: TransferReadback, show_bits: bool, regular: impl Fn(u64) -> String,
+) -> (Option<String>, Option<String>) {
+    // The native summary's network, peak and disk all use the selected rate
+    // unit. Keep the same unit in the review, but only for qualified values.
+    let label = |rate| (rate > 0).then(|| observed_wire_rate(rate, show_bits, &regular));
+    (label(sample.network_bps), label(sample.disk_bps))
+}
+
+fn reviewed_transfer_metrics_with_units(
+    sample: TransferReadback, state: QueueVisualState,
+    network_rate: Option<&str>, disk_rate: Option<&str>,
 ) -> TransferMetrics {
     // Only the reviewed worker owns these amounts and rate windows. Name the
     // axis explicitly: a measured disk denominator is not a wire denominator.
@@ -650,7 +661,7 @@ fn reviewed_transfer_metrics(
         && !matches!(sample.phase, TransferActivity::Paused(_) | TransferActivity::Failed | TransferActivity::Queued)
     { sample.disk_bps } else { 0 };
     // The badge already states Paused. No second pause label, stale rate or ETA.
-    let rate_eta_line = transfer_rate_eta_line(net, disk, sample.eta_seconds, network_rate);
+    let rate_eta_line = transfer_rate_eta_line(net, disk, sample.eta_seconds, network_rate, disk_rate);
     TransferMetrics { fraction, known_total: total.is_some(), bytes_line, rate_eta_line }
 }
 
@@ -682,18 +693,21 @@ fn render_transfer_metrics(
     // while a local stage is checked or finished. It is never a wire rate/ETA.
     let rate_eta_line = if state == QueueVisualState::Paused {
         t!("Paused").to_owned()
-    } else { transfer_rate_eta_line(net, disk, eta, None) };
+    } else { transfer_rate_eta_line(net, disk, eta, None, None) };
     TransferMetrics { fraction, known_total: total > 0, bytes_line, rate_eta_line }
 }
 
-fn transfer_rate_eta_line(net: u64, disk: u64, eta: Option<u64>, network_rate: Option<&str>) -> String {
+fn transfer_rate_eta_line(
+    net: u64, disk: u64, eta: Option<u64>, network_rate: Option<&str>, disk_rate: Option<&str>,
+) -> String {
     let mut fields = Vec::with_capacity(3);
     if net > 0 {
         let formatted = network_rate.map(str::to_owned).unwrap_or_else(|| format!("{}/s", ui::bytes(net)));
         fields.push(t!("network {rate}", rate = formatted).to_owned());
     }
     if disk > 0 {
-        fields.push(t!("disk {rate}", rate = format!("{}/s", ui::bytes(disk))).to_owned());
+        let formatted = disk_rate.map(str::to_owned).unwrap_or_else(|| format!("{}/s", ui::bytes(disk)));
+        fields.push(t!("disk {rate}", rate = formatted).to_owned());
     }
     if let Some(seconds) = eta.filter(|_| net > 0) {
         fields.push(t!("{time} left", time = ui::playtime(seconds.div_ceil(60))).to_owned());
@@ -1139,24 +1153,24 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
         Target::Queued { .. } => (t!("Remove from queue"), t!("Removing this task may stop automatic updates for this version.")),
         Target::Active { .. } => (t!("Cancel download"), t!("Canceling may delete partial files and stop automatic updates for this version.")),
     };
-    let (admitted, observed, network_rate) = super::with_downloads(f.app, f.actions, |dl, cx| {
+    let (admitted, observed, (network_rate, disk_rate)) = super::with_downloads(f.app, f.actions, |dl, cx| {
         let live = dl.native_queue_frame(cx.state);
         let (admitted, sampled) = review_evidence(review, live.as_ref());
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let (sampled, rate) = {
+        let (sampled, rates) = {
             let fresh_rates = live.as_ref().and_then(|frame| frame.current.as_ref())
                 .filter(|_| sampled.is_some())
                 .and_then(|job| dl.native_throughput(cx.state, job))
                 .and_then(|throughput| throughput.rates);
             let sampled = sampled.map(|sample| qualify_transfer_rates(sample, fresh_rates));
-            let rate = sampled.filter(|sample| sample.network_bps > 0).map(|sample| {
-                observed_wire_rate(sample.network_bps, dl.tv_settings().show_bits, |n| dl.tv_rate(n))
-            });
-            (sampled, rate)
+            let rates = sampled.map(|sample| {
+                observed_review_rates(sample, dl.tv_settings().show_bits, |n| dl.tv_rate(n))
+            }).unwrap_or_default();
+            (sampled, rates)
         };
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let rate: Option<String> = None;
-        (admitted, sampled, rate)
+        let rates: (Option<String>, Option<String>) = (None, None);
+        (admitted, sampled, rates)
     }).unwrap_or_default();
     if !admitted {
         // Lost proof retires the review itself (including any held press).
@@ -1175,7 +1189,9 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
     let state = review_visual_state(
         transfer_state_for_app(&f.app.state, review.id, review.target, status), observed,
     );
-    let current_metrics = observed.map(|sample| reviewed_transfer_metrics(sample, state, network_rate.as_deref()));
+    let current_metrics = observed.map(|sample| reviewed_transfer_metrics_with_units(
+        sample, state, network_rate.as_deref(), disk_rate.as_deref(),
+    ));
 
     let key = Id::unique(("bp-download-review", ui.ctx().viewport_id(), review.owner,
         review.login_epoch, review.id, review.control_key(), bp.page_focus_epoch, bp.page_since.to_bits()));
@@ -1763,6 +1779,67 @@ mod tests {
         assert!(!published_pending_target(&current, 0));
     }
 
+    fn reviewed_transfer_metrics(
+        sample: TransferReadback, state: QueueVisualState, network_rate: Option<&str>,
+    ) -> TransferMetrics {
+        reviewed_transfer_metrics_with_units(sample, state, network_rate, None)
+    }
+
+    #[test]
+    fn w52_download_wave_review_uses_current_units_without_resurrecting_a_rate() {
+        let mut raw = DownloadStatus {
+            app_id: 42, phase: Phase::Downloading, downloaded: 20, download_total: 1_000_000,
+            disk_done: 20, disk_total: 2_000_000, speed: 1_024, disk_speed: 125_000,
+            ..Default::default()
+        };
+        let show = |sample, rates, state, bits| {
+            let (sample, drawn) = qualify_top_rates(sample, rates);
+            let (wire, disk) = observed_review_rates(sample, bits, |n| {
+                if bits { throttle_rate_text(n, true) } else { format!("{}/s", ui::bytes(n)) }
+            });
+            let metrics = reviewed_transfer_metrics_with_units(
+                sample, state, wire.as_deref(), disk.as_deref(),
+            );
+            (sample, drawn, metrics.rate_eta_line)
+        };
+        let read = client::download::transfer_readback;
+        let active = read(&raw, true, None);
+        let fresh = Some((1_024, 125_000));
+        let (_, drawn, text) = show(active, fresh, QueueVisualState::Active, true);
+        assert_eq!(drawn, fresh);
+        assert!(text.contains("8.2 Kbps") && text.contains("1.0 Mbps"));
+        assert!(text.contains(&t!("{time} left", time = ui::playtime(17))));
+        let (_, _, text) = show(active, fresh, QueueVisualState::Active, false);
+        assert!(text.contains(&format!("{}/s", ui::bytes(1_024))));
+        assert!(text.contains(&format!("{}/s", ui::bytes(125_000))));
+
+        for _ in 0..2 {
+            let held = read(&raw, true, Some(TransferPause::Storage));
+            assert!(show(held, Some((0, 0)), QueueVisualState::Paused, true).2.is_empty());
+            assert!(show(active, None, QueueVisualState::Active, true).2.is_empty());
+            assert_eq!(show(active, fresh, QueueVisualState::Active, true).1, fresh);
+        }
+        let offline = read(&raw, false, None);
+        assert!(show(offline, fresh, QueueVisualState::OfflineRetry, true).2.is_empty());
+        let (_, drawn, local) = show(offline, Some((0, 125_000)), QueueVisualState::OfflineRetry, true);
+        assert_eq!(drawn, Some((0, 125_000)));
+        assert_eq!(local, t!("disk {rate}", rate = "1.0 Mbps"));
+        raw.app_id = 99;
+        raw.phase = Phase::Checking;
+        raw.downloaded = 0;
+        raw.disk_done = 1;
+        raw.disk_speed = 5_000_000;
+        let first = read(&raw, true, None);
+        let (first_without_receipt, drawn, empty) = show(first, fresh, QueueVisualState::Active, true);
+        assert_eq!(first_without_receipt.disk.done, 1);
+        assert_eq!(drawn, None);
+        assert!(empty.is_empty());
+        let (first, drawn, local) = show(first, Some((0, 5_000_000)), QueueVisualState::Active, true);
+        assert_eq!(drawn, Some((0, 5_000_000)));
+        assert_eq!(first.eta_seconds, None);
+        assert_eq!(local, t!("disk {rate}", rate = "40.0 Mbps"));
+    }
+
     #[test]
     fn w43_review_metrics_never_reuse_wire_time_or_announce_completion_after_pause() {
         let mut raw = DownloadStatus {
@@ -1797,7 +1874,7 @@ mod tests {
             writing_sample, QueueVisualState::Active, Some("fixture-bits/s"),
         );
         assert!(writing.bytes_line.starts_with(&format!("{} 20%  ·  ", t!("Disk"))));
-        assert_eq!(writing.rate_eta_line, transfer_rate_eta_line(0, 256, None, None));
+        assert_eq!(writing.rate_eta_line, transfer_rate_eta_line(0, 256, None, None, None));
 
         // With no live disk rate either, the same wire count is waiting, not done.
         let waiting_raw = DownloadStatus { disk_speed: 0, ..raw.clone() };
@@ -1881,7 +1958,7 @@ mod tests {
         assert!(retry.rate_eta_line.is_empty());
         let fresh_local = qualify_transfer_rates(offline, Some((0, 5)));
         let retry = reviewed_transfer_metrics(fresh_local, QueueVisualState::OfflineRetry, None);
-        assert_eq!(retry.rate_eta_line, transfer_rate_eta_line(0, 5, None, None));
+        assert_eq!(retry.rate_eta_line, transfer_rate_eta_line(0, 5, None, None, None));
 
         let resumed = read(&raw, true, None);
         let (old_rate, old_drawn) = qualify_top_rates(resumed, None);
@@ -1932,7 +2009,7 @@ mod tests {
         let check = reviewed_transfer_metrics(check, QueueVisualState::Active, Some("wire-old"));
         assert_eq!(check.bytes_line, format!("{} {}", t!("Disk"), ui::bytes(25)));
         assert!(!check.known_total && check.fraction == 0.0);
-        assert_eq!(check.rate_eta_line, transfer_rate_eta_line(0, 5, None, None));
+        assert_eq!(check.rate_eta_line, transfer_rate_eta_line(0, 5, None, None, None));
 
         raw.phase = Phase::Downloading;
         raw.speed = 0;

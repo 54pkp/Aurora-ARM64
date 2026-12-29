@@ -286,16 +286,41 @@ fn native_upcoming(
 #[derive(Default)]
 pub(crate) struct NativeThroughputHistory {
     origin: Option<std::time::Instant>,
-    samples: std::collections::VecDeque<(u64, u64, u64)>,
+    samples: std::collections::VecDeque<ThroughputBucket>,
     peak: Option<u64>,
     current: Option<(std::time::Instant, u64, u64)>,
+    last_link_boundary: Option<std::time::Instant>,
+    break_before_next: bool,
     paused: bool,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy)]
+struct ThroughputBucket {
+    second: u64,
+    net: u64,
+    disk: u64,
+    break_before: bool,
+}
+
+/// Owned display samples and explicit breaks, including a subsecond Link
+/// transition between adjacent buckets. A break is not a measured zero.
+#[derive(Default)]
+pub(crate) struct NativeDiskThroughput {
+    pub(crate) values: Vec<f64>,
+    pub(crate) breaks: Vec<bool>,
+}
+
+impl std::ops::Deref for NativeDiskThroughput {
+    type Target = [f64];
+
+    fn deref(&self) -> &Self::Target { &self.values }
 }
 
 #[derive(Default)]
 pub(crate) struct NativeThroughputView {
     pub(crate) net: Vec<f64>,
-    pub(crate) disk: Vec<f64>,
+    pub(crate) disk: NativeDiskThroughput,
     pub(crate) peak: Option<u64>,
     pub(crate) rates: Option<(u64, u64)>,
 }
@@ -309,22 +334,36 @@ impl NativeThroughputHistory {
     }
 
     pub(crate) fn record(&mut self, now: std::time::Instant, rates: (u64, u64), paused: bool) {
+        if self.last_link_boundary.is_some_and(|boundary| now < boundary)
+            || self.current.is_some_and(|(old, _, _)| now < old) { return; }
         let origin = *self.origin.get_or_insert(now);
         let Some(second) = Self::second(origin, now) else { return };
-        if self.samples.back().is_some_and(|&(old, _, _)| second < old)
-            || self.current.is_some_and(|(old, _, _)| now < old) { return; }
+        if self.samples.back().is_some_and(|old| second < old.second) { return; }
         let (net, disk) = if paused { (0, 0) } else { rates };
         self.paused = paused;
         self.current = Some((now, net, disk));
         self.peak = Some(self.peak.map_or(net, |old| old.max(net)));
-        if self.samples.back().is_some_and(|&(old, _, _)| old == second) {
-            self.samples.pop_back();
+        let mut break_before = std::mem::take(&mut self.break_before_next);
+        if self.samples.back().is_some_and(|old| old.second == second) {
+            // A second is replaced by its newest observation, but a later
+            // tick in that second must never erase the Link break.
+            break_before |= self.samples.pop_back().is_some_and(|old| old.break_before);
         }
-        self.samples.push_back((second, net, disk));
+        self.samples.push_back(ThroughputBucket { second, net, disk, break_before });
         let oldest = second.saturating_sub(Self::SLOTS - 1);
-        while self.samples.front().is_some_and(|&(at, _, _)| at < oldest) {
+        while self.samples.front().is_some_and(|bucket| bucket.second < oldest) {
             self.samples.pop_front();
         }
+    }
+
+    fn link_boundary(&mut self, now: std::time::Instant) {
+        if self.last_link_boundary.is_some_and(|boundary| now < boundary)
+            || self.current.is_some_and(|(old, _, _)| now < old) { return; }
+        // Keep only history that the already-admitted worker actually
+        // produced. Neither the event itself nor its cached status is a tick.
+        self.last_link_boundary = Some(now);
+        self.current = None;
+        self.break_before_next = true;
     }
 
     /// The actor may publish a held pause before the ticker's paused bit.
@@ -352,15 +391,19 @@ impl NativeThroughputHistory {
         let mut view = NativeThroughputView { peak: self.peak, rates, ..Default::default() };
         let Some(second) = self.origin.and_then(|origin| Self::second(origin, now)) else { return view };
         let oldest = second.saturating_sub(Self::SLOTS - 1);
-        let Some(first) = self.samples.iter().find(|&&(at, _, _)| at >= oldest && at <= second)
-            .map(|&(at, _, _)| at) else { return view };
+        let Some(first) = self.samples.iter().find(|bucket|
+            bucket.second >= oldest && bucket.second <= second)
+            .map(|bucket| bucket.second) else { return view };
         let count = (second - first + 1) as usize;
         view.net.resize(count, f64::NAN);
-        view.disk.resize(count, f64::NAN);
-        for &(at, net, disk) in &self.samples {
-            if at >= first && at <= second {
-                view.net[(at - first) as usize] = net as f64;
-                view.disk[(at - first) as usize] = disk as f64;
+        view.disk.values.resize(count, f64::NAN);
+        view.disk.breaks.resize(count, false);
+        for &bucket in &self.samples {
+            if bucket.second >= first && bucket.second <= second {
+                let slot = (bucket.second - first) as usize;
+                view.net[slot] = bucket.net as f64;
+                view.disk.values[slot] = bucket.disk as f64;
+                view.disk.breaks[slot] = bucket.break_before;
             }
         }
         view
@@ -386,6 +429,14 @@ impl CapsuleEvidence {
             *self = Self { scope: Some(scope), queue_scope: self.queue_scope.filter(|&old| old == scope),
                 ..Self::default() };
         }
+    }
+
+    fn on_link(&mut self, now: std::time::Instant, link: client::Link) {
+        self.failure = None;
+        self.graph.link_boundary(now);
+        // An online return must certify a new tick for the same worker,
+        // not reopen the hero or its controls on a cached status.
+        if link == client::Link::Online { self.sampled = None; }
     }
 
     fn observe_result(
@@ -591,6 +642,65 @@ mod capsule_tests {
         evidence.graph.record(at(25000), (80, 25), false);
         evidence.set_scope((7, 4));
         assert_eq!(evidence.graph.view(at(26000), false).rates, None);
+    }
+
+    #[test]
+    fn w52_download_wave_same_worker_link_break_retires_only_live_measurements() {
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut evidence = CapsuleEvidence::default();
+        evidence.set_scope((WORKER.owner, 3));
+        evidence.announce(Some(WORKER));
+        evidence.sample(&live(WORKER.app, Phase::Downloading));
+        evidence.graph.record(at(0), (80, 25), false);
+        evidence.graph.record(at(1000), (60, 20), false);
+
+        evidence.on_link(at(1100), client::Link::Offline);
+        evidence.graph.record(at(1050), (999, 999), false); // pre-boundary clock
+        let offline = evidence.graph.view(at(1200), false);
+        assert_eq!(offline.net, [80.0, 60.0]);
+        assert_eq!(offline.peak, Some(80));
+        assert_eq!(offline.rates, None);
+        assert!(evidence.ready(WORKER)); // same-worker local work remains eligible
+        evidence.graph.record(at(1200), (0, 15), false);
+        assert_eq!(evidence.graph.view(at(1200), false).rates, Some((0, 15)));
+
+        evidence.on_link(at(1300), client::Link::Online);
+        assert!(!evidence.ready(WORKER));
+        assert_eq!(evidence.graph.view(at(1300), false).rates, None);
+        evidence.sample(&live(WORKER.app, Phase::Downloading));
+        evidence.graph.record(at(1500), (40, 8), false);
+        evidence.graph.record(at(1650), (45, 9), false); // overwrite same bucket
+        let resumed = evidence.graph.view(at(1650), false);
+        assert!(evidence.ready(WORKER));
+        assert_eq!(resumed.net, [80.0, 0.0, 45.0]);
+        assert_eq!(&resumed.disk[..], &[25.0, 15.0, 9.0]);
+        assert_eq!(resumed.disk.breaks, [false, true, true]);
+        assert_eq!(resumed.rates, Some((45, 9)));
+        assert_eq!(resumed.peak, Some(80));
+        let aged = evidence.graph.view(at(120_000), false);
+        assert_eq!(aged.net.len(), 120);
+        assert_eq!(aged.net[0], 0.0);
+        assert_eq!(aged.net[1], 45.0);
+        assert!(aged.net[2..].iter().all(|n| n.is_nan()));
+        assert_eq!(aged.rates, None);
+        assert_eq!(aged.peak, Some(80));
+
+        evidence.announce(Some(CapsuleWorker { job: WORKER.job + 1, ..WORKER }));
+        let replacement = evidence.graph.view(at(1650), false);
+        assert!(replacement.net.is_empty() && replacement.disk.breaks.is_empty());
+        assert_eq!((replacement.peak, replacement.rates), (None, None));
+        evidence.graph.record(at(1800), (5, 6), false);
+        evidence.announce(Some(CapsuleWorker { app: WORKER.app + 1, ..WORKER }));
+        assert_eq!(evidence.graph.view(at(1800), false).peak, None);
+        evidence.graph.record(at(2000), (7, 8), false);
+        evidence.set_scope((WORKER.owner, 4));
+        assert_eq!(evidence.graph.view(at(2000), false).peak, None);
+        evidence.graph.record(at(2100), (9, 10), false);
+        evidence.set_scope((WORKER.owner + 1, 4));
+        assert_eq!(evidence.graph.view(at(2100), false).peak, None);
     }
 
     #[test]
@@ -1692,11 +1802,7 @@ impl Downloads {
             // A connection transition cannot reuse a pre-transition speed or
             // resurrect a click. Offline may still display the same observed
             // job, but reconnect must see a fresh post-link sample.
-            Event::Link(link) => {
-                self.capsule.failure = None;
-                self.capsule.graph = NativeThroughputHistory::default();
-                if *link == client::Link::Online { self.capsule.sampled = None; }
-            }
+            Event::Link(link) => self.capsule.on_link(std::time::Instant::now(), *link),
             Event::Download(d) if worker.is_some() => {
                 self.capsule.sample(d);
                 if scope.1 != 0

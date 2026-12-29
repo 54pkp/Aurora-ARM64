@@ -829,14 +829,37 @@ pub(crate) fn paint_downloads_hero_overlay_and_fade(
     p.add(Shape::mesh(mask));
 }
 
+/// A historical disk rate can begin a new trace without representing a
+/// missing or zero sample. Plain standalone fixtures contain only values.
+pub(crate) trait DownloadDiskPlot {
+    fn values(&self) -> &[f64];
+    fn break_before(&self, _slot: usize) -> bool { false }
+}
+
+impl DownloadDiskPlot for [f64] {
+    fn values(&self) -> &[f64] { self }
+}
+
+impl<const N: usize> DownloadDiskPlot for [f64; N] {
+    fn values(&self) -> &[f64] { self }
+}
+
+impl DownloadDiskPlot for crate::builtin::downloads::NativeDiskThroughput {
+    fn values(&self) -> &[f64] { &self.values }
+
+    fn break_before(&self, slot: usize) -> bool {
+        self.breaks.get(slot).copied().unwrap_or(false)
+    }
+}
+
 /// Paint the frameless 120-sample throughput plot (sp.js module 29558).
 /// The graph wrapper begins at 100 CSS px; the inner mask's 138..180 px
 /// stops are relative to that wrapper, not to the hero's left edge.
-pub(crate) fn paint_downloads_active_graph(
+pub(crate) fn paint_downloads_active_graph<D: DownloadDiskPlot + ?Sized>(
     p: &Painter,
     layout: &ActiveTopSectionLayout,
     net_bps: &[f64],
-    disk_bps: &[f64],
+    disk_bps: &D,
     scale: f32,
 ) {
     let plot = layout.graph_rect;
@@ -846,7 +869,10 @@ pub(crate) fn paint_downloads_active_graph(
     let s = clamp_scale(scale);
     let slots = DOWNLOADS_GRAPH_SAMPLES;
     let net_window = &net_bps[net_bps.len().saturating_sub(slots)..];
-    let disk_window = &disk_bps[disk_bps.len().saturating_sub(slots)..];
+    let disk_values = disk_bps.values();
+    let disk_offset = disk_values.len().saturating_sub(slots);
+    let disk_window = &disk_values[disk_offset..];
+    let break_before = |i| disk_bps.break_before(disk_offset + i);
     let net_norm = normalize_throughput(net_window, &[]);
     let disk_norm = normalize_throughput(&[], disk_window);
     // SVG viewBox is 120.5 x 120, stretched to the plot; GraphBar is one
@@ -883,25 +909,31 @@ pub(crate) fn paint_downloads_active_graph(
     // DiskGraph occupies the lower 60% of the hero; its 2 CSS px stroke
     // is non-scaling with the SVG viewBox. Align it to the network samples.
     let disk_start_slot = slots - disk_window.len();
-    if disk_window.len() >= 2 && disk_norm.disk_norm.iter().any(|&v| v > 0.0) {
+    if disk_norm.disk_norm.iter().any(|&v| v > 0.0) {
+        let observed = |i: usize| disk_window.get(i).is_some_and(|&v| v.is_finite() && v >= 0.0);
+        let ink = |fade: f32| Color32::from_rgba_unmultiplied(89, 191, 64, (255.0 * fade).round() as u8);
         let mut prev: Option<Pos2> = None;
         for (i, &val) in disk_norm.disk_norm.iter().enumerate() {
-            // A missing second must not become a zero-rate valley or a
-            // synthetic connecting segment. A real sampled zero remains
-            // a legitimate baseline endpoint in the same time slot.
-            if !disk_window[i].is_finite() || disk_window[i] < 0.0 {
+            // Missing values and consecutive Link segments never join.
+            // A real sampled zero remains a valid baseline endpoint.
+            if !observed(i) {
                 prev = None;
                 continue;
             }
+            if break_before(i) { prev = None; }
             let cx = plot.left() + (disk_start_slot as f32 + i as f32 + 0.5) * unit_x;
             let dist = ((magnitude(val) * 1000.0).round() * 0.1 - 1.0).max(0.0);
             let pt = pos2(cx, plot.bottom() - dist * unit_y);
             if let Some(p0) = prev {
                 let fade = alpha_at((p0.x + pt.x) * 0.5);
                 if fade > 0.0 {
-                    let col = Color32::from_rgba_unmultiplied(89, 191, 64, (255.0 * fade).round() as u8);
-                    p.line_segment([p0, pt], Stroke::new(2.0 * s, col));
+                    p.line_segment([p0, pt], Stroke::new(2.0 * s, ink(fade)));
                 }
+            } else if disk_window[i] > 0.0 && (!observed(i + 1) || break_before(i + 1)) {
+                // Preserve a measured DiskPoint at its sampled position,
+                // even when no valid neighboring point can form a stroke.
+                let fade = alpha_at(pt.x);
+                if fade > 0.0 { p.circle_filled(pt, s, ink(fade)); }
             }
             prev = Some(pt);
         }
@@ -3367,6 +3399,62 @@ mod tests {
             assert!((points[0].x - x(from)).abs() < 0.02 && (points[1].x - x(to)).abs() < 0.02);
             assert!((points[1].y - plot.bottom()).abs() < 0.02, "measured zero stays at baseline");
         }
+    }
+
+    #[test]
+    fn w52_download_wave_disk_points_survive_first_sample_and_short_link_gaps() {
+        use crate::builtin::downloads::NativeDiskThroughput;
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let s = STEAMOS_VIEWS_DPR;
+        let top = Rect::from_min_size(pos2(23.0, 70.0), vec2(1850.0, DOWNLOADS_BANNER_HEIGHT_CSS * s));
+        let layout = layout_downloads_active_top_section(top, true, true, false, true, s);
+        let plot = layout.graph_rect;
+        let svg_w = plot.width() / 120.5;
+        let paint = |disk: &NativeDiskThroughput| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                paint_downloads_active_graph(ui.painter(), &layout, &[], disk, s);
+            });
+            out.textures_delta.clear();
+            let mut points = Vec::new();
+            let mut lines = Vec::new();
+            for clipped in out.shapes {
+                match clipped.shape {
+                    Shape::Circle(c) if c.fill.g() > c.fill.b() => {
+                        assert!(plot.contains(c.center));
+                        assert!((c.radius - s).abs() < 0.01);
+                        points.push(c.center);
+                    }
+                    Shape::LineSegment { points, stroke } if stroke.color.g() > stroke.color.b() =>
+                        lines.push(points),
+                    _ => {}
+                }
+            }
+            (points, lines)
+        };
+        let single = NativeDiskThroughput { values: vec![50.0], breaks: vec![true] };
+        let (points, lines) = paint(&single);
+        assert!(lines.is_empty());
+        assert_eq!(points.len(), 1);
+        assert!((points[0].x - (plot.left() + 119.5 * svg_w)).abs() < 0.02);
+
+        // Two neighboring measured buckets separated by a subsecond Link
+        // break, then a real zero endpoint and an entirely missing second.
+        let mixed = NativeDiskThroughput {
+            values: vec![300.0, 40.0, 0.0, f64::NAN, 25.0],
+            breaks: vec![false, true, false, false, false],
+        };
+        let (points, lines) = paint(&mixed);
+        let x = |i: usize| plot.left() + (115.5 + i as f32) * svg_w;
+        assert_eq!(points.len(), 2);
+        assert!((points[0].x - x(0)).abs() < 0.02 && (points[1].x - x(4)).abs() < 0.02);
+        assert_eq!(lines.len(), 1);
+        assert!((lines[0][0].x - x(1)).abs() < 0.02 && (lines[0][1].x - x(2)).abs() < 0.02);
+        assert!((lines[0][1].y - plot.bottom()).abs() < 0.02);
+        let zero = NativeDiskThroughput { values: vec![0.0], breaks: vec![true] };
+        let (points, lines) = paint(&zero);
+        assert!(points.is_empty() && lines.is_empty());
     }
 
     #[test]
