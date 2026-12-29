@@ -702,6 +702,68 @@ pub(crate) fn paint_footer_backdrop(p: &Painter, screen: Rect, rail: Rect, pane:
     paint_columns(&clipped, rail_bottom, pane_bottom);
 }
 
+/// Actual Steam friends-chat #134 radiogroup: adjacent equal-width cells
+/// with 6 CSS inset/gap, 33 CSS inner and 45 CSS outer height. Narrow
+/// touch targets stack instead of overlapping or becoming too small.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChatFontRadioGeometry {
+    pub(crate) row: Rect,
+    pub(crate) cells: [Rect;3],
+    pub(crate) stacked: bool,
+}
+pub(crate) fn chat_font_radio_geometry(origin: Pos2, width: f32, scale: f32,
+    content_height: f32) -> Option<ChatFontRadioGeometry>
+{
+    if !origin.x.is_finite() || !origin.y.is_finite() || !width.is_finite()
+        || !scale.is_finite() || scale<=0.0 || !content_height.is_finite() { return None; }
+    let inset=6.0*scale;
+    let gap=6.0*scale;
+    let inner=width-2.0*inset;
+    let min=44.0;
+    if inner<min {return None;}
+    let stacked=inner<3.0*min+2.0*gap;
+    let cell_w=if stacked {inner} else {(inner-2.0*gap)/3.0};
+    let cell_h=(33.0*scale).max(min).max(content_height+8.0*scale);
+    let h=2.0*inset+if stacked {3.0*cell_h+2.0*gap} else {cell_h};
+    let row=Rect::from_min_size(origin,vec2(width,h));
+    let cells=std::array::from_fn(|index| {
+        let offset=index as f32;
+        let min=origin+if stacked {vec2(inset,inset+offset*(cell_h+gap))}
+            else {vec2(inset+offset*(cell_w+gap),inset)};
+        Rect::from_min_size(min,vec2(cell_w,cell_h))
+    });
+    Some(ChatFontRadioGeometry{row,cells,stacked})
+}
+
+pub(crate) fn paint_chat_font_radio_cell(p: &Painter, cell: Rect, selected: bool,
+    focused: bool, scale: f32) -> Color32
+{
+    if selected { p.rect_filled(cell,2.0*scale,SpPalette::BLUE_8); }
+    if focused {
+        p.rect_stroke(cell,2.0*scale,Stroke::new((2.0*scale).max(1.0),SpPalette::FOCUS_BG),egui::StrokeKind::Inside);
+    }
+    if selected || focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_11 }
+}
+
+#[test]
+fn w52_chat_font_radio_geometry_keeps_whole_independent_touch_choices() {
+    for (width,scale) in [(1429.9,1.42),(900.0,1.0),(390.0,1.5),(140.0,1.5),(260.0,1.25)] {
+        let origin=pos2(48.0,13.0);
+        let base=chat_font_radio_geometry(origin,width,scale,0.0).unwrap();
+        let long=chat_font_radio_geometry(origin,width,scale,90.0*scale).unwrap();
+        for layout in [base,long] {
+            for (i,cell) in layout.cells.into_iter().enumerate() {
+                assert!(layout.row.contains_rect(cell));
+                assert!(cell.width()>=44.0-0.01 && cell.height()>=44.0-0.01);
+                assert!(layout.cells.iter().enumerate().all(|(j,other)| i==j || !other.contains(cell.center())));
+            }
+            assert!(if layout.stacked { layout.cells[0].bottom() < layout.cells[1].top() }
+                else { layout.cells[0].right() < layout.cells[1].left() });
+        }
+    }
+    assert!(chat_font_radio_geometry(Pos2::ZERO,20.0,1.0,0.0).is_none());
+}
+
 /// Independent focus/hit columns for a real notification event. The same
 /// geometry is used for its heading, label and both actual on/off controls.
 /// Return None rather than shrinking touch targets on an impossibly narrow pane.

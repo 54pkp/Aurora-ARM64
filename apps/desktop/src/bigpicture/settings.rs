@@ -676,7 +676,20 @@ impl DownloadReadoutKey {
     }
 }
 
+/// A real adjacent radiogroup, not a dropdown or independently toggled bits.
+struct RadioOption {
+    key: &'static str,
+    label: String,
+    selected: bool,
+    act: Act,
+}
+
 enum Row {
+    Radio {
+        key: &'static str,
+        label: String,
+        options: [RadioOption;3],
+    },
     Toggle {
         key: String,
         label: String,

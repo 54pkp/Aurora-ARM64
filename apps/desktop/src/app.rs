@@ -1022,6 +1022,43 @@ pub(crate) struct LibrarySortReadback {
     pub(crate) collections: Option<u8>,
 }
 
+/// Local native chat typography. Retain Steam's stable 1/2/3 values;
+/// malformed, absent and future values keep the previous default density.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "serde_json::Value", into = "u8")]
+#[repr(u8)]
+pub(crate) enum ChatFontSize {
+    Small = 1,
+    #[default]
+    Default = 2,
+    Large = 3,
+}
+impl From<serde_json::Value> for ChatFontSize {
+    fn from(value: serde_json::Value) -> Self {
+        match value.as_u64() {
+            Some(1) => Self::Small,
+            Some(3) => Self::Large,
+            _ => Self::Default,
+        }
+    }
+}
+impl From<ChatFontSize> for u8 {
+    fn from(value: ChatFontSize) -> Self { value as u8 }
+}
+impl ChatFontSize {
+    pub(crate) const ALL: [Self;3] = [Self::Small,Self::Default,Self::Large];
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::Small => "friends-chat-font-small",
+            Self::Default => "friends-chat-font-default",
+            Self::Large => "friends-chat-font-large",
+        }
+    }
+    pub(crate) const fn factor(self) -> f32 {
+        match self { Self::Small => 0.82, Self::Default => 1.0, Self::Large => 1.18 }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -1037,6 +1074,7 @@ pub struct Prefs {
     pub friends_group_by_game: bool,
     pub friends_nickname_parens: bool,
     pub qam_friends_compact: bool,
+    pub(crate) chat_font_size: ChatFontSize,
     pub overlay_enabled: bool,
     #[serde(default)]
     pub fps_counter: crate::builtin::settings::FpsCorner,
@@ -2041,6 +2079,7 @@ impl Default for Prefs {
             friends_group_by_game: false,
             friends_nickname_parens: false,
             qam_friends_compact: false,
+            chat_font_size: ChatFontSize::default(),
             overlay_enabled: true,
             fps_counter: crate::builtin::settings::FpsCorner::Off,
             fps_high_contrast: false,

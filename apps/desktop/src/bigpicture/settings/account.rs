@@ -647,15 +647,49 @@ pub(super) fn friends_preference_rows(prefs: &crate::app::Prefs) -> Vec<Row> {
             prefs.friends_group_by_game, |p| &mut p.friends_group_by_game),
         friends_pref_toggle("friends-sort-status", t!("Sort friends by online status"), "",
             prefs.friends_sort_status, |p| &mut p.friends_sort_status),
-        friends_pref_toggle("friends-compact", t!("Compact friends list"), "",
+        friends_pref_toggle("friends-compact",
+            &i18n::steam_loc_or("#FriendSettings_CompactFriendsList","Compact friends list & chat view"), "",
             prefs.friends_compact, |p| &mut p.friends_compact),
         friends_pref_toggle("friends-qam-compact", t!("Compact friends in Quick Access"), "",
             prefs.qam_friends_compact, |p| &mut p.qam_friends_compact),
     ]
 }
 
+pub(super) fn apply_chat_font_choice(prefs:&mut crate::app::Prefs,
+    before:crate::app::ChatFontSize, next:crate::app::ChatFontSize)->bool
+{
+    if prefs.chat_font_size!=before || next==before {return false;}
+    prefs.chat_font_size=next;
+    true
+}
+
+fn chat_font_size_row(prefs: &crate::app::Prefs) -> Row {
+    use crate::app::ChatFontSize as Size;
+    let before = prefs.chat_font_size;
+    let options = Size::ALL.map(|size| {
+        let (token,fallback) = match size {
+            Size::Small => ("#FriendSetting_ChatFontSmall","Small"),
+            Size::Default => ("#FriendSetting_ChatFontDefault","Default"),
+            Size::Large => ("#FriendSetting_ChatFontLarge","Large"),
+        };
+        RadioOption { key: size.key(), label: i18n::steam_loc_or(token,fallback), selected: size==before,
+            act: act(move |bp,f,ctx| {
+                // Selection is a local layout preference only; a stale
+                // deferred action cannot override a newer readback.
+                if matches!(bp.page(),Page::Settings) && bp.settings.section==FRIENDS_CHAT
+                    && !f.app.exiting && !ctx.will_discard()
+                    && apply_chat_font_choice(&mut f.app.prefs,before,size) {
+                    ctx.request_repaint();
+                }
+            }) }
+    });
+    Row::Radio { key:"friends-chat-font-size",
+        label:i18n::steam_loc_or("#FriendSettings_ChatFontSize","Chat Font Size"), options }
+}
+
 pub(super) fn friends_chat_rows(prefs: &crate::app::Prefs, flags: AppFlags) -> Vec<Row> {
     let mut rows = friends_preference_rows(prefs);
+    rows.push(chat_font_size_row(prefs));
     rows.extend(local_chat_notification_rows(
         flags.toast_messages, flags.hide_chat_previews,
         flag(|x| &mut x.toast_messages), flag(|x| &mut x.hide_chat_previews),

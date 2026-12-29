@@ -251,11 +251,56 @@ pub(super) fn transcript_rows(
     }).collect()
 }
 
+/// Local native transcript/composer density. Font choice and compact are
+/// separate: compact reduces empty space, never the selected type size or
+/// the minimum action hit target. The default values are the old renderer.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ChatDensity {
+    size: crate::app::ChatFontSize,
+    pub(super) compact: bool,
+    scale: f32,
+    steam: bool,
+}
+impl ChatDensity {
+    pub(super) fn new(size: crate::app::ChatFontSize, compact: bool, scale: f32, steam: bool) -> Self {
+        Self { size, compact, scale, steam }
+    }
+    pub(super) fn is_default(self) -> bool {
+        self.size==crate::app::ChatFontSize::Default && !self.compact
+    }
+    pub(super) fn font_scale(self) -> f32 { self.scale*self.size.factor() }
+    pub(super) fn body_font(self) -> f32 { 22.0*self.font_scale() }
+    pub(super) fn input_font(self) -> f32 {
+        (if self.steam {18.0} else {26.0})*self.font_scale()
+    }
+    pub(super) fn placeholder_font(self) -> f32 {
+        (if self.steam {17.0} else {26.0})*self.font_scale()
+    }
+    pub(super) fn outer_pad(self) -> f32 { (if self.compact {14.0} else {22.0})*self.scale }
+    pub(super) fn bubble_inset(self) -> egui::Vec2 {
+        if self.compact {egui::vec2(12.0,8.0)*self.scale}
+        else {egui::vec2(18.0,12.0)*self.scale}
+    }
+    pub(super) fn editor_inset(self) -> egui::Vec2 {
+        let base=if self.steam {egui::vec2(16.0,9.0)} else {egui::vec2(32.0,17.0)};
+        base*self.scale*(if self.compact {0.75} else {1.0})
+    }
+    pub(super) fn wrap_width(self,area_width:f32) -> f32 {
+        if !self.compact { return transcript_wrap_width(area_width,self.outer_pad(),self.scale); }
+        transcript_wrap_with_insets(area_width,self.outer_pad(),self.bubble_inset().x,self.scale)
+    }
+    pub(super) fn cache_identity(self) -> (crate::app::ChatFontSize,bool,u32) {
+        (self.size,self.compact,self.scale.to_bits())
+    }
+}
+
 /// Bubble text width includes its two real body insets and transcript
 /// horizontal padding; normal-width geometry is unchanged.
 pub(super) fn transcript_wrap_width(area_width: f32, pad: f32, scale: f32) -> f32 {
-    (area_width * 0.68).max(200.0 * scale)
-        .min((area_width - 2.0 * pad - 36.0 * scale).max(1.0))
+    transcript_wrap_with_insets(area_width,pad,18.0*scale,scale)
+}
+fn transcript_wrap_with_insets(area_width:f32,pad:f32,inset:f32,scale:f32)->f32 {
+    (area_width*0.68).max(200.0*scale).min((area_width-2.0*pad-2.0*inset).max(1.0))
 }
 
 /// Add break opportunities only to the layout, not to the copyable text or URL.
@@ -1833,6 +1878,62 @@ mod tests {
         assert_eq!(anchors[0].unwrap().row, neighbor.key.unwrap());
         assert!(anchors[1..].iter().all(Option::is_none));
         assert!(unique_anchor_row([twin_a, twin_b].into_iter(), key).is_none());
+    }
+
+    #[test]
+    fn w52_chat_font_density_is_bounded_independent_and_reflows_the_same_reader() {
+        use crate::app::ChatFontSize as Size;
+        let ctx=egui::Context::default();
+        let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
+            for scale in [1.0,1.25,1.5] {
+                let plain=ChatDensity::new(Size::Default,false,scale,true);
+                assert_eq!(plain.body_font(),22.0*scale);
+                assert_eq!(plain.input_font(),18.0*scale);
+                assert_eq!(plain.placeholder_font(),17.0*scale);
+                assert_eq!(plain.outer_pad(),22.0*scale);
+                assert_eq!(plain.bubble_inset(),egui::vec2(18.0,12.0)*scale);
+                assert_eq!(plain.wrap_width(600.0*scale),transcript_wrap_width(600.0*scale,plain.outer_pad(),scale));
+                let mut previous=0.0;
+                for size in Size::ALL {
+                    let dense=ChatDensity::new(size,true,scale,true);
+                    let normal=ChatDensity::new(size,false,scale,true);
+                    assert!(normal.body_font()>previous);previous=normal.body_font();
+                    assert_eq!(dense.body_font(),normal.body_font());
+                    assert_eq!(dense.input_font(),normal.input_font());
+                    assert!(dense.bubble_inset().x<normal.bubble_inset().x && dense.editor_inset().y<normal.editor_inset().y);
+                    assert_ne!(dense.cache_identity(),normal.cache_identity());
+                    if size!=Size::Default { assert_ne!(normal.cache_identity(),plain.cache_identity()); }
+                    for density in [normal,dense] {
+                        let width=235.0*scale;
+                        let wrap=density.wrap_width(width);
+                        assert!(wrap+2.0*density.outer_pad()+2.0*density.bubble_inset().x<=width+0.01);
+                        let text=format!("合成消息 🙂 https://example.invalid/{}", "a".repeat(98));
+                        let job=transcript_layout_job(&text,egui::FontId::proportional(density.body_font()),egui::Color32::WHITE,wrap);
+                        let g=ui.fonts_mut(|fonts|fonts.layout_job(job));
+                        assert_eq!(g.job.text,text);assert!(!g.elided && g.rows.len()>1);
+                        assert!(g.size().x<=wrap+1.0);
+                    }
+                }
+            }
+            let measured=|d:ChatDensity| {
+                let wrap=d.wrap_width(260.0);
+                let job=transcript_layout_job(&"合成 message ".repeat(12),egui::FontId::proportional(d.body_font()),
+                    egui::Color32::WHITE,wrap);
+                ui.fonts_mut(|fonts|fonts.layout_job(job)).size().y+2.0*d.bubble_inset().y
+            };
+            let small=measured(ChatDensity::new(Size::Small,false,1.0,true));
+            let large=measured(ChatDensity::new(Size::Large,false,1.0,true));
+            assert!(large>small);
+            let row=|ordinal,top,height| AnchorRow{key:Some(((40,ordinal),7)),top,height};
+            let old=[row(1,0.0,small),row(2,small+6.0,small)];
+            let clip=(0.0,100.0);
+            let pos=old[1].top+3.0;
+            let anchors=visible_anchors(old.into_iter(),pos,clip);
+            let changed=[row(0,0.0,large),row(1,large+6.0,large),row(2,2.0*large+12.0,large)];
+            let restored=relocated_scroll(changed.into_iter(),anchors,clip).unwrap();
+            assert!((restored-(changed[2].top+3.0)).abs()<0.01);
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

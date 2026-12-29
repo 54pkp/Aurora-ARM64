@@ -501,6 +501,40 @@ fn w17_read_display_order(rows: &[Row]) -> Vec<&str> {
 }
 
 #[test]
+fn w52_chat_font_preferences_are_stable_numeric_and_only_one_real_radio_selected() {
+    use crate::app::{Prefs,ChatFontSize as Size};
+    for (wire,expected) in [(1,Size::Small),(2,Size::Default),(3,Size::Large),(0,Size::Default),(99,Size::Default)] {
+        let prefs:Prefs=serde_json::from_value(serde_json::json!({"chat_font_size":wire})).unwrap();
+        assert_eq!(prefs.chat_font_size,expected);
+        assert_eq!(serde_json::to_value(&prefs).unwrap()["chat_font_size"],serde_json::json!(u8::from(expected)));
+        let rows=account::friends_chat_rows(&prefs,AppFlags::default());
+        let radio=rows.iter().find_map(|row|match row {
+            Row::Radio {key,options,..} if *key=="friends-chat-font-size"=>Some(options),
+            _=>None,
+        }).expect("one real adjacent font group");
+        assert_eq!(radio.iter().filter(|option|option.selected).count(),1);
+        assert_eq!(radio.iter().find(|option|option.selected).unwrap().key,expected.key());
+        assert_eq!(radio.each_ref().map(|option|option.key),Size::ALL.map(Size::key));
+    }
+    for value in [serde_json::Value::Null,serde_json::json!("bogus"),serde_json::json!(-5),serde_json::json!([1])] {
+        let prefs:Prefs=serde_json::from_value(serde_json::json!({"chat_font_size":value})).unwrap();
+        assert_eq!(prefs.chat_font_size,Size::Default);
+    }
+    let mut legacy:Prefs=serde_json::from_value(serde_json::json!({"friends_compact":true})).unwrap();
+    assert!(legacy.friends_compact);
+    assert_eq!(legacy.chat_font_size,Size::Default);
+    // The same local preference CAS used by the displayed radio: no stale
+    // selected row can undo the newer choice, and compact is independent.
+    assert!(account::apply_chat_font_choice(&mut legacy,Size::Default,Size::Large));
+    assert!(!account::apply_chat_font_choice(&mut legacy,Size::Default,Size::Small));
+    assert!(!account::apply_chat_font_choice(&mut legacy,Size::Large,Size::Large));
+    assert_eq!(legacy.chat_font_size,Size::Large);
+    assert!(legacy.friends_compact);
+    assert!(account::apply_chat_font_choice(&mut legacy,Size::Large,Size::Small));
+    assert_eq!(serde_json::to_value(&legacy).unwrap()["chat_font_size"],serde_json::json!(1));
+}
+
+#[test]
 fn w17_display_adjustment_has_only_the_compact_real_action_ink() {
     let ctx = egui::Context::default();
     let row = Rect::from_min_size(pos2(510.0, 445.0), vec2(1357.0, 121.0));
