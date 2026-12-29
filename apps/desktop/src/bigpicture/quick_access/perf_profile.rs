@@ -742,6 +742,7 @@ struct SaverState {
     deadline: Option<Instant>,
     flush_now: bool,
     shutdown: bool,
+    in_flight: bool,
     flushed_gen: u64,
     last_error: Option<(u64, std::io::ErrorKind)>,
     last_verified: Option<(u64, ProfileStore)>,
@@ -809,7 +810,9 @@ fn saver_worker(shared: Arc<(Mutex<SaverState>, Condvar)>) {
             }
             st.deadline = None;
             st.flush_now = false;
-            st.pending.take()
+            let task = st.pending.take();
+            st.in_flight = task.is_some();
+            task
         };
         let Some((path, store, seq)) = task else {
             continue;
@@ -821,6 +824,7 @@ fn saver_worker(shared: Arc<(Mutex<SaverState>, Condvar)>) {
             result.as_ref().ok().map(|readback| readback.global.overlay_level));
         let wake = {
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.in_flight = false;
             st.flushed_gen = st.flushed_gen.max(seq);
             match result {
                 Ok(readback) => {
@@ -979,13 +983,13 @@ impl AsyncSaver {
         }
         let target = self.next_gen;
         let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-        if st.pending.is_none() && st.flushed_gen >= target {
+        if st.pending.is_none() && !st.in_flight && st.flushed_gen >= target {
             return;
         }
         st.flush_now = true;
         self.shared.1.notify_all();
         let deadline = Instant::now() + FLUSH_TIMEOUT;
-        while st.pending.is_some() || st.flushed_gen < target {
+        while st.pending.is_some() || st.in_flight || st.flushed_gen < target {
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
@@ -1001,9 +1005,22 @@ impl AsyncSaver {
         }
     }
 
+    fn retire_unstarted(&self) {
+        let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, revision)) = st.pending.take() {
+            // A retired request is neither a readback nor a failure. An
+            // older write already in the OS must still drain before loading.
+            st.flushed_gen = st.flushed_gen.max(revision);
+        }
+        st.deadline = None;
+        st.flush_now = false;
+        st.wake_ctx = None;
+        self.shared.1.notify_all();
+    }
+
     fn drained(&self) -> bool {
         let st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-        st.pending.is_none() && st.flushed_gen >= self.next_gen
+        st.pending.is_none() && !st.in_flight && st.flushed_gen >= self.next_gen
     }
 
     // Avoid cloning the full readback each frame after it has already been seen.
@@ -2816,6 +2833,33 @@ impl LiveProfileContext {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct ProfileSaveSession {
+    owner: u64,
+    login: u64,
+    transport: u64,
+    authenticated: bool,
+    isolated: bool,
+}
+
+impl ProfileSaveSession {
+    fn current(f: &Frame<'_>, isolated: bool) -> Self {
+        Self {
+            owner: f.app.state.steam_id,
+            login: f.app.qam_identity_epochs().0,
+            transport: f.app.state.launch_epoch,
+            authenticated: f.app.state.phase == client::state::Phase::LoggedIn
+                && !f.app.login.cancelling && f.app.login.signing_in.is_none(),
+            isolated,
+        }
+    }
+
+    fn allows_retry(self) -> bool {
+        self.authenticated && self.owner != 0 && self.login != 0
+            && self.transport != 0 && !self.isolated
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RefreshEditView {
     app: Option<AppId>,
@@ -2923,6 +2967,18 @@ struct QamProfileReset {
     power_request: Option<ArmadaPowerProfile>,
 }
 
+fn profile_save_notice(
+    scope: ProfilePersistenceStatus,
+    session: Option<ProfilePersistenceStatus>,
+) -> ProfilePersistenceStatus {
+    use ProfilePersistenceStatus::*;
+    match (scope, session) {
+        (Failed, _) | (_, Some(Failed)) => Failed,
+        (Pending, _) | (_, Some(Pending)) => Pending,
+        _ => scope,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     pub(super) preset_preview: PresetDropdown,
@@ -2950,6 +3006,7 @@ pub(super) struct Panel {
     active_override_app: Option<AppId>,
     corrupt_fallback: bool,
     persistence: ProfilePersistenceTracker,
+    save_session: Option<ProfileSaveSession>,
     saver: AsyncSaver,
     armada: ArmadaReadback,
     armada_unconfirmed: Option<ArmadaPowerProfile>,
@@ -3242,6 +3299,36 @@ impl Panel {
 
     fn store_ready(&self) -> bool { self.loaded && self.pending_load.is_none() }
 
+    fn observe_save_session(&mut self, session: ProfileSaveSession) {
+        if self.save_session.is_some_and(|old| old != session) {
+            self.saver.retire_unstarted();
+            self.loaded = false;
+            self.pending_load = None;
+            self.load_retry = None;
+            self.store = ProfileStore::default();
+            self.persistence = ProfilePersistenceTracker::default();
+            self.corrupt_fallback = false;
+            self.hud_profile_read = None;
+            self.hud_profile_cache = None;
+            self.hud_profile_last_read = None;
+            self.last_limited_fps.clear();
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                self.hud_edit = None;
+                self.resume_hud_edit = None;
+            }
+        }
+        self.save_session = Some(session);
+    }
+
+    fn can_retry_save(&self, session: ProfileSaveSession, changed: bool) -> bool {
+        !changed && session.allows_retry() && self.save_session == Some(session) && self.store_ready()
+    }
+
+    fn profile_retry_revision(&self, session: ProfileSaveSession, changed: bool) -> Option<u64> {
+        self.can_retry_save(session, changed).then(|| self.persistence.retry_revision(&self.store)).flatten()
+    }
+
     fn poll_store_load(&mut self) {
         if let Some(rx) = self.pending_load.as_mut() {
             let reply = match rx.try_recv() {
@@ -3336,6 +3423,9 @@ impl Panel {
     }
 
     fn poll_save_receipts(&mut self) {
+        // After account turnover, await a new load which sets the revision
+        // floor past all old in-flight receipts.
+        if !self.store_ready() { return; }
         let (verified, failed) = self.saver.receipts_after(
             self.persistence.verified_revision(), self.persistence.failed_revision());
         // A successful earlier whole-store write may cover its own scope, while
@@ -3384,7 +3474,10 @@ impl Panel {
 
     fn persist(&mut self, isolated: bool, ctx: Option<egui::Context>, immediate: bool, retry: bool) {
         if isolated { return; }
-        let path = default_profiles_path();
+        self.persist_to(default_profiles_path(), ctx, immediate, retry);
+    }
+
+    fn persist_to(&mut self, path: PathBuf, ctx: Option<egui::Context>, immediate: bool, retry: bool) {
         let result = self.saver.enqueue(path.clone(), self.store.clone(), ctx);
         // The enqueue allocates the sequence even for a synchronous failure.
         self.persistence.record_selection(self.saver.next_gen, &self.store, retry);
@@ -3870,11 +3963,14 @@ impl Panel {
         let steam_skin = super::is_steam_skin(rows.ui.ctx());
         let isolated = f.app.demo || std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1");
         let active_app = playing.filter(|&id| id != 0);
-        // Drop in-flight receipts before polling, including when exiting to Home.
+        let isolated = isolated || client::store::preview_root().is_some();
+        let save_session = ProfileSaveSession::current(f, isolated);
+        // Retire the old editor before observe_app can flush an accepted
+        // request, and before polling either store loads or write receipts.
+        self.observe_save_session(save_session);
         self.observe_app(active_app);
         let live_context = LiveProfileContext::from_state(&f.app.state);
         self.observe_live_context(live_context);
-        let isolated = isolated || client::store::preview_root().is_some();
         // observe_live_context already invalidates the typed panel-mode receiver
         // and sample for this exact account/app/launch, including a same-AppID restart.
         self.poll_store_load();
@@ -4809,19 +4905,26 @@ impl Panel {
         }
         // This is a next-launch preview, not a write to the Home environment.
         let env_overrides = client::perf_profile::export_env(&self.store.active_profile(active_app), &Default::default());
-        let persisted = if isolated { ProfilePersistenceStatus::Selected }
+        let scope_persisted = if isolated { ProfilePersistenceStatus::Selected }
             else { self.persistence.status(&self.store, active_app) };
+        let session_persisted = (!isolated)
+            .then(|| self.persistence.session_status(&self.store)).flatten();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let persisted = if same_hud_scope && !changed && inherited_hud.as_ref().is_some_and(HudEdit::failed) {
+        let inherited_failed = same_hud_scope && !changed && inherited_hud.as_ref().is_some_and(HudEdit::failed);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !same_hud_scope && inherited_hud.as_ref().is_some_and(HudEdit::failed)
+            && session_persisted != Some(ProfilePersistenceStatus::Failed)
+        {
+            // A failed scope change does not rewrite the newly loaded scope.
+            rows.note(t!("Could not save performance profile. Changes remain active for this session."));
+        }
+        let persisted = profile_save_notice(scope_persisted, session_persisted);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let persisted = if inherited_failed && session_persisted.is_none() {
             ProfilePersistenceStatus::Failed
         } else {
             persisted
         };
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if !same_hud_scope && inherited_hud.as_ref().is_some_and(HudEdit::failed) {
-            // A failed scope change does not rewrite the newly loaded scope.
-            rows.note(t!("Could not save performance profile. Changes remain active for this session."));
-        }
         match persisted {
             ProfilePersistenceStatus::Selected => {
                 if show_advanced {
@@ -4839,8 +4942,18 @@ impl Panel {
             }
             ProfilePersistenceStatus::Failed => {
                 rows.note(t!("Could not save performance profile. Changes remain active for this session."));
-                if !isolated && !changed && rows.active
-                    && qa_button(rows, qa_id("perf-profile-save-retry"), icons::REFRESH, t!("Retry save"), "", false)
+                let retry_revision = self.profile_retry_revision(save_session, changed);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let retry_revision = retry_revision.or_else(|| {
+                    // A prior HUD editor can hand off its level only for the
+                    // exact matching game and a settled, current editor.
+                    (inherited_failed && session_persisted.is_none() && self.saver.drained()
+                        && self.can_retry_save(save_session, changed)).then_some(self.saver.next_gen)
+                });
+                if let Some(revision) = retry_revision
+                    && rows.active && !rows.ui.ctx().will_discard()
+                    && qa_button(rows, qa_id("perf-profile-save-retry").with((save_session, active_app, revision)),
+                        icons::REFRESH, t!("Retry save"), "", false)
                 {
                     // Retry only the current full selected configuration, not an old captured request.
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -9963,6 +10076,110 @@ mod tests {
         assert_eq!(failed.unwrap().0, bad_gen);
         assert!(!saver.committed(bad_gen));
         assert_eq!(load_from_path(&path), (store, LoadStatus::Loaded));
+    }
+
+    #[test]
+    fn w52_home_per_title_failure_retries_only_the_current_store_and_reads_it_back() {
+        use ProfilePersistenceStatus::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(PROFILES_FILENAME);
+        let mut panel = Panel::default();
+        let owner = ProfileSaveSession { owner: 7, login: 2, transport: 19, authenticated: true, isolated: false };
+        panel.observe_save_session(owner);
+        panel.loaded = true;
+        let mut original = ProfileStore::default();
+        original.set_per_game_enabled(42, true);
+        save_to_path(&path, &original).unwrap();
+        panel.store = original.clone();
+        panel.persistence.load(&panel.store, LoadStatus::Loaded, 0);
+
+        panel.observe_app(Some(42));
+        panel.store.update_active(Some(42), |p| p.fps_limit = FpsLimit::Fps60);
+        // An existing regular file cannot be the parent of a destination.
+        let bad = path.join("not-a-directory");
+        panel.persist_to(bad.clone(), None, true, false);
+        let first = panel.saver.next_gen;
+        let failed_snapshot = panel.store.clone();
+        assert_eq!(panel.persistence.status(&panel.store, Some(42)), Failed);
+
+        assert!(panel.observe_app(None));
+        assert_eq!(panel.saver.next_gen, first, "navigating Home does not enqueue");
+        assert_eq!(panel.store.active_profile(None), original.global, "Home keeps its own profile");
+        let scope = panel.persistence.status(&panel.store, None);
+        assert_eq!(scope, Verified);
+        assert_eq!(profile_save_notice(scope, panel.persistence.session_status(&panel.store)), Failed);
+        assert_eq!(panel.profile_retry_revision(owner, false), Some(first));
+        assert_eq!(panel.profile_retry_revision(owner, true), None);
+        assert_eq!(panel.profile_retry_revision(ProfileSaveSession { login: 3, ..owner }, false), None);
+
+        panel.store.update_active(None, |p| p.fps_limit = FpsLimit::Fps90);
+        assert_eq!(panel.profile_retry_revision(owner, false), None, "new untracked current value");
+        panel.persist_to(bad, None, true, false);
+        let failed = panel.saver.next_gen;
+        assert!(failed > first);
+        assert!(!panel.persistence.accept_verified(first, failed_snapshot.clone()));
+        assert_eq!(load_from_path(&path), (original, LoadStatus::Loaded));
+        assert_eq!(panel.profile_retry_revision(owner, false), Some(failed));
+        let current = panel.store.clone();
+        assert_ne!(current, failed_snapshot);
+
+        panel.persist_to(path.clone(), None, true, true);
+        assert!(panel.saver.next_gen > failed);
+        assert!(panel.saver.committed(panel.saver.next_gen));
+        assert_eq!(load_from_path(&path), (current, LoadStatus::Loaded));
+        assert_eq!(panel.persistence.status(&panel.store, Some(42)), Verified);
+        assert_eq!(panel.persistence.status(&panel.store, None), Verified);
+        assert_eq!(panel.persistence.session_status(&panel.store), None);
+        assert_eq!(panel.profile_retry_revision(owner, false), None);
+    }
+
+    #[test]
+    fn w52_profile_editor_retires_unstarted_and_quarantines_in_flight_on_relogin() {
+        use ProfilePersistenceStatus::*;
+        let old = ProfileSaveSession { owner: 7, login: 2, transport: 19, authenticated: true, isolated: false };
+        let same_account_relogin = ProfileSaveSession { login: 3, ..old };
+        let mut panel = Panel::default();
+        panel.observe_save_session(old);
+        panel.loaded = true;
+        panel.persistence.load(&panel.store, LoadStatus::Loaded, 0);
+        panel.store.set_per_game_enabled(42, true);
+        panel.persistence.record_selection(4, &panel.store, false);
+        assert!(panel.persistence.accept_failure(4, std::io::ErrorKind::StorageFull));
+        assert_eq!(panel.profile_retry_revision(old, false), Some(4));
+
+        let stale = panel.store.clone();
+        panel.saver.next_gen = 6;
+        {
+            let mut io = panel.saver.shared.0.lock().unwrap();
+            io.in_flight = true;
+            io.pending = Some((PathBuf::from("never-opened"), stale.clone(), 6));
+        }
+        panel.observe_save_session(same_account_relogin);
+        assert!(panel.saver.shared.0.lock().unwrap().pending.is_none());
+        assert!(!panel.saver.drained(), "retired higher request does not drain older in-flight I/O");
+        assert!(!panel.store.is_per_game_enabled(Some(42)));
+        assert!(!panel.store_ready());
+        {
+            let mut io = panel.saver.shared.0.lock().unwrap();
+            io.in_flight = false;
+            io.last_verified = Some((5, stale));
+            io.last_error = Some((4, std::io::ErrorKind::StorageFull));
+        }
+        panel.poll_save_receipts();
+        assert!(panel.saver.drained());
+        let (tx, rx) = oneshot::channel();
+        panel.pending_load = Some(rx);
+        tx.send(Ok((ProfileStore::default(), LoadStatus::Loaded))).unwrap();
+        panel.poll_store_load();
+        panel.poll_save_receipts();
+        assert_eq!(panel.persistence.verified_revision(), 6);
+        assert_eq!(panel.persistence.failed_revision(), 6);
+        assert_eq!(panel.persistence.status(&panel.store, None), Verified);
+        assert_eq!(panel.persistence.session_status(&panel.store), None);
+        assert_eq!(panel.profile_retry_revision(old, false), None);
+        assert_eq!(panel.profile_retry_revision(same_account_relogin, false), None);
+        assert!(!panel.store.is_per_game_enabled(Some(42)));
+        assert_eq!(panel.saver.next_gen, 6, "no replay on relogin");
     }
 
     #[test]

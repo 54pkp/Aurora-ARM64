@@ -1902,6 +1902,130 @@ mod w42_controller_focus_tests {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsActionLead<'a> {
+    Text(&'a str),
+    InventoryGamepad,
+}
+
+impl<'a> SettingsActionLead<'a> {
+    fn for_row(controller_inventory: bool, key: &str, text: &'a str) -> Self {
+        if !controller_inventory {
+            return Self::Text(text);
+        }
+        // The detail producer qualifies devices with a connection kind and
+        // endpoint identity. Back/calibration also share the prefix.
+        let device = key
+            .strip_prefix("ctrl-w13-device-")
+            .and_then(|suffix| suffix.split_once(':'))
+            .is_some_and(|(connection, identity)| !connection.is_empty() && !identity.is_empty());
+        if device {
+            Self::InventoryGamepad
+        } else {
+            Self::Text(text)
+        }
+    }
+}
+
+fn inventory_gamepad_slot(center: egui::Pos2, scale: f32) -> Rect {
+    let s = primitives::sanitize_scale(scale);
+    // 24 CSS px box in the existing leading gutter; 8 px remain before text.
+    Rect::from_center_size(center + vec2(2.0 * s, 0.0), vec2(24.0 * s, 24.0 * s))
+}
+
+fn paint_inventory_gamepad(p: &Painter, center: egui::Pos2, s: f32, ink: Color32) {
+    let slot = inventory_gamepad_slot(center, s);
+    p.with_clip_rect(slot.intersect(p.clip_rect())).add(inventory_gamepad_mesh(slot, ink));
+}
+
+fn paint_compact_inventory_gamepad(
+    p: &Painter, center: egui::Pos2, legacy_icon: &str, legacy_size: f32, s: f32, ink: Color32,
+) -> Rect {
+    // The compact renderer passes the old icon box to body dispatch. Keep
+    // that hit geometry; the 24px vector is decorative, not a second target.
+    let legacy = p.layout_no_wrap(legacy_icon.to_owned(), w::font(legacy_size), ink);
+    let primary = Align2::CENTER_CENTER.anchor_size(center, legacy.size());
+    paint_inventory_gamepad(p, center, s, ink);
+    primary
+}
+
+fn inventory_gamepad_mesh(slot: Rect, ink: Color32) -> egui::Mesh {
+    static TEMPLATE: std::sync::LazyLock<egui::Mesh> =
+        std::sync::LazyLock::new(inventory_gamepad_template);
+    let mut mesh = (*TEMPLATE).clone();
+    for vertex in &mut mesh.vertices {
+        vertex.pos = slot.min + vec2(vertex.pos.x, vertex.pos.y) * (slot.width() / 24.0);
+        vertex.color = ink;
+    }
+    mesh
+}
+
+fn inventory_gamepad_template() -> egui::Mesh {
+    // Procedural whole-pad silhouette in a square view box. Use actual holes
+    // rather than painting the current background over the controls.
+    const BODY: &[[f32; 2]] = &[
+        [7.4, 4.2], [16.6, 4.2], [18.6, 4.8], [20.2, 6.1], [21.7, 8.6],
+        [22.7, 12.0], [23.5, 16.2], [23.4, 18.7], [22.7, 19.7],
+        [21.3, 19.9], [19.7, 18.7], [17.4, 16.0], [6.6, 16.0],
+        [4.3, 18.7], [2.7, 19.9], [1.3, 19.7], [0.6, 18.7],
+        [0.5, 16.2], [1.3, 12.0], [2.3, 8.6], [3.8, 6.1], [5.4, 4.8],
+    ];
+    const DPAD: &[[f32; 2]] = &[
+        [5.0, 7.3], [6.4, 7.3], [6.4, 8.5], [7.6, 8.5], [7.6, 9.9],
+        [6.4, 9.9], [6.4, 11.1], [5.0, 11.1], [5.0, 9.9], [3.8, 9.9],
+        [3.8, 8.5], [5.0, 8.5],
+    ];
+    let hole = |x: f32, y: f32, r: f32| {
+        const OCTAGON: [[f32; 2]; 8] = [
+            [1.0, 0.0], [0.707, 0.707], [0.0, 1.0], [-0.707, 0.707],
+            [-1.0, 0.0], [-0.707, -0.707], [0.0, -1.0], [0.707, -0.707],
+        ];
+        OCTAGON.map(|[dx, dy]| [x + dx * r, y + dy * r])
+    };
+    let left_stick = hole(8.8, 13.0, 1.55);
+    let right_stick = hole(15.2, 13.0, 1.55);
+    let face_up = hole(18.2, 7.15, 0.88);
+    let face_right = hole(19.95, 8.9, 0.88);
+    let face_down = hole(18.2, 10.65, 0.88);
+    let face_left = hole(16.45, 8.9, 0.88);
+    let contours: [&[[f32; 2]]; 8] = [
+        BODY, DPAD, &left_stick, &right_stick, &face_up, &face_right, &face_down, &face_left,
+    ];
+
+    // Parity fill, like the local Home badge. Tessellate the template once
+    // so per-frame painting only maps the mesh into the row's scaled gutter.
+    let mut levels: Vec<f32> = contours.iter().flat_map(|path| path.iter().map(|v| v[1])).collect();
+    levels.sort_by(f32::total_cmp);
+    levels.dedup();
+    let mut mesh = egui::Mesh::default();
+    let mut spans = Vec::new();
+    for band in levels.windows(2) {
+        let (lo, hi) = (band[0], band[1]);
+        let middle = (lo + hi) * 0.5;
+        spans.clear();
+        for path in contours {
+            for (&a, &b) in path.iter().zip(path.iter().cycle().skip(1)) {
+                if middle <= a[1].min(b[1]) || middle >= a[1].max(b[1]) {
+                    continue;
+                }
+                let at = |y| a[0] + (b[0] - a[0]) * ((y - a[1]) / (b[1] - a[1]));
+                spans.push([at(lo), at(hi)]);
+            }
+        }
+        spans.sort_by(|a, b| (a[0] + a[1]).total_cmp(&(b[0] + b[1])));
+        for pair in spans.chunks_exact(2) {
+            let (left, right) = (pair[0], pair[1]);
+            let base = mesh.vertices.len() as u32;
+            for (x, y) in [(left[0], lo), (right[0], lo), (right[1], hi), (left[1], hi)] {
+                mesh.colored_vertex(pos2(x, y), Color32::WHITE);
+            }
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base, base + 2, base + 3);
+        }
+    }
+    mesh
+}
+
 impl SettingsPageLayout {
 
 
@@ -2196,7 +2320,16 @@ impl SettingsPageLayout {
         p: &Painter, field: SettingsActionField, leading_icon: &str, title: &std::sync::Arc<egui::Galley>,
         title_color: Color32, button: &str, focused: bool, s: f32,
     ) {
-        Self::paint_settings_action_title(p, field, leading_icon, title, title_color, s);
+        Self::paint_settings_action_field_with_lead(
+            p, field, SettingsActionLead::Text(leading_icon), title, title_color, button, focused, s,
+        );
+    }
+
+    fn paint_settings_action_field_with_lead(
+        p: &Painter, field: SettingsActionField, lead: SettingsActionLead<'_>,
+        title: &std::sync::Arc<egui::Galley>, title_color: Color32, button: &str, focused: bool, s: f32,
+    ) {
+        Self::paint_settings_action_title(p, field, lead, title, title_color, s);
         let ink = settings_paint::paint_action_button_face(p, field.button, focused, s);
         let p = p.with_clip_rect(field.button.intersect(p.clip_rect()));
         paint::line(&p, field.button.center(), Align2::CENTER_CENTER, button, w::font(16.0 * s),
@@ -2204,11 +2337,18 @@ impl SettingsPageLayout {
     }
 
     fn paint_settings_action_title(
-        p: &Painter, field: SettingsActionField, leading_icon: &str, title: &std::sync::Arc<egui::Galley>,
+        p: &Painter, field: SettingsActionField, lead: SettingsActionLead<'_>, title: &std::sync::Arc<egui::Galley>,
         title_color: Color32, s: f32,
     ) {
         if !title.job.text.is_empty() {
-            p.text(field.icon, Align2::CENTER_CENTER, leading_icon, w::font(20.0 * s), title_color);
+            match lead {
+                SettingsActionLead::Text(icon) => {
+                    p.text(field.icon, Align2::CENTER_CENTER, icon, w::font(20.0 * s), title_color);
+                }
+                SettingsActionLead::InventoryGamepad => {
+                    paint_inventory_gamepad(p, field.icon, s, title_color);
+                }
+            }
             p.with_clip_rect(field.title.intersect(p.clip_rect())).galley(
                 pos2(field.title.left(), field.title.center().y - title.size().y * 0.5),
                 title.clone(), title_color,
@@ -2235,6 +2375,108 @@ impl SettingsPageLayout {
 
 
 
+}
+
+#[cfg(test)]
+mod w52_pad_device_glyph_tests {
+    use super::*;
+
+    const DEVICE: &str = "ctrl-w13-device-Wired:5:evdev:0001:0002:synthetic-pad";
+    const PAIRING: &str = host::gap18_inventory::ADD;
+
+    #[test]
+    fn w52_pad_device_glyph_only_replaces_real_inventory_device_icons() {
+        assert_eq!(SettingsActionLead::for_row(true, DEVICE, "G"), SettingsActionLead::InventoryGamepad);
+        assert_eq!(SettingsActionLead::for_row(true, "ctrl-w13-device-Wireless:synthetic", "G"), SettingsActionLead::InventoryGamepad);
+        assert_eq!(SettingsActionLead::for_row(false, DEVICE, "G"), SettingsActionLead::Text("G"));
+        for other in [PAIRING, "ctrl-refresh", "ctrl-w13-calibration", "ctrl-w13-device-back",
+            "ctrl-w13-device-calibration", "ctrl-w13-device-Wired:", "net-wifi-scan"] {
+            assert_eq!(SettingsActionLead::for_row(true, other, "G"), SettingsActionLead::Text("G"), "{other}");
+        }
+    }
+
+    #[test]
+    fn w52_pad_device_glyph_is_filled_with_transparent_cross_sticks_and_face_buttons() {
+        let mesh = inventory_gamepad_template();
+        let cross = |a: egui::Pos2, b: egui::Pos2, c: egui::Pos2| {
+            (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+        };
+        let covers = |p| mesh.indices.chunks_exact(3).any(|idx| {
+            let [a, b, c] = [idx[0], idx[1], idx[2]].map(|i| mesh.vertices[i as usize].pos);
+            let d = [cross(a, b, p), cross(b, c, p), cross(c, a, p)];
+            cross(a, b, c).abs() > 1e-5 &&
+                (d.iter().all(|x| *x >= -1e-5) || d.iter().all(|x| *x <= 1e-5))
+        });
+        for [x, y] in [[12.0, 6.5], [5.0, 13.4], [18.9, 13.2], [7.0, 7.9], [18.2, 8.9]] {
+            assert!(covers(pos2(x, y)), "solid face at {x},{y}");
+        }
+        for [x, y] in [
+            [5.7, 9.2], [5.7, 7.9], [4.4, 9.2], [7.0, 9.2], [5.7, 10.5],
+            [8.8, 13.0], [15.2, 13.0], [18.2, 7.15], [19.95, 8.9], [18.2, 10.65],
+            [16.45, 8.9], [12.0, 18.5],
+        ] {
+            assert!(!covers(pos2(x, y)), "transparent at {x},{y}");
+        }
+    }
+
+    #[test]
+    fn w52_pad_device_glyph_preserves_title_and_details_at_each_scale_and_focus() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(2400.0, 1200.0));
+        for s in [1.0, 1.25, 1.5, 1.42, 1.42 * 1.5] {
+            for focused in [false, true] {
+                // Include the compact valid card and a partially scrolled glyph.
+                let row = Rect::from_min_size(pos2(100.0, 100.0), vec2(242.0 * s, 64.0 * s));
+                let field = SettingsPageLayout::settings_action_field(row, s).unwrap();
+                let slot = inventory_gamepad_slot(field.icon, s);
+                let clip = if focused { row } else {
+                    Rect::from_min_max(pos2(row.left(), row.center().y - 2.0 * s), row.max)
+                };
+                assert!(row.contains_rect(slot));
+                assert!((field.title.left() - slot.right() - 8.0 * s).abs() < 0.01);
+                assert!(slot.right() < field.button.left());
+                let generic = SettingsPageLayout::settings_action_field(row.translate(vec2(0.0, 150.0)), s).unwrap();
+                let compact = Rect::from_min_size(row.min + vec2(0.0, 300.0), vec2(239.0 * s, row.height()));
+                assert!(SettingsPageLayout::settings_action_field(compact, s).is_none());
+                let compact_pad = steam_skin_settings::settings_field_inset(compact.width(), s);
+                let compact_icon = pos2(compact.left() + compact_pad + 10.0 * s, compact.center().y);
+                let compact_slot = inventory_gamepad_slot(compact_icon, s);
+                assert!(compact.contains_rect(compact_slot));
+                let ink = if focused { Color32::WHITE } else { Color32::from_rgb(220, 222, 223) };
+                let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let title = ui.painter().layout_no_wrap("Synthetic device".into(), w::font(16.0 * s), ink);
+                    SettingsPageLayout::paint_settings_action_field_with_lead(
+                        &ui.painter().with_clip_rect(clip), field, SettingsActionLead::for_row(true, DEVICE, "G"),
+                        &title, ink, "Details", focused, s,
+                    );
+                    SettingsPageLayout::paint_settings_action_field(
+                        ui.painter(), generic, "G", &title, ink, "Add", false, s,
+                    );
+                    let p = ui.painter().with_clip_rect(compact);
+                    let legacy_primary = p.text(compact_icon, Align2::CENTER_CENTER, "G", w::font(20.0 * s), ink);
+                    assert_eq!(paint_compact_inventory_gamepad(&p, compact_icon, "G", 20.0 * s, s, ink), legacy_primary);
+                });
+                // Inspection-only frames have no renderer to apply font atlas deltas.
+                frame.textures_delta.clear();
+                let meshes: Vec<_> = frame.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Mesh(mesh) => Some((shape.clip_rect, mesh)),
+                    _ => None,
+                }).collect();
+                assert_eq!(meshes.len(), 2);
+                assert_eq!(meshes[1].0, compact_slot);
+                let (glyph_clip, mesh) = meshes[0];
+                assert_eq!(glyph_clip, slot.intersect(clip));
+                assert!(mesh.vertices.iter().all(|v| slot.contains(v.pos) && v.color == ink));
+                assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
+                    if r.rect == field.button && shape.clip_rect == field.button.intersect(clip))));
+                for text in ["Synthetic device", "Details", "G", "Add"] {
+                    assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                        if t.galley.job.text == text)), "{text} @ {s}, focused={focused}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5050,6 +5292,8 @@ mod row_renderer {
                             None
                         };
                         let gap18_unit = reference.filter(|_| controller_inventory).map(|style| style.unit);
+                        use super::SettingsActionLead;
+                        let action_lead = SettingsActionLead::for_row(controller_inventory, &key, icon);
                         // The qualified row identity is already captured by the
                         // action. Resolve the passive caption from this frame's
                         // existing inventory only (no second hardware probe).
@@ -5098,9 +5342,14 @@ mod row_renderer {
                                         &q, field, button, hit.focused, control_scale,
                                     );
                                 } else {
-                                    SettingsPageLayout::paint_settings_action_field(
-                                        &q, field, icon, &label_g, title_col, button, hit.focused, control_scale,
-                                    );
+                                    match action_lead {
+                                        SettingsActionLead::Text(icon) => SettingsPageLayout::paint_settings_action_field(
+                                            &q, field, icon, &label_g, title_col, button, hit.focused, control_scale,
+                                        ),
+                                        lead @ SettingsActionLead::InventoryGamepad => SettingsPageLayout::paint_settings_action_field_with_lead(
+                                            &q, field, lead, &label_g, title_col, button, hit.focused, control_scale,
+                                        ),
+                                    }
                                 }
                                 if let Some((rect, caption)) = connection.zip(transport) {
                                     let galley = layout_wrapped(&q, caption, transport_font.clone(), title_col, rect.width().max(1.0), 2);
@@ -5304,7 +5553,14 @@ mod row_renderer {
                         let right = shown.right() - pad;
                         let icon_cx = if steam_skin { text_x + 10.0 * btn_s } else { text_x + 14.0 * s };
                         let icon_sz = if steam_skin { 20.0 * btn_s } else { 25.0 * s };
-                        let primary = q.text(pos2(icon_cx, shown.center().y), Align2::CENTER_CENTER, icon, w::font(icon_sz), row_ink);
+                        let icon_center = pos2(icon_cx, shown.center().y);
+                        let primary = if action_lead == SettingsActionLead::InventoryGamepad {
+                            super::paint_compact_inventory_gamepad(
+                                &q.with_clip_rect(shown.intersect(row_clip)), icon_center, icon, icon_sz, btn_s, row_ink,
+                            )
+                        } else {
+                            q.text(icon_center, Align2::CENTER_CENTER, icon, w::font(icon_sz), row_ink)
+                        };
                         q.galley(pos2(text_x + icon_slot, shown.center().y - label_g.size().y * 0.5), label_g, row_ink);
                         if checked {
                             let check_col = if steam_skin {

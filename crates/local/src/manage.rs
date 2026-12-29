@@ -6173,17 +6173,48 @@ impl CleanupObject {
 
     #[cfg(windows)]
     fn open(path: &Path) -> Result<Self, String> {
+        Self::open_windows(path, false, false)
+    }
+
+    #[cfg(windows)]
+    fn open_windows(path: &Path, for_delete: bool, verification: bool) -> Result<Self, String> {
         use std::os::windows::fs::OpenOptionsExt;
-        // Metadata-only, don't follow the final reparse point; keep ancestor
-        // directory handles open without share-delete while using their names.
+        // Preview stays metadata-only. Only the explicitly approved target
+        // acquires DELETE; the very same handle verifies and marks it. Keep
+        // every mutation handle and ancestor without share-delete. A separate
+        // metadata read of a pinned DELETE handle must share its existing
+        // access, but cannot loosen the pinned handle's own sharing denial.
         let handle = fs::OpenOptions::new()
-            .access_mode(0x80)
-            .share_mode(0x3)
-            .custom_flags(0x0220_0000)
+            .access_mode(0x80 | if for_delete { 0x0001_0000 } else { 0 })
+            .share_mode(if verification { 0x7 } else if for_delete { 0x1 } else { 0x3 })
+            .custom_flags(0x0220_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
             .open(path)
             .map_err(cleanup_io)?;
         let meta = handle.metadata().map_err(cleanup_io)?;
         Ok(Self { meta, handle })
+    }
+
+    #[cfg(windows)]
+    fn delete_verified_handle(&self) -> Result<(), String> {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
+        #[repr(C)]
+        struct FileDispositionInfo { delete_file: u8 }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetFileInformationByHandle(
+                file: *mut c_void, class: i32, info: *const c_void, size: u32,
+            ) -> i32;
+        }
+        let info = FileDispositionInfo { delete_file: 1 };
+        // SAFETY: live DELETE-capable file/reparse/directory handle, exact
+        // one-byte FILE_DISPOSITION_INFO ABI. The OS rejects a nonempty
+        // directory, active sharing conflict, or unsupported disposition.
+        // Never retry with a path-based removal when it rejects.
+        let ok = unsafe { SetFileInformationByHandle(self.handle.as_raw_handle(), 4,
+            std::ptr::from_ref(&info).cast(), std::mem::size_of::<FileDispositionInfo>() as u32) };
+        if ok == 0 { return Err(cleanup_io(std::io::Error::last_os_error())); }
+        Ok(())
     }
 
     #[cfg(not(any(windows, all(target_os = "linux", target_arch = "aarch64"))))]
@@ -6263,7 +6294,16 @@ impl CleanupObject {
         let kind = self.kind()?;
         let link = if kind == CleanupKind::Link {
             // Read the link value itself; never read the referent's metadata or children.
-            Some(fs::read_link(path).map_err(cleanup_io)?)
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                use std::os::unix::ffi::OsStringExt;
+                // Linux empty-path readlinkat reads this exact O_PATH link,
+                // not a replacement of its reviewed name or its referent.
+                let value = rustix::fs::readlinkat(&self.handle, "", Vec::<u8>::new()).map_err(cleanup_io)?;
+                Some(PathBuf::from(std::ffi::OsString::from_vec(value.into_bytes())))
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            { Some(fs::read_link(path).map_err(cleanup_io)?) }
         } else {
             None
         };
@@ -6321,6 +6361,9 @@ impl CleanupDirectory {
         // A pinned directory must still be reachable at its reviewed path.
         // Linux's descriptor-relative operations alone would otherwise operate
         // on its old inode even after an ancestor was renamed out of scope.
+        #[cfg(windows)]
+        let live = CleanupObject::open_windows(&self.path, false, true)?;
+        #[cfg(not(windows))]
         let live = Self::open_named(&self.path)?;
         if live.kind()? != CleanupKind::Directory || live.identity()? != self.object.identity()? {
             return Err(cleanup_changed());
@@ -6341,6 +6384,15 @@ impl CleanupDirectory {
     }
 
     fn child(&self, name: &std::ffi::OsStr) -> Result<(PathBuf, CleanupObject), String> {
+        self.child_mode(name, false)
+    }
+
+    #[cfg(windows)]
+    fn child_for_delete(&self, name: &std::ffi::OsStr) -> Result<(PathBuf, CleanupObject), String> {
+        self.child_mode(name, true)
+    }
+
+    fn child_mode(&self, name: &std::ffi::OsStr, _for_delete: bool) -> Result<(PathBuf, CleanupObject), String> {
         let mut parts = Path::new(name).components();
         if !matches!((parts.next(), parts.next()), (Some(Component::Normal(n)), None) if n == name) {
             return Err(cleanup_changed());
@@ -6357,7 +6409,9 @@ impl CleanupDirectory {
                 ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
             ).map_err(cleanup_io)?.into())?
         };
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        #[cfg(windows)]
+        let object = CleanupObject::open_windows(&path, _for_delete, false)?;
+        #[cfg(not(any(windows, all(target_os = "linux", target_arch = "aarch64"))))]
         let object = CleanupObject::open(&path)?;
         if object.identity()?.0 != self.object.identity()?.0 {
             return Err(cleanup_changed());
@@ -6461,13 +6515,26 @@ fn open_cleanup_roots(
     scope: CleanupScope,
     app_id: AppId,
 ) -> Result<(PathBuf, [CleanupDirectory; 3]), String> {
+    open_cleanup_roots_mode(root, scope, app_id, false)
+}
+
+fn open_cleanup_roots_mode(
+    root: &Path, scope: CleanupScope, app_id: AppId, _delete_app: bool,
+) -> Result<(PathBuf, [CleanupDirectory; 3]), String> {
     let canonical = validate_cleanup_root(root, scope, app_id)?;
     let bucket = root.parent().ok_or_else(cleanup_changed)?;
     let steamapps = bucket.parent().ok_or_else(cleanup_changed)?;
     let canonical_apps = canonical.parent().and_then(Path::parent).ok_or_else(cleanup_changed)?;
     let apps = CleanupDirectory::anchor(steamapps, canonical_apps.to_path_buf())?;
     let bucket = apps.dir(bucket.file_name().ok_or_else(cleanup_changed)?)?;
-    let app = bucket.dir(root.file_name().ok_or_else(cleanup_changed)?)?;
+    let name = root.file_name().ok_or_else(cleanup_changed)?;
+    #[cfg(windows)]
+    let app = if _delete_app {
+        let (_, object) = bucket.child_for_delete(name)?;
+        CleanupDirectory::new(root.to_path_buf(), bucket.path.join(name), object)?
+    } else { bucket.dir(name)? };
+    #[cfg(not(windows))]
+    let app = bucket.dir(name)?;
     Ok((canonical, [apps, bucket, app]))
 }
 
@@ -6605,45 +6672,203 @@ fn cleanup_entry_name(entry: &CleanupEntry) -> Result<&std::ffi::OsStr, String> 
     entry.path.file_name().ok_or_else(cleanup_changed)
 }
 
-// Delete only the previewed member names. In particular, never recursively
-// enumerate a live tree to decide what new paths to remove. All fresh reads in
-// this function are solely for rechecking the preflighted review.
+#[cfg(windows)]
+fn cleanup_disposition_completed(parent: &CleanupDirectory, name: &std::ffi::OsStr) -> Result<(), String> {
+    parent.verify_named()?;
+    // FileDispositionInfo marks delete-on-close. Do not turn a still
+    // delete-pending name (sharing/access error), or a replacement, into a
+    // completed-removal receipt. Never attempt to delete the name here.
+    if !fs::symlink_metadata(parent.io_path().join(name)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return Err(cleanup_changed());
+    }
+    Ok(())
+}
+
+// Delete only the previewed member names. Do not enumerate a live tree to
+// discover new objects to remove. A checked object's name must never become
+// a new authority after dropping its handle.
+#[cfg(windows)]
 fn remove_previewed_entry(parent: &CleanupDirectory, entry: &CleanupEntry) -> Result<(), String> {
     let name = cleanup_entry_name(entry)?;
-    if entry.path.parent() != Some(parent.logical.as_path()) {
-        return Err(cleanup_changed());
-    }
-    let (path, object) = parent.child(name)?;
-    if object.stamp(&path)? != entry.stamp {
-        return Err(cleanup_changed());
-    }
+    if entry.path.parent() != Some(parent.logical.as_path()) { return Err(cleanup_changed()); }
+    let (path, object) = parent.child_for_delete(name)?;
+    if object.stamp(&path)? != entry.stamp { return Err(cleanup_changed()); }
     if entry.stamp.kind == CleanupKind::Directory {
         let dir = CleanupDirectory::new(entry.path.clone(), parent.path.join(name), object)?;
         let expected_names = entry.children.iter().map(cleanup_entry_name).collect::<Result<Vec<_>, _>>()?;
-        if dir.names()?.iter().map(|n| n.as_os_str()).ne(expected_names) {
-            return Err(cleanup_changed());
-        }
-        for child in &entry.children {
-            remove_previewed_entry(&dir, child)?;
-        }
-        // Removing members changes the directory timestamps. Its identity must
-        // still be exact; a non-empty directory is never removed recursively.
+        if dir.names()?.iter().map(|n| n.as_os_str()).ne(expected_names) { return Err(cleanup_changed()); }
+        for child in &entry.children { remove_previewed_entry(&dir, child)?; }
+        // Directory timestamps changed through reviewed child removal. Keep
+        // the original DELETE handle, not a reopened path, through the mark.
+        parent.verify_named()?;
+        if dir.object.identity()? != entry.stamp.id || !dir.names()?.is_empty() { return Err(cleanup_changed()); }
+        dir.object.delete_verified_handle()?;
         drop(dir);
-        let (path, live) = parent.child(name)?;
-        if live.kind()? != CleanupKind::Directory || live.identity()? != entry.stamp.id {
+    } else {
+        parent.verify_named()?;
+        object.delete_verified_handle()?;
+        drop(object);
+    }
+    cleanup_disposition_completed(parent, name)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn cleanup_relocated_stamp(before: &CleanupStamp, after: &CleanupStamp) -> bool {
+    // A successful rename changes ctime, not the identity, kind, size,
+    // modification time or link target. No other change is authorized.
+    before.id == after.id && before.kind == after.kind && before.bytes == after.bytes
+        && before.modified == after.modified && before.link == after.link
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn cleanup_recover_or_preserve(reason: String, location: &Path,
+    restore: impl FnOnce() -> Result<(), String>) -> String {
+    if restore().is_ok() { reason }
+    else { format!("{reason} Recovery retained at: {}", location.display()) }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+struct CleanupStage {
+    dir: CleanupDirectory,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl CleanupStage {
+    fn create(bucket: &CleanupDirectory, app_id: AppId) -> Result<Self, String> {
+        use rustix::fs::{Mode, mkdirat};
+        use std::hash::{BuildHasher, RandomState};
+        // Separate randomly keyed hash generators plus the process serial.
+        // The exclusive mkdir is the authority, never a guessed/reused name.
+        // This sibling of the numeric app root is never a cleanup target
+        // when a later preview opens just that exact app root.
+        let tag = next_temp_tag();
+        let name = format!(".aurora-cleanup-{app_id}-{tag}-{:016x}{:016x}",
+            RandomState::new().hash_one(&tag), RandomState::new().hash_one(&tag));
+        bucket.verify_named()?;
+        mkdirat(&bucket.object.handle, name.as_str(), Mode::from_bits_truncate(0o700)).map_err(cleanup_io)?;
+        let recovery = bucket.logical.join(&name);
+        let dir = bucket.dir(std::ffi::OsStr::new(&name)).map_err(|reason|
+            format!("{reason} Recovery retained at: {}", recovery.display()))?;
+        let this = Self { dir };
+        this.guard().map_err(|reason| format!("{reason} Recovery retained at: {}", recovery.display()))?;
+        if !this.dir.names().map_err(|reason| format!("{reason} Recovery retained at: {}", recovery.display()))?.is_empty() {
+            return Err(format!("{} Recovery retained at: {}", cleanup_changed(), recovery.display()));
+        }
+        Ok(this)
+    }
+
+    fn guard(&self) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+        unsafe extern "C" { fn geteuid() -> u32; }
+        self.dir.verify_named()?;
+        let meta = self.dir.object.handle.metadata().map_err(cleanup_io)?;
+        // SAFETY: Linux geteuid has no parameters and returns the effective
+        // uid_t; observational, no state or permission changes.
+        if !meta.is_dir() || meta.mode() & 0o777 != 0o700 || meta.uid() != unsafe { geteuid() } {
             return Err(cleanup_changed());
         }
-        drop(live);
-        fs::remove_dir(&path).map_err(cleanup_io)
-    } else {
-        let meta = object.meta.clone();
-        drop(object);
-        match entry.stamp.kind {
-            CleanupKind::Link => crate::unlink_symlink_or_junction(&path, &meta),
-            CleanupKind::File => fs::remove_file(&path),
-            CleanupKind::Directory => unreachable!(),
-        }.map_err(cleanup_io)
+        Ok(())
     }
+
+    fn recover(&self, slot: &std::ffi::OsStr, id: CleanupId,
+        parent: &CleanupDirectory, name: &std::ffi::OsStr) -> Result<(), String> {
+        use rustix::fs::{RenameFlags, renameat_with};
+        self.guard()?;
+        parent.verify_named()?;
+        let (_, live) = self.dir.child(slot)?;
+        if live.identity()? != id { return Err(cleanup_changed()); }
+        // Never overwrite an original path newly occupied during the move;
+        // preserve the quarantined object on its original medium instead.
+        renameat_with(&self.dir.object.handle, slot, &parent.object.handle, name,
+            RenameFlags::NOREPLACE).map_err(cleanup_io)?;
+        parent.verify_named()?;
+        let (_, restored) = parent.child(name)?;
+        if restored.identity()? != id { return Err(cleanup_changed()); }
+        self.guard()?;
+        if !fs::symlink_metadata(self.dir.io_path().join(slot)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            return Err(cleanup_changed());
+        }
+        Ok(())
+    }
+
+    fn slot_path(&self, slot: &std::ffi::OsStr) -> PathBuf {
+        self.dir.logical.join(slot)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn remove_previewed_entry(parent: &CleanupDirectory, entry: &CleanupEntry, stage: &CleanupStage) -> Result<(), String> {
+    let name = cleanup_entry_name(entry)?;
+    if entry.path.parent() != Some(parent.logical.as_path()) { return Err(cleanup_changed()); }
+    let (path, original) = parent.child(name)?;
+    if original.stamp(&path)? != entry.stamp { return Err(cleanup_changed()); }
+    remove_checked_cleanup_entry(parent, entry, original, stage)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn remove_checked_cleanup_entry(parent: &CleanupDirectory, entry: &CleanupEntry, original: CleanupObject,
+    stage: &CleanupStage) -> Result<(), String> {
+    use rustix::fs::{AtFlags, RenameFlags, renameat_with, unlinkat};
+    let name = cleanup_entry_name(entry)?;
+    if entry.path.parent() != Some(parent.logical.as_path()) || original.identity()? != entry.stamp.id {
+        return Err(cleanup_changed());
+    }
+    // Move the original *name* without replacement into a private,
+    // same-volume descriptor-anchored directory, then prove what actually
+    // moved against the still-held original handle before removing anything.
+    // Linux has no inode-conditional unlinkat. This isolation closes the
+    // original name swap; it does not claim atomicity against malicious same
+    // UID interference inside the private directory.
+    let slot = format!("entry-{}", next_temp_tag());
+    let slot = std::ffi::OsStr::new(&slot);
+    let recovery = stage.slot_path(slot);
+    stage.guard()?;
+    parent.verify_named()?;
+    renameat_with(&parent.object.handle, name, &stage.dir.object.handle, slot,
+        RenameFlags::NOREPLACE).map_err(cleanup_io)?;
+    let (moved_path, moved) = stage.dir.child(slot)
+        .map_err(|reason| format!("{reason} Recovery retained at: {}", recovery.display()))?;
+    let moved_id = moved.identity()
+        .map_err(|reason| format!("{reason} Recovery retained at: {}", recovery.display()))?;
+    let result = (|| {
+        stage.guard()?;
+        parent.verify_named()?;
+        if moved_id != original.identity()? { return Err(cleanup_changed()); }
+        let relocated = moved.stamp(&moved_path)?;
+        if !cleanup_relocated_stamp(&entry.stamp, &relocated) { return Err(cleanup_changed()); }
+        let flags = if entry.stamp.kind == CleanupKind::Directory {
+            let dir = CleanupDirectory::new(entry.path.clone(), stage.dir.path.join(slot), moved)?;
+            let expected_names = entry.children.iter().map(cleanup_entry_name).collect::<Result<Vec<_>, _>>()?;
+            if dir.names()?.iter().map(|n| n.as_os_str()).ne(expected_names) { return Err(cleanup_changed()); }
+            for child in &entry.children { remove_previewed_entry(&dir, child, stage)?; }
+            if !dir.names()?.is_empty() { return Err(cleanup_changed()); }
+            AtFlags::REMOVEDIR
+        } else { AtFlags::empty() };
+        stage.guard()?;
+        parent.verify_named()?;
+        // A later replacement at the original name is not inspected or
+        // removed. Report failure and keep the original if restoration would
+        // overwrite it. The original object remains pinned across unlinkat.
+        if !fs::symlink_metadata(parent.io_path().join(name)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            return Err(cleanup_changed());
+        }
+        let (live_path, live) = stage.dir.child(slot)?;
+        if live.identity()? != moved_id || live.kind()? != entry.stamp.kind
+            || (entry.stamp.kind != CleanupKind::Directory && live.stamp(&live_path)? != relocated) {
+            return Err(cleanup_changed());
+        }
+        unlinkat(&stage.dir.object.handle, slot, flags).map_err(cleanup_io)
+    })();
+    if let Err(reason) = result {
+        return Err(cleanup_recover_or_preserve(reason, &recovery,
+            || stage.recover(slot, moved_id, parent, name)));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, all(target_os = "linux", target_arch = "aarch64"))))]
+fn remove_previewed_entry(_parent: &CleanupDirectory, _entry: &CleanupEntry) -> Result<(), String> {
+    Err("Safe cleanup object disposal is unavailable on this platform.".into())
 }
 
 /// Execute a previously previewed plan. Cancellation neither scans nor deletes.
@@ -6663,6 +6888,17 @@ pub fn execute_cleanup(plan: &CleanupPlan, confirmed: bool) -> Result<CleanupRep
     {
         return Err(cleanup_changed());
     }
+
+    // One exclusive same-volume isolation directory for an entire native
+    // cleanup. Never remove this directory by its public name: doing that
+    // would reintroduce the original check/drop/name race. Leaving an empty
+    // non-numeric sibling is intentional; never sweep it in later previews.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let stage = {
+        let (canonical, roots) = open_cleanup_roots(&plan.root, plan.scope, plan.app_id)?;
+        if canonical != proof.canonical || cleanup_root_ids(&roots)? != proof.roots { return Err(cleanup_changed()); }
+        CleanupStage::create(&roots[1], plan.app_id)?
+    };
 
     let mut report = CleanupReport::default();
     for target in &proof.targets {
@@ -6686,6 +6922,9 @@ pub fn execute_cleanup(plan: &CleanupPlan, confirmed: bool) -> Result<CleanupRep
         if &capture_cleanup_entry(parent, name, false, 0).map_err(|_| cleanup_changed())? != target {
             return Err(cleanup_changed());
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        remove_previewed_entry(parent, target, &stage)?;
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         remove_previewed_entry(parent, target)?;
         let (bytes, files) = target.totals();
         report.removed_paths.push(target.path.clone());
@@ -6693,25 +6932,37 @@ pub fn execute_cleanup(plan: &CleanupPlan, confirmed: bool) -> Result<CleanupRep
         report.removed_files = report.removed_files.saturating_add(files);
     }
 
-    // Keep the existing optional empty-root cleanup, but never remove a replacement.
+    // Optional empty app root follows the same exact-object disposal;
+    // never drop a validated root and remove a freshly resolved replacement.
     if proof.preserved.is_empty() {
-        if let Ok((canonical, roots)) = open_cleanup_roots(&plan.root, plan.scope, plan.app_id) {
+        if let Ok((canonical, roots)) = open_cleanup_roots_mode(&plan.root, plan.scope, plan.app_id, true) {
             if canonical == proof.canonical && cleanup_root_ids(&roots)? == proof.roots
                 && roots[2].names().is_ok_and(|entries| entries.is_empty())
             {
-                let [_apps, bucket, app] = roots;
-                drop(app);
-                if let Some(name) = plan.root.file_name() {
-                    if let Ok((path, object)) = bucket.child(name) {
-                        if object.kind().ok() == Some(CleanupKind::Directory)
-                            && object.identity().ok() == Some(proof.roots[2])
-                        {
-                            drop(object);
-                            let _ = fs::remove_dir(path); // empty only, never recursive
-                        }
-                    }
+                #[cfg(windows)]
+                {
+                    let [_apps, bucket, app] = roots;
+                    app.object.delete_verified_handle()?;
+                    drop(app);
+                    cleanup_disposition_completed(&bucket, plan.root.file_name().ok_or_else(cleanup_changed)?)?;
+                }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                {
+                    let entry = CleanupEntry { path: plan.root.clone(),
+                        stamp: roots[2].object.stamp(&roots[2].path)?, children: Vec::new() };
+                    if entry.stamp.id != proof.roots[2] { return Err(cleanup_changed()); }
+                    // Hold the original empty app root descriptor throughout
+                    // its own relocation and post-move identity checks.
+                    remove_previewed_entry(&roots[1], &entry, &stage)?;
                 }
             }
+        }
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        stage.guard().map_err(|reason| format!("{reason} Recovery retained at: {}", stage.dir.logical.display()))?;
+        if !stage.dir.names().map_err(|reason| format!("{reason} Recovery retained at: {}", stage.dir.logical.display()))?.is_empty() {
+            return Err(format!("{} Recovery retained at: {}", cleanup_changed(), stage.dir.logical.display()));
         }
     }
     Ok(report)
@@ -6926,6 +7177,117 @@ mod scoped_cleanup_tests {
         fs::write(root.join("a-first"), b"first").unwrap();
         fs::write(root.join("z-cache").join("old"), b"data").unwrap();
         (tmp, game, root)
+    }
+
+    #[test]
+    fn w52_cleanup_relocation_stamp_and_failed_restore_never_fake_success() {
+        let stamp = CleanupStamp {
+            id: CleanupId(4, [12; 16]), kind: CleanupKind::File, bytes: 42,
+            modified: UNIX_EPOCH + std::time::Duration::from_secs(5),
+            #[cfg(unix)]
+            changed: (6,7),
+            #[cfg(windows)]
+            created: 99,
+            link: None,
+        };
+        let mut moved = stamp.clone();
+        #[cfg(unix)]
+        { moved.changed = (8,9); }
+        assert!(cleanup_relocated_stamp(&stamp, &moved));
+        let mut wrong = moved.clone(); wrong.id = CleanupId(4,[13;16]);
+        assert!(!cleanup_relocated_stamp(&stamp, &wrong));
+        let mut wrong = moved.clone(); wrong.id = CleanupId(5,[12;16]);
+        assert!(!cleanup_relocated_stamp(&stamp, &wrong));
+        let mut wrong = moved.clone(); wrong.kind = CleanupKind::Directory;
+        assert!(!cleanup_relocated_stamp(&stamp, &wrong));
+        let mut wrong = moved.clone(); wrong.bytes = 43;
+        assert!(!cleanup_relocated_stamp(&stamp, &wrong));
+        let mut wrong = moved.clone(); wrong.modified = UNIX_EPOCH;
+        assert!(!cleanup_relocated_stamp(&stamp, &wrong));
+        let mut wrong = moved.clone(); wrong.link = Some(PathBuf::from("other"));
+        assert!(!cleanup_relocated_stamp(&stamp, &wrong));
+        let location = Path::new("synthetic-recovery-location");
+        assert_eq!(cleanup_recover_or_preserve("changed".into(), location, || Ok(())), "changed");
+        let retained = cleanup_recover_or_preserve("changed".into(), location, || Err("occupied".into()));
+        assert!(retained.contains("changed") && retained.contains("synthetic-recovery-location"));
+    }
+
+    // Exclusive newly created private synthetic location only. No pre-delete,
+    // no recursive cleanup even on failed assertion. Tiny fixtures are
+    // deliberately retained under the test worker's temporary root.
+    #[cfg(any(windows, all(target_os = "linux", target_arch = "aarch64")))]
+    fn w52_cleanup_race_root() -> PathBuf {
+        use std::hash::{BuildHasher, RandomState};
+        let root = std::env::temp_dir().join(format!("aurora-w52-cleanup-{}-{:016x}{:016x}",
+            next_temp_tag(), RandomState::new().hash_one(0u8), RandomState::new().hash_one(1u8)));
+        let mut dir = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            dir.mode(0o700);
+        }
+        dir.create(&root).unwrap();
+        fs::canonicalize(root).unwrap()
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w52_cleanup_swap_after_last_check_moves_neither_object_to_deletion() {
+        let root = w52_cleanup_race_root();
+        let parent = CleanupDirectory::anchor(&root, root.clone()).unwrap();
+        let name = std::ffi::OsStr::new("selected");
+        let live = root.join(name);
+        let retired = root.join("original-kept");
+        fs::write(&live, b"original").unwrap();
+        let entry = capture_cleanup_entry(&parent, name, false, 0).unwrap();
+        let (path, held) = parent.child(name).unwrap();
+        assert!(held.stamp(&path).unwrap() == entry.stamp);
+        let stage = CleanupStage::create(&parent, 42).unwrap();
+        // Deterministic substitution in the exact gap that previously dropped
+        // the checked handle and deleted by name. Production helper has the
+        // reviewed object pinned, but the name now denotes another inode.
+        fs::rename(&live, &retired).unwrap();
+        fs::write(&live, b"replaced").unwrap();
+        assert!(remove_checked_cleanup_entry(&parent, &entry, held, &stage).is_err());
+        assert_eq!(fs::read(&live).unwrap(), b"replaced");
+        assert_eq!(fs::read(&retired).unwrap(), b"original");
+        assert!(stage.dir.names().unwrap().is_empty());
+        // If the original destination has been reoccupied, restoration
+        // must preserve both objects, never overwrite the new incumbent.
+        let slot = std::ffi::OsStr::new("simulated-retained");
+        use rustix::fs::{RenameFlags, renameat_with};
+        renameat_with(&parent.object.handle, name, &stage.dir.object.handle, slot, RenameFlags::NOREPLACE).unwrap();
+        let (_, moved) = stage.dir.child(slot).unwrap();
+        fs::write(&live, b"new-incumbent").unwrap();
+        assert!(stage.recover(slot, moved.identity().unwrap(), &parent, name).is_err());
+        assert_eq!(fs::read(&live).unwrap(), b"new-incumbent");
+        assert_eq!(fs::read(stage.dir.io_path().join(slot)).unwrap(), b"replaced");
+        assert_eq!(fs::read(&retired).unwrap(), b"original");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn w52_cleanup_delete_handle_prevents_last_check_filename_swap() {
+        let root = w52_cleanup_race_root();
+        let parent = CleanupDirectory::anchor(&root, root.clone()).unwrap();
+        let name = std::ffi::OsStr::new("selected");
+        let path = root.join(name);
+        let replacement = root.join("keep");
+        fs::write(&path, b"reviewed").unwrap();
+        fs::write(&replacement, b"unrelated").unwrap();
+        let entry = capture_cleanup_entry(&parent, name, false, 0).unwrap();
+        let (resolved, held) = parent.child_for_delete(name).unwrap();
+        assert!(held.stamp(&resolved).unwrap() == entry.stamp);
+        assert!(fs::rename(&path, root.join("old")).is_err(), "held DELETE handle denies rename sharing");
+        assert!(fs::rename(&replacement, &path).is_err(), "replacement cannot take its name");
+        held.delete_verified_handle().unwrap();
+        drop(held);
+        assert!(cleanup_disposition_completed(&parent, name).is_ok());
+        assert!(!path.exists());
+        fs::write(&path, b"new-after-disposition").unwrap();
+        assert!(cleanup_disposition_completed(&parent, name).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"new-after-disposition");
+        assert_eq!(fs::read(&replacement).unwrap(), b"unrelated");
     }
 
     #[test]

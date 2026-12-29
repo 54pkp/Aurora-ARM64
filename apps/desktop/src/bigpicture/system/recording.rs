@@ -2221,7 +2221,7 @@ pub(crate) fn prune_storage_quota(dir: &Path, max_bytes: u64) -> io::Result<usiz
     for entry in fs::read_dir(dir)? {
         let Ok(entry) = entry else { continue };
         let path = entry.path();
-        if !is_supported_clip_extension(&path) {
+        if !saved_recording_name(&path) {
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -2689,9 +2689,12 @@ fn existing_recording_directory(path: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-fn saved_recording_name(path:&Path)->bool{
-    is_supported_clip_extension(path) && !path.file_stem().and_then(OsStr::to_str)
-        .is_some_and(|name| name.ends_with(".part") || name.ends_with(".tmp"))
+fn saved_recording_name(path: &Path) -> bool {
+    // Use the same reserved-name filter as the gallery, including ASCII
+    // case-insensitive .part/.tmp stems. None means all games and imports;
+    // this is a filename check, not a requirement for an indexed asset.
+    path.file_name()
+        .is_some_and(|name| local::media_manager::recording_in_scope(name, None).is_some())
 }
 fn scan_saved_recordings(root: &Path, spend: &mut impl FnMut()->io::Result<()>) -> io::Result<RecordingUsage> {
     let mut usage = RecordingUsage::default();
@@ -2774,7 +2777,7 @@ impl PublicationQuota {
         action:impl FnOnce()->Result<T,&'static str>)->Result<T,&'static str>{
         let identity=publication_root(root)?;
         if publication_root(&self.root)?!=identity || target.parent()!=Some(root)
-            || !is_supported_clip_extension(target) || staged==target{
+            || !saved_recording_name(target) || staged==target{
             return Err("Invalid recording publication destination");
         }
         let lock=publication_root_lock(identity.lock_key())?;
@@ -7299,11 +7302,21 @@ mod tests {
 
     #[test]
     fn w31_private_stage_names_are_not_saved_budget_and_unindexed_final_name_is() {
-        for name in [".capture.mkv",".trim-000.tmp","clip.part.mkv","clip.tmp.mp4","ring_100_001.ts"]{
-            assert!(!saved_recording_name(Path::new(name)));
+        for name in [
+            ".capture.mkv", ".trim-000.tmp", "clip.part.mkv", "clip.tmp.mp4",
+            "clip.TMP.mp4", "clip.PaRt.mkv", "clip.pArT.MP4", "clip.TmP.WEBM",
+            "ring_100_001.ts", "notes.txt",
+        ] {
+            assert!(local::media_manager::recording_in_scope(OsStr::new(name), None).is_none(), "{name}");
+            assert!(!saved_recording_name(Path::new(name)), "{name}");
         }
-        for name in ["aurora_clip_1.mp4","aurora_clip_1.mkv","aurora_replay_2.mp4","aurora_clip_1-trim.mp4"]{
-            assert!(saved_recording_name(Path::new(name)));
+        for name in [
+            "aurora_clip_1.mp4", "aurora_clip_1.mkv", "aurora_replay_2.mp4",
+            "aurora_clip_1-trim.mp4", "unindexed.MP4", "clip.PaRt.final.MkV",
+            "clip.TMP.backup.WebM", "part.mp4", "tmp.mkv",
+        ] {
+            assert!(local::media_manager::recording_in_scope(OsStr::new(name), None).is_some(), "{name}");
+            assert!(saved_recording_name(Path::new(name)), "{name}");
         }
         // In-memory simulation: the direct final link counts on its own
         // regardless of an unconfirmed index; the stage never adds twice.
@@ -7311,6 +7324,44 @@ mod tests {
         let staged=30;
         assert!(check_publication_budget(used,staged,100,100,100).is_ok());
         assert!(check_publication_budget(used+staged,1,100,100,100).is_err());
+    }
+
+    #[test]
+    fn w52_mixed_case_recording_stages_do_not_spend_saved_quota_or_get_removed() {
+        // Synthetic files only, with no manifest, decoder, user data or cleanup.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let stages = [
+            "clip.TMP.mp4", "clip.PaRt.mkv", "clip.part.MP4",
+            "clip.TmP.WEBM", ".private.MKV",
+        ];
+        for name in stages {
+            fs::write(root.join(name), [0x55; 120]).unwrap();
+        }
+        let finals = [
+            ("aurora_clip_42_100.MP4", 30),
+            ("unindexed.mkv", 40),
+            ("clip.PaRt.final.WebM", 20),
+        ];
+        for (name, bytes) in finals {
+            fs::write(root.join(name), vec![0x33; bytes]).unwrap();
+        }
+        // Both the display probe and replay/trim worker admission count all
+        // three finished names, including unindexed imports. No stage counts.
+        let expected = RecordingUsage { saved_count: 3, saved_bytes: 90, ring_bytes: 0 };
+        assert_eq!(recording_usage(root).unwrap(), expected);
+        let usage = saved_recording_usage(root).unwrap();
+        assert_eq!(usage, expected);
+        let quota = PublicationQuota::new(root.to_owned(), Arc::new(AtomicU64::new(100)), 100, 100);
+        assert!(quota.check(usage.saved_bytes, 1).is_ok(), "early worker admission");
+        assert!(quota.check(usage.saved_bytes, 10).is_ok(), "exact final allowance");
+        assert!(quota.check(usage.saved_bytes, 11).is_err(), "one byte over");
+        for name in stages {
+            assert_eq!(fs::read(root.join(name)).unwrap(), vec![0x55; 120], "{name}");
+        }
+        for (name, bytes) in finals {
+            assert_eq!(fs::read(root.join(name)).unwrap(), vec![0x33; bytes], "{name}");
+        }
     }
 
     #[cfg(target_os="linux")]

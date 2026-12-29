@@ -710,6 +710,82 @@ mod tests {
     }
 
     #[test]
+    fn w52_help_long_action_reveals_without_entering_native_footer_at_100_and_150() {
+        let screen = Rect::from_min_size(pos2(13.0, 19.0), vec2(1920.0, 1080.0));
+        // Synthetic extended copy stands in for a long localized label.
+        let title = "Review this synthetic report only after reading the full description and the "
+            .to_owned() + "steps to reproduce the issue. Then select the review action a second time.";
+
+        for percent in [100_u8, 150] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let (layout, s) = super::super::rail::compute_calibrated_qam_layout(
+                screen, 1.42, 1.0, percent, false, 1.0, true,
+            );
+            let view = layout.viewport;
+            let footer_top = layout.panel_rect.bottom();
+            assert!(view.is_positive() && view.bottom() <= footer_top);
+            assert!(footer_top < screen.bottom());
+
+            let span = Rangef::new(view.left() + 10.0 * s, view.right() - 10.0 * s);
+            let style = ActionStyle {
+                min_height: paint::row_height(40.0, s),
+                gap: 20.0 * s,
+                font: 16.0 * s,
+                pad_x: 10.0 * s,
+                pad_y: 5.0 * s,
+                radius: 2.0 * s,
+                emphasize_focus: false,
+            };
+            let theme = ui::Theme::daylight();
+            let id = Id::unique(("w52-long-help-action", percent));
+            let frame = |top: f32, press: bool| {
+                let mut action = (false, false);
+                let mut height = 0.0;
+                let mut focus = Focus::default();
+                focus.current = Some(id);
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    let mut body = ui.new_child(egui::UiBuilder::new().max_rect(view).id_salt("test-help-body"));
+                    body.set_clip_rect(view);
+                    focus.begin(&body, None, press);
+                    let mut rows = super::super::DrawerRows {
+                        ui: &body, theme: &theme, focus: &mut focus, clip: view, span,
+                        y: top, s, active: true, place: Place::Page, open_style: true,
+                    };
+                    action = draw_action(&mut rows, id, &title, true, style);
+                    height = rows.y - top - style.gap;
+                    rows.focus.end(&[id], id);
+                });
+                out.textures_delta.clear();
+                let mut label_painted = false;
+                for shape in &out.shapes {
+                    if let Shape::Text(text) = &shape.shape
+                        && text.galley.text() == title.as_str()
+                    {
+                        label_painted = true;
+                        assert!(!text.galley.elided);
+                        assert!(text.galley.rows.len() > 1, "long label actually wrapped");
+                        assert!(shape.clip_rect.bottom() <= footer_top);
+                    }
+                }
+                (action, height, label_painted)
+            };
+
+            let (idle, height, label_painted) = frame(view.top() + 2.0, false);
+            assert_eq!(idle, (false, true));
+            assert!(label_painted && height <= view.height());
+            let (clipped, clipped_height, _) = frame(view.bottom() - height * 0.5, true);
+            assert_eq!(clipped, (false, false), "old A cannot activate below the body edge");
+            assert!((height - clipped_height).abs() < 0.001);
+            let (revealed, _, label_painted) = frame(view.bottom() - height - 2.0, true);
+            assert_eq!(revealed, (true, true));
+            assert!(label_painted);
+        }
+    }
+
+    #[test]
     fn m4_help_chords_keep_active_support_and_arm_swap_collision_truthful() {
         let mut m = full();
         let actual = rows(&m);

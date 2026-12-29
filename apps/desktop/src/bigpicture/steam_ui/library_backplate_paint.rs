@@ -1343,12 +1343,23 @@ pub(crate) fn paint_recent_card_decorations(p: &Painter, card: Rect, unit: f32, 
 pub(crate) fn paint_live_card_decorations(
     p: &Painter, card: Rect, unit: f32, decor: RecentCardDecor<'_>, deck_status: Option<bool>,
 ) {
-    let card = if decor.focused {
+    paint_library_card_decorations(p, card, unit, decor, deck_status, false, false);
+}
+
+/// The Library's live demo receipt is optional, without changing the shared
+/// Recent/headless badge state or applying the focus transform twice.
+pub(super) fn paint_library_card_decorations(
+    p: &Painter, card: Rect, unit: f32, decor: RecentCardDecor<'_>,
+    deck_status: Option<bool>, demo: bool, already_raster: bool,
+) {
+    let card = if decor.focused && !already_raster {
         super::library_material_paint::focused_compositor_rect(card, p.pixels_per_point())
+    } else { card };
+    if demo {
+        paint_raster_card_decorations_inner(p, card, unit, decor, deck_status, true);
     } else {
-        card
-    };
-    paint_raster_card_decorations(p, card, unit, decor, deck_status);
+        paint_raster_card_decorations(p, card, unit, decor, deck_status);
+    }
 }
 
 /// For the ordinary capsule painter, the incoming rectangle is already the
@@ -1356,6 +1367,13 @@ pub(crate) fn paint_live_card_decorations(
 /// the compatibility/count badges and date relative to the cover.
 pub(super) fn paint_raster_card_decorations(
     p: &Painter, card: Rect, unit: f32, decor: RecentCardDecor<'_>, deck_status: Option<bool>,
+) {
+    paint_raster_card_decorations_inner(p, card, unit, decor, deck_status, false);
+}
+
+fn paint_raster_card_decorations_inner(
+    p: &Painter, card: Rect, unit: f32, decor: RecentCardDecor<'_>,
+    deck_status: Option<bool>, demo: bool,
 ) {
     if !card.is_finite() || !card.is_positive() || !unit.is_finite() || unit <= 0.0 { return; }
     if decor.focused && let Some(rim) = decor.rim {
@@ -1380,6 +1398,9 @@ pub(super) fn paint_raster_card_decorations(
     } else { None };
     let badge_clip = card.intersect(p.clip_rect());
     let badge_painter = p.with_clip_rect(badge_clip);
+    if demo && badge_clip.is_positive() {
+        paint_demo_ribbon(&badge_painter, card, unit);
+    }
     let badge_unit = bounded_badge_unit(card, unit,
         decor.focused && (layout.controller_full || layout.steam_os_compatible),
         layout.group_count.is_some_and(|n| n >= 2));
@@ -1448,6 +1469,55 @@ pub(super) fn paint_raster_card_decorations(
     if decor.reserve_date_strip || decor.date.is_some() {
         paint_recent_date_strip(p, card, decor.focused, unit, decor.date);
     }
+}
+
+// Official DemoBanner: 33% corner offset, -45 degree rotation, measured
+// 72.5 CSS text slot at a 172 CSS card and 15.2455 CSS regular white text.
+// On the public ordinary card the visible green/white are dimmed to these
+// measured pixel colors. The true card raster scales the whole corner and
+// clips it before any neighboring portrait, for both focus paths.
+const DEMO_RIBBON_COLOR: Color32 = Color32::from_rgb(125, 167, 74);
+const DEMO_RIBBON_INK: Color32 = Color32::from_rgb(229, 229, 229);
+
+fn paint_demo_ribbon(p: &Painter, card: Rect, unit: f32) {
+    let scale = (card.width() / 172.0).min(card.height() / 102.0);
+    if !scale.is_finite() || scale <= 0.0 { return; }
+    let inside = 56.0 * scale;
+    let outside = 102.0 * scale;
+    let clip = p.clip_rect().intersect(card);
+    let corner = Rect::from_min_size(card.min, vec2(outside, outside));
+    if !clip.intersects(corner) { return; }
+    let p = p.with_clip_rect(clip.intersect(corner));
+    p.add(egui::Shape::convex_polygon(vec![
+        card.min + vec2(inside, 0.0),
+        card.min + vec2(outside, 0.0),
+        card.min + vec2(0.0, outside),
+        card.min + vec2(0.0, inside),
+    ], DEMO_RIBBON_COLOR, Stroke::NONE));
+    // At subpixel sizes the corner itself may still contribute coverage;
+    // do not rasterize a degenerate zero-size galley for an unreadable slot.
+    if 72.5 * scale * p.pixels_per_point() < 1.0 { return; }
+    // Only the public Steam token; built-in translated fallback if the
+    // official localization snapshot is unavailable. Never derive from title.
+    let label = i18n::steam_loc_or("#Demo_Banner", i18n::t!("demo")).to_uppercase();
+    let text_scale = unit.min(scale);
+    let font = |size| w::font(size);
+    let mut galley = p.layout_no_wrap(label.clone(), font(15.2455 * text_scale), DEMO_RIBBON_INK);
+    let max_width = 72.5 * scale;
+    let max_height = (outside - inside) / std::f32::consts::SQRT_2 - 2.0 * scale;
+    let ratio = (max_width / galley.size().x.max(f32::MIN_POSITIVE))
+        .min(max_height / galley.size().y.max(f32::MIN_POSITIVE)).min(1.0);
+    if ratio < 1.0 {
+        galley = p.layout_no_wrap(label, font(15.2455 * text_scale * ratio), DEMO_RIBBON_INK);
+    }
+    let angle = -std::f32::consts::FRAC_PI_4;
+    let center = card.min + Vec2::splat((inside + outside) * 0.25);
+    let half = galley.size() * 0.5;
+    let (sin, cos) = angle.sin_cos();
+    let pos = center - vec2(cos * half.x - sin * half.y, sin * half.x + cos * half.y);
+    let mut text = egui::epaint::TextShape::new(pos, galley, DEMO_RIBBON_INK);
+    text.angle = angle;
+    p.add(egui::Shape::Text(text));
 }
 
 // Keep genuine status material on its own portrait, even in the compact
@@ -1998,6 +2068,69 @@ mod tests {
         for label in ["\u{517c}\u{5bb9} STEAMOS", "\u{6240}\u{6709}\u{6e38}\u{620f}", "\u{5df2}\u{5b89}\u{88c5}",
             "\u{6536}\u{85cf}", "\u{5408}\u{96c6}", "\u{975e} STEAM", "\u{539f}\u{58f0}\u{97f3}\u{8f68}"] {
             assert!(texts.iter().any(|(text,_)|text==label), "missing full label {label}");
+        }
+    }
+
+    #[test]
+    fn w52_library_demo_ribbon_actual_shared_painter_clips_rotated_text_in_both_focus_paths() {
+        let expected_label = i18n::steam_loc_or("#Demo_Banner", i18n::t!("demo")).to_uppercase();
+        for unit in [1.0_f32, 1.25, 1.42, 1.5] {
+            for width in [172.0_f32, 68.0, 48.0] {
+                for (focused, raster) in [(false, false), (true, false), (true, true)] {
+                    let ctx = egui::Context::default();
+                    // Shared headless crate has no desktop/ui dependency.
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+                    let card = Rect::from_min_size(pos2(40.0, 35.0),
+                        vec2(width * unit, width * 1.5 * unit));
+                    let actual = if focused && !raster {
+                        super::super::library_material_paint::focused_compositor_rect(card, unit)
+                    } else { card };
+                    let scaled = (actual.width() / 172.0).min(actual.height() / 102.0);
+                    let clip = Rect::from_min_max(actual.min + vec2(3.0, 5.0), screen.max);
+                    let corner = Rect::from_min_size(actual.min, Vec2::splat(102.0 * scaled));
+                    for demo in [false, true] {
+                        let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(unit);
+                        let mut out = ctx.run_ui(input, |ui| {
+                            let p = ui.painter().with_clip_rect(clip);
+                            paint_library_card_decorations(&p, card, unit, RecentCardDecor {
+                                focused, rim: None, badges: RecentBadgeState::default(),
+                                date: None, reserve_date_strip: false,
+                            }, None, demo, raster);
+                        });
+                        out.textures_delta.clear();
+                        let ribbons: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                            egui::Shape::Path(path) if path.fill == DEMO_RIBBON_COLOR =>
+                                Some((s.clip_rect, path)),
+                            _ => None,
+                        }).collect();
+                        let texts: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                            egui::Shape::Text(text) if text.galley.text() == expected_label =>
+                                Some((s.clip_rect, text)),
+                            _ => None,
+                        }).collect();
+                        assert_eq!(ribbons.len(), usize::from(demo));
+                        assert_eq!(texts.len(), usize::from(demo));
+                        if demo {
+                            let (paint_clip, path) = ribbons[0];
+                            assert_eq!(path.points.len(), 4);
+                            assert!(path.points.iter().all(|point| actual.expand(0.01).contains(*point)));
+                            assert!(path.points.iter().all(|point| {
+                                let relative = *point - actual.min;
+                                let diagonal = relative.x + relative.y;
+                                (diagonal - 56.0 * scaled).abs() < 0.02
+                                    || (diagonal - 102.0 * scaled).abs() < 0.02
+                            }));
+                            assert_eq!(paint_clip, clip.intersect(actual).intersect(corner));
+                            let (text_clip, text) = texts[0];
+                            assert_eq!(text_clip, paint_clip);
+                            assert!((text.angle + std::f32::consts::FRAC_PI_4).abs() < 0.0001);
+                            assert!(actual.expand(0.1).contains_rect(text.visual_bounding_rect()));
+                            assert_eq!(text.fallback_color, DEMO_RIBBON_INK);
+                        }
+                    }
+                }
+            }
         }
     }
 

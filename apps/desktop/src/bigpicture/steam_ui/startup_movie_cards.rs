@@ -108,6 +108,16 @@ impl Geometry {
     }
 }
 
+const CARD_TITLE_ROWS: usize = 2;
+const CARD_NOTE_ROWS: usize = 2;
+
+fn card_text_job(text: &str, font: FontId, width: f32, rows: usize) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, Color32::PLACEHOLDER, width);
+    job.wrap.max_rows = rows;
+    job.wrap.overflow_character = Some('…');
+    job
+}
+
 pub(super) struct Layout {
     geo: Geometry,
     title: std::sync::Arc<egui::Galley>,
@@ -119,9 +129,29 @@ impl Layout {
     pub(super) fn new(p: &Painter, width: f32, u: f32, label: &str, note: String,
         title_font: FontId, note_font: FontId) -> Self {
         let geo = Geometry::new(width, u);
-        let title = p.layout(label.to_owned(), title_font, Color32::PLACEHOLDER, geo.text_width);
-        let note = p.layout(note, note_font, Color32::PLACEHOLDER, geo.text_width);
-        let text_height = title.size().y + 4.0*geo.scale + note.size().y;
+        // The native Settings body accepts a confirm only when this whole
+        // semantic row is visible. An unbounded catalog name can make an
+        // otherwise reachable card taller than the viewport. Bound the
+        // painted text, not the row's full accessibility label or identity.
+        let make_title = |rows| p.layout_job(card_text_job(label, title_font.clone(), geo.text_width, rows));
+        let make_note = |rows| p.layout_job(card_text_job(&note, note_font.clone(), geo.text_width, rows));
+        let content_height = |title: &egui::Galley, note: &egui::Galley| {
+            title.size().y + 4.0 * geo.scale + note.size().y
+        };
+        let mut title = make_title(CARD_TITLE_ROWS);
+        let mut note = make_note(CARD_NOTE_ROWS);
+        let clip_height = p.clip_rect().height();
+        if clip_height.is_finite() && clip_height > 0.0
+            && geo.height(content_height(&title, &note)) > clip_height
+        {
+            if title.rows.len() > 1 {
+                title = make_title(1);
+            }
+            if note.rows.len() > 1 && geo.height(content_height(&title, &note)) > clip_height {
+                note = make_note(1);
+            }
+        }
+        let text_height = content_height(&title, &note);
         Self { geo, title, note, text_height, height: geo.height(text_height) }
     }
 
@@ -205,6 +235,27 @@ mod tests {
         let mut bad=item;
         bad.image="https://fixture.invalid/items/42/poster.png".into();
         assert!(MovieCard::Owned(7).art(Some(&[bad])).is_none());
+    }
+
+    #[test]
+    fn w52_movie_card_wrap_caps_only_the_painted_text() {
+        let title = "中英 mixed 🎞 synthetic name ".repeat(40);
+        let note = "Synthetic availability note with a long translation ".repeat(24);
+        for u in [1.0, 1.15, 1.30, 1.42, 1.50] {
+            for width in [132.0, 280.0, 560.0, 1007.0] {
+                let geo = Geometry::new(width, u);
+                for (input, size, rows) in [
+                    (&title, 16.0, CARD_TITLE_ROWS), (&note, 12.0, CARD_NOTE_ROWS),
+                    (&title, 16.0, 1), (&note, 12.0, 1),
+                ] {
+                    let job = card_text_job(input, FontId::proportional(size * u), geo.text_width, rows);
+                    assert_eq!(job.text.as_str(), input.as_str());
+                    assert_eq!(job.wrap.max_width, geo.text_width);
+                    assert_eq!(job.wrap.max_rows, rows);
+                    assert_eq!(job.wrap.overflow_character, Some('…'));
+                }
+            }
+        }
     }
 
     #[test]
