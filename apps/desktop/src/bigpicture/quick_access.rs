@@ -13404,6 +13404,25 @@ impl QamRecordingButtonKey {
 }
 
 #[test]
+fn w52_manual_clip_key_qam_confirmation_action_cannot_rebind_old_visit(){
+    use super::RecordingUiAction::{Confirm,ConfirmManualKey};
+    let mut key=QamRecordingButtonKey{
+        session:((1,2,3),4),target:Some(RecordingScope{account:1,app_id:2,session:3,output:"synthetic".into()}),
+        action:Confirm,toggle:None,replay_ms:None,review_flags:(true,false,false),drawer:5,visit:6,page:7,
+        viewport:egui::ViewportId::ROOT,rect:[1,2,3,4],
+    };
+    let mut gate=QamPresentedGate::default();
+    assert!(!gate.observe(Some(key.clone()),1));assert!(gate.presented(1,true,true));
+    assert!(gate.observe(Some(key.clone()),2));
+    key.action=ConfirmManualKey;
+    assert!(!gate.observe(Some(key.clone()),2));assert!(!gate.presented(2,true,false));
+    assert!(!gate.observe(Some(key.clone()),3));assert!(gate.presented(3,true,true));
+    assert!(gate.observe(Some(key.clone()),4));
+    key.visit+=1;
+    assert!(!gate.observe(Some(key),4)); // no prior visit's A/touch confirmation
+}
+
+#[test]
 fn w36_qam_recording_action_cannot_rebind_same_toggle_row() {
     use super::RecordingUiAction::{Review, Revoke};
     let mut key = QamRecordingButtonKey {
@@ -13982,6 +14001,8 @@ struct SteamQamRecording {
     toggle: QamPresentedGate<QamRecordingButtonKey>,
     cancel: QamPresentedGate<QamRecordingButtonKey>,
     confirm: QamPresentedGate<QamRecordingButtonKey>,
+    confirm_manual_key: QamPresentedGate<QamRecordingButtonKey>,
+    manual_key_origin: Option<(u64,u64,u64,egui::ViewportId)>,
     replay: QamCoveredReplayGesture,
     replay_nav: ReplayNavGesture,
     save_cancel: QamSaveCancelGesture,
@@ -14008,10 +14029,11 @@ fn register_qam_recording_reveal(rows: &mut DrawerRows<'_>, key: &'static str,
 impl SteamQamRecording {
     fn cancel_review(&mut self, app: &mut crate::app::SteamApp) {
         self.review = None;
+        self.manual_key_origin=None;
         self.manual.clear_input();
         self.toggle = QamPresentedGate::default();
         self.cancel = QamPresentedGate::default();
-        self.confirm = QamPresentedGate::default();
+        self.confirm = QamPresentedGate::default(); self.confirm_manual_key=QamPresentedGate::default();
         self.replay.retire_presentation();
         self.replay_nav = ReplayNavGesture::default();
         self.save_cancel = QamSaveCancelGesture::default();
@@ -14098,6 +14120,8 @@ impl SteamQamRecording {
         let ready_to_confirm = self.review.as_ref().is_some_and(|review| {
             target.as_ref().is_some_and(|scope| review.current(scope, page_epoch, frame, now))
         });
+        let manual_key_origin=(drawer,visit,page_epoch,ctx.viewport_id());
+        let current_key_review=self.manual_key_origin==Some(manual_key_origin);
         let button_key = |action| session.map(|session| QamRecordingButtonKey {
             session, target: target.clone(), action, toggle: None, replay_ms: None,
             review_flags: (control.reviewing, control.awaiting_return, control.review_elsewhere),
@@ -14222,7 +14246,11 @@ impl SteamQamRecording {
             }
         } else { self.replay_nav = ReplayNavGesture::default(); }
         if control.reviewing || control.awaiting_return || control.review_elsewhere {
-            if control.awaiting_return { rows.note(t!("Return to the game to start recording")); }
+            if control.awaiting_return {
+                rows.note(if f.app.recording_ui.awaiting_manual_key(){
+                    t!("Return to the game and press Guide + View within 20 seconds to start. Once recording is active, press again to stop and save.")
+                }else{t!("Return to the game to start recording")});
+            }
             if control.reviewing {
                 rows.note(t!("Record only this game, without audio"));
                 if let Some(name) = control.app_id.and_then(|id| f.app.state.app_name(id)) { rows.note(name); }
@@ -14235,13 +14263,22 @@ impl SteamQamRecording {
                     && readback.is_some_and(|ready| ready.is_ok())
                     && matches!(&control.state, Some(RecordingState::Idle)) && !cancelled,
                 &mut self.confirm, button_key(RecordingUiAction::Confirm));
-            if !control.reviewing { self.confirm = QamPresentedGate::default(); }
+            let confirmed_manual_key=if control.reviewing && control.mode==RecordingMode::Manual{
+                draw(rows,"recording-confirm-manual-key",icons::CHECK,
+                    t!("Allow this video segment with Guide + View"),
+                    t!("Return within 20 seconds. Press to start; once recording is active, press again to stop and save."),
+                    eligible && ready_to_confirm && current_key_review && readback.is_some_and(|ready|ready.is_ok())
+                        && matches!(&control.state,Some(RecordingState::Idle)) && !cancelled && !confirmed,
+                    &mut self.confirm_manual_key,button_key(RecordingUiAction::ConfirmManualKey))
+            }else{self.confirm_manual_key=QamPresentedGate::default();false};
+            if !control.reviewing { self.confirm = QamPresentedGate::default(); self.confirm_manual_key=QamPresentedGate::default(); }
             if cancelled { intent = Some(RecordingUiAction::Cancel); }
             else if confirmed { intent = Some(RecordingUiAction::Confirm); }
+            else if confirmed_manual_key { intent=Some(RecordingUiAction::ConfirmManualKey); }
         } else if let Some(manual) = manual_current.as_ref() {
             self.toggle = QamPresentedGate::default();
             self.cancel = QamPresentedGate::default();
-            self.confirm = QamPresentedGate::default();
+            self.confirm = QamPresentedGate::default(); self.confirm_manual_key=QamPresentedGate::default();
             draw_qam_recording_note(rows,manual_text(ManualText::Stopped));
             if let Some(name) = f.app.state.app_name(manual.scope.app_id) { rows.note(name); }
             if let Some(reason) = self.manual.error { draw_qam_recording_note(rows,i18n::tr(reason)); }
@@ -14279,7 +14316,7 @@ impl SteamQamRecording {
                 format!("{} · {}:{:02}", t!("Recording active"), control.elapsed / 60, control.elapsed % 60)
             } else { String::new() };
             self.cancel = QamPresentedGate::default();
-            self.confirm = QamPresentedGate::default();
+            self.confirm = QamPresentedGate::default(); self.confirm_manual_key=QamPresentedGate::default();
             let action = if control.can_revoke { RecordingUiAction::Revoke } else { RecordingUiAction::Review };
             let intent_key = button_key(action).map(|mut key| {
                 key.toggle = Some(toggle);
@@ -14423,6 +14460,16 @@ impl SteamQamRecording {
                     && f.app.recording_ui.target(current.map(|(launch, _)| launch)) == Some(scope)
             });
             let result = match (intent, explicit_manual_stop.as_ref()) {
+                (RecordingUiAction::ConfirmManualKey,_) => {
+                    // Revalidate the currently settled QAM review/visit; no
+                    // generic confirmation or audio permission on failure.
+                    if eligible && current_key_review && page_epoch==bp.page_focus_epoch && qam_recording_session(f.app)==session
+                        && target.as_ref().is_some_and(|scope|f.app.recording_ui.target(launch)==Some(scope))
+                        && self.review.as_ref().is_some_and(|review|target.as_ref().is_some_and(|scope|
+                            review.current(scope,page_epoch,frame,now))){
+                        super::request_qam_manual_key(f.app,bp,&ctx)
+                    }else{Err("Recording scope changed or expired")}
+                }
                 (RecordingUiAction::Revoke, Some((scope, login))) =>
                     super::request_qam_stop_and_save(f.app, scope, *login),
                 // The real native draw temporarily owns BigPicture outside
@@ -14436,6 +14483,7 @@ impl SteamQamRecording {
                     self.review = if intent == RecordingUiAction::Review {
                         target.map(|scope| SteamQamRecordingReview { scope, page_epoch, frame, deadline: now + 10.0 })
                     } else { None };
+                    self.manual_key_origin=if self.review.is_some(){Some(manual_key_origin)}else{None};
                     self.notice = None;
                     if matches!(intent, RecordingUiAction::SaveCoveredReplay(_)) {
                         // Admission is not a successful publication. Only the

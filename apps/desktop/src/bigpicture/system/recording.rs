@@ -48,7 +48,7 @@ pub(crate) struct RecordingScope {
     pub output: String,
 }
 impl RecordingScope {
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         self.account != 0 && self.app_id != 0 && self.session != 0 && !self.output.is_empty()
             && self.output.len() <= 128 && self.output.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'-'|b'_'|b'.'))
     }
@@ -3507,6 +3507,22 @@ impl ScopedRingIssue {
     }
 }
 
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+fn manual_key_attempt_identity(scope:&RecordingScope,attempt:u64,current:u64,
+    captured:Option<&RecordingScope>,running:Option<&RecordingScope>,authorized_video_only:bool)->bool{
+    attempt!=0 && current==attempt && captured==Some(scope) && running==Some(scope) && authorized_video_only
+}
+#[test]
+fn w52_manual_clip_key_capture_identity_rejects_same_second_new_attempt_or_audio(){
+    let scope=RecordingScope{account:1,app_id:2,session:3,output:"synthetic".into()};
+    let other=RecordingScope{output:"replacement".into(),..scope.clone()};
+    assert!(manual_key_attempt_identity(&scope,4,4,Some(&scope),Some(&scope),true));
+    assert!(!manual_key_attempt_identity(&scope,4,5,Some(&scope),Some(&scope),true));
+    assert!(!manual_key_attempt_identity(&scope,0,0,Some(&scope),Some(&scope),true));
+    assert!(!manual_key_attempt_identity(&scope,4,4,Some(&scope),Some(&other),true));
+    assert!(!manual_key_attempt_identity(&scope,4,4,Some(&scope),None,true));
+    assert!(!manual_key_attempt_identity(&scope,4,4,Some(&scope),Some(&scope),false));
+}
 /// Steam Game Recording manager owning config persistence, capture lifecycle,
 /// segmented background ring-buffer capture, non-blocking save workers, local
 /// disk quota enforcement, and local clip trimming.
@@ -3532,6 +3548,9 @@ pub(crate) struct RecordingManager {
     ring_issue: Option<ScopedRingIssue>,
     pending_manual_start: Option<PendingManualStart>,
     pending_manual_close: Option<PendingManualClose>,
+    // Monotonic process-local attempt identity. Wall-clock seconds, game ID
+    // and output alone cannot distinguish two Manual segments.
+    manual_attempt_serial:u64,
     usage_probe: Arc<Mutex<UsageProbe>>,
     #[cfg(target_os = "linux")]
     pending_ring: Option<PendingRing>,
@@ -3568,6 +3587,39 @@ impl RecordingManager {
     /// Passive surfaces must not initialize/probe the backend on paint.
     pub(crate) fn try_global() -> Option<&'static Mutex<Self>> {
         GLOBAL_MANAGER.get()
+    }
+
+    /// A passive Off summary may collapse duplicate information only when
+    /// the manager can prove that no capture or publication is in flight.
+    /// A missing scoped projection or an idle-looking pending ring is not
+    /// this proof. Never initialize, probe, retire or wait here.
+    pub(crate) fn confirmed_off_quiet(&self) -> bool {
+        if self.config.mode != RecordingMode::Off || !matches!(self.state,RecordingState::Idle)
+            || self.background_armed || self.observed.is_some() || self.consent.is_some()
+            || self.capture_scope.is_some() || self.active_output.is_some() || self.active_staging.is_some()
+            || self.capture_dir.is_some() || self.readback_scope.is_some() || self.start_failure.is_some()
+            || self.ring_issue.is_some() || self.pending_manual_start.is_some() || self.pending_manual_close.is_some()
+        { return false; }
+        #[cfg(target_os="linux")]
+        if self.pending_ring.is_some() || self.ring.is_some() || self.sealed_manual.is_some()
+            || self.cover_offer.is_some() || self.covered.is_some()
+            || self.ring_stopping.as_ref().is_some_and(|done|!done.load(Ordering::Acquire))
+            || !self.child.try_lock().is_ok_and(|child|child.is_none())
+        { return false; }
+        // As for the existing state readout, unmeasured/unavailable support
+        // remains an exceptional state rather than a confirmed idle claim.
+        let backend_known = self.backend_override.as_ref().map(|caps|caps.recorder.is_some())
+            .or_else(|| project_fresh_backend_cache(BACKEND_PROBE.get()?.as_ref(),|value|
+                value.as_ref().is_ok_and(|found|found.caps.recorder.is_some())));
+        if backend_known != Some(true) { return false; }
+        self.async_save.try_lock().is_ok_and(|save|{
+            if save.in_flight != 0 || !save.cancel_exits.is_empty() || !save.pending_delivery.is_empty()
+                || !save.scoped_pending.is_empty() || !save.save_permits.is_empty() || save.last_error.is_some()
+            { return false; }
+            #[cfg(any(target_os="linux",test))]
+            if !save.replay_reads.is_empty() { return false; }
+            true
+        })
     }
 
     /// Eligibility to open a review, not permission to start a capture.
@@ -3629,6 +3681,7 @@ impl RecordingManager {
             ring_issue: None,
             pending_manual_start: None,
             pending_manual_close: None,
+            manual_attempt_serial:0,
             usage_probe: Arc::new(Mutex::new(UsageProbe::default())),
             #[cfg(target_os = "linux")]
             pending_ring: None,
@@ -3689,6 +3742,7 @@ impl RecordingManager {
             ring_issue: None,
             pending_manual_start: None,
             pending_manual_close: None,
+            manual_attempt_serial:0,
             usage_probe: Arc::new(Mutex::new(UsageProbe::default())),
             #[cfg(target_os = "linux")]
             pending_ring: None,
@@ -4850,6 +4904,7 @@ impl RecordingManager {
         if result.is_err(){self.revoke_capture();}result
     }
     fn start_manual_inner(&mut self, app_id:Option<u32>,now_unix_secs:u64,grant:CaptureGrant)->Result<(),&'static str> {
+        self.manual_attempt_serial=self.manual_attempt_serial.saturating_add(1);
         // Even a second same-output start in the same wall-clock second
         // cannot inherit a previous attempt's presentation witness.
         self.clear_manual_transition_notices();
@@ -4937,6 +4992,50 @@ impl RecordingManager {
             self.state = RecordingState::Unavailable { reason };
             Err(reason)
         }
+    }
+
+    /// Passive same-segment proof for the explicitly armed native key. The
+    /// existing readiness + scoped grant still own actual capture authority.
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    fn manual_key_no_pending(&self)->bool{
+        self.sealed_manual.is_none() && self.cover_offer.is_none()
+            && self.pending_manual_close.is_none()
+            && self.async_save.try_lock().is_ok_and(|s|s.in_flight==0 && s.scoped_pending.is_empty() && s.cancel_exits.is_empty())
+    }
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    pub(crate) fn manual_key_start_ready(&self,scope:&RecordingScope)->bool{
+        self.manual_attempt_serial<u64::MAX && self.running_scope().as_ref()==Some(scope)
+            && self.manual_key_no_pending() && self.recording_review_ready()
+            && self.scope_capability_readback(scope).is_some_and(|r|matches!(r.phase,RecordingReadbackPhase::Idle))
+    }
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    pub(crate) fn start_manual_key(&mut self,scope:&RecordingScope,started_unix_secs:u64)->Result<u64,&'static str>{
+        if !self.manual_key_start_ready(scope){return Err("Recording state changed");}
+        // This is deliberately the video-only scoped start. No audio intent or
+        // global mode write is available through this entry.
+        self.start_manual_scoped_in_mode(scope,started_unix_secs,RecordingMode::Manual)?;
+        Ok(self.manual_attempt_serial)
+    }
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    pub(crate) fn manual_key_attempt_current(&self,scope:&RecordingScope,attempt:u64)->bool{
+        manual_key_attempt_identity(scope,attempt,self.manual_attempt_serial,self.capture_scope.as_ref(),
+            self.running_scope().as_ref(),self.consent.as_ref().is_some_and(|g|
+                &g.scope==scope && g.mode==Some(RecordingMode::Manual)
+                && g.audio.is_none() && g.audio_intent.is_none() && g.valid()))
+    }
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    pub(crate) fn manual_key_first_frame(&self,scope:&RecordingScope,attempt:u64)->bool{
+        self.manual_key_attempt_current(scope,attempt) && self.manual_key_no_pending()
+            && self.active_scope().as_ref()==Some(scope)
+            && self.scope_capability_readback(scope).is_some_and(|r|
+                r.sealed_replay_ms.is_none() && matches!(r.phase,RecordingReadbackPhase::Healthy{..}))
+    }
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    pub(crate) fn stop_manual_key(&mut self,scope:&RecordingScope,attempt:u64,epoch:u64)
+        ->Result<Option<RecordingSaveAdmission>,&'static str>{
+        // No generic Revoke/clear_sealed_replay fallback on a stale ticket.
+        if epoch==0 || !self.manual_key_first_frame(scope,attempt){return Err("Recording scope changed or expired");}
+        self.stop_and_save_scoped_with_close_notice(scope,epoch)
     }
 
     /// ROOT attaches this only after consuming an explicit same-game Manual
@@ -11479,6 +11578,51 @@ mod w33_qam_readback_tests {
         let mut manager = RecordingManager::in_memory_for_test(config, caps);
         manager.observed = Some((scope.clone(), Instant::now()));
         (manager, scope)
+    }
+
+    #[test]
+    fn w52_confirmed_off_quiet_rejects_unknown_activity_pending_and_busy_lock() {
+        let (mut manager,scope)=fixture();
+        assert!(!manager.confirmed_off_quiet());
+        manager.config.mode=RecordingMode::Off;
+        manager.observed=None;
+        assert!(manager.confirmed_off_quiet());
+        for state in [RecordingState::Saving,RecordingState::Recording{started_unix_secs:1,app_id:Some(scope.app_id)},
+            RecordingState::Unavailable{reason:"synthetic unknown"}] {
+            manager.state=state;
+            assert!(!manager.confirmed_off_quiet());
+        }
+        manager.state=RecordingState::Idle;
+        manager.capture_scope=Some(scope.clone());
+        assert!(!manager.confirmed_off_quiet());
+        manager.capture_scope=None;
+        manager.background_armed=true;
+        assert!(!manager.confirmed_off_quiet());
+        manager.background_armed=false;
+        manager.start_failure=Some((scope.clone(),"synthetic failure"));
+        assert!(!manager.confirmed_off_quiet());
+        manager.start_failure=None;
+        manager.async_save.lock().unwrap().in_flight=1;
+        assert!(!manager.confirmed_off_quiet());
+        manager.async_save.lock().unwrap().in_flight=0;
+        manager.async_save.lock().unwrap().last_error=Some("synthetic failure");
+        assert!(!manager.confirmed_off_quiet());
+        manager.async_save.lock().unwrap().last_error=None;
+        {
+            let _busy=manager.async_save.lock().unwrap();
+            assert!(!manager.confirmed_off_quiet(),"busy must not be mistaken for idle");
+        }
+        #[cfg(target_os="linux")]
+        {
+            let retired=Arc::new(AtomicBool::new(false));
+            manager.ring_stopping=Some(retired.clone());
+            assert!(!manager.confirmed_off_quiet());
+            retired.store(true,Ordering::Release);
+            assert!(manager.confirmed_off_quiet());
+            let _busy=manager.child.lock().unwrap();
+            assert!(!manager.confirmed_off_quiet());
+        }
+        assert!(manager.confirmed_off_quiet());
     }
 
     #[cfg(target_os = "linux")]
