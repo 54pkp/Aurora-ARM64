@@ -588,17 +588,59 @@ impl RunningNotesEditor {
     fn save(&mut self, state: &client::State) -> bool {
         if !self.matches(state) || !self.dirty() { return false; }
         let Some(original) = &self.doc else { return false };
+        if (original.steam_id, original.app_id) != (self.owner, self.app_id) {
+            return false;
+        }
         let Ok(store) = local::notes::NotesStore::default_store() else { return false };
-        if store.load(self.owner, self.app_id).ok().as_ref() != Some(original) { return false; }
-        let result = match self.note_id {
-            Some(id) => store.update_note(self.owner, self.app_id, id, Some(self.title.clone()), Some(self.body.clone())),
-            None => store.create_note(self.owner, self.app_id, self.title.clone(), self.body.clone()),
+        // Commit against the reviewed document, not a separate fresh load
+        // that could accept changes the user has never seen.
+        let mut staged = original.clone();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let written = match self.note_id {
+            Some(id) => {
+                let Some(entry) = staged.notes.iter_mut().find(|n| n.id == id) else { return false };
+                entry.title = self.title.clone();
+                entry.body = self.body.clone();
+                entry.updated_at = now;
+                entry.clone()
+            }
+            None => {
+                if staged.len() >= local::notes::MAX_NOTES_PER_GAME {
+                    return false;
+                }
+                let id = staged.next_id;
+                if id == 0 || staged.get(id).is_some() {
+                    return false;
+                }
+                let entry = local::notes::NoteEntry {
+                    id,
+                    title: self.title.clone(),
+                    body: self.body.clone(),
+                    pinned: false,
+                    created_at: now,
+                    updated_at: now,
+                };
+                staged.next_id = id.saturating_add(1);
+                staged.notes.push(entry.clone());
+                staged.normalize_order();
+                entry
+            }
         };
-        let Ok(written) = result else { return false };
-        // Read back the intended entry before reporting a save. If a read fails,
-        // never allow a second blind create against the pre-write snapshot.
-        self.doc = store.load(self.owner, self.app_id).ok();
-        if self.doc.as_ref().and_then(|d| d.get(written.id)) != Some(&written) { return false; }
+        if store.save(&staged).is_err() {
+            return false;
+        }
+        // Only an exact readback of the intended entry acknowledges the save.
+        // A missing/mismatched readback retires the editable source rather than
+        // rebasing an old draft onto a newer unseen entry or creating again.
+        let readback = store.load(self.owner, self.app_id).ok();
+        if readback.as_ref().and_then(|d| d.get(written.id)) != Some(&written) {
+            self.doc = None;
+            return false;
+        }
+        self.doc = readback;
         self.select(Some(written.id));
         true
     }
