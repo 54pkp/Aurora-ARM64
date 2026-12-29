@@ -1315,6 +1315,30 @@ impl SearchCardActivation {
         false
     }
 
+    /// A pointer release is not a focus change until the same painted
+    /// identity, contact and settled geometry have authorized it. Focus::item
+    /// otherwise assigns focus before this local receipt can reject the click.
+    fn focus_hit(
+        &mut self, bp: &mut BigPicture, ui: &Ui, anchor: impl Into<SearchActionAnchor>, rect: Rect,
+        register: impl FnOnce(&mut BigPicture) -> crate::bigpicture::focus::Hit,
+    ) -> (crate::bigpicture::focus::Hit, bool) {
+        let anchor = anchor.into();
+        let prior = (bp.focus.current, bp.focus.by_pointer);
+        let mut hit = register(bp);
+        let accepted = self.accept(bp, ui, anchor, rect, &hit);
+        if !accepted && hit.response.as_ref().is_some_and(egui::Response::clicked) {
+            (bp.focus.current, bp.focus.by_pointer) = prior;
+            hit.focused = prior.0 == Some(anchor.id());
+            hit.activated = false;
+            if !hit.focused {
+                // Focus::item may have set its ring target to the stale hit.
+                bp.focus.hide_ring();
+            }
+            ui.ctx().request_repaint();
+        }
+        (hit, accepted)
+    }
+
     /// The independent Y shortcut still belongs to the same focused,
     /// fully settled card as A, not a partially painted or relocated row.
     fn focused_shortcut_ready(&self, anchor: FocusAnchor, rect: Rect, hit: &crate::bigpicture::focus::Hit) -> bool {
@@ -1572,6 +1596,61 @@ mod card_activation_tests {
                     repeated_confirm: false, pad_release: None, sampled_at: now,
                 };
                 assert_eq!(gate.accept(&mut bp, ui, anchor, rect, &hit), expected, "frame {frame}");
+                previous = Some(gate.current);
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_relocated_result_rejects_stale_click_without_stealing_focus() {
+        use egui::{Event, Modifiers, PointerButton};
+        let anchor = FocusAnchor::Row(visit().key(Source::Store, 42));
+        let id = focus_id(anchor);
+        let prior_focus = tab_focus_id(SearchTab::All);
+        let mut bp = BigPicture::default();
+        let ctx = egui::Context::default();
+        let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 200.0));
+        let rect = Rect::from_min_size(pos2(46.0, 40.0), vec2(100.0, 60.0));
+        let shifted = rect.translate(vec2(10.0, 0.0));
+        let now = std::time::Instant::now();
+        let ptr = rect.center();
+        let button = |pressed| Event::PointerButton {
+            pos: ptr, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let mut previous: Option<SearchCardPaint> = None;
+        // A result keeps its identity, but its rectangle moves between down
+        // and release. The pointer is within both rectangles, so egui still
+        // delivers a click to this ID. A new, stable click should work.
+        for (tick, (current_rect, events, clicks, opens)) in [
+            (rect, vec![Event::PointerMoved(ptr)], false, false),
+            (rect, vec![button(true)], false, false),
+            (shifted, vec![button(false)], true, false),
+            (shifted, vec![button(true)], false, false),
+            (shifted, vec![button(false)], true, true),
+        ].into_iter().enumerate() {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events, ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, false);
+                bp.focus.current = Some(prior_focus);
+                bp.focus.by_pointer = false;
+                let current = SearchCardPaint {
+                    frame: tick as u64, visit: 1, tab: SearchTab::All,
+                    clip, pad_tap: None, cards: Vec::new(),
+                };
+                let mut gate = SearchCardActivation {
+                    previous: previous.take().filter(|old| old.continuous_with(&current)),
+                    current, active: true, settled: true, controller_owner: Some(prior_focus),
+                    repeated_confirm: false, pad_release: None, sampled_at: now,
+                };
+                let (hit, accepted) = gate.focus_hit(&mut bp, ui, anchor, current_rect, |bp| {
+                    bp.focus.item(ui, id, current_rect, clip, Place::Page)
+                });
+                assert_eq!(hit.response.as_ref().is_some_and(egui::Response::clicked), clicks, "tick {tick}");
+                assert_eq!(accepted, opens, "tick {tick}");
+                if clicks {
+                    assert_eq!(bp.focus.current, Some(if opens { id } else { prior_focus }), "tick {tick}");
+                    assert_eq!(hit.focused, opens, "tick {tick}");
+                    assert_eq!(hit.activated, opens, "tick {tick}");
+                }
                 previous = Some(gate.current);
             }).textures_delta.clear();
         }
@@ -1881,17 +1960,15 @@ impl Entry {
         // (even a disabled egui widget still reaches Focus::item).
         for (i, tab) in tabs.iter().copied().enumerate() {
             let pill_rect = pill_rects[i];
-            let previous_focus = (bp.focus.current, bp.focus.by_pointer);
-            let hit = shelf_hit(browse && pill_rect.is_finite() && pill_rect.is_positive(), || {
-                bp.focus.item(ui, tab_focus_id(tab), pill_rect, pill_clip, Place::Page)
-            });
-            let accepted = pill_activation.accept(bp, ui, SearchActionAnchor::Pill(tab, generation), pill_rect, &hit);
+            let (hit, accepted) = pill_activation.focus_hit(
+                bp, ui, SearchActionAnchor::Pill(tab, generation), pill_rect, |bp| {
+                    shelf_hit(browse && pill_rect.is_finite() && pill_rect.is_positive(), || {
+                        bp.focus.item(ui, tab_focus_id(tab), pill_rect, pill_clip, Place::Page)
+                    })
+                },
+            );
             if accepted {
                 picked_pill = Some(tab);
-            } else if hit.response.as_ref().is_some_and(egui::Response::clicked) {
-                // Focus::item gives a pointer release focus before its caller
-                // can check the current paint. An old release is not focus.
-                (bp.focus.current, bp.focus.by_pointer) = previous_focus;
             }
             let focused = hit.focused && bp.focus.current == Some(tab_focus_id(tab));
             if focused {
@@ -2180,8 +2257,10 @@ impl Entry {
                         UnifiedCard::Library { id, title, source } => {
                             let identity = self.visit.key(source, id);
                             let anchor = FocusAnchor::Row(identity);
-                            let hit = shelf_hit(browse, || {
-                                bp.focus.item(ui, focus_id(anchor), card.container, clip, Place::Page)
+                            let (hit, accepted) = card_activation.focus_hit(bp, ui, anchor, card.container, |bp| {
+                                shelf_hit(browse, || {
+                                    bp.focus.item(ui, focus_id(anchor), card.container, clip, Place::Page)
+                                })
                             });
                             if browse && bp.focus.current == Some(focus_id(anchor)) {
                                 focus_candidates[0] = Some(anchor);
@@ -2227,8 +2306,7 @@ impl Entry {
                                     q.grid_paint(&p,start,card,focus_id(anchor));
                                 }
                             }
-                            if card_activation.accept(bp, ui, anchor, card.container, &hit)
-                                && self.allowed(bp, f, identity, epoch)
+                            if accepted && self.allowed(bp, f, identity, epoch)
                             {
                                 self.ext.grid_focus = Some(GridFocusStamp { tab: self.ext.tab, anchor, slot });
                                 self.visit.remember_focus(anchor);
@@ -2241,8 +2319,9 @@ impl Entry {
                             let Some(key) = self.visit.friend_key(fr.steam_id) else { continue };
                             let anchor = FocusAnchor::Friend { key, slot };
                             let fid = focus_id(anchor);
-                            let hit = shelf_hit(browse, || {
-                                bp.focus.item(ui, fid, card.container, clip, Place::Page)
+                            // Profile, Y, and visual focus use the same current card.
+                            let (hit, profile_ready) = card_activation.focus_hit(bp, ui, anchor, card.container, |bp| {
+                                shelf_hit(browse, || bp.focus.item(ui, fid, card.container, clip, Place::Page))
                             });
                             if browse && bp.focus.current == Some(fid) {
                                 focus_candidates[2] = Some(anchor);
@@ -2293,9 +2372,6 @@ impl Entry {
                                     s,
                                 );
                             }
-                            // Register every real Friend card with the same
-                            // continuous full-rect proof as Library/Store.
-                            let profile_ready = card_activation.accept(bp, ui, anchor, card.container, &hit);
                             let allowed = activate && friend_update != FriendGridUpdate::Replaced
                                 && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
                                 && self.friend_allowed(bp, f, key, epoch, &hit);
@@ -2321,8 +2397,10 @@ impl Entry {
                         }
                         UnifiedCard::GoToStore(key) => {
                             let anchor = FocusAnchor::StoreMore(key);
-                            let hit = shelf_hit(browse, || {
-                                bp.focus.item(ui, focus_id(anchor), card.container, clip, Place::Page)
+                            let (hit, accepted) = card_activation.focus_hit(bp, ui, anchor, card.container, |bp| {
+                                shelf_hit(browse, || {
+                                    bp.focus.item(ui, focus_id(anchor), card.container, clip, Place::Page)
+                                })
                             });
                             if browse && bp.focus.current == Some(focus_id(anchor)) {
                                 focus_candidates[1] = Some(anchor);
@@ -2334,7 +2412,7 @@ impl Entry {
                                 re5_paint_store_link(&p, card.art_rect, &label, s, qa_covers.as_mut().map(|q| &mut q.counts));
                                 re5_paint_status(&p, card, None, "", hit.focused, s);
                             }
-                            if card_activation.accept(bp, ui, anchor, card.container, &hit) {
+                            if accepted {
                                 let current_owner = owner(bp, f);
                                 if self.visit.session_current(search_session(f))
                                     && open_store_more(bp, &mut self.visit, key, &current_owner, f.now) {
@@ -2347,8 +2425,10 @@ impl Entry {
                         UnifiedCard::Store(store_item) => {
                             let identity = self.visit.key(Source::Store, store_item.app_id);
                             let anchor = FocusAnchor::Row(identity);
-                            let hit = shelf_hit(browse, || {
-                                bp.focus.item(ui, focus_id(anchor), card.container, clip, Place::Page)
+                            let (hit, accepted) = card_activation.focus_hit(bp, ui, anchor, card.container, |bp| {
+                                shelf_hit(browse, || {
+                                    bp.focus.item(ui, focus_id(anchor), card.container, clip, Place::Page)
+                                })
                             });
                             if browse && bp.focus.current == Some(focus_id(anchor)) {
                                 focus_candidates[1] = Some(anchor);
@@ -2397,8 +2477,7 @@ impl Entry {
                                     s,
                                 );
                             }
-                            if card_activation.accept(bp, ui, anchor, card.container, &hit)
-                                && self.allowed(bp, f, identity, epoch)
+                            if accepted && self.allowed(bp, f, identity, epoch)
                             {
                                 self.ext.grid_focus = Some(GridFocusStamp { tab: self.ext.tab, anchor, slot });
                                 self.visit.remember_focus(anchor);
@@ -2520,19 +2599,21 @@ impl Entry {
                         .min(content);
                     let rect = Rect::from_min_size(pos2(left, y), vec2(retry_w, retry_h));
                     let anchor = FocusAnchor::Retry(retry_key);
-                    let hit = shelf_hit(browse, || {
-                        sp_button(
-                            ui,
-                            &mut bp.focus,
-                            focus_id(anchor),
-                            rect,
-                            ui.clip_rect(),
-                            Some(icons::REFRESH),
-                            label,
-                            SpButtonKind::Neutral,
-                            None,
-                            s,
-                        )
+                    let (_, accepted) = card_activation.focus_hit(bp, ui, anchor, rect, |bp| {
+                        shelf_hit(browse, || {
+                            sp_button(
+                                ui,
+                                &mut bp.focus,
+                                focus_id(anchor),
+                                rect,
+                                ui.clip_rect(),
+                                Some(icons::REFRESH),
+                                label,
+                                SpButtonKind::Neutral,
+                                None,
+                                s,
+                            )
+                        })
                     });
                     if !browse {
                         let r = paint::radius(2.0 * s);
@@ -2550,7 +2631,7 @@ impl Entry {
                     if browse && bp.focus.current == Some(focus_id(anchor)) {
                         focus_candidates[1] = Some(anchor);
                     }
-                    if card_activation.accept(bp, ui, anchor, rect, &hit)
+                    if accepted
                         && bp.page() == Page::Search
                         && !bp.search_osk_open
                         && self.visit.session_current(search_session(f))
