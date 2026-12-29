@@ -14,6 +14,7 @@ const MAX_BATCH: usize = 64;
 const MAX_REPLY_BYTES: usize = 512 * 1024;
 const MAX_SWEEP: usize = 16_384;
 const MIN_GAP: Duration = Duration::from_millis(250);
+const VIEW_GAP: Duration = Duration::from_secs(5);
 const CALL_TIMEOUT: Duration = Duration::from_secs(4);
 const SWEEP_BUDGET: Duration = Duration::from_secs(90);
 
@@ -35,6 +36,7 @@ impl StoreOsScope {
 pub(super) struct StoreOsReceipt {
     scope: StoreOsScope,
     rows: HashMap<AppId, u8>,
+    finished: bool,
 }
 
 /// The separate, ephemeral view cannot become a PICS checkpoint or offline
@@ -45,6 +47,7 @@ pub(super) struct StoreOsLane {
     requested: Option<StoreOsScope>,
     task: Option<JoinHandle<()>>,
     order: Vec<AppId>,
+    rows: HashMap<AppId, u8>,
     projected: bool,
 }
 
@@ -59,12 +62,12 @@ impl Drop for StoreOsLane {
 impl StoreOsLane {
     pub(super) fn start(
         &mut self, scope: StoreOsScope, conn: Connection, apps: &[OwnedApp],
-        tx: mpsc::UnboundedSender<StoreOsReceipt>,
+        priority: Option<AppId>, tx: mpsc::UnboundedSender<StoreOsReceipt>,
     ) {
         if !scope.owns(&conn) || self.requested.is_some() {
             return;
         }
-        let ids = candidate_ids(apps);
+        let ids = candidate_ids(apps, priority);
         if ids.is_empty() {
             return;
         }
@@ -72,10 +75,7 @@ impl StoreOsLane {
         self.pending = Some(scope);
         self.requested = Some(scope);
         self.task = Some(tokio::spawn(async move {
-            let rows = resolve(&conn, scope, &ids).await;
-            if scope.owns(&conn) {
-                let _ = tx.send(StoreOsReceipt { scope, rows });
-            }
+            resolve(&conn, scope, &ids, tx).await;
         }));
     }
 
@@ -86,9 +86,30 @@ impl StoreOsLane {
         if self.pending != Some(live) || receipt.scope != live {
             return None;
         }
-        self.pending = None;
-        drop(self.task.take());
-        let result = projection(&self.order, apps, &receipt.rows)?;
+        if receipt.finished {
+            self.pending = None;
+            drop(self.task.take());
+        }
+
+        // The worker supplies disjoint deltas, not complete library snapshots.
+        // Only current unknown PICS game rows may be enriched, and a later
+        // receipt cannot retract the first proof for an app.
+        let mut changed = false;
+        for (id, category) in receipt.rows {
+            if !matches!(category, 1 | 2)
+                || !apps.get(&id).is_some_and(|app| app.kind == "game" && app.steamos_compat == 0)
+            {
+                continue;
+            }
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.rows.entry(id) {
+                entry.insert(category);
+                changed = true;
+            }
+        }
+        if !changed {
+            return None;
+        }
+        let result = projection(&self.order, apps, &self.rows)?;
         self.projected = true;
         Some(result)
     }
@@ -99,6 +120,7 @@ impl StoreOsLane {
         }
         self.pending = None;
         self.requested = None;
+        self.rows.clear();
         let order = std::mem::take(&mut self.order);
         std::mem::take(&mut self.projected).then(|| {
             order.iter().filter_map(|id| apps.get(id).cloned()).collect()
@@ -108,13 +130,17 @@ impl StoreOsLane {
 
 /// Reuse already licensed PICS game IDs, and only look up the unclassified
 /// subset. No catalog awards, membership, Linux flag or Deck substitution.
-fn candidate_ids(apps: &[OwnedApp]) -> Vec<AppId> {
+fn candidate_ids(apps: &[OwnedApp], priority: Option<AppId>) -> Vec<AppId> {
     let mut ids: Vec<_> = apps.iter()
         .filter(|app| app.app_id != 0 && app.kind == "game" && app.steamos_compat == 0)
         .map(|app| app.app_id)
         .collect();
     ids.sort_unstable();
     ids.dedup();
+    // A verified local run can affect request order, never membership or proof.
+    if let Some(index) = priority.and_then(|id| ids.binary_search(&id).ok()) {
+        ids[..=index].rotate_right(1);
+    }
     ids.truncate(MAX_SWEEP);
     ids
 }
@@ -163,14 +189,49 @@ fn parse(
     rows
 }
 
-async fn resolve(conn: &Connection, scope: StoreOsScope, ids: &[AppId]) -> HashMap<AppId, u8> {
-    let mut out = HashMap::new();
-    let deadline = Instant::now() + SWEEP_BUDGET;
-    for (index, chunk) in ids.chunks(MAX_BATCH).enumerate() {
-        if index != 0 {
-            tokio::time::sleep_until((Instant::now() + MIN_GAP).min(deadline)).await;
+/// Catalog projections clone the accepted library. Yield the first valid
+/// category (and first compatible one) promptly, but batch later updates.
+#[derive(Default)]
+struct SweepUpdates {
+    pending: HashMap<AppId, u8>,
+    last_sent: Option<Instant>,
+    compatible_sent: bool,
+}
+
+impl SweepUpdates {
+    fn record(&mut self, rows: HashMap<AppId, u8>, now: Instant) -> Option<HashMap<AppId, u8>> {
+        self.pending.extend(rows);
+        if self.pending.is_empty() {
+            return None;
         }
-        if !scope.owns(conn) || Instant::now() >= deadline {
+        let compatible = self.pending.values().any(|&category| category == 2);
+        let due = self.last_sent.is_none_or(|last| now >= last + VIEW_GAP);
+        if !due && (self.compatible_sent || !compatible) {
+            return None;
+        }
+        self.last_sent = Some(now);
+        self.compatible_sent |= compatible;
+        Some(std::mem::take(&mut self.pending))
+    }
+}
+
+fn next_batch_at(now: Instant, deadline: Instant) -> Option<Instant> {
+    let next = now + MIN_GAP;
+    (next < deadline).then_some(next)
+}
+
+async fn resolve(
+    conn: &Connection, scope: StoreOsScope, ids: &[AppId],
+    tx: mpsc::UnboundedSender<StoreOsReceipt>,
+) {
+    let mut updates = SweepUpdates::default();
+    let mut next = Instant::now();
+    let deadline = next + SWEEP_BUDGET;
+    for chunk in ids.chunks(MAX_BATCH) {
+        if next > Instant::now() {
+            tokio::time::sleep_until(next).await;
+        }
+        if tx.is_closed() || !scope.owns(conn) || Instant::now() >= deadline {
             break;
         }
         let request = request(chunk);
@@ -194,9 +255,20 @@ async fn resolve(conn: &Connection, scope: StoreOsScope, ids: &[AppId]) -> HashM
         let Ok(reply) = packet.check().and_then(|p| p.body::<CStoreBrowseGetItemsResponse>()) else {
             break;
         };
-        out.extend(parse(chunk, reply));
+        let rows = parse(chunk, reply);
+        if let Some(rows) = updates.record(rows, Instant::now()) {
+            if !scope.owns(conn) || tx.send(StoreOsReceipt { scope, rows, finished: false }).is_err() {
+                return;
+            }
+        }
+        let Some(slot) = next_batch_at(Instant::now(), deadline) else { break };
+        next = slot;
     }
-    out
+    // Even when the transport or budget ends a sweep, retain only prior
+    // verified batch results. Never turn unreturned rows into verdicts.
+    if scope.owns(conn) {
+        let _ = tx.send(StoreOsReceipt { scope, rows: updates.pending, finished: true });
+    }
 }
 
 fn projection(
@@ -270,7 +342,12 @@ mod tests {
     fn candidate_scope_and_projection_preserve_known_pics_order_and_membership() {
         let mut tool = game(15, 0);
         tool.kind = "tool".into();
-        assert_eq!(candidate_ids(&[game(9, 0), game(2, 1), game(4, 0), game(9, 0), game(0, 0), tool]), [4, 9]);
+        let candidates = [game(9, 0), game(2, 1), game(4, 0), game(9, 0), game(0, 0), tool];
+        assert_eq!(candidate_ids(&candidates, None), [4, 9]);
+        assert_eq!(candidate_ids(&candidates, Some(9)), [9, 4]);
+        for invalid in [0, 2, 15, 99] {
+            assert_eq!(candidate_ids(&candidates, Some(invalid)), [4, 9]);
+        }
         let apps = HashMap::from([(4, game(4, 0)), (2, game(2, 1)), (5, game(5, 2)), (6, game(6, 0))]);
         assert!(projection(&[2, 5], &apps, &HashMap::from([(2, 2), (5, 1)])).is_none());
         let projected = projection(&[2, 40, 4, 5, 6], &apps,
@@ -285,9 +362,9 @@ mod tests {
         let current = scope();
         let apps = HashMap::from([(9, game(9, 0))]);
         let mut lane = StoreOsLane {
-            pending: Some(current), requested: Some(current), order: vec![9], task: None, projected: false
+            pending: Some(current), requested: Some(current), order: vec![9], ..Default::default()
         };
-        let receipt = |scope| StoreOsReceipt { scope, rows: HashMap::from([(9, 2)]) };
+        let receipt = |scope| StoreOsReceipt { scope, rows: HashMap::from([(9, 2)]), finished: true };
         for stale in [
             StoreOsScope { owner: 1, ..current }, StoreOsScope { generation: 1, ..current },
             StoreOsScope { epoch: 9, ..current }, StoreOsScope { turn: 19, ..current },
@@ -300,5 +377,75 @@ mod tests {
         assert_eq!(lane.retire(&apps).unwrap()[0].steamos_compat, 0);
         assert!(lane.accept(current, receipt(current), &apps).is_none());
         assert!(lane.retire(&apps).is_none());
+    }
+
+    #[test]
+    fn partial_receipts_advance_only_the_live_sweep_and_never_hide_pics_proof() {
+        let live = scope();
+        let stale = StoreOsScope { generation: live.generation - 1, ..live };
+        let order = vec![8, 2, 4, 9, 10];
+        let apps = HashMap::from([
+            (8, game(8, 0)), (2, game(2, 2)), (4, game(4, 0)), (9, game(9, 0)), (10, game(10, 0)),
+        ]);
+        let mut lane = StoreOsLane {
+            pending: Some(live), requested: Some(live), order, ..Default::default()
+        };
+        let delta = |scope, rows, finished| StoreOsReceipt { scope, rows, finished };
+        let values = |view: Vec<OwnedApp>| view.into_iter().map(|a| a.steamos_compat).collect::<Vec<_>>();
+        let first = lane.accept(live, delta(live, HashMap::from([(8, 2), (2, 1)]), false), &apps).unwrap();
+        assert_eq!(values(first), [2, 2, 0, 0, 0]); // not just this batch's apps
+        assert_eq!(lane.pending, Some(live));
+        assert!(lane.accept(live, delta(stale, HashMap::from([(9, 2)]), true), &apps).is_none());
+        assert!(lane.accept(live, delta(live, HashMap::from([(8, 1), (2, 1), (99, 2)]), false), &apps).is_none());
+        let tail = lane.accept(live, delta(live, HashMap::from([(4, 1), (10, 255)]), true), &apps).unwrap();
+        assert_eq!(values(tail), [2, 2, 1, 0, 0]); // no verdict for the failed or unknown rows
+        assert!(lane.accept(live, delta(live, HashMap::from([(9, 2)]), false), &apps).is_none());
+        assert_eq!(values(lane.retire(&apps).unwrap()), [0, 2, 0, 0, 0]);
+        assert!(lane.rows.is_empty());
+        assert!(lane.requested.is_none());
+    }
+
+    #[test]
+    fn prompt_first_category_and_first_compatible_then_coalesced_deltas() {
+        let mut updates = SweepUpdates::default();
+        let now = Instant::now();
+        assert!(updates.record(HashMap::new(), now).is_none());
+        assert_eq!(updates.record(HashMap::from([(1, 1)]), now).unwrap(), HashMap::from([(1, 1)]));
+        let soon = now + MIN_GAP;
+        assert!(updates.record(HashMap::from([(2, 1)]), soon).is_none());
+        let compatible_at = soon + MIN_GAP;
+        assert_eq!(updates.record(HashMap::from([(4, 2)]), compatible_at).unwrap(),
+            HashMap::from([(2, 1), (4, 2)]));
+        assert!(updates.record(HashMap::from([(7, 2)]), compatible_at + MIN_GAP).is_none());
+        assert_eq!(updates.record(HashMap::new(), compatible_at + VIEW_GAP).unwrap(),
+            HashMap::from([(7, 2)]));
+        assert!(updates.pending.is_empty());
+    }
+
+    #[test]
+    fn large_sweep_keeps_all_bounded_tail_batches_and_rate_budget() {
+        let apps = (1..=MAX_SWEEP as AppId + 2).map(|id| game(id, 0)).collect::<Vec<_>>();
+        let ids = candidate_ids(&apps, None);
+        assert_eq!(ids.len(), MAX_SWEEP);
+        assert_eq!(ids.last(), Some(&(MAX_SWEEP as AppId)));
+        let priority = MAX_SWEEP as AppId + 2;
+        let prioritized = candidate_ids(&apps, Some(priority));
+        assert_eq!(prioritized[0], priority);
+        assert_eq!(&prioritized[1..], &ids[..MAX_SWEEP - 1]);
+        assert_eq!(prioritized.iter().copied().collect::<HashSet<_>>().len(), MAX_SWEEP);
+        let chunks = ids.chunks(MAX_BATCH);
+        assert_eq!(chunks.len(), 256);
+        let start = Instant::now();
+        let deadline = start + SWEEP_BUDGET;
+        let mut slot = start;
+        for chunk in chunks.skip(1) {
+            assert_eq!(chunk.len(), MAX_BATCH);
+            let next = next_batch_at(slot, deadline).unwrap();
+            assert_eq!(next.duration_since(slot), MIN_GAP);
+            slot = next;
+        }
+        assert_eq!(slot.duration_since(start), Duration::from_millis(63_750));
+        assert!(next_batch_at(deadline - MIN_GAP, deadline).is_none());
+        assert!(next_batch_at(deadline, deadline).is_none());
     }
 }
