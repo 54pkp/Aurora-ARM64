@@ -659,7 +659,11 @@ fn unsubscribe_choice(choice: UnsubscribeChoice, target: UnsubscribeTarget) -> U
 }
 
 fn title(s: &str) -> String {
-    let clean: String = s
+    // The measured row owns visual wrapping; do not silently discard an
+    // otherwise valid suffix before it can distinguish two similar titles.
+    // Retain a bounded, sanitized display string for hostile input.
+    const TITLE_LIMIT: usize = 256;
+    let mut chars = s
         .chars()
         .filter(|&c| {
             !c.is_control()
@@ -668,10 +672,13 @@ fn title(s: &str) -> String {
                     '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
                 )
         })
-        .skip_while(|c| c.is_whitespace())
-        .take(96)
-        .collect();
-    clean.trim().to_owned()
+        .skip_while(|c| c.is_whitespace());
+    let mut clean: String = chars.by_ref().take(TITLE_LIMIT).collect();
+    clean.truncate(clean.trim_end().len());
+    if chars.any(|c| !c.is_whitespace()) {
+        clean.push('…');
+    }
+    clean
 }
 
 fn format_item_label(id: u64, name: &str) -> String {
@@ -4833,6 +4840,14 @@ mod tests {
         assert_eq!(bp.scroller("page").pos, 180.0);
         assert_eq!(title("\u{202e}\u{200f}\n\t "), "");
         assert_eq!(title(" \u{202a}Mod\u{202c} "), "Mod");
+        // The old 96-character cut collapsed distinguishable valid titles.
+        let prefix = "界".repeat(100);
+        assert_eq!(title(&format!("{prefix} First")), format!("{prefix} First"));
+        assert_ne!(title(&format!("{prefix} First")), title(&format!("{prefix} Second")));
+        let long = title(&format!("{}\u{202e}end", "界".repeat(256)));
+        assert_eq!(long.chars().count(), 257);
+        assert!(long.ends_with('…') && !long.contains('\u{202e}'));
+        assert_eq!(title(&format!("{}   ", "界".repeat(256))), "界".repeat(256));
     }
 
     #[test]
