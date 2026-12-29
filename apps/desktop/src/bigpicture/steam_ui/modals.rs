@@ -1047,6 +1047,30 @@ fn paint_uninstall_button(
     hit
 }
 
+// Standard neutral/danger sp_button uses a single line, two 14px insets
+// and an optional 16px icon with an 8px gap. Keep the real hit rectangles
+// fixed. Only reduce the paint scale when the translated action would elide.
+fn standard_action_scale(
+    p: &Painter, rect: Rect, label: &str, icon: Option<&str>, scale: f32,
+) -> Option<f32> {
+    if label.trim().is_empty() || label.contains(['\n', '\r']) { return None; }
+    let mut s = scale;
+    for _ in 0..5 {
+        let text = p.layout_no_wrap(label.to_owned(), w::font_bold(SpTypography::FIELD_LABEL * s), Color32::WHITE);
+        let icon = icon.filter(|v| !v.is_empty()).map(|v|
+            p.layout_no_wrap(v.to_owned(), w::font(16.0 * s), Color32::WHITE).size());
+        let width = text.size().x + 28.0 * s + icon.map_or(0.0, |v| v.x + 8.0 * s);
+        let height = text.size().y.max(icon.map_or(0.0, |v| v.y));
+        if width + 1.0 <= rect.width() && height <= rect.height() { return Some(s); }
+        if s <= 0.5 { break; }
+        // Font hinting changes glyph advances at the new DPI. Verify the
+        // measured result again before allowing a positive action.
+        let ratio = ((rect.width() - 2.0) / width.max(1.0)).min(rect.height() / height.max(1.0));
+        s = primitives::sanitize_scale((s * ratio * 0.98).max(0.5));
+    }
+    None
+}
+
 /// Bottom Cancel/Confirm button pair shared by the `mod 2053` dialogs.
 /// Cancel is registered first and guaranteed as the default focus;
 /// destructive confirms use `SpButtonKind::Danger` (`#de3618` on focus).
@@ -1088,12 +1112,16 @@ fn paint_cancel_confirm_pair(
         super::super::paint::qa_record_menu_control(painter, cancel_id, cancel_rect.intersect(live_clip), cancel_label);
         super::super::paint::qa_record_menu_control(painter, confirm_id, confirm_rect.intersect(live_clip), confirm_label);
     }
+    let mut labels_fit = true;
     let (cancel_hit, confirm_hit) = if presentation == ConfirmPresentation::Uninstall {
         (
             paint_uninstall_button(ui, focus, clip, cancel_rect, cancel_id, cancel_label, false, s, pointer_blocked),
             paint_uninstall_button(ui, focus, clip, confirm_rect, confirm_id, confirm_label, destructive, s, pointer_blocked),
         )
     } else {
+        let cancel_scale = standard_action_scale(ui.painter(), cancel_rect, cancel_label, None, s);
+        let confirm_scale = standard_action_scale(ui.painter(), confirm_rect, confirm_label, confirm_icon, s);
+        labels_fit = cancel_scale.is_some() && confirm_scale.is_some();
         let cancel_hit = primitives::sp_button(
             ui,
             focus,
@@ -1104,7 +1132,7 @@ fn paint_cancel_confirm_pair(
             cancel_label,
             SpButtonKind::Neutral,
             None,
-            s,
+            cancel_scale.unwrap_or(0.5),
         );
         let confirm_kind = if destructive {
             SpButtonKind::Danger
@@ -1121,7 +1149,7 @@ fn paint_cancel_confirm_pair(
             confirm_label,
             confirm_kind,
             None,
-            s,
+            confirm_scale.unwrap_or(0.5),
         );
         (cancel_hit, confirm_hit)
     };
@@ -1130,9 +1158,9 @@ fn paint_cancel_confirm_pair(
         || fully_visible(cancel_rect)) && cancel_hit.activated;
     // Focus still drains a blocked A on this frame, but clipped actions
     // cannot activate. The owner's direct Back route remains independent.
-    let confirm_activated = active && confirm_ready && !cancelled
+    let confirm_activated = active && confirm_ready && labels_fit && !cancelled
         && fully_visible(confirm_rect) && confirm_hit.activated;
-    if !confirm_ready {
+    if !confirm_ready || !labels_fit {
         focus.take_press();
     }
     SpConfirmOutcome {
@@ -1440,10 +1468,18 @@ fn take_confirm_wheel(ui: &Ui, clip: Rect, scale: f32) -> f32 {
             }
             true
         });
-        if handled {
+        // egui also translates the raw event into a smoothed stream. Spend
+        // that stream once, including its event-free tail. Only fall back to
+        // raw units when no smoothed movement is available.
+        let smooth = input.smooth_scroll_delta.y;
+        if (handled || (!input.modifiers.command && !input.modifiers.ctrl))
+            && smooth.is_finite() && smooth != 0.0
+        {
             input.smooth_scroll_delta.y = 0.0;
+            -smooth
+        } else {
+            scroll
         }
-        scroll
     })
 }
 
@@ -1602,10 +1638,11 @@ fn draw_confirm_modal_with_style(
     {
         review_page_key(ui)
     } else { 0 };
+    let wheel = if active && !uninstall && super::super::handoff::focused(ui.ctx()) {
+        take_confirm_wheel(ui, body_clip, s)
+    } else { 0.0 };
+    let reading = page != 0 || (!uninstall && max_body_offset > 0.0 && (wheel != 0.0 || stick_delta != 0.0));
     let delta = if active {
-        let wheel = if !uninstall && super::super::handoff::focused(ui.ctx()) {
-            take_confirm_wheel(ui, body_clip, s)
-        } else { 0.0 };
         if replaced { 0.0 } else {
             stick_delta + touch.scroll + wheel + review_page_distance(body_clip, page, s)
         }
@@ -1655,8 +1692,8 @@ fn draw_confirm_modal_with_style(
         &spec.confirm_label,
         spec.destructive,
         active,
-        // A reading key cannot also spend an affirmative input in this frame.
-        entrance.confirmation_allowed() && !input_blocked && page == 0,
+        // Reading a disclosure cannot also spend an affirmative edge.
+        entrance.confirmation_allowed() && !input_blocked && !reading,
         s,
         presentation,
         input_blocked,
@@ -5825,6 +5862,120 @@ mod tests {
                 assert_eq!(scroll.pos, 0.0, "new disclosure starts at the top");
                 assert_eq!(scroll.target, 0.0);
             }
+        }
+    }
+
+    #[test]
+    fn w52_review_wheel_has_one_owner_and_keeps_event_free_inertia() {
+        let ctx = egui::Context::default();
+        let bounds = Rect::from_min_size(Pos2::ZERO, vec2(640., 400.));
+        for (raw, smooth, expected) in [(true, -6., 6.), (false, -3., 3.), (true, 0., 24.)] {
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(bounds), focused: true,
+                events: vec![egui::Event::PointerMoved(bounds.center())], ..Default::default()
+            }, |ui| {
+                ui.input_mut(|i| {
+                    i.smooth_scroll_delta.y = smooth;
+                    if raw {
+                        i.events.push(egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point, delta: vec2(0., -24.),
+                            phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                });
+                assert_eq!(take_confirm_wheel(ui, bounds, 1.5), expected);
+                assert_eq!(take_confirm_wheel(ui, bounds, 1.5), 0.);
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_reading_long_disclosure_does_not_confirm_or_replay() {
+        let ctx = egui::Context::default();
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+        let bounds = Rect::from_min_size(Pos2::ZERO, vec2(510., 320.));
+        let mut spec = restart_confirm_spec();
+        spec.body_lines.push("Long disclosure in the scrollable review. ".repeat(90));
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        for frame in 0..7 {
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(bounds), focused: true, ..Default::default()
+            }, |ui| {
+                if frame == 4 { focus.current = Some(spec.confirm_id); }
+                focus.begin(ui, None, frame == 4);
+                let movement = if frame == 4 { 30.0 } else { 0.0 };
+                let result = draw_confirm_modal(ui, &mut focus, &mut scroll, bounds, 1.5, 1.0, movement, true, &spec);
+                assert!(!result.confirm_activated && !result.cancel_activated);
+                if frame >= 4 {
+                    assert!(scroll.pos > 0.0);
+                    assert!(!focus.take_press());
+                }
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_standard_actions_keep_full_translations_across_dpi_and_auto_return() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(510., 320.));
+        let mut spec = restart_confirm_spec();
+        spec.cancel_label = "Abbrechen".into();
+        spec.confirm_label = "Aurora neu starten".into();
+        spec.confirm_icon = Some(icons::WARNING);
+        let mut focus = Focus::default();
+        for ppp in [1.0, 2.0] {
+            for s in [0.85, 1.0, 1.15, 1.25, 1.3, 1.5, 1.42] {
+                let row = Rect::from_min_size(pos2(50., 180.), vec2(410., modal_button_height(s)));
+                let mut raw = egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() };
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+                let mut out = ctx.run_ui(raw, |ui| {
+                    assert!((ui.ctx().pixels_per_point() - ppp).abs() < 0.01);
+                    focus.current = Some(spec.cancel_id);
+                    focus.begin(ui, None, false);
+                    let result = paint_cancel_confirm_pair(ui, &mut focus, screen, row,
+                        spec.cancel_id, &spec.cancel_label, spec.confirm_id, spec.confirm_icon, &spec.confirm_label,
+                        true, true, true, s, ConfirmPresentation::Standard, false);
+                    assert!(!result.confirm_activated);
+                });
+                for label in [&spec.cancel_label, &spec.confirm_label] {
+                    let found = out.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.job.text.as_str() == label.as_str() => Some(t),
+                        _ => None,
+                    }).expect("painted full action");
+                    assert!(!found.galley.elided);
+                    assert!(row.expand(1.).contains_rect(Rect::from_min_size(found.pos, found.galley.size())));
+                }
+                out.textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn w52_unreadable_standard_action_cannot_spend_or_replay_a() {
+        let ctx = egui::Context::default();
+        let spec = restart_confirm_spec();
+        let mut focus = Focus::default();
+        let row = Rect::from_min_size(pos2(50., 180.), vec2(410., 72.));
+        let impossible = "long".repeat(150);
+        for (label, pressed, allowed) in [
+            (impossible.as_str(), true, false),
+            (spec.confirm_label.as_str(), false, false),
+            (spec.confirm_label.as_str(), true, true),
+        ] {
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen()), focused: true, ..Default::default()
+            }, |ui| {
+                focus.current = Some(spec.confirm_id);
+                focus.begin(ui, None, pressed);
+                let result = paint_cancel_confirm_pair(ui, &mut focus, screen(), row,
+                    spec.cancel_id, &spec.cancel_label, spec.confirm_id, None, label, true, true, true,
+                    1.5, ConfirmPresentation::Standard, false);
+                assert_eq!(result.confirm_activated, allowed);
+                assert!(!result.cancel_activated);
+            }).textures_delta.clear();
         }
     }
 

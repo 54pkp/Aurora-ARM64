@@ -4823,7 +4823,9 @@ fn show_steam_modal(
                 screen,
                 s,
                 e,
-                stick_delta,
+                // The confirmation body owns both wheel events and inertia.
+                // Undo the common menu wheel term; keep the physical stick.
+                stick_delta + wheel,
                 active,
                 &spec,
             );
