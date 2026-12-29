@@ -492,8 +492,8 @@ pub(super) fn consume_back(bp: &mut BigPicture, ctx: &Context, app: &SteamApp, f
     Some(FriendOverflowBack::Collapsed(restore))
 }
 
-pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, model: &GameDetailModel) -> Option<f32> {
-    let ctx = ui.ctx();
+pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, model: &GameDetailModel) -> Option<f32> {
+    let ctx = &ui.ctx().clone();
     let stored = saved(ctx)?;
     let mut reader = stored.lock().ok()?;
     if !reader.origin.same_page(bp, f.app) || model.app_id != reader.origin.nav.app
