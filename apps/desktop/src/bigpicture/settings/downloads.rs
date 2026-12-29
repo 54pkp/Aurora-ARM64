@@ -1979,11 +1979,15 @@ fn append_storage_volume(
         storage_details::ReadOnlyLibrarySelection::from_volume,
     );
     let snapshot = storage_details::VolumeSnapshot::Ready { receipt, entries };
+    // One owner/mount receipt for both the bar and the actionable media rows.
+    let media = if retained.is_none() && bp.is_steam_skin() {
+        storage_media_rows(bp, f, ctx, &selected)
+    } else { Vec::new() };
     let valid = if retained.is_some() {
         storage_details::append_retained_rows(out, ctx, &selected, snapshot,
             |copy| Act::InspectStorageCopy(copy.clone()))
     } else {
-        storage_details::append_observed_rows(out, ctx, &selected, snapshot,
+        storage_details::append_measured_rows(out, ctx, &selected, snapshot, &media,
             |copy| Act::InspectStorageCopy(copy.clone()))
     };
     if !valid {
@@ -1999,7 +2003,7 @@ fn append_storage_volume(
                 out.push(Row::Info { label: action.label().into(), value: t!("Scanning…").into() });
             }
         } else {
-            append_storage_media_rows(out, bp, f, ctx, &selected);
+            append_storage_media_rows(out, f, &selected, media);
         }
     }
     out.push(storage_details_entry_row_for(selected, entry, drive_label));
@@ -2108,6 +2112,11 @@ fn storage_media_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
             };
             let observed = if state == StorageMediaState::Ready { quantities.as_slice() } else { &[] };
             *row = storage_details::storage_media_row(row.action, observed, state == StorageMediaState::Ready, reason);
+            // For these two indexed kinds this specifically means that the
+            // directory is absent or on a different mount. Keep browse disabled.
+            if state == StorageMediaState::NoAuthorizedContent && kind != K::Background {
+                row.measured = Some((0, 0));
+            }
         }
     }
     rows.push(storage_details::storage_media_row(StorageMediaAction::RecordingSettings, &[],
@@ -2115,10 +2124,10 @@ fn storage_media_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
     rows
 }
 
-fn append_storage_media_rows(out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, ctx: &egui::Context,
-    selected: &storage_details::ReadOnlyLibrarySelection)
+fn append_storage_media_rows(out: &mut Vec<Row>, f: &Frame,
+    selected: &storage_details::ReadOnlyLibrarySelection, media: Vec<StorageMediaRow>)
 {
-    for row in storage_media_rows(bp, f, ctx, selected) {
+    for row in media {
         if row.enabled {
             let action = row.action;
             let selection = selected.clone();
