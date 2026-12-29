@@ -3,7 +3,7 @@ use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 
 use i18n::t;
 use client::cloud::{BackupInventory, CloudIssue, CloudPendingKey, CloudPendingReadout, CloudRunResult, CloudRuntimeView};
-use client::{Event, State};
+use client::{Event, Link, State};
 use model::{AppId, SteamId};
 use super::super::Frame;
 use super::{Act, Row, Page, act, action_row, toggle};
@@ -31,7 +31,45 @@ struct Visit {
     view: CloudRuntimeView,
     // Rotated on a link boundary even if the account and login epoch stayed the same.
     connection: Arc<()>,
-    online: bool,
+    link: Link,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloudConnection {
+    Online,
+    Offline,
+    Reconnecting,
+    Unverified,
+}
+
+impl CloudConnection {
+    fn from_links(ui: Link, actor_online: bool) -> Self {
+        match ui {
+            Link::Online if actor_online => Self::Online,
+            // The actor has retired its transport, but no new UI Link has
+            // arrived. That is not proof of intentional offline mode.
+            Link::Online => Self::Unverified,
+            Link::Offline => Self::Offline,
+            Link::Reconnecting { .. } => Self::Reconnecting,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Online => t!("Online"),
+            Self::Offline => t!("Offline"),
+            Self::Reconnecting => t!("Reconnecting…"),
+            Self::Unverified => t!("Not yet verified"),
+        }
+    }
+
+    fn hold_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Online => None,
+            Self::Offline => Some(t!("Reconnect to review")),
+            Self::Reconnecting | Self::Unverified => Some(self.label()),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -48,11 +86,12 @@ struct Receipts {
 impl Receipts {
     // The actor can drop its transport before the UI receives Link. Neither
     // side alone can prove that the old per-connection receipts are still live.
-    fn for_display(self, ui_online: bool, actor_online: bool) -> (bool, Self) {
-        if ui_online && actor_online {
-            (true, self)
+    fn for_display(self, link: Link, actor_online: bool) -> (CloudConnection, Self) {
+        let connection = CloudConnection::from_links(link, actor_online);
+        if connection == CloudConnection::Online {
+            (connection, self)
         } else {
-            (false, Self { pending: CloudPendingReadout::Stale, ..Self::default() })
+            (connection, Self { pending: CloudPendingReadout::Stale, ..Self::default() })
         }
     }
 
@@ -138,13 +177,16 @@ pub(super) fn observe_after_apply(state: &State, event: &Event) {
         };
         let online = state.online();
         if !slot.as_ref().is_some_and(|(v, _)| keeps_connection(
-            (v.owner, v.online), (owner, online), v.view.same_login(&view),
+            (v.owner, v.link == Link::Online), (owner, online), v.view.same_login(&view),
             matches!(event, Event::LoggedIn { .. }),
         ))
         {
-            *slot = Some((Visit { owner, view, connection: Arc::new(()), online }, Receipts::default()));
+            *slot = Some((Visit { owner, view, connection: Arc::new(()), link: state.link }, Receipts::default()));
         }
-        if let Some((_, receipts)) = slot {
+        if let Some((visit, receipts)) = slot {
+            // Offline and reconnecting share no online transfer permit but
+            // are not the same visible state. Refresh without inventing a turn.
+            visit.link = state.link;
             if online {
                 receipts.observe(state, event);
             }
@@ -197,25 +239,27 @@ pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
         rows.push(info(t!("Cloud activity"), t!("No current account data")));
         return rows;
     };
-    let (online, receipts) = receipts.for_display(visit.online, s.online);
+    let (connection, receipts) = receipts.for_display(visit.link, s.online);
+    let online = connection == CloudConnection::Online;
+    let hold_reason = connection.hold_reason();
     let active = receipts.active_games(online, s.active.iter().copied());
-    rows.push(info(t!("Cloud connection"), if online { t!("Online") } else { t!("Offline") }));
-    if online {
+    rows.push(info(t!("Cloud connection"), connection.label()));
+    if let Some(reason) = hold_reason {
+        rows.push(info(t!("Cloud activity"), reason));
+    } else {
         rows.push(info(t!("Games syncing"), active.len()));
         rows.push(info(t!("Games with conflicts"), receipts.conflicts.len()));
-    } else {
-        rows.push(info(t!("Cloud activity"), t!("Reconnect to review")));
     }
     // K's admitted receipts remain the authority for account readouts. E's
     // live busy guard also keeps a check or review from being offered mid-sync.
-    let (pending_count, check_rows) = pending_readout(online, &receipts.pending, &active, |key, id| {
+    let (pending_count, check_rows) = pending_readout(connection, &receipts.pending, &active, |key, id| {
         game_action(&visit, id, GameAction::Check(key))
     });
     if let Some(pending_count) = pending_count { rows.push(pending_count); }
     let wall_now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let known_time = |stamp| crate::builtin::library::Library::cloud_time_is_known(stamp, wall_now);
-    let last = if !online { t!("Reconnect to review").to_string() } else { receipts.last.map(|(id, stamp, result)| {
+    let last = if let Some(reason) = hold_reason { reason.to_owned() } else { receipts.last.map(|(id, stamp, result)| {
         let outcome = match result {
             CloudRunResult::Checked => t!("Checked; no transfer"),
             CloudRunResult::Transferred => t!("Files transferred"),
@@ -231,7 +275,7 @@ pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
         }
     }).unwrap_or_else(|| t!("No result in this session").into()) };
     rows.push(info(t!("Last cloud operation"), last));
-    let transferred = if !online { t!("Reconnect to review").to_string() } else {
+    let transferred = if let Some(reason) = hold_reason { reason.to_owned() } else {
         receipts.last_transfer.map(|(id, stamp)| if !known_time(stamp) { t!("App {id}", id = id) }
             else { t!("App {id} · {when}", id = id, when = ui::ago(stamp)) })
             .unwrap_or_else(|| t!("No verified transfer in this session").into())
@@ -281,21 +325,28 @@ pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
 // Share the account pending projection. Unknown or stale data does not
 // construct a button, and a previously rendered callback must recheck its key.
 fn pending_readout(
-    online: bool,
+    connection: CloudConnection,
     pending: &CloudPendingReadout,
     active: &std::collections::BTreeSet<model::AppId>,
     mut check: impl FnMut(CloudPendingKey, model::AppId) -> Act,
 ) -> (Option<Row>, Vec<Row>) {
-    let status = if !online && pending.ready().is_some() {
-        &CloudPendingReadout::Stale
-    } else {
-        pending
+    let online = connection == CloudConnection::Online;
+    let summary = match connection {
+        CloudConnection::Online if matches!(pending, CloudPendingReadout::Stale) => {
+            // The transport is back, but the new queue read has not been
+            // admitted. Don't suggest reconnecting again or claim zero.
+            Some(t!("Not yet verified").to_owned())
+        }
+        CloudConnection::Online => crate::offline_ui::pending_save_summary(pending),
+        CloudConnection::Offline => crate::offline_ui::pending_save_summary(&CloudPendingReadout::Stale),
+        CloudConnection::Reconnecting | CloudConnection::Unverified => connection.hold_reason().map(str::to_owned),
     };
-    let count = crate::offline_ui::pending_save_summary(status)
-        .map(|text| info(t!("Pending offline saves (games)"), text));
-    let games = status.ready().map(|(key, apps)| apps.iter().copied().filter(|id| *id != 0).map(|id| {
-        game_row(online, active.contains(&id), id, GameAction::Check(key), || check(key, id))
-    }).collect()).unwrap_or_default();
+    let count = summary.map(|text| info(t!("Pending offline saves (games)"), text));
+    let games = online.then(|| pending.ready()).flatten().map(|(key, apps)| {
+        apps.iter().copied().filter(|id| *id != 0).map(|id| {
+            game_row(online, active.contains(&id), id, GameAction::Check(key), || check(key, id))
+        }).collect()
+    }).unwrap_or_default();
     (count, games)
 }
 
@@ -343,7 +394,7 @@ fn current_policy_view(view: &CloudRuntimeView, f: &Frame<'_>) -> bool {
 
 fn current(visit: &Visit, f: &Frame<'_>) -> bool {
     let s = &f.app.state;
-    !f.app.demo && visit.owner.is_current(s) && s.online() == visit.online
+    !f.app.demo && visit.owner.is_current(s) && s.online() == (visit.link == Link::Online)
         && f.app.client.cloud_runtime_view(s.steam_id).is_some_and(|v| v.same_login(&visit.view))
         && OVERVIEW.with_borrow(|slot| slot.as_ref().is_some_and(|(now, _)|
             Arc::ptr_eq(&now.connection, &visit.connection)))
@@ -509,14 +560,14 @@ mod tests {
             CloudPendingReadout::Stale,
             CloudPendingReadout::Ready { key, apps: Default::default() },
         ] {
-            let (count, buttons) = pending_readout(true, &status, &Default::default(), |_, _| panic!("not a confirmed pending app"));
+            let (count, buttons) = pending_readout(CloudConnection::Online, &status, &Default::default(), |_, _| panic!("not a confirmed pending app"));
             assert_eq!(count.is_none(), matches!(status, CloudPendingReadout::Unauthenticated));
             assert!(buttons.is_empty());
         }
-        let (_, offline) = pending_readout(false, &ready, &Default::default(), |_, _| panic!("offline never builds a button"));
+        let (_, offline) = pending_readout(CloudConnection::Offline, &ready, &Default::default(), |_, _| panic!("offline never builds a button"));
         assert!(offline.is_empty());
         let mut built = Vec::new();
-        let (_, buttons) = pending_readout(true, &ready, &Default::default(), |read, id| {
+        let (_, buttons) = pending_readout(CloudConnection::Online, &ready, &Default::default(), |read, id| {
             built.push((read, id));
             act(|_, _, _| {})
         });
@@ -551,14 +602,14 @@ mod tests {
         let active = page.active_games(true, [41, 73, 73, 0]);
         assert_eq!(active, [41, 73].into_iter().collect());
         let mut built = Vec::new();
-        let (_, rows) = pending_readout(true, &pending, &active, |_, id| {
+        let (_, rows) = pending_readout(CloudConnection::Online, &pending, &active, |_, id| {
             built.push(id);
             act(|_, _, _| panic!("rendering is read-only"))
         });
         assert_eq!(built, vec![99]);
         assert_eq!(rows.iter().filter(|row| matches!(row, Row::Info { value, .. } if value == t!("Syncing…"))).count(), 2);
         assert!(page.active_games(false, [41, 73]).is_empty());
-        let (_, offline) = pending_readout(false, &pending, &page.active_games(false, [41,73]), |_, _| panic!("offline never constructs check"));
+        let (_, offline) = pending_readout(CloudConnection::Offline, &pending, &page.active_games(false, [41,73]), |_, _| panic!("offline never constructs check"));
         assert!(offline.is_empty());
         assert_eq!(Receipts::default().active_games(true, [73]).len(), 1);
     }
@@ -574,18 +625,55 @@ mod tests {
             last_issue: Some(CloudIssue::PermissionChanged),
             last_transfer: Some((45, 90)),
         };
-        for (ui, actor) in [(true, false), (false, true), (false, false)] {
-            let (online, projected) = page.clone().for_display(ui, actor);
-            assert!(!online);
+        let reconnect = Link::Reconnecting { attempt: 1, retry_in: 3 };
+        for (ui, actor, expected) in [
+            (Link::Online, false, CloudConnection::Unverified),
+            (Link::Offline, true, CloudConnection::Offline),
+            (Link::Offline, false, CloudConnection::Offline),
+            (reconnect, true, CloudConnection::Reconnecting),
+            (reconnect, false, CloudConnection::Reconnecting),
+        ] {
+            let (connection, projected) = page.clone().for_display(ui, actor);
+            assert_eq!(connection, expected);
             assert!(projected.working.is_empty() && projected.conflicts.is_empty());
             assert!(projected.last.is_none() && projected.last_transfer.is_none() && projected.last_issue.is_none());
             assert_eq!(projected.pending, CloudPendingReadout::Stale);
-            let (status, rows) = pending_readout(online, &projected.pending, &Default::default(), |_, _| panic!("offline"));
-            assert!(matches!(status, Some(Row::Info { .. })) && rows.is_empty());
+            let (status, rows) = pending_readout(connection, &projected.pending, &Default::default(), |_, _| panic!("offline"));
+            let label = match expected {
+                CloudConnection::Reconnecting => t!("Reconnecting…"),
+                CloudConnection::Unverified => t!("Not yet verified"),
+                CloudConnection::Offline => t!("Pending saves not current. Reconnect to check."),
+                CloudConnection::Online => unreachable!(),
+            };
+            assert!(matches!(status, Some(Row::Info { value, .. }) if value == label) && rows.is_empty());
         }
-        let (online, current) = page.for_display(true, true);
-        assert!(online && current.pending.ready().unwrap().0 == key);
+        let (connection, current) = page.for_display(Link::Online, true);
+        assert_eq!(connection, CloudConnection::Online);
+        assert_eq!(current.pending.ready().unwrap().0, key);
         assert_eq!(current.last_transfer, Some((45, 90)));
+    }
+
+    #[test]
+    fn w52_online_after_reconnect_waits_for_a_new_paired_read() {
+        let mut state = online_state(7, 8);
+        let mut page = Receipts::default();
+        state.apply(&Event::Link(Link::Reconnecting { attempt: 1, retry_in: 3 }));
+        apply(&mut page, &mut state, Event::Link(Link::Online));
+        assert_eq!(page.pending, CloudPendingReadout::Stale);
+        for (pending, label) in [
+            (page.pending, t!("Not yet verified")),
+            (CloudPendingReadout::Loading, t!("Checking pending cloud saves…")),
+            (CloudPendingReadout::Failed, t!("Could not check pending cloud saves")),
+            (CloudPendingReadout::Ready {
+                key: CloudPendingKey { owner: 7, login_epoch: 8, connection: 3, read: 4 },
+                apps: Default::default(),
+            }, t!("No pending cloud saves")),
+        ] {
+            let (status, rows) = pending_readout(CloudConnection::Online, &pending, &Default::default(),
+                |_, _| panic!("no positive app membership"));
+            assert!(matches!(status, Some(Row::Info { value, .. }) if value == label));
+            assert!(rows.is_empty());
+        }
     }
 
     #[test]
@@ -703,7 +791,7 @@ mod tests {
         let pending = CloudPendingReadout::Ready { key, apps: [41, 73].into_iter().collect() };
         let active = [41].into_iter().collect();
         let mut built = Vec::new();
-        let (_, rows) = pending_readout(true, &pending, &active, |read, id| {
+        let (_, rows) = pending_readout(CloudConnection::Online, &pending, &active, |read, id| {
             built.push((read, id));
             act(|_, _, _| panic!("rendering never dispatches"))
         });
@@ -712,7 +800,7 @@ mod tests {
         let Row::Button { key: old, .. } = &rows[1] else { panic!("current quiet app needs a check row") };
         let next = CloudPendingReadout::Ready { key: CloudPendingKey { read: 5, ..key },
             apps: [73].into_iter().collect() };
-        let (_, rows) = pending_readout(true, &next, &Default::default(), |_, _| act(|_, _, _| {}));
+        let (_, rows) = pending_readout(CloudConnection::Online, &next, &Default::default(), |_, _| act(|_, _, _| {}));
         assert!(matches!(&rows[0], Row::Button { key: new, .. } if old != new));
         assert!(matches!(game_row(true, true, 41, GameAction::Review(7), || panic!("busy review")),
             Row::Info { value, .. } if value == t!("Syncing…")));
