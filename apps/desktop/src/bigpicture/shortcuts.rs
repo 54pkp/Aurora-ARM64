@@ -412,6 +412,7 @@ struct CoverBrowser {
     target_key: Id,
     target_name: String,
     expected: Option<crate::builtin::library::ShortcutPropertyDraft>,
+    manage_parent: Option<ShortcutCoverParent>,
     roots: Vec<CoverRoot>,
     active_root: usize,
     current_dir: PathBuf,
@@ -427,6 +428,7 @@ impl CoverBrowser {
             target_key,
             target_name,
             expected: None,
+            manage_parent: None,
             roots,
             active_root: 0,
             current_dir,
@@ -1977,6 +1979,28 @@ pub(super) fn close_picker(bp: &mut BigPicture) -> bool {
         }
         return true;
     }
+    if let Some(parent) = picker.cover_browser.as_ref().and_then(|browser| browser.manage_parent.as_ref()) {
+        // The picker shares the scroll slot with Manage. Only its exact
+        // opening visit may restore it; a page departure is not a Back.
+        if parent.is_current(bp) {
+            bp.library_query = picker.previous_query;
+            bp.library_search_open = false;
+            let scroller = bp.scroller("page");
+            *scroller = Default::default();
+            scroller.pos = parent.scroll_pos;
+            scroller.target = parent.scroll_target;
+            let opener = parent.visit.detail_control("manage", "cover");
+            bp.focus.current = Some(opener);
+            bp.focus.by_pointer = false;
+            bp.focus.pause_frame();
+            bp.preferred = Some(opener);
+            let frame = parent.ctx.cumulative_frame_nr();
+            let marker = shortcut_cover_return_key(&parent.ctx);
+            parent.ctx.data_mut(|data| data.insert_temp(marker, frame));
+            parent.ctx.request_repaint();
+        }
+        return true;
+    }
     bp.library_query = picker.previous_query;
     bp.library_search_open = false;
     bp.scroll.remove(&format!("{}/page", Page::Tab(Tab::Library).key()));
@@ -3040,6 +3064,31 @@ impl ShortcutVisit {
     }
 }
 
+#[derive(Clone)]
+struct ShortcutCoverParent {
+    ctx: egui::Context,
+    visit: ShortcutVisit,
+    page_epoch: u64,
+    scroll_pos: f32,
+    scroll_target: f32,
+}
+
+impl ShortcutCoverParent {
+    fn is_current(&self, bp: &BigPicture) -> bool {
+        bp.active && bp.page_focus_epoch == self.page_epoch && bp.page() == self.visit.route("manage")
+    }
+}
+
+fn shortcut_cover_return_key(ctx: &egui::Context) -> Id {
+    Id::unique(("shortcut-cover-return", ctx.viewport_id()))
+}
+
+fn shortcut_cover_returned_this_frame(ctx: &egui::Context) -> bool {
+    let id = shortcut_cover_return_key(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|data| data.get_temp::<u64>(id)) == Some(frame)
+}
+
 // A Decky refresh may keep the key while replacing the launch projection.
 // A visit never adopts a new target from such a refresh. A fresh selection
 // (or a verified local Properties save) is the only way to bind a target.
@@ -3345,6 +3394,9 @@ fn shortcut_manual_scroll(stick: f32, input: &egui::InputState) -> bool {
 fn shortcut_action_scope_open(bp: &BigPicture, ui: &Ui, f: &Frame,
     visit: &ShortcutVisit, stage: &str) -> bool {
     detail_input_allowed(bp, ui, f) && visit.current(f) && bp.page() == visit.route(stage)
+        // Closing the picker owns its input frame; do not replay an adjacent
+        // activation on the newly restored Manage controls.
+        && !shortcut_cover_returned_this_frame(ui.ctx())
         && bp.shortcut_picker.is_none() && bp.game_gear_menu.is_none()
         && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
         && ui.is_visible() && ui.opacity() >= 0.99 && !ui.ctx().will_discard()
@@ -3635,6 +3687,19 @@ fn reanchor_edited_shortcut(bp: &mut BigPicture, old: &ShortcutVisit, next: &Sho
     }
 }
 
+// Closed fields display the beginning of their own value, not the viewport
+// around the shared OSK caret left by whichever other field was edited last.
+fn paint_shortcut_property_preview(
+    p: &egui::Painter, inner: Rect, value: &str, font: egui::FontId, color: egui::Color32,
+) {
+    if !inner.is_positive() { return; }
+    let galley = paint::layout_line(p, value, font, color, inner.width());
+    let origin = egui::Align2::LEFT_CENTER.anchor_size(inner.left_center(), galley.size()).min
+        - galley.rect.min.to_vec2();
+    // These values can contain local paths. Do not record them in QA.
+    p.with_clip_rect(inner.intersect(p.clip_rect())).galley(origin, galley, color);
+}
+
 fn shortcut_properties_page(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, mut y: f32,
     visit: ShortcutVisit, row: &crate::builtin::library::ShortcutRow,
@@ -3707,11 +3772,23 @@ fn shortcut_properties_page(
             let id = editor_id(slot);
             let rect = Rect::from_min_size(pos2(left, y), vec2(width, 58.0 * s));
             let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), super::focus::Place::Page);
-            let stroke = if hit.focused { f.t.accent } else { f.t.text_dim };
-            ui.painter().rect_stroke(rect, paint::radius(6.0 * s), Stroke::new(s, stroke), StrokeKind::Inside);
-            let active = editor.keyboard == Some(slot);
-            super::osk::paint_single_line_field(ui.painter(), rect.shrink(9.0 * s), value,
-                "", ui::widgets::font(18.0 * s), &f.t, f.now, active, bp.osk.caret, active && bp.osk.selected_all);
+            let steam = f.is_steam_skin();
+            let radius = paint::radius(if steam { 2.0 * s } else { 6.0 * s });
+            if steam {
+                ui.painter().rect_filled(rect, radius, egui::Color32::from_rgb(0x38, 0x3a, 0x40));
+            }
+            if hit.focused || !steam {
+                let stroke = if hit.focused { f.t.accent } else { f.t.text_dim };
+                ui.painter().rect_stroke(rect, radius, Stroke::new(s, stroke), StrokeKind::Inside);
+            }
+            let inner = rect.shrink(9.0 * s);
+            let font = ui::widgets::font(18.0 * s);
+            if editor.keyboard == Some(slot) {
+                super::osk::paint_single_line_field(ui.painter(), inner, value,
+                    "", font, &f.t, f.now, true, bp.osk.caret, bp.osk.selected_all);
+            } else {
+                paint_shortcut_property_preview(ui.painter(), inner, value, font, f.t.text);
+            }
             if hit.activated && live && settled && super::recording_full_rect(rect, f.view.intersect(ui.clip_rect())) {
                 requested = Some(slot);
             }
@@ -3927,7 +4004,19 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
                     bp.focus.current = Some(button_id(action));
                     bp.open(visit.route(action), f.now);
                 },
-                "cover" if !fresh.running => { open_cover_browser(bp, ui, f, &fresh); }
+                "cover" if !fresh.running => {
+                    let scroll = *bp.scroller("page");
+                    let parent = ShortcutCoverParent {
+                        ctx: ui.ctx().clone(), visit: visit.clone(), page_epoch: bp.page_focus_epoch,
+                        scroll_pos: scroll.pos, scroll_target: scroll.target,
+                    };
+                    if open_cover_browser(bp, ui, f, &fresh)
+                        && let Some(browser) = bp.shortcut_picker.as_mut().and_then(|picker| picker.cover_browser.as_mut())
+                    {
+                        browser.manage_parent = Some(parent);
+                        bp.focus.pause_frame();
+                    }
+                }
                 "clear" if !fresh.running && fresh.custom_cover.is_some() => clear_shortcut_cover(bp, ui, f, fresh.key),
                 _ => {}
             }
@@ -5134,6 +5223,84 @@ mod tests {
         assert!(!bp.memory.contains_key(&detail));
         assert!(!bp.scroll.contains_key(&format!("{manage}/page")));
         assert_eq!(bp.scroll.get(&format!("{}/page", next.route("manage").key())).unwrap().pos, 325.0);
+    }
+
+    #[test]
+    fn w52_shortcut_preview_marks_long_inactive_values_without_leaking_across_fields() {
+        let ctx = egui::Context::default();
+        let long = "Fixture label — anonymous path ".repeat(12);
+        for (left, width, scale) in [(17.0, 200.0, 1.0), (65.0, 88.0, 1.5)] {
+            let inner = Rect::from_min_size(pos2(left, 30.0), vec2(width, 35.0));
+            let output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(540.0, 240.0))),
+                ..Default::default()
+            }, |ui| {
+                let font = ui::widgets::font(18.0 * scale);
+                let color = egui::Color32::WHITE;
+                paint_shortcut_property_preview(ui.painter(), inner, &long, font.clone(), color);
+                paint_shortcut_property_preview(ui.painter(), inner.translate(vec2(0.0, 40.0)),
+                    "Short", font, color);
+            });
+            let text = |value: &str| output.shapes.iter().find_map(|entry| match &entry.shape {
+                egui::Shape::Text(text) if text.galley.job.text == value => Some((entry.clip_rect, text)),
+                _ => None,
+            }).expect("shortcut field value");
+            let (clip, long_shape) = text(&long);
+            assert!(long_shape.galley.elided);
+            assert_eq!(long_shape.galley.rows.len(), 1);
+            assert!(long_shape.galley.size().x <= width + 1.0);
+            assert!(clip.min.x >= inner.min.x && clip.max.x <= inner.max.x);
+            assert!(!text("Short").1.galley.elided);
+        }
+    }
+
+    #[test]
+    fn w52_shortcut_cover_close_restores_only_the_exact_manage_visit() {
+        let visit = ShortcutVisit {
+            owner: 7, key: Id::new("fixture"), nonce: 2, login: 3, launch_epoch: 4,
+        };
+        let ctx = egui::Context::default();
+        let parent = ShortcutCoverParent {
+            ctx: ctx.clone(), visit: visit.clone(), page_epoch: 11, scroll_pos: 42.0, scroll_target: 53.0,
+        };
+        let picker = || {
+            let mut picker = Picker::new(visit.owner, vec![], "old filter".into());
+            picker.cover_browser = Some(CoverBrowser {
+                target_key: visit.key, target_name: "Synthetic".into(), expected: None,
+                manage_parent: Some(parent.clone()), roots: vec![], active_root: 0,
+                current_dir: PathBuf::new(), entries: vec![], revision: 0,
+            });
+            picker
+        };
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.stack = vec![visit.route("manage")];
+        bp.page_focus_epoch = parent.page_epoch;
+        bp.shortcut_picker = Some(picker());
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            bp.back(1.0);
+            assert!(shortcut_cover_returned_this_frame(ui.ctx()));
+        });
+        assert!(!shortcut_cover_returned_this_frame(&ctx));
+        assert!(bp.shortcut_picker.is_none());
+        assert_eq!(bp.page(), visit.route("manage"));
+        assert_eq!(bp.focus.current, Some(visit.detail_control("manage", "cover")));
+        assert_eq!(bp.scroller("page").pos, 42.0);
+        assert_eq!(bp.scroller("page").target, 53.0);
+
+        for (key, epoch) in [(visit.key, 12), (Id::new("another fixture"), 11)] {
+            let fresh = ShortcutVisit { key, ..visit.clone() };
+            bp.stack = vec![fresh.route("manage")];
+            bp.page_focus_epoch = epoch;
+            bp.focus.current = Some(Id::new("fresh control"));
+            bp.library_query = "fresh filter".into();
+            bp.scroller("page").pos = 6.0;
+            bp.shortcut_picker = Some(picker());
+            assert!(close_picker(&mut bp));
+            assert_eq!(bp.focus.current, Some(Id::new("fresh control")));
+            assert_eq!(bp.scroller("page").pos, 6.0);
+            assert_eq!(bp.library_query, "fresh filter");
+        }
     }
 
     #[test]
