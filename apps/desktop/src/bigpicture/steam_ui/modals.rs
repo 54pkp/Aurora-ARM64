@@ -1702,11 +1702,26 @@ fn draw_confirm_modal_frame(
     } else {
         modal_button_height(s).max(48.0 * s)
     };
-    // A short card still needs one whole line above its fixed footer.
-    // Measure the row font, not the total wrapped title height.
-    let line_height = ui.fonts_mut(|fonts| {
+    // Reserve the actual measured heading when it can fit with both full
+    // actions. A short title can wrap at a large scale: reserving only the
+    // nominal font row cuts off its second line despite available space in
+    // this aperture. For an arbitrarily long title, reserve one complete
+    // measured row and leave the remainder in the existing scrollable body.
+    let font_row_height = ui.fonts_mut(|fonts| {
         fonts.row_height(&w::font_bold(SpTypography::PAGE_TITLE * s))
     }).max(30.0 * s);
+    let first_row_height = title.rows.first().map_or(font_row_height, |row| {
+        let ink = row.visuals.mesh_bounds.translate(row.pos.to_vec2());
+        row.rect().bottom().max(if ink.is_positive() { ink.bottom() } else { 0.0 })
+    }).ceil().max(font_row_height);
+    let full_title_height = title_h.max(if title.mesh_bounds.is_positive() {
+        title.mesh_bounds.bottom()
+    } else { 0.0 }).ceil().max(first_row_height);
+    let line_height = if full_title_height <= aperture.height() - btn_h {
+        full_title_height
+    } else {
+        first_row_height
+    };
     let max_card_h = confirm_card_height_limit(aperture.height(), s, btn_h + line_height);
     let (pad_y, button_gap_y) = confirm_review_insets(max_card_h, pad_y, button_gap_y, btn_h, line_height);
     let content_h = pad_y + title_h + 12.0 * s + body_h + warning_h + button_gap_y + btn_h + pad_y;
@@ -6050,6 +6065,84 @@ mod tests {
                         assert!(!text.galley.elided);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_compact_confirm_long_heading_exposes_every_row_without_moving_actions() {
+        let scale = 1.5;
+        for presentation in [ConfirmPresentation::Standard, ConfirmPresentation::Uninstall] {
+            let ctx = egui::Context::default();
+            crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 450.0));
+            let live = Rect::from_min_max(pos2(18.0, 0.0), pos2(598.0, 116.0 * scale));
+            let owner_clip = Rect::from_min_max(live.min, pos2(live.right(), screen.bottom()));
+            let keyboard = Rect::from_min_max(pos2(screen.left(), live.bottom()), screen.max);
+            let mut spec = restart_confirm_spec();
+            spec.title = "Verify the precise device and path before changing the selected copy ".repeat(7)
+                + "Final heading marker";
+            let heading = spec.title.to_uppercase();
+            let error = "Synthetic final action detail".to_owned();
+            spec.body_lines = vec![error.clone()];
+            spec.warning_callout = None;
+            let mut focus = Focus::default();
+            let mut scroll = Scroller::default();
+            let mut footer = None;
+            let mut row_tops: Vec<f32> = Vec::new();
+            let mut frame = 0;
+            loop {
+                let at_tail = frame > 0 && frame == row_tops.len();
+                let delta = if frame == 0 { 0.0 } else if at_tail { 20_000.0 }
+                    else { row_tops[frame] - row_tops[frame - 1] };
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(owner_clip);
+                    crate::bigpicture::osk::reserve_keyboard_rect(ui.ctx(), keyboard);
+                    focus.begin(ui, None, false);
+                    let hit = draw_confirm_modal_with_style(
+                        ui, &mut focus, &mut scroll, screen, scale, 1.0, delta, true,
+                        &spec, presentation, Some(Id::new("synthetic reviewed long heading")),
+                    );
+                    assert!(!hit.cancel_activated && !hit.confirm_activated);
+                    assert_eq!(focus.current, Some(spec.cancel_id));
+                    let cancel = ui.ctx().read_response(spec.cancel_id).expect("live Cancel");
+                    let action = ui.ctx().read_response(spec.confirm_id).expect("live action");
+                    assert!(live.contains_rect(cancel.rect) && live.contains_rect(action.rect));
+                    assert_eq!(cancel.interact_rect, cancel.rect);
+                    assert_eq!(action.interact_rect, action.rect);
+                    assert!(cancel.rect.right() <= action.rect.left());
+                    assert_eq!(*footer.get_or_insert((cancel.rect, action.rect)), (cancel.rect, action.rect));
+                });
+                out.textures_delta.clear();
+                let sought = if at_tail { error.as_str() } else { heading.as_str() };
+                let (text, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == sought => Some((text, shape.clip_rect)),
+                    _ => None,
+                }).expect("production unelided disclosure");
+                assert!(!text.galley.elided);
+                let (cancel, _) = footer.unwrap();
+                assert!(live.contains_rect(clip) && clip.bottom() <= cancel.top());
+                if frame == 0 {
+                    row_tops = text.galley.rows.iter().map(|row| row.pos.y).collect();
+                    assert!(row_tops.len() > 2);
+                    assert!(text.galley.size().y > live.height() - cancel.height(),
+                        "fixture is genuinely taller than the available review space");
+                }
+                if at_tail {
+                    assert!(scroll.pos > 0.0);
+                    assert!(text.pos.y >= clip.top() - 1.0
+                        && text.pos.y + text.galley.size().y <= clip.bottom() + 1.0);
+                    break;
+                }
+                let row = &text.galley.rows[frame];
+                let logical = row.rect().translate(text.pos.to_vec2());
+                let ink = row.visuals.mesh_bounds.translate((text.pos + row.pos.to_vec2()).to_vec2());
+                assert!(clip.expand(1.0).contains_rect(logical), "full heading row {frame}");
+                assert!(!ink.is_positive() || clip.expand(1.0).contains_rect(ink),
+                    "full heading ink {frame}");
+                frame += 1;
             }
         }
     }
