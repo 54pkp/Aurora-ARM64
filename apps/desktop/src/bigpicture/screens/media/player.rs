@@ -1850,8 +1850,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         // The same submitted-pass retirement also retires its visible time
         // and slider readback, not just the old texture above them.
         painter.rect_filled(rails,0.0,Color32::BLACK);
-        draw_rail(&painter,seek_rail,scale,"–:– / –:–",None,None,false,f.t.text);
-        draw_rail(&painter,volume_rail,scale,t!("Volume"),None,None,false,f.t.text);
+        draw_rail(&painter,seek_rail,seek_rail,scale,"–:– / –:–",None,None,false,f.t.text);
+        draw_rail(&painter,volume_rail,volume_rail,scale,t!("Volume"),None,None,false,f.t.text);
     }
     // Renew even while paused, with no unbounded queue or hidden audio.
     bp.media.local_player = Some(s);
