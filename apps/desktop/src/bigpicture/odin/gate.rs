@@ -528,6 +528,10 @@ impl Gate {
                 return Step::Ignore;
             }
             self.last_back = Some(now);
+            // Back is already admitted, but the UI may not have sent CLOSED
+            // yet. The pending tap belongs to the pre-Back drawer and can
+            // otherwise fire while that acknowledgement is still in flight.
+            self.pending_guide = None;
         }
         self.send(key, now)
     }
@@ -1698,6 +1702,48 @@ mod tests {
             Step::Release
         );
         assert_eq!(g.deadline(), None);
+    }
+
+    #[test]
+    fn w52_admitted_back_retires_pending_guide_before_closed_ack() {
+        for bouncing_back in [false, true] {
+            let mut g = Gate::default();
+            let t = Instant::now();
+            let ms = |n| t + Duration::from_millis(n);
+            assert_eq!(g.event("ui_quick", 1.0, ms(0)), Step::Acquire);
+            assert_eq!(g.event("ui_quick", 0.0, ms(1)), Step::Key(Key::Quick));
+            g.mapped();
+            g.ack();
+
+            if bouncing_back {
+                // This earlier Back navigated inside the still-mapped drawer.
+                assert_eq!(g.event("ui_back", 1.0, ms(5)), Step::Key(Key::East));
+                g.ack();
+                assert_eq!(g.event("ui_back", 0.0, ms(6)), Step::Ignore);
+            }
+            assert_eq!(g.event("ui_guide", 1.0, ms(12)), Step::Ignore);
+            assert_eq!(g.event("ui_guide", 0.0, ms(28)), Step::Ignore);
+            let old_deadline = ms(28) + GUIDE_CHORD_WINDOW;
+            assert_eq!(g.deadline(), Some(old_deadline));
+            assert_eq!(
+                g.event("ui_back", 1.0, ms(35)),
+                if bouncing_back { Step::Ignore } else { Step::Key(Key::East) },
+            );
+            // The real timer path runs before CLOSED. A rejected Back bounce
+            // must not discard a tap, but an admitted Back retires it.
+            assert_eq!(
+                g.due(old_deadline),
+                if bouncing_back { Step::Key(Key::Guide) } else { Step::Ignore },
+            );
+            assert_eq!(g.event("ui_back", 0.0, ms(149)), Step::Ignore);
+            assert_eq!(g.closed(ms(150)), Step::Release);
+
+            assert_eq!(g.event("ui_guide", 1.0, ms(400)), Step::Acquire);
+            assert_eq!(g.event("ui_guide", 0.0, ms(430)), Step::Ignore);
+            let fresh_deadline = ms(430) + GUIDE_CHORD_WINDOW;
+            assert_eq!(g.due(fresh_deadline), Step::Key(Key::Guide));
+            assert_eq!(g.due(fresh_deadline), Step::Ignore);
+        }
     }
 
     #[test]
