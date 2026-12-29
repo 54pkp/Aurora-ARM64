@@ -10816,20 +10816,20 @@ async fn online(
                     let target = valid.then(|| st.cloud_target_any(app_id, source.install_dir())).flatten();
                     let permit = st.auto_cloud.preflight(app_id).filter(|_| valid);
                     let Some((target, permit)) = target.zip(permit) else {
-                        sink(Event::CloudSourceReadRejected { source, request, busy: false });
+                        sink(Event::HeldCloudCheckReceipt { source, scope, review: old, request, outcome: crate::HeldCloudCheckOutcome::Unavailable });
                         continue;
                     };
                     if st.cloud_active.contains_key(&app_id) || st.cloud_target_busy(app_id, source.install_dir())
                         || storage_busy(storage, app_id) {
-                        sink(Event::CloudSourceReadRejected { source, request, busy: true });
+                        sink(Event::HeldCloudCheckReceipt { source, scope, review: old, request, outcome: crate::HeldCloudCheckOutcome::Busy });
                         continue;
                     }
                     let Ok(guard) = cloud_lock(st.me, app_id).try_lock_owned() else {
-                        sink(Event::CloudSourceReadRejected { source, request, busy: true });
+                        sink(Event::HeldCloudCheckReceipt { source, scope, review: old, request, outcome: crate::HeldCloudCheckOutcome::Busy });
                         continue;
                     };
                     if !st.held_refresh_current(&source, scope, &old) || !permit.valid() {
-                        sink(Event::CloudSourceReadRejected { source, request, busy: false });
+                        sink(Event::HeldCloudCheckReceipt { source, scope, review: old, request, outcome: crate::HeldCloudCheckOutcome::Unavailable });
                         continue;
                     }
                     // The original held args and review stay in the actor; the worker
@@ -17647,6 +17647,16 @@ impl Online {
             || self.shaders_busy(app_id)
     }
 
+    fn held_check_no_conflict(report: &model::CloudReport, app_id: AppId) -> bool {
+        // A default/partial report without finished is not an affirmative
+        // read. Mode::Check did not transfer either copy; the provider's
+        // listing count must match its actual returned objects.
+        app_id != 0 && report.app_id == app_id && report.finished != 0
+            && report.conflicts.is_empty() && report.errors.is_empty()
+            && !report.review_changed && report.uploaded == 0 && report.downloaded == 0
+            && report.cloud_files as usize == report.files.len()
+    }
+
     fn held_refresh_current(&self, source: &crate::CloudReportSource, scope: crate::LaunchScope,
         old: &std::sync::Arc<()>) -> bool {
         let app = source.app_id();
@@ -17834,27 +17844,34 @@ impl Online {
                     return None;
                 }
                 self.cloud_active.remove(&app_id);
-                if !permit.valid() || !self.held_refresh_current(&source, scope, &old)
-                    || self.cloud_target_busy(app_id, source.install_dir())
-                    || self.cloud_target_any(app_id, source.install_dir()).is_none()
-                    || report.app_id != app_id || !report.errors.is_empty()
-                    || report.review_changed || report.conflicts.is_empty() {
-                    // No fresh actionable conflict: retain the original held
-                    // launch (and block the old choice). No generic report or
-                    // success receipt that could accidentally release it.
-                    sink(Event::CloudSourceReadRejected { source, request, busy: false });
+                use crate::HeldCloudCheckOutcome as ResultKind;
+                let terminal = if !permit.valid() || !self.held_refresh_current(&source, scope, &old)
+                    || self.cloud_target_any(app_id, source.install_dir()).is_none() {
+                    Some(ResultKind::Unavailable)
+                } else if self.cloud_target_busy(app_id, source.install_dir()) {
+                    Some(ResultKind::Busy)
+                } else if report.app_id != app_id || !report.errors.is_empty() || report.review_changed {
+                    Some(ResultKind::ReadFailed)
+                } else if report.conflicts.is_empty() {
+                    Some(if Self::held_check_no_conflict(&report, app_id) { ResultKind::NoConflict }
+                        else { ResultKind::ReadFailed })
+                } else { None };
+                if let Some(outcome) = terminal {
+                    // Retain original holder and blocked old choice. This
+                    // dedicated notification carries no report or authority.
+                    sink(Event::HeldCloudCheckReceipt { source, scope, review: old, request, outcome });
                     return None;
                 }
                 let Some(review) = review.publish(&mut report) else {
-                    sink(Event::CloudSourceReadRejected { source, request, busy: false });
+                    sink(Event::HeldCloudCheckReceipt { source, scope, review: old, request, outcome: ResultKind::ReadFailed });
                     return None;
                 };
                 let Some(key) = report.review.clone() else {
-                    sink(Event::CloudSourceReadRejected { source, request, busy: false });
+                    sink(Event::HeldCloudCheckReceipt { source, scope, review: old, request, outcome: ResultKind::ReadFailed });
                     return None;
                 };
                 let Some((_, _, dir, args)) = self.cloud_review_origins.get(&app_id).cloned() else {
-                    sink(Event::CloudSourceReadRejected { source, request, busy: false });
+                    sink(Event::HeldCloudCheckReceipt { source, scope, review: old, request, outcome: ResultKind::Unavailable });
                     return None;
                 };
                 // Same held turn and args, new capability. Only subsequent
@@ -18551,6 +18568,25 @@ mod invite_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w52_held_check_no_conflict_requires_finished_exact_read_only_result() {
+        let valid = model::CloudReport { app_id:42, finished:9, ..Default::default() };
+        assert!(super::Online::held_check_no_conflict(&valid,42));
+        assert!(!super::Online::held_check_no_conflict(&valid,43));
+        let mut old=valid.clone();old.finished=0;
+        assert!(!super::Online::held_check_no_conflict(&old,42));
+        let mut error=valid.clone();error.errors.push(("synthetic".into(),"failure".into()));
+        assert!(!super::Online::held_check_no_conflict(&error,42));
+        let mut changed=valid.clone();changed.review_changed=true;
+        assert!(!super::Online::held_check_no_conflict(&changed,42));
+        let mut incomplete=valid.clone();incomplete.cloud_files=1;
+        assert!(!super::Online::held_check_no_conflict(&incomplete,42));
+        let mut transferred=valid.clone();transferred.downloaded=1;
+        assert!(!super::Online::held_check_no_conflict(&transferred,42));
+        let mut conflict=valid.clone();conflict.conflicts.push(model::CloudConflict::default());
+        assert!(!super::Online::held_check_no_conflict(&conflict,42));
+    }
+
     #[test]
     fn workshop_rpc_failure_routes_by_command_origin_not_request_id() {
         use super::WorkshopQueryCaller;

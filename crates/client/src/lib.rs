@@ -1669,6 +1669,11 @@ fn next_cloud_copy_request() -> u64 {
     REQUESTS.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Read-only terminal of the exact held Check request. No variant is a
+/// save choice, transfer, sync-success or launch-continuation receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldCloudCheckOutcome { NoConflict, ReadFailed, Busy, Unavailable }
+
 pub(crate) fn held_cloud_copy_command(source: CloudReportSource, scope: LaunchScope,
     report: &model::CloudReport) -> Option<(Command, u64)> {
     if !source.is_owner(scope.owner, scope.login_epoch) || source.app_id() != scope.app_id
@@ -2566,6 +2571,10 @@ pub enum Event {
     CloudSourceRead { source: CloudReportSource, read: u64, request: Option<u64>, report: model::CloudReport },
     /// The selected read did not yield a verified result for this copy.
     CloudSourceReadRejected { source: CloudReportSource, request: u64, busy: bool },
+    /// A terminal read-only Check on the original still-held launch; never
+    /// dispatch a generic CloudReport or release its old choice.
+    HeldCloudCheckReceipt { source: CloudReportSource, scope: LaunchScope,
+        review: Arc<()>, request: u64, outcome: HeldCloudCheckOutcome },
     /// Compatibility observation for older quota producers.
     PropertiesQuotaResult { ticket: cloud::PropertiesQuotaTicket, result: Option<cloud::PropertiesQuota> },
     /// Actual single Properties Cloud quota readback, scoped to the same read ticket.
