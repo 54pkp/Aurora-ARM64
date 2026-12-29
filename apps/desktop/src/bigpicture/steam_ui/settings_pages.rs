@@ -2870,6 +2870,192 @@ mod row_renderer {
     use super::{host::*, settings_paint::{self, RowColumn}};
     use crate::bigpicture::steam_skin::SpPalette;
 
+    // Native appearance is the same saved preference consumed by the shell;
+    // not a focused-only color, a Decky override, or an enablement predicate.
+    fn ordinary_toggle_ink(enabled: bool, focused: bool, high_contrast: bool) -> (Color32, Color32) {
+        if !enabled {
+            (SpPalette::GREYNEUTRAL_10, SpPalette::GREYNEUTRAL_10)
+        } else {
+            (
+                if focused || high_contrast { SpPalette::HIGH_EMPHASIS }
+                else { steam_skin_settings::COLOR_SETTING_LABEL },
+                if high_contrast { SpPalette::HIGH_EMPHASIS }
+                else { steam_skin_settings::COLOR_SETTING_SECONDARY },
+            )
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum AudioBodyGroup { Output, Voice, General, Advanced }
+
+    impl AudioBodyGroup {
+        fn before(key: Option<&str>) -> Self {
+            // These are the actual stable primary keys emitted by audio_rows.
+            // The optional backend-dependent tail (including codec Info rows)
+            // follows the reset control; never infer a group from row count.
+            match key {
+                Some("audio-master-volume" | "audio-output-device") => Self::Output,
+                Some("audio-mic-gain" | "audio-input-source") => Self::Voice,
+                Some("audio-ui-sounds" | "audio-reset-settings") => Self::General,
+                _ => Self::Advanced,
+            }
+        }
+
+        fn title(self) -> &'static str {
+            match self {
+                Self::Output => system::audio_output_heading(),
+                Self::Voice => t!("Voice"),
+                Self::General => t!("General"),
+                Self::Advanced => t!("Advanced Settings"),
+            }
+        }
+
+        fn enter(previous: &mut Option<Self>, key: Option<&str>) -> Option<(Self, bool)> {
+            let group = Self::before(key);
+            if *previous == Some(group) { return None; }
+            let first = previous.is_none();
+            *previous = Some(group);
+            Some((group, first))
+        }
+    }
+
+    // Preserve the reference band at T=100. Long/localized headings use the
+    // exact measured galley for both extent and paint, not a one-line clamp.
+    fn accessible_body_heading_layout(
+        painter: &Painter, mut band: Rect, scale: f32, text: f32, title: &str,
+    ) -> (Rect, std::sync::Arc<egui::Galley>) {
+        let scale = primitives::sanitize_scale(scale);
+        let font = settings_paint::with_text_scale(w::font_medium(16.0 * scale), text);
+        let mut job = egui::text::LayoutJob::simple(
+            title.to_owned(), font, SpPalette::FIELD_LABEL, band.width().max(1.0),
+        );
+        job.wrap.max_rows = usize::MAX;
+        job.wrap.break_anywhere = true;
+        let galley = painter.layout_job(job);
+        band.max.y = band.bottom().max(band.top() + galley.size().y + 8.0 * scale);
+        (band, galley)
+    }
+
+    fn paint_accessible_body_heading(
+        painter: &Painter, band: Rect, scale: f32, text: f32, title: &str,
+    ) -> Rect {
+        let (band, galley) = accessible_body_heading_layout(painter, band, scale, text, title);
+        let top = band.center().y - 0.5 * (galley.size().y + primitives::sanitize_scale(scale));
+        painter.with_clip_rect(band.intersect(painter.clip_rect()))
+            .galley(pos2(band.left(), top), galley, SpPalette::FIELD_LABEL);
+        band
+    }
+
+    #[test]
+    fn w52_body_toggle_contrast_preserves_disabled_and_focus_across_theme_switches() {
+        let normal = (steam_skin_settings::COLOR_SETTING_LABEL, steam_skin_settings::COLOR_SETTING_SECONDARY);
+        let bright = (SpPalette::HIGH_EMPHASIS, SpPalette::HIGH_EMPHASIS);
+        let disabled = (SpPalette::GREYNEUTRAL_10, SpPalette::GREYNEUTRAL_10);
+        for high in [false, true, false, true, false] {
+            assert_eq!(ordinary_toggle_ink(true, false, high), if high { bright } else { normal });
+            assert_eq!(ordinary_toggle_ink(true, true, high),
+                (SpPalette::HIGH_EMPHASIS, if high { bright.1 } else { normal.1 }));
+            for focused in [false, true] {
+                assert_eq!(ordinary_toggle_ink(false, focused, high), disabled);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_body_toggle_long_text_keeps_measured_geometry_on_contrast_change() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let label = "Enable this accessibility preference ".repeat(4);
+            let note = "The setting preserves its existing availability and action. ".repeat(4);
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                for pct in [100, 110, 120, 130, 140, 150] {
+                    let text = settings_paint::text_scale_factor(pct);
+                    let geom = steam_skin_settings::settings_toggle_geometry(
+                        Rect::from_min_size(pos2(0.0, 0.0), vec2(310.0 * scale, 44.0)), scale, true,
+                    );
+                    let width = geom.label.width().max(1.0);
+                    let measure = |high| {
+                        let (label_ink, note_ink) = ordinary_toggle_ink(true, false, high);
+                        let label = layout_wrapped(ui.painter(), &label,
+                            settings_paint::with_text_scale(w::font(16.0 * scale), text),
+                            label_ink, width, settings_text_rows(true, 2));
+                        let note = layout_wrapped(ui.painter(), &note,
+                            settings_paint::with_text_scale(w::font(12.0 * scale), text),
+                            note_ink, width, settings_text_rows(true, 3));
+                        assert!(!label.elided && !note.elided);
+                        assert!(label.rows.len() > 1 && note.rows.len() > 1);
+                        (label.size(), note.size())
+                    };
+                    let normal = measure(false);
+                    assert_eq!(measure(true), normal);
+                    assert_eq!(measure(false), normal);
+                }
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_audio_body_groups_follow_real_rows_not_scale_or_optional_tail_count() {
+        use AudioBodyGroup::*;
+        let keys = [Some("audio-master-volume"), Some("audio-output-device"),
+            Some("audio-mic-gain"), Some("audio-input-source"), Some("audio-ui-sounds"),
+            Some("audio-reset-settings"), Some("audio-mic-mute"), None,
+            Some("audio-stream-synthetic"), Some("audio-safe-ceiling")];
+        let groups = |keys: &[Option<&str>]| {
+            let mut previous = None;
+            keys.iter().enumerate().filter_map(|(i, key)| {
+                AudioBodyGroup::enter(&mut previous, *key).map(|(group, first)| (i, group, first))
+            }).collect::<Vec<_>>()
+        };
+        assert_eq!(groups(&keys), [(0, Output, true), (2, Voice, false), (4, General, false), (6, Advanced, false)]);
+        // Missing backend-extension rows or a filtered primary row do not
+        // synthesize a heading, move another control, or leave a blank band.
+        assert_eq!(groups(&keys[..6]), [(0, Output, true), (2, Voice, false), (4, General, false)]);
+        assert_eq!(groups(&[Some("audio-input-source"), Some("audio-reset-settings"), None]),
+            [(0, Voice, true), (1, General, false), (2, Advanced, false)]);
+        assert!(groups(&[]).is_empty());
+    }
+
+    #[test]
+    fn w52_accessible_body_heading_measures_scaled_galley_and_preserves_row_extent() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let long = "System settings and accessibility controls ".repeat(6);
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                for pct in [100, 110, 120, 130, 140, 150] {
+                    let text = settings_paint::text_scale_factor(pct);
+                    for first in [true, false] {
+                        let origin = pos2(10.0, 50.0);
+                        let band = settings_paint::section_subheader_rect(origin, 180.0, scale, first);
+                        let (expanded, galley) = accessible_body_heading_layout(ui.painter(), band, scale, text, &long);
+                        assert!(!galley.elided && galley.rows.len() > 1);
+                        assert_eq!(galley.job.sections[0].format.font_id.size,
+                            settings_paint::with_text_scale(w::font_medium(16.0 * scale), text).size);
+                        assert_eq!(expanded.top(), band.top());
+                        assert!(expanded.height() >= band.height());
+                        assert!(expanded.height() + 0.01 >= galley.size().y + 8.0 * scale);
+                        let drawn = paint_accessible_body_heading(ui.painter(), band, scale, text, &long);
+                        assert_eq!(drawn, expanded);
+                    }
+                }
+                let base = settings_paint::section_subheader_rect(pos2(10.0, 50.0), 1000.0, scale, false);
+                let (short, _) = accessible_body_heading_layout(ui.painter(), base, scale, 1.0, "Updates");
+                assert_eq!(short, base, "retain the default reference band");
+                // System passes its existing calibrated rectangle, including
+                // the same previous-card gap, into this exact helper.
+                let system = SettingsPageLayout::steam_system_group_rect(pos2(10.0, 50.0), 180.0, scale);
+                let (normal, _) = accessible_body_heading_layout(ui.painter(), system, scale, 1.0, &long);
+                let (large, _) = accessible_body_heading_layout(ui.painter(), system, scale, 1.5, &long);
+                assert!(large.height() > normal.height());
+                assert_eq!(normal.top(), large.top());
+            }
+        });
+        output.textures_delta.clear();
+    }
+
     // Keep the normal 36 CSS px band, allowing wrapped accessibility text
     // to extend it. Its bottom is the origin of the actual focusable row.
     fn power_heading_band(
@@ -3987,6 +4173,11 @@ mod row_renderer {
             let text = if steam_skin {
                 settings_paint::text_scale_factor(settings_paint::settings_text_scale_pct(ui.ctx()))
             } else { 1.0 };
+            // Keep the recording lane and its shared Toggle painter unchanged.
+            // The persisted native config is already the shell's source of truth
+            // (failed saves do not publish a new preference).
+            let body_high_contrast = steam_skin && section != GAME_RECORDING
+                && bp.settings.ensure_accessibility_loaded().high_contrast;
             let field_label_font = if calibrated {
                 w::font(16.0 * control_scale)
             } else {
@@ -4110,9 +4301,7 @@ mod row_renderer {
             } else {
                 display::LauncherOutputScope::Unknown
             };
-            let mut audio_voice_header_painted = false;
-            let mut audio_general_header_painted = false;
-            let mut audio_advanced_header_painted = false;
+            let mut audio_body_group = None;
             let paint_calibrated_subheader = |y: &mut f32, title: &str, first: bool| {
                 let r = settings_paint::section_subheader_rect(pos2(x, *y), width, control_scale, first);
                 settings_paint::paint_section_subheader(
@@ -4478,31 +4667,14 @@ mod row_renderer {
                     );
                     y = r.bottom();
                 }
-                if calibrated && section == AUDIO {
-                    if index == 0 {
-                        paint_calibrated_subheader(&mut y, system::audio_output_heading(), true);
-                    } else if !audio_voice_header_painted
-                        && matches!(
-                            &row,
-                            Row::Choice { key, .. } | Row::Toggle { key, .. }
-                                if matches!(key.as_str(), "audio-input-source" | "audio-mic-mute" | "audio-mic-gain")
-                        )
-                    {
-                        audio_voice_header_painted = true;
-                        paint_calibrated_subheader(&mut y, t!("Voice"), false);
-                    } else if !audio_general_header_painted
-                        && matches!(
-                            &row,
-                            Row::Choice { key, .. } | Row::Toggle { key, .. }
-                                if matches!(key.as_str(), "audio-unplug-mute" | "audio-safe-ceiling" | "audio-ui-sounds")
-                        )
-                    {
-                        audio_general_header_painted = true;
-                        paint_calibrated_subheader(&mut y, t!("General"), false);
-                    } else if !audio_advanced_header_painted && index >= 6 {
-                        audio_advanced_header_painted = true;
-                        paint_calibrated_subheader(&mut y, t!("Advanced Settings"), false);
-                    }
+                // Native Audio keeps its body groups in accessible,
+                // ordinary and in-game layouts. Bands are paint-only, and
+                // share the live row's scroll/clip coordinates.
+                if steam_skin && section == AUDIO
+                    && let Some((group, first)) = AudioBodyGroup::enter(&mut audio_body_group, super::row_key(&row))
+                {
+                    let band = settings_paint::section_subheader_rect(pos2(x, y), width, control_scale, first);
+                    y = paint_accessible_body_heading(&q, band, control_scale, text, group.title()).bottom();
                 }
                 match row {
                     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -4514,15 +4686,9 @@ mod row_renderer {
                         in_system_updates = group == SystemGroup::Updates;
                         let title = group.title();
                         let r = steam_system_group_rect(pos2(x, y), width, control_scale);
-                        settings_paint::paint_section_subheader(
-                            &q,
-                            r,
-                            title,
-                            w::font_medium(16.0 * control_scale),
-                            control_scale,
-                        );
-                        // The next live field starts directly at the group's lower edge.
-                        y = r.bottom();
+                        // The same measured, scaled heading advances the next
+                        // field, preserving the group budget and focus roster.
+                        y = paint_accessible_body_heading(&q, r, control_scale, text, title).bottom();
                     }
                     Row::DownloadReadout { identity, label, value } => {
                         // Both skin/layout paths use the same actual app/owner identity
@@ -5209,15 +5375,12 @@ mod row_renderer {
                             && notification_provider::matrix_position(&key).is_some();
                         let toggle_id = Id::unique(("bp-set-row", section, key.as_str()));
                         let pre_focused = steam_skin && bp.focus.current == Some(toggle_id);
+                        // Specialized notification fallbacks keep their own
+                        // existing visual policy. HC never changes permission.
+                        let high_contrast = body_high_contrast && !account_fallback;
                         let toggle_label_col = |focused: bool| {
                             if steam_skin {
-                                if !enabled {
-                                    SpPalette::GREYNEUTRAL_10
-                                } else if focused {
-                                    SpPalette::HIGH_EMPHASIS
-                                } else {
-                                    steam_skin_settings::COLOR_SETTING_LABEL
-                                }
+                                ordinary_toggle_ink(enabled, focused, high_contrast).0
                             } else if enabled {
                                 f.t.text
                             } else {
@@ -5226,7 +5389,7 @@ mod row_renderer {
                         };
                         let mut label_col = toggle_label_col(pre_focused);
                         let note_col = if steam_skin {
-                            if enabled { steam_skin_settings::COLOR_SETTING_SECONDARY } else { SpPalette::GREYNEUTRAL_10 }
+                            ordinary_toggle_ink(enabled, pre_focused, high_contrast).1
                         } else {
                             f.t.text_dim
                         };
