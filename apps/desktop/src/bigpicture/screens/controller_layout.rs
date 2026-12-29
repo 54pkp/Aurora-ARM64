@@ -7094,7 +7094,7 @@ fn draw_steam_configurator_editor(
             let can_manage = private_rows.is_some() && private_set_surface(bp, ui, f, scope);
             let manage_rows = private_rows.as_ref().map(|rows| rows.iter().map(|(key, title)|
                 (PrivateSetOperation::Rename(key.clone()), summary_caption(title),true)).collect::<Vec<_>>()).unwrap_or_default();
-            let author_rows=action_sets.map(action_set_editor::rows).unwrap_or_default().into_iter()
+            let author_rows=action_sets.map(|ctx| action_set_editor::rows(ctx)).unwrap_or_default().into_iter()
                 .map(|(op,label,enabled)|(PrivateSetOperation::Author(op),label,enabled));
             let operations = std::iter::once((PrivateSetOperation::Add, t!("Add Action Set").to_owned(),true))
                 .chain(manage_rows).chain(author_rows);
