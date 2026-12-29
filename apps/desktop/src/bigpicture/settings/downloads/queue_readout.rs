@@ -41,10 +41,15 @@ pub(super) fn read(downloads: &Downloads, state: &client::State, demo: bool) -> 
             Ok(mode) => mode,
             Err(status) => return disclose_warning(summary(status), warning, false, state.online()),
         };
+        let frame = downloads.native_queue_frame(state);
+        if mode == SnapshotMode::Reconnecting {
+            let rows = reconnecting_rows(state, frame.as_ref(), &|bytes| downloads.tv_rate(bytes));
+            return disclose_warning(rows, warning, false, false);
+        }
         let held_rows = fold_holds(held.rows.iter().map(|row| {
             (row.request.app_id, hold_tag(&row.reason))
         }));
-        let Some(frame) = downloads.native_queue_frame(state) else {
+        let Some(frame) = frame else {
             return disclose_warning(summary(t!("Unknown")), warning, false, state.online());
         };
         let sampled = exact_worker_readback(&frame, state.steam_id, state.launch_epoch);
@@ -118,13 +123,17 @@ fn owner_ready(state: &client::State) -> Result<(), &'static str> {
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SnapshotMode { Ready, CatalogPending }
+enum SnapshotMode {
+    Ready,
+    CatalogPending,
+    Reconnecting,
+}
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn snapshot_mode(state: &client::State, catalog_ready: bool) -> Result<SnapshotMode, &'static str> {
     owner_ready(state)?;
     if matches!(state.link, client::Link::Reconnecting { .. }) {
-        return Err(t!("Reconnecting…"));
+        return Ok(SnapshotMode::Reconnecting);
     }
     // An online catalog refresh pauses dispatch/recovery, not necessarily
     // the already-running worker or verification. Retain only the observed
@@ -138,10 +147,37 @@ fn snapshot_mode(state: &client::State, catalog_ready: bool) -> Result<SnapshotM
     Ok(SnapshotMode::Ready)
 }
 
+/// During reconnect, retain only the exact paused worker's observed bytes.
+/// A retained AppID, queue order or terminal row is not a fresh publication.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn reconnecting_rows(
+    state: &client::State,
+    frame: Option<&crate::builtin::downloads::NativeQueueFrame>,
+    rate: &impl Fn(u64) -> String,
+) -> Vec<Row> {
+    let mut rows = summary(t!("Reconnecting…"));
+    if let Some(frame) = frame
+        && let Some((id, _)) = frame.worker
+        && let Some(sample) = exact_worker_readback(frame, state.steam_id, state.launch_epoch)
+        && matches!(sample.phase, TransferActivity::Paused(_))
+        && !state.download_held(id)
+        && !state.download_queue.contains(&id)
+        && let Some(d) = state.downloads.get(&id).filter(|d| {
+            d.app_id == id
+                && d.error.is_none()
+                && matches!(d.phase, Phase::Preparing | Phase::Checking | Phase::Downloading)
+        })
+    {
+        rows.push(app_readout(
+            state, id, format_observation(d, sample, SnapshotMode::Reconnecting, rate),
+        ));
+    }
+    rows
+}
+
 // Persistence health and live observations are different evidence. A real
 // warning makes the whole saved queue uncertain, but does not erase a valid
-// owner-scoped worker, verification or queued row. While the account/transport
-// gate is pending, retain its status and do not project any task rows.
+// owner-scoped observation. During reconnect, keep the transport status first.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn disclose_warning(
     mut rows: Vec<Row>, warning: Option<&str>, projected: bool, online: bool,
@@ -777,7 +813,9 @@ mod tests {
         assert_eq!(snapshot_mode(&state, true), Err(t!("Unavailable")));
         state = session();
         state.link = client::Link::Reconnecting { attempt: 1, retry_in: 1 };
-        assert_eq!(snapshot_mode(&state, true), Err(t!("Reconnecting…")));
+        assert_eq!(snapshot_mode(&state, true), Ok(SnapshotMode::Reconnecting));
+        let reconnecting = reconnecting_rows(&state, None, &|_| unreachable!());
+        assert_eq!(read(&reconnecting), vec![(t!("Downloads"), t!("Reconnecting…"))]);
         state.link = client::Link::Offline;
         assert_eq!(snapshot_mode(&state, false), Ok(SnapshotMode::Ready));
         assert_eq!(snapshot_mode(&state, true), Ok(SnapshotMode::Ready));
@@ -1419,6 +1457,65 @@ mod tests {
         assert_eq!(terminal_label(&d), t!("Unknown"));
         d.error = None;
         assert_eq!(terminal_label(&d), t!("Completed"));
+    }
+
+    #[test]
+    fn w52_reconnecting_readout_retains_only_exact_paused_worker_amounts() {
+        use crate::builtin::downloads::{NativeQueueFrame, NativeTransfer};
+        let mut state = session();
+        state.launch_epoch = 7;
+        state.link = client::Link::Reconnecting { attempt: 1, retry_in: 0 };
+        state.download_queue = vec![18];
+        let status = DownloadStatus {
+            app_id: 17, phase: Phase::Downloading, paused: true,
+            downloaded: 48, download_total: 100, disk_done: 31, disk_total: 100,
+            speed: 54321, disk_speed: 12345, ..Default::default()
+        };
+        state.downloads.insert(17, status.clone());
+        let metrics = transfer_readback(&status, false, None);
+        let current = NativeTransfer {
+            owner: state.steam_id, login_epoch: state.launch_epoch, app: 17, job: 9,
+            // Even if a pace window is retained, reconnect has no live rates or ETA.
+            metrics: TransferReadback {
+                network_bps: 54321, disk_bps: 12345, eta_seconds: Some(300), ..metrics
+            },
+            cancellable: true, pausable: false, resumable: true,
+        };
+        let frame = NativeQueueFrame {
+            worker: Some((17, 9)), current: Some(current), upcoming: vec![18],
+            catalog_ready: true, queue_published: true, last_result: None,
+        };
+        let rows = reconnecting_rows(&state, Some(&frame), &|_| panic!("stale rate"));
+        let rows = read(&rows);
+        assert_eq!(rows.len(), 2); // no queue, completion, or full count
+        assert_eq!(rows[0], (t!("Downloads"), t!("Reconnecting…")));
+        let (title, value) = rows[1];
+        assert_eq!(title, "#17");
+        assert!(value.starts_with(t!("Paused")) && value.contains("48%") && value.contains("31%"));
+        assert_eq!(value.lines().count(), 5); // pause + two amounts + two unknown rates
+        assert!(!value.contains("54321") && !value.contains("12345"));
+
+        let assert_unconfirmed = |state: &client::State, frame: Option<&NativeQueueFrame>| {
+            let rows = reconnecting_rows(state, frame, &|_| panic!("unconfirmed rate"));
+            assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Reconnecting…"))]);
+        };
+        assert_unconfirmed(&state, None);
+        for rejected in [
+            NativeTransfer { owner: state.steam_id + 1, ..current },
+            NativeTransfer { login_epoch: 6, ..current },
+            NativeTransfer { app: 18, ..current },
+            NativeTransfer { job: 8, ..current }, // same AppID, obsolete job
+            NativeTransfer { metrics: TransferReadback {
+                phase: TransferActivity::Offline, ..metrics
+            }, ..current },
+        ] {
+            let wrong = NativeQueueFrame { current: Some(rejected), ..frame.clone() };
+            assert_unconfirmed(&state, Some(&wrong));
+        }
+        let unsampled = NativeQueueFrame { current: None, ..frame.clone() };
+        assert_unconfirmed(&state, Some(&unsampled));
+        state.download_queue.push(17);
+        assert_unconfirmed(&state, Some(&frame));
     }
 
     #[test]

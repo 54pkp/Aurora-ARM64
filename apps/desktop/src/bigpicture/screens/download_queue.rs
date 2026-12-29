@@ -218,6 +218,7 @@ impl Review {
     fn current(state: &client::State, id: AppId, input: Option<&Input>) -> Option<Self> {
         if id == 0 || state.steam_id == 0 || state.launch_epoch == 0 || state.account == "demo"
             || state.phase != client::state::Phase::LoggedIn || state.download_held(id)
+            || matches!(state.link, client::Link::Reconnecting { .. })
         {
             return None;
         }
@@ -266,7 +267,10 @@ impl Review {
                     || state.queued_target() != Some(self.target),
             },
             Event::LaunchEpoch { owner, epoch } => *owner == self.owner && *epoch > self.login_epoch,
-            Event::Link(link) => (*link == client::Link::Online) != self.online,
+            // Offline and reconnecting both have online=false. A consent
+            // contact never survives the transition between those modes.
+            Event::Link(link) => matches!(link, client::Link::Reconnecting { .. })
+                || (*link == client::Link::Online) != self.online,
             Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::ConnectionError { .. }
                 | Event::LoginFailed(_) | Event::LoginCancelled => true,
             _ => false,
@@ -1961,6 +1965,25 @@ mod tests {
         assert!(matches!(sent.as_slice(), [Command::CancelReviewedDownload {
             owner: 9, app_id: 17, expected, online: true,
         }] if *expected == target));
+    }
+
+    #[test]
+    fn w52_cancel_review_does_not_survive_an_offline_reconnect_round_trip() {
+        use client::Link::{Offline, Reconnecting};
+        let retry = Reconnecting { attempt: 1, retry_in: 0 };
+        let active = active_review_fixture();
+        for target in [
+            Target::Active { job: 12, paused: true },
+            Target::Queued { revision: 91 },
+        ] {
+            let mut review = Review { target, online: false, ..active };
+            review.observe(&client::Event::Link(Offline));
+            assert!(!review.expired, "stable offline mode permits a new local review");
+            review.observe(&client::Event::Link(retry));
+            review.observe(&client::Event::Link(Offline));
+            assert!(review.expired);
+            review.send(None, |_| panic!("old offline contact must not dispatch"));
+        }
     }
 
     #[test]
