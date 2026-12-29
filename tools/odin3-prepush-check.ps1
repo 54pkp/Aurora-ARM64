@@ -283,11 +283,140 @@ if enabled:
             continue
         for pos, issue in owned_fd_gate(lex.sub(blank, src), require_walk=n == ARMADA):
             issues.append("%s:%d: %s" % (n, src.count("\n",0,pos)+1,issue))
-power = (root/"apps/desktop/src/bigpicture/settings/power.rs").read_text(encoding="utf-8")
-exports = ("power_rows", "save_power_sleep_policy_and_signal", "step_power_sleep_preset", "format_power_sleep_mins", "load_charge_limit_policy_from_disk", "save_charge_limit_policy_to_disk", "spawn_hardware_charge_limit")
-for sym in exports:
-    if not re.search(r"\bpub(?:\([^)]*\))?\s+fn\s+" + re.escape(sym) + r"\b", lex.sub(blank,power)):
-        issues.append("settings/power.rs missing export: " + sym)
+# The settings power helpers are intentionally private after their callers moved
+# to guarded, scope-bound transactions. Keep the four actual public interfaces,
+# and require the production definitions and edges instead of exporting stubs.
+POWER_SETTINGS = "apps/desktop/src/bigpicture/settings/power.rs"
+POWER_PAGES = "apps/desktop/src/bigpicture/steam_ui/settings_pages.rs"
+POWER_PREFS = "apps/desktop/src/bigpicture/system/display_ergonomics.rs"
+POWER_APP = "apps/desktop/src/app.rs"
+POWER_FILES = (POWER_SETTINGS, POWER_PAGES, POWER_PREFS, POWER_APP, ARMADA)
+power_defs = (
+    (POWER_SETTINGS, "power_rows", True),
+    (POWER_SETTINGS, "step_power_sleep_preset", True),
+    (POWER_SETTINGS, "format_power_sleep_mins", True),
+    (POWER_SETTINGS, "save_charge_limit_policy_to_disk", True),
+    (POWER_SETTINGS, "observe_power_preferences", False),
+    (POWER_SETTINGS, "read_sleep_pref", False),
+    (POWER_SETTINGS, "publish_sleep_preference", False),
+    (POWER_SETTINGS, "publish_sleep_preference_with", False),
+    (POWER_SETTINGS, "read_charge_pref", False),
+    (POWER_SETTINGS, "persist_charge_policy_with", False),
+    (POWER_SETTINGS, "charge_edit", False),
+    (POWER_SETTINGS, "spawn_hardware_charge_limit", False),
+    (POWER_PREFS, "persist_preference_fields", True),
+    (POWER_PREFS, "persist_preference_fields_at", False),
+    (POWER_PREFS, "save_json_atomic_private", True),
+    (POWER_APP, "tick_power_and_battery_policies", False),
+    (ARMADA, "apply_charge_request_blocking", True),
+    (ARMADA, "run_charge_transaction", False),
+)
+
+def power_mask(source):
+    mask = lex.sub(blank, source)
+    mask = rust_prod(mask, mask)
+    # Also exclude standalone #[test] functions (the shared production
+    # scanner already excludes cfg(test) items). Do not let a fixture
+    # satisfy a missing production path.
+    test = re.compile(r"#\s*\[\s*test\s*\]\s*(?:#\s*\[[^\]]*\]\s*)*(?:(?:pub(?:\([^)]*\))?|unsafe|async)\s+)*fn\s+\w+[^;{}]*\{")
+    chars = list(mask)
+    for m in test.finditer(mask):
+        body = balanced(mask, m.end()-1, "{", "}")
+        end = m.end()+len(body)+1
+        chars[m.start():end] = re.sub(r"[^\n]", " ", mask[m.start():end])
+    return "".join(chars)
+
+def power_decl(source, name):
+    return re.search(r"\b(?P<public>pub(?:\([^)]*\))?\s+)?fn\s+(?P<name>"
+                     + re.escape(name) + r")\b(?:\s*<[^;{}\n]*>)?\s*\([^;{}]*\)[^;{}]*\{", source)
+
+def power_call(name):
+    return r"\b" + re.escape(name) + r"\s*\("
+
+# These are deliberately scoped to the actual caller bodies. A declaration,
+# comment, test, unrelated reference or pub-only no-op is not the old contract.
+power_edges = (
+    (POWER_SETTINGS, "power_rows", "observe_power_preferences", power_call("observe_power_preferences")),
+    (POWER_SETTINGS, "power_rows", "publish_sleep_preference", power_call("publish_sleep_preference")),
+    (POWER_SETTINGS, "power_rows", "charge_edit", power_call("charge_edit")),
+    (POWER_SETTINGS, "power_rows", "step_power_sleep_preset", power_call("step_power_sleep_preset")),
+    (POWER_SETTINGS, "power_rows", "format_power_sleep_mins", power_call("format_power_sleep_mins")),
+    (POWER_SETTINGS, "observe_power_preferences", "read_charge_pref", power_call("read_charge_pref")),
+    (POWER_SETTINGS, "observe_power_preferences", "read_sleep_pref", power_call("read_sleep_pref")),
+    (POWER_SETTINGS, "publish_sleep_preference", "publish_sleep_preference_with", power_call("publish_sleep_preference_with")),
+    (POWER_SETTINGS, "publish_sleep_preference", "persist_preference_fields", power_call("display_ergonomics::persist_preference_fields")),
+    (POWER_SETTINGS, "publish_sleep_preference", "read_sleep_pref", power_call("read_sleep_pref")),
+    (POWER_SETTINGS, "publish_sleep_preference", "update_preference_readback", power_call("update_preference_readback")),
+    (POWER_SETTINGS, "publish_sleep_preference_with", "save", power_call("save")),
+    (POWER_SETTINGS, "publish_sleep_preference_with", "revision signal", r"\bId::unique\s*\(\s*display_ergonomics::POWER_SLEEP_POLICY_REV_CTX_KEY\s*\)"),
+    (POWER_SETTINGS, "publish_sleep_preference_with", "publish revision", r"\bd\.insert_temp\s*\(\s*key\s*,\s*next\s*\)"),
+    (POWER_PREFS, "persist_preference_fields", "persist_preference_fields_at", power_call("persist_preference_fields_at")),
+    (POWER_PREFS, "persist_preference_fields_at", "private atomic save/readback", r"\bsave_json_atomic_private\s*\([^;{}]*\)\s*\?\s*;[\s\S]*?\bread\s*\(\s*\)\s*\?"),
+    (POWER_APP, "tick_power_and_battery_policies", "read revision signal", r"\bd\.get_temp\s*::<u64>\s*\(\s*egui::Id::unique\s*\(\s*POWER_SLEEP_POLICY_REV_CTX_KEY\s*\)\s*\)"),
+    (POWER_APP, "tick_power_and_battery_policies", "reload signalled policy", r"\bself\.power_sleep_policy_cache\.get_or_reload\s*\(\s*now\s*,\s*ctx_rev\s*,"),
+    (POWER_SETTINGS, "save_charge_limit_policy_to_disk", "persist_charge_policy_with", power_call("persist_charge_policy_with")),
+    (POWER_SETTINGS, "save_charge_limit_policy_to_disk", "read_charge_pref", power_call("read_charge_pref")),
+    (POWER_SETTINGS, "save_charge_limit_policy_to_disk", "private atomic save", power_call("display_ergonomics::save_json_atomic_private")),
+    (POWER_SETTINGS, "persist_charge_policy_with", "write followed by readback", r"\bwrite\s*\(\s*\)\s*\?\s*;[\s\S]*?\bread\s*\(\s*\)\s*\?"),
+    (POWER_SETTINGS, "charge_edit", "save before hardware spawn", r"\bsave_charge_limit_policy_to_disk\s*\([\s\S]*?\bspawn_hardware_charge_limit\s*\("),
+    (POWER_SETTINGS, "spawn_hardware_charge_limit", "read_charge_pref", power_call("read_charge_pref")),
+    (POWER_SETTINGS, "spawn_hardware_charge_limit", "apply_charge_request_blocking", power_call("armada_power::apply_charge_request_blocking")),
+    (ARMADA, "apply_charge_request_blocking", "run_charge_transaction", power_call("run_charge_transaction")),
+    (ARMADA, "apply_charge_request_blocking", "guarded hardware command", power_call("charge_guarded_command")),
+    (ARMADA, "run_charge_transaction", "write followed by device probe", r"\bwrite\s*\([^;{}]*\)[\s\S]*?\bprobe\s*\(\s*\)"),
+)
+power_route = r"\bPOWER\s*=>\s*power::power_rows\s*\("
+
+def power_path_gates(sources):
+    bodies = {}
+    for path, name, public in power_defs:
+        src = sources.get(path, "")
+        m = power_decl(src, name)
+        if m is None or (public and m["public"] is None):
+            yield path + " missing " + ("export: " if public else "production function: ") + name
+            continue
+        bodies[path, name] = balanced(src, m.end()-1, "{", "}")
+    if not re.search(power_route, sources.get(POWER_PAGES, "")):
+        yield POWER_PAGES + " missing POWER settings route to power::power_rows"
+    for path, name, target, pat in power_edges:
+        if not re.search(pat, bodies.get((path, name), "")):
+            yield path + " missing production path: " + name + " -> " + target
+
+def power_path_selftest(sources):
+    # Regression on the same in-memory production masks. Remove each required
+    # definition in turn, leaving its callers intact; disconnect each path in
+    # its caller body while leaving its other occurrences and declaration.
+    # Neither operation touches the source tree or runs production code.
+    for path, name, public in power_defs:
+        src = sources[path]
+        m = power_decl(src, name)
+        mutated = dict(sources)
+        mutated[path] = src[:m.start("name")] + "_" * len(name) + src[m.end("name"):]
+        expected = path + " missing " + ("export: " if public else "production function: ") + name
+        if expected not in set(power_path_gates(mutated)):
+            yield "power gate self-test accepted missing definition: " + name
+    for path, name, target, pat in power_edges:
+        src = sources[path]
+        m = power_decl(src, name)
+        body = balanced(src, m.end()-1, "{", "}")
+        # Mask the matching witness without changing brace structure; other
+        # paths can also fail, but this precise missing edge must be reported.
+        changed = re.sub(pat, lambda x: re.sub(r"[^{}\n]", " ", x.group()), body)
+        mutated = dict(sources)
+        mutated[path] = src[:m.end()] + changed + src[m.end()+len(body):]
+        expected = path + " missing production path: " + name + " -> " + target
+        if expected not in set(power_path_gates(mutated)):
+            yield "power gate self-test accepted disconnected path: " + name + " -> " + target
+    mutated = dict(sources)
+    mutated[POWER_PAGES] = re.sub(power_route, " ", sources[POWER_PAGES])
+    if POWER_PAGES + " missing POWER settings route to power::power_rows" not in set(power_path_gates(mutated)):
+        yield "power gate self-test accepted missing POWER settings route"
+
+power_sources = {path: power_mask((root/path).read_text(encoding="utf-8")) for path in POWER_FILES}
+power_issues = list(power_path_gates(power_sources))
+issues.extend(power_issues)
+if not power_issues:
+    issues.extend(power_path_selftest(power_sources))
 print("Static comparison merge-base:", base)
 if issues:
     sys.exit("\n".join(issues))
