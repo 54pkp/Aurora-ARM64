@@ -229,6 +229,13 @@ fn reader_confirm_visible(bounds: Rect, interact: Rect, clip: Rect) -> bool {
         && clip.contains_rect(bounds) && interact.contains_rect(bounds)
 }
 
+fn reader_pointer_replaces_anchor(
+    pending: Option<Id>, row: Id, bounds: Rect, stable: bool, down: Option<egui::Pos2>,
+) -> bool {
+    pending.is_some_and(|anchor| anchor != row) && stable
+        && down.is_some_and(|pos| bounds.contains(pos))
+}
+
 // A drag belongs to the scroll area that was visible when it began. Keep its
 // release from acting on the breadcrumb/list freshly revealed by Back.
 fn reader_pointer_busy(ctx: &egui::Context) -> bool {
@@ -409,8 +416,8 @@ fn reader_input(
     }
 
     // A delayed result may arrive after Back. Do not discard its exact
-    // return anchor on an early A or pointer edge. An explicit new move may
-    // abandon the anchor only after a real interactive parent frame exists.
+    // return anchor on an early A or stale pointer edge. A new move or a
+    // fresh contact on a witnessed parent row can take over.
     if reader.requested_focus.is_some()
         && presses.iter().any(|&(p,_)|matches!(p,Press::Move(_)))
         && reader.actions.as_ref().is_some_and(|paint|
@@ -607,6 +614,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
     };
     let desired = reader.requested_focus;
     let mut recovered = false;
+    let mut pointer_replaced_anchor = false;
     let mut controller_admitted=false;
     let mut pointer_admitted=0usize;
     let mut invalid_pointer=false;
@@ -617,7 +625,17 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
             }
             let clip = row_ui.clip_rect().intersect(area).intersect(ctx.content_rect());
             let fully_shown=reader_confirm_visible(response.rect,response.interact_rect,clip);
-            if desired == Some(response.id) && !recovered {
+            let (stable,pointer)=if fully_shown {
+                painted.record(prior.as_ref(),response.id,response.rect,pointer_down,held,release)
+            } else {(false,false)};
+            // A removed or failed list row cannot supply the old return
+            // anchor. Let an explicit new press take over, never a release
+            // inherited from the child, a clipped row, or changed geometry.
+            let replaces = reader_pointer_replaces_anchor(
+                desired, response.id, response.rect, stable, pointer_down,
+            );
+            pointer_replaced_anchor |= replaces;
+            if desired == Some(response.id) && !recovered && !pointer_replaced_anchor {
                 restore_focus(bp, desired);
                 if !fully_shown {response.scroll_to_me(Some(egui::Align::Center));}
                 recovered=fully_shown;
@@ -628,11 +646,8 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
             if hit.focused && bp.focus.moved && !clip.contains_rect(response.rect) {
                 response.scroll_to_me(Some(egui::Align::Center));
             }
-            let (stable,pointer)=if fully_shown {
-                painted.record(prior.as_ref(),response.id,response.rect,pointer_down,held,release)
-            } else {(false,false)};
             if response.clicked() {
-                if desired.is_none() && pointer && !bp.focus.moved {pointer_admitted+=1;}
+                if (desired.is_none() || replaces) && pointer && !bp.focus.moved {pointer_admitted+=1;}
                 else {invalid_pointer=true;}
             }
             if confirm != Some(response.id) {
@@ -665,7 +680,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
     }
     reader.painted_frame = Some(frame);
     reader.actions=Some(painted);
-    if recovered {
+    if recovered || pointer_replaced_anchor {
         reader.requested_focus = None;
     }
 
@@ -834,6 +849,37 @@ mod tests {
         assert!(reader_pointer_ready(&mut wait, true, true)); // a new contact
         assert!(!reader_pointer_ready(&mut wait, false, false)); // covered reader
         assert!(!reader_pointer_ready(&mut wait, true, true));
+    }
+
+    #[test]
+    fn w52_reader_missing_return_only_yields_to_a_fresh_witnessed_contact() {
+        let scope = Id::new("synthetic-guide-list");
+        let row = Id::new("synthetic-current-retry");
+        let missing = Id::new("synthetic-lost-guide");
+        let rect = Rect::from_min_size(egui::pos2(12.0, 30.0), egui::vec2(84.0, 30.0));
+        let new_press = Some(rect.center());
+        let mut painted = ReaderRowsPaint::new(scope, 8);
+        painted.record(None, row, rect, None, false, false);
+
+        let mut down = ReaderRowsPaint::new(scope, 9);
+        let (stable, fire) = down.record(Some(&painted), row, rect, new_press, true, false);
+        assert!(!fire);
+        assert!(reader_pointer_replaces_anchor(Some(missing), row, rect, stable, new_press));
+        assert!(!reader_pointer_replaces_anchor(Some(row), row, rect, stable, new_press));
+
+        let mut up = ReaderRowsPaint::new(scope, 10);
+        let (stable, fire) = up.record(Some(&down), row, rect, None, false, true);
+        assert!(fire);
+        assert!(!reader_pointer_replaces_anchor(Some(missing), row, rect, stable, None));
+
+        let mut reflow = ReaderRowsPaint::new(scope, 9);
+        let shifted = rect.translate(egui::vec2(2.0, 0.0));
+        let (stable, _) = reflow.record(Some(&painted), row, shifted, new_press, true, false);
+        assert!(!reader_pointer_replaces_anchor(Some(missing), row, shifted, stable, new_press));
+
+        let mut other_login = ReaderRowsPaint::new(scope.with("different"), 9);
+        let (stable, _) = other_login.record(Some(&painted), row, rect, new_press, true, false);
+        assert!(!reader_pointer_replaces_anchor(Some(missing), row, rect, stable, new_press));
     }
 
     #[test]
