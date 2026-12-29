@@ -1455,11 +1455,51 @@ fn comments(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, entry: &hub::
 // ---------- guides ----------
 
 pub(super) fn native_guide(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, entry: hub::FileEntry) {
-    ui.label(w::text_bold(&entry.title, 24.0, t.text));
+    let scale = rich::native_guide_scale(ui);
+    ui.add(egui::Label::new(w::text_bold(&entry.title, 24.0 * scale, t.text)).wrap());
     author(ui, t, io, entry.creator, "", 26.0);
     ui.add_space(8.0);
     let guide = hub::Item { description: entry.description.clone(), entry, ..Default::default() };
     guide_body(hv, ui, t, io, &guide);
+}
+
+fn guide_section_id(jump_slot: egui::Id, ordinal: usize, section: &hub::Section) -> egui::Id {
+    jump_slot.with((ordinal, &section.title, &section.html))
+}
+
+fn guide_index(
+    ui: &mut Ui, t: &Theme, io: &mut Io, sections: &[hub::Section],
+    native_slot: Option<egui::Id>, scale: f32,
+) -> Option<usize> {
+    let mut jump = None;
+    w::card(t).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(w::caption_text(t, t!("GUIDE INDEX")));
+        ui.add_space(4.0);
+        for (i, section) in sections.iter().enumerate() {
+            let label = egui::Label::new(w::text(&section.title, 13.0 * scale, t.text_dim));
+            if let Some(slot) = native_slot {
+                // One measured in-article control per exact section. The
+                // full wrapped text and its click geometry share one row.
+                let text = ui.add(label.wrap());
+                let id = guide_section_id(slot, i, section).with("index-row");
+                let response = ui.interact(text.rect, id, Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                rich::begin_guide_index_hit(ui, id);
+                let hit = io.hit(ui, &response);
+                let pointer = rich::take_guide_index_hit(ui, id);
+                if hit.is_some_and(|h| matches!(h.source, super::ReaderSource::Confirm) || pointer) {
+                    jump = Some(i);
+                }
+            } else {
+                let r = ui.add(label.truncate().sense(Sense::click()));
+                if io.activate(ui, r.on_hover_cursor(egui::CursorIcon::PointingHand)) {
+                    jump = Some(i);
+                }
+            }
+        }
+    });
+    jump
 }
 
 fn guide_body(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::Item) {
@@ -1478,8 +1518,28 @@ fn guide_body(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::I
         Some(Ok(hub::ReaderPage::Guide(g))) => Some(g),
         Some(Ok(_)) => return,
     };
+    let native_slot = io.reader_visit.map(|visit| egui::Id::new((
+        "native-guide-section", visit.app, visit.generation, visit.token, id, it.entry.creator,
+    )));
+    let scale = if native_slot.is_some() { rich::native_guide_scale(ui) } else { 1.0 };
+    let inline_index = native_slot.is_some() && ui.available_width() <= 820.0;
+    let frame = ui.ctx().cumulative_frame_nr();
+    let pending = native_slot.and_then(|slot| {
+        if !ui.is_enabled() || !ui.is_visible() || ui.ctx().will_discard() {
+            return None;
+        }
+        ui.data_mut(|d| {
+            let jump = d.get_temp::<(u64, egui::Id)>(slot)?;
+            if jump.0 == frame {
+                return None;
+            }
+            d.remove::<(u64, egui::Id)>(slot);
+            (jump.0.checked_add(1) == Some(frame)).then_some(jump)
+        })
+    });
     let side = if io.overlay { 230.0 } else { 290.0 };
-    let mut jump = None;
+    let mut inline_jump = None;
+    let mut side_jump = None;
     columns(
         ui,
         side,
@@ -1489,9 +1549,11 @@ fn guide_body(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::I
             // Overview, like the top of Steam's guide page.
             egui::Frame::new().fill(t.surface).corner_radius(t.corner_small()).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal_top(|ui| {
+                let narrow = native_slot.is_some() && ui.available_width() < 300.0 * scale;
+                let overview = |ui: &mut Ui| {
                     if let Some(p) = &it.entry.preview && (!io.native() || super::reader_image(p)) {
-                        let (r, _) = ui.allocate_exact_size(vec2(96.0, 96.0), Sense::hover());
+                        let size = (96.0 * scale).min(ui.available_width().max(1.0));
+                        let (r, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
                         w::image_or_skeleton(ui, t, r, p, CornerRadius::same(4));
                         ui.add_space(8.0);
                     }
@@ -1499,32 +1561,45 @@ fn guide_body(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::I
                         stars(ui, t, it.entry.votes_up, it.entry.votes_down, 14.0);
                         let overview = guide.as_ref().map(|g| g.overview.clone()).filter(|o| !o.is_empty()).unwrap_or_else(|| it.description.clone());
                         let doc = super::reader_doc(io, &overview);
-                        if let Some(click) = rich::show(ui, t, &doc, 14.0) {
+                        if native_slot.is_some() {
+                            rich::show_native_guide(ui, t, &doc, 14.0 * scale);
+                        } else if let Some(click) = rich::show(ui, t, &doc, 14.0) {
                             hv.follow(io, click);
                         }
                     });
-                });
+                };
+                if narrow { ui.vertical(overview); } else { ui.horizontal_top(overview); }
             });
             ui.add_space(14.0);
             let Some(g) = &guide else {
                 w::loading(ui, t, &t!("Loading…"));
                 return;
             };
+            if inline_index && !g.sections.is_empty() {
+                inline_jump = guide_index(ui, t, io, &g.sections, native_slot, scale);
+                ui.add_space(12.0);
+            }
             for (i, s) in g.sections.iter().enumerate() {
                 let r = egui::Frame::new().fill(t.surface).corner_radius(t.corner_small()).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     if !s.title.is_empty() {
-                        ui.add(egui::Label::new(w::text_bold(&s.title, 19.0, t.text)).wrap());
+                        ui.add(egui::Label::new(w::text_bold(&s.title, 19.0 * scale, t.text)).wrap());
                         let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
                         ui.painter().rect_filled(line, CornerRadius::ZERO, t.border);
                         ui.add_space(6.0);
                     }
                     let doc = super::reader_doc(io, &s.html);
-                    if let Some(click) = rich::show(ui, t, &doc, 14.5) {
+                    if native_slot.is_some() {
+                        rich::show_native_guide(ui, t, &doc, 14.5 * scale);
+                    } else if let Some(click) = rich::show(ui, t, &doc, 14.5) {
                         hv.follow(io, click);
                     }
                 });
-                if hv.scroll_to == Some(i) {
+                if let Some(slot) = native_slot {
+                    if ui.is_enabled() && pending.is_some_and(|(_, target)| target == guide_section_id(slot, i, s)) {
+                        r.response.scroll_to_me(Some(Align::TOP));
+                    }
+                } else if hv.scroll_to == Some(i) {
                     r.response.scroll_to_me(Some(Align::TOP));
                     hv.scroll_to = None;
                 }
@@ -1543,21 +1618,9 @@ fn guide_body(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::I
                 membership_controls(ui, t, io, it, FileKind::Guides, false);
             });
             ui.add_space(12.0);
-            if let Some(g) = &guide {
-                if !g.sections.is_empty() {
-                    w::card(t).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(w::caption_text(&t, t!("GUIDE INDEX")));
-                        ui.add_space(4.0);
-                        for (i, s) in g.sections.iter().enumerate() {
-                            let r = ui.add(egui::Label::new(w::text(&s.title, 13.0, t.text_dim)).truncate().sense(Sense::click()));
-                            if io.activate(ui, r.on_hover_cursor(egui::CursorIcon::PointingHand)) {
-                                jump = Some(i);
-                            }
-                        }
-                    });
-                    ui.add_space(12.0);
-                }
+            if !inline_index && let Some(g) = &guide && !g.sections.is_empty() {
+                side_jump = guide_index(ui, t, io, &g.sections, native_slot, scale);
+                ui.add_space(12.0);
             }
             w::card(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1587,8 +1650,15 @@ fn guide_body(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::I
             }
         },
     );
-    if jump.is_some() {
-        hv.scroll_to = jump;
+    if let Some(index) = inline_jump.or(side_jump) {
+        if let Some(slot) = native_slot {
+            if let Some(section) = guide.as_ref().and_then(|g| g.sections.get(index)) {
+                ui.data_mut(|d| d.insert_temp(slot, (frame, guide_section_id(slot, index, section))));
+                ui.ctx().request_repaint();
+            }
+        } else {
+            hv.scroll_to = Some(index);
+        }
     }
 }
 
@@ -1722,6 +1792,18 @@ pub(super) fn user_files(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_native_guide_section_identity_rejects_reordered_or_replaced_content() {
+        let guide = egui::Id::new(("test guide", 42_u32, 17_u64));
+        let section = hub::Section { title: "Same heading".into(), html: "<b>First</b>".into() };
+        let replacement = hub::Section { title: section.title.clone(), html: "<b>Second</b>".into() };
+        let before = guide_section_id(guide, 0, &section);
+        assert_eq!(before, guide_section_id(guide, 0, &section));
+        assert_ne!(before, guide_section_id(guide, 0, &replacement));
+        assert_ne!(before, guide_section_id(guide, 1, &section));
+        assert_ne!(before, guide_section_id(guide.with("other visit"), 0, &section));
+    }
 
     #[test]
     fn guide_title_uses_cover_anchor_and_preserves_existing_hit() {
