@@ -825,6 +825,7 @@ fn w52_hud_sensor_cache_keeps_zero_and_rejects_old_generations() {
         readout: HudSensorReadout {
             fan_rpm: single_hud_tachometer(&[0], 1, true),
             gpu_clock_hz: Some(501_125_000),
+            cpu_clock_hz: Some((300_000_000, 3_456_789_000)),
         },
     };
     let before_expiry = started + HOST_HUD_SENSOR_MAX_AGE - Duration::from_millis(1);
@@ -839,7 +840,11 @@ fn w52_hud_sensor_cache_keeps_zero_and_rejects_old_generations() {
     assert_eq!(empty.at(next.started, 8).map(|(readout, _)| readout), Some(HudSensorReadout::default()));
     let only_gpu = HostHudSensorSample {
         stamp: next,
-        readout: HudSensorReadout { fan_rpm: None, gpu_clock_hz: Some(0) },
+        readout: HudSensorReadout { fan_rpm: None, gpu_clock_hz: Some(0), cpu_clock_hz: None },
     };
     assert_eq!(only_gpu.at(next.started, 8).map(|(readout, _)| readout), Some(only_gpu.readout));
+    assert!(only_gpu.at(next.started, 8).unwrap().0.cpu_clock_hz.is_none(),
+        "a new missing CPU channel cannot inherit the previous hardware range");
+    assert_eq!(sample.at(before_expiry, 7).unwrap().0.cpu_clock_hz,
+        Some((300_000_000, 3_456_789_000)));
 }

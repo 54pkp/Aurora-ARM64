@@ -861,6 +861,81 @@ fn sensor_text(path: &std::path::Path) -> Option<String> {
     (text.len() <= 64).then_some(text)
 }
 
+// Bound both CPU identity and the number of reads. The supported handheld
+// has eight cores; an unexpected larger topology is unknown, not truncated.
+#[cfg(any(test, target_os = "linux"))]
+const HUD_CPU_CLOCK_MAX_CPUS: u32 = 32;
+
+#[cfg(any(test, target_os = "linux"))]
+fn online_cpu_mask(raw: &str) -> Option<u32> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 64 { return None; }
+    let index = |part: &str| -> Option<u32> {
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<u32>().ok().filter(|&cpu| cpu < HUD_CPU_CLOCK_MAX_CPUS)
+    };
+    let mut mask = 0u32;
+    for part in raw.split(',') {
+        let (first, last) = match part.split_once('-') {
+            Some((first, last)) => (index(first)?, index(last)?),
+            None => { let cpu = index(part)?; (cpu, cpu) }
+        };
+        if first > last { return None; }
+        for cpu in first..=last {
+            let bit = 1u32 << cpu;
+            if mask & bit != 0 { return None; }
+            mask |= bit;
+        }
+    }
+    (mask != 0).then_some(mask)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn measured_cpu_khz(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 16 || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    // Kernel cpuinfo_cur_freq is kHz. Zero/offline and sentinel or clearly
+    // wrong units are unknown, not a physically observed active CPU speed.
+    raw.parse::<u64>().ok()
+        .filter(|khz| (1_000..=10_000_000).contains(khz))
+        .and_then(|khz| khz.checked_mul(1_000))
+}
+
+/// Range of actual instantaneous per-core observations in one bounded read
+/// window, for the entire observed online set, not an average or policy OPP.
+/// The caller may supply a synthetic reader; no other sysfs paths are read.
+#[cfg(any(test, target_os = "linux"))]
+fn cpu_clock_range_from(
+    mut read: impl FnMut(&std::path::Path) -> Option<String>,
+) -> Option<(u64, u64)> {
+    let root = std::path::Path::new("/sys/devices/system/cpu");
+    let online = root.join("online");
+    let before = online_cpu_mask(&read(&online)?)?;
+    let mut range: Option<(u64, u64)> = None;
+    for cpu in 0..HUD_CPU_CLOCK_MAX_CPUS {
+        if before & (1u32 << cpu) == 0 { continue; }
+        let actual = root.join(format!("cpu{cpu}")).join("cpufreq").join("cpuinfo_cur_freq");
+        // Do not substitute scaling_cur_freq (which can be a requested
+        // policy value), scaling_{min,max}_freq, cpuinfo_max_freq or /proc.
+        let hz = measured_cpu_khz(&read(&actual)?)?;
+        range = Some(range.map_or((hz, hz), |(min, max)| (min.min(hz), max.max(hz))));
+    }
+    // A different hotplug set or an unreadable online bitmap must discard
+    // the candidate. Never recycle the old cluster range into this sample.
+    (online_cpu_mask(&read(&online)?)? == before).then_some(range).flatten()
+}
+
+/// Only the existing physical telemetry worker calls this fixed bounded
+/// read-only collector. No UI IO, subprocess, policy query or hardware write.
+#[cfg(target_os = "linux")]
+pub(crate) fn measured_cpu_clock_hz() -> Option<(u64, u64)> {
+    cpu_clock_range_from(sensor_text)
+}
+
 /// Called by a background settings worker. Fixed read-only sysfs attributes only;
 /// never inspect PWM controls, invoke a subprocess or write to a fan/charger.
 #[cfg(target_os = "linux")]
@@ -952,6 +1027,61 @@ mod tests {
         assert_eq!(parse_fan_rpm("0\n"), Some(0));
         assert_eq!(parse_fan_rpm("3200"), Some(3200));
         for bad in ["", "-1", "nan", "4294967295"] { assert_eq!(parse_fan_rpm(bad), None); }
+    }
+
+    #[test]
+    fn w52_cpu_frequency_reads_actual_online_cores_only_and_rejects_policy_fallback() {
+        let root = std::path::Path::new("/sys/devices/system/cpu");
+        let mut visited = Vec::new();
+        let measured = cpu_clock_range_from(|path| {
+            visited.push(path.to_owned());
+            if path == root.join("online") { return Some("0-1,6-7\n".to_owned()); }
+            assert_eq!(path.file_name()?.to_str()?, "cpuinfo_cur_freq");
+            let cpu = path.parent()?.parent()?.file_name()?.to_str()?;
+            Some(match cpu {
+                "cpu0" => "300000",
+                "cpu1" => "408000",
+                "cpu6" => "3456789",
+                "cpu7" => "3300000",
+                _ => panic!("offline or unbounded CPU read"),
+            }.to_owned())
+        });
+        assert_eq!(measured, Some((300_000_000, 3_456_789_000)));
+        assert_eq!(visited.len(), 6);
+        assert_eq!(visited.first(), visited.last());
+        let mut read_online = 0;
+        assert_eq!(cpu_clock_range_from(|path| {
+            if path == root.join("online") {
+                read_online += 1;
+                return Some(if read_online == 1 { "0-1" } else { "0" }.to_owned());
+            }
+            assert_eq!(path.file_name()?.to_str()?, "cpuinfo_cur_freq");
+            Some("1200000".to_owned())
+        }), None, "hotplug changed during the observation");
+        assert_eq!(read_online, 2);
+        let mut actual_reads = 0;
+        assert_eq!(cpu_clock_range_from(|path| {
+            if path == root.join("online") { return Some("0,7".to_owned()); }
+            assert_eq!(path.file_name()?.to_str()?, "cpuinfo_cur_freq", "never fall back to a policy value");
+            actual_reads += 1;
+            (actual_reads == 1).then(|| "800000".to_owned())
+        }), None, "one readable core is not the full online range");
+        assert_eq!(actual_reads, 2);
+        assert_eq!(cpu_clock_range_from(|path| {
+            Some(if path == root.join("online") { "3" } else { "1200125" }.to_owned())
+        }), Some((1_200_125_000, 1_200_125_000)));
+    }
+
+    #[test]
+    fn w52_cpu_frequency_parsers_reject_malformed_topology_and_driver_sentinels() {
+        assert_eq!(online_cpu_mask("0-3,7\n"), Some(0b1000_1111));
+        for bad in ["", "32", "3-1", "0-7,7", "0,,1", "+1", "0-99", "0, 1", "0-1-2"] {
+            assert_eq!(online_cpu_mask(bad), None, "{bad}");
+        }
+        assert_eq!(measured_cpu_khz("1234567\n"), Some(1_234_567_000));
+        for bad in ["", "0", "-1", "999", "4294967295", "2400000000", "800 MHz", "123\n456"] {
+            assert_eq!(measured_cpu_khz(bad), None, "{bad}");
+        }
     }
 
     #[test]
