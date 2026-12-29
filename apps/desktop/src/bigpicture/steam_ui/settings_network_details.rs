@@ -650,6 +650,12 @@ pub(super) fn draw_with_ipv6(
         let hit = focus.item(ui, id, rect, hit_clip, place);
         if active && hit.focused {
             focused_readout = Some((id, rect));
+            // A partly visible readout already has a hit area, so Focus
+            // alone won't request a reveal. Confirm should bring its full
+            // wrapped bounds into view without changing the selected row.
+            if hit.activated && !clip.contains_rect(rect) {
+                focus.moved = true;
+            }
         }
         let visible = rect.intersect(clip);
         if !visible.is_positive() {
@@ -733,7 +739,7 @@ fn w52_cached_back_reveals_and_activates_in_short_scaled_body() {
                 (pane, pane.top(), true, true, true),
                 (pane.with_max_y(pane.top() + 43.0), pane.top(), true, true, false),
             ] {
-                let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     focus.begin(ui, None, press);
                     let (rect, action) = draw_cached_back(
                         ui, &mut focus, id, clip, pane.x_range(), origin, scale, active, Place::Page, &caption,
@@ -749,6 +755,7 @@ fn w52_cached_back_reveals_and_activates_in_short_scaled_body() {
                         assert!(focus.moved, "the first A must reveal, not go Back");
                     }
                 });
+                out.textures_delta.clear();
                 if expected {
                     assert!(out.shapes.iter().any(|shape| match &shape.shape {
                         egui::Shape::Text(text) => !text.galley.elided
@@ -1092,20 +1099,42 @@ mod tests {
                 });
                 let mut focus = Focus::default();
                 focus.current = Some(target);
-                let mut focused_rect = Rect::NOTHING;
-                let mut output = ctx.run_ui(
-                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-                    |ui| {
-                        focus.begin(ui, None, true);
-                        let result = draw(ui, &mut focus, pane, pane.x_range(), pane.top(), scale,
-                                          true, Place::Page, &cached);
-                        assert_eq!(result.action, None);
-                        assert_eq!(focus.current, Some(target));
-                        focused_rect = focus.focused().expect("registered readout").0;
-                        assert!(pane.contains_rect(focused_rect));
-                    },
-                );
-                output.textures_delta.clear();
+                let mut frame = |offset: f32, press: bool| {
+                    let origin = pane.top() - offset;
+                    let mut row = Rect::NOTHING;
+                    let mut extent = 0.0;
+                    let mut output = ctx.run_ui(
+                        egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                        |ui| {
+                            focus.begin(ui, None, press);
+                            let result = draw(ui, &mut focus, pane, pane.x_range(), origin, scale,
+                                              true, Place::Page, &cached);
+                            assert_eq!(result.action, None);
+                            assert_eq!(focus.current, Some(target));
+                            row = focus.focused().expect("registered readout").0;
+                            extent = result.next_y - origin;
+                        },
+                    );
+                    output.textures_delta.clear();
+                    (row, extent, focus.moved, output)
+                };
+                // Follow the network-details owner: reveal the registered
+                // bounds after layout, then inspect the settled frame.
+                let (initial, extent, moved, _) = frame(0.0, true);
+                let mut scroll = crate::bigpicture::focus::Scroller::default();
+                if !pane.contains_rect(initial) {
+                    assert!(moved, "confirm must reveal the clipped readout");
+                }
+                if moved {
+                    scroll.reveal(initial.top() - pane.top(), initial.bottom() - pane.top(),
+                                  pane.height(), 16.0 * scale);
+                }
+                scroll.clamp(extent, pane.height());
+                let (focused_rect, _, moved_again, output) = frame(scroll.target, false);
+                assert!(!moved_again, "ordinary scrolling must not re-arm reveal");
+                assert!(pane.contains_rect(focused_rect));
+                assert!((focused_rect.height() - initial.height()).abs() < 0.01);
+                assert_eq!(focused_rect.x_range(), pane.x_range());
                 assert!(output.shapes.iter().any(|entry| matches!(&entry.shape, Shape::Text(text)
                     if text.galley.job.text == label && text.galley.rows.len() > 1)));
                 assert_eq!(output.shapes.iter().filter(|entry| matches!(&entry.shape, Shape::Rect(r)
