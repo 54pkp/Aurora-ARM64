@@ -187,6 +187,45 @@ where
     Err("BlueZ did not confirm the selected device state".into())
 }
 
+#[cfg(any(test, target_os = "linux"))]
+enum BtDeviceScopeEvent<'a> {
+    Removed { path: &'a str, adapter: bool, device: bool },
+    AdapterPowerUnavailable,
+    OwnerChanged { service: &'a str, current: &'a str },
+    Unreadable,
+}
+
+/// Some BlueZ lifetimes reuse the same owner, adapter address, MAC and path.
+/// Once an event ends this lifetime, matching a later snapshot cannot revive it.
+#[cfg(any(test, target_os = "linux"))]
+fn ends_bt_device_scope(
+    expected: &BtDeviceWitness,
+    adapter: &str,
+    event: BtDeviceScopeEvent<'_>,
+) -> bool {
+    match event {
+        BtDeviceScopeEvent::Removed { path, adapter: removed_adapter, device } => {
+            (removed_adapter && path == adapter) || (device && path == expected.path)
+        }
+        BtDeviceScopeEvent::OwnerChanged { service, current } => {
+            service == "org.bluez" && current != expected.owner
+        }
+        BtDeviceScopeEvent::AdapterPowerUnavailable | BtDeviceScopeEvent::Unreadable => true,
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+async fn while_bt_device_scope<T>(
+    loss: impl std::future::Future<Output = ()>,
+    operation: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = loss => None,
+        result = operation => Some(result),
+    }
+}
+
 #[cfg(test)]
 mod w52_bound_device_state_tests {
     use super::*;
@@ -203,6 +242,55 @@ mod w52_bound_device_state_tests {
             paired: true,
             connected,
         }
+    }
+
+    #[test]
+    fn w52_lifecycle_events_follow_the_exact_object_not_the_display_name() {
+        use BtDeviceScopeEvent::*;
+        let selected = witness(false);
+        let adapter = "/org/bluez/hci0";
+        let same_name_other_path = "/org/bluez/hci0/dev_02_00_00_00_00_03";
+        for ignored in [
+            Removed { path: same_name_other_path, adapter: false, device: true },
+            Removed { path: &selected.path, adapter: false, device: false }, // e.g. Battery1
+            Removed { path: "/org/bluez/hci1", adapter: true, device: false },
+            OwnerChanged { service: "other.name", current: "" },
+            OwnerChanged { service: "org.bluez", current: &selected.owner },
+        ] {
+            assert!(!ends_bt_device_scope(&selected, adapter, ignored));
+        }
+        for lost in [
+            Removed { path: &selected.path, adapter: false, device: true },
+            Removed { path: adapter, adapter: true, device: false },
+            AdapterPowerUnavailable,
+            OwnerChanged { service: "org.bluez", current: "" },
+            OwnerChanged { service: "org.bluez", current: ":1.8" },
+            Unreadable,
+        ] {
+            assert!(ends_bt_device_scope(&selected, adapter, lost));
+        }
+    }
+
+    #[tokio::test]
+    async fn w52_lifecycle_loss_beats_a_late_reply_from_an_identical_witness() {
+        let expected = witness(false);
+        let mut replacement = expected.clone();
+        replacement.connected = true;
+        assert!(expected.same_object(&replacement));
+        let completed = Cell::new(0);
+        let observation = async {
+            completed.set(completed.get() + 1);
+            replacement
+        };
+        let loss = async {
+            assert!(ends_bt_device_scope(
+                &expected, "/org/bluez/hci0",
+                BtDeviceScopeEvent::Removed { path: "/org/bluez/hci0", adapter: true, device: false },
+            ));
+        };
+        assert_eq!(while_bt_device_scope(loss, observation).await, None);
+        assert_eq!(completed.get(), 0);
+        assert!(while_bt_device_scope(std::future::pending(), ready(expected)).await.is_some());
     }
 
     #[tokio::test]
@@ -1202,6 +1290,7 @@ enum PairPhase { Ready, Decision, Keyboard, Finished }
 struct PairState {
     active: bool,
     saw_connection: bool,
+    target_retired: bool,
     visible_at: Instant,
     phase: PairPhase,
     entry: Option<PairEntry>,
@@ -1228,7 +1317,8 @@ const PAIR_VIEW_LEASE: Duration = Duration::from_secs(2);
 impl BtPairSession {
     pub(crate) fn new(mac: String, device_name: String) -> Arc<Self> {
         Arc::new(Self { mac, device_name, state: std::sync::Mutex::new(PairState {
-            active: true, saw_connection: false, visible_at: Instant::now(), phase: PairPhase::Ready, entry: None, pending: None,
+            active: true, saw_connection: false, target_retired: false,
+            visible_at: Instant::now(), phase: PairPhase::Ready, entry: None, pending: None,
         }) })
     }
 
@@ -1364,8 +1454,25 @@ impl BtPairSession {
         match connected {
             Some(true) => s.saw_connection = true,
             Some(false) if !s.saw_connection => {}
-            _ => s.cancel(),
+            Some(false) => s.cancel(),
+            None => {
+                s.target_retired = true;
+                s.cancel();
+            }
         }
+    }
+
+    /// Terminal focus information only. An identical new Device1 path does
+    /// not restore the target of this session.
+    pub(crate) fn target_retired(&self) -> bool {
+        self.locked().target_retired
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn retire_target(&self) {
+        let mut s = self.locked();
+        s.target_retired = true;
+        s.cancel();
     }
 
     pub(crate) fn cancel(&self) { self.locked().cancel(); }
@@ -2029,6 +2136,76 @@ pub(crate) mod native {
         }
     }
 
+    struct DeviceScopeMonitor {
+        adapter: String,
+        removed: zbus::proxy::SignalStream<'static>,
+        power: zbus::proxy::SignalStream<'static>,
+        owners: zbus::proxy::SignalStream<'static>,
+    }
+
+    const BT_DEVICE_SCOPE_CHANGED: &str = "Bluetooth device or controller changed";
+
+    impl DeviceScopeMonitor {
+        async fn arm(bus: &Connection, name: &str, expected: &BtDeviceWitness) -> Result<Self, String> {
+            use zbus::Proxy;
+
+            let adapter = hci_path(name)?;
+            let subscribe = async {
+                let manager = Proxy::new(bus, expected.owner.as_str(), "/",
+                    "org.freedesktop.DBus.ObjectManager").await?;
+                let props = Proxy::new(bus, expected.owner.as_str(), adapter.as_str(), PROPS).await?;
+                let dbus = Proxy::new(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus").await?;
+                let removed = manager.receive_signal("InterfacesRemoved").await?;
+                let power = props.receive_signal_with_args("PropertiesChanged", &[(0, ADAPTER)]).await?;
+                let owners = dbus.receive_signal_with_args("NameOwnerChanged", &[(0, SERVICE)]).await?;
+                Ok::<_, zbus::Error>((removed, power, owners))
+            };
+            let (removed, power, owners) = subscribe.await
+                .map_err(|_| "Bluetooth device lifecycle unavailable")?;
+            // The first require_device observation happens after subscriptions.
+            Ok(Self { adapter, removed, power, owners })
+        }
+
+        async fn lost(&mut self, expected: &BtDeviceWitness) {
+            use futures_util::StreamExt;
+
+            loop {
+                use BtDeviceScopeEvent::*;
+                let gone = tokio::select! {
+                    msg = self.removed.next() => {
+                        match msg.and_then(|msg| msg.body().deserialize::<(OwnedObjectPath, Vec<String>)>().ok()) {
+                            Some((path, interfaces)) => ends_bt_device_scope(expected, &self.adapter, Removed {
+                                path: path.as_str(),
+                                adapter: interfaces.iter().any(|name| name == ADAPTER),
+                                device: interfaces.iter().any(|name| name == DEVICE),
+                            }),
+                            None => ends_bt_device_scope(expected, &self.adapter, Unreadable),
+                        }
+                    }
+                    msg = self.power.next() => {
+                        match msg.and_then(|msg| msg.body().deserialize::<(String, Properties, Vec<String>)>().ok()) {
+                            Some((interface, changed, invalidated)) => interface == ADAPTER
+                                && (changed.get("Powered").is_some_and(|v| bool::try_from(v).ok() != Some(true))
+                                    || invalidated.iter().any(|name| name == "Powered"))
+                                && ends_bt_device_scope(expected, &self.adapter, AdapterPowerUnavailable),
+                            None => ends_bt_device_scope(expected, &self.adapter, Unreadable),
+                        }
+                    }
+                    msg = self.owners.next() => {
+                        match msg.and_then(|msg| msg.body().deserialize::<(String, String, String)>().ok()) {
+                            Some((service, _, current)) => ends_bt_device_scope(expected, &self.adapter, OwnerChanged {
+                                service: &service, current: &current,
+                            }),
+                            None => ends_bt_device_scope(expected, &self.adapter, Unreadable),
+                        }
+                    }
+                };
+                if gone { return; }
+            }
+        }
+    }
+
     pub(crate) async fn pair_device_with_agent(name: &str, session: Arc<BtPairSession>, ctx: egui::Context,
         expected: &BtDeviceWitness) -> Result<BtDeviceWitness, String> {
         static NEXT_AGENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -2045,72 +2222,91 @@ pub(crate) mod native {
         const MGR: &str = "org.bluez.AgentManager1";
         let device = device_path(&hci_path(name)?, &session.mac)?;
         // Dedicated sender: dropping the future cannot leave a process-wide agent registered.
-        let bus = Connection::system().await.map_err(|e| e.to_string())?;
-        let owner = bluez_owner(&bus).await.map_err(|_| "Bluetooth daemon unavailable")?;
+        let bus = Connection::system().await.map_err(|e| e.to_string())
+            .inspect_err(|_| session.retire_target())?;
+        let owner = bluez_owner(&bus).await.map_err(|_| "Bluetooth daemon unavailable")
+            .inspect_err(|_| session.retire_target())?;
         if owner.as_str() != expected.owner || device != expected.path || expected.paired || expected.connected {
+            session.retire_target();
             return Err("Bluetooth pairing target changed".into());
         }
-        require_device(&bus, name, expected, true).await?;
-        let path = OwnedObjectPath::try_from(agent.as_str()).map_err(|e| e.to_string())?;
-        bus.object_server().at(agent.as_str(), PairAgent { unregistering: unregistering.clone(), binding: PairBinding { owner: owner.as_str().into(), device: device.clone() },
-            session: session.clone(), ctx }).await.map_err(|e| e.to_string())?;
-        if !session.active() { return Err("Pairing canceled".into()); }
-        bus.call_method(Some(owner.as_str()), "/org/bluez", Some(MGR), "RegisterAgent",
-            &(&path, "KeyboardDisplay")).await.map_err(|e| e.to_string())?;
-        let mut dispatch = PairDispatch::default();
-        let pair = async {
-            require_device(&bus, name, expected, true).await?;
-            if !session.active() { return Err("Pairing canceled".to_owned()); }
-            dispatch.begin();
-            let reply = bus.call_method(Some(owner.as_str()), device.as_str(), Some(DEVICE), "Pair", &()).await;
-            // A completed call, including BlueZ declining to start it, is not
-            // authority to cancel whatever may now be running on that path.
-            dispatch.reply();
-            reply.map_err(|_| "Bluetooth pairing did not complete".to_owned())?;
-            if !session.finish_pair() { return Err("Pairing canceled".to_owned()); }
-            Ok(())
-        };
-        let canceled = async {
-            while session.active() {
-                // Bound to the unique daemon owner and selected hci0 Device1;
-                // never infer disconnection from another device or touch Wi-Fi.
-                let read = async {
-                    let r = bus.call_method(Some(owner.as_str()), device.as_str(), Some(PROPS),
-                        "Get", &(DEVICE, "Connected")).await.ok()?;
-                    let v: OwnedValue = r.body().deserialize().ok()?;
-                    bool::try_from(&v).ok()
-                };
-                let connected = tokio::time::timeout(Duration::from_secs(1), read).await.ok().flatten();
-                session.observe_connection(connected);
-                if !session.active() { break; }
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }
-        };
-        let result = tokio::select! {
-            r = pair => r,
-            _ = canceled => Err("Pairing canceled".to_owned()),
-            _ = tokio::time::sleep(Duration::from_secs(35)) => Err("Pairing timed out".to_owned()),
-        };
-        if result.is_err() {
-            session.cancel();
-            if dispatch.outstanding {
-                let current = tokio::time::timeout(Duration::from_secs(1),
-                    require_device(&bus, name, expected, false)).await.ok().and_then(Result::ok);
-                if dispatch.claim_cancel(expected, current.as_ref()) {
-                    let _ = tokio::time::timeout(Duration::from_secs(1), bus.call_method(Some(owner.as_str()),
-                        device.as_str(), Some(DEVICE), "CancelPairing", &())).await;
+        let mut scope = DeviceScopeMonitor::arm(&bus, name, expected).await
+            .inspect_err(|_| session.retire_target())?;
+        let notifier = ctx.clone();
+        let result = while_bt_device_scope(scope.lost(expected), async {
+            require_action_target(&bus, name, expected, true, Some(session.as_ref())).await?;
+            let path = OwnedObjectPath::try_from(agent.as_str()).map_err(|e| e.to_string())?;
+            bus.object_server().at(agent.as_str(), PairAgent { unregistering: unregistering.clone(), binding: PairBinding { owner: owner.as_str().into(), device: device.clone() },
+                session: session.clone(), ctx }).await.map_err(|e| e.to_string())?;
+            if !session.active() { return Err("Pairing canceled".into()); }
+            bus.call_method(Some(owner.as_str()), "/org/bluez", Some(MGR), "RegisterAgent",
+                &(&path, "KeyboardDisplay")).await.map_err(|e| e.to_string())?;
+            let mut dispatch = PairDispatch::default();
+            let pair = async {
+                require_action_target(&bus, name, expected, true, Some(session.as_ref())).await?;
+                if !session.active() { return Err("Pairing canceled".to_owned()); }
+                dispatch.begin();
+                let reply = bus.call_method(Some(owner.as_str()), device.as_str(), Some(DEVICE), "Pair", &()).await;
+                // A completed call, including BlueZ declining to start it, is not
+                // authority to cancel whatever may now be running on that path.
+                dispatch.reply();
+                reply.map_err(|_| "Bluetooth pairing did not complete".to_owned())?;
+                if !session.finish_pair() { return Err("Pairing canceled".to_owned()); }
+                Ok(())
+            };
+            let canceled = async {
+                while session.active() {
+                    // Bound to the unique daemon owner and selected hci0 Device1;
+                    // never infer disconnection from another device or touch Wi-Fi.
+                    let read = async {
+                        let r = bus.call_method(Some(owner.as_str()), device.as_str(), Some(PROPS),
+                            "Get", &(DEVICE, "Connected")).await.ok()?;
+                        let v: OwnedValue = r.body().deserialize().ok()?;
+                        bool::try_from(&v).ok()
+                    };
+                    let connected = tokio::time::timeout(Duration::from_secs(1), read).await.ok().flatten();
+                    session.observe_connection(connected);
+                    if !session.active() { break; }
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            };
+            let result = tokio::select! {
+                r = pair => r,
+                _ = canceled => Err("Pairing canceled".to_owned()),
+                _ = tokio::time::sleep(Duration::from_secs(35)) => Err("Pairing timed out".to_owned()),
+            };
+            if result.is_err() {
+                session.cancel();
+                if dispatch.outstanding {
+                    let current = tokio::time::timeout(Duration::from_secs(1),
+                        require_action_target(&bus, name, expected, false, Some(session.as_ref())))
+                        .await.ok().and_then(Result::ok);
+                    if dispatch.claim_cancel(expected, current.as_ref()) {
+                        let _ = tokio::time::timeout(Duration::from_secs(1), bus.call_method(Some(owner.as_str()),
+                            device.as_str(), Some(DEVICE), "CancelPairing", &())).await;
+                    }
                 }
             }
-        }
-        unregistering.store(true, AtomicOrdering::Release);
-        let unregister = tokio::time::timeout(Duration::from_secs(1), bus.call_method(Some(owner.as_str()), "/org/bluez",
-            Some(MGR), "UnregisterAgent", &(&path,))).await;
-        result?;
-        unregister.map_err(|_| "Bluetooth agent cleanup timed out".to_owned())?.map_err(|e| e.to_string())?;
-        let current = confirm_bound_device_state(expected, BtDeviceReadback::Pair, || async {
+            unregistering.store(true, AtomicOrdering::Release);
+            let unregister = tokio::time::timeout(Duration::from_secs(1), bus.call_method(Some(owner.as_str()), "/org/bluez",
+                Some(MGR), "UnregisterAgent", &(&path,))).await;
+            result?;
+            unregister.map_err(|_| "Bluetooth agent cleanup timed out".to_owned())?.map_err(|e| e.to_string())?;
+            let current = confirm_bound_device_state(expected, BtDeviceReadback::Pair, || async {
+                if !session.active() { return Err("Pairing canceled".into()); }
+                require_action_target(&bus, name, expected, false, Some(session.as_ref())).await
+            }).await?;
             if !session.active() { return Err("Pairing canceled".into()); }
-            require_device(&bus, name, expected, false).await
-        }).await?;
+            Ok::<_, String>(current)
+        }).await;
+        let Some(current) = result else {
+            // On lifecycle loss, release only our dedicated connection.
+            // Never send CancelPairing to a replacement at the old path.
+            session.retire_target();
+            notifier.request_repaint();
+            return Err(BT_DEVICE_SCOPE_CHANGED.into());
+        };
+        let current = current?;
         if !session.active() { return Err("Pairing canceled".into()); }
         cleanup.armed = false;
         Ok(current)
@@ -2124,29 +2320,51 @@ pub(crate) mod native {
             .ok_or_else(|| "Bluetooth device target changed or unavailable".into())
     }
 
+    async fn require_action_target(bus: &Connection, name: &str, expected: &BtDeviceWitness,
+        exact_state: bool, pair: Option<&BtPairSession>) -> Result<BtDeviceWitness, String> {
+        require_device(bus, name, expected, exact_state).await.inspect_err(|_| {
+            if let Some(session) = pair { session.retire_target(); }
+        })
+    }
+
     /// One write and its readback pinned to the observed daemon and object.
     pub(crate) async fn bound_device_action(bus: &Connection, name: &str,
-        cmd: &ArgvCommand, expected: &BtDeviceWitness) -> Result<(), String> {
+        cmd: &ArgvCommand, expected: &BtDeviceWitness, pair: Option<&BtPairSession>) -> Result<(), String> {
         validate_safe_radio_command(cmd, &[]).map_err(|e| e.to_string())?;
         if cmd.program != "bluetoothctl" || cmd.args.len() != 2 || cmd.args[1] != expected.mac {
             return Err("Invalid Bluetooth operation".into());
         }
-        // Pairing may have established the connection already; confirm the
-        // exact returned object once more rather than issue a redundant write.
-        if cmd.args[0] == "connect" && expected.paired && expected.connected {
-            require_device(bus, name, expected, true).await?;
-            return Ok(());
-        }
-        let (method, want) = match cmd.args[0].as_str() {
-            "connect" if expected.paired && !expected.connected => ("Connect", true),
-            "disconnect" if expected.connected => ("Disconnect", false),
-            _ => return Err("Bluetooth device action changed".into()),
+        let retire_pair_target = || {
+            if let Some(session) = pair { session.retire_target(); }
         };
-        require_device(bus, name, expected, true).await?;
-        bus.call_method(Some(expected.owner.as_str()), expected.path.as_str(), Some(DEVICE), method, &())
-            .await.map_err(|e| e.to_string())?;
-        confirm_bound_device_state(expected, BtDeviceReadback::Connection(want),
-            || require_device(bus, name, expected, false)).await.map(|_| ())
+        let mut scope = DeviceScopeMonitor::arm(bus, name, expected).await
+            .inspect_err(|_| retire_pair_target())?;
+        while_bt_device_scope(scope.lost(expected), async {
+            // Pairing may have established the connection already; confirm the
+            // exact returned object once more rather than issue a redundant write.
+            if cmd.args[0] == "connect" && expected.paired && expected.connected {
+                require_action_target(bus, name, expected, true, pair).await?;
+                return Ok(());
+            }
+            let (method, want) = match cmd.args[0].as_str() {
+                "connect" if expected.paired && !expected.connected => ("Connect", true),
+                "disconnect" if expected.connected => ("Disconnect", false),
+                _ => return Err("Bluetooth device action changed".into()),
+            };
+            require_action_target(bus, name, expected, true, pair).await?;
+            // The user can cancel while the arm / exact observation is in
+            // flight. That old gesture must not dispatch a later Connect.
+            if pair.is_some_and(|session| !session.active()) {
+                return Err("Pairing canceled".into());
+            }
+            bus.call_method(Some(expected.owner.as_str()), expected.path.as_str(), Some(DEVICE), method, &())
+                .await.map_err(|e| e.to_string())?;
+            confirm_bound_device_state(expected, BtDeviceReadback::Connection(want),
+                || require_action_target(bus, name, expected, false, pair)).await.map(|_| ())
+        }).await.ok_or_else(|| {
+            retire_pair_target();
+            BT_DEVICE_SCOPE_CHANGED.to_owned()
+        })?
     }
 
     /// Forget is separate from the compatibility dispatcher: an unbound
@@ -2886,6 +3104,21 @@ mod wave8_pair_tests {
         dispatch.begin();
         assert!(dispatch.claim_cancel(&expected, Some(&current)));
         assert!(!dispatch.claim_cancel(&expected, Some(&current)));
+    }
+
+    #[test]
+    fn w52_pair_scope_retirement_clears_prompt_and_cannot_reopen_it() {
+        let (_, session) = selected_fixture();
+        let mut response = session.request(BtPairPromptKind::AuthorizeJustWorks).unwrap();
+        let prompt = session.visible_prompt().unwrap();
+        assert!(!session.target_retired());
+
+        session.retire_target();
+        assert!(session.target_retired());
+        assert_eq!(response.try_recv(), Ok(BtPairDecision::Cancel));
+        assert!(session.visible_prompt().is_none());
+        assert!(!session.answer(prompt.id, BtPairDecision::Confirm));
+        assert!(!session.finish_pair());
     }
 
     #[test]
