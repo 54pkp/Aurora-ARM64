@@ -1260,6 +1260,66 @@ fn collection_modal_actions(card: Rect, scale: f32, bottom_pad: f32) -> [Rect; 2
     }
 }
 
+/// LocalCollections receives the already keyboard-reserved root Frame.view.
+/// Intersect it with the actual painter clip; do not measure a second OSK.
+fn collection_editor_aperture(view: Rect, clip: Rect) -> Option<Rect> {
+    let avail = view.intersect(clip);
+    (avail.is_finite() && avail.is_positive()).then_some(avail)
+}
+
+#[derive(Clone, Copy)]
+struct CollectionEditorBody {
+    title_y: Option<f32>,
+    field: Rect,
+    actions: Option<[Rect; 2]>,
+}
+
+fn collection_editor_body(card: Rect, s: f32, keyboard: bool) -> CollectionEditorBody {
+    let (left, width) = collection_modal_inner(card, s);
+    let min_hit = super::paint::MIN_HIT_TARGET_PX;
+    let field_h = (52.0 * s).max(min_hit);
+    let actions = collection_modal_actions(card, s, 24.0);
+    let action_top = actions[0].top().min(actions[1].top());
+    let actions_visible = actions.iter().all(|r| r.is_positive() && card.contains_rect(*r)
+        && r.width() >= min_hit && r.height() >= min_hit);
+    let normal_title = card.top() + 24.0 * s;
+    let normal_y = normal_title + 40.0 * s;
+    let normal_bottom = action_top - 8.0 * s;
+    // When the keyboard already owns input, a cramped card must prioritize
+    // the actual draft. Inactive save/cancel rows return with the normal
+    // editor on Done/Back; they never cover the field or consume a gesture.
+    let compact_keyboard = keyboard && (!actions_visible || normal_y + field_h > normal_bottom);
+    let keep_actions = !compact_keyboard && actions_visible;
+    let pad = (8.0 * s).min(card.height() * 0.08).max(0.0);
+    let limit = if keep_actions { normal_bottom } else { card.bottom() - pad };
+    let has_title = normal_y + field_h <= limit;
+    let title_y = has_title.then_some(normal_title);
+    let field_y = if has_title { normal_y } else { (card.top() + pad).min(limit.max(card.top())) };
+    let field_h = field_h.min((limit - field_y).max(0.0));
+    let field = Rect::from_min_size(pos2(left, field_y), vec2(width, field_h));
+    CollectionEditorBody { title_y, field, actions: keep_actions.then_some(actions) }
+}
+
+fn collection_editor_field_ink(field: Rect, s: f32) -> (Rect, f32) {
+    // Keep the same horizontally scrolling single-line painter even in the
+    // short keyboard-only presentation. Never invert its text/caret clip.
+    let pad_x = (zoo::TEXT_INPUT_PAD_X_CSS * s).min(field.width() * 0.15).max(0.0);
+    let pad_y = (6.0 * s).min(field.height() * 0.15).max(0.0);
+    let inner = field.shrink2(vec2(pad_x, pad_y));
+    (inner, (18.0 * s).min((inner.height() * 0.85).max(1.0)))
+}
+
+fn begin_local_collection_keyboard(bp: &mut BigPicture, caret: usize, ctx: &egui::Context) {
+    if let Some(editor) = &mut bp.local_groups.rule_editor {
+        editor.review = None;
+        editor.error = None;
+    }
+    bp.osk.caret = caret;
+    bp.library_search_open = true;
+    bp.osk.reset_focus();
+    ctx.request_repaint();
+}
+
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: SteamId, app: AppId) -> f32 {
     if f.app.demo || app == 0 || super::identity::viewer(&f.app.state) != Some(owner) {
         reset(bp);
@@ -1799,17 +1859,25 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                     .unwrap_or_else(|| t!("Rename local collection").to_owned()),
                 _ => t!("New collection").to_owned(),
             };
-            let osk_h = if bp.library_search_open { super::osk::overlay_height(f.view, vs, &bp.osk) } else { 0.0 };
-            let avail = Rect::from_min_max(f.view.min, pos2(f.view.right(),
-                (f.view.bottom() - osk_h).max(f.view.top() + 220.0 * vs).min(f.view.bottom())));
-            let card_w = super::steam_ui::modals::confirm_card_width(avail, vs);
+            let Some(avail) = collection_editor_aperture(f.view, ui.clip_rect()) else {
+                // No visible owner geometry: keep the draft; root still owns
+                // the keyboard and Back. Never create an invisible click.
+                bp.osk.field_rect = None;
+                drain_blocked_d01(&mut bp.focus, false);
+                return (y - top + 32.0 * vs).max(f.view.height());
+            };
+            let card_w = super::steam_ui::modals::confirm_card_width(avail, vs).min(avail.width());
             let btn_h = (zoo::BUTTON_HEIGHT_CSS * vs).max(super::paint::MIN_HIT_TARGET_PX);
             let field_h = (52.0 * vs).max(super::paint::MIN_HIT_TARGET_PX);
             let rename_feedback = bp.local_groups.rename_editor.as_ref().and_then(|e| e.feedback);
             let rename_pending = bp.local_groups.rename_pending();
             let rename_read_only = bp.local_groups.rename_editor.as_ref().is_some_and(RenameEditor::read_only_step);
             let feedback_h = if (rule_mode || rename_feedback.is_some()) && !bp.library_search_open { 31.0 * vs } else { 0.0 };
-            let card_h = (26.0 * vs * 2.0 + 42.0 * vs + field_h + 18.0 * vs + btn_h + feedback_h)
+            let modal_width = collection_modal_inner(Rect::from_min_size(pos2(0.0, 0.0), vec2(card_w, 1.0)), vs).1;
+            let gap = (zoo::MODAL_BUTTON_ROW_GAP_CSS * vs).min(modal_width * 0.10);
+            let stacked = modal_width < 2.0 * super::paint::MIN_HIT_TARGET_PX + gap;
+            let button_budget = if stacked { 2.0 * btn_h + gap } else { btn_h };
+            let card_h = (26.0 * vs * 2.0 + 42.0 * vs + field_h + 18.0 * vs + button_budget + feedback_h)
                 .min((avail.height() - 16.0 * vs).max(190.0 * vs).min(avail.height()));
             let card = Rect::from_center_size(avail.center(), vec2(card_w, card_h));
             let screen = ui.max_rect();
@@ -1824,127 +1892,140 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             let active = ui.is_enabled() && !bp.library_search_open && (!rule_mode || preview_ui_active(ui));
             let (card,chrome,entrance) = zoo::paint_d01_entrance_gated(ui,screen,card,vs,active,identity,!bp.library_search_open,1.0);
             let ready = entrance.confirmation_allowed();
-            let (left_in, inner_w) = collection_modal_inner(card, vs);
-            let mut cy = card.top() + 24.0 * vs;
-            let clip = card.intersect(ui.clip_rect());
-            zoo::paint_zoo_section_heading(ui.painter(), left_in, &mut cy, inner_w, &title_text, true, vs);
-
-            let field_rect = Rect::from_min_size(pos2(left_in, cy), vec2(inner_w, field_h));
+            let body_card = card.intersect(avail);
+            let (left_in, inner_w) = collection_modal_inner(body_card, vs);
+            let clip = body_card.intersect(ui.clip_rect());
+            let body = collection_editor_body(body_card, vs, bp.library_search_open);
+            let mut field_rect = body.field;
+            if let Some(mut cy) = body.title_y {
+                zoo::paint_zoo_section_heading(&ui.painter().with_clip_rect(clip), left_in, &mut cy, inner_w, &title_text, true, vs);
+                // Use the actual measured text baseline if font rounding
+                // differs from the nominal line height, never cross buttons.
+                field_rect.min.y = field_rect.top().max(cy).min(field_rect.bottom());
+            }
+            let visible_field = field_rect.is_finite() && field_rect.is_positive() && clip.contains_rect(field_rect);
             if bp.library_search_open {
-                bp.osk.field_rect = Some(field_rect);
+                bp.osk.field_rect = visible_field.then_some(field_rect);
             }
-            let field_hit = bp.focus.item(ui, item(1, 0), field_rect, clip, super::focus::Place::Page);
-            if field_hit.focused {
-                bp.focus.hide_ring();
+            let hit = (!bp.library_search_open && visible_field
+                && field_rect.height() >= super::paint::MIN_HIT_TARGET_PX
+                && field_rect.width() >= super::paint::MIN_HIT_TARGET_PX)
+                .then(|| bp.focus.item(ui, item(1, 0), field_rect, clip, super::focus::Place::Page));
+            let field_focused = hit.as_ref().is_some_and(|h| h.focused);
+            if field_focused { bp.focus.hide_ring(); }
+            let white_field = bp.library_search_open || field_focused;
+            let (inner_field, text_size) = collection_editor_field_ink(field_rect, vs);
+            if visible_field {
+                let field_painter = ui.painter().with_clip_rect(clip.intersect(field_rect));
+                zoo::paint_zoo_text_input(&field_painter, field_rect, "", "", white_field, vs);
+                let mut ft = f.t.clone();
+                ft.text = if white_field { zoo::TEXT_INPUT_FOCUSED_INK } else { SpPalette::FIELD_LABEL };
+                ft.text_faint = if white_field { SpPalette::GREYNEUTRAL_10 } else { zoo::TEXT_INPUT_PLACEHOLDER_INK };
+                ft.accent = SpPalette::BLUE_8;
+                super::osk::paint_single_line_field(
+                    &field_painter,
+                    inner_field,
+                    &bp.local_groups.draft,
+                    if rule_mode { t!("Search") } else { t!("Collection name") },
+                    ui::widgets::font_semibold(text_size),
+                    &ft,
+                    f.now,
+                    bp.library_search_open,
+                    bp.osk.caret,
+                    bp.osk.selected_all,
+                );
             }
-            let white_field = bp.library_search_open || field_hit.focused;
-            zoo::paint_zoo_text_input(&ui.painter().with_clip_rect(clip), field_rect, "", "", white_field, vs);
-            let inner_field = Rect::from_min_max(
-                pos2(field_rect.left() + zoo::TEXT_INPUT_PAD_X_CSS * vs, field_rect.top() + 6.0 * vs),
-                pos2(field_rect.right() - zoo::TEXT_INPUT_PAD_X_CSS * vs, field_rect.bottom() - 6.0 * vs),
-            );
-            let mut ft = f.t.clone();
-            ft.text = if white_field { zoo::TEXT_INPUT_FOCUSED_INK } else { SpPalette::FIELD_LABEL };
-            ft.text_faint = if white_field { SpPalette::GREYNEUTRAL_10 } else { zoo::TEXT_INPUT_PLACEHOLDER_INK };
-            ft.accent = SpPalette::BLUE_8;
-            super::osk::paint_single_line_field(
-                &ui.painter().with_clip_rect(clip),
-                inner_field,
-                &bp.local_groups.draft,
-                if rule_mode { t!("Search") } else { t!("Collection name") },
-                ui::widgets::font_semibold(18.0 * vs),
-                &ft,
-                f.now,
-                bp.library_search_open,
-                bp.osk.caret,
-                bp.osk.selected_all,
-            );
             let field_requested = !rename_pending && !bp.library_search_open && (!rule_mode || active)
-                && collection_d01_positive(ui, ready, field_hit.activated, card, field_rect, clip.intersect(screen));
+                && collection_d01_positive(ui, ready, hit.as_ref().is_some_and(|h| h.activated),
+                    card, field_rect, clip.intersect(screen));
 
-            let [cancel_r, save_r] = collection_modal_actions(card, vs, 24.0);
-            let by = cancel_r.top();
-            let canceled;
-            let mut rule_action = None;
-            if let Mode::Rules(key) = mode {
-                if feedback_h > 0.0 && field_rect.bottom() + 20.0 * vs <= by {
-                    let status = if let Some(e) = rule_status { e.to_owned() }
-                        else if let Some((count, added, removed)) = rule_preview { format!("{}: {count} (+{added} / −{removed})", t!("Games")) }
-                        else { t!("Filter rule: {rule}", rule = t!("Search")).to_owned() };
-                    let p = ui.painter().with_clip_rect(clip);
-                    super::paint::line(&p, pos2(field_rect.left(), field_rect.bottom() + 12.0 * vs),
-                        Align2::LEFT_CENTER, &status, ui::widgets::font(14.0 * vs), SpPalette::FIELD_LABEL, field_rect.width());
+            // In genuinely short keyboard-owned space only the real field
+            // is rendered. Its draft and the navigation opener are retained;
+            // once the keyboard closes the normal D01 buttons return.
+            if let Some([cancel_r, save_r]) = body.actions {
+                let by = cancel_r.top();
+                let canceled;
+                let mut rule_action = None;
+                if let Mode::Rules(key) = mode {
+                    if feedback_h > 0.0 && field_rect.bottom() + 20.0 * vs <= by {
+                        let status = if let Some(e) = rule_status { e.to_owned() }
+                            else if let Some((count, added, removed)) = rule_preview { format!("{}: {count} (+{added} / −{removed})", t!("Games")) }
+                            else { t!("Filter rule: {rule}", rule = t!("Search")).to_owned() };
+                        let p = ui.painter().with_clip_rect(clip);
+                        super::paint::line(&p, pos2(field_rect.left(), field_rect.bottom() + 12.0 * vs),
+                            Align2::LEFT_CENTER, &status, ui::widgets::font(14.0 * vs), SpPalette::FIELD_LABEL, field_rect.width());
+                    }
+                    canceled = (zoo::zoo_focus_button(ui, &mut bp.focus, item(8, key), cancel_r, clip,
+                        Some(icons::X), t!("Cancel"), zoo::ZooButtonState::Idle, false, active, vs).activated
+                        || chrome.dismissed_outside) && active;
+                    let available = valid_target && active && TitleRule::new(&draft).is_ok();
+                    let save_hit = zoo::zoo_focus_button(ui, &mut bp.focus, item(7, key), save_r, clip,
+                        Some(icons::CHECK), if rule_preview.is_some() { t!("Confirm") } else { t!("Continue") },
+                        zoo::ZooButtonState::PrimaryBlue, false, available, vs);
+                    if canceled {
+                        bp.local_groups.cancel();
+                        bp.library_search_open = false;
+                        ui.ctx().request_repaint();
+                    } else if available && !field_requested
+                        && collection_d01_positive(ui, ready, save_hit.activated, card, save_r, clip.intersect(screen))
+                    {
+                        rule_action = Some(key);
+                    }
+                } else if let Mode::Rename(key) = mode {
+                    if let Some(status) = rename_feedback.filter(|_| feedback_h > 0.0 && field_rect.bottom() + 20.0 * vs <= by) {
+                        let p = ui.painter().with_clip_rect(clip);
+                        super::paint::line(&p, pos2(field_rect.left(), field_rect.bottom() + 12.0 * vs),
+                            Align2::LEFT_CENTER, status, ui::widgets::font(14.0 * vs), SpPalette::FIELD_LABEL, field_rect.width());
+                    }
+                    canceled = (zoo::zoo_focus_button(ui, &mut bp.focus, item(8, key), cancel_r, clip, Some(icons::X), t!("Cancel"), zoo::ZooButtonState::Idle, false, active, vs).activated
+                        || chrome.dismissed_outside || back_key) && !bp.library_search_open;
+                    let available = active && valid_target && bp.local_groups.rename_editor.as_ref()
+                        .is_some_and(|editor| editor.bound(owner, key, bp.page_focus_epoch));
+                    let save_hit = zoo::zoo_focus_button(ui, &mut bp.focus, item(7, key), save_r, clip, Some(icons::CHECK), bp.local_groups.rename_label(), zoo::ZooButtonState::PrimaryBlue, false, available, vs);
+                    if canceled {
+                        bp.local_groups.cancel();
+                        bp.library_search_open = false;
+                        ui.ctx().request_repaint();
+                    } else if available && first_draw && !repeated_confirm && !field_requested
+                        && membership_surface(bp, ui, f, visit)
+                        && collection_d01_positive(ui, ready, save_hit.activated, card, save_r, clip.intersect(screen))
+                    {
+                        edit = Some(Edit::Rename(key, &draft));
+                    }
+                } else {
+                    canceled = (zoo::zoo_focus_button(ui, &mut bp.focus, item(3, 0), cancel_r, clip, Some(icons::X), t!("Cancel"), zoo::ZooButtonState::Idle, false, active, vs).activated
+                        || chrome.dismissed_outside) && !bp.library_search_open;
+                    let nonempty = active && !draft.trim().is_empty();
+                    let save_hit = zoo::zoo_focus_button(ui, &mut bp.focus, item(2, 0), save_r, clip, Some(icons::CHECK), t!("Create and add this game"), zoo::ZooButtonState::PrimaryBlue, false, nonempty, vs);
+                    if canceled {
+                        bp.local_groups.draft.clear();
+                        bp.library_search_open = false;
+                        bp.focus.current = Some(item(1, 0));
+                        bp.focus.by_pointer = false;
+                        ui.ctx().request_repaint();
+                    } else if nonempty && !bp.library_search_open && !field_requested
+                        && collection_d01_positive(ui, ready, save_hit.activated, card, save_r, clip.intersect(screen))
+                    {
+                        edit = Some(Edit::Create(&draft, app));
+                    }
                 }
-                canceled = (zoo::zoo_focus_button(ui, &mut bp.focus, item(8, key), cancel_r, clip,
-                    Some(icons::X), t!("Cancel"), zoo::ZooButtonState::Idle, false, active, vs).activated
-                    || chrome.dismissed_outside) && active;
-                let available = valid_target && active && TitleRule::new(&draft).is_ok();
-                let save_hit = zoo::zoo_focus_button(ui, &mut bp.focus, item(7, key), save_r, clip,
-                    Some(icons::CHECK), if rule_preview.is_some() { t!("Confirm") } else { t!("Continue") },
-                    zoo::ZooButtonState::PrimaryBlue, false, available, vs);
-                if canceled {
-                    bp.local_groups.cancel();
-                    bp.library_search_open = false;
+                // An outside/Cancel gesture wins over a simultaneous field or Save
+                // hit. The field handoff and Save cannot both run in one drain.
+                if field_requested && !canceled && edit.is_none() && rule_action.is_none() {
+                    begin_local_collection_keyboard(bp, draft.chars().count(), ui.ctx());
+                }
+                drain_blocked_d01(&mut bp.focus, ready);
+                if let Some(key) = rule_action {
+                    step_title_rule(bp, f, owner, key, ui.ctx().cumulative_frame_nr());
                     ui.ctx().request_repaint();
-                } else if available && !field_requested
-                    && collection_d01_positive(ui, ready, save_hit.activated, card, save_r, clip.intersect(screen))
-                {
-                    rule_action = Some(key);
-                }
-            } else if let Mode::Rename(key) = mode {
-                if let Some(status) = rename_feedback.filter(|_| feedback_h > 0.0 && field_rect.bottom() + 20.0 * vs <= by) {
-                    let p = ui.painter().with_clip_rect(clip);
-                    super::paint::line(&p, pos2(field_rect.left(), field_rect.bottom() + 12.0 * vs),
-                        Align2::LEFT_CENTER, status, ui::widgets::font(14.0 * vs), SpPalette::FIELD_LABEL, field_rect.width());
-                }
-                canceled = (zoo::zoo_focus_button(ui, &mut bp.focus, item(8, key), cancel_r, clip, Some(icons::X), t!("Cancel"), zoo::ZooButtonState::Idle, false, true, vs).activated
-                    || chrome.dismissed_outside || back_key) && !bp.library_search_open;
-                let available = valid_target && bp.local_groups.rename_editor.as_ref()
-                    .is_some_and(|editor| editor.bound(owner, key, bp.page_focus_epoch));
-                let save_hit = zoo::zoo_focus_button(ui, &mut bp.focus, item(7, key), save_r, clip, Some(icons::CHECK), bp.local_groups.rename_label(), zoo::ZooButtonState::PrimaryBlue, false, available, vs);
-                if canceled {
-                    bp.local_groups.cancel();
-                    bp.library_search_open = false;
-                    ui.ctx().request_repaint();
-                } else if available && first_draw && !repeated_confirm && !field_requested
-                    && membership_surface(bp, ui, f, visit)
-                    && collection_d01_positive(ui, ready, save_hit.activated, card, save_r, clip.intersect(screen))
-                {
-                    edit = Some(Edit::Rename(key, &draft));
                 }
             } else {
-                canceled = (zoo::zoo_focus_button(ui, &mut bp.focus, item(3, 0), cancel_r, clip, Some(icons::X), t!("Cancel"), zoo::ZooButtonState::Idle, false, true, vs).activated
-                    || chrome.dismissed_outside) && !bp.library_search_open;
-                let nonempty = !draft.trim().is_empty();
-                let save_hit = zoo::zoo_focus_button(ui, &mut bp.focus, item(2, 0), save_r, clip, Some(icons::CHECK), t!("Create and add this game"), zoo::ZooButtonState::PrimaryBlue, false, nonempty, vs);
-                if canceled {
-                    bp.local_groups.draft.clear();
-                    bp.library_search_open = false;
-                    bp.focus.current = Some(item(1, 0));
-                    bp.focus.by_pointer = false;
-                    ui.ctx().request_repaint();
-                } else if nonempty && !bp.library_search_open && !field_requested
-                    && collection_d01_positive(ui, ready, save_hit.activated, card, save_r, clip.intersect(screen))
-                {
-                    edit = Some(Edit::Create(&draft, app));
+                // At very short sizes a complete field can still open its
+                // keyboard even if the modal buttons have no usable geometry.
+                if field_requested {
+                    begin_local_collection_keyboard(bp, draft.chars().count(), ui.ctx());
                 }
-            }
-            // An outside/Cancel gesture wins over a simultaneous field or Save
-            // hit. The field handoff and Save cannot both run in one drain.
-            if field_requested && !canceled && edit.is_none() && rule_action.is_none() {
-                if let Some(editor) = &mut bp.local_groups.rule_editor {
-                    editor.review = None;
-                    editor.error = None;
-                }
-                bp.osk.caret = draft.chars().count();
-                bp.library_search_open = true;
-                bp.osk.reset_focus();
-                ui.ctx().request_repaint();
-            }
-            drain_blocked_d01(&mut bp.focus, ready);
-            if let Some(key) = rule_action {
-                step_title_rule(bp, f, owner, key, ui.ctx().cumulative_frame_nr());
-                ui.ctx().request_repaint();
+                drain_blocked_d01(&mut bp.focus, false);
             }
         }
 
@@ -3376,6 +3457,19 @@ pub(super) fn close_account_create_keyboard(bp: &mut BigPicture) -> bool {
     true
 }
 
+fn edit_collection_physical(state: &mut super::osk::OskState, text: &mut String, ctx: &egui::Context) {
+    // The existing bounded edit contract is parameterized; the controller
+    // alias keeps its independent 80-scalar limit.
+    super::osk::edit_alias_physical(state, text, ctx, MAX_LOCAL_SYNC_NAME_CHARS);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn edit_collection_overlay(state: &mut super::osk::OskState, text: &mut String,
+    ui: &Ui, theme: &ui::Theme, s: f32, screen: Rect, now: f64, input: super::osk::OskInput) -> bool {
+    super::osk::edit_alias_overlay(state, text, MAX_LOCAL_SYNC_NAME_CHARS,
+        ui, theme, s, screen, now, t!("Done"), input)
+}
+
 fn draw_account_create_editor(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, editor: &mut AccountCreateEditor, screen: Rect) -> bool {
     use super::steam_ui::primitives::sp_row_info;
     let s = f.s.min(screen.width() / 650.0).min(screen.height() / 460.0).max(0.5);
@@ -3509,21 +3603,25 @@ fn draw_account_create_editor(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, e
             bp.osk.sync_target(field_id, text);
             if ready || keyboard_back {
                 if !keyboard_back {
-                    super::osk::edit_physical_segment(&mut bp.osk, text, ui.ctx(), true, false, true, false);
+                    // The shared bounded edit contract takes the owner's
+                    // actual limit. Unlike the old tail truncation, it checks
+                    // the selection, suffix and whole candidate before editing.
+                    edit_collection_physical(&mut bp.osk, text, ui.ctx());
                 }
-                let actions = super::osk::draw_overlay(&mut bp.osk, ui, &f.t, f.s, screen, f.now, t!("Done"), nav);
-                let mut close = false;
-                for action in actions {
-                    let result = super::osk::apply_overlay_action(&mut bp.osk, text, action, Some(128), false);
-                    if result.hide || result.submitted { close = true; break; }
-                }
-                if text.chars().count() > 128 { *text = text.chars().take(128).collect(); }
+                let keyboard_top_before = screen.bottom() - super::osk::overlay_height_for_ctx(ui.ctx(), screen, f.s, &bp.osk);
+                let close = edit_collection_overlay(&mut bp.osk, text, ui, &f.t, f.s, screen, f.now, nav);
                 let query_changed = previous_query.as_ref().is_some_and(|old| old.as_str() != text.as_str());
                 if !close {
                     // The underlying field is disabled while typing. Keep the
                     // actual text and caret visible in the space above the OSK.
-                    let keyboard_top = screen.bottom() - super::osk::overlay_height_for_ctx(ui.ctx(), screen, s, &bp.osk);
-                    let bottom = keyboard_top - gap;
+                    // Candidate generation/commit can change the measured
+                    // rail during this paint. Reserve the painted bottom
+                    // panel as well as the resting pre/post bounds.
+                    let keyboard_top = screen.bottom() - super::osk::overlay_height_for_ctx(ui.ctx(), screen, f.s, &bp.osk);
+                    let painted_top = super::osk::painted_keyboard_rect(ui.ctx())
+                        .filter(|r| r.is_positive() && r.is_finite() && r.bottom() >= screen.bottom() - 1.0)
+                        .map_or(keyboard_top, |r| r.top());
+                    let bottom = keyboard_top.min(keyboard_top_before).min(painted_top) - gap;
                     let field = Rect::from_min_max(
                         pos2(card.left() + pad, (bottom - h).max(screen.top() + gap)),
                         pos2(card.right() - pad, bottom));
@@ -4692,6 +4790,155 @@ mod tests {
         assert!(editor.filtered_candidates().is_empty());
         editor.filter.clear();
         assert_eq!(editor.filtered_candidates().len(), 3);
+    }
+
+    #[test]
+    fn w52_collection_editor_consumes_root_ime_aperture_once_and_keeps_the_real_field_clear() {
+        let root = Rect::from_min_max(pos2(0.0, 57.0), pos2(1920.0, 696.62));
+        assert_eq!(collection_editor_aperture(root, root), Some(root));
+        let short = Rect::from_min_max(pos2(0.0, 60.0), pos2(1280.0, 219.375));
+        assert_eq!(collection_editor_aperture(short, short), Some(short));
+        assert!(collection_editor_aperture(short, Rect::NOTHING).is_none());
+        for s in [1.0, 1.15, 1.42, 1.5] {
+            let normal = Rect::from_center_size(root.center(), vec2(660.0 * s, 230.0 * s));
+            let open = collection_editor_body(normal, s, false);
+            assert!(open.title_y.is_some());
+            assert!(normal.contains_rect(open.field) && open.field.height() >= 44.0);
+            let buttons = open.actions.expect("full editor retains both action rows");
+            assert!(buttons.iter().all(|r| normal.contains_rect(*r) && !r.intersect(open.field).is_positive()));
+            for height in [159.375_f32, 100.0, 56.0, 32.0] {
+                let card = Rect::from_min_size(pos2(150.0, 60.0), vec2(500.0, height));
+                let body = collection_editor_body(card, s, true);
+                assert!(card.contains_rect(body.field) && body.field.is_positive());
+                if let Some(actions) = body.actions {
+                    assert!(actions.iter().all(|r| !r.intersect(body.field).is_positive()));
+                }
+                if height == 159.375 && s == 1.5 {
+                    assert!(body.actions.is_none(), "typed field is not covered by inactive buttons");
+                    assert!(body.field.height() >= 44.0);
+                }
+                let (ink, size) = collection_editor_field_ink(body.field, s);
+                assert!(ink.is_positive() && body.field.contains_rect(ink) && size <= 18.0 * s);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_collection_short_ime_field_paints_a_clipped_scrolling_fullwidth_caret() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let ctx = egui::Context::default();
+        let card = Rect::from_min_size(pos2(200.0, 60.0), vec2(400.0, 159.375));
+        let body = collection_editor_body(card, 1.5, true);
+        let (ink, size) = collection_editor_field_ink(body.field, 1.5);
+        assert!(body.actions.is_none() && ink.is_positive());
+        let text = format!("{}末e\u{0301}", "全角中".repeat(35));
+        let theme = ui::Theme::default();
+        for caret in [0, 40, text.chars().count()] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                super::super::osk::paint_single_line_field(&ui.painter().with_clip_rect(card), ink,
+                    &text, "", ui::widgets::font_semibold(size), &theme, 0.0, true, caret, false);
+            });
+            out.textures_delta.clear();
+            assert!(out.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::LineSegment { .. })
+                    && shape.clip_rect.is_positive() && body.field.contains_rect(shape.clip_rect)
+            }), "real caret is painted inside the actual field at caret {caret}");
+        }
+    }
+
+    fn collection_physical_frame(state: &mut super::super::osk::OskState, text: &mut String, events: Vec<egui::Event>) {
+        let ctx = egui::Context::default();
+        let mut edited = false;
+        let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            if !edited {
+                edit_collection_physical(state, text, ui.ctx());
+                assert!(state.physical_draft_frame(ui.ctx()));
+                edited = true;
+            }
+        });
+        out.textures_delta.clear();
+        assert!(edited);
+    }
+
+    #[test]
+    fn w52_collection_physical_limit_preserves_suffix_clusters_and_replacement() {
+        use egui::{Event, Key, Modifiers};
+        let mut state = super::super::osk::OskState::local_draft();
+        let before = format!("{}e\u{0301}", "甲".repeat(126));
+        let mut text = before.clone();
+        state.sync_target(Id::unique("collection-test-field"), &text);
+        state.caret = 4;
+        collection_physical_frame(&mut state, &mut text, vec![Event::Paste("中".into())]);
+        assert_eq!(text, before);
+        assert_eq!(state.caret, 4);
+        let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        collection_physical_frame(&mut state, &mut text,
+            vec![key(Key::Backspace), Event::Paste("全多".into())]);
+        assert_eq!(text, format!("甲甲甲全{}e\u{0301}", "甲".repeat(122)));
+        assert_eq!(text.chars().count(), 128);
+        let mut text = format!("{}尾", "甲".repeat(126));
+        state.sync_target(Id::unique("collection-second-field"), &text);
+        state.caret = 3;
+        let before = text.clone();
+        collection_physical_frame(&mut state, &mut text, vec![Event::Paste("e\u{0301}".into())]);
+        assert_eq!(text, before);
+        assert_eq!(state.caret, 3);
+        state.selected_all = true;
+        let replacement = "新".repeat(128);
+        collection_physical_frame(&mut state, &mut text, vec![Event::Paste(replacement.clone())]);
+        assert_eq!(text, replacement);
+        assert_eq!((state.caret, state.selected_all), (128, false));
+    }
+
+    #[test]
+    fn w52_collection_bounded_real_pinyin_overlay_and_candidate_pick_respect_128() {
+        use super::super::{osk::{OskState, OskInput}, osk_prefs::OskPreferences,
+            steam_skin_switch::{publish_active_skin, ActiveSkin}};
+        let ctx = egui::Context::default();
+        publish_active_skin(&ctx, ActiveSkin::SteamGameMode);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let mut state = OskState::local_draft();
+        let mut text = format!("前{}末", "甲".repeat(125));
+        let original = text.clone(); // 127 scalar old text, room for one only.
+        state.sync_target(Id::unique("collection-pinyin-field"), &text);
+        state.apply_preferences(OskPreferences::default());
+        state.configure_private_field_pinyin(true, true);
+        state.instant_menus = true;
+        state.nav_sounds = false;
+        state.caret = 1;
+        let mut now = 1.0;
+        let mut frame = |state: &mut OskState, text: &mut String, input: OskInput| {
+            now += 0.125;
+            let mut input = Some(input);
+            let mut closed = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                time: Some(now), focused: true, ..Default::default() }, |ui| {
+                if let Some(input) = input.take() {
+                    closed = Some(edit_collection_overlay(state, text, ui, &ui::Theme::default(),
+                        1.42, screen, now, input));
+                }
+            });
+            out.textures_delta.clear();
+            assert_eq!(closed, Some(false), "candidate or literal is not modal confirmation");
+        };
+        // Real keyboard rows: n, i, h, a, o. Set focus only to an existing
+        // key, present it once, then use a fresh explicit confirm edge.
+        for (row, col) in [(3usize, 6usize), (1, 8), (2, 6), (2, 1), (1, 9)] {
+            state.focus.current = Some(Id::unique(("bp-osk-k", row, col)));
+            frame(&mut state, &mut text, OskInput::default());
+            frame(&mut state, &mut text, OskInput { confirm: true, ..Default::default() });
+            frame(&mut state, &mut text, OskInput::default());
+        }
+        assert_eq!(state.demo_composition().map(|(raw, _)| raw), Some("nihao"));
+        assert_eq!(text, original);
+        frame(&mut state, &mut text, OskInput { rt: true, ..Default::default() });
+        assert_eq!(text, original, "two-scalar candidate must not be split to fit");
+        assert_eq!(state.demo_composition().map(|(raw, _)| raw), Some("nihao"));
+        frame(&mut state, &mut text, OskInput::default());
+        state.selected_all = true;
+        frame(&mut state, &mut text, OskInput { rt: true, ..Default::default() });
+        assert_eq!(text, "你好");
+        assert_eq!((state.caret, state.selected_all), (2, false));
     }
 
     #[test]
