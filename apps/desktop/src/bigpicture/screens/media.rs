@@ -1728,6 +1728,12 @@ impl Album {
             return false;
         }
         let clip_stamp = entry_stamp(expected_name, &meta);
+        let reviewed = self.inspected.or_else(|| self.thumb_stamps.get(self.at).copied().flatten());
+        // An in-place write can retain the same inode. The confirmation is
+        // for the reviewed version, not whatever currently occupies its path.
+        if !same_reviewed_media_stamp(reviewed, clip_stamp) {
+            return false;
+        }
         if local::media_manager::delete_media_item(std::slice::from_ref(&dir_path.to_path_buf()), &target).is_ok() {
             let _ = remove_thumbnail_in(dir_path, expected_name);
             if is_clip_file(Path::new(expected_name))
@@ -1773,6 +1779,21 @@ impl Album {
         self.inspected
             .map(|s| s.2)
             .or_else(|| self.sizes.get(self.at).copied())
+    }
+
+    // An exact visible selection or child-return must not silently inspect a
+    // new occupant after the old path/stamp no longer matches.
+    fn load_gallery_selection(&mut self, target: Option<&MediaD01Origin>)
+        -> (Option<Result<Option<egui::ColorImage>, ShotError>>, bool)
+    {
+        self.inspected = None;
+        self.selected_id = None;
+        if self.names.is_empty() { return (None, false); }
+        self.label = display_name(&self.names, self.at);
+        let image = target.ok_or(ShotError::Missing).and_then(|origin|
+            self.load_d01_target(origin));
+        let prepared = image.is_ok() && target.is_some_and(|origin| origin.is_prepared(self));
+        (Some(image), prepared)
     }
 
     // Unlike normal browsing, a modal's preparation must never walk to another
@@ -4126,14 +4147,27 @@ fn media_asset_return_index(
     if !ambiguous&&exact.is_some(){exact}else{nearest.map(|(_,i)|i)}
 }
 
+fn same_reviewed_media_stamp(reviewed: Option<FileStamp>, current: Option<FileStamp>) -> bool {
+    reviewed.is_some() && reviewed == current
+}
+
 impl MediaAssetReturn {
     fn current(&self,scope:Option<&(u64,AppId,PathBuf)>,login:u64,visit:u64)->bool {
         login!=0&&self.login==login&&self.visit==visit&&scope==Some(&self.scope)
     }
     fn resolve(&self,album:&Album)->Option<usize>{
+        self.resolve_after_action(album, false)
+    }
+
+    fn resolve_after_action(&self, album: &Album, deleted: bool) -> Option<usize> {
         media_asset_return_index(&self.path,self.stamp,self.index,
-            (0..album.names.len()).filter_map(|i|Some((i,album.entry_path(i)?,
-                album.thumb_stamps.get(i).copied().flatten()?))))
+            (0..album.names.len()).filter_map(|i| {
+                let path = album.entry_path(i)?;
+                // A completed deletion cannot select a newly occupied path,
+                // even if its apparent metadata is indistinguishable.
+                if deleted && path == self.path { return None; }
+                Some((i,path,album.thumb_stamps.get(i).copied().flatten()?))
+            }))
     }
 }
 
@@ -4240,6 +4274,9 @@ impl Gallery {
 
     fn open_fullscreen(&mut self, focus: &mut super::super::focus::Focus, origin: Id) {
         self.trim_focus_job = None;
+        self.asset_return = None;
+        self.asset_return_pending = false;
+        self.asset_return_reveal = false;
         self.fullscreen = true;
         self.cloud_fullscreen = None;
         self.focus_before_fullscreen = Some(origin);
@@ -4247,10 +4284,19 @@ impl Gallery {
         restore_focus(focus, fullscreen_close_id());
     }
 
+    fn open_local_steam_fullscreen(&mut self, focus: &mut super::super::focus::Focus,
+        origin: Id, login: u64, visit: u64)
+    {
+        self.open_fullscreen(focus, origin);
+        self.remember_asset_return(login, visit);
+    }
+
     fn close_fullscreen(&mut self, focus: &mut super::super::focus::Focus) {
+        let local = self.cloud_fullscreen.is_none();
         self.fullscreen = false;
         self.cloud_fullscreen = None;
-        let target = self.focus_before_fullscreen.take().unwrap_or_else(shot_focus_id);
+        let origin = self.focus_before_fullscreen.take().unwrap_or_else(shot_focus_id);
+        let target = if local && self.schedule_asset_return() { shot_focus_id() } else { origin };
         self.pending_focus = Some(target);
         restore_focus(focus, target);
     }
@@ -4417,15 +4463,14 @@ impl Gallery {
             return true;
         }
         if self.fullscreen {
+            let local = self.cloud_fullscreen.is_none();
             self.fullscreen = false;
             self.cloud_fullscreen = None;
             self.step = 0;
             self.page_step = 0;
             self.select_index = None;
-            let target = self
-                .focus_before_fullscreen
-                .take()
-                .unwrap_or_else(shot_focus_id);
+            let origin = self.focus_before_fullscreen.take().unwrap_or_else(shot_focus_id);
+            let target = if local && self.schedule_asset_return() { shot_focus_id() } else { origin };
             self.pending_focus = Some(target);
             return true;
         }
@@ -4461,6 +4506,14 @@ impl Gallery {
 
     fn shoulder_tab(&self, left: bool, right: bool) -> Option<MediaTab> {
         if self.can_switch_tabs() { self.tab.shoulder(left, right) } else { None }
+    }
+
+    fn browse_tab_edge(&self, focus: &mut super::super::focus::Focus,
+        browse: bool, same: bool, left: bool, right: bool) -> Option<MediaTab>
+    {
+        let target = if browse && same { self.shoulder_tab(left, right) } else { None };
+        if target.is_some() { focus.take_press(); }
+        target
     }
 
     /// Only the actual single-image viewer owns horizontal page turns. All other
@@ -4518,11 +4571,17 @@ impl Gallery {
     }
 
     fn remember_asset_return(&mut self,login:u64,visit:u64){
+        self.remember_asset_return_with_scan(login, visit, false);
+    }
+
+    fn remember_asset_return_with_scan(&mut self, login: u64, visit: u64, deleted: bool) {
         self.asset_return_pending=false;self.asset_return_reveal=false;
         self.asset_return=(||{
             let album=self.album.as_ref()?;
+            let stamp = album.inspected.or_else(|| deleted.then(||
+                album.thumb_stamps.get(album.at).copied().flatten()).flatten())?;
             Some(MediaAssetReturn{scope:self.scope.clone()?,login,visit,
-                path:album.entry_path(album.at)?,stamp:album.inspected?,index:album.at,
+                path:album.entry_path(album.at)?,stamp,index:album.at,
                 offset:self.steam_grid_offset})
         })();
     }
@@ -4881,6 +4940,11 @@ impl Gallery {
             return;
         }
         let fresh = !self.same_scope(app, id);
+        // The visible index is not an asynchronous selection ticket. Freeze
+        // its qualified path and stamp before installing any worker reply.
+        let steam = is_steam_skin(ctx);
+        let selected_origin = self.select_index.and_then(|index|
+            self.album.as_ref().and_then(|album| MediaD01Origin::capture(album, index)));
         if fresh || toggle || cycle_sort || set_tab.is_some_and(|tab| tab != self.tab)
             || !self.can_follow_recording_arrival()
         {
@@ -4944,6 +5008,12 @@ impl Gallery {
             // A prior scan must not override a more recent controller choice.
             self.pending = None;
             self.pending_focus_clip = None;
+            self.pending_passive_scan = false;
+            self.pending_recording_focus = false;
+            self.pending_d01_refresh = None;
+            self.step = 0;
+            self.page_step = 0;
+            self.select_index = None;
             self.asset_return=None;self.asset_return_pending=false;self.asset_return_reveal=false;
         }
         let shared = self.shared;
@@ -5075,9 +5145,19 @@ impl Gallery {
             self.steam_grid_window = None;
             self.steam_grid_offset = 0.0;
         }
-        // Bind the visible row before scanning. A deletion or reorder must not
-        // turn a click on one source into a selection of another at the old index.
-        let mut selected_path = select_index.and_then(|index| self.album.as_ref()?.entry_path(index));
+        // Bind an inspected row across passive scans as well as explicit
+        // selections. Only a fresh user selection may adopt a same-path replacement.
+        let previously_inspected = self.album.as_ref().is_some_and(|a| a.inspected.is_some());
+        let passive_origin = self.album.as_ref().and_then(|album| {
+            let stamp = album.inspected?;
+            MediaD01Origin::capture(album, album.at).filter(|origin| origin.stamp == Some(stamp))
+        });
+        let rejected_previous = self.shot_error == Some(ShotError::Missing)
+            && self.album.as_ref().is_some_and(|a| !a.names.is_empty()
+                && a.inspected.is_none() && a.selected_id.is_none());
+        let mut selected_path = if steam { None } else {
+            select_index.and_then(|index| self.album.as_ref()?.entry_path(index))
+        };
         let trim_stamp = self.pending_trim_stamp.take();
         let mut focus_clip = self.pending_focus_clip.take().filter(|_| {
             !tab_changed && !sort_changed && step == 0 && page_step == 0 && select_index.is_none()
@@ -5130,7 +5210,8 @@ impl Gallery {
                         recording::TrimSourceStamp::read(path).ok() == Some(expected));
                     let wanted = take_clip_focus_index(&mut focus_clip, (0..a.names.len()).map(|i| a.entry_path(i)))
                         .filter(|&i| a.entry_path(i).is_some_and(|p| verified_trim(&p)));
-                    let return_index=returning.as_ref().and_then(|anchor|anchor.resolve(&a));
+                    let return_index=returning.as_ref().and_then(|anchor|
+                        if refocus { anchor.resolve_after_action(&a, true) } else { anchor.resolve(&a) });
                     a.at = if let Some(i) = wanted {
                         i
                     } else if let Some(i)=return_index {
@@ -5153,14 +5234,30 @@ impl Gallery {
                     {
                         return (a, Some(Ok(image)), true);
                     }
+                    if returning.is_some() {
+                        // No fallback decode after a stale return. A nearest
+                        // distinct row must also prove its own current version.
+                        let origin = return_index.and_then(|i| MediaD01Origin::capture(&a, i));
+                        let (image, prepared) = a.load_gallery_selection(origin.as_ref());
+                        return (a, image, prepared);
+                    }
+                    if steam && select_index.is_some() {
+                        let (image, _) = a.load_gallery_selection(selected_origin.as_ref());
+                        return (a, image, false);
+                    }
+                    // Passive refresh cannot re-arm a previously rejected
+                    // replacement; a real new click still reaches the branch above.
+                    if steam && passive && wanted.is_none() && !fresh && !switch && !tab_changed
+                        && (previously_inspected || rejected_previous)
+                    {
+                        let target = passive_origin.as_ref().and_then(|origin|
+                            origin.exact_or_distinct(&a, prev_at));
+                        let (image, _) = a.load_gallery_selection(target.as_ref());
+                        return (a, image, false);
+                    }
                     let target_path = wanted.and_then(|i| a.entry_path(i));
-                    let image=if returning.is_some()||refocus{a.load_current_nearby()}else{a.load_current()};
-                    // Only the new snapshot's actual inspected row supplies a
-                    // return witness. The old index is never authority.
-                    let resolved_return=return_index.is_some()&&a.inspected.is_some()
-                        && returning.as_ref().is_some_and(|anchor|a.entry_path(a.at).is_some_and(|path|
-                            path!=anchor.path || a.inspected==Some(anchor.stamp)));
-                    let focus_new_clip=(refocus&&(a.inspected.is_some()||a.names.is_empty()))||resolved_return
+                    let image=if refocus{a.load_current_nearby()}else{a.load_current()};
+                    let focus_new_clip=(refocus&&(a.inspected.is_some()||a.names.is_empty()))
                         ||(a.inspected.is_some()&&target_path.as_deref().is_some_and(verified_trim)
                             &&a.entry_path(a.at)==target_path);
                     (a, image, focus_new_clip)
@@ -5399,6 +5496,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                         // A scan started before deletion must not restore its stale tile.
                         bp.media.pending = None;
                         bp.media.focus_after_delete = deleted;
+                        if steam_skin && deleted {
+                            bp.media.remember_asset_return_with_scan(
+                                f.app.state.launch_epoch, bp.page_focus_epoch, true);
+                            bp.media.schedule_asset_return();
+                        }
                         let interim = if is_steam_skin(ui.ctx())&&!deleted {
                             bp.media.album.as_ref().map_or_else(shot_focus_id,|a|a.tile_focus_id(a.at))
                         }else{shot_focus_id()};
@@ -6325,6 +6427,18 @@ impl MediaD01Origin {
         self.find(album)
     }
 
+    fn exact_or_distinct(&self, album: &Album, previous: usize) -> Option<Self> {
+        if self.requested_index(album).is_some() { return Some(self.clone()); }
+        let path = self.path.as_deref()?;
+        let index = media_asset_return_index(path, self.stamp?, previous,
+            (0..album.names.len()).filter_map(|i| {
+                let candidate = album.entry_path(i)?;
+                if candidate.as_path() == path { return None; }
+                Some((i, candidate, album.thumb_stamps.get(i).copied().flatten()?))
+            }))?;
+        Self::capture(album, index)
+    }
+
     fn is_prepared(&self, album: &Album) -> bool {
         let Some(stamp) = self.stamp else { return false; };
         self.requested_index(album) == Some(album.at) && album.inspected == Some(stamp)
@@ -6812,6 +6926,8 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         ui.ctx().request_repaint();
     }
     let browse = browse && !retired_focus;
+    // A shoulder tab edge owns this frame, before any old tile can open.
+    let requested_tab = bp.media.browse_tab_edge(&mut bp.focus, browse, same, f.lb, f.rb);
     // An arriving snapshot can move a still-focused local identity on screen.
     let focus_location = bp.focus.current.zip(focused_pos);
     let focus_changed = bp.media.steam_grid_focus != focus_location;
@@ -6978,7 +7094,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                     if tile_hit.focused {
                         bp.focus.hide_ring();
                     }
-                    if browse && bp.media.selection_ready(same) && row.cloud.is_none()
+                    if browse && requested_tab.is_none() && bp.media.selection_ready(same) && row.cloud.is_none()
                         && row.thumb.is_some()
                         && tile_hit.response.as_ref().is_some_and(egui::Response::secondary_clicked)
                     {
@@ -7003,7 +7119,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                         scale,
                     );
                     if row.cloud.is_some() { paint_card_status(&grid_p, tile.rect, thumb, scale); }
-                    if browse && tile_hit.activated && !bp.focus.moved {
+                    if browse && requested_tab.is_none() && tile_hit.activated && !bp.focus.moved {
                         if let Some(shot) = &row.cloud {
                             if same && !bp.media.media_modal_open() && bp.media.open_cloud_fullscreen(&mut bp.focus, shot) {
                                 ui.ctx().request_repaint();
@@ -7015,7 +7131,8 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                         if abs_idx == active_idx && show_play {
                             if can_play { tile_play_origin = Some(tile_id); }
                         } else if abs_idx == active_idx && has_decoded {
-                            bp.media.open_fullscreen(&mut bp.focus, tile_id);
+                            bp.media.open_local_steam_fullscreen(&mut bp.focus, tile_id,
+                                f.app.state.launch_epoch, bp.page_focus_epoch);
                             ui.ctx().request_repaint();
                             return f.view.height();
                         } else {
@@ -7062,7 +7179,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                             if tile_hit.focused {
                                 bp.focus.hide_ring();
                             }
-                            if browse && bp.media.selection_ready(same) && row.cloud.is_none()
+                            if browse && requested_tab.is_none() && bp.media.selection_ready(same) && row.cloud.is_none()
                                 && row.thumb.is_some()
                                 && tile_hit.response.as_ref().is_some_and(egui::Response::secondary_clicked)
                             {
@@ -7084,7 +7201,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                                 scale,
                             );
                             paint_card_status(&grid_p, layout.thumb_rect, thumb, scale);
-                            if browse && tile_hit.activated && !bp.focus.moved {
+                            if browse && requested_tab.is_none() && tile_hit.activated && !bp.focus.moved {
                                 if let Some(shot) = &row.cloud {
                                     if same && !bp.media.media_modal_open() && bp.media.open_cloud_fullscreen(&mut bp.focus, shot) {
                                         ui.ctx().request_repaint();
@@ -7096,7 +7213,8 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                                 if abs_idx == active_idx && show_play {
                                     if can_play { tile_play_origin = Some(tile_id); }
                                 } else if abs_idx == active_idx && has_decoded {
-                                    bp.media.open_fullscreen(&mut bp.focus, tile_id);
+                                    bp.media.open_local_steam_fullscreen(&mut bp.focus, tile_id,
+                                f.app.state.launch_epoch, bp.page_focus_epoch);
                                     ui.ctx().request_repaint();
                                     return f.view.height();
                                 } else {
@@ -7166,11 +7284,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
 
     let mut toggle = false;
     let mut cycle_sort = false;
-    let mut next_tab = if browse && same {
-        bp.media.shoulder_tab(f.lb, f.rb)
-    } else {
-        None
-    };
+    let mut next_tab = requested_tab;
     let mut share_req = false;
     let mut play_req = tile_play_origin.is_some();
     let mut trim_req = false;
@@ -7190,7 +7304,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         bp.media.open_steam_overlay(&mut bp.focus, SteamMediaOverlay::Options);
         bp.media.remember_d01_local_card(Some(idx));
         ui.ctx().request_repaint();
-    } else if browse && same && !bp.focus.moved {
+    } else if browse && same && next_tab.is_none() && !bp.focus.moved {
         if let Some(overlay) = SteamMediaOverlay::from_footer_buttons(f.x, f.y, !has_focused_cloud && (f.start || f9_pressed)) {
             let origin = page_items.iter().find(|row| row.cloud.is_none() && bp.focus.current == Some(row.focus_id()))
                 .map(|row| row.index)
@@ -7201,7 +7315,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         }
     }
 
-    if browse && same && !bp.media.media_modal_open() && (f.lt != f.rt) {
+    if browse && same && next_tab.is_none() && !bp.media.media_modal_open() && (f.lt != f.rt) {
         if view_mode == steam_skin_views::MediaViewMode::Grid {
             // Jump by a viewport, not by a hard-coded local page. Cloud positions
             // may take focus but must never be routed into a local file action.
@@ -7800,8 +7914,9 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
 
     let active_tile = bp.media.album.as_ref()
         .map_or_else(shot_focus_id, |album| album.tile_focus_id(active_idx));
-    if open_fullscreen_req && has_decoded {
-        bp.media.open_fullscreen(&mut bp.focus, active_tile);
+    if open_fullscreen_req && has_decoded && next_tab.is_none() {
+        bp.media.open_local_steam_fullscreen(&mut bp.focus, active_tile,
+            f.app.state.launch_epoch, bp.page_focus_epoch);
         ui.ctx().request_repaint();
         return f.view.height();
     }
@@ -8127,6 +8242,116 @@ mod tests {
             at: 0, label: "a.mp4".into(), inspected: Some(stamps[0]),
             selected_id: Some(FileIdentity(stamps[0].0, stamps[0].1)),
         }
+    }
+
+    #[test]
+    fn w50_media_gallery_rejects_stale_selection_and_deleted_path_even_with_same_inode() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let a = FileStamp(1, 2, 1, 4, 5);
+        let edited = FileStamp(1, 2, 9, 6, 7);
+        let b = FileStamp(1, 3, 1, 4, 5);
+        let mut album = w44_option_album(temp.path(), [a, b]);
+        let original = MediaD01Origin::capture(&album, 0).unwrap();
+        let original_path = album.entry_path(0).unwrap();
+        let anchor = MediaAssetReturn {
+            scope: (7, 42, temp.path().to_path_buf()), login: 3, visit: 4,
+            path: original_path, stamp: a, index: 0, offset: 137.0,
+        };
+        assert_eq!(anchor.resolve(&album), Some(0));
+        assert_eq!(anchor.resolve_after_action(&album, true), Some(1));
+        assert_eq!(anchor.resolve(&album), original.requested_index(&album));
+        assert!(same_reviewed_media_stamp(Some(a), Some(a)));
+        assert!(!same_reviewed_media_stamp(Some(a), Some(edited)));
+        assert!(!same_reviewed_media_stamp(None, None));
+        album.names.swap(0, 1);
+        album.thumb_stamps.swap(0, 1);
+        assert_eq!(original.requested_index(&album), Some(1));
+        assert_eq!(anchor.resolve(&album), Some(1));
+        album.thumb_stamps[1] = Some(edited);
+        assert_eq!(original.requested_index(&album), None);
+        assert_eq!(anchor.resolve(&album), Some(0));
+        assert_eq!(original.exact_or_distinct(&album, 1).unwrap().requested_index(&album), Some(0));
+        // The old clicked row cannot fall through into the distinct neighbor.
+        let (image, prepared) = album.load_gallery_selection(Some(&original));
+        assert!(matches!(image, Some(Err(ShotError::Missing))) && !prepared);
+        assert!(album.inspected.is_none() && album.selected_id.is_none());
+        // With only the replacement, neither passive nor return resolution
+        // grants a target; even indistinguishable metadata after delete is denied.
+        album.names.remove(0);
+        album.thumb_stamps.remove(0);
+        album.at = 0;
+        assert!(anchor.resolve(&album).is_none());
+        assert!(original.exact_or_distinct(&album, 0).is_none());
+        let (image, prepared) = album.load_gallery_selection(None);
+        assert!(matches!(image, Some(Err(ShotError::Missing))) && !prepared);
+        assert!(album.inspected.is_none() && album.selected_id.is_none());
+        album.thumb_stamps[0] = Some(a);
+        assert_eq!(anchor.resolve(&album), Some(0));
+        assert!(anchor.resolve_after_action(&album, true).is_none());
+    }
+
+    #[test]
+    fn w50_media_fullscreen_back_rescans_original_focus_offset_and_consumes_old_input() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let a = FileStamp(1, 2, 1, 4, 5);
+        let b = FileStamp(1, 3, 1, 4, 5);
+        let mut gallery = Gallery {
+            album: Some(w44_option_album(temp.path(), [a, b])),
+            scope: Some((7, 42, temp.path().to_path_buf())),
+            scope_login_epoch: 3, steam_grid_offset: 137.0, ..Default::default()
+        };
+        let original = gallery.album.as_ref().unwrap().tile_focus_id(0);
+        let mut focus = crate::bigpicture::focus::Focus::default();
+        gallery.open_local_steam_fullscreen(&mut focus, original, 3, 4);
+        assert!(gallery.fullscreen);
+        let anchor = gallery.asset_return.as_ref().unwrap();
+        assert!(anchor.current(gallery.scope.as_ref(), 3, 4));
+        assert!(!anchor.current(gallery.scope.as_ref(), 9, 4));
+        assert!(!anchor.current(gallery.scope.as_ref(), 3, 5));
+        assert_eq!(anchor.offset, 137.0);
+        let album = gallery.album.as_mut().unwrap();
+        album.at = 1;
+        album.inspected = Some(b);
+        let (tx, rx) = oneshot::channel::<Reply>();
+        gallery.pending = Some(rx);
+        gallery.close_fullscreen(&mut focus);
+        assert!(!gallery.fullscreen && gallery.asset_return_pending && gallery.refresh);
+        assert!(tx.is_closed() && !gallery.selection_ready(true));
+        assert_eq!(gallery.asset_return.as_ref().unwrap().resolve(gallery.album.as_ref().unwrap()), Some(0));
+        assert_eq!(focus.current, Some(shot_focus_id()));
+    }
+
+    #[test]
+    fn w50_media_shoulders_retire_old_confirm_before_grid_or_list_tiles() {
+        use super::*;
+        let mut gallery = Gallery::default();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 240.0));
+        let tile = Id::new("synthetic media tile");
+        for scale in [1.0_f32, 1.42, 1.50] {
+            for mode in [steam_skin_views::MediaViewMode::Grid, steam_skin_views::MediaViewMode::List] {
+                gallery.view_mode = mode;
+                gallery.tab = MediaTab::All;
+                let mut focus = crate::bigpicture::focus::Focus::default();
+                focus.current = Some(tile);
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    focus.begin(ui, None, true);
+                    let target = gallery.browse_tab_edge(&mut focus, true, true, false, true);
+                    assert_eq!(target, Some(MediaTab::Screenshots));
+                    let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(110.0 * scale, 48.0 * scale));
+                    let hit = focus.item(ui, tile, rect, screen, Place::Page);
+                    assert!(!hit.activated, "old tab confirm cannot activate its tile");
+                    focus.end(&[tile], tile);
+                });
+                output.textures_delta.clear();
+            }
+        }
+        let mut focus = crate::bigpicture::focus::Focus::default();
+        assert_eq!(gallery.browse_tab_edge(&mut focus, true, false, false, true), None);
+        gallery.fullscreen = true;
+        assert_eq!(gallery.browse_tab_edge(&mut focus, true, true, false, true), None);
     }
 
     #[test]
