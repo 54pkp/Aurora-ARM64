@@ -125,25 +125,33 @@ fn filter_entries(
     out
 }
 
-fn remove_sibling_thumbnail(path: &Path) {
-    let Some((dir, name)) = path.parent().zip(path.file_name()) else {
-        return;
-    };
-    let thumbs_dir = dir.join("thumbnails");
-    let Ok(dir_meta) = std::fs::symlink_metadata(&thumbs_dir) else {
-        return;
-    };
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+fn sibling_thumbnail_path(path: &Path) -> Option<PathBuf> {
+    let (dir, name) = path.parent().zip(path.file_name())?;
+    Some(dir.join("thumbnails").join(name))
+}
+
+fn sibling_thumbnail_source(root: &Path, path: &Path) -> Option<ShotSource> {
+    let path = sibling_thumbnail_path(path)?;
+    let stamp = Screenshots::current_stamp(root, &path)?;
+    Some(ShotSource { path, stamp })
+}
+
+fn remove_sibling_thumbnail(root: &Path, path: &Path, reviewed: &ShotSource) {
+    // Do not remove a thumbnail newly made for a replacement screenshot.
+    if sibling_thumbnail_path(path).as_ref() != Some(&reviewed.path)
+        || !std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
         return;
     }
-    let thumb = thumbs_dir.join(name);
-    let Ok(file_meta) = std::fs::symlink_metadata(&thumb) else {
-        return;
-    };
-    if file_meta.file_type().is_symlink() || !file_meta.is_file() {
-        return;
-    }
-    let _ = std::fs::remove_file(&thumb);
+    let Ok(opened) = Folder::image(root, &reviewed.path) else { return };
+    let observed = opened.metadata().ok().and_then(|meta| shot_stamp(&meta));
+    // Like the main file, the existing scoped pathname deletion is not an
+    // atomic unlink-if-stamp operation. Keep the handle through submission.
+    let allowed = root.to_owned();
+    let _ = submit_if_same_shot(reviewed.stamp, observed, || {
+        local::media_manager::delete_media_item(std::slice::from_ref(&allowed), &reviewed.path)
+    });
+    drop(opened);
 }
 
 const SHOT_THUMB_WORKERS: usize = 2;
@@ -158,6 +166,31 @@ static SHOT_FULL_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_n
 struct ShotSource {
     path: PathBuf,
     stamp: ShotStamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShotDeleteReview {
+    source: ShotSource,
+    name: String,
+    scope: Scope,
+    generation: u64,
+    view_epoch: u64,
+    filter_app: Option<AppId>,
+    filter_kind: Option<MediaKind>,
+    opened_frame: u64,
+    thumbnail: Option<ShotSource>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShotDeleteOutcome {
+    Deleted,
+    Stale,
+    Failed,
+}
+
+// This is an admission check, not a filesystem atomicity guarantee.
+fn submit_if_same_shot<T>(expected: ShotStamp, observed: Option<ShotStamp>, submit: impl FnOnce() -> T) -> Option<T> {
+    same_shot(Some(expected), observed).then(submit)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -196,7 +229,7 @@ pub struct Screenshots {
     viewer_pending: Option<ShotDecodeLease>,
     viewer_tex: Option<(PathBuf, TextureHandle)>,
     viewer_err: Option<String>,
-    confirm_delete: Option<(PathBuf, String, u64)>,
+    confirm_delete: Option<ShotDeleteReview>,
 }
 
 impl Screenshots {
@@ -276,26 +309,91 @@ impl Screenshots {
         }
     }
 
-    fn can_delete(&self, path: &Path) -> bool {
-        let is_shared = self.scope.as_ref().is_none_or(|s| s.shared);
-        !is_shared && self.backup_path(path)
+    fn owned_delete_scope(&self) -> Option<&Scope> {
+        self.scope.as_ref().filter(|scope| !scope.shared && scope.owner.is_some()
+            && scope.root == self.root && self.view_epoch.is_some())
     }
 
-    fn delete_confirmed(&mut self, path: &Path) -> bool {
-        if !self.can_delete(path) {
-            return false;
-        }
-        if local::media_manager::delete_media_item(std::slice::from_ref(&self.root), path).is_ok() {
-            remove_sibling_thumbnail(path);
-            self.shots.retain(|s| s.path != path);
-            self.forget_thumb(path);
-            self.in_flight.remove(path);
-            if self.viewer.as_deref() == Some(path) {
-                self.close_viewer();
-            }
-            true
+    fn delete_source_listed(&self, source: &ShotSource) -> bool {
+        if self.owned_delete_scope().is_none() { return false; }
+        let mut rows = self.shots.iter().filter(|entry| entry.path == source.path);
+        let Some(row) = rows.next() else { return false };
+        rows.next().is_none() && row.stamp == Some(source.stamp)
+            && gallery_filter(self.filter_app, self.filter_kind).accepts(Some(row.app_id), row.kind, false)
+    }
+
+    fn can_delete(&self, source: &ShotSource) -> bool {
+        self.delete_source_listed(source)
+            && same_shot(Some(source.stamp), Self::current_stamp(&self.root, &source.path))
+    }
+
+    fn begin_delete(&self, displayed: &ShotEntry, opened_frame: u64) -> Option<ShotDeleteReview> {
+        // The clicked card/viewer must provide its scanned stamp. Never take
+        // the stamp of whatever happens to be at its path when clicked.
+        let source = ShotSource { path: displayed.path.clone(), stamp: displayed.stamp? };
+        let scope = self.owned_delete_scope()?.clone();
+        if !self.can_delete(&source) { return None; }
+        Some(ShotDeleteReview {
+            thumbnail: sibling_thumbnail_source(&self.root, &source.path),
+            source, name: displayed.name.clone(), scope, generation: self.generation,
+            view_epoch: self.view_epoch?, filter_app: self.filter_app,
+            filter_kind: self.filter_kind, opened_frame,
+        })
+    }
+
+    fn delete_review_current(&self, review: &ShotDeleteReview) -> bool {
+        self.owned_delete_scope() == Some(&review.scope)
+            && self.generation == review.generation
+            && self.view_epoch == Some(review.view_epoch)
+            && self.filter_app == review.filter_app && self.filter_kind == review.filter_kind
+            && self.delete_source_listed(&review.source)
+    }
+
+    fn take_delete_review(&mut self, displayed: &ShotDeleteReview) -> Option<ShotDeleteReview> {
+        let review = self.confirm_delete.take()?;
+        (review == *displayed && self.delete_review_current(&review)).then_some(review)
+    }
+
+    fn refresh_after_delete_mismatch(&mut self) {
+        let epoch = self.view_epoch;
+        if let Some(scope) = self.scope.clone() {
+            self.reload(scope);
+            self.view_epoch = epoch;
         } else {
-            false
+            self.reset();
+        }
+        self.ctx.request_repaint();
+    }
+
+    fn delete_confirmed(&mut self, displayed: &ShotDeleteReview) -> ShotDeleteOutcome {
+        // Retire the displayed consent before performing I/O, even on error.
+        let Some(review) = self.take_delete_review(displayed) else { return ShotDeleteOutcome::Stale };
+        let path = review.source.path.as_path();
+        let Ok(opened) = Folder::image(&self.root, path) else { return ShotDeleteOutcome::Stale };
+        let observed = opened.metadata().ok().and_then(|meta| shot_stamp(&meta));
+        // Re-open immediately before the existing scoped delete. This checks
+        // the original stamp and keeps the file handle alive, but the backend
+        // still validates/unlinks a pathname: concurrent replacement between
+        // this check and unlink is not atomically excluded.
+        let outcome = submit_if_same_shot(review.source.stamp, observed, || {
+            local::media_manager::delete_media_item(std::slice::from_ref(&self.root), path)
+        });
+        drop(opened);
+        match outcome {
+            None => ShotDeleteOutcome::Stale,
+            Some(Err(_)) => ShotDeleteOutcome::Failed,
+            Some(Ok(_)) => {
+                if let Some(thumbnail) = &review.thumbnail {
+                    remove_sibling_thumbnail(&self.root, path, thumbnail);
+                }
+                self.shots.retain(|s| s.path != path);
+                self.forget_thumb(path);
+                self.in_flight.remove(path);
+                if self.viewer.as_deref() == Some(path) {
+                    self.close_viewer();
+                }
+                ShotDeleteOutcome::Deleted
+            }
         }
     }
 
@@ -659,9 +757,8 @@ impl Extension for Screenshots {
         let mut thumb_wanted = Vec::new();
         let mut open_shot: Option<PathBuf> = None;
         let mut reload_now = false;
-        let mut request_delete: Option<(PathBuf, String)> = None;
+        let mut request_delete: Option<ShotEntry> = None;
         let frame_nr = ui.ctx().cumulative_frame_nr();
-        let allow_delete = self.scope.as_ref().is_some_and(|s| !s.shared);
 
         egui::Frame::new().inner_margin(Margin::same(22)).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -756,6 +853,7 @@ impl Extension for Screenshots {
                 self.close_viewer();
             }
             let visible = filter_entries(&self.shots, self.filter_app, self.filter_kind, self.sort);
+            let allow_delete = self.owned_delete_scope().is_some();
 
             if self.unavailable { return; }
             if visible.is_empty() {
@@ -845,7 +943,7 @@ impl Extension for Screenshots {
                                         ui.add(egui::Label::new(w::text(when, 11.5, t.text_dim)).truncate());
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                             if allow_delete && w::icon_button(ui, &t, icons::TRASH, t!("Delete"), false, 0).clicked() {
-                                                request_delete = Some((shot.path.clone(), shot.name.clone()));
+                                                request_delete = Some(shot.clone());
                                             }
                                             if w::icon_button(ui, &t, icons::COPY, t!("Copy path"), false, 0).clicked() {
                                                 if let Some(p) = self.share_copy_path(&shot.path) {
@@ -872,9 +970,14 @@ impl Extension for Screenshots {
             });
         });
 
-        if let Some((path, name)) = request_delete {
-            if self.can_delete(&path) {
-                self.confirm_delete = Some((path, name, frame_nr));
+        if !reload_now && !layout_changed && self.confirm_delete.is_none()
+            && let Some(shot) = request_delete
+        {
+            if let Some(review) = self.begin_delete(&shot, frame_nr) {
+                self.confirm_delete = Some(review);
+            } else {
+                reload_now = true;
+                ctx.toast(t!("The library changed. Review your selection and try again."));
             }
         }
 
@@ -897,15 +1000,18 @@ impl Extension for Screenshots {
         }
 
         // Confirm-gated local delete modal (Cancel is first and default-focused).
-        if let Some((del_path, del_name, opened_frame)) = self.confirm_delete.clone() {
+        if let Some(review) = self.confirm_delete.clone() {
+            let opened_frame = review.opened_frame;
             let mut cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
             let mut confirm = false;
-            let modal = ui::widgets::modal(ui.ctx(), egui::Id::unique(("shot-delete-confirm", opened_frame))).show(ui.ctx(), |ui| {
+            let modal_id = egui::Id::unique(("shot-delete-confirm", opened_frame, review.generation,
+                &review.source.path, review.source.stamp));
+            let modal = ui::widgets::modal(ui.ctx(), modal_id).show(ui.ctx(), |ui| {
                 ui.set_width(440.0);
                 ui.label(w::text(icons::TRASH, 26.0, t.danger));
                 ui.label(w::text_bold(t!("Delete this screenshot?"), 18.0, t.text));
                 ui.add_space(4.0);
-                ui.add(egui::Label::new(w::text(&del_name, 13.5, t.text)).truncate());
+                ui.add(egui::Label::new(w::text(&review.name, 13.5, t.text)).truncate());
                 ui.add(egui::Label::new(w::text(t!("This permanently deletes the screenshot file from this device."), 13.0, t.text_dim)).wrap());
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
@@ -923,13 +1029,22 @@ impl Extension for Screenshots {
             });
             if cancel || modal.should_close() {
                 self.confirm_delete = None;
-            } else if confirm {
-                let ok = self.delete_confirmed(&del_path);
-                self.confirm_delete = None;
-                if ok {
-                    ctx.toast(t!("Screenshot deleted"));
-                } else {
-                    ctx.toast(t!("Couldn't delete screenshot"));
+            } else if !self.delete_review_current(&review) {
+                self.refresh_after_delete_mismatch();
+                ctx.toast(t!("The library changed. Review your selection and try again."));
+            } else if confirm && frame_nr > opened_frame
+                && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+            {
+                match self.delete_confirmed(&review) {
+                    ShotDeleteOutcome::Deleted => ctx.toast(t!("Screenshot deleted")),
+                    ShotDeleteOutcome::Stale => {
+                        self.refresh_after_delete_mismatch();
+                        ctx.toast(t!("The library changed. Review your selection and try again."));
+                    }
+                    ShotDeleteOutcome::Failed => {
+                        self.refresh_after_delete_mismatch();
+                        ctx.toast(t!("Couldn't delete screenshot"));
+                    }
                 }
             }
         }
@@ -937,7 +1052,9 @@ impl Extension for Screenshots {
         // Lightbox preview modal
         if let Some(view_path) = self.viewer.clone() {
             let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
-            let mut lightbox_delete: Option<(PathBuf, String)> = None;
+            let mut lightbox_delete: Option<ShotEntry> = None;
+            let displayed = self.shots.iter().find(|shot| shot.path == view_path).cloned();
+            let allow_delete = self.owned_delete_scope().is_some() && self.confirm_delete.is_none();
             let width = (viewport.width() - 48.0).clamp(1.0, 820.0);
             let height = (viewport.height() - 160.0).clamp(1.0, 480.0);
             ui::widgets::modal(ui.ctx(), egui::Id::unique("screenshot-viewer-modal")).show(ui.ctx(), |ui| {
@@ -949,7 +1066,7 @@ impl Extension for Screenshots {
                             close = true;
                         }
                         if allow_delete && w::button(ui, &t, Some(icons::TRASH), t!("Delete"), w::Kind::Danger, w::Size::Sm).clicked() {
-                            lightbox_delete = Some((view_path.clone(), name.clone()));
+                            lightbox_delete = displayed.clone();
                         }
                         if w::button(ui, &t, Some(icons::COPY), t!("Copy path"), w::Kind::Secondary, w::Size::Sm).clicked() {
                             if let Some(p) = self.share_copy_path(&view_path) {
@@ -989,10 +1106,13 @@ impl Extension for Screenshots {
                     }
                 }
             });
-            if let Some((path, name)) = lightbox_delete
-                && self.can_delete(&path)
-            {
-                self.confirm_delete = Some((path, name, frame_nr));
+            if !close && self.confirm_delete.is_none() && let Some(shot) = lightbox_delete {
+                if let Some(review) = self.begin_delete(&shot, frame_nr) {
+                    self.confirm_delete = Some(review);
+                } else {
+                    self.refresh_after_delete_mismatch();
+                    ctx.toast(t!("The library changed. Review your selection and try again."));
+                }
             }
             if close {
                 self.close_viewer();
@@ -1082,8 +1202,10 @@ mod screenshot_scope_tests {
     #[test]
     fn shared_legacy_screenshots_are_strictly_read_only_and_owned_delete_works() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        let root = std::env::temp_dir().join(format!("aurora-desktop-shots-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        // This pre-existing filesystem regression is confined to a unique
+        // synthetic temp fixture, never any actual album or fixed pathname.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_owned();
         let dir = root.join("userdata/7/760/remote/42/screenshots");
         let thumbs = dir.join("thumbnails");
         std::fs::create_dir_all(&thumbs).unwrap();
@@ -1094,31 +1216,46 @@ mod screenshot_scope_tests {
 
         let mut gallery = Screenshots::new(rt.handle().clone(), egui::Context::default());
         gallery.root = root.clone();
-        gallery.shots = vec![ShotEntry {
+        gallery.view_epoch = Some(1);
+        let stamp = Screenshots::current_stamp(&root, &shot).unwrap();
+        let source = ShotSource { path: shot.clone(), stamp };
+        let displayed = ShotEntry {
             app_id: 42,
             name: "20261217120000_1.png".into(),
             path: shot.clone(),
             modified: 100,
-            stamp: None,
+            stamp: Some(stamp),
             kind: MediaKind::Screenshot,
-        }];
+        };
+        gallery.shots = vec![displayed.clone()];
 
-        // Shared scope MUST refuse deletion even when file exists.
+        // Shared scope MUST refuse deletion even when the exact file exists.
         gallery.scope = Some(Scope::new(Some(7), &root, true));
-        assert!(!gallery.can_delete(&shot));
-        assert!(!gallery.delete_confirmed(&shot));
-        assert!(shot.exists());
+        assert!(!gallery.can_delete(&source));
+        assert!(gallery.begin_delete(&displayed, 3).is_none());
+        assert!(shot.exists() && thumb.exists());
 
         // Owned scope allows validated local share and confirm-gated delete.
         gallery.scope = Some(Scope::new(Some(7), &root, false));
         assert!(gallery.share_copy_path(&shot).is_some());
-        assert!(gallery.can_delete(&shot));
-        assert!(gallery.delete_confirmed(&shot));
+        assert!(gallery.can_delete(&source));
+        let review = gallery.begin_delete(&displayed, 4).unwrap();
+        assert_eq!(review.source, source);
+        assert_eq!(review.thumbnail.as_ref().map(|s| &s.path), Some(&thumb));
+        // Even a real owned ticket loses authority when switching to shared.
+        gallery.confirm_delete = Some(review.clone());
+        gallery.scope = Some(Scope::new(Some(7), &root, true));
+        assert_eq!(gallery.delete_confirmed(&review), ShotDeleteOutcome::Stale);
+        assert!(shot.exists() && thumb.exists());
+
+        gallery.scope = Some(Scope::new(Some(7), &root, false));
+        let review = gallery.begin_delete(&displayed, 5).unwrap();
+        gallery.confirm_delete = Some(review.clone());
+        assert_eq!(gallery.delete_confirmed(&review), ShotDeleteOutcome::Deleted);
         assert!(!shot.exists());
         assert!(!thumb.exists());
         assert!(gallery.shots.is_empty());
-
-        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(gallery.delete_confirmed(&review), ShotDeleteOutcome::Stale);
     }
 
     #[test]
@@ -1235,6 +1372,99 @@ mod screenshot_scope_tests {
         let c = egui::Id::new((42u32, base().join("42/same.jpg"), Some(replaced)));
         assert_ne!(a, b);
         assert_ne!(a, c);
+
+        // Same path, visible second, and byte count are not sufficient to
+        // enter the existing deletion backend. Use an inert submit closure.
+        let mut submitted = 0;
+        for observed in [None, Some(changed), Some(replaced)] {
+            assert_eq!(submit_if_same_shot(initial, observed, || { submitted += 1; true }), None);
+        }
+        assert_eq!(submitted, 0);
+        assert_eq!(submit_if_same_shot(initial, Some(initial), || { submitted += 1; true }), Some(true));
+        assert_eq!(submitted, 1);
+    }
+
+    #[test]
+    fn w52_screenshot_delete_receipt_is_one_shot_and_rejects_replaced_scope_or_stamp() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let initial = fixture_shot();
+        let replacement = ShotStamp {
+            // Name, display seconds and length stay the same, but identity differs.
+            created: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)),
+            #[cfg(unix)]
+            inode: (1, 8, 3, 4),
+            ..initial.stamp
+        };
+        let root = base();
+        let scope = Scope::new(Some(7), &root, false);
+        let row = ShotEntry {
+            app_id: 42, name: "synthetic.png".into(), path: initial.path.clone(),
+            modified: 0, stamp: Some(initial.stamp), kind: MediaKind::Screenshot,
+        };
+        let review = ShotDeleteReview {
+            source: initial.clone(), name: row.name.clone(), scope: scope.clone(),
+            generation: 11, view_epoch: 7, filter_app: None, filter_kind: None,
+            opened_frame: 20, thumbnail: None,
+        };
+        let make = || {
+            let mut gallery = Screenshots::new(rt.handle().clone(), egui::Context::default());
+            gallery.root = root.clone();
+            gallery.scope = Some(scope.clone());
+            gallery.generation = review.generation;
+            gallery.view_epoch = Some(review.view_epoch);
+            gallery.shots = vec![row.clone()];
+            gallery.confirm_delete = Some(review.clone());
+            gallery
+        };
+
+        // Replaced between the displayed receipt and the immediate reopen.
+        // The pure admission path must consume, but never call a delete.
+        let mut gallery = make();
+        let armed = gallery.take_delete_review(&review).unwrap();
+        assert!(gallery.confirm_delete.is_none());
+        assert_eq!(submit_if_same_shot(armed.source.stamp, Some(replacement),
+            || panic!("replacement would be deleted")), None::<()>);
+        assert!(gallery.take_delete_review(&review).is_none());
+        // The exact original identity is admitted once.
+        let mut gallery = make();
+        let armed = gallery.take_delete_review(&review).unwrap();
+        assert_eq!(submit_if_same_shot(armed.source.stamp, Some(initial.stamp), || "synthetic dispatch"),
+            Some("synthetic dispatch"));
+        assert!(gallery.take_delete_review(&review).is_none());
+
+        // Replaced in the list, absent/duplicate row, scope, owner, epoch,
+        // generation, or filter all revoke the ticket before any I/O.
+        for invalidate in 0..10 {
+            let mut gallery = make();
+            match invalidate {
+                0 => gallery.shots[0].stamp = Some(replacement),
+                1 => gallery.shots[0].stamp = None,
+                2 => gallery.shots.clear(),
+                3 => gallery.shots.push(row.clone()),
+                4 => gallery.scope = Some(Scope::new(Some(7), &root, true)),
+                5 => gallery.scope = Some(Scope::new(Some(19), &root, false)),
+                6 => gallery.generation += 1,
+                7 => gallery.view_epoch = Some(8),
+                8 => gallery.filter_app = Some(42), // still visible, but changed review context
+                9 => gallery.filter_kind = Some(MediaKind::Screenshot),
+                _ => unreachable!(),
+            }
+            assert!(gallery.take_delete_review(&review).is_none(), "stale review variant {invalidate}");
+            assert!(gallery.confirm_delete.is_none());
+        }
+
+        let mut gallery = make();
+        let mut another = review.clone();
+        another.opened_frame += 1;
+        gallery.confirm_delete = Some(another);
+        assert!(gallery.take_delete_review(&review).is_none(), "old modal cannot submit newer receipt");
+        assert!(gallery.confirm_delete.is_none());
+
+        let thumb = sibling_thumbnail_path(&initial.path).unwrap();
+        assert_eq!(thumb, root.join("thumbnails/synthetic.png"));
+        // The same pure stamp guard is used for a reviewed thumbnail;
+        // no actual fixture paths are accessed in this test.
+        assert_eq!(submit_if_same_shot(initial.stamp, None, || panic!("absent thumbnail")), None::<()>);
     }
 
     #[test]

@@ -886,7 +886,7 @@ fn measured_clip_bounds_mode<R: std::io::Read + std::io::Seek>(
         Some((value, !id && value == (1u64 << (7 * n)) - 1))
     }
     fn ebml(r: &mut (impl Read + Seek), mut limit: u64) -> Option<(u64, u32)> {
-        let (mut level, mut scale, mut duration) = (0, 1_000_000u64, None);
+        let (mut level, mut scale, mut duration) = (0, None, None);
         let mut pos = 0u64;
         for _ in 0..256 {
             if pos >= limit { break; }
@@ -900,12 +900,15 @@ fn measured_clip_bounds_mode<R: std::io::Read + std::io::Seek>(
             if end > limit || payload > end { return None; }
             match (level, tag) {
                 (0, 0x18538067) | (1, 0x1549A966) => { level += 1; pos = payload; limit = end; }
-                (2, 0x2AD7B1) if (1..=8).contains(&len) => {
+                (2, 0x2AD7B1) => {
+                    if scale.is_some() || !(1..=8).contains(&len) { return None; }
                     let mut raw = [0u8; 8];
                     r.read_exact(&mut raw[(8-len) as usize..]).ok()?;
-                    scale = u64::from_be_bytes(raw); pos = end;
+                    scale = Some(u64::from_be_bytes(raw));
+                    pos = end;
                 }
                 (2, 0x4489) => {
+                    if duration.is_some() { return None; }
                     duration = Some(match len {
                         4 => f32::from_be_bytes(bytes(r)?) as f64,
                         8 => f64::from_be_bytes(bytes(r)?),
@@ -916,6 +919,13 @@ fn measured_clip_bounds_mode<R: std::io::Read + std::io::Seek>(
                 _ => pos = end,
             }
         }
+        // The bounded walk must have consumed the complete Info element. A
+        // duration seen before the budget expires is not a unique declaration,
+        // and an unseen scale must not be mistaken for the specified default.
+        if level != 2 || pos != limit { return None; }
+        let scale = scale.unwrap_or(1_000_000);
+        // Match the native Matroska reader's supported TimecodeScale range.
+        if !(1_000..=1_000_000_000).contains(&scale) { return None; }
         ebml_bounds(duration?, scale)
     }
 
@@ -2756,6 +2766,80 @@ mod tests {
         }
         assert_eq!(clip_trim_limit_ms(&mut Cursor::new(movie(1000, 29_999))), Some(29_999));
         assert_eq!(clip_duration_secs(&mut Cursor::new(movie(1000, 29_999))), Some(30));
+    }
+
+    #[test]
+    fn w52_ebml_index_requires_unique_valid_timing_declarations() {
+        use std::io::Cursor;
+        let element = |tag: &[u8], body: &[u8]| {
+            assert!(body.len() < 127);
+            [tag, &[(0x80 | body.len()) as u8], body].concat()
+        };
+        let mkv = |info: &[u8]| {
+            [&[0x1a, 0x45, 0xdf, 0xa3, 0x80, 0x18, 0x53, 0x80, 0x67, 0xff][..],
+                &element(&[0x15, 0x49, 0xa9, 0x66], info)].concat()
+        };
+        let duration = element(&[0x44, 0x89], &1500.0f32.to_be_bytes());
+        let other_duration = element(&[0x44, 0x89], &3000.0f64.to_be_bytes());
+        let scale = element(&[0x2a, 0xd7, 0xb1], &2_000_000u32.to_be_bytes());
+        let other_scale = element(&[0x2a, 0xd7, 0xb1], &4_000_000u64.to_be_bytes());
+        let assert_bounds = |info: &[u8], trim, display| {
+            let bytes = mkv(info);
+            assert_eq!(clip_trim_limit_ms(&mut Cursor::new(&bytes)), trim);
+            assert_eq!(clip_duration_secs(&mut Cursor::new(&bytes)), display);
+        };
+        assert_bounds(&duration, Some(1500), Some(2)); // omitted scale uses 1 ms
+        assert_bounds(&[duration.as_slice(), &scale].concat(), Some(3000), Some(3));
+        assert_bounds(&[other_scale.as_slice(), &duration].concat(), Some(6000), Some(6));
+        for (value, trim, display) in [(1_000u32, 1, 1), (1_000_000_000, 1_500_000, 1500)] {
+            let edge_scale = element(&[0x2a, 0xd7, 0xb1], &value.to_be_bytes());
+            assert_bounds(&[duration.as_slice(), &edge_scale].concat(), Some(trim), Some(display));
+        }
+        assert_bounds(&scale, None, None);
+        for info in [
+            [duration.as_slice(), &duration].concat(),
+            [duration.as_slice(), &other_duration].concat(),
+            [scale.as_slice(), &duration, &scale].concat(),
+            [scale.as_slice(), &duration, &other_scale].concat(),
+        ] {
+            assert_bounds(&info, None, None);
+        }
+        for body in [&[][..], &[1; 9][..], &[0][..],
+            &999u32.to_be_bytes(), &1_000_000_001u32.to_be_bytes()] {
+            let malformed = element(&[0x2a, 0xd7, 0xb1], body);
+            assert_bounds(&[duration.as_slice(), &malformed].concat(), None, None);
+        }
+        for body in [&[][..], &[0; 7][..], &f64::NAN.to_be_bytes(),
+            &f64::INFINITY.to_be_bytes(), &0.0f64.to_be_bytes()] {
+            assert_bounds(&element(&[0x44, 0x89], body), None, None);
+        }
+    }
+
+    #[test]
+    fn w52_ebml_index_returns_unknown_if_bounded_info_walk_is_incomplete() {
+        use std::io::Cursor;
+        let mkv = |info: &[u8]| {
+            assert!(info.len() < 16_383);
+            let size = (0x4000 | info.len() as u16).to_be_bytes();
+            [&[0x1a, 0x45, 0xdf, 0xa3, 0x80, 0x18, 0x53, 0x80, 0x67, 0xff,
+                0x15, 0x49, 0xa9, 0x66][..], &size, info].concat()
+        };
+        let duration = [&[0x44, 0x89, 0x84][..], &1500.0f32.to_be_bytes()].concat();
+        let scale = [&[0x2a, 0xd7, 0xb1, 0x84][..], &2_000_000u32.to_be_bytes()].concat();
+        let void = [0xec, 0x80]; // valid zero-byte Void child
+        // Three outer elements plus 253 Info children exhaust 256 steps exactly.
+        let exact = [&duration[..], &void.repeat(252)].concat();
+        assert_eq!(clip_trim_limit_ms(&mut Cursor::new(mkv(&exact))), Some(1500));
+        assert_eq!(clip_duration_secs(&mut Cursor::new(mkv(&exact))), Some(2));
+        for tail in [&void[..], duration.as_slice(), scale.as_slice()] {
+            let incomplete = mkv(&[exact.as_slice(), tail].concat());
+            assert_eq!(clip_trim_limit_ms(&mut Cursor::new(&incomplete)), None);
+            assert_eq!(clip_duration_secs(&mut Cursor::new(&incomplete)), None);
+        }
+        let complete = mkv(&exact);
+        let truncated = &complete[..complete.len()-1];
+        assert_eq!(clip_trim_limit_ms(&mut Cursor::new(truncated)), None);
+        assert_eq!(clip_duration_secs(&mut Cursor::new(truncated)), None);
     }
 
     #[cfg(unix)]

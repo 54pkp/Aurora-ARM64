@@ -179,9 +179,18 @@ pub(crate) fn achievement_teaser(
     ordered_disclosed_achievements(rows).into_iter().take(12)
 }
 
-/// Keep a real tiny positive percentage distinct from the model's unknown zero.
+/// Keep a real tiny positive percentage distinct from the model's unknown zero,
+/// and never round a measured rate below 100% into universal completion.
 pub(crate) fn achievement_rarity_number(percent: f32) -> String {
-    if percent > 0.0 && percent < 0.05 { "<0.1".to_owned() } else { format!("{percent:.1}") }
+    if percent > 0.0 && percent < 0.05 {
+        return "<0.1".to_owned();
+    }
+    let rounded = format!("{percent:.1}");
+    if percent < 100.0 && rounded == "100.0" {
+        ">99.9".to_owned()
+    } else {
+        rounded
+    }
 }
 
 /// Clamp a count to the known total, keeping the full game denominator.
@@ -460,6 +469,13 @@ mod tests {
         assert_eq!(model_global_percent(rows[0].global_percent), None);
         assert_eq!(achievement_rarity_number(rows[1].global_percent), "<0.1");
         assert_eq!(achievement_rarity_number(0.0), "0.0"); // Explicit typed zero only.
+        assert_eq!(achievement_rarity_number(99.94), "99.9");
+        assert_eq!(achievement_rarity_number(99.99), ">99.9");
+        assert_eq!(
+            achievement_rarity_number(f32::from_bits(100.0_f32.to_bits() - 1)),
+            ">99.9"
+        );
+        assert_eq!(achievement_rarity_number(100.0), "100.0");
     }
 
     #[test]
