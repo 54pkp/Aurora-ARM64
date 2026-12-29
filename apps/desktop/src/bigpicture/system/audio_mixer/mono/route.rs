@@ -241,6 +241,51 @@ pub(crate) enum Readback {
     Revoked,
 }
 
+/// A later graph can look identical even after this lease has lost the
+/// effective default. Only this lease's successful write may be rolled back,
+/// and an observed revocation (or an expired proof) is irreversible.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RestoreAuthority {
+    #[default]
+    Unpublished,
+    Published,
+    Retired,
+}
+
+impl RestoreAuthority {
+    fn published(&mut self) {
+        if *self == Self::Unpublished {
+            *self = Self::Published;
+        }
+    }
+
+    fn retire(&mut self) {
+        *self = Self::Retired;
+    }
+
+    fn observe(&mut self, readback: Readback) -> Readback {
+        if readback == Readback::Revoked {
+            self.retire();
+        }
+        readback
+    }
+
+    fn permits_probe(self) -> bool {
+        self == Self::Published
+    }
+
+    fn target<'a>(
+        self,
+        plan: &'a Plan,
+        graph: &Graph,
+        pid: u32,
+        inlet: Option<&Node>,
+    ) -> Option<&'a str> {
+        (self.permits_probe() && plan.can_restore(graph, pid, inlet))
+            .then_some(plan.target.node.name.as_str())
+    }
+}
+
 #[derive(Debug)]
 struct Plan {
     target: Target,
@@ -359,7 +404,7 @@ impl Plan {
     fn can_restore(&self, graph: &Graph, pid: u32, published: Option<&Node>) -> bool {
         self.same_policy(graph) && self.same_target(graph) && graph.default == self.inlet
             && graph.owned(&self.inlet,"Audio/Sink",&self.group,pid)
-                .is_some_and(|node| published.is_none_or(|p| *p == node))
+                .is_some_and(|node| published.is_some_and(|p| *p == node))
     }
 }
 
@@ -460,6 +505,7 @@ mod runtime {
         inlet: Option<Node>,
         outlet: Option<Node>,
         released: bool,
+        restore: RestoreAuthority,
         _exclusive: Exclusive,
     }
     impl Lease {
@@ -470,7 +516,15 @@ mod runtime {
             let plan = Plan::new(&graph,&token).ok_or(false)?;
             if !current() { return Err(false); }
             let child = command("/usr/bin/pw-loopback").args(plan.argv()).stdout(Stdio::null()).spawn().map_err(|_| false)?;
-            let mut lease = Self { plan, child, inlet: None, outlet: None, released:false, _exclusive:exclusive };
+            let mut lease = Self {
+                plan,
+                child,
+                inlet: None,
+                outlet: None,
+                released: false,
+                restore: RestoreAuthority::default(),
+                _exclusive: exclusive,
+            };
             if !lease.start(current) { return Err(!lease.release()); }
             Ok(lease)
         }
@@ -488,7 +542,12 @@ mod runtime {
                         self.inlet = Some(inlet);
                         self.outlet = Some(outlet);
                         if !current() { return false; }
-                        if graph.default != self.plan.inlet && !set_default(&self.plan.inlet,current) { return false; }
+                        if graph.default != self.plan.inlet {
+                            if !set_default(&self.plan.inlet, current) {
+                                return false;
+                            }
+                            self.restore.published();
+                        }
                         // Resample only in the original confirmation window.
                         // A proved route change retires this attempt, rather
                         // than allowing a later sample to revive its lease.
@@ -497,15 +556,24 @@ mod runtime {
                         let mut saw_inlet_default = graph.default == self.plan.inlet;
                         while confirm_current() && self.alive() {
                             let observed = observe(&confirm_current);
-                            if !confirm_current() || !self.alive() { return false; }
-                            match self.plan.activation_readback(
+                            let readback = self.plan.activation_readback(
                                 observed.as_ref(), pid, self.inlet.as_ref(), self.outlet.as_ref(),
                                 &mut saw_inlet_default,
-                            ) {
+                            );
+                            let readback = self.restore.observe(readback);
+                            if Instant::now() >= confirm_until {
+                                self.restore.retire();
+                                return false;
+                            }
+                            if !confirm_current() || !self.alive() { return false; }
+                            match readback {
                                 Readback::Confirmed => return true,
                                 Readback::Revoked => return false,
                                 Readback::Unavailable => std::thread::sleep(Duration::from_millis(40)),
                             }
+                        }
+                        if Instant::now() >= confirm_until {
+                            self.restore.retire();
                         }
                         return false;
                     }
@@ -519,25 +587,37 @@ mod runtime {
                 return Readback::Revoked;
             }
             let graph = observe(current);
+            let readback = self.plan.readback(
+                graph.as_ref(), self.child.id(), self.inlet.as_ref(), self.outlet.as_ref(),
+            );
+            // Preserve any coherent loss even if Off was requested during
+            // the same sample. Off itself is not a route revocation.
+            let readback = self.restore.observe(readback);
             if !current() || !self.alive() {
                 return Readback::Revoked;
             }
-            self.plan.readback(graph.as_ref(), self.child.id(), self.inlet.as_ref(), self.outlet.as_ref())
+            readback
         }
+
+        pub(crate) fn retire_restore(&mut self) {
+            self.restore.retire();
+        }
+
         pub(crate) fn release(&mut self) -> bool {
             if self.released { return true; }
             self.released = true;
             let pid = self.child.id();
-            // The prior target is restored only when the effective default
-            // is still our exact node on the same graph/policy and physical
-            // endpoint. No writes when the user changed output/default policy
-            // or the original endpoint/daemon was replaced.
-            let before = observe(&||true);
-            let restored = if let Some(g) = before.as_ref() {
-                if self.plan.can_restore(g,pid,self.inlet.as_ref()) {
-                    set_default(&self.plan.target.node.name,&||true)
-                } else { true }
-            } else { false };
+            // Do not let a later equal-looking snapshot reacquire a revoked
+            // write. A lease that did not publish the default owns only its
+            // nodes. Healthy Off still revalidates before restoring.
+            let restored = if self.restore.permits_probe() && self.alive() {
+                observe(&|| true).is_some_and(|graph| {
+                    self.restore.target(&self.plan, &graph, pid, self.inlet.as_ref())
+                        .is_none_or(|name| set_default(name, &|| true))
+                })
+            } else {
+                true
+            };
             let stopped = stop(&mut self.child);
             // On physical loss or external change, remove only our node and
             // let normal session policy decide; never redirect to a new sink.
@@ -733,6 +813,63 @@ mod tests {
             );
             assert!(!plan.can_restore(observed, 44, Some(&inlet)));
         }
+    }
+
+    #[test]
+    fn w52_mono_lost_default_cannot_regain_rollback_through_equal_later_graph() {
+        let mut rows = graph_rows();
+        let original_name = "alsa_output.card.stereo";
+        let plan = Plan::new(&graph(&rows, original_name).unwrap(), "rollback").unwrap();
+        create(&mut rows, &plan);
+        let active = graph(&rows, &plan.inlet).unwrap();
+        let (inlet, outlet) = active.pair(&plan, 44, &plan.target).unwrap();
+        let mut authority = RestoreAuthority::default();
+
+        // Session policy selected the inlet, but not through our write.
+        assert!(plan.can_restore(&active, 44, Some(&inlet)));
+        assert!(authority.target(&plan, &active, 44, Some(&inlet)).is_none());
+        authority.published();
+        assert!(authority.target(&plan, &active, 44, None).is_none());
+        assert_eq!(authority.target(&plan, &active, 44, Some(&inlet)), Some(original_name));
+
+        let mut external = rows.clone();
+        external[2]["metadata"][0]["value"]["name"] = json!("another_output");
+        let external = graph(&external, "another_output").unwrap();
+        assert_eq!(
+            authority.observe(plan.readback(Some(&external), 44, Some(&inlet), Some(&outlet))),
+            Readback::Revoked
+        );
+        // A -> B -> A. Even a fully equal graph cannot revive the old write.
+        assert_eq!(plan.readback(Some(&active), 44, Some(&inlet), Some(&outlet)), Readback::Confirmed);
+        authority.published();
+        assert!(authority.target(&plan, &active, 44, Some(&inlet)).is_none());
+    }
+
+    #[test]
+    fn w52_mono_replaced_endpoint_or_expired_proof_releases_without_writing_default() {
+        let mut rows = graph_rows();
+        let plan = Plan::new(&graph(&rows, "alsa_output.card.stereo").unwrap(), "expiry").unwrap();
+        create(&mut rows, &plan);
+        let active = graph(&rows, &plan.inlet).unwrap();
+        let (inlet, outlet) = active.pair(&plan, 44, &plan.target).unwrap();
+        let mut expired = RestoreAuthority::default();
+        expired.published();
+        // A torn read may recover once inside the original receipt window.
+        assert_eq!(expired.observe(plan.readback(None, 44, Some(&inlet), Some(&outlet))),
+                   Readback::Unavailable);
+        assert!(expired.target(&plan, &active, 44, Some(&inlet)).is_some());
+        expired.retire();
+        assert!(expired.target(&plan, &active, 44, Some(&inlet)).is_none());
+
+        let mut replaced = RestoreAuthority::default();
+        replaced.published();
+        rows[4]["info"]["props"]["object.serial"] = json!(500);
+        let replacement = graph(&rows, &plan.inlet).unwrap();
+        assert_eq!(
+            replaced.observe(plan.readback(Some(&replacement), 44, Some(&inlet), Some(&outlet))),
+            Readback::Revoked
+        );
+        assert!(replaced.target(&plan, &active, 44, Some(&inlet)).is_none());
     }
 
     #[test]

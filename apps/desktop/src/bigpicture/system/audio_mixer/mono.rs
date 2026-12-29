@@ -233,6 +233,7 @@ fn worker(shared: Arc<Shared>) {
                     let Ok(mut s) = shared.state.lock() else { break };
                     if !s.current(revision) { break; }
                     if Instant::now() >= deadline {
+                        active.retire_restore();
                         s.suspend_receipt(revision);
                         failure = Some(MonoFailure::Readback);
                         break;
@@ -261,6 +262,11 @@ fn worker(shared: Arc<Shared>) {
                     continue;
                 }
 
+                // An unavailable or expired route is not an authorization
+                // to restore an old system default when the graph comes back.
+                if readback == Readback::Unavailable || observed_at >= deadline {
+                    active.retire_restore();
+                }
                 failure = current().then_some(MonoFailure::Readback);
                 if let Ok(mut s) = shared.state.lock() { s.suspend_receipt(revision); }
                 break;
