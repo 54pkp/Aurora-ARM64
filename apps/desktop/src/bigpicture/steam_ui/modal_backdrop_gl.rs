@@ -299,7 +299,7 @@ pub(crate) fn paint_power_backdrop(
 ) {
     shared::paint_power_backdrop(p, rect, picture_scale, extent, |blur| {
         active
-            .then(|| same_frame_callback(p, Surface::Power, blur, false, SideCapture::Independent))
+            .then(|| same_frame_callback(p, Surface::Power, blur, false, None))
             .flatten()
     });
 }
@@ -309,7 +309,7 @@ pub(crate) fn paint_power_backdrop(
 /// The separate Power opt-in and QAM diagnostic probes stay surface-specific.
 pub(crate) fn paint_dialog_backdrop(p: &Painter, rect: Rect, scale: f32, extent: f32) {
     shared::paint_dialog_backdrop(p, rect, scale, extent, |blur| {
-        same_frame_callback(p, Surface::Dialog, blur, false, SideCapture::Independent)
+        same_frame_callback(p, Surface::Dialog, blur, false, None)
     });
 }
 
@@ -337,7 +337,7 @@ pub(crate) fn paint_launcher_qam_backdrop(
     if !footer.is_positive() {
         shared::paint_launcher_qam_backdrop(p, bounds, panel_left, scale, extent, |blur| {
             allow_blur
-                .then(|| same_frame_callback(p, Surface::BackgroundGlass, blur, extent >= 0.999, SideCapture::Independent))
+                .then(|| same_frame_callback(p, Surface::BackgroundGlass, blur, extent >= 0.999, None))
                 .flatten()
         });
         return;
@@ -347,14 +347,8 @@ pub(crate) fn paint_launcher_qam_backdrop(
     shared::paint_launcher_qam_backdrop_with_footer(
         p, bounds, panel_left, footer, scale, extent, |rect, blur| {
             let is_footer = rect == footer;
-            let role = side_capture_role(p, rect, blur.sigma_points());
-            // When an unexpected clip breaks adjacency, dim the footer but
-            // never convolve a halo over the already-filtered body.
-            if is_footer && body_marker && !matches!(&role, SideCapture::Footer(_)) {
-                return None;
-            }
             let mark = same_frame_callback(p, Surface::BackgroundGlass, blur,
-                !is_footer && extent >= 0.999, role);
+                !is_footer && extent >= 0.999, Some((rect, is_footer && body_marker)));
             if !is_footer {
                 body_marker = mark.is_some();
             }
@@ -402,23 +396,8 @@ fn paint_launcher_side_glass_marker(
 ) -> bool {
     let mut submitted = false;
     shared::paint_background_glass_blur(p, exposed, blur_css_px, scale, extent, |blur| {
-        let role = side_capture_role(p, exposed.intersect(p.clip_rect()), blur.sigma_points());
-        if require_paired_source && !matches!(&role, SideCapture::Footer(_)) {
-            // side_capture_role may have provisionally registered a new
-            // First marker. It is not a real callback; retire precisely it,
-            // so no later call can pair against a phantom paint entry.
-            if let SideCapture::First(pair) = role {
-                let ctx = p.ctx();
-                let key = Id::unique(("steam-side-glass-last-marker", p.layer_id(), ctx.viewport_id()));
-                ctx.data_mut(|d| {
-                    if d.get_temp::<SideMarker>(key).is_some_and(|m| Arc::ptr_eq(&m.pair, &pair)) {
-                        d.remove::<SideMarker>(key);
-                    }
-                });
-            }
-            return None;
-        }
-        let marker = same_frame_callback(p, Surface::BackgroundGlass, blur, extent >= 0.999, role);
+        let marker = same_frame_callback(p, Surface::BackgroundGlass, blur, extent >= 0.999,
+            Some((exposed.intersect(p.clip_rect()), require_paired_source)));
         submitted = marker.is_some();
         marker
     });
@@ -503,7 +482,9 @@ fn is_adjacent_footer(previous: &SideMarker, current: &SideMarker, viewport_bott
         && current.rect.bottom() == viewport_bottom
 }
 
-fn side_capture_role(p: &Painter, rect: Rect, sigma: f32) -> SideCapture {
+fn side_capture_role(
+    p: &Painter, rect: Rect, sigma: f32, require_paired_source: bool,
+) -> Option<SideCapture> {
     let ctx = p.ctx();
     let layer = p.layer_id();
     let viewport = ctx.viewport_id();
@@ -516,16 +497,18 @@ fn side_capture_role(p: &Painter, rect: Rect, sigma: f32) -> SideCapture {
     };
     let key = Id::unique(("steam-side-glass-last-marker", layer, viewport));
     ctx.data_mut(|d| {
-        if let Some(previous) = d.get_temp::<SideMarker>(key)
-            && is_adjacent_footer(&previous, &current, viewport_bottom)
-        {
-            previous.pair.store(true, Ordering::Release);
+        if require_paired_source {
+            // Only the caller that emitted a body requests its one-shot
+            // pre-glass source. Geometry alone cannot join unrelated layers.
+            let previous = d.get_temp::<SideMarker>(key);
             d.remove::<SideMarker>(key);
-            return SideCapture::Footer(previous.pair);
+            let previous = previous.filter(|m| is_adjacent_footer(m, &current, viewport_bottom))?;
+            previous.pair.store(true, Ordering::Release);
+            return Some(SideCapture::Footer(previous.pair));
         }
         let pair = current.pair.clone();
         d.insert_temp(key, current);
-        SideCapture::First(pair)
+        Some(SideCapture::First(pair))
     })
 }
 
@@ -534,7 +517,7 @@ fn same_frame_callback(
     surface: Surface,
     blur: BackdropBlur,
     settled: bool,
-    source_role: SideCapture,
+    side: Option<(Rect, bool)>,
 ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
     let qam = surface.qam();
     let launcher_capture = matches!(surface, Surface::BackgroundGlass | Surface::Dialog);
@@ -554,6 +537,18 @@ fn same_frame_callback(
             qam_trace(Pass::NoGlow, frame, None);
         }
         return None;
+    };
+    // A callback splits the egui mesh batch and resets the GL painter even
+    // when the kernel cannot run. Reject it before recording a side marker.
+    if !blur.supports_ppp(expected_ppp) {
+        if let Some(frame) = frame {
+            qam_trace(Pass::Kernel, frame, None);
+        }
+        return None;
+    }
+    let source_role = match side {
+        Some((rect, require_pair)) => side_capture_role(p, rect, blur.sigma_points(), require_pair)?,
+        None => SideCapture::Independent,
     };
     Some(Arc::new(CallbackFn::new(move |info, painter| {
         let kernel = blur.kernel(info.pixels_per_point);
@@ -1512,6 +1507,56 @@ mod tests {
             assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Callback(_))).count(),
                 if pass==1 {1}else{2});
         }
+    }
+
+    #[test]
+    fn w51_invalid_blur_does_not_split_batches_or_register_a_body() {
+        use egui::{Color32, RawInput, Shape, pos2};
+        let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(420.0, 240.0));
+        let body = full.with_max_y(200.0);
+        for has_glow in [false, true] {
+            let ctx = Context::default();
+            let _gl = PowerBackdrop::new(&ctx, has_glow);
+            for (scale, extent, valid) in [(1.0, 0.025, false), (1.25, 1.0, true),
+                (6.0, 1.0, false), (1.5, 0.5, true)]
+            {
+                let submitted = has_glow && valid;
+                let out = ctx.run_ui(RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                    let p = ui.painter().with_clip_rect(full);
+                    let key = Id::unique(("steam-side-glass-last-marker", p.layer_id(), ctx.viewport_id()));
+                    paint_launcher_qam_backdrop(&p, body, 300.0, scale, extent, true);
+                    paint_dialog_backdrop(&p, full, scale, extent);
+                    let left = paint_launcher_side_drawer_blur(&p, body, 8.0, scale, extent);
+                    assert_eq!(left, submitted);
+                    let planned = ctx.data(|d| d.get_temp::<SideMarker>(key));
+                    assert_eq!(planned.is_some_and(|m| m.pass == ctx.cumulative_pass_nr()), submitted);
+                });
+                let count = out.shapes.iter().filter(|s| matches!(&s.shape, Shape::Callback(_))).count();
+                assert_eq!(count, if submitted { 4 } else { 0 });
+                for (dim, count) in [(shared::QAM_BACKDROP_DIM, 2), (shared::D01_DIM, 1)] {
+                    let veil = Color32::from_black_alpha((255.0 * dim * extent).round() as u8);
+                    let actual = out.shapes.iter().filter(|s| matches!(&s.shape,
+                        Shape::Rect(r) if r.fill == veil)).count();
+                    assert_eq!(actual, count);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w51_adjacent_independent_glass_does_not_claim_previous_body() {
+        use egui::{RawInput, pos2};
+        let ctx = Context::default();
+        let _gl = PowerBackdrop::new(&ctx, true);
+        let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(320.0, 240.0));
+        let _ = ctx.run_ui(RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+            let p = ui.painter().with_clip_rect(full);
+            assert!(paint_launcher_side_drawer_blur(&p, full.with_max_y(200.0), 8.0, 1.0, 1.0));
+            let key = Id::unique(("steam-side-glass-last-marker", p.layer_id(), ctx.viewport_id()));
+            let prior = ctx.data(|d| d.get_temp::<SideMarker>(key)).unwrap();
+            paint_launcher_side_drawer_footer_blur(&p, full.with_min_y(200.0), 8.0, 1.0, 1.0, false);
+            assert!(!prior.pair.load(Ordering::Acquire));
+        });
     }
 
     #[test]
