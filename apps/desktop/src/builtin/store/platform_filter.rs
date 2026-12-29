@@ -87,9 +87,11 @@ impl PlatformCatalog {
             for batch in pending.chunks(50) {
                 match self.client.item_platform_evidence(batch).await {
                     Ok(fresh) => {
-                        for (id, flags) in fresh { evidence.insert(id, flags); }
+                        for (id, flags) in fresh {
+                            merge_search_platforms(evidence.entry(id).or_default(), flags);
+                        }
                     }
-                    Err(error) if evidence.values().any(|p| self.selection.matches(*p) == Some(true)) => {
+                    Err(error) if has_confirmed_search_row(&page.items, self.selection, &evidence) => {
                         tracing::warn!("store platform hydration: {error}");
                     }
                     Err(error) => return Err(error),
@@ -156,6 +158,24 @@ fn filter_query_page(mut page: QueryPage, selection: PlatformSelection) -> Query
 
 fn projected_total(total: Option<u64>, no_source_items: bool) -> Option<u64> {
     (total == Some(0) && no_source_items).then_some(0)
+}
+
+/// GetItems augments the same exact AppID in the same localized search.
+/// A newer explicit value supersedes a stale one; omission is not evidence.
+fn merge_search_platforms(proof: &mut PlatformEvidence, fresh: PlatformEvidence) {
+    proof.windows = fresh.windows.or(proof.windows);
+    proof.mac = fresh.mac.or(proof.mac);
+    proof.linux = fresh.linux.or(proof.linux);
+}
+
+fn has_confirmed_search_row(
+    items: &[Item],
+    selection: PlatformSelection,
+    evidence: &HashMap<AppId, PlatformEvidence>,
+) -> bool {
+    items.iter().any(|row| {
+        selection.matches(evidence.get(&row.app_id).copied().unwrap_or_default()) == Some(true)
+    })
 }
 
 fn retain_items(items: &mut Vec<Item>, selection: PlatformSelection, evidence: &HashMap<AppId, u8>) {
@@ -295,6 +315,24 @@ mod tests {
         retain_items(&mut items, PlatformSelection::from_mask(0b101), &evidence);
         assert_eq!(items.iter().map(|row| row.app_id).collect::<Vec<_>>(), [5, 3, 2]);
         assert!(!items[0].windows && items[1].windows);
+    }
+
+    #[test]
+    fn partial_search_hydration_does_not_erase_another_platform() {
+        let linux = PlatformSelection::from_mask(0b100);
+        let mut proof = PlatformEvidence { windows: Some(true), mac: Some(false), linux: None };
+        assert_eq!(linux.matches(proof), None);
+        merge_search_platforms(&mut proof, PlatformEvidence { linux: Some(true), ..Default::default() });
+        assert_eq!(linux.matches(proof), Some(true));
+        assert_eq!(proof.windows, Some(true)); // The retained row still has its Windows witness.
+        assert_eq!(proof.mac, Some(false));
+        merge_search_platforms(&mut proof, PlatformEvidence { windows: Some(false), ..Default::default() });
+        assert_eq!(proof.windows, Some(false)); // An explicit newer negative still wins.
+        assert_eq!(proof.linux, Some(true));
+
+        let rows = [item(5)];
+        assert!(!has_confirmed_search_row(&rows, linux, &HashMap::from([(9, proof)])));
+        assert!(has_confirmed_search_row(&rows, linux, &HashMap::from([(5, proof)])));
     }
 
     #[test]
