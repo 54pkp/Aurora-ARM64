@@ -2046,7 +2046,17 @@ fn draw_inner_with_open_scope(
             };
             let painted_target = measured_card_rect(art_rect, card_layout.is_featured_wide);
             if odin_resting && (card_layout.is_featured_wide || calibrated_resting) {
-                home_scene_paint::paint_featured_card_shadow(ui.painter(), painted_target, layout_css);
+                // The calibrated wide card is already the final art box. For
+                // all other cards the shadow must follow the same zoom sample
+                // as the capsule itself, including interrupted focus moves.
+                let shadow_anchor = if card_layout.is_featured_wide && calibrated_layout.is_some() {
+                    painted_target
+                } else {
+                    primitives::sp_capsule_card_rect(
+                        painted_target, hit.glow, paint::is_reduced_motion_ctx(ui.ctx()),
+                    )
+                };
+                home_scene_paint::paint_featured_card_shadow(ui.painter(), shadow_anchor, layout_css);
             }
             let shown = paint_carousel_game_capsule_with_base(
                 ui,
@@ -2158,8 +2168,18 @@ fn draw_inner_with_open_scope(
     let focused_index = bp.focus.current.and_then(|focus|
         model.carousel.iter().position(|card| card.focus_id == focus && card.app_id != 0));
     let art_interactive = home_art_interaction_allowed(bp, ui);
-    if art_interactive && primitives::rect_is_finite(layout.strip_rect.intersect(clip)) {
-        prefetch_home_carousel_dual_aspect(ui, &layout, &model.carousel, focused_index, portrait_art);
+    if art_interactive && primitives::rect_is_finite(rail) {
+        // The rail was laid out at carousel_scroll_x. Translate that exact
+        // sample to the clamped target the existing scroller is easing toward.
+        let target_shift = carousel_scroll_x - bp.scroller("steam-home-carousel").target;
+        let prefetch_focus = if bp.focus.current == Some(go_to_library_id()) {
+            Some(model.carousel.len())
+        } else {
+            focused_index
+        };
+        prefetch_home_carousel_dual_aspect(
+            ui, &layout, &model.carousel, prefetch_focus, rail, target_shift, portrait_art,
+        );
     }
     // The lower strip may steal focus in this very pass. Never animate or
     // draw a stale carousel label as a result of registration order.
@@ -3473,7 +3493,8 @@ fn paint_odin_featured_focus(p: &Painter, shown: Rect, s: f32) -> bool {
 }
 
 /// Collect deduplicated Home carousel indices to dual-aspect prefetch:
-/// slots `0..=4` plus `focused ± 2`, clamped to `0..game_count`.
+/// the first five slots plus the two neighbors on each side of focus.
+/// The Library tail is a focus position, never an asset source.
 fn home_carousel_prefetch_indices(game_count: usize, focused_idx: Option<usize>) -> Vec<usize> {
     if game_count == 0 {
         return Vec::new();
@@ -3482,9 +3503,9 @@ fn home_carousel_prefetch_indices(game_count: usize, focused_idx: Option<usize>)
     for idx in 0..game_count.min(5) {
         indices.push(idx);
     }
-    if let Some(focus) = focused_idx.filter(|&i| i < game_count) {
+    if let Some(focus) = focused_idx.filter(|&i| i <= game_count) {
         let start = focus.saturating_sub(2);
-        let end = (focus + 2).min(game_count - 1);
+        let end = focus.saturating_add(2).min(game_count - 1);
         for idx in start..=end {
             if !indices.contains(&idx) {
                 indices.push(idx);
@@ -3494,14 +3515,43 @@ fn home_carousel_prefetch_indices(game_count: usize, focused_idx: Option<usize>)
     indices
 }
 
-/// Prefetch both `Header` (featured slot 0 size) and `Portrait` (adjacent slot size)
-/// for Home carousel slots `0..=4` and `focused ± 2` so slot-0 <-> slot-1 aspect
-/// switches hit resident GPU textures in 0 ms.
+/// Include a bounded set of incoming cards, prioritizing the edge the rail
+/// moves toward. The empty-tail CTA has no artwork and is never queued.
+fn append_incoming_home_carousel_indices(
+    indices: &mut Vec<usize>,
+    layout: &HomeCarouselLayout,
+    rail: Rect,
+    target_shift: f32,
+) {
+    if !primitives::rect_is_finite(rail) || !target_shift.is_finite() || target_shift.abs() < 0.5 {
+        return;
+    }
+    let target_rail = rail.translate(vec2(-target_shift, 0.0));
+    let mut incoming = layout.cards.iter().filter(|card| {
+        !card.is_go_to_library
+            && card.rect.intersect(target_rail).is_positive()
+            && !card.rect.intersect(rail).is_positive()
+    });
+    let limit = indices.len() + 5;
+    while indices.len() < limit {
+        let next = if target_shift < 0.0 { incoming.next() } else { incoming.next_back() };
+        let Some(card) = next else { break; };
+        if !indices.contains(&card.index) {
+            indices.push(card.index);
+        }
+    }
+}
+
+/// Warm both cover aspects using the same request sizes as the Home
+/// capsules. Incoming slots are derived from the same clamped destination
+/// as the scroll animation; this never changes focus, layout, or Hero art.
 fn prefetch_home_carousel_dual_aspect(
     ui: &Ui,
     layout: &HomeCarouselLayout,
     carousel: &[HomeCarouselCard],
     focused_idx: Option<usize>,
+    rail: Rect,
+    target_shift: f32,
     portrait_art: Option<gap15::PortraitArt<'_>>,
 ) {
     let Some(featured_rect) = layout.cards.first().map(|c| c.rect) else {
@@ -3513,8 +3563,11 @@ fn prefetch_home_carousel_dual_aspect(
             vec2(featured_rect.height() * (2.0 / 3.0), featured_rect.height()),
         )
     });
-    for idx in home_carousel_prefetch_indices(carousel.len(), focused_idx) {
-        let app_id = carousel[idx].app_id;
+    let mut indices = home_carousel_prefetch_indices(carousel.len(), focused_idx);
+    append_incoming_home_carousel_indices(&mut indices, layout, rail, target_shift);
+    for idx in indices {
+        let Some(card) = carousel.get(idx) else { continue; };
+        let app_id = card.app_id;
         if app_id == 0 {
             continue;
         }
@@ -11845,6 +11898,48 @@ mod tests {
             calls2.iter().all(|u| !u.contains("/header")),
             "2:3 friends cover must never fall back to horizontal header art on 404: {calls2:?}"
         );
+    }
+
+    #[test]
+    fn home_carousel_prefetch_uses_current_destination_when_rapidly_retargeted() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(830.0, 600.0));
+        let count = 30;
+        let start = compute_home_carousel_layout(view, view.top(), count, 0.0, 1.0);
+        let end = start.content_width - start.strip_rect.width();
+        let mut rightward = home_carousel_prefetch_indices(count, Some(0));
+        append_incoming_home_carousel_indices(&mut rightward, &start, start.strip_rect, -end);
+        let rightward_incoming = &rightward[5..];
+        assert!(!rightward_incoming.is_empty() && rightward_incoming.len() <= 5);
+        assert!(rightward_incoming.iter().all(|&i| {
+            let card = start.cards[i];
+            !card.is_go_to_library
+                && card.rect.translate(vec2(-end, 0.0)).intersect(start.strip_rect).is_positive()
+                && !card.rect.intersect(start.strip_rect).is_positive()
+        }));
+
+        // Start to the left again before the scroll reaches its old target.
+        // Sample the still-moving rail, but warm only the new target window.
+        let sampled_x = end * 0.92;
+        let new_target = end * 0.5;
+        let sampled = compute_home_carousel_layout(view, view.top(), count, sampled_x, 1.0);
+        let mut reversed = home_carousel_prefetch_indices(count, Some(count));
+        assert_eq!(reversed, vec![0, 1, 2, 3, 4, count - 2, count - 1]);
+        let before = reversed.len();
+        append_incoming_home_carousel_indices(
+            &mut reversed, &sampled, sampled.strip_rect, sampled_x - new_target,
+        );
+        let incoming = &reversed[before..];
+        assert!(!incoming.is_empty() && incoming.len() <= 5);
+        assert!(incoming.windows(2).all(|pair| pair[0] > pair[1]));
+        assert!(incoming.iter().all(|&i| {
+            !rightward_incoming.contains(&i)
+                && sampled.cards[i].rect.translate(vec2(sampled_x - new_target, 0.0))
+                    .intersect(sampled.strip_rect).is_positive()
+        }));
+        assert!(!reversed.contains(&count));
+        let original = reversed.clone();
+        append_incoming_home_carousel_indices(&mut reversed, &sampled, sampled.strip_rect, 0.0);
+        assert_eq!(reversed, original);
     }
 
     #[test]
