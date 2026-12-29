@@ -770,6 +770,17 @@ pub(super) fn resolve_bluetooth_power(bt_show: Option<&str>, rfkill: Option<&str
     }
 }
 
+/// Independent cached BlueZ/RF read; no Wi-Fi query, discovery, power
+/// request or audio-device mutation. A missed device list never fabricates it.
+pub(super) fn read_live_bluetooth(mut command: impl FnMut(&str, &[&str]) -> Option<String>) -> Bluetooth {
+    let show = command("bluetoothctl", &["show"]);
+    let rfkill = command("rfkill", &["-n", "-o", "TYPE,SOFT,HARD"]);
+    let power = resolve_bluetooth_power(show.as_deref(), rfkill.as_deref());
+    let devices = (power == BluetoothPower::On)
+        .then(|| command("bluetoothctl", &["devices", "Connected"])).flatten();
+    resolve_bluetooth(show.as_deref(), rfkill.as_deref(), devices.as_deref())
+}
+
 pub(super) fn resolve_bluetooth(
     bt_show: Option<&str>,
     rfkill: Option<&str>,
@@ -1351,21 +1362,42 @@ fn read_pack_field(key: &str) -> Option<String> {
     (value.len() <= 64).then_some(value)
 }
 
-pub(super) fn supplies<'a>(samples: impl IntoIterator<Item = Option<&'a str>>) -> Battery {
+pub(super) fn sample_battery<'a>(samples: impl IntoIterator<Item = Option<&'a str>>) -> Battery {
     #[cfg(not(test))]
     {
-        // Timestamp before supplements/firmware reads, not after unrelated
-        // host thermal and load reads have delayed publication.
-        let started = Instant::now();
+        // No cache publication here: the control worker validates the
+        // original ticket after all bounded reads have completed.
         let rows = samples.into_iter().map(|s| s.map(SystemStatus::supplement_odin_pack_row)).collect::<Vec<_>>();
         let sysfs = sysfs_supplies(rows.iter().map(Option::as_deref));
         let battery = vpower_sample(read_vpower_value, sysfs).unwrap_or(sysfs);
         update_host_load();
-        *PACK_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((started, battery.pack_readout()));
         battery
     }
     #[cfg(test)]
     { sysfs_supplies(samples) }
+}
+
+// The legacy fixture keeps using the same pure parser.
+#[cfg(test)]
+fn supplies<'a>(samples: impl IntoIterator<Item = Option<&'a str>>) -> Battery {
+    sample_battery(samples)
+}
+
+pub(super) fn publish_battery_readback(started: Instant, battery: Battery) {
+    #[cfg(not(test))]
+    {
+        let mut cache = PACK_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.as_ref().is_none_or(|(old, _)| started >= *old) {
+            *cache = Some((started, battery.pack_readout()));
+        }
+    }
+    #[cfg(test)]
+    { let _ = (started, battery); }
+}
+
+pub(super) fn invalidate_battery_readback() {
+    #[cfg(not(test))]
+    { *PACK_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None; }
 }
 
 fn sysfs_supplies<'a>(samples: impl IntoIterator<Item = Option<&'a str>>) -> Battery {

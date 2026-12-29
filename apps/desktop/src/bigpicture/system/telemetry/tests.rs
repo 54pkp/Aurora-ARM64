@@ -743,3 +743,24 @@ fn w50_wifi_live_uses_only_existing_read_only_status_and_cached_signal() {
     assert_eq!(unknown, Wifi::Unknown);
     assert_eq!(details, WifiDetails::default());
 }
+
+
+#[test]
+fn w50_bluetooth_live_only_reads_existing_rf_and_bluez_sources() {
+    let mut calls = Vec::new();
+    let bt = read_live_bluetooth(|tool, args| {
+        calls.push((tool.to_owned(), args.join(" ")));
+        match (tool, args) {
+            ("bluetoothctl", ["show"]) => Some("Powered: yes".into()),
+            ("rfkill", ["-n", "-o", "TYPE,SOFT,HARD"]) => Some("bluetooth unblocked unblocked".into()),
+            ("bluetoothctl", ["devices", "Connected"]) => Some("Device 00:11:22:33:44:55 synthetic-pad".into()),
+            _ => panic!("not a passive read"),
+        }
+    });
+    assert_eq!(bt.power, BluetoothPower::On);
+    assert_eq!(bt.connected_count(), 1);
+    assert_eq!(calls.len(), 3);
+    let bt = read_live_bluetooth(|_, _| None);
+    assert_eq!(bt.power, BluetoothPower::Unknown);
+    assert_eq!(bt.connected_count(), 0);
+}
