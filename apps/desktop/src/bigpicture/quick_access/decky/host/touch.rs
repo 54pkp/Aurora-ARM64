@@ -1,6 +1,6 @@
 //! Map the single primary contact into the rendered WebKit page. The
 //! compositor can deliver a complete swipe between two egui frames.
-use egui::{Event, InputState, PointerButton, Pos2, Rect, TouchPhase};
+use egui::{Event, InputState, PointerButton, Pos2, Rect, TouchDeviceId, TouchId, TouchPhase};
 
 use super::super::renderer::presentation::TextureHitMap;
 
@@ -10,8 +10,85 @@ const SLOP: i32 = 8;
 // Even a backlog of distinct taps must leave room in the 40-slot host queue.
 const MAX_STARTS: usize = 4;
 
+// egui-winit can project a touch as an anonymous pointer after its raw down.
+// Keep the real device/contact as the owner; the Odin layer has already
+// paired its wl_touch ID and exposes just the pointer-only stream.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContactSource {
+    Pointer,
+    Touch(TouchDeviceId, TouchId),
+}
+
+enum Edge {
+    Down(ContactSource, Pos2),
+    Move(ContactSource, Pos2),
+    Up(ContactSource, Pos2),
+    Cancel(ContactSource, bool),
+    Gone,
+}
+
+/// Consume only the adjacent egui-winit projection of a raw touch event.
+/// A secondary raw start without a projected press cannot take the slot.
+fn contact_edge(event: &Event, remaining: &mut &[Event]) -> Option<Edge> {
+    let pointer = ContactSource::Pointer;
+    Some(match *event {
+        Event::Touch { device_id, id, phase, pos, .. } => {
+            let source = ContactSource::Touch(device_id, id);
+            match phase {
+                TouchPhase::Start => {
+                    let [Event::PointerMoved(moved), Event::PointerButton {
+                        button: PointerButton::Primary, pressed: true, pos: pressed, ..
+                    }, rest @ ..] = *remaining else { return None };
+                    if *moved != pos || *pressed != pos {
+                        return None;
+                    }
+                    *remaining = rest;
+                    Edge::Down(source, pos)
+                }
+                TouchPhase::Move => {
+                    if let [Event::PointerMoved(moved), rest @ ..] = *remaining
+                        && *moved == pos
+                    {
+                        *remaining = rest;
+                    }
+                    Edge::Move(source, pos)
+                }
+                TouchPhase::End => {
+                    // The projected up may use the last cursor location, not
+                    // the terminating touch location. A real mouse can have
+                    // moved the cursor since this finger last moved.
+                    match *remaining {
+                        [Event::PointerButton {
+                            button: PointerButton::Primary, pressed: false, ..
+                        }, Event::PointerGone, rest @ ..]
+                        | [Event::PointerGone, rest @ ..] => *remaining = rest,
+                        _ => {}
+                    }
+                    Edge::Up(source, pos)
+                }
+                TouchPhase::Cancel => {
+                    let projected = if let [Event::PointerGone, rest @ ..] = *remaining {
+                        *remaining = rest;
+                        true
+                    } else {
+                        false
+                    };
+                    Edge::Cancel(source, projected)
+                }
+            }
+        }
+        Event::PointerButton { button: PointerButton::Primary, pressed, pos, .. } => {
+            if pressed { Edge::Down(pointer, pos) } else { Edge::Up(pointer, pos) }
+        }
+        Event::PointerMoved(pos) => Edge::Move(pointer, pos),
+        Event::PointerGone => Edge::Gone,
+        _ => return None,
+    })
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Contact {
+    source: ContactSource,
     origin: Point,
     pub(super) last: Point,
     surface: Surface,
@@ -25,6 +102,7 @@ impl Contact {
     #[cfg(test)]
     pub(super) fn new(origin: Point, rect: Rect) -> Self {
         Self::capture(
+            ContactSource::Pointer,
             origin,
             rect.min,
             Surface {
@@ -38,8 +116,9 @@ impl Contact {
         )
     }
 
-    fn capture(origin: Point, pos: Pos2, surface: Surface, frame: u64) -> Self {
+    fn capture(source: ContactSource, origin: Point, pos: Pos2, surface: Surface, frame: u64) -> Self {
         Self {
+            source,
             origin,
             last: origin,
             surface,
@@ -156,45 +235,54 @@ pub(super) fn collect(
     let near_contact = contact.is_some() || input.events.iter().any(|event| matches!(event,
         Event::PointerButton { button: PointerButton::Primary, pos, .. } if hit.contains(*pos)
     ));
-    if (live_delta || raw_sample.is_some()) && (point.is_some() || near_contact) {
-        // A wheel sample and a release cannot authorize different DOM
+    let prior_wheel = previous_wheel.filter(|w| {
+        w.frame.checked_add(1) == Some(frame) && w.surface == surface
+    });
+    let routed_wheel = point.filter(|&(position, _)| {
+        if !live_delta || !scale.is_finite() || scale <= 0.0 {
+            return false;
+        }
+        if let Some(at) = raw_sample {
+            let prior_pos = contact.map(|c| c.last_pos).or(prior_wheel.map(|w| w.position));
+            wheel_samples_stay_at(&input.events, at, position, prior_pos)
+        } else {
+            // A smoothing tail without the same live origin is neither a
+            // wheel delivery nor a reason to eat a new contact on this page.
+            prior_wheel.is_some_and(|w| {
+                w.position == position
+                    && input.events.iter().filter_map(pointer_sample).all(|p| p == Some(position))
+            })
+        }
+    });
+    if (raw_sample.is_some() && (point.is_some() || near_contact)) || routed_wheel.is_some() {
+        // A real wheel batch and a release cannot authorize different DOM
         // positions in one pass, including UP then PointerGone.
-        let prior_wheel = previous_wheel.filter(|w| {
-            w.frame.checked_add(1) == Some(frame) && w.surface == surface
-        });
-        let prior_pos = contact.map(|c| c.last_pos).or(prior_wheel.map(|w| w.position));
         out.cancel(contact);
         out.tap = Some(false);
-        if let Some((position, p)) = point
-            && live_delta && scale.is_finite() && scale > 0.0
-        {
-            let witnessed = if let Some(at) = raw_sample {
-                wheel_samples_stay_at(&input.events, at, position, prior_pos)
-            } else {
-                // egui's smoothing tail has no routing identity. Never
-                // transfer it after a hidden pass, clip change or pointer move.
-                prior_wheel.is_some_and(|w| {
-                    w.position == position
-                        && input.events.iter().filter_map(pointer_sample).all(|p| p == Some(position))
-                })
-            };
-            if witnessed {
-                *wheel = Some(WheelWitness { frame, surface, position });
-                out.wheel = Some((p, (-scroll / scale).clamp(-400.0, 400.0)));
-            }
+        if let Some((position, p)) = routed_wheel {
+            *wheel = Some(WheelWitness { frame, surface, position });
+            out.wheel = Some((p, (-scroll / scale).clamp(-400.0, 400.0)));
         }
         return out;
     }
     let mut starts = 0;
     let mut trailing: Option<usize> = None;
-    for event in &input.events {
-        match *event {
-            Event::PointerButton {
-                button: PointerButton::Primary,
-                pressed: true,
-                pos,
-                ..
-            } => {
+    let mut events = input.events.as_slice();
+    while let Some((event, rest)) = events.split_first() {
+        events = rest;
+        let Some(edge) = contact_edge(event, &mut events) else { continue };
+        match edge {
+            Edge::Down(source, pos) => {
+                if let Some(c) = *contact
+                    && matches!(c.source, ContactSource::Touch(..))
+                {
+                    // A different source cannot replace a live finger.
+                    // Duplicate starts for its own ID are not fresh presses.
+                    if c.source == source {
+                        out.cancel(contact);
+                    }
+                    continue;
+                }
                 out.cancel(contact);
                 trailing = None;
                 out.tap = Some(false);
@@ -203,11 +291,11 @@ pub(super) fn collect(
                     break;
                 }
                 starts += 1;
-                *contact = Some(Contact::capture(p, pos, surface, frame));
+                *contact = Some(Contact::capture(source, p, pos, surface, frame));
                 out.events.push(("down", p));
             }
-            Event::PointerMoved(pos) => {
-                let Some(c) = contact.as_mut() else { continue };
+            Edge::Move(source, pos) => {
+                let Some(c) = contact.as_mut().filter(|c| c.source == source) else { continue };
                 let Some(p) = pixel(pos) else {
                     out.cancel(contact);
                     continue;
@@ -230,34 +318,32 @@ pub(super) fn collect(
                     trailing = None;
                 }
             }
-            Event::PointerButton {
-                button: PointerButton::Primary,
-                pressed: false,
-                pos,
-                ..
-            } => {
+            Edge::Up(source, pos) => {
+                let Some(c) = (*contact).filter(|c| c.source == source) else { continue };
                 if let Some(p) = pixel(pos) {
-                    if let Some(c) = contact.take() {
-                        out.events.push(("up", p));
-                        out.tap = Some(!c.dragged && !c.beyond_slop(p));
-                    }
+                    *contact = None;
+                    out.events.push(("up", p));
+                    out.tap = Some(!c.dragged && !c.beyond_slop(p));
                 } else {
                     out.cancel(contact);
                 }
             }
-            Event::PointerGone
-            | Event::Touch {
-                phase: TouchPhase::Cancel,
-                ..
-            } => {
+            Edge::Cancel(source, projected) => {
+                // The anonymous stream has no stronger identity than its
+                // own Gone edge. Keep that cancellation, not a raw secondary
+                // cancellation with no matching pointer projection.
+                if contact.is_some_and(|c| c.source == source || (projected && c.source == ContactSource::Pointer)) {
+                    out.cancel(contact);
+                }
+            }
+            Edge::Gone => {
                 // Odin sends PointerGone after a normal up, and before a
                 // synthetic out-of-bounds release when the touch is cancelled.
                 out.cancel(contact);
             }
-            _ => {}
         }
     }
-    if !input.pointer.primary_down() {
+    if contact.is_some_and(|c| c.source == ContactSource::Pointer) && !input.pointer.primary_down() {
         out.cancel(contact);
     }
     out
@@ -348,6 +434,122 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn touch(device: u64, id: u64, phase: TouchPhase, pos: Pos2) -> Event {
+        Event::Touch { device_id: TouchDeviceId(device), id: TouchId(id), phase, pos, force: None }
+    }
+
+    fn projected_touch_start(device: u64, id: u64, pos: Pos2) -> Vec<Event> {
+        vec![touch(device, id, TouchPhase::Start, pos),
+            Event::PointerMoved(pos), button(pos.x, pos.y, true)]
+    }
+
+    fn projected_touch_end(device: u64, id: u64, actual: Pos2, cursor: Pos2) -> Vec<Event> {
+        vec![touch(device, id, TouchPhase::End, actual),
+            button(cursor.x, cursor.y, false), Event::PointerGone]
+    }
+
+    #[test]
+    fn w52_decky_secondary_touch_and_mouse_cannot_finish_the_captured_finger() {
+        let ctx = Context::default();
+        let mut contact = None;
+        let a = pos2(50., 50.);
+        let b = pos2(180., 150.);
+        assert_eq!(pass(&ctx, &mut contact, projected_touch_start(1, 7, a)).events,
+            [("down", [40, 40])]);
+
+        // A different finger on the same device isn't projected; even a
+        // matching numeric ID on a different device isn't the captured one.
+        let other = pass(&ctx, &mut contact, vec![
+            touch(1, 8, TouchPhase::Start, b),
+            touch(1, 8, TouchPhase::Cancel, b),
+            touch(2, 7, TouchPhase::Cancel, b), Event::PointerGone,
+            Event::PointerMoved(b), button(b.x, b.y, false),
+        ]);
+        assert!(other.events.is_empty());
+        assert_eq!(other.tap, None);
+        assert!(contact.is_some());
+
+        let end = pass(&ctx, &mut contact, projected_touch_end(1, 7, a, b));
+        assert_eq!(end.events, [("up", [40, 40])]);
+        assert_eq!(end.tap, Some(true));
+        assert!(contact.is_none());
+    }
+
+    #[test]
+    fn w52_decky_real_end_must_be_inside_the_current_clip() {
+        let ctx = Context::default();
+        let mut contact = None;
+        let inside = pos2(50., 50.);
+        let outside = pos2(15., 50.);
+        let mut events = projected_touch_start(1, 7, inside);
+        events.extend(projected_touch_end(1, 7, outside, inside));
+        let out = pass(&ctx, &mut contact, events);
+        assert_eq!(out.events, [("down", [40, 40]), ("cancel", [40, 40])]);
+        assert_eq!(out.tap, Some(false));
+        assert!(contact.is_none());
+
+        // A cancellation must also win against a later compatibility up,
+        // but never require the next physical contact to pay for it.
+        let mut events = projected_touch_start(1, 8, inside);
+        events.push(touch(1, 8, TouchPhase::Cancel, inside));
+        events.push(Event::PointerGone);
+        events.extend(projected_touch_end(1, 8, inside, inside));
+        events.extend(projected_touch_start(1, 9, inside));
+        events.extend(projected_touch_end(1, 9, inside, inside));
+        let out = pass(&ctx, &mut contact, events);
+        assert_eq!(out.events, [
+            ("down", [40, 40]), ("cancel", [40, 40]), ("down", [40, 40]), ("up", [40, 40]),
+        ]);
+        assert_eq!(out.tap, Some(true));
+    }
+
+    #[test]
+    fn w52_decky_old_finger_cannot_click_a_repainted_surface() {
+        let ctx = Context::default();
+        let mut contact = None;
+        let rect = Rect::from_min_size(pos2(10., 10.), vec2(400., 320.));
+        let surface = Surface { rect, clip: rect, cover: None, size: [400, 320], scale: 1. };
+        let p = pos2(50., 50.);
+        assert_eq!(pass_surface(&ctx, &mut contact, projected_touch_start(1, 7, p), surface).events,
+            [("down", [40, 40])]);
+        let changed = Surface { clip: rect.shrink(4.), ..surface };
+        let old = pass_surface(&ctx, &mut contact, projected_touch_end(1, 7, p, p), changed);
+        assert_eq!(old.events, [("cancel", [40, 40])]);
+        assert_eq!(old.tap, Some(false));
+        let mut events = projected_touch_start(1, 8, p);
+        events.extend(projected_touch_end(1, 8, p, p));
+        let next = pass_surface(&ctx, &mut contact, events, changed);
+        assert_eq!(next.events, [("down", [40, 40]), ("up", [40, 40])]);
+        assert_eq!(next.tap, Some(true));
+    }
+
+    #[test]
+    fn w52_decky_unowned_scroll_tail_does_not_consume_a_fresh_tap() {
+        let ctx = Context::default();
+        let rect = Rect::from_min_size(pos2(10., 10.), vec2(400., 320.));
+        let surface = Surface { rect, clip: rect.shrink(10.), cover: None, size: [400, 320], scale: 1. };
+        let inside = pos2(50., 50.);
+        let outside = pos2(15., 50.);
+        let mut contact = None;
+        let mut wheel = None;
+        let mut step = |frame, events, delta| {
+            let mut out = Batch::default();
+            let raw = RawInput { events, screen_rect: Some(rect.expand(30.)), ..Default::default() };
+            ctx.run_ui(raw, |ui| {
+                ui.ctx().input_mut(|i| i.smooth_scroll_delta = vec2(0.0, delta));
+                out = ui.input(|i| collect(&mut contact, &mut wheel, frame, i, surface));
+            }).textures_delta.clear();
+            out
+        };
+        assert!(step(1, vec![Event::PointerMoved(outside), wheel_event(16.)], 16.).wheel.is_none());
+        let mut events = projected_touch_start(1, 1, inside);
+        events.extend(projected_touch_end(1, 1, inside, inside));
+        let tap = step(2, events, 8.);
+        assert_eq!(tap.events, [("down", [40, 40]), ("up", [40, 40])]);
+        assert_eq!(tap.tap, Some(true));
+        assert!(tap.wheel.is_none());
     }
 
     fn wheel_event(delta: f32) -> Event {
