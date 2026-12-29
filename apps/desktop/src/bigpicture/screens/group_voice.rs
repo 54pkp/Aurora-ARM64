@@ -115,6 +115,79 @@ fn visible_rooms(group: &model::ChatGroup) -> Vec<Room> {
     }).collect()
 }
 
+/// Navigation presentation only. A current exact call is still reachable
+/// for its safety controls if the group's current channel permission or
+/// roster is retired. This is never a join ticket or a microphone grant.
+pub(super) struct GroupEntry {
+    pub(super) subtitle: Option<String>,
+}
+
+fn entry_with_rooms(
+    state: &State, group: u64,
+    mut live_room: impl FnMut(model::voice::VoiceSessionScope, u64, u64) -> bool,
+) -> Option<GroupEntry> {
+    use crate::bigpicture::steam_ui::{self, VoiceNoticeKey};
+    use model::voice::{CallPhase, CallTarget};
+    if group == 0 { return None; }
+    let roster = state.chat_groups.get(&group).filter(|g| g.id == group);
+    if let Some(VoiceNoticeKey::Call(scope, phase, muted)) = steam_ui::voice_projection(state).call
+        && matches!(scope.target, CallTarget::Room { group: target, room } if target == group && room != 0)
+    {
+        let status = match phase {
+            CallPhase::Connecting => i18n::t!("Connecting…"),
+            CallPhase::Ringing => i18n::t!("Ringing…"),
+            CallPhase::InCall => i18n::t!("In voice chat"),
+            CallPhase::Reconnecting => i18n::t!("Reconnecting audio…"),
+        };
+        let mut subtitle = status.to_owned();
+        if phase == CallPhase::InCall && muted {
+            subtitle.push_str(" · ");
+            subtitle.push_str(i18n::t!("Muted"));
+        }
+        // Even a retired room can still have an exact active call waiting
+        // for the existing Leave safety owner. No roster count is conveyed.
+        return Some(GroupEntry { subtitle: Some(subtitle) });
+    }
+
+    // Preserve the old disabled row if this group advertises a voice
+    // channel but its current admission is genuinely unavailable.
+    let roster = roster.filter(|g| g.voice_channels().next().is_some())?;
+    let Some(session) = steam_ui::voice_session(state) else {
+        return Some(GroupEntry { subtitle: None });
+    };
+    let live: Vec<_> = steam_ui::unique_group_voice_channels(roster)
+        .filter(|channel| live_room(session, group, channel.id)).collect();
+    let subtitle = if live.is_empty() {
+        Some(i18n::t!("Voice session unavailable").to_owned())
+    } else {
+        let members = live.into_iter().flat_map(|channel| channel.members_in_voice.iter().copied())
+            .filter(|id| *id != 0).collect::<std::collections::HashSet<_>>().len();
+        (members > 0).then(|| i18n::t!("{n} in voice channels", n = members).to_string())
+    };
+    Some(GroupEntry { subtitle })
+}
+
+pub(super) fn entry(state: &State, client: &client::Client, group: u64) -> Option<GroupEntry> {
+    entry_with_rooms(state, group, |session, group, room|
+        client.voice_room_ticket(session, group, room).is_some_and(|ticket|
+            ticket.identifies(session) && ticket.group == group && ticket.room == room))
+}
+
+/// An exact existing group visit may present transport status after its
+/// live admission retires. No permissions, call/room names or controls are
+/// exposed here, and a replaced account/session must not inherit its stage.
+pub(super) fn transport_stage(state: &State, expected: model::voice::VoiceSessionScope, group: u64) -> Option<&'static str> {
+    if group == 0 || expected.account == 0 || expected.epoch == 0
+        || state.steam_id != expected.account || state.account == "demo"
+        || state.phase != client::state::Phase::LoggedIn || state.voice_session_scope != Some(expected)
+    { return None; }
+    match state.link {
+        client::Link::Reconnecting { .. } => Some(i18n::t!("Reconnecting…")),
+        client::Link::Offline => Some(i18n::t!("Offline")),
+        client::Link::Online => None,
+    }
+}
+
 pub(super) fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, group_id: u64) -> f32 {
     friends_voice::show_voice(bp, ui, f, top, View::Group(group_id))
 }
@@ -263,6 +336,82 @@ mod tests {
         state.link = client::Link::Offline;
         assert!(super::rooms(&state, 22).is_empty());
         assert!(super::current_group_display_name(&state, 22).is_none());
+    }
+
+    #[test]
+    fn w52_group_entry_tracks_exact_call_stage_and_live_room_permission() {
+        use model::{ChatGroup, ChatRoomChannel, voice::{VoiceSessionScope, VoiceCallScope, CallTarget, Call, CallPhase}};
+        let mut state = client::State::default();
+        state.link = client::Link::Online;
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7;
+        let session = VoiceSessionScope { account:7, epoch:8 };
+        state.voice_session_scope = Some(session);
+        let target = CallTarget::Room { group:22, room:8 };
+        let scope = VoiceCallScope { session, generation:9, target };
+        let room = |id, people| ChatRoomChannel { id, voice_allowed:true, members_in_voice:people, ..Default::default() };
+        state.chat_groups.insert(22, ChatGroup { id:22,
+            rooms: vec![room(8,vec![1,2,2]),room(9,vec![2,3])], ..Default::default() });
+        let entry = |state:&client::State, group| super::entry_with_rooms(state, group,
+            |s,g,r| s == session && g == 22 && r == 8);
+        assert_eq!(entry(&state,22).unwrap().subtitle,
+            Some(i18n::t!("{n} in voice channels",n=2).to_string()));
+        assert_eq!(super::entry_with_rooms(&state,22,|_,_,_|false).unwrap().subtitle.as_deref(),
+            Some(i18n::t!("Voice session unavailable")));
+        state.voice_call_scope = Some(scope);
+        state.voice.call = Some(Call { target, phase:CallPhase::Connecting, people:Vec::new(),
+            muted:true,deaf:false,mic_problem:None,speaker_problem:None });
+        for (phase,label) in [
+            (CallPhase::Connecting, i18n::t!("Connecting…")),
+            (CallPhase::Ringing, i18n::t!("Ringing…")),
+            (CallPhase::Reconnecting, i18n::t!("Reconnecting audio…")),
+            (CallPhase::InCall, i18n::t!("In voice chat")),
+        ] {
+            state.voice.call.as_mut().unwrap().phase=phase;
+            let text=entry(&state,22).unwrap().subtitle.unwrap();
+            assert!(text.starts_with(label));
+            assert_eq!(text.contains(i18n::t!("Muted")),phase==CallPhase::InCall);
+            assert!(entry(&state,23).is_none());
+        }
+        state.chat_groups.get_mut(&22).unwrap().rooms.clear();
+        assert!(entry(&state,22).is_some(),"permission removal cannot hide exact current call safety navigation");
+        state.chat_groups.remove(&22);
+        assert!(entry(&state,22).is_some());
+        // Split retirement, stale generation or reconnect/account replacement
+        // cannot create a route from a raw cached call alone.
+        state.voice_call_scope=None;
+        assert!(entry(&state,22).is_none());
+        state.voice_call_scope=Some(scope);
+        state.voice_session_scope=Some(VoiceSessionScope { epoch:9,..session });
+        assert!(entry(&state,22).is_none());
+        state.voice_session_scope=Some(session);
+        state.link=client::Link::Offline;
+        assert!(entry(&state,22).is_none());
+    }
+
+    #[test]
+    fn w52_group_transport_stage_is_passive_and_owned_by_same_visit_session() {
+        use model::voice::VoiceSessionScope;
+        let expected = VoiceSessionScope { account:7, epoch:8 };
+        let mut state=client::State::default();
+        state.steam_id=7;
+        state.phase=client::state::Phase::LoggedIn;
+        state.voice_session_scope=Some(expected);
+        state.link=client::Link::Online;
+        assert_eq!(super::transport_stage(&state,expected,22),None);
+        state.link=client::Link::Reconnecting {attempt:1,retry_in:2};
+        assert_eq!(super::transport_stage(&state,expected,22),Some(i18n::t!("Reconnecting…")));
+        assert!(super::entry_with_rooms(&state,22,|_,_,_|panic!("offline cannot obtain a room ticket")).is_none());
+        state.link=client::Link::Offline;
+        assert_eq!(super::transport_stage(&state,expected,22),Some(i18n::t!("Offline")));
+        assert_eq!(super::transport_stage(&state,expected,0),None);
+        for stale in [None,Some(VoiceSessionScope {epoch:9,..expected}),Some(VoiceSessionScope {account:9,..expected})] {
+            state.voice_session_scope=stale;
+            assert_eq!(super::transport_stage(&state,expected,22),None);
+        }
+        state.voice_session_scope=Some(expected);
+        state.phase=client::state::Phase::LoggedOut;
+        assert_eq!(super::transport_stage(&state,expected,22),None);
     }
 
     #[test]
