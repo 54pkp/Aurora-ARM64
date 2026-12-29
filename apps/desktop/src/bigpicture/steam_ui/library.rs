@@ -397,6 +397,8 @@ pub(crate) struct LibraryShortcutItem {
     pub index: usize,
     pub focus_id: Id,
     pub name: String,
+    /// Source title, before a display-only duplicate ordinal is applied.
+    pub sort_name: String,
     pub cover_path: Option<String>,
     pub has_custom_cover: bool,
     pub stop: Option<ShortcutStop>,
@@ -441,7 +443,10 @@ pub(crate) struct ShortcutView {
 impl ShortcutView {
     pub(crate) fn project(self, items: &mut Vec<LibraryShortcutItem>) {
         items.retain(|item| self.scope.includes(item.needs_import));
-        if self.sort == ShortcutSort::Alphabetical { items.sort_by_cached_key(|item| item.name.to_lowercase()); }
+        if self.sort == ShortcutSort::Alphabetical {
+            items.sort_by_cached_key(|item| (item.sort_name.to_lowercase(), item.sort_name.clone(),
+                item.needs_import, item.owner, item.focus_id.value()));
+        }
         // Recent needs the authenticated owner and the current UI wall time;
         // apply it once in the grid plan, not in the cached host model.
     }
@@ -7526,7 +7531,7 @@ fn w11_drawer_cover_target_rejects_stale_foreign_or_duplicate_key() {
         shortcut_opener: Some(key),
     };
     let row = LibraryShortcutItem {
-        owner: 7, needs_import: false, import_source: None, index: 4, focus_id: key, name: "fixture".into(),
+        owner: 7, needs_import: false, import_source: None, index: 4, focus_id: key, name: "fixture".into(), sort_name: "fixture".into(),
         cover_path: None, has_custom_cover: false, stop: None, history: None,
     };
     assert_eq!(shortcut_options_target(std::slice::from_ref(&row), view).map(|r| (r.owner, r.focus_id)), Some((7, key)));
@@ -10223,7 +10228,7 @@ mod tests {
     #[test]
     fn w19_nonsteam_projection_preserves_owner_key_and_source_index() {
         let item=|index,key,name:&str,needs_import:bool|LibraryShortcutItem{
-            owner:7,index,focus_id:Id::new(key),name:name.into(),needs_import,
+            owner:7,index,focus_id:Id::new(key),name:name.into(),sort_name:name.into(),needs_import,
             import_source: needs_import.then(|| import_fixture_key(index, name)),
             cover_path:None,has_custom_cover:false,stop:None,history:None
         };
@@ -10839,7 +10844,7 @@ mod tests {
             owner: 7,
             index,
             focus_id: Id::new(id),
-            name: name.into(),
+            name: name.into(), sort_name: name.into(),
             needs_import,
             import_source: needs_import.then(|| import_fixture_key(index, name)),
             has_custom_cover: false,
@@ -10946,7 +10951,7 @@ mod tests {
                 import_source: None,
                 index: 0,
                 focus_id: Id::unique(("bp-shortcut", 0_usize)),
-                name: "RetroArch".into(),
+                name: "RetroArch".into(), sort_name: "RetroArch".into(),
                 cover_path: Some("file:///tmp/retroarch.png".into()),
                 has_custom_cover: true,
                 stop: None,
@@ -11614,7 +11619,7 @@ mod tests {
         model.shortcut_view.sort = sort;
         model.shortcuts = (0..count).map(|index| LibraryShortcutItem {
             index, focus_id: Id::new(("w52-nonsteam-dense", index)),
-            name: format!("Fixture {index:05}"), cover_path: None,
+            name: format!("Fixture {index:05}"), sort_name: format!("Fixture {index:05}"), cover_path: None,
             history: match index % 4 {
                 0 => Some(H::LastLaunch(1_790_000_000 - index as u64 * 60)),
                 1 => Some(H::LastLaunch(1_780_000_000 - index as u64 * 60)),
@@ -11785,7 +11790,7 @@ mod tests {
         let mut big = compact_shortcut_fixture();
         let prototype = big.shortcuts.remove(0);
         big.shortcuts = (0..1200).map(|index| LibraryShortcutItem {
-            index, focus_id: Id::new(("w52-shortcut-live", index)), name: format!("Fixture {index}"),
+            index, focus_id: Id::new(("w52-shortcut-live", index)), name: format!("Fixture {index}"), sort_name: format!("Fixture {index}"),
             ..prototype.clone()
         }).collect();
         let model = std::sync::Arc::new(big);
@@ -16098,4 +16103,27 @@ fn w52_library_size_added_caption_uses_same_verified_facts() {
     assert_eq!(library_metric_caption(&item, LibrarySortMode::Size, Some(150)).as_deref(),
         Some(t!("Not installed")));
     assert!(library_metric_caption(&item, LibrarySortMode::Recent, Some(150)).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn w52_nonsteam_alphabetical_uses_source_name_not_numbered_label() {
+    let item = |id, label: &str, raw: &str| LibraryShortcutItem {
+        owner: 7, index: 0, focus_id: Id::new(id), name: label.into(), sort_name: raw.into(),
+        needs_import: false, import_source: None, cover_path: None, has_custom_cover: false,
+        stop: None, history: None,
+    };
+    let alpha = item(1, "Alpha", "Alpha");
+    let first = item(2, "#1 · Zulu", "Zulu");
+    let second = item(3, "#2 · Zulu", "Zulu");
+    let mut rows = vec![second.clone(), alpha.clone(), first.clone()];
+    let view = ShortcutView { scope: ShortcutScope::All, sort: ShortcutSort::Alphabetical };
+    view.project(&mut rows);
+    assert_eq!(rows[0].focus_id, alpha.focus_id);
+    let ids: Vec<_> = rows.iter().map(|r| r.focus_id).collect();
+    rows.reverse();
+    // The display ordinals can change without changing the source identity or order.
+    for row in &mut rows { if row.sort_name == "Zulu" { row.name = "Changed label".into(); } }
+    view.project(&mut rows);
+    assert_eq!(rows.iter().map(|r| r.focus_id).collect::<Vec<_>>(), ids);
 }
