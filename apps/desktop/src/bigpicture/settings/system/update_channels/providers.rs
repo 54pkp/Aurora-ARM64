@@ -1,4 +1,5 @@
 //! Read-only adapters for administrator-provisioned, independently signed sources.
+use super::native_os_status::NativeCachedHint;
 use super::managed::{Contact, Lookup, Peer, ReadPort, Readback, Ticket, READER_CONTRACT};
 use super::{Channel, ManagedStatus, Observation, Target, CACHE_MAX_AGE, TIMEOUT};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -62,6 +63,7 @@ impl SteamReadback {
 pub(super) struct InstalledOs {
     pub(super) version: String,
     pub(super) image: Option<InstalledImage>,
+    pub(super) cached_hint: Option<NativeCachedHint>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -263,6 +265,10 @@ impl Source {
         }
     }
 
+    fn clear_native_cached_hint(&mut self) {
+        if let Some(observed) = self.installed_os.as_mut() { observed.value.cached_hint = None; }
+    }
+
     fn retire_installed(&mut self) {
         self.installed_generation = self.installed_generation.saturating_add(1);
         self.installed_os = None;
@@ -302,6 +308,9 @@ impl Source {
                     let installed_generation = self.installed_scan.take();
                     let steam_generation = self.steam_scan.take();
                     self.scan = None;
+                    if expired && target == Target::Os && installed_generation == Some(self.installed_generation) {
+                        self.clear_native_cached_hint();
+                    }
                     if std::mem::take(&mut self.retired_scan) {
                         self.due = Some(now);
                     } else {
@@ -342,6 +351,9 @@ impl Source {
                     let installed_generation = self.installed_scan.take();
                     let steam_generation = self.steam_scan.take();
                     self.scan = None;
+                    if target == Target::Os && installed_generation == Some(self.installed_generation) {
+                        self.clear_native_cached_hint();
+                    }
                     if std::mem::take(&mut self.retired_scan) {
                         self.due = Some(now);
                     } else {
@@ -354,14 +366,19 @@ impl Source {
                     }
                 }
                 Err(TryRecvError::Empty) => {
-                    if !self.retired_scan && now.saturating_duration_since(*start) >= TIMEOUT
+                    let started = *start;
+                    if now.saturating_duration_since(started) >= TIMEOUT
+                        && target == Target::Os && self.installed_scan == Some(self.installed_generation)
+                    {
+                        self.clear_native_cached_hint();
+                    }
+                    if !self.retired_scan && now.saturating_duration_since(started) >= TIMEOUT
                         && self.absent != Some(Lookup::TimedOut)
                     {
                         // Leave the receiver attached until the one worker exits;
                         // repeated retries cannot fan out blocked workers.
                         // No current local read returned. The last actual
                         // local observation remains independent and ages out.
-                        let started = *start;
                         self.steam.finish(self.steam_scan.take(), started, now, None);
                         self.finish_scan(Err(Lookup::TimedOut), now);
                     }
@@ -398,6 +415,7 @@ impl Source {
             self.steam_scan = steam_generation;
             if self.verified.is_none() { self.absent = Some(Lookup::Checking); }
         } else {
+            if installed_generation.is_some() { self.clear_native_cached_hint(); }
             self.steam.finish(steam_generation, now, now, None);
             self.finish_scan(Err(Lookup::Refused), now);
         }
@@ -611,7 +629,7 @@ mod lifecycle_tests {
                 allowed: vec![Channel::Beta], candidate: Some("1.2.3".into()),
                 deployment: "fixture".into(), source: "fixture".into(),
             }),
-            installed_os: Some(InstalledOs { version: "fixture".into(), image: None }),
+            installed_os: Some(InstalledOs { version: "fixture".into(), image: None, cached_hint: None }),
             steam_channel: None,
         }).map_err(|_| ()).unwrap();
         port.refresh(now + Duration::from_millis(20));
@@ -641,7 +659,7 @@ mod lifecycle_tests {
         let os = Target::Os.index();
         let client = Target::Client.index();
         port.sources[os].installed_os = Some(Observation {
-            seen: now, value: InstalledOs { version: "fixture-os".into(), image: None },
+            seen: now, value: InstalledOs { version: "fixture-os".into(), image: None, cached_hint: None },
         });
         let initial_generation = port.sources[client].steam.begin(now);
         assert!(initial_generation.is_some());
@@ -692,7 +710,7 @@ mod lifecycle_tests {
     }
 
     fn os_fixture(version: &str) -> InstalledOs {
-        InstalledOs { version:version.into(), image:None }
+        InstalledOs { version:version.into(), image:None, cached_hint: None }
     }
 
     fn begin_local_fixture(port:&mut NativePort, now:Instant) -> std::sync::mpsc::Sender<Inspection> {
@@ -702,6 +720,45 @@ mod lifecycle_tests {
         source.scan=Some((now,rx));
         source.installed_scan=Some(source.installed_generation);
         tx
+    }
+
+    #[test]
+    fn w52_cached_native_hint_is_independent_and_retires_on_failed_read_timeout_and_wake() {
+        let now = Instant::now();
+        let mut port = NativePort::default();
+        let mut fixture = os_fixture("44.fixture");
+        fixture.cached_hint = Some(NativeCachedHint { version: "45.cached".into() });
+        let publish = |port: &mut NativePort, t: Instant, value: InstalledOs| {
+            begin_local_fixture(port, t).send(Inspection {
+                signed: Err(Lookup::NoOsAdapter), installed_os: Some(value),
+                steam_channel: None,
+            }).ok().unwrap();
+            port.refresh(t);
+        };
+        publish(&mut port, now, fixture.clone());
+        assert_eq!(port.installed_os(now).unwrap().cached_hint.as_ref().unwrap().version, "45.cached");
+        assert!(port.take_readback(Target::Os).is_none());
+        let next = now + Duration::from_millis(10);
+        publish(&mut port, next, os_fixture("44.fixture"));
+        assert!(port.installed_os(next).unwrap().cached_hint.is_none());
+        publish(&mut port, next, fixture.clone());
+        let started = next + Duration::from_millis(10);
+        let outstanding = begin_local_fixture(&mut port, started);
+        let expired = started + TIMEOUT;
+        port.refresh(expired);
+        assert_eq!(port.installed_os(expired).unwrap().version, "44.fixture");
+        assert!(port.installed_os(expired).unwrap().cached_hint.is_none());
+        outstanding.send(Inspection {
+            signed: Err(Lookup::NoOsAdapter), installed_os: Some(fixture.clone()),
+            steam_channel: None,
+        }).ok().unwrap();
+        port.refresh(expired + Duration::from_millis(1));
+        assert!(port.installed_os(expired).unwrap().cached_hint.is_none());
+        let latest = expired + Duration::from_millis(2);
+        publish(&mut port, latest, fixture);
+        assert!(port.installed_os(latest).unwrap().cached_hint.is_some());
+        port.suspend();
+        assert!(port.installed_os(latest).is_none());
     }
 
     #[test]
@@ -789,7 +846,7 @@ mod lifecycle_tests {
         port.sources[target.index()].installed_scan = Some(installed_generation);
         tx.send(Inspection {
             signed: Err(Lookup::NoOsAdapter),
-            installed_os: Some(InstalledOs { version: "44".into(), image: None }),
+            installed_os: Some(InstalledOs { version: "44".into(), image: None, cached_hint: None }),
             steam_channel: None,
         }).map_err(|_| ()).unwrap();
         port.refresh(now + Duration::from_millis(20));
@@ -1042,14 +1099,16 @@ mod linux {
         Ok(content)
     }
 
-    /// No commands, user overrides, sockets or bus activation. Follow only
+    /// No commands, user overrides or bus activation. Follow only
     /// the kernel's boot-selected OSTree link, not the first/staged deployment.
     pub(super) fn inspect_installed() -> Option<InstalledOs> {
         const RELEASE: &str = "usr/lib/os-release";
         const RELEASE_LIMIT: u64 = 16_384;
         let release = trusted_file(&Path::new("/").join(RELEASE), RELEASE_LIMIT).ok()?;
         let version = installed::version(&release)?;
-        let image = (|| {
+        #[cfg(not(test))]
+        let boot_id = proc_text("/proc/sys/kernel/random/boot_id").ok();
+        let read_deployment = || {
             let cmdline = proc_text("/proc/cmdline").ok()?;
             let (arg, stateroot) = installed::boot_arg(&cmdline)?;
             let sysroot = Path::new("/sysroot");
@@ -1075,9 +1134,27 @@ mod linux {
             }
             let origin = trusted_file(&root.with_file_name(format!("{name}.origin")), RELEASE_LIMIT).ok()?;
             if selected().as_ref() != Some(&root) { return None; }
-            installed::image(&origin)
+            let checksum = name.split_once('.')?.0.to_owned();
+            let image = installed::image(&origin);
+            Some((stateroot.to_owned(), checksum, origin, image))
+        };
+        let booted = read_deployment();
+        let image = booted.as_ref().and_then(|(_, _, _, image)| image.clone());
+        #[cfg(not(test))]
+        let cached_hint = (|| {
+            use super::super::native_os_status::{BootIdentity, inspect};
+            let boot_id = boot_id.as_deref()?.trim();
+            let (stateroot, checksum, _, _) = booted.as_ref()?;
+            let identity = BootIdentity::new(boot_id, stateroot, checksum)?;
+            let hint = inspect(&identity)?;
+            let after = proc_text("/proc/sys/kernel/random/boot_id").ok()?;
+            (after.trim() == boot_id && read_deployment() == booted
+                && trusted_file(&Path::new("/").join(RELEASE), RELEASE_LIMIT).ok()? == release)
+                .then_some(hint)
         })();
-        Some(InstalledOs { version, image })
+        #[cfg(test)]
+        let cached_hint = None;
+        Some(InstalledOs { version, image, cached_hint })
     }
 
     fn os_generation(service: &OsService) -> Option<u64> {
