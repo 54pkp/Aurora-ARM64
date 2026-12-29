@@ -17,7 +17,8 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
     let running=bp::running_achievement_input(ui,io.state,app,friend);
     // The running overlay owns a different, sealed native input route. Never
     // attach the launcher search or tab state to that surface.
-    let detail_page = running.is_none() && !io.overlay
+    let ordinary = running.is_none() && !io.overlay;
+    let detail_page = ordinary
         && crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ui.ctx());
     if !detail_page { hv.ach_page = AchievementPage::default(); }
     let launcher=detail_page.then(||bp::launcher_achievement_input(ui,io.state,app,friend)).flatten();
@@ -154,6 +155,30 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
     }
     if running.is_some() || refresh || comparison_changed || !matches!(&view, AchievementView::Loaded(_)) {
         ui.ctx().data_mut(|d| { d.remove::<AchievementSelection>(selection_id); });
+    }
+    let loaded = matches!(&view, AchievementView::Loaded(_));
+    if detail_page && !loaded {
+        // The search field no longer exists on this paint. Its draft cannot
+        // keep the native visit in editing-only mode and swallow the user's
+        // local escape from an unavailable comparison. Preserve the query.
+        hv.ach_page.cancel_search();
+        if launcher.is_some() { bp::launcher_achievement_editing(ui, false); }
+    }
+    if !loaded && local_compare_clear_available(ordinary, friend, online, loaded) {
+        // No friend list or remote data is needed to leave a comparison.
+        // In particular an empty/private/error/offline own list may return
+        // before the normal picker is painted.
+        let mut clear = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(w::text(t!("Compare with"), 13.0, t.text_dim));
+            clear = local_compare_clear_button(ui, t, launcher.is_some());
+        });
+        if clear {
+            if launcher.is_some() { bp::launcher_achievement_compare(ui, false); }
+            ui.ctx().data_mut(|d| { d.remove::<AchievementSelection>(selection_id); });
+            io.go(View::Achievements { app, friend: None });
+            return;
+        }
     }
     let mine = match view {
         AchievementView::Unavailable => return w::empty(ui, t, icons::TROPHY, t!("Sign in to view achievements."), ""),
@@ -336,7 +361,11 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
                         }
                     });
                 }
-            }else{ui.label(w::text(&current,13.0,t.text_dim));}
+            }else{
+                ui.label(w::text(&current,13.0,t.text_dim));
+                if local_compare_clear_available(ordinary, friend, online, true)
+                    && local_compare_clear_button(ui, t, true) { pick=Some(None); }
+            }
         }else if online{
             egui::ComboBox::from_id_salt(("ach-compare",owner,scope.epoch,app)).selected_text(current).width(200.0).show_ui(ui,|ui|{
                 if ui.selectable_label(friend.is_none(),t!("Nobody")).clicked(){pick=Some(None);}
@@ -347,16 +376,24 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
             });
         }else{
             ui.label(w::text(&current,13.0,t.text_dim));
+            if local_compare_clear_available(ordinary, friend, online, true)
+                && local_compare_clear_button(ui, t, false) { pick=Some(None); }
         }
         if let Some(f)=pick{
             if launcher.is_some(){bp::launcher_achievement_compare(ui,false);}
-            subject_changed = f != friend;
-            if running.is_some() || io.overlay{
-                if let Some(last)=hv.stack.last_mut(){
-                    *last=View::Achievements{app,friend:f};
-                    if running.is_some(){bp::running_achievement_friend_selected(ui,f,false);}
-                }
-            }else{io.go(View::Achievements{app,friend:f});}
+            if let Some(next)=comparison_change(friend,f,online) {
+                subject_changed = true;
+                if running.is_some() || io.overlay{
+                    if let Some(last)=hv.stack.last_mut(){
+                        *last=View::Achievements{app,friend:next};
+                        if running.is_some(){bp::running_achievement_friend_selected(ui,next,false);}
+                    }
+                }else{io.go(View::Achievements{app,friend:next});}
+            } else if running.is_some() && f == friend {
+                // Close the running picker as before; selecting its
+                // existing subject must not issue a new route.
+                bp::running_achievement_friend_selected(ui,friend,false);
+            }
         }
         ui.add_space(12.0);
         if let Some(input)=running{
@@ -481,6 +518,27 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
             achievement_detail(ui, t, a, other, friend_name.as_deref(), presentation);
         }
         ui.add_space(presentation.gap());
+    }
+}
+
+// The ordinary comparison is a local route. A prior subject can always
+// be abandoned without data, but an offline picker never chooses another
+// subject or treats a cached row as a fresh permission grant.
+fn comparison_change(current: Option<SteamId>, picked: Option<SteamId>, online: bool)
+    -> Option<Option<SteamId>> {
+    (picked != current && (online || picked.is_none())).then_some(picked)
+}
+
+fn local_compare_clear_available(ordinary: bool, friend: Option<SteamId>, online: bool, loaded: bool) -> bool {
+    ordinary && friend.is_some() && (!online || !loaded)
+}
+
+fn local_compare_clear_button(ui: &mut Ui, t: &Theme, launcher: bool) -> bool {
+    let response=w::button(ui,t,None,t!("Nobody"),w::Kind::Secondary,w::Size::Sm);
+    if launcher {
+        bp::launcher_achievement_control(ui,&response,PadControl::Friend(None))
+    } else {
+        response.clicked() && ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard()
     }
 }
 
@@ -1194,7 +1252,9 @@ fn row(
     mine_clip.galley(egui::pos2(col - mine_g.size().x, r.center().y + 3.0), mine_g, c);
     if compare {
         // A friend's date or badge can identify a row still hidden to the viewer.
-        let other = other.filter(|_| !presentation.detail_page || !secret);
+        // The same privacy boundary applies to the desktop and running
+        // comparison, not just the newer launcher presentation.
+        let other = other.filter(|_| !secret);
         let (theirs, c) = match other {
             Some(o) => status(o),
             None => ("—".to_string(), t.text_faint),
@@ -1269,6 +1329,63 @@ mod tests {
         assert!(list.is_empty());
         page.bind(AchievementPageScope { online:false, ..scope });
         assert!(!page.global && !page.editing && page.query.is_empty() && page.draft.is_empty());
+    }
+
+    #[test]
+    fn w52_achievement_comparison_exit_is_local_and_noop_never_routes() {
+        // Old picked==current still routed; abandoning a comparison needs
+        // no network or live list, but going to another subject does.
+        assert_eq!(comparison_change(Some(42),Some(42),true),None);
+        assert_eq!(comparison_change(None,None,true),None);
+        assert_eq!(comparison_change(Some(42),None,false),Some(None));
+        assert_eq!(comparison_change(Some(42),Some(43),false),None);
+        assert_eq!(comparison_change(None,Some(43),false),None);
+        assert_eq!(comparison_change(Some(42),Some(43),true),Some(Some(43)));
+        assert!(local_compare_clear_available(true,Some(42),false,true));
+        assert!(local_compare_clear_available(true,Some(42),true,false));
+        assert!(local_compare_clear_available(true,Some(42),false,false));
+        assert!(!local_compare_clear_available(true,Some(42),true,true));
+        assert!(!local_compare_clear_available(true,None,false,false));
+        assert!(!local_compare_clear_available(false,Some(42),false,false));
+        let mut page=AchievementPage::default();
+        page.draft="original".into();
+        page.submit_search();
+        page.draft="uncommitted".into();page.editing=true;page.composing=true;
+        page.cancel_search();
+        assert_eq!(page.query,"original");
+        assert_eq!(page.draft,"original");
+        assert!(!page.editing && !page.composing);
+    }
+
+    #[test]
+    fn w52_achievement_masked_comparison_ink_never_reveals_friend_unlock() {
+        let mine=ach("Synthetic hidden title","synthetic-icon","synthetic-gray",false,true);
+        let mut other=ach("Synthetic hidden title","synthetic-icon","synthetic-gray",true,true);
+        other.unlock_time=1_000_000_000;
+        for detail_page in [false,true] {
+            let ctx=egui::Context::default();
+            let mut fonts=egui::FontDefinitions::default();
+            let fallback=fonts.families[&egui::FontFamily::Proportional].clone();
+            for family in [w::font(14.0).family,w::font_semibold(14.0).family] {
+                fonts.families.insert(family,fallback.clone());
+            }
+            ctx.set_fonts(fonts);
+            let mut out=ctx.run_ui(egui::RawInput {
+                screen_rect:Some(Rect::from_min_size(egui::Pos2::ZERO,vec2(720.0,300.0))),
+                ..Default::default()
+            },|ui|{
+                assert!(!row(ui,&Theme::default(),&mine,Some(&other),true,None,false,false,
+                    RowPresentation{detail_page,show_rarity:true}));
+            });
+            out.textures_delta.clear();
+            let has_text=|label:&str|out.shapes.iter().any(|shape|matches!(&shape.shape,
+                egui::Shape::Text(t) if t.galley.job.text==label));
+            assert!(has_text(t!("Hidden achievement")));
+            assert!(has_text("—"));
+            assert!(!has_text("Synthetic hidden title"));
+            assert!(!has_text(&status_label(&other)));
+            assert!(!has_text(icons::CHECK));
+        }
     }
 
     #[test]
