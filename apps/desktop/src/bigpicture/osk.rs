@@ -183,8 +183,13 @@ impl EmojiItem {
         Id::unique(("bp-steam-osk-emoji-item", self.0))
     }
 
-    fn long_variant(self) -> Option<Self> {
-        (self.0 == "\u{1f44b}").then_some(EMOJI_WAVE)
+    fn tint_variants(self) -> Option<&'static [EmojiItem;6]> {
+        // Unicode Emoji_Modifier_Base subset already in our public catalog:
+        // waving/thumbs/clap/folded hands and woman in woman-ZWJ-computer.
+        // Accept only exact catalog/generated cluster members, never guess a
+        // modifier rule for faces, flags, symbols or owned Steam assets.
+        [ &TINT_WAVE, &TINT_LIKE, &TINT_DISLIKE, &TINT_CLAP, &TINT_THANKS, &TINT_DEVELOPER ]
+            .into_iter().find(|variants|variants.iter().any(|item|item.0==self.0))
     }
 }
 
@@ -195,6 +200,55 @@ const EMOJI_WAVE: EmojiItem = EmojiItem("\u{1f44b}\u{1f3fd}", "Mid wave");
 const EMOJI_DEV: EmojiItem = EmojiItem("👩‍💻", "Developer");
 const EMOJI_CN: EmojiItem = EmojiItem("🇨🇳", "China");
 const EMOJI_RAINBOW: EmojiItem = EmojiItem("🏳️‍🌈", "Rainbow flag");
+const TINT_WAVE: [EmojiItem;6] = [
+    EmojiItem("\u{1f44b}", "Wave"),
+    EmojiItem("\u{1f44b}\u{1f3fb}", "Light wave"),
+    EmojiItem("\u{1f44b}\u{1f3fc}", "Light-mid"),
+    EMOJI_WAVE,
+    EmojiItem("\u{1f44b}\u{1f3fe}", "Mid-dark"),
+    EmojiItem("\u{1f44b}\u{1f3ff}", "Dark wave"),
+];
+const TINT_LIKE: [EmojiItem;6] = [
+    EmojiItem("\u{1f44d}", "Like"),
+    EmojiItem("\u{1f44d}\u{1f3fb}", "Like 1"),
+    EmojiItem("\u{1f44d}\u{1f3fc}", "Like 2"),
+    EmojiItem("\u{1f44d}\u{1f3fd}", "Like 3"),
+    EmojiItem("\u{1f44d}\u{1f3fe}", "Like 4"),
+    EmojiItem("\u{1f44d}\u{1f3ff}", "Like 5"),
+];
+const TINT_DISLIKE: [EmojiItem;6] = [
+    EmojiItem("\u{1f44e}", "Dislike"),
+    EmojiItem("\u{1f44e}\u{1f3fb}", "Dislike 1"),
+    EmojiItem("\u{1f44e}\u{1f3fc}", "Dislike 2"),
+    EmojiItem("\u{1f44e}\u{1f3fd}", "Dislike 3"),
+    EmojiItem("\u{1f44e}\u{1f3fe}", "Dislike 4"),
+    EmojiItem("\u{1f44e}\u{1f3ff}", "Dislike 5"),
+];
+const TINT_CLAP: [EmojiItem;6] = [
+    EmojiItem("\u{1f44f}", "Clap"),
+    EmojiItem("\u{1f44f}\u{1f3fb}", "Clap 1"),
+    EmojiItem("\u{1f44f}\u{1f3fc}", "Clap 2"),
+    EmojiItem("\u{1f44f}\u{1f3fd}", "Clap 3"),
+    EmojiItem("\u{1f44f}\u{1f3fe}", "Clap 4"),
+    EmojiItem("\u{1f44f}\u{1f3ff}", "Clap 5"),
+];
+const TINT_THANKS: [EmojiItem;6] = [
+    EmojiItem("\u{1f64f}", "Thanks"),
+    EmojiItem("\u{1f64f}\u{1f3fb}", "Thanks 1"),
+    EmojiItem("\u{1f64f}\u{1f3fc}", "Thanks 2"),
+    EmojiItem("\u{1f64f}\u{1f3fd}", "Thanks 3"),
+    EmojiItem("\u{1f64f}\u{1f3fe}", "Thanks 4"),
+    EmojiItem("\u{1f64f}\u{1f3ff}", "Thanks 5"),
+];
+const TINT_DEVELOPER: [EmojiItem;6] = [
+    EmojiItem("\u{1f469}\u{200d}\u{1f4bb}", "Developer"),
+    EmojiItem("\u{1f469}\u{1f3fb}\u{200d}\u{1f4bb}", "Developer 1"),
+    EmojiItem("\u{1f469}\u{1f3fc}\u{200d}\u{1f4bb}", "Developer 2"),
+    EmojiItem("\u{1f469}\u{1f3fd}\u{200d}\u{1f4bb}", "Developer 3"),
+    EmojiItem("\u{1f469}\u{1f3fe}\u{200d}\u{1f4bb}", "Developer 4"),
+    EmojiItem("\u{1f469}\u{1f3ff}\u{200d}\u{1f4bb}", "Developer 5"),
+];
+
 const EMOJI_FACES: &[EmojiItem] = &[
     EmojiItem("😀", "Grin"), EmojiItem("🙂", "Smile"), EmojiItem("😂", "Laugh"),
     EmojiItem("😉", "Wink"), EmojiItem("😎", "Cool"), EmojiItem("🤔", "Think"),
@@ -393,6 +447,43 @@ pub(crate) struct ExtendedKeysPopup {
     pub(crate) variants: &'static [char],
     pub(crate) selected: usize,
     pointer_capture: Option<ExtendedPointerCapture>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct EmojiTintPopup {
+    anchor_id: Id,
+    anchor_rect: Rect,
+    target: Option<Id>,
+    viewport: egui::ViewportId,
+    category: usize,
+    page: usize,
+    base: EmojiItem,
+    variants: &'static [EmojiItem;6],
+    selected: usize,
+    pointer_capture: Option<ExtendedPointerCapture>,
+}
+
+impl EmojiTintPopup {
+    fn current(&self,state:&OskState,viewport:egui::ViewportId,caps:&[RenderedCap],clip:Rect)->bool {
+        self.target==state.active_target && self.viewport==viewport
+            && state.steam_extra_page==SteamExtraPage::Emoji
+            && self.category==state.steam_emoji_category && self.page==state.steam_emoji_page
+            && !state.cancel_owner && !state.game_layer_back
+            && caps.iter().any(|cap|cap.id==self.anchor_id && cap.rect==self.anchor_rect
+                && complete_cap(cap.rect,clip)
+                && matches!(cap.op,KeyOp::EmojiItem(item) if item==self.base))
+    }
+    fn step(&mut self,dir:Dir,columns:usize) {
+        let n=self.variants.len();
+        let columns=columns.clamp(1,n);
+        self.selected=match dir {
+            Dir::Left=>(self.selected+n-1)%n,
+            Dir::Right=>(self.selected+1)%n,
+            Dir::Up=>(self.selected+n-columns)%n,
+            Dir::Down=>(self.selected+columns)%n,
+        };
+        self.pointer_capture=None;
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1068,6 +1159,7 @@ pub struct OskState {
     // never delete again, even after the repeat itself was retired.
     backspace_pointer_release: bool,
     extended_popup: Option<ExtendedKeysPopup>,
+    emoji_tint_popup: Option<EmojiTintPopup>,
     extended_release_fence: bool,
     opened_at: Option<f64>,
     // Launcher-only MT-28 visual tail can finish on the first armed input.
@@ -1173,6 +1265,7 @@ impl Default for OskState {
             physical_backspace: None,
             backspace_pointer_release: false,
             extended_popup: None,
+            emoji_tint_popup: None,
             extended_release_fence: false,
             opened_at: None,
             launcher_motion_settled: false,
@@ -1246,8 +1339,9 @@ impl OskState {
         self.confirm_hold = None;
         self.set_launcher_osk_x_down(false);
         self.backspace_repeat = None;
-        self.extended_release_fence |= self.extended_popup.is_some();
+        self.extended_release_fence |= self.extended_popup.is_some() || self.emoji_tint_popup.is_some();
         self.extended_popup = None;
+        self.emoji_tint_popup = None;
         self.key_pop = None;
         self.launcher_key_shine = None;
         // egui can still report a click when an old pointer press ends.
@@ -1257,7 +1351,7 @@ impl OskState {
     /// Suppress the underlying focus witness without exposing the popup's text.
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     pub(super) fn has_extended_popup(&self) -> bool {
-        self.extended_popup.is_some()
+        self.extended_popup.is_some() || self.emoji_tint_popup.is_some()
     }
 
     /// Return the currently open extended accented-character popup, if any.
@@ -1317,9 +1411,24 @@ impl OskState {
 
     /// Dismiss any active extended accented-character popup without emitting a character.
     pub(crate) fn extended_popup_cancel(&mut self) -> bool {
-        if self.extended_popup.is_none() { return false; }
+        if self.extended_popup.is_none() && self.emoji_tint_popup.is_none() { return false; }
+        let tint_anchor=self.emoji_tint_popup.as_ref().map(|p|p.anchor_id);
         self.discard_presses();
         self.cancel_confirm();
+        if let Some(anchor)=tint_anchor {self.focus.current=Some(anchor);self.focus.by_pointer=false;}
+        true
+    }
+
+    fn open_emoji_tint_popup(&mut self,id:Id,rect:Rect,base:EmojiItem,viewport:egui::ViewportId)->bool {
+        let Some(variants)=base.tint_variants() else{return false;};
+        if self.steam_extra_page!=SteamExtraPage::Emoji || self.cancel_owner || self.game_layer_back
+            || (self.active_target.is_none() && !self.local_draft) {return false;}
+        let selected=variants.iter().position(|item|item.0==base.0).unwrap_or(0);
+        self.discard_presses();
+        self.cancel_confirm();
+        self.emoji_tint_popup=Some(EmojiTintPopup {anchor_id:id,anchor_rect:rect,
+            target:self.active_target,viewport,category:self.steam_emoji_category,page:self.steam_emoji_page,
+            base,variants,selected,pointer_capture:None});
         true
     }
 
@@ -2370,6 +2479,7 @@ pub struct EditOutcome {
 
 enum PhysicalEdit {
     Insert(String),
+    Paste(String),
     ChatPaste(String),
     CancelChatPreedit,
     ExtendChatSelection(OverlayAction),
@@ -2591,7 +2701,8 @@ fn edit_physical_with_policy(
                 return false;
             }
             Event::Paste(text) if chat_paste => PhysicalEdit::ChatPaste(super::chat_drafts::chat_paste_literal(text)),
-            Event::Text(text) | Event::Paste(text) => PhysicalEdit::Insert(text.clone()),
+            Event::Paste(text) => PhysicalEdit::Paste(text.clone()),
+            Event::Text(text) => PhysicalEdit::Insert(text.clone()),
             // A refused clipboard shortcut is not an edit to the local preedit.
             Event::Copy | Event::Cut if composition_allowed && !copy_allowed => return false,
             Event::Copy => PhysicalEdit::Action(OverlayAction::Copy),
@@ -2671,6 +2782,7 @@ fn edit_physical_with_policy(
         ctx.input_mut(|input| input.events.retain(|e|
             !matches!(e, Event::Key { key: Key::Enter, .. })));
     }
+    let has_paste = edits.iter().any(|edit|matches!(edit,PhysicalEdit::Paste(_) | PhysicalEdit::ChatPaste(_)));
     let max_chars = guard_code.then_some(5).or(alias_max_chars);
     let mut handled = false;
     let mut edit_index = 0;
@@ -2700,7 +2812,7 @@ fn edit_physical_with_policy(
             // instead of reinterpreting its already-consumed Key+Text pairs.
             // A correction or page turn wins; a held key cannot pick an
             // unseen suffix. Standalone Text/Paste remains literal.
-            if !state.pinyin.is_empty() && index == 0 && !navigating && !*repeat {
+            if !state.pinyin.is_empty() && index == 0 && !navigating && !*repeat && !has_paste {
                 if let Some(max) = alias_max_chars {
                     let word = state.pinyin.candidates().get(*slot).copied()
                         .unwrap_or_else(|| state.pinyin.preedit());
@@ -2736,6 +2848,22 @@ fn edit_physical_with_policy(
             // draft edit or replay the preceding candidate as plain text.
             if state.composing() {
                 state.cancel_preedit();
+                ctx.request_repaint();
+            }
+            continue;
+        }
+        // A paste request has no textual authority. Only its actual filtered,
+        // capacity-fitting literal can replace a selection and retire an active
+        // spelling. Empty, control-only or refused payloads leave all of it
+        // intact, but the frame's old candidate/submit edges remain fenced.
+        if let PhysicalEdit::Paste(literal) | PhysicalEdit::ChatPaste(literal) = &edit {
+            let multiline = matches!(&edit, PhysicalEdit::ChatPaste(_));
+            let limit = if multiline { Some(super::chat_drafts::MAX_DRAFT_CHARS) } else { max_chars };
+            let inserted = insert_text_at_caret_with_linebreaks(state,text,literal,limit,
+                !multiline && guard_code,multiline);
+            if inserted {
+                if state.composing() { state.cancel_preedit(); }
+                handled = true;
                 ctx.request_repaint();
             }
             continue;
@@ -2777,10 +2905,7 @@ fn edit_physical_with_policy(
         }
         handled = true;
         match edit {
-            PhysicalEdit::ChatPaste(literal) => {
-                insert_text_at_caret_with_linebreaks(state, text, &literal,
-                    Some(super::chat_drafts::MAX_DRAFT_CHARS), false, true);
-            }
+            PhysicalEdit::Paste(_) | PhysicalEdit::ChatPaste(_) => continue,
             PhysicalEdit::Insert(insert) => {
                 insert_text_at_caret(state, text, &insert, max_chars, guard_code);
             }
@@ -3522,6 +3647,7 @@ enum KeyOp {
     EmojiCategory(usize),
     EmojiPage(bool),
     EmojiItem(EmojiItem),
+    EmojiTint(EmojiItem),
     OwnedEmoticon(usize),
     ToggleMasterBar,
     ToggleCtrl,
@@ -4101,7 +4227,7 @@ impl OskState {
                 || self.active_target != Some(expected.field.target())
                 || !ui.is_visible() || !super::handoff::focused(ctx) || ctx.will_discard()
                 || !is_steam_skin(ctx) || self.cancel_owner || self.local_draft || self.game_layer_back
-                || self.extended_popup.is_some() || self.extended_release_fence
+                || self.extended_popup.is_some() || self.emoji_tint_popup.is_some() || self.extended_release_fence
                 || self.ignore_pointer_release || self.physical_draft_frame(ctx)
                 || self.preedit_edit_frame == Some(ctx.cumulative_frame_nr())
                 || !clip.is_finite() || !clip.is_positive()
@@ -4303,6 +4429,22 @@ pub(super) fn draft_escape_edge(event: &egui::Event) -> bool {
     matches!(event, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. })
 }
 
+// A literal Paste cap and the already-supported Ctrl+V key are requests,
+// not successful edits, including while the candidate rail is active.
+fn soft_paste_request(state:&OskState, action:OverlayAction)->bool {
+    action==OverlayAction::Paste || (state.ctrl && matches!(action,
+        OverlayAction::Char('v'|'V'|'м'|'М')))
+}
+
+fn emit_emoji_choice(state:&mut OskState,id:Id,item:EmojiItem,now:f64,actions:&mut Vec<OverlayAction>) {
+    state.cancel_preedit();
+    state.key_pop=Some((id,now));
+    // Same established scalar protocol; only full accepted owner insertion
+    // acknowledges the cluster for recent history.
+    state.pending_emoji_edit=Some(PendingEmojiEdit{item,offset:0});
+    actions.extend(item.0.chars().map(OverlayAction::Char));
+}
+
 /// Only committed text goes to the edit field, search service or chat.
 fn compose(state: &mut OskState, action: OverlayAction, out: &mut Vec<OverlayAction>) {
     use OverlayAction::*;
@@ -4313,6 +4455,13 @@ fn compose(state: &mut OskState, action: OverlayAction, out: &mut Vec<OverlayAct
         state.reset_focus();
         state.cancel_confirm();
         out.clear();
+        out.push(action);
+        return;
+    }
+    if soft_paste_request(state,action) {
+        // The provider can be absent, return nothing or deliver a literal
+        // that fails the owner's current character/selection limit. Keep
+        // the word, page and selection until the accepted physical payload.
         out.push(action);
         return;
     }
@@ -4987,7 +5136,7 @@ fn draw_panel(
 
     let mut input = input;
     let mut extended_chosen: Option<char> = None;
-    let popup_at_start = state.extended_popup.is_some();
+    let popup_at_start = state.extended_popup.is_some() || state.emoji_tint_popup.is_some();
     // Snapshot the original batch before taking the direction. Even an
     // Up/Down that does not change selection revokes this batch's commit.
     let popup_navigation_batch = popup_at_start && input.dir.is_some();
@@ -4996,6 +5145,7 @@ fn draw_panel(
     let popup_confirm = popup_at_start && input.confirm && !popup_navigation_batch;
     let modifier_transition = !popup_at_start && state.steam_extra_page == SteamExtraPage::Keyboard
         && (input.lt || input.l3);
+    let tint_direction=if state.emoji_tint_popup.is_some(){input.dir.take()}else{None};
     if popup_at_start {
         if let Some(dir) = input.dir.take() {
             if state.extended_popup_step(dir) {
@@ -5365,10 +5515,10 @@ fn draw_panel(
             let width = (slot.width() - gap_x).max(paint::MIN_HIT_TARGET_PX).min(slot.width());
             let rect = Rect::from_center_size(slot.center(), vec2(width, slot.height())).intersect(slot);
             if rect.is_positive() {
-                let variant = item.long_variant();
+                let tint = item.tint_variants().map(|_| KeyOp::EmojiTint(item));
                 push_cap(
                     item.id(), rect, item.0, None, None, CapStyle::ExtraCharacter(Some(item.1)),
-                    KeyOp::EmojiItem(item), variant.map(KeyOp::EmojiItem), variant.map(|v| v.1),
+                    KeyOp::EmojiItem(item), tint, tint.map(|_| "Tone"),
                 );
             }
         }
@@ -5471,9 +5621,9 @@ fn draw_panel(
             for (ci, rect) in rects.into_iter().enumerate() {
                 if extra_page == SteamExtraPage::Emoji {
                     if let Some(&item) = emoji_slice.get(ri * EMOJI_COLS + ci) {
-                        let variant = item.long_variant();
+                        let tint = item.tint_variants().map(|_| KeyOp::EmojiTint(item));
                         push_cap(item.id(), rect, item.0, None, None, CapStyle::ExtraCharacter(Some(item.1)),
-                            KeyOp::EmojiItem(item), variant.map(KeyOp::EmojiItem), variant.map(|v| v.1));
+                            KeyOp::EmojiItem(item), tint, tint.map(|_| "Tone"));
                     }
                 } else {
                     let ch = STEAM_SYMBOL_KEYS[ri][ci];
@@ -6512,6 +6662,13 @@ fn draw_panel(
     for idx in 0..2usize {
         if let Some(press) = state.pad_holds[idx].take() && pad_frame_live {
             let mut hold = press.value;
+            if !press.released && matches!(hold.primary,KeyOp::EmojiItem(_))
+                && !pad_positions[idx].is_some_and(|pos| caps.iter().any(|cap|
+                    cap.id==hold.id && cap.rect.contains(pos))) {
+                retired_hold=true;
+                if shortcut==Some(OverlayAction::Submit){shortcut=None;}
+                continue;
+            }
             if press.released {
                 if !hold.long_fired {
                     operations.push((hold.id, hold.primary));
@@ -6688,7 +6845,9 @@ fn draw_panel(
     }
 
     // Paint inline extended accented-character popup (`s_rgExtendedKeys`) if open, and handle pointer clicks.
-    let popup_owned_frame = popup_at_start || state.extended_popup.is_some();
+    let had_tint_popup=state.emoji_tint_popup.is_some();
+    let popup_owned_frame = popup_at_start || state.extended_popup.is_some() || had_tint_popup;
+    let mut tint_chosen=None;
     if let Some(popup) = state.extended_popup.clone() {
         let popup_colors = if steam_skin {
             osk_colors
@@ -6841,6 +7000,56 @@ fn draw_panel(
         }
     }
 
+    if let Some(mut tint)=state.emoji_tint_popup.take() {
+        let clip=p.clip_rect().intersect(screen);
+        let scope_ok=tint.current(state,ui.ctx().viewport_id(),caps,live_clip)
+            && !modifier_transition && !physical_draft && ui.is_visible() && ui.is_enabled()
+            && !ui.is_sizing_pass() && ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard();
+        if scope_ok && let Some(layout)=steam_osk::layout_emoji_tint_popup(tint.anchor_rect,clip,s) {
+            if let Some(dir)=tint_direction {
+                tint.step(dir,layout.columns);
+                ui.ctx().request_repaint();
+            }
+            steam_osk::paint_emoji_tint_popup(&p,&layout,tint.selected,s);
+            for (item,pill) in tint.variants.iter().zip(&layout.pills) {
+                let ink=if layout.pills.get(tint.selected)==Some(pill) {Color32::from_rgb(0x0e,0x14,0x1b)}else{Color32::WHITE};
+                steam_osk::paint_emoji_label(&p,pill.shrink2(vec2(3.0*s,5.0*s)),item.0,item.1,s,ink);
+            }
+            let conflict=input.lt || input.rt || input.x || input.y || input.lb || input.rb || input.l3;
+            let selected=layout.pills.get(tint.selected).copied();
+            let mut dismiss=false;
+            if popup_confirm && !pointer_scrolled && !conflict && !pressed && !down && !released {
+                if selected.is_some_and(|r|complete_cap(r,clip)) {
+                    tint_chosen=tint.variants.get(tint.selected).copied().map(|item|(tint.anchor_id,item));
+                } else {dismiss=true;}
+            } else if popup_navigation_batch || pointer_scrolled || conflict || (pressed && released)
+                || tint.pointer_capture.as_ref().is_some_and(|c| !c.same_geometry(layout.panel,clip,&layout.pills))
+            {
+                tint.pointer_capture=None;
+            } else if pressed {
+                tint.pointer_capture=ui.input(|i|i.pointer.interact_pos())
+                    .and_then(|pos|ExtendedPointerCapture::begin(pos,layout.panel,clip,&layout.pills));
+            } else if released {
+                let (position,clicked)=ui.input(|i|(i.pointer.interact_pos(),i.pointer.primary_clicked()));
+                if clicked && let (Some(capture),Some(pos))=(tint.pointer_capture.take(),position) {
+                    match capture.finish(pos,layout.panel,clip,&layout.pills) {
+                        Some(ExtendedPointerRelease::Variant(i))=>{
+                            tint_chosen=tint.variants.get(i).copied().map(|item|(tint.anchor_id,item));
+                        }
+                        Some(ExtendedPointerRelease::Dismiss)=>dismiss=true,
+                        None=>{},
+                    }
+                } else {tint.pointer_capture=None;}
+            } else if !down {tint.pointer_capture=None;}
+            if tint_chosen.is_none() && !dismiss {state.emoji_tint_popup=Some(tint);}
+            else {ui.ctx().request_repaint();}
+        } else {
+            // A changed owner, page, scale or incomplete layout owns this
+            // closing batch; never retarget to a new base or candidate.
+            ui.ctx().request_repaint();
+        }
+    }
+
     let symbols_entry = SteamExtraPage::Symbols.entry_id();
     let emoji_entry = SteamExtraPage::Emoji.entry_id();
     if state.focus.current == Some(symbols_entry)
@@ -6883,10 +7092,13 @@ fn draw_panel(
         if !popup_navigation_batch && let Some(ch) = extended_chosen {
             compose(state, OverlayAction::Char(ch), &mut actions);
         }
-        if state.extended_popup.is_none() {
+        if state.extended_popup.is_none() && state.emoji_tint_popup.is_none() {
             state.extended_release_fence = true;
             state.discard_presses();
             state.cancel_confirm();
+            if !popup_navigation_batch && let Some((id,item))=tint_chosen {
+                emit_emoji_choice(state,id,item,now,&mut actions);
+            }
         } else {
             state.pointer_hold = None;
             state.confirm_hold = None;
@@ -6977,6 +7189,22 @@ fn draw_panel(
         ui.ctx().request_repaint();
         return actions;
     }
+    if let Some((id,base))=operations.iter().find_map(|&(id,op)|match op {
+        KeyOp::EmojiTint(base)=>Some((id,base)),_=>None,
+    }) {
+        let current_frame=ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard()
+            && state.preedit_edit_frame!=Some(ui.ctx().cumulative_frame_nr());
+        if current_frame && operations.len()==1 && !retired_hold
+            && let Some(cap)=caps.iter().find(|cap|cap.id==id && complete_cap(cap.rect,live_clip)
+                && matches!(cap.op,KeyOp::EmojiItem(item) if item==base))
+        {
+            state.open_emoji_tint_popup(id,cap.rect,base,ui.ctx().viewport_id());
+        } else {
+            state.discard_presses();state.cancel_confirm();
+        }
+        ui.ctx().request_repaint();
+        return actions;
+    }
     if let Some((id, index)) = operations.iter().find_map(|&(id, op)| match op {
         KeyOp::OwnedEmoticon(index) => Some((id, index)),
         _ => None,
@@ -7001,12 +7229,7 @@ fn draw_panel(
         KeyOp::EmojiItem(item) => Some((id, item)),
         _ => None,
     }) {
-        state.cancel_preedit();
-        state.key_pop = Some((id, now));
-        // Keep the established scalar protocol for external editors and their
-        // filters. The owner editor acknowledges only an actual full insertion.
-        state.pending_emoji_edit = Some(PendingEmojiEdit { item, offset: 0 });
-        actions.extend(item.0.chars().map(OverlayAction::Char));
+        emit_emoji_choice(state,id,item,now,&mut actions);
         ui.ctx().request_repaint();
         return actions;
     }
@@ -7022,6 +7245,22 @@ fn draw_panel(
             KeyOp::ToggleCaps => state.caps = !state.caps,
             _ => unreachable!(),
         }
+        ui.ctx().request_repaint();
+        return actions;
+    }
+    // Only one actual paste request may leave this retained input pass.
+    // It never shares a release batch with RT, Done, a candidate or another
+    // edit. Cancel and retired owner boundaries above still win.
+    if let Some((id,action))=operations.iter().find_map(|&(id,op)|match op {
+        KeyOp::Action(action) if soft_paste_request(state,action)=>Some((id,action)),
+        _=>None,
+    }) {
+        if ui.ctx().current_pass_index()!=0 || ui.ctx().will_discard() {return actions;}
+        compose(state,action,&mut actions);
+        state.preedit_edit_frame=Some(ui.ctx().cumulative_frame_nr());
+        state.discard_presses();
+        state.cancel_confirm();
+        state.key_pop=Some((id,now));
         ui.ctx().request_repaint();
         return actions;
     }
@@ -7104,7 +7343,7 @@ fn draw_panel(
             }
             // Steam page actions are retired before processing edit operations.
             KeyOp::SteamPage(_) => {}
-            KeyOp::EmojiCategory(_) | KeyOp::EmojiPage(_) | KeyOp::EmojiItem(_) | KeyOp::OwnedEmoticon(_) => {}
+            KeyOp::EmojiCategory(_) | KeyOp::EmojiPage(_) | KeyOp::EmojiItem(_) | KeyOp::EmojiTint(_) | KeyOp::OwnedEmoticon(_) => {}
             KeyOp::ToggleMasterBar => {
                 state.master_bar = !state.master_bar;
                 state.reveal_pending = true;
@@ -8764,6 +9003,46 @@ mod tests {
         assert!(edit_physical(&mut state, &mut text, &ctx, true, false, true));
         assert_eq!(text, "原文已选");
         assert_no_pending_input(&state);
+    }
+
+    #[test]
+    fn w52_soft_paste_preserves_composition_page_and_selection_until_accepted_payload() {
+        let ctx=egui::Context::default();
+        let mut state=OskState::local_draft();
+        let mut text=String::from("original");
+        state.sync_target(Id::unique("w52-paste-synthetic"),&text);
+        let _=apply_overlay_action(&mut state,&mut text,OverlayAction::SelectAll,None,false);
+        preedit(&mut state,"shi");
+        assert!(state.pinyin.next_page());
+        let revision=state.pinyin.revision();
+        let caret=state.caret;
+        let mut actions=Vec::new();
+        compose(&mut state,OverlayAction::Paste,&mut actions);
+        assert_eq!(actions,[OverlayAction::Paste]);
+        let request=apply_overlay_action(&mut state,&mut text,actions[0],None,false);
+        assert!(request.request_paste && !request.changed);
+        assert_eq!(state.pinyin.preedit(),"shi");
+        assert_eq!((state.pinyin.page(),state.pinyin.revision()),(2,revision));
+        assert!(state.selected_all);
+        for literal in ["","\u{2028}","\u{0000}"] {
+            ctx.input_mut(|i|i.events.push(egui::Event::Paste(literal.into())));
+            assert!(!edit_physical(&mut state,&mut text,&ctx,true,false,true));
+            assert_eq!(text,"original");
+            assert_eq!(state.caret,caret);
+            assert!(state.selected_all);
+            assert_eq!(state.pinyin.preedit(),"shi");
+            assert_eq!((state.pinyin.page(),state.pinyin.revision()),(2,revision));
+        }
+        ctx.input_mut(|i|i.events.extend([
+            egui::Event::Paste("literal".into()),
+            egui::Event::Key{key:egui::Key::Enter,physical_key:None,pressed:true,
+                repeat:false,modifiers:egui::Modifiers::NONE},
+        ]));
+        assert!(edit_physical(&mut state,&mut text,&ctx,true,false,true));
+        assert_eq!(text,"literal");
+        assert!(!state.selected_all);
+        assert!(state.pinyin.is_empty());
+        assert!(!ctx.input(|i|i.key_pressed(egui::Key::Enter)));
     }
 
     #[test]
@@ -12995,7 +13274,7 @@ mod tests {
     #[test]
     fn w52_wave_long_press_is_single_atomic_variant_for_controller_and_touch() {
         let plain=EMOJI_FACES.iter().copied().find(|item| item.0=="\u{1f44b}").unwrap();
-        assert_eq!(plain.long_variant(),Some(EMOJI_WAVE));
+        assert_eq!(plain.tint_variants().unwrap()[3],EMOJI_WAVE);
         let tones:Vec<_>=EMOJI_FACES.iter().copied().filter(|item| {
             let mut chars=item.0.chars();
             chars.next()==Some('\u{1f44b}') && chars.next().is_some_and(|ch| ('\u{1f3fb}'..='\u{1f3ff}').contains(&ch))
@@ -13047,20 +13326,72 @@ mod tests {
         state.focus.current=Some(plain.id());
         state.set_confirm_down(true);
         assert!(run(&mut state,1.2,vec![],OskInput{confirm:true,..idle()}).is_empty());
-        assert_eq!(run(&mut state,1.7,vec![],idle()),expected);
+        assert!(run(&mut state,1.7,vec![],idle()).is_empty());
+        assert!(state.emoji_tint_popup.is_some());
         state.set_confirm_down(false);
         assert!(run(&mut state,1.8,vec![],idle()).is_empty());
-        assert!(run(&mut state,1.9,vec![],idle()).is_empty());
+        for at in [1.9,2.0,2.1] {
+            assert!(run(&mut state,at,vec![],OskInput{dir:Some(Dir::Right),..idle()}).is_empty());
+        }
+        assert_eq!(state.emoji_tint_popup.as_ref().unwrap().selected,3);
+        state.set_confirm_down(true);
+        assert_eq!(run(&mut state,2.2,vec![],OskInput{confirm:true,..idle()}),expected);
+        state.set_confirm_down(false);
+        assert!(run(&mut state,2.3,vec![],idle()).is_empty());
+        assert!(state.emoji_tint_popup.is_none());
         let pos=ctx.read_response(plain.id()).unwrap().interact_rect.center();
-        assert!(run(&mut state,2.0,edge(pos,true),idle()).is_empty());
-        assert!(run(&mut state,2.5,vec![],idle()).eq(&expected));
-        assert!(run(&mut state,2.6,edge(pos,false),idle()).is_empty());
-        assert!(run(&mut state,2.7,vec![],idle()).is_empty());
+        assert!(run(&mut state,2.4,edge(pos,true),idle()).is_empty());
+        assert!(run(&mut state,2.9,vec![],idle()).is_empty());
+        assert!(state.emoji_tint_popup.is_some());
+        assert!(run(&mut state,3.0,edge(pos,false),idle()).is_empty());
+        let tint=state.emoji_tint_popup.as_ref().unwrap();
+        let actual_scale=effective_steam_osk_scale(&ctx,screen,1.0,&state);
+        let layout=steam_osk::layout_emoji_tint_popup(tint.anchor_rect,screen,actual_scale).unwrap();
+        let choice=layout.pills[3].center();
+        assert!(run(&mut state,3.1,edge(choice,true),idle()).is_empty());
+        assert_eq!(run(&mut state,3.2,edge(choice,false),idle()),expected);
+        assert!(run(&mut state,3.3,vec![],idle()).is_empty());
         let pos=ctx.read_response(plain.id()).unwrap().interact_rect.center();
-        assert!(run(&mut state,2.8,edge(pos,true),idle()).is_empty());
-        assert!(run(&mut state,3.3,vec![egui::Event::PointerMoved(screen.left_top()),
+        assert!(run(&mut state,3.4,edge(pos,true),idle()).is_empty());
+        assert!(run(&mut state,3.9,vec![egui::Event::PointerMoved(screen.left_top()),
             egui::Event::PointerMoved(pos)],idle()).is_empty());
-        assert!(run(&mut state,3.4,edge(pos,false),OskInput{rt:true,..idle()}).is_empty());
+        assert!(run(&mut state,4.0,edge(pos,false),OskInput{rt:true,..idle()}).is_empty());
+    }
+
+    #[test]
+    fn w52_tint_catalog_is_exact_single_cluster_with_modifier_before_joiner() {
+        for variants in [&TINT_WAVE,&TINT_LIKE,&TINT_DISLIKE,&TINT_CLAP,&TINT_THANKS,&TINT_DEVELOPER] {
+            assert_eq!(variants[0].tint_variants(),Some(variants));
+            let mut base=variants[0].0.chars();
+            let first=base.next().unwrap();
+            let suffix=base.as_str();
+            for (i,item) in variants.iter().enumerate() {
+                let expected=if i==0 {variants[0].0.to_owned()} else {
+                    format!("{first}{}{suffix}",char::from_u32(0x1f3fa+i as u32).unwrap())
+                };
+                assert_eq!(item.0,expected);
+                assert_eq!(item.tint_variants(),Some(variants));
+                assert_eq!(osk_cluster_spans(item.0),[(0,item.0.chars().count())]);
+            }
+            assert_eq!(variants.iter().map(|i|i.id()).collect::<std::collections::HashSet<_>>().len(),6);
+        }
+        for item in [EMOJI_HEART,EMOJI_CN,EMOJI_RAINBOW] {assert!(item.tint_variants().is_none());}
+        let mut state=OskState::default();
+        let mut value=String::new();
+        state.set_emoji_learning(true);
+        state.sync_target(Id::unique("w52-tint-dev-synthetic"),&value);
+        let item=TINT_DEVELOPER[5];
+        for limit in [3,4] {
+            state.pending_emoji_edit=Some(PendingEmojiEdit{item,offset:0});
+            for ch in item.0.chars() {
+                apply_overlay_action(&mut state,&mut value,OverlayAction::Char(ch),Some(limit),false);
+            }
+            if limit==3 {assert!(value.is_empty() && state.steam_emoji_recent.is_empty());}
+        }
+        assert_eq!(value,item.0);
+        assert_eq!(state.steam_emoji_recent,[item]);
+        apply_overlay_action(&mut state,&mut value,OverlayAction::Backspace,None,false);
+        assert!(value.is_empty());
     }
 
     #[test]
