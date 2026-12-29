@@ -55,13 +55,20 @@ impl SystemStatus {
         { self.battery_percent.map(|p| if self.battery_charging { format!("{bolt} {p}%") } else { format!("{p}%") }) }
     }
 
+    /// Availability and an in-flight Wi-Fi write invalidate the published
+    /// association. General control loading can also be an audio-only read.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn wifi_snapshot_unsettled(&self) -> bool {
+        self.controls.unavailable || self.controls.wifi_read_pending()
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn visible_wifi_link(&self) -> telemetry::Wifi {
-        if self.controls.unavailable || self.controls.wifi_read_pending() {
-            telemetry::Wifi::Unknown
-        } else {
-            self.health.wifi
-        }
+        net_diag::default_network_details::published_link(
+            self.health.wifi,
+            self.wifi_snapshot_unsettled(),
+            self.health.wifi_details.rfkill_blocked || self.health.wifi_details.airplane_mode,
+        )
     }
 
     /// Read-only header association evidence, independent of signal strength.

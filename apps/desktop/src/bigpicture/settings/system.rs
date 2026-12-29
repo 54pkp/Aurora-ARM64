@@ -4285,12 +4285,12 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
         } else if bp.is_steam_skin() {
             out.push(Row::Info { label: t!("Wi-Fi").into(), value: bp.sys_status.wifi_detail().into() });
         } else {
-            let health = &bp.sys_status.health;
-            let unsettled = f.app.demo || f.app.exiting || ctrl.wifi_read_pending()
-                || ctrl.loading || ctrl.unavailable || health.wifi_details.rfkill_blocked
-                || health.wifi_details.airplane_mode;
+            let hide_host = f.app.demo || f.app.exiting;
+            let unsettled = hide_host || bp.sys_status.wifi_snapshot_unsettled();
+            let link = if hide_host { default_network_details::Wifi::Unknown }
+                else { bp.sys_status.visible_wifi_link() };
             let (projection, readback) = scoped_default_network(
-                health.wifi, unsettled, ctrl.scoped_wifi_readback(),
+                link, unsettled, ctrl.scoped_wifi_readback(),
             );
             let signal = readback.and_then(|group| group.ap.as_ref()).and_then(|ap| ap.signal);
             out.extend(default_network_readout_rows(projection, signal));
@@ -7227,13 +7227,7 @@ fn scoped_default_network(
     unsettled: bool,
     observed: Option<&net_diag::ScopedWifiReadback>,
 ) -> (default_network_details::RootWifiReadout<'_>, Option<&net_diag::ScopedWifiReadback>) {
-    let observed = observed.filter(|_| !unsettled && link == default_network_details::Wifi::Connected);
-    // Neither a health SSID nor a saved profile is evidence of this particular AP.
-    let mut projection = default_network_details::project_scoped(
-        link, None, unsettled, observed.map(|sample| &sample.network),
-    );
-    projection.ssid = observed.and_then(|sample| sample.ap.as_ref()).map(|ap| ap.ssid.as_str());
-    (projection, observed)
+    default_network_details::project_bound(link, unsettled, observed)
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -7344,16 +7338,16 @@ pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame)
             bp.system.refresh_ethernet_details(ui.ctx());
         }
         let control = &bp.sys_status.controls;
-        let health = &bp.sys_status.health;
-        let unsettled = f.app.demo || f.app.exiting || control.unavailable || control.loading
-            || control.wifi_read_pending() || health.wifi_details.rfkill_blocked
-            || health.wifi_details.airplane_mode;
+        let hide_host = f.app.demo || f.app.exiting;
+        let unsettled = hide_host || bp.sys_status.wifi_snapshot_unsettled();
+        let link = if hide_host { default_network_details::Wifi::Unknown }
+            else { bp.sys_status.visible_wifi_link() };
         let (projection, readback) = scoped_default_network(
-            health.wifi, unsettled, control.scoped_wifi_readback(),
+            link, unsettled, control.scoped_wifi_readback(),
         );
         let connected = projection.link == default_network_details::Wifi::Connected;
         let signal = readback.and_then(|group| group.ap.as_ref()).and_then(|ap| ap.signal);
-        let status = if unsettled && control.wifi_read_pending() {
+        let status = if !hide_host && control.wifi_read_pending() {
             t!("Wi-Fi operation pending").to_owned()
         } else {
             scoped_wifi_status(projection.link, projection.ssid, signal)
@@ -7450,6 +7444,56 @@ mod w41_network_settings_tests {
         assert!(group.is_some() && anonymous.ssid.is_none());
         assert_eq!(anonymous.ipv4, Some("192.0.2.34/24"));
         assert!(!anonymous.detail_value().contains("Profile Alias"));
+    }
+
+    #[test]
+    fn w52_default_network_rejects_an_unadmitted_group_without_hiding_a_current_link() {
+        let mut group = net_diag::ScopedWifiReadback {
+            network: net_diag::WifiNetworkDetails {
+                detail: net_diag::WifiConnectionDetail {
+                    device: "wlan-fixture".into(),
+                    ip4_address: "192.0.2.34/24".into(),
+                    ..Default::default()
+                },
+                proxy: net_diag::HttpProxyState::Automatic,
+            },
+            ap: Some(net_diag::WifiBroadcast { ssid: "Fixture broadcast".into(), signal: Some(75) }),
+            ipv6: net_diag::WifiIpv6Readback {
+                address: Some(("2001:db8::34".parse().unwrap(), 64)),
+                gateway: None,
+            },
+            link_rate_kbps: Some(866_700),
+        };
+        let (ready, admitted) = scoped_default_network(Wifi::Connected, false, Some(&group));
+        assert_eq!(ready.ssid, Some("Fixture broadcast"));
+        assert_eq!(ready.ipv4, Some("192.0.2.34/24"));
+        assert!(admitted.unwrap().ipv6.address.is_some());
+
+        for (link, unsettled, expected) in [
+            (Wifi::Connected, true, Wifi::Unknown),
+            (Wifi::Connecting, false, Wifi::Connecting),
+            (Wifi::Connecting, true, Wifi::Unknown),
+            (Wifi::Disconnected, false, Wifi::Disconnected),
+        ] {
+            let (readout, admitted) = scoped_default_network(link, unsettled, Some(&group));
+            assert_eq!(readout.link, expected);
+            assert!(admitted.is_none());
+        }
+
+        group.ap.as_mut().unwrap().ssid = "--".into();
+        let (exact, admitted) = scoped_default_network(Wifi::Connected, false, Some(&group));
+        assert_eq!(exact.ssid, Some("--"), "confirmed AP bytes, not an nmcli sentinel");
+        assert!(admitted.is_some());
+        group.ap.as_mut().unwrap().ssid = "   ".into();
+        let (anonymous, admitted) = scoped_default_network(Wifi::Connected, false, Some(&group));
+        assert_eq!(anonymous.ssid, None);
+        assert_eq!(anonymous.ipv4, Some("192.0.2.34/24"));
+        assert!(admitted.is_some());
+        group.network.detail.device.clear();
+        let (unverified, admitted) = scoped_default_network(Wifi::Connected, false, Some(&group));
+        assert_eq!(unverified.link, Wifi::Connected);
+        assert_eq!((unverified.ssid, unverified.ipv4), (None, None));
+        assert!(admitted.is_none(), "reject AP, proxy, IPv6 and rate with the invalid group");
     }
 }
 

@@ -1,7 +1,9 @@
 //! Pure projection of the AuroraDefault Internet root's Wi-Fi details.
 //! A NetworkManager profile label does not identify the broadcast SSID.
 
-use super::{HttpProxyState, WifiConnectionDetail, WifiNetworkDetails};
+use super::{HttpProxyState, ScopedWifiReadback, WifiConnectionDetail};
+#[cfg(test)]
+use super::WifiNetworkDetails;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) use crate::bigpicture::system::telemetry::Wifi;
 
@@ -150,16 +152,17 @@ pub(crate) fn project<'a>(
                 &&known(identity.device).is_some()
                 &&identity.device == data.detail.device.as_str()))
         .map(|data| data.detail);
-    project_readback(link, observed_ssid, unsettled, details, None)
+    project_readback(link, observed_ssid.and_then(broadcast_name), unsettled, details, None)
 }
 
-/// Pass only Controls::wifi_network_details(), never the bare AP picker cache.
+/// Compatibility fixture for an anonymous route-only sample.
 /// Its worker already bracketed the route and non-secret mode with the same
 /// NetworkManager service, interface object and active connection. The UI still
 /// suppresses the entire receipt whenever its current link is busy or unknown.
 /// This receipt has no broadcast AP id, SSID or RSSI; the independently
 /// published health label cannot name these scoped route fields.
-pub(crate) fn project_scoped<'a>(
+#[cfg(test)]
+fn project_scoped<'a>(
     link: Wifi,
     observed_ssid: Option<&'a str>,
     unsettled: bool,
@@ -168,21 +171,54 @@ pub(crate) fn project_scoped<'a>(
     // With a route receipt, keep the route usable as an anonymous Wi-Fi
     // observation. Do not compare two copies of the health label to simulate
     // an activation/AP match (also fails for two APs broadcasting one name).
-    let label = if observed.is_some() { None } else { observed_ssid };
+    let label = if observed.is_some() { None } else { observed_ssid.and_then(broadcast_name) };
     project_readback(link, label, unsettled,
         observed.map(|sample| &sample.detail),
         Some(observed.map_or(HttpProxyState::Unknown, |sample| sample.proxy)))
+}
+
+/// Default Network Details accepts a single, already freshness-gated group.
+/// Membership admits IPv6, signal and bitrate alongside the legacy IPv4
+/// projection: a rejected group cannot leak its other fields to the caller.
+pub(crate) fn project_bound(
+    link: Wifi,
+    unsettled: bool,
+    observed: Option<&ScopedWifiReadback>,
+) -> (RootWifiReadout<'_>, Option<&ScopedWifiReadback>) {
+    let observed = observed.filter(|group| {
+        visible_link(link, unsettled) == Wifi::Connected
+            && known(&group.network.detail.device).is_some()
+    });
+    // The AP object supplies broadcast bytes, not nmcli's display sentinel.
+    // Preserve a legitimate "--" SSID while still rejecting invalid names.
+    let ssid = observed.and_then(|group| group.ap.as_ref()).map(|ap| ap.ssid.as_str())
+        .filter(|name| !name.trim().is_empty() && super::validate_wifi_ssid(name).is_ok());
+    let readout = project_readback(
+        link,
+        ssid,
+        unsettled,
+        observed.map(|group| &group.network.detail),
+        Some(observed.map_or(HttpProxyState::Unknown, |group| group.network.proxy)),
+    );
+    (readout, observed)
 }
 
 /// When the producer withdraws its current association evidence, neither a
 /// previously connected link nor an old connecting animation may survive.
 /// Keep explicit non-operating states distinct; a caller can still present
 /// the independently known current user operation as "Wi-Fi operation pending".
-pub(crate) fn visible_link(link: Wifi, unsettled: bool) -> Wifi {
+fn visible_link(link: Wifi, unsettled: bool) -> Wifi {
     match (link, unsettled) {
         (Wifi::Connected | Wifi::Disconnected | Wifi::Connecting, true) => Wifi::Unknown,
         (link, _) => link,
     }
+}
+
+/// The same published Wi-Fi fact feeds the native header and Details.
+/// An in-flight write or unavailable producer invalidates past radio states;
+/// otherwise keep explicit Off/Unavailable evidence if the radio is blocked.
+pub(crate) fn published_link(link: Wifi, withdrawn: bool, radio_inhibited: bool) -> Wifi {
+    if withdrawn { Wifi::Unknown } else { visible_link(link, radio_inhibited) }
 }
 
 fn project_readback<'a>(
@@ -194,7 +230,7 @@ fn project_readback<'a>(
 ) -> RootWifiReadout<'a> {
     let link = visible_link(link, unsettled);
     let active = link == Wifi::Connected;
-    let ssid = active.then(|| observed_ssid.and_then(broadcast_name)).flatten();
+    let ssid = active.then_some(observed_ssid).flatten();
     // A scoped receipt must still identify an actual interface. This is not
     // a new probe; reject a malformed/empty receipt rather than fabricating
     // a route for the active health label.
@@ -383,6 +419,18 @@ mod tests {
             assert_eq!((shown.ssid, shown.ipv4, shown.gateway), (None, None, None));
             assert!(shown.dns.is_empty());
             assert_eq!(shown.proxy_mode, Some(HttpProxyState::Unknown));
+        }
+    }
+
+    #[test]
+    fn w52_published_wifi_badge_respects_radio_evidence_and_withdrawal() {
+        assert_eq!(published_link(Wifi::Connected, false, false), Wifi::Connected);
+        assert_eq!(published_link(Wifi::Connecting, false, false), Wifi::Connecting);
+        assert_eq!(published_link(Wifi::Connecting, false, true), Wifi::Unknown);
+        assert_eq!(published_link(Wifi::Blocked, false, true), Wifi::Blocked);
+        assert_eq!(published_link(Wifi::Unavailable, false, true), Wifi::Unavailable);
+        for prior in [Wifi::Connected, Wifi::Connecting, Wifi::Blocked, Wifi::Unavailable] {
+            assert_eq!(published_link(prior, true, false), Wifi::Unknown);
         }
     }
 
