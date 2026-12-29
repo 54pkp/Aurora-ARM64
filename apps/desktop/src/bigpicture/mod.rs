@@ -2672,9 +2672,10 @@ impl BigPicture {
         use steam_ui::detail::StatusFeedback;
         let Some(d) = self.detail_status.as_mut() else { return false; };
         let app_id = d.scope.app_id;
-        if d.feedback == StatusFeedback::Sending {
+        if d.pending.is_some() || d.feedback == StatusFeedback::Sending {
             // Cancelling a local wait cannot prove an in-flight post was
             // undone. Preserve the original text and mark the outcome unknown.
+            d.editing = false;
             d.mark_unknown();
         } else {
             self.detail_status = None;
@@ -2682,6 +2683,35 @@ impl BigPicture {
         self.status_intent = None;
         self.restore_status_opener(app_id);
         true
+    }
+
+    fn back_status_draft(&mut self, current: Option<steam_ui::detail::StatusScope>, link: client::Link) -> bool {
+        use steam_ui::detail::StatusFeedback;
+        // The offline Game Activity/Home Friends painter does not expose the
+        // private composer. Never let a hidden draft consume the page's Back,
+        // discard its text, or redirect focus to an unavailable editor.
+        let Some(draft) = self.detail_status.as_ref().filter(|d|
+            link == client::Link::Online && current == Some(d.scope)) else { return false; };
+        let app_id = draft.scope.app_id;
+        if draft.pending.is_some() || draft.feedback == StatusFeedback::Sending {
+            // Exactly as the explicit Cancel waiting action, not cancellation
+            // of a post. Unknown must not become editable/retryable.
+            return self.cancel_status_draft();
+        }
+        if !draft.text.is_empty() || draft.feedback == StatusFeedback::Unknown {
+            // Closing a visible editor is not the explicit Discard action.
+            // Leave only its existing source/session-bound memory; no stale
+            // review, gesture, request handle or OSK may be rehydrated.
+            self.park_status_draft();
+            self.restore_status_opener(app_id);
+            return true;
+        }
+        self.cancel_status_draft()
+    }
+
+    fn consume_status_back(&mut self, app: &SteamApp) -> bool {
+        let current = self.detail_status.as_ref().and_then(|d| self.status_scope(app, d.scope.app_id));
+        self.back_status_draft(current, app.state.link)
     }
 
     fn apply_status_intent(&mut self, intent: steam_ui::detail::StatusIntent, app: &mut SteamApp, ctx: &egui::Context) {
@@ -2792,8 +2822,11 @@ impl BigPicture {
         } else if !app.state.online() {
             // Preserve an account-bound draft offline, but retire the input and
             // never resubmit an attempt whose delivery might be unknown.
-            if d.feedback == StatusFeedback::Sending { d.mark_unknown(); }
-            if d.editing { d.hide_keyboard(); self.osk.reset_focus(); }
+            if d.suspend_for_disconnect() {
+                self.status_intent = None;
+                self.osk.reset_focus();
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -8685,11 +8718,12 @@ impl BigPicture {
                         ctx.request_repaint();
                         break;
                     }
-                    Press::B if self.detail_status.is_some() && handoff::focused(&ctx)
-                        && self.cancel_status_draft() => {
+                    Press::B if handoff::focused(&ctx) && self.consume_status_back(app) => {
                         press = false;
                         dir = None;
                         submit = false;
+                        (x, y, lt, rt, lb, rb, start) = (false, false, false, false, false, false, false);
+                        stick_scroll = 0.0;
                         nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
                         ctx.request_repaint();
                         break;
