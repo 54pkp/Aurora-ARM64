@@ -3654,6 +3654,28 @@ mod tests {
     }
 
     #[test]
+    fn w52_workshop_shared_osk_close_keeps_native_focus() {
+        let page = Page::Workshop(41, 11, None);
+        let mut bp = BigPicture::default();
+        bp.workshop.bind(41);
+        bp.workshop.reset_catalog_for_app(11);
+        bp.open(page.clone(), 1.0);
+        bp.workshop.submitted_search = "already submitted".into();
+        bp.workshop.search_text = "not applied".into();
+        bp.workshop.search_osk_open = true;
+        bp.workshop.search_osk_visit = Some((41, 11, bp.page_focus_epoch));
+
+        // A launcher-wide close still delegates to the local native owner.
+        assert!(!bp.osk_open());
+        assert!(bp.close_osk());
+        assert_eq!(bp.page(), page);
+        assert_eq!(bp.focus.current, Some(workshop_search_id(41, 11)));
+        assert_eq!(bp.workshop.search_text, "already submitted");
+        assert_eq!(bp.workshop.search_back_frame, None);
+        assert!(!bp.close_osk());
+    }
+
+    #[test]
     fn w52_workshop_search_clear_reflows_inside_content_and_has_a_real_focus_target() {
         use crate::bigpicture::steam_skin_switch::ActiveSkin;
         let theme = ui::Theme::default();
