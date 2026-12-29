@@ -7058,7 +7058,7 @@ mod power_tests {
             menu.nav_sounds = false;
             menu.set_view(View::RunningGame(42));
             menu.running_origin = RunningCardScope::current(&state, 42);
-            let frame = |menu: &mut Menu, state: &client::State, scope, presses: &[(Press, bool)], focused| {
+            let frame = |menu: &mut Menu, state: &client::State, scope, presses: &[(Press, bool)], focused: bool| {
                 let model = w26_menu_model(state.playing);
                 menu.input_steam_launcher(presses, 2.0);
                 menu.retire_stale_running_card(state, true);

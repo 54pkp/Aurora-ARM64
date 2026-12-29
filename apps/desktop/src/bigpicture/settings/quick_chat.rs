@@ -656,7 +656,7 @@ mod tests {
                     assert!(!nav.confirm, "physical Enter must not click a focused cap");
                     edit_physical_draft(&mut keyboard, &mut text, ui.ctx(), false);
                     let actions = osk::draw_overlay(
-                        &mut keyboard, ui, &Theme::default(), scale, screen, now, "Save", nav,
+                        &mut keyboard, ui, &::ui::Theme::default(), scale, screen, now, "Save", nav,
                     );
                     if now >= 1.36 {
                         let top = osk::overlay_dock_at_top_for_ctx(ui.ctx(), screen, scale, &keyboard);
