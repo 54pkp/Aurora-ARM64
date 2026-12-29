@@ -100,6 +100,30 @@ fn draw_centered_text(p: &Painter, center: Pos2, text: &str, font: FontId, color
     p.galley(rect.min, galley, color);
 }
 
+// Keep the mark inside its assigned badge even when the footer has already
+// compacted the cell. Font hinting (and the minimum design size used for
+// normal cells) can make the actual ink wider than the scaled rectangle.
+fn draw_fitted_badge_text(p: &Painter, rect: Rect, label: &str, mut font: FontId, ink: Color32) {
+    let center = rect.center();
+    let room = rect.shrink2(vec2(rect.width() * 0.04, rect.height() * 0.04));
+    for _ in 0..4 {
+        let galley = p.layout_no_wrap(label.to_owned(), font.clone(), ink);
+        let anchor = Align2::CENTER_CENTER.anchor_size(center, galley.size()).min;
+        let bounds = galley.mesh_bounds.translate(anchor.to_vec2());
+        if room.contains_rect(bounds) {
+            p.galley(anchor, galley, ink);
+            return;
+        }
+        // Check the farthest ink edge from the anchor, not just the advance
+        // width. Fallback fonts need not have symmetric bearings.
+        let dx = (center.x - bounds.left()).max(bounds.right() - center.x);
+        let dy = (center.y - bounds.top()).max(bounds.bottom() - center.y);
+        let fit = (room.width() * 0.5 / dx.max(f32::EPSILON))
+            .min(room.height() * 0.5 / dy.max(f32::EPSILON));
+        font.size *= (fit * 0.98).min(0.85);
+    }
+}
+
 fn layout_footer_label(p: &Painter, label: &str, s: f32, color: Color32) -> Option<Arc<Galley>> {
     if label.is_empty() {
         return None;
@@ -178,6 +202,9 @@ pub(crate) fn measure_glyph(
         SteamGlyph::XboxGuide => height,
         SteamGlyph::XboxStart => height * 1.15,
         SteamGlyph::QuickAccess => height * 1.45,
+        // The Deck Options control occupies 28 CSS px beside a 25 px
+        // face badge in the Home legend; its visible capsule is shallower.
+        SteamGlyph::Menu if family == GlyphFamily::SteamDeck => height * (28.0 / 25.0),
         SteamGlyph::Menu | SteamGlyph::View => height * 1.35,
         SteamGlyph::FaceConfirm
         | SteamGlyph::FaceBack
@@ -319,6 +346,24 @@ fn paint_dpad(p: &Painter, rect: Rect, horizontal: bool, fill: Color32, ink: Col
     }
 }
 
+fn paint_menu_badge(p: &Painter, rect: Rect, compact: bool, fill: Color32, ink: Color32) {
+    let badge = if compact {
+        let h = (rect.height() * 0.52).min(rect.width());
+        Rect::from_center_size(rect.center(), vec2(rect.width(), h))
+    } else {
+        rect
+    };
+    p.rect_filled(badge, corner_radius(badge.height() * 0.5), fill);
+    let bar_w = (badge.width() * 0.52).min(badge.height() * 0.75);
+    let bar_h = badge.height() * 0.095;
+    let gap_y = badge.height() * 0.21;
+    let bar_r = corner_radius(bar_h * 0.5);
+    for dy in [-gap_y, 0.0, gap_y] {
+        let bar = Rect::from_center_size(badge.center() + vec2(0.0, dy), vec2(bar_w, bar_h));
+        p.rect_filled(bar, bar_r, ink);
+    }
+}
+
 /// Steam Deck's settled Home badges. Other controls keep their ordinary
 /// glyphs; flash retains the production style and actions stay in chrome.
 pub(crate) fn paint_home_deck_badge(p: &Painter, rect: Rect, glyph: SteamGlyph, s: f32) -> bool {
@@ -328,19 +373,16 @@ pub(crate) fn paint_home_deck_badge(p: &Painter, rect: Rect, glyph: SteamGlyph, 
     match glyph {
         SteamGlyph::FaceConfirm | SteamGlyph::FaceBack => {
             p.circle_filled(c, size * 0.44, Color32::WHITE);
-            p.text(c, Align2::CENTER_CENTER,
+            let face_scale = s.min(size / SpMetrics::FOOTER_GLYPH_HEIGHT);
+            draw_fitted_badge_text(
+                p,
+                Rect::from_center_size(c, vec2(size, size)),
                 if glyph == SteamGlyph::FaceConfirm { "A" } else { "B" },
-                FontId::new(13.0 * s, egui::FontFamily::Name("bold".into())), ink);
+                FontId::new(13.0 * face_scale, egui::FontFamily::Name("bold".into())),
+                ink,
+            );
         }
-        SteamGlyph::XboxStart => {
-            let pill = Rect::from_center_size(c, vec2(rect.width(), 13.0 * s));
-            p.rect_filled(pill, corner_radius(7.0 * s), Color32::WHITE);
-            for y in [-2.7, 0.0, 2.7] {
-                let row = c + vec2(0.0, y * s);
-                p.line_segment([row - vec2(4.3 * s, 0.0), row + vec2(4.3 * s, 0.0)],
-                    Stroke::new(1.3 * s, ink));
-            }
-        }
+        SteamGlyph::XboxStart => paint_menu_badge(p, rect, true, Color32::WHITE, ink),
         SteamGlyph::XboxGuide => {
             // The old text pill does not fit this 25 CSS-pixel cell.
             let r = size * 0.44;
@@ -712,7 +754,7 @@ pub(crate) fn paint_glyph(
         SteamGlyph::Steam => {
             p.rect_filled(rect, corner_radius(h * 0.5), fill);
             let font = w::font_bold((h * 0.42).max(6.0));
-            draw_centered_text(p, c, steam_pill_label(family), font, ink);
+            draw_fitted_badge_text(p, rect, steam_pill_label(family), font, ink);
         }
         SteamGlyph::XboxGuide => {
             let r = h.min(w) * 0.5;
@@ -729,40 +771,26 @@ pub(crate) fn paint_glyph(
         }
         SteamGlyph::QuickAccess => {
             p.rect_filled(rect, corner_radius(h * 0.5), fill);
-            let dot_r = (h * 0.115).max(1.5);
+            let dot_r = (h * 0.115).max(1.5).min(w * 0.15).min(h * 0.30);
             let dx = (w * 0.25).min(h * 0.36);
             p.circle_filled(pos2(c.x - dx, c.y), dot_r, ink);
             p.circle_filled(c, dot_r, ink);
             p.circle_filled(pos2(c.x + dx, c.y), dot_r, ink);
         }
-        SteamGlyph::XboxStart => {
-            let pill = Rect::from_center_size(c, vec2(w, h * 0.60));
-            p.rect_filled(pill, corner_radius(pill.height() * 0.5), fill);
-            p.add(Shape::convex_polygon(
-                vec![c + vec2(-h * 0.09, -h * 0.18),
-                     c + vec2(h * 0.13, 0.0),
-                     c + vec2(-h * 0.09, h * 0.18)],
-                ink, Stroke::NONE,
-            ));
-        }
-        SteamGlyph::Menu => {
-            p.rect_filled(rect, corner_radius(h * 0.5), fill);
-            let bar_w = (w * 0.52).max(4.0);
-            let bar_h = (h * 0.095).max(1.5);
-            let gap_y = h * 0.21;
-            let bar_r = corner_radius(bar_h * 0.5);
-            for dy in [-gap_y, 0.0, gap_y] {
-                let bar = Rect::from_center_size(pos2(c.x, c.y + dy), vec2(bar_w, bar_h));
-                p.rect_filled(bar, bar_r, ink);
-            }
+        SteamGlyph::XboxStart | SteamGlyph::Menu => {
+            // Xbox Home's Start is the physical Menu button, not Play.
+            // Keep its compact outline and the Deck Options outline across
+            // the press flash and contrast modes.
+            let compact = glyph == SteamGlyph::XboxStart || family == GlyphFamily::SteamDeck;
+            paint_menu_badge(p, rect, compact, fill, ink);
         }
         SteamGlyph::View => {
             p.rect_filled(rect, corner_radius(h * 0.5), fill);
-            let stroke_w = (h * 0.08).clamp(1.2, 2.5);
+            let stroke_w = (h * 0.08).clamp(1.2, 2.5).min(w * 0.10).min(h * 0.12);
             let stroke = Stroke::new(stroke_w, ink);
             let box_w = (h * 0.44).min(w * 0.55);
             let box_h = h * 0.34;
-            let shift_x = h * 0.13;
+            let shift_x = (h * 0.13).min(w * 0.20);
             let shift_y = h * 0.11;
             let box_r = corner_radius((h * 0.06).max(1.0));
             let back = Rect::from_center_size(
@@ -799,8 +827,9 @@ pub(crate) fn paint_glyph(
                     (_, SteamGlyph::FaceY) => "Y",
                     _ => "",
                 };
-                let font = w::font_bold((h * 0.56).max(7.0));
-                draw_centered_text(p, c, letter, font, ink);
+                let font = w::font_bold((r * 1.12).max(7.0));
+                let face = Rect::from_center_size(c, vec2(2.0 * r, 2.0 * r));
+                draw_fitted_badge_text(p, face, letter, font, ink);
             }
         }
         SteamGlyph::Lb | SteamGlyph::Rb => {
@@ -867,7 +896,7 @@ pub(crate) fn paint_glyph(
                 StrokeKind::Inside,
             );
             let font = w::font_bold((h * 0.48).max(6.0));
-            draw_centered_text(p, c, cap, font, ink);
+            draw_fitted_badge_text(p, rect, cap, font, ink);
         }
     }
 }
