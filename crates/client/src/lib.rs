@@ -1580,6 +1580,8 @@ pub enum Command {
     /// Download every subscribed Workshop item of an installed game that
     /// is missing or outdated (also done before each launch, like Steam).
     SyncWorkshop { app_id: AppId },
+    /// Native UI already bound this manual attempt to one scanned copy.
+    SyncWorkshopScoped(workshop::SyncTicket),
     /// Inspect Steam Input controller configurations (local + Workshop + official) for a game.
     InspectInputConfig { key: LayoutRequest, install_dir: PathBuf },
     QueryControllerLayouts { key: LayoutRequest, cursor: Option<CommunityCursor> },
@@ -1999,6 +2001,7 @@ impl std::fmt::Debug for Command {
             Command::CancelRestore => f.write_str("CancelRestore"),
             Command::RequestFreeLicense { app_id } => f.debug_struct("RequestFreeLicense").field("app_id", app_id).finish(),
             Command::SyncWorkshop { app_id } => f.debug_struct("SyncWorkshop").field("app_id", app_id).finish(),
+            Command::SyncWorkshopScoped(ticket) => f.debug_tuple("SyncWorkshopScoped").field(ticket).finish(),
             Command::InspectInputConfig { key, .. } => f.debug_tuple("InspectInputConfig").field(key).finish(),
             Command::QueryControllerLayouts { key, .. } => f.debug_tuple("QueryControllerLayouts").field(key).finish(),
             Command::DownloadControllerLayout { ticket } => f.debug_tuple("DownloadControllerLayout").field(&ticket.key()).finish(),
@@ -2771,6 +2774,8 @@ pub enum Event {
     FreeLicense { app_id: AppId, result: Result<(), String> },
     /// Workshop items were downloaded (or failed) for a game.
     WorkshopSync { app_id: AppId, result: Result<crate::workshop::Report, String> },
+    WorkshopSyncStarted { ticket: workshop::SyncTicket },
+    WorkshopSyncScoped { ticket: workshop::SyncTicket, result: workshop::SyncResult },
     /// Controller bindings / action sets inspected for a game.
     InputConfigInspected { key: LayoutRequest, report: InputConfigReport },
     ControllerLayouts { key: LayoutRequest, result: Result<CommunityPage, String> },
@@ -3590,6 +3595,12 @@ impl Client {
             reply: Arc::new(std::sync::Mutex::new(Some(reply))) };
         tx.send(session::Queued::new(Command::ReorderDownloadsChecked(request), inbox)).ok()?;
         Some(received)
+    }
+
+    /// True means enqueued; the original ticket still needs a terminal receipt.
+    pub fn try_sync_workshop(&self, ticket: workshop::SyncTicket) -> bool {
+        ticket.is_manual() && ticket.copy().is_ok() && matches!(&self.tx, ClientTx::Engine(..))
+            && self.send_with_review(Command::SyncWorkshopScoped(ticket), None)
     }
 
     pub fn send(&self, cmd: Command) {

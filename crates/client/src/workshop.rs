@@ -70,6 +70,355 @@ pub fn library_of(install_dir: &Path) -> Option<PathBuf> {
     (named(common, "common") && named(steamapps, "steamapps")).then(|| steamapps.parent().map(Path::to_path_buf)).flatten()
 }
 
+pub const SYNC_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const SYNC_RECEIPT_WINDOW: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SyncBlock {
+    /// A complete scan positively found no healthy installation.
+    NoInstall,
+    /// More than one candidate; do not choose an arbitrary winner.
+    Ambiguous,
+    /// Missing, incomplete or unavailable scan/volume identity.
+    ScanUnknown,
+    /// A once-valid witness no longer names the original mounted copy.
+    Stale,
+    /// No authoritative terminal receipt; never use this as an install failure.
+    Unconfirmed,
+    Failed,
+}
+
+impl SyncBlock {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NoInstall => "Workshop sync skipped: no installed copy.",
+            Self::Ambiguous => "Workshop sync skipped: more than one installed copy.",
+            Self::ScanUnknown => "Workshop sync unavailable: library scan is incomplete.",
+            Self::Stale => "Workshop sync stopped: the installed copy changed.",
+            Self::Unconfirmed => "Workshop sync result is not confirmed.",
+            Self::Failed => "Workshop sync check failed.",
+        }
+    }
+}
+
+pub type SyncResult = Result<Report, SyncBlock>;
+
+/// Compare source rows before falling back to any path or derived copy.
+fn unique_sync_row<'a>(app: AppId, libraries: &[PathBuf], complete: bool,
+    rows: &'a [model::InstalledGame]) -> Result<&'a model::InstalledGame, SyncBlock>
+{
+    if !complete || app == 0 { return Err(SyncBlock::ScanUnknown); }
+    let mut matches = rows.iter().filter(|row| row.app_id == app);
+    let row = matches.next().ok_or(SyncBlock::NoInstall)?;
+    // Even identical duplicate rows need an unambiguous, positive witness.
+    if matches.next().is_some() { return Err(SyncBlock::Ambiguous); }
+    if !row.library.is_absolute() || !libraries.contains(&row.library)
+        || library_of(&row.install_dir).as_ref() != Some(&row.library) {
+        return Err(SyncBlock::ScanUnknown);
+    }
+    if row.state != model::InstallState::Installed { return Err(SyncBlock::ScanUnknown); }
+    Ok(row)
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct SyncCopy {
+    library: PathBuf,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    install_dir: PathBuf,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    mount: local::odin_storage::LibraryId,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    stamp: [(u64, u64, i64, i64); 2],
+    app: AppId,
+}
+
+impl SyncCopy {
+    /// Cheap presentation test; use the uncollapsed scan, not LocalState.games.
+    /// The input/actor boundary must still witness the mount and directories.
+    pub fn availability(local: &local::LocalState, app: AppId) -> Result<(), SyncBlock> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let row = unique_sync_row(app, &local.libraries,
+                !local.libraries.is_empty() && local.incomplete_scans.is_empty(),
+                &local.installations)?;
+            let mount = local::odin_storage::scanned_library(&row.library)
+                .map_err(|_| SyncBlock::ScanUnknown)?;
+            if !mount.can_restore() { return Err(SyncBlock::ScanUnknown); }
+            Ok(())
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            let _ = (local, app);
+            // This surface does not publish the full copy and mount witness.
+            Err(SyncBlock::ScanUnknown)
+        }
+    }
+
+    /// Explicit refresh and the actor's pre-write scan use the same
+    /// published local inventory. No root auto-discovery or fallback.
+    pub fn scan(root: &Path, app: AppId) -> Result<Self, SyncBlock> {
+        if !root.is_absolute() { return Err(SyncBlock::ScanUnknown); }
+        let local = local::load(Some(root.to_owned())).map_err(|_| SyncBlock::ScanUnknown)?;
+        if local.steam_root != root { return Err(SyncBlock::Stale); }
+        Self::capture(&local, app)
+    }
+
+    pub fn capture(local: &local::LocalState, app: AppId) -> Result<Self, SyncBlock> {
+        Self::availability(local, app)?;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let row = unique_sync_row(app, &local.libraries, local.incomplete_scans.is_empty(),
+                &local.installations)?;
+            let mount = local::odin_storage::scanned_library(&row.library)
+                .map_err(|_| SyncBlock::ScanUnknown)?;
+            if !mount.can_restore() { return Err(SyncBlock::ScanUnknown); }
+            let stamp = copy_stamp(app, &row.library, &row.install_dir, &mount)?;
+            Ok(Self { library: row.library.clone(), install_dir: row.install_dir.clone(),
+                mount, stamp, app })
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        Err(SyncBlock::ScanUnknown)
+    }
+
+    pub(crate) fn library(&self) -> &Path { &self.library }
+
+    pub(crate) fn recheck(&self) -> Result<(), SyncBlock> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            if copy_stamp(self.app, &self.library, &self.install_dir, &self.mount)? != self.stamp {
+                return Err(SyncBlock::Stale);
+            }
+            Ok(())
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        Err(SyncBlock::ScanUnknown)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn copy_stamp(app: AppId, library: &Path, install_dir: &Path, mount: &local::odin_storage::LibraryId)
+    -> Result<[(u64, u64, i64, i64); 2], SyncBlock>
+{
+    use std::os::unix::fs::MetadataExt;
+    mount.check_launch(install_dir).map_err(|_| SyncBlock::Stale)?;
+    let folder = std::fs::symlink_metadata(install_dir).map_err(|_| SyncBlock::Stale)?;
+    let acf = std::fs::symlink_metadata(library.join("steamapps").join(format!("appmanifest_{app}.acf")))
+        .map_err(|_| SyncBlock::Stale)?;
+    if !folder.is_dir() || !acf.is_file() { return Err(SyncBlock::Stale); }
+    // Directory and manifest identity complement the positive mount witness,
+    // including a reinstall at the same visible pathname.
+    mount.check_launch(install_dir).map_err(|_| SyncBlock::Stale)?;
+    let identity = |meta: &std::fs::Metadata| (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec());
+    Ok([identity(&folder), identity(&acf)])
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SyncTrigger {
+    Manual,
+    Subscription(crate::WorkshopMutationTicket),
+    LegacyManual,
+    LegacyItem,
+}
+
+impl SyncTrigger {
+    pub(crate) fn is_native(self) -> bool {
+        matches!(self, Self::Manual | Self::Subscription(_))
+    }
+
+    pub(crate) fn accepts(self, item: Option<u64>) -> bool {
+        match self {
+            Self::Manual | Self::LegacyManual => item.is_none(),
+            Self::Subscription(parent) => parent.subscribe && Some(parent.file_id) == item,
+            Self::LegacyItem => item.is_some_and(|id| id != 0),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SyncTicket {
+    owner: SteamId,
+    epoch: u64,
+    app: AppId,
+    attempt: u64,
+    trigger: SyncTrigger,
+    copy: Result<SyncCopy, SyncBlock>,
+    expires: std::time::Instant,
+    claim: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl std::fmt::Debug for SyncTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkshopSyncTicket").field("app", &self.app)
+            .field("attempt", &self.attempt).finish_non_exhaustive()
+    }
+}
+
+impl SyncTicket {
+    pub fn manual(owner: SteamId, epoch: u64, app: AppId, copy: Result<SyncCopy, SyncBlock>, now: std::time::Instant)
+        -> Option<Self>
+    {
+        Self::issue(owner, epoch, app, SyncTrigger::Manual, copy, now)
+    }
+
+    pub fn subscription(owner: SteamId, epoch: u64, app: AppId, parent: crate::WorkshopMutationTicket,
+        copy: Result<SyncCopy, SyncBlock>, now: std::time::Instant) -> Option<Self>
+    {
+        Self::issue(owner, epoch, app, SyncTrigger::Subscription(parent), copy, now)
+    }
+
+    pub(crate) fn issue(owner: SteamId, epoch: u64, app: AppId, trigger: SyncTrigger,
+        copy: Result<SyncCopy, SyncBlock>, now: std::time::Instant) -> Option<Self>
+    {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        if owner == 0 || epoch == 0 || app == 0 || copy.as_ref().is_ok_and(|c| c.app != app)
+            || matches!(trigger, SyncTrigger::Subscription(p)
+                if p.owner != owner || p.app_id != app || !p.subscribe || p.file_id == 0) {
+            return None;
+        }
+        let attempt = NEXT.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).ok()?;
+        let expires = now.checked_add(SYNC_RECEIPT_WINDOW)?;
+        Some(Self { owner, epoch, app, attempt, trigger, copy, expires, claim: Arc::new(AtomicBool::new(false)) })
+    }
+
+    pub fn app_id(&self) -> AppId { self.app }
+    pub fn trigger(&self) -> SyncTrigger { self.trigger }
+    pub fn is_manual(&self) -> bool { self.trigger == SyncTrigger::Manual }
+    pub fn attempt(&self) -> u64 { self.attempt }
+    pub fn remaining(&self, now: std::time::Instant) -> Duration { self.expires.saturating_duration_since(now) }
+    pub fn expired(&self, now: std::time::Instant) -> bool { now >= self.expires }
+    pub(crate) fn copy(&self) -> Result<&SyncCopy, SyncBlock> { self.copy.as_ref().map_err(|e| *e) }
+    pub(crate) fn claim(&self) -> bool {
+        !self.claim.swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    pub fn matches_session(&self, owner: SteamId, epoch: u64) -> bool {
+        owner != 0 && epoch != 0 && (self.owner, self.epoch) == (owner, epoch)
+    }
+
+    pub fn same_attempt(&self, other: &Self) -> bool {
+        self.matches_session(other.owner, other.epoch) && self.app == other.app
+            && self.attempt == other.attempt && self.trigger == other.trigger && self.copy == other.copy
+    }
+}
+
+pub(crate) struct SyncGate {
+    live: Arc<dyn Fn() -> Result<(), SyncBlock> + Send + Sync>,
+    terminal: std::sync::Mutex<Option<SyncBlock>>,
+    scan: Option<Arc<dyn Fn() -> Result<(), SyncBlock> + Send + Sync>>,
+}
+
+impl SyncGate {
+    pub(crate) fn new(live: Arc<dyn Fn() -> Result<(), SyncBlock> + Send + Sync>) -> Self {
+        Self { live, terminal: std::sync::Mutex::new(None), scan: None }
+    }
+
+    pub(crate) fn with_scan(mut self, scan: Arc<dyn Fn() -> Result<(), SyncBlock> + Send + Sync>) -> Self {
+        self.scan = Some(scan);
+        self
+    }
+
+    async fn after_catalogue(&self) -> Result<(), String> {
+        self.check()?;
+        if let Some(scan) = &self.scan {
+            let scan = scan.clone();
+            let outcome = match tokio::time::timeout(SYNC_PROBE_TIMEOUT,
+                tokio::task::spawn_blocking(move || scan())).await
+            {
+                Ok(Ok(result)) => result,
+                _ => Err(SyncBlock::ScanUnknown),
+            };
+            if let Err(block) = outcome {
+                if let Ok(mut terminal) = self.terminal.lock() { terminal.get_or_insert(block); }
+                return Err(block.message().into());
+            }
+        }
+        self.check()
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let mut first = self.terminal.lock().map_err(|_| SyncBlock::Unconfirmed.message().to_owned())?;
+        match *first {
+            Some(block) => Err(block.message().into()),
+            None => (self.live)().map_err(|block| {
+                *first = Some(block);
+                block.message().into()
+            }),
+        }
+    }
+
+    fn failure(&self) -> Option<SyncBlock> {
+        self.terminal.lock().map_or(Some(SyncBlock::Unconfirmed), |result| *result)
+    }
+}
+
+fn ensure_sync(gate: Option<&SyncGate>) -> Result<(), String> {
+    match gate { Some(gate) => gate.check(), None => Ok(()) }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_workshop_sync_unique_unmerged_copy_and_scan_health() {
+    let root = Path::new(if cfg!(windows) { "X:/" } else { "/" });
+    let (a, b) = (root.join("fixtureA"), root.join("fixtureB"));
+    let row = |library: &Path, folder: &str, state| model::InstalledGame {
+        app_id: 42, name: "synthetic".into(), library: library.into(),
+        install_dir: library.join("steamapps/common").join(folder),
+        state, size_on_disk: 1, last_updated: None, last_update_bytes: None,
+        last_played: None, playtime_minutes: None,
+    };
+    let game = row(&a, "fixture", model::InstallState::Installed);
+    let locations = [a.clone(), b.clone()];
+    let confirmed = std::slice::from_ref(&game);
+    assert_eq!(unique_sync_row(42, &locations, true, confirmed).unwrap().library, a);
+    assert_eq!(unique_sync_row(42, &locations, true, &[]).unwrap_err(), SyncBlock::NoInstall);
+    assert_eq!(unique_sync_row(42, &locations, false, confirmed).unwrap_err(), SyncBlock::ScanUnknown);
+    assert_eq!(unique_sync_row(42, &[], true, confirmed).unwrap_err(), SyncBlock::ScanUnknown);
+    let multi = [game.clone(), row(&b, "fixture", model::InstallState::Installed)];
+    assert_eq!(unique_sync_row(42, &locations, true, &multi).unwrap_err(), SyncBlock::Ambiguous);
+    assert_eq!(unique_sync_row(42, &locations, true, &[game.clone(), game.clone()]).unwrap_err(), SyncBlock::Ambiguous);
+    let partial = row(&a, "fixture", model::InstallState::Downloading);
+    assert_eq!(unique_sync_row(42, &locations, true, &[partial]).unwrap_err(), SyncBlock::ScanUnknown);
+    assert_eq!(unique_sync_row(42, &locations, true, confirmed).unwrap().app_id, 42);
+}
+
+#[cfg(test)]
+#[test]
+fn w52_workshop_sync_ticket_rejects_cross_scope_duplicate_and_retry() {
+    let now = std::time::Instant::now();
+    let denied = Err(SyncBlock::ScanUnknown);
+    let old = SyncTicket::manual(7, 12, 42, denied.clone(), now).unwrap();
+    let retry = SyncTicket::manual(7, 12, 42, denied.clone(), now).unwrap();
+    let other_epoch = SyncTicket::manual(7, 13, 42, denied.clone(), now).unwrap();
+    let parent = crate::WorkshopMutationTicket::new(7, 42, 4, true).unwrap();
+    let auto = SyncTicket::subscription(7, 12, 42, parent, denied.clone(), now).unwrap();
+    assert!(old.same_attempt(&old.clone()) && old.claim() && !old.clone().claim());
+    assert!(!old.same_attempt(&retry) && !old.same_attempt(&other_epoch) && !old.same_attempt(&auto));
+    assert!(!auto.matches_session(8, 12) && !auto.matches_session(7, 13));
+    assert!(auto.trigger().accepts(Some(4)) && !auto.trigger().accepts(Some(5)) && !auto.trigger().accepts(None));
+    assert!(SyncTicket::subscription(7, 12, 43, parent, denied, now).is_none());
+    assert!(old.expired(now + SYNC_RECEIPT_WINDOW));
+}
+
+#[cfg(test)]
+#[test]
+fn w52_workshop_sync_guard_latches_stale_no_write_and_new_retry() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    let current = Arc::new(AtomicBool::new(true));
+    let observe = current.clone();
+    let gate = SyncGate::new(Arc::new(move || observe.load(Relaxed).then_some(()).ok_or(SyncBlock::Stale)));
+    let writes = AtomicUsize::new(0);
+    assert!(ensure_sync(Some(&gate)).is_ok());
+    current.store(false, Relaxed);
+    if ensure_sync(Some(&gate)).is_ok() { writes.fetch_add(1, Relaxed); }
+    current.store(true, Relaxed);
+    if ensure_sync(Some(&gate)).is_ok() { writes.fetch_add(1, Relaxed); }
+    assert_eq!(gate.failure(), Some(SyncBlock::Stale));
+    assert_eq!(writes.load(Relaxed), 0);
+    let retry = SyncGate::new(Arc::new(|| Ok(())));
+    assert!(ensure_sync(Some(&retry)).is_ok());
+}
+
 const SUBSCRIPTION_PAGE_SIZE: usize = 100;
 const SUBSCRIPTION_MAX_PAGES: u32 = 20;
 const SUBSCRIPTION_INCOMPLETE: &str = "Workshop subscription list is incomplete. Try again.";
@@ -760,8 +1109,26 @@ pub async fn sync(
     items: Vec<u64>,
     options: SyncOptions,
 ) -> Result<Report, String> {
-    sync_with_catalogue(
-        conn, me, app, library, cell_id, items, options, subscribed(conn, me, app),
+    sync_path(conn, me, app, library, cell_id, items, options, None).await
+}
+
+pub(crate) async fn sync_guarded(
+    conn: &Connection, me: SteamId, app: AppId, library: &Path, cell_id: u32, items: Vec<u64>,
+    options: SyncOptions, gate: &SyncGate,
+) -> SyncResult {
+    let result = sync_path(conn, me, app, library, cell_id, items, options, Some(gate)).await;
+    if let Some(reason) = gate.failure() { return Err(reason); }
+    result.map_err(|_| SyncBlock::Failed)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_path(
+    conn: &Connection, me: SteamId, app: AppId, library: &Path, cell_id: u32, items: Vec<u64>,
+    options: SyncOptions, gate: Option<&SyncGate>,
+) -> Result<Report, String> {
+    ensure_sync(gate)?;
+    sync_with_catalogue_guarded(
+        conn, me, app, library, cell_id, items, options, subscribed(conn, me, app), gate,
         |batch| async move {
             let req = CPublishedFileGetDetailsRequest {
                 publishedfileids: batch,
@@ -1014,8 +1381,23 @@ impl depot::cdn::ServerPoolRefresher for WorkshopServerRefresher {
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn sync_with_catalogue<F, Fut>(
+    conn: &Connection, me: SteamId, app: AppId, library: &Path, cell_id: u32, items: Vec<u64>,
+    options: SyncOptions, subscriptions: impl std::future::Future<Output = Result<Vec<u64>, String>>,
+    details: F,
+) -> Result<Report, String>
+where
+    F: FnMut(Vec<u64>) -> Fut,
+    Fut: std::future::Future<Output = Result<CPublishedFileGetDetailsResponse, String>>,
+{
+    sync_with_catalogue_guarded(conn, me, app, library, cell_id, items, options,
+        subscriptions, None, details).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_with_catalogue_guarded<F, Fut>(
     conn: &Connection,
     me: SteamId,
     app: AppId,
@@ -1024,21 +1406,24 @@ async fn sync_with_catalogue<F, Fut>(
     items: Vec<u64>,
     options: SyncOptions,
     subscriptions: impl std::future::Future<Output = Result<Vec<u64>, String>>,
+    gate: Option<&SyncGate>,
     details: F,
 ) -> Result<Report, String>
 where
     F: FnMut(Vec<u64>) -> Fut,
     Fut: std::future::Future<Output = Result<CPublishedFileGetDetailsResponse, String>>,
 {
+    ensure_sync(gate)?;
     let conn = conn.clone();
     let cdn_state = Arc::new(tokio::sync::Mutex::new(CdnState::Pending));
     let owned_record = workshop_record_path(library, app);
-    sync_with_ops(me, app, library, items, subscriptions, details, move |d, dir| {
+    sync_with_ops_guarded(me, app, library, items, subscriptions, details, move |d, dir| {
         let conn = conn.clone();
         let options = options.clone();
         let cdn_state = cdn_state.clone();
         let owned_record = owned_record.clone();
         async move {
+            ensure_sync(gate)?;
             let manifest = d.hcontent_file();
             if manifest != 0 {
                 let cdn = {
@@ -1127,6 +1512,7 @@ where
                     &dir,
                     options.concurrency,
                     options.limit_kbps,
+                    gate,
                 )
                 .await
             } else if !d.file_url().is_empty() {
@@ -1142,7 +1528,7 @@ where
                 } else {
                     let expected_size = (d.file_size() > 0).then_some(d.file_size());
                     let ctx = LegacyDiagContext { app_id: app, publishedfileid: d.publishedfileid() };
-                    legacy_item_with_context(ctx, d.file_url(), d.filename(), &[], expected_size, &dir).await
+                    legacy_item_with_context(ctx, d.file_url(), d.filename(), &[], expected_size, &dir, gate).await
                 }
             } else {
                 tracing::warn!(
@@ -1153,19 +1539,16 @@ where
                 Err("Steam has no files for this item".into())
             }
         }
-    })
+    }, gate)
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn sync_with_ops<F, Fut, I, IFut>(
-    me: SteamId,
-    app: AppId,
-    library: &Path,
-    items: Vec<u64>,
+    me: SteamId, app: AppId, library: &Path, items: Vec<u64>,
     subscriptions: impl std::future::Future<Output = Result<Vec<u64>, String>>,
-    mut details: F,
-    mut install_item: I,
+    details: F, install_item: I,
 ) -> Result<Report, String>
 where
     F: FnMut(Vec<u64>) -> Fut,
@@ -1173,8 +1556,30 @@ where
     I: FnMut(PublishedFileDetails, PathBuf) -> IFut,
     IFut: std::future::Future<Output = Result<u64, String>>,
 {
+    sync_with_ops_guarded(me, app, library, items, subscriptions, details, install_item, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_with_ops_guarded<F, Fut, I, IFut>(
+    me: SteamId,
+    app: AppId,
+    library: &Path,
+    items: Vec<u64>,
+    subscriptions: impl std::future::Future<Output = Result<Vec<u64>, String>>,
+    mut details: F,
+    mut install_item: I,
+    gate: Option<&SyncGate>,
+) -> Result<Report, String>
+where
+    F: FnMut(Vec<u64>) -> Fut,
+    Fut: std::future::Future<Output = Result<CPublishedFileGetDetailsResponse, String>>,
+    I: FnMut(PublishedFileDetails, PathBuf) -> IFut,
+    IFut: std::future::Future<Output = Result<u64, String>>,
+{
+    ensure_sync(gate)?;
     let explicit_items = !items.is_empty();
     let ids = if explicit_items { items } else { subscriptions.await? };
+    ensure_sync(gate)?;
     let mut report = Report::default();
     let seed_ids: Vec<u64> = ids.into_iter().filter(|&id| id != 0).collect();
     if seed_ids.is_empty() {
@@ -1236,6 +1641,9 @@ where
         },
     )
     .await?;
+    // A second copy can appear while subscribed/detail pages are in flight.
+    // Recheck the complete candidate set before any new staged writes.
+    if let Some(gate) = gate { gate.after_catalogue().await?; }
 
     let mut up_to_date_count = 0usize;
     let mut pending: std::collections::BTreeSet<u64> = resolved.iter().map(|(id, _)| *id).collect();
@@ -1319,7 +1727,9 @@ where
             remote_size = d.file_size(),
             "workshop item requires update or install"
         );
+        ensure_sync(gate)?;
         let result = install_item(d.clone(), dir).await;
+        ensure_sync(gate)?;
         match result {
             Ok(size) => {
                 tracing::info!(
@@ -1397,6 +1807,7 @@ where
         failed = report.failed.len(),
         "workshop sync finished"
     );
+    ensure_sync(gate)?;
     Ok(report)
 }
 
@@ -1474,8 +1885,18 @@ async fn fetch_depot_manifest_verified(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn install_depot_manifest_atomic(
+    cdn: Arc<depot::Cdn>, app: AppId, publishedfileid: u64, gid: u64, prev_gid: Option<u64>,
+    ws_root: Option<&Path>, manifest: depot::Manifest, key: Vec<u8>, dir: &Path, concurrency: u32, limit_kbps: u64,
+) -> Result<u64, String> {
+    install_depot_manifest_guarded(cdn, app, publishedfileid, gid, prev_gid, ws_root, manifest,
+        key, dir, concurrency, limit_kbps, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn install_depot_manifest_guarded(
     cdn: Arc<depot::Cdn>,
     app: AppId,
     publishedfileid: u64,
@@ -1487,6 +1908,7 @@ async fn install_depot_manifest_atomic(
     dir: &Path,
     concurrency: u32,
     limit_kbps: u64,
+    gate: Option<&SyncGate>,
 ) -> Result<u64, String> {
     if !matches_workshop_manifest(&manifest, app, gid) {
         tracing::warn!(
@@ -1543,12 +1965,14 @@ async fn install_depot_manifest_atomic(
         uses_proxy = cdn.uses_proxy(),
         "workshop: starting depot manifest install"
     );
+    ensure_sync(gate)?;
     depot::install::ensure_real_dir(dir).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
 
     let mut attempt = 0usize;
     loop {
         attempt += 1;
+        ensure_sync(gate)?;
         let job = depot::DepotJob {
             depot: app,
             manifest: manifest.clone(),
@@ -1583,6 +2007,7 @@ async fn install_depot_manifest_atomic(
         }
     }
 
+    ensure_sync(gate)?;
     if let Some(cur_manifest_path) = ws_root.and_then(|ws| workshop_manifest_cache_path(ws, app, publishedfileid, gid)) {
         if let Err(err) = manifest.write_atomic(&cur_manifest_path) {
             tracing::warn!(
@@ -1602,6 +2027,7 @@ async fn install_depot_manifest_atomic(
         }
     }
 
+    ensure_sync(gate)?;
     let (removed, failed, truncated) = cleanup_orphan_sirparts(dir);
     if removed > 0 || failed > 0 || truncated {
         tracing::debug!(
@@ -1645,7 +2071,9 @@ async fn depot_item_with_id_and_cache(
     dir: &Path,
     concurrency: u32,
     limit_kbps: u64,
+    gate: Option<&SyncGate>,
 ) -> Result<u64, String> {
+    ensure_sync(gate)?;
     let key = crate::download::depot_key(conn, app, app).await.map_err(|e| {
         if let crate::download::DepotKeyError::Transport(ref err) = e {
             let diag = err.diagnostic();
@@ -1675,7 +2103,7 @@ async fn depot_item_with_id_and_cache(
     let manifest = fetch_depot_manifest_verified(&cdn, app, publishedfileid, gid, code)
         .await
         .map_err(|e| e.to_string())?;
-    install_depot_manifest_atomic(
+    install_depot_manifest_guarded(
         cdn,
         app,
         publishedfileid,
@@ -1687,6 +2115,7 @@ async fn depot_item_with_id_and_cache(
         dir,
         concurrency,
         limit_kbps,
+        gate,
     )
     .await
 }
@@ -2419,7 +2848,7 @@ async fn legacy_item_with_size(
     expected_size: Option<u64>,
     dir: &Path,
 ) -> Result<u64, String> {
-    legacy_item_with_context(LegacyDiagContext::default(), url, filename, file_sha, expected_size, dir).await
+    legacy_item_with_context(LegacyDiagContext::default(), url, filename, file_sha, expected_size, dir, None).await
 }
 
 async fn legacy_item_with_context(
@@ -2429,7 +2858,9 @@ async fn legacy_item_with_context(
     file_sha: &[u8],
     expected_size: Option<u64>,
     dir: &Path,
+    gate: Option<&SyncGate>,
 ) -> Result<u64, String> {
+    ensure_sync(gate)?;
     let parsed_url = validate_https_url(url)?;
     let has_sha = parse_expected_sha1(file_sha)?.is_some();
     let name = safe_legacy_filename(filename);
@@ -2513,6 +2944,7 @@ async fn legacy_item_with_context(
         }
     })
     .await?;
+    ensure_sync(gate)?;
     publish_legacy_item_bytes(dir, &name, &bytes, file_sha)
 }
 

@@ -1030,6 +1030,7 @@ mod prefix_cleanup_receipt_tests {
 pub(super) mod beta_access;
 pub(super) use cloud_policy::Inbox as CloudInbox;
 mod login_events;
+mod workshop_sync;
 pub(super) mod notifications;
 mod discovery_preferences;
 mod store_preferences;
@@ -1845,7 +1846,8 @@ fn workshop_mutation_sink(ticket: crate::WorkshopMutationTicket, output: &Sink) 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn workshop_change(command: &Command) -> bool {
     matches!(command, Command::WorkshopVote(_) | Command::WorkshopFavorite(_) | Command::WorkshopMutation(_) | Command::WorkshopSubscribe { .. } | Command::UnsubscribeWorkshop { .. }
-        | Command::UnsubscribeWorkshopAndDeleteLocal { .. } | Command::SyncWorkshop { .. })
+        | Command::UnsubscribeWorkshopAndDeleteLocal { .. } | Command::SyncWorkshop { .. }
+        | Command::SyncWorkshopScoped(_))
 }
 
 #[cfg(test)]
@@ -9884,6 +9886,14 @@ async fn online(
                         request.reject();
                     }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Some(Command::SyncWorkshopScoped(ticket))
+                    if issued <= st.workshop_since || st.link != Link::Online || st.me == 0 => {
+                        if ticket.claim() {
+                            (st.workshop_events.chat)(Event::WorkshopSyncScoped { ticket,
+                                result: Err(crate::workshop::SyncBlock::Unconfirmed) });
+                        }
+                    }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Some(ref cmd) if workshop_change(cmd)
                     && (issued <= st.workshop_since || st.link != Link::Online || st.me == 0) => continue,
                 // Untagged text links, attachments and invitations also belong
@@ -10379,7 +10389,22 @@ async fn online(
                         }
                     }
                 }
-                Some(Command::SyncWorkshop { app_id }) => st.sync_workshop(app_id, Vec::new(), &st.workshop_events.events),
+                Some(Command::SyncWorkshop { app_id }) => {
+                    let worker = st.workshop_sync_worker();
+                    let output = st.workshop_events.chat.clone();
+                    tokio::spawn(worker.legacy_manual(app_id, output));
+                }
+                Some(Command::SyncWorkshopScoped(ticket)) => {
+                    let output = st.workshop_events.chat.clone();
+                    // A second clone must not finish the first worker's ticket.
+                    if !ticket.claim() { continue; }
+                    if st.link != Link::Online || !ticket.is_manual() {
+                        output(Event::WorkshopSyncScoped { ticket,
+                            result: Err(crate::workshop::SyncBlock::Unconfirmed) });
+                    } else {
+                        tokio::spawn(st.workshop_sync_worker().run(ticket, None, output));
+                    }
+                }
                 Some(Command::InspectInputConfig { key, install_dir }) => {
                     if st.link != Link::Online || key.account != model::account_id(st.me)
                         || st.me == 0 || st.launch_epoch == 0 || key.request_id == 0 {
@@ -12016,7 +12041,7 @@ async fn online(
                     // used by chat), not a fresh lease on the current account.
                     let output = workshop_mutation_sink(ticket, &st.workshop_events.chat);
                     if ticket.subscribe {
-                        st.workshop_subscribe(ticket.app_id, ticket.file_id, &output);
+                        st.workshop_subscribe(ticket.app_id, ticket.file_id, Some(ticket), &output);
                     } else {
                         st.unsubscribe(ticket.app_id, ticket.file_id, crate::workshop::LocalDeleteConfirmation::KeepLocalFiles, &output);
                     }
@@ -12037,7 +12062,7 @@ async fn online(
                 Some(Command::QueryNativeWorkshop { request_id, language, app_id, query_type, page, search, days, tags }) => {
                     st.workshop_query(WorkshopQueryCaller::Native, request_id, language, app_id, query_type, page, search, days, tags, sink)
                 }
-                Some(Command::WorkshopSubscribe { app_id, file_id }) => st.workshop_subscribe(app_id, file_id, &st.workshop_events.events),
+                Some(Command::WorkshopSubscribe { app_id, file_id }) => st.workshop_subscribe(app_id, file_id, None, &st.workshop_events.events),
                 Some(Command::LoadWorkshopTags { app_id, language, request_id }) => {
                     let sink = sink.clone();
                     tokio::spawn(async move {
@@ -14838,17 +14863,22 @@ impl Online {
         }
     }
 
-    fn workshop_subscribe(&self, app_id: AppId, file_id: u64, sink: &Sink) {
-        let source = std::sync::Arc::downgrade(&self.workshop_events);
-        let (conn, sink, me, cell, root, opts) = (
-            self.conn.clone(),
-            sink.clone(),
-            self.me,
-            self.download_cell.unwrap_or(self.cell_id),
-            self.steam_root.clone(),
-            self.workshop_options(),
-        );
+    fn workshop_sync_worker(&self) -> workshop_sync::Worker {
+        workshop_sync::Worker {
+            connection: self.conn.clone(), owner: self.me, epoch: self.launch_epoch,
+            cell: self.download_cell.unwrap_or(self.cell_id), steam_root: self.steam_root.clone(),
+            options: self.workshop_options(), source: std::sync::Arc::downgrade(&self.workshop_events),
+        }
+    }
+
+    fn workshop_subscribe(&self, app_id: AppId, file_id: u64,
+        parent: Option<crate::WorkshopMutationTicket>, sink: &Sink)
+    {
+        let worker = self.workshop_sync_worker();
+        let (conn, sink) = (self.conn.clone(), sink.clone());
         tokio::spawn(async move {
+            let auto = worker.automatic_ticket(app_id, parent).await;
+            if worker.source.strong_count() == 0 { return; }
             let r: Result<CPublishedFileSubscribeResponse, _> = conn
                 .call(
                     "PublishedFile.Subscribe#1",
@@ -14857,24 +14887,10 @@ impl Online {
                 .await;
             let ok = r.is_ok();
             sink(Event::WorkshopSubscribed { file_id, result: r.map(|_| ()).map_err(|e| e.to_string()) });
-            // Like Steam: an installed game gets the item right away.
-            if ok && source.strong_count() != 0 {
-                sync_installed(conn, me, cell, root, app_id, vec![file_id], opts, sink).await;
+            if ok && worker.source.strong_count() != 0 {
+                if let Some(ticket) = auto { worker.run(ticket, Some(file_id), sink).await; }
             }
         });
-    }
-
-    /// Download `items` (or every subscribed item) for an installed game.
-    fn sync_workshop(&self, app_id: AppId, items: Vec<u64>, sink: &Sink) {
-        let (conn, sink, me, cell, root, opts) = (
-            self.conn.clone(),
-            sink.clone(),
-            self.me,
-            self.download_cell.unwrap_or(self.cell_id),
-            self.steam_root.clone(),
-            self.workshop_options(),
-        );
-        tokio::spawn(sync_installed(conn, me, cell, root, app_id, items, opts, sink));
     }
 
     fn load_discovery_queue(&self, country: String, rebuild: bool, sink: &Sink) {
@@ -18481,23 +18497,6 @@ fn filter_subscribed_workshop_entries(
         .collect();
     let count = filtered.len() as u64;
     (filtered, count)
-}
-
-/// Workshop downloads for a game, if it's installed (found in the Steam libraries).
-async fn sync_installed(
-    conn: Connection,
-    me: SteamId,
-    cell: u32,
-    root: Option<std::path::PathBuf>,
-    app_id: AppId,
-    items: Vec<u64>,
-    options: crate::workshop::SyncOptions,
-    sink: Sink,
-) {
-    let library = tokio::task::spawn_blocking(move || local::load(root).ok().and_then(|l| l.games.into_iter().find(|g| g.app_id == app_id)).map(|g| g.library)).await.ok().flatten();
-    let Some(library) = library else { return };
-    let result = crate::workshop::sync(&conn, me, app_id, &library, cell, items, options).await;
-    sink(Event::WorkshopSync { app_id, result });
 }
 
 /// "+connect_lobby <id>" in a connect string or command line → the lobby.

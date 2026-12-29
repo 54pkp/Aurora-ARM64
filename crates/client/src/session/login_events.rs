@@ -220,6 +220,7 @@ pub(super) fn same_login(owner: u64, reconnected: u64) -> bool {
 
 fn account_event(event: &Event) -> bool {
     use Event::*;
+    if matches!(event, WorkshopSyncStarted { .. } | WorkshopSyncScoped { .. }) { return true; }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if matches!(event, SteamExitRequested { .. } | HeldDownloads { .. } | WorkshopSync { .. }
         | WorkshopSubscribed { .. } | WorkshopUnsubscribed { .. }) {
