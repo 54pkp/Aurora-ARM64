@@ -558,12 +558,21 @@ struct AllProjection<'a> {
     // Number of distinct current *visible* Store app rows, including proven
     // overlaps with local games/tools. No unreturned page is guessed.
     store_visible: usize,
+    friend_offset: usize,
 }
 
 impl<'a> AllProjection<'a> {
+    #[cfg(test)]
     fn collect(
         library: Option<&'a LibraryPartition>, shortcuts: &'a [ShortcutRow],
         friends: &'a [FriendSearchHit], store: &'a [store::Item],
+    ) -> Self {
+        Self::collect_without_friends(library, shortcuts, store).with_friends(friends)
+    }
+
+    fn collect_without_friends(
+        library: Option<&'a LibraryPartition>, shortcuts: &'a [ShortcutRow],
+        store: &'a [store::Item],
     ) -> Self {
         let mut cards = Vec::new();
         let mut seen_apps = HashSet::with_capacity(library.map_or(0, |p| p.hits.len()));
@@ -575,9 +584,7 @@ impl<'a> AllProjection<'a> {
         // Shortcut keys and SteamIDs are different identity domains, even
         // when their numbers or display names equal a Steam AppID.
         cards.extend(shortcuts.iter().map(UnifiedCard::Shortcut));
-        let mut seen_friends = HashSet::new();
-        cards.extend(friends.iter().filter(|fr| seen_friends.insert(fr.steam_id))
-            .map(UnifiedCard::Friend));
+        let friend_offset = cards.len();
         let mut store_seen = HashSet::new();
         for item in store {
             if item.app_id == 0 || !store_seen.insert(item.app_id) {
@@ -596,16 +603,36 @@ impl<'a> AllProjection<'a> {
                 cards.push(UnifiedCard::Library { id, title, source: Source::Library });
             }
         }
-        Self { cards, store_visible: store_seen.len() }
+        Self { cards, store_visible: store_seen.len(), friend_offset }
+    }
+
+    // All's count can be evaluated without allocating any friend's display
+    // DTO. Only the actual All body inserts current ordered friend cards,
+    // preserving their original position between shortcuts and Store rows.
+    fn with_friends<'b>(self, friends: &'b [FriendSearchHit]) -> AllProjection<'b>
+    where 'a: 'b {
+        let mut view: AllProjection<'b> = self;
+        let offset = view.friend_offset;
+        let mut seen = HashSet::new();
+        drop(view.cards.splice(offset..offset, friends.iter()
+            .filter(|fr| seen.insert(fr.steam_id)).map(UnifiedCard::Friend)));
+        view
     }
 
     /// The displayed count is the known visible union plus the part of the
     /// authoritative Store total not represented by current visible rows.
     /// A known duplicate is counted once; unseen overlap is never subtracted.
     /// Partial positive evidence remains useful; only all-complete zero is zero.
+    #[cfg(test)]
     fn display_count(&self, store_total: Option<usize>, complete_sources: bool) -> Option<usize> {
+        self.display_count_with_friends(store_total, complete_sources, 0)
+    }
+
+    fn display_count_with_friends(&self, store_total: Option<usize>, complete_sources: bool,
+        additional_friends: usize) -> Option<usize>
+    {
         let extra = store_total.map_or(0, |total| total.saturating_sub(self.store_visible));
-        let total = self.cards.len().saturating_add(extra);
+        let total = self.cards.len().saturating_add(additional_friends).saturating_add(extra);
         (total > 0 || (complete_sources && store_total == Some(0))).then_some(total)
     }
 
@@ -1409,13 +1436,17 @@ fn cached_idle_rows(owner: &Owner, ui: &Ui, f: &Frame, visibility: LibraryVisibi
     Some(rows)
 }
 
-fn count_idle_friends(state: &client::State) -> Option<usize> {
+fn friends_source_ready(state: &client::State) -> bool {
     // The default empty map is indistinguishable from a not-yet-loaded list.
-    (state.steam_id != 0
+    state.steam_id != 0
         && state.phase == client::state::Phase::LoggedIn
         && state.online()
-        && !state.friends.is_empty())
-        .then(|| state.friend_count())
+        && !state.friends.is_empty()
+}
+
+#[cfg(test)]
+fn count_idle_friends(state: &client::State) -> Option<usize> {
+    friends_source_ready(state).then(|| state.friend_count())
 }
 
 fn idle_library_counts(owner: &Owner, ui: &Ui, f: &mut Frame) -> Option<IdleLibraryCounts> {
@@ -1446,7 +1477,8 @@ fn merge_library_count(steam: Option<usize>, shortcuts: Option<usize>) -> Option
     }
 }
 
-fn read_idle_counts(owner: &Owner, ui: &Ui, f: &mut Frame, shortcuts: Option<usize>) -> SearchCounts {
+fn read_idle_counts(owner: &Owner, ui: &Ui, f: &mut Frame, shortcuts: Option<usize>,
+    friends: Option<usize>) -> SearchCounts {
     if owner.demo || owner.account == 0 || owner.account != f.app.state.steam_id {
         return SearchCounts::idle(None, None, None);
     }
@@ -1454,7 +1486,7 @@ fn read_idle_counts(owner: &Owner, ui: &Ui, f: &mut Frame, shortcuts: Option<usi
     // Never request a blank query or reuse matches/recommendations from another view.
     SearchCounts::idle(
         merge_library_count(library.map(|counts| counts.games), shortcuts),
-        count_idle_friends(&f.app.state),
+        friends,
         library.map(|counts| counts.tools),
     )
 }
@@ -1549,62 +1581,143 @@ fn ordered_motion_witness<T: std::hash::Hash>(rows: impl ExactSizeIterator<Item 
     stamp.finish()
 }
 
-fn search_friends(state: &client::State, raw_query: &str) -> Vec<FriendSearchHit> {
-    let mut hits = search_friend_rows(state, raw_query, false);
-    // The provider's equal-name order can come from a hash map. Resolve
-    // same-name peers by the complete SteamID before the typed ranker.
-    hits.sort_by(|a, b| crate::bigpicture::search_rank::cmp_normalized(&a.name, &b.name)
-        .then_with(|| a.name.cmp(&b.name)).then_with(|| a.steam_id.cmp(&b.steam_id)));
-    let order = {
-        let rows: Vec<_> = hits.iter().map(|fr| (fr.name.as_str(),
-            fr.rank_aliases.iter().map(String::as_str).collect(), false)).collect();
-        crate::bigpicture::search_rank::ranked_admitted_indices(raw_query, &rows)
-    };
-    reorder_admitted(&mut hits, order);
-    hits
+/// Current-pass identities and the same ordered rank witness used by the
+/// animation. No Persona, display/status/URL strings, or source authority
+/// is retained across frames.
+struct FriendSelection {
+    ids: Vec<SteamId>,
+    distinct: usize,
+    motion: u64,
 }
 
-fn search_friend_rows(state: &client::State, raw_query: &str, allow_idle: bool) -> Vec<FriendSearchHit> {
+impl FriendSelection {
+    fn empty() -> Self {
+        Self { ids: Vec::new(), distinct: 0,
+            motion: ordered_motion_witness(std::iter::empty::<SteamId>()) }
+    }
+
+    fn paint_for<T>(&self, tab: SearchTab, build: impl FnMut(SteamId) -> T) -> Vec<T> {
+        if matches!(tab, SearchTab::All | SearchTab::Friends) {
+            self.ids.iter().copied().map(build).collect()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+fn friend_body_tab(current: SearchTab, next: SearchTab, outgoing: bool) -> SearchTab {
+    if outgoing { current } else { next }
+}
+
+fn current_friend_selection(state: &client::State, owner: &Owner, raw_query: &str,
+    allow_idle: bool) -> Option<FriendSelection>
+{
+    (!owner.demo && owner.account == state.steam_id && friends_source_ready(state))
+        .then(|| search_friend_selection(state, raw_query, allow_idle))
+}
+
+fn friend_aliases(persona: Option<&model::Persona>) -> [Option<&str>; 3] {
+    persona.map_or([None; 3], |fr| [
+        Some(fr.name.as_str()), fr.nickname.as_deref(), fr.game_name.as_deref(),
+    ].map(|name| name.filter(|name| !name.is_empty())))
+}
+
+fn borrowed_friend_name(id: SteamId, persona: Option<&model::Persona>) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    if let Some(fr) = persona {
+        // Exactly Persona::display_name's fallback order, without copying
+        // either known name. Unknown/nameless identities keep the numeric fallback.
+        if let Some(name) = fr.nickname.as_deref().filter(|n| !n.is_empty()) {
+            return Cow::Borrowed(name);
+        }
+        if !fr.name.is_empty() {
+            return Cow::Borrowed(&fr.name);
+        }
+        return Cow::Owned(fr.steam_id.to_string());
+    }
+    Cow::Owned(id.to_string())
+}
+
+fn search_friend_selection(state: &client::State, raw_query: &str, allow_idle: bool) -> FriendSelection {
+    struct Match<'a> {
+        lookup_id: SteamId,
+        steam_id: SteamId,
+        name: std::borrow::Cow<'a, str>,
+        aliases: [Option<&'a str>; 3],
+    }
     let q = library_search::Query::new(raw_query);
     if q.is_empty() && !allow_idle {
-        return Vec::new();
+        return FriendSelection::empty();
     }
-    state
-        .friend_list()
-        .into_iter()
-        .filter(|fr| {
-            let display = fr.display_name();
-            let game = fr.game_name.as_deref().unwrap_or("");
-            (allow_idle && q.is_empty()) || q.matches(&display)
-                || q.matches(&fr.name)
-                || fr.nickname.as_deref().is_some_and(|n| q.matches(n))
-                || (!game.is_empty() && q.matches(game))
-        })
-        .map(|fr| {
-            let accent = if fr.in_game() {
-                ssv::STEAM_FRIEND_IN_GAME
-            } else if matches!(
-                fr.state,
-                model::PersonaState::Offline | model::PersonaState::Invisible
-            ) {
-                ssv::STEAM_FRIEND_OFFLINE
-            } else {
-                ssv::STEAM_FRIEND_ONLINE
-            };
-            FriendSearchHit {
-                steam_id: fr.steam_id,
-                name: fr.display_name(),
-                status: crate::shell::status_text(state, &fr),
-                avatar_url: model::art::avatar_full(fr.avatar_hash.as_deref()),
-                accent,
-                rank_aliases: if q.is_empty() { Vec::new() } else {
-                    std::iter::once(fr.name.as_str())
-                        .chain(fr.nickname.as_deref()).chain(fr.game_name.as_deref())
-                        .filter(|name| !name.is_empty()).map(str::to_owned).collect()
-                },
-            }
-        })
-        .collect()
+    // friend_refs preserves the provider's raw-name idle order including
+    // missing personas; no accepted Persona is cloned, even on a non-friend tab.
+    let mut matches: Vec<_> = state.friend_refs().into_iter().filter_map(|(id, persona)| {
+        let name = borrowed_friend_name(id, persona);
+        let aliases = friend_aliases(persona);
+        if !q.is_empty() && !q.matches(name.as_ref())
+            && !aliases.iter().flatten().any(|alias| q.matches(alias))
+        {
+            return None;
+        }
+        Some(Match { lookup_id: id, steam_id: persona.map_or(id, |fr| fr.steam_id),
+            name, aliases: if q.is_empty() { [None; 3] } else { aliases } })
+    }).collect();
+
+    if !q.is_empty() {
+        // Same stable typed rank order, including full SteamID tie-break.
+        matches.sort_by(|a, b| crate::bigpicture::search_rank::cmp_normalized(&a.name, &b.name)
+            .then_with(|| a.name.cmp(&b.name)).then_with(|| a.steam_id.cmp(&b.steam_id)));
+        let order = {
+            let rows: Vec<_> = matches.iter().map(|fr| (fr.name.as_ref(),
+                fr.aliases.iter().flatten().copied().collect(), false)).collect();
+            crate::bigpicture::search_rank::ranked_admitted_indices(raw_query, &rows)
+        };
+        reorder_admitted(&mut matches, order);
+    }
+    let motion = ordered_motion_witness(matches.iter().map(|fr|
+        (fr.steam_id, fr.name.as_ref(), fr.aliases)));
+    // Matching relationship keys are unique; preserve All's original
+    // dedup by projected SteamID even if malformed provider data repeats one.
+    let distinct = matches.iter().map(|fr| fr.steam_id).collect::<HashSet<_>>().len();
+    let ids = matches.into_iter().map(|fr| fr.lookup_id).collect();
+    FriendSelection { ids, distinct, motion }
+}
+
+/// Paint data is read from the current State after selecting the actual body;
+/// the synchronous pass does not retain a borrow while polling Store or
+/// changing tab/focus. No repeated matching or ranking of friend rows.
+fn friend_search_hit(state: &client::State, id: SteamId, include_rank_aliases: bool) -> FriendSearchHit {
+    let placeholder;
+    let fr = match state.personas.get(&id) {
+        Some(fr) => fr,
+        None => {
+            placeholder = model::Persona { steam_id: id, ..Default::default() };
+            &placeholder
+        },
+    };
+    let accent = if fr.in_game() {
+        ssv::STEAM_FRIEND_IN_GAME
+    } else if matches!(fr.state, model::PersonaState::Offline | model::PersonaState::Invisible) {
+        ssv::STEAM_FRIEND_OFFLINE
+    } else {
+        ssv::STEAM_FRIEND_ONLINE
+    };
+    FriendSearchHit {
+        steam_id: fr.steam_id,
+        name: fr.display_name(),
+        status: crate::shell::status_text(state, fr),
+        avatar_url: model::art::avatar_full(fr.avatar_hash.as_deref()),
+        accent,
+        rank_aliases: if include_rank_aliases {
+            friend_aliases(Some(fr)).into_iter().flatten().map(str::to_owned).collect()
+        } else { Vec::new() },
+    }
+}
+
+#[cfg(test)]
+fn search_friends(state: &client::State, raw_query: &str) -> Vec<FriendSearchHit> {
+    search_friend_selection(state, raw_query, false)
+        .paint_for(SearchTab::Friends, |id| friend_search_hit(state, id, true))
 }
 
 fn search_session(f: &Frame) -> (u64,u64) {
@@ -2772,13 +2885,10 @@ impl Entry {
         }
 
         // 2. Evaluate real Friends matches from `f.app.state.friends` / `personas`.
-        let friend_ready = !self.owner.demo && self.owner.account == f.app.state.steam_id
-            && count_idle_friends(&f.app.state).is_some();
-        let friend_hits = if friend_ready {
-            if query_empty { search_friend_rows(&f.app.state, &query, true) }
-            else { search_friends(&f.app.state, &query) }
-        } else { Vec::new() };
-        let friend_count = friend_ready.then_some(friend_hits.len());
+        let friends = current_friend_selection(&f.app.state, &self.owner, &query, query_empty);
+        let friend_ready = friends.is_some();
+        let friend_count = friends.as_ref().map(|rows| rows.ids.len());
+        let friends = friends.unwrap_or_else(FriendSelection::empty);
         if self.ext.friends_count != friend_count {
             self.ext.friends_count = friend_count;
             counts_changed = true;
@@ -2837,10 +2947,10 @@ impl Entry {
         // idle sort. A typed All projection is assembled from this pass's
         // already-admitted rows, even while another tab is selected.
         let mut typed_all = (!query_empty).then(||
-            AllProjection::collect(lib_partition.as_deref(), shortcuts, &friend_hits, store_items));
+            AllProjection::collect_without_friends(lib_partition.as_deref(), shortcuts, store_items));
         let mut pill_counts = search_pill_counts(
             query_empty,
-            || read_idle_counts(&self.owner, ui, f, shortcut_count),
+            || read_idle_counts(&self.owner, ui, f, shortcut_count, friend_count),
             || self.ext.filtered_counts(&self.visit, store_poll_current),
         );
         let current_store_total = pill_counts[3];
@@ -2848,7 +2958,8 @@ impl Entry {
             let complete_sources = matches!(&lib_rows, Projection::Ready(_) | Projection::Empty)
                 && shortcut_count.is_some() && friend_count.is_some()
                 && matches!(store_rows.as_ref(), Some(Projection::Ready(_) | Projection::Empty));
-            pill_counts[0] = all.display_count(current_store_total, complete_sources);
+            pill_counts[0] = all.display_count_with_friends(current_store_total, complete_sources,
+                friends.distinct);
         }
         let pill_font = w::font_bold(12.0 * s);
         let p = ui.painter().clone();
@@ -2957,8 +3068,7 @@ impl Entry {
                 // Relevance can change without an ID changing. Bind a tab
                 // transition's outgoing paint to the actual rank inputs.
                 ordered_motion_witness(store_items.iter().map(|item| (item.app_id, item.name.as_str()))),
-                ordered_motion_witness(friend_hits.iter().map(|friend|
-                    (friend.steam_id, friend.name.as_str(), &friend.rank_aliases))),
+                friends.motion,
                 shortcut_rows.as_deref().map(|rows| ordered_motion_witness(rows.iter().map(|row|
                     (row.key, row.name.as_str())))),
                 ordered_motion_witness(hidden_hits.iter().map(|(id, _, _)| *id))))));
@@ -2972,6 +3082,7 @@ impl Entry {
             visibility.as_ref().map(|v| &v.hidden), viewport, body,
             f.now, self.ext.tab as u32, switch, interrupt);
         let outgoing = switched && transition.as_ref().is_some_and(BodyPaint::is_start);
+        let painted_tab = friend_body_tab(self.ext.tab, next_tab, outgoing);
         if switched {
             with_store(f.app, f.actions, |st, _| st.cancel_native_search_next());
             self.visit.cancel_native_store_next();
@@ -3034,14 +3145,22 @@ impl Entry {
             let friends_offline = !friend_ready && self.owner.current_offline();
             let all_offline = friends_offline || store_offline;
 
-            // 4. Build unified continuous card list for the active tab (zero stacked split sections in `All`).
+            // 4. Build unified continuous card list for the actual paint tab.
+            // When a transition really paints an outgoing body, ext.tab is
+            // still that tab; otherwise it is already the incoming selection.
+            // No display/status/avatar allocation for a non-friend body.
+            debug_assert_eq!(self.ext.tab, painted_tab);
+            let friend_hits = friends.paint_for(painted_tab, |id| {
+                friend_search_hit(&f.app.state, id, painted_tab == SearchTab::All && !query_empty)
+            });
             let mut cards: Vec<UnifiedCard<'_>> = Vec::new();
             let lib_games = lib_partition.as_deref().into_iter().flat_map(|p| p.group(&p.games));
             let lib_tools = lib_partition.as_deref().into_iter().flat_map(|p| p.group(&p.tools));
             match self.ext.tab {
                 SearchTab::All => {
                     let mut all = typed_all.take().unwrap_or_else(||
-                        AllProjection::collect(lib_partition.as_deref(), shortcuts, &friend_hits, store_items));
+                        AllProjection::collect_without_friends(lib_partition.as_deref(), shortcuts, store_items))
+                        .with_friends(&friend_hits);
                     all.rank(&query, lib_partition.as_deref(), store_items);
                     cards = all.cards;
                 }
@@ -4651,6 +4770,137 @@ mod tests {
                     "only a new scoped press/release may activate the current contact");
             }).textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn w52_friend_projection_large_non_friend_tabs_and_real_outgoing_only() {
+        let mut state = client::State::default();
+        for id in 1..=1000u64 {
+            state.friends.insert(id, model::Relationship::Friend);
+            state.personas.insert(id, model::Persona {
+                steam_id: id, name: format!("Fixture {id:04}"),
+                game_name: (id <= 250).then(|| "Target game".into()),
+                ..Default::default()
+            });
+        }
+        state.friends.insert(2000, model::Relationship::Blocked);
+        state.personas.insert(2000, model::Persona { steam_id: 2000,
+            name: "Target blocked".into(), ..Default::default() });
+        let matches = search_friend_selection(&state, "target", false);
+        assert_eq!(matches.ids.len(), 250);
+        assert_eq!(matches.distinct, 250);
+        let mut built = 0;
+        for _ in 0..120 {
+            for tab in [SearchTab::Library, SearchTab::Store, SearchTab::Tools, SearchTab::Hidden] {
+                let rows = matches.paint_for(tab, |id| { built += 1; id });
+                assert!(rows.is_empty());
+            }
+        }
+        assert_eq!(built, 0);
+        for (old, next, outgoing, expected) in [
+            (SearchTab::Friends, SearchTab::Library, true, 250),
+            (SearchTab::Friends, SearchTab::Library, false, 0),
+            (SearchTab::Library, SearchTab::Friends, true, 0),
+            (SearchTab::Library, SearchTab::Friends, false, 250),
+            (SearchTab::All, SearchTab::Store, true, 250),
+            (SearchTab::All, SearchTab::Store, false, 0),
+        ] {
+            let mut calls = 0;
+            let painted = friend_body_tab(old, next, outgoing);
+            let rows = matches.paint_for(painted, |id| { calls += 1; id });
+            assert_eq!(calls, expected);
+            if expected != 0 { assert_eq!(rows, matches.ids); } else { assert!(rows.is_empty()); }
+        }
+        let store = [store::Item { app_id: 1, name: "Target".into(), header: String::new(),
+            large: None, price: Default::default(), windows: false }];
+        let all = AllProjection::collect_without_friends(None, &[], &store);
+        let count = all.display_count_with_friends(Some(1), true, matches.distinct);
+        let hits = matches.paint_for(SearchTab::All, |id| friend_search_hit(&state, id, true));
+        let all = all.with_friends(&hits);
+        // SteamID 1 and AppID 1 are independent identity domains.
+        assert_eq!(count, Some(251));
+        assert_eq!(all.display_count(Some(1), true), count);
+        assert!(matches!(all.cards[0], UnifiedCard::Friend(_)));
+        assert!(matches!(all.cards[250], UnifiedCard::Store(_)));
+    }
+
+    #[test]
+    fn w52_friend_projection_alias_rank_live_fields_and_unknown_persona() {
+        let mut state = client::State::default();
+        state.friends.extend((11..=14).map(|id| (id, model::Relationship::Friend)));
+        for (id, name, alias, game) in [
+            (11, "Alpha", "", ""),
+            (12, "Unrelated", "Alpha", ""),
+            (13, "Another", "", "Alpha Arena"),
+        ] {
+            state.personas.insert(id, model::Persona { steam_id: id, name: name.into(),
+                nickname: Some(alias.into()), game_name: (!game.is_empty()).then(|| game.into()),
+                ..Default::default() });
+        }
+        let reference = |state: &client::State, query: &str| {
+            let q = library_search::Query::new(query);
+            let mut old: Vec<_> = state.friend_list().into_iter().filter(|fr| {
+                q.matches(&fr.display_name()) || q.matches(&fr.name)
+                    || fr.nickname.as_deref().is_some_and(|name| q.matches(name))
+                    || fr.game_name.as_deref().is_some_and(|name| !name.is_empty() && q.matches(name))
+            }).collect();
+            old.sort_by(|a, b| crate::bigpicture::search_rank::cmp_normalized(&a.display_name(), &b.display_name())
+                .then_with(|| a.display_name().cmp(&b.display_name())).then_with(|| a.steam_id.cmp(&b.steam_id)));
+            let names: Vec<_> = old.iter().map(model::Persona::display_name).collect();
+            let rows: Vec<_> = old.iter().zip(&names).map(|(fr, name)| (name.as_str(),
+                friend_aliases(Some(fr)).into_iter().flatten().collect(), false)).collect();
+            crate::bigpicture::search_rank::ranked_admitted_indices(query, &rows).into_iter()
+                .map(|i| old[i].steam_id).collect::<Vec<_>>()
+        };
+        let first = search_friend_selection(&state, "Alpha", false);
+        assert_eq!(first.ids, reference(&state, "Alpha"));
+        assert_eq!(first.ids.len(), 3);
+        assert_eq!(search_friend_selection(&state, "14", false).ids, [14]);
+        let idle = search_friend_selection(&state, "", true);
+        assert_eq!(idle.ids, state.friend_list().iter().map(|fr| fr.steam_id).collect::<Vec<_>>());
+        assert!(search_friend_selection(&state, " ", false).ids.is_empty());
+
+        let old = first.paint_for(SearchTab::Friends, |id| friend_search_hit(&state, id, false));
+        assert!(old.iter().all(|fr| fr.rank_aliases.is_empty()));
+        let persona = state.personas.get_mut(&13).unwrap();
+        persona.game_name = Some("Alpha Other".into());
+        persona.state = model::PersonaState::Online;
+        persona.avatar_hash = Some("0123456789012345678901234567890123456789".into());
+        let new = search_friend_selection(&state, "Alpha", false);
+        assert_eq!(new.ids, reference(&state, "Alpha"));
+        assert_eq!(new.ids.len(), first.ids.len());
+        assert_ne!(new.motion, first.motion); // same count/ID, changed rank input
+        let drawn = new.paint_for(SearchTab::All, |id| friend_search_hit(&state, id, true));
+        let friend = drawn.iter().find(|fr| fr.steam_id == 13).unwrap();
+        assert!(friend.rank_aliases.iter().any(|x| x == "Alpha Other"));
+        assert_ne!(friend.avatar_url, old.iter().find(|fr| fr.steam_id == 13).unwrap().avatar_url);
+        assert_eq!(friend.accent, ssv::STEAM_FRIEND_IN_GAME);
+        let placeholder = friend_search_hit(&state, 14, false);
+        assert_eq!(placeholder.name, "14");
+        assert!(search_friend_selection(&state, "no match", false).ids.is_empty());
+        assert_eq!(search_friend_selection(&state, "Alpha", false).ids, new.ids);
+        assert_eq!(search_friend_selection(&state, "Alpha", false).motion, new.motion);
+    }
+
+    #[test]
+    fn w52_friend_projection_exact_live_owner_and_unknown_empty() {
+        let mut state = client::State::default();
+        let (_, who) = w19_friend_visit(42);
+        assert!(current_friend_selection(&state, &who, "", true).is_none());
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.apply(&client::Event::LoggedIn { steam_id: 42, account: "fixture".into() });
+        assert!(current_friend_selection(&state, &who, "", true).is_none());
+        state.apply(&client::Event::Friends(vec![(5, model::Relationship::Blocked)]));
+        assert!(current_friend_selection(&state, &who, "", true).unwrap().ids.is_empty());
+        state.apply(&client::Event::Friends(vec![(11, model::Relationship::Friend)]));
+        let current = current_friend_selection(&state, &who, "", true).unwrap();
+        assert_eq!(current.ids, [11]);
+        assert!(current_friend_selection(&state, &Owner { demo: true, ..who.clone() }, "", true).is_none());
+        assert!(current_friend_selection(&state, &Owner { account: 43, ..who.clone() }, "", true).is_none());
+        state.apply(&client::Event::Link(client::Link::Offline));
+        assert!(current_friend_selection(&state, &who, "", true).is_none());
+        state.apply(&client::Event::LoggedIn { steam_id: 43, account: "fixture2".into() });
+        assert!(current_friend_selection(&state, &who, "", true).is_none());
     }
 
     #[test]
