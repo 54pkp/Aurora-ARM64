@@ -136,6 +136,18 @@ fn poll(fd: RawFd, events: i16) -> Result<i16> {
     }
     Ok(p.revents)
 }
+// A tight immutable snapshot is already contiguous, so send one slice
+// rather than one write/admission per row. Padded snapshots still expose only
+// the exact pixel rows. There is no repack, extra copy or new source.
+fn frame_payload_chunks(pixels: &[u8], stride: usize, row: usize)
+    -> Result<impl Iterator<Item = &[u8]>> {
+    if row == 0 || row > stride || pixels.is_empty() || pixels.len() % stride != 0 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let (chunk, payload) = if stride == row { (pixels.len(), pixels.len()) } else { (stride, row) };
+    Ok(pixels.chunks_exact(chunk).map(move |padded| &padded[..payload]))
+}
+
 // Submit whole frames: honoring a stop between rows feeds FFmpeg a truncated
 // rawvideo packet at EOF. Once a frame starts, drain it with ONE bounded
 // deadline (not a fresh timeout for every padded screen row).
@@ -144,11 +156,7 @@ fn write_frame(pixels: &[u8], stride: usize, row: usize, stop: &AtomicBool,
     mut write: impl FnMut(&[u8]) -> Result<usize>, mut writable: impl FnMut() -> Result<()>) -> Result<()> {
     let deadline = Instant::now() + TIMEOUT;
     check(stop, deadline)?;
-    if row == 0 || row > stride || pixels.is_empty() || pixels.len() % stride != 0 {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    for padded in pixels.chunks_exact(stride) {
-        let mut src = &padded[..row];
+    for mut src in frame_payload_chunks(pixels, stride, row)? {
         while !src.is_empty() {
             if Instant::now() >= deadline { return Err(io::ErrorKind::TimedOut.into()); }
             match write(src) {
@@ -997,22 +1005,43 @@ impl Encoder {
         let ready=self.children.live_ready()?;
         if let Some(ledger)=self.replay.as_ref(){replay_ring_ready(ledger)}else{Ok(ready)}
     }
-    fn finish(&mut self)->bool{
-        *self.finalized.get_or_insert_with(||{
-            let ok=self.children.finish(Instant::now()+TIMEOUT,||Ok(())).unwrap_or(false);
-            let receipts=self.receipts.take().is_none_or(|h|h.join().is_ok());
-            let closed=self.replay.as_ref().is_none_or(|ledger| ledger.state.lock().is_ok_and(|state|
-                state.ended && state.error.is_none() && state.next_seq > 0 && state.last_end.is_some_and(|end| end > 0)));
-            ok&&receipts&&closed
-        })
+    fn finish(&mut self, mut gate: impl FnMut() -> Result<()>) -> bool {
+        if let Some(finalized) = self.finalized { return finalized; }
+        let mut gate_failed = false;
+        let ok = self.children.finish(Instant::now()+TIMEOUT,
+            || gate().inspect_err(|_| gate_failed = true)).unwrap_or(false);
+        if !ok {
+            // The failure is already known; do not let a receipt reader keep
+            // serving or verifying a previously healthy timeline during join.
+            if let Some(ledger) = self.replay.as_ref() {
+                ledger.fail(if gate_failed { "Replay source crossed suspend or wake generation" }
+                    else { "Replay encoder did not finalize" });
+            }
+        }
+        let receipts=self.receipts.take().is_none_or(|h|h.join().is_ok());
+        let closed=self.replay.as_ref().is_none_or(|ledger| ledger.state.lock().is_ok_and(|state|
+            state.ended && state.error.is_none() && state.next_seq > 0 && state.last_end.is_some_and(|end| end > 0)));
+        let finalized = ok && receipts && closed;
+        if !finalized {
+            if let Some(ledger) = self.replay.as_ref() { ledger.fail("Replay capture ended unsuccessfully"); }
+        }
+        self.finalized=Some(finalized);
+        finalized
     }
     fn abort(&mut self) {
+        // An unfinished worker can unwind without an explicit normal stop.
+        // Close admission before killing either child or joining its reader.
+        if let Some(ledger) = self.replay.as_ref() { ledger.fail("Replay capture abandoned"); }
         self.children.abort();
         if let Some(h)=self.receipts.take() { let _=h.join(); }
         self.finalized=Some(false);
     }
 }
-impl Drop for Encoder{fn drop(&mut self){self.finish();}}
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        if self.finalized.is_none() { self.abort(); }
+    }
+}
 
 #[derive(Default)]
 struct PcmVideoClock {
@@ -1253,6 +1282,20 @@ fn frame_wait_expired(now:Instant,ready:bool,startup:Instant,last_frame:Instant)
     if ready {now.saturating_duration_since(last_frame)>=TIMEOUT} else {now>=startup}
 }
 
+fn clean_capture_stop(result: &Result<()>, requested: bool) -> bool {
+    result.is_ok() || (requested && result.as_ref().is_err_and(|e| e.kind()==io::ErrorKind::Interrupted))
+}
+
+// Fail before further blocking joins/flushes, not after a formerly healthy
+// ring can admit another reader. A normal complete stop is not a fault; a
+// previously observed source/write failure cannot become success on a Stop.
+fn latch_capture_fault(ledger: Option<&ReplayLedger>, ready: &AtomicBool, fault: bool, why: &'static str) {
+    if fault {
+        if let Some(ledger) = ledger { ledger.fail(why); }
+        ready.store(false, Ordering::Release);
+    }
+}
+
 fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target,
     ready:&AtomicBool,grant:&CaptureGrant,wake:WakeFence)->Result<()>{
     if !grant.valid(){return Err(cancelled());}
@@ -1364,7 +1407,9 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
                 return Err(io::Error::other("source video timeline interrupted"));
             }
             let header=if frames==0{packet_header(Some(spec))?}else{Vec::new()};
-            let prefix=packet_prefix(ms,spec.row()?.checked_mul(spec.height as usize).ok_or(io::ErrorKind::InvalidData)?);
+            let row=spec.row()?;
+            let prefix=packet_prefix(ms,row.checked_mul(spec.height as usize).ok_or(io::ErrorKind::InvalidData)?);
+            let payload=frame_payload_chunks(&pixels, spec.stride as usize, row)?;
             // Only the initial candidate opens a bounded one-block PCM
             // priming window. Later video watermarks advance after full writes.
             if frames==0 { clock.publish(start,frame.pts_ns,||{}); }
@@ -1377,8 +1422,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
             // read of its fd can be obtained after the grant fence.
             let until=captured_at+Duration::from_nanos(FRESH_NS);
             let mut accepted=false;
-            for mut bytes in [header.as_slice(),prefix.as_slice()].into_iter()
-                .chain(pixels.chunks_exact(spec.stride as usize).map(|r|&r[..spec.width as usize*4])) {
+            for mut bytes in [header.as_slice(),prefix.as_slice()].into_iter().chain(payload) {
                 while !bytes.is_empty(){
                     if Instant::now()>=until{return Err(io::ErrorKind::TimedOut.into());}
                     if !wake.epoch_current() {
@@ -1435,29 +1479,38 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
     // Previously authorized ordinary fence/user stop remains separate.
     let expected=stop.load(Ordering::Acquire)||!grant.valid();
     let result=result.and_then(|()|stream_end(expected,game.is_live()));
+    let initial_wake = wake.ensure_current();
+    let initial_wake_failed = initial_wake.is_err();
+    let result = initial_wake.and(result);
+    let ledger = target.replay().map(Arc::as_ref);
+    let first_frame = ready.load(Ordering::Acquire);
+    let initial_fault = partial || !first_frame || !clean_capture_stop(&result, expected);
+    latch_capture_fault(ledger, ready, initial_fault, if initial_wake_failed {
+        "Replay source crossed suspend or wake generation"
+    } else { "Replay capture ended unsuccessfully" });
     game.cancel();
     let audio_ok=audio.as_mut().is_none_or(|feed|feed.finish()&&clock.audio_tail_proven());
-    // A successful audio packet cannot make an incomplete video start or a
-    // trailing stalled frame into a complete recording/replay interval.
-    // On normal EOF or fenced ordinary stop, only complete admitted packets
-    // may be flushed. Any failed/partial Iris pipeline is killed, not published.
+    // A complete ordinary stop may flush its admitted packets, but no failed
+    // software or Iris pipeline can certify additional closes after a fault.
     let before_flush = wake.ensure_current();
-    let wake_failed = before_flush.is_err();
+    let wake_failed = initial_wake_failed || before_flush.is_err();
     let result = before_flush.and(result);
-    let clean_end=result.is_ok()||(expected&&result.as_ref()
-        .is_err_and(|e|e.kind()==io::ErrorKind::Interrupted));
+    let fault = initial_fault || wake_failed || !audio_ok;
+    latch_capture_fault(ledger, ready, fault, if wake_failed {
+        "Replay source crossed suspend or wake generation"
+    } else { "Replay capture ended unsuccessfully" });
     let flushed=encoder.as_mut().is_some_and(|encoder|{
-        if wake_failed||partial||!audio_ok||(!clean_end&&encoder.children.remux.is_some()) {
-            encoder.abort();false
-        }else{encoder.finish()}
+        if fault { encoder.abort(); false }
+        else { encoder.finish(|| wake.ensure_current()) }
     });
     let after_flush = wake.ensure_current();
     let crossed_wake = wake_failed || after_flush.is_err();
-    let end=capture_end(after_flush.and(result),expected,ready.load(Ordering::Acquire),flushed&&audio_ok);
-    if let Some(ledger)=target.replay(){
-        if crossed_wake {ledger.fail("Replay source crossed suspend or wake generation");}
-        else if end.is_err(){ledger.fail("Replay capture ended unsuccessfully");}
-        else{ledger.finish();}
+    let end=capture_end(after_flush.and(result),expected,first_frame,flushed&&audio_ok);
+    latch_capture_fault(ledger, ready, end.is_err(), if crossed_wake {
+        "Replay source crossed suspend or wake generation"
+    } else { "Replay capture ended unsuccessfully" });
+    if let Some(ledger)=ledger {
+        if end.is_ok() { ledger.finish(); }
     }
     if let Some(codec)=codec {
         tracing::debug!(codec=codec.encode.name(),hardware_decode=codec.hardware_decode,frames,finalized=flushed,
@@ -1683,6 +1736,59 @@ mod tests{
         assert!(frame_wait_expired(t+TIMEOUT,true,t+STARTUP,t));
         assert!(frame_wait_expired(t+STARTUP,false,t+STARTUP,t));
     }
+    #[test]
+    fn w51_capture_tail_fault_is_latched_before_cleanup_and_cannot_be_cancelled_into_success() {
+        let old=ReplayLedger::new(PathBuf::new(),"synthetic_old_".into());
+        let ready=AtomicBool::new(true);
+        old.note_source_frame(Instant::now(),1_000_000_000).unwrap();
+        assert!(old.healthy());
+        let fault=Err(io::ErrorKind::UnexpectedEof.into());
+        assert!(!clean_capture_stop(&fault,false));
+        assert!(!clean_capture_stop(&fault,true));
+        latch_capture_fault(Some(&old), &ready, !clean_capture_stop(&fault,false), "synthetic fault");
+        assert!(!ready.load(Ordering::Acquire));
+        assert!(!old.healthy());
+        assert!(old.note_source_frame(Instant::now(),1_020_000_000).is_err());
+        old.stop_source();
+        old.finish();
+        assert_eq!(old.state.lock().unwrap().error,Some("synthetic fault"));
+        assert!(capture_end(fault,true,true,true).is_err());
+        // A new capture owns a new ledger, not the failed previous source.
+        let fresh=ReplayLedger::new(PathBuf::new(),"synthetic_new_".into());
+        let ready=AtomicBool::new(true);
+        fresh.note_source_frame(Instant::now(),2_000_000_000).unwrap();
+        let stopped=Err(cancelled());
+        assert!(clean_capture_stop(&stopped,true));
+        assert!(!clean_capture_stop(&stopped,false));
+        latch_capture_fault(Some(&fresh),&ready,!clean_capture_stop(&stopped,true),"unexpected failure");
+        assert!(ready.load(Ordering::Acquire));
+        assert!(fresh.healthy());
+        fresh.stop_source();
+        assert!(fresh.state.lock().unwrap().error.is_none());
+    }
+
+    #[test]
+    fn w51_contiguous_payload_has_single_slice_and_preserves_exact_padded_rows() {
+        let tight=[1,2,3,4,5,6,7,8];
+        let padded=[1,2,3,4,99,99,5,6,7,8,99,99];
+        let chunks:Vec<_>=frame_payload_chunks(&tight,4,4).unwrap().collect();
+        assert_eq!(chunks,vec![&tight[..]]);
+        assert_eq!(chunks[0].as_ptr(),tight.as_ptr());
+        let chunks:Vec<_>=frame_payload_chunks(&padded,6,4).unwrap().collect();
+        assert_eq!(chunks,vec![&padded[..4],&padded[6..10]]);
+        assert!(frame_payload_chunks(&padded,0,0).is_err());
+        assert!(frame_payload_chunks(&padded,5,4).is_err());
+        assert!(frame_payload_chunks(&[],4,4).is_err());
+        let stop=AtomicBool::new(false);
+        let mut writes=0;
+        write_frame(&tight,4,4,&stop,|bytes| {
+            writes+=1;
+            assert_eq!(bytes,&tight[..]);
+            Ok(bytes.len())
+        },||panic!("not a blocked write")).unwrap();
+        assert_eq!(writes,1);
+    }
+
     #[test]
     fn ui_w12_recording_rejects_foreign_epoch_replay_and_out_of_order_timestamp(){
         let mut order=FrameOrder::default();
@@ -2324,7 +2430,7 @@ mod tests{
         // Match the production stop fence: no new ledger credit after stop;
         // the mux still closes its final permitted fragment and drains CSV.
         ledger.stop_source();
-        assert!(encoder.finish());
+        assert!(encoder.finish(|| Ok(()))); // synthetic transport, no live WakeFence
         for (index,expected) in [60usize,60,60,36].into_iter().enumerate(){
             let segment=dir.path().join(format!("ring_{index:06}.ts"));
             let stop=AtomicBool::new(false);
