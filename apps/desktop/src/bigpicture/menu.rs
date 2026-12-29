@@ -1030,6 +1030,7 @@ pub struct Menu {
     power_opener: Option<Id>,
     main_power_opener: Option<Id>,
     cancelled: bool,
+    running_back_wait_for_draw: bool,
     parent_focus: Option<Id>,
     navigated: bool,
     view: View,
@@ -1099,6 +1100,7 @@ impl Menu {
             power_opener: None,
             main_power_opener: None,
             cancelled: false,
+            running_back_wait_for_draw: false,
             parent_focus: None,
             navigated: false,
             focus,
@@ -1692,6 +1694,19 @@ impl Menu {
         self.review(&live, in_game)
     }
 
+    fn take_frame_cancellation(&mut self) -> bool {
+        self.running_back_wait_for_draw = false;
+        std::mem::take(&mut self.cancelled)
+    }
+
+    fn fence_after_back(&mut self, running: bool) {
+        self.cancelled = true;
+        if running {
+            self.running_back_wait_for_draw = true;
+            self.wait_pointer_up = true;
+        }
+    }
+
     fn take_navigation(&mut self, active: bool) -> (Option<Dir>, bool) {
         self.force_quit_pad_confirm = false;
         let dir = self.dir.take().filter(|_| active);
@@ -1801,9 +1816,14 @@ impl Menu {
         policy: super::nav_sound::PlaybackPolicy,
     ) -> Outcome {
         let policy = policy.with_local_enabled(self.nav_sounds);
-        if self.closing.is_some() {
+        // The native drawer can deliver Guide (mapped to Back), B and other
+        // edges as separate calls before the same paint. The restored parent
+        // does not own any of those edges until it has its own draw.
+        if self.closing.is_some() || self.running_back_wait_for_draw {
             return Outcome::None;
         }
+        let running = self.stop_from_running_menu || matches!(self.view,
+            View::RunningGame(_) | View::RunningShortcut(_) | View::RunningNotes(_) | View::RunningRecording(_));
         // Cancel owns a mixed batch even if A precedes B in the producer list.
         if self.view.confirm_id().is_some()
             && presses.iter().any(|(p, _)| matches!(p, Press::B | Press::Guide | Press::Start))
@@ -1814,7 +1834,7 @@ impl Menu {
             self.key_down = None;
             self.key_requested = false;
             self.leave_to_parent();
-            self.cancelled = true;
+            self.fence_after_back(running);
             super::nav_sound::play_with_policy(super::nav_sound::Cue::Back, policy);
             return Outcome::None;
         }
@@ -1849,7 +1869,7 @@ impl Menu {
                     self.cancel_native_pad();
                     super::nav_sound::play_with_policy(super::nav_sound::Cue::Back, policy);
                     if self.leave_to_parent() {
-                        self.cancelled = true;
+                        self.fence_after_back(running);
                     } else {
                         self.closing = Some(now);
                     }
@@ -2843,7 +2863,7 @@ pub(super) fn show_with_picture_scale(
             ready = false;
         }
     }
-    let cancelled = std::mem::take(&mut menu.cancelled);
+    let cancelled = menu.take_frame_cancellation();
     let (down, released) = ui.input(|i|
         (i.pointer.primary_down(), i.pointer.button_released(egui::PointerButton::Primary)));
     let pointer_blocked = menu.pointer_quarantined(down, released);
@@ -5454,7 +5474,7 @@ fn offline_pad_reaches_settings_and_game_details() {
                 assert_eq!(presses, [(key, false)]);
                 assert!(menu.input(&presses, 1.0) == Outcome::None);
             }
-            let active = !std::mem::take(&mut menu.cancelled) && menu.closing.is_none();
+            let active = !menu.take_frame_cancellation() && menu.closing.is_none();
             let mut nav = Some(menu.take_navigation(active));
             let mut action = None;
             let power = bp.power.snapshot();
@@ -6705,7 +6725,7 @@ mod power_tests {
         presses: &[(Press, bool)], events: Vec<egui::Event>,
     ) -> Option<steam_ui::main_menu::MainMenuTarget> {
         let _ = menu.input(presses, 2.0);
-        let active = !std::mem::take(&mut menu.cancelled) && menu.closing.is_none();
+        let active = !menu.take_frame_cancellation() && menu.closing.is_none();
         let mut picked = None;
         ctx.run_ui(egui::RawInput {
             screen_rect: Some(screen), events, ..Default::default()
@@ -6845,7 +6865,7 @@ mod power_tests {
             if let Some(key) = input {
                 assert!(menu.input(&[(key, false)], 2.0) == Outcome::None);
             }
-            let active = !std::mem::take(&mut menu.cancelled) && menu.closing.is_none();
+            let active = !menu.take_frame_cancellation() && menu.closing.is_none();
             let mut selected = None;
             ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 selected = menu.draw_steam_main(ui, screen, 1.0, 1.0, 2.0, active, true, &model, None, None, None, Default::default(), false);
@@ -6894,6 +6914,8 @@ mod power_tests {
         assert_eq!(menu.focus.current, Some(menu_id("stop")));
         assert!(menu.closing.is_none());
 
+        // The next Back belongs to a newly drawn parent, not the old review.
+        assert_eq!(frame(&mut menu, None), None);
         assert_eq!(frame(&mut menu, Some(Press::B)), None);
         assert_eq!(menu.view, View::Main);
         assert_eq!(menu.focus.current, Some(steam_ui::main_menu::running_game_item_id()));
@@ -6901,6 +6923,59 @@ mod power_tests {
         assert_eq!(menu.back_label(), t!("Close"));
         assert!(menu.input(&[(Press::B, false)], 3.0) == Outcome::None);
         assert_eq!(menu.closing, Some(3.0));
+    }
+
+    #[test]
+    fn w52_running_back_retires_split_edges_until_the_parent_draws() {
+        use steam_ui::main_menu::{ShortcutRunningIdentity, running_game_item_id, running_shortcut_item_id};
+        let app = 42;
+        let shortcut = ShortcutRunningIdentity { owner: 1, login: 2, key: Id::new("fixture-local"), serial: 3 };
+        let opener = Id::new("fixture-launcher-opener");
+        for (view, parent, row) in [
+            (View::RunningGame(app), View::Main, running_game_item_id()),
+            (View::RunningShortcut(shortcut), View::Main, running_shortcut_item_id(shortcut)),
+            (View::RunningNotes(app), View::RunningGame(app), menu_id("running-notes")),
+            (View::RunningRecording(app), View::RunningGame(app), menu_id("running-recording")),
+            (View::ConfirmStop(app), View::RunningGame(app), menu_id("stop")),
+        ] {
+            for launcher in [false, true] {
+                let mut menu = Menu::new(0.0);
+                menu.nav_sounds = false;
+                menu.capture_parent_focus(Some(opener));
+                menu.set_view(View::RunningGame(app));
+                if view != menu.view { menu.set_view(view); }
+                let edge = |menu: &mut Menu, press: Press, now| {
+                    if launcher {
+                        menu.input_steam_launcher(&[(press, false)], now);
+                    } else {
+                        // The actual Odin drain calls the menu once per edge
+                        // and maps Guide to B before delivery.
+                        let press = if press == Press::Guide { Press::B } else { press };
+                        assert!(matches!(menu.input(&[(press, false)], now), Outcome::None));
+                    }
+                };
+                edge(&mut menu, Press::B, 1.0);
+                assert_eq!(menu.view, parent);
+                assert_eq!(menu.focus.current, Some(row));
+                for press in [Press::Guide, Press::A, Press::Move(Dir::Down), Press::B] {
+                    edge(&mut menu, press, 1.0);
+                }
+                assert_eq!(menu.view, parent);
+                assert_eq!(menu.focus.current, Some(row));
+                assert!(menu.closing.is_none() && !menu.press && menu.dir.is_none());
+                assert!(menu.wait_pointer_up && menu.take_frame_cancellation());
+                edge(&mut menu, Press::B, 2.0);
+                if parent == View::Main {
+                    assert_eq!(menu.closing, Some(2.0));
+                    let mut focus = None;
+                    menu.restore_parent_focus(&mut focus);
+                    assert_eq!(focus, Some(opener));
+                } else {
+                    assert_eq!(menu.view, View::Main);
+                    assert_eq!(menu.focus.current, Some(running_game_item_id()));
+                }
+            }
+        }
     }
 
     #[test]

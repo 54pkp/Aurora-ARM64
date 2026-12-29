@@ -140,6 +140,26 @@ fn output_mode_label(mode: dock_profile::DisplayMode) -> String {
     )
 }
 
+// The worker also returns a diagnostic when no external display exists.
+// Its detail remains available for troubleshooting, never as ordinary status.
+#[cfg(any(test, target_os = "linux"))]
+fn external_apply_notice(external: bool, expanded: bool, detail: &str, confirmed: bool) -> Option<String> {
+    if !external || detail.is_empty() { return None; }
+    let message = if saved_display::dock_save_failed(detail) {
+        Some(t!("Could not save the dock display profile."))
+    } else if !confirmed {
+        Some(t!("External display scale not confirmed"))
+    } else {
+        None
+    };
+    match (message, expanded) {
+        (Some(note), true) => Some(format!("{note}\n{detail}")),
+        (None, true) => Some(detail.to_owned()),
+        (Some(note), false) => Some(note.to_owned()),
+        (None, false) => None,
+    }
+}
+
 fn dock_plan_summary(plan: &dock_profile::ActiveOutputPlan) -> String {
     let (mode, connector, output) = match &plan.mode_state {
         dock_profile::DockMode::Handheld => (
@@ -594,12 +614,6 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             }),
         },
     ]);
-    #[cfg(target_os="linux")]
-    if !f.app.demo && dock_profile::live_dock_session() && !receipt.detail.is_empty() {
-        out.push(Row::Info {label:t!("External display apply status").into(), value:receipt.detail});
-        // Physical resolution has one exact native selector below; never
-        // feed the legacy rounded-Hz DockEdit::Mode path from Settings.
-    }
     #[cfg(target_os = "linux")]
     if !f.app.demo && !bp.in_game() && dock_profile::live_dock_session() {
         live_output_rows(&mut out, f, ctx);
@@ -623,6 +637,19 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         && current_mode.as_ref().is_some_and(|mode| mode.connector == plan.connector_id)
         && matches!(&plan.mode_state, dock_profile::DockMode::Docked { connector_id }
             if connector_id == &plan.connector_id && dock_profile::is_external_connector_name(connector_id));
+    #[cfg(target_os = "linux")]
+    if !f.app.demo && dock_profile::live_dock_session() {
+        let external = if steam_skin && !bp.in_game() {
+            launcher_scope == LauncherOutputScope::External
+        } else {
+            plan.managed_image_connector().is_some()
+        };
+        if let Some(value) = external_apply_notice(external, bp.settings.display_color_expanded,
+            &receipt.detail, image_route_confirmed(&plan, &receipt))
+        {
+            out.push(Row::Info { label: t!("External display apply status").into(), value });
+        }
+    }
     if let Some(mode) = current_mode {
         let editable = steam_skin && mode_visible && !f.app.demo && !f.app.exiting && listed_dropdown_root(bp)
             && crate::bigpicture::handoff::focused(ctx) && !display_mode_preview_pending(bp);
@@ -1253,7 +1280,13 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
             }
             Row::Choice { key, .. } if key.starts_with("disp-night-") => night.push(row),
             Row::Info { label, .. } if label == t!("Enable Night Mode Until Morning") => night.push(row),
-            Row::Info { label, .. } if label == t!("HDR Color Guard") || label == t!("Dock & External Display Profile") => {
+            Row::Info { label, .. } if label == t!("External display apply status") => {
+                if scope == LauncherOutputScope::External { advanced.push(row); }
+            }
+            Row::Info { label, .. } if label == t!("Dock & External Display Profile") => {
+                if expanded && dock_visible { advanced.push(row); }
+            }
+            Row::Info { label, .. } if label == t!("HDR Color Guard") => {
                 // Keep these diagnostic readouts available, but only in the
                 // expanded detail area, not ordinary Display's main content.
                 if expanded { advanced.push(row); }
@@ -1358,6 +1391,53 @@ mod w06_display_controls_tests {
 
     fn fixture_choice(key: &str) -> Row {
         choice(key, key, "", "value".into(), false, false, step_act(|_,_,_,_| {}))
+    }
+
+    #[test]
+    fn w52_external_status_requires_an_active_external_output_and_scopes_diagnostics() {
+        let detail = "Synthetic unverified output";
+        for scope in [LauncherOutputScope::InternalOnly, LauncherOutputScope::Unknown, LauncherOutputScope::External] {
+            let status = Row::Info { label: t!("External display apply status").into(), value: detail.into() };
+            let rows = steam_launcher_display_rows(vec![status], fixture_choice("disp-acc-text-scale"), true,
+                true, SettingsState::default().color_edit_witness(), current_wake_epoch(), 5, 7, 2, scope, false);
+            assert_eq!(rows.iter().any(|r| matches!(r, Row::Info { value, .. } if value == detail)),
+                scope == LauncherOutputScope::External);
+        }
+        for expanded in [true, false] {
+            assert_eq!(external_apply_notice(false, expanded, detail, false), None);
+            assert_eq!(external_apply_notice(false, expanded, "Synthetic; profile not saved: error", false), None);
+        }
+        assert_eq!(external_apply_notice(true, false, detail, true), None);
+        assert_eq!(external_apply_notice(true, false, detail, false).as_deref(),
+            Some(t!("External display scale not confirmed")));
+        assert_eq!(external_apply_notice(true, false, "Synthetic; profile not saved: error", false).as_deref(),
+            Some(t!("Could not save the dock display profile.")));
+        assert!(external_apply_notice(true, true, detail, false).unwrap().ends_with(detail));
+    }
+
+    #[test]
+    fn w52_schedule_pair_keeps_its_order_minutes_and_enabled_menu_only() {
+        for (schedule, editable) in [(false, true), (true, true), (true, false)] {
+            let time = |key: &str, hour: u8| choice(key, key, "help", night_hour_label(hour, 15),
+                !schedule || hour == 0, !schedule || hour == 23,
+                menu_step((0u8..24).map(|h| night_hour_label(h, 15)), Some(usize::from(hour)), |_,_,_,_| {}));
+            let rows = steam_launcher_display_rows(vec![time("disp-night-to", 0), time("disp-night-from", 23)],
+                fixture_choice("disp-acc-text-scale"), false, editable, SettingsState::default().color_edit_witness(),
+                current_wake_epoch(), 5, 7, 2, LauncherOutputScope::InternalOnly, false);
+            let start = rows.iter().position(|r| matches!(r, Row::Choice { key, .. } if key == "disp-night-from")).unwrap();
+            for (offset, name, hour) in [(0, "disp-night-from", 23), (1, "disp-night-to", 0)] {
+                let Row::Choice { key, value, step, at_start, at_end, .. } = &rows[start + offset] else { panic!() };
+                assert_eq!(key, name);
+                assert_eq!(value, &night_hour_label(hour, 15));
+                assert_eq!(*at_start && *at_end, !(schedule && editable));
+                assert_eq!(step.menu.is_some(), schedule && editable);
+                if let Some(menu) = &step.menu {
+                    assert_eq!(menu.entries.len(), 24);
+                    assert_eq!(menu.selected, Some(usize::from(hour)));
+                    assert_eq!(menu.entries[8].1, "08:15");
+                }
+            }
+        }
     }
 
     #[test]

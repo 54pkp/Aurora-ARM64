@@ -88,6 +88,9 @@ impl MotionCapture {
         self.stop();
         self.watermark = baseline.filter(|stamp| stamp.is_fresh_at(now));
         self.started_at = self.watermark.map(|_| now);
+        if self.started_at.is_none() {
+            self.failure = Some(MotionFailure::Lost);
+        }
         self.started_at.is_some()
     }
 
@@ -121,6 +124,12 @@ impl MotionCapture {
         &mut self, report: Option<client::pads::GyroReportStamp>, rate: [f32; 3], now: std::time::Instant,
     ) {
         let Some(previous) = self.watermark else { return; };
+        // An observed replacement is stronger evidence than a stale old
+        // watermark. Do not describe a new sensor as a retry on the old one.
+        if report.is_some_and(|stamp| stamp.is_fresh_at(now) && !stamp.same_stream(previous)) {
+            self.retire(MotionFailure::Lost);
+            return;
+        }
         if let Some(reason) = self.failure_at(now) {
             self.retire(reason);
             return;
@@ -478,6 +487,29 @@ mod tests {
         cap.publish(Some(same), [0.0; 3], later);
         cap.stop(); // B or the owning surface exits before the next UI consume
         assert_eq!(cap.take(later), None);
+    }
+
+    #[test]
+    fn w52_motion_retry_distinguishes_expired_report_from_observed_replacement() {
+        use std::time::{Duration,Instant};
+        let now=Instant::now();
+        let old=gyro_report(91,1,now);
+        let mut cap=MotionCapture::default();
+        assert!(!cap.start(None,now));
+        assert_eq!(cap.failure_at(now),Some(MotionFailure::Lost));
+        assert!(cap.start(Some(old),now));
+        let expired=now+client::pads::GYRO_REPORT_MAX_AGE+Duration::from_millis(1);
+        let replacement=gyro_report(92,1,expired);
+        cap.publish(Some(replacement),[0.;3],expired);
+        assert_eq!(cap.failure_at(expired),Some(MotionFailure::Lost));
+        assert!(cap.take(expired).is_none());
+        assert!(!cap.start(Some(old),expired));
+        assert!(cap.start(Some(replacement),expired));
+        assert_eq!(cap.failure_at(expired),None);
+        assert!(cap.take(expired).is_none());
+        let later=expired+Duration::from_millis(10);
+        cap.publish(Some(gyro_report(92,2,later)),[0.;3],later);
+        assert_eq!(cap.take(later),Some([0.;3]));
     }
 
     #[test]
