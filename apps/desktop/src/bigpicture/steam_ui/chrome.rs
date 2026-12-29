@@ -3260,7 +3260,7 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
     } else { gap6_keyboard_unit(bp, ui, screen, f.s, keyboard) };
     let Some(u) = profile else { return false; };
     let bar_h = reserved_footer_height(bp, ui, screen, f.s);
-    let text_factor = if sort { 1.0 } else { launcher_footer_text_factor(bp) };
+    let text_factor = if sort { 1.0 } else { launcher_footer_text_factor(bp, ui.ctx()) };
     let font = w::font(29.0 * u * text_factor);
     let library_footer = if library && !overlay {
         if bp.library_search_open || !super::super::handoff::focused(ui.ctx()) { return false; }

@@ -10337,7 +10337,8 @@ mod wave8_settings_tests {
         let rows = wifi_inventory(&[], &[a.clone(), b.clone()]);
         let reordered = wifi_inventory(&[], &[b.clone(), a.clone()]);
         let id = wifi_row(&wifi_saved_forget_key(0, &a.uuid));
-        let origin = WifiOrigin::forget(&a.uuid, &[a, b]);
+        let profiles = [a, b];
+        let origin = WifiOrigin::forget(&profiles[0].uuid, &profiles);
         let scope = wifi_synthetic_visit();
         let actions = WifiVisitActions { forget_epoch: Some(10), forget_active_ticket: Some(21), ..Default::default() };
         let evidence = WifiForgetEvidence { epoch: 10, active_ticket: Some(21) };
@@ -10453,7 +10454,7 @@ mod wave8_settings_tests {
             let key=wifi_inventory_key(ctx);
             assert_eq!(key,Id::unique(("bp-wifi-visit-inventory",egui::ViewportId::ROOT)));
             let frame=ctx.cumulative_frame_nr();
-            let snapshot=WifiVisitInventory{scope,rows:rows.clone(),prior_rows:rows.clone(),pressed:Some(rows.clone()),
+            let snapshot=WifiVisitInventory{scope,rows:rows.clone(),prior_rows:rows.clone(),prior_frame:frame.checked_sub(1),pressed:Some(rows.clone()),
                 pressed_frame:Some(frame), action_frame: frame, actions: WifiVisitActions::default(),
                 prior_actions: WifiVisitActions::default(), pressed_actions: WifiVisitActions::default()};
             ctx.data_mut(|d|d.insert_temp(key,snapshot));
