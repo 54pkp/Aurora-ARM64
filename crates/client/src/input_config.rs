@@ -17,6 +17,7 @@ use vdf::controller::MAX_BYTES;
 
 mod storage;
 mod cursor_sets;
+mod title_handoff;
 pub(crate) mod community;
 pub(crate) mod current;
 pub use community::{CommunityCursor, CommunityDownload, CommunityLayout, CommunityPage, LayoutRequest};

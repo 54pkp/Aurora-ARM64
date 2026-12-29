@@ -874,6 +874,27 @@ fn private_set_apply(edit: &PrivateSetEdit, bp: &BigPicture, ui: &Ui, f: &Frame,
     if !private_set_same_source(&current, &edit.source)
         || display_key(bp, f, scope, saved, endpoint).as_ref() != Some(&edit.proof)
     { return PrivateSetResult::Rejected; }
+    // Capture and read the old native bank before the title CAS. A planned
+    // new scope is not a receipt: it must match the later independent read.
+    let title_handoff = if let PrivateSetOperation::Rename(key) = &edit.op {
+        use sha2::{Digest, Sha256};
+        let mut draft = current.document.clone();
+        if draft.rename_action_set(key, &edit.draft).is_err() { return PrivateSetResult::Rejected; }
+        let mut prospective = current.scope.clone();
+        prospective["layout_sha256"] = format!("{:x}", Sha256::digest(draft.write().as_bytes())).into();
+        let store = controller_config_store().lock().unwrap_or_else(|e| e.into_inner());
+        let path = controller_config_path();
+        if read_controller_config_strict(&path).ok().as_ref() != Some(&*store) { return PrivateSetResult::Rejected; }
+        let cfg = store.get(scope.game);
+        if !cfg.native_bindings.is_empty() && !NativeBindingGroup::readback(&path,scope.game,&cfg.native_bindings) {
+            return PrivateSetResult::Rejected;
+        }
+        let Ok(groups) = client::ActionSetSummary::title_rename_native_groups(scope.game,key,&edit.draft,
+            &current.document,&draft,&current.scope,&prospective,&cfg.native_bindings) else {
+            return PrivateSetResult::Rejected;
+        };
+        Some((cfg, draft, prospective, groups))
+    } else { None };
     let account = model::account_id(scope.owner);
     let result = match &edit.op {
         PrivateSetOperation::Add => client::ActionSetSummary::add_custom_set(account, scope.game,
@@ -899,6 +920,20 @@ fn private_set_apply(edit: &PrivateSetEdit, bp: &BigPicture, ui: &Ui, f: &Frame,
     if !display_key(bp, f, scope, saved, endpoint).as_ref()
         .is_some_and(|now| private_set_same_domain(&edit.proof, now) && now.revision == revision)
     { return PrivateSetResult::Unconfirmed; }
+    if let Some((before, draft, prospective, groups)) = title_handoff {
+        let PrivateSetOperation::Rename(renamed) = &edit.op else { return PrivateSetResult::Unconfirmed; };
+        if readback.document != draft || readback.scope != prospective
+            || client::ActionSetSummary::title_rename_native_groups(scope.game,renamed,&edit.draft,
+                &current.document,&readback.document,&current.scope,&readback.scope,
+                &before.native_bindings).ok().as_ref() != Some(&groups)
+            || !private_set_surface(bp, ui, f, scope)
+            || !display_key(bp, f, scope, saved, endpoint).as_ref()
+                .is_some_and(|now| private_set_same_domain(&edit.proof, now) && now.revision == revision)
+        { return PrivateSetResult::Unconfirmed; }
+        if groups != before.native_bindings &&
+            !save_native_edit(scope.game,&before,|bank| { *bank = groups; true })
+        { return PrivateSetResult::Unconfirmed; }
+    }
     let selected = private_set_surface(bp, ui, f, scope)
         && save_real_action_set(bp, f, scope, saved, &readback, index);
     PrivateSetResult::Saved { key, selected }
