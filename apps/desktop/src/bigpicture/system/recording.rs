@@ -50,6 +50,200 @@ pub(crate) struct RecordingSaveAdmission {
     pub expected_path: PathBuf,
     pub scope: RecordingScope,
 }
+// Presentation-only witnesses. These cannot authorize capture, stop, save,
+// recovery, or publication, and never retain a clip/path.
+struct ManualNoticeTarget {
+    scope: RecordingScope,
+    login_epoch: u64,
+}
+
+impl ManualNoticeTarget {
+    fn matches(&self, scope: Option<&RecordingScope>, login_epoch: u64) -> bool {
+        login_epoch != 0 && self.login_epoch == login_epoch && scope == Some(&self.scope)
+    }
+}
+
+struct PendingManualStart {
+    target: ManualNoticeTarget,
+    started_unix_secs: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManualStartReadback {
+    Wait,
+    Ready,
+    Retire,
+}
+
+impl PendingManualStart {
+    fn readback(
+        &self, phase: Option<RecordingCapabilityReadback>, active: bool,
+    ) -> ManualStartReadback {
+        use ManualStartReadback::*;
+        let Some(readback) = phase else { return Wait; };
+        if readback.sealed_replay_ms.is_some() { return Retire; }
+        match readback.phase {
+            RecordingReadbackPhase::Starting => Wait,
+            RecordingReadbackPhase::Healthy { started_unix_secs }
+                if active && started_unix_secs == self.started_unix_secs => Ready,
+            _ => Retire,
+        }
+    }
+}
+
+struct PendingManualClose {
+    target: ManualNoticeTarget,
+    job_id: u64,
+    closed: std::sync::mpsc::Receiver<u64>,
+}
+
+impl PendingManualClose {
+    fn take(
+        slot: &mut Option<Self>, scope: Option<&RecordingScope>, login_epoch: u64,
+    ) -> Option<u64> {
+        let pending = slot.as_ref()?;
+        if !pending.target.matches(scope, login_epoch) {
+            *slot = None;
+            return None;
+        }
+        match pending.closed.try_recv() {
+            Ok(job_id) => {
+                let expected = slot.take()?.job_id;
+                (job_id != 0 && job_id == expected).then_some(job_id)
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                *slot = None;
+                None
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn record_explicit_manual_close(
+    observer: Option<std::sync::mpsc::SyncSender<u64>>, receipt: ManualCaptureReceipt,
+    permit: &PublicationPermit, scope: Option<&RecordingScope>, job_id: u64,
+) {
+    // This is the native worker's successfully closed stream, not a reserved
+    // save ticket, an Idle readback, or a successful final publication.
+    if let Some(observer) = observer
+        && scope.is_some_and(RecordingScope::valid)
+        && job_id != 0 && receipt.frames.is_some_and(|frames| frames != 0) && permit.valid()
+    {
+        let _ = observer.try_send(job_id);
+    }
+}
+
+#[cfg(test)]
+mod w52_manual_transition_receipts {
+    use super::*;
+
+    fn scope() -> RecordingScope {
+        RecordingScope { account: 11, app_id: 7, session: 13, output: "synthetic-output".into() }
+    }
+
+    fn target() -> ManualNoticeTarget {
+        ManualNoticeTarget { scope: scope(), login_epoch: 5 }
+    }
+
+    fn close_channel(job_id: u64) -> (std::sync::mpsc::SyncSender<u64>, Option<PendingManualClose>) {
+        let (send, closed) = std::sync::mpsc::sync_channel(1);
+        (send, Some(PendingManualClose { target: target(), job_id, closed }))
+    }
+
+    #[test]
+    fn first_frame_needs_the_exact_manual_attempt_not_a_replay_or_starting() {
+        use RecordingReadbackPhase::*;
+        use ManualStartReadback as Verdict;
+        let started = PendingManualStart { target: target(), started_unix_secs: 9 };
+        let manual = |phase| Some(RecordingCapabilityReadback { phase, sealed_replay_ms: None });
+        let healthy = Healthy { started_unix_secs: 9 };
+        assert!(started.target.matches(Some(&scope()), 5));
+        assert!(!started.target.matches(Some(&scope()), 6));
+        assert!(!started.target.matches(None, 5));
+        let mut other = scope();
+        other.session += 1;
+        assert!(!started.target.matches(Some(&other), 5));
+        assert_eq!(started.readback(None, false), Verdict::Wait);
+        assert_eq!(started.readback(manual(Starting), false), Verdict::Wait);
+        assert_eq!(started.readback(manual(healthy), true), Verdict::Ready);
+        for phase in [Idle, Stopping, Failed { reason: "synthetic fault" }, Healthy { started_unix_secs: 8 }] {
+            assert_eq!(started.readback(manual(phase), true), Verdict::Retire);
+        }
+        assert_eq!(started.readback(manual(healthy), false), Verdict::Retire);
+        for ms in [0, 30_000] {
+            assert_eq!(started.readback(Some(RecordingCapabilityReadback {
+                phase: healthy, sealed_replay_ms: Some(ms),
+            }), true), Verdict::Retire);
+        }
+    }
+
+    #[test]
+    fn handoff_spends_the_exact_close_only_once_before_a_save_terminal() {
+        let scope = scope();
+        let (send, mut slot) = close_channel(17);
+        // Admission doesn't prove completion.
+        assert_eq!(PendingManualClose::take(&mut slot, Some(&scope), 5), None);
+        assert!(slot.is_some());
+        let permit = PublicationPermit::new();
+        record_explicit_manual_close(Some(send.clone()), ManualCaptureReceipt { audio: false, frames: Some(3) },
+            &permit, Some(&scope), 17);
+        // No save receipt, path, indexing, or successful publication in this test.
+        assert_eq!(PendingManualClose::take(&mut slot, Some(&scope), 5), Some(17));
+        assert_eq!(PendingManualClose::take(&mut slot, Some(&scope), 5), None);
+        assert!(send.try_send(17).is_err());
+    }
+
+    #[test]
+    fn failed_mismatched_or_retired_close_cannot_reenter_current_ui() {
+        let scope = scope();
+        for stale_job in [0, 16, 18] {
+            let (send, mut slot) = close_channel(17);
+            send.try_send(stale_job).unwrap();
+            assert_eq!(PendingManualClose::take(&mut slot, Some(&scope), 5), None);
+            assert!(slot.is_none());
+            assert!(send.try_send(17).is_err());
+        }
+        let mut other = scope.clone();
+        other.output = "other-output".into();
+        for (target, epoch) in [(None, 5), (Some(&scope), 0), (Some(&scope), 6), (Some(&other), 5)] {
+            let (send, mut slot) = close_channel(17);
+            send.try_send(17).unwrap();
+            assert_eq!(PendingManualClose::take(&mut slot, target, epoch), None);
+            assert!(slot.is_none());
+            assert_eq!(PendingManualClose::take(&mut slot, Some(&scope), 5), None);
+        }
+        let (send, mut slot) = close_channel(17);
+        drop(send); // worker exits without a successful close (including early fault)
+        assert_eq!(PendingManualClose::take(&mut slot, Some(&scope), 5), None);
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn only_explicit_authorized_native_positive_close_mints_stop_evidence() {
+        let scope = scope();
+        for (frames, current, expected, job) in [
+            (None, true, Some(&scope), 17),
+            (Some(0), true, Some(&scope), 17),
+            (Some(1), false, Some(&scope), 17),
+            (Some(1), true, None, 17),
+            (Some(1), true, Some(&scope), 0),
+        ] {
+            let (send, mut slot) = close_channel(17);
+            let permit = PublicationPermit::new();
+            if !current { permit.revoke(); }
+            record_explicit_manual_close(Some(send), ManualCaptureReceipt { audio: false, frames },
+                &permit, expected, job);
+            assert_eq!(PendingManualClose::take(&mut slot, Some(&scope), 5), None);
+            assert!(slot.is_none());
+        }
+        // A native close made by the cover/legacy path has no explicit observer.
+        record_explicit_manual_close(None, ManualCaptureReceipt { audio: false, frames: Some(2) },
+            &PublicationPermit::new(), Some(&scope), 17);
+    }
+}
+
 // The descriptor's own Drop can request another producer frame. Retire the
 // original stream *before* dropping an uncredited descriptor; allow release
 // only after the caller has rechecked both authorization and source identity.
@@ -2926,6 +3120,8 @@ pub(crate) struct RecordingManager {
     // while the same trusted running/covered scope still exists.
     readback_scope: Option<(RecordingScope, RecordingMode)>,
     start_failure: Option<(RecordingScope, &'static str)>,
+    pending_manual_start: Option<PendingManualStart>,
+    pending_manual_close: Option<PendingManualClose>,
     usage_probe: Arc<Mutex<UsageProbe>>,
     #[cfg(target_os = "linux")]
     pending_ring: Option<PendingRing>,
@@ -3020,6 +3216,8 @@ impl RecordingManager {
             capture_scope: None,
             readback_scope: None,
             start_failure: None,
+            pending_manual_start: None,
+            pending_manual_close: None,
             usage_probe: Arc::new(Mutex::new(UsageProbe::default())),
             #[cfg(target_os = "linux")]
             pending_ring: None,
@@ -3077,6 +3275,8 @@ impl RecordingManager {
             capture_scope: None,
             readback_scope: None,
             start_failure: None,
+            pending_manual_start: None,
+            pending_manual_close: None,
             usage_probe: Arc::new(Mutex::new(UsageProbe::default())),
             #[cfg(target_os = "linux")]
             pending_ring: None,
@@ -4024,6 +4224,9 @@ impl RecordingManager {
         if result.is_err(){self.revoke_capture();}result
     }
     fn start_manual_inner(&mut self, app_id:Option<u32>,now_unix_secs:u64,grant:CaptureGrant)->Result<(),&'static str> {
+        // Even a second same-output start in the same wall-clock second
+        // cannot inherit a previous attempt's presentation witness.
+        self.clear_manual_transition_notices();
         self.sync_async_state();
         #[cfg(target_os="linux")]
         if self.pending_ring.is_some() || self.ring_stopping.is_some() || self.ring.is_some() {
@@ -4112,6 +4315,45 @@ impl RecordingManager {
         }
     }
 
+    /// ROOT attaches this only after consuming an explicit same-game Manual
+    /// review and successfully issuing that specific start. No UI event yet.
+    pub(crate) fn watch_manual_start(
+        &mut self, scope: RecordingScope, login_epoch: u64, started_unix_secs: u64,
+    ) {
+        self.pending_manual_start = (login_epoch != 0 && scope.valid()).then_some(PendingManualStart {
+            target: ManualNoticeTarget { scope, login_epoch },
+            started_unix_secs,
+        });
+    }
+
+    pub(crate) fn take_manual_started(
+        &mut self, scope: Option<&RecordingScope>, login_epoch: u64, active: Option<&RecordingScope>,
+    ) -> bool {
+        let Some(pending) = self.pending_manual_start.as_ref() else { return false; };
+        if !pending.target.matches(scope, login_epoch) {
+            self.pending_manual_start = None;
+            return false;
+        }
+        let expected = &pending.target.scope;
+        let phase = self.scope_capability_readback(expected);
+        match pending.readback(phase, active == Some(expected)) {
+            ManualStartReadback::Wait => false,
+            ManualStartReadback::Ready => { self.pending_manual_start = None; true }
+            ManualStartReadback::Retire => { self.pending_manual_start = None; false }
+        }
+    }
+
+    pub(crate) fn take_manual_closed(
+        &mut self, scope: Option<&RecordingScope>, login_epoch: u64,
+    ) -> Option<u64> {
+        PendingManualClose::take(&mut self.pending_manual_close, scope, login_epoch)
+    }
+
+    fn clear_manual_transition_notices(&mut self) {
+        self.pending_manual_start = None;
+        self.pending_manual_close = None;
+    }
+
     /// Gracefully stop the active recording on a background worker thread
     /// (SIGINT finalization + `ffmpeg -movflags +faststart` remux + quota prune),
     /// transitioning immediately to [`RecordingState::Saving`] without blocking
@@ -4123,9 +4365,33 @@ impl RecordingManager {
         #[cfg(not(test))] { Ok(None) }
     }
     pub(crate) fn stop_and_save_scoped(&mut self,scope:&RecordingScope)->Result<Option<RecordingSaveAdmission>,&'static str>{
+        self.stop_and_save_scoped_observed(scope, None)
+    }
+
+    /// The existing explicit Stop-and-save path. The one-element channel
+    /// observes its original close worker; it neither delays nor owns save.
+    pub(crate) fn stop_and_save_scoped_with_close_notice(
+        &mut self, scope: &RecordingScope, login_epoch: u64,
+    ) -> Result<Option<RecordingSaveAdmission>, &'static str> {
+        if login_epoch == 0 { return self.stop_and_save_scoped(scope); }
+        let (send, closed) = std::sync::mpsc::sync_channel(1);
+        let admission = self.stop_and_save_scoped_observed(scope, Some(send))?;
+        if let Some(ref admission) = admission {
+            self.pending_manual_close = Some(PendingManualClose {
+                target: ManualNoticeTarget { scope: admission.scope.clone(), login_epoch },
+                job_id: admission.job_id,
+                closed,
+            });
+        }
+        Ok(admission)
+    }
+
+    fn stop_and_save_scoped_observed(
+        &mut self, scope: &RecordingScope, close_observer: Option<std::sync::mpsc::SyncSender<u64>>,
+    ) -> Result<Option<RecordingSaveAdmission>, &'static str> {
         if self.capture_scope.as_ref()!=Some(scope){return Err("Recording scope changed");}
         if self.active_scope().as_ref()!=Some(scope){return Err("No first approved recording frame");}
-        let stopped=self.stop_and_save_with_permission(true)?;
+        let stopped=self.stop_and_save_with_close_observer(true, close_observer)?;
         Ok(stopped.map(|(job_id,expected_path)|RecordingSaveAdmission{job_id,expected_path,scope:scope.clone()}))
     }
     #[cfg(test)]
@@ -4133,6 +4399,15 @@ impl RecordingManager {
         self.stop_and_save_with_permission(true)
     }
     fn stop_and_save_with_permission(&mut self,allow_publish:bool)->Result<Option<(u64,PathBuf)>,&'static str>{
+        self.stop_and_save_with_close_observer(allow_publish, None)
+    }
+
+    fn stop_and_save_with_close_observer(
+        &mut self, allow_publish: bool, close_observer: Option<std::sync::mpsc::SyncSender<u64>>,
+    ) -> Result<Option<(u64, PathBuf)>, &'static str> {
+        self.clear_manual_transition_notices();
+        #[cfg(not(target_os = "linux"))]
+        let _ = close_observer;
         self.sync_async_state();
         #[cfg(target_os = "linux")]
         if self.ring.is_some() || self.pending_ring.is_some() {
@@ -4197,7 +4472,7 @@ impl RecordingManager {
                     output,
                     recordings_dir,
                     ffmpeg,
-                    &permit,worker_scope.as_ref(),job_id,quota,
+                    &permit,worker_scope.as_ref(),job_id,quota,close_observer,
                 );
                 #[cfg(not(target_os = "linux"))]
                 let result = {
@@ -4474,6 +4749,7 @@ impl RecordingManager {
     }
     /// Call on logout/handoff even if visual observation remains None.
     pub(crate) fn clear_sealed_replay(&mut self){
+        self.clear_manual_transition_notices();
         #[cfg(target_os="linux")]
         { self.cancel_cover_offer();self.sealed_manual=None;self.covered=None;self.revoke_save_permits(); }
     }
@@ -6522,7 +6798,7 @@ fn finalize_manual_recording_worker(
     child:Option<Capture>,staging:Option<PathBuf>,output:Option<PathBuf>,recordings_dir:Option<PathBuf>,max_bytes:u64,ffmpeg:Option<PathBuf>,
 )->Result<(PathBuf,u64),&'static str>{
     let quota=recordings_dir.as_ref().map(|root|PublicationQuota::new(root.clone(),Arc::new(AtomicU64::new(max_bytes)),max_bytes,u64::MAX));
-    finalize_manual_recording_with_permit(child,staging,output,recordings_dir,ffmpeg,&PublicationPermit::new(),None,0,quota)
+    finalize_manual_recording_with_permit(child,staging,output,recordings_dir,ffmpeg,&PublicationPermit::new(),None,0,quota,None)
         .map(|clip|(clip.path,clip.duration_ms))
 }
 #[cfg(target_os = "linux")]
@@ -6530,8 +6806,10 @@ fn finalize_manual_recording_with_permit(
     mut child:Option<Capture>,staging:Option<PathBuf>,output:Option<PathBuf>,
     recordings_dir:Option<PathBuf>,ffmpeg:Option<PathBuf>,
     permit:&PublicationPermit,scope:Option<&RecordingScope>,job_id:u64,quota:Option<PublicationQuota>,
+    close_observer: Option<std::sync::mpsc::SyncSender<u64>>,
 )->Result<PublishedClip,&'static str>{
     let receipt=child.as_mut().ok_or("Recording produced no video data")?.close_manual()?;
+    record_explicit_manual_close(close_observer, receipt, permit, scope, job_id);
     publish_closed_manual(receipt,staging,output,recordings_dir,ffmpeg,permit,scope,job_id,None,quota)
 }
 #[cfg(target_os="linux")]

@@ -1352,6 +1352,8 @@ pub struct BigPicture {
     guide_chord_sheet: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     save30_witness: Option<Save30Witness>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    manual_transition_toast: Option<ManualTransitionToast>,
     /// One real Guide+B producer ticket, bound to the originating game/page.
     force_quit: Option<menu::ForceQuitAdmission>,
     /// Live Big Picture visual skin switcher (`AuroraDefault` <-> `SteamGameMode`).
@@ -5928,6 +5930,7 @@ fn hard_recording_boundary(owner: Option<u64>, launch: Option<RecordingIdentity>
 /// only do that once per actual transition, not on normal repeated frames.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn fence_recording_inactive(app: &mut SteamApp) {
+    retire_manual_transition_toast(app);
     app.replay_exit_notice = None;
     crate::overlay::revoke_pending_screenshot();
     publish_replay_queue_target(None);
@@ -5942,6 +5945,8 @@ pub(crate) fn fence_recording_inactive(app: &mut SteamApp) {
 /// Process boundary: immediately revoke grants, not just presentation state.
 /// Called for suspend, logout/game changes and exit, including no-draw paths.
 pub(crate) fn revoke_recording_ui(app: &mut SteamApp) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    retire_manual_transition_toast(app);
     app.replay_exit_notice = None;
     crate::overlay::revoke_pending_screenshot();
     soundtrack::revoke();
@@ -5954,6 +5959,8 @@ pub(crate) fn revoke_recording_ui(app: &mut SteamApp) {
 }
 
 pub(crate) fn revoke_capture_for_mode_change(app: &mut SteamApp) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    retire_manual_transition_toast(app);
     app.replay_exit_notice = None;
     clear_property_recording_review();
     app.recording_ui.retire_pending_notice();
@@ -5968,6 +5975,7 @@ pub(crate) fn revoke_capture_for_mode_change(app: &mut SteamApp) {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn fence_recording_cover(app: &mut SteamApp, ordinary_menu: bool) {
+    retire_manual_transition_toast(app);
     crate::overlay::revoke_pending_screenshot();
     publish_replay_queue_target(None);
     if app.demo || client::store::qa_transfers_active() { return; }
@@ -6081,6 +6089,8 @@ pub(crate) struct ReplayExitNotice {
 
 impl ReplayExitNotice {
     pub(crate) fn before_stop(app: &mut SteamApp) -> Option<Self> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        retire_manual_transition_toast(app);
         let launch = recording_identity(app)?;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if recording_private_cover(app, &app.bigpicture) || app.bigpicture.is_shortcut_running() {
@@ -6188,6 +6198,40 @@ fn reduce_recording_terminal<Asset>(
     }
 }
 
+// Keep the new presentation separate from save results. The existing
+// explicit-operation feedback route owns the timeout, renderer and input
+// policy; this scope witness lets its owner retire only its own queued card.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+struct ManualTransitionToast {
+    scope: RecordingScope,
+    login_epoch: u64,
+    started: bool,
+    title: &'static str,
+    until: f64,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl ManualTransitionToast {
+    fn current(
+        &self, scope: Option<&RecordingScope>, login_epoch: u64, active: bool, now: f64,
+    ) -> bool {
+        scope == Some(&self.scope) && login_epoch == self.login_epoch
+            && (!self.started || active) && now < self.until
+    }
+
+    fn is_queued_card(&self, toast: &crate::app::Toast) -> bool {
+        toast.is_feedback() && !toast.is_screenshot() && toast.replay_feedback_key().is_none()
+            && toast.title == self.title && toast.body.is_empty() && toast.until == self.until
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn retire_manual_transition_toast(app: &mut SteamApp) {
+    if let Some(ticket) = app.bigpicture.manual_transition_toast.take() {
+        app.toasts.retain(|toast| !ticket.is_queued_card(toast));
+    }
+}
+
 /// Called once by App root after applying runtime events and input state.
 /// This is the only destructive consumer of recording terminal receipts.
 /// Returns whether ROOT needs a follow-up recording tick.
@@ -6284,7 +6328,10 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
         if !covered && !private && let Some((scope, mode)) = app.recording_ui.consume_return(observed.as_ref(), instant) {
             // This is a one-shot, not a desired-state toggle. A failed grant or
             // early exit never resumes or retries capture without another review.
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            retire_manual_transition_toast(app);
             let audio = take_property_recording_audio(&scope, mode);
+            let started_unix_secs = system::recording::now_unix_secs();
             let result = match audio {
                 Err(reason) => Err(reason),
                 // Signed 13 b1a03036 uses 12 81090b4e: independently
@@ -6293,7 +6340,7 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Ok(true) => match mode {
                     RecordingMode::Manual => manager.start_manual_scoped_with_game_audio(
-                        &scope, system::recording::now_unix_secs(), mode),
+                        &scope, started_unix_secs, mode),
                     RecordingMode::Background => manager.start_background_capture_scoped_with_game_audio(&scope, mode),
                     RecordingMode::Off => Err("Recording is turned off"),
                 },
@@ -6303,11 +6350,15 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
                 // video. Mode is temporary, never update the global config.
                 Ok(false) => match mode {
                     RecordingMode::Manual => manager.start_manual_scoped_in_mode(
-                        &scope, system::recording::now_unix_secs(), mode),
+                        &scope, started_unix_secs, mode),
                     RecordingMode::Background => manager.start_background_capture_scoped_in_mode(&scope, mode),
                     RecordingMode::Off => Err("Recording is turned off"),
                 },
             };
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if mode == RecordingMode::Manual && result.is_ok() {
+                manager.watch_manual_start(scope, app.state.launch_epoch, started_unix_secs);
+            }
             if let Err(reason) = result {
                 notices.push((t!("Recording"), i18n::tr(reason).to_owned(), None));
             }
@@ -6323,6 +6374,40 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
         if active_scope.is_some() && let Some(reason) = manager.reconcile_early_exit()
         {
             notices.push((t!("Recording"), i18n::tr(reason).to_owned(), None));
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let epoch = app.state.launch_epoch;
+            let target = app.recording_ui.target(launch);
+            let scope = if !hard && mode == RecordingMode::Manual && now.is_finite() && epoch != 0
+                && (uncovered && observed.as_ref() == target || covered && ordinary_menu)
+            {
+                target
+            } else {
+                None
+            };
+            // A cached cover or a stopped tail is never evidence of a first
+            // frame. A real explicit close can complete in the same game's
+            // ordinary menu, but is never inferred from that menu's seal.
+            let start_scope = scope.filter(|_| uncovered && !covered);
+            let started = manager.take_manual_started(start_scope, epoch, active_scope.as_ref());
+            let stopped = manager.take_manual_closed(scope, epoch).is_some();
+            let next = scope.filter(|_| started || stopped).map(|scope| ManualTransitionToast {
+                scope: scope.clone(), login_epoch: epoch, started: !stopped,
+                title: if stopped { t!("Recording stopped") } else { t!("Recording active") },
+                until: now + f64::from(crate::app::Toast::DURATION_MS) / 1000.0,
+            });
+            // On a transition, remove an older card for the same action
+            // surface, without touching final save or failure feedback.
+            if next.is_some() || app.bigpicture.manual_transition_toast.as_ref().is_some_and(|card|
+                !card.current(scope, epoch, start_scope.is_some() && active_scope.as_ref() == start_scope, now))
+            {
+                retire_manual_transition_toast(app);
+            }
+            if let Some(card) = next {
+                notices.push((card.title, String::new(), None));
+                app.bigpicture.manual_transition_toast = Some(card);
+            }
         }
         let saving_before_drain = drain_recording_save_receipts(
             &mut *manager,
@@ -6401,6 +6486,57 @@ fn recording_notice_current(
     launch: Option<RecordingIdentity>, original: RecordingIdentity, private: bool, admitted: bool,
 ) -> bool {
     admitted && !private && launch == Some(original)
+}
+
+#[cfg(test)]
+#[test]
+fn w52_manual_transition_card_retires_on_scope_epoch_privacy_or_expiry() {
+    let scope = RecordingScope { account: 11, app_id: 7, session: 13, output: "virtual-1".into() };
+    let mut card = ManualTransitionToast {
+        scope: scope.clone(), login_epoch: 2, started: true, title: "Recording active", until: 9.0,
+    };
+    let in_scope = Some(&scope);
+    assert!(card.current(in_scope, 2, true, 4.0));
+    assert!(!card.current(in_scope, 3, true, 4.0));
+    assert!(!card.current(in_scope, 2, false, 4.0));
+    assert!(!card.current(None, 2, true, 4.0));
+    assert!(!card.current(in_scope, 2, true, 9.0));
+    let mut other = scope.clone();
+    other.output = "virtual-2".into();
+    assert!(!card.current(Some(&other), 2, true, 4.0));
+    card.started = false;
+    assert!(card.current(in_scope, 2, false, 4.0));
+    assert!(!card.current(Some(&other), 2, false, 4.0));
+}
+
+#[cfg(test)]
+#[test]
+fn w52_manual_transition_card_never_retires_the_final_save_or_other_popup() {
+    let scope = RecordingScope { account: 11, app_id: 7, session: 13, output: "virtual-1".into() };
+    let card = ManualTransitionToast {
+        scope, login_epoch: 2, started: false, title: "Recording stopped", until: 9.0,
+    };
+    let feedback = crate::app::Toast::feedback_for_test;
+    assert!(card.is_queued_card(&feedback("Recording stopped", "", 9.0)));
+    assert!(!card.is_queued_card(&feedback("Recording stopped", "", 9.1)));
+    assert!(!card.is_queued_card(&feedback("Recording stopped", "details", 9.0)));
+    assert!(!card.is_queued_card(&feedback("Clip saved locally", "", 9.0)));
+    assert!(!card.is_queued_card(&crate::app::Toast::chat_for_test("Recording stopped", "", 9.0)));
+}
+
+#[cfg(test)]
+#[test]
+fn w52_manual_stop_notice_needs_the_displayed_exact_stop_witness_and_login() {
+    let scope = RecordingScope { account: 11, app_id: 7, session: 13, output: "virtual-1".into() };
+    let mut other = scope.clone();
+    other.output = "virtual-2".into();
+    assert!(manual_stop_witness_current(Some((&scope, 3)), Some(&scope), &scope, 3));
+    assert!(!manual_stop_witness_current(None, Some(&scope), &scope, 3));
+    assert!(!manual_stop_witness_current(Some((&scope, 3)), None, &scope, 3));
+    assert!(!manual_stop_witness_current(Some((&scope, 3)), Some(&scope), &scope, 4));
+    assert!(!manual_stop_witness_current(Some((&scope, 0)), Some(&scope), &scope, 0));
+    assert!(!manual_stop_witness_current(Some((&other, 3)), Some(&scope), &scope, 3));
+    assert!(!manual_stop_witness_current(Some((&scope, 3)), Some(&other), &scope, 3));
 }
 
 #[cfg(test)]
@@ -7000,6 +7136,31 @@ fn request_recording_control_inner(app: &mut SteamApp, surface: RecordingSurface
     action: RecordingUiAction, replay_scope: Option<&RecordingScope>,
     admitted_qam_scene: bool) -> Result<(), &'static str>
 {
+    request_recording_control_observed(app, surface, action, replay_scope, admitted_qam_scene, None)
+}
+
+/// Carries only the native QAM row's admitted StopAndSave intent. The root
+/// still executes exactly the original Revoke control, whether or not this
+/// optional presentation proof remains valid.
+pub(super) fn request_qam_stop_and_save(
+    app: &mut SteamApp, shown: &RecordingScope, login_epoch: u64,
+) -> Result<(), &'static str> {
+    request_recording_control_observed(app, RecordingSurface::QuickAccess,
+        RecordingUiAction::Revoke, None, false, Some((shown, login_epoch)))
+}
+
+fn manual_stop_witness_current(
+    shown: Option<(&RecordingScope, u64)>, target: Option<&RecordingScope>,
+    active: &RecordingScope, login_epoch: u64,
+) -> bool {
+    login_epoch != 0 && target == Some(active)
+        && shown.is_some_and(|(scope, epoch)| scope == active && epoch == login_epoch)
+}
+
+fn request_recording_control_observed(app: &mut SteamApp, surface: RecordingSurface,
+    action: RecordingUiAction, replay_scope: Option<&RecordingScope>, admitted_qam_scene: bool,
+    explicit_manual_stop: Option<(&RecordingScope, u64)>) -> Result<(), &'static str>
+{
     if surface == RecordingSurface::RunningMenu && action != RecordingUiAction::SaveRecent {
         // This surface has no consent rows; opening it cannot issue a grant.
         return Err("Recording state changed");
@@ -7095,7 +7256,16 @@ fn request_recording_control_inner(app: &mut SteamApp, surface: RecordingSurface
             manager.clear_sealed_replay();
             if mode == RecordingMode::Manual {
                 let scope = active.ok_or("Recording scope changed")?;
-                match manager.stop_and_save_scoped(&scope) {
+                let epoch = app.state.launch_epoch;
+                let scoped_close_feedback = surface == RecordingSurface::QuickAccess
+                    && !app.recording_private_surface()
+                    && manual_stop_witness_current(explicit_manual_stop, app.recording_ui.target(launch), &scope, epoch);
+                let result = if scoped_close_feedback {
+                    manager.stop_and_save_scoped_with_close_notice(&scope, epoch)
+                } else {
+                    manager.stop_and_save_scoped(&scope)
+                };
+                match result {
                     Ok(Some(admission)) => {
                         app.recording_ui.record_recent_admission(admission.scope, admission.job_id, false);
                         Ok(())
