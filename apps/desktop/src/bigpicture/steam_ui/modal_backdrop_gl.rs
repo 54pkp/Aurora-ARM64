@@ -1521,7 +1521,7 @@ mod tests {
                 (6.0, 1.0, false), (1.5, 0.5, true)]
             {
                 let submitted = has_glow && valid;
-                let out = ctx.run_ui(RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
                     let p = ui.painter().with_clip_rect(full);
                     let key = Id::unique(("steam-side-glass-last-marker", p.layer_id(), ctx.viewport_id()));
                     paint_launcher_qam_backdrop(&p, body, 300.0, scale, extent, true);
@@ -1531,6 +1531,7 @@ mod tests {
                     let planned = ctx.data(|d| d.get_temp::<SideMarker>(key));
                     assert_eq!(planned.is_some_and(|m| m.pass == ctx.cumulative_pass_nr()), submitted);
                 });
+                out.textures_delta.clear();
                 let count = out.shapes.iter().filter(|s| matches!(&s.shape, Shape::Callback(_))).count();
                 assert_eq!(count, if submitted { 4 } else { 0 });
                 for (dim, count) in [(shared::QAM_BACKDROP_DIM, 2), (shared::D01_DIM, 1)] {
@@ -1549,7 +1550,7 @@ mod tests {
         let ctx = Context::default();
         let _gl = PowerBackdrop::new(&ctx, true);
         let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(320.0, 240.0));
-        let _ = ctx.run_ui(RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
             let p = ui.painter().with_clip_rect(full);
             assert!(paint_launcher_side_drawer_blur(&p, full.with_max_y(200.0), 8.0, 1.0, 1.0));
             let key = Id::unique(("steam-side-glass-last-marker", p.layer_id(), ctx.viewport_id()));
@@ -1557,6 +1558,7 @@ mod tests {
             paint_launcher_side_drawer_footer_blur(&p, full.with_min_y(200.0), 8.0, 1.0, 1.0, false);
             assert!(!prior.pair.load(Ordering::Acquire));
         });
+        out.textures_delta.clear();
     }
 
     #[test]
