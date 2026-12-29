@@ -245,9 +245,9 @@ impl Visit {
         self.store_failed = polled && matches!(result, Projection::Error(_));
     }
 
-    /// The header is painted before the provider poll. Observe the complete
-    /// update atomically so retiring a provider's prior count cannot erase
-    /// the evidence that one more paint is needed for the old pill.
+    /// Observe the complete provider update before measuring the current pill.
+    /// Keep the change witness atomic so retirement/retry invalidates the old
+    /// count and can request another paint if the provider advances.
     pub(super) fn update_store_response<T>(&mut self, polled: bool, result: &Projection<T>,
         count: Option<usize>) -> bool {
         let before = (self.store_count, self.store_retry_key(), self.store_more_key());
