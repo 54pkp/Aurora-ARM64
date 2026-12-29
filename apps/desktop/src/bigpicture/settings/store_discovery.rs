@@ -83,6 +83,13 @@ impl Scope {
         (!self.demo && self.online && self.epoch!=0 && self.connection.is_some_and(|n|n!=0))
             .then_some(self.owner).flatten()
     }
+    // Only the transport may change while retaining the parent's anchor.
+    // A different login, view generation or owner must not inherit focus/scroll.
+    fn same_owner_visit(self, next: Self) -> bool {
+        self.owner.is_some() && self.epoch != 0 && !self.demo
+            && Self { connection: next.connection, online: next.online, ..self } == next
+    }
+
     fn root_key(self,pane:Pane)->String {
         format!("store-management-{:016x}-{}",Id::new(self).value(),pane.suffix())
     }
@@ -120,6 +127,7 @@ struct Active {
     account_pending: Option<AccountPending>,
     account_editor: AccountEditor,
     editor_lease: Arc<()>,
+    refresh_focus: RefreshFocus,
 }
 struct BackFence {
     scope: Scope, ctx: egui::Context, viewport: egui::ViewportId,
@@ -326,7 +334,7 @@ fn open(pane:Pane,scope:Scope,bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context
     let mut view=Active{scope,pane,serial,revision:0,rendered_revision:0,viewport:ctx.viewport_id(),ctx:ctx.clone(),
         frame:ctx.cumulative_frame_nr(),pass:ctx.cumulative_pass_nr(),opener,old_scroll,
         values:None,pending:None,notice:Notice::Idle,
-        account_values:None,account_pending:None,account_editor:AccountEditor::Idle,editor_lease:Arc::new(())};
+        account_values:None,account_pending:None,account_editor:AccountEditor::Idle,editor_lease:Arc::new(()),refresh_focus:RefreshFocus::default()};
     // Explicit Manage opens its exact kind. The two sources do not proxy
     // for each other (global account vs. per-queue).
     if pane.queue().is_some(){request(&mut view,&f.app.client,None);}
@@ -374,15 +382,22 @@ pub(super) fn consume_back(bp:&mut BigPicture)->bool{
         // Retire the stale receiver, never restore another login's opener.
         return false;
     }
+    let opener=view.opener;
+    let scope=view.scope;
+    restore_parent(view, scope, opener, bp);
+    true
+}
+
+fn restore_parent(view: Active, scope: Scope, opener: Id, bp: &mut BigPicture) {
     let scroll=bp.scroller("rows");scroll.pos=view.old_scroll.0;scroll.target=view.old_scroll.1;
-    bp.focus.take_press();bp.focus.redirect_direction(view.opener);
-    bp.settings.last_focus=Some(view.opener);bp.settings.last_row_index=None;
+    bp.focus.take_press();bp.focus.redirect_direction(opener);
+    bp.settings.last_focus=Some(opener);bp.settings.last_row_index=None;
     bp.settings.rows_paused=None;bp.settings.pending_step=None;
     let frame=view.ctx.cumulative_frame_nr();
     BACK_FENCE.with(|slot|*slot.borrow_mut()=Some(BackFence{
-        scope:view.scope,ctx:view.ctx.clone(),viewport:view.viewport,frame,
+        scope,ctx:view.ctx.clone(),viewport:view.viewport,frame,
     }));
-    view.ctx.request_repaint();true
+    view.ctx.request_repaint();
 }
 pub(super) fn panel_current(serial:u64,bp:&BigPicture,f:&Frame<'_>,ctx:&egui::Context)->bool{
     NAV.with(|slot|slot.borrow().as_ref().is_some_and(|v|{
@@ -582,6 +597,48 @@ fn account_editor_rows(view: &Active) -> Vec<Row> {
     rows
 }
 
+#[derive(Default)]
+struct RefreshFocus {
+    // Back is the real available row during checking. Borrow it only while
+    // the handoff is untouched; never take focus back from a user navigation.
+    parked_at: Option<u64>,
+}
+impl RefreshFocus {
+    fn rebind(
+        &mut self, frame: u64, current: Option<Id>, moved: bool, back: Id,
+        previous: Id, successor: Option<Id>, checking: bool, changed: bool,
+    ) -> Option<Id> {
+        if self.parked_at.is_some_and(|parked| current != Some(back) || (parked != frame && moved)) {
+            self.parked_at = None;
+        }
+        if !changed { return None; }
+        if checking && current == Some(previous) {
+            self.parked_at = Some(frame);
+            return Some(back);
+        }
+        if !checking && self.parked_at.take().is_some() {
+            return successor;
+        }
+        None
+    }
+}
+
+fn parked_refresh_target(
+    view: &mut Active, bp: &BigPicture, key: &str, pending: bool, available: bool,
+) -> Option<Id> {
+    let serial = view.serial;
+    let row = |revision, key: &str| row_id(&child_key(serial, revision, key));
+    let back = row(0, "back");
+    let previous = row(view.rendered_revision, key);
+    let successor = available.then(|| row(view.revision, key));
+    let focus_taken = bp.focus.moved || bp.focus.by_pointer
+        || bp.focus.direction_source_id().is_some() || bp.focus.controller_press_on(back);
+    view.refresh_focus.rebind(
+        view.frame, bp.focus.current, focus_taken, back, previous, successor,
+        pending, view.rendered_revision != view.revision,
+    )
+}
+
 fn account_revision_focus(
     serial:u64,from:u64,to:u64,current:Option<Id>,refresh:bool,editor:bool,copy:bool,
 ) -> Option<Id> {
@@ -626,16 +683,25 @@ pub(super) fn panel_rows(bp:&mut BigPicture,f:&Frame<'_>)->Option<PanelRows>{
     // body focus to the current rail. Observe that real transition here,
     // retire the child and restore its opener without intercepting raw input.
     // A deliberate rail exit behaves the same as Back for this disclosure.
+    let current_scope = Scope::capture(bp, f);
     let same_scope=NAV.with(|slot|slot.borrow().as_ref()
-        .is_some_and(|v|Scope::capture(bp,f)==Some(v.scope)));
+        .is_some_and(|v|current_scope==Some(v.scope)));
     if parent_rail_return(bp.focus.current,same_scope) {
         consume_back(bp);
         return None;
     }
     NAV.with(|slot|{
         let mut state=slot.borrow_mut();
-        if state.as_ref().is_some_and(|v|Scope::capture(bp,f)!=Some(v.scope)){
-            state.take();return None;
+        if state.as_ref().is_some_and(|v| current_scope != Some(v.scope)) {
+            let view = state.take()?;
+            if let Some(scope) = current_scope.filter(|s| view.scope.same_owner_visit(*s))
+                && view.viewport == view.ctx.viewport_id() {
+                // Do not poll a reply from the old connection. Return to the
+                // exact same parent category, keyed to the current scope.
+                let opener = row_id(&scope.root_key(view.pane));
+                restore_parent(view, scope, opener, bp);
+            }
+            return None;
         }
         let active=state.as_mut()?;
         active.frame=active.ctx.cumulative_frame_nr();active.pass=active.ctx.cumulative_pass_nr();
@@ -651,10 +717,12 @@ pub(super) fn panel_rows(bp:&mut BigPicture,f:&Frame<'_>)->Option<PanelRows>{
         let mut rows=vec![action_row(&child_key(serial,0,"back"),icons::CARET_LEFT,t!("Back"),
             act(move|bp,f,ctx|{if panel_current(serial,bp,f,ctx){consume_back(bp);}}))];
         if active.pane.queue().is_some(){
-            if let Some(target)=queue_revision_focus(
-                serial,active.rendered_revision,active.revision,bp.focus.current,active.values,
-                active.pending.is_none()&&active.scope.remote().is_some(),
-            ){
+            let pending = active.pending.is_some();
+            let refresh = !pending && active.scope.remote().is_some();
+            if let Some(target)=parked_refresh_target(active, bp, "retry", pending, refresh)
+                .or_else(|| queue_revision_focus(
+                    serial,active.rendered_revision,active.revision,bp.focus.current,active.values,refresh,
+                )) {
                 bp.focus.take_press();
                 bp.focus.redirect_direction(target);
                 bp.settings.last_focus=Some(target);
@@ -667,10 +735,12 @@ pub(super) fn panel_rows(bp:&mut BigPicture,f:&Frame<'_>)->Option<PanelRows>{
         else if active.pane.official_editor() {
             let refresh_available = active.pane.account_readback()
                 && active.account_pending.is_none() && active.scope.remote().is_some();
-            if let Some(target) = account_revision_focus(
-                serial,active.rendered_revision,active.revision,bp.focus.current,
-                refresh_available,account_editor_available(active),account_copy_available(active.scope,active.pane),
-            ) {
+            let pending = active.account_pending.is_some();
+            if let Some(target) = parked_refresh_target(active, bp, "account-refresh", pending, refresh_available)
+                .or_else(|| account_revision_focus(
+                    serial,active.rendered_revision,active.revision,bp.focus.current,
+                    refresh_available,account_editor_available(active),account_copy_available(active.scope,active.pane),
+                )) {
                 bp.focus.take_press();
                 bp.focus.redirect_direction(target);
                 bp.settings.last_focus=Some(target);
@@ -733,7 +803,7 @@ mod tests {
                 frame:0,pass:0,opener:row_id(&scope.root_key(Pane::Platform)),old_scroll:(0.0,0.0),
                 values:None,pending:None,notice:Notice::Checking,account_values:None,
                 account_pending:Some(AccountPending{_lease:lease,reply:rx,deadline:now+MAX_REQUEST}),
-                account_editor:AccountEditor::Idle,editor_lease:Arc::new(())};
+                account_editor:AccountEditor::Idle,editor_lease:Arc::new(()),refresh_focus:RefreshFocus::default()};
             assert!(tx.send(Ok(value)).is_ok());
             if cross_deadline {
                 let mut times=[now,now+MAX_REQUEST].into_iter();
@@ -779,7 +849,7 @@ mod tests {
             values:None,pending:None,notice:Notice::Checking,
             account_values:Some(client::StoreAccountPreferences{platform_linux:Some(true),..Default::default()}),
             account_pending:Some(AccountPending{_lease:lease,reply,deadline:Instant::now()+MAX_REQUEST}),
-            account_editor:AccountEditor::AwaitBlur,editor_lease:Arc::new(())};
+            account_editor:AccountEditor::AwaitBlur,editor_lease:Arc::new(()),refresh_focus:RefreshFocus::default()};
         // Model the explicit copy action only; no actual clipboard or browser.
         let previous_editor=Arc::downgrade(&view.editor_lease);
         account_editor_clicked(&mut view,false);
@@ -820,7 +890,7 @@ mod tests {
                 scope:owner,pane:Pane::Discovery,serial:7,revision:0,rendered_revision:0,viewport:c.viewport_id(),ctx:c.clone(),
                 frame:c.cumulative_frame_nr(),pass:c.cumulative_pass_nr(),opener,
                 old_scroll:(32.0,49.0),values:None,pending:pending.take(),notice:Notice::Checking,
-                account_values:None,account_pending:None,account_editor:AccountEditor::Idle,editor_lease:Arc::new(()),
+                account_values:None,account_pending:None,account_editor:AccountEditor::Idle,editor_lease:Arc::new(()),refresh_focus:RefreshFocus::default(),
             }));
             let scroll=bp.scroller("rows");scroll.pos=0.0;scroll.target=0.0;
             bp.focus.current=Some(child);
@@ -863,7 +933,7 @@ mod tests {
                 opener:row_id(&scope.root_key(Pane::Discovery)),old_scroll:(0.0,0.0),
                 values:Some([Some(false);6]),notice:Notice::Checking,
                 pending:Some(Pending{_lease:lease,reply:receiver,change:Some((4,true)),deadline:now+MAX_REQUEST}),
-                account_values:None,account_pending:None,account_editor:AccountEditor::Idle,editor_lease:Arc::new(())};
+                account_values:None,account_pending:None,account_editor:AccountEditor::Idle,editor_lease:Arc::new(()),refresh_focus:RefreshFocus::default()};
             if send_reply { assert!(reply.send(Ok(values)).is_ok()); }
             else {
                 // The receiver and weak lease stay alive while still in time.
@@ -896,6 +966,47 @@ mod tests {
         assert_eq!(queue_revision_focus(7,8,9,Some(id(0,"back")),Some(values),true),None);
         assert_eq!(queue_revision_focus(7,8,9,Some(row_id(&child_key(6,8,"flag-3"))),Some(values),true),None);
         assert_eq!(queue_revision_focus(7,8,8,Some(id(8,"flag-3")),Some(values),true),None);
+    }
+
+    #[test]
+    fn w52_store_refresh_recovers_focus_only_after_untouched_back_handoff() {
+        let id = |rev, key| row_id(&child_key(7, rev, key));
+        let back = id(0, "back");
+        for key in ["retry", "account-refresh"] {
+            let before = id(4, key);
+            let after = id(6, key);
+            for (focused, moved, expected) in [
+                (Some(back), false, Some(after)),
+                (Some(back), true, None),
+                (Some(id(5, "account-copy")), false, None),
+            ] {
+                let mut focus = RefreshFocus::default();
+                assert_eq!(focus.rebind(10, Some(before), false, back, before, None, true, true), Some(back));
+                assert_eq!(focus.rebind(10, Some(back), true, back, before, None, true, false), None);
+                assert_eq!(focus.rebind(11, focused, moved, back, id(5, key), Some(after), false, true), expected);
+                assert_eq!(focus.rebind(12, Some(back), false, back, id(5, key), Some(after), false, true), None);
+            }
+            let mut focus = RefreshFocus::default();
+            assert_eq!(focus.rebind(10, Some(back), false, back, before, None, true, true), None);
+            assert_eq!(focus.rebind(11, Some(back), false, back, before, Some(after), false, true), None);
+        }
+    }
+
+    #[test]
+    fn w52_store_connection_replacement_recovers_only_same_owner_visit() {
+        let scope=Scope{owner:Some(7),epoch:1,connection:Some(2),generation:3,
+            visit:4,since:0,online:true,demo:false};
+        let offline=Scope{connection:None,online:false,..scope};
+        assert!(scope.same_owner_visit(offline));
+        assert!(offline.same_owner_visit(Scope{connection:Some(3),..scope}));
+        assert_ne!(scope.root_key(Pane::Discovery),offline.root_key(Pane::Discovery));
+        for stale in [
+            Scope{owner:None,..offline}, Scope{owner:Some(8),..offline},
+            Scope{epoch:2,..offline}, Scope{generation:4,..offline},
+            Scope{visit:5,..offline}, Scope{since:1,..offline}, Scope{demo:true,..offline},
+        ] {
+            assert!(!scope.same_owner_visit(stale));
+        }
     }
 
     #[test]
