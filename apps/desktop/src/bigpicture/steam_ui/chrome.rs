@@ -3426,6 +3426,46 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
     draw_footer_items(bp, ui, f.s, screen, pad_mode, f.now, &hints);
 }
 
+#[derive(Clone, Copy)]
+struct FooterInputPresentation {
+    family: GlyphFamily,
+    swap_face_ink: bool,
+}
+
+impl FooterInputPresentation {
+    fn capture(
+        pad_mode: bool,
+        steam_skin: bool,
+        observe_pad: impl FnOnce() -> (Option<GlyphFamily>, bool),
+    ) -> Self {
+        if !pad_mode {
+            return Self { family: GlyphFamily::Keyboard, swap_face_ink: false };
+        }
+
+        // The pad reader can replace or clear the observed family while the UI
+        // paints. Use the same observation for the renderer and physical A/B ink.
+        let (live_family, swapped_ab) = observe_pad();
+        let fallback = GlyphFamily::from_pad_mode(true, swapped_ab);
+        Self {
+            family: if steam_skin { live_family.unwrap_or(fallback) } else { fallback },
+            swap_face_ink: live_family.is_some() && swapped_ab,
+        }
+    }
+
+    fn glyph(self, press: Press) -> SteamGlyph {
+        let display = match (press, self.swap_face_ink) {
+            (Press::A, true) => Press::B,
+            (Press::B, true) => Press::A,
+            _ => press,
+        };
+        SteamGlyph::from_press(display, self.family)
+    }
+
+    fn gesture_key(self) -> (GlyphFamily, bool) {
+        (self.family, self.swap_face_ink)
+    }
+}
+
 /// Stateful entry point called from `BigPicture::draw_hint_bar_items()` when `self.is_steam_skin()`
 /// (covers `login.rs:578` and any explicit hint slice caller).
 pub(crate) fn draw_footer_items(
@@ -3446,10 +3486,12 @@ pub(crate) fn draw_footer_items(
     if !bar_rect.is_positive() { return; }
     let text_factor = launcher_footer_text_factor(bp);
     publish_footer_footprint(bp, ui, bar_rect, text_factor);
-    let family = bp.active_glyph_family(pad_mode);
-    // Preserve physical A/B labels under the existing input preference.
-    let swap_face_ink = pad_mode && super::super::input::active_pad_glyph_family().is_some()
-        && super::super::input::swapped_ab();
+    let presentation = FooterInputPresentation::capture(pad_mode, steam_skin, || {
+        (
+            super::super::input::active_pad_glyph_family(),
+            super::super::input::swapped_ab(),
+        )
+    });
     let page = bp.page();
     let base_bindings = page_owns_footer_bindings(bp, ui, &page);
     let detail_select = detail_row_footer_select(bp, ui, &page);
@@ -3484,12 +3526,7 @@ pub(crate) fn draw_footer_items(
             } else if !pad_mode && *press == Press::X && keyboard_delete {
                 SteamGlyph::KeyCap("Backspace")
             } else {
-                let display = match (*press, swap_face_ink) {
-                    (Press::A, true) => Press::B,
-                    (Press::B, true) => Press::A,
-                    _ => *press,
-                };
-                SteamGlyph::from_press(display, family)
+                presentation.glyph(*press)
             };
             let align_left =
                 matches!(press, Press::Guide) || (*press == Press::Start && !has_guide);
@@ -3531,7 +3568,7 @@ pub(crate) fn draw_footer_items(
         &p,
         bar_rect,
         &prompts,
-        family,
+        presentation.family,
         footer_s,
         opaque,
         home,
@@ -3590,7 +3627,9 @@ pub(crate) fn draw_footer_items(
         if !label.is_empty() {
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
         }
-        if footer_fresh_click(ui,&resp,&owner,Some(*press),hit,(family, swap_face_ink)) && bp.pointer_hint.is_none() {
+        if footer_fresh_click(ui, &resp, &owner, Some(*press), hit, presentation.gesture_key())
+            && bp.pointer_hint.is_none()
+        {
             let edge=if bp.in_game() && *press == Press::Guide { Press::Start } else { *press };
             if !storage_page || !matches!(edge, Press::X | Press::Y)
                 || settings_storage_edge_allowed(edge, bp.settings_storage_footer(ui.ctx()))
@@ -3689,6 +3728,64 @@ mod tests {
         assert!(dropdown_footer_prompts(&supplied, false).is_none());
         assert!(dropdown_footer_prompts(&picker, true).is_none());
         assert!(dropdown_footer_prompts(&[], true).is_none());
+    }
+
+    #[test]
+    fn w52_footer_input_snapshot_tracks_hotplug_disconnect_and_keyboard() {
+        // Every observation can change, just as the pad thread can publish a
+        // disconnect immediately after the first load during footer painting.
+        let mut observations = [
+            (Some(GlyphFamily::PlayStation), true),
+            (None, true),
+            (Some(GlyphFamily::SteamDeck), false),
+            (Some(GlyphFamily::Nintendo), true),
+            (Some(GlyphFamily::Xbox), true),
+            (None, false),
+        ].into_iter();
+        let mut observe = || observations.next().expect("one input observation per pad draw");
+        let connected = FooterInputPresentation::capture(true, true, &mut observe);
+        let disconnected = FooterInputPresentation::capture(true, true, &mut observe);
+        let keyboard = FooterInputPresentation::capture(false, true, &mut observe);
+        let replacement = FooterInputPresentation::capture(true, true, &mut observe);
+        let nintendo = FooterInputPresentation::capture(true, true, &mut observe);
+        let xbox = FooterInputPresentation::capture(true, true, &mut observe);
+        let no_preference = FooterInputPresentation::capture(true, true, &mut observe);
+        assert!(observations.next().is_none());
+
+        // Check the first draw after the source is gone and a new pad acts:
+        // the previous draw keeps both the old family and its physical labels.
+        for (frame, family, swapped) in [
+            (connected, GlyphFamily::PlayStation, true),
+            (disconnected, GlyphFamily::Nintendo, false),
+            (replacement, GlyphFamily::SteamDeck, false),
+            (nintendo, GlyphFamily::Nintendo, true),
+            (xbox, GlyphFamily::Xbox, true),
+            (no_preference, GlyphFamily::Xbox, false),
+        ] {
+            assert_eq!(frame.gesture_key(), (family, swapped));
+            assert_eq!(frame.glyph(Press::Guide), SteamGlyph::Steam);
+            assert_eq!(frame.glyph(Press::A),
+                if swapped { SteamGlyph::FaceBack } else { SteamGlyph::FaceConfirm });
+            assert_eq!(frame.glyph(Press::B),
+                if swapped { SteamGlyph::FaceConfirm } else { SteamGlyph::FaceBack });
+            for dir in [Dir::Left, Dir::Right] {
+                assert_eq!(frame.glyph(Press::Move(dir)), SteamGlyph::DpadHoriz);
+            }
+        }
+        assert_ne!(disconnected.gesture_key(), nintendo.gesture_key(),
+            "a live Nintendo pad and the Nintendo fallback differ in A/B ink");
+        assert_eq!(keyboard.gesture_key(), (GlyphFamily::Keyboard, false));
+        assert_eq!(keyboard.glyph(Press::Guide), SteamGlyph::KeyCap("Home"));
+        assert_eq!(keyboard.glyph(Press::A), SteamGlyph::KeyCap("Enter"));
+        assert_eq!(keyboard.glyph(Press::B), SteamGlyph::KeyCap("Esc"));
+        for dir in [Dir::Left, Dir::Right] {
+            assert_eq!(keyboard.glyph(Press::Move(dir)), SteamGlyph::KeyCap("\u{2190}/\u{2192}"));
+        }
+
+        // Direct non-Steam preview callers keep the existing fallback rule.
+        let preview = FooterInputPresentation::capture(true, false,
+            || (Some(GlyphFamily::PlayStation), true));
+        assert_eq!(preview.gesture_key(), (GlyphFamily::Nintendo, true));
     }
 
     #[test]
