@@ -39,7 +39,7 @@ impl Scope {
         let owner = crate::offline_ui::session_owner(state)?;
         let login = app.qam_identity_epochs().0;
         let game = state.apps.as_ref().and_then(|apps| apps.get(&id));
-        (id != 0 && !model::is_shortcut_app_id(id) && owner != 0 && login != 0
+        (id != 0 && !model::art::is_shortcut_app_id(id) && owner != 0 && login != 0
             && state.launch_epoch != 0 && !app.demo && !app.exiting && bp.active
             && bp.is_steam_skin() && !bp.in_game() && bp.page() == Page::GameManage(id)
             && game.is_some_and(|game| game.app_id == id && game.kind.eq_ignore_ascii_case("game")))
