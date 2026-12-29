@@ -113,6 +113,9 @@ mod evidence {
     use std::time::Duration;
     use std::time::Instant;
 
+    // The host bounds report readiness; it is not an IMU clock.
+    const HOST_REPORT_WINDOW: Duration = Duration::from_millis(20);
+
     // InputPlumber v0.83.0 drivers/steam_deck/hid_report.rs and
     // input/target/steam_deck.rs:poll(). The counter is incremented by
     // the transport, independently of IMU delivery. It is NOT a clock.
@@ -240,6 +243,11 @@ mod evidence {
                 }
             }
             None
+        }
+
+        fn discard_game_motion(&mut self) {
+            self.game_trigger = None;
+            self.event = None;
         }
 
         pub(super) fn quiet(&mut self, wait_started: Instant) {
@@ -433,7 +441,7 @@ mod evidence {
         estimate: Estimate,
         generation: Option<u64>,
         last: Option<(Instant, u64)>,
-        sample: Option<(OdinGyroSample, Instant)>,
+        sample: Option<(OdinGyroSample, Instant)>, // sample and its exclusive deadline
     }
 
     impl HostEvents {
@@ -506,34 +514,62 @@ mod evidence {
             game: bool,
             estimate: Option<&mut Estimate>,
         ) -> bool {
-            let Some(since) = reports.window_start else {
-                *self = Self::default();
-                return false;
-            };
+            let read_window = reports.window_start;
+            let drain_age = drained_at.checked_duration_since(ready);
             if generation == 0
                 || self.generation.is_some_and(|old| old != generation)
                 || ns == 0
-                || self.last.is_some_and(|(at, stamp)| {
-                    // Poll timeouts can bound readiness, never bridge a lost stream.
-                    ready <= at
-                        || ns <= stamp
-                        || ready.saturating_duration_since(at) >= GYRO_REPORT_MAX_AGE
-                })
-                || ready
-                    .checked_duration_since(since)
-                    .is_none_or(|age| age > Duration::from_millis(20))
-                || drained_at
-                    .checked_duration_since(ready)
-                    .is_none_or(|age| age > Duration::from_millis(20))
+                || self.last.is_some_and(|(at, stamp)| ready <= at || ns <= stamp)
+                || read_window.is_some_and(|since| since > ready)
+                || drain_age.is_none_or(|age| age > HOST_REPORT_WINDOW)
             {
+                // A bad clock/generation or slow/inverted drain is not a
+                // recoverable pause. Never hand its trigger to the game.
+                if game {
+                    reports.discard_game_motion();
+                }
                 *self = Self::default();
                 return false;
             }
+            let gap = self.last.map(|(at, _)| ready - at);
+            let since = read_window.filter(|&at| {
+                ready - at <= HOST_REPORT_WINDOW
+                    && gap.is_none_or(|age| age < GYRO_REPORT_MAX_AGE)
+                    && (!game || drain_age.is_some_and(|age| age < HOST_REPORT_WINDOW))
+            });
+            if !game && since.is_none() {
+                *self = Self::default();
+                return false;
+            }
+
             self.generation = Some(generation);
             self.last = Some((ready, ns));
+            let Some(since) = since else {
+                // A monotonic pause on the same verified game reader is a
+                // boundary, not an unplug. Quiet polls bound queue readiness
+                // but cannot refresh the previous actual game packet. Keep
+                // the reader, and tell the existing consumer to cancel and
+                // re-arm from later reports rather than replay this packet.
+                self.sample = None;
+                reports.single = false;
+                reports.gravity = None;
+                reports.discard_game_motion();
+                if let Some(estimate) = estimate {
+                    estimate.interrupt(State::Waiting);
+                }
+                return true;
+            };
+
             if game {
                 if let Some(estimate) = estimate {
                     estimate.observe(reports, since, ready);
+                }
+                // Game delivery is packet-local. A still-credible stationary
+                // observation must not bridge a missing mouse interval or
+                // carry a held physical gate across the output boundary.
+                self.sample = None;
+                if gap.is_some_and(|age| age >= HOST_REPORT_WINDOW) {
+                    reports.discard_game_motion();
                 }
             } else {
                 self.estimate.observe(reports, since, ready);
@@ -543,6 +579,12 @@ mod evidence {
             if !reports.single || reports.previous.is_none_or(|(_, axes)| axes == [0; 3]) {
                 self.sample = None;
             } else if let Some(raw) = reports.event.take() {
+                let expires = since + GYRO_REPORT_MAX_AGE;
+                let expires = if game {
+                    expires.min(ready + HOST_REPORT_WINDOW)
+                } else {
+                    expires
+                };
                 self.sample = Some((
                     OdinGyroSample {
                         generation,
@@ -554,20 +596,16 @@ mod evidence {
                         received_at: ready,
                         host_event_ns: ns,
                     },
-                    since,
+                    expires,
                 ));
             }
             true
         }
 
         pub(super) fn take(&mut self, generation: u64, now: Instant) -> Option<OdinGyroSample> {
-            let (event, since) = self.sample.take()?;
-            (event.generation == generation
-                && event.received_at <= now
-                && now
-                    .checked_duration_since(since)
-                    .is_some_and(|age| age < GYRO_REPORT_MAX_AGE))
-            .then_some(event)
+            let (event, expires) = self.sample.take()?;
+            (event.generation == generation && event.received_at <= now && now < expires)
+                .then_some(event)
         }
     }
 
@@ -1505,6 +1543,162 @@ mod tests {
             };
             out[..64].copy_from_slice(&bytes);
             Ok(64)
+        }
+    }
+
+    fn held_mouse() -> crate::pads::gyro::GyroConfig {
+        use crate::pads::gyro::{GyroActivation, GyroBehavior, GyroConfig};
+        GyroConfig {
+            behavior: GyroBehavior::AsMouse,
+            activation: GyroActivation::ButtonHold,
+            activation_button_mask: 0x1000,
+            ..Default::default()
+        }
+    }
+
+    fn mouse_frame(seq: u32, axes: [i16; 3], held: bool) -> [u8; 64] {
+        let mut bytes = frame(seq, axes);
+        bytes[8] = if held { 128 } else { 0 };
+        bytes
+    }
+
+    #[test]
+    fn w52_odin_game_pause_anchors_same_reader_without_motion_or_held_gate() {
+        use super::evidence::HostEvents;
+        let one_ms = Duration::from_millis(1);
+        for quiet in [false, true] {
+            for ms in [19, 20, 21, 149, 150, 151, 2_000] {
+                let mut reports = Reports::default();
+                let mut events = HostEvents::default();
+                let start = Instant::now();
+                reports.drain(&mut Feed::one(frame(10, [1; 3])), start).unwrap();
+                let first = start + one_ms;
+                reports.drain_game(
+                    &mut Feed::one(mouse_frame(11, [5; 3], true)), first, held_mouse(),
+                ).unwrap();
+                assert!(events.observe_game(&mut reports, 7, first, 10, first, None));
+                let last = first + one_ms;
+                reports.drain_game(
+                    &mut Feed::one(mouse_frame(12, [6; 3], true)), last, held_mouse(),
+                ).unwrap();
+                assert!(events.observe_game(&mut reports, 7, last, 11, last, None));
+                assert!(events.take(7, last).is_some());
+
+                let resumed = last + Duration::from_millis(ms);
+                if quiet {
+                    reports.quiet(resumed - one_ms);
+                }
+                reports.drain_game(
+                    &mut Feed::one(mouse_frame(13, [200; 3], true)), resumed, held_mouse(),
+                ).unwrap();
+                assert!(events.observe_game(&mut reports, 7, resumed, 12, resumed, None));
+                assert_eq!(reports.game_trigger.is_some_and(|t| t.button_hold), ms < 20);
+                assert_eq!(events.take(7, resumed).is_some(), ms < 20);
+
+                let next = resumed + one_ms;
+                reports.drain_game(
+                    &mut Feed::one(mouse_frame(14, [201; 3], false)), next, held_mouse(),
+                ).unwrap();
+                assert!(events.observe_game(&mut reports, 7, next, 13, next, None));
+                assert!(!reports.game_trigger.unwrap().button_hold);
+                assert_eq!(events.take(7, next).is_some(), quiet || ms < 150);
+
+                // No re-arm or sign change: the caller sees the next actual
+                // held gate and uncorrected Deck x/roll/-yaw convention.
+                let fresh = next + one_ms;
+                reports.drain_game(
+                    &mut Feed::one(mouse_frame(15, [16384, i16::MIN, -8192], true)),
+                    fresh, held_mouse(),
+                ).unwrap();
+                assert!(events.observe_game(&mut reports, 7, fresh, 14, fresh, None));
+                assert!(reports.game_trigger.unwrap().button_hold);
+                let sample = events.take(7, fresh).unwrap();
+                assert_eq!(sample.degrees_per_second, [1000., -500., 2000.]);
+                assert_eq!((sample.host_event_ns, sample.received_at), (14, fresh));
+            }
+        }
+    }
+
+    #[test]
+    fn w52_odin_game_issued_sample_expires_and_never_survives_a_new_packet() {
+        use super::evidence::HostEvents;
+        let one_ms = Duration::from_millis(1);
+        for case in 0..6 {
+            let mut reports = Reports::default();
+            let mut events = HostEvents::default();
+            let start = Instant::now();
+            reports.drain(&mut Feed::one(frame(10, [1; 3])), start).unwrap();
+            let first = start + one_ms;
+            reports.drain_game(
+                &mut Feed::one(mouse_frame(11, [5; 3], true)), first, held_mouse(),
+            ).unwrap();
+            assert!(events.observe_game(&mut reports, 7, first, 10, first, None));
+            let ready = first + one_ms;
+            reports.drain_game(
+                &mut Feed::one(mouse_frame(12, [6; 3], true)), ready, held_mouse(),
+            ).unwrap();
+            assert!(events.observe_game(&mut reports, 7, ready, 11, ready, None));
+
+            match case {
+                0 => assert!(events.take(7, ready + Duration::from_millis(19)).is_some()),
+                1 => assert!(events.take(7, ready + Duration::from_millis(20)).is_none()),
+                2 => assert!(events.take(8, ready).is_none()),
+                3 => assert!(events.take(7, ready - one_ms).is_none()),
+                4 => {
+                    let next = ready + one_ms;
+                    reports.drain_game(
+                        &mut Feed::one(mouse_frame(13, [6; 3], true)), next, held_mouse(),
+                    ).unwrap();
+                    assert!(events.observe_game(&mut reports, 7, next, 12, next, None));
+                    assert!(events.take(7, next).is_none(), "identical packet cannot replay");
+                }
+                5 => {
+                    let next = ready + one_ms;
+                    reports.drain_game(
+                        &mut Feed::one(mouse_frame(13, [7; 3], true)), next, held_mouse(),
+                    ).unwrap();
+                    assert!(events.observe_game(
+                        &mut reports, 7, next, 12, next + Duration::from_millis(20), None,
+                    ));
+                    assert!(reports.game_trigger.is_none(), "late drain loses held gate");
+                    assert!(!reports.single_source(), "late drain cannot renew calibration");
+                }
+                _ => unreachable!(),
+            }
+            assert!(events.take(7, ready + GYRO_REPORT_MAX_AGE).is_none());
+        }
+    }
+
+    #[test]
+    fn w52_odin_game_wrong_generation_bad_clock_and_slow_drain_cannot_reanchor() {
+        use super::evidence::HostEvents;
+        let one_ms = Duration::from_millis(1);
+        for case in 0..6 {
+            let mut reports = Reports::default();
+            let mut events = HostEvents::default();
+            let start = Instant::now();
+            reports.drain(&mut Feed::one(frame(10, [1; 3])), start).unwrap();
+            let first = start + one_ms;
+            reports.drain_game(
+                &mut Feed::one(mouse_frame(11, [5; 3], true)), first, held_mouse(),
+            ).unwrap();
+            assert!(events.observe_game(&mut reports, 7, first, 10, first, None));
+            let next = first + one_ms;
+            reports.drain_game(
+                &mut Feed::one(mouse_frame(12, [6; 3], true)), next, held_mouse(),
+            ).unwrap();
+            let (generation, ready, ns, drained) = match case {
+                0 => (8, next, 11, next),
+                1 => (7, next, 0, next),
+                2 => (7, next, 10, next),
+                3 => (7, first, 11, next),
+                4 => (7, next, 11, first),
+                5 => (7, next, 11, next + Duration::from_millis(21)),
+                _ => unreachable!(),
+            };
+            assert!(!events.observe_game(&mut reports, generation, ready, ns, drained, None));
+            assert!(reports.game_trigger.is_none());
+            assert!(events.take(generation, next).is_none());
         }
     }
 
