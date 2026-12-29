@@ -1063,10 +1063,86 @@ struct ReplayLedgerState{
     ended:bool,
     error:Option<&'static str>,
 }
+// A positive encoder inventory hint belongs to one ring source only. It
+// carries no media data, and never substitutes for export/decode verification.
+#[cfg(any(target_os="linux",test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReplayEncoderKey {
+    executable: PathBuf,
+    stamp: TrimSourceStamp,
+    version: String,
+}
+#[cfg(any(target_os="linux",test))]
+#[derive(Default)]
+struct ReplaySoftwareInventory {
+    positive: Mutex<Option<(ReplayEncoderKey, VideoEncoder)>>,
+}
+#[cfg(any(target_os="linux",test))]
+impl ReplaySoftwareInventory {
+    fn select(&self, key: Option<&ReplayEncoderKey>, current: &impl Fn()->bool,
+        probe: impl FnOnce()->Option<VideoEncoder>) -> Option<VideoEncoder>
+    {
+        if !current() { return None; }
+        // Never wait on a process while holding this lock or the ring ledger.
+        if let Some(key) = key {
+            if let Some(codec) = self.positive.lock().ok().and_then(|slot|
+                slot.as_ref().filter(|(saved, _)| saved == key).map(|(_, codec)| *codec)) {
+                return (current() && codec != VideoEncoder::V4l2).then_some(codec);
+            }
+        }
+        let codec = probe().filter(|codec| *codec != VideoEncoder::V4l2)?;
+        if !current() { return None; }
+        if let Some(key) = key {
+            if let Ok(mut slot) = self.positive.lock() {
+                *slot = Some((key.clone(), codec));
+            }
+        }
+        Some(codec)
+    }
+
+    fn invalidate(&self, key: Option<&ReplayEncoderKey>) {
+        if let Some(key) = key {
+            if let Ok(mut slot) = self.positive.lock() {
+                if slot.as_ref().is_some_and(|(saved, _)| saved == key) { *slot = None; }
+            }
+        }
+    }
+}
+
+#[cfg(target_os="linux")]
+fn replay_encoder_stamp(path: &Path) -> Option<(PathBuf, TrimSourceStamp)> {
+    let executable = fs::canonicalize(path).ok()?;
+    let stamp = TrimSourceStamp::read(&executable).ok()?;
+    Some((executable, stamp))
+}
+#[cfg(target_os="linux")]
+impl ReplayEncoderKey {
+    fn still_current(&self, path: &Path) -> bool {
+        replay_encoder_stamp(path).is_some_and(|(executable, stamp)|
+            executable == self.executable && stamp == self.stamp)
+    }
+}
+#[cfg(target_os="linux")]
+fn replay_encoder_key(path: &Path, current: &impl Fn()->bool)
+    -> Result<Option<ReplayEncoderKey>, &'static str>
+{
+    let before = replay_encoder_stamp(path);
+    // This replaces the prior per-save FFmpeg reachability probe: retain the
+    // fresh exact version/build/library report and bind it to the executable.
+    let version = bounded_media_output_while(media_command(path).arg("-version"),
+        Duration::from_secs(2), current).ok_or("FFmpeg support check failed")?;
+    if !current() { return Err("Recording publication authorization revoked"); }
+    let after = replay_encoder_stamp(path);
+    if before != after { return Err("FFmpeg changed during replay support check"); }
+    Ok(before.filter(|_| !version.trim().is_empty()).map(|(executable, stamp)|
+        ReplayEncoderKey { executable, stamp, version }))
+}
+
 #[cfg(any(target_os="linux",test))]
 struct ReplayLedger{
     root:PathBuf,prefix:String,
     state:Mutex<ReplayLedgerState>,changed:std::sync::Condvar,
+    software_inventory: Arc<ReplaySoftwareInventory>,
 }
 #[cfg(any(target_os = "linux", test))]
 impl ReplayLedgerState {
@@ -1085,7 +1161,8 @@ fn csv_ms(s:&str)->Option<u64>{
 #[cfg(any(target_os="linux",test))]
 impl ReplayLedger{
     fn new(root:PathBuf,prefix:String)->Self{
-        Self{root,prefix,state:Mutex::new(ReplayLedgerState::default()),changed:std::sync::Condvar::new()}
+        Self{root,prefix,state:Mutex::new(ReplayLedgerState::default()),changed:std::sync::Condvar::new(),
+            software_inventory: Arc::new(ReplaySoftwareInventory::default())}
     }
     fn fail(&self,why:&'static str){
         let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());s.error.get_or_insert(why);s.ended=true;self.changed.notify_all();
@@ -4420,10 +4497,13 @@ impl RecordingManager {
             // The real worker uses the cached selected pair and rechecks that
             // pair before touching an output. It cannot fall back to a new,
             // unverified encoder or verifier after admission.
-            let ready = probe_media_tool(&ffmpeg).map_err(|e| e.reason(false))
-                .and_then(|_| probe_media_tool(&probe).map_err(|e| e.reason(true)));
+            let ready = if encoder == VideoEncoder::V4l2 {
+                replay_encoder_key(&ffmpeg, &|| permit.valid())
+            } else {
+                probe_media_tool(&ffmpeg).map(|_| None).map_err(|e| e.reason(false))
+            }.and_then(|key| probe_media_tool(&probe).map(|_| key).map_err(|e| e.reason(true)));
             let (result,recovery) = match ready {
-                Ok(()) => export_live_tail(&ffmpeg,&probe,encoder,read,directory,&dir,&worker_path,&permit,&worker_scope,job_id,&quota,expected_audio),
+                Ok(key) => export_live_tail(&ffmpeg,&probe,encoder,key,read,directory,&dir,&worker_path,&permit,&worker_scope,job_id,&quota,expected_audio),
                 Err(reason) => (Err(reason), None),
             };
             let (path,ms,recovery)=match result{
@@ -6204,7 +6284,7 @@ const REPLAY_MP4_VIDEO_ARGS: [&str; 10] = [
 ];
 
 #[cfg(target_os="linux")]
-fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,mut read:ReplayReadLease,
+fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Option<ReplayEncoderKey>,mut read:ReplayReadLease,
     directory:Arc<tempfile::TempDir>,root:&Path,target:&Path,permit:&PublicationPermit,scope:&RecordingScope,job_id:u64,
     quota:&PublicationQuota,expected_audio:bool)
 ->(Result<PublishedClip,&'static str>,Option<PathBuf>){
@@ -6221,6 +6301,8 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,mut read:Repla
         { true }
     };
     let current=||permit.valid() && wake_current();
+    // Copy only the small source-owned inventory cell, not the ring/pin.
+    let software_inventory=Arc::clone(&read.ledger.software_inventory);
     if !current() || !scope.valid() || job_id==0{return (Err("Recording publication authorization revoked"),None);}
     let Some(coverage)=read.coverage.take() else{return (Err("Replay source coverage unavailable"),None);};
     let selected = match read.wait_closed() {
@@ -6301,8 +6383,18 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,mut read:Repla
         let export_encoder=if encoder==VideoEncoder::V4l2{
             #[cfg(target_arch = "aarch64")]
             {
-                screencopy::probe_software_encoder(ffmpeg)
-                    .ok_or("No independent software encoder for replay")?
+                let key = encoder_key.as_ref();
+                if key.is_some_and(|key| !key.still_current(ffmpeg)) {
+                    return Err("FFmpeg changed during replay support check");
+                }
+                let candidate = software_inventory.select(key, &current,
+                    || screencopy::probe_software_encoder(ffmpeg, &current))
+                    .ok_or("No independent software encoder for replay")?;
+                if key.is_some_and(|key| !key.still_current(ffmpeg)) {
+                    software_inventory.invalidate(key);
+                    return Err("FFmpeg changed during replay support check");
+                }
+                candidate
             }
             #[cfg(not(target_arch = "aarch64"))]
             {
@@ -6317,8 +6409,15 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,mut read:Repla
             // rate, so distinct VFR presentations do not quantize to one tick.
             .args(["-ss",&offset,"-t",&duration,"-map","0:v:0","-map","0:a:0?","-c:a","aac","-c:v",export_encoder.name()])
             .args(REPLAY_MP4_VIDEO_ARGS).arg(&stage);
-        bounded_media_output_while(&mut cmd,Duration::from_secs((length/1000).saturating_mul(4).clamp(30,240)),&current).ok_or("Failed to export actual replay interval")?;
+        if bounded_media_output_while(&mut cmd,Duration::from_secs((length/1000).saturating_mul(4).clamp(30,240)),&current).is_none() {
+            // A failed/aborted export must not keep an unusable cached hint.
+            software_inventory.invalidate(encoder_key.as_ref());
+            return Err("Failed to export actual replay interval");
+        }
         if !current(){return Err("Recording publication authorization revoked");}
+        if encoder_key.as_ref().is_some_and(|key| !key.still_current(ffmpeg)) {
+            return Err("FFmpeg changed during replay export");
+        }
         let stamp=TrimSourceStamp::read(&stage)?;
         let decoded=verify_video_decode(ffmpeg,probe,&stage,&current,true);
         if !current(){return Err("Recording publication authorization revoked");}
@@ -6345,6 +6444,9 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,mut read:Repla
         if !audio_ok{return Err("Replay audio did not survive export");}
         fs::File::open(&stage).and_then(|f|f.sync_all()).map_err(|_|"Replay writeback failed")?;
         if TrimSourceStamp::read(&stage)?!=stamp{return Err("Replay staging file changed during verification");}
+        if encoder_key.as_ref().is_some_and(|key| !key.still_current(ffmpeg)) {
+            return Err("FFmpeg changed during replay verification");
+        }
         quota.publish(root,&stage,stamp,target,permit,|| {
             if !wake_current() || !permit.not_expired() || !scope.valid() || job_id==0{
                 return Err("Recording publication authorization revoked");
@@ -6359,6 +6461,7 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,mut read:Repla
     // Do not let another press duplicate that visible file. Pre-link failures
     // release the claim, preserving the existing private recovery behavior.
     if result.is_ok() { segment_save.mark_linked(); }
+    else { software_inventory.invalidate(encoder_key.as_ref()); }
     // A hard scope/permission revocation must not retain a new private
     // recovery copy of that previous source. Keep recoverable failures only
     // while the already admitted publication authority has not been revoked.
@@ -9176,6 +9279,52 @@ mod ui_w10_rolling_replay_tests{
         assert_eq!((next.begin,next.end),(0,33));
         assert!(other.note_source_frame(now+Duration::from_millis(500),9_500_000_000).is_err());
         assert!(!other.healthy()); // pause/wake is not replay stitching
+    }
+
+    #[test]
+    fn w52_replay_inventory_only_reuses_current_source_version_and_software() {
+        use std::cell::Cell;
+        let stamp=TrimSourceStamp {
+            len: 17, modified: UNIX_EPOCH,
+            #[cfg(unix)]
+            unix: (1, 2, 3, 4),
+        };
+        let key=ReplayEncoderKey { executable: PathBuf::from("synthetic-ffmpeg"), stamp,
+            version: "version a".into() };
+        let mut changed=key.clone();
+        changed.version="version b".into();
+        let ring=ReplayLedger::new(PathBuf::from("synthetic-ring"),PREFIX.into());
+        let source=&ring.software_inventory;
+        let next_ring=ReplayLedger::new(PathBuf::from("synthetic-ring"),PREFIX.into());
+        let next_source=&next_ring.software_inventory;
+        assert!(!Arc::ptr_eq(source,next_source));
+        let calls=Cell::new(0);
+        let probe=|| {calls.set(calls.get()+1);Some(VideoEncoder::X264)};
+        assert_eq!(source.select(Some(&key), &||true, probe),Some(VideoEncoder::X264));
+        assert_eq!(source.select(Some(&key), &||true, ||panic!("duplicate inventory")),Some(VideoEncoder::X264));
+        assert_eq!(calls.get(),1);
+        assert_eq!(source.select(Some(&changed), &||true, probe),Some(VideoEncoder::X264));
+        assert_eq!(next_source.select(Some(&changed), &||true, probe),Some(VideoEncoder::X264));
+        assert_eq!(calls.get(),3);
+        assert_eq!(source.select(Some(&changed), &||false, ||panic!("revoked inventory")),None);
+        source.invalidate(Some(&changed));
+        assert_eq!(source.select(Some(&changed), &||true, ||Some(VideoEncoder::V4l2)),None);
+        assert_eq!(source.select(Some(&changed), &||true, probe),Some(VideoEncoder::X264));
+        assert_eq!(calls.get(),4);
+        let mut replaced=changed.clone();
+        replaced.stamp.len+=1;
+        assert_eq!(source.select(Some(&replaced), &||true, probe),Some(VideoEncoder::X264));
+        assert_eq!(source.select(None, &||true, probe),Some(VideoEncoder::X264));
+        assert_eq!(source.select(None, &||true, probe),Some(VideoEncoder::X264));
+        assert_eq!(calls.get(),7);
+        // A query that finishes after cancellation cannot populate the cell.
+        let active=Cell::new(true);
+        let cancelled_source=ReplaySoftwareInventory::default();
+        assert_eq!(cancelled_source.select(Some(&key), &||active.get(), || {
+            active.set(false);Some(VideoEncoder::X264)
+        }),None);
+        assert_eq!(cancelled_source.select(Some(&key), &||true, probe),Some(VideoEncoder::X264));
+        assert_eq!(calls.get(),8);
     }
 
     #[test]
