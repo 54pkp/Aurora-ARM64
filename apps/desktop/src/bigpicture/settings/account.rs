@@ -5,6 +5,8 @@ use crate::bigpicture::quick_access::steam_offline_switch::{self as transition, 
 
 #[path = "store_discovery.rs"]
 mod store_discovery;
+#[path = "account/chat_filter.rs"]
+pub(super) mod chat_filter;
 
 pub(super) fn consume_store_preferences_back(bp:&mut BigPicture)->bool { store_discovery::consume_back(bp) }
 pub(super) fn store_manage_card_content(key:&str)->Option<(String,String)> {
@@ -714,6 +716,24 @@ pub(super) fn friends_chat_rows(prefs: &crate::app::Prefs, flags: AppFlags) -> V
     }
     rows.extend([master, preview]);
     rows
+}
+
+pub(super) fn native_friends_chat_rows(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,
+    flags:AppFlags,steam_launcher:bool)->Vec<Row>
+{
+    if steam_launcher {
+        if let Some(review)=chat_filter::rows(bp,f,ctx){return review;}
+        let mut rows=friends_chat_rows(&f.app.prefs,flags);
+        let manage=chat_filter::manage_row(bp,f,ctx);
+        insert_chat_filter_before_font(&mut rows,manage);
+        rows
+    }else{friends_chat_rows(&f.app.prefs,flags)}
+}
+
+pub(super) fn insert_chat_filter_before_font(rows:&mut Vec<Row>,manage:Row){
+    let index=rows.iter().position(|r|matches!(r,Row::Radio{key:"friends-chat-font-size",..}))
+        .unwrap_or(rows.len());
+    rows.insert(index,manage);
 }
 
 pub(super) fn home_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) -> Vec<Row> {

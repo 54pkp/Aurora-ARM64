@@ -2328,7 +2328,7 @@ impl BigPicture {
             || matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
                 | client::Event::LoginFailed(_) | client::Event::LoginCancelled | client::Event::ConnectionError { .. }
                 | client::Event::GameStarted { .. })
-        { self.clear_controller_property_returns(); }
+        { self.clear_controller_property_returns(); self.settings.retire_chat_filter_visit(); }
         if matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
             | client::Event::LoginFailed(_) | client::Event::LoginCancelled | client::Event::ConnectionError { .. }
             | client::Event::GameStarted { .. })
@@ -3025,6 +3025,7 @@ impl BigPicture {
     }
 
     fn leave_unchecked(&mut self, ctx: &egui::Context) {
+        self.settings.retire_chat_filter_visit();
         steam_ui::compat_feedback::retire(self);
         dispatch_accessibility_reader(focus::reader::revoke_frame(ctx));
         self.startup_movie.leave(ctx);
@@ -3872,6 +3873,7 @@ impl BigPicture {
     }
 
     fn arrive(&mut self, now: f64, slide: f32) {
+        self.settings.retire_chat_filter_visit();
         // A different page visit cannot retain even a local microphone test.
         client::voice::local_monitor::revoke_all();
         // Only the exact direct Media detail visit can restore its QAM row.
@@ -10363,6 +10365,7 @@ impl BigPicture {
         }
         client::voice::local_monitor::retain_scope(self.local_mic_test_scope(app, &ctx).as_ref());
         steam_ui::compat_feedback::reconcile(self, app, &ctx);
+        settings::prepare_chat_filter_root(self,&app.state,app.demo,app.exiting,&ctx);
         let quick_chat_owned = settings::quick_chat_host::prepare_root(self,&app.state,app.demo,app.exiting,&ctx);
         // The real view is on this stack, not app.bigpicture's temporary
         // placeholder. Retire the worker before private rows can paint.
