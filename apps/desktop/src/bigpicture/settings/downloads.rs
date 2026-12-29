@@ -1665,19 +1665,63 @@ struct ScanScope {
 }
 
 type VolumeIdentities = std::collections::BTreeMap<PathBuf, storage_details::MountInstance>;
+use local::storage_breakdown::{VolumeAccountSnapshot, VolumeStorageUsage};
+
+#[derive(Clone)]
+struct AccountedVolume {
+    mount: storage_details::MountInstance,
+    usage: VolumeStorageUsage,
+}
+type VolumeReadouts = Arc<std::collections::BTreeMap<PathBuf, AccountedVolume>>;
+
+// The backend proves which roots share a sample. Bind each of those exact
+// paths to its own unchanged root identity, never to a size or row index.
+fn bind_volume_readouts(
+    volumes: Vec<VolumeAccountSnapshot>, before: &VolumeIdentities, after: &VolumeIdentities,
+) -> VolumeReadouts {
+    let mut claims = std::collections::BTreeMap::new();
+    for volume in &volumes {
+        for root in &volume.roots { *claims.entry(root).or_insert(0usize) += 1; }
+    }
+    let mut readouts = std::collections::BTreeMap::new();
+    for volume in &volumes {
+        let Some(mount) = volume.roots.first().and_then(|root| after.get(root)) else { continue; };
+        if !volume.roots.iter().all(|root| claims.get(root) == Some(&1)
+            && after.get(root).is_some_and(|current|
+                current.mount == mount.mount && before.get(root) == Some(current)))
+        {
+            continue;
+        }
+        for root in &volume.roots {
+            let Some(current) = after.get(root) else { continue; };
+            readouts.insert(root.clone(), AccountedVolume { mount: current.clone(), usage: volume.usage });
+        }
+    }
+    Arc::new(readouts)
+}
+
+fn sampled_volume(
+    readouts: &VolumeReadouts, receipt: Instant, selected: &storage_details::VolumeKey,
+) -> Option<VolumeStorageUsage> {
+    if receipt != selected.receipt { return None; }
+    readouts.get(&selected.root).filter(|row| row.mount == selected.mount).map(|row| row.usage)
+}
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 type InstallDriveIdentity = local::odin_storage::LibraryId;
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 type InstallDriveIdentity = PathBuf;
 type InstallDriveIdentities = std::collections::BTreeMap<PathBuf, InstallDriveIdentity>;
 type ScanOutput = Result<(Vec<StorageEntry>, Option<u64>, Vec<local::LibraryCandidate>,
-    VolumeIdentities, InstallDriveIdentities), ()>;
+    VolumeIdentities, InstallDriveIdentities, VolumeReadouts), ()>;
 
 enum ProbePhase {
     Idle,
     Scanning(mpsc::Receiver<ScanOutput>),
     Failed,
-    Ready { cache_size: Option<u64>, identities: VolumeIdentities, installable: InstallDriveIdentities },
+    Ready {
+        cache_size: Option<u64>, identities: VolumeIdentities, installable: InstallDriveIdentities,
+        readouts: VolumeReadouts,
+    },
 }
 
 #[derive(Clone)]
@@ -1685,6 +1729,7 @@ struct RetainedVolume {
     receipt: Instant,
     entries: Arc<Vec<StorageEntry>>,
     identities: VolumeIdentities,
+    readouts: VolumeReadouts,
 }
 
 // Paint-only first-screen observations. Never promoted to storage_cache or
@@ -1728,7 +1773,7 @@ impl FirstVolumeProbe {
                 Ok((receipt, entries, identities)) if !identities.is_empty()
                     && now.checked_duration_since(receipt).is_some_and(|age| age < STORAGE_REFRESH_AGE)
                     => FirstVolumePhase::Ready(RetainedVolume {
-                    receipt, entries: Arc::new(entries), identities,
+                    receipt, entries: Arc::new(entries), identities, readouts: Default::default(),
                 }),
                 _ => FirstVolumePhase::Failed,
             };
@@ -1752,9 +1797,9 @@ fn retire_volume_authority(
     let same = scan.scope == scope;
     let retained = if same {
         match (&scan.phase, cache.take()) {
-            (ProbePhase::Ready { identities, .. }, Some((receipt, entries, _)))
+            (ProbePhase::Ready { identities, readouts, .. }, Some((receipt, entries, _)))
                 if receipt == scan.ticket && !identities.is_empty() => Some(RetainedVolume {
-                    receipt, entries: Arc::new(entries), identities: identities.clone(),
+                    receipt, entries: Arc::new(entries), identities: identities.clone(), readouts: readouts.clone(),
                 }),
             _ => None,
         }
@@ -2018,7 +2063,7 @@ fn update_storage_probe(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, now
         bp.focus.take_press();
         bp.focus.retire_drawer_pointer_for_repaint();
         scan.phase = match result {
-            Ok((entries, cache_size, candidates, identities, installable)) => {
+            Ok((entries, cache_size, candidates, identities, installable, readouts)) => {
                 // The volume scan never supplies the independent picture-stat value.
                 debug_assert!(cache_size.is_none());
                 // The receiver belongs to this single generation and is dropped
@@ -2030,7 +2075,7 @@ fn update_storage_probe(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, now
                 scan.ticket = receipt;
                 bp.settings.storage_cache = Some((receipt, entries, cache_size.unwrap_or(0)));
                 ctx.data_mut(|d| d.insert_temp(Id::unique(LIBRARY_CANDIDATES), Arc::clone(&candidates)));
-                ProbePhase::Ready { cache_size, identities, installable }
+                ProbePhase::Ready { cache_size, identities, installable, readouts }
             }
             Err(()) => ProbePhase::Failed,
         };
@@ -2320,7 +2365,7 @@ pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             });
             if let Some(retained) = retained {
                 append_storage_volume(&mut out, bp, f, ctx, retained.receipt,
-                    &retained.entries, Some(&retained.identities));
+                    &retained.entries, Some(&retained));
                 out.push(Row::Info { label: t!("Library folders").into(), value: t!("Scanning…").into() });
             }
             None
@@ -2630,10 +2675,19 @@ fn append_first_storage_volume(out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, c
     publish_storage_first_cards(bp, f, ctx, &entries[*index], cards);
 }
 
+fn accounted_volume_title(label: &str, row: Option<&AccountedVolume>) -> String {
+    let capacity = row.and_then(|row| storage_details::accounted_capacity_caption(row.usage))
+        .unwrap_or_else(|| t!("Unknown").to_owned());
+    format!("{label} · {capacity}")
+}
+
 fn append_storage_volume(
     out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, ctx: &egui::Context, receipt: Instant,
-    entries: &[StorageEntry], retained: Option<&VolumeIdentities>,
+    entries: &[StorageEntry], retained: Option<&RetainedVolume>,
 ) -> Option<(Instant, PathBuf)> {
+    let readouts = if let Some(retained) = retained {
+        retained.readouts.clone()
+    } else { live_volume_readouts(ctx, receipt).unwrap_or_default() };
     let locale = hardware_info::DisplayLocale::current();
     let mut options: Vec<_> = entries.iter().map(|entry| drive_option(
         &entry.path, entry.verified_removable_mount.as_deref(), entry.mount_summary.kind, locale,
@@ -2645,7 +2699,7 @@ fn append_storage_volume(
     let default = exact_storage_preference(entries, def);
     let (index, key) = if bp.is_steam_skin() {
         let indexed = retained.map_or_else(|| volume_keys(ctx, receipt, entries),
-            |identities| volume_keys_from_identities(receipt, entries, identities));
+            |retained| paint_volume_keys(receipt, entries, &retained.identities, Some(&readouts)));
         let Some(chosen) = presented_storage_volume(bp, f, ctx, &indexed, default) else {
             out.push(Row::Info { label: t!("Storage volume").into(), value:
                 if retained.is_some() { t!("Scanning…").into() } else { t!("Drive unavailable").into() } });
@@ -2656,7 +2710,8 @@ fn append_storage_volume(
         };
         let tabs = indexed.iter().map(|(i, key)| {
             let entry = &entries[*i];
-            let capacity = storage_details::volume_capacity_caption(entry)
+            let capacity = sampled_volume(&readouts, receipt, key)
+                .and_then(storage_details::accounted_capacity_caption)
                 .unwrap_or_else(|| t!("Unknown").to_owned());
             storage_details::VolumeTab {
                 kind: entry.mount_summary.kind,
@@ -2677,10 +2732,10 @@ fn append_storage_volume(
         let ids = paths.clone();
         let previews = options.iter().zip(entries).map(|((_, label), volume)| (
             storage_details::entry_key(&volume.path),
-            storage_details::volume_caption(label, volume),
+            accounted_volume_title(label, readouts.get(&volume.path)),
         )).collect::<Vec<_>>();
         out.push(choice("storage-volume", t!("Storage volume"), "",
-            storage_details::volume_caption(&title, entry), index == 0, index + 1 == paths.len(),
+            accounted_volume_title(&title, readouts.get(&entry.path)), index == 0, index + 1 == paths.len(),
             keyed_menu_step(previews, Some(index), move |bp, f, ctx, change| {
                 let next = change.index(ids.len(), index);
                 // Selection is presentation only. Revalidate the actual publish
@@ -2694,14 +2749,18 @@ fn append_storage_volume(
             })));
     } else if !bp.is_steam_skin() {
         out.push(Row::Info { label: t!("Storage volume").into(),
-            value: storage_details::volume_caption(&title, entry) });
+            value: accounted_volume_title(&title, readouts.get(&entry.path)) });
     }
     let selected = key.as_ref().map_or_else(
         || storage_details::ReadOnlyLibrarySelection::from_visible_row(receipt, &entry.path),
         storage_details::ReadOnlyLibrarySelection::from_volume,
     );
-    let snapshot = storage_details::VolumeSnapshot::Ready { receipt, entries };
-    // One owner/mount receipt for both the bar and the actionable media rows.
+    let usage = if let Some(key) = key.as_ref() {
+        sampled_volume(&readouts, receipt, key)
+    } else { readouts.get(&entry.path).map(|row| row.usage) };
+    let snapshot = usage.map_or(storage_details::VolumeSnapshot::Unavailable, |usage|
+        storage_details::VolumeSnapshot::Accounted { receipt, entries, usage });
+    // Media navigation keeps its independent owner and legacy action proof.
     let media = if retained.is_none() && bp.is_steam_skin() {
         storage_media_rows(bp, f, ctx, &selected)
     } else { Vec::new() };
@@ -3087,20 +3146,39 @@ fn volume_keys(ctx: &egui::Context, receipt: Instant, entries: &[StorageEntry])
     let Some(state) = storage_probe_state(ctx) else { return Vec::new() };
     let scan = state.lock().unwrap_or_else(|err| err.into_inner());
     if scan.ticket != receipt { return Vec::new(); }
-    let ProbePhase::Ready { identities, .. } = &scan.phase else { return Vec::new() };
-    volume_keys_from_identities(receipt, entries, identities)
+    let ProbePhase::Ready { identities, readouts, .. } = &scan.phase else { return Vec::new() };
+    paint_volume_keys(receipt, entries, identities, Some(readouts))
 }
 
-// Only the painter gets access to the retained map. volume_keys and
-// volume_key_observed continue to require the live authoritative phase.
+fn live_volume_readouts(ctx: &egui::Context, receipt: Instant) -> Option<VolumeReadouts> {
+    let state = storage_probe_state(ctx)?;
+    let scan = state.lock().unwrap_or_else(|err| err.into_inner());
+    let ProbePhase::Ready { readouts, .. } = &scan.phase else { return None; };
+    (scan.ticket == receipt).then(|| readouts.clone())
+}
+
+#[cfg(test)]
 fn volume_keys_from_identities(receipt: Instant, entries: &[StorageEntry], identities: &VolumeIdentities)
     -> Vec<(usize, storage_details::VolumeKey)>
 {
+    paint_volume_keys(receipt, entries, identities, None)
+}
+
+// This includes paint-only roots. Action handlers must still require the
+// legacy per-root proof and must never use membership in this list alone.
+fn paint_volume_keys(
+    receipt: Instant, entries: &[StorageEntry], identities: &VolumeIdentities,
+    readouts: Option<&VolumeReadouts>,
+) -> Vec<(usize, storage_details::VolumeKey)> {
     let mut keys: Vec<_> = entries.iter().enumerate().filter_map(|(index, entry)| {
-        let mount = identities.get(&entry.path).filter(|_| storage_details::entry_is_observed(entry))?;
-        Some((index, storage_details::VolumeKey {
-            root: entry.path.clone(), mount: mount.clone(), receipt,
-        }))
+        let key = storage_details::VolumeKey {
+            root: entry.path.clone(), mount: identities.get(&entry.path)?.clone(), receipt,
+        };
+        let visible = match readouts {
+            Some(readouts) => sampled_volume(readouts, receipt, &key).is_some(),
+            None => storage_details::entry_is_observed(entry),
+        };
+        visible.then_some((index, key))
     }).collect();
     order_steam_volume_keys(&mut keys, entries);
     keys
@@ -3383,7 +3461,8 @@ fn retained_storage_view_matches(
         return false;
     }
     let Some(retained) = scan.retained.as_ref() else { return false };
-    let keys = volume_keys_from_identities(retained.receipt, &retained.entries, &retained.identities);
+    let keys = paint_volume_keys(retained.receipt, &retained.entries, &retained.identities,
+        Some(&retained.readouts));
     let preferred = exact_storage_preference(&retained.entries, preferred_root);
     selected_volume_matches(&keys, current, preferred, before)
         && after.is_none_or(|after| keys.iter().filter(|(_, key)| key == after).count() == 1
@@ -3435,7 +3514,7 @@ pub(super) fn choose_storage_tab(
         ctx.request_repaint();
         return;
     }
-    if !live_storage_receipt(bp, f, ctx, after.receipt, &after.root) { return; }
+    if !storage_receipt_current(bp, f, ctx, after.receipt, None, STORAGE_DETAILS_MAX_AGE) { return; }
     let Some((receipt, entries)) = usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now())
         else { return };
     if receipt != before.receipt { return; }
@@ -3826,8 +3905,10 @@ fn observe_first_volume(
     if root.1 != apps_id.1 {
         return None;
     }
+    let capacity = fs4::statvfs(&apps).ok();
     let (free, total) = first_volume_capacity(
-        fs4::available_space(&apps).ok(), fs4::total_space(&apps).ok(),
+        capacity.as_ref().map(|sample| sample.available_space()),
+        capacity.as_ref().map(|sample| sample.total_space()),
     );
     if first_root_identity(path, mounts).as_ref() != Some(&root)
         || first_root_identity(&apps, mounts).as_ref() != Some(&apps_id)
@@ -3910,6 +3991,17 @@ fn start_first_volume_probe(f: &Frame, ctx: egui::Context, scope: &ScanScope)
     Some(rx)
 }
 
+// Match the backend's checked steamapps mount without scanning any contents.
+fn accounting_root_identity(
+    path: &std::path::Path, mounts: &str,
+) -> Option<(storage_details::MountInstance, (PathBuf, u64, u64))> {
+    let (canonical, dev, inode) = first_root_identity(path, mounts)?;
+    let apps = first_root_identity(&path.join("steamapps"), mounts)?;
+    let mount = covering_mount(Some(mounts), &canonical).unique()?;
+    if covering_mount(Some(mounts), &apps.0).unique()? != mount { return None; }
+    Some((storage_details::MountInstance { canonical, dev, inode, mount: mount.to_owned() }, apps))
+}
+
 fn start_storage_probe(f: &Frame, ctx: egui::Context, scope: ScanScope) -> Option<mpsc::Receiver<ScanOutput>> {
     let lease = ScanLease::acquire(&VOLUME_SCAN_ACTIVE)?;
     let (tx, rx) = mpsc::channel();
@@ -3943,30 +4035,44 @@ fn start_storage_probe(f: &Frame, ctx: egui::Context, scope: ScanScope) -> Optio
 
             let roots: Vec<_> = scope.libraries.iter().map(|(path, _)| path.clone()).collect();
             let candidates = local::discover_writable_library_candidates(&roots);
-            let mut entries = Vec::with_capacity(scope.libraries.len());
+            let mut requests = Vec::new();
+            let mut prior = std::collections::BTreeMap::new();
+            for path in &roots {
+                if started.elapsed() >= SCAN_TIMEOUT { return Err(()); }
+                if incomplete.contains(path) { continue; }
+                if let Some(witness) = accounting_root_identity(path, mounts) {
+                    let ids = installed_by_lib.get(path).into_iter().flatten().map(|copy| copy.app_id).collect();
+                    prior.insert(path.clone(), witness);
+                    requests.push((path.clone(), ids));
+                }
+            }
+            let accounted = local::storage_breakdown::libraries_accounted_storage(&requests);
+            let mut details = std::collections::BTreeMap::new();
+            if accounted.libraries.len() != requests.len() { return Err(()); }
+            for (detailed, (path, _)) in accounted.libraries.into_iter().zip(&requests) {
+                if &detailed.breakdown.library != path || details.insert(path.clone(), detailed).is_some() {
+                    return Err(());
+                }
+            }
+            let before = prior.iter().map(|(root, (mount, _))| (root.clone(), mount.clone())).collect();
             let mut identities = VolumeIdentities::new();
+            for (root, witness) in &prior {
+                if started.elapsed() >= SCAN_TIMEOUT { return Err(()); }
+                if accounting_root_identity(root, mounts).as_ref() == Some(witness) {
+                    identities.insert(root.clone(), witness.0.clone());
+                }
+            }
+            let readouts = bind_volume_readouts(accounted.volumes, &before, &identities);
             let mut installable = InstallDriveIdentities::new();
+            let mut entries = Vec::with_capacity(scope.libraries.len());
             for (path, summary) in scope.libraries {
                 if started.elapsed() >= SCAN_TIMEOUT { return Err(()); }
-                let id = (!incomplete.contains(&path)).then(|| storage_root_identity(&path, mounts)).flatten();
                 let cached_copies = installed_by_lib.remove(&path).unwrap_or_default();
-                let apps: Vec<_> = cached_copies.iter().map(|copy| copy.app_id).collect();
-                let mut detailed = id.as_ref().map(|_| local::storage_breakdown::library_detailed_storage(&path, &apps))
-                    .unwrap_or_default();
-                // A remove/recreate must not publish sizes taken from two
-                // different directories, even if it reused the path string.
-                let mut total_bytes = detailed.breakdown.free_space_bytes
-                    .and_then(|_| fs4::total_space(&path).ok()).unwrap_or(0);
-                if id.is_none() || id != storage_root_identity(&path, mounts) {
-                    detailed = Default::default();
-                    total_bytes = 0;
-                } else if let Some((canonical, dev, inode)) = id
-                    && let Some(mount) = covering_mount(Some(mounts), &canonical).unique()
-                {
-                    identities.insert(path.clone(), storage_details::MountInstance {
-                        canonical, dev, inode, mount: mount.to_owned(),
-                    });
-                }
+                // Keep the original per-root inventory gate. The view-only
+                // volume capacity never creates a free_bytes permission sentinel.
+                let sample = readouts.get(&path);
+                let detailed = sample.and_then(|_| details.remove(&path)).unwrap_or_default();
+                let total_bytes = sample.and_then(|sample| sample.usage.capacity).map_or(0, |cap| cap.total);
                 let breakdown = detailed.breakdown;
                 let free_bytes = breakdown.free_space_bytes;
                 let kind = hardware_info::classify_storage_kind(&path);
@@ -3994,7 +4100,7 @@ fn start_storage_probe(f: &Frame, ctx: egui::Context, scope: ScanScope) -> Optio
                 return Err(());
             }
             // No picture-cache traversal, even if that independent worker is blocked.
-            Ok((entries, None, candidates, identities, installable))
+            Ok((entries, None, candidates, identities, installable, readouts))
         })();
         let _ = tx.send(result);
         ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -5763,7 +5869,7 @@ mod volume_snapshot_tests {
     #[test]
     fn w13_probe_does_not_claim_no_volumes_or_cache_bytes_without_a_receipt() {
         let idle = ProbePhase::Idle;
-        let ready = ProbePhase::Ready { cache_size: None, identities: Default::default(), installable: Default::default() };
+        let ready = ProbePhase::Ready { cache_size: None, identities: Default::default(), installable: Default::default(), readouts: Default::default() };
         assert_eq!(root_storage_state(&idle, None), RootStorageState::Scanning);
         assert_eq!(root_storage_state(&ProbePhase::Failed, Some(&[])), RootStorageState::Failed);
         assert_eq!(root_storage_state(&ready, None), RootStorageState::Scanning);
@@ -5923,11 +6029,11 @@ mod volume_snapshot_tests {
         probe.ticket = next;
         probe.scope = returned;
         assert!(stale_tx.send(Ok((vec![entry(&card)], Some(0), vec![],
-            VolumeIdentities::from([(card.clone(), old_identity.clone())]), InstallDriveIdentities::new()))).is_err());
+            VolumeIdentities::from([(card.clone(), old_identity.clone())]), InstallDriveIdentities::new(), Default::default()))).is_err());
         assert!(fresh_tx.send(Ok((vec![entry(&card)], Some(7), vec![],
-            VolumeIdentities::from([(card.clone(), new_identity.clone())]), InstallDriveIdentities::new()))).is_ok());
+            VolumeIdentities::from([(card.clone(), new_identity.clone())]), InstallDriveIdentities::new(), Default::default()))).is_ok());
         let ProbePhase::Scanning(rx) = &probe.phase else { panic!("retry mock worker"); };
-        let (entries, size, candidates, identities, installable) = rx.try_recv().unwrap().unwrap();
+        let (entries, size, candidates, identities, installable, readouts) = rx.try_recv().unwrap().unwrap();
         assert_eq!(entries[0].path, card);
         assert_eq!(size, Some(7));
         assert!(candidates.is_empty());
@@ -5938,7 +6044,7 @@ mod volume_snapshot_tests {
         let key = storage_details::VolumeKey {
             root: card.clone(), mount: new_identity, receipt: next,
         };
-        probe.phase = ProbePhase::Ready { cache_size: size, identities, installable };
+        probe.phase = ProbePhase::Ready { cache_size: size, identities, installable, readouts };
         let state = Arc::new(Mutex::new(probe));
         let ctx = egui::Context::default();
         ctx.data_mut(|d| d.insert_temp(Id::unique(STORAGE_SCAN), Arc::clone(&state)));
@@ -5948,14 +6054,97 @@ mod volume_snapshot_tests {
         // identity. This is a separate result, not the remount receipt above.
         let (unverified_tx, unverified_rx) = mpsc::channel::<ScanOutput>();
         assert!(unverified_tx.send(Ok((vec![entry(&card)], Some(7), vec![],
-            VolumeIdentities::new(), InstallDriveIdentities::new()))).is_ok());
-        let (entries, size, candidates, identities, installable) = unverified_rx.try_recv().unwrap().unwrap();
+            VolumeIdentities::new(), InstallDriveIdentities::new(), Default::default()))).is_ok());
+        let (entries, size, candidates, identities, installable, readouts) = unverified_rx.try_recv().unwrap().unwrap();
         assert_eq!(entries[0].path, card);
         assert_eq!(size, Some(7));
         assert!(candidates.is_empty());
         assert!(identities.is_empty());
-        state.lock().unwrap().phase = ProbePhase::Ready { cache_size: size, identities, installable };
+        state.lock().unwrap().phase = ProbePhase::Ready { cache_size: size, identities, installable, readouts };
         assert!(!volume_key_observed(&ctx, &key));
+    }
+
+    fn sample_volume_fixture(total: u64, available: u64) -> VolumeStorageUsage {
+        VolumeStorageUsage {
+            capacity: local::odin_storage::VolumeCapacity::measured(total, available),
+            categories: None,
+        }
+    }
+
+    fn sample_mount_fixture(root: &PathBuf, inode: u64, mount: &str) -> storage_details::MountInstance {
+        storage_details::MountInstance { canonical: root.clone(), dev: 7, inode, mount: mount.to_owned() }
+    }
+
+    #[test]
+    fn w52_two_roots_one_accounted_volume_are_selectable_without_copy_authority() {
+        let a = PathBuf::from("/fixture/volume/a");
+        let b = PathBuf::from("/fixture/volume/b");
+        let identities = VolumeIdentities::from([
+            (a.clone(), sample_mount_fixture(&a, 1, "mount7")),
+            (b.clone(), sample_mount_fixture(&b, 2, "mount7")),
+        ]);
+        let usage = sample_volume_fixture(120, 0);
+        let readouts = bind_volume_readouts(vec![VolumeAccountSnapshot {
+            roots: vec![a.clone(), b.clone()], usage, app_usage_complete: false,
+        }], &identities, &identities);
+        let receipt = Instant::now();
+        let entries = [entry(&b), entry(&a)];
+        let keys = paint_volume_keys(receipt, &entries, &identities, Some(&readouts));
+        assert_eq!(keys.len(), 2);
+        assert!(keys.iter().all(|(i, key)| key.root == entries[*i].path
+            && sampled_volume(&readouts, receipt, key) == Some(usage)));
+        assert!(entries.iter().all(|e| !storage_details::entry_is_observed(e)
+            && e.cached_copies.is_empty() && e.verified_removable_mount.is_none()));
+    }
+
+    #[test]
+    fn w52_equal_capacity_mounts_never_coalesce_or_cross_wire() {
+        let a = PathBuf::from("/fixture/mount-a/root");
+        let b = PathBuf::from("/fixture/mount-b/root");
+        let identities = VolumeIdentities::from([
+            (a.clone(), sample_mount_fixture(&a, 7, "mount-a")),
+            (b.clone(), sample_mount_fixture(&b, 7, "mount-b")),
+        ]);
+        let mut first = sample_volume_fixture(120, 0);
+        first.categories = Some(local::storage_breakdown::VolumeCategoryTotals::default());
+        let second = sample_volume_fixture(120, 0);
+        let readouts = bind_volume_readouts(vec![
+            VolumeAccountSnapshot { roots: vec![b.clone()], usage: second, app_usage_complete: false },
+            VolumeAccountSnapshot { roots: vec![a.clone()], usage: first, app_usage_complete: true },
+        ], &identities, &identities);
+        let receipt = Instant::now();
+        let key = storage_details::VolumeKey { root: b.clone(), mount: identities[&b].clone(), receipt };
+        assert_eq!(sampled_volume(&readouts, receipt, &key), Some(second));
+        let cross_wired = storage_details::VolumeKey { mount: identities[&a].clone(), ..key };
+        assert_eq!(sampled_volume(&readouts, receipt, &cross_wired), None);
+        let cross_group = bind_volume_readouts(vec![VolumeAccountSnapshot {
+            roots: vec![a,b], usage: first, app_usage_complete: true,
+        }], &identities, &identities);
+        assert!(cross_group.is_empty());
+    }
+
+    #[test]
+    fn w52_late_receipt_and_replaced_root_cannot_repopulate_selected_card() {
+        let a = PathBuf::from("/fixture/volume/a");
+        let b = PathBuf::from("/fixture/volume/b");
+        let before = VolumeIdentities::from([
+            (a.clone(), sample_mount_fixture(&a, 1, "mount")),
+            (b.clone(), sample_mount_fixture(&b, 2, "mount")),
+        ]);
+        let mut after = before.clone();
+        after.get_mut(&b).unwrap().inode += 1;
+        let sample = VolumeAccountSnapshot {
+            roots: vec![a,b.clone()], usage: sample_volume_fixture(120, 100), app_usage_complete: false,
+        };
+        let old = bind_volume_readouts(vec![sample.clone()], &before, &before);
+        let new = bind_volume_readouts(vec![sample], &before, &after);
+        assert!(new.is_empty());
+        let receipt = Instant::now();
+        let old_b = storage_details::VolumeKey { root: b.clone(), mount: before[&b].clone(), receipt };
+        assert!(sampled_volume(&old, receipt, &old_b).is_some());
+        assert_eq!(sampled_volume(&old, receipt + Duration::from_nanos(1), &old_b), None);
+        let remounted = storage_details::VolumeKey { mount: after[&b].clone(), ..old_b };
+        assert_eq!(sampled_volume(&old, receipt, &remounted), None);
     }
 
     #[test]
@@ -5970,7 +6159,7 @@ mod volume_snapshot_tests {
         };
         let identities = VolumeIdentities::from([(root.clone(), identity.clone())]);
         let mut scan = StorageProbe { scope: scope.clone(), ticket: now, retained: None,
-            first: FirstVolumeProbe::new(now), phase: ProbePhase::Ready { cache_size: None, identities, installable: Default::default() } };
+            first: FirstVolumeProbe::new(now), phase: ProbePhase::Ready { cache_size: None, identities, installable: Default::default(), readouts: Default::default() } };
         let mut observed = entry(&root);
         observed.breakdown.library = root.clone();
         observed.breakdown.free_space_bytes = Some(8);
@@ -6025,6 +6214,8 @@ mod volume_snapshot_tests {
         let mut cache = Some((now, vec![make_entry(&a), make_entry(&b)], 0));
         let mut scan = StorageProbe { scope: scope.clone(), ticket: now, retained: None,
             first: FirstVolumeProbe::new(now), phase: ProbePhase::Ready { cache_size: None,
+                readouts: Arc::new(identities.iter().map(|(root, mount)| (root.clone(),
+                    AccountedVolume { mount: mount.clone(), usage: VolumeStorageUsage::default() })).collect()),
                 identities, installable: Default::default() } };
         let refresh = now + STORAGE_REFRESH_AGE;
         retire_volume_authority(&mut scan, &mut cache, scope.clone(), refresh);
@@ -6080,7 +6271,7 @@ mod volume_snapshot_tests {
         let mut scan = StorageProbe { scope: scope.clone(), ticket: now,
             phase: ProbePhase::Scanning(deep_rx), retained: None,
             first: FirstVolumeProbe { started: now, phase: FirstVolumePhase::Ready(RetainedVolume {
-                receipt: now, entries: Arc::new(vec![make_entry(&a), make_entry(&b)]), identities,
+                receipt: now, entries: Arc::new(vec![make_entry(&a), make_entry(&b)]), identities, readouts: Default::default(),
             }) } };
         assert!(first_storage_view_matches(&scan, &scope, now, Some(&a), None, &a, Some(&b)));
         assert!(first_storage_view_matches(&scan, &scope, now, Some(&b), None, &b, Some(&a)));
@@ -6133,6 +6324,7 @@ mod volume_snapshot_tests {
             identities: VolumeIdentities::from([
                 (card.root.clone(), card.mount.clone()), (internal.root.clone(), internal.mount.clone()),
             ]),
+            readouts: Default::default(),
         };
         let first = first_volume_keys(&previews);
         assert_eq!(first, vec![(1, internal.clone()), (0, card.clone())]);
@@ -6231,7 +6423,7 @@ mod volume_snapshot_tests {
         let mut picture = PictureProbe { scope: (1, 7, 2, Some(7)), ticket: now,
             phase: PicturePhase::Scanning(rx) };
         let volume_ready = ProbePhase::Ready { cache_size: None, identities: Default::default(),
-            installable: Default::default() };
+            installable: Default::default(), readouts: Default::default() };
         poll_picture_probe(&mut picture, now);
         assert!(matches!(picture.phase, PicturePhase::Scanning(_)));
         assert_eq!(root_storage_state(&volume_ready, Some(&[])), RootStorageState::Empty);
@@ -6441,24 +6633,27 @@ fn draw_storage_details_body(
     let mut snapshot = storage_volume_snapshot(&bp.settings, current_roots, now, &selection);
     if let Some(state) = storage_probe_state(ui.ctx()) {
         let scan = state.lock().unwrap_or_else(|e| e.into_inner());
-        if let storage_details::VolumeSnapshot::Ready { entries, .. } = &snapshot {
+        if let storage_details::VolumeSnapshot::Ready { receipt, entries } = snapshot {
             if scan.scope.visit != bp.page_since.to_bits()
                 || scan.scope.mounts != storage_mounts(ui.ctx(), now, false)
                 || !matches!(&scan.phase, ProbePhase::Ready { .. })
             {
                 snapshot = storage_details::VolumeSnapshot::Expired;
-            } else if !valid_scope || selection.volume().is_some_and(|key|
-                !matches!(&scan.phase, ProbePhase::Ready { identities, .. }
-                    if scan.ticket == key.receipt && identities.get(&key.root) == Some(&key.mount)))
-                || !entries.iter().find(|entry| entry.path == selection.root())
-                    .is_some_and(storage_details::entry_is_observed)
-            {
-                snapshot = storage_details::VolumeSnapshot::Unavailable;
+            } else {
+                let usage = match (&scan.phase, selection.volume()) {
+                    (ProbePhase::Ready { readouts, .. }, Some(key)) if valid_scope && scan.ticket == receipt =>
+                        sampled_volume(readouts, receipt, key),
+                    _ => None,
+                };
+                snapshot = usage.map_or(storage_details::VolumeSnapshot::Unavailable, |usage|
+                    storage_details::VolumeSnapshot::Accounted { receipt, entries, usage });
             }
         }
         ui.ctx().request_repaint_after(MOUNT_CHECK_INTERVAL);
+    } else if matches!(snapshot, storage_details::VolumeSnapshot::Ready { .. }) {
+        snapshot = storage_details::VolumeSnapshot::Unavailable;
     }
-    if let storage_details::VolumeSnapshot::Ready { receipt, .. } = &snapshot {
+    if let storage_details::VolumeSnapshot::Accounted { receipt, .. } = &snapshot {
         let next = STORAGE_DETAILS_MAX_AGE.saturating_sub(now.saturating_duration_since(*receipt));
         ui.ctx().request_repaint_after(next.max(Duration::from_millis(5)));
     }

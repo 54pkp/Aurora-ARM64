@@ -960,6 +960,7 @@ pub(super) fn storage_media_row(
 }
 
 /// A root-page receipt, not an index into a sorted list or stale cache.
+#[derive(Clone, Copy)]
 pub(super) enum VolumeSnapshot<'a> {
     Scanning,
     Expired,
@@ -967,6 +968,15 @@ pub(super) enum VolumeSnapshot<'a> {
     RootMissing,
     Duplicate,
     Ready { receipt: Instant, entries: &'a [StorageEntry] },
+    Accounted { receipt: Instant, entries: &'a [StorageEntry], usage: VolumeStorageUsage },
+}
+
+use local::storage_breakdown::VolumeStorageUsage;
+
+impl VolumeSnapshot<'_> {
+    fn volume_usage(self) -> Option<VolumeStorageUsage> {
+        match self { Self::Accounted { usage, .. } => Some(usage), _ => None }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -975,6 +985,7 @@ struct VolumeUsage {
     observed: [Option<u64>; 6],
     dlc: Option<u64>,
     music: u64,
+    volume_sample: bool,
     omitted_copies: usize,
 }
 
@@ -1001,13 +1012,45 @@ impl VolumeUsage {
             observed: [Some(occupied[0]), Some(occupied[1]), Some(occupied[2]), Some(occupied[3]), other, free],
             dlc: b.dlc_bytes.filter(|&n| n <= b.games_bytes),
             music: b.soundtracks_bytes,
+            volume_sample: false,
+            omitted_copies,
+        }
+    }
+
+    fn from_accounting(usage: VolumeStorageUsage, omitted_copies: usize) -> Self {
+        let capacity = usage.capacity.and_then(|c| local::odin_storage::VolumeCapacity::measured(c.total, c.available));
+        let free = capacity.map(|c| c.available);
+        let Some(c) = usage.categories else {
+            return Self { observed: [None, None, None, None, None, free], volume_sample: true,
+                omitted_copies, ..Self::default() };
+        };
+        let residual = capacity.and_then(|cap| cap.used())
+            .and_then(|used| [c.games, c.shaders, c.compatdata, c.workshop]
+                .into_iter().try_fold(used, u64::checked_sub));
+        Self {
+            observed: [Some(c.games), Some(c.shaders), Some(c.compatdata), Some(c.workshop), residual, free],
+            dlc: c.dlc.filter(|&n| n <= c.games),
+            music: c.music,
+            volume_sample: true,
             omitted_copies,
         }
     }
 
     fn categories(self, media: &[StorageMediaRow], grouped: bool) -> [Option<u64>; 6] {
         let [common, shaders, compat, workshop, residual, free] = self.observed;
-        let mut games = common.and_then(|n| n.checked_sub(self.dlc.unwrap_or(0)));
+        let mut games = common.and_then(|n| n.checked_sub(
+            if self.volume_sample { self.dlc? } else { self.dlc.unwrap_or(0) }));
+        if self.volume_sample {
+            if grouped {
+                games = games.and_then(|n| n.checked_add(compat?)?.checked_add(workshop?));
+            }
+            // Only volume-sampled, deduplicated music enters this bar. Scoped
+            // screenshots and recordings are measured separately and shown in
+            // their own rows; folding them here could double-count or mix samples.
+            let amount = common.map(|_| self.music).filter(|&n| residual.is_none_or(|rest| n <= rest));
+            let other = residual.and_then(|n| n.checked_sub(amount?));
+            return [games, self.dlc, shaders, amount, other, free];
+        }
         // The root groups game support files; the details page itemizes
         // these same bytes separately instead of adding them a second time.
         if grouped {
@@ -1026,6 +1069,60 @@ impl VolumeUsage {
         let other = residual.and_then(|n| n.checked_sub(amount?));
         [games, self.dlc, shaders, amount, other, free]
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_valid_capacity_with_unknown_categories_is_not_offline_or_zero_filled() {
+    let sample = VolumeStorageUsage { capacity: local::odin_storage::VolumeCapacity::measured(100, 30), categories: None };
+    assert!(accounted_capacity_caption(sample).is_some());
+    assert_eq!(VolumeUsage::from_accounting(sample, 0).categories(&[], true),
+        [None, None, None, None, None, Some(30)]);
+    let unknown = VolumeStorageUsage::default();
+    assert!(accounted_capacity_caption(unknown).is_none());
+    assert_eq!(VolumeUsage::from_accounting(unknown, 0).categories(&[], true), [None; 6]);
+}
+
+#[cfg(test)]
+#[test]
+fn w52_full_volume_and_measured_zero_other_remain_known() {
+    let sample = VolumeStorageUsage {
+        capacity: local::odin_storage::VolumeCapacity::measured(100, 0),
+        categories: Some(local::storage_breakdown::VolumeCategoryTotals {
+            games: 70, dlc: Some(10), music: 10, shaders: 5, compatdata: 8, workshop: 7,
+        }),
+    };
+    let usage = VolumeUsage::from_accounting(sample, 0);
+    let grouped = [Some(75), Some(10), Some(5), Some(10), Some(0), Some(0)];
+    assert_eq!(usage.categories(&[], true), grouped);
+    assert_eq!(grouped.into_iter().flatten().sum::<u64>(), 100);
+    assert!(accounted_capacity_caption(sample).is_some());
+    assert!(usage_bytes(0).contains('0'));
+    let mut without_classes = sample;
+    without_classes.categories = None;
+    assert_eq!(VolumeUsage::from_accounting(without_classes, 0).categories(&[], true),
+        [None, None, None, None, None, Some(0)]);
+}
+
+#[cfg(test)]
+#[test]
+fn w52_details_do_not_double_count_dlc_or_independent_media_rows() {
+    let sample = VolumeStorageUsage {
+        capacity: local::odin_storage::VolumeCapacity::measured(130, 20),
+        categories: Some(local::storage_breakdown::VolumeCategoryTotals {
+            games: 70, dlc: Some(10), music: 10, shaders: 5, compatdata: 8, workshop: 7,
+        }),
+    };
+    let usage = VolumeUsage::from_accounting(sample, 0);
+    let mut unknown_dlc = sample;
+    unknown_dlc.categories.as_mut().unwrap().dlc = None;
+    use StorageMediaAction::{Background, Recordings, Screenshots};
+    let measurements = [(Screenshots, 1, 2), (Recordings, 1, 3), (Background, 1, 3)];
+    let media = [Screenshots, Recordings, Background].map(|kind| storage_media_row(kind, &measurements, true, ""));
+    assert!(media.iter().all(|row| row.enabled));
+    assert_eq!(usage.categories(&media, false), [Some(60), Some(10), Some(5), Some(10), Some(10), Some(20)]);
+    let unknown_dlc = VolumeUsage::from_accounting(unknown_dlc, 0).categories(&[], false);
+    assert_eq!(unknown_dlc, [None, None, Some(5), Some(10), Some(10), Some(20)]);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1048,7 +1145,8 @@ fn observed_volume<'a>(
         VolumeSnapshot::Unavailable => return Err(VolumeIssue::Unavailable),
         VolumeSnapshot::RootMissing => return Err(VolumeIssue::RootMissing),
         VolumeSnapshot::Duplicate => return Err(VolumeIssue::Duplicate),
-        VolumeSnapshot::Ready { receipt, entries } => (receipt, entries),
+        VolumeSnapshot::Ready { receipt, entries } | VolumeSnapshot::Accounted { receipt, entries, .. } =>
+            (receipt, entries),
     };
     let entry = selected.resolve(Some(receipt), entries, |e| e.path.as_path()).map_err(|e| match e {
         Unavailable::NoUsableSnapshot => VolumeIssue::Unavailable,
@@ -1058,21 +1156,24 @@ fn observed_volume<'a>(
     })?;
     // An exact root/receipt is necessary but not sufficient: failed or
     // cross-wired capacity observations cannot authorize this inventory.
-    if !entry_is_observed(entry) {
+    if snapshot.volume_usage().is_none() && !entry_is_observed(entry) {
         return Err(VolumeIssue::Unavailable);
     }
     Ok(entry)
 }
 
-fn volume_detail(entry: &StorageEntry, summarize: impl FnOnce(&StorageEntry) -> String)
-    -> (DetailView, VolumeUsage)
-{
-    let (games, omitted) = storage_top_apps::detail_games(entry);
-    (DetailView {
-        library: entry.path.display().to_string(),
-        summary: summarize(entry),
-        games,
-    }, VolumeUsage::from_entry(entry, omitted))
+fn volume_detail(
+    entry: &StorageEntry, account: Option<VolumeStorageUsage>, summarize: impl FnOnce(&StorageEntry) -> String,
+) -> (DetailView, VolumeUsage) {
+    let (games, omitted) = if entry_is_observed(entry) {
+        storage_top_apps::detail_games(entry)
+    } else { (Vec::new(), 0) };
+    let (summary, usage) = match account {
+        Some(usage) => (accounted_capacity_caption(usage).unwrap_or_else(|| t!("Unknown").to_owned()),
+            VolumeUsage::from_accounting(usage, omitted)),
+        None => (summarize(entry), VolumeUsage::from_entry(entry, omitted)),
+    };
+    (DetailView { library: entry.path.display().to_string(), summary, games }, usage)
 }
 
 #[cfg(test)]
@@ -1081,7 +1182,7 @@ fn observed_detail(
     snapshot: VolumeSnapshot<'_>,
     summarize: impl FnOnce(&StorageEntry) -> String,
 ) -> Result<(DetailView, VolumeUsage), VolumeIssue> {
-    observed_volume(selected, snapshot).map(|entry| volume_detail(entry, summarize))
+    observed_volume(selected, snapshot).map(|entry| volume_detail(entry, snapshot.volume_usage(), summarize))
 }
 
 fn observed_detail_copy(
@@ -1113,9 +1214,19 @@ fn observed_capacity(entry: &StorageEntry) -> Option<(u64, Option<u64>)> {
 
 pub(super) fn volume_capacity_caption(entry: &StorageEntry) -> Option<String> {
     let (free, total) = observed_capacity(entry)?;
+    Some(capacity_caption(free, total))
+}
+
+pub(super) fn accounted_capacity_caption(usage: VolumeStorageUsage) -> Option<String> {
+    let sample = usage.capacity?;
+    let sample = local::odin_storage::VolumeCapacity::measured(sample.total, sample.available)?;
+    Some(capacity_caption(sample.available, Some(sample.total)))
+}
+
+fn capacity_caption(free: u64, total: Option<u64>) -> String {
     let free = ui::bytes(free);
     let free = t!("{free} free", free = free);
-    Some(total.map_or_else(|| free.to_string(), |total| format!("{free} / {}", ui::bytes(total))))
+    total.map_or_else(|| free.to_string(), |total| format!("{free} / {}", ui::bytes(total)))
 }
 
 pub(super) fn volume_caption(label: &str, entry: &StorageEntry) -> String {
@@ -1781,12 +1892,18 @@ fn append_observed_rows_phase(
             return false;
         }
     };
-    let (view, usage) = volume_detail(entry, |_| String::new());
+    let account = snapshot.volume_usage();
+    let (view, usage) = volume_detail(entry, account, |_| String::new());
     let values = usage.categories(media, true);
+    let total = match account {
+        Some(volume) => volume.capacity.and_then(|c| local::odin_storage::VolumeCapacity::measured(c.total, c.available))
+            .map(|c| c.total),
+        None => observed_capacity(entry).and_then(|(_, total)| total),
+    };
     if let Some(volume) = selected.volume() {
         let capacity = RootCapacity {
             volume: volume.clone(), frame: ctx.cumulative_frame_nr(), pass: ctx.cumulative_pass_nr(),
-            values, total: observed_capacity(entry).and_then(|(_, total)| total),
+            values, total,
         };
         store_root_capacity(ctx, capacity);
     }
@@ -1796,9 +1913,7 @@ fn append_observed_rows_phase(
     }).collect::<Vec<_>>().join(" · ");
     out.push(Row::StorageBar {
         label: view.library, detail: description,
-        segments: if observed_capacity(entry).is_some() {
-            volume_segments(values, entry.mount_summary.total_bytes)
-        } else { Vec::new() },
+        segments: total.map_or_else(Vec::new, |total| volume_segments(values, total)),
     });
 
     let order = append_root_order(out, ctx, selected, view.games.len(), usage.omitted_copies, retained, false);
@@ -1901,14 +2016,14 @@ pub(super) fn draw_observed(
     copy: Option<&StorageCopyRow>, can_manage: bool, media: &[StorageMediaRow], summarize: impl FnOnce(&StorageEntry) -> String,
 ) -> BodyResult {
     match observed_volume(selected, snapshot).and_then(|entry| {
-        if copy.is_none_or(|copy| observed_detail_copy(selected, entry, copy)) {
+        if copy.is_none_or(|copy| entry_is_observed(entry) && observed_detail_copy(selected, entry, copy)) {
             Ok(entry)
         } else {
             Err(VolumeIssue::Unavailable)
         }
     }) {
         Ok(entry) => {
-            let (mut view, usage) = volume_detail(entry, summarize);
+            let (mut view, usage) = volume_detail(entry, snapshot.volume_usage(), summarize);
             if let Some(copy) = copy { view.games.retain(|game| game.app_id == copy.app_id); }
             draw_detail(ui, focus, clip, origin, s, text, active, selected.root(), Some(&view),
                 Some(usage), None, copy.filter(|_| can_manage && selected.volume().is_some()),
@@ -3913,7 +4028,7 @@ mod tests {
         assert!(!observed_detail_copy(&selected, fresh, &old_app));
         current.volume = ReadOnlyLibrarySelection::from_visible_row(old, &b.path);
         assert!(!observed_detail_copy(&selected, fresh, &current));
-        let (view, sizes) = volume_detail(fresh, |_| String::new());
+        let (view, sizes) = volume_detail(fresh, None, |_| String::new());
         assert_eq!(sizes.observed[5], Some(0)); // full drive, not unknown
         assert_eq!(view.games.iter().map(|g| g.app_id).collect::<Vec<_>>(), [23]);
 
