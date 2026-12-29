@@ -13891,10 +13891,30 @@ mod tests {
             let mut draft = "甲e\u{301}👩‍💻\n乙".to_owned();
             let old = draft.clone();
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+            // Match the real launcher order: admit Pinyin for this owner
+            // before binding/selecting. A policy change intentionally retires
+            // older field selection; it is not a same-owner composition undo.
+            state.configure_launcher_pinyin(false, false, true);
             state.sync_target(Id::unique(("bp-osk-chat", target)), &draft);
-            state.selected_all = true;
+            let mut selected = None;
+            ctx.run_ui(RawInput {
+                screen_rect: Some(screen), time: Some(0.8),
+                events: vec![Event::Key { key: Key::A, physical_key: None, pressed: true,
+                    repeat: false, modifiers: Modifiers::COMMAND }],
+                ..Default::default()
+            }, |ui| {
+                if selected.is_some() { return; }
+                selected = Some(edit_chat_physical(&mut state, &mut draft, ui.ctx(), true, target));
+            }).textures_delta.clear();
+            assert_eq!(selected, Some((true, 0)));
+            assert!(state.selected_all && state.pinyin_enabled);
+            assert_eq!(draft, old);
             preedit(&mut state, "ni");
-            w41_steam_synthetic_frame(&ctx, &mut state, 1.42, 1.0, vec![], OskInput::default());
+            assert!(state.selected_all && state.composing());
+            assert!(w41_steam_synthetic_frame(&ctx, &mut state, 1.42, 1.0, vec![], OskInput::default()).0.is_empty());
+            assert_eq!(state.pinyin.preedit(), "ni", "the visible word must exist before Undo");
+            assert!(state.selected_all, "selection survived the same-owner opening frame");
+            let selected_caret = state.caret;
             let mut undo = None;
             ctx.run_ui(RawInput {
                 screen_rect: Some(screen), time: Some(1.2),
@@ -13903,7 +13923,13 @@ mod tests {
                 ..Default::default()
             }, |ui| {
                 if undo.is_some() { return; }
-                edit_chat_physical(&mut state, &mut draft, ui.ctx(), true, target);
+                state.configure_launcher_pinyin(false, false, true);
+                state.sync_target(Id::unique(("bp-osk-chat", target)), &draft);
+                assert!(state.selected_all && state.composing());
+                assert_eq!(edit_chat_physical(&mut state, &mut draft, ui.ctx(), true, target), (false, 0));
+                assert!(!state.composing() && state.selected_all);
+                assert_eq!(state.caret, selected_caret);
+                assert!(ui.ctx().input(|i| i.events.is_empty()));
                 undo = Some(draw_overlay(&mut state, ui, &Theme::default(), 1.42, screen, 1.2, "Send",
                     OskInput { rt: true, ..Default::default() }));
             }).textures_delta.clear();
@@ -13911,6 +13937,7 @@ mod tests {
             assert_eq!(draft, old);
             assert!(!state.composing());
             assert!(state.selected_all);
+            assert_eq!(state.caret, selected_caret);
 
             let mut pasted = None;
             ctx.run_ui(RawInput {
@@ -13932,6 +13959,38 @@ mod tests {
             assert_eq!(draft, "👩‍💻\n2\nSend");
             assert_eq!(state.caret, draft.chars().count());
             assert!(!state.selected_all);
+        }
+    }
+
+    #[test]
+    fn w52_chat_policy_transition_retires_old_selection_not_same_owner_word() {
+        use super::super::ChatTarget;
+        for target in [ChatTarget::Friend(2), ChatTarget::Group(3, 4)] {
+            let mut state = OskState::default();
+            let mut draft = "synthetic draft".to_owned();
+            let original = draft.clone();
+            let id = Id::unique(("bp-osk-chat", target));
+            state.sync_target(id, &draft);
+            apply_overlay_action(&mut state, &mut draft, OverlayAction::SelectAll, None, false);
+            assert!(state.selected_all && !state.chinese_layout);
+
+            // An actual change of policy invalidates the previous selection.
+            state.configure_launcher_pinyin(false, false, true);
+            assert!(!state.selected_all && state.pinyin_enabled);
+            assert_eq!(draft, original);
+
+            // A fresh selection after admission survives repeated same-owner
+            // policy, binding, and preedit, until a real owner change.
+            apply_overlay_action(&mut state, &mut draft, OverlayAction::SelectAll, None, false);
+            preedit(&mut state, "ni");
+            state.configure_launcher_pinyin(false, false, true);
+            state.sync_target(id, &draft);
+            assert!(state.selected_all && state.composing());
+            assert_eq!(state.pinyin.preedit(), "ni");
+            assert_eq!(state.caret, draft.chars().count());
+            state.sync_target(Id::unique("different synthetic field"), &draft);
+            assert!(!state.selected_all && !state.composing());
+            assert_eq!(draft, original);
         }
     }
 

@@ -10751,20 +10751,31 @@ mod tests {
             let ctx=egui::Context::default();
             ctx.data_mut(|d| d.insert_temp(home_news_live_id(), live.clone()));
             let mut bp=BigPicture::default();
-            let mut action=None;
             if id == first.focus_id {
                 prime_recents_confirm(&ctx, &mut bp, screen, view, view, view.top() - offset, 1.5, &model, id);
             }
-            let mut out=ctx.run_ui(egui::RawInput { screen_rect:Some(screen), ..Default::default() },|ui| {
-                ui.set_clip_rect(view);
-                bp.focus.current=Some(id);
-                bp.focus.begin(ui,None,true);
-                (_,action)=draw_inner_with_art(&mut bp,ui,HomeDrawInput {
-                    view, top:view.top()-offset, scale:1.5, now:1.0, lb:false, rb:false, start:false,
-                    glyph_family:GlyphFamily::Keyboard, reduced_motion:true, odin_recents:true,
-                },&model,HomeBackdropStyle::Off,Some(1.0),None);
-            });
-            out.textures_delta.clear();
+            let mut render = |press, time| {
+                let mut action = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(time), ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(view);
+                    bp.focus.current=Some(id);
+                    bp.focus.begin(ui,None,press);
+                    (_,action)=draw_inner_with_art(&mut bp,ui,HomeDrawInput {
+                        view, top:view.top()-offset, scale:1.5, now:1.0, lb:false, rb:false, start:false,
+                        glyph_family:GlyphFamily::Keyboard, reduced_motion:true, odin_recents:true,
+                    },&model,HomeBackdropStyle::Off,Some(1.0),None);
+                });
+                out.textures_delta.clear();
+                (action, out)
+            };
+            if id == post_id {
+                // A real article must be presented at this position before it accepts a fresh A.
+                let (idle, _) = render(false, 0.75);
+                assert_eq!(idle, None, "presenting the article is not an open");
+            }
+            let (action, out) = render(true, 1.0);
             assert_eq!(action,Some(expected));
             assert_eq!(bp.steam_home_navigation.news_reveal(&bp.focus).is_some(),anchor);
             if id == first.focus_id {
@@ -11439,23 +11450,82 @@ mod tests {
                     }
                 };
                 let mut bp = BigPicture::default();
-                let mut action = None;
-                let mut out = ctx.run_ui(
-                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-                    |ui| {
+                let mut render = |press, time| {
+                    let mut action = None;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), time: Some(time), ..Default::default()
+                    }, |ui| {
                         bp.focus.current = Some(id);
-                        bp.focus.begin(ui, None, true);
+                        bp.focus.begin(ui, None, press);
                         (_, action) = draw_inner(&mut bp, ui, HomeDrawInput {
                             view: screen, top: if empty { 40.0 } else { -280.0 }, scale: 1.0, now: 0.0,
                             lb: false, rb: false, start: false, glyph_family: GlyphFamily::SteamDeck, reduced_motion: true,
                             odin_recents: false,
                         }, &model);
-                    },
-                );
-                out.textures_delta.clear();
+                    });
+                    out.textures_delta.clear();
+                    action
+                };
+                if tab == HomeTab::WhatsNew {
+                    assert_eq!(render(false, 0.0), None, "idle news paint, carousel empty={empty}");
+                }
+                let action = render(true, 1.0 / 60.0);
                 assert_eq!(action, Some(expected), "carousel empty={empty}, tab={tab:?}");
             }
         }
+    }
+
+    #[test]
+    fn m14o_home_news_only_opens_a_presented_and_currently_verified_story() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.tab = crate::bigpicture::Tab::Home;
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        model.carousel.clear();
+        model.news[0].post_index = 3;
+        let live = w25_news_fixture(&mut model);
+        let story = &model.news[0];
+        let id = news_card_id(Some(&live), story);
+        let mut time = 0.0;
+        let mut render = |observation: &HomeNewsLive, id, press, fresh| {
+            ctx.data_mut(|d| d.insert_temp(home_news_live_id(), observation.clone()));
+            let mut action = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(time), ..Default::default()
+            }, |ui| {
+                bp.focus.current = Some(id);
+                bp.focus.begin(ui, None, press);
+                (_, action) = draw_inner_with_open_scope(
+                    &mut bp, ui, HomeDrawInput {
+                        view: screen, top: 40.0, scale: 1.0, now: time,
+                        lb: false, rb: false, start: false, glyph_family: GlyphFamily::SteamDeck,
+                        reduced_motion: true, odin_recents: false,
+                    }, &model, HomeBackdropStyle::Off, None, None, None, &[], false,
+                    Some((live.owner, 1)), fresh, false,
+                );
+            });
+            out.textures_delta.clear();
+            time += 1.0 / 60.0;
+            action
+        };
+        assert_eq!(render(&live, id, true, true), None, "first paint cannot open a story");
+        assert_eq!(render(&live, id, true, false), None, "a held press cannot open it");
+        assert_eq!(render(&live, id, false, false), None);
+        let expected = HomeAction::OpenNews(story.app_id, 3);
+        assert_eq!(render(&live, id, true, true), Some(expected), "open the actual shown post");
+
+        let new_login = HomeNewsLive { login_epoch: live.login_epoch + 1, ..live.clone() };
+        let new_id = news_card_id(Some(&new_login), story);
+        assert_ne!(new_id, id);
+        assert_eq!(render(&new_login, new_id, true, true), None, "old login witness is not reusable");
+
+        let unverified = HomeNewsLive { articles: Vec::new(), ..new_login.clone() };
+        let unverified_id = news_card_id(Some(&unverified), story);
+        assert_eq!(render(&unverified, unverified_id, false, false), None);
+        assert_eq!(render(&unverified, unverified_id, true, true), None, "no GID proof, no event");
+        assert_eq!(render(&new_login, new_id, false, false), None);
+        assert_eq!(render(&new_login, new_id, true, true), Some(expected), "current login can open its witnessed story");
     }
 
     #[test]
