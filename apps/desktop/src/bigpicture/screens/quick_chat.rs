@@ -26,7 +26,7 @@ pub(super) fn split_picker_width(pair: f32, quick: f32, emoji: f32, gap: f32) ->
     (quick, available - quick, gap)
 }
 
-fn slot_layout(bounds: Rect, s: f32) -> Option<(Rect, Vec<Rect>)> {
+fn slot_layout(bounds: Rect, s: f32) -> Option<(Rect, Vec<Rect>, usize)> {
     if !bounds.is_positive() || !s.is_finite() || s <= 0.0 { return None; }
     let gap = 6.0 * s;
     let min = paint::MIN_HIT_TARGET_PX.max(30.0 * s);
@@ -48,7 +48,7 @@ fn slot_layout(bounds: Rect, s: f32) -> Option<(Rect, Vec<Rect>)> {
                 header.bottom() + gap + (i / cols) as f32 * (row_h + gap));
             Rect::from_min_size(min, vec2(width, row_h)).intersect(bounds)
         }).collect();
-        return Some((header, slots));
+        return Some((header, slots, cols));
     }
     None
 }
@@ -57,15 +57,55 @@ fn slot_layout(bounds: Rect, s: f32) -> Option<(Rect, Vec<Rect>)> {
 struct PaintedSlots {
     scope: Id,
     frame: u64,
-    targets: Vec<(Id, Rect)>,
+    painted: Vec<(Id, Rect, bool)>,
+    focus: Option<Id>,
     tap: VisibleTap,
 }
 
 impl PaintedSlots {
-    fn continues(&self, scope: Id, frame: u64, targets: &[(Id, Rect)]) -> bool {
+    fn adjacent(&self, scope: Id, frame: u64) -> bool {
         self.scope == scope && self.frame.checked_add(1) == Some(frame)
-            && self.targets.as_slice() == targets
     }
+
+    fn continues(&self, scope: Id, frame: u64, painted: &[(Id, Rect, bool)]) -> bool {
+        self.adjacent(scope, frame) && self.painted.as_slice() == painted
+    }
+}
+
+fn slot_neighbor(index: usize, cols: usize, dir: Dir, undo_visible: bool) -> usize {
+    if index == 8 {
+        // The optional Undo header is right-aligned above the last column.
+        return if dir == Dir::Down { cols - 1 } else { index };
+    }
+    match dir {
+        Dir::Left if index % cols > 0 => index - 1,
+        Dir::Right if index % cols + 1 < cols => index + 1,
+        Dir::Up if index >= cols => index - cols,
+        Dir::Up if undo_visible => 8,
+        Dir::Down if index + cols < 8 => index + cols,
+        _ => index,
+    }
+}
+
+fn tray_slot_focus(
+    target: ChatTarget, painted: &[(Id, Rect, bool)], current: Option<Id>,
+    previous: Option<Id>, direction: Option<(Id, Dir)>, cols: usize, same_layout: bool,
+) -> Option<Id> {
+    let visible = |id| painted.iter().any(|(key, _, _)| *key == id);
+    // A reflow reveals the same slot, not a neighbour calculated from the
+    // new columns using an edge that started under the old layout.
+    if !same_layout && let Some(old) = previous.filter(|&id| visible(id)) {
+        return Some(old);
+    }
+    if let Some((from, dir)) = direction
+        && let Some(index) = (0..=8).find(|&i| slot_id(target, i) == from)
+        && visible(from)
+    {
+        let next = slot_id(target, slot_neighbor(index, cols, dir, visible(slot_id(target, 8))));
+        return Some(if visible(next) { next } else { from });
+    }
+    current.filter(|&id| visible(id)).or_else(|| previous.filter(|&id| visible(id)))
+        .or_else(|| painted.first().map(|(id, _, _)| *id))
 }
 
 fn picked_slot(current: Option<Id>, id: Id, activated: bool, stable: bool) -> bool {
@@ -92,7 +132,7 @@ pub(super) fn draw(
     }
     let bounds = Rect::from_min_max(pos2(left, top), pos2(right, bottom))
         .intersect(ui.clip_rect()).intersect(f.view);
-    let Some((header, slots)) = slot_layout(bounds, f.s) else {
+    let Some((header, slots, cols)) = slot_layout(bounds, f.s) else {
         if first { forget(); }
         return None;
     };
@@ -113,20 +153,32 @@ pub(super) fn draw(
         .chain(undo.then_some((8, undo_rect, t!("Undo"), true)))
         .filter(|(_, rect, _, _)| popup_fully_visible(*rect, bounds))
         .collect();
-    let current_visible = controls.iter().any(|(i, _, _, _)| bp.focus.current == Some(slot_id(target, *i)));
-    if !current_visible {
-        let _ = bp.focus.take_press();
-        bp.focus.redirect_direction(slot_id(target, 0));
-    }
-    let targets: Vec<_> = controls.iter().filter(|(_, _, _, enabled)| *enabled)
-        .map(|(i, rect, _, _)| (slot_id(target, *i), *rect)).collect();
+    let painted: Vec<_> = controls.iter()
+        .map(|(i, rect, _, enabled)| (slot_id(target, *i), *rect, *enabled)).collect();
+    let targets: Vec<_> = painted.iter().filter(|(_, _, enabled)| *enabled)
+        .map(|(id, rect, _)| (*id, *rect)).collect();
     let state = &f.app.state;
     let scope = super::chat_history::reader_scope(state.steam_id, f.app.qam_identity_epochs().0,
         state.launch_epoch, target).with(bp.page_focus_epoch);
-    let prior = ctx.data(|d| d.get_temp::<PaintedSlots>(key))
-        .filter(|previous| previous.continues(scope, frame, &targets));
-    let stable = first && current_visible && prior.is_some() && bp.focus.last_dir.is_none()
-        && bp.drafts.quick_chat_armed(frame) && bp.drafts.accepts_picker_edge(target, frame);
+    let cached = ctx.data(|d| d.get_temp::<PaintedSlots>(key))
+        .filter(|previous| previous.adjacent(scope, frame));
+    let prior = cached.as_ref().filter(|previous| previous.continues(scope, frame, &painted));
+    let old_focus = cached.as_ref().and_then(|p| p.focus);
+    // The chat host tentatively redirects an escaped geometric step to slot
+    // one. The exact previous origin, not that ordinal fallback, owns D-pad.
+    let direction = bp.focus.direction_source()
+        .filter(|&(id, place)| place == Place::Page && old_focus == Some(id))
+        .map(|(id, _)| id).zip(bp.focus.last_dir);
+    let focus = tray_slot_focus(target, &painted, bp.focus.current, old_focus,
+        direction, cols, prior.is_some());
+    let repaired = focus != bp.focus.current;
+    if first && let Some(id) = focus.filter(|_| repaired) {
+        let _ = bp.focus.take_press();
+        bp.focus.redirect_direction(id);
+    }
+    let stable = first && !repaired && focus.is_some() && prior.is_some()
+        && bp.focus.last_dir.is_none() && bp.drafts.quick_chat_armed(frame)
+        && bp.drafts.accepts_picker_edge(target, frame);
     let mut tap = if stable { prior.map_or_else(VisibleTap::default, |previous| previous.tap) }
         else { VisibleTap::default() };
     let released = if stable { tap.release(ui, &targets) } else { None };
@@ -187,7 +239,8 @@ pub(super) fn draw(
         }
     }
     if first {
-        ctx.data_mut(|d| d.insert_temp(key, PaintedSlots { scope, frame, targets, tap }));
+        let focus = current.filter(|id| painted.iter().any(|(key, _, _)| key == id));
+        ctx.data_mut(|d| d.insert_temp(key, PaintedSlots { scope, frame, painted, focus, tap }));
     }
     Some(bottom - header.top() + 6.0 * f.s)
 }
@@ -205,14 +258,15 @@ mod tests {
         let second = slot_id(target, 1);
         let r = Rect::from_min_size(pos2(20.0, 30.0), vec2(150.0, 48.0));
         let painted = PaintedSlots {
-            scope, frame: 7, targets: vec![(first, r)], tap: VisibleTap::default(),
+            scope, frame: 7, painted: vec![(first, r, true)], focus: Some(first), tap: VisibleTap::default(),
         };
-        assert!(painted.continues(scope, 8, &[(first, r)]));
-        assert!(!painted.continues(scope, 8, &[(first, r.translate(vec2(1.0, 0.0)))]));
+        assert!(painted.continues(scope, 8, &[(first, r, true)]));
+        assert!(!painted.continues(scope, 8, &[(first, r.translate(vec2(1.0, 0.0)), true)]));
+        assert!(!painted.continues(scope, 8, &[(first, r, false)]));
         assert!(!painted.continues(scope, 8, &[]));
-        assert!(!painted.continues(scope, 7, &[(first, r)]));
-        assert!(!painted.continues(scope, 9, &[(first, r)]));
-        assert!(!painted.continues(Id::unique((1_u64, 2_u64, other)), 8, &[(first, r)]));
+        assert!(!painted.continues(scope, 7, &[(first, r, true)]));
+        assert!(!painted.continues(scope, 9, &[(first, r, true)]));
+        assert!(!painted.continues(Id::unique((1_u64, 2_u64, other)), 8, &[(first, r, true)]));
         assert!(!picked_slot(Some(second), first, true, true));
         assert!(!picked_slot(Some(first), first, false, true));
         assert!(!picked_slot(Some(first), first, true, false));
@@ -263,6 +317,35 @@ mod tests {
     }
 
     #[test]
+    fn w52_quick_chat_boundary_and_reflow_keep_the_exact_painted_slot() {
+        let target = ChatTarget::Group(21, 23);
+        let first = slot_id(target, 0);
+        let last = slot_id(target, 7);
+        let undo = slot_id(target, 8);
+        let outside = Id::new("outside-quick-chat");
+        for cols in [1, 2, 4] {
+            let mut painted: Vec<_> = (0..8).map(|i| (slot_id(target, i),
+                Rect::from_min_size(pos2(80.0 * (i % cols) as f32, 42.0 * (i / cols + 1) as f32),
+                    vec2(80.0, 42.0)), true)).collect();
+            let choose = |painted: &[_], from, dir, same_layout| tray_slot_focus(target,
+                painted, Some(first), Some(from), Some((from, dir)), cols, same_layout);
+            assert_eq!(choose(&painted, last, Dir::Down, true), Some(last));
+            assert_eq!(choose(&painted, last, Dir::Right, true), Some(last));
+            assert_eq!(choose(&painted, first, Dir::Up, true), Some(first));
+            assert_eq!(choose(&painted, last, Dir::Up, true), Some(slot_id(target, 7 - cols)));
+            assert_eq!(choose(&painted, last, Dir::Up, false), Some(last));
+            assert_eq!(tray_slot_focus(target, &painted, Some(outside), Some(last),
+                None, cols, true), Some(last));
+            painted.push((undo, Rect::from_min_size(Pos2::ZERO, vec2(80.0, 42.0)), true));
+            assert_eq!(choose(&painted, first, Dir::Up, true), Some(undo));
+            assert_eq!(choose(&painted, undo, Dir::Down, true), Some(slot_id(target, cols - 1)));
+            let clipped = slot_id(target, 7 - cols);
+            painted.retain(|(id, _, _)| *id != clipped);
+            assert_eq!(choose(&painted, last, Dir::Up, true), Some(last));
+        }
+    }
+
+    #[test]
     fn composer_buttons_and_eight_slots_fit_at_scale() {
         for span in [100.0, 250.0, 500.0] {
             let (quick, emo, gap) = split_picker_width(span, 130.0, 160.0, 10.0);
@@ -272,7 +355,7 @@ mod tests {
         for (width, height, scale) in [(1000.0, 400.0, 1.42), (510.0, 190.0, 1.5),
             (300.0, 600.0, 1.0)] {
             let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
-            let (_, slots) = slot_layout(bounds, scale).unwrap();
+            let (_, slots, _) = slot_layout(bounds, scale).unwrap();
             assert_eq!(slots.len(), 8);
             for (i, rect) in slots.iter().enumerate() {
                 assert_eq!(rect.intersect(bounds), *rect);
