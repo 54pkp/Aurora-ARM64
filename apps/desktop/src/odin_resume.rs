@@ -81,10 +81,13 @@ impl WakeDebouncer {
 
     /// A clock-only wake uses the same settle deadline as a logind resume.
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-    fn observe_clock_offset(&mut self, previous: &mut Option<i64>, current: Option<i64>, now: Instant) -> bool {
-        let Some(offset) = current else { return false };
-        let resumed = detect_suspend_clock_jump(*previous, Some(offset));
-        *previous = Some(offset);
+    fn observe_clock_offset(
+        &mut self,
+        offsets: &mut ClockOffsets,
+        current: Option<i64>,
+        now: Instant,
+    ) -> bool {
+        let resumed = offsets.observe(current);
         if resumed {
             // A missed false signal after an explicit prepare must also settle.
             // Only poll_settled clears sleeping_emitted and permits acquisition.
@@ -181,6 +184,67 @@ fn detect_suspend_clock_jump(prev_offset_ms: Option<i64>, current_offset_ms: Opt
     }
 }
 
+// The kernel reads should be nearly adjacent. A 5 ms bracket bounds the
+// midpoint error well below the 1.5 s suspend threshold without retrying a
+// sample that crossed an awake scheduling gap.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+const MAX_CLOCK_SAMPLE_SPAN_NS: i128 = 5_000_000;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+const CLOCK_NS_PER_MS: i128 = 1_000_000;
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WakeClock {
+    Monotonic,
+    Boottime,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn bracketed_clock_offset_ms(mut read_ns: impl FnMut(WakeClock) -> Option<i128>) -> Option<i64> {
+    let before = read_ns(WakeClock::Monotonic)?;
+    let boot = read_ns(WakeClock::Boottime)?;
+    let after = read_ns(WakeClock::Monotonic)?;
+    let span = after.checked_sub(before)?;
+    if !(0..=MAX_CLOCK_SAMPLE_SPAN_NS).contains(&span) {
+        return None;
+    }
+    let mono_midpoint = before.checked_add(span / 2)?;
+    i64::try_from(boot.checked_sub(mono_midpoint)? / CLOCK_NS_PER_MS).ok()
+}
+
+/// Only qualified samples replace the fallback baseline.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+struct ClockOffsets {
+    last_ms: Option<i64>,
+    rebase_after_reported_wake: bool,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl ClockOffsets {
+    fn remember_valid(&mut self, sample: Option<i64>) {
+        if let Some(offset) = sample {
+            self.last_ms = Some(offset);
+            self.rebase_after_reported_wake = false;
+        }
+    }
+
+    fn after_reported_wake(&mut self, sample: Option<i64>) {
+        // A logind resume/reconnect already covers this gap. On an invalid
+        // bracket keep the old baseline, but seed from the next valid sample
+        // without replaying the independently reported wake.
+        self.rebase_after_reported_wake = true;
+        self.remember_valid(sample);
+    }
+
+    fn observe(&mut self, sample: Option<i64>) -> bool {
+        let resumed = !self.rebase_after_reported_wake
+            && detect_suspend_clock_jump(self.last_ms, sample);
+        self.remember_valid(sample);
+        resumed
+    }
+}
+
 /// A receipt is derived from an acquired logind FD, never from the requested policy.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -243,7 +307,8 @@ pub(crate) use live::{start_test, start_test_with_inhibitor};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod live {
     use super::{
-        Action, DelayEdge, Input, InputStamp, KeepAliveReceipt, KeepAliveRequest, Transition, TransitionTracker, WakeDebouncer,
+        Action, ClockOffsets, DelayEdge, Input, InputStamp, KeepAliveReceipt, KeepAliveRequest,
+        Transition, TransitionTracker, WakeClock, WakeDebouncer, bracketed_clock_offset_ms,
         state::State,
     };
     use crate::bigpicture::system::display_ergonomics::KeepAliveWhat;
@@ -282,23 +347,19 @@ mod live {
         unsafe extern "C" {
             fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
         }
-        let mut boot = Timespec { tv_sec: 0, tv_nsec: 0 };
-        let mut mono = Timespec { tv_sec: 0, tv_nsec: 0 };
-        // SAFETY: both Timespec pointers are valid stack allocations on aarch64-linux.
-        let rc_boot = unsafe { clock_gettime(CLOCK_BOOTTIME, &raw mut boot) };
-        let rc_mono = unsafe { clock_gettime(CLOCK_MONOTONIC, &raw mut mono) };
-        if rc_boot != 0 || rc_mono != 0 {
-            return None;
-        }
-        let boot_ms = boot
-            .tv_sec
-            .saturating_mul(1000)
-            .saturating_add(boot.tv_nsec / 1_000_000);
-        let mono_ms = mono
-            .tv_sec
-            .saturating_mul(1000)
-            .saturating_add(mono.tv_nsec / 1_000_000);
-        Some(boot_ms.saturating_sub(mono_ms))
+        bracketed_clock_offset_ms(|clock| {
+            let clock_id = match clock {
+                WakeClock::Monotonic => CLOCK_MONOTONIC,
+                WakeClock::Boottime => CLOCK_BOOTTIME,
+            };
+            let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: ts is a valid stack Timespec on aarch64-linux.
+            let rc = unsafe { clock_gettime(clock_id, &raw mut ts) };
+            if rc != 0 || ts.tv_sec < 0 || !(0..1_000_000_000).contains(&ts.tv_nsec) {
+                return None;
+            }
+            Some(i128::from(ts.tv_sec) * 1_000_000_000 + i128::from(ts.tv_nsec))
+        })
     }
 
     /// Keep this handle with the GUI. Dropping it cancels setup, idle reads or
@@ -500,11 +561,10 @@ mod live {
             let mut debouncer = WakeDebouncer::default();
             let mut retry = Duration::from_secs(1);
             let mut warned = false;
-            let mut last_clock_offset = if check_clock_jump {
-                clock_suspend_offset_ms()
-            } else {
-                None
-            };
+            let mut clock_offsets = ClockOffsets::default();
+            if check_clock_jump {
+                clock_offsets.remember_valid(clock_suspend_offset_ms());
+            }
             let mut emit = |action| {
                 tx.send_modify(|stamp| stamp.invalidate(action));
                 notify(action);
@@ -517,7 +577,7 @@ mod live {
                         // Reconnected already schedules a recovery after the observation gap.
                         // Consume its clock offset so the next poll cannot replay the same gap.
                         if action == Action::Reconnected && check_clock_jump {
-                            last_clock_offset = clock_suspend_offset_ms();
+                            clock_offsets.after_reported_wake(clock_suspend_offset_ms());
                         }
                         if let Some(immediate) = debouncer.on_action(action, std::time::Instant::now()) {
                             if immediate == Action::PrepareForSleep && session.inhibitor.is_some() {
@@ -547,7 +607,7 @@ mod live {
                         super::reconcile_keepalive(&debouncer, &mut keepalive_rx, &receipt_tx,
                             |req| session.apply_keepalive_request(req)).await;
                     } else if check_clock_jump {
-                        last_clock_offset = clock_suspend_offset_ms();
+                        clock_offsets.remember_valid(clock_suspend_offset_ms());
                     }
                     enum LoopTick {
                         Signal(Result<bool>),
@@ -584,7 +644,7 @@ mod live {
                                 let edge = state.signal(preparing);
                                 if edge == Some(Action::PrepareForSleep) && check_clock_jump {
                                     // Do not attribute an older clock-only sleep to this prepare.
-                                    last_clock_offset = clock_suspend_offset_ms();
+                                    clock_offsets.remember_valid(clock_suspend_offset_ms());
                                 }
                                 let (immediate, delay) = debouncer.logind_signal(
                                     preparing, edge, std::time::Instant::now(),
@@ -592,7 +652,9 @@ mod live {
                                 match delay {
                                     DelayEdge::Rearm => {
                                         session.reacquire_inhibitor().await;
-                                        if check_clock_jump { last_clock_offset = clock_suspend_offset_ms(); }
+                                        if check_clock_jump {
+                                            clock_offsets.after_reported_wake(clock_suspend_offset_ms());
+                                        }
                                     }
                                     DelayEdge::DropAlreadyQuiesced => session.release_inhibitor(),
                                     DelayEdge::None => {}
@@ -622,7 +684,7 @@ mod live {
                             }
                             LoopTick::ClockCheck => {
                                 if debouncer.observe_clock_offset(
-                                    &mut last_clock_offset, clock_suspend_offset_ms(), std::time::Instant::now(),
+                                    &mut clock_offsets, clock_suspend_offset_ms(), std::time::Instant::now(),
                                 ) {
                                     // Close the input gate now, not at the later GUI
                                     // recovery edge. A clock-only observation has no
@@ -1136,7 +1198,7 @@ mod live {
 
 #[cfg(test)]
 mod transition_tests {
-    use super::{Action, InputStamp, Transition, TransitionTracker};
+    use super::{Action, ClockOffsets, InputStamp, Transition, TransitionTracker};
 
     #[test]
     fn tracker_detects_normal_and_overtaken_prepare_to_resume_cycles() {
@@ -1187,7 +1249,8 @@ mod transition_tests {
         let input = super::Input(rx);
         let mut tracker = TransitionTracker::default();
         let mut debounce = WakeDebouncer::default();
-        let mut offset = Some(10);
+        let mut offset = ClockOffsets::default();
+        offset.remember_valid(Some(10));
         let before = input.stamp();
         assert!(debounce.observe_clock_offset(&mut offset, Some(2010), t));
         assert!(tx.send_if_modified(InputStamp::begin_clock_settle));
@@ -1218,11 +1281,75 @@ mod transition_tests {
     }
 
     #[test]
+    fn w52_delayed_clock_bracket_preserves_input_and_real_wake_settles_once() {
+        use super::{Duration, Instant, WAKE_DEBOUNCE, WakeDebouncer};
+        let t = Instant::now();
+        let (tx, rx) = tokio::sync::watch::channel(InputStamp::default());
+        let input = super::Input(rx);
+        let before = input.stamp();
+        let mut debouncer = WakeDebouncer::default();
+        let mut offsets = ClockOffsets::default();
+        let mut tracker = TransitionTracker::default();
+        let poll = |debouncer: &mut WakeDebouncer, offsets: &mut ClockOffsets, sample, at| {
+            let woke = debouncer.observe_clock_offset(offsets, sample, at);
+            if woke {
+                assert!(tx.send_if_modified(InputStamp::begin_clock_settle));
+            }
+            woke
+        };
+
+        assert!(!poll(&mut debouncer, &mut offsets, clock_bracket_ms(1000, 6000, 1000), t));
+        assert_eq!(offsets.last_ms, Some(5000));
+        // The old BOOTTIME-then-MONOTONIC order measured 7000-3600=3400
+        // despite no sleep. The recovered 5000 would then clear input.
+        let delayed = clock_bracket_ms(2000, 7000, 3600);
+        assert_eq!(delayed, None);
+        assert!(!poll(&mut debouncer, &mut offsets, delayed, t));
+        assert_eq!(offsets.last_ms, Some(5000));
+        assert!(!poll(&mut debouncer, &mut offsets, clock_bracket_ms(4000, 9000, 4000), t));
+        assert!(input.accepts(before));
+        assert_eq!(debouncer.poll_settled(t + WAKE_DEBOUNCE), None);
+
+        let wake = t + Duration::from_secs(1);
+        let jumped = clock_bracket_ms(4100, 10600, 4100);
+        assert_eq!(jumped, Some(6500));
+        assert!(poll(&mut debouncer, &mut offsets, jumped, wake));
+        assert!(!input.accepts(before));
+        assert_eq!(tracker.observe(true, input.stamp()), None);
+        assert_eq!(debouncer.poll_settled(wake + WAKE_DEBOUNCE - Duration::from_millis(1)), None);
+        let settled = debouncer.poll_settled(wake + WAKE_DEBOUNCE).unwrap();
+        tx.send_modify(|s| s.invalidate(settled));
+        assert_eq!(tracker.observe(true, input.stamp()), Some(Transition {
+            action: Action::Resume, overtook_prepare: false,
+        }));
+        assert!(input.accepts(input.stamp()));
+        assert!(!poll(&mut debouncer, &mut offsets, jumped, wake + WAKE_DEBOUNCE));
+        assert_eq!(debouncer.poll_settled(wake + WAKE_DEBOUNCE * 2), None);
+    }
+
+    fn clock_bracket_ms(before: i128, boot: i128, after: i128) -> Option<i64> {
+        use super::{CLOCK_NS_PER_MS, WakeClock, bracketed_clock_offset_ms};
+        let mut reads = [
+            (WakeClock::Monotonic, before),
+            (WakeClock::Boottime, boot),
+            (WakeClock::Monotonic, after),
+        ].into_iter();
+        let offset = bracketed_clock_offset_ms(|clock| {
+            let (expected, reading) = reads.next().unwrap();
+            assert_eq!(clock, expected);
+            Some(reading * CLOCK_NS_PER_MS)
+        });
+        assert!(reads.next().is_none());
+        offset
+    }
+
+    #[test]
     fn clock_only_and_signalled_sleep_share_one_settled_resume() {
         use super::{Action, Duration, Instant, WAKE_DEBOUNCE, WakeDebouncer};
         let t = Instant::now();
         let mut d = WakeDebouncer::default();
-        let mut offset = Some(10);
+        let mut offset = ClockOffsets::default();
+        offset.remember_valid(Some(10));
         d.observe_clock_offset(&mut offset, None, t);
         d.observe_clock_offset(&mut offset, Some(2000), t);
         assert_eq!(d.poll_settled(t), None);
@@ -1448,6 +1575,41 @@ mod transition_tests {
         assert!(!detect_suspend_clock_jump(Some(5_000), Some(4_000)));
     }
 
+    #[test]
+    fn w52_clock_bracket_rejects_excessive_reversed_and_failed_samples() {
+        use super::{MAX_CLOCK_SAMPLE_SPAN_NS, bracketed_clock_offset_ms};
+        assert_eq!(clock_bracket_ms(1000, 6002, 1004), Some(5000));
+        assert_eq!(clock_bracket_ms(1000, 6002, 1005), Some(4999));
+        assert_eq!(clock_bracket_ms(1000, 6002, 1006), None);
+        assert_eq!(clock_bracket_ms(1001, 6000, 1000), None);
+        let mut samples = [0, 1, MAX_CLOCK_SAMPLE_SPAN_NS + 1].into_iter();
+        assert_eq!(bracketed_clock_offset_ms(|_| samples.next()), None);
+        for failure in 0..3 {
+            let mut visits = 0;
+            assert_eq!(bracketed_clock_offset_ms(|_| {
+                let success = visits != failure;
+                visits += 1;
+                success.then_some(0)
+            }), None);
+            assert_eq!(visits, failure + 1);
+        }
+    }
+
+    #[test]
+    fn w52_bad_post_logind_bracket_waits_for_a_valid_rebase_without_replaying() {
+        let mut offsets = ClockOffsets::default();
+        offsets.remember_valid(Some(5000));
+        offsets.remember_valid(None); // also the prepare path
+        assert_eq!(offsets.last_ms, Some(5000));
+        offsets.after_reported_wake(None);
+        assert!(!offsets.observe(None));
+        assert_eq!(offsets.last_ms, Some(5000));
+        assert!(!offsets.observe(Some(8000))); // the already-reported resume
+        assert_eq!(offsets.last_ms, Some(8000));
+        assert!(offsets.observe(Some(9500))); // an independent clock jump
+        assert!(!offsets.observe(Some(9500)));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     #[should_panic(expected = "unexpected private test bus address")]
@@ -1500,7 +1662,8 @@ mod settled_keepalive_tests {
         assert_eq!(d.logind_signal(true, st.signal(true), t).0, Some(Action::PrepareForSleep));
         let wake = t + Duration::from_millis(20);
         if clock_only {
-            let mut sample = Some(10);
+            let mut sample = ClockOffsets::default();
+            sample.remember_valid(Some(10));
             assert!(d.observe_clock_offset(&mut sample, Some(2010), wake));
             assert_eq!(st.signal(false), Some(Action::Resume));
         } else {
