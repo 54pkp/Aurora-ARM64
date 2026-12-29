@@ -660,7 +660,7 @@ jobs:
 
   linux-arm64-tests:
     needs: [promotion-decision]
-    if: always() && !cancelled() && needs.promotion-decision.outputs.reuse != 'true'
+    if: always() && !cancelled() && needs.promotion-decision.outputs.reuse != 'true' && (github.event_name != 'push' || github.ref != 'refs/heads/codex/linux-arm64' || github.run_attempt != '1' || needs.promotion-decision.result != 'success' || needs.promotion-decision.outputs.reuse_arm_tests != 'true')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     env:
@@ -1192,6 +1192,7 @@ jobs:
     continue-on-error: true
     outputs:
       reuse: ${{ steps.decide.outputs.reuse }}
+      reuse_arm_tests: ${{ steps.decide.outputs.reuse_arm_tests }}
     steps:
       - uses: actions/checkout@v7
         with:

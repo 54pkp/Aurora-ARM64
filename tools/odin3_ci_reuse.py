@@ -28,9 +28,12 @@ HEX = re.compile(r"[0-9a-f]{64}")
 BRANCH = re.compile(r"int/aurora-[A-Za-z0-9._-]+-w([1-9][0-9]*)-[A-Za-z0-9._-]+")
 MAX_AGE = timedelta(hours=12)
 
-# The x64 decomposition is diagnostic, never a substitute for the complete
-# runtime digest. Fixed categories prevent forwarding arbitrary input names.
+# The x64 decomposition never substitutes for the complete runtime digest.
+# Only the independently identical ARM64 test role can reuse source evidence
+# when the complete x64 role alone differs and only packages changed.
+# Fixed categories prevent forwarding arbitrary input names.
 X64_ROLE = "steamclient-linux-x64"
+ARM_TESTS_ROLE = "linux-arm64-tests"
 X64_COMPONENTS = {
     "source": ("role", "source"),
     "runner": ("ImageOS", "ImageVersion", "RUNNER_OS", "RUNNER_ARCH"),
@@ -378,7 +381,8 @@ def lookup(api, c, now, workflow, current_id):
     need(re.fullmatch(r"[A-Za-z0-9_.-]+(?:\[bot\])?", actor), "invalid actor")
     perm = api.read("collaborators/" + actor + "/permission")
     need(perm["user"]["id"] == r["actor"]["id"] and perm["permission"] in ("write", "admin", "maintain"), "dispatch author not trusted")
-    verify_jobs(collection(api.read(f"actions/runs/{rid}/attempts/1/jobs?per_page=100"), "jobs"), r, workflow)
+    jobs = collection(api.read(f"actions/runs/{rid}/attempts/1/jobs?per_page=100"), "jobs")
+    verify_jobs(jobs, r, workflow)
     def inventory():
         return inventory_for(api, c, r, now)
     artifacts = inventory()
@@ -387,11 +391,26 @@ def lookup(api, c, now, workflow, current_id):
     for name in ARTIFACTS:
         api.archive(artifacts[name])
     need(latest()["id"] == rid and inventory() == artifacts, "source changed during verification")
-    return {"run_id": rid, "runtime": manifest["runtime"], "runtime_x64_components": manifest["runtime_x64_components"],
-            "artifacts": {k: {"id": v["id"], "sha256": v["sha256"]} for k, v in artifacts.items()}}
+    proof = {"run_id": rid, "runtime": manifest["runtime"], "runtime_x64_components": manifest["runtime_x64_components"],
+             "artifacts": {k: {"id": v["id"], "sha256": v["sha256"]} for k, v in artifacts.items()}}
+    # Preserve whole-reuse's prior contract if the extra job identity is
+    # unavailable. Split reuse must prove this same unique job again.
+    try:
+        proof["arm_tests_job_id"] = arm_tests_job_id(jobs)
+    except Ineligible:
+        pass
+    return proof
 
 
-def same_runtime(source, current, source_x64, current_x64):
+def arm_tests_job_id(jobs):
+    matches = [j for j in jobs if j["name"] == ARM_TESTS_ROLE]
+    need(len(matches) == 1, "missing/duplicate original ARM64 tests job")
+    job = ids(matches[0].get("id"))
+    need(sum(j.get("id") == job for j in jobs) == 1, "ambiguous original ARM64 tests job identity")
+    return job
+
+
+def runtime_differences(source, current, source_x64, current_x64):
     for values in (source, current):
         need(type(values) is dict and set(values) == set(ROLES), "missing runtime evidence")
         for h in values.values():
@@ -400,13 +419,81 @@ def same_runtime(source, current, source_x64, current_x64):
     validate_x64_components(current_x64)
     roles = [role for role in ROLES if source[role] != current[role]]
     components = [name for name in X64_COMPONENTS if source_x64[name] != current_x64[name]]
+    return roles, components
+
+
+def reject_runtime(roles, components):
+    # Only constant role/category names, never values, hashes, env keys
+    # or package/action payloads.
+    why = "resolved runtime/target/config differs; roles=" + (",".join(roles) or "none")
+    if X64_ROLE in roles or components:
+        why += "; x64 components=" + (",".join(components) or "unresolved")
+    raise Ineligible(why)
+
+
+def same_runtime(source, current, source_x64, current_x64):
+    roles, components = runtime_differences(source, current, source_x64, current_x64)
     if roles or components:
-        # Only constant role/category names, never values, hashes, env keys
-        # or package/action payloads. Aggregate mismatch always denies reuse.
-        why = "resolved runtime/target/config differs; roles=" + (",".join(roles) or "none")
-        if X64_ROLE in roles or components:
-            why += "; x64 components=" + (",".join(components) or "unresolved")
-        raise Ineligible(why)
+        reject_runtime(roles, components)
+
+
+def promotion_kind(source, current, source_x64, current_x64):
+    roles, components = runtime_differences(source, current, source_x64, current_x64)
+    if not roles and not components:
+        return "whole"
+    # Explicit allowlist, not simply equality of the ARM tests digest:
+    # unresolved aggregate, sidecar-only mismatch, another component/role
+    # or incomplete runtime evidence must all retain the full fallback.
+    if roles == [X64_ROLE] and components == ["packages"]:
+        return "arm-tests"
+    reject_runtime(roles, components)
+
+
+def independent_arm_tests(workflow):
+    body = section(workflow, ARM_TESTS_ROLE)
+    need(re.findall(r"(?m)^    needs: (.+)$", body) == ["[promotion-decision]"],
+         "ARM64 tests no longer independent of production roles")
+    # Bracket/dynamic references and unknown action syntax are deliberately
+    # not inferred to be independent. The current role uses only the
+    # repository checkout and its own Rust cache, not production artifacts.
+    need(set(re.findall(r"\bneeds\s*(?:\.\s*([A-Za-z0-9_-]+)|\[)", body)) == {"promotion-decision"},
+         "ARM64 tests reference another job")
+    uses = re.findall(r"(?m)^\s+(?:- )?uses:\s*(.+)$", body)
+    need(sorted(uses) == ["Swatinem/rust-cache@v2", "actions/checkout@v7"],
+         "unreviewed ARM64 tests action/dependency")
+    need(not re.search(r"odin3-steamclient-linux-x64|steamclient-x64\.sha256|actions/artifacts|download-artifact", body, re.I),
+         "ARM64 tests reference a production artifact")
+
+
+def reverify_arm_tests(api, c, p, r, artifacts, wid, current_id):
+    # The source lookup already checked all role steps and all original
+    # archive bytes. Independently reverify source jobs, the exact test job,
+    # the immutable manifest and refreshed inventory before publishing.
+    workflow = (ROOT / FLOW).read_text("utf-8")
+    independent_arm_tests(workflow)
+    rid = r["id"]
+    jobs = collection(api.read(f"actions/runs/{rid}/attempts/1/jobs?per_page=100"), "jobs")
+    verify_jobs(jobs, r, workflow)
+    job = arm_tests_job_id(jobs)
+    need(job == ids(p.get("arm_tests_job_id")), "original ARM64 tests job changed before promotion")
+    manifest = api.archive(artifacts[RECEIPT], small=True)
+    verify_manifest(manifest, c, r, artifacts)
+    need(manifest["runtime"] == p["runtime"] and
+         manifest["runtime_x64_components"] == p["runtime_x64_components"],
+         "source runtime evidence changed before promotion")
+    # Re-evaluate time and the mainline/candidate boundary after these extra
+    # read-only checks; expired/replaced inventory is never reusable.
+    stamp_now = datetime.now(timezone.utc)
+    latest = select(collection(api.read(f"actions/workflows/{wid}/runs?event=workflow_dispatch&head_sha={c['sha']}&per_page=100"),
+                               "workflow_runs"), c, wid, stamp_now)
+    need(latest == r, "source changed during final ARM64 test verification")
+    main_boundary(api, c, wid, latest, current_id)
+    need(inventory_for(api, c, latest, datetime.now(timezone.utc)) == artifacts,
+         "artifact changed during final ARM64 test verification")
+    need(timedelta(0) <= datetime.now(timezone.utc) - stamp(latest["created_at"]) <= MAX_AGE,
+         "candidate stale during final ARM64 test verification")
+    need(local_context() == c, "checkout changed during final ARM64 test verification")
+    return job
 
 
 def main(argv):
@@ -439,8 +526,8 @@ def main(argv):
         need(os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF"] == "refs/heads/" + MAIN, "not a mainline push")
         p = json.loads(os.environ["SOURCE_PROOF"])
         now = json.loads(os.environ["CURRENT_RUNTIME"])
-        same_runtime(p["runtime"], now, p.get("runtime_x64_components"),
-                     json.loads(os.environ["CURRENT_X64_COMPONENTS"]))
+        kind = promotion_kind(p["runtime"], now, p.get("runtime_x64_components"),
+                              json.loads(os.environ["CURRENT_X64_COMPONENTS"]))
         # At the final gate recheck the same run/attempt and expiry, after the runner probes.
         api = GitHub(c["repo"])
         meta = api.read("actions/workflows/linux-arm64.yml")
@@ -448,11 +535,25 @@ def main(argv):
         need(meta["path"] == FLOW and meta["state"] == "active", "changed workflow")
         stamp_now = datetime.now(timezone.utc)
         r = select(collection(api.read(f"actions/workflows/{wid}/runs?event=workflow_dispatch&head_sha={c['sha']}&per_page=100"), "workflow_runs"), c, wid, stamp_now)
-        main_boundary(api, c, wid, r, ids(int(os.environ["GITHUB_RUN_ID"])))
+        current_id = ids(int(os.environ["GITHUB_RUN_ID"]))
+        main_boundary(api, c, wid, r, current_id)
         need(r["id"] == p["run_id"], "source changed before promotion")
         artifacts = inventory_for(api, c, r, stamp_now)
         need({n: {k: v[k] for k in ("id", "sha256")} for n, v in artifacts.items()} == p["artifacts"], "artifact changed before promotion")
         url = f"https://github.com/{c['repo']}/actions/runs/{r['id']}"
+        if kind == "arm-tests":
+            job = reverify_arm_tests(api, c, p, r, artifacts, wid, current_id)
+            lines = [f"**Verified original independent ARM64 tests**: [run {r['id']}, attempt 1]({url}), "
+                     f"[linux-arm64-tests job {job}]({url}/job/{job})",
+                     f"Commit: {c['sha']}; tree: {c['tree']}",
+                     "All four probes present; only steamclient-linux-x64 packages differ. "
+                     "Production roles and artifact validation run normally; no production artifacts are reused."]
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
+                stream.write("\n".join(lines) + "\n")
+            # Independent decision only, emitted after every required check
+            # and Summary succeeds. Never grant the whole-reuse output.
+            output("reuse_arm_tests", "true")
+            return
         lines = [f"**Verified original ARM64 artifacts**: [run {r['id']}, attempt 1]({url})", f"Commit: {c['sha']}; tree: {c['tree']}", ""]
         for name, a in sorted(artifacts.items()):
             lines.append(f"- [{name}, artifact {a['id']}]({url}/artifacts/{a['id']}) SHA-256: {a['sha256']}")
