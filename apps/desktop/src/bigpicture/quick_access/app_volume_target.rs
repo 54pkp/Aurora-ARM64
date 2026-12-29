@@ -640,23 +640,6 @@ fn sample_pulse_tracks(
         // never the old list's gain or mute. Passive mixer polling is unchanged.
         let mut latest = parse_pulse_stream_sample(&command("pactl", &["list", "sink-inputs"])?);
         retain_unchanged_track_owners(&sample.streams, &mut latest.streams);
-        // A stale Pulse row can outlive its process. Even an unchanged row in
-        // the second list cannot attest that its numeric PID is the same
-        // incarnation seen before that list. Recheck only the selected PID;
-        // losing its proof must not transfer authority to another track.
-        if let Some(pid) = only_pid
-            && let Some(&Some(earlier_birth)) = starts.get(&pid)
-            && latest.streams.iter().any(|row| row.pulse_receipt.is_some_and(|r| {
-                r.process_pid == Some(pid) && r.track_owner.is_some()
-            }))
-            && probe_process_start(command, pid) != Some(earlier_birth)
-        {
-            for receipt in latest.streams.iter_mut().filter_map(|s| s.pulse_receipt.as_mut()) {
-                if receipt.process_pid == Some(pid) {
-                    receipt.track_owner = None;
-                }
-            }
-        }
         sample = latest;
     }
     // A numeric sink can be recycled while we inspect the input/process.
@@ -673,6 +656,24 @@ fn sample_pulse_tracks(
     if command("pactl", &["info"]).as_deref().and_then(server_cookie) != Some(cookie) {
         for receipt in sample.streams.iter_mut().filter_map(|s| s.pulse_receipt.as_mut()) {
             receipt.track_owner = None;
+        }
+    }
+    // A stale Pulse row can outlive its process, including while the final
+    // route and daemon probes are in flight. Recheck the selected birth *after*
+    // those probes, not before them. Keep the same two inventories and same
+    // selected-PID probe count; this still cannot make Pulse CLI list/write
+    // atomic. Losing proof never transfers authority to a different row.
+    if confirm_inventory && let Some(pid) = only_pid
+        && let Some(&Some(earlier_birth)) = starts.get(&pid)
+        && sample.streams.iter().any(|row| row.pulse_receipt.is_some_and(|r| {
+            r.process_pid == Some(pid) && r.track_owner.is_some()
+        }))
+        && probe_process_start(command, pid) != Some(earlier_birth)
+    {
+        for receipt in sample.streams.iter_mut().filter_map(|s| s.pulse_receipt.as_mut()) {
+            if receipt.process_pid == Some(pid) {
+                receipt.track_owner = None;
+            }
         }
     }
     Some(sample)
@@ -1801,6 +1802,45 @@ fn active_tracks(latest: Publication<'_>) -> Vec<&AppAudioStream> {
     result
 }
 
+/// Track names are presentation-only. Check the *final* first-pass labels:
+/// an application may literally be named "1/2 · Twin", colliding with the
+/// ordinal added to another stream. In that case use a short, unique prefix
+/// in a single namespace for every presented row (sorted by sink-input ID
+/// before this call), so another literal name cannot create a third collision.
+fn mixer_track_labels<'a>(tracks: &[&'a AppAudioStream]) -> Vec<std::borrow::Cow<'a, str>> {
+    use std::borrow::Cow;
+    let mut duplicates = BTreeMap::new();
+    for &stream in tracks {
+        if has_label(stream) {
+            *duplicates.entry(stream.app_name.as_str()).or_insert(0_usize) += 1;
+        }
+    }
+    let mut ordinals = BTreeMap::new();
+    let mut labels: Vec<Cow<'a, str>> = tracks.iter().copied().map(|stream| {
+        if !has_label(stream) {
+            Cow::Borrowed(super::t!("Per-app volume"))
+        } else if let Some(total) = duplicates.get(stream.app_name.as_str()).filter(|n| **n > 1) {
+            let ordinal = ordinals.entry(stream.app_name.as_str()).or_insert(0_usize);
+            *ordinal += 1;
+            Cow::Owned(numbered_track_label(None, &stream.app_name, *ordinal, *total))
+        } else {
+            Cow::Borrowed(stream.app_name.as_str())
+        }
+    }).collect();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let collision = labels.iter().any(|name| !seen.insert(name.as_ref()));
+    drop(seen);
+    if collision {
+        let total = labels.len();
+        for (index, (label, &stream)) in labels.iter_mut().zip(tracks).enumerate() {
+            let base = if has_label(stream) { stream.app_name.as_str() }
+                else { super::t!("Per-app volume") };
+            *label = Cow::Owned(numbered_track_label(None, base, index + 1, total));
+        }
+    }
+    labels
+}
+
 impl Mixer {
     pub(super) fn reset(&mut self) {
         self.rows.clear();
@@ -1844,29 +1884,14 @@ impl Mixer {
             .filter(|id| counts.get(id) == Some(&1) && stream.stream_id == id.to_string());
         let active_ids: BTreeSet<_> = tracks.iter().filter_map(|stream| unique_id(stream)).collect();
         self.rows.retain(|id, _| active_ids.contains(id));
-        let mut duplicates = BTreeMap::new();
-        for stream in &tracks {
-            if has_label(stream) {
-                *duplicates.entry(stream.app_name.as_str()).or_insert(0_usize) += 1;
-            }
-        }
-        let mut ordinals = BTreeMap::new();
+        let labels = mixer_track_labels(&tracks);
         let mut intent = None;
-        for (index, stream) in tracks.into_iter().enumerate() {
+        for (index, (stream, name)) in tracks.into_iter().zip(labels).enumerate() {
             let presentation = select_stream(None, latest, stream)
                 .filter(|binding| self.track_births.permits(binding));
             // Ordinals distinguish only non-actionable drawing; they can
             // never be used as a stream identity or acquire a write lease.
             let readonly_key = format!("app-volume-readonly:{index}");
-            let name = if !has_label(stream) {
-                std::borrow::Cow::Borrowed(super::t!("Per-app volume"))
-            } else if let Some(total) = duplicates.get(stream.app_name.as_str()).filter(|n| **n > 1) {
-                let ordinal = ordinals.entry(stream.app_name.as_str()).or_insert(0_usize);
-                *ordinal += 1;
-                std::borrow::Cow::Owned(numbered_track_label(None, &stream.app_name, *ordinal, *total))
-            } else {
-                std::borrow::Cow::Borrowed(stream.app_name.as_str())
-            };
             // An invalid or duplicate ID must never inherit any persistent
             // row state. Still show the observed inventory without its input.
             let mut temporary = Gate::default();
@@ -3133,6 +3158,52 @@ mod tests {
     }
 
     #[test]
+    fn w52_mixer_final_route_probe_cannot_outlive_selected_process_or_deadline() {
+        use std::cell::Cell;
+        let raw = w15_stream(41, 74, 19, Some(38), "no");
+        let after = w15_stream(41, 74, 19, Some(38), "yes");
+        for (exit_info, expiry_info, expected_writes, accepted) in [
+            (None, None, 1, true),
+            (Some(2), None, 0, false), // exits during final pre-write cookie probe
+            (Some(4), None, 1, false), // exits during final readback cookie probe
+            (None, Some(2), 0, false), // original lease deadline expires
+        ] {
+            let intent = w15_intent(&raw, TrackChange::Mute { was: false, set: true });
+            let fresh = Cell::new(true);
+            let (mut info, mut lists, mut probes, mut writes) = (0, 0, 0, 0);
+            let mut live_process = true;
+            let result = execute_pulse(&intent, 80, || fresh.get(), |tool, args| match (tool, args) {
+                ("pactl", ["info"]) => {
+                    info += 1;
+                    if Some(info) == exit_info { live_process = false; }
+                    if Some(info) == expiry_info { fresh.set(false); }
+                    Some(W15_INFO.into())
+                }
+                ("pactl", ["list", "sinks"]) => Some(W15_SINK.into()),
+                ("pactl", ["list", "sink-inputs"]) => {
+                    lists += 1;
+                    Some(if writes == 0 { raw.clone() } else { after.clone() })
+                }
+                ("/usr/bin/cat", ["/proc/19/stat"]) => {
+                    probes += 1;
+                    assert_eq!(lists, probes, "no unnecessary repeated probes");
+                    if probes % 2 == 0 {
+                        assert_eq!(info, probes, "last selected birth proof follows final route/cookie");
+                    }
+                    live_process.then(|| w15_start(19, 732))
+                }
+                ("pactl", ["set-sink-input-mute", "41", "1"]) => {
+                    writes += 1;
+                    Some(String::new())
+                }
+                _ => panic!("unexpected synthetic worker call"),
+            });
+            assert_eq!((result, writes), (accepted, expected_writes));
+            assert_eq!((lists, probes, info), if writes == 0 { (2, 2, 2) } else { (4, 4, 4) });
+        }
+    }
+
+    #[test]
     fn w52_route_serial_reuse_between_lists_never_authorizes_old_gain() {
         let raw=w37_secure_game_track(41,74,19,38);
         let intent=w15_intent(&raw,TrackChange::Volume(45));
@@ -3965,6 +4036,98 @@ mod tests {
 
     fn w33_publication(streams: &[AppAudioStream]) -> Publication<'_> {
         Publication { owner: Some(w33_owner()), backend: StreamBackend::ObservedPulseSinkInput, streams }
+    }
+
+    #[test]
+    fn w52_mixer_secondary_title_collision_uses_one_prefix_and_real_track_key() {
+        for name in ["Twin".to_owned(), "Twin synthetic long application ".repeat(22).trim_end().to_owned()] {
+            let first = w33_track(41, Some(74), 20, Some(19), 38).replace("Twin", &name);
+            let second = w33_track(42, Some(75), 19, Some(20), 21).replace("Twin", &name);
+            let literal = format!("1/2 · {name}");
+            let third = w33_track(43, Some(76), 20, Some(19), 49).replace("Twin", &literal);
+            let streams = w33_observed(&format!("{first}{second}{third}"));
+            let p = w33_publication(&streams);
+            let tracks = active_tracks(p);
+            let labels = mixer_track_labels(&tracks);
+            let wanted = [
+                numbered_track_label(None, &name, 1, 3),
+                numbered_track_label(None, &name, 2, 3),
+                numbered_track_label(None, &literal, 3, 3),
+            ];
+            assert_eq!(labels.iter().map(|s| s.as_ref()).collect::<Vec<&str>>(),
+                wanted.each_ref().map(String::as_str));
+            let reversed: Vec<_> = streams.iter().rev().cloned().collect();
+            let reversed_p = w33_publication(&reversed);
+            let reversed_tracks = active_tracks(reversed_p);
+            assert_eq!(mixer_track_labels(&reversed_tracks), labels);
+            let exact = select_stream(None, p, tracks[1]).unwrap();
+            let old = Intent { binding: exact.clone(), visit: Arc::new(AtomicBool::new(true)),
+                owner_lease: None, visible_lease: None, change: TrackChange::Volume(26) };
+            assert_eq!(old.authorize(reversed_p), Some(("42", TrackChange::Volume(26))));
+            let replacement = second.replace("object.serial = \"75\"", "object.serial = \"97\"");
+            let replaced = w33_observed(&format!("{third}{first}{replacement}"));
+            let replacement_p = w33_publication(&replaced);
+            let replacement_tracks = active_tracks(replacement_p);
+            assert_eq!(mixer_track_labels(&replacement_tracks), labels);
+            assert_ne!(select_stream(None, replacement_p, replacement_tracks[1]).unwrap().row_id(), exact.row_id());
+            assert!(old.authorize(replacement_p).is_none(), "same display ordinal never grants old track receipt");
+
+            // Actual draw uses the same presentation name for the level
+            // header, overflow continuation and independent mute control.
+            for scale in [1.25, 1.5] {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                let theme = Theme::default();
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 2200.0));
+                let mut focus = Focus::default();
+                let mut mixer = Mixer::default();
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    focus.begin(ui, None, false);
+                    let mut rows = DrawerRows {
+                        ui, theme: &theme, focus: &mut focus, clip: screen,
+                        span: Rangef::new(160.0, 620.0), y: 90.0, s: scale,
+                        active: true, place: Place::Page, open_style: true,
+                    };
+                    assert!(mixer.draw(&mut rows, Step { item: None, delta: 0 },
+                        Some(p), true, false).is_none());
+                });
+                output.textures_delta.clear();
+                fn collect(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, String)>) {
+                    match shape {
+                        egui::Shape::Text(text) => {
+                            let bounds = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                            if bounds.is_positive() && clip.contains_rect(bounds) {
+                                let shown: String = text.galley.rows.iter()
+                                    .flat_map(|row| row.row.glyphs.iter().map(|glyph| glyph.chr)).collect();
+                                out.push((text.galley.text().to_owned(), shown));
+                            }
+                        }
+                        egui::Shape::Vec(children) => {
+                            for child in children { collect(child, clip, out); }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut texts = Vec::new();
+                for shape in &output.shapes {
+                    collect(&shape.shape, screen.intersect(shape.clip_rect), &mut texts);
+                }
+                for (i, title) in wanted.iter().enumerate() {
+                    let prefix = format!("{}/3 · ", i + 1);
+                    let mute_prefix = format!("{} · {prefix}", super::super::t!("Muted"));
+                    let mute = format!("{} · {title}", super::super::t!("Muted"));
+                    let visible = texts.iter().filter(|(job, shown)| job == title
+                        && shown.starts_with(&prefix)).count();
+                    assert!(visible >= if name.len() > 100 { 2 } else { 1 },
+                        "level header and long continuation retain the same prefix at scale {scale}");
+                    assert!(texts.iter().any(|(job, shown)| job == &mute && shown.starts_with(&mute_prefix)),
+                        "independent mute retains the same short identifier at scale {scale}");
+                    let binding = select_stream(None, p, tracks[i]).unwrap();
+                    assert_eq!(mixer.rows[&binding.numeric_id].current_track(), Some(binding.row_id()));
+                }
+            }
+        }
     }
 
     #[test]
