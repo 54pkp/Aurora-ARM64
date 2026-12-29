@@ -43,11 +43,50 @@ impl CopyInfo {
     fn page(&self, index: usize) -> &[(AppId, String)] {
         self.extras.chunks(Self::PAGE_SIZE).nth(index).unwrap_or_default()
     }
-    // Current page is held for this draw even if the next cursor is committed.
-    fn page_cursor(&self,stored:usize)->(usize,usize){
-        let pages=self.page_count().max(1);
-        let visible=stored.min(pages-1);
-        (visible,(visible+1)%pages)
+    fn page_cursor(&self, stored: usize) -> (usize, usize) {
+        dlc_page_cursor(stored, self.page_count())
+    }
+
+    fn extra_index(&self) -> std::collections::BTreeMap<AppId, &str> {
+        self.extras.iter().map(|(app, name)| (*app, name.as_str())).collect()
+    }
+}
+
+// The current page is held for this draw even if the next cursor is committed.
+fn dlc_page_cursor(stored: usize, pages: usize) -> (usize, usize) {
+    let pages = pages.max(1);
+    let visible = stored.min(pages - 1);
+    (visible, (visible + 1) % pages)
+}
+
+fn dlc_label(app: AppId, name: &str) -> String {
+    if name.trim().is_empty() { format!("#{app}") } else { format!("{name} (#{app})") }
+}
+
+type NamedDlc<'a> = (AppId, &'a str);
+
+struct DlcChanges<'a> {
+    gained: Vec<NamedDlc<'a>>,
+    lost: Vec<NamedDlc<'a>>,
+}
+
+impl<'a> DlcChanges<'a> {
+    fn counts(&self) -> (usize, usize) {
+        (self.gained.len(), self.lost.len())
+    }
+
+    fn page_count(&self) -> usize {
+        (self.gained.len() + self.lost.len()).div_ceil(CopyInfo::PAGE_SIZE)
+    }
+
+    // At most one normal DLC page's worth of names/IDs, across both sections.
+    fn page(&self, index: usize) -> (&[NamedDlc<'a>], &[NamedDlc<'a>]) {
+        let start = index.saturating_mul(CopyInfo::PAGE_SIZE);
+        let stop = start.saturating_add(CopyInfo::PAGE_SIZE);
+        let gained = self.gained.len();
+        let lost_start = start.saturating_sub(gained).min(self.lost.len());
+        let lost_stop = stop.saturating_sub(gained).min(self.lost.len());
+        (&self.gained[start.min(gained)..stop.min(gained)], &self.lost[lost_start..lost_stop])
     }
 }
 
@@ -202,21 +241,26 @@ impl Catalog {
         })
     }
 
-    // The comparison is pairwise: DLC shared by two of three copies is not
-    // globally common, but switching between those two must not count it.
-    fn difference(&self, lender: SteamId) -> Option<(usize, usize)> {
+    // Compare the two exact AppID sets. The globally common DLC already
+    // belongs to both; a DLC shared only by A and B must also cancel out.
+    fn dlc_changes(&self, lender: SteamId) -> Option<DlcChanges<'_>> {
         if !self.complete {
             return None;
         }
-        let ids = |owner| {
-            self.copies
-                .iter()
-                .find(|c| c.owner == owner)
-                .map(|c| c.extras.iter().map(|d| d.0).collect::<std::collections::BTreeSet<_>>())
-        };
-        let selected = ids(lender)?;
-        let preferred = ids(self.preferred?)?;
-        Some((selected.difference(&preferred).count(), preferred.difference(&selected).count()))
+        let selected = self.copies.iter().find(|copy| copy.owner == lender)?.extra_index();
+        let preferred = self.preferred?;
+        let current = self.copies.iter().find(|copy| copy.owner == preferred)?.extra_index();
+        let gained = selected.iter().filter_map(|(&app, &name)| {
+            (!current.contains_key(&app)).then_some((app, name))
+        }).collect();
+        let lost = current.iter().filter_map(|(&app, &name)| {
+            (!selected.contains_key(&app)).then_some((app, name))
+        }).collect();
+        Some(DlcChanges { gained, lost })
+    }
+
+    fn difference(&self, lender: SteamId) -> Option<(usize, usize)> {
+        self.dlc_changes(lender).map(|changes| changes.counts())
     }
 
     fn confirms_readback(&self, current: &Self, lender: SteamId) -> bool {
@@ -278,6 +322,7 @@ impl CopyFocus {
 struct Review {
     lender: SteamId,
     difference: Option<(usize, usize)>,
+    difference_page: usize,
     frame: u64,
     seen: u64,
     wake: Option<InputStamp>,
@@ -317,6 +362,15 @@ pub(super) struct Panel {
 impl Panel {
     fn fresh(&self, key: Key) -> bool {
         self.fresh_for == Some(key.0) && !self.unverified.contains(&key)
+    }
+
+    // An in-flight preference for a different game does not make this game's
+    // independently proven sole-copy readout stale. Do not enable any actions.
+    fn sole_during_other_preference(&self, key: Key, sole: Option<SoleCopyReadout>) -> Option<SoleCopyReadout> {
+        let (_, target) = self.pending?;
+        (self.fresh(key) && !self.loading && self.fresh_family == Some(target.family)
+            && target.key.0 == key.0 && target.key.1 != key.1)
+            .then_some(sole).flatten()
     }
 
     fn notice_for(&self, key: Key) -> Option<&'static str> {
@@ -465,7 +519,7 @@ impl Panel {
             && self.catalog.as_ref().is_some_and(|c| self.fresh(c.key) && c.review_target(lender).is_some())
         {
             let difference = self.catalog.as_ref().and_then(|book| book.difference(lender));
-            self.review = Some(Review { lender, difference, frame, seen: frame, wake });
+            self.review = Some(Review { lender, difference, difference_page: 0, frame, seen: frame, wake });
             self.notice = None;
         }
     }
@@ -886,6 +940,14 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
             identity::request_family_display_at(ui.ctx(), Some(report.deadline));
         }
     };
+    let paint_sole_copy = |f: &Frame, y: &mut f32, copy: SoleCopyReadout| {
+        let top = *y;
+        note(ui, f, y, left, width, &copy.text());
+        if copy.wait_for_availability() {
+            note(ui, f, y, left, width, wait_for_copy_note());
+        }
+        arm_display_expiry(top, *y);
+    };
     let panel = &mut bp.manage.family_copy;
     let retired_by_event=std::mem::take(&mut panel.retired_input);
     let mut review_retired=panel.revisit(enabled && scope.is_some(),frame,wake)||retired_by_event;
@@ -924,7 +986,11 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         note(ui, f, y, left, width, text);
     }
     if panel.loading || panel.pending.is_some() {
-        note(ui, f, y, left, width, t!("Updating Steam Family…"));
+        if enabled && let Some(copy) = panel.sole_during_other_preference(key, sole) {
+            paint_sole_copy(f, y, copy);
+        } else {
+            note(ui, f, y, left, width, t!("Updating Steam Family…"));
+        }
         return;
     }
     if !enabled {
@@ -952,12 +1018,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
     }
     let Some(book) = panel.catalog.take() else {
         if let Some(copy) = sole {
-            let top = *y;
-            note(ui, f, y, left, width, &copy.text());
-            if copy.wait_for_availability() {
-                note(ui, f, y, left, width, wait_for_copy_note());
-            }
-            arm_display_expiry(top, *y);
+            paint_sole_copy(f, y, copy);
         }
         return;
     };
@@ -995,7 +1056,18 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         let question = t!("Set the copy from {member} as your preferred copy for this game on Steam?", member = label);
         note(ui, f, y, left, width, &question);
         note(ui, f, y, left, width, &copy_use_detail(&f.app.state, &book, review.lender));
-        if let Some((other, current)) = review.difference {
+        if frame <= review.frame.saturating_add(1) {
+            // Let Focus::end reveal the cancel row after the page reflows.
+            bp.focus.current = None;
+            bp.preferred = Some(cancel_id);
+            bp.focus.moved = true;
+        }
+
+        let mut change_page = None;
+        if let Some(changes) = book.dlc_changes(review.lender)
+            && review.difference == Some(changes.counts())
+        {
+            let (other, current) = changes.counts();
             let summary = if other == 0 && current == 0 {
                 t!("Both copies list the same DLC.").to_owned()
             } else {
@@ -1006,14 +1078,32 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
                 )
             };
             note(ui, f, y, left, width, &summary);
+            let pages = changes.page_count();
+            let (page, next_page) = dlc_page_cursor(review.difference_page, pages);
+            if pages > 1 {
+                let action = if page + 1 == pages { t!("First DLC page") } else { t!("Next DLC page") };
+                let status = t!("Page {page} of {pages}", page = page + 1, pages = pages);
+                let next = family_action_row(
+                    bp, ui, f, y, left, width, Id::unique(("family-review-dlc", key, review.lender, review.frame)),
+                    icons::STACK, action, &status, action, false,
+                ).activated;
+                if next && !bp.focus.moved && !review_retired {
+                    change_page = Some(next_page);
+                    bp.focus.take_press();
+                    bp.focus.moved = true;
+                }
+            }
+            let (gained, lost) = changes.page(page);
+            if !gained.is_empty() {
+                let names = gained.iter().map(|(app, name)| dlc_label(*app, name)).collect::<Vec<_>>();
+                note(ui, f, y, left, width, &t!("DLC only on the selected copy: {items}", items = names.join(" · ")));
+            }
+            if !lost.is_empty() {
+                let names = lost.iter().map(|(app, name)| dlc_label(*app, name)).collect::<Vec<_>>();
+                note(ui, f, y, left, width, &t!("DLC only on your current preferred copy: {items}", items = names.join(" · ")));
+            }
         }
         bp.manage.family_copy.catalog = Some(book);
-        if frame <= review.frame.saturating_add(1) {
-            // Let Focus::end reveal the cancel row after the page reflows.
-            bp.focus.current = None;
-            bp.preferred = Some(cancel_id);
-            bp.focus.moved = true;
-        }
         let cancel=family_action_row(bp,ui,f,y,left,width,cancel_id,icons::X,
             t!("Cancel"),"",t!("Cancel"),false).activated;
         let confirm_id = Id::unique(("family-confirm", key, review.lender, review.frame));
@@ -1029,6 +1119,12 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         if has_live_use { arm_display_expiry(review_top, *y); }
         if cancel {
             bp.cancel_family_review();
+            ui.ctx().request_repaint();
+        } else if let Some(next_page) = change_page {
+            // Paging only changes the next review draw; it never confirms.
+            if let Some(review) = &mut bp.manage.family_copy.review {
+                review.difference_page = next_page;
+            }
             ui.ctx().request_repaint();
         } else if confirm && !review_retired && frame > review.frame {
             let live = Catalog::read(&f.app.state, key);
@@ -1106,7 +1202,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
             let list = copy
                 .page(page)
                 .iter()
-                .map(|(app, name)| if name.trim().is_empty() { format!("#{app}") } else { format!("{name} (#{app})") })
+                .map(|(app, name)| dlc_label(*app, name))
                 .collect::<Vec<_>>();
             let summary = if book.complete {
                 t!("DLC not shared by every copy: {items}", items = list.join(" · "))
@@ -1292,6 +1388,166 @@ mod tests {
         family.shared_dlc_complete = true;
         family.preferred.clear();
         assert_eq!(Catalog::build(&family, (7, 91)).unwrap().difference(8), None);
+    }
+
+    #[test]
+    fn w52_review_names_only_exact_pairwise_dlc_and_pages_the_tail() {
+        let mut family = group();
+        family.shared[0].owners.push(9);
+        let item = |app_id, name: &str, owners| model::SharedDlc {
+            app_id, parent: 91, name: name.into(), owners,
+        };
+        family.shared_dlc = vec![
+            item(203, "Third copy", vec![9]),
+            item(201, "X shared by A and B", vec![7, 8]),
+            item(202, "Y on A", vec![7]),
+            item(204, "Global", vec![7, 8, 9]),
+        ];
+        let book = Catalog::build(&family, (7, 91)).unwrap();
+        let changes = book.dlc_changes(8).unwrap();
+        assert_eq!(changes.counts(), (0, 1));
+        assert_eq!(changes.page(0), (&[][..], &[(202, "Y on A")][..]));
+
+        family.shared_dlc.extend([
+            item(213, "Tail gained", vec![8]),
+            item(215, "Own extension", vec![7]),
+            item(210, "同名 DLC", vec![8]),
+            item(211, " ", vec![8]),
+            item(216, "Tail lost", vec![7]),
+            item(214, "同名 DLC", vec![7]),
+            item(212, "Extra", vec![8]),
+        ]);
+        let book = Catalog::build(&family, (7, 91)).unwrap();
+        let changes = book.dlc_changes(8).unwrap();
+        assert_eq!(changes.counts(), (4, 4));
+        assert_eq!(changes.page_count(), 3);
+        assert_eq!(changes.page(0).0, [(210, "同名 DLC"), (211, " "), (212, "Extra")]);
+        assert_eq!(changes.page(1), (&[(213, "Tail gained")][..], &[(202, "Y on A"), (214, "同名 DLC")][..]));
+        assert_eq!(changes.page(2).1, [(215, "Own extension"), (216, "Tail lost")]);
+        assert_eq!(dlc_page_cursor(2, changes.page_count()), (2, 0));
+        assert_eq!(dlc_label(210, "同名 DLC"), "同名 DLC (#210)");
+        assert_eq!(dlc_label(214, "同名 DLC"), "同名 DLC (#214)");
+        assert_eq!(dlc_label(211, " "), "#211");
+
+        // An incomplete/ambiguous catalogue, or a missing current preference,
+        // never turns available fragments into a named gain or loss.
+        family.shared_dlc_complete = false;
+        assert!(Catalog::build(&family, (7, 91)).unwrap().dlc_changes(8).is_none());
+        family.shared_dlc_complete = true;
+        family.shared_dlc.push(item(210, "Conflicting duplicate", vec![7]));
+        assert!(Catalog::build(&family, (7, 91)).unwrap().dlc_changes(8).is_none());
+        family.shared_dlc.pop();
+        family.preferred.clear();
+        assert!(Catalog::build(&family, (7, 91)).unwrap().dlc_changes(8).is_none());
+    }
+
+    #[test]
+    fn w52_review_dlc_page_and_unconfirmed_names_retire_on_same_count_refresh() {
+        let key = (7, 91);
+        let (mut state, mut family) = w47_copy_fixture(&[7, 8, 9]);
+        family.preferred = vec![(key.1, 7)];
+        family.shared_dlc_complete = true;
+        family.shared_dlc = (201..205).map(|app_id| model::SharedDlc {
+            app_id, parent: key.1, name: format!("Original {app_id}"), owners: vec![7],
+        }).collect();
+        let mut manage = ManageState::default();
+        manage.family_details = Some(key);
+        let deliver = |state: &mut State, manage: &mut ManageState, group: &Family| {
+            let receipt = Event::Family {
+                steam_id: key.0,
+                result: Ok(model::FamilyStatus {
+                    family: Some(group.clone()), role: model::FamilyRole::Adult, ..Default::default()
+                }),
+            };
+            state.apply(&receipt);
+            manage.family_event(&receipt, key.0);
+        };
+        deliver(&mut state, &mut manage, &family);
+        let live = Catalog::read(&state, key).unwrap();
+        manage.family_copy.catalog = Some(live);
+        manage.family_copy.select(8, 10, None);
+        let review = manage.family_copy.review.as_mut().unwrap();
+        assert_eq!(review.difference, Some((0, 4)));
+        assert_eq!(review.difference_page, 0);
+        review.difference_page = dlc_page_cursor(0, 2).1;
+
+        family.shared_dlc[3].app_id = 244;
+        family.shared_dlc[3].name = "Fresh decoy-label replacement".into();
+        deliver(&mut state, &mut manage, &family);
+        let updated = Catalog::read(&state, key).unwrap();
+        assert_eq!(updated.difference(8), Some((0, 4)));
+        assert!(manage.family_copy.review.is_none() && manage.family_copy.retired_input);
+        assert!(manage.family_copy.confirm(Some(&updated), 11, None).is_none());
+        assert!(manage.family_copy.pending.is_none());
+
+        let changes = updated.dlc_changes(8).unwrap();
+        assert_eq!(changes.page(1).1, [(244, "Fresh decoy-label replacement")]);
+        manage.family_copy.catalog = Some(updated);
+        manage.family_copy.select(8, 12, None);
+        assert_eq!(manage.family_copy.review.unwrap().difference_page, 0);
+        assert!(manage.family_copy.pending.is_none());
+    }
+
+    fn w52_pending_other_family_preference(state: &mut State, mut group: Family) -> (Panel, (u64, Target)) {
+        let other = (7, 92);
+        group.shared.push(model::SharedApp { app_id: other.1, owners: vec![7, 8], ..Default::default() });
+        group.preferred.push((other.1, 7));
+        w47_copy_catalogue(state, &group);
+        w47_copy_running(state, other.1, vec![]);
+        let book = Catalog::read(state, other).unwrap();
+        let mut panel = Panel { fresh_for: Some(other.0), fresh_family: Some(group.id), catalog: Some(book.clone()), ..Default::default() };
+        panel.select(8, 10, None);
+        // Pure fixture only: produce but do not send the original app's request.
+        let request = panel.confirm(Some(&book), 11, None).unwrap();
+        panel.clear_view();
+        assert_eq!(panel.pending, Some(request));
+        (panel, request)
+    }
+
+    #[test]
+    fn w52_other_pending_write_keeps_borrowed_single_copy_read_only_and_fresh() {
+        let key = (7, 91);
+        let (mut state, group) = w47_copy_fixture(&[8]);
+        let (mut panel, request) = w52_pending_other_family_preference(&mut state, group);
+        let project = |panel: &Panel, state: &State| panel.sole_during_other_preference(key, visible_copies(state, key).sole);
+        let missing = project(&panel, &state).unwrap();
+        assert_eq!(missing.usage, CopyUse::Unknown);
+        assert_eq!(missing.role, SoleCopyRole::Borrowed);
+        w47_copy_running(&mut state, key.1, vec![model::FamilyPlayingMember { member: 9, owner: 8 }]);
+        assert!(project(&panel, &state).unwrap().wait_for_availability());
+        // An idle report for another app did not release this borrowed copy.
+        w47_copy_running(&mut state, 92, vec![]);
+        assert_eq!(project(&panel, &state).unwrap().usage, CopyUse::InUse);
+        w47_copy_running(&mut state, key.1, vec![]);
+        assert_eq!(project(&panel, &state).unwrap().usage, CopyUse::NotInUseByOther);
+        assert!(panel.sole_during_other_preference(request.1.key, Some(missing)).is_none());
+        assert!(panel.sole_during_other_preference((9, key.1), Some(missing)).is_none());
+        panel.loading = true;
+        assert!(project(&panel, &state).is_none());
+        panel.loading = false;
+        panel.unverified.insert(key);
+        assert!(project(&panel, &state).is_none());
+        panel.unverified.clear();
+        state.apply(&Event::Link(client::Link::Offline));
+        assert!(project(&panel, &state).is_none());
+        assert_eq!(panel.pending, Some(request));
+        assert!(panel.review.is_none() && panel.catalog.is_none());
+    }
+
+    #[test]
+    fn w52_other_app_occupancy_never_marks_a_personal_single_copy_busy() {
+        use crate::builtin::library::family_launch_block;
+        let key = (7, 91);
+        let (mut state, group) = w47_copy_fixture(&[7]);
+        let (panel, request) = w52_pending_other_family_preference(&mut state, group);
+        w47_copy_running(&mut state, 92, vec![model::FamilyPlayingMember { member: 9, owner: 7 }]);
+        assert!(family_launch_block(&state, 92).is_some());
+        w47_copy_running(&mut state, key.1, vec![]);
+        let own = panel.sole_during_other_preference(key, visible_copies(&state, key).sole).unwrap();
+        assert_eq!(own, SoleCopyReadout { role: SoleCopyRole::Personal, usage: CopyUse::NotInUseByOther });
+        assert!(!own.wait_for_availability());
+        assert!(family_launch_block(&state, key.1).is_none(), "readout is not a launch grant");
+        assert_eq!(panel.pending, Some(request));
     }
 
     #[test]
