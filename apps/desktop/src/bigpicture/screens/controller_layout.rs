@@ -2558,6 +2558,19 @@ fn selected_gyro_endpoint(snap:&client::DetectionSnapshot,selected:Option<&Nativ
         _=>None,
     }
 }
+
+/// Retire a painted native gyro chooser when its exact endpoint, roster or scope
+/// epoch changes. The comparison is cheap; the commit still independently
+/// re-reads the source document and saved configuration.
+fn native_gyro_review_current<E: PartialEq, R: PartialEq>(
+    expected: (&E, &R, (u64, u64, u64, u64)),
+    observed: (Option<&E>, Option<&R>, (u64, u64, u64, u64)),
+    scope_current: bool,
+) -> bool {
+    scope_current && observed.0 == Some(expected.0) && observed.1 == Some(expected.1)
+        && observed.2 == expected.2
+}
+
 impl ConfigReview {
     fn capture(kind:ReviewKind,origin:ReviewOrigin,scope:Visit,saved:&BindingChoice,bp:&BigPicture,f:&Frame,endpoint:Option<&NativeEndpoint>)->Option<Self> {
         if visit(bp,f,scope.game)!=Some(scope) || overview_busy(f,scope.game){return None;}
@@ -3396,7 +3409,7 @@ impl Picker {
     }
     fn open_gyro_review(&mut self,origin:ReviewOrigin,bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoice){
         if !client::STANDALONE_ARM{self.open_config_review(ReviewKind::Gyro,origin,bp,f,scope,saved);return;}
-        if self.view!=View::Browse{return;}
+        if self.view!=View::Browse || !axis_review_surface_ready(bp,ui){return;}
         let Some(painted)=self.gyro_editor_paint.take()else{self.record_controller_save(false);return;};
         if painted.frame!=ui.ctx().cumulative_frame_nr()||painted.visit!=scope||painted.saved!=*saved
             ||ui.ctx().current_pass_index()!=0||ui.ctx().will_discard(){self.record_controller_save(false);return;}
@@ -7625,6 +7638,28 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         client::ActionSetSummary::selection_revision(id)));
                 if !current{picker.back();bp.focus.moved=true;ui.ctx().request_repaint();bp.settings.layout=picker;return Some(f.view.height());}
             }
+            let is_native_gyro = client::STANDALONE_ARM && review.kind == ReviewKind::Gyro;
+            if is_native_gyro {
+                let snapshot = client::poll_controllers();
+                let observed = selected_gyro_endpoint(&snapshot, picker.gyro_native_endpoint.as_ref());
+                let roster = snapshot.controllers.iter().map(CalDevice::from_pad).collect::<Option<Vec<_>>>();
+                let stamp = (f.app.state.launch_epoch, f.app.qam_identity_epochs().0,
+                    client::preferences_revision(), client::ActionSetSummary::selection_revision(id));
+                let current = review.axis_ticket.as_ref().is_some_and(|ticket|
+                    native_gyro_review_current(
+                        (&ticket.endpoint, &review.devices, ticket.stamp),
+                        (observed.as_ref(), roster.as_ref(), stamp),
+                        ticket.gyro && ticket.visit == scope && review.scope == scope
+                        && review.saved == saved && ticket.expected == review.expected
+                        && controller_config(id) == review.expected && !overview_busy(f, id)));
+                if !current {
+                    picker.back();
+                    bp.focus.moved = true;
+                    ui.ctx().request_repaint();
+                    bp.settings.layout = picker;
+                    return Some(f.view.height());
+                }
+            }
             if matches!(review.origin, ReviewOrigin::OverviewActionSet(_))
                 && (review.native_epochs != (f.app.state.launch_epoch, f.app.qam_identity_epochs().0,
                         client::preferences_revision())
@@ -7700,7 +7735,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             match primitives::sp_dropdown_overlay_owned(ui,&mut bp.focus,f.view,title,&refs,selected,s,owner,review.origin.id(scope,epoch),false) {
                 SpDropdownOutcome::Cancelled=>{picker.back();}
                 SpDropdownOutcome::Selected(i) if ready && !ui.ctx().will_discard() && ui.ctx().current_pass_index() == 0
-                    && (!is_axis || axis_review_surface_ready(bp,ui))=>{
+                    && (!(is_axis || is_native_gyro) || axis_review_surface_ready(bp,ui))=>{
                     if i!=cancel {
                         let selected=if review.kind==ReviewKind::Gyro{picker.gyro_native_endpoint.as_ref()}else{picker.native_endpoint.as_ref()};
                         let current = editor_input_roster(&client::poll_controllers());
@@ -12047,6 +12082,27 @@ mod w25_native_card_tests {
         assert!(saved_view_config_from(&store,42).is_none());
         cfg.action_set_only=false;cfg.radial_menu.slots.clear();store.games.insert(42,cfg);
         assert!(saved_view_config_from(&store,42).is_none());
+    }
+
+    #[test]
+    fn w50_native_gyro_review_retires_stale_connection_scope_and_action_set() {
+        let endpoint = ("imu-test-a", 7);
+        let replacement = ("imu-test-a", 8);
+        let other = ("imu-test-b", 7);
+        let roster = ["pad-a", "pad-b"];
+        let changed_roster = ["pad-a", "pad-c"];
+        let stamp = (1, 2, 3, 4);
+        let expected = (&endpoint, &roster, stamp);
+        assert!(native_gyro_review_current(expected, (Some(&endpoint), Some(&roster), stamp), true));
+        for observed in [None, Some(&replacement), Some(&other)] {
+            assert!(!native_gyro_review_current(expected, (observed, Some(&roster), stamp), true));
+        }
+        assert!(!native_gyro_review_current(expected, (Some(&endpoint), None, stamp), true));
+        assert!(!native_gyro_review_current(expected, (Some(&endpoint), Some(&changed_roster), stamp), true));
+        for epoch in [(2, 2, 3, 4), (1, 3, 3, 4), (1, 2, 4, 4), (1, 2, 3, 5)] {
+            assert!(!native_gyro_review_current(expected, (Some(&endpoint), Some(&roster), epoch), true));
+        }
+        assert!(!native_gyro_review_current(expected, (Some(&endpoint), Some(&roster), stamp), false));
     }
 
     #[test]
