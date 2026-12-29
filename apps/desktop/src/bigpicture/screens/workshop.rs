@@ -8,6 +8,7 @@ use client::{
     Command, Event, WorkshopMutationTicket,
     hub::{self, Response, WorkshopItemFailure, WorkshopItemTicket},
     read_cache::ReadCache,
+    workshop::{FavoriteFailure, FavoriteOp, FavoriteRequest, FavoriteResult, FavoriteScope},
 };
 use egui::{Align2, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
@@ -339,6 +340,76 @@ struct DetailVisit {
     parent: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FavoriteStatus {
+    #[default]
+    Unknown,
+    Pending(FavoriteOp),
+    Ready(bool),
+    Failed(FavoriteOp),
+}
+#[derive(Default)]
+struct FavoriteVisit {
+    visit: Option<DetailVisit>,
+    status: FavoriteStatus,
+    pending: Option<(Instant, tokio::sync::oneshot::Receiver<FavoriteResult>)>,
+    activation: SubscriptionActivation,
+}
+
+impl FavoriteVisit {
+    fn align(&mut self, visit: Option<DetailVisit>) {
+        if self.visit != visit {
+            *self = Self { visit, ..Default::default() };
+        }
+    }
+    fn start(&mut self, visit: DetailVisit, op: FavoriteOp, now: Instant) -> Option<Command> {
+        if self.visit != Some(visit) || self.pending.is_some() {
+            return None;
+        }
+        let allowed = match (self.status, op) {
+            (FavoriteStatus::Unknown | FavoriteStatus::Failed(_), FavoriteOp::Read) => true,
+            (FavoriteStatus::Ready(actual), FavoriteOp::Set { expected, desired }) =>
+                actual == expected && expected != desired,
+            _ => false,
+        };
+        if !allowed { return None; }
+        let scope = FavoriteScope { owner: visit.owner, launch_epoch: visit.launch_epoch,
+            app: visit.app, item: visit.item };
+        let (request, rx) = FavoriteRequest::new(scope, op)?;
+        self.pending = Some((now + Duration::from_secs(22), rx));
+        self.status = FavoriteStatus::Pending(op);
+        Some(Command::WorkshopFavorite(request))
+    }
+    fn poll(&mut self, visit: DetailVisit, now: Instant) -> bool {
+        use tokio::sync::oneshot::error::TryRecvError;
+        if self.visit != Some(visit) { return false; }
+        let FavoriteStatus::Pending(op) = self.status else { return false; };
+        let Some((deadline, rx)) = self.pending.as_mut() else { return false; };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) if now < *deadline => return true,
+            _ => Err(FavoriteFailure::Unconfirmed),
+        };
+        self.pending = None;
+        self.status = match (op, result) {
+            (FavoriteOp::Read, Ok(value)) => FavoriteStatus::Ready(value),
+            (FavoriteOp::Set { desired, .. }, Ok(value)) if desired == value => FavoriteStatus::Ready(value),
+            _ => FavoriteStatus::Failed(op),
+        };
+        false
+    }
+    fn readout(&self) -> (&'static str, Option<FavoriteOp>, Option<bool>) {
+        match self.status {
+            FavoriteStatus::Unknown | FavoriteStatus::Pending(FavoriteOp::Read) => (t!("Checking…"), None, None),
+            FavoriteStatus::Pending(FavoriteOp::Set { .. }) => (t!("Saving…"), None, None),
+            FavoriteStatus::Ready(actual) => (
+                if actual { t!("Remove from Favorites") } else { t!("Add to Favorites") },
+                Some(FavoriteOp::Set { expected: actual, desired: !actual }), Some(actual)),
+            FavoriteStatus::Failed(_) => (t!("Retry"), Some(FavoriteOp::Read), None),
+        }
+    }
+}
+
 enum DetailReadState {
     Pending,
     Received(Box<Result<hub::Item, WorkshopItemFailure>>),
@@ -414,6 +485,7 @@ pub(crate) struct History {
     sub_items: Vec<WorkshopEntry>,
     sub_receipt: CatalogReceipt,
     detail_read: Option<DetailRead>,
+    favorite: FavoriteVisit,
     description_page: Option<(Id, usize)>,
     detail_launch_epoch: u64,
     confirm_unsubscribe: Option<UnsubscribeTarget>,
@@ -428,7 +500,7 @@ pub(crate) struct History {
 enum QaAction {
     Back, Sync, Refresh, Browse, Subscribed, History, Search, ClearSearch, Sort,
     LocalInventory, Item, PreviousPage, NextPage, Subscribe, Unsubscribe, Dependency,
-    CancelUnsubscribe, ConfirmUnsubscribe,
+    CancelUnsubscribe, ConfirmUnsubscribe, Favorite, RetryFavorite,
 }
 
 impl QaAction {
@@ -452,6 +524,8 @@ impl QaAction {
             Self::Dependency => ("workshop.open_dependency", "Open required item"),
             Self::CancelUnsubscribe => ("workshop.confirm.cancel", "Cancel"),
             Self::ConfirmUnsubscribe => ("workshop.confirm.keep", "Unsubscribe and keep local files"),
+            Self::Favorite => ("workshop.favorite", "Favorite"),
+            Self::RetryFavorite => ("workshop.favorite.retry", "Retry"),
         }
     }
 }
@@ -907,6 +981,7 @@ impl History {
         }
         self.clear_catalog_pages();
         self.detail_read = None;
+        self.favorite.align(None);
     }
 
     fn reset_catalog_for_app(&mut self, app: AppId) {
@@ -927,6 +1002,7 @@ impl History {
         self.hide_search_osk();
         self.clear_catalog_pages();
         self.detail_read = None;
+        self.favorite.align(None);
         self.confirm_unsubscribe = None;
         self.dependency = None;
         self.dependency_path.clear();
@@ -1182,6 +1258,7 @@ impl History {
     }
 
     fn align_detail_visit(&mut self, visit: Option<DetailVisit>) {
+        self.favorite.align(visit);
         if self.detail_read.as_ref().is_some_and(|read| Some(read.visit) != visit) {
             self.detail_read = None;
         }
@@ -1297,6 +1374,7 @@ impl History {
             return false;
         }
         self.detail_read = None;
+        self.favorite.align(None);
         true
     }
 
@@ -1432,6 +1510,7 @@ impl History {
                 } else {
                     self.disconnected = true;
                     self.detail_read = None;
+                    self.favorite.align(None);
                     self.browse_receipt.retire_pending();
                     self.sub_receipt.retire_pending();
                     self.confirm_unsubscribe = None;
@@ -2797,6 +2876,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         }
 
         if let Some(&reason) = bp.workshop.blocked.get(&(app, id)) {
+            bp.workshop.favorite.align(None);
             bp.workshop.description_page = None;
             if read_failure != Some(reason) {
                 caption(ui, f, &mut y, detail_failure_label(reason));
@@ -2884,6 +2964,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         // A matching ACF and folder are evidence of installation only.
         // Do not offer account mutations on a local-only observation.
         if !has_item_details {
+            bp.workshop.favorite.align(None);
             bp.workshop.description_page = None;
             return y - top + 24.0 * s;
         }
@@ -2920,6 +3001,59 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 } else if let Some(command) = bp.workshop.track_command(target, Command::WorkshopSubscribe { app_id: app, file_id: id }) {
                     f.app.client.send(command);
                 }
+                ui.ctx().request_repaint();
+            }
+        }
+
+        // Favorites are an independent account/list receipt. Do not infer
+        // membership from global counts, subscriptions or installed files.
+        let favorite_visit = detail_visit.filter(|visit| mutation_ready
+            && bp.workshop.detail_read.as_ref().is_some_and(|read|
+                read.visit == *visit && matches!(read.state, DetailReadState::Ready))
+            && bp.workshop.actionable_item(app, id));
+        bp.workshop.favorite.align(favorite_visit);
+        let now = Instant::now();
+        if let Some(visit) = favorite_visit {
+            if mutation_active && bp.workshop.favorite.status == FavoriteStatus::Unknown
+                && let Some(command) = bp.workshop.favorite.start(visit, FavoriteOp::Read, now) {
+                f.app.client.send(command);
+                ui.ctx().request_repaint();
+            }
+            if bp.workshop.favorite.poll(visit, now) {
+                ui.ctx().request_repaint_after(Duration::from_millis(75));
+            }
+        }
+        let (label, op, observed) = if favorite_visit.is_some() {
+            bp.workshop.favorite.readout()
+        } else { (t!("Favorites status unavailable"), None, None) };
+        if let FavoriteStatus::Failed(attempt) = bp.workshop.favorite.status {
+            caption(ui, f, &mut y, if attempt == FavoriteOp::Read {
+                t!("Favorites status unavailable")
+            } else { t!("Favorites status unconfirmed") });
+        }
+        let favorite_id = Id::unique(("ws-favorite", owner, app, id));
+        let favorite_kind = if op.is_some() { paint::Kind::Secondary } else { paint::Kind::Muted };
+        let favorite_action = if op == Some(FavoriteOp::Read) { QaAction::RetryFavorite } else { QaAction::Favorite };
+        let controller = bp.recording_fresh_a && bp.focus.controller_press_on(favorite_id) && !bp.focus.moved;
+        let (slot, hit) = workshop_pill(bp, ui, &f.t, s, favorite_id, pos2(x, y), rw, None,
+            label, favorite_kind, favorite_action);
+        y += slot.height() + (14.0 * s).max(8.0);
+        let clip = f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+        // Same fully visible geometry/neutral activation contract as the
+        // existing subscription button, with an independent state witness.
+        let scope = hit.response.as_ref().filter(|r| mutation_active && favorite_visit.is_some()
+            && op.is_some() && r.enabled() && r.rect.is_finite() && r.rect.is_positive()
+            && r.rect == r.interact_rect && clip.contains_rect(r.rect))
+            .map(|r| SubscriptionScope { target: UnsubscribeTarget { owner, app, item:id },
+                launch_epoch:f.app.state.launch_epoch, page_epoch:bp.page_focus_epoch,
+                subscription:observed, bounds:r.rect, clip });
+        let click = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+        let events = ui.input(|i| i.events.clone());
+        if bp.workshop.favorite.activation.observe(ui.ctx().cumulative_frame_nr(), scope,
+            hit.activated, controller && hit.focused, click, &events) {
+            if let (Some(visit), Some(op)) = (favorite_visit, op)
+                && let Some(command) = bp.workshop.favorite.start(visit, op, now) {
+                f.app.client.send(command);
                 ui.ctx().request_repaint();
             }
         }
@@ -4273,6 +4407,63 @@ mod tests {
             owner: 41, launch_epoch: 3, app: 11, item, language: "english",
             page_epoch: 10, parent: Some(7),
         }
+    }
+
+    #[test]
+    fn w52_workshop_favorite_receipt_is_visit_bound_and_not_subscription() {
+        let visit = detail_visit(77);
+        let mut state = FavoriteVisit::default();
+        let now = Instant::now();
+        state.align(Some(visit));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        state.pending = Some((now + Duration::from_secs(1), rx));
+        state.status = FavoriteStatus::Pending(FavoriteOp::Read);
+        assert!(state.poll(visit, now));
+        tx.send(Ok(false)).unwrap();
+        assert!(!state.poll(visit, now));
+        assert_eq!(state.status, FavoriteStatus::Ready(false));
+        let set = FavoriteOp::Set { expected: false, desired: true };
+        assert!(matches!(state.start(visit, set, now), Some(Command::WorkshopFavorite(_))));
+        assert_eq!(state.status, FavoriteStatus::Pending(set));
+        assert!(state.start(visit, set, now).is_none());
+        assert_eq!(state.readout().1, None);
+
+        // A late old reply is dropped on same-account relogin, game change,
+        // item or page visit change, and a later action uses a new receiver.
+        for replacement in [
+            DetailVisit { launch_epoch: visit.launch_epoch + 1, ..visit },
+            DetailVisit { app: visit.app + 1, ..visit },
+            DetailVisit { item: visit.item + 1, ..visit },
+            DetailVisit { page_epoch: visit.page_epoch + 1, ..visit },
+            DetailVisit { owner: visit.owner + 1, ..visit },
+        ] {
+            state.align(Some(visit));
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            state.pending = Some((now + Duration::from_secs(1), rx));
+            state.status = FavoriteStatus::Pending(set);
+            state.align(Some(replacement));
+            assert!(tx.send(Ok(true)).is_err());
+            assert_eq!(state.status, FavoriteStatus::Unknown);
+            assert!(!state.poll(visit, now));
+        }
+        state.align(Some(visit));
+        for reply in [Err(FavoriteFailure::Unconfirmed), Ok(false)] {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            state.pending = Some((now + Duration::from_secs(1), rx));
+            state.status = FavoriteStatus::Pending(set);
+            tx.send(reply).unwrap();
+            state.poll(visit, now);
+            assert_eq!(state.status, FavoriteStatus::Failed(set));
+            assert_eq!(state.readout().1, Some(FavoriteOp::Read));
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        state.pending = Some((now + Duration::from_secs(1), rx));
+        state.status = FavoriteStatus::Pending(set);
+        tx.send(Ok(true)).unwrap();
+        state.poll(visit, now);
+        assert_eq!(state.status, FavoriteStatus::Ready(true));
+        state.align(None);
+        assert_eq!(state.status, FavoriteStatus::Unknown);
     }
 
     fn detail_history(visit: DetailVisit) -> History {
