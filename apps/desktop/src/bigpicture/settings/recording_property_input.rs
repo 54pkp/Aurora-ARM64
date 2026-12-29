@@ -19,7 +19,7 @@ pub(in crate::bigpicture) fn recording_replay_instruction(
         && matches!(state, Some(RecordingState::Recording { app_id: Some(id), .. }) if *id == game)
         && !matches!(recent, Some(RecentRecordingState::Saving)))
         .then(|| (
-            i18n::t!("Save last 30 seconds"),
+            i18n::t!("Save up to 30 seconds of available footage"),
             i18n::t!("Return to the game and press Guide + Select to save a clip."),
         ))
 }
@@ -315,7 +315,10 @@ mod tests {
         let active = RecordingState::Recording { app_id: Some(7), started_unix_secs: 1 };
         let saved = RecentRecordingState::Saved { duration_ms: 12_345 };
         let initial = hint(Some(7), Background, Some(&active), None);
-        assert!(initial.is_some());
+        assert_eq!(initial, Some((
+            i18n::t!("Save up to 30 seconds of available footage"),
+            i18n::t!("Return to the game and press Guide + Select to save a clip."),
+        )));
         assert_eq!(hint(Some(7), Background, Some(&active), Some(&saved)), initial);
         let failed = RecentRecordingState::Failed {
             reason: crate::app::client_lifecycle::RecordingSaveFailure::Writeback,
@@ -328,7 +331,13 @@ mod tests {
         for target in [None, Some(8)] {
             assert!(hint(target, Background, Some(&active), Some(&saved)).is_none());
         }
-        assert!(hint(Some(7), Background, Some(&RecordingState::Idle), Some(&saved)).is_none());
+        for stopped in [
+            RecordingState::Idle,
+            RecordingState::Saving,
+            RecordingState::Unavailable { reason: "Recording authorization revoked" },
+        ] {
+            assert!(hint(Some(7), Background, Some(&stopped), Some(&saved)).is_none());
+        }
     }
 
     #[test]

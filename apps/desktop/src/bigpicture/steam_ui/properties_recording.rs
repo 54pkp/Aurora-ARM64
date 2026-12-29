@@ -340,7 +340,9 @@
                 let title_font = w::font(SpTypography::FIELD_LABEL * s);
                 let cue_font = w::font(SpTypography::FIELD_DESC * s);
                 let cue = if policy_ready { policy_cue } else if global_mode == RecordingMode::Off {
-                    t!("Aurora will not record your display.")
+                    t!("This game will not be recorded.")
+                } else if policy.is_err() {
+                    t!("Capture settings unavailable")
                 } else { t!("Unavailable") };
                 let value_w = paint::text_width(p, policy_value, title_font.clone());
                 let well_w = (if policy_ready { (value_w + 48.0 * s).clamp(250.0 * s, 290.0 * s) }

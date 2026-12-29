@@ -2681,6 +2681,111 @@ fn recording_radio_indices() -> [(recording::RecordingMode, usize); 3] {
     [(Off, 0), (Background, 2), (Manual, 1)]
 }
 
+/// These are saved preferences, not permission or a live capture indicator.
+fn recording_radio_text(
+    mode: recording::RecordingMode,
+    saved_minutes: u16,
+) -> (&'static str, &'static str, Option<String>) {
+    use recording::RecordingMode::*;
+    match mode {
+        Off => (
+            t!("Recording off"),
+            t!("Game recording is disabled for all games."),
+            None,
+        ),
+        Background => (
+            t!("Record in background"),
+            t!("Records only the game you authorize, not the desktop."),
+            super::recording_property_input::recording_property_replay_retention(mode, saved_minutes)
+                .map(|min| t!("For the next authorization, retain up to {min} minutes for replay.", min = min)),
+        ),
+        Manual => (
+            t!("Record manually"),
+            t!("Start and stop recording the authorized game yourself. Saved clips stay on this device."),
+            None,
+        ),
+    }
+}
+
+struct RecordingRadioLayout {
+    title: std::sync::Arc<egui::Galley>,
+    description: std::sync::Arc<egui::Galley>,
+    retention: Option<std::sync::Arc<egui::Galley>>,
+    description_top: f32,
+    retention_top: f32,
+    height: f32,
+}
+
+fn layout_recording_radio_text(
+    painter: &egui::Painter,
+    (title, description, retention): (&str, &str, Option<&str>),
+    (title_font, note_font): (&egui::FontId, &egui::FontId),
+    width: f32,
+    unit: f32,
+) -> RecordingRadioLayout {
+    let inset = 14.0 * unit;
+    let room = (width - 2.0 * inset - 38.0 * unit).max(1.0);
+    let title = layout_wrapped(painter, title, title_font.clone(),
+        SpPalette::HIGH_EMPHASIS, room, usize::MAX);
+    let wrap_note = |text| layout_wrapped(painter, text, note_font.clone(),
+        SpPalette::GREYNEUTRAL_12, room, usize::MAX);
+    let description = wrap_note(description);
+    let retention = retention.map(wrap_note);
+    let description_top = inset + title.size().y + 5.0 * unit;
+    let description_bottom = description_top + description.size().y;
+    let retention_top = description_bottom + 8.0 * unit;
+    let text_bottom = retention.as_ref().map_or(description_bottom,
+        |galley| retention_top + galley.size().y);
+    let height = (text_bottom + inset).max(paint::MIN_HIT_TARGET_PX);
+    RecordingRadioLayout { title, description, retention, description_top, retention_top, height }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_recording_radios_keep_the_retention_preference_separate_and_wrapped() {
+    use recording::RecordingMode::*;
+    for (raw, stored) in [(0, 5), (45, 45), (u16::MAX, 120)] {
+        for (mode, _) in recording_radio_indices() {
+            let (_, description, retention) = recording_radio_text(mode, raw);
+            let expectation = (mode == Background).then(||
+                t!("For the next authorization, retain up to {min} minutes for replay.", min = stored));
+            assert_eq!(retention, expectation);
+            assert_eq!(description, match mode {
+                Off => t!("Game recording is disabled for all games."),
+                Background => t!("Records only the game you authorize, not the desktop."),
+                Manual => t!("Start and stop recording the authorized game yourself. Saved clips stay on this device."),
+            });
+        }
+    }
+
+    let ctx = egui::Context::default();
+    let title = "Background recording with a long localized heading";
+    let description = "Record only the game you authorize. This example represents a longer localized recording description.";
+    let retention = "A later authorization can keep up to 120 minutes for replay, but only when that footage is available.";
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        for unit in [1.0, 1.25, 1.42, 1.5] {
+            let width = 340.0;
+            let title_font = egui::FontId::proportional(18.0 * unit);
+            let note_font = egui::FontId::proportional(16.0 * unit);
+            let card = layout_recording_radio_text(ui.painter(),
+                (title, description, Some(retention)), (&title_font, &note_font), width, unit);
+            let retained = card.retention.as_ref().expect("separate retention paragraph");
+            assert_eq!(card.title.job.text, title);
+            assert_eq!(card.description.job.text, description);
+            assert_eq!(retained.job.text, retention);
+            assert!(card.description.rows.len() > 1 && retained.rows.len() > 1);
+            let room = width - 66.0 * unit;
+            assert!([&card.title, &card.description, retained].into_iter()
+                .all(|galley| galley.size().x <= room + 1.0));
+            assert!(card.description_top > 14.0 * unit + card.title.size().y);
+            assert!(card.retention_top > card.description_top + card.description.size().y);
+            assert!(card.height >= card.retention_top + retained.size().y);
+        }
+    });
+    // Geometry-only fixture: there is no GPU texture consumer.
+    out.textures_delta.clear();
+}
+
 #[cfg(test)]
 #[test]
 fn w07_recording_radio_choice_maps_visual_rows_to_real_pick_indices() {
@@ -3294,19 +3399,11 @@ pub(super) fn draw_choice(
         for (mode, index) in recording_radio_indices() {
             let (token, _) = &options.entries[index];
             let selected = options.selected == Some(index);
-            let (title, description) = match mode {
-                recording::RecordingMode::Off => (t!("Recording off"), t!("Aurora will not record your display.").to_string()),
-                recording::RecordingMode::Background => (t!("Record in background"),
-                    t!("Keep the last {min} minutes of this display for replay after starting a recording session.", min = buffer)),
-                recording::RecordingMode::Manual => (t!("Record manually"),
-                    t!("Start and stop explicitly. Saved clips remain on this device.").to_string()),
-            };
+            let (title, description, retention) = recording_radio_text(mode, buffer);
+            let text = layout_recording_radio_text(q, (title, description, retention.as_deref()),
+                (field_label_font, field_note_font), width, u);
             let inset = 14.0*u;
-            let room = (width - 2.0*inset - 38.0*u).max(1.0);
-            let title_g = layout_wrapped(q, title, field_label_font.clone(), SpPalette::HIGH_EMPHASIS, room, usize::MAX);
-            let desc_g = layout_wrapped(q, &description, field_note_font.clone(), SpPalette::GREYNEUTRAL_12, room, usize::MAX);
-            let h = (title_g.size().y + desc_g.size().y + 2.0*inset + 5.0*u).max(paint::MIN_HIT_TARGET_PX);
-            let rect = Rect::from_min_size(pos2(x,y), vec2(width,h));
+            let rect = Rect::from_min_size(pos2(x,y), vec2(width,text.height));
             let choice_key = format!("rec-mode-option-{token}");
             let (id, hit, shown) = register_row(bp, &choice_key, rect);
             let p = q.with_clip_rect(shown.intersect(row_clip));
@@ -3316,10 +3413,11 @@ pub(super) fn draw_choice(
             p.circle_filled(center, 10.0*u, if selected { Color32::from_rgb(26,159,255) } else { Color32::from_rgb(103,112,123) });
             if selected { p.circle_stroke(center, 10.0*u, egui::Stroke::new(2.0*u, Color32::WHITE)); }
             let tx = shown.left()+inset+38.0*u;
-            let ty = shown.top()+inset;
-            let title_h = title_g.size().y;
-            p.galley(pos2(tx,ty), title_g, SpPalette::HIGH_EMPHASIS);
-            p.galley(pos2(tx,ty+title_h+5.0*u), desc_g, SpPalette::GREYNEUTRAL_12);
+            p.galley(pos2(tx, shown.top()+inset), text.title, SpPalette::HIGH_EMPHASIS);
+            p.galley(pos2(tx, shown.top()+text.description_top), text.description, SpPalette::GREYNEUTRAL_12);
+            if let Some(retention) = text.retention {
+                p.galley(pos2(tx, shown.top()+text.retention_top), retention, SpPalette::GREYNEUTRAL_12);
+            }
             if hit.focused { bp.focus.ring_around_clipped(shown, 2.0*u, row_clip); }
             paint::qa_record_control(&p, shown.intersect(row_clip), title);
             let radio = Rect::from_center_size(center, vec2(20.0*u, 20.0*u));
