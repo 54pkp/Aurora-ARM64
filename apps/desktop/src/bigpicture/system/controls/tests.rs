@@ -471,18 +471,105 @@ fn simulated_inventory_survives_failure_then_recovers_without_state_leak() {
     script.push(wifi, Some("wifi:disconnected"));
     script.push(rfkill, Some("wlan unblocked unblocked\nbluetooth unblocked unblocked\n"));
     script.push(bt_show, Some("\tPowered: no\n"));
+    use super::super::telemetry::{BluetoothPower, Wifi, WifiDetails};
     let mut state = State::default();
+    // The production completion path remains under test. Also feed the same
+    // raw fixture observations into the actual merge function on a fixed
+    // clock so the early failure and original expiry assertions cannot depend
+    // on how quickly the CI test process is scheduled.
+    let mut timed = State::default();
+    let origin = Instant::now();
     let mut worker = script.host();
-    for (pct, charging, link) in [
-        (Some(12), false, super::super::telemetry::Wifi::Connected),
-        (None, false, super::super::telemetry::Wifi::Unknown),
-        (Some(70), true, super::super::telemetry::Wifi::Disconnected),
-    ] {
+    assert_eq!(state.cached().health.wifi, Wifi::Unknown);
+    for (step, (pct, charging, raw_link, shown_link, bt)) in [
+        (Some(12), false, Wifi::Connected, Wifi::Connected, BluetoothPower::Unknown),
+        (None, false, Wifi::Unknown, Wifi::Connected, BluetoothPower::Unknown),
+        (Some(70), true, Wifi::Disconnected, Wifi::Disconnected, BluetoothPower::Off),
+    ].into_iter().enumerate() {
         state.queued.read_sysfs = true;
-        state.next();
-        state.complete(Report { health: worker.telemetry(), ..Default::default() });
-        let status = state.cached();
-        assert_eq!((status.battery_percent, status.battery_charging, status.health.wifi), (pct, charging, link));
+        let job = state.next();
+        assert!(job.read_sysfs && !job.independent_health);
+        let sample = worker.telemetry();
+        let mut raw = SystemStatus::default();
+        sample.apply(&mut raw);
+        assert_eq!((raw.battery_percent, raw.battery_charging, raw.health.wifi), (pct, charging, raw_link));
+        assert_eq!(raw.health.bluetooth.power, bt);
+        assert!(raw.health.bluetooth.connected_devices.is_empty());
+        if raw_link == Wifi::Connected {
+            assert_eq!(raw.health.wifi_details.ssid.as_deref(), Some("OdinNet"));
+            assert_eq!(raw.health.wifi_details.signal, Some(80));
+        } else {
+            assert_eq!(raw.health.wifi_details, WifiDetails::default());
+        }
+
+        // An Unknown sample is not an explicit disconnected receipt. It must
+        // not manufacture or renew a connection; the existing successful
+        // link can remain visible only until its own original 4s deadline.
+        let at = origin + Duration::from_secs(step as u64);
+        let prior = timed.wifi_observation;
+        let mut fixed_report = Report {
+            health: sample.clone(), network_generation: job.network_generation,
+            health_sampled_at: Some(at), ..Default::default()
+        };
+        timed.merge_network(&job, &mut fixed_report, at);
+        let status = timed.cached_at(at);
+        assert_eq!((status.battery_percent, status.battery_charging, status.health.wifi), (pct, charging, shown_link));
+        assert_eq!(status.health.bluetooth.power, bt);
+        assert!(!status.controls.loading);
+        let seen = timed.wifi_seen.expect("each actual attempt is timestamped");
+        assert_eq!((seen.generation, seen.at), (job.network_generation, at));
+        if raw_link == Wifi::Unknown {
+            let original = prior.expect("first successful link observation");
+            assert_eq!(original.at, origin);
+            assert_ne!(seen, original);
+            assert_eq!(timed.wifi_observation, Some(original), "failure does not renew the lease");
+            assert_eq!(status.health.wifi_details.ssid.as_deref(), Some("OdinNet"));
+            assert_eq!(status.health.wifi_details.signal, Some(80));
+            let expiry = original.at + WIFI_LINK_VALID;
+            let before = timed.cached_at(expiry - Duration::from_millis(1));
+            assert_eq!(before.health.wifi, Wifi::Connected);
+            assert_eq!(before.header_wifi_readback(), (Some(80), false));
+            let expired = timed.cached_at(expiry);
+            assert_eq!(expired.health.wifi, Wifi::Unknown);
+            assert_eq!(expired.health.wifi_details, WifiDetails::default());
+            assert_eq!(expired.header_wifi_readback(), (None, false));
+            assert_eq!(expired.header_wifi_association(), (None, false));
+            assert!(expired.controls.scoped_wifi_readback().is_none());
+            assert!(expired.controls.wifi_toggle_target().is_none());
+        } else {
+            assert_eq!(timed.wifi_observation, Some(seen));
+            if raw_link == Wifi::Disconnected {
+                // Even within the original success lease, a real disconnect
+                // immediately supersedes that old link and all AP details.
+                assert!(at < origin + WIFI_LINK_VALID);
+                assert_eq!(status.health.wifi_details, WifiDetails::default());
+                assert_eq!(status.header_wifi_readback(), (None, true));
+                assert_eq!(status.header_wifi_association(), (Some(false), false));
+                assert!(status.controls.scoped_wifi_readback().is_none());
+            }
+        }
+
+        let live_prior = state.wifi_observation;
+        let live_at = Instant::now();
+        state.complete(Report {
+            health: sample, network_generation: job.network_generation,
+            health_sampled_at: Some(live_at), ..Default::default()
+        });
+        let frame = Instant::now();
+        let status = state.cached_at(frame);
+        let expected_link = if raw_link == Wifi::Unknown {
+            if live_prior.is_some_and(|old| old.wifi_fresh(frame)) { Wifi::Connected } else { Wifi::Unknown }
+        } else if frame.checked_duration_since(live_at).is_some_and(|age| age < WIFI_LINK_VALID) {
+            raw_link
+        } else { Wifi::Unknown };
+        assert_eq!((status.battery_percent, status.battery_charging, status.health.wifi), (pct, charging, expected_link));
+        if raw_link == Wifi::Unknown {
+            assert!(state.wifi_observation.is_none() || state.wifi_observation == live_prior,
+                "the full completion path must never extend the failed observation");
+        }
+        if expected_link != Wifi::Connected {
+            assert_eq!(status.health.wifi_details, WifiDetails::default());
+        }
         assert!(!status.controls.loading);
     }
     assert!(worker.exec.0.is_empty());
