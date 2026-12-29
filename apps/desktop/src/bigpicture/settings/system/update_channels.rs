@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use hardware_info::UpdateChannel as Channel;
 mod managed;
+mod native_os_status;
 mod providers;
 use managed::{Lookup, Readbacks};
 use providers::{InstalledOs, NativePort, SteamClientChannel};
@@ -668,6 +669,21 @@ fn installed_os_version_label() -> &'static str {
     )
 }
 
+fn native_cached_os_label() -> &'static str {
+    steam_system_text(
+        "Previously cached OS version", "Version du système précédemment mise en cache",
+        "Versión del sistema previamente almacenada", "Ранее кэшированная версия ОС",
+        "此前缓存的操作系统版本",
+    )
+}
+
+fn native_cached_os_note() -> &'static str {
+    steam_system_text(
+        "Check time unknown", "Heure de vérification inconnue",
+        "Hora de comprobación desconocida", "Время проверки неизвестно", "检查时间未知",
+    )
+}
+
 fn booted_os_image_label() -> &'static str {
     steam_system_text(
         "Booted OS image", "Image système en cours", "Imagen del sistema en uso",
@@ -1062,6 +1078,10 @@ fn project_rows(state: &Shared, now: Instant, projection: RowProjection) -> Upda
     // a check timestamp, an enabled action or an up-to-date claim.
     out.updates.push(info(installed_os_version_label(),
         installed_os.as_ref().map_or_else(|| t!("Unknown").to_owned(), |installed| installed.version.clone())));
+    if let Some(hint) = installed_os.as_ref().and_then(|installed| installed.cached_hint.as_ref()) {
+        out.updates.push(info(native_cached_os_label(),
+            format!("{} · {}", hint.version, native_cached_os_note())));
+    }
     if let Some(image) = installed_os.and_then(|installed| installed.image) {
         out.maintenance.push(info(booted_os_image_label(), image.reference));
     }
@@ -1342,7 +1362,7 @@ mod tests {
     fn w52_system_update_installed_cache_steam_and_aurora_never_make_os_candidate() {
         let now=Instant::now();
         let state=Shared::default();
-        let installed=InstalledOs { version:"44.fixture".into(), image:None };
+        let installed=InstalledOs { version:"44.fixture".into(), image:None, cached_hint:None };
         let aurora=status(Target::Client,now);
         for phase in [Lookup::NoOsAdapter,Lookup::Checking,Lookup::TimedOut,Lookup::Expired] {
             let groups=project_rows(&state,now,RowProjection {
@@ -1414,11 +1434,43 @@ mod tests {
     }
 
     #[test]
+    fn w52_native_cached_hint_is_an_info_row_even_without_signed_update_authority() {
+        let now = Instant::now();
+        let state = Shared::default();
+        let mut observed = InstalledOs {
+            version: "44.fixture".into(), image: None, cached_hint: None,
+        };
+        let project = |installed_os| project_rows(&state, now, RowProjection {
+            installed_os, steam_channel: None,
+            os: None, client: None, os_epoch: 0, client_epoch: 0,
+            os_lookup: Lookup::NoOsAdapter, client_lookup: Lookup::ManualArchive,
+            retry_os: true, retry_client: true, cache: t!("Unknown").into(),
+            running: None, seen_request: 0, preview: None, resolution: None,
+        });
+        let missing = project(Some(observed.clone()));
+        observed.cached_hint = Some(native_os_status::NativeCachedHint { version: "45.cached".into() });
+        let present = project(Some(observed.clone()));
+        assert_eq!(present.updates.len(), missing.updates.len() + 1);
+        assert_eq!(present.beta.len(), missing.beta.len());
+        assert_eq!(present.maintenance.len(), missing.maintenance.len());
+        assert!(matches!(present.updates.last().unwrap(), Row::Info { label, value }
+            if label == native_cached_os_label()
+                && value == &format!("45.cached · {}", native_cached_os_note())));
+        assert!(matches!(&present.updates[missing.updates.len() - 1], Row::Info { label, value }
+            if label == installed_os_version_label() && value == &observed.version));
+        assert!(!missing.updates.iter().any(|row| matches!(row, Row::Info { label, .. }
+            if label == native_cached_os_label())));
+        assert!(matches!(&present.beta[0], Row::Choice { at_start: true, at_end: true, step, .. }
+            if step.menu.is_none()));
+    }
+
+    #[test]
     fn installed_os_projects_read_only_when_the_signed_feed_is_missing() {
         let now = Instant::now();
         let state = Shared::default();
         let observed = InstalledOs {
             version: "44 · 20261211.61f7c3c".into(),
+            cached_hint: None,
             image: Some(providers::InstalledImage {
                 tag: "testing".into(), reference: "ghcr.io/armada-os/armada:testing".into(),
             }),
