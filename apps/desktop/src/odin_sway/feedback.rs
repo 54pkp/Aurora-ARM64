@@ -253,6 +253,62 @@ fn drm_output_flip(outputs: &Value, observed: &DisplayObservation) -> Option<Drm
         raw.get("async")?.as_bool()?)
 }
 
+/// Applied DSI color mapping on one completed KMS buffer. This is neither
+/// an optical measurement nor the saved/requested policy or panel capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DsiAppliedMode { NativePq, StandardPq, Auto }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DsiFrame {
+    node: u64, epoch: u64, seq: u32, ns: u64, mode: DsiAppliedMode,
+}
+
+impl DsiFrame {
+    fn follows(self, old: Self) -> bool {
+        if self.node != old.node || self.epoch != old.epoch { return false; }
+        let delta = self.seq.wrapping_sub(old.seq);
+        if delta == 0 { self == old }
+        else { delta < 1 << 31 && self.ns > old.ns }
+    }
+
+    fn remaining(self, clock: u64, floor: u64) -> Option<Duration> {
+        if self.ns <= self.epoch || self.ns < floor { return None; }
+        DISPLAY_PRESENT_TTL.checked_sub(Duration::from_nanos(clock.checked_sub(self.ns)?))
+            .filter(|left| !left.is_zero())
+    }
+}
+
+fn dsi_frame(outputs: &Value, observed: &DisplayObservation) -> Option<DsiFrame> {
+    if observed.target.mode.connector != "DSI-1" { return None; }
+    let out = outputs.as_array()?.iter().find(|o| o["name"].as_str() == Some("DSI-1"))?;
+    let flip = out.get("aurora_drm_output_flip")?;
+    let raw = flip.get("dsi_color")?;
+    if flip.get("version")?.as_u64()? != 1 || raw.get("version")?.as_u64()? != 1 { return None; }
+    flip.get("async")?.as_bool()?; // must be a real v1 DRM flip, either sync mode
+    let node = raw.get("output_id")?.as_u64()?;
+    let epoch = raw.get("activation")?.as_u64()?;
+    let seq = u32::try_from(flip.get("commit_seq")?.as_u64()?).ok()?;
+    let ns = flip.get("present_ns")?.as_u64()?;
+    if node == 0 || node != observed.target.node_id? || epoch == 0 || ns <= epoch { return None; }
+    // The isolated native-color chain predates aurora_live_output. It has its
+    // own real mode/master generation. If both contracts exist they must
+    // agree on the physical direct frame; their epoch namespaces are distinct.
+    if observed.live.is_some_and(|p| p.direct != Some(true) || p.commit_seq != seq || p.present_ns != ns) {
+        return None;
+    }
+    let mode = match raw.get("mapping")?.as_str()? {
+        "native-pq" => DsiAppliedMode::NativePq,
+        "standard-pq" => DsiAppliedMode::StandardPq,
+        "auto" => DsiAppliedMode::Auto,
+        _ => return None,
+    };
+    // Sway's flag is derived from an applied output image description.
+    // The native paths reject that description; the standard path requires
+    // PQ/BT.2020. A lone flag cannot nominate any mapping.
+    if observed.hdr.is_some_and(|hdr| hdr != (mode == DsiAppliedMode::StandardPq)) { return None; }
+    Some(DsiFrame { node, epoch, seq, ns, mode })
+}
+
 const DISPLAY_PRESENT_TTL: Duration = Duration::from_secs(1);
 
 fn monotonic_ns() -> Option<u64> {
@@ -276,6 +332,7 @@ struct DisplayObservation {
     hdr: Option<bool>,
     direct_scanout: Option<bool>,
     output_flip: Option<DrmOutputFlip>,
+    dsi: Option<(DsiFrame, std::time::Instant)>,
     live: Option<LivePresentation>,
 }
 
@@ -294,6 +351,7 @@ fn display_observation(data: &Value) -> Option<DisplayObservation> {
         hdr: out.get("hdr").and_then(Value::as_bool),
         direct_scanout: None,
         output_flip: None,
+        dsi: None,
         live,
     })
 }
@@ -332,6 +390,13 @@ fn timed_display_observation(before: &Value, after: &Value, before_ns: u64, afte
             prior.live != joined.live || drm_output_flip(before, &prior) == Some(*flip)
         });
     }
+    joined.dsi = (|| {
+        let a = dsi_frame(before, &prior)?;
+        let b = dsi_frame(after, &joined)?;
+        a.remaining(before_ns, floor_ns)?;
+        if !b.follows(a) || a.mode != b.mode { return None; }
+        Some((b, received.checked_add(b.remaining(after_ns, floor_ns)?)?))
+    })();
     Some((joined, expires))
 }
 
@@ -472,6 +537,7 @@ pub(crate) struct LiveDisplayFeedback {
     pub direct_scanout: Option<bool>,
     /// Read-only output evidence. Never use this as an application lease.
     pub output_flip: Option<DrmOutputFlip>,
+    pub dsi_applied: Option<DsiAppliedMode>,
 }
 
 #[derive(Default)]
@@ -484,6 +550,7 @@ struct FeedbackCache {
     observed_generation: u64,
     accepted: Option<AcceptedDisplay>,
     last_target: Option<(DisplayScope, SocketInstance, DisplayTarget)>,
+    last_dsi: Option<(DisplayScope, SocketInstance, DisplayTarget, DsiFrame)>,
     last_live: Option<(DisplayScope, SocketInstance, DisplayTarget, LivePresentation)>,
     watch: Option<DisplayWatch>,
     scope_floor_ns: u64,
@@ -588,7 +655,7 @@ impl FeedbackCache {
             self.failed(now);
             return;
         }
-        let Some(receipt) = receipt else { self.failed(now); return; };
+        let Some(mut receipt) = receipt else { self.failed(now); return; };
         if ticket.watch.as_ref().is_some_and(|w| *w.retired.borrow() || w.connection != receipt.connection)
             || ticket.mode_hint.as_ref().is_some_and(|hint| !hint.agrees(&receipt.observation)) {
             self.failed(now); return;
@@ -607,12 +674,22 @@ impl FeedbackCache {
             }
             self.last_live = Some((target.0.clone(), target.1.clone(), target.2.clone(), live));
         }
+        if let Some((dsi, _)) = receipt.observation.dsi {
+            let contradictory = self.last_dsi.as_ref().is_some_and(|(scope, socket, output, old)|
+                scope.connection == ticket.scope.connection && socket == &receipt.connection &&
+                (if dsi.epoch == old.epoch {
+                    output != &receipt.observation.target || !dsi.follows(*old)
+                } else { dsi.epoch <= old.epoch || dsi.ns <= old.ns }));
+            if contradictory { receipt.observation.dsi = None; }
+            else { self.last_dsi = Some((target.0.clone(), target.1.clone(), target.2.clone(), dsi)); }
+        }
         if self.last_target.as_ref() != Some(&target) {
             let Some(next) = self.observed_generation.checked_add(1) else { self.failed(now); return; };
             self.observed_generation = next;
             self.last_target = Some(target);
         }
-        let next_due = receipt.direct_expires.map_or(now + DISPLAY_TTL, |expires|
+        let next_expiry = receipt.direct_expires.into_iter().chain(receipt.observation.dsi.map(|(_, e)| e)).min();
+        let next_due = next_expiry.map_or(now + DISPLAY_TTL, |expires|
             expires.min(now + DISPLAY_TTL).max(now + DISPLAY_RETRY_MIN));
         self.accepted = Some(AcceptedDisplay { scope: ticket.scope.clone(), request: ticket.request,
             observed_generation: self.observed_generation, received: now, receipt });
@@ -633,7 +710,8 @@ impl FeedbackCache {
             .and(accepted.receipt.observation.direct_scanout);
         let output_flip = accepted.receipt.direct_expires.filter(|expires| now < *expires)
             .and(accepted.receipt.observation.output_flip);
-        LiveDisplayFeedback { managed: true, hdr: accepted.receipt.observation.hdr, direct_scanout, output_flip }
+        let dsi_applied = accepted.receipt.observation.dsi.filter(|(_, expires)| now < *expires).map(|(f, _)| f.mode);
+        LiveDisplayFeedback { managed: true, hdr: accepted.receipt.observation.hdr, direct_scanout, output_flip, dsi_applied }
     }
 }
 
@@ -1114,6 +1192,104 @@ mod tests {
             "version":1,"activation":activation,"commit_seq":seq,"present_ns":at,"direct":direct
         });
         output
+    }
+
+    #[test]
+    fn w52_dsi_mapping_is_same_real_flip_not_hdr_bool_inventory_or_request() {
+        let recv = std::time::Instant::now();
+        let epoch = 1_000_000;
+        let at = 2_000_000_000;
+        let output = |seq: u32, ns: u64, mode: &str| {
+            let mut row = fixture_output("DSI-1", Some(mode == "standard-pq"), 1080, 60_000);
+            row[0]["aurora_drm_output_flip"] = json!({"version":1,"commit_seq":seq,"present_ns":ns,
+                "async":false,"dsi_color":{"version":1,"output_id":17,"activation":epoch,"mapping":mode}});
+            row
+        };
+        let sample = |a: &Value, b: &Value, t0, t1, floor| {
+            timed_display_observation(a, b, t0, t1, floor, recv)
+                .and_then(|(o, _)| o.dsi.map(|(frame, expiry)| (frame.mode, expiry)))
+        };
+        for (token, mode) in [("native-pq", DsiAppliedMode::NativePq),
+                ("standard-pq", DsiAppliedMode::StandardPq), ("auto", DsiAppliedMode::Auto)] {
+            let a = output(u32::MAX, at, token);
+            let b = output(0, at + 100, token);
+            assert_eq!(sample(&a, &b, at, at + 100, at).unwrap().0, mode);
+            assert_eq!(sample(&b, &b, at + 200, at + 200, at).unwrap().1,
+                recv + DISPLAY_PRESENT_TTL - Duration::from_nanos(100));
+            assert!(sample(&b, &a, at + 200, at + 200, at).is_none());
+        }
+        let a = output(4, at, "auto");
+        for (key, value) in [("version", json!(2)), ("activation", json!(0)), ("activation", json!(epoch+1)),
+                ("activation", json!(at)), ("output_id", json!(0)), ("output_id", json!(18)),
+                ("mapping", json!("p3-uniform")), ("mapping", json!("requested-auto")), ("mapping", Value::Null)] {
+            let mut b = a.clone();
+            b[0]["aurora_drm_output_flip"]["dsi_color"][key] = value;
+            assert!(sample(&a, &b, at, at, 0).is_none(), "{key}");
+        }
+        for (key, value) in [("version", json!(2)), ("async", Value::Null),
+                ("present_ns", json!(at - 1)), ("commit_seq", json!(u64::MAX)), ("dsi_color", Value::Null)] {
+            let mut b = a.clone();
+            b[0]["aurora_drm_output_flip"][key] = value;
+            assert!(sample(&a, &b, at, at, 0).is_none(), "{key}");
+        }
+        assert!(sample(&a, &a, at, at+1_000_000_000, 0).is_none(), "expired even if GET_OUTPUTS is fresh");
+        assert!(sample(&a, &a, at-1, at, 0).is_none(), "future first frame");
+        assert!(sample(&a, &a, at, at, at+1).is_none(), "pre-activation/wake frame");
+        for token in ["native-pq", "standard-pq", "auto"] {
+            let mut conflict = output(4, at, token);
+            conflict[0]["hdr"] = json!(token != "standard-pq");
+            assert!(sample(&conflict, &conflict, at, at, 0).is_none(), "conflicting output signal");
+        }
+        let mut legacy = fixture_output("DSI-1", Some(true), 1080, 60_000);
+        legacy[0]["requested"] = json!("auto");
+        legacy[0]["available"] = json!(["standard-pq", "native-pq"]);
+        assert!(sample(&legacy, &legacy, at, at, 0).is_none());
+        assert!(sample(&legacy, &a, at, at, 0).is_none(), "no half-bracket");
+        for (key, value) in [("name", json!("DP-1")), ("power", json!(false)), ("active", json!(false)),
+                ("id", json!(7)), ("current_mode", Value::Null)] {
+            let mut wrong = a.clone(); wrong[0][key] = value;
+            assert!(sample(&wrong, &wrong, at, at, 0).is_none(), "{key}");
+        }
+        let mut mixed = a.clone(); let copy = mixed[0].clone(); mixed.as_array_mut().unwrap().push(copy);
+        assert!(sample(&mixed, &mixed, at, at, 0).is_none());
+        let mut dual = a.clone();
+        dual[0]["aurora_live_output"] = json!({"version":1,"activation":123,"commit_seq":4,"present_ns":at,"direct":true});
+        assert!(sample(&dual, &dual, at, at, 0).is_some(), "separate contracts can agree on one flip");
+        for (k,v) in [("commit_seq", json!(3)), ("present_ns", json!(at-1)), ("direct", json!(false))] {
+            let mut other = dual.clone(); other[0]["aurora_live_output"][k] = v;
+            assert!(sample(&other, &other, at, at, 0).is_none(), "{k}");
+        }
+    }
+
+    #[test]
+    fn w52_dsi_broker_never_renews_an_old_frame_or_an_old_activation() {
+        let scope = fixture_scope(1, 77);
+        let now = std::time::Instant::now();
+        let mut cache = FeedbackCache::default();
+        let frame = DsiFrame { node: 17, epoch: 100, seq: 7, ns: 1000, mode: DsiAppliedMode::Auto };
+        let apply = |cache: &mut FeedbackCache, sample: DsiFrame, t, target_width| {
+            let data = fixture_output("DSI-1", Some(false), target_width, 60_000);
+            let mut receipt = fixture_receipt(&data, 22);
+            receipt.observation.dsi = Some((sample, t + DISPLAY_PRESENT_TTL));
+            cache.next_due = Some(t);
+            let req = cache.begin(&scope, t).unwrap();
+            cache.finish(&req, t, Some(receipt));
+        };
+        apply(&mut cache, frame, now, 1080);
+        assert_eq!(cache.snapshot(&scope, now).dsi_applied, Some(DsiAppliedMode::Auto));
+        assert_eq!(cache.snapshot(&scope, now + DISPLAY_PRESENT_TTL).dsi_applied, None);
+        assert_eq!(cache.snapshot(&fixture_scope(2, 77), now).dsi_applied, None);
+        let later = now + DISPLAY_PRESENT_TTL;
+        cache.retire_output(None, later);
+        assert_eq!(cache.snapshot(&scope, later).dsi_applied, None);
+        apply(&mut cache, DsiFrame { mode: DsiAppliedMode::NativePq, ..frame }, later, 1080);
+        assert_eq!(cache.snapshot(&scope, later).dsi_applied, None, "one physical frame cannot have two modes");
+        apply(&mut cache, DsiFrame { seq: 8, ns: 1100, ..frame }, later, 1920);
+        assert_eq!(cache.snapshot(&scope, later).dsi_applied, None, "mode changed without fresh generation");
+        apply(&mut cache, DsiFrame { epoch: 90, seq: 9, ns: 1200, ..frame }, later, 1080);
+        assert_eq!(cache.snapshot(&scope, later).dsi_applied, None, "retired generation cannot return");
+        apply(&mut cache, DsiFrame { epoch: 1100, seq: 0, ns: 1200, ..frame }, later, 1920);
+        assert_eq!(cache.snapshot(&scope, later).dsi_applied, Some(DsiAppliedMode::Auto));
     }
 
     #[test]
