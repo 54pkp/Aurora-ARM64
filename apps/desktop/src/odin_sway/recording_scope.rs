@@ -145,8 +145,8 @@ impl GeometryWitness {
         }
         let output_rect = ObservedRect::parse(&output["rect"])?;
         // Fractional scaling can give different physical modes the same
-        // rounded logical rectangle. Keep the physical raster in the lease
-        // without coupling capture eligibility to refresh-only changes.
+        // rounded logical rectangle. Geometry tracks the physical raster.
+        // RecordingCandidate separately invalidates the lease on refresh changes.
         let (mode_width,mode_height,_) = super::feedback::current_mode_fields(output)?;
         let scale = output["scale"].as_f64()?;
         if !scale.is_finite() || scale <= 0.0 { return None; }
@@ -405,21 +405,33 @@ mod tests {
             GeometryWitness::from_scene(tree,outputs,&candidate).map(|g|(candidate,g))
         };
         let (base,witness)=observe(&tree,&outputs).unwrap();
+        assert_eq!(base.mode,(1920,1080,None));
         let mut scaled=outputs.clone(); scaled[0]["scale"]=json!(1.5);
         let (same,changed)=observe(&tree,&scaled).unwrap();
         assert_eq!(base,same); assert_ne!(witness,changed);
         let mut physical=scaled.clone();
         physical[0]["current_mode"]=json!({"width":2880,"height":1620,"refresh":60000});
-        let (same,mode)=observe(&tree,&physical).unwrap();
-        assert_eq!(base,same);
+        // Only the mode may change in the candidate. Keep the exact window,
+        // process birth, connector and workspace checks in every comparison.
+        let with_mode=|mode| focus::RecordingCandidate { mode, ..base.clone() };
+        let (physical_scene,mode)=observe(&tree,&physical).unwrap();
+        assert_eq!(physical_scene,with_mode((2880,1620,Some(60000))));
+        assert_ne!(base,physical_scene);
+        assert_eq!(changed.output_rect,mode.output_rect);
+        assert_ne!(changed,mode);
         assert_eq!(mode.output_mode_px,(2880,1620));
         physical[0]["current_mode"]["width"]=json!(2881);
-        let (same,resized_mode)=observe(&tree,&physical).unwrap();
-        assert_eq!(base,same);
+        let (resized_scene,resized_mode)=observe(&tree,&physical).unwrap();
+        assert_eq!(resized_scene,with_mode((2881,1620,Some(60000))));
+        assert_ne!(physical_scene,resized_scene);
+        assert_eq!(resized_mode.output_mode_px,(2881,1620));
         assert_eq!(mode.output_rect,resized_mode.output_rect);
         assert_ne!(mode,resized_mode);
         physical[0]["current_mode"]["refresh"]=json!(120000);
-        assert_eq!(resized_mode,observe(&tree,&physical).unwrap().1);
+        let (refreshed_scene,refreshed_mode)=observe(&tree,&physical).unwrap();
+        assert_eq!(refreshed_scene,with_mode((2881,1620,Some(120000))));
+        assert_ne!(resized_scene,refreshed_scene);
+        assert_eq!(resized_mode,refreshed_mode);
         for bad in [json!(null),json!(0),json!(-1),json!(16385),json!("1620")] {
             physical[0]["current_mode"]["height"]=bad;
             assert!(observe(&tree,&physical).is_none());

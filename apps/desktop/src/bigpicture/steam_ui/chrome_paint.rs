@@ -689,6 +689,13 @@ fn re5_header_layout_with_activity(
     let status_ideal = desired.iter().zip(shown).filter(|(_, on)| *on).map(|(w, _)| *w).sum::<f32>();
     let status_minimum = floors.iter().sum::<f32>();
     let minimum = status_minimum + reason_floor;
+    // The trailing gutter is not a control. Once the passive cells have
+    // given up their padding, reclaim only the missing width from that
+    // gutter before reducing every hit and its ink together. Keep the
+    // inset at the outer edge and the clock/avatar gap inside its cell.
+    let reclaimed = (minimum - allocation_space).max(0.0).min((margin - 4.0).max(0.0));
+    let margin = margin - reclaimed;
+    let allocation_space = allocation_space + reclaimed;
     // An extended localized connection reason may take unused width, but may
     // not shrink otherwise-fitting Wi-Fi, battery, clock or activity cells.
     // Preserve the real reason's minimum and the same last-resort compression
@@ -3501,19 +3508,33 @@ fn steam_search_placeholder_uses_css_style_at_every_scale() {
 #[cfg(test)]
 #[test]
 fn w11_dense_header_keeps_geometry_and_battery_text_separate() {
-    let screen = Rect::from_min_size(pos2(13.0, 4.0), vec2(366.0, 280.0));
     let flags = Re5Indicators { controller: true, download: true, settings: true, support: true,
         bell: true, chat: true, recording: true, party: true, bluetooth: true, battery: true, avatar: true };
-    let l = re5_header_layout_with_battery_text(screen, 1.42, Re5Left::Icon, flags, true);
-    let c = l.live.unwrap();
-    let targets = [l.search_rect, l.download_rect.unwrap(), c.settings.unwrap(), l.bell_rect,
-        c.party.unwrap(), l.wifi_rect, l.battery_rect.unwrap(), l.avatar_rect];
-    assert!(c.battery_text);
-    assert!(targets.iter().all(|r| r.is_positive() && l.bar_rect.contains_rect(*r)));
-    assert!(targets.windows(2).all(|rs| rs[0].right() <= rs[1].left()));
-    assert!(targets[..7].iter().all(|r| r.width() >= 30.0));
-    assert!(c.avatar_hit.unwrap().width() >= 30.0);
-    let absent = re5_header_layout_with_battery_text(screen, 1.42, Re5Left::Icon,
-        Re5Indicators { battery: false, ..flags }, true);
-    assert!(absent.battery_rect.is_none() && !absent.live.unwrap().battery_text);
+    for (width, scale) in [(366.0, 1.42), (366.0, 0.85), (366.0, 1.0), (366.0, 1.25),
+        (366.0, 1.5), (420.0, 2.0), (720.0, 1.5)] {
+        let screen = Rect::from_min_size(pos2(13.0, 4.0), vec2(width, 280.0));
+        let l = re5_header_layout_with_battery_text(screen, scale, Re5Left::Icon, flags, true);
+        let c = l.live.unwrap();
+        let avatar = c.avatar_hit.unwrap();
+        let targets = [l.search_rect, l.download_rect.unwrap(), c.settings.unwrap(), l.bell_rect,
+            c.party.unwrap(), l.wifi_rect, l.battery_rect.unwrap(), l.avatar_rect];
+        assert!(c.battery_text);
+        assert!(targets.iter().all(|r| r.is_positive() && l.bar_rect.contains_rect(*r)));
+        assert!(targets.windows(2).all(|rs| rs[0].right() <= rs[1].left()));
+        assert!(targets[..7].iter().all(|r| r.width() >= 30.0),
+            "width={width} scale={scale} targets={targets:?}");
+        assert!(avatar.width() >= 30.0, "width={width} scale={scale} hit={avatar:?}");
+        assert!(avatar.expand(0.001).contains_rect(l.avatar_rect));
+        assert!(l.avatar_rect.left() > l.clock_rect.right());
+        let cells = [l.search_rect, c.controller.unwrap(), l.download_rect.unwrap(), c.settings.unwrap(),
+            c.support.unwrap(), l.bell_rect, c.chat.unwrap(), l.recording_rect.unwrap(), c.party.unwrap(),
+            l.bt_rect.unwrap(), l.wifi_rect, l.battery_rect.unwrap(), l.clock_rect, avatar];
+        assert!(cells.iter().all(|&r| r.is_positive() && header_clipped_cell(r, l.bar_rect) == Some(r)),
+            "clipped owner at width={width} scale={scale}: {cells:?}");
+        assert!(cells.windows(2).all(|rs| rs[0].right() <= rs[1].left()),
+            "overlap at width={width} scale={scale}: {cells:?}");
+        let absent = re5_header_layout_with_battery_text(screen, scale, Re5Left::Icon,
+            Re5Indicators { battery: false, ..flags }, true);
+        assert!(absent.battery_rect.is_none() && !absent.live.unwrap().battery_text);
+    }
 }

@@ -1,7 +1,7 @@
 //! Local recording of an explicitly approved managed game surface.
 //! The transport is the private v1 compositor game stream; there is no
 //! output, desktop, window-title, portal, microphone, or default-sink fallback.
-use super::{CaptureGrant, LIVE_SEGMENT_SECS, RecordingQuality, ReplayLedger, VideoEncoder, media_command};
+use super::{CaptureGrant, LIVE_SEGMENT_SECS, RecordingQuality, RecordingVideo, ReplayLedger, VideoEncoder, media_command};
 use crate::bigpicture::system::recording_audio::{self, GameAudio, WakeFence};
 use crate::odin_sway::game_capture::{AR24, GameFrame, GameFrames, StreamStatus, XR24, open_game_frames};
 use std::{
@@ -77,7 +77,7 @@ pub(super) struct Capture {
     finalized_frames:Option<u64>,expects_audio:bool,wake:WakeFence,
 }
 impl Capture {
-    pub(super) fn start_pending(path:&Path, _encoder:VideoEncoder,quality:RecordingQuality,target:Target,grant:CaptureGrant)->Result<Self>{
+    pub(super) fn start_pending(path:&Path, _encoder:VideoEncoder,video:RecordingVideo,target:Target,grant:CaptureGrant)->Result<Self>{
         if !grant.valid(){return Err(cancelled());}
         let wake = WakeFence::current()?;
         if let Some(ledger) = target.replay() {
@@ -88,11 +88,11 @@ impl Capture {
         let bin=path.to_owned();
         let expects_audio=grant.audio.is_some()||grant.audio_intent.is_some();
         let worker=thread::Builder::new().name("aurora-rec-game".into())
-            .spawn(move||record(flag,&bin,quality,target,&ack,&grant,wake))?;
+            .spawn(move||record(flag,&bin,video,target,&ack,&grant,wake))?;
         Ok(Self{stop,ready,worker:Some(worker),finalized_frames:None,expects_audio,wake})
     }
-    pub(super) fn start(path:&Path,encoder:VideoEncoder,quality:RecordingQuality,target:Target,grant:CaptureGrant)->Result<Self>{
-        let mut worker=Self::start_pending(path,encoder,quality,target,grant)?;
+    pub(super) fn start(path:&Path,encoder:VideoEncoder,video:RecordingVideo,target:Target,grant:CaptureGrant)->Result<Self>{
+        let mut worker=Self::start_pending(path,encoder,video,target,grant)?;
         let until=Instant::now()+STARTUP+TICK;
         while worker.running() && Instant::now()<until {
             if worker.ready(){return Ok(worker);}
@@ -281,22 +281,45 @@ const MAX_PROBE_REPORT: u64 = 64 * 1024;
 const IRIS_FIRST_HEADER_SETTS: &str =
     "setts=pts=PTS:dts=DTS-not(N)*not(DTS)*not(NEXT_DTS)*not(PTS)*not(NEXT_PTS)";
 
-fn video_encoding_args(encoder: VideoEncoder, quality: RecordingQuality) -> Vec<std::ffi::OsString> {
+/// Fixed at admission. The unscaled source still owns the frame layout,
+/// authorization, and packet sizes; only the encoder may reduce the image.
+#[derive(Clone, Copy)]
+struct VideoPlan {
+    quality: RecordingQuality,
+    resize: Option<(u32, u32)>,
+}
+
+impl VideoPlan {
+    fn new(video: RecordingVideo, spec: Spec) -> Result<Self> {
+        spec.size()?;
+        let resize = video.resize(spec.width, spec.height);
+        if matches!(resize, Some((0, _))) {
+            return Err(io::Error::other("game frame too narrow for requested height"));
+        }
+        Ok(Self { quality: video.quality, resize })
+    }
+
+    fn output_size(self, spec: Spec) -> (u32, u32) {
+        self.resize.unwrap_or((spec.width.next_multiple_of(2), spec.height.next_multiple_of(2)))
+    }
+}
+
+fn video_encoding_args(encoder: VideoEncoder, plan: VideoPlan) -> Vec<std::ffi::OsString> {
     // Iris accepts linear NV12. Q08C is an opaque tiled format, not a variant
     // of our BGRA snapshots or a raw NV12 frame. Use the same conversion and
     // encoder options for preflight, manual capture, and the replay ring.
-    let (filter, pix_fmt) = if encoder == VideoEncoder::V4l2 {
-        ("pad=ceil(iw/2)*2:ceil(ih/2)*2,format=nv12", "nv12")
-    } else {
-        ("pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p", "yuv420p")
+    let pix_fmt = if encoder == VideoEncoder::V4l2 { "nv12" } else { "yuv420p" };
+    let filter = match plan.resize {
+        Some((w, h)) => format!("scale={w}:{h},setsar=1,format={pix_fmt}"),
+        None => format!("pad=ceil(iw/2)*2:ceil(ih/2)*2,format={pix_fmt}"),
     };
     let mut args = Vec::new();
     let mut add = |v: &[&str]| args.extend(v.iter().map(std::ffi::OsString::from));
-    add(&["-vf", filter, "-c:v", encoder.name(), "-pix_fmt", pix_fmt,
+    add(&["-vf", &filter, "-c:v", encoder.name(), "-pix_fmt", pix_fmt,
         "-fps_mode", "vfr", "-enc_time_base", "1:1000", "-bf", "0"]);
     match encoder {
-        VideoEncoder::X264 => add(&["-preset", "ultrafast", "-tune", "zerolatency", "-crf", quality.crf()]),
-        _ => add(&["-b:v", &format!("{}k", quality.bitrate_kbps())]),
+        VideoEncoder::X264 => add(&["-preset", "ultrafast", "-tune", "zerolatency", "-crf", plan.quality.crf()]),
+        _ => add(&["-b:v", &format!("{}k", plan.quality.bitrate_kbps())]),
     }
     if encoder == VideoEncoder::V4l2 {
         // Iris may emit a parameter-only packet before its first picture, both
@@ -374,7 +397,7 @@ fn probe_report(cmd: &mut std::process::Command, gate: &ProbeGate<'_>) -> Result
     Ok(String::from_utf8(bytes).ok())
 }
 
-fn probe_encode_command(path: &Path, quality: RecordingQuality, encoder: VideoEncoder,
+fn probe_encode_command(path: &Path, plan: VideoPlan, encoder: VideoEncoder,
     output: &Path) -> std::process::Command {
     let mut cmd = media_command(path);
     cmd.args(["-hide_banner", "-v", "error", "-xerror", "-nostdin", "-n", "-copyts",
@@ -382,14 +405,14 @@ fn probe_encode_command(path: &Path, quality: RecordingQuality, encoder: VideoEn
     let iris = encoder == VideoEncoder::V4l2;
     if !iris { cmd.args(["-frames:v", "3"]); }
     // Iris drains to EOF after the writer sends the three real probe frames.
-    cmd.arg("-an").args(video_encoding_args(encoder, quality));
+    cmd.arg("-an").args(video_encoding_args(encoder, plan));
     if iris { cmd.args(iris_ts_output_args(false)); }
     else { cmd.args(["-f", "matroska"]).arg(output); }
     cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
     cmd
 }
 
-fn encode_probe(path: &Path, spec: Spec, quality: RecordingQuality, encoder: VideoEncoder,
+fn encode_probe(path: &Path, spec: Spec, plan: VideoPlan, encoder: VideoEncoder,
     output: &Path, grant: &CaptureGrant, gate: &ProbeGate<'_>) -> Result<bool> {
     gate.check()?;
     let size = spec.row()?.checked_mul(spec.height as usize)
@@ -398,7 +421,7 @@ fn encode_probe(path: &Path, spec: Spec, quality: RecordingQuality, encoder: Vid
     let sample = vec![128u8; size]; // synthetic, never game or desktop pixels
     let deadline = gate.stage_deadline();
     let iris = encoder == VideoEncoder::V4l2;
-    let cmd = probe_encode_command(path, quality, encoder, output);
+    let cmd = probe_encode_command(path, plan, encoder, output);
     gate.check()?;
     let Ok(mut children) = EncodeChildren::spawn(cmd, path, iris.then_some((output, false))) else {
         gate.check()?;
@@ -552,7 +575,7 @@ fn select_probe_codec(available: impl IntoIterator<Item = VideoEncoder>, gate: &
     Err(io::Error::other("no encoder/decoder roundtrip at approved game geometry"))
 }
 
-fn target_roundtrip(path: &Path, spec: Spec, quality: RecordingQuality, dir: &Path,
+fn target_roundtrip(path: &Path, spec: Spec, plan: VideoPlan, dir: &Path,
     grant: &CaptureGrant, stop: &AtomicBool, until: Instant, game: &GameStream, wake: WakeFence) -> Result<VerifiedCodec> {
     // The synthetic probe owns no game pixels, but its candidate and deadline
     // still belong to the same live source. Do not spin through fallback
@@ -567,11 +590,11 @@ fn target_roundtrip(path: &Path, spec: Spec, quality: RecordingQuality, dir: &Pa
     let probe = super::find_executable_in_path("ffprobe")
         .ok_or_else(||io::Error::other("FFprobe unavailable"))?;
     spec.size()?;
-    let (width, height) = (spec.width.next_multiple_of(2), spec.height.next_multiple_of(2));
+    let (width, height) = plan.output_size(spec);
     select_probe_codec(VideoEncoder::candidates(&listing), &gate, |encoder| {
         let temp = tempfile::Builder::new().prefix(".codec-").tempdir_in(dir)?;
         let output = temp.path().join("roundtrip.mkv");
-        if !encode_probe(path, spec, quality, encoder, &output, grant, &gate)? {
+        if !encode_probe(path, spec, plan, encoder, &output, grant, &gate)? {
             return Ok(None);
         }
         let mut inspect = iris_probe_inspection(&probe, &output);
@@ -668,7 +691,7 @@ fn relative_pts(origin:u64,pts:u64,previous:Option<u64>)->Result<u64>{
     if origin==0||previous.is_some_and(|p|ms<=p){return Err(io::Error::other("packet timestamp did not advance"));}
     Ok(ms)
 }
-fn ffmpeg_args(spec:Spec,encoder:VideoEncoder,quality:RecordingQuality,target:&Target,audio:bool)
+fn ffmpeg_args(spec:Spec,encoder:VideoEncoder,plan:VideoPlan,target:&Target,audio:bool)
     ->Result<Vec<std::ffi::OsString>>{
     let mut args=Vec::new();
     let mut add=|v:&[&str]|args.extend(v.iter().map(std::ffi::OsString::from));
@@ -682,7 +705,7 @@ fn ffmpeg_args(spec:Spec,encoder:VideoEncoder,quality:RecordingQuality,target:&T
             "-c:a","aac","-b:a","160k"]);
     }else{add(&["-map","0:v:0","-an"]);}
     // Snapshot rows already describe game presentation, not wl_output transform.
-    args.extend(video_encoding_args(encoder,quality));
+    args.extend(video_encoding_args(encoder,plan));
     if let Target::Ring(_,_) = target {
         let force = format!("expr:gte(t,n_forced*{LIVE_SEGMENT_SECS})");
         let gop = (FPS * LIVE_SEGMENT_SECS).to_string();
@@ -1007,10 +1030,10 @@ fn replay_ring_ready(ledger: &ReplayLedger) -> Result<bool> {
 struct Encoder { children:EncodeChildren,finalized:Option<bool>,receipts:Option<JoinHandle<()>>,
     replay:Option<Arc<ReplayLedger>> }
 impl Encoder {
-    fn start(path:&Path,spec:Spec,e:VideoEncoder,quality:RecordingQuality,t:&Target,with_pcm:bool)
+    fn start(path:&Path,spec:Spec,e:VideoEncoder,plan:VideoPlan,t:&Target,with_pcm:bool)
         ->Result<(Self,Option<File>)>{
         let mut cmd=media_command(path);
-        cmd.args(ffmpeg_args(spec,e,quality,t,with_pcm)?).stdin(Stdio::piped()).stderr(Stdio::null());
+        cmd.args(ffmpeg_args(spec,e,plan,t,with_pcm)?).stdin(Stdio::piped()).stderr(Stdio::null());
         let pcm=with_pcm.then(pcm_pipe).transpose()?;
         let mut pcm_out=None;
         if let Some((read,write))=pcm {
@@ -1370,7 +1393,7 @@ fn latch_capture_fault(ledger: Option<&ReplayLedger>, ready: &AtomicBool, fault:
     }
 }
 
-fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target,
+fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
     ready:&AtomicBool,grant:&CaptureGrant,wake:WakeFence)->Result<u64>{
     if !grant.valid(){return Err(cancelled());}
     wake.ensure_current()?;
@@ -1443,7 +1466,9 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
                 frame.recycle(grant,&stop,wake);
                 admitted=Some(spec);
                 let dir=target.directory().ok_or_else(||io::Error::other("invalid recording directory"))?;
-                codec=Some(target_roundtrip(path,spec,quality,dir,grant,&stop,startup,&game,wake)?);
+                let plan = VideoPlan::new(video, spec)?;
+                let verified = target_roundtrip(path,spec,plan,dir,grant,&stop,startup,&game,wake)?;
+                codec = Some((verified, plan));
                 continue;
             }
             if encoder.is_none(){
@@ -1455,10 +1480,10 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
                     Some(game.confirm_game_audio(intent,&frame)?)
                 }else{grant.audio.clone()};
                 let audio_src=receipt.as_ref().map(|r|recording_audio::open(&grant.scope,epoch,r)).transpose()?;
-                let checked=codec.as_ref().ok_or_else(cancelled)?;
+                let (checked, plan)=codec.as_ref().ok_or_else(cancelled)?;
                 wake.ensure_current()?;
                 if stop.load(Ordering::Acquire)||!grant.valid()||!game.is_live(){return Err(cancelled());}
-                let (enc,pcm)=Encoder::start(path,spec,checked.encode,quality,&target,audio_src.is_some())?;
+                let (enc,pcm)=Encoder::start(path,spec,checked.encode,*plan,&target,audio_src.is_some())?;
                 // Register the child for the common finalize/reap path before
                 // rechecking permission, and never feed a stale first packet.
                 encoder=Some(enc);
@@ -1601,7 +1626,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
     if let Some(ledger)=ledger {
         if end.is_ok() { ledger.finish(); }
     }
-    if let Some(codec)=codec {
+    if let Some((codec, _))=codec {
         tracing::debug!(codec=codec.encode.name(),hardware_decode=codec.hardware_decode,frames,finalized=flushed,
             "approved game recording ended; synthetic target roundtrip path");
     }
@@ -1616,6 +1641,11 @@ fn capture_end(result:Result<()>,expected_stop:bool,first_frame:bool,flushed:boo
 #[cfg(test)]
 mod tests{
     use super::*;
+
+    fn native(quality: RecordingQuality) -> VideoPlan {
+        VideoPlan { quality, resize: None }
+    }
+
     fn spec(format:u32)->Spec{Spec{format,width:640,height:480,stride:640*4+8}}
     #[test]
     fn w52_known_game_source_loss_survives_stop_and_ordinary_cover() {
@@ -1654,7 +1684,7 @@ mod tests{
             assert_eq!(layout.pix_fmt().unwrap(),name);
             assert_eq!(layout.size().unwrap(),(640*4+8)*480);
             for audio in [false,true]{
-                let args=ffmpeg_args(layout,VideoEncoder::X264,RecordingQuality::Medium,&ring,audio).unwrap();
+                let args=ffmpeg_args(layout,VideoEncoder::X264,native(RecordingQuality::Medium),&ring,audio).unwrap();
                 let v:Vec<_>=args.iter().map(|s|s.to_str().unwrap()).collect();
                 assert!(v.windows(2).any(|p|p==["-f","matroska"]));
                 assert!(v.contains(&"-copyts"));assert!(!v.contains(&"-use_wallclock_as_timestamps"));
@@ -1998,6 +2028,49 @@ mod tests{
     }
 
     #[test]
+    fn w52_recording_height_probe_and_both_live_paths_require_matching_output() {
+        let source = Spec { format: XR24, width: 1920, height: 1080, stride: 1920 * 4 + 8 };
+        let video = RecordingVideo { quality: RecordingQuality::High, max_height: 720 };
+        let plan = VideoPlan::new(video, source).unwrap();
+        assert_eq!(plan.output_size(source), (1280, 720));
+        assert_eq!(source.row().unwrap(), 1920 * 4);
+        assert!(VideoPlan::new(video, Spec { width: 1, ..source }).is_err());
+        assert!(VideoPlan::new(video, Spec { stride: 1280 * 4, ..source }).is_err());
+        let native_source = spec(XR24);
+        let unchanged = VideoPlan::new(video, native_source).unwrap();
+        assert_eq!(unchanged.resize, None);
+        assert_eq!(unchanged.output_size(native_source), (640, 480));
+
+        let manual = Target::Manual("manual.mkv".into());
+        let ring = Target::Ring("ring_%06d.ts".into(),
+            Arc::new(ReplayLedger::new(PathBuf::new(), "ring_1_".into())));
+        for (codec, fmt) in [(VideoEncoder::V4l2, "nv12"), (VideoEncoder::X264, "yuv420p"),
+                             (VideoEncoder::OpenH264, "yuv420p"), (VideoEncoder::Mpeg4, "yuv420p")] {
+            let policy = video_encoding_args(codec, plan);
+            assert_eq!(policy[1].to_str().unwrap(), format!("scale=1280:720,setsar=1,format={fmt}"));
+            let cmd = probe_encode_command(Path::new("ffmpeg"), plan, codec, Path::new("probe.mkv"));
+            let probe: Vec<_> = cmd.get_args().map(|s| s.to_owned()).collect();
+            assert!(probe.windows(policy.len()).any(|p| p == policy.as_slice()));
+            for target in [&manual, &ring] {
+                for audio in [true, false] {
+                    let live = ffmpeg_args(source, codec, plan, target, audio).unwrap();
+                    assert_eq!(live.iter().filter(|s| s.to_str() == Some("-vf")).count(), 1);
+                    assert!(live.windows(policy.len()).any(|p| p == policy.as_slice()));
+                }
+            }
+        }
+        let mux = "packet|pts=0\npacket|pts=37\npacket|pts=112\nstream|width=1280|height=720|time_base=1/1000\n";
+        assert!(probe_mux_evidence(mux, 1280, 720));
+        assert!(!probe_mux_evidence(mux, source.width, source.height));
+        let mut decoded = String::from("#tb 0: 1/1000\n#dimensions 0: 1280x720\n");
+        for pts in PROBE_PTS_MS {
+            decoded.push_str(&format!("0, {pts}, {pts}, 1, 1382400, {}\n", "a".repeat(64)));
+        }
+        assert!(probe_decode_evidence(&decoded, 1280, 720));
+        assert!(!probe_decode_evidence(&decoded, source.width, source.height));
+    }
+
+    #[test]
     fn ui_w19_iris_live_and_preflight_share_linear_nv12_and_even_geometry() {
         let odd = Spec { format: XR24, width: 641, height: 479, stride: 641*4+4 };
         assert_eq!(odd.row().unwrap(), 641*4);
@@ -2005,14 +2078,14 @@ mod tests{
         let ring = Target::Ring("ring_%06d.ts".into(), Arc::new(ReplayLedger::new(PathBuf::new(),"ring_1_".into())));
         for (codec, fmt) in [(VideoEncoder::V4l2, "nv12"), (VideoEncoder::X264, "yuv420p"),
                              (VideoEncoder::OpenH264, "yuv420p"), (VideoEncoder::Mpeg4, "yuv420p")] {
-            let policy = video_encoding_args(codec, RecordingQuality::Medium);
+            let policy = video_encoding_args(codec, native(RecordingQuality::Medium));
             let strings: Vec<_> = policy.iter().map(|s| s.to_str().unwrap()).collect();
             assert!(strings.windows(2).any(|p| p == ["-pix_fmt",fmt]));
             assert_eq!(strings[1], format!("pad=ceil(iw/2)*2:ceil(ih/2)*2,format={fmt}"));
             assert!(!strings.iter().any(|s| s.contains("Q08C")));
             for target in [&manual, &ring] {
                 for audio in [true, false] {
-                    let stream = ffmpeg_args(odd, codec, RecordingQuality::Medium, target, audio).unwrap();
+                    let stream = ffmpeg_args(odd, codec, native(RecordingQuality::Medium), target, audio).unwrap();
                     assert!(stream.windows(policy.len()).any(|args| args == policy.as_slice()));
                 }
             }
@@ -2038,7 +2111,7 @@ mod tests{
                 // W22 appends the Iris initial duplicate-zero DTS correction
                 // immediately after the V4L2 bitrate. Keep exact suffix checks
                 // for every encoder (not just "bitrate occurs somewhere").
-                let probe_policy = video_encoding_args(encoder, quality);
+                let probe_policy = video_encoding_args(encoder, native(quality));
                 let probe: Vec<_> = probe_policy.iter().map(|s| s.to_str().unwrap()).collect();
                 let iris = encoder == VideoEncoder::V4l2;
                 // Independent expected expression: preserve PTS and adjust
@@ -2083,7 +2156,7 @@ mod tests{
                     end
                 };
 
-                let command = probe_encode_command(Path::new("ffmpeg"), quality, encoder, Path::new("probe.mkv"));
+                let command = probe_encode_command(Path::new("ffmpeg"), native(quality), encoder, Path::new("probe.mkv"));
                 let actual_probe: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
                 let probe_end = route_policy_end(&actual_probe);
                 assert_eq!(actual_probe[probe_end - probe.len() - 1], "-an");
@@ -2096,7 +2169,7 @@ mod tests{
 
                 for target in [&manual, &ring] {
                     for audio in [true, false] {
-                        let live = ffmpeg_args(spec(XR24), encoder, quality, target, audio).unwrap();
+                        let live = ffmpeg_args(spec(XR24), encoder, native(quality), target, audio).unwrap();
                         assert!(live.windows(probe_policy.len()).any(|args| args == probe_policy.as_slice()));
                         let args: Vec<_> = live.iter().map(|s| s.to_str().unwrap()).collect();
                         let end = route_policy_end(&args);
@@ -2210,7 +2283,7 @@ mod tests{
         let ring = Target::Ring("ring_%06d.ts".into(),
             Arc::new(ReplayLedger::new(PathBuf::new(), "ring_".into())));
         for audio in [false, true] {
-            let args = ffmpeg_args(layout, VideoEncoder::V4l2, RecordingQuality::Medium,
+            let args = ffmpeg_args(layout, VideoEncoder::V4l2, native(RecordingQuality::Medium),
                 &manual, audio).unwrap();
             let args: Vec<_> = args.iter().map(|s| s.to_str().unwrap()).collect();
             assert!(args.ends_with(&iris_ts_output_args(audio)));
@@ -2229,19 +2302,19 @@ mod tests{
             assert!(!args.contains(&"0:a:0?")); // missing consented track fails closed
             assert!(!args.contains(&"-c:v") && !args.contains(&"-c:a"));
 
-            let direct = ffmpeg_args(layout, VideoEncoder::X264, RecordingQuality::Medium,
+            let direct = ffmpeg_args(layout, VideoEncoder::X264, native(RecordingQuality::Medium),
                 &manual, audio).unwrap();
             let direct: Vec<_> = direct.iter().map(|s| s.to_str().unwrap()).collect();
             assert!(direct.ends_with(&["-f", "matroska", dst.to_str().unwrap()]));
             assert!(direct.windows(2).any(|p| p == ["-progress", "pipe:1"]));
             assert!(direct.windows(2).any(|p| p == ["-abort_on", "empty_output+empty_output_stream"]));
             assert_eq!(direct.windows(2).any(|p| p == ["-map", "1:a:0"]), audio);
-            let software_ring = ffmpeg_args(layout, VideoEncoder::X264, RecordingQuality::Medium,
+            let software_ring = ffmpeg_args(layout, VideoEncoder::X264, native(RecordingQuality::Medium),
                 &ring, audio).unwrap();
             let software_ring: Vec<_> = software_ring.iter().map(|s| s.to_str().unwrap()).collect();
             assert!(software_ring.windows(2).any(|p| p == ["-segment_list", "pipe:1"]));
             assert!(!software_ring.contains(&"-progress"));
-            let ring_args = ffmpeg_args(layout, VideoEncoder::V4l2, RecordingQuality::Medium,
+            let ring_args = ffmpeg_args(layout, VideoEncoder::V4l2, native(RecordingQuality::Medium),
                 &ring, audio).unwrap();
             let ring_args: Vec<_> = ring_args.iter().map(|s| s.to_str().unwrap()).collect();
             assert!(ring_args.ends_with(&iris_ts_output_args_for(audio, IrisTsTimeline::Ring)));
@@ -2277,7 +2350,7 @@ mod tests{
         let count = |args: &[&str], pair: [&str; 2]| args.windows(2).filter(|p| *p == pair).count();
         for codec in [VideoEncoder::V4l2, VideoEncoder::X264, VideoEncoder::OpenH264, VideoEncoder::Mpeg4] {
             let iris = codec == VideoEncoder::V4l2;
-            let probe = probe_encode_command(Path::new("ffmpeg"), RecordingQuality::Medium, codec, dst);
+            let probe = probe_encode_command(Path::new("ffmpeg"), native(RecordingQuality::Medium), codec, dst);
             let args: Vec<_> = probe.get_args().map(|s| s.to_str().unwrap()).collect();
             assert_eq!(count(&args, filter), iris as usize);
             assert_eq!(count(&args, ["-frames:v", "3"]), (!iris) as usize);
@@ -2287,7 +2360,7 @@ mod tests{
             assert_eq!(count(&args, ["-avoid_negative_ts", "make_non_negative"]), 0);
             for target in [&manual, &ring] {
                 for audio in [false, true] {
-                    let live = ffmpeg_args(layout, codec, RecordingQuality::Medium, target, audio).unwrap();
+                    let live = ffmpeg_args(layout, codec, native(RecordingQuality::Medium), target, audio).unwrap();
                     let args: Vec<_> = live.iter().map(|s| s.to_str().unwrap()).collect();
                     assert_eq!(count(&args, filter), iris as usize);
                     assert!(args.contains(&"-xerror") && args.contains(&"-copyts"));
@@ -2411,7 +2484,7 @@ mod tests{
                 encoder.args(["-protocol_whitelist", "file", "-f", "matroska", "-i"]).arg(&pcm)
                     .args(["-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "160k"]);
             } else { encoder.args(["-map", "0:v:0", "-an"]); }
-            encoder.args(video_encoding_args(VideoEncoder::X264, RecordingQuality::Medium));
+            encoder.args(video_encoding_args(VideoEncoder::X264, native(RecordingQuality::Medium)));
             if iris_header_fix { encoder.args(["-bsf:v", IRIS_FIRST_HEADER_SETTS]); }
             encoder.args(iris_ts_output_args(with_audio)).stdin(Stdio::null()).stderr(Stdio::null());
             EncodeChildren::spawn(encoder, &ffmpeg, Some((dst, expect_audio)))
@@ -2513,10 +2586,10 @@ mod tests{
         let output=dir.path().join("ring_%06d.ts");
         let ledger=Arc::new(ReplayLedger::new(dir.path().to_owned(),"ring_".into()));
         let target=Target::Ring(output.clone(),ledger.clone());
-        let mut args=ffmpeg_args(layout,VideoEncoder::V4l2,RecordingQuality::Medium,&target,false)?;
-        let hw=video_encoding_args(VideoEncoder::V4l2,RecordingQuality::Medium);
+        let mut args=ffmpeg_args(layout,VideoEncoder::V4l2,native(RecordingQuality::Medium),&target,false)?;
+        let hw=video_encoding_args(VideoEncoder::V4l2,native(RecordingQuality::Medium));
         let at=args.windows(hw.len()).position(|v|v==hw.as_slice()).unwrap();
-        let mut sw=video_encoding_args(VideoEncoder::X264,RecordingQuality::Medium);
+        let mut sw=video_encoding_args(VideoEncoder::X264,native(RecordingQuality::Medium));
         sw.extend(["-bsf:v",IRIS_FIRST_HEADER_SETTS].into_iter().map(std::ffi::OsString::from));
         args.splice(at..at+hw.len(),sw); // only replace encoder, never output route
         let mut command=media_command(&ffmpeg);
@@ -2624,7 +2697,7 @@ mod tests{
         }
         let ledger = Arc::new(ReplayLedger::new(dir.path().to_owned(), "ring_".into()));
         let target = Target::Ring(output.clone(), ledger);
-        let mut args = ffmpeg_args(layout, VideoEncoder::V4l2, RecordingQuality::Medium, &target, true)?;
+        let mut args = ffmpeg_args(layout, VideoEncoder::V4l2, native(RecordingQuality::Medium), &target, true)?;
         // Substitute fixture files and a software encoder only. Retain the
         // production Ring keyframe, VFR, copyts, real maps, and TS arguments.
         for index in 1..args.len() {
@@ -2636,9 +2709,9 @@ mod tests{
             };
             if let Some(value) = replacement { args[index] = value; }
         }
-        let hw = video_encoding_args(VideoEncoder::V4l2, RecordingQuality::Medium);
+        let hw = video_encoding_args(VideoEncoder::V4l2, native(RecordingQuality::Medium));
         let at = args.windows(hw.len()).position(|v| v == hw.as_slice()).unwrap();
-        let mut sw = video_encoding_args(VideoEncoder::X264, RecordingQuality::Medium);
+        let mut sw = video_encoding_args(VideoEncoder::X264, native(RecordingQuality::Medium));
         // Synthetic stand-in for the already-observed first header DTS -1.
         // The production initial-double-zero-only bitstream filter is not
         // changed; combined libx264 packets need this fixture-only injection.
