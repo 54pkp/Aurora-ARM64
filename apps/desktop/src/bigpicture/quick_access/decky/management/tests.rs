@@ -2476,6 +2476,210 @@ async fn d0411_stage_review_transition_and_protected_frame_always_request_repain
     ));
 }
 
+
+fn w52_stage_error_page(scope: DetailStageScope) -> (Management, SectionState) {
+    let mut page = Management::default();
+    let mut section = SectionState::default();
+    page.open(&mut section);
+    page.catalog = Some(w52_plugin_focus_catalog());
+    page.notice = Notice::Ready;
+    assert!(!page.sync_detail_stage_scope(Some(scope)));
+    assert!(matches!(page.select_management_item(Selection::Loader(0)), Navigation::Focus(BACK)));
+    (page, section)
+}
+
+// Draw the same detail content function used by Management::show_inner, not
+// a duplicate message or surrogate row. Inspect both the actual text shape
+// and the actual interactive Refresh rect under the Steam skin.
+fn w52_stage_error_paint(page: &Management, expected: Option<&str>, scale: f32) {
+    use crate::bigpicture::focus::{Focus, Place};
+    use crate::bigpicture::steam_skin_switch::ActiveSkin;
+
+    let ctx = d0411_ui_context();
+    ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+    let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 920.0));
+    let theme = ui::Theme::default();
+    let target = controls::detail_refresh_id();
+    let mut focus = Focus::default();
+    focus.current = Some(target);
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+        focus.begin_drawer(ui, None, false, |_| false, false);
+        let mut rows = DrawerRows {
+            ui, theme: &theme, focus: &mut focus,
+            clip: viewport, span: viewport.x_range().shrink(16.0), y: 20.0,
+            s: scale, active: true, place: Place::Page, open_style: true,
+        };
+        let (catalog, selected) = page.catalog.as_ref().zip(page.selected).unwrap();
+        assert!(page.show_detail_content(&mut rows, catalog, selected, None).is_none());
+        assert!(rows.focus.focused().is_some(), "real Refresh row retains its focus");
+    });
+    // This synthetic frame has no texture renderer.
+    out.textures_delta.clear();
+    let refresh = ctx.read_response(target).expect("real Refresh interaction").rect;
+    assert!(refresh.is_positive() && viewport.contains_rect(refresh));
+    let digest = controls::message(Notice::StageFailed(StageFailure::DigestMismatch)).unwrap();
+    let other = controls::message(Notice::StageFailed(StageFailure::Other)).unwrap();
+    let shown: Vec<_> = out.shapes.iter().filter_map(|clipped| match &clipped.shape {
+        egui::Shape::Text(text) if text.galley.text() == digest || text.galley.text() == other => {
+            let rect = Rect::from_min_size(text.pos, text.galley.size());
+            Some((text.galley.text(), rect, clipped.clip_rect))
+        }
+        _ => None,
+    }).collect();
+    if let Some(expected) = expected {
+        assert_eq!(shown.len(), 1, "only the exact current selected-card reason");
+        assert_eq!(shown[0].0, expected);
+        let (_, rect, clip) = shown[0];
+        assert!(rect.is_positive() && clip.contains_rect(rect) && viewport.contains_rect(rect));
+        assert!(rect.bottom() < refresh.top(), "failure text does not cover Refresh");
+    } else {
+        assert!(shown.is_empty(), "retired reason must not paint on another card");
+    }
+}
+
+#[tokio::test]
+async fn w52_detail_stage_error_paints_picker_and_prepared_failure_without_write() {
+    let scope = DetailStageScope { owner: 91, login: 7 };
+    let (mut page, _) = w52_stage_error_page(scope);
+
+    assert!(page.catalog.as_ref().unwrap().update_target(Some(0)).is_ok());
+    // Actual picker entry, with an isolated open failure rather than a filesystem picker.
+    assert!(matches!(page.open_upgrade_picker(|_| None), Some(Navigation::Focus(BACK))));
+    assert!(page.zip_picker.is_none() && page.stage_pending.is_none() && page.stage_review.is_none());
+    let other = controls::message(Notice::StageFailed(StageFailure::Other)).unwrap();
+    assert_eq!(page.detail_stage_message(), Some(other));
+    for scale in [1.0, 1.42, 1.5] {
+        w52_stage_error_paint(&page, Some(other), scale);
+    }
+
+    // Another explicit attempt retires the earlier failure, then a real
+    // collect_stage Prepared(Err) receipt becomes the only current reason.
+    page.begin_detail_stage();
+    assert!(page.detail_stage_message().is_none());
+    let (tx, rx) = mpsc::channel();
+    page.stage_pending = Some(StagePending {
+        task: tokio::spawn(async {}), rx, writing: false, downloading: false,
+    });
+    tx.send(StageReply::Prepared(Err(staging::StageError::DigestMismatch))).unwrap();
+    assert_eq!(page.collect_stage(12), Some(BACK));
+    assert!(page.stage_pending.is_none() && page.stage_review.is_none());
+    assert!(!page.stage_receipt.synced);
+    assert_eq!(page.selected, Some(Selection::Loader(0)));
+    assert_eq!(page.notice, Notice::StageFailed(StageFailure::DigestMismatch));
+    let digest = controls::message(page.notice).unwrap();
+    for scale in [1.0, 1.42, 1.5] {
+        w52_stage_error_paint(&page, Some(digest), scale);
+    }
+
+    // A replaced manifest cannot satisfy the original exact identity even if
+    // its selected ordinal and user are unchanged.
+    page.catalog.as_mut().unwrap().entries[0].version = Some("2.0".into());
+    assert!(page.detail_stage_message().is_none());
+    w52_stage_error_paint(&page, None, 1.42);
+    page.catalog = Some(w52_plugin_focus_catalog());
+    page.select_management_item(Selection::Loader(1));
+    assert!(page.detail_stage_error.is_none());
+    assert_eq!(page.notice, Notice::Start);
+    w52_stage_error_paint(&page, None, 1.5);
+}
+
+#[tokio::test]
+async fn w52_detail_stage_error_uninstall_auto_return_once_and_scope_cancellation() {
+    use crate::bigpicture::focus::{Focus, Place};
+    let scope = DetailStageScope { owner: 91, login: 7 };
+    let (mut page, mut section) = w52_stage_error_page(scope);
+    section.focus.current = Some(controls::detail_refresh_id());
+    page.begin_detail_stage();
+    page.uninstall_return_pending = true;
+    page.remember_list(&mut section);
+    assert!(page.uninstall_origin_current());
+    let (tx, rx) = mpsc::channel();
+    page.stage_pending = Some(StagePending {
+        task: tokio::spawn(async {}), rx, writing: false, downloading: false,
+    });
+    tx.send(StageReply::Prepared(Err(staging::StageError::DigestMismatch))).unwrap();
+    let ctx = d0411_ui_context();
+    let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 920.0));
+    let theme = ui::Theme::default();
+    let mut focus = Focus::default();
+    focus.current = Some(qa_id(BACK));
+    page.suppress = false;
+    let mut nav = None;
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+        focus.begin_drawer(ui, None, false, |_| false, true);
+        let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: viewport,
+            span: viewport.x_range().shrink(16.0), y: 20.0, s: 1.0,
+            active: true, place: Place::Page, open_style: true };
+        let result = page.show_unconfirmed_stage(&mut rows, &ctx, false);
+        if ctx.current_pass_index() == 0 {
+            nav = result;
+        }
+    });
+    out.textures_delta.clear();
+    assert!(matches!(nav, Some(Navigation::Back)));
+    assert!(page.detail_stage_restore_on_back);
+    assert!(page.back(&mut section));
+    assert_eq!(page.selected, Some(Selection::Loader(0)));
+    assert_eq!(section.focus.current, Some(controls::detail_refresh_id()));
+    assert!(!page.detail_stage_restore_on_back);
+    let digest = controls::message(Notice::StageFailed(StageFailure::DigestMismatch)).unwrap();
+    assert_eq!(page.detail_stage_message(), Some(digest));
+    w52_stage_error_paint(&page, Some(digest), 1.5);
+    // The next real B (not the auto return) retires the same error.
+    assert!(page.back(&mut section));
+    assert!(page.selected.is_none() && page.detail_stage_error.is_none());
+    assert_eq!(page.notice, Notice::Start);
+
+    page.select_management_item(Selection::Loader(0));
+    // The actual user Back wins before any queued preparation is collected.
+    page.begin_detail_stage();
+    let (tx, rx) = mpsc::channel();
+    page.stage_pending = Some(StagePending {
+        task: tokio::spawn(async {}), rx, writing: false, downloading: false,
+    });
+    assert!(page.back(&mut section));
+    assert!(tx.send(StageReply::Prepared(Err(staging::StageError::DigestMismatch))).is_err());
+    assert!(page.stage_pending.is_none() && page.detail_stage_error.is_none());
+    page.select_management_item(Selection::Loader(0));
+    assert!(matches!(page.open_upgrade_picker(|_| None), Some(Navigation::Focus(BACK))));
+    assert!(page.detail_stage_message().is_some());
+    assert!(!page.sync_detail_stage_scope(Some(DetailStageScope { login: 8, ..scope })));
+    assert!(page.detail_stage_message().is_none());
+    w52_stage_error_paint(&page, None, 1.42);
+    assert!(matches!(page.open_upgrade_picker(|_| None), Some(Navigation::Focus(BACK))));
+    assert!(page.detail_stage_message().is_some());
+    assert!(!page.sync_detail_stage_scope(Some(DetailStageScope { owner: 92, login: 9 })));
+    assert!(page.detail_stage_message().is_none());
+    w52_stage_error_paint(&page, None, 1.0);
+
+    // A genuinely disconnected pre-review worker uses the exact same safe
+    // existing Other reason and does not start a new operation.
+    page.begin_detail_stage();
+    let (tx, rx) = mpsc::channel::<StageReply>();
+    page.stage_pending = Some(StagePending {
+        task: tokio::spawn(async {}), rx, writing: false, downloading: false,
+    });
+    drop(tx);
+    assert_eq!(page.collect_stage(13), Some(BACK));
+    assert_eq!(page.notice, Notice::StageFailed(StageFailure::Other));
+    assert_eq!(page.detail_stage_message(), controls::message(page.notice));
+
+    // New login while a pre-commit receiver is pending: revoke the old view.
+    page.begin_detail_stage();
+    let (tx, rx) = mpsc::channel();
+    page.stage_pending = Some(StagePending {
+        task: tokio::spawn(async {}), rx, writing: false, downloading: false,
+    });
+    assert!(page.sync_detail_stage_scope(Some(DetailStageScope { owner: 92, login: 10 })));
+    assert!(tx.send(StageReply::Prepared(Err(staging::StageError::DigestMismatch))).is_err());
+    assert!(page.stage_pending.is_none() && page.stage_review.is_none()
+        && page.detail_stage_error.is_none() && page.selected.is_none());
+    // No scoped presentation cleanup may replace an unrelated uncertain receipt.
+    page.notice = Notice::Unknown;
+    page.retire_detail_stage();
+    assert_eq!(page.notice, Notice::Unknown);
+}
+
 #[tokio::test]
 async fn stage_verifying_polls_boundedly_and_surfaces_timeout_without_stalling() {
     use crate::bigpicture::focus::Place;

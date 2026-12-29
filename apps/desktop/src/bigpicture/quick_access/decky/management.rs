@@ -1261,6 +1261,23 @@ impl DetailRefresh {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DetailStageScope {
+    owner: u64,
+    login: u64,
+}
+
+struct DetailStageOrigin {
+    scope: DetailStageScope,
+    visit: u64,
+    plugin: controls::RefreshPlugin,
+}
+
+struct DetailStageError {
+    origin: DetailStageOrigin,
+    notice: Notice,
+}
+
 struct ReviewParent {
     section: SectionState,
     identity: Option<controls::RefreshPlugin>,
@@ -1364,6 +1381,12 @@ pub(super) struct Management {
     list: Option<SectionState>,
     catalog_search: controls::PluginSearch,
     detail_refresh: Option<DetailRefresh>,
+    detail_stage_scope: Option<DetailStageScope>,
+    detail_stage_visit: u64,
+    detail_stage_origin: Option<DetailStageOrigin>,
+    detail_stage_error: Option<DetailStageError>,
+    // The uninstall preparation's automatic return is not a user Back.
+    detail_stage_restore_on_back: bool,
     wine_cellar_default: Option<WineCellarDefaultRead>,
     refresh_catalog_return: Option<Id>,
     main_blocked_frame: Option<u64>,
@@ -2536,6 +2559,7 @@ impl Management {
         if self.is_open() {
             return;
         }
+        self.retire_detail_stage();
         self.wine_cellar_default = None;
         self.parent = Some(std::mem::take(section));
         section.focus.current = Some(qa_id(BACK));
@@ -2645,6 +2669,94 @@ impl Management {
         let _ = section.scroll.cancel_drawer_gesture();
     }
 
+    fn detail_stage_origin_current(&self, origin: &DetailStageOrigin) -> bool {
+        self.is_open()
+            && self.detail_stage_scope == Some(origin.scope)
+            && self.detail_stage_visit == origin.visit
+            && self.catalog.as_ref().zip(self.selected).is_some_and(|(catalog, selected)| {
+                origin.plugin.resolve(catalog.entries(), &catalog.local) == Some(selected)
+            })
+    }
+
+    fn retire_detail_stage(&mut self) {
+        self.detail_stage_visit = self.detail_stage_visit.wrapping_add(1);
+        self.detail_stage_origin = None;
+        self.detail_stage_restore_on_back = false;
+        if let Some(error) = self.detail_stage_error.take()
+            && self.notice == error.notice
+        {
+            // This was a pre-review error, not a write/Loader receipt. Do not
+            // present it as an unrelated list or replacement card's result.
+            self.notice = Notice::Start;
+        }
+    }
+
+    // Called before the live frame can collect, paint, or accept a staged
+    // review. A same-account login-generation change is a different view too.
+    fn sync_detail_stage_scope(&mut self, scope: Option<DetailStageScope>) -> bool {
+        if self.detail_stage_scope == scope {
+            return false;
+        }
+        let retire_preview = self.detail_stage_scope.is_some()
+            && self.detail_stage_origin.is_some()
+            && (self.has_unconfirmed_stage() || self.zip_picker.is_some() || self.stage_review.is_some());
+        self.retire_detail_stage();
+        self.detail_stage_scope = scope;
+        if retire_preview {
+            // Only the unconfirmed detail preview is retired; confirmed writes
+            // still use the existing stage_view/disk compensation machinery.
+            self.blur();
+        }
+        retire_preview
+    }
+
+    fn begin_detail_stage(&mut self) {
+        self.retire_detail_stage();
+        if let Some(scope) = self.detail_stage_scope
+            && let Some((catalog, selected)) = self.catalog.as_ref().zip(self.selected)
+            && let Some(plugin) = controls::RefreshPlugin::capture(catalog.entries(), &catalog.local, selected)
+        {
+            self.detail_stage_origin = Some(DetailStageOrigin {
+                scope, visit: self.detail_stage_visit, plugin,
+            });
+        }
+    }
+
+    fn report_detail_stage_failure(&mut self, notice: Notice) {
+        // Only called for pre-commit rejection/prepare failure, never for a
+        // committed result. Retain the genuine existing Notice for telemetry.
+        if let Some(origin) = self.detail_stage_origin.take() {
+            if !self.detail_stage_origin_current(&origin) {
+                return;
+            }
+            if matches!(notice, Notice::StageFailed(_)) {
+                self.detail_stage_error = Some(DetailStageError { origin, notice });
+            }
+        }
+        self.notice = notice;
+    }
+
+    fn detail_stage_message(&self) -> Option<&'static str> {
+        let error = self.detail_stage_error.as_ref()?;
+        (self.notice == error.notice && self.detail_stage_origin_current(&error.origin))
+            .then(|| controls::message(error.notice)).flatten()
+    }
+
+    // This is the same content renderer for the live detail and synthetic
+    // painter tests. The status card advances the actual rows.y; it cannot
+    // obscure or replace the real Refresh/plugin actions.
+    fn show_detail_content(
+        &self, body: &mut DrawerRows<'_>, catalog: &Catalog, selected: Selection,
+        diagnostic: Option<WineCellarDefaultView<'_>>,
+    ) -> Option<controls::Intent> {
+        if self.selected == Some(selected)
+            && let Some(message) = self.detail_stage_message()
+        {
+            mgmt_status_card(body, message, SpPalette::DESTRUCTIVE_RED);
+        }
+        catalog.details(body, selected, diagnostic)
+    }
+
     fn review_origin_current(&self) -> bool {
         self.review_parent.as_ref().is_none_or(|origin| !origin.had_plugin ||
             self.catalog.as_ref().zip(origin.identity.as_ref()).is_some_and(|(catalog, identity)|
@@ -2736,6 +2848,13 @@ impl Management {
     pub(super) fn back(&mut self, section: &mut SectionState) -> bool {
         if !self.is_open() {
             return false;
+        }
+        let preserve_failure = std::mem::take(&mut self.detail_stage_restore_on_back)
+            && self.uninstall_origin.is_some()
+            && self.uninstall_origin_current()
+            && self.detail_stage_message().is_some();
+        if !preserve_failure {
+            self.retire_detail_stage();
         }
         self.wine_cellar_default = None;
         self.suppress = true;
@@ -2889,6 +3008,7 @@ impl Management {
     }
 
     fn abort(&mut self) {
+        self.retire_detail_stage();
         self.wine_cellar_default = None;
         self.detail_refresh = None;
         self.refresh_catalog_return = None;
@@ -3075,6 +3195,7 @@ impl Management {
         if self.has_in_flight() || !self.is_open() || !backend.available() {
             return None;
         }
+        self.retire_detail_stage();
         self.review = None;
         self.stage_review = None;
         self.wine_cellar_default = None;
@@ -3117,6 +3238,7 @@ impl Management {
         if self.has_in_flight() || !self.is_open() || !available() {
             return;
         }
+        self.retire_detail_stage();
         self.review = None;
         self.stage_review = None;
         self.selected = None;
@@ -3195,6 +3317,7 @@ impl Management {
             self.notice = Notice::ReadOnlyLocked;
             return;
         }
+        self.begin_detail_stage();
         self.review = None;
         self.stage_review = None;
         self.refresh_error = None;
@@ -3233,6 +3356,7 @@ impl Management {
         ctx: egui::Context,
         backend: StageBackend,
     ) -> Option<Navigation> {
+        self.retire_detail_stage();
         let catalog = self.catalog.as_ref()?;
         let runtime_index = self.selected.and_then(Selection::runtime);
         match catalog.rollback_target(runtime_index) {
@@ -3319,6 +3443,7 @@ impl Management {
             self.notice = Notice::ReadOnlyLocked;
             return;
         }
+        self.retire_detail_stage();
         self.review = None;
         self.stage_review = None;
         self.zip_picker = None;
@@ -3395,6 +3520,7 @@ impl Management {
             self.notice = Notice::ReadOnlyLocked;
             return;
         }
+        self.begin_detail_stage();
         self.review = None;
         self.stage_review = None;
         self.zip_picker = None;
@@ -3461,6 +3587,7 @@ impl Management {
             self.notice = Notice::ReadOnlyLocked;
             return;
         }
+        self.retire_detail_stage();
         self.review = None;
         self.stage_review = None;
         self.uninstall_return_pending = false;
@@ -3643,12 +3770,13 @@ impl Management {
         let Some(pending) = &self.stage_pending else {
             return None;
         };
+        let preparing = !pending.writing;
         let reply = match pending.rx.try_recv() {
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) if pending.writing => StageReply::Unknown,
             Err(TryRecvError::Disconnected) => {
                 self.stage_pending = None;
-                self.notice = Notice::StageFailed(StageFailure::Other);
+                self.report_detail_stage_failure(Notice::StageFailed(StageFailure::Other));
                 return Some(BACK);
             }
             Ok(reply) => reply,
@@ -3729,7 +3857,12 @@ impl Management {
             }
             StageReply::Prepared(Ok(plan)) => Some(self.accept_staged_plan(plan, frame_nr)),
             StageReply::Prepared(Err(err)) => {
-                self.notice = notice_for_stage_error(&err);
+                let notice = notice_for_stage_error(&err);
+                if preparing {
+                    self.report_detail_stage_failure(notice);
+                } else {
+                    self.notice = notice;
+                }
                 Some(BACK)
             }
             StageReply::Committed {
@@ -4014,6 +4147,8 @@ impl Management {
             if self.uninstall_origin.is_some() && self.stage_review.is_none() {
                 // Preparation failed or was rejected: return to the witnessed
                 // origin, not a reset detail frame or the next plugin.
+                self.detail_stage_restore_on_back = self.uninstall_origin_current()
+                    && self.detail_stage_message().is_some();
                 return Some(Navigation::Back);
             }
             return Some(Navigation::Focus(target));
@@ -4043,6 +4178,7 @@ impl Management {
         match outcome {
             controls::Decision::Wait => None,
             controls::Decision::Cancel => {
+                self.retire_detail_stage();
                 self.suppress = true;
                 if self.uninstall_origin.is_some() || self.store_return.is_some() {
                     // Visible Cancel and B share the same one-shot origin.
@@ -4162,6 +4298,7 @@ impl Management {
     }
 
     fn select_management_item(&mut self, selected: Selection) -> Navigation {
+        self.retire_detail_stage();
         self.wine_cellar_default = None;
         self.selected = Some(selected);
         self.suppress = true;
@@ -4171,6 +4308,7 @@ impl Management {
     fn open_upgrade_picker(
         &mut self, open: impl FnOnce(ZipPickerMode) -> Option<ZipPicker>,
     ) -> Option<Navigation> {
+        self.begin_detail_stage();
         let catalog = self.catalog.as_ref()?;
         let runtime_index = self.selected.and_then(Selection::runtime);
         match catalog.update_target(runtime_index) {
@@ -4179,10 +4317,11 @@ impl Management {
                     self.zip_picker = Some(picker);
                     self.suppress = true;
                 } else {
-                    self.notice = Notice::StageFailed(StageFailure::Other);
+                    self.report_detail_stage_failure(Notice::StageFailed(StageFailure::Other));
                 }
             }
             Err(err) => {
+                self.retire_detail_stage();
                 self.notice = notice_for_stage_error(&err);
                 self.selected = None;
                 self.list = None;
@@ -4204,7 +4343,16 @@ impl Management {
     fn show_inner(&mut self, rows: &mut DrawerRows<'_>, f: &mut Frame<'_>) -> Option<Navigation> {
         let ctx = rows.ui.ctx().clone();
         let owner = owner_for(f);
+        let retired_preview = self.sync_detail_stage_scope(owner.map(|owner| DetailStageScope {
+            owner, login: f.app.state.launch_epoch,
+        }));
         let frame = self.prepare_frame(owner, window_focused(rows.ui), rows.active, owner.is_some() && available());
+        if retired_preview && matches!(frame, FrameAction::Proceed | FrameAction::Protected) {
+            return Some(Navigation::Focus(BACK));
+        }
+        if self.detail_stage_error.as_ref().is_some_and(|error| !self.detail_stage_origin_current(&error.origin)) {
+            self.retire_detail_stage();
+        }
         // A protected frame follows an inner Back (Quick Access sets
         // protect_decky so a same-batch A cannot activate a row). Keep drawing
         // the restored page with `rows.active == false` so the focus engine
@@ -4773,7 +4921,7 @@ impl Management {
                         }
                     }
                     let diagnostic = self.wine_cellar_default.as_ref().map(|job| job.reply.view());
-                    return match catalog.details(body, index, diagnostic) {
+                    return match self.show_detail_content(body, catalog, index, diagnostic) {
                         Some(intent) if !blocked => MainOutcome::Intent(intent),
                         _ => MainOutcome::None,
                     };
@@ -4882,6 +5030,7 @@ impl Management {
         let intent = match main_outcome {
             MainOutcome::Back => return Some(Navigation::Back),
             MainOutcome::ReviewQuarantine(name) => {
+                self.retire_detail_stage();
                 self.wine_cellar_default = None;
                 self.store_return = None;
                 self.store.last_checked_update = None;
@@ -4946,6 +5095,7 @@ impl Management {
             controls::Intent::StageStoreUpdate(_) => None,
             controls::Intent::Select(index) => Some(self.select_management_item(index)),
             controls::Intent::Review(choice) => {
+                self.retire_detail_stage();
                 let catalog = self.catalog.as_ref()?;
                 let runtime_index = self.selected.and_then(Selection::runtime);
                 if matches!(choice, Choice::Plugin(_))
@@ -4983,6 +5133,7 @@ impl Management {
                 self.trigger_stage_rollback(f.app._rt.handle(), ctx, StageBackend::Live)
             }
             controls::Intent::Uninstall => {
+                self.retire_detail_stage();
                 let catalog = self.catalog.as_ref()?;
                 let selected = self.selected?;
                 match catalog.uninstall_target(selected) {
