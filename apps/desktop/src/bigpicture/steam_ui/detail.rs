@@ -24,6 +24,7 @@
 use egui::{
     Align2, Color32, CornerRadius, Id, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2,
 };
+use crate::app::SteamApp;
 use crate::builtin::store::{StoreShot, StoreShotFeed};
 use i18n::t;
 use model::{AppId, LibraryLogoAnchor, SteamId, art};
@@ -202,6 +203,7 @@ pub(crate) struct DetailFriendPlaying {
 
 #[derive(Clone, Debug)]
 struct Re5Friend {
+    steam_id: SteamId,
     name: String,
     avatar: Option<String>,
     recent_minutes: u64,
@@ -772,7 +774,7 @@ fn re5_social(state: &client::State, app_id: AppId) -> Re5Social {
         let p=state.personas.get(&row.steam_id)?;
         if p.name.trim().is_empty(){return None;}
         let name=p.nickname.as_deref().filter(|n|!n.trim().is_empty()).unwrap_or(&p.name).to_owned();
-        Some(Re5Friend{name,avatar:DetailFriendPlaying::from_cached(p).avatar,recent_minutes:u64::from(row.minutes_played)})
+        Some(Re5Friend{steam_id:row.steam_id,name,avatar:DetailFriendPlaying::from_cached(p).avatar,recent_minutes:u64::from(row.minutes_played)})
     };
     if let Some(Some(Ok(groups)))=state.friends_gameplay.get(&app_id){
         let mut seen=std::collections::HashSet::new();
@@ -1273,6 +1275,11 @@ pub(crate) fn draw(
             pad_mode,
         ),
     };
+    // A different tab or an uncovered/authorized surface disappearing must
+    // not keep a previous friend's disclosure alive in this viewport.
+    if social.is_none() || friend_overflow_scope(navigation, model.app_id).is_none() {
+        revoke_friend_overflow(ui.ctx());
+    }
     let (height, mut action, auxiliary) = draw_inner_observed(
         bp,
         ui,
@@ -1506,10 +1513,14 @@ struct DetailNavView {
 // and permission changes of that separate CTA; its exact hit geometry is
 // checked separately, as is the currently uncovered surface.
 fn detail_tab_view_scope(bp: &BigPicture, f: &Frame<'_>, model: &GameDetailModel) -> Id {
-    let state = &f.app.state;
-    private_ui_id((state.steam_id, state.launch_epoch, f.app.qam_identity_epochs().0,
-        std::mem::discriminant(&state.phase), f.app.demo, model.app_id, bp.page_since.to_bits(),
-        bp.page_focus_epoch, model.active_tab, bp.in_game()))
+    detail_tab_view_key(bp, f.app, model.app_id, model.active_tab)
+}
+
+fn detail_tab_view_key(bp: &BigPicture, app: &SteamApp, id: AppId, tab: DetailTab) -> Id {
+    let state = &app.state;
+    private_ui_id((state.steam_id, state.launch_epoch, app.qam_identity_epochs().0,
+        std::mem::discriminant(&state.phase), app.demo, id, bp.page_since.to_bits(),
+        bp.page_focus_epoch, tab, bp.in_game()))
 }
 
 fn detail_nav_scope(bp: &BigPicture, f: &Frame<'_>, model: &GameDetailModel) -> Option<DetailNavScope> {
@@ -4794,10 +4805,218 @@ fn paint_re5_history_focus_frame(p: &Painter, rect: Rect, clip: Rect, s: f32) {
     );
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum FriendOverflowGroup { Previous, Wishlist }
+
+impl FriendOverflowGroup {
+    fn origin(self, app: AppId) -> Id {
+        match self {
+            Self::Previous => detail_friends_previous_id(app),
+            Self::Wishlist => detail_friends_wishlist_id(app),
+        }
+    }
+    fn label(self) -> String {
+        let (token, fallback) = match self {
+            Self::Previous => ("#AppDetails_FriendsPlayed_Short", "Played previously"),
+            Self::Wishlist => ("#AppDetails_FriendsWishlisted_Short", "On their wishlist"),
+        };
+        i18n::steam_loc_or(token, fallback).into()
+    }
+    fn rows(self, social: &Re5Social) -> &[Re5Friend] {
+        match self {
+            Self::Previous => &social.previous,
+            Self::Wishlist => &social.wishlist,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+struct FriendOverflowScope {
+    nav: DetailNavScope,
+    tab_binding: Id,
+}
+
+fn friend_overflow_scope(navigation: DetailNavView, app: AppId) -> Option<FriendOverflowScope> {
+    let nav = navigation.scope?;
+    let tab_binding = navigation.tab_scope?;
+    (navigation.interactive && nav.owner != 0 && nav.epoch != 0
+        && nav.app == app && app != 0 && nav.tab == DetailTab::Activity)
+        .then_some(FriendOverflowScope { nav, tab_binding })
+}
+
+fn friend_overflow_members(rows: &[Re5Friend]) -> Option<Vec<SteamId>> {
+    let mut seen = std::collections::HashSet::new();
+    (!rows.is_empty() && rows.iter().all(|row| row.steam_id != 0 && seen.insert(row.steam_id)))
+        .then(|| rows.iter().map(|row| row.steam_id).collect())
+}
+
+fn friend_overflow_member_id(scope: FriendOverflowScope, group: FriendOverflowGroup, member: SteamId) -> Id {
+    private_ui_id(("detail-friend-overflow-member", scope, group, member))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct FriendOverflowOpen {
+    group: FriendOverflowGroup,
+    members: Vec<SteamId>,
+}
+
+impl FriendOverflowOpen {
+    fn owns_focus(&self, scope: FriendOverflowScope, focus: Option<Id>) -> bool {
+        focus.is_some_and(|id| id == self.group.origin(scope.nav.app)
+            || self.members.iter().any(|&member| id == friend_overflow_member_id(scope, self.group, member)))
+    }
+}
+
+#[derive(Clone, Default)]
+struct FriendOverflowState {
+    scope: Option<FriendOverflowScope>,
+    open: Option<FriendOverflowOpen>,
+    frame: Option<u64>,
+    painted: Option<(u64, Rect)>,
+    restore: Option<FriendOverflowGroup>,
+    consumed: Option<(FriendOverflowScope, u64)>,
+    keyboard_back_held: bool,
+}
+
+impl FriendOverflowState {
+    fn observe(&mut self, scope: Option<FriendOverflowScope>, frame: u64,
+        social: &Re5Social, focus: Option<Id>) {
+        if scope.is_none() || self.scope != scope
+            || self.frame.is_none_or(|old| frame != old && old.checked_add(1) != Some(frame))
+        {
+            *self = Self::default();
+        }
+        self.scope = scope;
+        self.frame = Some(frame);
+        self.consumed = self.consumed.filter(|(_, consumed)| *consumed == frame);
+        if let Some(open) = self.open.as_ref()
+            && friend_overflow_members(open.group.rows(social)).as_ref() != Some(&open.members)
+        {
+            // A changed projection is not the same disclosure, even if the
+            // displayed names or row count coincide with the previous roster.
+            self.restore = scope.filter(|scope| open.owns_focus(*scope, focus)).map(|_| open.group);
+            self.open = None;
+            self.painted = None;
+        }
+    }
+
+    fn toggle(&mut self, group: FriendOverflowGroup, members: Vec<SteamId>) -> Option<SteamId> {
+        self.painted = None;
+        if self.open.as_ref().is_some_and(|open| open.group == group) {
+            self.open = None;
+            self.restore = Some(group);
+            None
+        } else {
+            let first = members.first().copied()?;
+            self.open = Some(FriendOverflowOpen { group, members });
+            self.restore = None;
+            Some(first)
+        }
+    }
+
+    fn consume_back(&mut self, scope: FriendOverflowScope, frame: u64, viewport: Rect,
+        focus: Option<Id>, members: Option<&[SteamId]>) -> Option<FriendOverflowBack> {
+        if self.scope != Some(scope) { return None; }
+        if self.consumed == Some((scope, frame)) { return Some(FriendOverflowBack::Duplicate); }
+        let open = self.open.as_ref()?;
+        if !self.painted.is_some_and(|(paint, view)| paint.checked_add(1) == Some(frame) && view == viewport)
+            || members != Some(open.members.as_slice()) || !open.owns_focus(scope, focus)
+        {
+            return None;
+        }
+        let group = open.group;
+        self.open = None;
+        self.painted = None;
+        self.restore = Some(group);
+        self.frame = Some(frame);
+        self.consumed = Some((scope, frame));
+        Some(FriendOverflowBack::Collapsed(group.origin(scope.nav.app)))
+    }
+}
+
+fn friend_overflow_slot(ctx: &egui::Context) -> Id {
+    Id::unique(("detail-friend-overflow", ctx.viewport_id()))
+}
+
+fn revoke_friend_overflow(ctx: &egui::Context) {
+    let key = friend_overflow_slot(ctx);
+    ctx.data_mut(|data| data.remove_temp::<FriendOverflowState>(key));
+}
+
+pub(in crate::bigpicture) enum FriendOverflowBack { Collapsed(Id), Duplicate }
+
+/// Only the launcher pre-paint Back owner calls this, after its existing
+/// higher-priority input gates. No profile/chat route or network operation.
+pub(in crate::bigpicture) fn consume_friend_overflow_back(
+    bp: &BigPicture, ctx: &egui::Context, app: &SteamApp, from_keys: bool,
+) -> Option<FriendOverflowBack> {
+    let Page::Game(id) = bp.page() else { return None; };
+    let state = &app.state;
+    let owner = crate::offline_ui::session_owner(state)?;
+    if app.demo || app.exiting || !state.online() || state.launch_epoch == 0
+        || !bp.is_steam_skin() || bp.in_game() || id == 0 || bp.steam_detail_tab != DetailTab::Activity
+    {
+        return None;
+    }
+    let scope = FriendOverflowScope {
+        nav: DetailNavScope { owner, epoch: state.launch_epoch, app: id,
+            visit: bp.page_focus_epoch, arrived: bp.page_since.to_bits(),
+            tab: DetailTab::Activity, language: detail_language() },
+        tab_binding: detail_tab_view_key(bp, app, id, DetailTab::Activity),
+    };
+    let key = friend_overflow_slot(ctx);
+    let mut overflow = ctx.data(|data| data.get_temp::<FriendOverflowState>(key))?;
+    let frame = ctx.cumulative_frame_nr();
+    if overflow.scope != Some(scope)
+        || overflow.frame.is_none_or(|old| old != frame && old.checked_add(1) != Some(frame))
+    {
+        return None;
+    }
+    if from_keys {
+        let fresh = ctx.input(|i| i.raw.events.iter().any(|event| matches!(event,
+            egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, modifiers, .. }
+                if modifiers.matches_logically(egui::Modifiers::NONE))));
+        if !fresh {
+            return overflow.keyboard_back_held.then_some(FriendOverflowBack::Duplicate);
+        }
+    }
+    let members = overflow.open.as_ref().and_then(|open|
+        friend_overflow_members(open.group.rows(&re5_social(state, id))));
+    let back = overflow.consume_back(scope, frame, ctx.content_rect(),
+        bp.focus.current, members.as_deref())?;
+    overflow.keyboard_back_held |= from_keys;
+    ctx.data_mut(|data| data.insert_temp(key, overflow));
+    Some(back)
+}
+
+fn friend_band_shown(count: usize, width: f32, s: f32) -> usize {
+    let cap = (((width - 20.0 * s) / (40.0 * s)).floor() as usize).max(1);
+    if count > cap { cap.saturating_sub(1) } else { count }
+}
+
+// Preserve existing anonymous geometry tests; only the observed real route
+// can grant a disclosure scope.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn re5_history_groups(bp: &mut BigPicture, ui: &Ui, area: Rect, clip: Rect, app_id: AppId,
     social: &Re5Social, show_title: bool, s: f32) -> f32 {
+    re5_history_groups_observed(bp, ui, area, clip, app_id, social, show_title, s, DetailNavView::default())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn re5_history_groups_observed(bp: &mut BigPicture, ui: &Ui, area: Rect, clip: Rect, app_id: AppId,
+    social: &Re5Social, show_title: bool, s: f32, navigation: DetailNavView) -> f32 {
+    let scope = friend_overflow_scope(navigation, app_id);
+    let key = friend_overflow_slot(ui.ctx());
+    let frame = ui.ctx().cumulative_frame_nr();
+    let mut overflow = ui.ctx().data(|data| data.get_temp::<FriendOverflowState>(key)).unwrap_or_default();
+    overflow.observe(scope, frame, social, bp.focus.current);
+    overflow.keyboard_back_held &= ui.input(|i| i.key_down(egui::Key::Escape));
+    // A discarded paint cannot authorize a following Back. Its final active
+    // repaint can register the same current read-only list without replaying A.
+    overflow.painted = None;
     if social.recent.is_empty() && social.previous.is_empty() && social.wishlist.is_empty() {
+        revoke_friend_overflow(ui.ctx());
         return 0.0;
     }
     let p = ui.painter().with_clip_rect(clip.intersect(ui.painter().clip_rect()));
@@ -4849,19 +5068,61 @@ fn re5_history_groups(bp: &mut BigPicture, ui: &Ui, area: Rect, clip: Rect, app_
         }
     }
     let both = !social.previous.is_empty() && !social.wishlist.is_empty();
-    let col_w = if both {(width-24.0*s).max(0.0)*0.5} else {width};
+    let two_col_w = (width - 24.0*s).max(0.0)*0.5;
+    // Never expand a tiny hit into its neighboring group. Stack the two
+    // strips only when their real horizontal slots cannot hold a native hit.
+    let stacked = both && two_col_w < (52.0*s).max(paint::MIN_HIT_TARGET_PX);
+    let col_w = if both && !stacked { two_col_w } else { width };
+    let heading_h = [FriendOverflowGroup::Previous, FriendOverflowGroup::Wishlist].into_iter()
+        .filter(|group| !group.rows(social).is_empty())
+        .map(|group| detail_wrapped_galley(&p, group.label(), w::font(14.0*s), meta, col_w))
+        .fold(22.0*s, |height, galley| height.max(galley.size().y + 4.0*s));
+    let strip_h = heading_h + 52.0*s + 18.0*s;
     let mut columns = 0;
-    for (id, rows, token, fallback) in [
-        (detail_friends_previous_id(app_id), &social.previous, "#AppDetails_FriendsPlayed_Short", "Played previously"),
-        (detail_friends_wishlist_id(app_id), &social.wishlist, "#AppDetails_FriendsWishlisted_Short", "On their wishlist"),
-    ] {
+    for group in [FriendOverflowGroup::Previous, FriendOverflowGroup::Wishlist] {
+        let id = group.origin(app_id);
+        let rows = group.rows(social);
         if rows.is_empty() { continue; }
-        let x = left + if columns == 0 {0.0} else {col_w+24.0*s};
+        let x = left + if columns == 0 || stacked {0.0} else {col_w+24.0*s};
+        let strip_y = y + if stacked { columns as f32 * strip_h } else { 0.0 };
         columns += 1;
-        let label = i18n::steam_loc_or(token, fallback);
-        paint::line(&p,pos2(x,y+11.0*s),Align2::LEFT_CENTER,&label,w::font(14.0*s),meta,col_w);
-        let band = Rect::from_min_size(pos2(x,y+22.0*s),vec2(col_w,52.0*s));
-        let hit = bp.focus.item(ui, id, band, clip, super::super::focus::Place::Page);
+        let label = group.label();
+        let galley = detail_wrapped_galley(&p, &label, w::font(14.0*s), meta, col_w);
+        if galley.rows.len() > 1 {
+            p.galley(pos2(x, strip_y + (heading_h - galley.size().y)*0.5), galley, meta);
+        } else {
+            paint::line(&p,pos2(x,strip_y+11.0*s),Align2::LEFT_CENTER,&label,w::font(14.0*s),meta,col_w);
+        }
+        let band = Rect::from_min_size(pos2(x,strip_y+heading_h),vec2(col_w,52.0*s));
+        if overflow.restore == Some(group) && scope.is_some() {
+            bp.focus.take_press();
+            bp.focus.redirect_direction(id);
+            overflow.restore = None;
+        }
+        let members = friend_overflow_members(rows);
+        let binding = scope.zip(members.as_ref()).map(|(scope, ids)|
+            private_ui_id(("detail-friend-overflow-strip", scope, group, ids)));
+        let clean_projection = ui.input(|i| {
+            let projection = super::super::input::primary_projection(&i.raw.events, i.pointer.primary_down());
+            projection.retired.is_none() && !(projection.down_edge && projection.up_edge)
+                && i.raw.focused && i.viewport().focused != Some(false)
+                && i.viewport().minimized != Some(true)
+                && !i.raw.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false)))
+        });
+        let visible = binding.is_some() && clean_projection && detail_action_slot_can_host_hit(band)
+            && detail_news_visible_hit(band, clip.intersect(ui.clip_rect()));
+        let controller = detail_secondary_controller(bp, id);
+        let hit = bp.focus.item(ui, id, band, if visible { clip } else { Rect::NOTHING },
+            super::super::focus::Place::Page);
+        let activated = observe_detail_gesture(ui, ("detail-friend-overflow-strip", id),
+            binding, band, clip, &hit, visible, controller);
+        if activated && let Some((scope, members)) = scope.zip(members) {
+            bp.focus.take_press();
+            if let Some(first) = overflow.toggle(group, members) {
+                bp.focus.redirect_direction(friend_overflow_member_id(scope, group, first));
+            }
+            ui.ctx().request_repaint();
+        }
         if hit.focused {
             bp.focus.hide_ring();
         }
@@ -4869,8 +5130,7 @@ fn re5_history_groups(bp: &mut BigPicture, ui: &Ui, area: Rect, clip: Rect, app_
             let pp = p.with_clip_rect(clip.intersect(band));
             let fill = if hit.focused { w::mix(bg, focus_lift, (hit.glow * 0.25).clamp(0.0, 0.25)) } else { bg };
             pp.rect_filled(band,0,fill);
-            let cap = (((col_w-20.0*s)/(40.0*s)).floor() as usize).max(1);
-            let shown = if rows.len()>cap {cap.saturating_sub(1)} else {rows.len()};
+            let shown = friend_band_shown(rows.len(), col_w, s);
             for (i,friend) in rows.iter().take(shown).enumerate() {
                 let art = Rect::from_min_size(pos2(x+(10.0+40.0*i as f32)*s,band.top()+10.0*s),vec2(32.0*s,32.0*s));
                 re5_friend_avatar(ui,&pp,friend,art,clip,s);
@@ -4885,7 +5145,60 @@ fn re5_history_groups(bp: &mut BigPicture, ui: &Ui, area: Rect, clip: Rect, app_
             paint_re5_history_focus_frame(&p, band, clip, s);
         }
     }
-    if columns>0 { y+=92.0*s; }
+    if columns>0 { y += strip_h * if stacked { columns as f32 } else { 1.0 }; }
+    if let Some((scope, open)) = scope.zip(overflow.open.as_ref()) {
+        // Read-only full list on the parent detail's existing page scroller.
+        // Every row has a semantic focus stop; no A/touch action can open a
+        // friend profile, chat, or external link. Load avatar paint only for
+        // visible rows, never hidden/foreign names in the collapsed bands.
+        let rows = open.group.rows(social);
+        paint::line(&p, pos2(left, y + 11.0*s), Align2::LEFT_CENTER,
+            &open.group.label(), w::font(14.0*s), meta, width);
+        y += 24.0*s;
+        let base_h = (64.0 * s).max(paint::MIN_HIT_TARGET_PX);
+        let pad = (10.0*s).min(width.max(0.0)*0.1);
+        let side = (40.0*s).min((width - 3.0*pad).max(0.0)*0.35);
+        let lane = (width - 3.0*pad - side).max(1.0);
+        for friend in rows {
+            let id = friend_overflow_member_id(scope, open.group, friend.steam_id);
+            // Full nickname wraps in the same row geometry used by page
+            // focus/scroll. Only explicit open lists measure member text;
+            // egui reuses cached galleys without owning another profile store.
+            let galley = detail_wrapped_galley(&p, &friend.name, w::font(15.0*s),
+                SpPalette::HIGH_EMPHASIS, lane);
+            let row_h = base_h.max(galley.size().y + 2.0*pad);
+            let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+            if bp.focus.current == Some(id) { bp.focus.take_press(); }
+            let hit = bp.focus.item(ui, id, rect, Rect::NOTHING, super::super::focus::Place::Page);
+            if hit.focused { bp.focus.hide_ring(); }
+            if rect.intersects(clip) {
+                let pp = p.with_clip_rect(clip.intersect(rect));
+                pp.rect_filled(rect, 0, if hit.focused { w::mix(bg, focus_lift, 0.25) } else { bg });
+                let art = Rect::from_center_size(pos2(rect.left() + pad + side*0.5, rect.center().y),
+                    vec2(side, side));
+                if art.is_positive() { re5_friend_avatar(ui, &pp, friend, art, clip, s); }
+                if width > 0.0 {
+                    pp.galley(pos2(art.right() + pad, rect.center().y - galley.size().y * 0.5),
+                        galley, SpPalette::HIGH_EMPHASIS);
+                }
+                if hit.focused { paint_re5_history_focus_frame(&p, rect, clip, s); }
+            }
+            y += row_h;
+        }
+        y += 18.0*s;
+        if width > 0.0 && !ui.ctx().will_discard() && ui.is_enabled() && ui.is_visible()
+            && super::super::handoff::focused(ui.ctx())
+        {
+            overflow.painted = Some((frame, ui.ctx().content_rect()));
+        }
+    }
+    // Never restore a missing group's stale focus on a later unrelated pass.
+    overflow.restore = None;
+    if scope.is_some() {
+        ui.ctx().data_mut(|data| data.insert_temp(key, overflow));
+    } else {
+        revoke_friend_overflow(ui.ctx());
+    }
     y-area.top()
 }
 
@@ -5112,8 +5425,8 @@ fn draw_activity_tab_observed(
     }
 
     if stock_friends_heading && let Some(social) = social {
-        y += re5_history_groups(bp, ui, Rect::from_min_size(pos2(left,y),vec2(width,1.0)),
-            clip, model.app_id, social, social.in_game.is_empty(), s);
+        y += re5_history_groups_observed(bp, ui, Rect::from_min_size(pos2(left,y),vec2(width,1.0)),
+            clip, model.app_id, social, social.in_game.is_empty(), s, navigation);
     }
 
     // In the native timeline use SteamOS's 18px medium white section heading
@@ -8268,7 +8581,7 @@ mod tests {
         let view = Rect::from_min_max(pos2(0.0, 74.0), pos2(1920.0, 1008.0));
         let mut bp = BigPicture::default();
         let social = Re5Social {
-            recent: vec![Re5Friend { name: "Fixture friend".into(), avatar: None, recent_minutes: 15 }],
+            recent: vec![Re5Friend { steam_id: 101, name: "Fixture friend".into(), avatar: None, recent_minutes: 15 }],
             ..Default::default()
         };
         let mut model = sample_game_model(DetailTab::Activity);
@@ -11485,6 +11798,183 @@ mod tests {
                 && ts.galley.job.sections.first().is_some_and(|s| s.format.color == SpPalette::HIGH_EMPHASIS))));
     }
 
+    fn w52_friend_overflow_scope() -> FriendOverflowScope {
+        FriendOverflowScope {
+            nav: DetailNavScope { owner: 10, epoch: 20, app: 30, visit: 40,
+                arrived: 50, tab: DetailTab::Activity, language: "english" },
+            tab_binding: Id::new("synthetic-friend-overflow-tab"),
+        }
+    }
+
+    fn w52_friend_overflow_fixture() -> Re5Social {
+        let friend = |steam_id, name: String| Re5Friend {
+            steam_id, name, avatar: None, recent_minutes: 0,
+        };
+        Re5Social {
+            previous: (101..125).map(|id| friend(id, format!("Synthetic member {id} {}", "long name ".repeat(5)))).collect(),
+            wishlist: vec![friend(101, "Same synthetic member".into()), friend(201, "Wishlist member".into())],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn w52_friend_overflow_scope_members_back_and_group_are_independent() {
+        use FriendOverflowGroup::{Previous, Wishlist};
+        let scope = w52_friend_overflow_scope();
+        let social = w52_friend_overflow_fixture();
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 320.0));
+        let members = friend_overflow_members(&social.previous).unwrap();
+        assert_eq!(friend_band_shown(members.len(), 73.0, 1.0), 0, "cap=1 is only the overflow count");
+        assert_ne!(friend_overflow_member_id(scope, Previous, 101),
+            friend_overflow_member_id(scope, Wishlist, 101));
+        let mut state = FriendOverflowState::default();
+        state.observe(Some(scope), 10, &social, None);
+        assert_eq!(state.toggle(Previous, members.clone()), Some(101));
+        let focused = Some(friend_overflow_member_id(scope, Previous, 124));
+        state.painted = Some((10, view));
+        for nav in [
+            DetailNavScope { owner: 11, ..scope.nav },
+            DetailNavScope { epoch: 21, ..scope.nav },
+            DetailNavScope { app: 31, ..scope.nav },
+            DetailNavScope { visit: 41, ..scope.nav },
+            DetailNavScope { arrived: 51, ..scope.nav },
+            DetailNavScope { tab: DetailTab::YourStuff, ..scope.nav },
+        ] {
+            assert!(state.clone().consume_back(FriendOverflowScope { nav, ..scope }, 11,
+                view, focused, Some(&members)).is_none());
+        }
+        assert!(state.clone().consume_back(scope, 12, view, focused, Some(&members)).is_none());
+        assert!(state.clone().consume_back(scope, 11, view, Some(friend_overflow_member_id(scope, Wishlist, 101)),
+            Some(&members)).is_none());
+        assert!(state.clone().consume_back(scope, 11, view, focused, Some(&members[..5])).is_none());
+        assert!(matches!(state.consume_back(scope, 11, view, focused, Some(&members)),
+            Some(FriendOverflowBack::Collapsed(row)) if row == Previous.origin(scope.nav.app)));
+        assert!(matches!(state.consume_back(scope, 11, view, Some(Previous.origin(scope.nav.app)), None),
+            Some(FriendOverflowBack::Duplicate)));
+        assert!(state.consume_back(scope, 12, view, focused, None).is_none());
+        assert_eq!(state.toggle(Wishlist, friend_overflow_members(&social.wishlist).unwrap()), Some(101));
+        assert_eq!(state.open.as_ref().unwrap().group, Wishlist);
+        let mut changed = w52_friend_overflow_fixture();
+        changed.wishlist.swap(0, 1);
+        state.observe(Some(scope), 12, &changed,
+            Some(friend_overflow_member_id(scope, Wishlist, 201)));
+        assert!(state.open.is_none());
+        assert_eq!(state.restore, Some(Wishlist));
+        state.observe(None, 13, &social, None);
+        assert!(state.open.is_none() && state.scope.is_none() && state.restore.is_none());
+        let mut invalid = w52_friend_overflow_fixture();
+        invalid.wishlist[1].steam_id = invalid.wishlist[0].steam_id;
+        assert!(friend_overflow_members(&invalid.wishlist).is_none());
+        invalid.wishlist[1].steam_id = 0;
+        assert!(friend_overflow_members(&invalid.wishlist).is_none());
+    }
+
+    #[test]
+    fn w52_friend_overflow_cap_one_native_a_long_list_and_back_restore() {
+        use FriendOverflowGroup::{Previous, Wishlist};
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 320.0));
+        let scope = w52_friend_overflow_scope();
+        let social = w52_friend_overflow_fixture();
+        let nav = DetailNavView { scope: Some(scope.nav), tab_scope: Some(scope.tab_binding),
+            interactive: true, ..Default::default() };
+        let origin = Previous.origin(scope.nav.app);
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(origin);
+        let frame = |bp: &mut BigPicture, top: f32, press: bool| {
+            let mut height = 0.0;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                ..Default::default() }, |ui| {
+                bp.recording_fresh_a = press;
+                bp.focus.begin(ui, None, press);
+                height = re5_history_groups_observed(bp, ui,
+                    Rect::from_min_size(pos2(15.0, top), vec2(170.0, 1.0)), screen,
+                    scope.nav.app, &social, false, 1.0, nav);
+            });
+            out.textures_delta.clear();
+            height
+        };
+        let closed = frame(&mut bp, 20.0, false);
+        assert!(bp.focus.exists(origin));
+        assert!(!bp.focus.exists(friend_overflow_member_id(scope, Previous, 101)));
+        let opened = frame(&mut bp, 20.0, true);
+        assert!(opened > closed + 20.0 * 64.0);
+        assert_eq!(bp.focus.current, Some(friend_overflow_member_id(scope, Previous, 101)));
+        let last = friend_overflow_member_id(scope, Previous, 124);
+        assert!(bp.focus.exists(last), "long offscreen members remain reachable by page focus");
+        assert!(!bp.focus.exists(friend_overflow_member_id(scope, Wishlist, 201)));
+        bp.focus.current = Some(last);
+        let scrolled_top = screen.bottom() - opened - 10.0;
+        frame(&mut bp, scrolled_top, false);
+        assert!(screen.contains_rect(bp.focus.focused().unwrap().0), "last long-name member can be fully revealed");
+        let mut backed = false;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+            let key = friend_overflow_slot(ui.ctx());
+            let mut state = ui.ctx().data(|data| data.get_temp::<FriendOverflowState>(key)).unwrap();
+            let members = friend_overflow_members(&social.previous).unwrap();
+            backed = matches!(state.consume_back(scope, ui.ctx().cumulative_frame_nr(), ui.ctx().content_rect(),
+                bp.focus.current, Some(&members)), Some(FriendOverflowBack::Collapsed(id)) if id == origin);
+            ui.ctx().data_mut(|d| d.insert_temp(key, state));
+            bp.focus.begin(ui, None, false);
+            re5_history_groups_observed(&mut bp, ui,
+                Rect::from_min_size(pos2(15.0, scrolled_top), vec2(170.0, 1.0)), screen,
+                scope.nav.app, &social, false, 1.0, nav);
+        });
+        out.textures_delta.clear();
+        assert!(backed);
+        assert_eq!(bp.focus.current, Some(origin));
+        assert!(bp.focus.moved, "offscreen collapsed origin asks existing host scroll to reveal it");
+        assert!(!bp.focus.exists(last));
+        frame(&mut bp, 20.0, false);
+        bp.focus.current = Some(Wishlist.origin(scope.nav.app));
+        bp.focus.by_pointer = false;
+        frame(&mut bp, 20.0, true);
+        assert!(bp.focus.exists(friend_overflow_member_id(scope, Wishlist, 201)));
+        assert!(!bp.focus.exists(friend_overflow_member_id(scope, Previous, 124)));
+    }
+
+    #[test]
+    fn w52_friend_overflow_old_contact_cannot_open_after_login_change() {
+        use egui::{Event, Modifiers, PointerButton};
+        use FriendOverflowGroup::Previous;
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 320.0));
+        let scope = w52_friend_overflow_scope();
+        let changed = FriendOverflowScope { nav: DetailNavScope { epoch: 21, ..scope.nav }, ..scope };
+        let social = w52_friend_overflow_fixture();
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(Previous.origin(scope.nav.app));
+        let mut frame = |scope: FriendOverflowScope, events: Vec<Event>| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                events, ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, false);
+                re5_history_groups_observed(&mut bp, ui,
+                    Rect::from_min_size(pos2(15.0, 20.0), vec2(170.0, 1.0)), screen, scope.nav.app,
+                    &social, false, 1.0, DetailNavView { scope: Some(scope.nav),
+                        tab_scope: Some(scope.tab_binding), interactive: true, ..Default::default() });
+            });
+            out.textures_delta.clear();
+            let key = friend_overflow_slot(&ctx);
+            let open = ctx.data(|data| data.get_temp::<FriendOverflowState>(key))
+                .and_then(|state| state.open).map(|open| open.group);
+            (open, bp.focus.focused().map(|(rect, _)| rect))
+        };
+        let (open, rect) = frame(scope, vec![]);
+        assert!(open.is_none());
+        let point = rect.unwrap().center();
+        let button = |pressed| Event::PointerButton { pos: point, button: PointerButton::Primary,
+            pressed, modifiers: Modifiers::NONE };
+        assert_eq!(frame(scope, vec![Event::PointerMoved(point), button(true)]).0, None);
+        assert_eq!(frame(changed, vec![button(false)]).0, None, "old release cannot open replacement login");
+        assert_eq!(frame(changed, vec![button(true)]).0, None);
+        assert_eq!(frame(changed, vec![button(false)]).0, Some(Previous));
+        assert_eq!(frame(changed, vec![]).0, Some(Previous));
+    }
+
     #[test]
     fn re5_history_groups_registers_focusable_strips_only_when_populated() {
         let ctx = egui::Context::default();
@@ -11492,7 +11982,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let area = Rect::from_min_size(pos2(54.0, 200.0), vec2(1812.0, 1.0));
         let app_id = 553420;
-        let friend = |name: &str, mins| Re5Friend { name: name.into(), avatar: None, recent_minutes: mins };
+        let friend = |steam_id, name: &str, mins| Re5Friend { steam_id, name: name.into(), avatar: None, recent_minutes: mins };
 
         // Empty social data registers 0 focus items and contributes 0 height.
         let mut bp = BigPicture::default();
@@ -11511,8 +12001,8 @@ mod tests {
         for (has_prev, has_wish) in [(true, false), (false, true)] {
             let mut bp = BigPicture::default();
             let social = Re5Social {
-                previous: if has_prev { vec![friend("PrevFriend", 0)] } else { Vec::new() },
-                wishlist: if has_wish { vec![friend("WishFriend", 0)] } else { Vec::new() },
+                previous: if has_prev { vec![friend(102, "PrevFriend", 0)] } else { Vec::new() },
+                wishlist: if has_wish { vec![friend(103, "WishFriend", 0)] } else { Vec::new() },
                 ..Default::default()
             };
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -11528,9 +12018,9 @@ mod tests {
         // Populated recent + previous + wishlist register all 3 (even when below the fold)
         // and paint a crisp SteamOS white focus border when focused.
         let social = Re5Social {
-            recent: vec![friend("RecentFriend", 115)],
-            previous: vec![friend("PrevFriendA", 0), friend("PrevFriendB", 0)],
-            wishlist: vec![friend("WishFriendA", 0)],
+            recent: vec![friend(101, "RecentFriend", 115)],
+            previous: vec![friend(102, "PrevFriendA", 0), friend(104, "PrevFriendB", 0)],
+            wishlist: vec![friend(103, "WishFriendA", 0)],
             ..Default::default()
         };
         let mut bp = BigPicture::default();
@@ -11580,11 +12070,11 @@ mod tests {
             open_news_index: Some(0), news_focus: None, event_time: None,
             image: None,
         }];
-        let friend = |name: &str, mins| Re5Friend { name: name.into(), avatar: None, recent_minutes: mins };
+        let friend = |steam_id, name: &str, mins| Re5Friend { steam_id, name: name.into(), avatar: None, recent_minutes: mins };
         let social = Re5Social {
-            recent: vec![friend("RecentFriend", 115)],
-            previous: vec![friend("PrevFriend", 0)],
-            wishlist: vec![friend("WishFriend", 0)],
+            recent: vec![friend(101, "RecentFriend", 115)],
+            previous: vec![friend(102, "PrevFriend", 0)],
+            wishlist: vec![friend(103, "WishFriend", 0)],
             ..Default::default()
         };
 

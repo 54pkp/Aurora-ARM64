@@ -9907,6 +9907,38 @@ impl BigPicture {
                             // The exact old drawer becomes interactive only in a later pass.
                             return;
                         }
+                        // Read-only Activity friend disclosure owns a real
+                        // Back only with the same uncovered live page and
+                        // prior painted member/strip witness. Keep higher
+                        // priority routes above it and retire this batch.
+                        if ((physical_note_back && !from_keys) || from_keys)
+                            && steam_launcher && self.active
+                            && !reader_cover_at_start && !private_beta_owned && !private_beta_fenced
+                            && !typing && !top_input.pointer && !top_input.unsettled
+                            && !settings_dropdown_frame.blocks_background && !view_layout_frame
+                            && !self.chat_input_blocked && handoff::focused(&ctx)
+                            && self.focus_arbitrator.active_layer() == focus_arbitrator::ForegroundLayer::LauncherBase
+                            && self.page_focus_frame_current(&page, input_page_epoch)
+                            && !ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released())
+                            && self.steam_detail_tab == steam_ui::detail::DetailTab::Activity
+                            && let Some(back) = steam_ui::detail::consume_friend_overflow_back(self, &ctx, app, from_keys)
+                        {
+                            press = false;
+                            dir = None;
+                            submit = false;
+                            (x, y, lt, rt, lb, rb, start) = (false, false, false, false, false, false, false);
+                            stick_scroll = 0.0;
+                            if let steam_ui::detail::FriendOverflowBack::Collapsed(row) = back {
+                                self.focus.current = Some(row);
+                                self.focus.by_pointer = false;
+                                nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
+                                ctx.request_repaint();
+                            }
+                            // The detail's scoped restore marker re-registers
+                            // the exact strip and reveals it through existing
+                            // Focus scroll, even when it is now outside clip.
+                            break;
+                        }
                         // Give a visibly expanded note first refusal only
                         // after the existing higher-priority Back handlers.
                         if physical_note_back && !from_keys && steam_launcher && self.active
