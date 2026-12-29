@@ -14946,6 +14946,153 @@ fn w40_short_install_uses_a_single_scroll_owner_without_dropping_actions() {
     }
 }
 
+// Presentation alone is not an install grant; the actual selected location
+// must also be Stable and install_selected performs the existing final checks.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn install_readout_ready(ready: bool, required: Option<u64>, available: Option<u64>) -> bool {
+    ready && required.zip(available).is_some_and(|(need, free)| free >= need)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn install_readout_unchanged(
+    shown: &super::manage::install::InstallLocationReadout,
+    now: &super::manage::install::InstallLocationReadout,
+) -> bool {
+    shown.estimated_bytes == now.estimated_bytes
+        && shown.required_bytes == now.required_bytes
+        && shown.available_bytes == now.available_bytes
+        && shown.ready == now.ready
+        && shown.issue == now.issue
+}
+
+struct InstallHeaderText {
+    runs: Vec<(egui::Pos2, std::sync::Arc<egui::Galley>, Color32)>,
+    height: f32,
+}
+
+fn install_wrapped_galley(
+    p: &egui::Painter, text: &str, font: egui::FontId, ink: Color32, width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, ink, width.max(1.0));
+    job.wrap.break_anywhere = true;
+    p.layout_job(job)
+}
+
+// Use the same measured galleys for layout and paint, not fixed title/fact
+// offsets that collide when translated or scaled. Keep two columns if usable.
+fn install_header_text(
+    p: &egui::Painter, title: &str, facts: &[(&str, String)], width: f32, s: f32,
+    title_font: egui::FontId, label_font: egui::FontId, value_font: egui::FontId,
+    ink: Color32, quiet: Color32,
+) -> InstallHeaderText {
+    let width = width.max(1.0);
+    let title = install_wrapped_galley(p, title, title_font, ink, width);
+    let mut y = title.size().y + 8.0 * s;
+    let mut runs = vec![(pos2(0.0, 0.0), title, ink)];
+    let gap = 14.0 * s;
+    let columns = if width >= 2.0 * 110.0 * s + gap { 2 } else { 1 };
+    let column_w = (width - gap * (columns - 1) as f32) / columns as f32;
+    for row in facts.chunks(columns) {
+        let mut row_h = 0.0_f32;
+        for (i, (label, value)) in row.iter().enumerate() {
+            let x = i as f32 * (column_w + gap);
+            let label = install_wrapped_galley(p, label, label_font.clone(), quiet, column_w);
+            let value = install_wrapped_galley(p, value, value_font.clone(), ink, column_w);
+            let value_y = y + label.size().y + 3.0 * s;
+            row_h = row_h.max(label.size().y + 3.0 * s + value.size().y);
+            runs.push((pos2(x, y), label, quiet));
+            runs.push((pos2(x, value_y), value, ink));
+        }
+        y += row_h + 6.0 * s;
+    }
+    InstallHeaderText { runs, height: y }
+}
+
+impl InstallHeaderText {
+    fn paint(&self, p: &egui::Painter, origin: egui::Pos2) {
+        for (pos, galley, ink) in &self.runs {
+            p.galley(origin + pos.to_vec2(), galley.clone(), *ink);
+        }
+    }
+}
+
+fn install_warning_text(
+    p: &egui::Painter, reason: &str, width: f32, scale: f32,
+) -> (std::sync::Arc<egui::Galley>, f32, f32) {
+    use super::steam_skin::{SpPalette, SpTypography};
+    let icon_w = p.layout_no_wrap(icons::WARNING.to_owned(), w::font(16.0 * scale),
+        SpPalette::HIGH_EMPHASIS).size().x;
+    let inset = 14.0 * scale + icon_w + 10.0 * scale;
+    let galley = install_wrapped_galley(p, reason, w::font(SpTypography::ACTIVITY_META * scale),
+        SpPalette::HIGH_EMPHASIS, width - inset - 12.0 * scale);
+    let height = (48.0 * scale).max(galley.size().y + 12.0 * scale);
+    (galley, inset, height)
+}
+
+#[test]
+fn w51_install_host_readout_requires_known_sufficient_current_capacity() {
+    let required = 128 * 1024 * 1024;
+    assert!(!install_readout_ready(true, Some(required), None));
+    assert!(!install_readout_ready(true, None, Some(required)));
+    assert!(!install_readout_ready(true, Some(required), Some(required - 1)));
+    assert!(!install_readout_ready(false, Some(required), Some(required + 1)));
+    assert!(install_readout_ready(true, Some(required), Some(required)));
+    assert!(install_readout_ready(true, Some(required), Some(required + 1)));
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn w51_install_host_recovery_requires_the_new_presented_capacity() {
+    use super::manage::install::InstallLocationReadout;
+    let state = |available_bytes, ready| InstallLocationReadout {
+        estimated_bytes: 64, required_bytes: Some(128), available_bytes, ready,
+        issue: (!ready).then(|| "Synthetic readback changed".to_string()),
+    };
+    let old = state(Some(127), false);
+    let recovered = state(Some(128), true);
+    assert!(!install_readout_unchanged(&old, &recovered));
+    assert!(install_readout_unchanged(&recovered, &state(Some(128), true)));
+    assert!(!install_readout_unchanged(&recovered, &state(Some(129), true)));
+    assert!(!install_readout_unchanged(&recovered, &state(None, false)));
+}
+
+#[test]
+fn w51_install_host_measures_long_header_and_warning_before_action_rows() {
+    let ctx = egui::Context::default();
+    let surface = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 540.0));
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(surface), ..Default::default() }, |ui| {
+        let title = "Synthetic long installation title with localized words ".repeat(8);
+        let label = "Estimated download and storage selection".repeat(3);
+        let facts = [(label.as_str(), "Unknown".to_string()), ("Available", "—".to_string())];
+        let warning = "Synthetic current storage readback is temporarily unavailable. ".repeat(7);
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            for width in [146.0, 460.0] {
+                let layout = install_header_text(ui.painter(), &title, &facts, width, scale,
+                    w::font_bold(28.0 * scale), w::font_bold(11.5 * scale),
+                    w::font_semibold(17.0 * scale), Color32::WHITE, Color32::GRAY);
+                let title_bottom = layout.runs[0].1.size().y;
+                let rects: Vec<_> = layout.runs.iter().map(|(pos, g, _)| Rect::from_min_size(*pos, g.size())).collect();
+                for (i, rect) in rects.iter().enumerate() {
+                    assert!(rect.right() <= width + 1.0 && rect.bottom() <= layout.height + 0.01);
+                    if i > 0 { assert!(rect.top() >= title_bottom); }
+                    for other in &rects[..i] {
+                        assert!(!rect.intersect(*other).is_positive());
+                    }
+                }
+                let (g, inset, height) = install_warning_text(ui.painter(), &warning, width, scale);
+                assert!(g.size().y + 12.0 * scale <= height + 0.01);
+                assert!(inset + g.size().x <= width + 1.0);
+                assert_eq!(g.text(), warning);
+                assert!(steam_install_uses_outer_scroll(
+                    (160.0 - layout.height - height).max(0.0), width, 8.0,
+                    scale, scale, true, true, None,
+                ));
+            }
+        }
+    });
+    out.textures_delta.clear();
+}
+
 fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
     let s = f.s;
     if is_soundtrack_app(&f.app.state, &f.app.local, id) {
@@ -15010,6 +15157,13 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
     let (_, chosen, shortcut, platform) = bp.install.clone().expect("just set");
     let name = f.app.state.app_name(id).unwrap_or_default().to_string();
     let steam_skin = is_steam_skin(ui.ctx());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let readout = super::manage::install::install_location_readout(
+        f.app.state.apps.as_ref().and_then(|apps| apps.get(&id)), platform,
+        &plan.picker, &chosen, f.app.local.incomplete_scans.contains(&chosen),
+    );
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let readout_ready = install_readout_ready(readout.ready, readout.required_bytes, readout.available_bytes);
 
     if steam_skin {
         // Official SteamOS `D01` centered modal card (`680-760 CSS` wide, `#0E141B` surface, `2px #23262E` border).
@@ -15033,13 +15187,15 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
         let left = card.left() + pad;
         let width = (card.width() - 2.0 * pad).max(1.0);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let (enough, issue, facts) = {
-            let check = plan.picker.checked(&chosen);
-            (check.is_ok(), check.err(), [
-                (t!("Estimated size"), if plan.size > 0 { ui::bytes(plan.size) } else { t!("Unknown").to_string() }),
-                (t!("FREE SPACE THERE"), check.map(|(_, space)| ui::bytes(space.available)).unwrap_or_else(|_| "—".into())),
-            ])
-        };
+        let (enough, issue, facts) = (
+            readout_ready, readout.issue.as_deref(), [
+                (t!("Estimated size"), if readout.estimated_bytes > 0 {
+                    ui::bytes(readout.estimated_bytes)
+                } else { t!("Unknown").to_string() }),
+                (t!("FREE SPACE THERE"), readout.available_bytes.map(|bytes|
+                    super::manage::install::capacity_bound(bytes, false)).unwrap_or_else(|| "—".into())),
+            ],
+        );
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let free = plan.libraries.iter().find(|(l, _)| *l == chosen).map(|(_, f)| *f).unwrap_or(0);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -15053,9 +15209,30 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
         let (warned, fallback_rows) = (issue.is_some(), None);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let (warned, fallback_rows) = (!enough, Some(plan.libraries.len()));
-        let compact = steam_install_uses_outer_scroll(
-            card_clip.height(), width, pad, vs, s, warned, plan.choose_platform, fallback_rows,
+        let title = t!("Install {game}", game = name);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let warning = issue;
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let warning = (!enough).then(|| t!("There isn't enough free space on this drive."));
+        let measured_left = left.max(card_clip.left());
+        let measured_width = width.min((card_clip.right() - measured_left - pad).max(1.0));
+        let measured_art_w = (210.0 * vs).min(measured_width * 0.34);
+        let measured_art_h = (measured_art_w * (215.0 / 460.0)).max(64.0 * vs);
+        let make_header = |p: &egui::Painter, tw: f32| install_header_text(
+            p, &title, &facts, tw, vs, w::font_bold(SpTypography::PAGE_TITLE * vs),
+            w::font_bold(11.5 * vs), w::font_semibold(17.0 * vs),
+            SpPalette::HIGH_EMPHASIS, SpPalette::GREYNEUTRAL_11,
         );
+        let measured_header = make_header(ui.painter(), measured_width - measured_art_w - 18.0 * vs);
+        let header_extra = (measured_header.height - measured_art_h).max(0.0);
+        let warning_extra = warning.map(|reason| {
+            let (_, _, height) = install_warning_text(ui.painter(), reason, measured_width, vs);
+            (height - 48.0 * vs).max(0.0)
+        }).unwrap_or(0.0);
+        let compact = steam_install_uses_outer_scroll(
+            (card_clip.height() - header_extra - warning_extra).max(0.0),
+            measured_width, pad, vs, s, warned, plan.choose_platform, fallback_rows,
+        ) || measured_width + 0.5 < width;
         let salt = ("bp-install-short", f.app.state.steam_id, f.app.state.launch_epoch, bp.page_focus_epoch, id);
         let activate = |ui: &Ui, r: Rect, clip: Rect| {
             ui.is_enabled() && (!compact || super::recording_full_rect(r, clip))
@@ -15076,31 +15253,29 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
             }
             let tx = header.right() + 18.0 * vs;
             let tw = (left + width - tx).max(1.0);
-            paint::wrapped(&p, pos2(tx, y), &t!("Install {game}", game = name), w::font_bold(SpTypography::PAGE_TITLE * vs), SpPalette::HIGH_EMPHASIS, tw, 2);
-            let mut fx = tx;
-            let fact_y = (y + 52.0 * vs).min(header.bottom() - 36.0 * vs);
-            for (label, value) in facts {
-                p.text(pos2(fx, fact_y), Align2::LEFT_TOP, label, w::font_bold(11.5 * vs), SpPalette::GREYNEUTRAL_11);
-                let r = p.text(pos2(fx, fact_y + 16.0 * vs), Align2::LEFT_TOP, value, w::font_semibold(17.0 * vs), SpPalette::HIGH_EMPHASIS);
-                fx = r.right().max(fx + 130.0 * vs) + 28.0 * vs;
-            }
-            y = header.bottom() + 14.0 * vs;
+            let text = make_header(&p, tw);
+            text.paint(&p, pos2(tx, y));
+            y = header.bottom().max(y + text.height) + 14.0 * vs;
             p.line_segment(
                 [pos2(left, y), pos2(left + width, y)],
                 egui::Stroke::new((1.0 * vs).max(1.0), SpPalette::FIELD_SEPARATOR),
             );
             y += 12.0 * vs;
 
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if let Some(reason) = issue {
-                let warn_r = Rect::from_min_size(pos2(left, y), vec2(width, 48.0 * vs));
-                sp_warning_callout(&p, warn_r, reason, !chosen.as_os_str().is_empty(), vs);
-                y = warn_r.bottom() + 10.0 * vs;
-            }
-            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            if !enough {
-                let warn_r = Rect::from_min_size(pos2(left, y), vec2(width, 48.0 * vs));
-                sp_warning_callout(&p, warn_r, t!("There isn't enough free space on this drive."), true, vs);
+            if let Some(reason) = warning {
+                let (galley, inset, height) = install_warning_text(&p, reason, width, vs);
+                let warn_r = Rect::from_min_size(pos2(left, y), vec2(width, height));
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let destructive = !chosen.as_os_str().is_empty();
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let destructive = true;
+                // Reuse the existing chrome, but paint all measured lines
+                // instead of the primitive's fixed three-line truncation.
+                sp_warning_callout(&p, warn_r, "", destructive, vs);
+                p.with_clip_rect(warn_r.intersect(clip)).galley(
+                    pos2(left + inset, warn_r.center().y - galley.size().y * 0.5),
+                    galley, SpPalette::HIGH_EMPHASIS,
+                );
                 y = warn_r.bottom() + 10.0 * vs;
             }
 
@@ -15135,8 +15310,14 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
                     return;
                 }
                 bp.install_plan_cache = Some((id, platform, plan.clone()));
+                let current = super::manage::install::install_location_readout(
+                    f.app.state.apps.as_ref().and_then(|apps| apps.get(&id)), platform,
+                    &plan.picker, &chosen, f.app.local.incomplete_scans.contains(&chosen),
+                );
+                let same = install_readout_unchanged(&readout, &current);
+                if !same { ui.ctx().request_repaint(); }
                 match result {
-                    Location::Stable(go) if enough => (true, go),
+                    Location::Stable(go) if enough && same => (true, go),
                     _ => (false, Id::unique(("bp-install-muted", id))),
                 }
             };
@@ -15284,7 +15465,9 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
 
     let left = f.view.left() + f.pad;
     let mut y = top + 20.0 * s;
-    let header = Rect::from_min_size(pos2(left, y), vec2(560.0 * s, 262.0 * s));
+    let page_w = (f.view.width() - 2.0 * f.pad).max(1.0);
+    let art_w = (560.0 * s).min(page_w * 0.42);
+    let header = Rect::from_min_size(pos2(left, y), vec2(art_w, art_w * (262.0 / 560.0)));
     let header_r = 14.0 * s;
     paint::shadow(ui.painter(), header, 14.0 * s, s, 0.8, Color32::from_black_alpha(220));
     if !w::paint_cover(ui, header, &art::header(id), paint::radius(header_r)) {
@@ -15293,15 +15476,16 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
     let p = ui.painter().clone();
     let tx = header.right() + 48.0 * s;
     let tw = f.view.right() - f.pad - tx;
-    paint::wrapped(&p, pos2(tx, y), &t!("Install {game}", game = name), w::font_bold(40.0 * s), f.t.text, tw, 2);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let (enough, issue, facts) = {
-        let check = plan.picker.checked(&chosen);
-        (check.is_ok(), check.err(), [
-            (t!("Estimated size"), if plan.size > 0 { ui::bytes(plan.size) } else { t!("Unknown").to_string() }),
-            (t!("FREE SPACE THERE"), check.map(|(_, space)| ui::bytes(space.available)).unwrap_or_else(|_| "—".into())),
-        ])
-    };
+    let (enough, issue, facts) = (
+        readout_ready, readout.issue.as_deref(), [
+            (t!("Estimated size"), if readout.estimated_bytes > 0 {
+                ui::bytes(readout.estimated_bytes)
+            } else { t!("Unknown").to_string() }),
+            (t!("FREE SPACE THERE"), readout.available_bytes.map(|bytes|
+                super::manage::install::capacity_bound(bytes, false)).unwrap_or_else(|| "—".into())),
+        ],
+    );
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let free = plan.libraries.iter().find(|(l, _)| *l == chosen).map(|(_, f)| *f).unwrap_or(0);
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -15311,21 +15495,23 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
         (t!("SIZE ON DISK"), if plan.size > 0 { ui::bytes(plan.size) } else { t!("Unknown").to_string() }),
         (t!("FREE SPACE THERE"), if free > 0 { ui::bytes(free) } else { "—".to_string() }),
     ];
-    let mut fx = tx;
-    for (label, value) in facts {
-        p.text(pos2(fx, y + 120.0 * s), Align2::LEFT_TOP, label, w::font_bold(15.0 * s), f.t.text_faint);
-        let r = p.text(pos2(fx, y + 146.0 * s), Align2::LEFT_TOP, value, w::font_semibold(28.0 * s), f.t.text);
-        fx = r.right().max(fx + 200.0 * s) + 60.0 * s;
-    }
+    let text = install_header_text(&p, &t!("Install {game}", game = name), &facts, tw, s,
+        w::font_bold(40.0 * s), w::font_bold(15.0 * s), w::font_semibold(28.0 * s),
+        f.t.text, f.t.text_faint);
+    text.paint(&p, pos2(tx, y));
+    let mut text_bottom = y + text.height;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if let Some(reason) = issue {
-        paint::wrapped(&p, pos2(tx, y + 200.0 * s), reason, w::font_semibold(19.0 * s), if chosen.as_os_str().is_empty() { f.t.text_dim } else { f.t.danger }, tw, 2);
-    }
+    let warning = issue;
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    if !enough {
-        p.text(pos2(tx, y + 200.0 * s), Align2::LEFT_TOP, t!("There isn't enough free space on this drive."), w::font_semibold(19.0 * s), f.t.danger);
+    let warning = (!enough).then(|| t!("There isn't enough free space on this drive."));
+    if let Some(reason) = warning {
+        let ink = if chosen.as_os_str().is_empty() { f.t.text_dim } else { f.t.danger };
+        let galley = install_wrapped_galley(&p, reason, w::font_semibold(19.0 * s), ink, tw);
+        let h = galley.size().y;
+        p.galley(pos2(tx, text_bottom), galley, ink);
+        text_bottom += h;
     }
-    y = header.bottom() + 50.0 * s;
+    y = header.bottom().max(text_bottom) + 50.0 * s;
 
     if plan.choose_platform {
         let version = if platform == "linux" { t!("Linux (native)") } else { t!("Windows (runs with Proton)") };
@@ -15346,8 +15532,14 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
             return y - top;
         }
         bp.install_plan_cache = Some((id, platform, plan.clone()));
+        let current = super::manage::install::install_location_readout(
+            f.app.state.apps.as_ref().and_then(|apps| apps.get(&id)), platform,
+            &plan.picker, &chosen, f.app.local.incomplete_scans.contains(&chosen),
+        );
+        let same = install_readout_unchanged(&readout, &current);
+        if !same { ui.ctx().request_repaint(); }
         match result {
-            Location::Stable(go) if enough => (true, go),
+            Location::Stable(go) if enough && same => (true, go),
             _ => (false, Id::unique(("bp-install-muted", id))),
         }
     };
