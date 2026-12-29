@@ -721,7 +721,7 @@ jobs:
             community_state_survives_reconnect cloud_ownership cloud_platform_tests:: cloud::tests::cloud_scan \
             storage_loss_is_not_a_first_run incomplete_folders_are_not_empty_results gaps_retry_without_turning \
             a_missing_package_is_retried migrate_only_old_negative_cache odin_binding:: \
-            rescanned_sdl_instance_cannot_receive rumble_requires_the_original_input_device \
+            rescanned_sdl_instance_cannot_receive rumble_requires_the_original_input_device pads::odin_gyro::tests:: \
             arm_shortcut_prefixes_are_local malformed_ids_do_not_alias family_commands_are_stamped \
             exit_supersedes_only_its_game achievement_snapshots_survive_read_errors \
             install::owned_parts::tests:: finishing_keeps_files_that_move_between_depots rate_clock_shares_slots \

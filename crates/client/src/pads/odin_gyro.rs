@@ -10,6 +10,43 @@ pub enum OdinGyroStatus {
     Reporting,
 }
 
+/// A single changed rate report for the explicitly selected activity test.
+/// Axes are the Deck protocol's X/Y/Z, not calibrated handset orientation.
+/// host_event_ns is CLOCK_MONOTONIC at read readiness, never an IMU clock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OdinGyroSample {
+    pub generation: u64,
+    pub degrees_per_second: [f32; 3],
+    pub received_at: std::time::Instant,
+    pub host_event_ns: u64,
+}
+
+/// Current verified reader generation, without requesting collection.
+pub fn odin_gyro_generation() -> Option<u64> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    return managed::generation();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    None
+}
+
+/// Withdraw this reader's test demand without affecting a replacement.
+pub fn odin_gyro_end_test(generation: u64) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    managed::end_test(generation);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let _ = generation;
+}
+
+/// Call only while the user-selected motion test is visible. Takes a report
+/// at most once, never returns a cached value as a new event. Does not grant
+/// a calibration, binding, controller identity or game-output capability.
+pub fn odin_gyro_sample() -> Option<OdinGyroSample> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    return managed::sample();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    None
+}
+
 /// Request status from the existing UI reader only. No I/O on the caller,
 /// no reader startup and no data collection for a passive launcher alone.
 /// Refresh while the status is visible. Demand expires after 500 ms.
@@ -22,8 +59,9 @@ pub fn odin_gyro_status() -> Option<OdinGyroStatus> {
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 mod evidence {
-    use super::OdinGyroStatus;
+    use super::{OdinGyroSample, OdinGyroStatus};
     use crate::pads::GYRO_REPORT_MAX_AGE;
+    use std::time::Duration;
     use std::time::Instant;
 
     // InputPlumber v0.83.0 drivers/steam_deck/hid_report.rs and
@@ -34,6 +72,9 @@ mod evidence {
         drained: Option<Instant>,
         previous: Option<(u32, [i16; 3])>,
         changed: Option<Instant>,
+        event: Option<[i16; 3]>,
+        single: bool,
+        window_start: Option<Instant>,
     }
 
     impl Reports {
@@ -56,8 +97,9 @@ mod evidence {
             }
             // hidraw delivers indivisible reports. Inspect only the framing
             // and signed gyro triple, never parse controls or retain packets.
+            self.event = None;
             let mut bytes = [0; 65];
-            for _ in 0..128 {
+            for count in 0..128 {
                 match input.read(&mut bytes) {
                     Ok(64) if bytes[..4] == [1, 0, 9, 64] => {
                         if let Some(at) = since
@@ -67,6 +109,13 @@ mod evidence {
                         }
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        // Readiness timestamps cannot be assigned to each
+                        // member of a backlog. Require exactly one packet.
+                        self.single = count == 1;
+                        if !self.single {
+                            self.event = None;
+                        }
+                        self.window_start = since;
                         self.drained = Some(start);
                         return Some(self.status(start));
                     }
@@ -74,6 +123,10 @@ mod evidence {
                 }
             }
             None
+        }
+
+        pub(super) fn quiet(&mut self, wait_started: Instant) {
+            self.drained = Some(wait_started);
         }
 
         pub(super) fn accept(&mut self, bytes: &[u8], since: Instant) -> bool {
@@ -92,6 +145,7 @@ mod evidence {
                 // placeholder report as proof of ongoing motion input.
                 if axes != prior && axes != [0; 3] && prior != [0; 3] {
                     self.changed = Some(since);
+                    self.event = Some(axes);
                 }
             }
             true
@@ -106,6 +160,80 @@ mod evidence {
                 return (OdinGyroStatus::Reporting, at);
             }
             (OdinGyroStatus::Waiting, now)
+        }
+    }
+
+    // InputPlumber v0.83.0 drivers/steam_deck/mod.rs and
+    // input/target/steam_deck.rs encode x, -z, y as pitch, yaw, roll.
+    // Widen before negation so i16::MIN maps to +2000 without overflow.
+    fn degrees([pitch, yaw, roll]: [i16; 3]) -> [f32; 3] {
+        [f32::from(pitch), f32::from(roll), -f32::from(yaw)].map(|v| v * (2000.0 / 32768.0))
+    }
+
+    #[derive(Default)]
+    pub(super) struct HostEvents {
+        last: Option<(Instant, u64)>,
+        sample: Option<(OdinGyroSample, Instant)>,
+    }
+
+    impl HostEvents {
+        pub(super) fn observe(
+            &mut self,
+            reports: &mut Reports,
+            generation: u64,
+            ready: Instant,
+            ns: u64,
+            drained_at: Instant,
+        ) -> bool {
+            let Some(since) = reports.window_start else {
+                self.sample = None;
+                return false;
+            };
+            if generation == 0
+                || ns == 0
+                || self.last.is_some_and(|(at, stamp)| {
+                    // Poll timeouts can bound readiness, never bridge a lost stream.
+                    ready <= at
+                        || ns <= stamp
+                        || ready.saturating_duration_since(at) >= GYRO_REPORT_MAX_AGE
+                })
+                || ready
+                    .checked_duration_since(since)
+                    .is_none_or(|age| age > Duration::from_millis(20))
+                || drained_at
+                    .checked_duration_since(ready)
+                    .is_none_or(|age| age > Duration::from_millis(20))
+            {
+                self.sample = None;
+                return false;
+            }
+            self.last = Some((ready, ns));
+            // Discard any unconsumed observation on a backlog or neutral
+            // transition. Identical forwarded frames never renew it.
+            if !reports.single || reports.previous.is_none_or(|(_, axes)| axes == [0; 3]) {
+                self.sample = None;
+            } else if let Some(raw) = reports.event.take() {
+                self.sample = Some((
+                    OdinGyroSample {
+                        generation,
+                        degrees_per_second: degrees(raw),
+                        received_at: ready,
+                        host_event_ns: ns,
+                    },
+                    since,
+                ));
+            }
+            true
+        }
+
+        pub(super) fn take(&mut self, generation: u64, now: Instant) -> Option<OdinGyroSample> {
+            let (event, since) = self.sample.take()?;
+            (event.generation == generation
+                && event.received_at <= now
+                && now
+                    .checked_duration_since(since)
+                    .is_some_and(|age| age < GYRO_REPORT_MAX_AGE))
+            .then_some(event)
         }
     }
 
@@ -130,8 +258,8 @@ mod evidence {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) mod managed {
     use super::{
-        OdinGyroStatus,
-        evidence::{Reports, matched_sources},
+        OdinGyroSample, OdinGyroStatus,
+        evidence::{HostEvents, Reports, matched_sources},
     };
     use crate::pads::{
         GYRO_REPORT_MAX_AGE,
@@ -140,24 +268,34 @@ pub(super) mod managed {
     };
     use std::{
         fs::{self, File},
+        os::fd::AsRawFd,
         os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
         path::Path,
-        sync::{Mutex, mpsc},
+        sync::{
+            Arc, Mutex, Weak,
+            atomic::{AtomicU64, Ordering},
+            mpsc,
+        },
         time::{Duration, Instant},
     };
 
     const RECHECK: Duration = Duration::from_millis(900);
     const LEASE: Duration = Duration::from_millis(1800);
     static DEMAND: Mutex<Option<Instant>> = Mutex::new(None);
-    static OBSERVED: Mutex<Option<(OdinGyroStatus, Instant)>> = Mutex::new(None);
+    static OBSERVED: Mutex<Option<(OdinGyroStatus, Instant, Option<u64>)>> = Mutex::new(None);
 
     pub(super) fn status() -> Option<OdinGyroStatus> {
         *DEMAND.try_lock().ok()? = Some(Instant::now());
-        let (value, expires) = (*OBSERVED.try_lock().ok()?)?;
+        let (value, expires, _) = (*OBSERVED.try_lock().ok()?)?;
         (Instant::now() < expires).then_some(value)
     }
 
-    fn publish(value: Option<(OdinGyroStatus, Instant)>) {
+    pub(super) fn generation() -> Option<u64> {
+        let (value, expires, generation) = (*OBSERVED.lock().ok()?)?;
+        generation.filter(|_| value != OdinGyroStatus::Unavailable && Instant::now() < expires)
+    }
+
+    fn publish(value: Option<(OdinGyroStatus, Instant, Option<u64>)>) {
         if let Ok(mut observed) = OBSERVED.lock() {
             *observed = value;
         }
@@ -228,12 +366,132 @@ pub(super) mod managed {
         Some((raw, target))
     }
 
+    static TEST_REQUEST: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+    static STREAM: Mutex<Option<Weak<Mutex<Stream>>>> = Mutex::new(None);
+
+    pub(super) fn sample() -> Option<OdinGyroSample> {
+        let now = Instant::now();
+        *DEMAND.try_lock().ok()? = Some(now);
+        let expected = generation()?;
+        let prior = TEST_REQUEST.try_lock().ok()?.replace((expected, now));
+        if !prior.is_some_and(|(g, last)| {
+            g == expected && now.saturating_duration_since(last) < GYRO_REPORT_MAX_AGE
+        }) {
+            return None;
+        }
+        let shared = STREAM.try_lock().ok()?.as_ref()?.upgrade()?;
+        let mut stream = shared.try_lock().ok()?;
+        let generation = stream.generation;
+        if generation == expected && stream.active(now) {
+            stream.events.take(generation, now)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn end_test(generation: u64) {
+        if let Ok(mut request) = TEST_REQUEST.lock()
+            && request.is_some_and(|(id, _)| id == generation)
+        {
+            *request = None;
+        }
+        let shared = STREAM.lock().ok().and_then(|slot| slot.as_ref()?.upgrade());
+        if let Some(shared) = shared
+            && let Ok(mut stream) = shared.lock()
+            && stream.generation == generation
+        {
+            stream.stop();
+        }
+    }
+
+    struct Stream {
+        generation: u64,
+        deadline: Instant,
+        events: HostEvents,
+        status: (OdinGyroStatus, Instant),
+        stopped: bool,
+    }
+
+    impl Stream {
+        fn active(&self, now: Instant) -> bool {
+            !self.stopped
+                && self.deadline > now
+                && TEST_REQUEST.lock().is_ok_and(|request| {
+                    request.is_some_and(|(generation, at)| {
+                        generation == self.generation && at.elapsed() < GYRO_REPORT_MAX_AGE
+                    })
+                })
+        }
+
+        fn stop(&mut self) {
+            self.stopped = true;
+            self.events = HostEvents::default();
+        }
+    }
+
+    fn run_events(mut file: File, raw: &DeckHidraw, shared: &Mutex<Stream>) -> Option<()> {
+        let mut reports = Reports::default();
+        {
+            let state = shared.lock().ok()?;
+            if !state.active(Instant::now()) || !Reader::readable(raw) {
+                return None;
+            }
+            // Discard everything predating selection and establish EAGAIN.
+            reports.drain(&mut file, Instant::now())?;
+        }
+        loop {
+            let mut fd = libc::pollfd {
+                fd: file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // Only this worker waits. The existing host reader never blocks
+            // on HID arrival. No collection while the test is not selected.
+            let wait_started = Instant::now();
+            // SAFETY: a single initialized pollfd, borrowed only for the
+            // syscall. EINTR is not an empty-queue proof.
+            let n = unsafe { libc::poll(&mut fd, 1, 8) };
+            let ready = Instant::now();
+            let ns = crate::pads::platform::motion_monotonic_ns()?;
+            let mut state = shared.lock().ok()?;
+            if !state.active(Instant::now()) || !Reader::readable(raw) {
+                return None;
+            }
+            if n == 0 {
+                // A poll timeout proves no report was ready at the start
+                // of this wait, but is never itself a sensor observation.
+                reports.quiet(wait_started);
+                state.status = reports.status(ready);
+                continue;
+            }
+            if n != 1 || fd.revents != libc::POLLIN {
+                return None;
+            }
+            let status = reports.drain(&mut file, ready)?;
+            let after = Instant::now();
+            if !state.active(after) || !Reader::readable(raw) {
+                return None;
+            }
+            let generation = state.generation;
+            if !state
+                .events
+                .observe(&mut reports, generation, ready, ns, after)
+            {
+                // Never rebase or replay a stalled delivery. A new reader must qualify.
+                return None;
+            }
+            state.status = status;
+        }
+    }
+
     struct Reader {
+        generation: u64,
         raw: DeckHidraw,
         target: DeckTarget,
         file: File,
         proven: Instant,
         reports: Reports,
+        stream: Option<Arc<Mutex<Stream>>>,
     }
 
     impl Reader {
@@ -253,18 +511,28 @@ pub(super) mod managed {
             {
                 return None;
             }
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            let generation = NEXT
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .ok()?;
             Some(Self {
+                generation,
                 raw,
                 target,
                 file,
                 proven,
+                stream: None,
                 reports: Reports::default(),
             })
         }
 
         fn current(&self) -> bool {
+            self.proven.elapsed() < LEASE && Self::readable(&self.raw)
+        }
+
+        fn readable(raw: &DeckHidraw) -> bool {
             use std::os::unix::ffi::OsStrExt;
-            let Ok(path) = std::ffi::CString::new(self.raw.device.as_os_str().as_bytes()) else {
+            let Ok(path) = std::ffi::CString::new(raw.device.as_os_str().as_bytes()) else {
                 return false;
             };
             // SAFETY: path is NUL-terminated, borrowed only for this call.
@@ -279,23 +547,87 @@ pub(super) mod managed {
             {
                 return false;
             }
-            let Ok(meta) = fs::symlink_metadata(&self.raw.device) else {
+            let Ok(meta) = fs::symlink_metadata(&raw.device) else {
                 return false;
             };
             meta.file_type().is_char_device()
-                && (meta.dev(), meta.ino(), meta.rdev()) == self.raw.node_key
-                && self.proven.elapsed() < LEASE
+                && (meta.dev(), meta.ino(), meta.rdev()) == raw.node_key
+        }
+
+        fn stop_test(&mut self) {
+            if let Some(shared) = self.stream.take() {
+                if let Ok(mut stream) = shared.lock() {
+                    stream.stop();
+                }
+                // No reads from the shared file description can race this
+                // handoff. Passive status must drain again before reporting.
+                self.reports = Reports::default();
+            }
+        }
+
+        fn activity_test(&mut self, until: Instant) -> Option<(OdinGyroStatus, Instant)> {
+            let now = Instant::now();
+            if now >= until {
+                return None;
+            }
+            // The worker separately checks user demand on every wake.
+            let deadline = (self.proven + LEASE).min(now + GYRO_REPORT_MAX_AGE);
+            if let Some(shared) = &self.stream {
+                let mut current = shared.lock().ok()?;
+                if !current.active(Instant::now()) {
+                    return None;
+                }
+                current.deadline = deadline;
+                let (value, at) = current.status;
+                return Some((value, (at + GYRO_REPORT_MAX_AGE).min(deadline)));
+            }
+            let file = self.file.try_clone().ok()?;
+            let raw = self.raw.clone();
+            let shared = Arc::new(Mutex::new(Stream {
+                generation: self.generation,
+                deadline,
+                events: HostEvents::default(),
+                status: (OdinGyroStatus::Waiting, now),
+                stopped: false,
+            }));
+            let worker = shared.clone();
+            std::thread::Builder::new()
+                .name("odin-gyro-events".into())
+                .spawn(move || {
+                    run_events(file, &raw, &worker);
+                    if let Ok(mut state) = worker.lock() {
+                        state.stop();
+                    }
+                })
+                .ok()?;
+            *STREAM.lock().ok()? = Some(Arc::downgrade(&shared));
+            self.stream = Some(shared);
+            Some((OdinGyroStatus::Waiting, deadline))
         }
 
         fn sample(&mut self) -> Option<(OdinGyroStatus, Instant)> {
             if !self.current() {
                 return None;
             }
+            let request = *TEST_REQUEST.lock().ok()?;
+            if let Some((generation, at)) = request
+                && generation == self.generation
+                && at.elapsed() < GYRO_REPORT_MAX_AGE
+            {
+                return self.activity_test(at + GYRO_REPORT_MAX_AGE);
+            }
+            self.stop_test();
             let (value, at) = self.reports.drain(&mut self.file, Instant::now())?;
             // Bound the displayed receipt by both the sample age and the
             // original owner lease, including when the reader stalls.
             self.current()
                 .then_some((value, (at + GYRO_REPORT_MAX_AGE).min(self.proven + LEASE)))
+        }
+    }
+
+    impl Drop for Reader {
+        fn drop(&mut self) {
+            self.stop_test();
         }
     }
 
@@ -383,14 +715,21 @@ pub(super) mod managed {
             if observation.is_none() {
                 self.reader = None;
             }
-            publish(observation.or_else(|| {
-                self.identified.then(|| {
-                    (
-                        OdinGyroStatus::Unavailable,
-                        Instant::now() + GYRO_REPORT_MAX_AGE,
-                    )
-                })
-            }));
+            publish(
+                observation
+                    .map(|(value, expires)| {
+                        (value, expires, self.reader.as_ref().map(|r| r.generation))
+                    })
+                    .or_else(|| {
+                        self.identified.then(|| {
+                            (
+                                OdinGyroStatus::Unavailable,
+                                Instant::now() + GYRO_REPORT_MAX_AGE,
+                                None,
+                            )
+                        })
+                    }),
+            );
         }
 
         pub(crate) fn reset(&mut self) {
@@ -423,6 +762,99 @@ mod tests {
             b[30 + 2 * i..32 + 2 * i].copy_from_slice(&v.to_le_bytes());
         }
         b
+    }
+
+    #[test]
+    fn w52_odin_gyro_host_event_inverts_deck_protocol_and_is_single_use() {
+        let at = Instant::now();
+        let mut events = super::evidence::HostEvents::default();
+        let mut reports = Reports::default();
+        let mut baseline = Feed::one(frame(10, [1; 3]));
+        reports.drain(&mut baseline, at).unwrap();
+        reports
+            .drain(&mut Feed::one(frame(11, [1; 3])), at)
+            .unwrap();
+        let ready = at + Duration::from_millis(2);
+        reports
+            .drain(&mut Feed::one(frame(12, [16384, i16::MIN, -8192])), ready)
+            .unwrap();
+        assert!(events.observe(&mut reports, 4, ready, 4321, ready));
+        let sample = events.take(4, ready).unwrap();
+        assert_eq!(sample.degrees_per_second, [1000., -500., 2000.]);
+        assert_eq!((sample.host_event_ns, sample.received_at), (4321, ready));
+        assert!(events.take(4, ready).is_none());
+        let next = ready + Duration::from_millis(2);
+        reports
+            .drain(&mut Feed::one(frame(13, [16384, i16::MIN, -8192])), next)
+            .unwrap();
+        assert!(events.observe(&mut reports, 4, next, 4322, next));
+        assert!(events.take(4, next).is_none(), "counter-only repeat");
+    }
+
+    struct Feed(std::collections::VecDeque<[u8; 64]>);
+    impl Feed {
+        fn one(bytes: [u8; 64]) -> Self {
+            Self([bytes].into())
+        }
+    }
+    impl std::io::Read for Feed {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let Some(bytes) = self.0.pop_front() else {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            };
+            out[..64].copy_from_slice(&bytes);
+            Ok(64)
+        }
+    }
+
+    #[test]
+    fn w52_odin_gyro_host_time_rejects_invalid_batches_and_wrong_lease() {
+        let at = Instant::now();
+        for case in 0..10 {
+            let mut events = super::evidence::HostEvents::default();
+            let mut reports = Reports::default();
+            reports.drain(&mut Feed::one(frame(8, [1; 3])), at).unwrap();
+            reports.drain(&mut Feed::one(frame(9, [1; 3])), at).unwrap();
+            let first = at + Duration::from_millis(1);
+            assert!(events.observe(&mut reports, 7, first, 1234, first));
+            let ready = match case {
+                0 => first,
+                1 => first + Duration::from_millis(21),
+                9 => {
+                    // Repeated empty polls cannot refresh the last real delivery.
+                    let resumed = first + GYRO_REPORT_MAX_AGE;
+                    reports.quiet(resumed - Duration::from_millis(1));
+                    resumed
+                }
+                _ => first + Duration::from_millis(2),
+            };
+            let drained = if case == 2 {
+                ready + Duration::from_millis(21)
+            } else {
+                ready
+            };
+            let ns = match case {
+                3 => 0,
+                4 => 1234,
+                5 => 1233,
+                _ => 1235,
+            };
+            let mut feed = Feed::one(frame(10, [2; 3]));
+            if case == 6 {
+                feed.0.push_back(frame(11, [3; 3]));
+            }
+            reports.drain(&mut feed, ready).unwrap();
+            assert_eq!(
+                events.observe(&mut reports, 7, ready, ns, drained),
+                (6..=8).contains(&case)
+            );
+            let read = if case == 8 {
+                ready + GYRO_REPORT_MAX_AGE
+            } else {
+                ready
+            };
+            assert!(events.take(if case == 7 { 8 } else { 7 }, read).is_none());
+        }
     }
 
     #[test]

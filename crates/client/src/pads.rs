@@ -41,7 +41,8 @@ static NATIVE_GYRO_ENDPOINTS:OnceLock<Mutex<NativeGyroSnapshot>>=OnceLock::new()
 
 mod gyro_overview;
 mod odin_gyro;
-pub use odin_gyro::{OdinGyroStatus, odin_gyro_status};
+pub use odin_gyro::{OdinGyroSample, OdinGyroStatus, odin_gyro_end_test, odin_gyro_generation,
+    odin_gyro_sample, odin_gyro_status};
 pub use gyro_overview::{gyro_overview, GyroOverview};
 
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
@@ -5654,6 +5655,11 @@ mod platform {
         ["gpio-keys-paddles", "qcom-hv-haptics"].map(|name|
             named_platform_event(Path::new("/sys/class/input"), Path::new("/dev/input"), name)
                 .map(|(p, _)| p.display().to_string()))
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn motion_monotonic_ns() -> Option<u64> {
+        OdinMotion::kernel_ns()
     }
 
     struct OdinMotionSample {
