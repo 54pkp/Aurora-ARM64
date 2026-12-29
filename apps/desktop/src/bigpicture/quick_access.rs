@@ -3843,6 +3843,9 @@ fn initial_focus_candidates(section: Section, help_active: bool, playing: Option
         Section::Performance => {
             ids.push(qa_id("perf-profile-scope"));
             ids.push(qa_id("overlay-enabled"));
+            // This is a preferred *candidate*, not a focus registration.
+            // Unavailable color rows are paint-only; Focus::end skips IDs
+            // that were not registered and reconciles to a surviving row.
             ids.push(qa_id("display-color-preset"));
         }
         Section::Notifications => {
@@ -7112,6 +7115,49 @@ fn is_gpu_perf_edit(item: Id) -> bool {
         .into_iter().any(|key| item == qa_id(key))
 }
 
+fn qam_display_color_items() -> [Id; 3] {
+    ["display-color-preset", "display-color-vibrancy", "display-color-temperature"].map(qa_id)
+}
+
+// Preserve all non-color QAM evidence, including the native-recall gate. When
+// the confirmed color authority is unavailable, explicitly retire old capture
+// keys as well as the row proofs, even on a same-revision A -> unavailable -> A.
+fn qam_color_edit_revision(ui: &Ui, revision: Option<u64>) {
+    let items = qam_display_color_items();
+    let captures = ui.ctx().data_mut(|data| {
+        let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        // A Back/quick-switch fence can retire input before the broker's
+        // unchanged color revision updates. It must also retire its captures.
+        let revision = revision.filter(|_| gate.current.as_ref().is_some_and(|frame| frame.input.eligible));
+        let mut captures = Vec::new();
+        if revision.is_none() {
+            for frame in [&mut gate.previous, &mut gate.current].into_iter().flatten() {
+                if let Some(old) = frame.color_revision.take() {
+                    captures.push(frame.owner.with((frame.profile, items[0])).with(Some(old)));
+                    for &item in &items[1..] {
+                        captures.push(frame.owner.with((frame.profile, item, old)));
+                    }
+                }
+                frame.rows.retain(|(item, _)| !items.contains(item));
+                frame.color_rails = [None; 2];
+            }
+            if gate.reveal.is_some_and(|(item, _)| items.contains(&item)) {
+                gate.reveal = None;
+            }
+        }
+        if let Some(frame) = &mut gate.current {
+            frame.color_revision = revision;
+        }
+        captures
+    });
+    // Use the existing selection-capture retirement, outside the context lock.
+    for owner in captures {
+        let _ = primitives::visible_selection_pointer(
+            ui, owner, Rect::NOTHING, Rect::NOTHING, false, false, false,
+        );
+    }
+}
+
 fn end_qam_perf_edits(ctx: &egui::Context) -> Option<(Id, Rect)> {
     let discard = ctx.will_discard();
     let (reveal, target, track_pad) = ctx.data_mut(|data| {
@@ -7623,8 +7669,43 @@ fn qa_choice(
     label: &str,
     value: &str,
 ) -> i32 {
-    rows.focus.mark_steppable(item);
+    qa_choice_available(rows, step, item, icon, label, value, true)
+}
+
+// Same idle surface as DrawerRows::tile, without creating a focus/input item.
+fn qa_disabled_tile(rows: &DrawerRows<'_>, rect: Rect) {
+    let radius = if rows.open_style { 12.0 * rows.s } else { 10.0 * rows.s };
+    let idle = if rows.open_style { Color32::from_white_alpha(9) } else { rows.theme.surface };
+    rows.ui.painter().rect_filled(rect, paint::radius(radius), idle);
+}
+
+fn qa_choice_available(
+    rows: &mut DrawerRows<'_>,
+    step: Step,
+    item: Id,
+    icon: &str,
+    label: &str,
+    value: &str,
+    available: bool,
+) -> i32 {
     let formatted = format!("{}  {value}  {}", icons::CARET_LEFT, icons::CARET_RIGHT);
+    if !available {
+        if is_steam_skin(rows.ui.ctx()) {
+            let palette = SteamSkinPalette::steam_deck_dark();
+            let rect = steam_qam_field_rect(rows, 48.0);
+            let mut painter = rows.ui.painter().with_clip_rect(rows.ui.painter().clip_rect().intersect(rows.clip));
+            painter.set_opacity(rows.ui.opacity() * 0.55);
+            steam_skin_panels::paint_qam_action_row(
+                &painter, rect, icon, label, &formatted, false, false, rows.s, &palette,
+            );
+        } else {
+            let rect = rows.next_rect(56.0);
+            qa_disabled_tile(rows, rect);
+            rows.button_text(rect, icon, label, &formatted, rows.theme.text_dim);
+        }
+        return 0;
+    }
+    rows.focus.mark_steppable(item);
     let (rect, hit) = if is_steam_skin(rows.ui.ctx()) {
         let palette = SteamSkinPalette::steam_deck_dark();
         let rect = steam_qam_field_rect(rows, 48.0);
@@ -7978,6 +8059,24 @@ fn qa_notch_slider(
     tick_labels: Option<&[&str]>,
     color_revision: Option<u64>,
 ) -> Option<usize> {
+    qa_notch_slider_available(rows, step, key, icon, label, value_text, notch_count,
+        selected_notch, tick_labels, color_revision, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn qa_notch_slider_available(
+    rows: &mut DrawerRows<'_>,
+    step: Step,
+    key: &str,
+    icon: &str,
+    label: &str,
+    value_text: &str,
+    notch_count: usize,
+    selected_notch: usize,
+    tick_labels: Option<&[&str]>,
+    color_revision: Option<u64>,
+    available: bool,
+) -> Option<usize> {
     let count = notch_count.max(2);
     let selected = selected_notch.min(count - 1);
     let s = rows.s;
@@ -7986,21 +8085,26 @@ fn qa_notch_slider(
     let height = if tick_labels.is_some() { 76.0 } else { 64.0 };
     let rect = if steam_skin { steam_qam_field_rect(rows, height) } else { rows.next_rect(80.0) };
     let item = qa_id(key);
-    rows.focus.mark_steppable(item);
+    if available { rows.focus.mark_steppable(item); }
     let (hit, bar) = if steam_skin {
         let clip = if rows.active { rows.clip } else { Rect::NOTHING };
-        let hit = rows.focus.item(rows.ui, item, rect, clip, rows.place);
+        let hit = available.then(|| rows.focus.item(rows.ui, item, rect, clip, rows.place));
         let palette = SteamSkinPalette::steam_deck_dark();
         let frac = selected as f32 / (count - 1) as f32;
+        let mut painter = rows.ui.painter().clone();
+        if !available {
+            painter = painter.with_clip_rect(painter.clip_rect().intersect(rows.clip));
+            painter.set_opacity(rows.ui.opacity() * 0.55);
+        }
         let bar = paint_steam_sp_slider_row_with_focus(
-            rows.ui.painter(),
+            &painter,
             rect,
             None,
             tick_labels,
             label,
             value_text,
             frac,
-            hit.focused,
+            hit.as_ref().is_some_and(|hit| hit.focused),
             s,
             &palette,
             if key == "perf-profile-overlay" {
@@ -8008,12 +8112,17 @@ fn qa_notch_slider(
             } else {
                 QamSliderRail::Standard
             },
-            (rows.active && rows.ui.is_enabled()).then_some(primitives::SpSliderFocus { id: item, animate: rect.intersects(rows.clip) }),
+            (available && rows.active && rows.ui.is_enabled()).then_some(primitives::SpSliderFocus { id: item, animate: rect.intersects(rows.clip) }),
         );
         (hit, bar)
     } else {
-        let hit = rows.tile(item, rect);
-        let p = rows.ui.painter();
+        let hit = if available { Some(rows.tile(item, rect)) } else {
+            qa_disabled_tile(rows, rect);
+            None
+        };
+        let mut painter = rows.ui.painter().clone();
+        if !available { painter.set_opacity(rows.ui.opacity() * 0.55); }
+        let p = &painter;
         let pad = 18.0 * s;
         p.text(rect.min + vec2(pad, 24.0 * s), Align2::LEFT_CENTER, icon, w::font(22.0 * s), rows.theme.accent);
         paint::line(
@@ -8040,6 +8149,9 @@ fn qa_notch_slider(
         paint::level_bar(p, rows.theme, bar, frac, true);
         (hit, bar)
     };
+    // The unavailable row has exactly the ordinary painted geometry and
+    // confirmed selection, but no Hit, step, capture, or focus registration.
+    let hit = hit?;
     let visible = if steam_skin {
         rect.intersect(rows.clip).intersect(rows.ui.painter().clip_rect())
     } else {
@@ -8322,6 +8434,136 @@ fn w52_qam_color_preset_requires_current_readback_and_stable_focus() {
     assert_eq!(run(true, Some(7), 2, 1), 0, "quick switch requires new owner paint");
     assert_eq!(run(true, Some(8), 2, 1), 0, "stale readback revision cannot step");
     assert_eq!(run(true, Some(8), 2, 1), 1);
+}
+
+#[test]
+fn w52_qam_color_unavailable_preserves_geometry_retires_focus_and_recovers() {
+    use egui::RawInput;
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    ctx.data_mut(|data| data.insert_temp(Id::unique("aurora_active_skin"),
+        super::steam_skin_switch::ActiveSkin::SteamGameMode));
+    let bounds = Rect::from_min_max(pos2(0.0, 0.0), pos2(450.0, 350.0));
+    let ids = qam_display_color_items();
+    let fallback = qa_id("overlay-enabled");
+    let theme = Theme::daylight();
+    let run = |available: bool, target: Id, delta: i32| {
+        let mut focus = Focus::default();
+        let mut result = (0, None, None, [false; 3], None, 0.0);
+        let mut output = ctx.run_ui(RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
+            focus.current = Some(target);
+            focus.begin(ui, None, false);
+            begin_qam_perf_edits(ui.ctx(), Id::new("w52-color-availability"), bounds,
+                QamPerfEditInput { eligible: true, focus: Some(target), ..Default::default() });
+            qam_color_edit_revision(ui, available.then_some(7));
+            let mut rows = DrawerRows {
+                ui, theme: &theme, focus: &mut focus, clip: bounds,
+                span: Rangef::new(45.0, 335.0), y: 20.0, s: 1.0,
+                active: true, place: Place::Page, open_style: true,
+            };
+            let step = Step { item: Some(target), delta };
+            let a = qa_choice_available(&mut rows, step, ids[0], icons::PALETTE,
+                "Profile", "Custom", available);
+            let b = qa_notch_slider_available(&mut rows, step, "display-color-vibrancy", icons::PALETTE,
+                "Color vibrancy", "1.00x", 5, 1, None, Some(7), available);
+            let c = qa_notch_slider_available(&mut rows, step, "display-color-temperature", icons::SPARKLE,
+                "Color temperature", "6500K", 5, 2, None, Some(7), available);
+            let bottom = rows.y;
+            let rect = rows.next_rect(48.0);
+            rows.focus.item(ui, fallback, rect, bounds, Place::Page);
+            let registered = ids.map(|id| rows.focus.exists(id));
+            // The existing fallback candidate may still name the preset, but
+            // only a row registered by this exact paint can receive focus.
+            rows.focus.end(&[ids[0], fallback], fallback);
+            result = (a, b, c, registered, rows.focus.current, bottom);
+            let _ = end_qam_perf_edits(ui.ctx());
+        });
+        output.textures_delta.clear();
+        result
+    };
+    let shown = run(true, ids[0], 0);
+    assert_eq!(shown.3, [true; 3]);
+    assert_eq!(shown.4, Some(ids[0]));
+    for item in ids {
+        let unavailable = run(false, item, 1);
+        assert_eq!((unavailable.0, unavailable.1, unavailable.2), (0, None, None));
+        assert_eq!(unavailable.3, [false; 3]);
+        assert_eq!(unavailable.4, Some(fallback), "no unavailable focus or selector fallback");
+        assert_eq!(unavailable.5, shown.5, "read-only controls keep shape and spacing");
+    }
+    let first = run(true, ids[0], 1);
+    assert_eq!(first.3, [true; 3]);
+    assert_eq!(first.0, 0, "return to the same revision still needs a fresh eligible paint");
+    assert_eq!(run(true, ids[0], 1).0, 1, "a real restored selection remains interactive");
+}
+
+#[test]
+fn w52_qam_color_return_retires_same_revision_late_pointer_and_back() {
+    use egui::{Event, Modifiers, PointerButton, RawInput};
+    let ctx = egui::Context::default();
+    let theme = Theme::daylight();
+    let bounds = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 180.0));
+    let bar = Rect::from_min_max(pos2(70.0, 75.0), pos2(310.0, 85.0));
+    let visible = Rect::from_min_max(pos2(45.0, 48.0), pos2(335.0, 112.0));
+    let point = pos2(250.0, 80.0);
+    let item = qa_id("display-color-vibrancy");
+    let other = qa_id("perf-profile-half-rate-shading");
+    let other_proof = Id::new("unrelated-native-proof");
+    let run = |available: bool, accepting: bool, events: Vec<Event>| {
+        let mut focus = Focus::default();
+        let mut selected = None;
+        let mut output = ctx.run_ui(RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ui| {
+            begin_qam_perf_edits(ui.ctx(), Id::new("w52-color-return-owner"), bounds,
+                QamPerfEditInput { eligible: accepting, focus: Some(item), touch: accepting, ..Default::default() });
+            ui.ctx().data_mut(|data| {
+                let frame = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key()).current.as_mut().unwrap();
+                frame.rows.push((other, visible));
+                frame.half_rate_proof = Some(other_proof);
+            });
+            qam_color_edit_revision(ui, available.then_some(17));
+            let rows = DrawerRows {
+                ui, theme: &theme, focus: &mut focus, clip: bounds,
+                span: Rangef::new(45.0, 335.0), y: 48.0, s: 1.0,
+                active: true, place: Place::Page, open_style: true,
+            };
+            // Match the production split: missing actual authority leaves no
+            // input row; Back can fence an otherwise available row.
+            if available {
+                selected = qam_color_rail_edit(&rows, Step { item: None, delta: 0 },
+                    item, visible, bar, true, 17, 5, 1);
+            }
+            ui.ctx().data(|data| {
+                let gate = data.get_temp::<QamPerfEditGate>(qam_perf_edit_key()).unwrap();
+                let frame = gate.current.as_ref().unwrap();
+                assert_eq!(frame.half_rate_proof, Some(other_proof));
+                assert!(frame.rows.contains(&(other, visible)));
+                if !available || !accepting {
+                    assert!(frame.color_revision.is_none());
+                    assert_eq!(frame.color_rails, [None; 2]);
+                    assert!(!frame.rows.iter().any(|(id, _)| *id == item));
+                    assert!(gate.previous.as_ref().is_none_or(|p| p.color_revision.is_none()));
+                }
+            });
+            let _ = end_qam_perf_edits(ui.ctx());
+        });
+        output.textures_delta.clear();
+        selected
+    };
+    let button = |pressed| Event::PointerButton {
+        pos: point, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+    };
+    assert_eq!(run(true, true, vec![Event::PointerMoved(point)]), None);
+    assert_eq!(run(true, true, vec![button(true)]), None);
+    assert_eq!(run(false, true, vec![]), None, "readback unavailable while editing");
+    assert_eq!(run(true, true, vec![]), None);
+    assert_eq!(run(true, true, vec![]), None);
+    assert_eq!(run(true, true, vec![button(false)]), None, "late release cannot revive same revision");
+    assert_eq!(run(true, true, vec![button(true)]), None);
+    assert_eq!(run(true, false, vec![]), None, "Back retires the uncommitted capture without greying the available row");
+    assert_eq!(run(true, true, vec![]), None);
+    assert_eq!(run(true, true, vec![button(false)]), None, "Back cannot apply a buffered release");
+    assert_eq!(run(true, true, vec![button(true)]), None);
+    assert_eq!(run(true, true, vec![button(false)]), Some(3), "fresh restored drag still works");
 }
 
 fn toggle_value(on: bool) -> &'static str {
@@ -13097,20 +13339,19 @@ fn performance_rows(
     let ctx = rows.ui.ctx();
     let (painted_color, hdr_notice) = bp.settings.qam_color_preference(ctx);
     let color_revision = painted_color.revision();
+    // Only a confirmed unavailable/HDR-protected receipt changes the row's
+    // presentation. Transient paint/input fences still gate writes but do not
+    // turn supported controls into permanently grey placeholders.
+    let color_available = hdr_notice.is_none();
     let accepts_color = !f.app.demo && !f.app.exiting && !ctx.will_discard()
-        && super::handoff::focused(ctx) && hdr_notice.is_none();
+        && super::handoff::focused(ctx) && color_available;
     if steam_skin {
-        ctx.data_mut(|data| {
-            let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
-            if let Some(frame) = &mut gate.current {
-                frame.color_revision = accepts_color.then_some(color_revision);
-            }
-        });
+        qam_color_edit_revision(rows.ui, accepts_color.then_some(color_revision));
     }
     let s_cfg = painted_color.settings;
-    let color_delta = qa_choice(
+    let color_delta = qa_choice_available(
         rows, step, qa_id("display-color-preset"), icons::PALETTE, t!("Profile"),
-        qam_color_preset_label(s_cfg.preset),
+        qam_color_preset_label(s_cfg.preset), color_available,
     );
     let next_preset = if color_delta == 0 { s_cfg.preset }
         else { stepped(&ColorPreset::ALL, s_cfg.preset, color_delta) };
@@ -13118,18 +13359,18 @@ fn performance_rows(
     let vib_notches = DISPLAY_VIBRANCY_STEPS.len();
     let vib_idx = s_cfg.vibrancy_index();
     let vib_text = format!("{:.2}×", s_cfg.for_controls().vibrancy);
-    let next_vib = qa_notch_slider(
+    let next_vib = qa_notch_slider_available(
         rows, step, "display-color-vibrancy", icons::PALETTE, t!("Color vibrancy"), &vib_text,
-        vib_notches, vib_idx, None, Some(color_revision),
+        vib_notches, vib_idx, None, Some(color_revision), color_available,
     );
     let temp_notches = DISPLAY_TEMP_STEPS_K.len();
     let temp_idx = DISPLAY_TEMP_STEPS_K.iter().enumerate()
         .min_by_key(|&(_, &t)| t.abs_diff(s_cfg.temperature_k))
         .map(|(i, _)| i).unwrap_or(7);
     let temp_text = format!("{}K", s_cfg.temperature_k);
-    let next_temp = qa_notch_slider(
+    let next_temp = qa_notch_slider_available(
         rows, step, "display-color-temperature", icons::SPARKLE, t!("Color temperature"), &temp_text,
-        temp_notches, temp_idx, None, Some(color_revision),
+        temp_notches, temp_idx, None, Some(color_revision), color_available,
     );
     // Ambiguous input cannot create a second writer; there is no optimistic
     // engine copy or deferred result that can be replayed after a handoff.
