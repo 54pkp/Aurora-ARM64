@@ -667,7 +667,10 @@ pub(super) fn guides(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app:
         Some(Ok(_)) => return,
     };
     let pages = page.total.div_ceil(per as u64).clamp(1, 1000) as u32;
-    let items: Vec<_> = page.items.iter().filter(|entry| !io.native() || guide_entry_matches(app, entry)).collect();
+    let mut seen = HashSet::new();
+    let items: Vec<_> = page.items.iter().filter(|entry| {
+        !io.native() || (guide_entry_matches(app, entry) && seen.insert((entry.id, entry.creator)))
+    }).collect();
     if items.is_empty() {
         w::empty(ui, t, icons::BOOKS, t!("No guides found"), t!("Try another category or search."));
     } else {
@@ -780,11 +783,12 @@ fn native_guide_pager(ui: &mut Ui, t: &Theme, io: &mut Io, page: u32, pages: u32
 }
 
 fn guide_tile(ui: &mut Ui, t: &Theme, io: &mut Io, g: &FileEntry, width: f32) -> Option<ReaderHit> {
-    let mut open = None;
+    let native = io.reader_visit;
     let r = egui::Frame::new().fill(t.surface).corner_radius(t.corner_small()).show(ui, |ui| {
         ui.set_width(width);
         ui.set_min_height(width * 0.56 + 128.0);
-        let (img, resp) = ui.allocate_exact_size(vec2(width, width * 0.56), Sense::click());
+        let sense = if native.is_some() { Sense::hover() } else { Sense::click() };
+        let (img, cover) = ui.allocate_exact_size(vec2(width, width * 0.56), sense);
         if ui.is_rect_visible(img) {
             let radius = CornerRadius { nw: t.corner_small().nw, ne: t.corner_small().ne, sw: 0, se: 0 };
             match &g.preview {
@@ -792,23 +796,34 @@ fn guide_tile(ui: &mut Ui, t: &Theme, io: &mut Io, g: &FileEntry, width: f32) ->
                 _ => w::placeholder(ui, t, img, &g.title, radius),
             }
         }
-        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        open = io.hit(ui, &resp);
-        egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+        let title = egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.set_width((width - 20.0).max(0.0));
             ui.spacing_mut().item_spacing.y = 3.0;
-            let title = ui.add(egui::Label::new(w::text_semibold(&g.title, 14.0, t.text)).truncate().sense(Sense::click()));
-            guide_title_hit(&mut open, resp.id, title.clicked());
+            let title = ui.add(egui::Label::new(w::text_semibold(&g.title, 14.0, t.text)).truncate().sense(sense));
             author(ui, t, io, g.creator, "", 18.0);
             stars(ui, t, g.votes_up, g.votes_down, 12.0);
             let desc: String = g.description.chars().take(140).collect();
             ui.add(egui::Label::new(w::text(desc, 12.0, t.text_faint)).wrap());
-        });
+            title
+        }).inner;
+        if let Some(visit) = native {
+            // Register one witnessed row for cover and title. Scope its ID
+            // to the exact card/visit, not the grid position after reflow.
+            let id = egui::Id::new(("native-guide-card", visit.app, visit.generation, visit.token, g.id, g.creator));
+            let response = ui.interact(img.union(title.rect), id, Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            io.hit(ui, &response)
+        } else {
+            let cover = cover.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let mut hit = io.hit(ui, &cover);
+            guide_title_hit(&mut hit, cover.id, title.clicked());
+            hit
+        }
     });
     if r.response.hovered() {
         ui.painter().rect_stroke(r.response.rect, t.corner_small(), Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
     }
-    open
+    r.inner
 }
 
 fn guide_title_hit(open: &mut Option<ReaderHit>, cover: egui::Id, clicked: bool) {
@@ -1723,6 +1738,69 @@ mod tests {
 
         guide_title_hit(&mut open, egui::Id::new("other"), true);
         assert_eq!(open.unwrap().anchor, Some(cover));
+    }
+
+    #[test]
+    fn w52_native_guide_title_uses_the_single_witness_and_return_id() {
+        for (width, zoom) in [(240.0, 1.0), (385.0, 1.5)] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            ctx.set_zoom_factor(zoom);
+            let theme = Theme::default();
+            let state = client::State::default();
+            let visit = super::super::ReaderVisit { app: 42, generation: 5, token: 7 };
+            let guide = FileEntry {
+                id: 91, app_id: 42, creator: 17, title: "Synthetic guide title".into(),
+                ..Default::default()
+            };
+            let card = egui::Id::new(("native-guide-card", visit.app, visit.generation,
+                visit.token, guide.id, guide.creator));
+            let draw = |events: Vec<egui::Event>, time: f64| {
+                let mut rows = Vec::new();
+                let mut hit = None;
+                let out = ctx.run_ui(egui::RawInput {
+                    events,
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1400.0, 1000.0))),
+                    ..Default::default()
+                }, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        rows.clear();
+                        let mut register = |_: &Ui, r: &egui::Response| {
+                            rows.push((r.id, r.rect));
+                            false
+                        };
+                        let mut io = Io::new_reader(&state, visit, &mut register, 0.0);
+                        hit = guide_tile(ui, &theme, &mut io, &guide, width);
+                    });
+                });
+                (out, rows, hit)
+            };
+            let _ = draw(Vec::new(), 0.0);
+            let (paint, rows, hit) = draw(Vec::new(), 0.1);
+            assert!(hit.is_none());
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].0, card);
+            let title = paint.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == guide.title.as_str() =>
+                    Some(text.pos + text.galley.size() * 0.5),
+                _ => None,
+            }).max_by(|a, b| a.y.total_cmp(&b.y)).expect("saw the title below the cover");
+            assert!(title.y > rows[0].1.top() + width * 0.56);
+            assert!(rows[0].1.contains(title));
+            let event = |pressed| egui::Event::PointerButton {
+                pos: title, button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let (_, down_rows, down) = draw(vec![egui::Event::PointerMoved(title), event(true)], 0.2);
+            assert_eq!(down_rows, rows);
+            assert!(down.is_none());
+            let (_, up_rows, up) = draw(vec![event(false)], 0.3);
+            assert_eq!(up_rows, rows);
+            let picked = up.expect("title release selects the witnessed card");
+            assert_eq!(picked.anchor, Some(card));
+            assert!(matches!(picked.source, super::super::ReaderSource::Pointer));
+        }
     }
 
     #[test]
