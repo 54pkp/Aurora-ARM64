@@ -7,6 +7,237 @@ mod slideshow;
 
 const PREVIEW_LIMIT: Duration = Duration::from_secs(30);
 const SAFETY_RECHECK: Duration = Duration::from_secs(5);
+const ART_POLL: Duration = Duration::from_secs(5);
+const ART_MAX_AGE: Duration = Duration::from_secs(15);
+
+/// Only this account's local source preference; no media, screenshot,
+/// startup-movie, power or account history is stored here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RecentArtOwner { owner: model::SteamId, login: u64, connection: Option<u64> }
+impl RecentArtOwner {
+    #[cfg(test)]
+    pub(crate) fn synthetic(owner:model::SteamId,login:u64)->Self { Self{owner,login,connection:Some(1)} }
+    pub(crate) fn current(state: &client::State) -> Option<Self> {
+        let owner=crate::offline_ui::session_owner(state)?;
+        (owner!=0 && state.launch_epoch!=0 && state.online()
+            && state.phase==client::state::Phase::LoggedIn).then_some(Self {
+                owner, login:state.launch_epoch, connection:state.connection_attempt,
+            })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct RecentPolicy { version: u8, owner: model::SteamId, enabled: bool }
+impl RecentPolicy {
+    // The previous native saver included artwork; preserve its default only
+    // for a currently authenticated owner, now restricted to personal recent
+    // games. A corrupt/wrong-owner record must not fall back to this default.
+    fn initial(owner:model::SteamId)->Self { Self {version:1,owner,enabled:true} }
+    fn valid(self,owner:model::SteamId)->bool { owner!=0 && self.owner==owner && self.version==1 }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RecentArtView {
+    pub(crate) enabled: Option<bool>,
+    pub(crate) busy: bool,
+    pub(crate) saving: bool,
+    pub(crate) failed: bool,
+    revision:u64,
+    confirmed:Option<bool>,
+}
+
+impl RecentArtView {
+    #[cfg(test)]
+    pub(crate) fn synthetic(enabled:bool)->Self {
+        Self {enabled:Some(enabled),confirmed:Some(enabled),revision:1,..Self::default()}
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RecentTicket { scope:RecentArtOwner, revision:u64, saving:bool, wanted:Option<bool> }
+#[derive(Clone, Copy)]
+enum RecentWork { Read, Save {before:RecentPolicy, after:RecentPolicy} }
+
+#[derive(Default)]
+struct RecentCache {
+    scope:Option<RecentArtOwner>, observed:Option<RecentPolicy>, sampled:Option<Instant>,
+    last_attempt:Option<Instant>, pending:Option<RecentTicket>, revision:u64, failed:bool,
+}
+impl RecentCache {
+    fn bump(&mut self) { self.revision=self.revision.saturating_add(1); }
+    fn bind(&mut self,scope:Option<RecentArtOwner>)->bool {
+        if self.scope==scope { return false; }
+        self.scope=scope; self.observed=None; self.sampled=None;
+        self.last_attempt=None; self.failed=false; self.bump(); true
+        // Old pending worker remains occupied until its receipt is drained.
+    }
+    fn view(&self,scope:Option<RecentArtOwner>,now:Instant)->RecentArtView {
+        if scope.is_none() || self.scope!=scope || self.revision==u64::MAX { return RecentArtView::default(); }
+        let fresh=self.sampled.is_some_and(|at|now.saturating_duration_since(at)<ART_MAX_AGE);
+        let saving=self.pending.is_some_and(|t|Some(t.scope)==scope && t.revision==self.revision && t.saving);
+        let enabled=self.observed.filter(|_|fresh || self.failed || saving).map(|p|p.enabled);
+        RecentArtView { enabled, busy:self.pending.is_some(), saving, failed:self.failed, revision:self.revision,
+            confirmed:if fresh && !saving { self.observed.map(|p|p.enabled) } else {None} }
+    }
+    fn begin_read(&mut self,now:Instant)->Option<(RecentTicket,RecentWork)> {
+        let scope=self.scope?;
+        if self.revision==u64::MAX || self.pending.is_some()
+            || self.last_attempt.is_some_and(|at|now.saturating_duration_since(at)<ART_POLL) {return None;}
+        let ticket=RecentTicket{scope,revision:self.revision,saving:false,wanted:None};
+        self.pending=Some(ticket);self.last_attempt=Some(now);Some((ticket,RecentWork::Read))
+    }
+    fn begin_edit(&mut self,scope:RecentArtOwner,shown:RecentArtView,now:Instant)->Option<(RecentTicket,RecentWork)> {
+        let before=self.observed?;
+        if !before.valid(scope.owner) || self.scope!=Some(scope) || self.revision>=u64::MAX-1
+            || self.pending.is_some() || self.view(Some(scope),now)!=shown || shown.enabled!=Some(before.enabled) {return None;}
+        let after=RecentPolicy{enabled:!before.enabled,..before};
+        // Revoke any active/pending old cover immediately. Do not publish the
+        // new checkbox value until the explicit write and actual readback agree.
+        self.bump();
+        let ticket=RecentTicket{scope,revision:self.revision,saving:true,wanted:Some(after.enabled)};
+        self.pending=Some(ticket);self.last_attempt=Some(now);self.failed=false;
+        Some((ticket,RecentWork::Save{before,after}))
+    }
+    fn finish(&mut self,ticket:RecentTicket,result:Option<RecentPolicy>,now:Instant)->bool {
+        if self.pending!=Some(ticket) {return false;}
+        self.pending=None;
+        if self.scope!=Some(ticket.scope) || self.revision!=ticket.revision {return true;}
+        let old=self.view(self.scope,now).confirmed;
+        match result.filter(|p|p.valid(ticket.scope.owner) && ticket.wanted.is_none_or(|wanted|p.enabled==wanted)) {
+            Some(actual)=>{
+                if old!=Some(actual.enabled) || self.failed {self.bump();}
+                self.observed=Some(actual);self.sampled=Some(now);self.failed=false;
+            }
+            None=>{
+                // Preserve the previous visible selection with a failure
+                // indication, but an unconfirmed policy cannot source artwork.
+                self.sampled=None;self.failed=true;self.bump();
+            }
+        }
+        self.last_attempt=Some(now);true
+    }
+}
+
+struct RecentWorker {
+    ticket:RecentTicket,
+    cancelled:std::sync::Arc<std::sync::atomic::AtomicBool>,
+    result:std::sync::mpsc::Receiver<Option<RecentPolicy>>,
+}
+thread_local! {
+    static RECENT_PREF:std::cell::RefCell<RecentCache> = std::cell::RefCell::new(RecentCache::default());
+    static RECENT_WORKER:std::cell::RefCell<Option<RecentWorker>> = const {std::cell::RefCell::new(None)};
+}
+
+pub(crate) fn recent_art_view(scope:Option<RecentArtOwner>)->RecentArtView {
+    RECENT_PREF.with(|cache|cache.borrow().view(scope,Instant::now()))
+}
+
+fn recent_art_path(owner:model::SteamId)->std::path::PathBuf {
+    client::store::config_dir_for_read().join(format!("game_saver_recent_art_v1_{owner}.json"))
+}
+fn read_recent_art_at(path:&std::path::Path,owner:model::SteamId)->std::io::Result<RecentPolicy> {
+    use std::io::{Error,ErrorKind,Read};
+    const LIMIT:u64=64*1024;
+    if owner==0 {return Err(ErrorKind::InvalidInput.into());}
+    let meta=match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind()==ErrorKind::NotFound=>return Ok(RecentPolicy::initial(owner)),
+        other=>other?,
+    };
+    if !meta.is_file() || meta.len()>LIMIT {return Err(ErrorKind::InvalidData.into());}
+    let mut options=std::fs::OpenOptions::new();options.read(true);
+    #[cfg(unix)]
+    { use std::os::unix::fs::OpenOptionsExt; options.custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK); }
+    let file=options.open(path)?;
+    if !file.metadata()?.is_file() {return Err(ErrorKind::InvalidData.into());}
+    let mut bytes=Vec::new();file.take(LIMIT+1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64>LIMIT {return Err(ErrorKind::InvalidData.into());}
+    let actual:RecentPolicy=serde_json::from_slice(&bytes).map_err(|e|Error::new(ErrorKind::InvalidData,e))?;
+    if !actual.valid(owner) {return Err(ErrorKind::InvalidData.into());}
+    Ok(actual)
+}
+
+fn commit_recent_art_with(before:RecentPolicy,after:RecentPolicy,
+    mut read:impl FnMut()->Option<RecentPolicy>, write:impl FnOnce()->Option<RecentPolicy>)->Option<RecentPolicy> {
+    if before==after || !before.valid(before.owner) || !after.valid(before.owner)
+        || read()!=Some(before) {return None;}
+    if write()!=Some(after) {return None;}
+    (read()==Some(after)).then_some(after)
+}
+
+fn run_recent_work(ticket:RecentTicket,work:RecentWork,cancelled:&std::sync::atomic::AtomicBool)->Option<RecentPolicy> {
+    use std::sync::atomic::Ordering::Acquire;
+    if cancelled.load(Acquire) {return None;}
+    let path=recent_art_path(ticket.scope.owner);
+    let read=|| if cancelled.load(Acquire) {None} else {read_recent_art_at(&path,ticket.scope.owner).ok()};
+    match work {
+        RecentWork::Read=>read(),
+        RecentWork::Save{before,after}=>commit_recent_art_with(before,after,read,||{
+            if cancelled.load(Acquire) {return None;}
+            // Existing private atomic field transaction: byte revision check,
+            // original unknown sibling preservation and exact post-readback.
+            // An already-issued atomic write is to the original owner only.
+            super::system::display_ergonomics::persist_preference_fields(
+                &path,&before,&after,RecentPolicy::initial(ticket.scope.owner)).ok()
+        }),
+    }
+}
+
+fn launch_recent_work(ctx:&Context,ticket:RecentTicket,work:RecentWork) {
+    debug_assert!(RECENT_WORKER.with(|slot|slot.borrow().is_none()));
+    let (send,result)=std::sync::mpsc::sync_channel(1);
+    let cancelled=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let token=cancelled.clone();let repaint=ctx.clone();
+    let spawned=std::thread::Builder::new().name("saver-recent-pref".into()).spawn(move||{
+        let receipt=run_recent_work(ticket,work,&token);
+        let _=send.send(receipt);repaint.request_repaint();
+    });
+    if spawned.is_ok() {
+        RECENT_WORKER.with(|slot|*slot.borrow_mut()=Some(RecentWorker{ticket,cancelled,result}));
+    } else {
+        RECENT_PREF.with(|cache|{cache.borrow_mut().finish(ticket,None,Instant::now());});
+        ctx.request_repaint();
+    }
+}
+
+fn drive_recent_art(ctx:&Context,scope:Option<RecentArtOwner>,allow_read:bool) {
+    let now=Instant::now();
+    let changed=RECENT_PREF.with(|cache|cache.borrow_mut().bind(scope));
+    if changed {
+        RECENT_WORKER.with(|slot|if let Some(worker)=slot.borrow().as_ref() {
+            worker.cancelled.store(true,std::sync::atomic::Ordering::Release);
+        });
+    }
+    let completed=RECENT_WORKER.with(|slot|{
+        let mut slot=slot.borrow_mut();
+        let worker=slot.as_ref()?;
+        let receipt=match worker.result.try_recv() {
+            Ok(receipt)=>receipt,
+            Err(std::sync::mpsc::TryRecvError::Disconnected)=>None,
+            Err(std::sync::mpsc::TryRecvError::Empty)=>return None,
+        };
+        let ticket=worker.ticket;*slot=None;Some((ticket,receipt))
+    });
+    if let Some((ticket,result))=completed {
+        RECENT_PREF.with(|cache|{cache.borrow_mut().finish(ticket,result,now);});
+    }
+    if allow_read {
+        let work=RECENT_PREF.with(|cache|cache.borrow_mut().begin_read(now));
+        if let Some((ticket,work))=work {launch_recent_work(ctx,ticket,work);}
+    }
+    if allow_read && scope.is_some() {
+        // Worker completion explicitly requests a repaint. A slow disk must
+        // not create a 100ms idle spinner loop or a second simultaneous job.
+        ctx.request_repaint_after(ART_POLL);
+    }
+}
+
+pub(crate) fn request_recent_art(ctx:&Context,scope:RecentArtOwner,shown:RecentArtView)->bool {
+    if !native_source_available() || ctx.viewport_id()!=ViewportId::ROOT || ctx.will_discard()
+        || ctx.current_pass_index()!=0 {return false;}
+    let work=RECENT_PREF.with(|cache|cache.borrow_mut().begin_edit(scope,shown,Instant::now()));
+    let Some((ticket,work))=work else{return false;};
+    launch_recent_work(ctx,ticket,work);ctx.request_repaint();true
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind { Automatic, Preview }
@@ -26,6 +257,8 @@ struct Scope {
     // A loss/reacquisition or A -> B -> A change cannot keep the old idle.
     power_generation: u64,
     minutes: u16,
+    recent_art: Option<bool>,
+    recent_revision:u64,
     kind: Kind,
 }
 
@@ -350,16 +583,24 @@ fn scope(app: &crate::app::SteamApp, ctx: &Context, kind: Kind) -> Option<Scope>
     // A game can start and end between launcher draws. The actor's actual
     // play revision prevents an old eligible_since from spanning that gap.
     // A full wake/reconnect cycle may finish before another ROOT draw.
+    let recent=recent_art_view(RecentArtOwner::current(&app.state));
     Some(Scope { owner, login: app.state.launch_epoch, playing_revision: app.state.playing_revision,
         wake_epoch, visit: bp.page_focus_epoch,
         apps: app.apps_rev, local: app.local_rev, library: bp.library_cache_rev, on_ac, power_generation,
-        minutes, kind })
+        minutes, recent_art:recent.confirmed, recent_revision:recent.revision, kind })
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn sources(app: &mut crate::app::SteamApp, ctx: &Context, scope: Scope, rect: egui::Rect)
     -> Result<Vec<slideshow::Candidate>, PreviewStatus>
 {
+    // Both explicit preview and automatic use this exact policy and source.
+    // Disabled is the existing NoArt path, not a fallback to arbitrary games.
+    match scope.recent_art {
+        Some(true)=>{},
+        Some(false)=>return Err(PreviewStatus::NoArt),
+        None=>return Err(PreviewStatus::SourceUnavailable),
+    }
     // Same extension's in-memory hidden set, current owner and real running
     // shortcut inventory. No fallback to a previous visitor or disk scan.
     let mut actions = Vec::new();
@@ -370,16 +611,24 @@ fn sources(app: &mut crate::app::SteamApp, ctx: &Context, scope: Scope, rect: eg
     }).flatten().ok_or(PreviewStatus::SourceUnavailable)?;
     if !actions.is_empty() { return Err(PreviewStatus::SourceUnavailable); }
     let owned = app.state.apps.as_ref().ok_or(PreviewStatus::SourceUnavailable)?;
+    if crate::offline_ui::session_owner(&app.state) != Some(scope.owner)
+        || app.state.launch_epoch != scope.login { return Err(PreviewStatus::Revoked); }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .ok().map(|time| time.as_secs());
+    let account = app.state.player_games.get(&scope.owner).and_then(|result| result.as_ref().ok())
+        .into_iter().flatten().map(|game| (game.app_id,game.last_played));
+    let personal_local = crate::offline_ui::personal_games(&app.state,&app.local)
+        .iter().map(|game| (game.app_id,game.last_played));
+    let ids = slideshow::recent_game_ids(scope.recent_art==Some(true),account,personal_local,now,|id| {
+        owned.get(&id).is_some_and(|game| game.app_id==id && game.kind.eq_ignore_ascii_case("game")
+            && game.store_assets)
+            && !hidden.contains(&id) && app.state.has_current_catalog_license(id)
+            && { let status = client::family::inspect(&app.state,id);
+                status.is_owned_by_viewer() || matches!(status.ownership,client::family::Ownership::NoFamily) }
+    });
     let pixels = rect.size() * ctx.pixels_per_point();
     let mut out = Vec::new();
-    for (&id, app) in owned.iter().filter(|(id, app)| app.app_id == **id
-        && app.kind.eq_ignore_ascii_case("game") && app.store_assets && !hidden.contains(*id))
-        .filter(|(id, _)| app.state.has_current_catalog_license(**id)
-            && { let status = client::family::inspect(&app.state, **id);
-                status.is_owned_by_viewer() || matches!(status.ownership, client::family::Ownership::NoFamily) })
-        .take(8)
-    {
-        let _ = app;
+    for id in ids {
         for uri in [model::art::hero(id), model::art::header(id)] {
             if let Some(c) = slideshow::candidate(id, &uri, pixels) { out.push(c); }
         }
@@ -392,6 +641,21 @@ fn sources(app: &mut crate::app::SteamApp, ctx: &Context, scope: Scope, rect: eg
 /// a black screen.
 pub(super) fn intercept(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
     if ui.ctx().viewport_id() == ViewportId::ROOT {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            use super::{Page,Tab};
+            let bp=&app.bigpicture;
+            let relevant=matches!(bp.page(),Page::Tab(Tab::Home|Tab::Library))
+                || super::settings::saver_customization_root(bp);
+            let current=(native_source_available() && !app.demo && !app.exiting
+                && bp.active && !bp.windowed && !bp.deck_preview
+                && bp.skin.active_skin().is_steam_game_mode() && !super::qa_state::ui_enabled(ui.ctx()))
+                .then(||RecentArtOwner::current(&app.state)).flatten();
+            // Keep a fresh verified same-owner checkbox across a short
+            // submenu/B return, but no new read when not a relevant live view.
+            let allow_read=relevant && !bp.in_game() && super::handoff::focused(ui.ctx());
+            drive_recent_art(ui.ctx(),current,allow_read);
+        }
         let origin = preview_visit(app, ui.ctx());
         PREVIEW_RECEIPT.with(|slot| {
             if slot.get().is_some_and(|r| Some(r.request.origin) != origin) { slot.set(None); }
@@ -597,6 +861,63 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn w52_saver_recent_pref_keeps_old_value_on_failure_and_rejects_cross_owner_receipts() {
+        let now=Instant::now();
+        let a=RecentArtOwner::synthetic(11,1);
+        let b=RecentArtOwner::synthetic(12,1);
+        let mut c=RecentCache::default();
+        assert!(c.bind(Some(a)));
+        let (read,_)=c.begin_read(now).unwrap();
+        assert!(c.begin_read(now).is_none()); // bounded worker
+        let initial=RecentPolicy::initial(11);
+        assert!(c.finish(read,Some(initial),now));
+        let shown=c.view(Some(a),now);
+        assert_eq!(shown.confirmed,Some(true));
+        let (save,_)=c.begin_edit(a,shown,now).unwrap();
+        let pending=c.view(Some(a),now);
+        assert_eq!(pending.enabled,Some(true));assert!(pending.saving);
+        assert_eq!(pending.confirmed,None); // old cover is retired immediately
+        assert!(c.begin_edit(a,shown,now).is_none());
+        // Same owner but wrong returned checkbox value is not a save receipt.
+        assert!(c.finish(save,Some(initial),now));
+        let failed=c.view(Some(a),now);
+        assert!(failed.failed);assert_eq!(failed.enabled,Some(true));assert_eq!(failed.confirmed,None);
+        let (retry,_)=c.begin_edit(a,failed,now).unwrap();
+        let disabled=RecentPolicy{enabled:false,..initial};
+        assert!(c.finish(retry,Some(disabled),now));
+        let off=c.view(Some(a),now);
+        assert_eq!(off.confirmed,Some(false));assert!(!off.failed);
+        assert!(c.begin_edit(a,shown,now).is_none()); // stale original row
+        let (reopen,_)=c.begin_edit(a,off,now).unwrap();
+        assert!(c.bind(Some(b)));
+        assert!(c.begin_read(now).is_none()); // old worker still occupied
+        assert!(c.bind(Some(a))); // even an A->B->A excursion retires old ticket
+        assert!(c.finish(reopen,Some(initial),now));
+        assert_eq!(c.view(Some(a),now).confirmed,None);
+        assert_eq!(c.view(Some(b),now).enabled,None);
+        let (read,_)=c.begin_read(now).unwrap();
+        assert!(c.finish(read,Some(disabled),now));
+        assert_eq!(c.view(Some(a),now+ART_MAX_AGE).confirmed,None);
+    }
+
+    #[test]
+    fn w52_saver_recent_atomic_transaction_requires_exact_injected_readback() {
+        let before=RecentPolicy::initial(11);
+        let after=RecentPolicy{enabled:false,..before};
+        let disk=std::cell::Cell::new(Some(before));
+        assert_eq!(commit_recent_art_with(before,after,||disk.get(),||None),None);
+        assert_eq!(disk.get(),Some(before)); // rejected write preserves old record
+        assert_eq!(commit_recent_art_with(before,after,||Some(RecentPolicy::initial(12)),
+            ||panic!("wrong-owner record must never write")),None);
+        assert_eq!(commit_recent_art_with(before,after,||disk.get(),||Some(after)),None); // no readback
+        assert_eq!(disk.get(),Some(before));
+        assert_eq!(commit_recent_art_with(before,after,||disk.get(),||{disk.set(Some(after));Some(after)}),Some(after));
+        assert_eq!(disk.get(),Some(after));
+        assert_eq!(commit_recent_art_with(before,after,||disk.get(),
+            ||panic!("stale before must not write")),None);
+    }
+
+    #[test]
     fn w49_saver_requires_current_stable_idle_and_enabled_policy() {
         assert!(!automatic_due(0, 999, Duration::from_secs(999)));
         assert!(!automatic_due(1, 60, Duration::from_secs(59)));
@@ -607,7 +928,7 @@ mod tests {
     fn w49_saver_scope_changes_revoke_previous_session_and_policy() {
         let a = Scope { owner: 42, login: 1, playing_revision: 10, wake_epoch: 1, visit: 1,
             apps: 1, local: 1, library: 1,
-            on_ac: true, power_generation: 1, minutes: 5, kind: Kind::Automatic };
+            on_ac: true, power_generation: 1, minutes: 5, recent_art:Some(true),recent_revision:1,kind: Kind::Automatic };
         assert_ne!(a, Scope { owner: 43, ..a });
         assert_ne!(a, Scope { login: 2, ..a });
         // GameStarted followed by GameStopped even if no in-game UI drew.
@@ -618,6 +939,9 @@ mod tests {
         assert_ne!(a, Scope { on_ac: false, ..a });
         assert_ne!(a, Scope { power_generation: 2, ..a });
         assert_ne!(a, Scope { minutes: 0, ..a });
+        assert_ne!(a, Scope { recent_art:Some(false), ..a });
+        assert_ne!(a, Scope { recent_art:None, ..a });
+        assert_ne!(a, Scope { recent_revision:2, ..a });
         assert_ne!(a, Scope { kind: Kind::Preview, ..a });
     }
 
@@ -633,7 +957,7 @@ mod tests {
         let a = automatic_power_policy(Some((Ac, 1)), off_on_battery).unwrap();
         let now = Instant::now();
         let scope = Scope { owner: 42, login: 1, playing_revision: 10, wake_epoch: 4, visit: 1,
-            apps: 1, local: 1, library: 1, on_ac: a.0, power_generation: a.1, minutes: a.2, kind: Kind::Automatic };
+            apps: 1, local: 1, library: 1, on_ac: a.0, power_generation: a.1, minutes: a.2, recent_art:Some(true),recent_revision:1,kind: Kind::Automatic };
         let mut saver = Saver::default();
         saver.start_scope(Some(scope), now);
         let due = now + Duration::from_secs(300);
@@ -658,7 +982,7 @@ mod tests {
     fn w52_saver_game_roundtrip_before_next_draw_restarts_real_eligible_window() {
         let now = Instant::now();
         let a = Scope { owner: 42, login: 1, playing_revision: 10, wake_epoch: 1, visit: 1,
-            apps: 1, local: 1, library: 1, on_ac: true, power_generation: 1, minutes: 5, kind: Kind::Automatic };
+            apps: 1, local: 1, library: 1, on_ac: true, power_generation: 1, minutes: 5, recent_art:Some(true),recent_revision:1,kind: Kind::Automatic };
         let mut saver = Saver::default();
         saver.start_scope(Some(a), now);
         let returned = now + Duration::from_secs(600);
@@ -699,7 +1023,7 @@ mod tests {
         let later = start + Duration::from_secs(80);
         let earlier = start + Duration::from_secs(70);
         let scope = Scope { owner: 42, login: 1, playing_revision: 10, wake_epoch: 4,
-            visit: 1, apps: 1, local: 1, library: 1, on_ac: true, power_generation: 1, minutes: 1, kind: Kind::Automatic };
+            visit: 1, apps: 1, local: 1, library: 1, on_ac: true, power_generation: 1, minutes: 1, recent_art:Some(true),recent_revision:1,kind: Kind::Automatic };
         let mut saver = Saver::default();
         saver.start_scope(Some(scope), start);
         saver.last_auto_sample = Some((later, 70));

@@ -567,7 +567,9 @@ fn saver_note(status: crate::bigpicture::screen_saver::PreviewStatus) -> &'stati
     }
 }
 
-fn append_saver_rows(out: &mut Vec<Row>, scope: Option<Scope>, native: bool) {
+fn append_saver_rows(out: &mut Vec<Row>, scope: Option<Scope>, native: bool,
+    recent_owner: Option<crate::bigpicture::screen_saver::RecentArtOwner>,
+    recent: crate::bigpicture::screen_saver::RecentArtView) {
     use crate::bigpicture::screen_saver as saver;
     out.push(info(loc("#Settings_Customization_Screensaver", "Screensaver"), ""));
     // A read-only projection of the real native source policy, not a
@@ -575,7 +577,28 @@ fn append_saver_rows(out: &mut Vec<Row>, scope: Option<Scope>, native: bool) {
     out.push(info(loc("#Settings_Customization_CurrentScreensaver", "Current Screensaver"),
         if native { loc("#Settings_Customization_ScreensaverGameSlideshow", "Game Slideshow") }
         else { t!("Unavailable").to_owned() }));
-    out.push(info(t!("Game artwork"), t!("Cached artwork from owned games only.")));
+    let recent_title=loc("#Settings_Customization_Screensaver_GameArtwork", "Include artwork from recently played games");
+    if let (true,Some(scope),Some(owner),Some(on))=(native,scope,recent_owner,recent.enabled) {
+        let note=if recent.saving {t!("Saving…")}
+            else if recent.failed {t!("Could not save settings.")}
+            else if recent.busy {t!("Loading…")}
+            else {""};
+        out.push(toggle_enabled(scope.key(Id::new("screen-saver"),"saver-recent-art"),
+            &recent_title,note,on,!recent.busy,
+            act(move|bp,f,ctx|{
+                if !scope.current(bp,f,ctx) || !saver_customization_root(bp)
+                    || saver::RecentArtOwner::current(&f.app.state)!=Some(owner)
+                    || !saver::request_recent_art(ctx,owner,recent) {
+                    if !ctx.will_discard() {f.actions.push(Action::Toast(t!("Could not save settings.").into()));}
+                }
+            })));
+    } else {
+        // No authenticated readback cannot pretend the checkbox is Off.
+        let reason=if !native || scope.is_none() || recent_owner.is_none() {t!("Unavailable")}
+            else if recent.failed {t!("Readback unavailable")}
+            else {t!("Loading…")};
+        out.push(info(recent_title,reason));
+    }
     out.push(info(loc("#Settings_Customization_Screensaver_Screenshots", "Include my recent screenshots"),
         loc("#Settings_Customization_Screensaver_Screenshots_None", "None")));
     let origin = scope.map(|s| saver::PreviewVisit::new(s.owner, s.epoch, s.visit, s.since));
@@ -626,7 +649,8 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>) -> Vec<Row> {
             t!("Default"),
             t!("This page needs a connection to Steam."),
         ));
-        append_saver_rows(&mut out, None, crate::bigpicture::screen_saver::native_source_available());
+        append_saver_rows(&mut out, None, crate::bigpicture::screen_saver::native_source_available(),
+            None, crate::bigpicture::screen_saver::RecentArtView::default());
         return out;
     };
     let catalog = Catalog::current(&f.app.state);
@@ -745,7 +769,9 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>) -> Vec<Row> {
         shop_act(scope),
     ));
 
-    append_saver_rows(&mut out, Some(scope), crate::bigpicture::screen_saver::native_source_available());
+    let recent_owner=crate::bigpicture::screen_saver::RecentArtOwner::current(&f.app.state);
+    append_saver_rows(&mut out, Some(scope), crate::bigpicture::screen_saver::native_source_available(),
+        recent_owner, crate::bigpicture::screen_saver::recent_art_view(recent_owner));
     out
 }
 
@@ -757,8 +783,14 @@ mod tests {
     fn w52_saver_source_projection_does_not_invent_writers_or_screenshot_access() {
         let scope = Scope { owner: 11, epoch: 2, visit: 3, since: 4 };
         let mut rows = Vec::new();
-        append_saver_rows(&mut rows, Some(scope), true);
-        assert!(!rows.iter().any(|r| matches!(r, Row::Toggle { .. } | Row::Choice { .. })));
+        use crate::bigpicture::screen_saver::{RecentArtOwner,RecentArtView};
+        let owner=RecentArtOwner::synthetic(scope.owner,scope.epoch);
+        let recent_key=scope.key(Id::new("screen-saver"),"saver-recent-art");
+        append_saver_rows(&mut rows, Some(scope), true, Some(owner), RecentArtView::synthetic(true));
+        // The only newly admitted writer is the real recent artwork checkbox.
+        assert_eq!(rows.iter().filter(|r|matches!(r,Row::Toggle{..})).count(),1);
+        assert!(!rows.iter().any(|r|matches!(r,Row::Choice{..})));
+        assert!(rows.iter().any(|r|matches!(r,Row::Toggle{key,on:true,enabled:true,..} if key==&recent_key)));
         assert!(rows.iter().any(|r| matches!(r, Row::Info { label, value } if
             label == &loc("#Settings_Customization_CurrentScreensaver", "Current Screensaver") &&
             value == &loc("#Settings_Customization_ScreensaverGameSlideshow", "Game Slideshow"))));
@@ -768,9 +800,57 @@ mod tests {
         let keys = rows.iter().filter_map(|r| match r { Row::Button { key, .. } => Some(key.clone()), _ => None }).collect::<Vec<_>>();
         assert_eq!(keys, vec![scope.key(Id::new("screen-saver"), "saver-preview"), scope.key(Id::new("screen-saver"), "power")]);
         rows.clear();
-        append_saver_rows(&mut rows, None, false);
+        append_saver_rows(&mut rows, None, false, None, RecentArtView::default());
+        assert!(!rows.iter().any(|r|matches!(r,Row::Toggle{..})));
         assert!(rows.iter().any(|r| matches!(r, Row::Info { value, .. } if value == saver_note(crate::bigpicture::screen_saver::PreviewStatus::NotAllowed))));
         assert_eq!(rows.iter().filter(|r| matches!(r, Row::Button { .. })).count(), 1);
+        rows.clear();
+        let mut pending=RecentArtView::synthetic(true);pending.busy=true;pending.saving=true;
+        append_saver_rows(&mut rows,Some(scope),true,Some(owner),pending);
+        assert!(rows.iter().any(|r|matches!(r,Row::Toggle{key,on:true,enabled:false,..} if key==&recent_key)));
+        rows.clear();
+        let mut failed=RecentArtView::synthetic(false);failed.failed=true;
+        append_saver_rows(&mut rows,Some(scope),true,Some(owner),failed);
+        assert!(rows.iter().any(|r|matches!(r,Row::Toggle{key,on:false,enabled:true,note,..}
+            if key==&recent_key && note==t!("Could not save settings."))));
+    }
+
+    #[test]
+    fn w52_saver_recent_checkbox_shared_geometry_and_return_focus_at_three_scales() {
+        use crate::bigpicture::screen_saver::{RecentArtOwner,RecentArtView};
+        use crate::bigpicture::steam_skin_settings::{settings_toggle_geometry,MIN_TOUCH_TARGET_PX};
+        let scope=Scope{owner:11,epoch:2,visit:3,since:4};
+        let owner=RecentArtOwner::synthetic(scope.owner,scope.epoch);
+        let mut rows=Vec::new();
+        append_saver_rows(&mut rows,Some(scope),true,Some(owner),RecentArtView::synthetic(true));
+        let (key,label,note)=rows.iter().find_map(|r|match r{
+            Row::Toggle{key,label,note,enabled:true,..}=>Some((key.clone(),label.clone(),note.clone())),
+            _=>None,
+        }).unwrap();
+        assert!(note.is_empty()); // official healthy checkbox has no extra line
+        let id=Id::unique(("bp-set-row",APPEARANCE,key.as_str()));
+        let preview=scope.key(Id::new("screen-saver"),"saver-preview");
+        let preview_id=Id::unique(("bp-set-row",APPEARANCE,preview.as_str()));
+        assert_eq!(super::super::resolve_row_focus(Some(id),&[preview_id,id],Some(0)),Some(id));
+        assert_ne!(scope.key(Id::new("screen-saver"),"saver-recent-art"),
+            Scope{visit:7,..scope}.key(Id::new("screen-saver"),"saver-recent-art"));
+        let context=egui::Context::default();
+        let mut out=context.run_ui(Default::default(),|ui|{
+            for scale in [1.0f32,1.25,1.5] {
+                let bounds=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(400.0,44.0));
+                let short=settings_toggle_geometry(bounds,scale,false);
+                let g=super::super::layout_wrapped(ui.painter(),&label,egui::FontId::proportional(22.0*scale),
+                    egui::Color32::WHITE,short.label.width().max(1.0),2);
+                let height=super::super::steam_field_height(g.size().y,0.0,false,scale);
+                let row=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(400.0,height));
+                let geom=settings_toggle_geometry(row,scale,false);
+                assert!(row.height()>=MIN_TOUCH_TARGET_PX);
+                assert!(row.contains_rect(geom.track) && row.contains_rect(geom.label));
+                assert!(geom.label.right()<geom.track.left());
+                assert!(row.contains(geom.track.center())); // actual shared pointer target
+            }
+        });
+        out.textures_delta.clear();
     }
 
     fn entry(id: u64, app: u32, url: &str) -> ProfileItemChoice {

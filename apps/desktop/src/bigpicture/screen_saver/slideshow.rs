@@ -16,6 +16,30 @@ pub(super) struct Candidate {
     pub uri: String,
 }
 
+/// The saver uses the same current-account personal history categories as
+/// the library. Only timestamps, not titles, are needed for this projection.
+/// Merge duplicates by latest valid personal time, then stable ID on a tie.
+/// Filter actual current authorization/availability before taking eight.
+pub(super) fn recent_game_ids(
+    enabled: bool,
+    account: impl IntoIterator<Item=(AppId, Option<u64>)>,
+    personal_local: impl IntoIterator<Item=(AppId, Option<u64>)>,
+    now: Option<u64>,
+    eligible: impl Fn(AppId) -> bool,
+) -> Vec<AppId> {
+    if !enabled || now.is_none() { return Vec::new(); }
+    let mut dates = std::collections::BTreeMap::<AppId,u64>::new();
+    for (id,date) in account.into_iter().chain(personal_local) {
+        if id==0 || id>=0x8000_0000 { continue; }
+        if let Some(date)=local::valid_personal_last_played(date,now) {
+            dates.entry(id).and_modify(|old| *old=(*old).max(date)).or_insert(date);
+        }
+    }
+    let mut ordered:Vec<_> = dates.into_iter().filter(|(id,_)| eligible(*id)).collect();
+    ordered.sort_unstable_by(|(id_a,time_a),(id_b,time_b)| time_b.cmp(time_a).then_with(|| id_a.cmp(id_b)));
+    ordered.into_iter().take(8).map(|(id,_)| id).collect()
+}
+
 // Only a URI produced by the existing library artwork model is admitted.
 // The outer prefix is the production ImageCache's explicit no-network mode.
 pub(super) fn candidate(app: AppId, source: &str, pixels: Vec2) -> Option<Candidate> {
@@ -196,6 +220,26 @@ fn cover_uv(view: Vec2, source: Vec2) -> Option<Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w52_saver_recent_history_filters_before_limit_and_has_no_arbitrary_fallback() {
+        let account = [(1,Some(99)),(2,Some(98)),(3,Some(97)),(4,Some(96)),
+            (5,Some(95)),(6,Some(94)),(7,Some(93)),(8,Some(92)),(9,Some(91)),
+            (10,Some(90)),(11,Some(89)),(12,Some(111)),(13,None),(14,Some(0)),
+            (0,Some(100)),(0x8000_0001,Some(100))];
+        let personal_local = [(7,Some(100)),(11,Some(90)),(4,Some(80)),(15,Some(90))];
+        // 1 hidden, 2 unauthorized (e.g. borrowed), 3 unavailable; the
+        // remaining list can fill past the original first 8 catalog rows.
+        let eligible = |id| !matches!(id,1|2|3);
+        let automatic = recent_game_ids(true,account,personal_local,Some(100),eligible);
+        let preview = recent_game_ids(true,account,personal_local,Some(100),eligible);
+        assert_eq!(automatic,vec![7,4,5,6,8,9,10,11]);
+        assert_eq!(preview,automatic);
+        assert!(recent_game_ids(false,account,personal_local,Some(100),|_|panic!("disabled may not traverse library authorization")).is_empty());
+        assert!(recent_game_ids(true,[],[],Some(100),|_|panic!("no history may not probe catalog")).is_empty());
+        assert!(recent_game_ids(true,account,personal_local,None,eligible).is_empty());
+        assert!(recent_game_ids(true,account,personal_local,Some(100),|_|false).is_empty());
+    }
+
     #[test]
     fn w52_late_repaint_does_not_charge_unstarted_probes() {
         let now = Instant::now();
