@@ -184,10 +184,14 @@ impl PublicShotState {
                 || *chain == 0 || self.chain != *chain || !self.offer_current(generation,*connection,*chain,now)
                 || !self.advertised_at.is_some_and(|at|now.saturating_duration_since(at)<PUBLIC_SHOT_CAPABILITY_TTL)
             { return false; }
-            let first = self.ready_at.is_none();
+            // The app can consume an earlier Ready before its same-poll
+            // foreground/offer becomes usable. Publish the newest authenticated
+            // heartbeat again, coalesced into this one boolean; never make
+            // readiness sticky only on the first receipt.
+            let wake = !self.ready_pending;
             self.ready_at = Some(now);
-            self.ready_pending |= first;
-            return first;
+            self.ready_pending = true;
+            return wake;
         }
         let ticket = match &m {
             FromGame::PublicShotStart { connection, chain, request, .. }
@@ -1471,7 +1475,7 @@ fn automatic_screenshot_sources_need_an_account_root() {
     assert_ne!(account_remote(root, 7), account_remote(root, 8));
 }
 
-fn reserve_screenshot_file(dir: &std::path::Path, ext: &str) -> Result<(std::path::PathBuf, std::fs::File), String> {
+fn screenshot_stamp()->String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
     let z = days + 719_468;
@@ -1483,7 +1487,11 @@ fn reserve_screenshot_file(dir: &std::path::Path, ext: &str) -> Result<(std::pat
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + (m <= 2) as i64;
-    let stamp = format!("{y:04}{m:02}{d:02}{:02}{:02}{:02}", rem / 3600, rem / 60 % 60, rem % 60);
+    format!("{y:04}{m:02}{d:02}{:02}{:02}{:02}", rem / 3600, rem / 60 % 60, rem % 60)
+}
+
+fn reserve_screenshot_file(dir: &std::path::Path, ext: &str) -> Result<(std::path::PathBuf, std::fs::File), String> {
+    let stamp=screenshot_stamp();
     for n in 1..=10_000u32 {
         let path = dir.join(format!("{stamp}_{n}.{ext}"));
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
@@ -1530,6 +1538,131 @@ fn save_screenshot_rgb_in(dir: &std::path::Path, width: u32, height: u32, rgb: V
     let thumb = image::imageops::thumbnail(&img, th, (height as u64 * th as u64 / width.max(1) as u64).max(1) as u32);
     let _ = thumb.save_with_format(dir.join("thumbnails").join(path.file_name().unwrap_or_default()), image::ImageFormat::Jpeg);
     Ok(path)
+}
+
+// Public HUD capture has its own memory preparation and final publication.
+// The old F12 paths above keep their existing behavior and format.
+pub struct PreparedPublicShotRgb {
+    jpeg:Vec<u8>,
+    thumbnail:Vec<u8>,
+}
+
+fn encode_public_shot_rgb_memory(width:u32,height:u32,rgb:Vec<u8>)->Result<PreparedPublicShotRgb,String>{
+    if width==0||height==0||width>3840||height>2160{return Err("invalid public screenshot dimensions".into());}
+    let size=(width as usize).checked_mul(height as usize).and_then(|n|n.checked_mul(3)).ok_or("public screenshot size overflow")?;
+    if size>PUBLIC_SHOT_RGB_CAP||rgb.len()!=size{return Err("invalid public screenshot buffer".into());}
+    let img=image::RgbImage::from_raw(width,height,rgb).ok_or("bad image size")?;
+    let th=200u32.min(width).max(1);
+    let thumb=image::imageops::thumbnail(&img,th,(height as u64*th as u64/width as u64).max(1) as u32);
+    let mut jpeg=std::io::Cursor::new(Vec::new());
+    let mut thumbnail=std::io::Cursor::new(Vec::new());
+    img.write_to(&mut jpeg,image::ImageFormat::Jpeg).map_err(|e|e.to_string())?;
+    thumb.write_to(&mut thumbnail,image::ImageFormat::Jpeg).map_err(|e|e.to_string())?;
+    let (jpeg,thumbnail)=(jpeg.into_inner(),thumbnail.into_inner());
+    if jpeg.is_empty()||thumbnail.is_empty()||jpeg.len()>MAX_OUTBOUND_BYTES||thumbnail.len()>PUBLIC_SHOT_RGB_CAP{
+        return Err("public screenshot encoding exceeds bounds".into());
+    }
+    Ok(PreparedPublicShotRgb{jpeg,thumbnail})
+}
+
+pub fn prepare_public_shot_rgb(width:u32,height:u32,rgb:Vec<u8>)->Result<PreparedPublicShotRgb,String>{
+    with_parent_screenshot_permission(parent_screenshot_allowed(),||encode_public_shot_rgb_memory(width,height,rgb))
+}
+
+fn public_shot_commit_allowed(allowed:&dyn Fn()->bool)->Result<(),String>{
+    if parent_screenshot_allowed()&&allowed(){Ok(())}else{Err("public screenshot ticket revoked".into())}
+}
+
+#[cfg(target_os="linux")]
+fn remove_own_public_link(source:&std::path::Path,dest:&std::path::Path){
+    use std::os::unix::fs::MetadataExt;
+    // Never remove an old or replacement file. Only undo our own freshly
+    // linked inode, and never follow a destination symlink.
+    if let (Ok(a),Ok(b))=(std::fs::symlink_metadata(source),std::fs::symlink_metadata(dest)){
+        if a.is_file()&&b.is_file()&&a.dev()==b.dev()&&a.ino()==b.ino(){
+            let _=std::fs::remove_file(dest);
+        }
+    }
+}
+
+/// Final local publication only. The caller supplies the freshly validated
+/// exact screenshot directory and holds the sealed same-ticket Route guard.
+/// No fallback directory, re-encoding, network or overwrite is possible.
+pub fn publish_prepared_public_shot_rgb(dir:&std::path::Path,prepared:PreparedPublicShotRgb,
+    allowed:&dyn Fn()->bool)->Result<std::path::PathBuf,String>{
+    public_shot_commit_allowed(allowed)?;
+    #[cfg(not(target_os="linux"))]
+    {let _=(dir,prepared);return Err("native public screenshot unavailable".into());}
+    #[cfg(target_os="linux")]
+    {
+        use std::io::Write;
+        if !dir.is_absolute()||dir.file_name().and_then(|n|n.to_str())!=Some("screenshots"){
+            return Err("invalid public screenshot directory".into());
+        }
+        let thumb_dir=dir.join("thumbnails");
+        public_shot_commit_allowed(allowed)?;
+        std::fs::create_dir_all(&thumb_dir).map_err(|e|e.to_string())?;
+        // The app revalidates all existing target path components immediately
+        // before this call. Recheck the two final directories before any write.
+        for path in [dir,thumb_dir.as_path()]{
+            let meta=std::fs::symlink_metadata(path).map_err(|e|e.to_string())?;
+            if !meta.file_type().is_dir()||std::fs::canonicalize(path).map_err(|e|e.to_string())?.as_path()!=path{
+                return Err("public screenshot directory changed".into());
+            }
+        }
+        public_shot_commit_allowed(allowed)?;
+        let mut main=tempfile::NamedTempFile::new_in(dir).map_err(|e|e.to_string())?;
+        public_shot_commit_allowed(allowed)?;
+        let mut thumb=tempfile::NamedTempFile::new_in(&thumb_dir).map_err(|e|e.to_string())?;
+        main.write_all(&prepared.jpeg).and_then(|_|main.flush()).map_err(|e|e.to_string())?;
+        public_shot_commit_allowed(allowed)?;
+        thumb.write_all(&prepared.thumbnail).and_then(|_|thumb.flush()).map_err(|e|e.to_string())?;
+        let stamp=screenshot_stamp();
+        // The temporary byte files remain ours until both unique hard links
+        // are published. hard_link never replaces an existing destination.
+        for n in 1..=10_000u32{
+            public_shot_commit_allowed(allowed)?;
+            let name=format!("{stamp}_{n}.jpg");
+            let path=dir.join(&name);
+            let thumb_path=thumb_dir.join(&name);
+            match std::fs::hard_link(thumb.path(),&thumb_path){
+                Ok(())=>{}
+                Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>continue,
+                Err(e)=>return Err(e.to_string()),
+            }
+            if let Err(e)=public_shot_commit_allowed(allowed){
+                remove_own_public_link(thumb.path(),&thumb_path);return Err(e);
+            }
+            match std::fs::hard_link(main.path(),&path){
+                Ok(())=>{
+                    if let Err(e)=public_shot_commit_allowed(allowed){
+                        remove_own_public_link(main.path(),&path);
+                        remove_own_public_link(thumb.path(),&thumb_path);
+                        return Err(e);
+                    }
+                    return Ok(path);
+                }
+                Err(e)=>{
+                    remove_own_public_link(thumb.path(),&thumb_path);
+                    if e.kind()!=std::io::ErrorKind::AlreadyExists{return Err(e.to_string());}
+                }
+            }
+        }
+        Err("could not allocate unique public screenshot filename".into())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w50_public_screenshot_preparation_is_bounded_memory_and_rejects_bad_dimensions(){
+    assert!(encode_public_shot_rgb_memory(0,1,vec![]).is_err());
+    assert!(encode_public_shot_rgb_memory(3841,1,vec![]).is_err());
+    assert!(encode_public_shot_rgb_memory(1,2161,vec![]).is_err());
+    assert!(encode_public_shot_rgb_memory(1,1,vec![0;2]).is_err());
+    let prepared=encode_public_shot_rgb_memory(2,2,vec![80;12]).unwrap();
+    assert!(prepared.jpeg.starts_with(&[0xff,0xd8]));
+    assert!(prepared.thumbnail.starts_with(&[0xff,0xd8]));
+    assert!(public_shot_commit_allowed(&||false).is_err());
 }
 
 /// Persist a validated PNG screenshot + 200px wide thumbnail into Aurora's screenshot directory.
@@ -2067,6 +2200,28 @@ mod tests {
         assert!(s.receive(19, 17, shot_ready(19,3), now));
         assert_eq!(s.take_packets(19), vec![shot_ready(19,3)]);
         s
+    }
+
+    #[test]
+    fn w50_public_ready_latest_heartbeat_recovers_after_consumer_drained_early() {
+        let now=std::time::Instant::now();
+        let mut s=setup_shot(now);
+        // setup drained the first capability (e.g. before ROOT's current sync).
+        let later=now+PUBLIC_SHOT_REFRESH;
+        s.observe_offer(true,19,19,3,true,later);
+        assert!(s.mark_advertised(19,19,3,later));
+        assert!(s.receive(19,17,shot_ready(19,3),later));
+        assert!(!s.receive(19,17,shot_ready(19,3),later)); // bounded coalescing
+        assert_eq!(s.take_packets(19),vec![shot_ready(19,3)]);
+        assert!(s.take_packets(19).is_empty());
+        let next=later+PUBLIC_SHOT_REFRESH;
+        s.observe_offer(true,19,19,4,true,next);
+        assert!(s.mark_advertised(19,19,4,next));
+        assert!(!s.receive(19,17,shot_ready(19,3),next));
+        assert!(s.receive(19,17,shot_ready(19,4),next));
+        assert_eq!(s.take_packets(19),vec![shot_ready(19,4)]);
+        s.expire(false,19,next);
+        assert!(s.take_packets(19).is_empty());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! One explicit screenshot request, bound to the last live ROOT authority.
 //! Neither a renderer payload nor a compositor observation grants consent.
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, MutexGuard};
+use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
 use std::time::{Duration, Instant};
 
 use crate::bigpicture::system::recording::RecordingScope;
@@ -204,31 +205,83 @@ impl Route {
     }
 }
 
+// The final publication holds the ordinary Route lock only while writing
+// already encoded bounded buffers. ROOT never waits on this worker. A small
+// non-authorizing marker lets ROOT retain a still-saving job, and deferred
+// revocations remain visible to the worker even while its Route is sealed.
+#[derive(Clone)]
+struct PublicationWitness {
+    ticket:Ticket,scope:RecordingScope,proof:PublicProof,expires:Instant,synced_at:Instant,
+}
+impl PublicationWitness {
+    fn recent(&self,now:Instant)->bool{
+        now<self.expires&&now.checked_duration_since(self.synced_at).is_some_and(|age|age<ROOT_TTL)
+    }
+    fn matches(&self,ticket:Ticket,proof:PublicProof,now:Instant)->bool{
+        self.ticket==ticket&&self.proof==proof&&self.recent(now)
+    }
+}
+static DEFERRED_REVOKE:AtomicBool=AtomicBool::new(false);
+static DEFERRED_FINISH:AtomicU64=AtomicU64::new(0);
+fn publication()->&'static Mutex<Option<PublicationWitness>>{
+    static PUBLICATION:OnceLock<Mutex<Option<PublicationWitness>>>=OnceLock::new();
+    PUBLICATION.get_or_init(Default::default)
+}
+fn deferred_denies(ticket:Ticket)->bool{
+    DEFERRED_REVOKE.load(Ordering::Acquire)||DEFERRED_FINISH.load(Ordering::Acquire)==ticket.serial
+}
+fn publication_snapshot(now:Instant)->Option<PublicationWitness>{
+    let p=publication().try_lock().ok()?.as_ref()?.clone();
+    (p.recent(now)&&!deferred_denies(p.ticket)).then_some(p)
+}
+struct PublicationMarker;
+impl Drop for PublicationMarker{
+    fn drop(&mut self){
+        if let Ok(mut marker)=publication().lock(){*marker=None;}
+    }
+}
+
 fn route() -> &'static Mutex<Route> {
     static ROUTE: OnceLock<Mutex<Route>> = OnceLock::new();
     ROUTE.get_or_init(Default::default)
 }
 
+fn try_route()->Option<MutexGuard<'static,Route>>{
+    let mut r=route().try_lock().ok()?;
+    if DEFERRED_REVOKE.swap(false,Ordering::AcqRel){r.revoke();}
+    let serial=DEFERRED_FINISH.swap(0,Ordering::AcqRel);
+    if serial!=0{
+        if let Some(t)=r.pending.filter(|t|t.serial==serial){r.finish(t);}
+        if let Some(t)=r.active.as_ref().map(|a|a.0).filter(|t|t.serial==serial){r.finish(t);}
+    }
+    Some(r)
+}
+
 pub(super) fn revoke() {
-    route().lock().unwrap_or_else(|e| e.into_inner()).revoke();
+    if let Some(mut r)=try_route(){r.revoke();}
+    else{DEFERRED_REVOKE.store(true,Ordering::Release);}
 }
 pub(super) fn publish(identity: Option<Identity>, now: Instant) {
-    route().lock().unwrap_or_else(|e| e.into_inner()).publish(identity, now);
+    if let Some(mut r)=try_route(){r.publish(identity,now);}
+    else if !publication_snapshot(now).is_some_and(|p|Some(p.ticket.identity)==identity){
+        // Unknown or changed ROOT while busy is revocation, never permission.
+        DEFERRED_REVOKE.store(true,Ordering::Release);
+    }
 }
 pub(super) fn request(now: Instant) -> bool {
-    route().lock().is_ok_and(|mut r| r.request(now))
+    try_route().is_some_and(|mut r|r.request(now))
 }
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn capture_pad_stamp() -> Option<PadStamp> {
     if !client::ingame::parent_screenshot_allowed() { return None; }
-    route().lock().ok()?.stamp(Instant::now())
+    try_route()?.stamp(Instant::now())
 }
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) fn admit_pad_stamp(stamp: PadStamp, now: Instant) -> bool {
-    route().lock().is_ok_and(|mut r| r.admit(stamp, now))
+    try_route().is_some_and(|mut r|r.admit(stamp,now))
 }
 pub(super) fn expire(now: Instant) -> bool {
-    let Ok(mut r) = route().lock() else { return false };
+    let Some(mut r)=try_route()else{return false;};
     if let Some(ticket) = r.pending && r.pending(now).is_none() {
         r.finish(ticket);
         return true;
@@ -241,43 +294,84 @@ pub(super) fn expire(now: Instant) -> bool {
     false
 }
 pub(super) fn pending(now: Instant) -> Option<Ticket> {
-    route().lock().ok()?.pending(now)
+    try_route()?.pending(now)
 }
 pub(super) fn active() -> Option<(Ticket, RecordingScope, ActivePath)> {
-    route().lock().ok()?.active.as_ref().map(|(t, s, _, path)| (*t, s.clone(), *path))
+    if let Some(r)=try_route(){
+        return r.active.as_ref().map(|(t,s,_,path)|(*t,s.clone(),*path));
+    }
+    // For ROOT's saving branch only: this never admits a frame or receipt.
+    let p=publication_snapshot(Instant::now())?;
+    Some((p.ticket,p.scope,ActivePath::Public{proof:p.proof,saving:true,synced_at:p.synced_at}))
 }
 pub(super) fn begin(ticket: Ticket, scope: RecordingScope, now: Instant) -> bool {
-    route().lock().is_ok_and(|mut r| r.begin(ticket, scope, now))
+    try_route().is_some_and(|mut r|r.begin(ticket,scope,now))
 }
 pub(super) fn begin_public(ticket: Ticket, scope: RecordingScope, proof: PublicProof, now: Instant) -> bool {
-    route().lock().is_ok_and(|mut r| r.begin_public(ticket, scope, proof, now))
+    try_route().is_some_and(|mut r|r.begin_public(ticket,scope,proof,now))
 }
 pub(super) fn refresh_public(ticket: Ticket, scope: &RecordingScope, proof: PublicProof, now: Instant) -> bool {
-    route().lock().is_ok_and(|mut r| r.refresh_public(ticket, scope, proof, now))
+    if let Some(mut r)=try_route(){return r.refresh_public(ticket,scope,proof,now);}
+    // A real matching ROOT poll may retain the saving job while the mutex is
+    // sealed, but cannot advance the stamp/TTL or grant a new permission.
+    publication_snapshot(now).is_some_and(|p|p.matches(ticket,proof,now)&&&p.scope==scope)
 }
 pub(super) fn accept_public(ticket: Ticket, scope: &RecordingScope, proof: PublicProof, now: Instant) -> bool {
-    route().lock().is_ok_and(|mut r| r.accept_public(ticket, scope, proof, now))
+    try_route().is_some_and(|mut r|r.accept_public(ticket,scope,proof,now))
 }
 pub(super) fn public_awaiting_allowed(ticket: Ticket, proof: PublicProof, now: Instant) -> bool {
-    route().lock().is_ok_and(|r| r.public_phase_allowed(ticket,proof,false,now))
+    try_route().is_some_and(|r|r.public_phase_allowed(ticket,proof,false,now))
 }
 pub(super) fn public_saving_allowed(ticket: Ticket, proof: PublicProof, now: Instant) -> bool {
     // Worker only sees the sealed, recently revalidated ROOT proof. It must
     // never read UI state or try to acquire a new render/capture permission.
-    route().try_lock().is_ok_and(|r| r.public_saving_allowed(ticket, proof, now))
+    try_route().is_some_and(|r|r.public_saving_allowed(ticket,proof,now))
 }
 pub(super) fn public_receipt_live(ticket: Ticket, proof: PublicProof, now: Instant) -> bool {
-    route().lock().is_ok_and(|r| r.public_saving_allowed(ticket,proof,now))
+    if let Some(r)=try_route(){return r.public_saving_allowed(ticket,proof,now);}
+    // Merely retain the pending receiver; consuming a result always needs the
+    // actual live Route lock after the worker's final publication.
+    publication_snapshot(now).is_some_and(|p|p.matches(ticket,proof,now))
 }
 pub(super) fn consume_public_receipt(ticket: Ticket, proof: PublicProof, now: Instant) -> bool {
-    route().lock().is_ok_and(|mut r| r.consume_public_receipt(ticket,proof,now))
+    try_route().is_some_and(|mut r|r.consume_public_receipt(ticket,proof,now))
 }
 pub(super) fn allowed(ticket: Ticket, scope: &RecordingScope, now: Instant) -> bool {
     // Native capture may ask this while doing IO. Never wait on UI or read it.
-    route().try_lock().is_ok_and(|r| r.allowed(ticket, scope, now))
+    try_route().is_some_and(|r|r.allowed(ticket,scope,now))
 }
 pub(super) fn finish(ticket: Ticket) {
-    if let Ok(mut r) = route().lock() { r.finish(ticket); }
+    if let Some(mut r)=try_route(){r.finish(ticket);}
+    else{DEFERRED_FINISH.fetch_max(ticket.serial,Ordering::AcqRel);}
+}
+
+fn public_commit_proven(r:&Route,ticket:Ticket,proof:PublicProof,now:Instant,parent:bool,deferred:bool)->bool{
+    parent&&!deferred&&r.public_saving_allowed(ticket,proof,now)
+}
+
+/// Only the final bounded publication runs while the exact Route is sealed.
+/// The worker has already completed all memory encoding. The predicate is
+/// rechecked at each write/publish boundary without trying to relock Route.
+pub(super) fn commit_public_save<T>(ticket:Ticket,proof:PublicProof,
+    commit:impl FnOnce(&dyn Fn()->bool)->Result<T,String>)->Result<T,String>{
+    let r=try_route().ok_or("public screenshot route busy")?;
+    let now=Instant::now();
+    if !public_commit_proven(&r,ticket,proof,now,client::ingame::parent_screenshot_allowed(),deferred_denies(ticket)){
+        return Err("public screenshot ticket revoked".into());
+    }
+    let Some((_,scope,expires,ActivePath::Public{saving:true,synced_at,..}))=r.active.as_ref()else{
+        return Err("public screenshot ticket unavailable".into());
+    };
+    {
+        let mut marker=publication().try_lock().map_err(|_|"public screenshot publication busy")?;
+        if marker.is_some(){return Err("public screenshot publication busy".into());}
+        *marker=Some(PublicationWitness{ticket,scope:scope.clone(),proof,expires:*expires,synced_at:*synced_at});
+    }
+    let _marker=PublicationMarker;
+    let allowed=||public_commit_proven(&r,ticket,proof,Instant::now(),
+        client::ingame::parent_screenshot_allowed(),deferred_denies(ticket));
+    if !allowed(){return Err("public screenshot ticket revoked".into());}
+    commit(&allowed)
 }
 
 #[cfg(test)]
@@ -395,6 +489,35 @@ mod tests {
         assert!(!route.public_saving_allowed(ticket, proof(), t));
         assert!(route.request(t));
         assert!(route.pending(t).unwrap().request_id() > ticket.request_id());
+    }
+
+    #[test]
+    fn final_public_saving_marker_is_non_authorizing_and_exact(){
+        let t=Instant::now();
+        let mut r=Route::default();
+        r.publish(Some(public_identity()),t);
+        assert!(r.request(t));
+        let ticket=r.pending(t).unwrap();
+        assert!(r.begin_public(ticket,scope(),proof(),t));
+        assert!(r.accept_public(ticket,&scope(),proof(),t));
+        let marker=PublicationWitness{ticket,scope:scope(),proof:proof(),expires:t+CAPTURE_TTL,synced_at:t};
+        assert!(marker.matches(ticket,proof(),t));
+        assert!(public_commit_proven(&r,ticket,proof(),t,true,false));
+        assert!(!public_commit_proven(&r,ticket,proof(),t,false,false));
+        assert!(!public_commit_proven(&r,ticket,proof(),t,true,true));
+        assert!(!public_commit_proven(&r,ticket,proof(),t+ROOT_TTL,true,false));
+        assert!(!marker.matches(ticket,PublicProof{chain:99,..proof()},t));
+        assert!(!marker.matches(ticket,proof(),t+ROOT_TTL));
+        let other=Ticket{serial:ticket.serial+1,..ticket};
+        assert!(!marker.matches(other,proof(),t));
+        r.revoke();
+        // Marker itself can never grant final publication after this active
+        // Route is revoked; only a matching actual saving Route can.
+        assert!(!r.public_saving_allowed(ticket,proof(),t));
+        assert!(!public_commit_proven(&r,ticket,proof(),t,true,false));
+        r.publish(Some(public_identity()),t);
+        assert!(r.request(t));
+        assert!(r.pending(t).unwrap().serial>ticket.serial);
     }
 
     #[test]

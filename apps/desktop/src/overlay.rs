@@ -4243,11 +4243,24 @@ fn start_public_shot_save(app: &mut SteamApp,ctx:&egui::Context,ticket:shot_rout
             if !allowed() || !public_shot_rgb_valid(w,h,&rgb) {
                 return Err(t!("Screenshot save worker stopped.").into());
             }
-            screenshot_receipts::validate_local_target(&steam_root,account_id,app_id,true,false)
+            // JPEG and thumbnail are entirely memory-only, outside Route.
+            // A revoked scope during CPU work cannot create a gallery file.
+            let prepared=client::ingame::prepare_public_shot_rgb(w,h,rgb)?;
+            if !allowed(){return Err(t!("Screenshot save worker stopped.").into());}
+            let expected=screenshot_receipts::validate_local_target(&steam_root,account_id,app_id,true,false)
                 .map_err(|e|e.detail())?;
-            if !allowed() { return Err(t!("Screenshot save worker stopped.").into()); }
-            screenshot_receipts::save_local_screenshot(&steam_root,account_id,app_id,true,false,w,h,rgb)
-                .map_err(|e|e.detail())
+            if !allowed(){return Err(t!("Screenshot save worker stopped.").into());}
+            shot_route::commit_public_save(ticket,proof,|scope_allowed|{
+                // Route is now linearized by a nonblocking same-ticket guard.
+                // No UI data reads, no encoding and no re-lock of Route.
+                let final_allowed=||!tx.is_closed()&&Instant::now()<deadline&&scope_allowed()
+                    &&client::ingame::parent_screenshot_allowed();
+                if !final_allowed(){return Err(t!("Screenshot save worker stopped.").into());}
+                let target=screenshot_receipts::validate_local_target(&steam_root,account_id,app_id,true,false)
+                    .map_err(|e|e.detail())?;
+                if target!=expected||!final_allowed(){return Err(t!("Screenshot save worker stopped.").into());}
+                client::ingame::publish_prepared_public_shot_rgb(&target,prepared,&final_allowed)
+            })
         })();
         // The active proof lives through delivery, not just until the worker
         // sends a result. ROOT consumes once after its next real sync.
