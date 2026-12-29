@@ -12,7 +12,7 @@ pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags, steam_launcher: boo
     let view = DownloadScope::observe(f);
     let mut queue_rows = None;
     let mut preference_rows = None;
-    let snapshot = with_downloads(f, |d, cx| {
+    let mut snapshot = with_downloads(f, |d, cx| {
         preference_rows = Some(queue_readout::preferences(d, cx.state));
         // One typed extension + State snapshot for the readout. It has no
         // access to the mutable Ctx, including the existing region probe.
@@ -22,6 +22,11 @@ pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags, steam_launcher: boo
         let (regions, status) = d.tv_regions(cx);
         DownloadSnapshot { settings: d.tv_settings(), regions, status, view }
     });
+    // Advance the reviewed settings origin even when the provider vanishes.
+    // A returned value identical to an earlier snapshot must not revive a
+    // picker opened before the intervening refresh/loss.
+    let view = view.record_preferences(snapshot.as_ref().map(|s| &s.settings));
+    if let Some(snapshot) = &mut snapshot { snapshot.view = view; }
     let scope = steam_launcher.then_some(view);
     let extension_available = snapshot.is_some();
     let last_known = view.last_known(snapshot.as_ref().map(|s| &s.settings));
@@ -74,6 +79,23 @@ struct DownloadScope {
     expanded: bool,
     queue_origin: Option<DownloadPolicyOrigin>,
     queue_epoch: u64,
+    preference_origin: Option<DownloadPreferenceOrigin>,
+    preference_epoch: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DownloadPreferenceOrigin {
+    limit: (bool, u32, bool),
+    window: (bool, u8, u8),
+}
+
+impl DownloadPreferenceOrigin {
+    fn from_settings(s: &DownloadSettings) -> Self {
+        Self {
+            limit: (s.limit_bandwidth, s.limit_kbps, s.show_bits),
+            window: (s.schedule, s.schedule_from, s.schedule_to),
+        }
+    }
 }
 
 // A queue policy is global to the current account; a pending UI gesture is
@@ -146,7 +168,7 @@ impl DownloadScope {
         Self {
             owner, online, login_epoch,
             epoch: previous.map_or(0, |old| old.epoch.wrapping_add(1)), expanded: false,
-            queue_origin: None, queue_epoch: 0,
+            queue_origin: None, queue_epoch: 0, preference_origin: None, preference_epoch: 0,
         }
     }
 
@@ -158,10 +180,26 @@ impl DownloadScope {
         self
     }
 
+    fn with_preference_origin(mut self, origin: Option<DownloadPreferenceOrigin>) -> Self {
+        if self.preference_origin != origin {
+            self.preference_origin = origin;
+            self.preference_epoch = self.preference_epoch.wrapping_add(1);
+        }
+        self
+    }
+
+    fn record_preferences(self, settings: Option<&DownloadSettings>) -> Self {
+        let next = self.with_preference_origin(settings.map(DownloadPreferenceOrigin::from_settings));
+        VIEW_SCOPE.with(|view| view.set(Some(next)));
+        next
+    }
+
     fn accepts_policy_origin(self, current: Self) -> bool {
-        (self.owner, self.online, self.login_epoch, self.epoch, self.queue_epoch, self.queue_origin)
+        (self.owner, self.online, self.login_epoch, self.epoch, self.queue_epoch, self.queue_origin,
+            self.preference_epoch, self.preference_origin)
             == (current.owner, current.online, current.login_epoch, current.epoch,
-                current.queue_epoch, current.queue_origin)
+                current.queue_epoch, current.queue_origin, current.preference_epoch,
+                current.preference_origin)
     }
 
     fn observe(f: &Frame<'_>) -> Self {
@@ -184,7 +222,8 @@ impl DownloadScope {
     }
 
     fn owns_policy_row(self, bp: &BigPicture, f: &Frame<'_>) -> bool {
-        self.owns_row(bp, f) && self.accepts_policy_origin(Self::observe(f))
+        self.owner != 0 && self.login_epoch != 0 && !f.app.demo
+            && self.owns_row(bp, f) && self.accepts_policy_origin(Self::observe(f))
     }
 
     fn owns_download_page(self, bp: &BigPicture, f: &Frame<'_>) -> bool {
@@ -224,7 +263,7 @@ impl DownloadScope {
     }
 
     fn policy_key(self, id: &str) -> String {
-        format!("{}:{}:{id}", self.epoch, self.queue_epoch)
+        format!("{}:{}:{}:{id}", self.epoch, self.queue_epoch, self.preference_epoch)
     }
 }
 
@@ -382,7 +421,7 @@ fn append_missing_download_rows(out: &mut Vec<Row>, known: Option<&DownloadSetti
     out.push(toggle_enabled("dl-limit-bw", t!("Limit bandwidth"), why,
         known.is_some_and(|s| s.limit_bandwidth), false, ignored()));
     if let Some(s) = known.filter(|s| s.limit_bandwidth) {
-        out.push(unavailable_download_choice("dl-speed", t!("Speed limit"), why, shown_download_speed(s.limit_kbps)));
+        out.push(unavailable_download_choice("dl-speed", t!("Speed limit"), why, shown_download_cap(s.limit_kbps, s.show_bits, scope.is_some())));
     }
     let schedule = if client::STANDALONE_ARM { t!("Queue automatic updates only between") }
         else { t!("Only auto-update games between") };
@@ -412,6 +451,62 @@ fn shown_download_speed(kib: u32) -> String {
     download_limit_text(kib, client::STANDALONE_ARM)
 }
 
+// The authoritative cap is whole KiB/s. Decimal rates are exact at six
+// fractional digits in both units, derived from that integer rather than
+// from a rounded wire-rate label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DownloadRateUnit { Megabits, Megabytes }
+
+impl DownloadRateUnit {
+    fn for_bits(show_bits: bool) -> Self {
+        if show_bits { Self::Megabits } else { Self::Megabytes }
+    }
+    fn micro_per_kib(self) -> u64 {
+        match self { Self::Megabits => 8192, Self::Megabytes => 1024 }
+    }
+    fn label(self) -> &'static str {
+        match self { Self::Megabits => "Mbps", Self::Megabytes => "MB/s" }
+    }
+    fn decimal(self, kib: u32) -> String {
+        let micro = u64::from(kib) * self.micro_per_kib();
+        let whole = micro / 1_000_000;
+        let fraction = micro % 1_000_000;
+        if fraction == 0 { return whole.to_string(); }
+        let fraction = format!("{fraction:06}");
+        format!("{whole}.{}", fraction.trim_end_matches('0'))
+    }
+    fn display(self, kib: u32) -> String {
+        format!("{} {}", self.decimal(kib), self.label())
+    }
+    // One quantization to the nearest representable whole KiB/s. Reject
+    // the raw decimal if outside the real engine bounds BEFORE rounding.
+    // The editor can show this exact resulting cap before confirmation.
+    // Validation fixture for a future authorized arbitrary-input host. No
+    // currently reachable preset selector accepts free-form text.
+    #[cfg(test)]
+    fn parse(self, text: &str) -> Option<u32> {
+        let text = text.trim();
+        let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+        if whole.is_empty() || whole.len() > 4 || fraction.len() > 6
+            || !whole.bytes().all(|b| b.is_ascii_digit())
+            || !fraction.bytes().all(|b| b.is_ascii_digit())
+            || text.ends_with('.')
+        { return None; }
+        let integral = whole.parse::<u64>().ok()?;
+        let fractional = if fraction.is_empty() { 0 }
+            else { fraction.parse::<u64>().ok()? * 10u64.pow(6 - fraction.len() as u32) };
+        let micro = integral * 1_000_000 + fractional;
+        let factor = self.micro_per_kib();
+        if !(256 * factor..=100_000 * factor).contains(&micro) { return None; }
+        u32::try_from((micro + factor / 2) / factor).ok()
+    }
+}
+
+fn shown_download_cap(kib: u32, bits: bool, steam_launcher: bool) -> String {
+    if steam_launcher { DownloadRateUnit::for_bits(bits).display(kib) }
+    else { shown_download_speed(kib) }
+}
+
 // The listed native picker refreshes its origin each frame, but its callback
 // must still authorize the reviewed value at the actual extension write. Keep
 // each edit narrow: a simultaneous region/queue/other preference is not lost.
@@ -419,7 +514,7 @@ fn shown_download_speed(kib: u32) -> String {
 enum DownloadEdit {
     WhilePlaying(bool),
     LimitEnabled { enabled: bool, kib: u32 },
-    Limit { before: u32, after: u32 },
+    Limit { before: u32, after: u32, show_bits: bool },
     ScheduleEnabled { enabled: bool, from: u8, to: u8 },
     ScheduleHours { from: u8, to: u8, next_from: u8, next_to: u8 },
     Connections { before: u32, after: u32 },
@@ -437,8 +532,9 @@ impl DownloadEdit {
             Self::WhilePlaying(old) if current.while_playing == old => current.while_playing = !old,
             Self::LimitEnabled { enabled, kib }
                 if (current.limit_bandwidth, current.limit_kbps) == (enabled, kib) && (256..=100_000).contains(&kib) => current.limit_bandwidth = !enabled,
-            Self::Limit { before, after }
+            Self::Limit { before, after, show_bits }
                 if current.limit_bandwidth && current.limit_kbps == before && before != after
+                    && current.show_bits == show_bits
                     && (256..=100_000).contains(&after) => current.limit_kbps = after,
             Self::ScheduleEnabled { enabled, from, to }
                 if (current.schedule, current.schedule_from, current.schedule_to) == (enabled, from, to)
@@ -483,6 +579,9 @@ fn commit_download_edit(scope: Option<DownloadScope>, bp: &mut BigPicture, f: &m
     }
     with_downloads(f, |d, cx| {
         let mut latest = d.tv_settings();
+        if edit.queue_sensitive() && let Some(scope) = scope
+            && scope.preference_origin != Some(DownloadPreferenceOrigin::from_settings(&latest))
+        { return; }
         if edit.apply(&mut latest) {
             d.tv_apply(cx, latest); // persists the actual window and publishes/reschedules the policy
             ctx.request_repaint();
@@ -516,14 +615,14 @@ fn append_extension_download_rows(out: &mut Vec<Row>, snapshot: DownloadSnapshot
             "dl-speed",
             t!("Speed limit"),
             "",
-            shown_download_speed(before),
+            shown_download_cap(before, s.show_bits, scope.is_some()),
             before <= speeds[0],
             before >= speeds[speeds.len() - 1],
             keyed_menu_step(speeds.iter().map(|&speed| (
                 view.policy_key(&format!("limit:{before}:{speed}")), shown_download_speed(speed))),
             speeds.iter().position(|speed| *speed == before), move |bp, f, ctx, change| {
                 if let Some(after) = bounded_download_pick(speeds, before, change) {
-                    commit_download_edit(scope, bp, f, ctx, DownloadEdit::Limit { before, after });
+                    commit_download_edit(scope, bp, f, ctx, DownloadEdit::Limit { before, after, show_bits: s.show_bits });
                 }
             }),
         ));
@@ -715,11 +814,53 @@ mod extension_availability_tests {
     }
 
     #[test]
+    fn w52_download_cap_unit_preserves_every_representable_native_rate() {
+        for kib in 256..=100_000 {
+            for unit in [DownloadRateUnit::Megabits, DownloadRateUnit::Megabytes] {
+                assert_eq!(unit.parse(&unit.decimal(kib)), Some(kib));
+            }
+        }
+        assert_eq!(shown_download_cap(712, true, true), "5.832704 Mbps");
+        assert_eq!(shown_download_cap(712, false, true), "0.729088 MB/s");
+        assert_eq!(DownloadRateUnit::Megabytes.parse("1.001"), Some(978));
+        for invalid in ["", " ", ".5", "1.", "-1", "+1", "NaN", "1e3", "1,2", "1.0000001",
+            "0.262143", "102.400001"] {
+            assert_eq!(DownloadRateUnit::Megabytes.parse(invalid), None, "{invalid}");
+        }
+        for invalid in ["2.097151", "819.200001"] {
+            assert_eq!(DownloadRateUnit::Megabits.parse(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn w52_download_pref_generation_retires_replaced_and_returned_snapshots() {
+        let first = DownloadScope::next(None, 17, true, 9);
+        let original = DownloadSettings { limit_bandwidth: true, limit_kbps: 712,
+            schedule: true, schedule_from: 23, schedule_to: 7, ..Default::default() };
+        let witness = Some(DownloadPreferenceOrigin::from_settings(&original));
+        let a = first.with_preference_origin(witness);
+        assert!(a.accepts_policy_origin(a.with_preference_origin(witness)));
+        let missing = a.with_preference_origin(None);
+        let returned = missing.with_preference_origin(witness);
+        assert!(!a.accepts_policy_origin(missing));
+        assert!(!a.accepts_policy_origin(returned));
+        let mut bits = original.clone();
+        bits.show_bits = !bits.show_bits;
+        let changed = a.with_preference_origin(Some(DownloadPreferenceOrigin::from_settings(&bits)));
+        assert!(!a.accepts_policy_origin(changed));
+        assert!(!a.accepts_policy_origin(changed.with_preference_origin(witness)));
+        assert_ne!(a.policy_key("from:23:7:0"), returned.policy_key("from:23:7:0"));
+        let before = bits.limit_kbps;
+        assert!(!DownloadEdit::Limit { before, after: 1000, show_bits: original.show_bits }.apply(&mut bits));
+        assert_eq!(bits.limit_kbps, before);
+    }
+
+    #[test]
     fn w36_download_edits_compare_live_field_and_window_without_overwriting_region() {
         let mut settings = DownloadSettings { region: "42".into(), limit_bandwidth: true,
             limit_kbps: 712, schedule: true, schedule_from: 23, schedule_to: 7,
             show_bits: false, connections: 8, ..Default::default() };
-        let speed = DownloadEdit::Limit { before: 712, after: 1_000 };
+        let speed = DownloadEdit::Limit { before: 712, after: 1_000, show_bits: false };
         let window = DownloadEdit::ScheduleHours { from: 23, to: 7, next_from: 0, next_to: 7 };
         settings.region = "43".into(); // a distinct current region change is preserved
         settings.connections = 16;
@@ -729,7 +870,7 @@ mod extension_availability_tests {
         assert!(DownloadEdit::ShowBits(false).apply(&mut settings));
         assert_eq!(settings.limit_kbps, 1_000); // bit display is not a cap conversion
         settings.limit_bandwidth = false;
-        assert!(!DownloadEdit::Limit { before: 1_000, after: 256 }.apply(&mut settings));
+        assert!(!DownloadEdit::Limit { before: 1_000, after: 256, show_bits: true }.apply(&mut settings));
         assert!(!DownloadEdit::LimitEnabled { enabled: true, kib: 1_000 }.apply(&mut settings));
         settings.schedule_to = 6;
         assert!(!window.apply(&mut settings)); // other boundary changed after opening

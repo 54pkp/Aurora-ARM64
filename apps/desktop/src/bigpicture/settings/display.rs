@@ -131,15 +131,6 @@ fn refresh_rate_label(rate: panel_refresh::OdinRefreshRate) -> String {
     t!("{hz} Hz", hz = rate.as_hz())
 }
 
-fn output_mode_label(mode: dock_profile::DisplayMode) -> String {
-    t!(
-        "{width} × {height} @ {hz} Hz",
-        width = mode.width,
-        height = mode.height,
-        hz = mode.refresh_hz
-    )
-}
-
 // The worker also returns a diagnostic when no external display exists.
 // Its detail remains available for troubleshooting, never as ordinary status.
 #[cfg(any(test, target_os = "linux"))]
@@ -160,27 +151,48 @@ fn external_apply_notice(external: bool, expanded: bool, detail: &str, confirmed
     }
 }
 
-fn dock_plan_summary(plan: &dock_profile::ActiveOutputPlan) -> String {
-    let (mode, connector, output) = match &plan.mode_state {
-        dock_profile::DockMode::Handheld => (
-            t!("Handheld"),
-            plan.connector_id.as_str(),
-            plan.audio_sink.as_str(),
-        ),
-        dock_profile::DockMode::Docked { connector_id, .. } => (
-            t!("Docked External"),
-            connector_id.as_str(),
-            plan.audio_sink.as_str(),
-        ),
-    };
-    // Connector and sink are reported device identifiers, not translation keys.
+#[cfg(any(test, target_os = "linux"))]
+fn dock_plan_summary(
+    profile: Option<&dock_profile::ActiveOutputPlan>,
+    source: Option<(&OutputCache, &dock_profile::ModeSnapshot)>,
+    now: Instant,
+    wake: u64,
+    readback_after: Option<Instant>,
+) -> String {
+    let witness = (|| {
+        let (cache, snapshot) = source?;
+        cache.observation(now, wake, readback_after)?;
+        let (scope, external_matches) =
+            classify_launcher_output(Some(cache), Some(snapshot), now, wake, readback_after);
+        let (mode, connector) = match scope {
+            LauncherOutputScope::InternalOnly => (t!("Handheld"), dock_profile::HANDHELD_CONNECTOR),
+            LauncherOutputScope::External if external_matches && managed_mode_ready(snapshot) => {
+                (t!("Docked External"), snapshot.connector.as_str())
+            }
+            _ => return None,
+        };
+        // Confirmation comes from the raw, same-reply mode roster, before
+        // inactive duplicates have been discarded by the output parser.
+        let output = cache.outputs.iter().find(|out|
+            out.id.0 == connector && cache.confirmed_modes.contains(&out.id))?;
+        let (width, height, mhz) = output.mode?;
+        Some((mode, connector, dock_profile::OutputMode { width, height, mhz }))
+    })();
+    let Some((mode, connector, exact)) = witness else { return t!("Unknown").to_owned(); };
+    let current_profile = profile.filter(|profile| profile.connector_id == connector
+        && match &profile.mode_state {
+            dock_profile::DockMode::Handheld => connector == dock_profile::HANDHELD_CONNECTOR,
+            dock_profile::DockMode::Docked { connector_id } => connector_id == connector,
+        });
+    // The active connector and exact timing never come from saved profile
+    // data. Its other preferences are shown only on the corresponding route.
     t!(
         "{mode} · {connector} ({display}) · {scaling} · {output}",
         mode = mode,
         connector = connector,
-        display = output_mode_label(plan.display_mode),
-        scaling = dock_scaling_label(plan.scaling),
-        output = output
+        display = exact_output_mode_label(exact),
+        scaling = current_profile.map_or(t!("Unknown"), |p| dock_scaling_label(p.scaling)),
+        output = current_profile.map_or(t!("Unknown"), |p| p.audio_sink.as_str())
     )
 }
 
@@ -366,7 +378,6 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         .iter()
         .position(|m| *m == requested.scaling)
         .unwrap_or(0);
-    let dock_summary = dock_plan_summary(&plan);
     #[cfg(target_os = "linux")]
     panel_refresh::reconcile_active_game_refresh_background(f.app.state.playing);
     let saved_rate = panel_refresh::PanelRefreshStore::global().lock().ok().map(|s| s.baseline());
@@ -383,6 +394,25 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         }
         sample_outputs(f,ctx,None);
     }
+    #[cfg(target_os = "linux")]
+    let dock_summary = {
+        let cache = if !f.app.demo && request.is_none() && current_mode.is_some() && dock_profile::live_dock_session() {
+            ctx.data(|d| {
+                if d.get_temp::<bool>(Id::unique(IMAGE_POLICY_BUSY)) == Some(true) {
+                    return None;
+                }
+                d.get_temp::<OutputCache>(Id::unique("display-live-output-snapshot"))
+            })
+        } else { None };
+        // External preferences must have a same-generation verified receipt;
+        // the persisted plan can still name the previous dock during a transition.
+        let profile = receipt.requested.as_ref().or_else(||
+            matches!(plan.mode_state, dock_profile::DockMode::Handheld).then_some(&plan));
+        dock_plan_summary(profile, cache.as_ref().zip(current_mode.as_ref()),
+            Instant::now(), current_wake_epoch(), readback_after)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let dock_summary = t!("Unknown").to_owned();
     let live_mode = panel_mode_readback(ctx, request.is_none(), readback_after);
     let cal_status_text = refresh_calibration_subtitle(
         bp.settings.panel_cal_cache.as_ref().and_then(|(_, status)| status.as_ref()),
@@ -4505,6 +4535,74 @@ mod refresh_subtitle_tests {
         {
             assert!(cache(raw).panel_label(now,3,None).is_none());
         }
+    }
+
+    #[test]
+    fn w52_dock_summary_retires_saved_profile_and_follows_fresh_exact_route() {
+        use display_ergonomics::live_output::settings_outputs;
+        use serde_json::json;
+
+        let now = Instant::now();
+        let wake = 4;
+        let mut guardian = unavailable_display_modes();
+        guardian.generation = 7;
+        guardian.connector = "DP-1".into();
+        guardian.phase = dock_profile::ModePhase::Idle;
+        guardian.current = Some(dock_profile::OutputMode { width: 1920, height: 1080, mhz: 59_940 });
+        guardian.modes = guardian.current.into_iter().collect();
+
+        let mut old_profile = dock_profile::DockStateMachine::with_defaults().active_plan().clone();
+        old_profile.mode_state = dock_profile::DockMode::Docked { connector_id: "DP-1".into() };
+        old_profile.connector_id = "DP-1".into();
+        old_profile.audio_sink = "old-dock-audio".into();
+        let old = json!({"name": "DP-1", "model": "Same Name", "serial": "OLD", "active": true, "power": true,
+            "current_mode": {"width": 1920, "height": 1080, "refresh": 59_940},
+            "modes": [{"width": 1920, "height": 1080, "refresh": 59_940}]});
+        let panel = json!({"name": "DSI-1", "model": "Same Name", "active": true, "power": true,
+            "current_mode": {"width": 1080, "height": 1920, "refresh": 115_486},
+            "modes": [{"width": 1080, "height": 1920, "refresh": 115_486}]});
+        let fill = |cache: &mut OutputCache, raw, at| {
+            (cache.outputs, cache.confirmed_modes) = settings_outputs(&raw);
+            cache.at = Some(at);
+            cache.began = Some(at);
+            cache.wake_epoch = wake;
+        };
+
+        let mut cache = OutputCache::default();
+        cache.observe_route(&guardian, now);
+        fill(&mut cache, json!([panel, old]), now);
+        let draw = |cache: &OutputCache, snap: &dock_profile::ModeSnapshot, at, profile| {
+            dock_plan_summary(profile, Some((cache, snap)), at, wake, None)
+        };
+        let initial = draw(&cache, &guardian, now, Some(&old_profile));
+        assert!(initial.contains("DP-1") && initial.contains("59.940 Hz"));
+        assert!(!initial.contains("115.486 Hz") && !initial.contains("120.000 Hz"));
+
+        let mut replaced = guardian.clone();
+        replaced.generation += 1;
+        let replug = now + Duration::from_millis(1);
+        cache.observe_route(&replaced, replug);
+        assert_eq!(draw(&cache, &replaced, replug, Some(&old_profile)), t!("Unknown"));
+        let mut same_name = old;
+        same_name["serial"] = json!("REPLACEMENT");
+        let mut stale = same_name.clone();
+        stale["modes"] = json!([{"width":1920,"height":1080,"refresh":60_000}]);
+        fill(&mut cache, json!([panel, stale]), replug);
+        assert_eq!(draw(&cache, &replaced, replug, None), t!("Unknown"));
+        fill(&mut cache, json!([same_name]), replug);
+        let replacement = draw(&cache, &replaced, replug, None);
+        assert!(replacement.contains("59.940 Hz") && !replacement.contains("old-dock-audio"));
+
+        let returned = now + Duration::from_millis(2);
+        let detached = unavailable_display_modes();
+        cache.observe_route(&detached, returned);
+        fill(&mut cache, json!([]), returned);
+        assert_eq!(draw(&cache, &detached, returned, Some(&old_profile)), t!("Unknown"));
+        fill(&mut cache, json!([panel]), returned);
+        let internal = draw(&cache, &detached, returned, Some(&old_profile));
+        assert!(internal.contains("DSI-1") && internal.contains("115.486 Hz"));
+        assert!(!internal.contains("DP-1") && !internal.contains("old-dock-audio"));
+        assert_eq!(draw(&cache, &detached, returned + Duration::from_secs(7), None), t!("Unknown"));
     }
 
     #[test]

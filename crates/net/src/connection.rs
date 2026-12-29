@@ -500,7 +500,7 @@ fn service_result_error(method: &str, error: Error) -> Error {
 enum Stage { DirectTcp, ProxyTcp, ProxyConnect, TlsWebSocket }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Outcome { Complete, Failed, TlsFailure, UpgradeRejected, Interrupted }
+enum Outcome { Complete, Failed, TimedOut, TlsFailure, UpgradeRejected, Interrupted }
 
 fn report_stage(stage: Stage, outcome: Outcome, elapsed: Duration) {
     let elapsed_ms = elapsed.as_millis() as u64;
@@ -533,11 +533,35 @@ async fn measured<T>(
     let result = work.await;
     timer.outcome = match &result {
         Ok(_) => Outcome::Complete,
+        Err(Error::Timeout) if stage == Stage::TlsWebSocket => Outcome::TimedOut,
         Err(Error::WebSocket(WsError::Tls(_))) => Outcome::TlsFailure,
         Err(Error::WebSocket(WsError::Http(_))) => Outcome::UpgradeRejected,
         Err(_) => Outcome::Failed,
     };
     result
+}
+
+/// Only a typed underlying I/O timeout is eligible. Native TLS may wrap it;
+/// ambiguous TLS/certificate failures and arbitrary error text stay untouched.
+fn has_typed_io_timeout(mut error: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            return io.kind() == std::io::ErrorKind::TimedOut;
+        }
+        let Some(source) = error.source() else { return false };
+        error = source;
+    }
+}
+
+fn cm_handshake_error(error: Error) -> Error {
+    let timed_out = match &error {
+        Error::WebSocket(WsError::Io(io)) => io.kind() == std::io::ErrorKind::TimedOut,
+        Error::WebSocket(WsError::Tls(tls)) => has_typed_io_timeout(tls),
+        _ => false,
+    };
+    // Session owns retries and cancellation. Return its existing typed,
+    // retryable timeout without adding a second dial, timer, or fallback here.
+    if timed_out { Error::Timeout } else { error }
 }
 
 async fn connect_steps<S, W, P, H>(
@@ -554,7 +578,8 @@ where
     if via_proxy {
         tcp = measured(Stage::ProxyConnect, tunnel(tcp), &mut report).await?;
     }
-    measured(Stage::TlsWebSocket, handshake(tcp), report).await
+    let upgrade = async { handshake(tcp).await.map_err(cm_handshake_error) };
+    measured(Stage::TlsWebSocket, upgrade, report).await
 }
 
 /// Unified proxy resolution shared across Steam CM (`net::Connection`) and
@@ -936,6 +961,46 @@ mod tests {
         );
         assert!(handshake.now_or_never().is_none());
         assert_eq!(log, [(DirectTcp, Complete), (TlsWebSocket, Interrupted)]);
+    }
+
+    #[test]
+    fn cm_handshake_reports_typed_timeout_for_the_existing_retry_owner() {
+        use std::io::{Error as IoError, ErrorKind};
+        let mut log = Vec::new();
+        let result = connect_steps(
+            false,
+            ready(Ok(())),
+            |_| ready(Ok(())),
+            |_| ready(Err::<(), _>(Error::WebSocket(WsError::Io(ErrorKind::TimedOut.into())))),
+            |s, o, _| log.push((s, o)),
+        ).now_or_never().unwrap();
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::Timeout));
+        assert!(error.is_retryable());
+        assert_eq!(log, [
+            (Stage::DirectTcp, Outcome::Complete),
+            (Stage::TlsWebSocket, Outcome::TimedOut),
+        ]);
+
+        // Message wording is not evidence, and non-timeout I/O keeps its type.
+        let other = Error::WebSocket(WsError::Io(IoError::new(
+            ErrorKind::PermissionDenied, "synthetic timed out text",
+        )));
+        assert!(matches!(cm_handshake_error(other),
+            Error::WebSocket(WsError::Io(io)) if io.kind() == ErrorKind::PermissionDenied));
+    }
+
+    #[test]
+    fn cm_handshake_timeout_requires_a_typed_io_cause() {
+        use std::io::{Error as IoError, ErrorKind};
+        #[derive(Debug, thiserror::Error)]
+        #[error("synthetic handshake wrapper")]
+        struct Wrapped(#[source] IoError);
+
+        assert!(has_typed_io_timeout(&Wrapped(ErrorKind::TimedOut.into())));
+        assert!(!has_typed_io_timeout(&Wrapped(IoError::new(
+            ErrorKind::InvalidData, "synthetic certificate failure; not a timeout",
+        ))));
     }
 
     #[test]

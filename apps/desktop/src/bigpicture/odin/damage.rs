@@ -66,7 +66,10 @@ pub(super) struct Damage {
     suppressed_frames: u64,
 }
 
-fn comparable(primitives: &[ClippedPrimitive], textures: &TexturesDelta) -> bool {
+fn comparable<'a>(
+    primitives: impl IntoIterator<Item = &'a ClippedPrimitive>,
+    textures: &TexturesDelta,
+) -> bool {
     let freed = &textures.free;
     // The painter draws before applying frees. It can keep this scene as a
     // reference only if none of its textures disappear after painting.
@@ -82,7 +85,7 @@ fn comparable(primitives: &[ClippedPrimitive], textures: &TexturesDelta) -> bool
     }
     // This is only a cache for small UI meshes. Avoid pinning large page
     // buffers or retaining arbitrary renderer callbacks after painting.
-    let mut bytes = std::mem::size_of_val(primitives);
+    let mut bytes = 0usize;
     for item in primitives {
         let Primitive::Mesh(mesh) = &item.primitive else {
             return false;
@@ -94,6 +97,7 @@ fn comparable(primitives: &[ClippedPrimitive], textures: &TexturesDelta) -> bool
             return false;
         }
         bytes = bytes
+            .saturating_add(size_of::<ClippedPrimitive>())
             .saturating_add(mesh.vertices.capacity() * size_of::<egui::epaint::Vertex>())
             .saturating_add(mesh.indices.capacity() * size_of::<u32>());
         if bytes > MAX_RETAINED_BYTES {
@@ -101,6 +105,32 @@ fn comparable(primitives: &[ClippedPrimitive], textures: &TexturesDelta) -> bool
         }
     }
     true
+}
+
+fn retain_scene(
+    scene: &Scene,
+    textures: &TexturesDelta,
+    ppp: f32,
+    bounds: [i32; 2],
+) -> Option<Scene> {
+    // Bound the primitive-table walk even if all meshes end up clipped out.
+    if std::mem::size_of_val(scene.as_ref()) > MAX_RETAINED_BYTES {
+        return None;
+    }
+    if comparable(scene.iter(), textures) {
+        return Some(Arc::clone(scene));
+    }
+
+    // Rendering still receives the original scene. If it was not cacheable,
+    // keep only the exact, bounded visible subsequence for the next idle wake.
+    // This includes the final frame that removes an oversized overlay: its
+    // remaining visible scene can be stable even while the clipped mesh churns.
+    let visible = || {
+        scene
+            .iter()
+            .filter(|item| !viewport_empty_mesh_scissor(item, ppp, bounds))
+    };
+    comparable(visible(), textures).then(|| visible().cloned().collect::<Vec<_>>().into())
 }
 
 // Match the former fingerprint and mesh equality without a full hash pass.
@@ -209,16 +239,17 @@ impl Damage {
             { self.suppressed_frames = self.suppressed_frames.saturating_add(1); }
             return None;
         }
-        let retain_bounds =
-            bounds.filter(|_| valid_scale && comparable(&primitives, textures));
         let scene: Scene = primitives.into();
         #[cfg(test)]
         { self.committed_frames = self.committed_frames.saturating_add(1); }
-        self.last = retain_bounds.map(|bounds| LastScene {
-            scene: Arc::clone(&scene),
-            scale_bits,
-            bounds,
-            label,
+        self.last = bounds.filter(|_| valid_scale).and_then(|bounds| {
+            let reference = retain_scene(&scene, textures, ppp, bounds)?;
+            Some(LastScene {
+                scene: reference,
+                scale_bits,
+                bounds,
+                label,
+            })
         });
         Some(scene)
     }
@@ -537,6 +568,83 @@ mod tests {
                 assert!(damage.prepare_sized(tail, ppp, bigger, &textures, layer, true).is_none());
             }
         }
+    }
+
+    #[test]
+    fn w52_idle_reuses_visible_tail_after_oversized_native_overlay() {
+        use crate::bigpicture::frame_pacer::{
+            FramePacerState, NATIVE_120HZ_INTERVAL, RepaintPlan, RepaintReason,
+        };
+
+        let mut damage = Damage::default();
+        let mut pacer = FramePacerState::new();
+        let textures = TexturesDelta::default();
+        let ppp = 1.5;
+        let size = [32, 16];
+        let label = Some("guide");
+        let frame = |focused: bool, right: f32, overlay_edge: f32, tick: u32| {
+            let mut scene = square();
+            scene[0].clip_rect.max.x = right;
+            let Primitive::Mesh(focus_ring) = &mut scene[0].primitive else {
+                unreachable!()
+            };
+            focus_ring.vertices[0].color = if focused {
+                Color32::WHITE
+            } else {
+                Color32::GRAY
+            };
+
+            let mut overlay = square().pop().unwrap();
+            overlay.clip_rect.min.x = (size[0] as f32 + overlay_edge) / ppp;
+            let Primitive::Mesh(mesh) = &mut overlay.primitive else {
+                unreachable!()
+            };
+            mesh.indices.resize(600_000, 0);
+            mesh.vertices[0].color = Color32::from_rgb(tick as u8, 64, 128);
+            scene.push(overlay);
+            scene
+        };
+
+        // Focus can change with no next-frame request. Held inputs still
+        // repaint on each active step; only the visually unchanged idle
+        // wakes after the focus/scroll/animation edges are elided.
+        let wakes = [
+            ("idle bootstrap", None, false, 8.0, -0.49, true),
+            ("empty overlay churn", None, false, 8.0, 0.20, false),
+            ("first focus pixels", None, true, 8.0, 0.20, true),
+            ("stable focus", None, true, 8.0, 0.20, false),
+            ("first animation pixel", Some(RepaintReason::ActiveAnimation), true, 8.0, -0.51, true),
+            ("held scroll step", Some(RepaintReason::UserInput), true, 10.0, -0.51, true),
+            ("held scroll step", Some(RepaintReason::UserInput), true, 12.0, -0.51, true),
+            ("last overlay pixel clears", None, true, 14.0, -0.49, true),
+            ("settled overlay", None, true, 14.0, -0.49, false),
+            ("second settled wake", None, true, 14.0, 0.20, false),
+        ];
+        for (tick, (name, reason, focused, right, overlay_edge, submitted)) in
+            wakes.into_iter().enumerate()
+        {
+            let tick = tick as u32;
+            let elapsed = NATIVE_120HZ_INTERVAL * tick;
+            let plan = pacer.plan_repaint_for(reason.as_slice(), elapsed.as_millis() as u64);
+            let scene = damage.prepare_sized(
+                frame(focused, right, overlay_edge, tick),
+                ppp,
+                size,
+                &textures,
+                label,
+                plan == RepaintPlan::WaitForEvent,
+            );
+            assert_eq!(scene.is_some(), submitted, "{name} at {elapsed:?}");
+            if let Some(scene) = scene {
+                assert_eq!(scene.len(), 2, "painter still receives the full scene");
+            }
+            assert_eq!(
+                damage.last.as_ref().map(|last| last.scene.len()),
+                (overlay_edge > -0.5).then_some(1),
+                "{name}: only keep a provable visible reference"
+            );
+        }
+        assert_eq!((damage.committed_frames, damage.suppressed_frames), (6, 4));
     }
 
     #[test]

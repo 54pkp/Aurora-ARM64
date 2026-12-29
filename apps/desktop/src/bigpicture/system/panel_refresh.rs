@@ -696,6 +696,11 @@ pub(super) fn unique_active_sway_output<'a>(outputs: &'a [Value], name: &str) ->
 #[cfg(any(test, target_os = "linux"))]
 fn parse_sway_get_outputs_mhz(raw: &str, output_name: &str) -> Option<u32> {
     let root: Value = serde_json::from_str(raw).ok()?;
+    // Both nominal transaction/baseline readback and exact presentation
+    // must establish the same DSI witness before mapping to a manual family.
+    if output_name == ODIN3_SWAY_OUTPUT {
+        return observed_native_panel_mhz(&root);
+    }
     let out = unique_active_sway_output(root.as_array()?, output_name)?;
     sway_mode_mhz(&out["current_mode"], output_name)
 }
@@ -1730,6 +1735,44 @@ mod tests {
         let mut dark = panel;
         dark["power"] = Value::Bool(false);
         assert_eq!(observed_native_panel_mhz(&json!([dark])), None);
+    }
+
+    #[test]
+    fn panel_nominal_readback_uses_the_same_native_witness_through_hotplug() {
+        use serde_json::json;
+        let mode = |refresh| json!({"width": 1080, "height": 1920, "refresh": refresh});
+        let dsi = |refresh| json!({
+            "name": "DSI-1", "model": "Same Name", "active": true, "power": true,
+            "current_mode": mode(refresh), "modes": [mode(refresh)]
+        });
+        let external = json!({
+            "name": "DP-1", "model": "Same Name", "active": true, "power": true,
+            "current_mode": mode(59_940), "modes": [mode(59_940)]
+        });
+        let old_panel = dsi(115_486);
+        let new_panel = dsi(120_088);
+        let mut stale_panel = old_panel.clone();
+        stale_panel["modes"] = json!([mode(120_088)]);
+        let mut empty_roster = new_panel.clone();
+        empty_roster["modes"] = json!([]);
+        let mut inactive_twin = old_panel.clone();
+        inactive_twin["active"] = json!(false);
+
+        for (outputs, expected_mhz, expected_manual_family) in [
+            (json!([external, old_panel]), Some(115_486), Some(OdinRefreshRate::Hz120)),
+            (json!([external, stale_panel]), None, None),
+            (json!([external]), None, None),
+            (json!([]), None, None),
+            (json!([empty_roster]), None, None),
+            (json!([inactive_twin, new_panel]), None, None),
+            (json!([new_panel]), Some(120_088), Some(OdinRefreshRate::Hz120)),
+        ] {
+            assert_eq!(observed_native_panel_mhz(&outputs), expected_mhz);
+            assert_eq!(
+                parse_sway_get_outputs_refresh(&outputs.to_string(), ODIN3_SWAY_OUTPUT),
+                expected_manual_family,
+            );
+        }
     }
 
     #[test]

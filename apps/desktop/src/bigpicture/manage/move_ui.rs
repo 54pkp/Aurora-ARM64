@@ -581,22 +581,32 @@ fn move_origin(visit: Visit, copy: &ReviewedCopy, destination: &Path) -> Id {
         .with(destination)
 }
 
-/// The row's stable navigation ID deliberately outlives mount changes.
-/// Returning from a review may use it only with the original selection.
+/// The stable navigation ID outlives changes to mounts and input.
+/// A Back receipt is not consent and can restore only a current action.
 #[derive(Clone)]
 struct MoveReturn {
     origin: Id,
     selection: Selection,
+    wake: Option<InputStamp>,
 }
 
 impl MoveReturn {
-    fn matches(&self, origin: Id, selection: Option<&Selection>) -> bool {
-        self.origin == origin && selection == Some(&self.selection)
+    fn matches(&self, origin: Id, wake: Option<InputStamp>, selectable: bool, selection: Option<&Selection>) -> bool {
+        selectable && self.origin == origin && self.wake == wake && selection == Some(&self.selection)
     }
 }
 
 fn move_return_key(ctx: &egui::Context) -> Id {
     Id::unique(("bp-manage-move-return", ctx.viewport_id()))
+}
+
+fn take_move_return(ctx: &egui::Context) -> Option<MoveReturn> {
+    let key = move_return_key(ctx);
+    ctx.data_mut(|data| {
+        let anchor = data.get_temp::<MoveReturn>(key)?;
+        data.remove::<MoveReturn>(key);
+        Some(anchor)
+    })
 }
 
 pub(super) struct StartMoveReview {
@@ -2346,7 +2356,8 @@ pub(super) fn show(
     let scan_failed = bp.manage.review.as_ref().and_then(Review::as_start).is_some_and(|r| !complete(&r.destination, r.selection.destination()));
     let copy = ReviewedCopy::new(g);
     let had_review = bp.manage.review.is_some();
-    let mut next = bp.manage.next_focus.take();
+    let commit_focus = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+    let mut next = if commit_focus { bp.manage.next_focus.take() } else { bp.manage.next_focus };
     let previous = bp.manage.review.as_ref().and_then(Review::as_start)
         .filter(|r| r.matches_origin(visit, g) && authenticated_move(f))
         .map(|r| (r.origin(), r.selection.clone()));
@@ -2560,10 +2571,7 @@ pub(super) fn show(
     let failure_key = move_failure_key(ui.ctx());
     let failure = ui.ctx().data(|d| d.get_temp::<MoveFailure>(failure_key))
         .filter(|notice| notice.wake == visit.wake);
-    let return_anchor = next.and_then(|_| {
-        let key = move_return_key(ui.ctx());
-        ui.ctx().data(|data| data.get_temp::<MoveReturn>(key))
-    });
+    let return_anchor = next.filter(|_| commit_focus).and_then(|_| take_move_return(ui.ctx()));
     let mut returned_to_drive = false;
     let mut ready = Vec::new();
     let mut missing_destination = false;
@@ -2633,7 +2641,8 @@ pub(super) fn show(
         // consent is independently tracked below against the copy and mount.
         let action_row = Id::unique(("bp-manage-move", id, &dest));
         if next == Some(origin)
-            && return_anchor.as_ref().is_some_and(|anchor| anchor.matches(origin, choice.as_ref().ok()))
+            && return_anchor.as_ref().is_some_and(|anchor|
+                anchor.matches(origin, visit.wake, selectable, choice.as_ref().ok()))
         {
             bp.preferred = Some(action_row);
             bp.focus.current = Some(action_row);
@@ -2715,7 +2724,11 @@ pub(super) fn show(
                 same_mount,
             };
             let return_key = move_return_key(ui.ctx());
-            let anchor = MoveReturn { origin: review.origin(), selection: review.selection.clone() };
+            let anchor = MoveReturn {
+                origin: review.origin(),
+                selection: review.selection.clone(),
+                wake: visit.wake,
+            };
             ui.ctx().data_mut(|data| data.insert_temp(return_key, anchor));
             bp.manage.next_focus = Some(review.button("cancel"));
             bp.manage.review = Some(Review::Start(review));
@@ -2742,9 +2755,9 @@ pub(super) fn show(
             t!("Reconnect missing or changed drives, then rescan libraries."),
             w::font(17.0 * s), color, width, usize::MAX).bottom() + 8.0 * s;
     }
-    if next.is_some() && !returned_to_drive && interactable && authenticated_move(f) {
-        // Missing, reinserted or replaced media may keep the old display
-        // path. Return to the non-mutating rescan row, not that lookalike.
+    if commit_focus && next.is_some() && !returned_to_drive && interactable && authenticated_move(f) {
+        // A missing, replaced or no-longer-selectable drive can retain the
+        // same display path. Return to the non-mutating rescan row instead.
         let rescan = move_rescan_id(&scope);
         bp.preferred = Some(rescan);
         bp.focus.current = Some(rescan);
@@ -2851,12 +2864,26 @@ fn w47_move_return_refuses_same_path_on_a_replacement_mount() {
     let copy = w39_example_copy();
     let path = Path::new("/fixture/same-name");
     let origin = move_origin(visit, &copy, path);
-    let return_anchor = MoveReturn { origin, selection: select(20) };
-    assert!(return_anchor.matches(origin, Some(&select(20))));
-    assert!(!return_anchor.matches(origin, Some(&select(21))));
-    assert!(!return_anchor.matches(origin, None));
+    let (input, transition) = Input::test_pair();
+    let wake = Some(input.stamp());
+    let return_anchor = MoveReturn { origin, selection: select(20), wake };
+    assert!(return_anchor.matches(origin, wake, true, Some(&select(20))));
+    assert!(!return_anchor.matches(origin, wake, true, Some(&select(21))));
+    assert!(!return_anchor.matches(origin, wake, true, None));
+    assert!(!return_anchor.matches(origin, wake, false, Some(&select(20))));
     let other_visit = move_origin(Visit { epoch: visit.epoch + 1, ..visit }, &copy, path);
-    assert!(!return_anchor.matches(other_visit, Some(&select(20))));
+    assert!(!return_anchor.matches(other_visit, wake, true, Some(&select(20))));
+
+    transition(crate::odin_resume::Action::PrepareForSleep);
+    transition(crate::odin_resume::Action::Resume);
+    assert!(!return_anchor.matches(origin, Some(input.stamp()), true, Some(&select(20))));
+
+    let ctx = egui::Context::default();
+    let key = move_return_key(&ctx);
+    ctx.data_mut(|data| data.insert_temp(key, return_anchor));
+    assert!(take_move_return(&ctx).expect("first Back receipt")
+        .matches(origin, wake, true, Some(&select(20))));
+    assert!(take_move_return(&ctx).is_none(), "Back receipt is consumed once");
 }
 
 #[cfg(test)]
