@@ -16382,8 +16382,22 @@ impl Online {
         use crate::ipc::protocol::{Friend, Session};
         let install_dir = self.launched_dirs.get(&app_id).cloned().unwrap_or_default();
         let (language, beta, build_id) = crate::ipc::manifest_info(app_id, &install_dir);
+        // Native content publishes its language only after mounting. A saved
+        // UserConfig choice may survive deferral or cancellation, so never
+        // report that choice as the proved language on a native relaunch.
+        let native = crate::STANDALONE_ARM && launch::odin_sway_direct_resolution();
+        let mounted = (native && self.me != 0 && self.launch_epoch != 0 && self.account != "demo")
+            .then(|| crate::ipc::manifest_language_content(app_id, &install_dir))
+            .flatten();
+        let language = if native {
+            mounted.as_ref().and_then(|receipt| crate::game_language::runtime_mounted_language(
+                self.me, self.launch_epoch, app_id, &install_dir, receipt,
+            ))
+        } else {
+            language.as_deref()
+        };
         let ui_language = crate::ipc::steam_ui_language().unwrap_or_else(|| "english".into());
-        let languages = crate::game_language::for_runtime(self.apps.get(&app_id), language.as_deref(), Some(&ui_language));
+        let languages = crate::game_language::for_runtime(self.apps.get(&app_id), language, Some(&ui_language));
         let me = self.personas.get(&self.me);
         let odin_session = std::env::var("AURORA_ODIN_SESSION").as_deref() == Ok("1");
         let big_picture = odin_session || std::env::args().any(|a| a == "--big-picture");
