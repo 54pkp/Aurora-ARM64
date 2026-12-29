@@ -491,6 +491,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
     child.set_clip_rect(area.intersect(ui.clip_rect()));
+    hub::rich::set_native_guide_scale(&mut child, f.s);
     let running = ctx.data(|d| d.get_temp::<RunningVisit>(running_slot()));
     if visit.running && !running.is_some_and(|r| r.visit == visit && r.origin.reader_current(bp, ui, f)) {
         ctx.data_mut(|d| {
@@ -662,8 +663,12 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
                 response.scroll_to_me(Some(egui::Align::Center));
             }
             if response.clicked() {
-                if (desired.is_none() || replaces) && pointer && !bp.focus.moved {pointer_admitted+=1;}
-                else {invalid_pointer=true;}
+                if (desired.is_none() || replaces) && pointer && !bp.focus.moved {
+                    pointer_admitted += 1;
+                    hub::rich::witness_guide_index_hit(row_ui, response.id);
+                } else {
+                    invalid_pointer = true;
+                }
             }
             if confirm != Some(response.id) {
                 return false;

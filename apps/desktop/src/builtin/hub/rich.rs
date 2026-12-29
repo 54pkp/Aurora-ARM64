@@ -682,17 +682,104 @@ fn document_identity(doc: &Doc) -> egui::Id {
 /// Draw a document. Returns a link the user clicked (to open natively when
 /// it's a Steam page, in the browser otherwise) or a picture to enlarge.
 pub fn show(ui: &mut Ui, t: &Theme, doc: &Doc, size: f32) -> Option<Click> {
+    show_with_mode(ui, t, doc, size, false)
+}
+
+fn guide_body_style() -> egui::TextStyle {
+    egui::TextStyle::Name("aurora-native-guide-body".into())
+}
+
+pub(crate) fn set_native_guide_scale(ui: &mut Ui, scale: f32) {
+    if scale.is_finite() && scale > 0.0 {
+        ui.style_mut().text_styles.insert(guide_body_style(), w::font(14.5 * scale));
+    }
+}
+
+pub(super) fn native_guide_scale(ui: &Ui) -> f32 {
+    ui.style().text_styles.get(&guide_body_style()).map_or(1.0, |font| font.size / 14.5)
+}
+
+pub(super) fn show_native_guide(ui: &mut Ui, t: &Theme, doc: &Doc, size: f32) {
+    let _ = show_with_mode(ui, t, doc, size, true);
+}
+
+// A section jump is applied inside the guide paint, not via ReaderChoice.
+// Require the host's prior-frame geometry/contact witness for its touch edge.
+pub(super) fn begin_guide_index_hit(ui: &Ui, id: egui::Id) {
+    ui.data_mut(|d| d.insert_temp(id.with("native-guide-index-witness"), false));
+}
+pub(crate) fn witness_guide_index_hit(ui: &Ui, id: egui::Id) {
+    let key = id.with("native-guide-index-witness");
+    ui.data_mut(|d| {
+        if d.get_temp::<bool>(key) == Some(false) {
+            d.insert_temp(key, true);
+        }
+    });
+}
+pub(super) fn take_guide_index_hit(ui: &Ui, id: egui::Id) -> bool {
+    let key = id.with("native-guide-index-witness");
+    ui.data_mut(|d| {
+        let witnessed = d.get_temp::<bool>(key).unwrap_or(false);
+        d.remove::<bool>(key);
+        witnessed
+    })
+}
+
+fn show_with_mode(ui: &mut Ui, t: &Theme, doc: &Doc, size: f32, native_guide: bool) -> Option<Click> {
     let mut clicked = None;
     // Isolate spoiler state and press/release identity when a different post
     // replaces this panel, or the document is reflowed at another text scale.
     let scope = (ui.next_auto_id(), document_identity(doc), size.to_bits(), ui.available_width().to_bits());
     ui.push_id(scope, |ui| {
-        show_blocks(ui, t, &doc.blocks, &doc.links, size, &mut clicked, 0);
+        show_blocks(ui, t, &doc.blocks, if native_guide { &[] } else { &doc.links }, size, &mut clicked, 0, native_guide);
     });
     clicked
 }
 
-fn show_blocks(ui: &mut Ui, t: &Theme, blocks: &[Block], links: &[String], size: f32, clicked: &mut Option<Click>, depth: usize) {
+fn guide_image_slot(width: f32) -> egui::Vec2 {
+    let width = width.clamp(1.0, 900.0);
+    vec2(width, width * 9.0 / 16.0)
+}
+
+fn guide_image_fit(slot: egui::Rect, size: egui::Vec2) -> Option<egui::Rect> {
+    if !size.x.is_finite() || !size.y.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
+        return None;
+    }
+    let scale = (slot.width() / size.x).min(slot.height() / size.y);
+    Some(egui::Rect::from_center_size(slot.center(), size * scale))
+}
+
+fn show_native_guide_image(ui: &mut Ui, t: &Theme, url: &str) {
+    // Allocate exactly one stable, bounded slot for a previously verified
+    // inline image. Its decode dimensions may not move the next section.
+    let size = guide_image_slot(ui.available_width());
+    let (slot, _) = ui.allocate_exact_size(size, Sense::hover());
+    if !ui.is_rect_visible(slot) {
+        return;
+    }
+    let radius = CornerRadius::same(4);
+    let uri = crate::sized_images::inline_url(url, size.x, size.y, ui.ctx().pixels_per_point());
+    match egui::Image::new(uri).load_for_size(ui.ctx(), size) {
+        Ok(egui::load::TexturePoll::Ready { texture }) => {
+            if let Some(image) = guide_image_fit(slot, texture.size) {
+                let p = ui.painter_at(slot);
+                p.rect_filled(slot, radius, t.surface_hover);
+                p.image(
+                    texture.id, image,
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                w::placeholder(ui, t, slot, i18n::t!("Image unavailable"), radius);
+            }
+        }
+        Ok(egui::load::TexturePoll::Pending { .. }) => w::skeleton(ui, t, slot, radius),
+        Err(_) if w::paint_contain(ui, slot, url, egui::Align2::CENTER_CENTER) => {}
+        Err(_) => w::placeholder(ui, t, slot, i18n::t!("Image unavailable"), radius),
+    }
+}
+
+fn show_blocks(ui: &mut Ui, t: &Theme, blocks: &[Block], links: &[String], size: f32, clicked: &mut Option<Click>, depth: usize, native_guide: bool) {
     for (i, b) in blocks.iter().enumerate() {
         if i > 0 {
             ui.add_space(size * 0.55);
@@ -706,15 +793,17 @@ fn show_blocks(ui: &mut Ui, t: &Theme, blocks: &[Block], links: &[String], size:
                 let sections: Vec<std::ops::Range<usize>> = job.sections.iter().map(|s| s.byte_range.start.0..s.byte_range.end.0).collect();
                 let text = job.text.clone();
                 let galley = ui.painter().layout_job(job);
-                let (rect, resp) = ui.allocate_exact_size(vec2(width, galley.size().y), Sense::click());
-                // Which link (if any) is under the pointer.
-                let hovered_link = resp.hover_pos().and_then(|pos| {
+                let has_spoiler = spans.iter().any(|s| s.style.spoiler);
+                let sense = if native_guide && !has_spoiler { Sense::hover() } else { Sense::click() };
+                let (rect, resp) = ui.allocate_exact_size(vec2(width, galley.size().y), sense);
+                // Native content links stay non-interactive, even if a caller
+                // were to supply a document that still has a link style.
+                let hovered_link = resp.hover_pos().filter(|_| !native_guide).and_then(|pos| {
                     let c = galley.cursor_from_pos(pos - rect.min);
                     let byte = text.char_indices().nth(c.index.0).map(|(b, _)| b)?;
                     let s = sections.iter().position(|r| r.contains(&byte))?;
                     link_of.get(s).copied().flatten()
                 });
-                let has_spoiler = spans.iter().any(|s| s.style.spoiler);
                 ui.painter().galley(rect.min, galley, t.text);
                 if let Some(l) = hovered_link {
                     let url = links.get(l).cloned().unwrap_or_default();
@@ -728,6 +817,7 @@ fn show_blocks(ui: &mut Ui, t: &Theme, blocks: &[Block], links: &[String], size:
                     resp.on_hover_text(i18n::t!("Spoiler: click to show"));
                 }
             }
+            Block::Image(url) if native_guide => show_native_guide_image(ui, t, url),
             Block::Image(url) => {
                 let max = ui.available_width().min(900.0);
                 let sized = crate::sized_images::inline_url(url, max, 700.0, ui.ctx().pixels_per_point());
@@ -741,6 +831,7 @@ fn show_blocks(ui: &mut Ui, t: &Theme, blocks: &[Block], links: &[String], size:
                     *clicked = Some(Click::Image(url.clone()));
                 }
             }
+            Block::Video(_) if native_guide => {}
             Block::Video(id) => {
                 let Some(id) = crate::links::valid_youtube_id(id) else { continue };
                 let wdt = ui.available_width().min(640.0);
@@ -758,7 +849,7 @@ fn show_blocks(ui: &mut Ui, t: &Theme, blocks: &[Block], links: &[String], size:
                     ui.set_width(ui.available_width());
                     let top = ui.min_rect().top();
                     if depth < 6 {
-                        show_blocks(ui, t, inner, links, size * 0.95, clicked, depth + 1);
+                        show_blocks(ui, t, inner, links, size * 0.95, clicked, depth + 1, native_guide);
                     }
                     let left = ui.min_rect().left() - 10.0;
                     ui.painter().vline(left, top..=ui.min_rect().bottom(), Stroke::new(3.0, t.border));
@@ -781,6 +872,40 @@ fn show_blocks(ui: &mut Ui, t: &Theme, blocks: &[Block], links: &[String], size:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_native_guide_inline_image_containment_keeps_the_next_section_stable() {
+        for (width, scale) in [(210.0, 1.0), (410.0, 1.42), (300.0, 1.50)] {
+            let slot = egui::Rect::from_min_size(egui::pos2(12.0, 160.0), guide_image_slot(width / scale));
+            let next = slot.bottom();
+            for source in [vec2(3840.0, 2160.0), vec2(220.0, 1600.0)] {
+                let fit = guide_image_fit(slot, source).unwrap();
+                assert!(slot.expand(0.01).contains_rect(fit));
+                assert!((fit.width() / fit.height() - source.x / source.y).abs() < 0.01);
+                assert_eq!(slot.bottom(), next);
+            }
+            assert!(guide_image_fit(slot, vec2(f32::NAN, 10.0)).is_none());
+        }
+    }
+
+    #[test]
+    fn w52_native_guide_index_witness_is_single_contact_and_exact_row() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let row = egui::Id::new("exact guide section");
+            witness_guide_index_hit(ui, row);
+            begin_guide_index_hit(ui, row);
+            assert!(!take_guide_index_hit(ui, row));
+            begin_guide_index_hit(ui, row);
+            witness_guide_index_hit(ui, row.with("different"));
+            assert!(!take_guide_index_hit(ui, row));
+            begin_guide_index_hit(ui, row);
+            witness_guide_index_hit(ui, row);
+            assert!(take_guide_index_hit(ui, row));
+            assert!(!take_guide_index_hit(ui, row));
+        });
+        out.textures_delta.clear();
+    }
 
     fn text(doc: &Doc) -> String {
         doc.blocks

@@ -116,6 +116,7 @@ struct SupportReview {
     visit: u64,
     armed: u64,
     topic: SupportTopic,
+    opener_fraction: Option<f32>,
     shown: Option<u64>,
     last_seen: u64,
 }
@@ -127,6 +128,54 @@ fn review_action(shown: u64, frame: u64, settled: bool, cancel: bool, open: bool
     if cancel || (open && copy) { return Some(ReviewAction::Cancel); }
     if !settled || frame <= shown { return None; }
     if open { Some(ReviewAction::Open) } else if copy { Some(ReviewAction::Copy) } else { None }
+}
+
+// Record the exact opener's position in the travel available to that row.
+// This restores its original offset at the same size, and a reachable offset
+// if translated text, scale or the viewport changes while review is visible.
+fn support_opener_fraction(row: Rect, clip: Rect) -> Option<f32> {
+    if !row.is_finite() || !row.is_positive() || !clip.is_finite()
+        || !clip.contains_rect(row)
+    {
+        return None;
+    }
+    let room = (clip.height() - row.height()).max(0.0);
+    Some(if room > 0.0 { ((row.top() - clip.top()) / room).clamp(0.0, 1.0) } else { 0.0 })
+}
+
+fn support_return_target(row: Rect, clip: Rect, painted_scroll: f32, fraction: f32) -> Option<f32> {
+    if !row.is_finite() || !row.is_positive() || !clip.is_finite()
+        || !clip.is_positive() || !painted_scroll.is_finite() || !fraction.is_finite()
+    {
+        return None;
+    }
+    let room = (clip.height() - row.height()).max(0.0);
+    let target = painted_scroll + row.top() - clip.top() - room * fraction.clamp(0.0, 1.0);
+    target.is_finite().then_some(target.max(0.0))
+}
+
+fn restore_opener_placement(
+    bp: &mut BigPicture,
+    scope: (SteamId, Option<AppId>),
+    topic: SupportTopic,
+    clip: Rect,
+    painted_scroll: f32,
+    fraction: f32,
+) -> bool {
+    if bp.focus.current != Some(support_key(scope, topic.row())) {
+        return false;
+    }
+    let Some((row, Place::Page)) = bp.focus.focused() else {
+        return false;
+    };
+    let Some(target) = support_return_target(row, clip, painted_scroll, fraction) else {
+        return false;
+    };
+    // Set only the target. The root will step/clamp against the freshly
+    // painted parent, without also applying a generic focus-follow margin.
+    bp.scroller("page").target = target;
+    bp.focus.moved = false;
+    true
 }
 
 fn restore_focus_after_consent(bp: &mut BigPicture, scope: (SteamId, Option<AppId>), topic: SupportTopic) {
@@ -443,9 +492,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
     // record once to restore the real opener and let the host reveal that row.
     // This record alone cannot authorize Open or Copy.
     let review = ui.data(|d| d.get_temp::<SupportReview>(review_id));
+    let mut returning = None;
     if bp.support_pending.is_none() && let Some(closed) = review {
         ui.data_mut(|d| d.remove::<SupportReview>(review_id));
         if restore_unlatched_review(bp, closed, scope, frame, page_active, opener_present) {
+            if f.is_steam_skin() {
+                // A release or hover from review must not replace the source
+                // while the underlying page is being painted again.
+                bp.focus.suppress_drawer_pointer();
+                if opener_present {
+                    returning = closed.opener_fraction.map(|fraction| (closed.topic, fraction));
+                }
+            }
             ui.ctx().request_repaint();
         }
     }
@@ -638,6 +696,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
                     visit: bp.page_focus_epoch,
                     armed: frame,
                     topic: kind,
+                    opener_fraction: match bp.focus.focused() {
+                        Some((row, Place::Page)) if f.is_steam_skin() => {
+                            support_opener_fraction(row, ui.clip_rect())
+                        }
+                        _ => None,
+                    },
                     shown: None,
                     last_seen: frame,
                 };
@@ -650,6 +714,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
                 break;
             }
         }
+    }
+    if let Some((kind, fraction)) = returning
+        && restore_opener_placement(bp, scope, kind, ui.clip_rect(), f.view.top() - top, fraction)
+    {
+        ui.ctx().request_repaint();
     }
     y - top + 20.0 * s
 }
@@ -762,6 +831,32 @@ mod tests {
     }
 
     #[test]
+    fn w52_support_review_restores_exact_opener_placement_after_reflow() {
+        let rect = |top, height| Rect::from_min_size(pos2(40.0, top), vec2(220.0, height));
+        let clip = rect(100.0, 240.0);
+        let original = rect(226.0, 72.0);
+        let fraction = support_opener_fraction(original, clip).unwrap();
+        assert_eq!(fraction, 0.75);
+
+        // Review was scrolled independently. Convert the new screen-space
+        // rect using that exact paint offset, not the remembered parent pixels.
+        let from_review = 540.0;
+        let after_review = original.translate(vec2(0.0, 400.0 - from_review));
+        assert_eq!(support_return_target(after_review, clip, from_review, fraction), Some(400.0));
+
+        // Reflowed long text adds height to earlier content and the opener.
+        let narrow_clip = rect(120.0, 180.0);
+        let taller = rect(270.0, 96.0);
+        let target = support_return_target(taller, narrow_clip, from_review, fraction).unwrap();
+        let revealed = taller.translate(vec2(0.0, from_review - target));
+        assert!(narrow_clip.contains_rect(revealed));
+        assert_eq!(revealed.top() - narrow_clip.top(), 63.0);
+        assert_eq!(support_opener_fraction(rect(90.0, 72.0), clip), None);
+        assert_eq!(support_opener_fraction(Rect::NOTHING, clip), None);
+        assert_eq!(support_return_target(taller, narrow_clip, f32::NAN, fraction), None);
+    }
+
+    #[test]
     fn refund_review_requires_a_later_frame_and_only_one_deliberate_action() {
         assert_eq!(review_action(4, 4, true, false, true, false), None);
         assert_eq!(review_action(4, 5, false, false, true, false), None);
@@ -830,7 +925,8 @@ mod tests {
                 let shown = ui.ctx().cumulative_frame_nr();
                 assert!(shown > armed);
                 review = Some(SupportReview {
-                    scope, visit: bp.page_focus_epoch, armed, topic, shown: Some(shown), last_seen: shown,
+                    scope, visit: bp.page_focus_epoch, armed, topic, opener_fraction: None,
+                    shown: Some(shown), last_seen: shown,
                 });
                 bp.focus.current = Some(consent);
                 bp.focus.by_pointer = false;
@@ -861,7 +957,17 @@ mod tests {
                 assert!(bp.focus.moved);
                 assert!(!bp.focus.controller_press_on(opener));
                 assert!(!restore_unlatched_review(&mut bp, review, scope, frame, true, true));
-                assert!(!bp.focus.item(ui, opener, bounds, screen.intersect(ui.clip_rect()), Place::Page).activated);
+                let clip = screen.intersect(ui.clip_rect());
+                let from_review = 200.0;
+                bp.scroller("page").pos = from_review;
+                let source_place = support_opener_fraction(bounds, clip).unwrap();
+                assert!(!restore_opener_placement(&mut bp, scope, topic, clip, from_review, source_place));
+                let shifted = bounds.translate(vec2(0.0, -40.0));
+                assert!(!bp.focus.item(ui, opener, shifted, clip, Place::Page).activated);
+                assert!(restore_opener_placement(&mut bp, scope, topic, clip, from_review, source_place));
+                assert_eq!(bp.focus.current, Some(opener));
+                assert!((bp.scroller("page").target - 160.0).abs() < 0.01);
+                assert_eq!(bp.scroller("page").pos, from_review);
             });
             closed.textures_delta.clear();
             let mut back_input = input;
@@ -887,7 +993,7 @@ mod tests {
         bp.open(Page::Support(scope.0, scope.1), 1.0);
         let review = SupportReview {
             scope, visit: bp.page_focus_epoch, armed: 10, topic: SupportTopic::General,
-            shown: Some(11), last_seen: 12,
+            opener_fraction: None, shown: Some(11), last_seen: 12,
         };
         let cancel = Some(support_key(scope, "cancel"));
         bp.focus.current = cancel;
@@ -909,7 +1015,7 @@ mod tests {
         bp.open(Page::Support(scope.0, scope.1), 1.0);
         let review = SupportReview {
             scope, visit: bp.page_focus_epoch, armed: 10, topic: SupportTopic::Refund,
-            shown: Some(11), last_seen: 12,
+            opener_fraction: None, shown: Some(11), last_seen: 12,
         };
         let review_row = support_key(scope, "open");
         let back = support_key(scope, "back");
