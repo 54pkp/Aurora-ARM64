@@ -106,9 +106,37 @@ enum Load<T> {
 }
 type Shared<T> = Arc<Mutex<Load<T>>>;
 
-// The native Search grid requests one ranked, typed SearchSuggestions result.
-// Query's offset service does not accept this text; don't use it as page two.
+// The native Search grid starts with one ranked SearchSuggestions result.
+// Query's offset service does not accept this text. Explicit expansion asks
+// for a larger bounded prefix of the same suggestion request, never page two.
 const NATIVE_SEARCH_LIMIT: u32 = 19;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum NativeSearchNextKind { Load, Loading, Retry, Refresh }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct NativeSearchNext {
+    pub(crate) generation: u64,
+    revision: u64,
+    limit: u32,
+    pub(crate) kind: NativeSearchNextKind,
+}
+
+#[cfg(test)]
+impl NativeSearchNext {
+    pub(crate) fn fixture(generation: u64, revision: u64, limit: u32, kind: NativeSearchNextKind) -> Self {
+        Self { generation, revision, limit, kind }
+    }
+}
+
+struct NativeSearchExtension {
+    limit: u32,
+    slot: Shared<store::query::SearchPage>,
+    worker: tokio::task::AbortHandle,
+}
+impl Drop for NativeSearchExtension {
+    fn drop(&mut self) { self.worker.abort(); }
+}
 
 struct NativeSearchRead {
     query: String,
@@ -117,14 +145,79 @@ struct NativeSearchRead {
     worker: tokio::task::AbortHandle,
     drawn: bool,
     published: bool,
+    generation: u64,
+    revision: u64,
+    expanded: Option<store::query::SearchPage>,
+    extension: Option<NativeSearchExtension>,
+    extension_error: Option<NativeSearchNextKind>,
+    exhausted: bool,
 }
 
 impl NativeSearchRead {
     fn result(&self) -> Option<Result<store::query::SearchPage, String>> {
+        if let Some(page) = &self.expanded {
+            return Some(Ok(page.clone()));
+        }
         match &*self.slot.lock().unwrap() {
             Load::Loading => None,
             Load::Ready(page) => Some(Ok(page.clone())),
             Load::Failed(error) => Some(Err(error.clone())),
+        }
+    }
+
+    fn with_page<R>(&self, f: impl FnOnce(&store::query::SearchPage) -> R) -> Option<R> {
+        if let Some(page) = &self.expanded { return Some(f(page)); }
+        match &*self.slot.lock().unwrap() {
+            Load::Ready(page) => Some(f(page)),
+            _ => None,
+        }
+    }
+
+    fn next(&self) -> Option<NativeSearchNext> {
+        if !self.published || self.exhausted { return None; }
+        let (limit, kind) = if let Some(extension) = &self.extension {
+            (extension.limit, NativeSearchNextKind::Loading)
+        } else {
+            (self.with_page(|page| page.next_suggestion_limit()).flatten()?,
+             self.extension_error.unwrap_or(NativeSearchNextKind::Load))
+        };
+        Some(NativeSearchNext { generation: self.generation, revision: self.revision, limit, kind })
+    }
+
+    fn cancel_extension(&mut self) {
+        if self.extension.take().is_some() {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    fn poll_extension(&mut self) {
+        let Some(extension) = &self.extension else { return; };
+        let complete = match &*extension.slot.lock().unwrap() {
+            Load::Loading => return,
+            Load::Ready(page) => Ok(page.clone()),
+            Load::Failed(error) => Err(error.clone()),
+        };
+        let limit = extension.limit;
+        self.extension = None; // retire the exact completed worker/slot
+        self.revision = self.revision.wrapping_add(1);
+        match complete {
+            Ok(page) => match self.with_page(|old| old.verified_suggestion_growth(&page, limit)).flatten() {
+                Some(true) => {
+                    self.expanded = Some(page);
+                    self.extension_error = None;
+                }
+                Some(false) => {
+                    // A qualifying prefix without a new filtered app is not
+                    // another automatic request, even if metadata claims more.
+                    self.exhausted = true;
+                    self.extension_error = None;
+                }
+                None => {
+                    // Never concatenate reordered or incomplete prefixes.
+                    self.extension_error = Some(NativeSearchNextKind::Refresh);
+                }
+            },
+            Err(_) => self.extension_error = Some(NativeSearchNextKind::Retry),
         }
     }
 }
@@ -394,6 +487,7 @@ pub struct Store {
     /// AuroraDefault's search, kept apart from native Search and the Store page.
     tv_search: Option<(String, Shared<Vec<Item>>)>,
     native_search: Option<NativeSearchRead>,
+    native_search_generation: u64,
     /// Bumped on locale reset, account switch, or offline transition so stale HTTP replies drop silently.
     fetch_epoch: Arc<AtomicU64>,
     /// Bumped when cart names, details, or content filters change.
@@ -494,6 +588,7 @@ impl Store {
             cart_browser: None,
             tv_search: None,
             native_search: None,
+            native_search_generation: 0,
             search: None,
             view: View::Home,
             hero: 0,
@@ -1170,15 +1265,77 @@ impl Store {
             let (slot, worker) = self.fetch_abortable(read(
                 self.api.clone(), query.to_owned(), NATIVE_SEARCH_LIMIT, excluded.clone(),
             ));
+            self.native_search_generation = self.native_search_generation.wrapping_add(1);
             self.native_search = Some(NativeSearchRead {
                 query: query.to_owned(), excluded, slot, worker, drawn: false, published: false,
+                generation: self.native_search_generation, revision: 0, expanded: None,
+                extension: None, extension_error: None, exhausted: false,
             });
         }
         let current = self.native_search.as_mut()?;
         current.drawn = true;
+        current.poll_extension();
         let result = current.result();
         current.published |= result.is_some();
         result
+    }
+
+    pub(crate) fn native_search_next(&self) -> Option<NativeSearchNext> {
+        self.native_search.as_ref()?.next()
+    }
+
+    pub(crate) fn native_search_provider_generation(&self) -> Option<u64> {
+        self.native_search.as_ref().filter(|read| read.published).map(|read| read.generation)
+    }
+
+    pub(crate) fn native_search_has_full_entry(&self) -> bool {
+        self.native_search.as_ref().is_some_and(|read| read.published
+            && (read.next().is_some() || read.expanded.is_some() || read.exhausted))
+    }
+
+    /// This call is reachable only from a current painted Search action.
+    /// The exact provider ticket prevents a late physical release from
+    /// attaching to a new query, retry, locale or platform selection.
+    pub(crate) fn start_native_search_next(&mut self, ctx: &Ctx, query: &str, ticket: NativeSearchNext) -> bool {
+        if !ctx.state.online() || ctx.state.steam_id == 0 || !self.sync_locale(ctx) {
+            return false;
+        }
+        let excluded: Vec<_> = self.hidden.iter().copied().collect();
+        self.begin_native_search_next(query, excluded, ticket, |api, term, limit, excluded| async move {
+            api.search_suggestions(&term, limit, &excluded).await
+        })
+    }
+
+    fn begin_native_search_next<F>(&mut self, query: &str, excluded: Vec<u32>, ticket: NativeSearchNext,
+        read: impl FnOnce(PlatformCatalog, String, u32, Vec<u32>) -> F) -> bool
+    where F: Future<Output = store::Result<store::query::SearchPage>> + Send + 'static
+    {
+        let Some(current) = self.native_search.as_ref() else { return false; };
+        if current.query != query || current.excluded != excluded || current.next() != Some(ticket)
+            || ticket.kind == NativeSearchNextKind::Loading {
+            return false;
+        }
+        if ticket.kind == NativeSearchNextKind::Refresh {
+            // Explicit full refresh of this query: do not present reordered
+            // data as an append. The visit retires its old result action IDs.
+            self.retire_native_search();
+            return true;
+        }
+        let (slot, worker) = self.fetch_abortable(read(
+            self.api.clone(), query.to_owned(), ticket.limit, excluded,
+        ));
+        let current = self.native_search.as_mut().expect("current native search");
+        current.revision = current.revision.wrapping_add(1);
+        current.extension_error = None;
+        current.extension = Some(NativeSearchExtension { limit: ticket.limit, slot, worker });
+        self.egui.request_repaint();
+        true
+    }
+
+    pub(crate) fn cancel_native_search_next(&mut self) {
+        if let Some(current) = self.native_search.as_mut() {
+            current.cancel_extension();
+        }
     }
 
     pub(crate) fn retire_native_search(&mut self) {
@@ -1190,6 +1347,10 @@ impl Store {
     pub(crate) fn retire_unpublished_native_search(&mut self) {
         if self.native_search.as_ref().is_some_and(|read| !read.published) {
             self.retire_native_search();
+        } else {
+            // A published prefix can remain for same-view Back; never retain
+            // an unpublished continuation across a departed visit.
+            self.cancel_native_search_next();
         }
     }
 
@@ -3825,6 +3986,57 @@ mod tests {
             assert!(super::is_loading(&stale));
             assert!(poll_synthetic_search(&mut store, "portal", vec![3]).is_none());
         }
+    }
+
+    #[test]
+    fn w52_native_suggestion_expansion_rejects_late_slot_and_reordered_prefix() {
+        use super::NativeSearchNextKind as Kind;
+        let page = |limit, ids: &[u32]| {
+            let response=serde_json::json!({"response":{"metadata":{"total_matching_records":200},
+                "store_items":ids.iter().map(|id|serde_json::json!({"item_type":0,"id":id,"name":"Fixture"})).collect::<Vec<_>>() }});
+            store::query::decode_suggestion_response(&serde_json::to_vec(&response).unwrap(),limit).unwrap().0
+        };
+        let (_rt,mut store)=offline_store();
+        let _=seed_synthetic_search(&mut store,"query",vec![3],page(19,&[1,1,2]));
+        assert_eq!(poll_synthetic_search(&mut store,"query",vec![3]).unwrap().unwrap().items.len(),2);
+        let start = |store:&mut super::Store,ticket| store.begin_native_search_next("query",vec![3],ticket,
+            |_,_,_,_| std::future::pending());
+        let first=store.native_search_next().unwrap();
+        assert_eq!(first.kind,Kind::Load);
+        assert!(start(&mut store,first));
+        assert!(!start(&mut store,first)); // same physical release cannot start twice
+        let stale=store.native_search.as_ref().unwrap().extension.as_ref().unwrap().slot.clone();
+        store.retire_unpublished_native_search(); // B: retain published prefix only
+        let fresh=store.native_search_next().unwrap();
+        assert_ne!(first,fresh); assert!(start(&mut store,fresh));
+        let actual=store.native_search.as_ref().unwrap().extension.as_ref().unwrap().slot.clone();
+        *stale.lock().unwrap()=super::Load::Ready(page(38,&[1,1,2,999]));
+        assert_eq!(poll_synthetic_search(&mut store,"query",vec![3]).unwrap().unwrap().items.len(),2);
+        *actual.lock().unwrap()=super::Load::Failed("synthetic transport failure".into());
+        assert_eq!(poll_synthetic_search(&mut store,"query",vec![3]).unwrap().unwrap().items.len(),2);
+        let retry=store.native_search_next().unwrap(); assert_eq!(retry.kind,Kind::Retry);
+        assert!(start(&mut store,retry)); assert!(!start(&mut store,retry));
+        let retried=store.native_search.as_ref().unwrap().extension.as_ref().unwrap().slot.clone();
+        *actual.lock().unwrap()=super::Load::Ready(page(38,&[1,1,2,999]));
+        *retried.lock().unwrap()=super::Load::Ready(page(38,&[1,1,2,3]));
+        let accepted=poll_synthetic_search(&mut store,"query",vec![3]).unwrap().unwrap();
+        assert_eq!(accepted.items.iter().map(|item|item.app_id).collect::<Vec<_>>(),[1,2,3]);
+        let more=store.native_search_next().unwrap(); assert_eq!(more.kind,Kind::Load);
+        assert!(start(&mut store,more));
+        let reordered=store.native_search.as_ref().unwrap().extension.as_ref().unwrap().slot.clone();
+        *reordered.lock().unwrap()=super::Load::Ready(page(57,&[1,2,1,3,4]));
+        assert_eq!(poll_synthetic_search(&mut store,"query",vec![3]).unwrap().unwrap().items.len(),3);
+        let refresh=store.native_search_next().unwrap(); assert_eq!(refresh.kind,Kind::Refresh);
+        assert!(start(&mut store,refresh)); assert!(store.native_search.is_none());
+        let _=seed_synthetic_search(&mut store,"query",vec![3],page(19,&[8,9]));
+        let _=poll_synthetic_search(&mut store,"query",vec![3]);
+        assert!(!start(&mut store,refresh)); // retired full view cannot authorize new one
+        let fresh=store.native_search_next().unwrap(); assert!(start(&mut store,fresh));
+        let no_growth=store.native_search.as_ref().unwrap().extension.as_ref().unwrap().slot.clone();
+        *no_growth.lock().unwrap()=super::Load::Ready(page(38,&[8,9,9]));
+        assert_eq!(poll_synthetic_search(&mut store,"query",vec![3]).unwrap().unwrap().items.len(),2);
+        assert!(store.native_search_next().is_none()); // no increment stops
+        assert!(store.native_search_has_full_entry()); // explicit Store remains
     }
 
     #[test]

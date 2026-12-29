@@ -102,6 +102,7 @@ pub(super) enum FocusAnchor {
     Friend { key: FriendKey, slot: usize },
     Retry(StoreRetryKey),
     StoreMore(StoreRetryKey),
+    StoreContinue(StoreRetryKey),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -151,6 +152,9 @@ pub(super) struct Visit {
     focus_anchor: Option<FocusAnchor>,
     library_count: Option<usize>,
     store_count: Option<usize>,
+    store_full_entry: bool,
+    store_provider_generation: Option<u64>,
+    store_next: Option<crate::builtin::store::NativeSearchNext>,
     hidden_matches: std::collections::BTreeSet<AppId>,
     pub(super) scope: Scope,
 }
@@ -206,6 +210,9 @@ impl Visit {
             self.focus_anchor = None;
             self.library_count = None;
             self.store_count = None;
+            self.store_full_entry = false;
+            self.store_provider_generation = None;
+            self.store_next = None;
             self.hidden_matches.clear();
             self.query.clear();
             self.query.push_str(query);
@@ -305,7 +312,8 @@ impl Visit {
     // The overflow action belongs to the response, not to a particular app.
     pub(super) fn store_more_key(&self) -> Option<StoreRetryKey> {
         (self.store_issued && !self.store_failed && !self.query.trim().is_empty()
-            && self.scope.shows(Source::Store) && self.store_count.is_some_and(|n| n >= 19)
+            && self.scope.shows(Source::Store)
+            && (self.store_full_entry || self.store_count.is_some_and(|n| n >= 19))
             && self.owner.as_ref().is_some_and(Owner::can_read_store))
             .then_some(StoreRetryKey { generation: self.generation, attempt: self.store_attempt })
     }
@@ -315,10 +323,52 @@ impl Visit {
             && self.query == query && self.edit_epoch == epoch
     }
 
+    /// The native next action and independent explicit Store entry are
+    /// supplied only by a currently polled, genuine suggestion response.
+    pub(super) fn set_native_store_actions(&mut self, full_entry: bool,
+        next: Option<crate::builtin::store::NativeSearchNext>, provider: Option<u64>) -> bool
+    {
+        let before = (self.store_full_entry,self.store_next,self.store_provider_generation);
+        if let Some(provider) = provider {
+            if self.store_provider_generation.is_some_and(|prior| prior != provider) {
+                // A new backend base (e.g. platform/descriptor change) can
+                // share the same text but not any old Store input identity.
+                self.store_attempt = self.store_attempt.wrapping_add(1);
+            }
+            self.store_provider_generation = Some(provider);
+        }
+        self.store_full_entry = full_entry;
+        self.store_next = if full_entry { next } else { None };
+        before != (self.store_full_entry,self.store_next,self.store_provider_generation)
+    }
+
+    pub(super) fn store_continue(&self) -> Option<(StoreRetryKey, crate::builtin::store::NativeSearchNext)> {
+        let key = self.store_more_key()?;
+        Some((key, self.store_next?))
+    }
+
+    pub(super) fn continue_current(&self, key: StoreRetryKey, ticket: crate::builtin::store::NativeSearchNext,
+        owner: &Owner, query: &str, epoch: u64) -> bool
+    {
+        self.store_continue() == Some((key,ticket)) && self.more_current(key,owner,query,epoch)
+    }
+
+    pub(super) fn refresh_native_store(&mut self) {
+        self.retire_store_slot();
+        self.clear_focus();
+    }
+
+    pub(super) fn cancel_native_store_next(&mut self) {
+        self.store_next = None;
+    }
+
     fn retire_store_slot(&mut self) {
         self.store_issued = false;
         self.store_failed = false;
         self.store_count = None;
+        self.store_full_entry = false;
+        self.store_provider_generation = None;
+        self.store_next = None;
         self.store_attempt = self.store_attempt.wrapping_add(1);
     }
 
@@ -459,6 +509,7 @@ impl Visit {
             FocusAnchor::Friend { key, .. } => self.friend_key(key.steam_id) == Some(key),
             FocusAnchor::Retry(key) => self.store_retry_key() == Some(key),
             FocusAnchor::StoreMore(key) => self.store_more_key() == Some(key),
+            FocusAnchor::StoreContinue(key) => self.store_continue().is_some_and(|(current,_)| current == key),
         }
     }
 
@@ -710,6 +761,39 @@ mod tests {
         visit.sync(logged.clone(), "a", 3, 1, false);
         assert!(!visit.friend_current(initial, &logged, "a", 3));
         assert!(visit.friend_current(visit.friend_key(id).unwrap(), &logged, "a", 3));
+    }
+
+    #[test]
+    fn w52_store_continuation_ticket_is_retired_by_provider_edit_owner_and_refresh() {
+        use crate::builtin::store::{NativeSearchNext,NativeSearchNextKind as Kind};
+        let a=owner(7,"english");
+        let mut visit=Visit::default();
+        visit.sync(a.clone(),"query",2,1,false);
+        visit.store_polled();
+        let first=NativeSearchNext::fixture(3,0,38,Kind::Load);
+        visit.set_native_store_actions(true,Some(first),Some(3));
+        let (key, _)=visit.store_continue().unwrap();
+        let row=visit.key(Source::Store,42);
+        assert!(visit.continue_current(key,first,&a,"query",2));
+        let changed=NativeSearchNext::fixture(3,1,38,Kind::Retry);
+        visit.set_native_store_actions(true,Some(changed),Some(3));
+        assert!(!visit.continue_current(key,first,&a,"query",2));
+        assert!(visit.continue_current(key,changed,&a,"query",2));
+        // Another platform/descriptor provider with the same text retires
+        // both the previous action ID and old same-AppID result input.
+        let new=NativeSearchNext::fixture(4,0,38,Kind::Load);
+        visit.set_native_store_actions(true,Some(new),Some(4));
+        let (new_key,_)=visit.store_continue().unwrap();
+        assert_ne!(key,new_key);
+        assert!(!visit.current(row,&a,"query",2));
+        assert!(!visit.continue_current(key,new,&a,"query",2));
+        visit.refresh_native_store();
+        assert!(visit.store_continue().is_none() && visit.store_more_key().is_none());
+        visit.sync(a.clone(),"other",3,1,false);
+        visit.sync(a.clone(),"query",4,1,false);
+        assert!(!visit.continue_current(new_key,new,&a,"query",4));
+        visit.sync(owner(8,"english"),"query",4,1,false);
+        assert!(!visit.continue_current(new_key,new,&a,"query",4));
     }
 
     #[test]
