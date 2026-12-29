@@ -6097,28 +6097,32 @@ mod tests {
                 ctx.set_zoom_factor(zoom);
                 let effective = native * zoom;
                 let screen = Rect::from_min_size(Pos2::ZERO, vec2(480.0, 360.0) / effective);
+                let title = "Exit the official Steam client?";
+                let heading = title.to_uppercase();
                 let message = "Synthetic pending sync review. ".repeat(30);
                 let mut consent = Consent::default();
                 let mut footer = None;
                 let mut body_point = None;
                 let mut initial_text_y = None;
                 let mut scrolled = false;
+                let mut read_to = 0.0_f32;
+                let mut tail_visible = false;
                 let mut wrapped = false;
                 // Area measures invisibly, then fades in. Give Consent a complete,
                 // fully opaque layout pass before checking its default focus.
                 let dt = 0.033;
                 let settled = f64::from(ctx.global_style().animation_time) + 3.0 * dt;
-                for frame in 0..14 {
+                for frame in 0..128 {
                     let time = if frame < 3 { frame as f64 * dt } else { settled + (frame - 3) as f64 * dt };
                     let mut raw = egui::RawInput {
                         screen_rect: Some(screen), time: Some(time), ..Default::default()
                     };
                     raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(native);
-                    if frame == 7 && let Some(point) = body_point {
+                    if frame >= 7 && let Some(point) = body_point {
                         raw.events = vec![
                             egui::Event::PointerMoved(point),
                             egui::Event::MouseWheel {
-                                unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -120.0),
+                                unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -16.0),
                                 phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown,
                                 modifiers: egui::Modifiers::NONE,
                             },
@@ -6129,7 +6133,7 @@ mod tests {
                         let mut input = Input::default();
                         let modal = draw_handoff_modal(
                             &ctx, Id::unique("w51-handoff-localized-actions"),
-                            "Exit the official Steam client?", &message, None, cancel, confirm, &mut input,
+                            title, &message, None, cancel, confirm, &mut input,
                         );
                         assert!(consent.decide_for_request(21, input, &modal, SpPalette::FOCUS_BG).is_none());
                         if frame == 1 {
@@ -6162,17 +6166,42 @@ mod tests {
                             assert!(clip.expand(0.5).contains_rect(ink_rect));
                             wrapped |= galley.rows.len() > 1;
                         }
-                        let (y, body_clip) = out.shapes.iter().find_map(|shape| {
+                        // egui culls a Label entirely outside its ScrollArea.
+                        // The heading and message are separate labels. Start
+                        // the wheel over whichever is visible, then require
+                        // uninterrupted coverage of the entire message.
+                        let painted = |label: &str| out.shapes.iter().find_map(|shape| {
                             let egui::Shape::Text(text) = &shape.shape else { return None };
-                            (text.galley.job.text == message).then_some((text.pos.y, shape.clip_rect))
-                        }).expect("actual wrapped disclosure paint");
+                            (text.galley.job.text == label).then_some((text, shape.clip_rect))
+                        });
+                        let body = painted(&message);
+                        let (text, body_clip) = body.or_else(|| painted(&heading))
+                            .expect("visible disclosure heading or message");
+                        assert!(body_clip.is_positive() && !text.galley.elided);
                         assert!(body_clip.bottom() <= left.top());
                         body_point.get_or_insert(body_clip.center());
-                        let initial = *initial_text_y.get_or_insert(y);
-                        scrolled |= y < initial - 4.0;
+                        let ink = text.galley.rect.translate(text.pos.to_vec2());
+                        assert!(ink.intersects(body_clip));
+                        if body.is_none() {
+                            assert!(initial_text_y.is_none(), "message disappeared while scrolling");
+                            let gap = 12.0 + ctx.global_style().spacing.item_spacing.y;
+                            assert!(ink.bottom() + gap + 1.0 >= body_clip.bottom(),
+                                "message missing despite visible space below heading");
+                        } else {
+                            assert!(text.galley.rows.len() > 1 && ink.height() > body_clip.height());
+                            let initial = *initial_text_y.get_or_insert(ink.top());
+                            scrolled |= ink.top() < initial - 4.0;
+                            assert!(body_clip.top() - ink.top() <= read_to + 1.0,
+                                "wheel skipped part of the disclosure");
+                            read_to = read_to.max(body_clip.bottom() - ink.top());
+                            if ink.bottom() <= body_clip.bottom() + 1.0 {
+                                tail_visible = true;
+                                break;
+                            }
+                        }
                     }
                 }
-                assert!(scrolled);
+                assert!(scrolled && tail_visible, "actual wrapped disclosure must scroll to its end: {confirm} at {effective}");
                 if effective >= 1.4 {
                     assert!(wrapped, "narrow scaled footer must allocate multiple real lines");
                     assert!(footer.unwrap().0.height() > 48.0);
