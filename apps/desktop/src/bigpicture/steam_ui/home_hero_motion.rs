@@ -18,6 +18,9 @@ const PERIOD: f64 = 25.0;
 // isn't an additional phase of a carousel switch.
 const FADE: f64 = 0.300;
 const FRAME: Duration = Duration::from_millis(33);
+// Speculative neighbors are not presentation work. Revisit a stable demand
+// periodically (including a saturated decoder), not on every 120Hz UI pass.
+const WARM_INTERVAL: f64 = 0.125;
 
 #[derive(Clone)]
 struct Art {
@@ -85,6 +88,15 @@ fn motion_boundary(ctx: &Context) -> (MotionBoundary, bool) {
     { let _ = ctx; (MotionBoundary::default(), false) }
 }
 
+#[derive(Clone, Copy)]
+struct WarmProbe {
+    app: AppId,
+    size: egui::Vec2,
+    density: f32,
+    animated: bool,
+    at: f64,
+}
+
 #[derive(Clone, Default)]
 struct Scene {
     scope: Option<Id>,
@@ -110,6 +122,7 @@ struct Scene {
     outgoing_elapsed: f64,
     transition_direction: i8,
     preloaded: Option<String>,
+    warm_probe: Option<WarmProbe>,
     held_upgrade: Option<HeldUpgrade>,
     failed_held_resize: Option<HeldUpgrade>,
     upgrade_generation: u64,
@@ -472,6 +485,17 @@ impl Scene {
         }
     }
 
+    fn warm_due(&mut self, app: AppId, size: egui::Vec2, density: f32, animated: bool, now: f64) -> bool {
+        if self.warm_probe.is_some_and(|prior|
+            prior.app == app && prior.size == size && prior.density == density
+                && prior.animated == animated && now >= prior.at && now - prior.at < WARM_INTERVAL)
+        {
+            return false;
+        }
+        self.warm_probe = Some(WarmProbe { app, size, density, animated, at: now });
+        true
+    }
+
     fn backdrop_uri(&self, picked: Option<String>) -> Option<String> {
         // Keep the displayed texture hot in Home's bounded cache. Rapid
         // pending choices must not evict the texture we still draw.
@@ -523,6 +547,7 @@ fn poll(
     app: AppId,
     paint: custom::Paint,
     keep: [Option<AppId>; 2],
+    resident: Option<&Art>,
 ) -> (Option<Art>, Option<String>, bool) {
     match custom::frame(ui.ctx(), art, app, paint, keep) {
         Ok(Some((uri, handle))) => {
@@ -562,7 +587,10 @@ fn poll(
         return (None, None, urls.is_empty());
     }
 
-    let (texture, uri, pending) = poll_urls(ui, rect, &urls);
+    // A resident is admitted only for this exact AppID, after the per-pass
+    // lease check. It is never used for a different app or changed source.
+    let resident = resident.filter(|a| a.app == app && a._owner.is_none());
+    let (texture, uri, pending) = poll_urls_with_resident(ui, rect, &urls, resident);
     let ready = texture.zip(uri.as_ref()).map(|(texture, uri)| Art {
         app,
         uri: uri.clone(),
@@ -579,11 +607,34 @@ pub(super) fn poll_urls(
     rect: Rect,
     urls: &[String],
 ) -> (Option<SizedTexture>, Option<String>, bool) {
+    poll_urls_with_resident(ui, rect, urls, None)
+}
+
+fn poll_urls_with_resident(
+    ui: &Ui,
+    rect: Rect,
+    urls: &[String],
+    resident: Option<&Art>,
+) -> (Option<SizedTexture>, Option<String>, bool) {
     if !primitives::rect_is_finite(rect.intersect(ui.clip_rect())) {
         return (None, None, false);
     }
+    let density = ui.ctx().pixels_per_point();
     for url in urls {
-        let uri = home_hero_uri(url, rect.size(), ui.ctx().pixels_per_point());
+        let same_source = resident.filter(|art| {
+            parse_sized(&art.uri).is_some_and(|(source, cover, _, _)|
+                !cover && source == url.as_str())
+        });
+        let uri = if let Some(art) = same_source {
+            // Never replace a verified larger bucket with a smaller one.
+            // A growth on either axis must keep the other resident dimension.
+            let Some(uri) = held_resize_uri(&art.uri, rect.size(), density) else {
+                return (Some(art.texture), Some(art.uri.clone()), false);
+            };
+            uri
+        } else {
+            home_hero_uri(url, rect.size(), density)
+        };
         match ui
             .ctx()
             .try_load_texture(&uri, egui::TextureOptions::LINEAR, Default::default())
@@ -593,10 +644,18 @@ pub(super) fn poll_urls(
             {
                 return (Some(texture), Some(uri), false);
             }
+            _ if same_source.is_some() => {
+                // Growing the viewport is not an art/source change. A failed
+                // or still-pending decode of the higher bucket must not clear
+                // the actual leased frame (or interrupt its in-flight blend).
+                let art = same_source.expect("current matching resident");
+                return (Some(art.texture), Some(art.uri.clone()), false);
+            }
             Ok(TexturePoll::Pending { .. }) => return (None, Some(uri), true),
             _ => {}
         }
     }
+    // An empty candidate list represents gap15's local probe pending.
     (None, None, urls.is_empty())
 }
 
@@ -690,6 +749,7 @@ pub(super) fn paint(
         // Keep selection across scrolling below the Hero; a hidden pane
         // cannot consume a held upgrade and does not start or draw new art.
         scene.clear_held_upgrade(ctx);
+        scene.warm_probe = None;
         let uri = scene.visible_active(app, animate).map(|art| art.uri.clone());
         ctx.data_mut(|d| d.insert_temp(key(), scene));
         return uri;
@@ -725,10 +785,12 @@ pub(super) fn paint(
         // The selected app may be the outgoing one. A normal custom
         // poll writes into its retained frame's shared handle; postpone
         // that until this swap ends. Other candidates may decode only.
-        if scene.inactive.as_ref().is_some_and(|a| a.app != app) {
+        if scene.inactive.as_ref().is_some_and(|a| a.app != app)
+            && scene.warm_due(app, rect.size(), ctx.pixels_per_point(), true, now)
+        {
             let _ = poll(
                 ui, rect, sources, app, custom::Paint::Preload { animate: true },
-                scene.custom_keep(),
+                scene.custom_keep(), None,
             );
         }
         scene.active.as_ref().map(|a| a.uri.clone())
@@ -749,6 +811,7 @@ pub(super) fn paint(
             app,
             scene.custom_paint(app, now, moving),
             scene.custom_keep(),
+            scene.active.as_ref(),
         );
         if !(hold && pending && current.is_none()) {
             scene.present(current, pending, now, moving);
@@ -831,16 +894,6 @@ pub(super) fn paint(
         .filter(|&n| n != 0 && n != app
             && !scene.active.as_ref().is_some_and(|a| a.app == n)
             && !scene.inactive.as_ref().is_some_and(|a| a.app == n));
-    let preload = neighbor.and_then(|id| {
-        poll(
-            ui, rect, sources, id, custom::Paint::Preload { animate: false },
-            scene.custom_keep(),
-        ).1
-    });
-    // Canonical preload identities may have consumers outside Home. The
-    // shared loader owns their expiry; only Home's private candidate can be
-    // explicitly forgotten before it ever becomes visible.
-    scene.preloaded = preload;
     let uri = if show_active {
         scene.backdrop_uri(picked)
     } else if let Some(old) = outgoing {
@@ -848,6 +901,24 @@ pub(super) fn paint(
     } else {
         picked
     };
+    // A warm candidate never controls presentation. Re-query immediately on
+    // AppID, viewport size or density change, otherwise use a bounded retry
+    // cadence. Foreground selection and deferred retarget above are unaffected.
+    if let Some(id) = neighbor {
+        if scene.warm_due(id, rect.size(), ctx.pixels_per_point(), false, now) {
+            scene.preloaded = poll(
+                ui, rect, sources, id, custom::Paint::Preload { animate: false },
+                scene.custom_keep(), None,
+            ).1;
+        }
+    } else {
+        // Canonical preload keys can have other consumers. Drop only our
+        // marker: the shared loader owns the actual expiry.
+        if !deferred {
+            scene.warm_probe = None;
+        }
+        scene.preloaded = None;
+    }
     ui.ctx().data_mut(|d| d.insert_temp(key(), scene));
     uri
 }
@@ -1040,6 +1111,88 @@ mod tests {
         let mut output = ctx.run_ui(egui::RawInput { time: Some(13.0), ..Default::default() }, |_| {});
         output.textures_delta.clear();
         assert!(ctx.data(|d| d.get_temp::<Scene>(key())).is_none(), "unmount releases the Home scene");
+    }
+
+    #[test]
+    fn w51_home_live_resize_retains_exact_same_source_through_terminal_miss_and_blend() {
+        let (ctx, fixture, cards, urls) = w28_still_fixture();
+        let density = ctx.pixels_per_point();
+        let small = vec2(640.0, 320.0);
+        let large = vec2(1500.0, 750.0);
+        let a = home_hero_uri(&urls[0], small, density);
+        let b = home_hero_uri(&urls[1], small, density);
+        let grown_b = held_resize_uri(&b, large, density).unwrap();
+        let grown_c = home_hero_uri(&urls[2], large, density);
+        fixture.set(&a, true);
+        fixture.set(&b, true);
+        let aid = w28_paint_stills(&ctx, &cards, small, Some(0), 1.0).1[0].0;
+        assert_eq!(w28_paint_stills(&ctx, &cards, small, Some(1), 1.05).1, vec![(aid, 255)]);
+        let blended = w28_paint_stills(&ctx, &cards, small, Some(1), 1.15).1;
+        assert_eq!(blended.len(), 2);
+        let bid = blended[1].0;
+
+        // The new bucket initially has no decodable image. Both live IDs
+        // survive the resize; no blank frame or new transition is admitted.
+        let (uri, resized) = w28_paint_stills(&ctx, &cards, large, Some(1), 1.18);
+        assert_eq!(uri.as_deref(), Some(b.as_str()));
+        assert_eq!(resized.iter().map(|p| p.0).collect::<Vec<_>>(), vec![aid, bid]);
+        // Fast C -> B reversal while the earlier A -> B fade is live.
+        // A missing deferred C can neither erase the blend nor resurrect A.
+        for (focus, at) in [(2, 1.22), (1, 1.25)] {
+            let (uri, frame) = w28_paint_stills(&ctx, &cards, large, Some(focus), at);
+            assert_eq!(uri.as_deref(), Some(b.as_str()));
+            assert_eq!(frame.iter().map(|p| p.0).collect::<Vec<_>>(), vec![aid, bid]);
+        }
+        let settled = w28_paint_stills(&ctx, &cards, large, Some(1), 1.40);
+        assert_eq!(settled, (Some(b.clone()), vec![(bid, 255)]));
+        assert_eq!(w28_paint_stills(&ctx, &cards, small, Some(1), 1.41).1, vec![(bid, 255)]);
+
+        // A real cache retry may clear a failed bucket; the leased old
+        // bucket is independent and must remain resident.
+        ctx.forget_image(&grown_b);
+        fixture.set(&grown_b, true);
+        let (uri, upgraded) = w28_paint_stills(&ctx, &cards, large, Some(1), 1.45);
+        assert_eq!(uri.as_deref(), Some(grown_b.as_str()));
+        let grown_id = upgraded[0].0;
+        assert_ne!(grown_id, bid);
+        assert_eq!(upgraded, vec![(grown_id, 255)]);
+        assert_eq!(w28_paint_stills(&ctx, &cards, small, Some(1), 1.46).1, vec![(grown_id, 255)]);
+
+        // C is a real miss, not the same source. Never show B as C or
+        // resurrect outgoing A, even while the former buckets are cached.
+        let (uri, missing) = w28_paint_stills(&ctx, &cards, large, Some(2), 1.50);
+        assert!(uri.is_none() && missing.is_empty());
+        let scene = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
+        assert!(scene.active.is_none() && scene.inactive.is_none());
+        for at in [1.51, 1.52, 1.53] {
+            assert!(w28_paint_stills(&ctx, &cards, large, Some(2), at).1.is_empty());
+        }
+        ctx.forget_image(&grown_c);
+        fixture.set(&grown_c, true);
+        let (uri, ready) = w28_paint_stills(&ctx, &cards, large, Some(2), 1.60);
+        assert_eq!(uri.as_deref(), Some(grown_c.as_str()));
+        assert_eq!(ready.len(), 1);
+        assert_ne!(ready[0].0, aid);
+        assert_ne!(ready[0].0, grown_id);
+        assert_eq!(ready[0].1, 255);
+    }
+
+    #[test]
+    fn w51_home_steady_120hz_neighbor_probe_is_bounded_and_new_demand_immediate() {
+        let mut scene = Scene::default();
+        let size = vec2(640.0, 320.0);
+        let probes = (0..120).filter(|&frame| {
+            scene.warm_due(22, size, 1.0, false, frame as f64 / 120.0)
+        }).count();
+        assert!((7..=8).contains(&probes), "stable 120Hz demand: {probes} probes, not 120");
+        assert!(scene.warm_due(33, size, 1.0, false, 1.0)); // immediate retarget
+        assert!(scene.warm_due(33, size * 1.5, 1.0, false, 1.001)); // immediate resize
+        assert!(scene.warm_due(33, size * 1.5, 1.5, false, 1.002)); // immediate density change
+        assert!(!scene.warm_due(33, size * 1.5, 1.5, false, 1.003));
+        // A deferred animated target is distinct from a static neighbor.
+        assert!(scene.warm_due(33, size * 1.5, 1.5, true, 1.004));
+        scene.warm_probe = None;
+        assert!(scene.warm_due(33, size * 1.5, 1.5, true, 1.005)); // resume/new demand
     }
 
     #[derive(Default)]
