@@ -568,7 +568,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
         registry: &wl_registry::WlRegistry,
         event: wl_registry::Event,
         _: &GlobalListContents,
-        _: &Connection,
+        conn: &Connection,
         q: &QueueHandle<Self>,
     ) {
         match event {
@@ -580,6 +580,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
                     state.placement_outputs.remove(idx).output.release();
                     state.report_output();
                 }
+                state.seat_global_removed(name, conn);
             }
             _ => {}
         }
@@ -671,11 +672,13 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
                 // An acquired menu navigation lease was tied to the previous
                 // surface layout; its old capture cannot be reinterpreted.
                 if !first && state.navigation.active() {state.navigation.revoke();}
-                state.seat.retire_configure();
+                let retired_buttons = state.seat.retire_configure();
                 state.input_epoch=next_input_epoch();
                 if state.input_epoch==0 {state.closed=true;return;}
                 state.size=Some(size);
                 state.send(Message::Configure(size,state.input_epoch));
+                // The consumer clears the previous queue on Configure.
+                state.native_inputs(retired_buttons);
                 state.report_output();
                 if first {state.send(Message::Ready);}
 
@@ -945,9 +948,11 @@ fn worker(
         // peer/field/focus verification and protected-input checks.
         let xwayland = target.as_ref().is_some_and(Guard::floating_is_xwayland);
         state.seat = Default::default();
-        let seat = if policy.bind_seat { seat::bind(&globals, &q) } else { None };
+        if policy.bind_seat {
+            state.seat.bind(&globals, &q);
+        }
         if target.is_some() {
-            let session = text::Session::bind(&globals, seat.as_ref(), &q);
+            let session = text::Session::bind(&globals, state.seat.proxy(), &q);
             state.send(Message::Text(session.status()));
             state.text = Some(session);
         } else if keyboard.is_some() {
@@ -1357,10 +1362,9 @@ fn worker(
         // wl_pointer.release invalidates the object. Submit the hide while
         // the last active enter serial still belongs to that object.
         conn.flush()?;
+        // Also consumes the bound seat. An earlier GlobalRemove may
+        // already have retired it; never release the same proxy twice.
         state.seat.release_on_close();
-        if let Some(seat) = seat {
-            seat.release();
-        }
         // wl_egl_window can already own a native buffer before our first
         // successful swap. It needs the same null-attach transaction.
         let teardown = TeardownPlan::for_surface(
