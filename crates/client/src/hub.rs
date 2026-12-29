@@ -1993,14 +1993,21 @@ async fn news(app_id: AppId, count: u32, language: &str) -> Result<Vec<News>, Ne
 }
 fn parse_news(app_id: AppId, count: u32, v: &serde_json::Value) -> Result<Vec<News>, NewsFailure> {
     let bad = || NewsFailure::ordinary("Steam returned an invalid news list.");
+    let app_matches = |app: &serde_json::Value| {
+        app.as_u64().or_else(|| app.as_str()?.parse().ok()) == Some(u64::from(app_id))
+    };
     let appnews = v.get("appnews").and_then(|x| x.as_object()).ok_or_else(bad)?;
-    if let Some(app) = appnews.get("appid") {
-        if app.as_u64().or_else(|| app.as_str()?.parse().ok()) != Some(u64::from(app_id)) { return Err(bad()); }
+    if appnews.get("appid").is_some_and(|app| !app_matches(app)) {
+        return Err(bad());
     }
     let items = appnews.get("newsitems").and_then(|n| n.as_array()).ok_or_else(bad)?;
     let string = |i: &serde_json::Value, k: &str| i.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_owned();
     let mut list = Vec::new();
     for i in items {
+        // Aggregated news may omit appid, but an explicit value must match the request.
+        if i.get("appid").is_some_and(|app| !app_matches(app)) {
+            return Err(bad());
+        }
         let id = i.get("gid").and_then(|v| v.as_str()).filter(|v| v.parse::<u64>().is_ok_and(|n| n != 0))
             .ok_or_else(bad)?;
         let title = i.get("title").and_then(|v| v.as_str()).ok_or_else(bad)?;
@@ -3196,5 +3203,52 @@ mod w17_scoped_news_tests {
         let list = parse_news(42, NEWS_LIST, &good).unwrap();
         assert_eq!(list[0].id, "12");
         assert!(list[0].contents.contains("clan.akamai.steamstatic.com"));
+    }
+
+    #[test]
+    fn w52_news_parser_rejects_explicit_cross_app_or_invalid_items_before_limit() {
+        for foreign in [
+            serde_json::json!(43),
+            serde_json::json!("43"),
+            serde_json::json!(null),
+            serde_json::json!(false),
+            serde_json::json!(-1),
+            serde_json::json!(42.0),
+            serde_json::json!(""),
+            serde_json::json!(" 42"),
+            serde_json::json!("18446744073709551616"),
+            serde_json::json!({}),
+        ] {
+            let page = serde_json::json!({"appnews": {"appid": 42, "newsitems": [
+                {"gid": "12", "title": "matching", "contents": "", "appid": 42},
+                {"gid": "13", "title": "untrusted", "contents": "", "appid": foreign},
+            ]}});
+            // A bad item must not turn into a successful list by being beyond count.
+            assert!(parse_news(42, 1, &page).is_err(), "{page}");
+        }
+    }
+
+    #[test]
+    fn w52_news_parser_preserves_matching_numeric_string_and_omitted_appids() {
+        let mixed = serde_json::json!({"appnews": {"appid": "42", "newsitems": [
+            {"gid": "12", "title": "numeric", "contents": "", "appid": 42},
+            {"gid": "13", "title": "string", "contents": "", "appid": "42"},
+            {"gid": "14", "title": "aggregate", "contents": ""},
+        ]}});
+        let all = parse_news(42, NEWS_LIST, &mixed).unwrap();
+        assert_eq!(all.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["12", "13", "14"]);
+        let limited = parse_news(42, 2, &mixed).unwrap();
+        assert_eq!(limited.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["12", "13"]);
+
+        let no_outer_id = serde_json::json!({"appnews": {"newsitems": [
+            {"gid": "14", "title": "aggregate", "contents": ""},
+        ]}});
+        assert_eq!(parse_news(42, NEWS_LIST, &no_outer_id).unwrap()[0].id, "14");
+        for empty in [
+            serde_json::json!({"appnews": {"newsitems": []}}),
+            serde_json::json!({"appnews": {"appid": "42", "newsitems": []}}),
+        ] {
+            assert!(parse_news(42, NEWS_LIST, &empty).unwrap().is_empty(), "{empty}");
+        }
     }
 }
