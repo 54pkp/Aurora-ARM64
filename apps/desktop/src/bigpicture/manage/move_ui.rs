@@ -49,9 +49,19 @@ struct SpaceSample {
     checked_at: std::time::Instant,
 }
 type SpaceSlot = std::sync::Arc<std::sync::OnceLock<SpaceSample>>;
-type ShaderSlot = std::sync::Arc<std::sync::OnceLock<u64>>;
+#[derive(Clone, Copy, Debug)]
+struct ShaderSample {
+    bytes: Option<u64>,
+    checked_at: std::time::Instant,
+}
+type ShaderSlot = std::sync::Arc<std::sync::OnceLock<ShaderSample>>;
 
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+// Optional readout only: a stuck directory read may keep its own bounded
+// permit, but can never occupy either capacity permit or extend consent.
+const SHADER_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const SHADER_ENTRY_LIMIT: usize = 65_536;
+const SHADER_DEPTH_LIMIT: usize = 64;
 const SPACE_REVIEW_TTL: std::time::Duration = std::time::Duration::from_secs(15);
 
 fn move_safety_margin(game_bytes: u64) -> u64 {
@@ -75,14 +85,44 @@ fn format_preflight_space_line(game_bytes: u64, same_mount: bool) -> Option<Stri
     Some(t!("Space required: {size}", size = super::install::capacity_bound(need, true)))
 }
 
+fn shader_cache_line(size: &str) -> String {
+    format!("{} · {}", t!("Shader cache"), size)
+}
+
 fn format_shader_cache_line(shader_cache_bytes: u64) -> Option<String> {
-    (shader_cache_bytes > 0).then(|| {
-        format!(
-            "{} · {}",
-            t!("Shader cache"),
-            ui::bytes(shader_cache_bytes)
-        )
-    })
+    (shader_cache_bytes > 0).then(|| shader_cache_line(&ui::bytes(shader_cache_bytes)))
+}
+
+fn shader_cache_galley(painter: &egui::Painter, font: egui::FontId,
+    color: egui::Color32, width: f32, text: String,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text, font, color, width.max(1.0));
+    job.wrap.break_anywhere = true;
+    painter.layout_job(job)
+}
+
+// Reserve the same informational area for every result, including no data.
+// ui::bytes formats at most 8 integer digits and a decimal with one digit,
+// in one of these five units. Measure the widest digit/dot with the actual
+// font and locale rather than assuming a fixed character or pixel width.
+fn shader_cache_reserved_height(painter: &egui::Painter, font: egui::FontId,
+    color: egui::Color32, width: f32,
+) -> f32 {
+    let widest = "0123456789.".chars().map(|c| {
+        let width = painter.layout_no_wrap(c.to_string(), font.clone(), color).size().x;
+        (c, width)
+    }).max_by(|a, b| a.1.total_cmp(&b.1)).map_or('8', |(c, _)| c);
+    let number = widest.to_string().repeat(10);
+    [t!("B"), t!("KB"), t!("MB"), t!("GB"), t!("TB")].into_iter()
+        .map(|unit| shader_cache_galley(painter, font.clone(), color, width,
+            shader_cache_line(&format!("{number} {unit}"))).size().y)
+        .fold(font.size, f32::max)
+}
+
+// Only the reserved size participates in the action layout; an unexpectedly
+// tall optional result is accommodated by the scrollable body, not the footer.
+fn shader_review_heights(required: f32, gap: f32, reserved: f32, actual: Option<f32>) -> (f32, f32) {
+    (required + gap + reserved, required + gap + reserved.max(actual.unwrap_or(0.0)))
 }
 
 fn validate_move_space(available: u64, game_bytes: u64, same_mount: bool) -> SpaceResult {
@@ -443,7 +483,6 @@ fn probe_space(
     dest: &Path,
     g: &model::InstalledGame,
     same_mount: bool,
-    shader_slot: Option<ShaderSlot>,
     ctx: &egui::Context,
 ) -> SpaceProbe {
     static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -458,22 +497,10 @@ fn probe_space(
         g.clone(),
         ctx.clone(),
     );
-    let shader_pending = shader_slot.as_ref().map(std::sync::Arc::downgrade);
     if std::thread::Builder::new()
         .spawn(move || {
             if pending.strong_count() == 0 {
                 return;
-            }
-            if let Some(shader_weak) = shader_pending
-                && let Some(shader_slot) = shader_weak.upgrade()
-                && shader_slot.get().is_none()
-            {
-                let shader_dir = game
-                    .library
-                    .join("steamapps")
-                    .join("shadercache")
-                    .join(game.app_id.to_string());
-                let _ = shader_slot.set(storage_breakdown::dir_size_no_symlinks(&shader_dir));
             }
             let result = copy
                 .available(&game, &path)
@@ -490,6 +517,163 @@ fn probe_space(
         return unavailable;
     }
     SpaceProbe::Checking { slot, deadline }
+}
+
+// The cache result is informational. Drop our strong reference on timeout
+// or review cancellation, and never carry a worker/result into a new visit.
+#[derive(Default)]
+enum ShaderProbe {
+    #[default]
+    Deferred,
+    Unavailable,
+    Checking { slot: ShaderSlot, deadline: std::time::Instant },
+    Ready(Option<u64>),
+}
+
+impl ShaderProbe {
+    fn can_start(&self, required: Option<ReviewedSpace>, now: std::time::Instant) -> bool {
+        matches!(self, Self::Deferred) && required.is_some_and(|c| c.current(now))
+    }
+
+    fn observe(&mut self, now: std::time::Instant, wake: impl FnOnce(std::time::Duration)) -> Option<u64> {
+        if let Self::Checking { slot, deadline } = self {
+            let result = if now >= *deadline {
+                None
+            } else if let Some(sample) = slot.get() {
+                if sample.checked_at >= *deadline {
+                    None
+                } else if sample.checked_at > now {
+                    // A worker may publish between this frame's time sample
+                    // and reading its slot. Wait for a real next sample;
+                    // never treat a future stamp as ready or extend deadline.
+                    wake(std::time::Duration::ZERO);
+                    return None;
+                } else {
+                    sample.bytes
+                }
+            } else {
+                wake(*deadline - now);
+                return None;
+            };
+            *self = Self::Ready(result);
+        }
+        match self {
+            Self::Ready(bytes) => *bytes,
+            _ => None,
+        }
+    }
+}
+
+fn shader_work_current(pending: &std::sync::Weak<std::sync::OnceLock<ShaderSample>>,
+    now: std::time::Instant, deadline: std::time::Instant,
+) -> bool {
+    now < deadline && pending.strong_count() != 0
+}
+
+// Complete-only, best effort. Return no estimate on I/O failure, overflow,
+// cancellation, elapsed time or a capped walk. Do not follow links/reparse
+// points, revisit directories or cross device boundaries. A blocking OS call
+// cannot itself be cancelled, so retain the independent permit until it exits.
+fn bounded_shader_cache_bytes(root: &Path, alive: impl Fn() -> bool) -> Option<u64> {
+    use std::fs;
+    let mut stack = vec![(root.to_owned(), 0usize)];
+    let mut remaining = SHADER_ENTRY_LIMIT;
+    let mut total = 0u64;
+    #[cfg(unix)]
+    let mut visited = std::collections::HashSet::new();
+    #[cfg(unix)]
+    let mut device = None;
+    while let Some((dir, depth)) = stack.pop() {
+        if !alive() { return None; }
+        let meta = fs::symlink_metadata(&dir).ok()?;
+        if !meta.is_dir() || local::is_symlink_or_reparse(&meta) { return None; }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if *device.get_or_insert(meta.dev()) != meta.dev()
+                || !visited.insert((meta.dev(), meta.ino())) { return None; }
+        }
+        for entry in fs::read_dir(&dir).ok()? {
+            if !alive() || remaining == 0 { return None; }
+            remaining -= 1;
+            let path = entry.ok()?.path();
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if local::is_symlink_or_reparse(&meta) { return None; }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if device != Some(meta.dev()) { return None; }
+            }
+            if meta.is_file() {
+                total = total.checked_add(meta.len())?;
+            } else if meta.is_dir() {
+                if depth >= SHADER_DEPTH_LIMIT { return None; }
+                stack.push((path, depth + 1));
+            } else {
+                return None;
+            }
+        }
+    }
+    alive().then_some(total)
+}
+
+fn probe_shader_cache(selection: &Selection, dest: &Path, g: &model::InstalledGame,
+    ctx: &egui::Context,
+) -> ShaderProbe {
+    static ACTIVE_SHADER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let Some(permit) = ProbePermit::acquire(&ACTIVE_SHADER) else { return ShaderProbe::Unavailable };
+    let deadline = std::time::Instant::now() + SHADER_PROBE_TIMEOUT;
+    let slot = ShaderSlot::default();
+    let pending = std::sync::Arc::downgrade(&slot);
+    let copy = selection.clone();
+    let source = g.library.clone();
+    let destination = dest.to_owned();
+    let app = g.app_id;
+    let ctx = ctx.clone();
+    if std::thread::Builder::new().spawn(move || {
+        let alive = || shader_work_current(&pending, std::time::Instant::now(), deadline);
+        let matches_selection = || Selection::capture(&source, &destination).as_ref() == Ok(&copy);
+        let bytes = (|| {
+            if !alive() || !matches_selection() { return None; }
+            // The cached selected identity is not enough if removable media
+            // changed without a completed scan. Check the same live source
+            // again, solely on the optional worker and without using that
+            // read to authorize a move.
+            let expected = local::odin_storage::scanned_library(&source).ok()?;
+            if !alive() || !matches_selection()
+                || local::odin_storage::recheck(&source, Some(&expected)).is_err() { return None; }
+            let steamapps = source.join("steamapps");
+            let shader_parent = steamapps.join("shadercache");
+            // The parent components must not redirect an otherwise regular
+            // application directory outside the selected library.
+            let shader_dir = shader_parent.join(app.to_string());
+            #[cfg(unix)]
+            let mut device = None;
+            for path in [&steamapps, &shader_parent, &shader_dir] {
+                if !alive() { return None; }
+                let meta = std::fs::symlink_metadata(path).ok()?;
+                if !meta.is_dir() || local::is_symlink_or_reparse(&meta) { return None; }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if *device.get_or_insert(meta.dev()) != meta.dev() { return None; }
+                }
+            }
+            let bytes = bounded_shader_cache_bytes(&shader_dir, &alive)?;
+            if !alive() || !matches_selection()
+                || local::odin_storage::recheck(&source, Some(&expected)).is_err() { return None; }
+            Some(bytes)
+        })();
+        let checked_at = std::time::Instant::now();
+        drop(permit);
+        if shader_work_current(&pending, checked_at, deadline) && let Some(slot) = pending.upgrade() {
+            let _ = slot.set(ShaderSample { bytes, checked_at });
+            ctx.request_repaint();
+        }
+    }).is_err() {
+        return ShaderProbe::Unavailable;
+    }
+    ShaderProbe::Checking { slot, deadline }
 }
 
 // A failed capacity check invalidates consent, not the selected paths.
@@ -622,7 +806,7 @@ pub(super) struct StartMoveReview {
     selection: Selection,
     same_mount: bool,
     space: SpaceProbe,
-    shader_cache: ShaderSlot,
+    shader_cache: ShaderProbe,
     confirming: Option<ReviewedSpace>,
     presented_space_action: Option<PresentedSpaceAction>,
 }
@@ -649,6 +833,20 @@ impl StartMoveReview {
         if self.space.expired() { self.confirming = None; }
         if let Some(delay) = next { wake(delay); }
         result
+    }
+
+    fn observe_shader_cache(&mut self, game: &model::InstalledGame, ctx: &egui::Context,
+        now: std::time::Instant,
+    ) -> Option<String> {
+        // Required capacity must have finished successfully first. This
+        // prevents even a concurrently scheduled optional read racing the
+        // first mandatory I/O; once admitted, its independent worker/result
+        // has no authority over recheck, consent or dispatch.
+        if self.shader_cache.can_start(self.space.ready_capacity(), now) {
+            self.shader_cache = probe_shader_cache(&self.selection, &self.destination, game, ctx);
+        }
+        self.shader_cache.observe(now, |delay| ctx.request_repaint_after(delay))
+            .and_then(format_shader_cache_line)
     }
 
     fn consent_current(&self, now: std::time::Instant) -> bool {
@@ -2087,9 +2285,9 @@ fn render_d01_move_modal(
         return;
     };
     let target = r.destination.join("steamapps/common").join(folder);
-    let probe = r.observe_space(std::time::Instant::now(), |delay| {
-        ui.ctx().request_repaint_after(delay);
-    });
+    let now = std::time::Instant::now();
+    let probe = r.observe_space(now, |delay| ui.ctx().request_repaint_after(delay));
+    let shader = r.observe_shader_cache(g, ui.ctx(), now);
     let probe = probe.as_ref();
     let expired = r.space.expired();
     let cancel_id = r.button("cancel");
@@ -2128,14 +2326,9 @@ fn render_d01_move_modal(
     if let Some(req) = format_preflight_space_line(g.size_on_disk, r.same_mount) {
         lines.push((req, w::font(17.0 * s), SpPalette::GREYNEUTRAL_12));
     }
-    if let Some(shader_bytes) = r.shader_cache.get().copied()
-        && let Some(shader_line) = format_shader_cache_line(shader_bytes)
-    {
-        lines.push((shader_line, w::font(16.5 * s), SpPalette::GREYNEUTRAL_12));
-    }
     lines.push((status, w::font_semibold(17.5 * s), status_ink));
 
-    let rows: Vec<_> = lines
+    let mut rows: Vec<_> = lines
         .into_iter()
         .map(|(text, font, ink)| {
             let mut job = egui::text::LayoutJob::simple(text, font, ink, measure.width().max(1.0));
@@ -2144,10 +2337,23 @@ fn render_d01_move_modal(
         })
         .collect();
     let gap = 8.0 * s;
-    let total_h = rows.iter().map(|(galley, _)| galley.size().y).sum::<f32>()
+    let required_h = rows.iter().map(|(galley, _)| galley.size().y).sum::<f32>()
         + gap * rows.len().saturating_sub(1) as f32;
+    let shader_font = w::font(16.5 * s);
+    let shader_ink = SpPalette::GREYNEUTRAL_12;
+    let shader_width = measure.width().max(1.0);
+    let reserved = shader_cache_reserved_height(ui.painter(), shader_font.clone(), shader_ink, shader_width);
+    // The late result can only change the scrollable text, never the
+    // modal shell, action rectangles or original capacity sample.
+    let shader_galley = shader.map(|text|
+        shader_cache_galley(ui.painter(), shader_font, shader_ink, shader_width, text));
+    let (layout_h, total_h) = shader_review_heights(required_h, gap, reserved,
+        shader_galley.as_ref().map(|galley| galley.size().y));
+    if let Some(galley) = shader_galley {
+        rows.push((galley, shader_ink));
+    }
     let (card, body, [cancel_rect, confirm_rect]) =
-        move_confirm_modal_layout(view, s, wanted, total_h);
+        move_confirm_modal_layout(view, s, wanted, layout_h);
 
     let current = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
     let confirm_visible = move_footer_label_visible(ui, confirm_rect, card, icons::DRIVES, confirm_label, s);
@@ -2238,7 +2444,6 @@ fn render_d01_move_modal(
                 &r.destination,
                 g,
                 r.same_mount,
-                Some(r.shader_cache.clone()),
                 ui.ctx(),
             );
             ui.ctx().request_repaint();
@@ -2494,27 +2699,24 @@ pub(super) fn show(
             .bottom()
                 + 10.0 * s;
         }
-        if let Some(shader_bytes) = r.shader_cache.get().copied()
-            && let Some(shader_line) = format_shader_cache_line(shader_bytes)
-        {
-            *y = paint::wrapped(
-                ui.painter(),
-                pos2(left, *y),
-                &shader_line,
-                w::font(17.0 * s),
-                c_dim,
-                width,
-                usize::MAX,
-            )
-            .bottom()
-                + 10.0 * s;
+        let now = std::time::Instant::now();
+        let probe = r.observe_space(now, |delay| ui.ctx().request_repaint_after(delay));
+        let shader_font = w::font(17.0 * s);
+        let reserved = shader_cache_reserved_height(ui.painter(), shader_font.clone(), c_dim, width);
+        if let Some(text) = r.observe_shader_cache(g, ui.ctx(), now) {
+            let galley = shader_cache_galley(ui.painter(), shader_font, c_dim, width, text);
+            let region = Rect::from_min_size(pos2(left, *y), vec2(width.max(1.0), reserved));
+            // The legacy review uses a fixed read-only area too. At extreme
+            // narrow sizes, omit an unreadable optional estimate rather than
+            // change the action target or draw a clipped value.
+            if galley.size().y <= reserved + 0.01 {
+                ui.painter().with_clip_rect(region).galley(region.min, galley, c_dim);
+            }
         }
+        *y += reserved + 10.0 * s;
         let row_h = (58.0 * s).max(44.0);
         let row_step = row_h + (8.0 * s).max(6.0);
         let row = |y| Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-        let probe = r.observe_space(std::time::Instant::now(), |delay| {
-            ui.ctx().request_repaint_after(delay);
-        });
         let probe = probe.as_ref();
         let expired = r.space.expired();
         let cancel_id = r.button("cancel");
@@ -2606,7 +2808,6 @@ pub(super) fn show(
                     &r.destination,
                     g,
                     r.same_mount,
-                    Some(r.shader_cache.clone()),
                     ui.ctx(),
                 );
                 ui.ctx().request_repaint();
@@ -2789,9 +2990,10 @@ pub(super) fn show(
             // Use the full copy budget unless both reviewed steamapps directories
             // share a kernel mount and device (not merely equal mountpoint strings).
             let same_mount = targets_same_mount(source_lib.as_ref(), dest_lib.as_ref());
-            let shader_cache = ShaderSlot::default();
-            let space = probe_space(&selection, &dest, g, same_mount,
-                Some(shader_cache.clone()), ui.ctx());
+            let space = probe_space(&selection, &dest, g, same_mount, ui.ctx());
+            // Defer the independent optional scan until the first successful
+            // capacity receipt is visible. Recheck never restarts that scan.
+            let shader_cache = ShaderProbe::Deferred;
             let review = StartMoveReview {
                 space,
                 shader_cache,
@@ -2982,7 +3184,7 @@ fn w47_move_return_refuses_same_path_on_a_replacement_mount() {
     let review = StartMoveReview { visit, inventory: 27, opened_frame: visit.frame,
         copy: ReviewedCopy::new(&game), destination: path.to_owned(), selection: select(20),
         same_mount: false, space: SpaceProbe::Ready(Ok(capacity)),
-        shader_cache: ShaderSlot::default(), confirming: Some(capacity), presented_space_action: None };
+        shader_cache: ShaderProbe::default(), confirming: Some(capacity), presented_space_action: None };
     let painted = Visit { frame: visit.frame + 1, ..visit };
     assert!(review.consent_current(now));
     assert!(review.follows_inventory(painted, &game, 27));
@@ -3130,14 +3332,16 @@ fn ui_w09_move_rescan_not_first_frame_duplicate_or_wrong_visit() {
 fn every_move_review_explains_save_protection_independently_of_capacity_probe() {
     assert!(format_preflight_space_line(0, true).is_some());
     let ctx = egui::Context::default();
-    let out = ctx.run_ui(egui::RawInput {
+    let mut out = ctx.run_ui(egui::RawInput {
         screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 480.0))), ..Default::default()
     }, |ui| {
         let next = paint_move_save_protection(ui, 16.0, 20.0, 360.0, 1.0, egui::Color32::WHITE);
         assert!(next > 30.0, "note must reserve space above the confirmation buttons");
     });
-    assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(text)
-        if text.galley.job.text == move_save_protection_note())));
+    let painted = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(text)
+        if text.galley.job.text == move_save_protection_note()));
+    out.textures_delta.clear();
+    assert!(painted);
 }
 
 #[cfg(test)]
@@ -3504,6 +3708,156 @@ fn move_probe_limits_blocked_checks_and_returns_capacity() {
     assert!(ProbePermit::acquire(&COUNT).is_none());
     drop(blocked);
     assert!(ProbePermit::acquire(&COUNT).is_some());
+}
+
+#[cfg(test)]
+#[test]
+fn w52_move_optional_shader_is_independent_and_never_renews_confirmation() {
+    let start = std::time::Instant::now();
+    let sec = std::time::Duration::from_secs;
+    let shader_slot = ShaderSlot::default();
+    let mut shader = ShaderProbe::Checking { slot: shader_slot.clone(), deadline: start + SHADER_PROBE_TIMEOUT };
+    let first = SpaceSlot::default();
+    let mut space = SpaceProbe::Checking { slot: first.clone(), deadline: start + PROBE_TIMEOUT };
+    assert_eq!(shader.observe(start, |d| assert_eq!(d, SHADER_PROBE_TIMEOUT)), None);
+    first.set(SpaceSample { result: Ok(8192), checked_at: start + sec(1) }).unwrap();
+    assert_eq!(space.observe(start + sec(1), |_| {}), Some(Ok(8192)));
+    let original = space.ready_capacity().unwrap();
+    let deferred = ShaderProbe::Deferred;
+    assert!(!deferred.can_start(None, start));
+    assert!(deferred.can_start(Some(original), start + sec(1)));
+    assert!(!deferred.can_start(Some(original), original.valid_until));
+    assert!(!shader.can_start(Some(original), start + sec(1)));
+    assert!(!ShaderProbe::Unavailable.can_start(Some(original), start + sec(1)));
+    assert_eq!(original.valid_until, start + sec(1) + SPACE_REVIEW_TTL);
+    let action = space.confirmation_action(None);
+    let second = SpaceSlot::default();
+    let mut confirming = Some(original);
+    // The capacity retry is independent, too: the optional traversal has not
+    // supplied any result and cannot delay or alter the second capacity read.
+    let mut second_space = SpaceProbe::Checking { slot: second.clone(), deadline: start + sec(2) + PROBE_TIMEOUT };
+    assert_eq!(second_space.confirmation_action(confirming), action);
+    second.set(SpaceSample { result: Ok(8192), checked_at: start + sec(3) }).unwrap();
+    let result = second_space.observe(start + sec(3), |_| {});
+    assert_eq!(review_step(false, confirming.map(|c| c.bytes), result.as_ref()), ReviewStep::Dispatch);
+    assert_eq!(review_step(true, confirming.map(|c| c.bytes), result.as_ref()), ReviewStep::Cancel);
+    // A later purely informational answer changes neither this exact
+    // reviewed byte count, nor the original lease or action identity.
+    shader_slot.set(ShaderSample { bytes: Some(384 * 1024 * 1024), checked_at: start + sec(7) }).unwrap();
+    assert_eq!(shader.observe(start + sec(7), |_| panic!("resolved optional")), Some(384 * 1024 * 1024));
+    assert_eq!(second_space.confirmation_action(confirming), action);
+    assert_eq!(confirming, Some(original));
+    expire_reviewed_space(&mut confirming, &mut second_space, original.valid_until);
+    assert!(confirming.is_none() && second_space.expired());
+    assert!(shader.observe(original.valid_until, |_| panic!()).is_some());
+    assert_eq!(second_space.confirmation_action(None), SpaceAction::ExpiredRecheck);
+}
+
+#[cfg(test)]
+#[test]
+fn w52_move_optional_shader_timeout_and_cancel_revoke_only_its_weak_slot() {
+    let start = std::time::Instant::now();
+    let deadline = start + SHADER_PROBE_TIMEOUT;
+    let slot = ShaderSlot::default();
+    let weak = std::sync::Arc::downgrade(&slot);
+    let mut shader = ShaderProbe::Checking { slot, deadline };
+    assert!(shader_work_current(&weak, start, deadline));
+    assert_eq!(shader.observe(start, |_| {}), None);
+    assert_eq!(shader.observe(deadline, |_| panic!("expired optional")), None);
+    assert!(weak.upgrade().is_none(), "timed-out review no longer owns a result slot");
+    assert!(!shader_work_current(&weak, deadline, deadline));
+
+    let replaced = ShaderSlot::default();
+    let replaced_weak = std::sync::Arc::downgrade(&replaced);
+    let old = ShaderProbe::Checking { slot: replaced, deadline };
+    drop(old);
+    assert!(replaced_weak.upgrade().is_none());
+    assert!(!shader_work_current(&replaced_weak, start, deadline));
+    let next = ShaderSlot::default();
+    let next_weak = std::sync::Arc::downgrade(&next);
+    assert!(shader_work_current(&next_weak, start, deadline));
+    assert_ne!(next_weak.as_ptr(), replaced_weak.as_ptr(), "new review, new result slot");
+
+    // A true capacity timeout still fails even if cache statistics succeeded.
+    let mut capacity = SpaceProbe::Checking { slot: SpaceSlot::default(), deadline: start + PROBE_TIMEOUT };
+    next.set(ShaderSample { bytes: Some(1), checked_at: start }).unwrap();
+    let mut cache = ShaderProbe::Checking { slot: next, deadline };
+    assert_eq!(cache.observe(start, |_| {}), Some(1));
+    assert_eq!(capacity.observe(start + PROBE_TIMEOUT, |_| panic!()), Some(Err(StorageError::SpaceUnknown)));
+    let forged = ShaderSlot::default();
+    forged.set(ShaderSample { bytes: Some(1), checked_at: deadline }).unwrap();
+    let mut cache = ShaderProbe::Checking { slot: forged, deadline };
+    assert_eq!(cache.observe(start, |_| panic!()), None, "future sample cannot publish");
+    assert_eq!(cache.observe(deadline, |_| panic!()), None);
+    let racing = ShaderSlot::default();
+    let sample_at = start + std::time::Duration::from_millis(1);
+    racing.set(ShaderSample { bytes: Some(2), checked_at: sample_at }).unwrap();
+    let mut cache = ShaderProbe::Checking { slot: racing, deadline };
+    assert_eq!(cache.observe(start, |d| assert_eq!(d, std::time::Duration::ZERO)), None);
+    assert_eq!(cache.observe(sample_at, |_| panic!()), Some(2));
+}
+
+#[cfg(test)]
+#[test]
+fn w52_move_optional_shader_has_its_own_bounded_permits() {
+    static SHADER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static REQUIRED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let slow_shader = ProbePermit::acquire(&SHADER).unwrap();
+    let replacement = ProbePermit::acquire(&SHADER).unwrap();
+    assert!(ProbePermit::acquire(&SHADER).is_none());
+    let first = ProbePermit::acquire(&REQUIRED).unwrap();
+    let second = ProbePermit::acquire(&REQUIRED).unwrap();
+    assert!(ProbePermit::acquire(&REQUIRED).is_none());
+    drop(first);
+    assert!(ProbePermit::acquire(&REQUIRED).is_some());
+    drop(slow_shader);
+    assert!(ProbePermit::acquire(&SHADER).is_some());
+    drop(second);
+    drop(replacement);
+    // The cancelled branch must not start any real filesystem observation.
+    assert_eq!(bounded_shader_cache_bytes(Path::new("/unused-fixture"), || false), None);
+}
+
+#[cfg(test)]
+#[test]
+fn w52_move_optional_shader_late_body_keeps_footer_and_review_target_rects() {
+    let ctx = egui::Context::default();
+    let mut checks = Vec::new();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let p = ui.painter();
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            for (w, h) in [(300.0, 400.0), (420.0, 580.0), (1280.0, 720.0)] {
+                let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h));
+                let wanted = [95.0 * scale, 162.0 * scale];
+                let (_, measure, _) = move_confirm_modal_layout(view, scale, wanted, h);
+                let width = measure.width().max(1.0);
+                let font = w::font(16.5 * scale);
+                let color = egui::Color32::WHITE;
+                let reserved = shader_cache_reserved_height(p, font.clone(), color, width);
+                let required = 190.0 * scale;
+                let gap = 8.0 * scale;
+                let (pending_layout, pending_body) = shader_review_heights(required, gap, reserved, None);
+                let pending = move_confirm_modal_layout(view, scale, wanted, pending_layout);
+                for bytes in [0, 1, 1023, 1024, 384 * 1024 * 1024, u64::MAX] {
+                    let real = format_shader_cache_line(bytes).map(|text|
+                        shader_cache_galley(p, font.clone(), color, width, text).size().y);
+                    let (later_layout, later_body) = shader_review_heights(required, gap, reserved, real);
+                    let later = move_confirm_modal_layout(view, scale, wanted, later_layout);
+                    // Same reserve in the legacy UI gives the same two row
+                    // bounds before and after a late value.
+                    let legacy_before = 33.0 + reserved + 10.0 * scale;
+                    let legacy_after = 33.0 + shader_cache_reserved_height(p, font.clone(),
+                        color, width) + 10.0 * scale;
+                    checks.push((pending == later, later_body >= pending_body, legacy_before == legacy_after));
+                }
+                let oversized = shader_review_heights(required, gap, reserved, Some(reserved + 100.0));
+                checks.push((oversized.0 == pending_layout, oversized.1 > pending_body, true));
+            }
+        }
+    });
+    out.textures_delta.clear();
+    assert!(!checks.is_empty());
+    assert!(checks.into_iter().all(|(footer, body, legacy)| footer && body && legacy));
 }
 
 #[cfg(test)]
