@@ -1356,8 +1356,12 @@ mod tests {
         let regular = format!("{} · {caption} · one · examine + Key: Ctrl + Key: K", t!("Regular press"));
         let hold = format!("{} · one · held", t!("Button Hold"));
         let release = format!("{} · Key: Esc", t!("Release press"));
+        let installed = "grouped-preview.vdf"
+            .to_owned()
+            .try_into()
+            .expect("valid installed template filename");
         for (device, choice) in [
-            ("controller_neptune", BindingChoice::Template(TemplateChoice::Installed("grouped-preview.vdf".try_into().unwrap()))),
+            ("controller_neptune", BindingChoice::Template(TemplateChoice::Installed(installed))),
             ("controller_xboxone", BindingChoice::Community(73)),
         ] {
             let doc = LayoutDocument::parse(&fixture.replace("FIXTURE_DEVICE", device).replace("FIXTURE_CAPTION", &caption)).unwrap();
