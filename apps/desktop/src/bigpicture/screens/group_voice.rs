@@ -100,6 +100,29 @@ pub(super) fn has_unique_room(state: &State, group: u64, room: u64) -> bool {
     current_room(state, group, room).is_some()
 }
 
+/// The occupants reviewed at the original Join gesture. A live lease can
+/// stay unchanged while one account replaces another at the same headcount.
+/// This snapshot is local presentation evidence, not an admission credential.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct RoomMembership(Vec<u32>);
+
+impl RoomMembership {
+    pub(super) fn read(state: &State, ticket: model::voice::VoiceRoomTicket) -> Option<Self> {
+        if !state.voice_session_scope.is_some_and(|scope| ticket.identifies(scope)) {
+            return None;
+        }
+        let room = current_room(state, ticket.group, ticket.room)?;
+        let mut members: Vec<_> = room.members_in_voice.iter().copied().filter(|id| *id != 0).collect();
+        members.sort_unstable();
+        members.dedup();
+        Some(Self(members))
+    }
+
+    pub(super) fn current(&self, state: &State, ticket: model::voice::VoiceRoomTicket) -> bool {
+        Self::read(state, ticket).as_ref() == Some(self)
+    }
+}
+
 // The list and its confirmation must render the same usable title. A
 // blank/control-only server name previously produced an invisible target;
 // the fallback is presentation only, never a lease or selection key.
