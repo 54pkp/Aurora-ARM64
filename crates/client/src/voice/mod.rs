@@ -62,6 +62,10 @@ use voice::engine::{InputCaptureContext, InputCaptureProof, MemberMixReadback, R
 const RING_TIMEOUT: Duration = Duration::from_secs(300);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(25);
 const SAVE_DELAY: Duration = Duration::from_millis(500);
+// One latest-only status notice; never a queue of historical toggles.
+const STATUS_RETRY_MAX: u8 = 4; // first enqueue + at most three retries
+const STATUS_RETRY_WINDOW: Duration = Duration::from_secs(2);
+const STATUS_RETRY_BASE: Duration = Duration::from_millis(150);
 const VOICE_TRANSPORT_LOST: &str = "The connection to Steam was lost";
 
 fn voice_transport_live(conn: &Connection, scope: VoiceSessionScope) -> bool {
@@ -1586,8 +1590,110 @@ impl RetiredChats {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StatusScope {
+    call: VoiceCallScope,
+    setup: u64,
+    chat: u64,
+    room_lease: Option<(u64,u64,u64)>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StatusValue { muted: bool, deaf: bool, no_mic: bool }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StatusStamp {
+    scope: StatusScope,
+    capture_revision: u64,
+    microphone_authorized: bool,
+    value: StatusValue,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StatusSend { Queued, NotQueued, Retired }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StatusDrive { Idle, Waiting, Queued, Exhausted, Retired }
+
+fn current_status_value(machine: &Machine, call: VoiceCallScope) -> Option<StatusValue> {
+    if machine.call_scope() != Some(call) { return None; }
+    let state = machine.state().call?;
+    if state.target != call.target || !matches!(state.phase, CallPhase::InCall | CallPhase::Reconnecting) {
+        return None;
+    }
+    Some(StatusValue {
+        muted: machine.muted(), deaf: machine.deaf(),
+        no_mic: state.mic_problem.is_some() || !machine.microphone_authorized(),
+    })
+}
+
+fn status_notification(stamp: StatusStamp) -> CVoiceChatUserVoiceStatusNotification {
+    CVoiceChatUserVoiceStatusNotification {
+        voice_chatid: Some(stamp.scope.chat),
+        user_steamid: Some(stamp.scope.call.session.account),
+        user_muted_mic_locally: Some(stamp.value.muted),
+        user_muted_output_locally: Some(stamp.value.deaf),
+        user_has_no_mic_for_session: Some(stamp.value.no_mic),
+        user_webaudio_sample_rate: Some(voice::codec::SAMPLE_RATE as i32),
+        user_sends_video: Some(false),
+    }
+}
+
+struct PendingStatus {
+    latest: StatusStamp,
+    attempts: u8,
+    due: tokio::time::Instant,
+    expires: tokio::time::Instant,
+}
+
+#[derive(Default)]
+struct StatusOutbox { pending: Option<PendingStatus> }
+
+impl StatusOutbox {
+    fn note(&mut self, latest: StatusStamp, now: tokio::time::Instant) {
+        if let Some(old) = self.pending.as_mut().filter(|p| p.latest.scope == latest.scope) {
+            // A freshly reduced explicit state replaces every older value,
+            // without lending the new value another retry budget or timer.
+            old.latest = latest;
+        } else {
+            self.pending = Some(PendingStatus {
+                latest, attempts: 0, due: now, expires: now + STATUS_RETRY_WINDOW,
+            });
+        }
+    }
+
+    fn due(&self) -> Option<tokio::time::Instant> { self.pending.as_ref().map(|p| p.due) }
+
+    fn retire_unless(&mut self, mut current: impl FnMut(StatusStamp) -> bool) {
+        if self.pending.as_ref().is_some_and(|p| !current(p.latest)) { self.pending = None; }
+    }
+
+    fn drive(&mut self, now: tokio::time::Instant, send: impl FnOnce(StatusStamp) -> StatusSend) -> StatusDrive {
+        let Some(mut p) = self.pending.take() else { return StatusDrive::Idle; };
+        if now < p.due {
+            self.pending = Some(p);
+            return StatusDrive::Waiting;
+        }
+        if now >= p.expires || p.attempts >= STATUS_RETRY_MAX { return StatusDrive::Exhausted; }
+        match send(p.latest) {
+            // This is only local queue admission, not a delivery or remote receipt.
+            StatusSend::Queued => StatusDrive::Queued,
+            StatusSend::Retired => StatusDrive::Retired,
+            StatusSend::NotQueued => {
+                p.attempts += 1;
+                if p.attempts >= STATUS_RETRY_MAX { return StatusDrive::Exhausted; }
+                let delay = STATUS_RETRY_BASE * (1u32 << (p.attempts - 1));
+                p.due = (now + delay).min(p.expires);
+                self.pending = Some(p);
+                StatusDrive::Waiting
+            }
+        }
+    }
+}
+
 struct Runner {
     conn: Option<Connection>,
+    status: StatusOutbox,
     epoch: Arc<AtomicU64>,
     generation: Arc<AtomicU64>,
     capture: Arc<CaptureControl>,
@@ -1628,6 +1734,7 @@ impl Runner {
         capture: Arc<CaptureControl>) -> Self {
         Self {
             conn: None,
+            status: StatusOutbox::default(),
             epoch,
             generation: Arc::new(AtomicU64::new(0)),
             tx,
@@ -1662,6 +1769,94 @@ impl Runner {
     fn is_current(&self, machine: &Machine, session: VoiceSessionScope) -> bool {
         machine.session_scope() == Some(session)
             && self.epoch.load(Ordering::Acquire) == session.epoch
+    }
+
+    fn status_stamp(&self, machine: &Machine, chat: u64, value: StatusValue) -> Option<StatusStamp> {
+        let call = machine.call_scope()?;
+        let conn = self.conn.as_ref()?;
+        let capture_revision = self.capture.ticket();
+        let authorized = machine.microphone_authorized();
+        if chat == 0 || self.voice_chat != Some(chat) || self.retired.contains(&chat)
+            || call.session.account == 0 || machine.me() != call.session.account
+            || !self.is_current(machine, call.session) || !voice_transport_live(conn, call.session)
+            || !self.owns_engine_event(machine, call, self.engine_setup)
+            || self.transport.as_ref().is_none_or(|t| t.scope != call)
+            || (authorized && self.capture_ticket != Some((call, capture_revision)))
+            || current_status_value(machine, call) != Some(value)
+        {
+            return None;
+        }
+        let room_lease = match call.target {
+            CallTarget::Friend(_) => None,
+            CallTarget::Room { group, room } => {
+                if !self.allows_room(group, room) { return None; }
+                Some(self.room_lease?)
+            }
+        };
+        Some(StatusStamp {
+            scope: StatusScope { call, setup: self.engine_setup, chat, room_lease },
+            capture_revision, microphone_authorized: authorized, value,
+        })
+    }
+
+    fn status_current(&self, machine: &Machine, stamp: StatusStamp) -> bool {
+        self.status_stamp(machine, stamp.scope.chat, stamp.value) == Some(stamp)
+    }
+
+    fn send_status_notice(&self, machine: &Machine, stamp: StatusStamp) -> StatusSend {
+        if !self.status_current(machine, stamp) { return StatusSend::Retired; }
+        let Some(conn) = self.conn.as_ref() else { return StatusSend::Retired; };
+        let scope = stamp.scope;
+        let send = || {
+            // Same synchronization cut as local capture revocation. No
+            // call, endpoint, membership or grant is acquired here.
+            let Ok(slot) = self.capture.current.lock() else { return StatusSend::Retired; };
+            let owns = self.engine.as_ref().is_some_and(|(call, engine)| {
+                *call == scope.call && slot.as_ref().is_some_and(|(registered, weak)|
+                    *registered == *call && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(engine)))
+            });
+            if !owns || self.capture.ticket() != stamp.capture_revision
+                || !self.is_current(machine, scope.call.session)
+                || !voice_transport_live(conn, scope.call.session)
+            {
+                return StatusSend::Retired;
+            }
+            let req = status_notification(stamp);
+            match conn.notify_service("VoiceChat.NotifyUserVoiceStatus#1", &req) {
+                Ok(()) => StatusSend::Queued,
+                Err(_) if voice_transport_live(conn, scope.call.session) => StatusSend::NotQueued,
+                Err(_) => StatusSend::Retired,
+            }
+        };
+        // The existing lease fence orders room revocation and queued
+        // status. The roster lock precedes capture, as in transmit().
+        if let Some((group, room, lease)) = scope.room_lease {
+            let mut result = StatusSend::Retired;
+            if self.groups.as_ref().is_some_and(|registry|
+                registry.with_voice_lease(group, room, lease, || { result = send(); }))
+            { result } else { StatusSend::Retired }
+        } else { send() }
+    }
+
+    fn prune_status(&mut self, machine: &Machine) {
+        let mut status = std::mem::take(&mut self.status);
+        status.retire_unless(|stamp| self.status_current(machine, stamp));
+        self.status = status;
+    }
+
+    fn flush_status(&mut self, machine: &Machine) {
+        // Recheck before every wake, including a deadline expiry. A stale
+        // record is simply retired; never report its failure to a new caller.
+        self.prune_status(machine);
+        let mut status = std::mem::take(&mut self.status);
+        let origin = status.pending.as_ref().map(|p| p.latest);
+        let result = status.drive(tokio::time::Instant::now(), |stamp| self.send_status_notice(machine, stamp));
+        self.status = status;
+        if result == StatusDrive::Exhausted && origin.is_some_and(|stamp| self.status_current(machine, stamp)) {
+            // Status metadata failure does not undo the local mute/deaf
+            // state or grant/reopen audio. No remote receipt is promised.
+            (self.sink)(Event::VoiceRejected("Voice status update could not be queued; local mute settings remain in effect.".into()));
+        }
     }
 
     fn ask<Req, Resp>(
@@ -2369,6 +2564,7 @@ impl Runner {
     }
 
     fn stop_engine(&mut self) {
+        self.status = StatusOutbox::default();
         if let Some(mut link) = self.link.take() {
             link.close();
         }
@@ -2532,31 +2728,13 @@ impl Runner {
                         self.report(call, voice_chat, session);
                     }
                 }
-                Action::SendStatus {
-                    voice_chat,
-                    muted,
-                    deaf,
-                    no_mic,
-                } => {
-                    if let Some(conn) = &self.conn
-                        && session.is_some_and(|s| self.is_current(machine, s))
-                        && conn.is_logged_on()
-                    {
-                        let req = CVoiceChatUserVoiceStatusNotification {
-                            voice_chatid: Some(voice_chat),
-                            user_steamid: Some(machine.me()),
-                            user_muted_mic_locally: Some(muted),
-                            user_muted_output_locally: Some(deaf),
-                            user_has_no_mic_for_session: Some(no_mic),
-                            user_webaudio_sample_rate: Some(voice::codec::SAMPLE_RATE as i32),
-                            user_sends_video: Some(false),
-                        };
-                        if conn
-                            .notify_service("VoiceChat.NotifyUserVoiceStatus#1", &req)
-                            .is_err()
-                        {
-                            tracing::debug!("voice: status notification not sent");
-                        }
+                Action::SendStatus { voice_chat, muted, deaf, no_mic } => {
+                    // Only the existing joined-call reducer may create a
+                    // notification. The retry path never synthesizes one.
+                    if let Some(stamp) = self.status_stamp(machine, voice_chat, StatusValue { muted, deaf, no_mic }) {
+                        self.status.note(stamp, tokio::time::Instant::now());
+                    } else {
+                        self.prune_status(machine);
                     }
                 }
                 Action::Acknowledge {
@@ -2633,6 +2811,8 @@ impl Runner {
                 Action::Ended(why) => voice_event(&self.sink, VoiceEvent::Ended(why)),
             }
         }
+        // The actor's publish boundary completes local safety and room
+        // authority rechecks before the latest notification is enqueued.
     }
 
     /// An engine event is asynchronous and may already have lost its key,
@@ -2764,6 +2944,7 @@ impl Runner {
     }
 
     fn publish(&mut self, machine: &mut Machine) {
+        self.prune_status(machine);
         let scope = machine.call_scope();
         // Activation may precede Joined/Reported. Recheck on that transition,
         // on MediaBack and on route wakes using only live in-memory ownership.
@@ -2825,6 +3006,9 @@ impl Runner {
                 voice_event(&self.sink, VoiceEvent::Settings(machine.settings.clone()));
             }
         }
+        // Also check due work after each mailbox turn, so a continuous
+        // stream of route/roster events cannot starve the bounded timer.
+        self.flush_status(machine);
     }
 
     fn flush_settings(&mut self, machine: &Machine, scope: VoiceSessionScope, live_only: bool) {
@@ -3639,7 +3823,23 @@ async fn run(
 ) {
     let mut machine = Machine::new(0, VoiceSettings::default());
     let mut runner = Runner::new(tx, sink, epoch, capture);
-    while let Some(msg) = rx.recv().await {
+    loop {
+        let due = runner.status.due();
+        // One actor-owned deadline, not one spawned timer per status
+        // toggle. Give already queued state/revocation messages priority.
+        let msg = tokio::select! {
+            biased;
+            msg = rx.recv() => msg,
+            _ = async {
+                if let Some(due) = due { tokio::time::sleep_until(due).await; }
+                else { std::future::pending::<()>().await; }
+            } => {
+                runner.end_unauthorized_room(&mut machine);
+                runner.publish(&mut machine);
+                continue;
+            }
+        };
+        let Some(msg) = msg else { break; };
         match msg {
             Msg::Connection(conn, scope) => {
                 if runner.epoch.load(Ordering::Acquire) != scope.epoch
@@ -4347,6 +4547,137 @@ mod tests {
         assert_eq!(machine.handle_call(call, Input::Notice(Notice::SessionConnected(Session {
             ssrc: 9, client_ip: 1, client_port: 2, server_ip: 3, server_port: 4,
         }))), [Action::JoinRoom { group: 3, room: 4 }]);
+    }
+
+    // The production queue accepts only a current, explicitly reduced
+    // status stamp. Exercise that queue with a controllable notification
+    // admission closure: no engine, microphone, network or service RPC.
+    fn status_fixture() -> StatusStamp {
+        StatusStamp {
+            scope: StatusScope { call: room_call(1), setup: 8, chat: 77, room_lease: Some((3,4,6)) },
+            capture_revision: 4, microphone_authorized: false,
+            value: StatusValue { muted: true, deaf: false, no_mic: true },
+        }
+    }
+
+    #[test]
+    fn w52_voice_status_coalesces_only_latest_on_transient_enqueue_failure() {
+        let mut out = StatusOutbox::default();
+        let now = tokio::time::Instant::now();
+        let first = status_fixture();
+        let mut sent = Vec::new();
+        out.note(first, now);
+        assert_eq!(out.drive(now, |stamp| {
+            sent.push(stamp);
+            StatusSend::NotQueued
+        }), StatusDrive::Waiting);
+        let due = out.due().unwrap();
+        let intermediate = StatusStamp { value: StatusValue { deaf: true, ..first.value }, ..first };
+        out.note(intermediate, now + Duration::from_millis(40));
+        let latest = StatusStamp {
+            capture_revision: 5, microphone_authorized: true,
+            value: StatusValue { muted: false, deaf: false, no_mic: false },
+            ..first
+        };
+        out.note(latest, now + Duration::from_millis(80));
+        assert_eq!(out.due(),Some(due),"new states cannot multiply/reset the pending timer");
+        assert_eq!(out.drive(now+Duration::from_millis(100), |_| panic!("early enqueue")), StatusDrive::Waiting);
+        assert_eq!(out.drive(due, |stamp| {sent.push(stamp); StatusSend::Queued}), StatusDrive::Queued);
+        assert_eq!(sent,[first,latest]);
+        assert_eq!(out.drive(due+Duration::from_secs(10), |_| panic!("accepted status repeated")), StatusDrive::Idle);
+        let wire = status_notification(latest);
+        assert_eq!(wire.voice_chatid, Some(first.scope.chat));
+        assert_eq!(wire.user_steamid, Some(first.scope.call.session.account));
+        assert_eq!(wire.user_muted_mic_locally, Some(false));
+        assert_eq!(wire.user_muted_output_locally, Some(false));
+        assert_eq!(wire.user_has_no_mic_for_session, Some(false));
+        assert_eq!(wire.user_sends_video, Some(false));
+    }
+
+    #[test]
+    fn w52_voice_status_retry_bounded_even_while_latest_changes() {
+        let mut out=StatusOutbox::default();
+        let start=tokio::time::Instant::now();
+        let base=status_fixture();
+        out.note(base,start);
+        let mut attempts=0;
+        while let Some(due)=out.due() {
+            // Arbitrarily many explicit toggles share this one deadline.
+            for flip in 0..750 {
+                out.note(StatusStamp { value: StatusValue { deaf: flip%2!=0, ..base.value }, ..base },due);
+            }
+            let effect=out.drive(due,|_|{attempts+=1;StatusSend::NotQueued});
+            assert!(attempts<=STATUS_RETRY_MAX as usize);
+            assert_eq!(effect,if attempts==STATUS_RETRY_MAX as usize {StatusDrive::Exhausted}else{StatusDrive::Waiting});
+        }
+        assert_eq!(attempts,STATUS_RETRY_MAX as usize);
+        assert_eq!(out.drive(start+Duration::from_secs(3), |_|panic!("exhausted status replay")),StatusDrive::Idle);
+        out.note(base,start);
+        assert_eq!(out.drive(start+STATUS_RETRY_WINDOW, |_|panic!("expired status dispatched")),StatusDrive::Exhausted);
+    }
+
+    #[test]
+    fn w52_voice_status_retired_on_each_origin_or_permission_change() {
+        let old=status_fixture();
+        let now=tokio::time::Instant::now();
+        let c=old.scope.call;
+        for current in [
+            None, // left/disconnected
+            Some(StatusStamp { scope: StatusScope { chat:78,..old.scope },..old }),
+            Some(StatusStamp { scope: StatusScope { setup:9,..old.scope },..old }),
+            Some(StatusStamp { scope: StatusScope { room_lease:Some((3,4,7)),..old.scope },..old }),
+            Some(StatusStamp { scope: StatusScope { call:VoiceCallScope { generation:2,..c },..old.scope },..old }),
+            Some(StatusStamp { scope: StatusScope { call:VoiceCallScope {
+                session:VoiceSessionScope { epoch:c.session.epoch+1,..c.session },..c },..old.scope },..old }),
+            Some(StatusStamp { scope: StatusScope { call:VoiceCallScope { target: CallTarget::Room{group:3,room:5},..c },..old.scope },..old }),
+            Some(StatusStamp { capture_revision:5,..old }),
+            Some(StatusStamp { microphone_authorized:true,..old }),
+            Some(StatusStamp { value:StatusValue {deaf:true,..old.value},..old }),
+        ] {
+            let mut out=StatusOutbox::default();
+            out.note(old,now);
+            assert_eq!(out.drive(now, |_|StatusSend::NotQueued),StatusDrive::Waiting);
+            out.retire_unless(|candidate|Some(candidate)==current);
+            assert!(out.due().is_none());
+            assert_eq!(out.drive(now+Duration::from_secs(1), |_|panic!("retired notify")),StatusDrive::Idle);
+        }
+        let mut out=StatusOutbox::default();
+        out.note(old,now);
+        assert_eq!(out.drive(now, |_|StatusSend::Retired),StatusDrive::Retired);
+        assert!(out.due().is_none());
+    }
+
+    #[test]
+    fn w52_voice_status_reducer_local_safety_never_waits_for_enqueue() {
+        let session=VoiceSessionScope { account:1,epoch:2 };
+        let mut machine=Machine::new(session.account,VoiceSettings::default());
+        machine.bind_session(session);
+        machine.handle_session(session,Input::Op(VoiceOp::JoinRoom{group:3,room:4}));
+        let call=machine.call_scope().unwrap();
+        assert!(current_status_value(&machine,call).is_none());
+        w52_room_await_join(&mut machine,call);
+        machine.handle_call(call,Input::Reply(Reply::Joined(Ok(77))));
+        let joined=machine.handle_call(call,Input::Reply(Reply::Reported(Ok(()))));
+        let initial=StatusValue{muted:true,deaf:false,no_mic:true};
+        assert_eq!(current_status_value(&machine,call),Some(initial));
+        assert!(joined.contains(&Action::SendStatus{voice_chat:77,muted:true,deaf:false,no_mic:true}));
+        machine.grant_microphone(call);
+        assert!(machine.microphone_authorized());
+        let mut out=StatusOutbox::default();
+        let now=tokio::time::Instant::now();
+        let template=StatusStamp{scope:StatusScope{call,..status_fixture().scope},..status_fixture()};
+        let open=StatusStamp{microphone_authorized:true,value:current_status_value(&machine,call).unwrap(),..template};
+        out.note(open,now);
+        assert_eq!(out.drive(now, |_|StatusSend::NotQueued),StatusDrive::Waiting);
+        let effects=machine.handle_session(session,Input::Op(VoiceOp::SetMuted(true)));
+        assert!(effects.contains(&Action::Transmit(false)));
+        assert!(machine.muted() && !machine.microphone_authorized());
+        let safe=StatusStamp{capture_revision:template.capture_revision+1,value:current_status_value(&machine,call).unwrap(),..template};
+        out.note(safe,now+Duration::from_millis(1));
+        let due=out.due().unwrap();
+        assert_eq!(out.drive(due, |s| {assert_eq!(s,safe);assert!(s.value.muted && s.value.no_mic);StatusSend::Queued}),StatusDrive::Queued);
+        machine.handle_session(session,Input::Op(VoiceOp::Leave));
+        assert!(current_status_value(&machine,call).is_none());
     }
 
     #[test]
