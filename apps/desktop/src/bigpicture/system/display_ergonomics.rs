@@ -17,6 +17,68 @@ use std::time::{Duration, Instant, SystemTime};
 pub(crate) mod saver;
 pub(crate) use saver::saver_minutes;
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[path = "controls/ambient_light.rs"]
+pub(super) mod ambient_light;
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AmbientIssue {
+    NoSensor,
+    Ambiguous,
+    ReadFailed,
+    Stale,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct AmbientSnapshot {
+    pub(crate) lux: f64,
+    pub(crate) sampled_at: Instant,
+    /// Retired on source changes, sampling gaps, and suspend/resume.
+    pub(crate) source_generation: u64,
+    /// Advice only, using UI slider percent; does not set screen brightness.
+    pub(crate) suggested_percent: Option<u8>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum AmbientLightView {
+    Pending,
+    Observed(AmbientSnapshot),
+    Unavailable(AmbientIssue),
+}
+
+// Advisory interpolation on a log-lux axis, independent of display nits,
+// physical backlight counts, brightness preferences and output authority.
+// These are provisional UI policy knots, not a device calibration.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn ambient_brightness_suggestion(lux: f64) -> u8 {
+    const KNOTS: [(f64, f64); 7] = [
+        (0.0, 12.0), (5.0, 18.0), (30.0, 30.0), (120.0, 44.0),
+        (500.0, 62.0), (2000.0, 80.0), (10_000.0, 100.0),
+    ];
+    for pair in KNOTS.windows(2) {
+        let [(lo, low_pct), (hi, high_pct)] = pair else { unreachable!() };
+        if lux <= *hi {
+            let portion = (lux.ln_1p() - lo.ln_1p()) / (hi.ln_1p() - lo.ln_1p());
+            return (low_pct + portion * (high_pct - low_pct)).round() as u8;
+        }
+    }
+    100
+}
+
+#[cfg(test)]
+#[test]
+fn w52_ambient_advice_curve_is_monotone_and_has_no_backlight_dependency() {
+    assert_eq!(ambient_brightness_suggestion(0.0), 12);
+    assert_eq!(ambient_brightness_suggestion(120.0), 44);
+    assert_eq!(ambient_brightness_suggestion(100_000.0), 100);
+    let levels = [0.0, 2.0, 5.0, 15.0, 30.0, 120.0, 350.0, 2000.0, 7500.0, 100_000.0];
+    let mapped = levels.map(ambient_brightness_suggestion);
+    assert!(mapped.windows(2).all(|p| p[0] < p[1]));
+}
+
 // These are UI coordinates only. The platform keeps its existing hardware
 // curve, minimum write floor, quantization and permission checks.
 pub(crate) const BACKLIGHT_TRACK_POINTS: usize = 101;
