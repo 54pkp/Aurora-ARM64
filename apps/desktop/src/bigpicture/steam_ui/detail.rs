@@ -11544,9 +11544,10 @@ mod tests {
 
     #[test]
     fn re5_detail_activity_dpad_steps_through_history_strips_before_status_and_news() {
-        use super::super::super::focus::Dir;
+        use super::super::super::focus::{Dir, Place, Scroller};
 
         let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 56.8), pos2(1920.0, 1021.0));
@@ -11568,37 +11569,121 @@ mod tests {
             ..Default::default()
         };
 
+        let app = model.app_id;
+        let page = Page::Game(app);
+        let play = detail_play_id(app);
+        let composer = status_editor_id(app);
+        let news = Id::unique(("bp-steam-detail-activity-news", app));
+        let post = Id::unique(("bp-steam-detail-activity-post", app, 0usize));
+        let status = StatusScope { language: detail_language(), ..status_fixture(Some(app)) };
+        // draw() supplies this current online Activity scope to the renderer.
+        // draw_inner() supplies none: its native placeholder cannot take focus.
+        let navigation = DetailNavScope {
+            owner: status.owner, epoch: status.login, app, visit: status.visit,
+            arrived: 0, tab: DetailTab::Activity, language: status.language,
+        };
         let mut bp = BigPicture::default();
-        bp.focus.current = Some(detail_play_id(model.app_id));
-        let mut step = |dir: Option<Dir>| {
+        bp.stack.push(page.clone());
+        bp.steam_detail_tab = DetailTab::Activity;
+        bp.page_focus_epoch = status.visit;
+        bp.focus.current = Some(play);
+        let frame = |bp: &mut BigPicture, dir: Option<Dir>, press: bool, scroll: f32,
+                     scope: Option<DetailNavScope>| {
             let mut open_share = false;
-            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                ui.set_clip_rect(view);
-                bp.focus.begin(ui, dir, false);
-                let _ = draw_inner(&mut bp, ui, DetailDrawInput {
-                    view, top: view.top(), scale: 1.76, lb: false, rb: false, start: false,
-                    glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
-                    interface_high_contrast: Some(false), steam_launcher: true,
-                    standard_text_scale: true, steam_art: None,
-                    store_shots: Vec::new(), social: Some(&social),
-                    share: Some(&mut open_share), family: Some(&FamilyDetail { source: "Fixture source".into(), occupancy: "1/1".into(), remedy: None, needs_family: true, review_available: false }),
-                    primary_scope: None, secondary_scope: None,
-                }, &model);
-            });
+            let mut field = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen), focused: true,
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::Enter, physical_key: None,
+                        pressed: press, repeat: false, modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_clip_rect(view);
+                    let fresh = crate::bigpicture::input::keyboard(ui.ctx(), false)
+                        .contains(&crate::bigpicture::Press::A);
+                    assert_eq!(fresh, press);
+                    bp.recording_fresh_a = fresh;
+                    bp.focus.begin(ui, dir, fresh);
+                    let (height, action, auxiliary) = draw_inner_observed(bp, ui, DetailDrawInput {
+                        view, top: view.top() - scroll, scale: 1.76, lb: false, rb: false, start: false,
+                        glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
+                        interface_high_contrast: Some(false), steam_launcher: true,
+                        standard_text_scale: true, steam_art: None,
+                        store_shots: Vec::new(), social: Some(&social),
+                        share: Some(&mut open_share), family: Some(&FamilyDetail { source: "Fixture source".into(), occupancy: "1/1".into(), remedy: None, needs_family: true, review_available: false }),
+                        primary_scope: None, secondary_scope: None,
+                    }, &model, None, None, None, None, DetailNavView {
+                        scope, tab_scope: Some(Id::new(navigation)), interactive: true, ..Default::default()
+                    });
+                    assert!(action.is_none() && auxiliary.is_none(), "movement or composing is not a news action");
+                    assert_eq!(bp.focus.exists(composer), scope.is_some(), "only a scoped status field takes focus");
+                    if bp.focus.current == Some(composer) && scope.is_some() {
+                        let (rect, place) = bp.focus.focused().expect("registered status field");
+                        assert!(matches!(place, Place::Page));
+                        let reveal = detail_reveal(ui.ctx(), &page, bp.page_focus_epoch).expect("native Activity body");
+                        let mut scroller = Scroller::default();
+                        scroller.pos = scroll;
+                        scroller.target = scroll;
+                        reveal.reveal(&mut scroller, composer, rect);
+                        scroller.clamp(height, view.height());
+                        field = Some((reveal.body.contains_rect(rect), scroller.target));
+                    }
+                    bp.focus.end(&[play], play);
+                },
+            );
             out.textures_delta.clear();
-            bp.focus.current
+            let intent = bp.status_intent.take();
+            assert_eq!(open_share, intent.is_some_and(|intent| intent.action == StatusAction::Open));
+            (bp.focus.current, field, intent)
         };
 
-        // Initial registration on Play CTA.
-        assert_eq!(step(None), Some(detail_play_id(model.app_id)));
-        // DOWN steps cleanly through Recent -> Previous -> (RIGHT Wishlist / LEFT Previous) -> Status -> Latest News -> News Card.
-        assert_eq!(step(Some(Dir::Down)), Some(detail_friends_recent_id(model.app_id)));
-        assert_eq!(step(Some(Dir::Down)), Some(detail_friends_previous_id(model.app_id)));
-        assert_eq!(step(Some(Dir::Right)), Some(detail_friends_wishlist_id(model.app_id)));
-        assert_eq!(step(Some(Dir::Left)), Some(detail_friends_previous_id(model.app_id)));
-        assert_eq!(step(Some(Dir::Down)), Some(status_editor_id(model.app_id)));
-        assert_eq!(step(Some(Dir::Down)), Some(Id::unique(("bp-steam-detail-activity-news", model.app_id))));
-        assert_eq!(step(Some(Dir::Down)), Some(Id::unique(("bp-steam-detail-activity-post", model.app_id, 0usize))));
+        let mut step = |dir| {
+            let (focus, _, intent) = frame(&mut bp, dir, false, 0.0, Some(navigation));
+            assert!(intent.is_none(), "direction alone never edits or posts");
+            focus
+        };
+        assert_eq!(step(None), Some(play));
+        assert_eq!(step(Some(Dir::Down)), Some(detail_friends_recent_id(app)));
+        assert_eq!(step(Some(Dir::Down)), Some(detail_friends_previous_id(app)));
+        assert_eq!(step(Some(Dir::Right)), Some(detail_friends_wishlist_id(app)));
+        assert_eq!(step(Some(Dir::Left)), Some(detail_friends_previous_id(app)));
+        assert_eq!(step(Some(Dir::Down)), Some(composer));
+        assert_eq!(step(Some(Dir::Down)), Some(news));
+        assert_eq!(step(Some(Dir::Down)), Some(post));
+        assert_eq!(step(Some(Dir::Up)), Some(news));
+        assert_eq!(step(Some(Dir::Up)), Some(composer));
+
+        // Settle the real reveal, observe one fully painted frame, then use a
+        // fresh A (Enter) on the same field. No synthetic Publish or network.
+        let (_, before_reveal, _) = frame(&mut bp, None, false, 0.0, Some(navigation));
+        let (already_visible, target) = before_reveal.expect("composer remains the focus");
+        let scroll = if already_visible { 0.0 } else { target };
+        let (focus, shown, intent) = frame(&mut bp, None, false, scroll, Some(navigation));
+        assert_eq!(focus, Some(composer));
+        assert!(shown.is_some_and(|(visible, _)| visible) && intent.is_none());
+        let (focus, _, intent) = frame(&mut bp, None, true, scroll, Some(navigation));
+        assert_eq!(focus, Some(composer));
+        let intent = intent.expect("fresh A opens the visible composer");
+        assert_eq!((intent.scope, intent.action, intent.serial, intent.revision),
+            (status, StatusAction::Open, 0, 0));
+        assert!(bp.open_status_draft(intent.scope));
+        assert!(bp.status_osk_target(&page).is_some());
+        assert!(bp.close_osk());
+        assert_eq!(bp.focus.current, Some(composer), "closing the local editor restores its exact opener");
+        assert!(bp.status_osk_target(&page).is_none());
+        assert!(!bp.detail_status.as_ref().unwrap().can_confirm());
+        let (focus, _, intent) = frame(&mut bp, None, false, scroll, Some(navigation));
+        assert_eq!(focus, Some(composer));
+        assert!(intent.is_none());
+
+        // Losing the current account/visit authorization retires the old
+        // opener even when the previous frame had a fully visible hit.
+        let (focus, _, intent) = frame(&mut bp, None, true, scroll, None);
+        assert_ne!(focus, Some(composer));
+        assert!(intent.is_none());
     }
 }
 
