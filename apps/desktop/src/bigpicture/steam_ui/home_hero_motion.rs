@@ -396,6 +396,11 @@ impl Scene {
             // the currently selected AppID must supply a fresh ready texture.
             self.focused_at = now - self.outgoing_elapsed;
             self.focus_away_at = (old.app != app).then_some(now);
+            // This outgoing texture has not sampled its custom clip since
+            // the last actually visible active frame. Restoring the frozen
+            // geometric pose must not advance its shared animation handle
+            // through that unpainted interval on the first recovered frame.
+            self.clip_reanchor = true;
             self.active = Some(old);
         }
     }
