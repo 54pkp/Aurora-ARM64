@@ -862,32 +862,25 @@ pub(crate) fn parse_sway_get_outputs_external(raw_json: &str) -> Vec<ExternalDis
         return Vec::new();
     };
     let mut probes = Vec::new();
-    for out in outputs {
+    for out in &outputs {
         let Some(name) = out.get("name").and_then(|v| v.as_str()) else {
             continue;
         };
-        if !is_external_connector_name(name) {
+        if !is_external_connector_name(name)
+            || super::panel_refresh::unique_active_sway_output(&outputs, name).is_none()
+        {
             continue;
         }
-        let connected = out
-            .get("active")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        let mode = out.get("current_mode").and_then(|cm| {
-            let w = u32::try_from(cm.get("width")?.as_u64()?).ok()?;
-            let h = u32::try_from(cm.get("height")?.as_u64()?).ok()?;
-            let mhz = u32::try_from(cm.get("refresh")?.as_u64()?).ok()?;
-            let hz = if mhz > 1000 { mhz.saturating_add(500) / 1000 } else { mhz };
-            let m = DisplayMode::new(w, h, hz);
-            m.is_valid().then_some(m)
-        });
+        // DRM can establish physical connection independently, but never
+        // revalidate an inactive head's cached timing or HDR status.
+        let mode = mode_from_json(&out["current_mode"]).map(|(mode, _)| mode);
         let hdr_active = out
             .get("hdr")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         probes.push(ExternalDisplayProbe {
             connector_id: name.to_owned(),
-            connected,
+            connected: true,
             mode,
             hdr_active,
         });
@@ -1297,16 +1290,8 @@ fn exact_active_sway_output<'a>(
     {
         return None;
     }
-    let mut found = outputs
-        .as_array()?
-        .iter()
-        .filter(|o| o["name"].as_str() == Some(snap.connector.as_str()));
-    let output = found.next()?;
-    if found.next().is_some()
-        || output["active"].as_bool() != Some(true)
-        || output["power"].as_bool() == Some(false)
-        || exact_sway_mode(&output["current_mode"]) != Some(mode)
-    {
+    let output = super::panel_refresh::unique_active_sway_output(outputs.as_array()?, &snap.connector)?;
+    if exact_sway_mode(&output["current_mode"]) != Some(mode) {
         return None;
     }
     Some(output)
@@ -1318,10 +1303,12 @@ fn observed_legacy_mode(mode: OutputMode) -> Option<DisplayMode> {
     legacy.is_valid().then_some(legacy)
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn same_managed_mode(old: &ModeSnapshot, new: &ModeSnapshot) -> bool {
-    old.generation != 0 && old.generation == new.generation && old.connector == new.connector
-        && old.current.is_some() && old.current == new.current && new.current.is_some_and(|m| new.modes.contains(&m))
+    // Keep the same review identity through readback and rollback as at
+    // enqueue, even when Auto and a manual selection use identical timings.
+    old.generation != 0 && same_dock_scope(old, new)
+        && new.current.is_some_and(|m| new.modes.contains(&m))
         && !matches!(new.phase, ModePhase::Unavailable | ModePhase::Applying | ModePhase::Preview)
         && !(new.phase == ModePhase::Confirmed && new.remaining_ms > 0)
 }
@@ -1361,6 +1348,21 @@ fn restore_managed_scale(previous: &ActiveOutputPlan, attempted: &ActiveOutputPl
     apply_managed_scale(previous, &current, &observed).is_ok()
 }
 
+/// The saved active plan can describe a previous connection. On an
+/// unverified or recovery path, project only live modes without updating
+/// saved profiles from the transient plan (including on detach).
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn show_observed_dock_plan(dock: &mut DockStateMachine, probes: &[ExternalDisplayProbe]) {
+    let mut observed = dock.clone();
+    let current = probes.iter().find(|p| p.connected && is_external_connector_name(&p.connector_id)
+        && p.mode.is_some_and(DisplayMode::is_valid));
+    observed.reconcile_hotplug(current.map(std::slice::from_ref).unwrap_or_default());
+    dock.active_plan = observed.active_plan;
+    if let Some(mode) = current.and_then(|p| p.mode) {
+        dock.active_plan.display_mode = mode;
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProbe>) {
     use crate::odin_sway::output_mode;
@@ -1378,7 +1380,9 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
         Err(err) => { receipt.detail = format!("Saved mode preference recovery pending: {err}");
             let _ = state.take_scale_edit(&snap);
             *RECEIPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(receipt);
-            return (DockStateMachine::load_from_disk(), probes); }
+            let mut dock = DockStateMachine::load_from_disk();
+            show_observed_dock_plan(&mut dock, &probes);
+            return (dock, probes); }
     };
     let disk_before = dock.clone();
     let edit = state.take_scale_edit(&snap);
@@ -1458,10 +1462,7 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
     } else {
         // Read-only hotplug presentation while a safe protocol/identity or
         // precise current mode is not established. No internal fallback write.
-        let actual_probes: Vec<_> = probes.iter().filter(|p| p.connected && p.mode.is_some()).cloned().collect();
-        dock.reconcile_hotplug(&actual_probes);
-        if let Some(probe) = probes.iter().find(|p| p.connected && p.connector_id == dock.active_plan.connector_id)
-            && let Some(mode) = probe.mode { dock.active_plan.display_mode = mode; }
+        show_observed_dock_plan(&mut dock, &probes);
         receipt.detail = format!("Managed external output not confirmed: {}", snap.detail);
     }
     *RECEIPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(receipt);
@@ -1588,7 +1589,10 @@ mod tests {
         };
         let new_ticket = ModeSnapshot { ticket: Some(12), ..source.clone() };
         let withdrawn = ModeSnapshot { modes: vec![], ..source.clone() };
-        for changed in [lost, replug, mode_change, new_ticket, withdrawn] {
+        let auto = ModeSnapshot { automatic: true, ..source.clone() };
+        assert!(same_managed_mode(&source, &source));
+        for changed in [lost, replug, mode_change, new_ticket, withdrawn, auto] {
+            assert!(!same_managed_mode(&source, &changed));
             assert!(!receipt.same_image_scope(&DockReceipt::for_source(&changed)));
             let status = receipt.clone().for_current(&changed);
             assert!(status.requested.is_none());
@@ -1601,6 +1605,40 @@ mod tests {
             assert_eq!(old_error.clone().for_current(&source).detail, "old output failure");
             assert!(!old_error.for_current(&changed).detail.contains("old output failure"));
         }
+    }
+
+    #[test]
+    fn w51_unverified_redock_cannot_publish_a_cached_or_ambiguous_mode() {
+        let mut dock = DockStateMachine::with_defaults();
+        let handheld = dock.active_plan.clone();
+        let dp = serde_json::json!({"name":"DP-1","active":true,"power":true,
+            "current_mode":{"width":3840,"height":2160,"refresh":59940}});
+        let parse = |rows: serde_json::Value| parse_sway_get_outputs_external(&rows.to_string());
+        dock.reconcile_hotplug(&parse(serde_json::json!([dp])));
+        dock.set_active_scaling(ScalingMode::Fit);
+        let saved = dock.saved_profiles.clone();
+        let stale = serde_json::json!({"name":"DP-1","active":false,"hdr":true,
+            "current_mode":{"width":1920,"height":1080,"refresh":60000}});
+        for outputs in [
+            serde_json::json!([dp, stale]), serde_json::json!([stale, dp]),
+            serde_json::json!([stale]), serde_json::json!([]),
+        ] {
+            let probes = parse(outputs);
+            assert!(probes.is_empty());
+            show_observed_dock_plan(&mut dock, &probes);
+            assert_eq!(dock.active_plan, handheld);
+            assert_eq!(dock.saved_profiles, saved);
+        }
+        let mut reconnected = stale;
+        reconnected["active"] = true.into();
+        show_observed_dock_plan(&mut dock, &parse(serde_json::json!([reconnected])));
+        assert_eq!(dock.active_plan.scaling, ScalingMode::Fit);
+        assert_eq!(dock.active_plan.display_mode, DisplayMode::new(1920, 1080, 60));
+        assert_eq!(dock.saved_profiles, saved);
+        reconnected["power"] = false.into();
+        show_observed_dock_plan(&mut dock, &parse(serde_json::json!([reconnected])));
+        assert_eq!(dock.active_plan, handheld);
+        assert_eq!(dock.saved_profiles, saved);
     }
 
     #[test]
