@@ -4,6 +4,10 @@ pub(super) fn caption(native_zh: bool, key: &str, fallback: &'static str) -> &'s
     if !native_zh { return fallback; }
     match key {
         "favorite" => "添加至收藏夹",
+        "remove_favorite" => "从收藏夹中移除",
+        "back" => "返回",
+        "unhide" => "从隐藏中删除",
+        "unprivate" => "取消私密标记",
         "collections" => "添加至",
         "remove_collections" => "移除出",
         "developer" => "开发者",

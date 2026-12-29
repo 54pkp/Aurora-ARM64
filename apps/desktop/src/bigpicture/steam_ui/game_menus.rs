@@ -1465,9 +1465,20 @@ pub(crate) struct GameGearMenuState {
     root_return_focus: Option<Id>,
     root_return_scroll: Scroller,
     pub(super) gap6_legend: bool,
+    detail_legend: bool,
 }
 
 impl GameGearMenuState {
+    pub(super) fn footer_back_label(&self, language: i18n::Lang) -> &'static str {
+        let fallback = if self.view == GearMenuView::Root {
+            t!("Close", @lang language)
+        } else {
+            t!("Back", @lang language)
+        };
+        gear_detail_profile::caption(self.detail_legend && language == i18n::Lang::SimplifiedChinese,
+            "back", fallback)
+    }
+
     pub(crate) fn new(app_id: AppId, now: f64) -> Self {
         Self {
             app_id,
@@ -1488,6 +1499,7 @@ impl GameGearMenuState {
             root_return_focus: None,
             root_return_scroll: Scroller::default(),
             gap6_legend: false,
+            detail_legend: false,
         }
     }
 
@@ -1688,27 +1700,35 @@ pub(crate) struct GearMenuRowSpec {
 
 /// Build the exact Gear Menu rows for `(model, view)`, enforcing strict Soundtrack safety
 /// (Soundtracks NEVER emit `Play`, `Uninstall`, `Move`, `Compatibility`, `Controller`, or `Properties…`).
+#[cfg(test)]
 pub(crate) fn build_gear_menu_rows(
     model: &GameGearMenuModel,
     view: GearMenuView,
 ) -> Vec<GearMenuRowSpec> {
-    let native_zh = model.detail_gear && i18n::language() == i18n::Lang::SimplifiedChinese;
+    gear_rows_for_language(model, view, i18n::language())
+}
+
+fn gear_rows_for_language(
+    model: &GameGearMenuModel, view: GearMenuView, language: i18n::Lang,
+) -> Vec<GearMenuRowSpec> {
+    let native_zh = model.detail_gear && language == i18n::Lang::SimplifiedChinese;
     let caption = |key, fallback| gear_detail_profile::caption(native_zh, key, fallback);
     let mut favorite = gear_row("favorite", if model.favorite {
-        t!("Remove from Favorites")
+        caption("remove_favorite", t!("Remove from Favorites", @lang language))
     } else {
-        caption("favorite", t!("Add to Favorites"))
+        caption("favorite", t!("Add to Favorites", @lang language))
     });
     favorite.checked = Some(model.favorite);
+    let back = || gear_row("back", caption("back", t!("Back", @lang language)));
 
     if model.is_soundtrack {
         // Never expose app-management intents on a Soundtrack.
         let mut rows = vec![favorite];
         if model.installed {
-            rows.push(gear_row("browse", t!("Browse files")));
+            rows.push(gear_row("browse", t!("Browse files", @lang language)));
         }
-        rows.push(gear_row("store", t!("Store Page")));
-        rows.push(gear_row("support", t!("Support")));
+        rows.push(gear_row("store", t!("Store Page", @lang language)));
+        rows.push(gear_row("support", t!("Support", @lang language)));
         return rows;
     }
 
@@ -1716,35 +1736,35 @@ pub(crate) fn build_gear_menu_rows(
         GearMenuView::Root => {
             let mut rows = Vec::new();
             if model.gap6_keyboard_play == Some(true) && model.installed {
-                rows.push(gear_row("play_ready", t!("Play")));
+                rows.push(gear_row("play_ready", t!("Play", @lang language)));
             }
             rows.push(favorite);
             // Steam rows have a read-only overview. Local shelves remain editable.
             let can_edit_collections = model.can_manage_local_collections;
             if can_edit_collections || !model.steam_static_rows.is_empty() || !model.steam_read_only_collections.is_empty() {
-                let label = if can_edit_collections { caption("collections", t!("Add to collection")) } else { t!("Collections") };
+                let label = if can_edit_collections { caption("collections", t!("Add to collection", @lang language)) } else { t!("Collections", @lang language) };
                 rows.push(gear_submenu("collections", label));
             }
             if can_open_remove_collections(model) {
-                rows.push(gear_submenu("remove_collections", caption("remove_collections", t!("Remove from collection"))));
+                rows.push(gear_submenu("remove_collections", caption("remove_collections", t!("Remove from collection", @lang language))));
             }
-            rows.push(gear_submenu("manage", t!("Manage")));
+            rows.push(gear_submenu("manage", t!("Manage", @lang language)));
             if model.can_manage_controller_defaults {
-                rows.push(gear_submenu("developer", caption("developer", t!("Developer"))));
+                rows.push(gear_submenu("developer", caption("developer", t!("Developer", @lang language))));
             }
-            rows.push(gear_row("properties", t!("Properties…")));
-            rows.push(gear_row("cancel", t!("Cancel")));
+            rows.push(gear_row("properties", t!("Properties…", @lang language)));
+            rows.push(gear_row("cancel", t!("Cancel", @lang language)));
             rows
         }
         GearMenuView::AddToCollection => {
-            let mut rows = vec![gear_row("back", t!("Back"))];
+            let mut rows = vec![back()];
             if model.can_manage_local_collections {
                 for col in &model.local_collections {
                     rows.push(local_collection_row("local_collection", col, !col.is_member));
                 }
-                rows.push(gear_submenu("manage_local_collections", t!("Local collections")));
+                rows.push(gear_submenu("manage_local_collections", t!("Local collections", @lang language)));
             }
-            append_read_only_collection_rows(&mut rows, model, false);
+            append_read_only_collection_rows(&mut rows, model, false, language);
             rows
         }
         GearMenuView::RemoveFromCollection => {
@@ -1755,65 +1775,73 @@ pub(crate) fn build_gear_menu_rows(
                 }
             }
             if model.detail_gear {
-                append_read_only_collection_rows(&mut rows, model, true);
+                append_read_only_collection_rows(&mut rows, model, true, language);
             }
-            rows.push(gear_row("back", t!("Back")));
+            rows.push(back());
             rows
         }
         GearMenuView::Manage => {
-            let mut hide = gear_row("hide", if model.hidden { t!("Unhide this game") } else { t!("Hide this game") });
+            let mut hide = gear_row("hide", if model.hidden {
+                caption("unhide", t!("Unhide this game", @lang language))
+            } else {
+                t!("Hide this game", @lang language)
+            });
             hide.checked = Some(model.hidden);
             let mut rows = vec![hide];
             if let Some(private) = model.private {
-                let mut row = gear_row("private", if private { t!("Unmark as private") } else { t!("Mark as private") });
+                let mut row = gear_row("private", if private {
+                    caption("unprivate", t!("Unmark as private", @lang language))
+                } else {
+                    t!("Mark as private", @lang language)
+                });
                 row.checked = Some(private);
                 rows.push(row);
             }
             if model.installed {
-                let mut uninstall = gear_row("uninstall", t!("Uninstall"));
+                let mut uninstall = gear_row("uninstall", t!("Uninstall", @lang language));
                 uninstall.danger = true;
                 rows.push(uninstall);
-                rows.push(gear_row("browse", t!("Browse local files")));
+                rows.push(gear_row("browse", t!("Browse local files", @lang language)));
             }
             if model.can_open_controller {
-                rows.push(gear_row("controller", t!("Controller layout")));
+                rows.push(gear_row("controller", t!("Controller layout", @lang language)));
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                rows.push(gear_row("device_preferences", t!("Device emulation preset")));
+                rows.push(gear_row("device_preferences", t!("Device emulation preset", @lang language)));
             }
             // Keep functional Aurora-specific operations after the core Steam actions.
             if model.installed && model.can_move_install {
-                rows.push(gear_row("move", t!("Move install folder")));
+                rows.push(gear_row("move", t!("Move install folder", @lang language)));
             }
             if model.has_multiple_copies {
-                rows.push(gear_row("choose_copy", t!("Choose an installed copy")));
+                rows.push(gear_row("choose_copy", t!("Choose an installed copy", @lang language)));
             }
-            rows.push(gear_row("back", t!("Back")));
+            rows.push(back());
             rows
         }
         GearMenuView::Developer => {
             let mut rows = Vec::new();
             if model.can_manage_controller_defaults {
                 // Existing app-specific path only; never invent a Steam-only destructive action.
-                let label = if model.can_reset_controller_defaults { t!("Preview or reset controller layout") } else { t!("Controller layout") };
+                let label = if model.can_reset_controller_defaults { t!("Preview or reset controller layout", @lang language) } else { t!("Controller layout", @lang language) };
                 rows.push(gear_row("controller", label));
             }
-            rows.push(gear_row("back", t!("Back")));
+            rows.push(back());
             rows
         }
     }
 }
 
-fn append_read_only_collection_rows(rows: &mut Vec<GearMenuRowSpec>, model: &GameGearMenuModel, members_only: bool) {
+fn append_read_only_collection_rows(rows: &mut Vec<GearMenuRowSpec>, model: &GameGearMenuModel, members_only: bool, language: i18n::Lang) {
     for (id, name, member) in &model.steam_static_rows {
         if members_only && !*member { continue; }
         rows.push(GearMenuRowSpec {
             checked: Some(*member), steam_key: Some(id.clone()),
-            ..gear_row("steam_collection_readonly", &format!("{name} - {}", t!("Read only")))
+            ..gear_row("steam_collection_readonly", &format!("{name} - {}", t!("Read only", @lang language)))
         });
     }
     // Offline/device/filter-backed rows never mutate Steam VDFs or cloud rules.
     for name in &model.steam_read_only_collections {
-        let mut row = gear_row("steam_collection_readonly", &format!("{name} · {}", t!("Read only")));
+        let mut row = gear_row("steam_collection_readonly", &format!("{name} · {}", t!("Read only", @lang language)));
         row.checked = Some(true);
         rows.push(row);
     }
@@ -2111,6 +2139,24 @@ struct GearRowCache {
     groups: usize,
 }
 
+fn gear_header_title(
+    model: &GameGearMenuModel, view: GearMenuView, row_count: usize, language: i18n::Lang,
+) -> &str {
+    let native_zh = model.detail_gear && language == i18n::Lang::SimplifiedChinese;
+    let caption = |key, fallback| gear_detail_profile::caption(native_zh, key, fallback);
+    match view {
+        GearMenuView::Root if !model.title.trim().is_empty() => &model.title,
+        GearMenuView::Root | GearMenuView::Manage => t!("Manage", @lang language),
+        GearMenuView::AddToCollection if native_zh && !model.can_manage_local_collections =>
+            t!("Collections", @lang language),
+        GearMenuView::AddToCollection => caption("collections", t!("Add to collection", @lang language)),
+        GearMenuView::RemoveFromCollection if model.detail_gear && row_count == 1 =>
+            t!("Nothing here yet", @lang language),
+        GearMenuView::RemoveFromCollection => caption("remove_collections", t!("Remove from collection", @lang language)),
+        GearMenuView::Developer => caption("developer", t!("Developer", @lang language)),
+    }
+}
+
 fn cached_gear_rows(ui: &Ui, model: &GameGearMenuModel, view: GearMenuView) -> std::sync::Arc<GearRowCache> {
     let id = Id::unique(("sp-gear-row-model-v1", view as u8));
     let language = i18n::language();
@@ -2118,7 +2164,7 @@ fn cached_gear_rows(ui: &Ui, model: &GameGearMenuModel, view: GearMenuView) -> s
         .filter(|item| item.language == language && &item.model == model) {
         return hit;
     }
-    let rows = build_gear_menu_rows(model, view);
+    let rows = gear_rows_for_language(model, view, language);
     let gaps: Vec<_> = (0..rows.len()).map(|i| gear_gap_after(&rows, i, view)).collect();
     let groups = gaps.iter().filter(|g| **g).count();
     let entry = std::sync::Arc::new(GearRowCache { model: model.clone(), language, rows, gaps, groups });
@@ -2200,6 +2246,7 @@ pub(crate) fn draw_gear_menu(
     let mut list = FlatContextList::new(bounds, s);
     let gap6_root = model.gap6_keyboard_play.is_some() && !model.is_soundtrack && view == GearMenuView::Root;
     state.gap6_legend = gap6_root;
+    state.detail_legend = model.detail_gear && !model.is_soundtrack;
     if gap6_root {
         // Fit the menu to both the UI density and the actual available width.
         let unit = (s * 0.55).min(bounds.width() / 560.0);
@@ -2208,26 +2255,7 @@ pub(crate) fn draw_gear_menu(
         list.gap = 4.0 * unit;
         list.center_bias = 8.0 * unit;
     }
-    let header_title: &str = match view {
-        GearMenuView::Root => {
-            if model.title.trim().is_empty() {
-                t!("Manage")
-            } else {
-                model.title.as_str()
-            }
-        }
-        GearMenuView::AddToCollection => t!("Add to collection"),
-        GearMenuView::RemoveFromCollection if model.detail_gear && rows.len() == 1 => t!("Nothing here yet"),
-        GearMenuView::RemoveFromCollection => gear_detail_profile::caption(
-            model.detail_gear && i18n::language() == i18n::Lang::SimplifiedChinese,
-            "remove_collections", t!("Remove from collection"),
-        ),
-        GearMenuView::Manage => t!("Manage"),
-        GearMenuView::Developer => gear_detail_profile::caption(
-            model.detail_gear && i18n::language() == i18n::Lang::SimplifiedChinese,
-            "developer", t!("Developer"),
-        ),
-    };
+    let header_title = gear_header_title(model, view, rows.len(), current.language);
 
     let parent_rows = (view == GearMenuView::Manage && !model.is_soundtrack)
         .then(|| cached_gear_rows(ui, model, GearMenuView::Root));
@@ -11902,6 +11930,67 @@ mod tests {
     }
 
     #[test]
+    fn w51_detail_gear_chinese_actions_match_their_headers_and_preserve_intents() {
+        use GearMenuView::{AddToCollection, Developer, Manage, RemoveFromCollection, Root};
+        use i18n::Lang::SimplifiedChinese as zh;
+        let mut model = sample_game_gear_model(false, true);
+        model.detail_gear = true;
+        let add = gear_rows_for_language(&model, Root, zh);
+        assert_eq!(add[0].label, "添加至收藏夹");
+        assert_eq!(add[0].checked, Some(false));
+        model.favorite = true;
+        let root = gear_rows_for_language(&model, Root, zh);
+        assert_eq!(root[0].checked, Some(true));
+        assert_eq!(root[0].key, "favorite");
+        assert_eq!(gear_rendered_row_id(&model, Root, &root[0], 0),
+            gear_rendered_row_id(&model, Root, &add[0], 0));
+        assert_eq!(root.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+            ["从收藏夹中移除", "添加至", "移除出", "管理", "开发者", "属性…", "取消"]);
+        assert_eq!((0..root.len()).filter(|&i| gear_gap_after(&root, i, Root)).collect::<Vec<_>>(), [4, 5]);
+        for (index, view) in [(1, AddToCollection), (2, RemoveFromCollection), (3, Manage), (4, Developer)] {
+            let rows = gear_rows_for_language(&model, view, zh);
+            assert!(root[index].has_submenu);
+            assert_eq!(gear_header_title(&model, view, rows.len(), zh), root[index].label);
+            assert_eq!(rows.iter().find(|r| r.key == "back").unwrap().label, "返回");
+        }
+        model.hidden = true;
+        model.private = Some(true);
+        let manage = gear_rows_for_language(&model, Manage, zh);
+        assert_eq!(manage[0].label, "从隐藏中删除");
+        assert_eq!(manage[1].label, "取消私密标记");
+        assert!(manage.iter().find(|r| r.key == "uninstall").unwrap().danger);
+        model.can_manage_local_collections = false;
+        let readonly = gear_rows_for_language(&model, AddToCollection, zh);
+        assert_eq!(gear_header_title(&model, AddToCollection, readonly.len(), zh), "合集");
+        assert!(readonly.iter().all(|r| r.local_collection_intent.is_none()));
+        assert_eq!(gear_header_title(&model, RemoveFromCollection, 1, zh), "这里暂时没有内容");
+    }
+
+    #[test]
+    fn w51_detail_gear_captions_do_not_leak_to_other_languages_or_origins() {
+        use i18n::Lang::*;
+        let mut model = sample_game_gear_model(false, true);
+        model.favorite = true;
+        let mut gear = GameGearMenuState::new(model.app_id, 0.0);
+        for detail in [false, true] {
+            model.detail_gear = detail;
+            gear.detail_legend = detail;
+            for lang in [English, French, Spanish, Russian, SimplifiedChinese] {
+                let root = gear_rows_for_language(&model, GearMenuView::Root, lang);
+                gear.view = GearMenuView::Root;
+                if detail && lang == SimplifiedChinese {
+                    assert_eq!(gear.footer_back_label(lang), "返回");
+                    continue;
+                }
+                assert_eq!(root[0].label, t!("Remove from Favorites", @lang lang));
+                assert_eq!(gear.footer_back_label(lang), t!("Close", @lang lang));
+                gear.view = GearMenuView::Manage;
+                assert_eq!(gear.footer_back_label(lang), t!("Back", @lang lang));
+            }
+        }
+    }
+
+    #[test]
     fn tc7_gear_retires_on_app_or_account_change_before_a_reaches_new_model() {
         let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         for change_account in [false, true] {
@@ -13637,6 +13726,26 @@ mod tests {
             let (down, accepted) = gear_contact_edges(&[button(pos, true)], &w, None);
             assert!(!accepted && down.is_some());
             assert!(gear_contact_edges(&[button(pos, false)], &w, down).1);
+        }
+    }
+
+    #[test]
+    fn w51_detail_gear_favorited_row_keeps_the_same_confirm_action() {
+        let mut model = sample_game_gear_model(false, true);
+        model.detail_gear = true;
+        model.favorite = true;
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut state = w29_gear_fixture(&model, GearMenuView::Root, "favorite");
+        for (now, confirm) in [(1.1, false), (1.2, false), (1.3, true)] {
+            if confirm { assert!(!state.handle_press(Press::A, now)); }
+            let mut result = (None, false);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+                result = draw_gear_menu(&mut state, ui, screen, 1.5, now, 0.0, &model);
+            }).textures_delta.clear();
+            assert_eq!(state.footer_back_label(i18n::Lang::SimplifiedChinese), "返回");
+            assert_eq!(result, (confirm.then_some(GameGearAction::ToggleFavorite(model.app_id)), confirm));
         }
     }
 
