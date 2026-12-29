@@ -956,12 +956,42 @@ fn read_optional_revision(path: &Path) -> Result<Option<Vec<u8>>, PolicyWriteErr
     }
 }
 
+/// Project only categories this client understands. Read/modify/write keeps
+/// the original JSON separately, so a newer client's rules remain untouched.
+fn project_known_policy(raw: &serde_json::Value) -> Result<NotificationPolicy, PolicyWriteError> {
+    fn retain_known_categories(map: &mut serde_json::Value) {
+        if let Some(map) = map.as_object_mut() {
+            map.retain(|key, _| {
+                use serde::de::value::{Error, StrDeserializer};
+                NotificationCategory::deserialize(StrDeserializer::<Error>::new(key)).is_ok()
+            });
+        }
+    }
+
+    let mut known = raw.clone();
+    let root = known.as_object_mut().ok_or(PolicyWriteError::Invalid)?;
+    if let Some(rules) = root.get_mut("rules") {
+        retain_known_categories(rules);
+    }
+    if let Some(apps) = root.get_mut("app_rules").and_then(serde_json::Value::as_object_mut) {
+        for (_, rules) in apps {
+            retain_known_categories(rules);
+        }
+    }
+    // Malformed known rules, policy fields or containers still fail closed.
+    serde_json::from_value(known).map_err(|_| PolicyWriteError::Invalid)
+}
+
+pub(crate) fn decode_policy_revision(bytes: &[u8]) -> io::Result<NotificationPolicy> {
+    canonical_from_revision(Some(bytes)).map(|(_, policy)| policy)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid notification policy"))
+}
+
 fn canonical_from_revision(revision: Option<&[u8]>) -> Result<(serde_json::Value, NotificationPolicy), PolicyWriteError> {
     match revision {
         Some(bytes) => {
-            let raw: serde_json::Value = serde_json::from_slice(bytes).map_err(|_|PolicyWriteError::Invalid)?;
-            if !raw.is_object() { return Err(PolicyWriteError::Invalid); }
-            let policy = serde_json::from_value(raw.clone()).map_err(|_|PolicyWriteError::Invalid)?;
+            let raw = serde_json::from_slice(bytes).map_err(|_| PolicyWriteError::Invalid)?;
+            let policy = project_known_policy(&raw)?;
             Ok((raw, policy))
         }
         None => {
@@ -1079,9 +1109,7 @@ fn edit_latest(raw: &mut serde_json::Value, displayed: &NotificationPolicy,
             }
             // Store intent even during mute; the sound master still gates dispatch.
             write_app_cell(root, key, category, channel, value)?;
-            next.app_rules = root.get("app_rules").cloned()
-                .map(serde_json::from_value).transpose().map_err(|_| PolicyWriteError::Invalid)?
-                .unwrap_or_default();
+            next.app_rules = project_known_policy(raw)?.app_rules;
         }
         ControllerConnectionCell(channel, value) => {
             if latest.controller_connection_cell(channel) != displayed.controller_connection_cell(channel)
@@ -1137,7 +1165,7 @@ fn transact_policy_with_cache(
     { return Err(PolicyWriteError::Conflict); }
     let (mut raw, latest) = canonical_from_revision(latest_rev.as_deref())?;
     let next = edit_latest(&mut raw, &rendered, &latest, edit)?;
-    if serde_json::from_value::<NotificationPolicy>(raw.clone()).map_err(|_|PolicyWriteError::Invalid)? != next {
+    if project_known_policy(&raw)? != next {
         return Err(PolicyWriteError::Invalid);
     }
     let json = serde_json::to_string_pretty(&raw).map_err(|_|PolicyWriteError::Invalid)?;
@@ -1735,6 +1763,60 @@ mod tests {
         assert_eq!(transact_policy(&path,&shown,PolicyEdit::Cell(ChatMessage,Popup,false),
             |_,_|panic!("stale target wrote")),Err(PolicyWriteError::Conflict));
         assert_eq!(std::fs::read(&path).unwrap(),bytes);
+    }
+
+    #[test]
+    fn w52_notification_policy_keeps_future_events_and_all_four_known_delivery_choices() {
+        use NotificationCategory::{FriendOnline, RecordingSaved, SystemUpdate};
+        use PresentationChannel::{Popup, Sound, WhilePlaying};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        let app = AppNotificationKey::new(7, 42).unwrap();
+        let app_name = app.storage_key();
+        let mut raw = serde_json::to_value(NotificationPolicy::default()).unwrap();
+        raw["rules"]["FutureNotificationKind"] = serde_json::json!({"opaque": [true, 5]});
+        raw["app_rules"] = serde_json::json!({
+            (app_name.clone()): {"FutureAppEvent": {"keep": "newer-client"}}
+        });
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let mut cache = LivePolicyCache::default();
+        cache.refresh(&path);
+        assert!(matches!(cache.observation().1, PolicyReadState::Saved));
+
+        let mut save = |edit| {
+            let receipt = cache.observation().2.expect("the known rows still have a receipt");
+            transact_policy_with_cache(&path, &receipt, edit, |p, json| std::fs::write(p, json), Some(&mut cache))
+        };
+        for (popup, sound) in [(false, false), (false, true), (true, true), (true, false)] {
+            save(PolicyEdit::Cell(FriendOnline, Popup, popup)).unwrap();
+            let reloaded = save(PolicyEdit::Cell(FriendOnline, Sound, sound)).unwrap();
+            assert_eq!((reloaded.allows_category(FriendOnline, false), reloaded.allows_sound(FriendOnline, false)), (popup, sound));
+            assert_eq!(decode_policy_revision(&std::fs::read(&path).unwrap()).unwrap(), reloaded);
+            assert_eq!(reloaded.cell_value(FriendOnline, WhilePlaying), Some(true));
+        }
+
+        save(PolicyEdit::Cell(FriendOnline, Sound, true)).unwrap();
+        let quiet = save(PolicyEdit::Schedule(PopupSchedule::OutsideGames)).unwrap();
+        assert!(quiet.allows_category(FriendOnline, false));
+        assert!(quiet.allows_sound(FriendOnline, false));
+        assert!(!quiet.allows_category(FriendOnline, true));
+        assert!(!quiet.allows_sound(FriendOnline, true));
+        assert_eq!(quiet.cell_value(FriendOnline, Popup), Some(true));
+        assert_eq!(quiet.cell_value(FriendOnline, Sound), Some(true));
+        assert_eq!(save(PolicyEdit::Cell(SystemUpdate, Popup, true)), Err(PolicyWriteError::Invalid));
+
+        let scoped = save(PolicyEdit::AppCell(app, RecordingSaved, Popup, Some(false))).unwrap();
+        assert_eq!(scoped.app_cell_value(app, RecordingSaved, Popup), Some(false));
+        let after: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(after["rules"]["FutureNotificationKind"], raw["rules"]["FutureNotificationKind"]);
+        assert_eq!(after["app_rules"][app_name.as_str()]["FutureAppEvent"],
+            raw["app_rules"][app_name.as_str()]["FutureAppEvent"]);
+
+        let mut malformed = after;
+        malformed["rules"]["FriendOnline"]["play_sound"] = serde_json::json!("not a boolean");
+        assert_eq!(decode_policy_revision(&serde_json::to_vec(&malformed).unwrap()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData);
     }
 
     #[test]

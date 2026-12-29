@@ -34,19 +34,115 @@ thread_local! {
     };
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NotifUiScope {
+    owner: model::SteamId,
+    login_epoch: u64,
+    logged_in: bool,
+    online: bool,
+    visit: u64,
+    entered_at: u64,
+    in_game: bool,
+}
+
+impl NotifUiScope {
+    fn current(bp: &BigPicture, frame: &Frame<'_>) -> Self {
+        let state = &frame.app.state;
+        Self {
+            owner: state.steam_id,
+            login_epoch: state.launch_epoch,
+            logged_in: state.phase == client::state::Phase::LoggedIn,
+            online: state.online(),
+            visit: bp.page_focus_epoch,
+            entered_at: bp.page_since.to_bits(),
+            in_game: bp.in_game(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NotifGesture {
+    scope: NotifUiScope,
+    viewport: egui::ViewportId,
+    frame: u64,
+    pass: u64,
+}
+
+impl NotifGesture {
+    fn current(scope: NotifUiScope, ctx: &egui::Context) -> Self {
+        Self {
+            scope,
+            viewport: ctx.viewport_id(),
+            frame: ctx.cumulative_frame_nr(),
+            pass: ctx.cumulative_pass_nr(),
+        }
+    }
+
+    fn permits(self, bp: &BigPicture, frame: &Frame<'_>, ctx: &egui::Context) -> bool {
+        bp.active && bp.settings.section == NOTIFICATIONS && !frame.app.exiting
+            && !ctx.will_discard() && ctx.current_pass_index() == 0
+            && crate::bigpicture::handoff::focused(ctx)
+            && listed_dropdown_root(bp) && !settings_dropdown_open(bp)
+            && !bp.settings.steam_theme_nav.is_open()
+            && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
+            && self == Self::current(NotifUiScope::current(bp, frame), ctx)
+    }
+}
+
+// The disk receipt proves bytes, not the identity of the Settings action.
+// Keep the exact handoff for touch/A/step and the dropdown's *fresh* pick.
+// The account matrix already owns a stronger CM lease and stays untouched.
+fn bind_notif_gestures(rows: &mut [Row], gesture: Option<NotifGesture>) {
+    let local = |key: &str| key.starts_with("notif-")
+        && !key.starts_with("notif-account-") && key != "notif-open-inbox";
+    for row in rows {
+        match row {
+            Row::Toggle { key, act: effect, .. } | Row::Button { key, act: effect, .. }
+                if local(key) =>
+            {
+                let prior = std::mem::replace(effect, act(|_, _, _| {}));
+                *effect = match prior {
+                    Act::Effect(run) => act(move |bp, frame, ctx| {
+                        if gesture.is_some_and(|g| g.permits(bp, frame, ctx)) { run(bp, frame, ctx); }
+                    }),
+                    other => other,
+                };
+            }
+            Row::Choice { key, step, .. } if local(key) => {
+                let run = std::mem::replace(&mut step.run, Box::new(|_, _, _, _| {}));
+                step.run = Box::new(move |bp, frame, ctx, change| {
+                    if gesture.is_some_and(|g| g.permits(bp, frame, ctx)) { run(bp, frame, ctx, change); }
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn retire_notif_picker(picker: &mut ListedDropdown, ctx: &egui::Context) -> bool {
+    if picker.mode_preview.is_some()
+        || !picker.opened.as_ref().is_some_and(|(origin, _)| origin.section == NOTIFICATIONS)
+    {
+        return false;
+    }
+    // Do not transfer the previous owner's focus bookmark or invoke a
+    // generic Settings back action (which can touch another section's state).
+    picker.close(ctx).is_some()
+}
+
 #[derive(Clone)]
 struct NotifVisit {
     path: std::path::PathBuf,
-    epoch: u64,
+    scope: NotifUiScope,
     frame: u64,
 }
 
-fn observe_notif_visit(ctx: &egui::Context, path: std::path::PathBuf, epoch: u64) -> bool {
-    let current = NotifVisit { path, epoch, frame: ctx.cumulative_frame_nr() };
+fn observe_notif_visit(ctx: &egui::Context, path: std::path::PathBuf, scope: NotifUiScope) -> bool {
+    let current = NotifVisit { path, scope, frame: ctx.cumulative_frame_nr() };
     let id = Id::new(("notif-policy-visit", ctx.viewport_id()));
     ctx.data_mut(|data| {
         let continuous = data.get_temp::<NotifVisit>(id).is_some_and(|prior| {
-            prior.path == current.path && prior.epoch == current.epoch
+            prior.path == current.path && prior.scope == current.scope
                 && (prior.frame == current.frame || prior.frame.checked_add(1) == Some(current.frame))
         });
         data.insert_temp(id, current);
@@ -56,8 +152,7 @@ fn observe_notif_visit(ctx: &egui::Context, path: std::path::PathBuf, epoch: u64
 
 fn load_notif_policy_from_path(path: &std::path::Path) -> std::io::Result<notif_rules::NotificationPolicy> {
     let bytes = notif_rules::read_policy_revision(path)?;
-    serde_json::from_slice(&bytes)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+    notif_rules::decode_policy_revision(&bytes)
 }
 
 pub(super) fn load_notif_policy_from_disk() -> std::io::Result<notif_rules::NotificationPolicy> {
@@ -1330,15 +1425,20 @@ pub(super) fn notification_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::
     let path = client::store::config_dir().join(NOTIF_RULES_FILENAME);
     // Leaving this section and returning, or pressing B out of Settings
     // before reopening it, must not inherit a recent cached read.
-    let new_visit = observe_notif_visit(ctx, path, bp.page_focus_epoch);
+    let scope = NotifUiScope::current(bp, f);
+    let gesture = NotifGesture::current(scope, ctx);
+    let new_visit = observe_notif_visit(ctx, path, scope);
+    if new_visit { bp.settings.pending_step = None; }
     let reset = !bp.settings.notif_policy_loaded || new_visit;
     bp.settings.notif_policy_loaded = true;
     if reset { notif_rules::invalidate_live_policy_readback(); }
     // A last-good protected projection is not an edit authorization receipt.
     use notif_rules::PolicyReadState::*;
     let (policy, read, observation) = notif_rules::live_policy_observation();
-    // An already open picker must not survive loss of its live receipt.
-    if observation.is_none() { consume_listed_back(bp); }
+    // Even identical options must not rearm a picker after a login/visit
+    // change or loss of its read receipt. Eat that frame's inherited gesture.
+    let retired_picker = (new_visit || observation.is_none())
+        && retire_notif_picker(&mut bp.settings.listed_dropdown, ctx);
     bp.settings.notif_policy = policy;
     let read = match read {
         Saved => NotifRead::Saved,
@@ -1426,6 +1526,7 @@ pub(super) fn notification_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::
             value: notif_write_problem(error).into(),
         });
     }
+    bind_notif_gestures(&mut rows, (!retired_picker).then_some(gesture));
     rows
 }
 
@@ -2346,12 +2447,16 @@ mod notif_persist_tests {
     fn w52_notification_policy_rechecks_on_return_but_not_during_a_continuous_paint() {
         let ctx = egui::Context::default();
         let path = std::path::PathBuf::from("fixture-policy.json");
-        let frame = |epoch, source: Option<&std::path::Path>| {
+        let frame = |visit, owner, login_epoch, online, source: Option<&std::path::Path>| {
             let mut fresh = None;
+            let scope = NotifUiScope {
+                owner, login_epoch, logged_in: owner != 0, online, visit,
+                entered_at: 0, in_game: false,
+            };
             let mut output = ctx.run_ui(Default::default(), |ui| {
                 ui.label("Notification settings fixture");
                 if let Some(source) = source {
-                    let result = observe_notif_visit(ui.ctx(), source.to_owned(), epoch);
+                    let result = observe_notif_visit(ui.ctx(), source.to_owned(), scope);
                     if fresh.is_none() {
                         fresh = Some(result);
                     } else {
@@ -2363,13 +2468,54 @@ mod notif_persist_tests {
             assert!(!output.shapes.is_empty());
             fresh
         };
-        assert_eq!(frame(7, Some(&path)), Some(true));
-        assert_eq!(frame(7, Some(&path)), Some(false));
-        assert_eq!(frame(7, None), None); // another section; same parent page
-        assert_eq!(frame(7, Some(&path)), Some(true));
-        assert_eq!(frame(8, Some(&path)), Some(true)); // B out and back with a new page epoch
-        assert_eq!(frame(8, Some(&path)), Some(false));
-        assert_eq!(frame(8, Some(std::path::Path::new("other-fixture.json"))), Some(true));
+        assert_eq!(frame(7, 10, 4, true, Some(&path)), Some(true));
+        assert_eq!(frame(7, 10, 4, true, Some(&path)), Some(false));
+        assert_eq!(frame(7, 10, 4, true, None), None); // another section; same parent page
+        assert_eq!(frame(7, 10, 4, true, Some(&path)), Some(true));
+        assert_eq!(frame(8, 10, 4, true, Some(&path)), Some(true)); // B out and back
+        assert_eq!(frame(8, 10, 4, true, Some(&path)), Some(false));
+        assert_eq!(frame(8, 20, 4, true, Some(&path)), Some(true)); // same file, replacement owner
+        assert_eq!(frame(8, 20, 4, false, Some(&path)), Some(true)); // disconnect
+        assert_eq!(frame(8, 20, 4, true, Some(&path)), Some(true)); // same login reconnect
+        assert_eq!(frame(8, 20, 5, true, Some(&path)), Some(true)); // same owner, new login
+        assert_eq!(frame(8, 20, 5, true, Some(std::path::Path::new("other-fixture.json"))), Some(true));
+    }
+
+    #[test]
+    fn w52_notification_policy_retires_only_its_picker_and_cannot_reopen_same_frame() {
+        let ctx = egui::Context::default();
+        let mut picker = ListedDropdown::default();
+        let origin = |section| ListedChoiceOrigin {
+            section, row: Id::new(("synthetic-notification-option", section)),
+            title: "Fixture".into(), value: "First".into(),
+            options: ChoiceOptions {
+                entries: vec![("one".into(), "First".into()), ("two".into(), "Second".into())],
+                selected: Some(0),
+            },
+        };
+        let step = || menu_step(["First", "Second"], Some(0), |_, _, _, _| {
+            panic!("retiring a picker must never apply its choice");
+        });
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.label("Notification fixture");
+            picker.route_row(ui.ctx(), origin(NOTIFICATIONS), step(), true);
+            assert!(picker.is_open() && picker.fresh.is_some());
+            assert!(retire_notif_picker(&mut picker, ui.ctx()));
+            assert!(picker.fresh.is_none() && picker.closed_this_frame(ui.ctx()));
+            picker.route_row(ui.ctx(), origin(NOTIFICATIONS), step(), true);
+            assert!(!picker.is_open(), "old A/touch must not reopen this frame");
+        });
+        output.textures_delta.clear();
+        assert!(!output.shapes.is_empty());
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.label("Unrelated fixture");
+            picker.route_row(ui.ctx(), origin(DISPLAY), step(), true);
+            assert!(picker.is_open());
+            assert!(!retire_notif_picker(&mut picker, ui.ctx()));
+            assert!(picker.is_open() && picker.fresh.is_some());
+        });
+        output.textures_delta.clear();
+        assert!(!output.shapes.is_empty());
     }
 
     #[test]
