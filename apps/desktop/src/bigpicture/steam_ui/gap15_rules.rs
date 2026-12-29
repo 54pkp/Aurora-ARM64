@@ -44,13 +44,24 @@ impl Gallery {
             installed_recent_css: None,
         })
     }
+    /// Measured square soundtrack shelf is a separate material path. The
+    /// old portrait-only flag must not select portrait paint for album art.
+    fn measured_album_css(self)->Option<f32>{
+        if !self.album{return None;}
+        let css=self.width/(257.989*(2.0/3.0));
+        let edge=(1353.5*0.028+8.0)*css;
+        let gap=(1353.5*css-2.0*edge-6.0*self.width)/5.0;
+        (css.is_finite() && css>0.0 && (self.height-self.width).abs()<0.01
+            && (self.edge-edge).abs()<0.02 && (self.gap-gap).abs()<0.02
+            && (self.row_gap-42.0*css).abs()<0.02).then_some(css)
+    }
     fn leading_space(self) -> f32 {
-        // dsh44 nodes 25 and 58: flow tab bottom 98, ordinary card top 148.5.
-        self.installed_recent_css.map_or(95.0 * self.u, |css| 50.5 * css)
+        // dsh44 and tb1d1 nodes: flow tab bottom 98, ordinary card top 148.5.
+        self.installed_recent_css.or_else(||self.measured_album_css()).map_or(95.0 * self.u, |css| 50.5 * css)
     }
     pub fn heading_lead(self) -> f32 {
-        // dsh44 nodes 55 and 58: section label center 121.25, card top 148.5.
-        self.installed_recent_css.map_or(51.0 * self.u, |css| 27.25 * css)
+        // Section label center 121.25, card top 148.5.
+        self.installed_recent_css.or_else(||self.measured_album_css()).map_or(51.0 * self.u, |css| 27.25 * css)
     }
     pub fn top(self, strip_bottom: f32) -> f32 {
         strip_bottom + self.leading_space()

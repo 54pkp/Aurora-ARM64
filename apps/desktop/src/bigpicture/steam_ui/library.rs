@@ -486,6 +486,7 @@ impl ShortcutView {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LibraryTabCounts {
     pub great_on_deck: usize,
+    pub steamos_coverage:client::StoreOsCoverage,
     pub all_games: usize,
     pub installed: usize,
     pub favorites: usize,
@@ -509,6 +510,12 @@ impl LibraryTabCounts {
         }
     }
 
+    /// Only a complete current catalogue can certify the exact compatibility
+    /// total (including zero). Rows already proved compatible remain visible.
+    fn display_count(self,tab:LibraryTab)->Option<usize>{
+        (tab!=LibraryTab::GreatOnDeck || self.steamos_coverage==client::StoreOsCoverage::Complete)
+            .then(||self.count_for(tab))
+    }
     pub(crate) fn visible_tabs(self, active: LibraryTab) -> Vec<LibraryTab> {
         let mut out = Vec::with_capacity(LibraryTab::ALL.len());
         for tab in LibraryTab::ALL {
@@ -1704,7 +1711,7 @@ fn standard_auto_library_grid(
     model: &LibraryModel,
 ) -> Option<LibraryGridMetrics> {
     if !standard_auto
-        || !matches!(model.active_tab, LibraryTab::Installed | LibraryTab::AllGames)
+        || !matches!(model.active_tab, LibraryTab::Installed | LibraryTab::AllGames | LibraryTab::GreatOnDeck | LibraryTab::Soundtracks)
         || model.loading_library
         || model.games.is_empty()
         || model.active_filter_count != 0
@@ -1720,7 +1727,7 @@ fn standard_auto_library_grid(
         return None;
     }
 
-    use super::library_material_paint::{INSTALLED_RECENT_CONTENT_WIDTH, installed_recent_metrics};
+    use super::library_material_paint::{INSTALLED_RECENT_CONTENT_WIDTH, installed_recent_metrics,soundtrack_six_metrics};
     let logical_width = view.width() / scale;
     let reference = installed_recent_metrics(INSTALLED_RECENT_CONTENT_WIDTH)?;
     let logical = installed_recent_metrics(logical_width)?;
@@ -1731,7 +1738,8 @@ fn standard_auto_library_grid(
     if fit != 6.0 {
         return None;
     }
-    let measured = installed_recent_metrics(view.width())?;
+    let measured = if model.active_tab==LibraryTab::Soundtracks{soundtrack_six_metrics(view.width())?}
+        else{installed_recent_metrics(view.width())?};
     if measured.height * super::super::ui_motion::CARD_SCALE_FOCUSED
         > gallery_body_height(view, scale)
     {
@@ -2916,11 +2924,19 @@ fn draw_inner(
     }
 
     let labels: Vec<_> = visible_tabs.iter()
-        .map(|&tab| tab.label().to_uppercase())
+        .map(|&tab| {
+            let label=tab.label().to_uppercase();
+            if tab==LibraryTab::GreatOnDeck && model.active_tab==tab{
+                if let Some(status)=compatibility_status(model.counts.steamos_coverage){
+                    return format!("{label} · {status}");
+                }
+            }
+            label
+        })
         .collect();
     let tabs: Vec<_> = visible_tabs.iter().zip(&labels).map(|(&tab, label)| gallery_paint::RailTab {
         category: tab.recent_rail_category(), label,
-        count: Some(counts.count_for(tab)),
+        count: counts.display_count(tab),
     }).collect();
     let reveal = visible_tabs.iter().position(|tab| bp.focus.current == Some(tab.id()))
         .unwrap_or(active_tab_idx);
@@ -3023,11 +3039,9 @@ fn draw_inner(
         p.rect_filled(chip, primitives::corner_radius(4.0*s), SpPalette::GREYNEUTRAL_6);
         p.galley(chip.center()-text.size()/2.0, text, ink);
     } else if model.active_tab == LibraryTab::Soundtracks {
-        // A dated shelf owns a real section row; draw its badge there, not
-        // in an independent centered band that can cross the section rule.
-        if shelf.is_none() || sort != LibrarySortMode::Recent || model.games.is_empty() {
-            paint_soundtrack_heading(ui.painter(), filter_header_rect, None, high_contrast, s);
-        }
+        // No engineering Read-only badge in the native soundtrack gallery.
+        // Dated sections still paint on their own shelf, search controls keep
+        // their independent header strip. This is not a change of authority.
     } else if shelf.is_some() {
         // The shelf paints the headings belonging to its actual sort order.
     } else if recent_group {
@@ -3309,27 +3323,12 @@ fn paint_library_section_header(p: &Painter, rect: Rect, label: &str, high_contr
     }
 }
 
-/// The heading and its rule are clipped to the leading region. Even with a
-/// long translation the trailing badge cannot sit over either one.
-fn soundtrack_heading_regions(band: Rect, badge_width: f32, gap: f32) -> (Rect, Rect) {
-    let width = badge_width.max(0.0).min(band.width().max(0.0) * 0.45);
-    let split = band.right() - width;
-    (
-        Rect::from_min_max(band.min, pos2((split - gap.max(0.0)).max(band.left()), band.bottom())),
-        Rect::from_min_max(pos2(split, band.top()), band.max),
-    )
-}
-
-fn paint_soundtrack_heading(p: &Painter, band: Rect, label: Option<&str>, contrast: bool, s: f32) {
-    if !band.is_positive() || !primitives::rect_is_finite(band) { return; }
-    let color = SpPalette::GREYNEUTRAL_11;
-    let badge = p.layout_no_wrap(t!("Read-only").to_owned(), w::font(SpTypography::FIELD_DESC * s), color);
-    let (heading, tag) = soundtrack_heading_regions(band, badge.size().x, 12.0 * s);
-    if let Some(label) = label {
-        paint_library_section_header(p, heading, label, contrast, s, None);
+/// The actual dated soundtrack heading occupies the complete clipped band.
+fn paint_soundtrack_heading(p:&Painter,band:Rect,label:Option<&str>,contrast:bool,s:f32){
+    if !band.is_positive() || !primitives::rect_is_finite(band){return;}
+    if let Some(label)=label{
+        paint_library_section_header(&p.with_clip_rect(p.clip_rect().intersect(band)),band,label,contrast,s,None);
     }
-    let pos = Align2::RIGHT_CENTER.anchor_size(tag.right_center(), badge.size()).min;
-    p.with_clip_rect(p.clip_rect().intersect(tag)).galley(pos, badge, color);
 }
 
 fn paint_filter_header(p: &Painter, rect: Rect, text: &str, has_filters: bool, s: f32) {
@@ -6443,6 +6442,26 @@ fn draw_non_steam_grid(
 }
 
 // ---------- Empty State ----------
+fn compatibility_status(coverage:client::StoreOsCoverage)->Option<&'static str>{
+    use client::StoreOsCoverage as C;
+    match coverage{
+        C::Unknown=>Some(t!("Unknown")),
+        C::Loading=>Some(t!("Checking")),
+        C::Incomplete=>Some(t!("Incomplete")),
+        C::Stale=>Some(t!("Stale")),
+        C::Complete=>None,
+    }
+}
+fn compatibility_empty(coverage:client::StoreOsCoverage)->Option<(&'static str,&'static str)>{
+    use client::StoreOsCoverage as C;
+    match coverage{
+        C::Unknown=>Some((t!("SteamOS compatibility unavailable"),t!("Unknown"))),
+        C::Loading=>Some((t!("Checking SteamOS compatibility…"),"")),
+        C::Incomplete=>Some((t!("SteamOS compatibility incomplete"),t!("Some games could not be checked."))),
+        C::Stale=>Some((t!("SteamOS compatibility unavailable"),t!("Compatibility information is out of date."))),
+        C::Complete=>None,
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn draw_empty_state(
@@ -6468,7 +6487,11 @@ fn draw_empty_state(
     );
 
     let clear_selection = EmptyClearSelection::from_model(model);
-    let (title, subtitle) = if model.loading_library {
+    let compat_empty=(model.active_tab==LibraryTab::GreatOnDeck
+        || (ordinary_game_gallery(model.active_tab) && model.steamos_filter==SteamOsFilter::Compatible))
+        .then(||compatibility_empty(model.counts.steamos_coverage)).flatten();
+    let (title, subtitle) = if let Some(status)=compat_empty { status }
+    else if model.loading_library {
         (t!("Loading your library…"), "")
     } else if model.offline_library_empty {
         (t!("You're offline"), t!("No games here"))
@@ -10952,6 +10975,7 @@ mod tests {
             active_tab,
             counts: LibraryTabCounts {
                 great_on_deck: 2,
+                steamos_coverage:client::StoreOsCoverage::Complete,
                 all_games: 4,
                 installed: 3,
                 favorites: 1,
@@ -12098,13 +12122,21 @@ mod tests {
 
     #[test]
     fn soundtrack_badge_and_rule_have_disjoint_regions_including_narrow_rows() {
-        for width in [22.0, 85.0, 480.0, 1920.0] {
-            for tag_w in [38.0, 160.0] {
-                let band = Rect::from_min_size(pos2(7.0, 11.0), vec2(width, 40.0));
-                let (leading, badge) = soundtrack_heading_regions(band, tag_w, 12.0);
-                assert!(leading.right() < badge.left());
-                assert!(band.contains_rect(leading) && band.contains_rect(badge));
-                assert_eq!(badge.right(), band.right());
+        // A debug badge no longer exists; the actual heading remains
+        // clipped to its own full band at every prior narrow test width.
+        for width in [22.0,85.0,480.0,1920.0] {
+            let band=Rect::from_min_size(pos2(7.0,11.0),vec2(width,40.0));
+            let ctx=egui::Context::default();
+            let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(band.expand(10.0)),..Default::default()},|ui|{
+                paint_soundtrack_heading(ui.painter(),band,Some(t!("Never")),false,1.0);
+            });
+            output.textures_delta.clear();
+            assert!(output.shapes.iter().any(|shape|band.contains_rect(shape.clip_rect)),
+                "a real heading must use its own clip at width {width}");
+            for shape in flatten_clipped_shapes(&output.shapes) {
+                if let Shape::Text(text)=shape {
+                    assert_ne!(text.galley.text(),t!("Read-only"));
+                }
             }
         }
     }
@@ -12174,7 +12206,7 @@ mod tests {
                     _ => {}
                 }
             }
-            assert!(badge && card && backdrop, "expected badge={badge}, card={card}, backdrop={backdrop} (open={open}, band={band:?})");
+            assert!(!badge && card && backdrop, "expected NO debug badge, card={card}, backdrop={backdrop} (open={open}, band={band:?})");
         }
     }
 
@@ -12290,6 +12322,7 @@ mod tests {
         // When all counts are non-zero, all 8 tabs appear in exact official order.
         let full = LibraryTabCounts {
             great_on_deck: 1,
+            steamos_coverage:client::StoreOsCoverage::Complete,
             all_games: 10,
             installed: 4,
             favorites: 2,
@@ -12597,12 +12630,51 @@ mod tests {
     }
 
     #[test]
+    fn w52_steamos_count_and_empty_status_do_not_certify_unknown_or_hidden_rows(){
+        use client::StoreOsCoverage as C;
+        let mut m=sample_model(LibraryTab::GreatOnDeck);
+        m.games.clear();m.counts.great_on_deck=0;
+        for coverage in [C::Unknown,C::Loading,C::Incomplete,C::Stale]{
+            m.counts.steamos_coverage=coverage;
+            assert_eq!(m.counts.display_count(LibraryTab::GreatOnDeck),None);
+            assert!(compatibility_empty(coverage).is_some());
+            assert_eq!(m.counts.display_count(LibraryTab::Installed),Some(3));
+            m.counts.great_on_deck=2; // known visible rows, not total coverage
+            assert_eq!(m.counts.display_count(LibraryTab::GreatOnDeck),None);
+        }
+        m.counts.steamos_coverage=C::Complete;m.counts.great_on_deck=0;
+        assert_eq!(m.counts.display_count(LibraryTab::GreatOnDeck),Some(0));
+        assert!(compatibility_empty(C::Complete).is_none());
+        m.counts.great_on_deck=2;
+        assert_eq!(m.counts.display_count(LibraryTab::GreatOnDeck),Some(2));
+    }
+
+    #[test]
+    fn w52_soundtrack_six_square_flow_metrics_and_scaling(){
+        let m=sample_model(LibraryTab::Soundtracks);
+        for scale in [1.38,1.42] {
+            let view=Rect::from_min_size(pos2(0.0,0.0),vec2(1920.0,936.0));
+            let auto=standard_auto_library_grid(view,scale,true,&m).unwrap();
+            let shelf=shelf_grid_for_model(view,scale,1.0,&m,Some(auto));
+            let css=view.width()/super::super::library_material_paint::INSTALLED_RECENT_CONTENT_WIDTH;
+            assert_eq!(auto.cols,6);
+            assert!((shelf.width-shelf.height).abs()<0.01);
+            assert!((shelf.width-172.0*css).abs()<0.1);
+            assert!((shelf.width+shelf.gap-218.0*css).abs()<1.0);
+            assert!((shelf.edge-46.0*css).abs()<1.0);
+            assert!((shelf.top(98.0*css)-148.5*css).abs()<0.1);
+            assert!((shelf.row_gap-42.0*css).abs()<0.01);
+            assert!(shelf.installed_recent_css.is_none()); // square source, never portrait path
+        }
+    }
+
+    #[test]
     fn w49_auto_cover_fit_is_scoped_to_an_ordinary_wide_gallery() {
         let view = Rect::from_min_size(pos2(11.0, 72.0), vec2(1920.0, 936.0));
         let near = |actual: f32, expected: f32| {
             assert!((actual - expected).abs() < 1.0, "{actual} vs {expected}");
         };
-        for tab in [LibraryTab::Installed, LibraryTab::AllGames] {
+        for tab in [LibraryTab::Installed,LibraryTab::AllGames,LibraryTab::GreatOnDeck,LibraryTab::Soundtracks] {
             let model = sample_model(tab);
             for scale in [1.38, 1.42] {
                 assert_eq!(compute_library_grid_metrics(view, scale).cols, 7);
@@ -12610,7 +12682,7 @@ mod tests {
                 assert_eq!(grid.cols, 6);
                 near(grid.gutter, 65.0);
                 near(grid.card_w, 244.0);
-                near(grid.card_h, 366.0);
+                near(grid.card_h,if tab==LibraryTab::Soundtracks{244.0}else{366.0});
                 near(grid.gap, 65.5);
                 near(2.0 * grid.gutter + 6.0 * grid.card_w + 5.0 * grid.gap, view.width());
                 let fractional = Rect::from_min_size(view.min, view.size() / scale);
@@ -12639,7 +12711,7 @@ mod tests {
         model.loading_library = true;
         assert!(standard_auto_library_grid(view, 1.38, true, &model).is_none());
         model.loading_library = false;
-        for tab in [LibraryTab::Favorites, LibraryTab::Collections, LibraryTab::Soundtracks] {
+        for tab in [LibraryTab::Favorites, LibraryTab::Collections] {
             model.active_tab = tab;
             assert!(standard_auto_library_grid(view, 1.38, true, &model).is_none());
         }

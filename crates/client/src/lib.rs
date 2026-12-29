@@ -2457,6 +2457,32 @@ impl std::fmt::Debug for LaunchPreparationReceipt {
     }
 }
 
+/// Coverage of the exact current PICS catalogue, not a compatibility verdict
+/// for any individual app. Unknown/incomplete never certify an empty tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StoreOsCoverage {
+    #[default]
+    Unknown,
+    Loading,
+    Incomplete,
+    Complete,
+    Stale,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct StoreOsCoveragePublication {
+    pub owner: SteamId,
+    pub epoch: u64,
+    pub generation: u64,
+    pub turn: u64,
+    pub status: StoreOsCoverage,
+}
+impl std::fmt::Debug for StoreOsCoveragePublication {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.debug_struct("StoreOsCoveragePublication").field("epoch",&self.epoch)
+            .field("turn",&self.turn).field("status",&self.status).finish_non_exhaustive()
+    }
+}
+
 /// Current transport's catalogue membership readout. A new turn with no apps
 /// begins and revokes the old proof; no apps on the same turn retires it.
 /// Only matched complete personal license membership publishes a confirmed set.
@@ -2560,6 +2586,8 @@ pub enum Event {
     Licenses { count: usize },
     CurrentCatalogLicense(CurrentCatalogLicense),
     Apps(Vec<OwnedApp>),
+    /// Current authenticated StoreOS coverage, independent of cached Apps.
+    StoreOsCoverage(StoreOsCoveragePublication),
     /// Full friends list (replaces any earlier one).
     Friends(Vec<(SteamId, Relationship)>),
     /// Authenticated request directions, independent of cached display data.
