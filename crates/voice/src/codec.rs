@@ -36,6 +36,20 @@ fn valid_packet(p: &[u8]) -> bool {
     !p.is_empty() && p.len() <= MAX_PACKET_BYTES
 }
 
+/// Bounded duration hint, not proof that the compressed payload decodes.
+pub(crate) fn packet_sample_count(p: &[u8]) -> Option<usize> {
+    if !valid_packet(p) {
+        return None;
+    }
+    // SAFETY: p is nonempty, readable for the provided length (at most
+    // MAX_PACKET_BYTES, which fits c_int), and SAMPLE_RATE is 48 kHz.
+    let n = unsafe {
+        sys::opus_packet_get_nb_samples(p.as_ptr(), p.len() as c_int, SAMPLE_RATE as c_int)
+    };
+    let n = usize::try_from(n).ok()?;
+    (1..=MAX_DECODED).contains(&n).then_some(n)
+}
+
 pub struct Encoder(*mut sys::OpusEncoder);
 // State is owned and accessed only via &mut self.
 unsafe impl Send for Encoder {}

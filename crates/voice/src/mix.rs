@@ -21,12 +21,13 @@
 // SOFTWARE.
 
 //! Bounded per-SSRC jitter buffer, PLC/FEC and 20ms mono output.
-use crate::codec::{Decoder, FRAME, MAX_DECODED, MAX_PACKET_BYTES};
+use crate::codec::{Decoder, FRAME, MAX_DECODED, MAX_PACKET_BYTES, packet_sample_count};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use std::sync::{Arc, Weak};
 
 const PREBUFFER: usize = 2;
+const SINGLE_PACKET_PREBUFFER: usize = PREBUFFER * FRAME;
 // decode_next is called with less than one tick buffered, and can append at
 // most one maximum-duration Opus packet. Reserve once on playable ingress.
 const DECODE_CAPACITY: usize = FRAME - 1 + MAX_DECODED;
@@ -52,6 +53,7 @@ fn sane_gain(g: f32) -> f32 {
 struct QueuedPacket {
     arrived: Instant,
     payload: Vec<u8>,
+    long_candidate: bool,
 }
 
 struct Speaker {
@@ -142,10 +144,22 @@ impl Speaker {
         {
             return;
         }
-        self.queue.insert(seq, QueuedPacket { arrived, payload: p.to_vec() });
-        if self.queue.len() >= PREBUFFER && self.decoded.capacity() < DECODE_CAPACITY {
-            // No PCM storage for discarded speakers or a lone prebuffer
-            // packet. Reuse this buffer across short packets and policy cuts.
+        // Cache the bounded duration hint at admitted ingress, never on
+        // every output tick. Readiness still requires a successful decode.
+        let long_candidate = packet_sample_count(p).is_some_and(|n| n >= SINGLE_PACKET_PREBUFFER);
+        self.queue.insert(
+            seq,
+            QueuedPacket {
+                arrived,
+                payload: p.to_vec(),
+                long_candidate,
+            },
+        );
+        if (self.queue.len() >= PREBUFFER || long_candidate)
+            && self.decoded.capacity() < DECODE_CAPACITY
+        {
+            // Keep the reservation on ingress; a lone short packet or an
+            // already discarded stream still has no need for PCM storage.
             self.decoded.reserve_exact(DECODE_CAPACITY - self.decoded.len());
         }
         if self.queue.len() > MAX_QUEUE {
@@ -189,18 +203,19 @@ impl Speaker {
         self.next = seq.checked_add(1).filter(|n| *n != u64::MAX);
     }
     fn decode_next(&mut self) -> bool {
+        let single_packet_start = self.next.is_none() && self.queue.len() == 1;
         let mut next = match self.next {
             Some(n) => n,
             None => {
-                if self.queue.len() < PREBUFFER {
+                let Some((&first, packet)) = self.queue.first_key_value() else {
+                    return false;
+                };
+                if self.queue.len() < PREBUFFER && !packet.long_candidate {
                     return false;
                 }
                 if !self.reset_decoder() {
                     return false;
                 }
-                let Some(&first) = self.queue.keys().next() else {
-                    return false;
-                };
                 self.next = Some(first);
                 first
             }
@@ -236,9 +251,25 @@ impl Speaker {
         };
         let mut pcm = [0f32; MAX_DECODED];
         let confirmed = !self.queue.is_empty();
-        let (n, arrived) = if let Some(packet) = self.queue.remove(&next) {
+        let (n, arrived) = if let Some(mut packet) = self.queue.remove(&next) {
             self.concealed = 0;
-            (decoder.decode(&packet.payload, &mut pcm), Some(packet.arrived))
+            let decoded = decoder.decode(&packet.payload, &mut pcm);
+            if single_packet_start
+                && !matches!(&decoded, Ok(n) if (SINGLE_PACKET_PREBUFFER..=MAX_DECODED).contains(n))
+            {
+                // A failed lone trial must not start PLC or advance the
+                // cursor. Keep the original arrival and normal two-packet
+                // fallback; don't retry the lone trial on every pull.
+                if let Err(e) = decoded {
+                    tracing::debug!("voice: {e}");
+                }
+                packet.long_candidate = false;
+                self.queue.insert(next, packet);
+                self.next = None;
+                self.clear_decode_state();
+                return false;
+            }
+            (decoded, Some(packet.arrived))
         } else {
             self.concealed += 1;
             match next.checked_add(1).and_then(|n| self.queue.get(&n)) {
@@ -676,6 +707,109 @@ mod tests {
     }
 
     #[test]
+    fn w52_single_long_opus_prebuffers_real_ticks_without_a_second_packet() {
+        let start = Instant::now();
+        for frames in [2, 3] {
+            let [packet] = fixture_opus_sequence([FRAME * frames]);
+            let mut decoded = [0.0; MAX_DECODED];
+            assert_eq!(
+                Decoder::new().unwrap().decode(&packet, &mut decoded).unwrap(),
+                FRAME * frames
+            );
+            let mut m = Mixer::new(1.0);
+            m.push_or_discard(7, 10, &packet, Some(start));
+            let mut out = [0.0; FRAME];
+            assert!(m.speakers[&7].decoded.capacity() >= DECODE_CAPACITY);
+            for tick in 0..frames {
+                m.pull_at(&mut out, start + Duration::from_millis(20 * tick as u64));
+                assert!(rms(&out) > 0.0);
+                let from = if tick == 0 { 0.0 } else { 1.0 };
+                let expected: [f32; FRAME] = std::array::from_fn(|i| {
+                    soft_clip(decoded[tick * FRAME + i] * frame_gain(from, 1.0, i))
+                });
+                assert_eq!(out, expected);
+                let s = &m.speakers[&7];
+                assert_eq!(s.source_arrived, Some(start));
+                assert_eq!(s.played_through, Some(10));
+                assert_eq!(s.next, Some(11));
+                assert_eq!(s.concealed, 0);
+                assert_eq!(s.decoded.len(), (frames - tick - 1) * FRAME);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_single_short_or_damaged_opus_cannot_start_from_a_duration_hint() {
+        let [short] = fixture_opus_sequence([FRAME]);
+        let start = Instant::now();
+        // Use the same incomplete Opus packet already rejected by the mixer
+        // fixtures. Neither it nor a real short packet may start alone.
+        for packet in [short.as_slice(), &[0x03][..]] {
+            let mut m = Mixer::new(1.0);
+            m.push_or_discard(7, 10, packet, Some(start));
+            assert_eq!(m.speakers[&7].decoded.capacity(), 0);
+            assert!(!m.speakers[&7].queue[&10].long_candidate);
+            let mut out = [1.0; FRAME];
+            m.pull_at(&mut out, start);
+            assert_eq!(out, [0.0; FRAME]);
+            // Even a positive duration hint is not authority to emit PCM.
+            m.speakers.get_mut(&7).unwrap().queue.get_mut(&10).unwrap().long_candidate = true;
+            for offset in [20, 40] {
+                m.pull_at(&mut out, start + Duration::from_millis(offset));
+                let s = &m.speakers[&7];
+                assert_eq!(out, [0.0; FRAME]);
+                assert!(s.decoder.is_none() && s.next.is_none() && s.decoded.is_empty());
+                assert!(s.played_through.is_none());
+                assert!(!s.queue[&10].long_candidate);
+                assert_eq!(s.queue[&10].arrived, start);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_single_long_opus_expires_and_departure_retires_its_tail() {
+        let [packet] = fixture_opus_sequence([FRAME * 3]);
+        let start = Instant::now();
+        let deadline = start + MAX_PLAYOUT_AGE;
+        let mut out = [1.0; FRAME];
+        let mut stale = Mixer::new(1.0);
+        stale.push_or_discard(7, 10, &packet, Some(start));
+        stale.pull_at(&mut out, deadline);
+        assert_eq!(out, [0.0; FRAME]);
+        assert_eq!(stale.speakers[&7].played_through, Some(10));
+        assert!(stale.speakers[&7].decoder.is_none());
+        stale.push_or_discard(7, 10, &packet, Some(deadline));
+        assert!(stale.speakers[&7].queue.is_empty());
+
+        for cut in ["deadline", "leave", "mute"] {
+            let mut m = Mixer::new(1.0);
+            m.push_or_discard(7, 10, &packet, Some(start));
+            m.pull_at(&mut out, deadline - Duration::from_millis(20));
+            assert!(rms(&out) > 0.0);
+            assert_eq!(m.speakers[&7].decoded.len(), FRAME * 2);
+            match cut {
+                "leave" => m.retain(&[]),
+                "mute" => {
+                    m.set_muted(7, true);
+                    m.push_or_discard(7, 11, &packet, Some(deadline));
+                    m.set_muted(7, false);
+                    assert_eq!(m.speakers[&7].played_through, Some(11));
+                }
+                _ => {}
+            }
+            m.pull_at(&mut out, deadline);
+            assert_eq!(out, [0.0; FRAME]);
+            assert!(m.talking_at(deadline).is_empty());
+            if cut == "leave" {
+                assert!(!m.speakers.contains_key(&7));
+            } else {
+                let s = &m.speakers[&7];
+                assert!(s.decoded.is_empty() && s.decoder.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn w52_lone_prebuffer_expires_even_with_regular_pulls_and_duplicate_arrivals() {
         let p = packets(3);
         let mut m = Mixer::new(1.0);
@@ -1035,9 +1169,9 @@ mod tests {
             *sample = if (i / 16) % 2 == 0 { 0.15 } else { -0.15 };
         }
         lengths.map(|len| {
-            assert!([FRAME / 2, FRAME, FRAME * 3].contains(&len));
+            assert!([FRAME / 2, FRAME, FRAME * 2, FRAME * 3].contains(&len));
             let mut packet = [0u8; 1275];
-            // SAFETY: valid Opus 10/20/60 ms length, finite mono buffer,
+            // SAFETY: valid Opus 10/20/40/60 ms length, finite mono buffer,
             // uniquely owned encoder and correctly sized writable payload.
             let count = unsafe {
                 sys::opus_encode_float(e.0, pcm.as_ptr(), len as i32, packet.as_mut_ptr(), packet.len() as i32)
