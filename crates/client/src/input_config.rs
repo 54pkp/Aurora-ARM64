@@ -5393,6 +5393,95 @@ impl ActionSetSummary {
             .map(|(revision,digest,_)|(revision,digest))
     }
 
+    /// Worker-only guarded private edit. The captured scope is (owner, login,
+    /// app, selection revision, preferences revision). The callback may only
+    /// read nonblocking lease/generation evidence; no UI or device side effect.
+    fn guarded_private_edit(
+        scope: (u64,u64,AppId,u64,u64), choice: &BindingChoice, digest: &str,
+        live: impl Fn() -> bool, edit: impl FnOnce(&mut LayoutDocument) -> Result<String,&'static str>,
+    ) -> Result<(u64,String,String),String> {
+        let (owner, login, app, revision, preferences) = scope;
+        let account = model::account_id(owner);
+        if owner == 0 || login == 0 || account == 0 || app == 0 {
+            return Err("private action edit scope unavailable".into());
+        }
+        let current = || live() && crate::preferences_revision() == preferences
+            && inspection_book().try_lock().is_ok_and(|book| book.display_session_not_retired(owner, login));
+        if !current() { return Err("private action edit retired".into()); }
+        let (dir,name) = cursor_sets::custom_file(&crate::store::config_dir(), account, app, choice)?;
+        let result = Self::edit_custom_set_cas(bindings_lock(), account, app, revision, choice, digest,
+            &current, || dir.read(&name).map_err(|e| e.to_string()),
+            |before,after| dir.replace_checked_guarded(&name,before,after,&current).map_err(|e| e.to_string()),
+            edit)?;
+        if result.0 == revision && !current() { return Err("private action edit retired".into()); }
+        if result.0 != revision { crate::preferences_changed(); }
+        Ok(result)
+    }
+
+    /// Match the captured native endpoint against its independently current
+    /// producer route using the existing nonblocking native generation read.
+    pub fn private_action_native_current(device:&serde_json::Value)->bool{
+        crate::pads::native_action_generation(device).is_some()
+    }
+
+    /// Fresh nonblocking scoped selection check for an already-confirmed
+    /// private edit/readback, never permission to select another document.
+    pub fn private_action_selection_current(
+        owner:u64, login:u64, app:AppId, revision:u64, choice:&BindingChoice,
+    ) -> bool {
+        owner != 0 && login != 0 && model::account_id(owner) != 0 && app != 0
+            && inspection_book().try_lock().is_ok_and(|book| book.display_session_not_retired(owner,login))
+            && bindings_lock().try_lock().is_ok_and(|s|
+                s.revisions.get(&app).copied().unwrap_or(0)==revision && s.choices.get(&app)==Some(choice))
+    }
+
+    /// The same existing constrained base-add/base-rename operation, with a
+    /// final publication guard for a retained launcher confirmation.
+    pub fn guarded_private_set_title(
+        scope:(u64,u64,AppId,u64,u64), choice:&BindingChoice, digest:&str,
+        key:Option<&str>, title:&str, live:impl Fn()->bool,
+    ) -> Result<(u64,String,String),String> {
+        Self::guarded_private_edit(scope,choice,digest,live,|doc| match key {
+            Some(key)=>{doc.rename_action_set(key,title)?;Ok(key.into())},
+            None=>doc.add_action_set(title),
+        })
+    }
+
+    /// Same constrained layer add/rename/delete operations as the old editor.
+    pub fn guarded_private_layer(
+        scope:(u64,u64,AppId,u64,u64), choice:&BindingChoice, digest:&str,
+        parent:&str, key:Option<&str>, title:Option<&str>, live:impl Fn()->bool,
+    ) -> Result<(u64,String,String),String> {
+        Self::guarded_private_edit(scope,choice,digest,live,|doc| match (key,title) {
+            (None,Some(title))=>doc.add_authored_layer(parent,title),
+            (Some(key),Some(title))=>{doc.rename_authored_layer(parent,key,title)?;Ok(key.into())},
+            (Some(key),None)=>{doc.remove_authored_layer(parent,key)?;Ok(key.into())},
+            (None,None)=>Err("invalid layer operation"),
+        })
+    }
+
+    /// Same validated ordinary binding authoring, with final guard.
+    pub fn guarded_private_ordinary(
+        scope:(u64,u64,AppId,u64,u64), choice:&BindingChoice, digest:&str,
+        parent:&str, layer:Option<&str>, control:Control, output:Option<&Output>,
+        live:impl Fn()->bool,
+    ) -> Result<(u64,String,String),String> {
+        Self::guarded_private_edit(scope,choice,digest,live,|doc| {
+            doc.set_authored_ordinary_binding(parent,layer,control,output)?;
+            Ok(layer.unwrap_or(parent).into())
+        })
+    }
+
+    /// Same private legacy startup operation, no live activation.
+    pub fn guarded_private_startup(
+        scope:(u64,u64,AppId,u64,u64), choice:&BindingChoice,digest:&str,
+        key:Option<&str>, live:impl Fn()->bool,
+    ) -> Result<(u64,String,String),String> {
+        Self::guarded_private_edit(scope,choice,digest,live,|doc|{
+            doc.set_legacy_startup_set(key)?;Ok(String::new())
+        })
+    }
+
     fn edit_custom_set(account: u32, app_id: AppId, expected_revision: u64,
         choice: &BindingChoice, expected_digest: &str,
         edit: impl FnOnce(&mut LayoutDocument) -> Result<String,&'static str>) -> Result<(u64,String,String),String> {

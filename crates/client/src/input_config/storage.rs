@@ -174,23 +174,32 @@ impl Directory {
     }
 
     pub fn commit(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        self.commit_inner(name, bytes, None, false)
+        self.commit_inner(name, bytes, None, false, || true)
     }
 
     /// Publish a new immutable snapshot only if the destination was absent.
     /// The staged file is complete before a no-replace link exposes it.
     pub fn commit_new(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        self.commit_inner(name, bytes, None, true)
+        self.commit_inner(name, bytes, None, true, || true)
     }
 
     // Verify the staged bytes and the exact original before the one publish
     // operation. No fallible post-write verification can misreport a changed
     // file as an unsuccessful edit.
     pub fn replace_checked(&self, name: &str, original: &str, bytes: &[u8]) -> io::Result<()> {
+        self.replace_checked_guarded(name, original, bytes, || true)
+    }
+
+    /// The final admission callback runs after staging/fsync and the exact
+    /// original-byte/identity check, immediately before publication. It must
+    /// never wait for the UI, acquire an Input lease across I/O, or call I/O.
+    pub(super) fn replace_checked_guarded(
+        &self, name: &str, original: &str, bytes: &[u8], current: impl FnOnce() -> bool,
+    ) -> io::Result<()> {
         // Serialize cooperating clients across processes, not only UI threads.
         // The claim disappears automatically; do not leave a stale lock on crash.
         let claim = self.replacement_claim(name)?;
-        self.commit_inner(name, bytes, Some((original, &claim)), false)
+        self.commit_inner(name, bytes, Some((original, &claim)), false, current)
     }
 
     fn replacement_claim(&self, name: &str) -> io::Result<File> {
@@ -254,7 +263,8 @@ impl Directory {
         Ok(())
     }
 
-    fn commit_inner(&self, name: &str, bytes: &[u8], expected: Option<(&str, &File)>, create_only: bool) -> io::Result<()> {
+    fn commit_inner(&self, name: &str, bytes: &[u8], expected: Option<(&str, &File)>, create_only: bool,
+        current: impl FnOnce() -> bool) -> io::Result<()> {
         component(name)?;
         if bytes.len() > MAX_BYTES {
             return Err(invalid("controller layout exceeds 4 MiB"));
@@ -287,6 +297,7 @@ impl Directory {
                     linkat(&self.fd, temp.as_str(), &self.fd, name, AtFlags::empty())?;
                     let _ = unlinkat(&self.fd, temp.as_str(), AtFlags::empty());
                 } else {
+                    if !current() { return Err(invalid("controller layout publication retired")); }
                     renameat(&self.fd, temp.as_str(), &self.fd, name)?;
                 }
                 Ok(())
@@ -321,6 +332,7 @@ impl Directory {
                     let _ = fs::remove_file(&temp);
                     Ok(())
                 } else {
+                    if !current() { return Err(invalid("controller layout publication retired")); }
                     fs::rename(&temp, destination)
                 }
             })();
@@ -398,6 +410,31 @@ mod w42_storage_tests {
         assert!(a.check_replace("same.vdf", "original", &claim, b"new", "new".into()).is_err());
         assert_eq!(a.read("same.vdf").unwrap(), "original");
         assert_eq!(a.read("old.vdf").unwrap(), "original");
+    }
+
+    #[test]
+    fn w52_private_final_publish_lease_rejects_staged_bytes_without_replacement() {
+        use std::cell::Cell;
+        let root=tempfile::tempdir().unwrap();
+        let dir=Directory::open(root.path(),&["synthetic"],true).unwrap();
+        dir.commit_new("layout.vdf",b"before").unwrap();
+        let checks=Cell::new(0);
+        assert!(dir.replace_checked_guarded("layout.vdf","before",b"rejected",||{
+            checks.set(checks.get()+1);false
+        }).is_err());
+        assert_eq!(checks.get(),1);
+        assert_eq!(dir.read("layout.vdf").unwrap(),"before");
+        assert_eq!(fs::read_dir(&dir.path).unwrap().count(),1);
+        dir.replace_checked_guarded("layout.vdf","before",b"after",||{
+            checks.set(checks.get()+1);true
+        }).unwrap();
+        assert_eq!(checks.get(),2);
+        assert_eq!(dir.read("layout.vdf").unwrap(),"after");
+        assert!(dir.replace_checked_guarded("layout.vdf","before",b"stale",||{
+            panic!("changed original must never reach final lease admission")
+        }).is_err());
+        assert_eq!(dir.read("layout.vdf").unwrap(),"after");
+        assert_eq!(fs::read_dir(&dir.path).unwrap().count(),1);
     }
 
     #[test]
