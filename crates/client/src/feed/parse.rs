@@ -99,14 +99,12 @@ fn blotter_block(block: &str, when: &str) -> Option<Post> {
         }
         p.avatar = img_srcs(author).into_iter().find(|s| s.contains("avatars."));
         // The author's name, then what they did ("reviewed <game>").
-        let rest = match author.rfind("blotter_avatar_holder") {
-            Some(_) => after_div(author, "blotter_avatar_holder"),
-            None => author,
-        };
-        let rest = if rest.contains("blotter_userstatus_game") { after_div(rest, "blotter_userstatus_game") } else { rest };
-        let names = links_text(rest);
-        p.author_name = names.first().cloned().unwrap_or_default();
-        let all = text(rest);
+        // A decorative game tile can occur between author/action fragments.
+        // Exclude only its element, not the preceding part of the action.
+        let header = without_feed_element(author, "blotter_avatar_holder");
+        let rest = without_feed_element(&header, "blotter_userstatus_game");
+        p.author_name = links_text(&rest).into_iter().next().unwrap_or_default();
+        let all = text(&rest);
         p.action = all.strip_prefix(p.author_name.as_str()).unwrap_or(&all).trim().to_string();
         if p.app_id == 0 {
             p.app_id = app_link(author);
@@ -187,9 +185,7 @@ fn blotter_block(block: &str, when: &str) -> Option<Post> {
             p.votes_up = first_number(&v).max(1);
         }
     }
-    if let Some(c) = between(block, "View all ", " comment") {
-        p.comments = first_number(c);
-    }
+    p.set_comment_count(blotter_comment_count(block));
     (!p.action.is_empty() || !p.title.is_empty() || !p.text.is_empty() || !p.images.is_empty()).then_some(p)
 }
 
@@ -372,7 +368,7 @@ fn explore_card(card: &str) -> Option<Post> {
             }
         }
     }
-    p.comments = div_inner(card, "apphub_CardCommentCount").map(|c| first_number(&text(c))).unwrap_or(0);
+    p.set_comment_count(div_inner(card, "apphub_CardCommentCount").and_then(|c| exact_comment_number(&text(c))));
     // Never a card with nothing in it.
     let something = !p.title.is_empty() || !p.text.is_empty() || !p.images.is_empty();
     (something && (!p.url.is_empty() || !p.images.is_empty())).then_some(p)
@@ -531,6 +527,94 @@ fn miniprofile(html: &str) -> SteamId {
 /// The SteamID of the first `/profiles/<id>` link.
 fn profile_id(html: &str) -> SteamId {
     links(html).iter().find_map(|l| l.split("/profiles/").nth(1)?.split(['/', '?']).next()?.parse().ok()).unwrap_or(0)
+}
+
+// Use only the dedicated source control, never the body's text or a partial
+// list of rendered replies as a proxy for the count.
+fn blotter_comment_count(block: &str) -> Option<u32> {
+    let thread = div_inner(block, "blotter_comment_thread")?;
+    let control = div_inner(thread, "blotter_viewallcomments_container")?;
+    let mut labels = links_text(control).into_iter();
+    let label = labels.next()?;
+    if labels.next().is_some() {
+        return None;
+    }
+
+    // The link's role is structural and its wording can be localized. Only
+    // accept a complete integer, not a range, decimal, compact or signed count.
+    let (start, _) = label.char_indices().find(|&(_, c)| comment_digit(c).is_some())?;
+    let (last, digit) = label.char_indices().rev().find(|&(_, c)| comment_digit(c).is_some())?;
+    let end = last + digit.len_utf8();
+    let before = &label[..start];
+    let after = &label[end..];
+    let label_text = |s: &str| s.chars().all(|c| {
+        c.is_alphabetic() || c.is_whitespace()
+            || matches!(c, '(' | ')' | ':' | '\'' | '\u{2019}' | '\u{ff08}' | '\u{ff09}' | '\u{ff1a}')
+    });
+    let suffix = after.trim_start();
+    let first_word = suffix.split(|c: char| !c.is_alphabetic()).next().unwrap_or_default();
+    let scaled = [
+        "k", "m", "b", "thousand", "million", "millions", "billion", "billions", "mil",
+        "mille", "mill\u{f3}n", "millones", "\u{442}\u{44b}\u{441}", "\u{43c}\u{43b}\u{43d}",
+        "\u{43c}\u{43b}\u{440}\u{434}",
+    ];
+    if !label_text(before)
+        || !label_text(after)
+        || after.starts_with(|c: char| c.is_ascii_alphabetic())
+        || scaled.iter().any(|unit| first_word.eq_ignore_ascii_case(unit))
+        || suffix.starts_with(['\u{5343}', '\u{4e07}', '\u{842c}', '\u{4ebf}', '\u{5104}'])
+    {
+        return None;
+    }
+    exact_comment_number(&label[start..end])
+}
+
+fn comment_digit(c: char) -> Option<u32> {
+    match c {
+        '0'..='9' => Some(c as u32 - '0' as u32),
+        '\u{ff10}'..='\u{ff19}' => Some(c as u32 - 0xff10),
+        _ => None,
+    }
+}
+
+/// Accept a plain integer or consistently grouped thousands. Overflow and
+/// malformed groups are unknown; never truncate or convert them to zero.
+fn exact_comment_number(number: &str) -> Option<u32> {
+    let mut value = 0u32;
+    let mut digits = 0;
+    let mut group = 0;
+    let mut separator = None;
+    for c in number.chars() {
+        if let Some(digit) = comment_digit(c) {
+            digits += 1;
+            group += 1;
+            if digits > 10 {
+                return None;
+            }
+            value = value.checked_mul(10)?.checked_add(digit)?;
+            continue;
+        }
+        let c = match c {
+            ',' | '\u{ff0c}' => ',',
+            '.' | '\u{ff0e}' => '.',
+            ' ' | '\u{a0}' | '\u{2009}' | '\u{202f}' => ' ',
+            _ => return None,
+        };
+        match separator {
+            None if (1..=3).contains(&group) => separator = Some(c),
+            Some(previous) if previous == c && group == 3 => {}
+            _ => return None,
+        }
+        group = 0;
+    }
+    (group != 0 && (separator.is_none() || group == 3)).then_some(value)
+}
+
+fn without_feed_element<'a>(html: &'a str, class: &str) -> std::borrow::Cow<'a, str> {
+    let Some((open, tag, start)) = find_class(html, class) else { return html.into() };
+    let close = close_of(html, &tag, start);
+    let Some((_, rest)) = html[close..].split_once('>') else { return html.into() };
+    format!("{} {rest}", &html[..open]).into()
 }
 
 fn first_number(s: &str) -> u32 {
