@@ -2904,8 +2904,10 @@ impl ManualDownloadIntent {
     /// Use the original raw sample admitted by the native frame; display-only
     /// labels such as Waiting and Paused intentionally do not encode depot phase.
     pub fn permits(sample: &model::DownloadStatus, direction: ManualDownloadDirection) -> bool {
+        // Ordinary depot checking has pause checkpoints; independent
+        // integrity verification and publishing/terminal phases do not.
         sample.error.is_none() && matches!(sample.phase,
-            model::DownloadPhase::Preparing | model::DownloadPhase::Downloading)
+            model::DownloadPhase::Preparing | model::DownloadPhase::Checking | model::DownloadPhase::Downloading)
             && sample.paused == (direction == ManualDownloadDirection::Resume)
     }
 
@@ -2947,6 +2949,7 @@ impl ManualDownloadRequest {
                 && progress.paused.load(Acquire) == resume
                 && matches!((i.phase, p),
                     (model::DownloadPhase::Preparing, depot::Phase::Preparing)
+                    | (model::DownloadPhase::Checking, depot::Phase::Checking)
                     | (model::DownloadPhase::Downloading, depot::Phase::Downloading))
         };
         {
@@ -3083,6 +3086,154 @@ mod w38_manual_download_tests {
         (request, progress)
     }
 
+    fn checking_fixture(job: u64, direction: ManualDownloadDirection) -> (ManualDownloadRequest, depot::Progress) {
+        let progress = depot::Progress::default();
+        progress.set_phase(depot::Phase::Checking);
+        progress.paused.store(direction == Resume, Release);
+        let sample = download::status(19, &progress, 0);
+        assert_eq!(sample.phase, model::DownloadPhase::Checking);
+        let mut origin = TransferOrigin::default();
+        origin.observe(7, Some((19, job)));
+        let request = ManualDownloadRequest {
+            intent: ManualDownloadIntent::capture(7, 3, (19, job), &sample, direction).unwrap(),
+            origin: Arc::new(std::sync::Mutex::new(origin)),
+        };
+        (request, progress)
+    }
+
+    #[test]
+    fn w52_manual_download_ordinary_checking_allows_only_direction_and_same_phase_once() {
+        for direction in [Pause, Resume] {
+            let (r, p) = checking_fixture(41, direction);
+            let resume = direction == Resume;
+            let sample = download::status(19, &p, 0);
+            let other = if resume { Pause } else { Resume };
+            assert!(ManualDownloadIntent::permits(&sample, direction));
+            assert!(!ManualDownloadIntent::permits(&sample, other));
+            assert!(ManualDownloadIntent::capture(7, 3, (19, 41), &sample, other).is_none());
+            for (owner, epoch, worker) in [(0, 3, (19, 41)), (7, 0, (19, 41)),
+                (7, 3, (0, 41)), (7, 3, (19, 0)), (7, 3, (20, 41))] {
+                assert!(ManualDownloadIntent::capture(owner, epoch, worker, &sample, direction).is_none());
+            }
+            let mut error = sample.clone();
+            error.error = Some("synthetic failure".into());
+            assert!(!ManualDownloadIntent::permits(&error, direction));
+            let mut verify = sample.clone();
+            verify.phase = model::DownloadPhase::Verifying;
+            assert!(ManualDownloadIntent::capture(7, 3, (19, 41), &verify, direction).is_none());
+
+            let grant = r.origin.lock().unwrap()
+                .control(Command::sleep_download(7, (19, 41), false)).unwrap();
+            let prepares = Cell::new(0);
+            let writes = Cell::new(0);
+            let clone = r.clone();
+            assert!(r.consume(7, 3, Some((19, 41)), 19, 19, &p, || {
+                prepares.set(prepares.get() + 1);
+                assert_eq!(p.paused.load(Acquire), resume);
+                41
+            }, |job, bit| {
+                assert_eq!(job, 41);
+                bit.store(!resume, Release);
+                writes.set(writes.get() + 1);
+            }));
+            assert_eq!(p.phase(), depot::Phase::Checking);
+            assert_eq!(p.paused.load(Acquire), !resume);
+            assert_eq!(r.origin.lock().unwrap().origin, (!resume).then_some(download::PauseOrigin::Manual));
+            assert!(!grant.while_live(|| true));
+            p.paused.store(resume, Release); // later independent action does not revive old intent
+            assert!(!clone.consume(7, 3, Some((19, 41)), 19, 19, &p,
+                || panic!("consumed Checking intent must not preflight again"),
+                |_: (), _| panic!("no old write")));
+            assert_eq!((prepares.get(), writes.get()), (1, 1));
+        }
+    }
+
+    #[test]
+    fn w52_manual_download_checking_rejects_wrong_phase_identity_and_retirement_before_preflight() {
+        for direction in [Pause, Resume] {
+            for case in 0..15 {
+                let (r, p) = checking_fixture(41, direction);
+                let resume = direction == Resume;
+                let (mut owner, mut epoch, mut worker, mut active, mut req) = (7, 3, Some((19, 41)), 19, 19);
+                match case {
+                    0 => owner = 8, 1 => epoch = 4, 2 => worker = None,
+                    3 => worker = Some((19, 42)), 4 => worker = Some((20, 41)),
+                    5 => active = 20, 6 => req = 20,
+                    7 => p.set_phase(depot::Phase::Preparing),
+                    8 => p.set_phase(depot::Phase::Downloading),
+                    9 => p.set_phase(depot::Phase::Finishing),
+                    10 => p.set_phase(depot::Phase::Done),
+                    11 => p.paused.store(!resume, Release),
+                    12 => p.cancel.store(true, Release), 13 => p.ended.store(true, Release),
+                    _ => r.origin.lock().unwrap().observe(7, Some((19, 42))),
+                }
+                let before = p.paused.load(Acquire);
+                let origin = r.origin.lock().unwrap().origin;
+                assert!(!r.consume(owner, epoch, worker, active, req, &p,
+                    || panic!("case {case}: no preflight"),
+                    |_: (), _| panic!("case {case}: no write")));
+                assert_eq!(p.paused.load(Acquire), before);
+                assert_eq!(r.origin.lock().unwrap().origin, origin);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_manual_download_checking_rechecks_phase_and_worker_after_preflight() {
+        for direction in [Pause, Resume] {
+            for case in 0..7 {
+                let (r, p) = checking_fixture(41, direction);
+                let resume = direction == Resume;
+                let origin = r.origin.clone();
+                let grant = origin.lock().unwrap()
+                    .control(Command::sleep_download(7, (19, 41), false)).unwrap();
+                let prepared = Cell::new(false);
+                assert!(!r.consume(7, 3, Some((19, 41)), 19, 19, &p, || {
+                    prepared.set(true);
+                    match case {
+                        0 => p.set_phase(depot::Phase::Downloading),
+                        1 => p.set_phase(depot::Phase::Finishing),
+                        2 => p.paused.store(!resume, Release),
+                        3 => p.cancel.store(true, Release),
+                        4 => p.ended.store(true, Release),
+                        5 => origin.lock().unwrap().cancelled = true,
+                        _ => origin.lock().unwrap().observe(7, Some((19, 42))),
+                    }
+                }, |(), _| panic!("post-preflight race may not apply")));
+                assert!(prepared.get());
+                // Replacement retires its old lease by itself. Otherwise
+                // rejecting a manual envelope must not revoke the prior lease.
+                assert_eq!(grant.while_live(|| true), case != 6);
+                assert_eq!(p.paused.load(Acquire), if case == 2 { !resume } else { resume });
+                if case < 3 {
+                    // Even when the same worker returns to the originally
+                    // observed phase/bit, the rejected gesture is spent.
+                    p.set_phase(depot::Phase::Checking);
+                    p.paused.store(resume, Release);
+                    assert!(!r.clone().consume(7, 3, Some((19, 41)), 19, 19, &p,
+                        || panic!("no replay after a preflight race"), |_: (), _| panic!("no write")));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_manual_download_checking_failed_preflight_result_is_not_an_unpause_grant() {
+        let (r, p) = checking_fixture(41, Resume);
+        // In-memory callback models the existing actor's storage-result
+        // handling: even an admitted envelope may not unpause on Err.
+        assert!(r.consume(7, 3, Some((19, 41)), 19, 19, &p,
+            || Err::<(), _>("synthetic unavailable storage"),
+            |result, bit| {
+                assert_eq!(result, Err("synthetic unavailable storage"));
+                assert!(bit.load(Acquire));
+                if result.is_ok() { bit.store(false, Release); }
+            }));
+        assert!(p.paused.load(Acquire));
+        assert!(!r.consume(7, 3, Some((19, 41)), 19, 19, &p,
+            || panic!("a retry requires a new explicit intent"), |_: (), _| panic!("no write")));
+    }
+
     #[test]
     fn old_41_is_inert_on_same_app_42_including_live_sleep_ownership() {
         for direction in [Pause, Resume] {
@@ -3138,7 +3289,7 @@ mod w38_manual_download_tests {
             assert!(!r.consume(owner, epoch, job, active, req, &p,
                 || panic!("case {case}: no storage inspection"), |_: (), _| panic!("no effects")));
         }
-        for phase in [model::DownloadPhase::Checking, model::DownloadPhase::Verifying,
+        for phase in [model::DownloadPhase::Verifying,
             model::DownloadPhase::Queued, model::DownloadPhase::Finishing,
             model::DownloadPhase::Done, model::DownloadPhase::Failed] {
             let d = model::DownloadStatus { app_id: 19, phase, ..Default::default() };
