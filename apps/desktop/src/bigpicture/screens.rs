@@ -16652,6 +16652,32 @@ fn re5_download_row_layout(left: f32, width: f32, y: f32, s: f32) -> Re5Download
     Re5DownloadRowLayout { row, art, text, date, action }
 }
 
+// The reference plate stays 36 CSS px. Its existing action owns a single
+// minimum-size hit area inside the registered row/hero, not a second button.
+fn re5_download_action_target(plate: Rect, owner: Rect) -> Rect {
+    let min = paint::MIN_HIT_TARGET_PX;
+    if !plate.is_finite() || !plate.is_positive() || !owner.is_finite()
+        || !owner.contains_rect(plate) || owner.width() < min || owner.height() < min {
+        return Rect::NOTHING;
+    }
+    let size = vec2(plate.width().max(min), plate.height().max(min));
+    let half = size * 0.5;
+    let center = pos2(
+        plate.center().x.clamp(owner.left() + half.x, (owner.right() - half.x).max(owner.left() + half.x)),
+        plate.center().y.clamp(owner.top() + half.y, (owner.bottom() - half.y).max(owner.top() + half.y)),
+    );
+    Rect::from_center_size(center, size)
+}
+
+fn re5_download_title_galley(ui: &Ui, title: &str, width: f32, s: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(
+        title.to_owned(), w::font(18.0 * s), Color32::PLACEHOLDER, width.max(1.0));
+    job.wrap.max_rows = 2;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    ui.painter().layout_job(job)
+}
+
 fn re5_download_title(f: &Frame, id: AppId) -> String {
     f.app.state.app_name(id)
         .filter(|s| !s.trim().is_empty())
@@ -16814,6 +16840,51 @@ fn re5_download_preallocating(d: &model::DownloadStatus) -> bool {
 fn re5_paused_head_percent(d: &model::DownloadStatus) -> Option<u8> {
     (re5_paused_transfer(d) && d.shown().1 != 0)
         .then(|| (d.fraction() * 100.0).round().clamp(0.0, 100.0) as u8)
+}
+
+fn re5_download_wait_status(activity: Option<client::download::TransferActivity>) -> Option<&'static str> {
+    use client::download::TransferActivity;
+    match activity {
+        Some(TransferActivity::Waiting) => Some(t!("Waiting for content servers…")),
+        Some(TransferActivity::Offline) => Some(t!("Offline")),
+        _ => None,
+    }
+}
+
+fn re5_download_observed_bars(
+    d: &model::DownloadStatus,
+    activity: Option<client::download::TransferActivity>,
+) -> (
+    Option<super::steam_skin_views::ActiveNetBarData>,
+    Option<super::steam_skin_views::ActiveDiskBarData>,
+    Option<String>,
+) {
+    use super::steam_skin_views::{ActiveDiskBarData, ActiveNetBarData};
+    let Some(status) = re5_download_wait_status(activity) else {
+        return re5_download_active_bars(d);
+    };
+    // The legacy phase projection is Preparing for Waiting/Offline. This is
+    // not a real preallocation operation. Keep exact known counters and the
+    // explicit state, without an invented indeterminate sweep/percentage.
+    let net = (d.download_total > 0).then(|| {
+        let done = d.downloaded.min(d.download_total);
+        let bytes = i18n::steam_loc_args(
+            "#Downloads_DownloadedBytesInProgress_Short", "%1$s / %2$s",
+            &[&ui::bytes(done), &ui::bytes(d.download_total)],
+        );
+        ActiveNetBarData { label: status.to_owned(), bytes_text: bytes,
+            fraction: (done as f32 / d.download_total as f32).clamp(0.0, 1.0) }
+    });
+    let disk = (d.disk_total > 0).then(|| {
+        let fraction = (d.disk_done.min(d.disk_total) as f32 / d.disk_total as f32).clamp(0.0, 1.0);
+        // If the network lane already shows the wait reason, the disk can
+        // independently display actual local work. Never claim a pause.
+        let label = if net.is_some() && d.disk_speed > 0 { t!("Writing to disk") } else { status };
+        ActiveDiskBarData { label: label.to_owned(), percent: (fraction * 100.0).round() as u8,
+            fraction, indeterminate: false }
+    });
+    let fallback = (net.is_none() && disk.is_none()).then(|| status.to_owned());
+    (net, disk, fallback)
 }
 
 fn re5_download_active_bars(
@@ -17083,14 +17154,18 @@ fn re5_download_row(
     let clicked = hit.as_ref().and_then(|h| h.response.as_ref()).is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
     let pointer_busy = ui.input(|i| i.pointer.primary_down() || i.pointer.primary_pressed()
         || i.pointer.primary_released() || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. })));
-    let pointer_action = re5_download_pointer_action(ui, row, layout.action, browse && !bp.focus.moved,
+    let action_target = re5_download_action_target(layout.action, layout.row);
+    let stable = re5_download_hero_action_continuous(ui, row, action_target, browse && !bp.focus.moved);
+    let pointer_action = re5_download_pointer_action(ui, row, action_target, browse && !bp.focus.moved,
         clicked, controller_before || bp.recording_fresh_a);
     let activated = !bp.focus.moved && (pointer_action
-        || (controller_before && !pointer_busy && hit.as_ref().is_some_and(|h| h.activated)));
+        || (stable && controller_before && !pointer_busy && hit.as_ref().is_some_and(|h| h.activated)));
     let right_clicked = hit.as_ref().and_then(|h| h.response.as_ref()).is_some_and(egui::Response::secondary_clicked);
     let opts_pressed = browse && request_options;
-    if let Some(tooltip) = row.primary.as_ref().map(|(_, label)| label.as_str()) {
-        if let Some(response) = hit.and_then(|h| h.response) { response.on_hover_text(tooltip); }
+    if let Some(response) = hit.and_then(|h| h.response).filter(|r| r.hovered()) {
+        let tooltip = row.primary.as_ref().map_or_else(|| row.title.clone(),
+            |(_, label)| format!("{}\n{}", row.title, label));
+        response.on_hover_text(tooltip);
     }
     let p = ui.painter();
     if layout.row.intersects(ui.clip_rect()) {
@@ -17106,11 +17181,27 @@ fn re5_download_row(
             ssv::paint_downloads_compatible_badge(p, layout.art, s);
         }
         let muted = Color32::from_rgb(139, 146, 154);
-        paint::line(p, pos2(layout.text.left(), layout.row.top() + 30.0 * s), Align2::LEFT_CENTER,
-            &row.title, w::font(18.0 * s), Color32::WHITE, layout.text.width());
+        let mut text = layout.text;
+        if matches!(&row.right_status, Re5DownloadRightStatus::None) && text.width() < 240.0 * s {
+            // A narrow idle/pending row needs no unused date column.
+            text.max.x = (layout.action.left() - 16.0 * s).max(text.left());
+        }
+        let text_p = p.with_clip_rect(text.intersect(ui.clip_rect()));
+        let title = re5_download_title_galley(ui, &row.title, text.width(), s);
+        let wrapped = title.rows.len() > 1;
+        let mut meta_y = layout.row.top() + 52.0 * s;
+        if wrapped {
+            let pos = pos2(text.left(), layout.row.top() + 8.0 * s);
+            meta_y = meta_y.max(pos.y + title.size().y + 9.0 * s)
+                .min(layout.row.bottom() - 9.0 * s);
+            text_p.galley(pos, title, Color32::WHITE);
+        } else {
+            let y = layout.row.top() + 30.0 * s - title.size().y * 0.5;
+            text_p.galley(pos2(text.left(), y), title, Color32::WHITE);
+        }
         if !row.meta.is_empty() {
-            paint::line(p, pos2(layout.text.left(), layout.row.top() + 52.0 * s), Align2::LEFT_CENTER,
-                &row.meta, w::font_bold(11.0 * s), muted, layout.text.width());
+            paint::line(&text_p, pos2(text.left(), meta_y), Align2::LEFT_CENTER,
+                &row.meta, w::font_bold(11.0 * s), muted, text.width());
         }
         match &row.right_status {
             Re5DownloadRightStatus::None => {}
@@ -18061,7 +18152,12 @@ fn steam_downloads(
         let throttle_text = throttle_rate.map(|lim| {
             format!("{} {lim}", i18n::steam_loc_or("#Downloads_Throttle", "Downloads limited to:"))
         });
-        let (net_bar, disk_bar, fallback_status) = re5_download_active_bars(d);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let activity = native_current.map(|job| job.metrics.phase);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let activity = None;
+        let waiting_or_offline = re5_download_wait_status(activity).is_some();
+        let (net_bar, disk_bar, fallback_status) = re5_download_observed_bars(d, activity);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let eta = net.filter(|&rate| rate > 0)
             .and_then(|_| native_current.and_then(|job| job.metrics.eta_seconds))
@@ -18115,7 +18211,9 @@ fn steam_downloads(
         }
 
         let hero_focused = re5_download_top_input(
-            bp, ui, top_rect, &row, controls.then_some(layout.action_btn), browse, request_options, frame, &mut menu, &mut chosen,
+            bp, ui, top_rect, &row,
+            controls.then(|| re5_download_action_target(layout.action_btn, top_rect)),
+            browse, request_options, frame, &mut menu, &mut chosen,
         );
 
         // Paint left 55% HeroAndLogo + frameless 120-bar graph + green disk line, then right 45% stats/bars/button.
@@ -18138,7 +18236,7 @@ fn steam_downloads(
             && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
             && !bp.pin_modal_open() && !bp.osk_open() && bp.shortcut_picker.is_none()
             && !bp.launch_dialog;
-        let preparing_motion = (visible_transfer && re5_download_preallocating(d)
+        let preparing_motion = (visible_transfer && !waiting_or_offline && re5_download_preallocating(d)
             && !f.app.prefs.bigpicture_instant_menus && !paint::is_reduced_motion_ctx(ui.ctx()))
             .then_some(f.now);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -18147,10 +18245,12 @@ fn steam_downloads(
         let motion = visible_transfer && re5_download_is_active(d)
             && !f.app.prefs.bigpicture_instant_menus && !paint::is_reduced_motion_ctx(ui.ctx());
         if let Some(bar) = &mut data.net_bar {
-            bar.fraction = re5_shown_width(ui.ctx(), hero_key.with(("net-fill", d.download_total)), bar.fraction, f.now, frame, motion);
+            bar.fraction = re5_shown_width(ui.ctx(), hero_key.with(("net-fill", d.download_total)),
+                bar.fraction, f.now, frame, motion && !waiting_or_offline);
         }
         if let Some(bar) = &mut data.disk_bar && !bar.indeterminate {
-            bar.fraction = re5_shown_width(ui.ctx(), hero_key.with(("disk-fill", d.disk_total)), bar.fraction, f.now, frame, motion);
+            bar.fraction = re5_shown_width(ui.ctx(), hero_key.with(("disk-fill", d.disk_total)),
+                bar.fraction, f.now, frame, motion && (!waiting_or_offline || d.disk_speed > 0));
         }
         ssv::paint_downloads_top_progress(&p, &layout, &data, hero_focused, s, preparing_motion, re5_paused_head_percent(d));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -18163,7 +18263,8 @@ fn steam_downloads(
         // Sampling is event-driven. While the page is visible, redraw only
         // to reveal actual new data or age the historical time window (also
         // while paused); repainting can never manufacture a throughput sample.
-        if visible_transfer && (re5_download_is_active(d) || !hist.net.is_empty()) && d.error.is_none() {
+        if visible_transfer && ((!waiting_or_offline && re5_download_is_active(d))
+            || !hist.net.is_empty() || !hist.disk.is_empty() || d.disk_speed > 0) && d.error.is_none() {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
         }
         hero_key_opt = Some(hero_key);
@@ -19017,6 +19118,81 @@ mod re5_download_tests {
         assert!(!prev.continues(&changed,2));
         assert!(!super::super::recording_contact_edges(&[contact(body.center(),false)],rect,prev.down,true).1);
         assert!(!super::super::recording_contact_edges(&[contact(rect.center(),false)],rect,prev.down,false).1);
+    }
+
+    #[test]
+    fn w50_download_action_target_preserves_one_plate_and_the_minimum_hit_area() {
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            for width in [360.0, 720.0, 1353.5] {
+                let row = re5_download_row_layout(10.0, width, 20.0, scale);
+                let row_target = re5_download_action_target(row.action, row.row);
+                assert!(row_target.expand(0.01).contains_rect(row.action));
+                assert!(row.row.expand(0.01).contains_rect(row_target));
+                assert!(row_target.width() >= paint::MIN_HIT_TARGET_PX - 0.01
+                    && row_target.height() >= paint::MIN_HIT_TARGET_PX - 0.01);
+                assert!(!row_target.intersects(row.art));
+                let hero = Rect::from_min_size(pos2(10.0, 20.0), vec2(width, 240.0 * scale));
+                let layout = super::super::steam_skin_views::layout_downloads_active_top_section(
+                    hero, true, true, false, true, scale);
+                let target = re5_download_action_target(layout.action_btn, hero);
+                assert!(target.expand(0.01).contains_rect(layout.action_btn));
+                assert!(hero.expand(0.01).contains_rect(target));
+                assert!(target.width() >= paint::MIN_HIT_TARGET_PX - 0.01
+                    && target.height() >= paint::MIN_HIT_TARGET_PX - 0.01);
+                // Both exact physical contacts still belong to this one
+                // action and not to the game artwork or a different row.
+                assert!(!target.intersects(layout.left_rect));
+            }
+        }
+        let normal = re5_download_row_layout(0.0, 1353.5, 376.0, 1.0);
+        assert_eq!(normal.action.size(), vec2(36.0, 36.0));
+        assert_eq!(re5_download_action_target(normal.action, normal.row).size(), vec2(44.0, 44.0));
+    }
+
+    #[test]
+    fn w50_download_long_title_wraps_inside_the_real_text_lane() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let title = "A very long synthetic game title with an additional edition";
+            let wide = re5_download_title_galley(ui, title, 1100.0, 1.0);
+            assert_eq!(wide.rows.len(), 1);
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                let layout = re5_download_row_layout(0.0, 520.0, 0.0, scale);
+                let galley = re5_download_title_galley(ui, title, layout.text.width(), scale);
+                assert_eq!(galley.rows.len(), 2);
+                assert!(galley.size().x <= layout.text.width() + 0.01);
+                assert!(galley.size().y + 17.0 * scale <= layout.row.height());
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w50_download_wait_or_offline_keeps_exact_counters_without_preallocation() {
+        use client::download::{TransferActivity, TransferAmount, TransferReadback};
+        for phase in [TransferActivity::Waiting, TransferActivity::Offline] {
+            let sample = TransferReadback {
+                phase, network: TransferAmount { done: 20, total: Some(100) },
+                disk: TransferAmount { done: 9, total: Some(30) },
+                network_bps: 0, disk_bps: 0, reused_bytes: 0, eta_seconds: None,
+            };
+            let d = project_native_transfer(31, sample).expect("real typed worker");
+            let (net, disk, fallback) = re5_download_observed_bars(&d, Some(phase));
+            let expected = re5_download_wait_status(Some(phase)).unwrap();
+            let net = net.expect("known network progress");
+            let disk = disk.expect("known disk progress");
+            assert_eq!(net.label, expected);
+            assert!((net.fraction - 0.20).abs() < 0.0001);
+            assert!(!disk.indeterminate);
+            assert_eq!(disk.percent, 30);
+            assert!(fallback.is_none());
+            let unknown = model::DownloadStatus { download_total: 0, disk_total: 0, ..d.clone() };
+            let (net, disk, fallback) = re5_download_observed_bars(&unknown, Some(phase));
+            assert!(net.is_none() && disk.is_none());
+            assert_eq!(fallback.as_deref(), Some(expected));
+            let (_, real_prepare, _) = re5_download_observed_bars(&d, Some(TransferActivity::Preparing));
+            assert!(real_prepare.unwrap().indeterminate);
+        }
     }
 
     #[test]
