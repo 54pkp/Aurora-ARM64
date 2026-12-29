@@ -3193,6 +3193,7 @@ impl Overlay {
         &mut self, key: ManagedGameHudKey, ctx: &egui::Context,
         rt: &tokio::runtime::Runtime, battery_percent: Option<f32>,
         cached_temperatures: impl FnOnce(Instant, bool) -> (Option<f32>, Option<f32>),
+        native_history: Option<&crate::bigpicture::perf_hud_layout::FrametimeRing>,
     ) -> bool {
         use crate::bigpicture::{perf_hud_layout, quick_access::framegen_status};
         let Some(level) = self.managed_game_hud_layer(key) else { return false };
@@ -3204,7 +3205,7 @@ impl Overlay {
             let scope = standalone_scope(level, true, Some(launch), title);
             self.standalone_sample.sample_for_output(scope, key.output_generation, rt, ctx)
         };
-        let snapshot = perf_hud_snapshot_for_overlay(None, &Default::default(), battery_percent, false, measured);
+        let snapshot = native_layer_hud_snapshot(level, native_history, battery_percent, measured);
         let snapshot = with_visible_host_temperatures(snapshot,
             level.is_visible() && title == Some(key.app_id), cached_temperatures);
         framegen_status::with_standalone_snapshot(ctx, || {
@@ -7840,6 +7841,20 @@ fn perf_hud_snapshot_for_overlay(
     }
 }
 
+// A measured native history is not a Hook transport and not a frame-rate
+// estimate. Preserve the existing scanout/effective metrics and leave FPS alone.
+fn native_layer_hud_snapshot(level: PerfOverlayLevel,
+    history: Option<&crate::bigpicture::perf_hud_layout::FrametimeRing>, battery: Option<f32>,
+    measured: crate::bigpicture::quick_access::framegen_status::StandaloneMetrics)
+    -> crate::bigpicture::perf_hud_layout::PerfHudSnapshot {
+    let mut snapshot = perf_hud_snapshot_for_overlay(None, &Default::default(), battery, false, measured);
+    if let Some(ring) = history.filter(|h| level == PerfOverlayLevel::FullVertical && !h.is_empty()) {
+        snapshot.frametime_ms = ring.latest();
+        snapshot.frametime_history = ring.clone();
+    }
+    snapshot
+}
+
 // Read exactly the provider's current cache (never start a probe). Preserve
 // battery and other metrics; never retain one component from an earlier draw.
 fn with_visible_host_temperatures(
@@ -8832,6 +8847,39 @@ mod overlay_page_tests {
                 assert_eq!(res.is_some(), level.is_visible());
             }
         }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_native_layer_measured_l4_draw_has_real_range_without_hook_or_rate_estimate() {
+        use crate::bigpicture::perf_hud_layout::{FrametimeRing,HudCorner,paint_perf_hud_for_managed_game};
+        use crate::bigpicture::quick_access::framegen_status::StandaloneMetrics;
+        let mut intervals=FrametimeRing::default();
+        for ms in [8.0,24.0,10.0] { intervals.push(ms); }
+        let metrics=StandaloneMetrics { output_fps:Some(120.0),generated:None,direct:Some(false) };
+        let native=native_layer_hud_snapshot(PerfOverlayLevel::FullVertical, Some(&intervals),None,metrics);
+        assert_eq!(native.native_fps,None);
+        assert_eq!(native.sanitized_frametime_ms(),Some(10.0));
+        assert_eq!(native.scanout_mode.as_deref(),Some("Composited"));
+        assert_eq!(native.frametime_history.stats().unwrap().avg_ms,14.0);
+        let ctx=egui::Context::default();
+        for visible in [true,false] {
+            let optional=visible.then_some(&intervals);
+            let snap=native_layer_hud_snapshot(PerfOverlayLevel::FullVertical,optional,None,metrics);
+            let mut plotted=None;
+            let mut out=ctx.run_ui(egui::RawInput {
+                screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1080.0))),
+                ..Default::default()
+            },|ui| {
+                plotted=paint_perf_hud_for_managed_game(ui.ctx(),PerfOverlayLevel::FullVertical,
+                    &snap,HudCorner::TopLeft,(7,9)).and_then(|layout| layout.sparkline_rect);
+            });
+            out.textures_delta.clear();
+            assert_eq!(plotted.is_some(),visible);
+            assert_eq!(snap.frametime_history.len(),if visible {3} else {0});
+        }
+        for lvl in PerfOverlayLevel::ALL.into_iter().filter(|l| *l!=PerfOverlayLevel::FullVertical) {
+            assert!(native_layer_hud_snapshot(lvl,Some(&intervals),None,metrics).frametime_history.is_empty());
+        }
     }
 
     #[test]
