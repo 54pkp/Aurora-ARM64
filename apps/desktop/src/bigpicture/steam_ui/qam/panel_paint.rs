@@ -1144,16 +1144,25 @@ impl QuickSliderGeometry {
         ((x - self.travel_min) / (self.travel_max - self.travel_min)).clamp(0.0, 1.0)
     }
 
+    fn resting_hit_band(self) -> Rect {
+        Rect::from_center_size(self.track.center(), vec2(self.track.width(), 2.0 * self.thumb_r))
+    }
+
+    pub(super) fn pointer_bounds(self, fraction: f32, knob_scale: f32) -> Rect {
+        if !self.is_adjustable() || !fraction.is_finite() {
+            return Rect::NOTHING;
+        }
+        self.resting_hit_band().union(Rect::from_center_size(
+            self.thumb_center(fraction), vec2(1.0, 1.0) * (2.0 * self.thumb_r * knob_scale),
+        ))
+    }
+
     pub(super) fn contains(self, pos: Pos2, fraction: f32, knob_scale: f32) -> bool {
-        if !self.is_adjustable() {
+        if !self.is_adjustable() || !fraction.is_finite() {
             return false;
         }
-        let resting_band = Rect::from_center_size(
-            self.track.center(),
-            egui::vec2(self.track.width(), 2.0 * self.thumb_r),
-        );
         let ink_r = self.thumb_r * knob_scale;
-        resting_band.contains(pos)
+        self.resting_hit_band().contains(pos)
             || (pos - self.thumb_center(fraction)).length_sq() <= ink_r * ink_r
     }
 }
@@ -1410,6 +1419,30 @@ pub(super) fn paint_qam_toggle_row_unavailable(
     );
 }
 
+/// The stock checkbox hit face, not the enclosing focus highlight, label or halo.
+pub(super) fn qam_toggle_pill(row: Rect, span: Rangef, scale: f32) -> Rect {
+    if !row.is_positive() || !rect_is_finite(row) || !span.min.is_finite() || !span.max.is_finite() {
+        return Rect::NOTHING;
+    }
+    let s = sanitize_scale(scale);
+    let left = span.min.max(row.left());
+    let right = span.max.min(row.right());
+    if right <= left {
+        return Rect::NOTHING;
+    }
+    let width = (TOGGLE_WIDTH_CSS * s).min(right - left);
+    let height = (TOGGLE_HEIGHT_CSS * s).min(row.height()).min(width);
+    // Normal DOM x = 290..328 CSS. Keep the exact painted face inside a compact row too.
+    let right = (right - 3.3 * s).max(left + width);
+    let cy = if row.height() > 50.0 * s {
+        row.top() + 21.3 * s
+    } else {
+        row.center().y - 0.3 * s
+    };
+    let top = (cy - 0.5 * height).max(row.top()).min(row.bottom() - height);
+    Rect::from_min_size(pos2(right - width, top), vec2(width, height)).intersect(row)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_qam_toggle_row_with_icon_slot(
     p: &Painter,
@@ -1435,22 +1468,14 @@ fn paint_qam_toggle_row_with_icon_slot(
         sp.rect_filled(row_rect, corner_radius(2.0 * s), QamPalette::SURFACE_15);
     }
 
-    let toggle_w = TOGGLE_WIDTH_CSS * s;
-    let toggle_h = TOGGLE_HEIGHT_CSS * s;
-    // DOM JSON: toggle sits at `x = 290..328` (`1840..1893px` @ 1.42x).
-    let toggle_right = (content_span_x.max - 3.3 * s).max(content_span_x.min + toggle_w);
+    let toggle_rect = qam_toggle_pill(row_rect, content_span_x, s);
+    if !toggle_rect.is_positive() {
+        return;
+    }
+    let toggle_w = toggle_rect.width();
+    let toggle_h = toggle_rect.height();
+    let cy = toggle_rect.center().y;
     let multiline_row = row_rect.height() > 50.0 * s;
-    let cy = if multiline_row {
-        // Multi-line QAM toggles (`在 Steam 内显示性能叠加界面`) top-align the toggle pill
-        // with the first label line (`qam.performance.scrolled-bottom.layout.json`: y=548.5).
-        row_rect.top() + 21.3 * s
-    } else {
-        row_rect.center().y - 0.3 * s
-    };
-    let toggle_rect = Rect::from_min_max(
-        pos2(toggle_right - toggle_w, cy - toggle_h * 0.5),
-        pos2(toggle_right, cy + toggle_h * 0.5),
-    );
 
     let ink = if focused { QamPalette::WHITE } else { QamPalette::FIELD_LABEL_INK };
     let icon_bg = if focused { QamPalette::FOCUS_ROW_BG } else { QamPalette::PANEL_BG };
@@ -3262,6 +3287,31 @@ mod tests {
                 hardware_heading: (!extra.is_empty()).then_some("设备"),
                 extra_rows: extra,
             }),
+        }
+    }
+
+    #[test]
+    fn w52_qam_switch_face_and_slider_hit_stay_inside_narrow_rows() {
+        for s in [1.42 * 0.85, 1.42_f32, 1.42 * 1.25, 1.42 * 1.50] {
+            for width in [24.0, 120.0, 300.0] {
+                let row = Rect::from_min_size(pos2(100.0, 80.0),
+                    vec2(width * s, TOGGLE_ROW_HEIGHT_CSS * s));
+                let span = qam_content_span(row, s);
+                let face = qam_toggle_pill(row, span, s);
+                assert!(row.contains_rect(face) && face.is_positive());
+                assert!(face.width() + 0.001 >= face.height());
+                assert!(face.width() <= (TOGGLE_WIDTH_CSS + 0.01) * s);
+                if width == 300.0 {
+                    assert!((face.width() - TOGGLE_WIDTH_CSS * s).abs() < 0.01);
+                    assert!((face.height() - TOGGLE_HEIGHT_CSS * s).abs() < 0.01);
+                }
+                let rail = qam_slider_geometry(row, span, QamRowIcon::VolumeSpeaker, s);
+                let thumb = rail.thumb_center(0.5);
+                let bounds = rail.pointer_bounds(0.5, 1.4);
+                assert!(bounds.contains(thumb) && rail.contains(thumb, 0.5, 1.4));
+                assert!(!bounds.contains(pos2(row.left(), thumb.y)));
+                assert!(!rail.contains(pos2(row.left(), thumb.y), 0.5, 1.4));
+            }
         }
     }
 
