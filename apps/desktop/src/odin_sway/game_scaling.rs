@@ -173,6 +173,34 @@ pub(crate) struct NativeForegroundProof {
     pub(crate) peer_start_ticks: u64,
 }
 
+// Local recording of the exact read-only foreground visit. The passive
+// layer output generation is a separate domain from the XDG output receipt.
+#[derive(Default)]
+pub(crate) struct HudSeriesCursor {
+    owner: Option<(NativeForegroundProof, u64, u64)>, // root + layer generation + wake
+    since_ns: u64,
+    last_ns: u64,
+}
+
+impl HudSeriesCursor {
+    pub(crate) fn clear(&mut self) { self.owner = None; }
+
+    fn observe(&mut self, owner: Option<(NativeForegroundProof, u64, u64)>, clock: Option<u64>) -> bool {
+        let Some(now) = clock.filter(|&n| n > 0 && n >= self.last_ns) else {
+            self.clear(); return false;
+        };
+        self.last_ns = now;
+        let Some(owner) = owner.filter(|(_, layer, _)| *layer != 0) else {
+            self.clear(); return false;
+        };
+        if self.owner != Some(owner) {
+            self.owner = Some(owner);
+            self.since_ns = now.saturating_add(1);
+        }
+        true
+    }
+}
+
 impl NativeForegroundProof {
     fn new(scope: Scope, generation: u64, target: Target, pid: u32, birth: u64) -> Option<Self> {
         (generation != 0 && target.valid() && pid > 1 && birth != 0).then_some(Self {
@@ -481,6 +509,9 @@ fn valid_receipt(request:Command, target:Target, last_commit:u32, receipt:Receip
 
 struct Shared {
     live:AtomicBool, last_root:Mutex<Instant>, gate:Mutex<Gate>,
+    // Set once on the worker, only after connect_display verifies the actual
+    // socket credentials. A fresh PID/name read from the paint thread is not proof.
+    hud_peer: std::sync::OnceLock<ManagedPeer>,
     resolution: Mutex<Option<ManagedResolutionObserver>>,
 }
 
@@ -488,6 +519,7 @@ impl Shared {
     fn new(now: Instant, failure: Option<Failure>) -> Self {
         Self {
             live: AtomicBool::new(true),
+            hud_peer: Default::default(),
             last_root: Mutex::new(now),
             gate: Mutex::new(Gate { failure, ..Gate::default() }),
             resolution: Mutex::new(None),
@@ -766,6 +798,29 @@ impl Controller {
         let gate = worker.shared.gate.lock().ok()?;
         let proof = gate.native_root(scope, self.generation, Instant::now())?;
         worker.shared.available().then_some(proof)
+    }
+
+    pub(crate) fn sync_hud_series(&self, cursor: &mut HudSeriesCursor, visit: Option<(Scope,u64)>,
+        wake: u64) -> (bool, bool) {
+        let previous = cursor.owner;
+        let owner = visit.and_then(|(scope, layer)| Some((self.native_foreground(scope)?, layer, wake)));
+        let active = if owner.is_none() { cursor.clear(); false }
+            else { cursor.observe(owner, super::feedback::monotonic_ns()) };
+        (active, cursor.owner != previous)
+    }
+
+    pub(crate) fn hud_series_for_paint(&self, cursor: &mut HudSeriesCursor,
+        scope: Scope, layer: u64, wake: u64) -> Option<crate::bigpicture::perf_hud_layout::FrametimeRing> {
+        if crate::odin_resume::recovery::global_wake_epoch() != wake { cursor.clear(); return None; }
+        let Some(root) = self.native_foreground(scope) else { cursor.clear(); return None; };
+        if !cursor.observe(Some((root,layer,wake)), super::feedback::monotonic_ns()) { return None; }
+        let peer = self.worker.as_ref()?.shared.hud_peer.get()?;
+        let ring = super::feedback::game_present_ring(wake, peer, root.resource_generation,
+            root.output_generation, cursor.since_ns, cursor.last_ns)?;
+        if self.native_foreground(scope) != Some(root) || crate::odin_resume::recovery::global_wake_epoch() != wake {
+            cursor.clear(); return None;
+        }
+        Some(ring)
     }
 
     pub(crate) fn managed_render_intent(
@@ -1120,6 +1175,7 @@ fn run(scope:Scope, generation:u64, shared:&Arc<Shared>, commands:mpsc::Receiver
     let socket = rt.block_on(peer.connect_display()).ok_or_else(invalid)?;
     if !shared.available() { return Err(invalid()); }
     let conn = Connection::from_socket(socket).map_err(|_| invalid())?;
+    shared.hud_peer.set(peer).map_err(|_| invalid())?;
     let mut queue = conn.new_event_queue::<Wire>();
     let q = queue.handle();
     let _registry = conn.display().get_registry(&q,());
@@ -1167,6 +1223,38 @@ mod tests {
                 Rect { x: 0, y: 0, width: 1280, height: 720 }),
         };
         Receipt { ticket: q.ticket, mode: q.mode, filter:None, commit, source, destination }
+    }
+
+    #[test]
+    fn w52_series_cursor_rearms_on_exact_proof_layer_wake_return_and_clock_reversal() {
+        let old=NativeForegroundProof::new(Scope::new(1,2,3,4).unwrap(),5,target(),71,123).unwrap();
+        let mut c=HudSeriesCursor::default();
+        let owner=Some((old,41,6));
+        assert!(c.observe(owner,Some(99))); assert_eq!(c.since_ns,100);
+        assert!(c.observe(owner,Some(121))); assert_eq!(c.since_ns,100);
+        let mut at = 121;
+        for different in [
+            (NativeForegroundProof {scope: Scope::new(8,2,3,4).unwrap(),..old},41,6),
+            (NativeForegroundProof {scope: Scope::new(1,8,3,4).unwrap(),..old},41,6),
+            (NativeForegroundProof {scope: Scope::new(1,2,8,4).unwrap(),..old},41,6),
+            (NativeForegroundProof {scope: Scope::new(1,2,3,8).unwrap(),..old},41,6),
+            (NativeForegroundProof {connection_generation:17,..old},41,6),
+            (NativeForegroundProof {resource_generation:19,..old},41,6),
+            (NativeForegroundProof {output_generation:21,..old},41,6),
+            (NativeForegroundProof {peer_pid:73,..old},41,6),
+            (NativeForegroundProof {peer_start_ticks:127,..old},41,6),
+            (old,42,6),(old,41,7)] {
+            at += 3;
+            assert!(c.observe(Some(different),Some(at))); assert_eq!(c.since_ns,at+1);
+            assert!(c.observe(Some(different),Some(at+1))); assert_eq!(c.since_ns,at+1);
+            assert!(c.observe(owner,Some(at+2))); assert_eq!(c.since_ns,at+3);
+        }
+        at += 3;
+        assert!(!c.observe(None,Some(at))); assert!(c.owner.is_none());
+        assert!(c.observe(owner,Some(at+1))); assert_eq!(c.since_ns,at+2);
+        assert!(!c.observe(owner,Some(100))); assert!(c.owner.is_none());
+        assert!(!c.observe(owner,None)); assert!(!c.observe(owner,Some(at)));
+        assert!(c.observe(owner,Some(at+2))); assert_eq!(c.since_ns,at+3);
     }
 
     #[test]

@@ -3794,6 +3794,7 @@ struct ToastOverlay {
     configure_deadline: Instant,
     next_wake: Option<Instant>,
     next_managed_sample: Option<Instant>,
+    game_series: game_scaling::HudSeriesCursor,
     last_ppp: Option<u32>,
     last_hud_text_factor: Option<u32>,
     last_signature: NativeToastSignature,
@@ -4080,6 +4081,7 @@ impl ToastOverlay {
             configure_deadline: opened + Duration::from_secs(4),
             next_wake: None,
             next_managed_sample: None,
+            game_series: Default::default(),
             last_ppp: None,
             last_hud_text_factor: None,
             last_signature: Vec::new(),
@@ -4186,7 +4188,8 @@ impl ToastOverlay {
 
     fn draw(&mut self, main: &Context, app: &mut SteamApp, hud: &super::level_hud::LevelHud,
         steam: bool, hud_text_factor: f32, reduced: bool, show_hud: bool, show_battery: bool,
-        notice_now: f64, managed_key: Option<ManagedHudTarget>, battery: Option<f32>, managed_probe: bool) -> bool {
+        notice_now: f64, managed_key: Option<ManagedHudTarget>, battery: Option<f32>, managed_probe: bool,
+        scaler: &game_scaling::Controller, steam_foreground: Option<game_scaling::Scope>) -> bool {
         let mut binding_reset = false;
         if !self.receive(&mut binding_reset) {
             self.retire_managed_hud(main, app, managed_key.is_some());
@@ -4225,11 +4228,26 @@ impl ToastOverlay {
         let managed = managed_key.filter(|key| self.managed_output == Some(key.output_generation()))
             .and_then(|key| managed_target_level(&app.overlay, key).map(|level| (key, level)));
         if self.managed_last != managed || binding_reset {
+            self.game_series.clear();
             self.managed_last = managed;
             self.managed_ack = None;
             self.managed_pending_sequence = None;
             self.dirty = true;
             self.damage.reset();
+        }
+        // Not a sampler: this only admits the existing broker for a live bare
+        // Steam layer at L4. Hook, QAM, shortcut and probe paths confer no grant.
+        let series_visit = match managed {
+            Some((ManagedHudTarget::Steam(key), PerfOverlayLevel::FullVertical))
+                if live_owner.2 == Some(key.app_id) && live_owner.3 == key.launch_revision =>
+                    steam_foreground.map(|scope| (scope, key.output_generation)),
+            _ => None,
+        };
+        let wake = crate::odin_resume::recovery::global_wake_epoch();
+        let (armed, changed) = scaler.sync_hud_series(&mut self.game_series, series_visit, wake);
+        if changed { self.dirty = true; self.damage.reset(); }
+        if armed {
+            crate::odin_sway::feedback::schedule_display_feedback(main, wake);
         }
         if let Some(draw) = self.managed_ack.take()
             && managed == Some((draw.key, draw.level))
@@ -4336,8 +4354,15 @@ impl ToastOverlay {
                 let temperatures = |at, visible| crate::bigpicture::system::SystemStatus::cached_host_temperatures(at, visible);
                 let painted = super::perf_hud_layout::with_native_passive_hud_paint(
                     ui, critical_rect, occupied, || match key {
-                        ManagedHudTarget::Steam(key) => app.overlay.paint_managed_game_hud_layer(
-                            key, ui.ctx(), &app._rt, battery, temperatures),
+                        ManagedHudTarget::Steam(key) => {
+                            // Recheck the same current root immediately at the
+                            // actual draw (not on surface configure/ack).
+                            let history = series_visit.and_then(|(scope, layer)| {
+                                scaler.hud_series_for_paint(&mut self.game_series, scope, layer, wake)
+                            });
+                            app.overlay.paint_managed_game_hud_layer(key, ui.ctx(), &app._rt,
+                                battery, temperatures, history.as_ref())
+                        },
                         ManagedHudTarget::Shortcut(key) => app.overlay.paint_managed_shortcut_hud_layer(
                             key, ui.ctx(), battery, temperatures),
                     },
@@ -5448,7 +5473,9 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         let paint_key=managed_key.filter(|_|paint_foreground);
         let paint_probe=managed_probe && paint_foreground;
         if !tl.draw(main, app, &bp.level_hud, bp.is_steam_skin(), hud_text_factor, reduced, show_hud,
-            show_battery, notice_now, paint_key, bp.sys_status.battery_percent.map(f32::from), paint_probe) {
+            show_battery, notice_now, paint_key, bp.sys_status.battery_percent.map(f32::from), paint_probe,
+            &layer.game_scaling, owned.filter(|_| paint_foreground && foreground_live() && !hook_bound)
+                .and_then(|(owner,login,app,rev)| game_scaling::Scope::new(owner,login,app,rev))) {
             if paint_probe && !has_managed_hud { layer.managed_probe_failed = true; }
             if !closing {
                 layer.toast_retry.on_failure(Instant::now());

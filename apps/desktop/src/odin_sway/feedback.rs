@@ -309,9 +309,98 @@ fn dsi_frame(outputs: &Value, observed: &DisplayObservation) -> Option<DsiFrame>
     Some(DsiFrame { node, epoch, seq, ns, mode })
 }
 
+// This sibling is an authenticated game attachment -> physical presentation
+// series, not the output clock. Never append one poll to another: a missing
+// attachment or epoch boundary cannot produce a fabricated long interval.
+const GAME_PRESENT_TTL_NS: u64 = 2_000_000_000;
+const GAME_PRESENT_CAP: usize = 120;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GameStamp { source: u64, commit: u32, ns: u64 }
+
+impl GameStamp {
+    fn later(self, earlier: Self) -> bool {
+        let delta = self.commit.wrapping_sub(earlier.commit);
+        self.source > earlier.source && self.ns > earlier.ns && (1..(1u32 << 31)).contains(&delta)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GameSeries {
+    activation: u64,
+    resource: u32,
+    output: u32,
+    epoch: u64,
+    observed_ns: u64,
+    frames: Vec<GameStamp>,
+}
+
+impl GameSeries {
+    fn parse(raw: &Value, activation: u64, observed_ns: u64) -> Option<Self> {
+        let resource = u32::try_from(raw.get("resource_epoch")?.as_u64()?).ok()?;
+        let output = u32::try_from(raw.get("output_generation")?.as_u64()?).ok()?;
+        let epoch = raw.get("series_epoch")?.as_u64()?;
+        let rows = raw.get("frames")?.as_array()?;
+        if raw.get("version")?.as_u64()? != 1 || !raw.get("valid")?.as_bool()?
+            || activation == 0 || raw.get("activation")?.as_u64()? != activation
+            || resource == 0 || output == 0 || epoch == 0 || epoch == u64::MAX
+            || raw.get("ttl_ns")?.as_u64()? != GAME_PRESENT_TTL_NS
+            || !(1..=GAME_PRESENT_CAP).contains(&rows.len()) { return None; }
+        let mut frames: Vec<GameStamp> = Vec::with_capacity(rows.len());
+        for row in rows {
+            let frame = GameStamp { source: row.get("source_seq")?.as_u64()?,
+                commit: u32::try_from(row.get("commit_seq")?.as_u64()?).ok()?,
+                ns: row.get("present_ns")?.as_u64()? };
+            if frame.source == 0 || frame.commit == 0 || frame.ns == 0
+                || observed_ns.checked_sub(frame.ns)? >= GAME_PRESENT_TTL_NS { return None; }
+            if let Some(old) = frames.last().copied()
+                && (old.source.checked_add(1) != Some(frame.source) || !frame.later(old)) { return None; }
+            frames.push(frame);
+        }
+        Some(Self { activation, resource, output, epoch, observed_ns, frames })
+    }
+
+    fn authority(&self) -> (u64,u32,u32) { (self.activation, self.resource, self.output) }
+
+    // Both bounded GET_OUTPUTS replies must name the same activation, root
+    // and series. Overlapping samples are immutable, including commit serial.
+    fn follows(&self, old: &Self) -> bool {
+        if self.authority() != old.authority() || self.epoch != old.epoch
+            || self.observed_ns < old.observed_ns { return false; }
+        let a = old.frames[0];
+        let b = self.frames[0];
+        let last = *self.frames.last().unwrap();
+        let prev = *old.frames.last().unwrap();
+        if b.source < a.source || (last != prev && !last.later(prev)) { return false; }
+        if b.source > prev.source { return b.later(prev); }
+        let offset = (b.source - a.source) as usize; // inside the verified <=120-element window
+        old.frames[offset..].iter().zip(&self.frames).all(|(a,b)| a == b)
+    }
+
+    fn from_output(outputs: &Value, obs: &DisplayObservation, ns: u64) -> Option<Self> {
+        let out = outputs.as_array()?.iter().find(|o| o["name"].as_str() == Some(obs.target.mode.connector.as_str()))?;
+        Self::parse(out.get("aurora_game_present_series")?, obs.live?.activation, ns)
+    }
+
+    fn fresh_ring(&self, resource: u32, output: u32, floor: u64, now_ns: u64)
+        -> Option<crate::bigpicture::perf_hud_layout::FrametimeRing>
+    {
+        if self.resource != resource || self.output != output || now_ns < self.observed_ns || floor == 0 {
+            return None;
+        }
+        let mut ring = crate::bigpicture::perf_hud_layout::FrametimeRing::default();
+        for pair in self.frames.windows(2) {
+            if pair[0].ns >= floor && now_ns.checked_sub(pair[0].ns)? < GAME_PRESENT_TTL_NS {
+                ring.push((pair[1].ns - pair[0].ns) as f32 / 1_000_000.0);
+            }
+        }
+        (!ring.is_empty()).then_some(ring)
+    }
+}
+
 const DISPLAY_PRESENT_TTL: Duration = Duration::from_secs(1);
 
-fn monotonic_ns() -> Option<u64> {
+pub(super) fn monotonic_ns() -> Option<u64> {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: CLOCK_MONOTONIC, one initialized writable timespec.
     if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0
@@ -333,6 +422,7 @@ struct DisplayObservation {
     direct_scanout: Option<bool>,
     output_flip: Option<DrmOutputFlip>,
     dsi: Option<(DsiFrame, std::time::Instant)>,
+    game_series: Option<GameSeries>,
     live: Option<LivePresentation>,
 }
 
@@ -352,6 +442,7 @@ fn display_observation(data: &Value) -> Option<DisplayObservation> {
         direct_scanout: None,
         output_flip: None,
         dsi: None,
+        game_series: None,
         live,
     })
 }
@@ -396,6 +487,11 @@ fn timed_display_observation(before: &Value, after: &Value, before_ns: u64, afte
         a.remaining(before_ns, floor_ns)?;
         if !b.follows(a) || a.mode != b.mode { return None; }
         Some((b, received.checked_add(b.remaining(after_ns, floor_ns)?)?))
+    })();
+    joined.game_series = (|| {
+        let a = GameSeries::from_output(before, &prior, before_ns)?;
+        let b = GameSeries::from_output(after, &joined, after_ns)?;
+        b.follows(&a).then_some(b)
     })();
     Some((joined, expires))
 }
@@ -553,6 +649,7 @@ struct FeedbackCache {
     last_target: Option<(DisplayScope, SocketInstance, DisplayTarget)>,
     last_dsi: Option<(DisplayScope, SocketInstance, DisplayTarget, DsiFrame)>,
     last_live: Option<(DisplayScope, SocketInstance, DisplayTarget, LivePresentation)>,
+    last_game: Option<(SocketInstance, GameSeries)>,
     watch: Option<DisplayWatch>,
     scope_floor_ns: u64,
     pending: Option<DisplayTicket>,
@@ -684,6 +781,16 @@ impl FeedbackCache {
             if contradictory { receipt.observation.dsi = None; }
             else { self.last_dsi = Some((target.0.clone(), target.1.clone(), target.2.clone(), dsi)); }
         }
+        if let Some(series) = &receipt.observation.game_series {
+            let stale = self.last_game.as_ref().is_some_and(|(endpoint, old)| {
+                endpoint == &receipt.connection && old.authority() == series.authority()
+                    && (series.epoch < old.epoch || if series.epoch == old.epoch {
+                        !series.follows(old)
+                    } else { series.frames[0].ns <= old.frames.last().unwrap().ns })
+            });
+            if stale { receipt.observation.game_series = None; }
+            else { self.last_game = Some((receipt.connection.clone(), series.clone())); }
+        }
         if self.last_target.as_ref() != Some(&target) {
             let Some(next) = self.observed_generation.checked_add(1) else { self.failed(now); return; };
             self.observed_generation = next;
@@ -698,15 +805,21 @@ impl FeedbackCache {
         self.next_due = Some(next_due);
     }
 
-    fn snapshot(&self, scope: &DisplayScope, now: std::time::Instant) -> LiveDisplayFeedback {
-        let unknown = LiveDisplayFeedback { managed: true, ..Default::default() };
-        let Some(accepted) = &self.accepted else { return unknown; };
+    fn current_receipt(&self, scope: &DisplayScope, now: std::time::Instant) -> Option<&AcceptedDisplay> {
+        let accepted = self.accepted.as_ref()?;
         if self.scope.as_ref() != Some(scope) || &accepted.scope != scope
             || accepted.request != self.seq || accepted.observed_generation != self.observed_generation
             || self.watch.as_ref().is_some_and(|w| *w.retired.borrow())
             || self.pending.is_some() || now.saturating_duration_since(accepted.received) >= DISPLAY_TTL
             || self.mode_hint_at.is_some_and(|at| now.saturating_duration_since(at) >= DISPLAY_TTL)
-        { return unknown; }
+        { return None; }
+        Some(accepted)
+    }
+
+    fn snapshot(&self, scope: &DisplayScope, now: std::time::Instant) -> LiveDisplayFeedback {
+        let Some(accepted) = self.current_receipt(scope, now) else {
+            return LiveDisplayFeedback { managed: true, ..Default::default() };
+        };
         let direct_scanout = accepted.receipt.direct_expires.filter(|expires| now < *expires)
             .and(accepted.receipt.observation.direct_scanout);
         let output_flip = accepted.receipt.direct_expires.filter(|expires| now < *expires)
@@ -769,6 +882,30 @@ pub(crate) fn live_current_output_mode(wake: u64) -> Option<ObservedCurrentOutpu
     let scope = display_scope(wake)?;
     let cache = DISPLAY_FEEDBACK.try_lock().ok()?;
     cache.current_mode_with_watch(&scope, std::time::Instant::now(), cache.watch.as_ref())
+}
+
+/// Current read-only subscription and the private foreground Wayland observer
+/// must have authenticated the exact same managed process birth and endpoints.
+pub(super) fn game_present_ring(wake: u64, peer: &super::recording_scope::ManagedPeer,
+    resource: u32, output: u32, arm_floor: u64, now_ns: u64)
+    -> Option<crate::bigpicture::perf_hud_layout::FrametimeRing>
+{
+    let scope = display_scope(wake)?;
+    let cache = DISPLAY_FEEDBACK.try_lock().ok()?;
+    let accepted = cache.current_receipt(&scope, std::time::Instant::now())?;
+    accepted.receipt.game_ring_for_watch(cache.watch.as_ref()?, peer, resource, output,
+        arm_floor.max(cache.scope_floor_ns), now_ns)
+}
+
+impl ScopedDisplayReceipt {
+    fn game_ring_for_watch<P: PartialEq>(&self, watch: &DisplayWatch<P>, peer: &P,
+        resource: u32, output: u32, floor: u64, now_ns: u64)
+        -> Option<crate::bigpicture::perf_hud_layout::FrametimeRing> {
+        if &watch.peer != peer || watch.connection != self.connection || *watch.retired.borrow() { return None; }
+        let series = self.observation.game_series.as_ref()?;
+        if self.observation.live?.activation != series.activation { return None; }
+        series.fresh_ring(resource, output, floor.max(watch.floor_ns), now_ns)
+    }
 }
 
 // These legacy atomics are a protection latch, not UI evidence. Serialize a
@@ -1235,6 +1372,123 @@ mod tests {
             "version":1,"activation":activation,"commit_seq":seq,"present_ns":at,"direct":direct
         });
         output
+    }
+
+    fn w52_series_fixture(seq: u64, ns: u64) -> Value {
+        json!({"version":1, "valid":true, "activation":5, "resource_epoch":17,
+            "output_generation":22, "series_epoch":3, "ttl_ns":2_000_000_000u64,
+            "frames":[{"source_seq":seq,"commit_seq":u32::MAX-2,"present_ns":ns},
+            {"source_seq":seq+1,"commit_seq":2,"present_ns":ns+8_000_000},
+            {"source_seq":seq+2,"commit_seq":10,"present_ns":ns+32_000_000}]})
+    }
+
+    #[test]
+    fn w52_game_present_wire_fails_closed_without_disabling_output_receipts() {
+        let start = 2_100_000_000u64;
+        let now = start+32_000_000;
+        let good = w52_series_fixture(45,start);
+        let decode = |v: &Value| GameSeries::parse(v,5,now);
+        assert!(decode(&good).is_some());
+        for (key,value) in [("version",json!(2)),("valid",json!(false)),("valid",json!(1)),
+            ("activation",json!(4)),("activation",json!(0)),("resource_epoch",json!(0)),
+            ("resource_epoch",json!(u64::MAX)),("output_generation",json!(0)),
+            ("series_epoch",json!(0)),("series_epoch",json!(u64::MAX)),("ttl_ns",json!(1)),
+            ("frames",json!([])),("frames",json!(vec![good["frames"][0].clone();121]))] {
+            let mut raw=good.clone(); raw[key]=value;
+            assert!(decode(&raw).is_none(),"{key}");
+        }
+        for (index,key,value) in [(0,"source_seq",json!(0)),(1,"source_seq",json!(45)),
+            (1,"source_seq",json!(47)),(1,"commit_seq",json!(0)),(1,"commit_seq",json!(u64::MAX)),
+            (1,"commit_seq",json!(u32::MAX-3)),(1,"commit_seq",json!(u32::MAX-2)),
+            (1,"present_ns",json!(start)),(2,"present_ns",json!(now+1)),
+            (0,"present_ns",json!(now-GAME_PRESENT_TTL_NS))] {
+            let mut raw=good.clone(); raw["frames"][index][key]=value;
+            assert!(decode(&raw).is_none(),"{index} {key}");
+        }
+        let recv=std::time::Instant::now();
+        let mut out=live_fixture(5,12,now,Some(true));
+        let mut read=|row: Option<&Value>| {
+            out[0]["aurora_game_present_series"]=row.cloned().unwrap_or(Value::Null);
+            let (obs,_) = timed_display_observation(&out,&out,now,now,start,recv).unwrap();
+            assert_eq!(obs.direct_scanout,Some(true));
+            obs.game_series
+        };
+        assert!(read(None).is_none()); // old independent recipe
+        assert!(read(Some(&good)).is_some());
+        let mut bad=good; bad["version"]=json!(9);
+        assert!(read(Some(&bad)).is_none());
+    }
+
+    #[test]
+    fn w52_game_present_ring_uses_only_fresh_adjacent_samples_and_never_refreshes_ttl() {
+        let start=10_000_000_000u64;
+        let raw=w52_series_fixture(60,start);
+        let seen=start+32_000_000;
+        let s = GameSeries::parse(&raw,5,seen).unwrap();
+        let ring = s.fresh_ring(17,22,start,seen).unwrap();
+        let stats = ring.stats().unwrap();
+        assert_eq!((ring.len(),ring.latest(),stats.min_ms,stats.avg_ms,stats.max_ms),
+            (2,Some(24.0),8.0,16.0,24.0));
+        assert!(s.fresh_ring(18,22,start,seen).is_none());
+        assert!(s.fresh_ring(17,23,start,seen).is_none());
+        assert!(s.fresh_ring(17,22,0,seen).is_none());
+        assert!(s.fresh_ring(17,22,start,seen-1).is_none());
+        let later=GameSeries::parse(&raw,5,seen+100).unwrap();
+        assert!(later.follows(&s));
+        assert_eq!(later.fresh_ring(17,22,start+1,seen+100).unwrap().len(),1);
+        assert_eq!(later.fresh_ring(17,22,start,start+GAME_PRESENT_TTL_NS).unwrap().len(),1);
+        assert!(later.fresh_ring(17,22,start,start+GAME_PRESENT_TTL_NS+8_000_000).is_none());
+        assert!(later.fresh_ring(17,22,seen+1,seen+101).is_none());
+    }
+
+    #[test]
+    fn w52_game_present_watch_requires_same_peer_incarnation_socket_activation_and_floors() {
+        let start=10_000_000_000u64;
+        let ns=start+32_000_000;
+        let out=live_fixture(5,12,ns,Some(true));
+        let mut receipt=fixture_receipt(&out,31);
+        receipt.observation.game_series=GameSeries::parse(&w52_series_fixture(50,start),5,ns);
+        let owner=(7,11); // synthetic compositor identity + birth
+        let (mut watch,_)=DisplayWatch::acknowledged(owner,receipt.connection.clone(),start);
+        let ring=|r: &ScopedDisplayReceipt,w: &DisplayWatch<(i32,i32)>,p: &(i32,i32),floor|
+            r.game_ring_for_watch(w,p,17,22,floor,ns);
+        assert_eq!(ring(&receipt,&watch,&owner,start).unwrap().len(),2);
+        assert!(ring(&receipt,&watch,&(7,12),start).is_none());
+        let mut other=receipt.clone(); other.connection.inode+=1;
+        assert!(ring(&other,&watch,&owner,start).is_none());
+        other=receipt.clone(); other.observation.live.as_mut().unwrap().activation+=1;
+        assert!(ring(&other,&watch,&owner,start).is_none());
+        watch.floor_ns=start+1;
+        assert_eq!(ring(&receipt,&watch,&owner,start).unwrap().len(),1);
+        assert!(ring(&receipt,&watch,&owner,ns).is_none());
+        watch.retired.send_replace(true);
+        assert!(ring(&receipt,&watch,&owner,start).is_none());
+    }
+
+    #[test]
+    fn w52_game_present_overlap_is_immutable_and_independent_epochs_never_join() {
+        let start=100_000_000u64;
+        let good=w52_series_fixture(11,start);
+        let old=GameSeries::parse(&good,5,start+40_000_000).unwrap();
+        for (key,value) in [("present_ns",json!(start+9_000_000)),("commit_seq",json!(4))] {
+            let mut changed=good.clone(); changed["frames"][1][key]=value;
+            assert!(!GameSeries::parse(&changed,5,start+41_000_000).unwrap().follows(&old));
+        }
+        for (key,val) in [("series_epoch",4),("output_generation",23),("resource_epoch",18)] {
+            let mut diff=good.clone(); diff[key]=json!(val);
+            assert!(!GameSeries::parse(&diff,5,start+41_000_000).unwrap().follows(&old));
+        }
+        let mut slid=good.clone();
+        let rows=slid["frames"].as_array_mut().unwrap();
+        rows.remove(0); rows.push(json!({"source_seq":14,"commit_seq":28,"present_ns":start+42_000_000}));
+        let next=GameSeries::parse(&slid,5,start+43_000_000).unwrap();
+        assert!(next.follows(&old)); assert!(!old.follows(&next));
+        let mut dense=good;
+        dense["frames"]=json!((0..120u64).map(|i| json!({"source_seq":i+1,"commit_seq":i+2,
+            "present_ns":start+i*1_000_000})).collect::<Vec<_>>());
+        let full=GameSeries::parse(&dense,5,start+120_000_000).unwrap();
+        assert_eq!(full.frames.len(),120);
+        assert_eq!(full.fresh_ring(17,22,start,start+120_000_000).unwrap().len(),60);
     }
 
     #[test]
