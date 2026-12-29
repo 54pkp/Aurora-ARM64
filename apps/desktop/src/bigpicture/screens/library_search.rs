@@ -521,20 +521,15 @@ fn for_each_folded(text: &str, mut f: impl FnMut(char) -> bool) -> bool {
     // IMEs can emit the canonical decomposed spelling (u + diaeresis).
     // Normalize just this pair, on both the query and title path; do not fold
     // a bare "u", or turn arbitrary Latin accents into false title matches.
+    use crate::bigpicture::search_rank::next_keyboard_char;
+
     let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        let ch = crate::bigpicture::search_rank::fold_keyboard_char(ch);
-        if matches!(ch, 'u' | 'U' | 'ｕ' | 'Ｕ') && chars.peek() == Some(&'\u{0308}') {
+    while let Some(ch) = next_keyboard_char(&mut chars) {
+        if matches!(ch, 'u' | 'U') && chars.peek() == Some(&'\u{0308}') {
             chars.next();
             if f('ü') { return true; }
         } else if ch.is_ascii() {
             if f(ch.to_ascii_lowercase()) {
-                return true;
-            }
-        } else if ('！'..='～').contains(&ch) {
-            // Full-width ASCII, commonly used in localized titles.
-            let ascii = char::from_u32(ch as u32 - 0xfee0).unwrap();
-            if f(ascii.to_ascii_lowercase()) {
                 return true;
             }
         } else if is_han(ch) {
@@ -729,8 +724,9 @@ impl Term {
             return false;
         }
 
-        // Literal Chinese and mixed-script matches need no transliteration.
-        if name.contains(&self.key) {
+        // Keep the raw literal fast path unless it could split a kana pair.
+        // For example, a bare カ must not match the first scalar of カ + U+3099.
+        if name.contains(&self.key) && !name.contains(['\u{3099}', '\u{309a}']) {
             return true;
         }
 
@@ -991,6 +987,53 @@ mod tests {
     }
 
     #[test]
+    fn w52_kana_marks_filter_composed_and_decomposed_titles_bidirectionally() {
+        for (composed, decomposed, plain) in [
+            ("ガ", "カ\u{3099}", "カ"),
+            ("ば", "は\u{3099}", "は"),
+            ("ぱ", "は\u{309a}", "は"),
+            ("プ", "フ\u{309a}", "フ"),
+            ("ゔ", "う\u{3099}", "う"),
+            ("ヴ", "ウ\u{3099}", "ウ"),
+            ("ヷ", "ワ\u{3099}", "ワ"),
+            ("ヾ", "ヽ\u{3099}", "ヽ"),
+        ] {
+            for (key, name) in [(composed, decomposed), (decomposed, composed)] {
+                let query = Query::new(key);
+                let wrapped = format!("前{name}後");
+                assert!(query.matches(name), "{key:?} against {name:?}");
+                assert!(query.matches(&wrapped));
+                assert!(query.matches_title_or_aliases("Other title", &[name]));
+                assert!(Term::new(key).matches_at_start(&format!("{name}後")));
+                assert!(!Term::new(key).matches_at_start(&wrapped));
+                assert!(!query.matches(plain));
+                assert!(!Query::new(plain).matches(&wrapped));
+            }
+        }
+
+        // 43 kana = 129 bytes after composing; exercise the long frontier.
+        let query = "ガ".repeat(43);
+        let name = "カ\u{3099}".repeat(43);
+        let term = Term::new(&query);
+        assert!(term.matches(&name));
+        assert!(term.matches_at_start(&name));
+        assert!(!term.matches(&"カ\u{3099}".repeat(42)));
+    }
+
+    #[test]
+    fn w52_kana_marks_leave_orphans_and_noncombinations_literal() {
+        assert!(!Query::new("\u{3099}").matches("カ\u{3099}"));
+        assert!(!Query::new("\u{309a}").matches("は\u{309a}"));
+        assert!(Query::new("\u{3099}").matches("カ \u{3099}"));
+        assert!(Query::new("\u{309a}").matches("カ\u{309a}"));
+        for name in ["カ \u{3099}", "カ・\u{3099}", "カ\u{309a}", "カ\u{309b}", "か\u{3099}", "ｶﾞ"] {
+            assert!(!Query::new("ガ").matches(name), "{name:?}");
+        }
+        assert!(!Query::new("ば").matches("は\u{309a}"));
+        assert!(!Query::new("ぱ").matches("は\u{3099}"));
+    }
+
+    #[test]
     fn punctuation_width_and_unicode_are_handled_on_both_paths() {
         for title in ["Moon-Base: 2", "Ｍｏｏｎ—ＢＡＳＥ：２"] {
             assert!(Query::new("MOON_base2").matches(title));
@@ -1199,6 +1242,28 @@ mod tests {
                 4 => &["\u{8fdc}\u{661f}\u{6cb3}"], _ => &[] });
         assert_eq!(rows, [(2, "Second"), (1, "XH Explorer"), (3, "Third"), (4, "Fourth")]);
         assert_eq!(anchor.replacement(Some(2), rows.len(), |i| rows[i].0), None);
+    }
+
+    #[test]
+    fn w52_kana_alias_preserves_exact_rank_and_original_library_rows() {
+        let aliases_for = |id| -> &'static [&'static str] {
+            if id == 1 { &["ガ"] } else { &[] }
+        };
+        let raw = "カ\u{3099}";
+        let query = Query::new(raw);
+        let mut rows = vec![
+            (3, "前カ\u{3099}後", true, 300),
+            (4, "カ未修飾", true, 400),
+            (2, "ガ後", true, 200),
+            (1, "Other title", false, 0),
+        ];
+        rows.retain(|r| query.matches_title_or_aliases(r.1, aliases_for(r.0)));
+        rank_filtered_entries_with_aliases(raw, &mut rows, |r| *r, aliases_for);
+        assert_eq!(rows, [
+            (1, "Other title", false, 0),
+            (2, "ガ後", true, 200),
+            (3, "前カ\u{3099}後", true, 300),
+        ]);
     }
 
     #[test]
