@@ -114,10 +114,28 @@ impl Sample {
     pub(super) fn bound_to_native_frame(
         mut self, frame: Option<&crate::builtin::downloads::NativeQueueFrame>,
     ) -> Self {
-        let scope = frame.and_then(|frame| frame.current).and_then(|current| {
-            self.key.filter(|&(owner, _, app, job)|
-                (owner, app, job) == (current.owner, current.app, current.job))
-                .map(|(owner, _, app, job)| (owner, Some(current.login_epoch), app, job))
+        let scope = frame.and_then(|frame| {
+            let current = frame.current?;
+            let worker = (current.app, current.job);
+            // The typed frame itself, not just its embedded app, is the
+            // receipt. A stale current sample can survive an identical AppID
+            // restart or queue change; do not emit that sample as the new job.
+            if current.login_epoch == 0 || frame.worker != Some(worker)
+                || frame.upcoming.contains(&current.app)
+            { return None; }
+            let scope = self.key.filter(|&(owner, _, app, job)|
+                (owner, app, job) == (current.owner, current.app, current.job))?;
+            if let Some(t) = self.fields.transfer {
+                let m = current.metrics;
+                use client::download::TransferActivity;
+                if (t.downloaded_bytes, t.download_total_bytes, t.disk_done_bytes, t.disk_total_bytes)
+                    != (m.network.done, m.network.total.unwrap_or(0), m.disk.done, m.disk.total.unwrap_or(0))
+                    || (t.worker_net_bps, t.worker_disk_bps) != (m.network_bps, m.disk_bps)
+                    || (t.drawn_net_bps, t.drawn_disk_bps) != (m.network_bps, m.disk_bps)
+                    || t.paused != matches!(m.phase, TransferActivity::Paused(_))
+                { return None; }
+            }
+            Some((scope.0, Some(current.login_epoch), scope.2, scope.3))
         });
         self.key = scope;
         if scope.is_none() { self.fields.transfer = None; }
@@ -218,6 +236,49 @@ mod w122_downloads {
         for private in ["login_epoch", "owner", "app", "job"] { assert!(json.get(private).is_none()); }
         frame.current.as_mut().unwrap().job = 8;
         assert!(continuity.retained(visit, 4, read(Some(&frame))).fields.transfer.is_none());
+    }
+
+    #[test]
+    fn w52_native_anonymous_resume_rejects_stale_scope_counters_and_drawn_rates() {
+        use crate::builtin::downloads::{NativeQueueFrame, NativeTransfer};
+        use client::download::{TransferPause, transfer_readback};
+        let active = DownloadStatus { app_id: 91, phase: model::DownloadPhase::Downloading,
+            downloaded: 40, download_total: 80, disk_done: 10, disk_total: 100,
+            speed: 12, disk_speed: 5, ..Default::default() };
+        let mut frame = NativeQueueFrame { worker: Some((91, 5)), current: Some(NativeTransfer {
+            owner: 7, login_epoch: 2, app: 91, job: 5,
+            metrics: transfer_readback(&active, true, None),
+            cancellable: true, pausable: true, resumable: false,
+        }), upcoming: vec![12, 11], queue_published: true, catalog_ready: true, last_result: None };
+        let read = |d: &DownloadStatus, drawn, frame: &NativeQueueFrame| Sample::new(
+            7, Some((91, 5)), Some(91), 2, 1, 1, None, Some(d), drawn, Paint::default())
+            .bound_to_native_frame(Some(frame));
+        assert!(read(&active, Some((12, 5)), &frame).fields.transfer.is_some());
+        assert!(read(&active, Some((12, 4)), &frame).fields.transfer.is_none());
+        assert!(read(&active, None, &frame).fields.transfer.is_none()); // unknown rate is not zero
+        let different_count = DownloadStatus { disk_done: 11, ..active.clone() };
+        assert!(read(&different_count, Some((12, 5)), &frame).fields.transfer.is_none());
+        frame.worker = Some((91, 6));
+        assert!(read(&active, Some((12, 5)), &frame).key.is_none());
+        frame.worker = Some((91, 5));
+        frame.current.as_mut().unwrap().login_epoch = 0;
+        assert!(read(&active, Some((12, 5)), &frame).key.is_none());
+        frame.current.as_mut().unwrap().login_epoch = 2;
+        frame.upcoming.push(91);
+        assert!(read(&active, Some((12, 5)), &frame).key.is_none());
+        frame.upcoming.pop();
+
+        frame.current.as_mut().unwrap().metrics = transfer_readback(&active, true, Some(TransferPause::Storage));
+        let paused = DownloadStatus { paused: true, speed: 0, disk_speed: 0, ..active.clone() };
+        assert!(read(&active, Some((12, 5)), &frame).fields.transfer.is_none());
+        assert!(read(&paused, Some((0, 0)), &frame).fields.transfer.is_some());
+        assert!(read(&paused, Some((12, 5)), &frame).fields.transfer.is_none());
+        frame.current.as_mut().unwrap().metrics = transfer_readback(&active, true, None);
+        // After the exact same job resumes, a missing rate window remains
+        // unobserved rather than emitting the last pause zero or old speed.
+        assert!(read(&active, None, &frame).fields.transfer.is_none());
+        assert!(read(&paused, Some((0, 0)), &frame).fields.transfer.is_none());
+        assert!(read(&active, Some((12, 5)), &frame).fields.transfer.is_some());
     }
 
     #[test]

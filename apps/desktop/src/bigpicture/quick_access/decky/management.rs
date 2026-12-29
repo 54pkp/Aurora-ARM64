@@ -932,6 +932,16 @@ fn store_row_visible(
         )
 }
 
+// Navigation-only receipt. No fetched package, permission, plan, or write
+// confirmation survives leaving the Store. Back requires a fresh catalog.
+struct StoreReturn {
+    direct_entry: bool,
+    updates_only_filter: bool,
+    search: controls::PluginSearch,
+    identity: StoreIdentity,
+    checked_installed_version: Option<String>,
+}
+
 #[derive(Default)]
 struct StoreBrowser {
     open: bool,
@@ -939,6 +949,7 @@ struct StoreBrowser {
     updates_only_filter: bool,
     search: controls::PluginSearch,
     last_row: Option<StoreIdentity>,
+    last_checked_update: Option<(StoreIdentity, String)>,
     entries: Option<Vec<staging::StorePluginEntry>>,
     failed: bool,
     pending: Option<StorePending>,
@@ -948,9 +959,12 @@ impl StoreBrowser {
     fn open_fresh(&mut self) {
         self.abort();
         self.open = true;
+        self.updates_checked = false;
+        self.entries = None;
         self.updates_only_filter = false;
         self.search.clear();
         self.last_row = None;
+        self.last_checked_update = None;
         self.failed = false;
     }
 
@@ -960,6 +974,7 @@ impl StoreBrowser {
         self.updates_only_filter = false;
         self.search.clear();
         self.last_row = None;
+        self.last_checked_update = None;
         self.entries = None;
         self.failed = false;
         self.abort();
@@ -1024,6 +1039,11 @@ impl StoreBrowser {
     }
 
     fn focus_after_fetch(&mut self, updates: &[staging::StoreUpdateCandidate]) -> Id {
+        // A failed read is not authoritative evidence that the selected artifact
+        // vanished. Keep only its navigation identity for a later fresh retry.
+        if self.entries.is_none() {
+            return store_refresh_id();
+        }
         let target = (|| {
             let identity = self.last_row.as_ref()?;
             let mut matching = self.entries.as_ref()?.iter().filter(|entry| identity.matches(entry));
@@ -1047,6 +1067,29 @@ impl StoreBrowser {
             store_refresh_id()
         }
     }
+}
+
+// The staging helper selects the first name match. For a UI suggestion, an
+// ambiguous name is not enough evidence to select any one artifact.
+fn store_update_candidates(
+    installed: &[(String, String)],
+    entries: &[staging::StorePluginEntry],
+) -> Vec<staging::StoreUpdateCandidate> {
+    let mut installed_counts = std::collections::HashMap::new();
+    for (name, _) in installed {
+        *installed_counts.entry(name.to_ascii_lowercase()).or_insert(0usize) += 1;
+    }
+    let mut store_counts = std::collections::HashMap::new();
+    for entry in entries {
+        *store_counts.entry(entry.name.to_ascii_lowercase()).or_insert(0usize) += 1;
+    }
+    staging::compute_available_updates(installed, entries)
+        .into_iter()
+        .filter(|candidate| {
+            let name = candidate.plugin_name.to_ascii_lowercase();
+            installed_counts.get(&name) == Some(&1) && store_counts.get(&name) == Some(&1)
+        })
+        .collect()
 }
 
 fn installed_plugin_versions(catalog: Option<&Catalog>) -> Vec<(String, String)> {
@@ -1243,6 +1286,7 @@ pub(super) struct Management {
     zip_picker: Option<ZipPicker>,
     store: StoreBrowser,
     store_direct_entry: bool,
+    store_return: Option<StoreReturn>,
     pending: Option<Pending>,
     stage_pending: Option<StagePending>,
     stage_view: Option<Arc<AtomicBool>>,
@@ -2408,6 +2452,7 @@ impl Management {
         section.focus.by_pointer = false;
         self.returned = false;
         self.store_direct_entry = false;
+        self.store_return = None;
         self.catalog = None;
         self.stage_review = None;
         self.suppress = true;
@@ -2423,6 +2468,47 @@ impl Management {
         self.open(section);
         self.store.open_fresh();
         self.store_direct_entry = true;
+    }
+
+    fn remember_store_preview_origin(
+        &mut self, entry: &staging::StorePluginEntry, checked_installed_version: Option<String>,
+    ) {
+        self.store_return = (self.store.open || checked_installed_version.is_some()).then(|| StoreReturn {
+            direct_entry: self.store_direct_entry,
+            updates_only_filter: self.store.updates_only_filter,
+            search: std::mem::take(&mut self.store.search),
+            identity: StoreIdentity::from_entry(entry),
+            checked_installed_version,
+        });
+    }
+
+    fn restore_store_preview_origin(&mut self, section: &mut SectionState) -> bool {
+        if self.has_in_flight() {
+            return false;
+        }
+        let Some(origin) = self.store_return.take() else {
+            return false;
+        };
+        self.stage_review = None;
+        self.uninstall_return_pending = false;
+        self.store.close();
+        *section = SectionState::default();
+        if let Some(installed_version) = origin.checked_installed_version {
+            // A checked-update card belongs to the management list, not the
+            // Store browser. Await fresh, exact installed AND available versions.
+            self.store.updates_checked = true;
+            self.store.last_checked_update = Some((origin.identity, installed_version));
+            section.focus.current = Some(qa_id("decky-manage-check-updates"));
+        } else {
+            self.store.open_fresh();
+            self.store_direct_entry = origin.direct_entry;
+            self.store.updates_only_filter = origin.updates_only_filter;
+            self.store.search = origin.search;
+            self.store.last_row = Some(origin.identity);
+            section.focus.current = Some(store_refresh_id());
+        }
+        section.focus.by_pointer = false;
+        true
     }
 
     fn has_upgrade_disk_receipt(&self) -> bool {
@@ -2579,6 +2665,9 @@ impl Management {
             pending.task.abort();
             self.uninstall_return_pending = false;
         }
+        if self.restore_store_preview_origin(section) {
+            return true;
+        }
         if self.uninstall_origin.is_some() {
             self.stage_review = None;
             self.uninstall_return_pending = false;
@@ -2713,6 +2802,7 @@ impl Management {
         self.refresh_catalog_return = None;
         self.uninstall_return_pending = false;
         self.uninstall_origin = None;
+        self.store_return = None;
         self.main_blocked_frame = None;
         self.review_parent = None;
         self.moved_row = None;
@@ -3036,7 +3126,10 @@ impl Management {
         });
     }
 
-    fn launch_stage_store_entry(&mut self, f: &Frame<'_>, ctx: egui::Context, entry: staging::StorePluginEntry) {
+    fn launch_stage_store_entry(
+        &mut self, f: &Frame<'_>, ctx: egui::Context, entry: staging::StorePluginEntry,
+        checked_installed_version: Option<String>,
+    ) {
         if self.has_in_flight() || !self.is_open() || !available() {
             return;
         }
@@ -3047,6 +3140,7 @@ impl Management {
         self.review = None;
         self.stage_review = None;
         self.zip_picker = None;
+        self.remember_store_preview_origin(&entry, checked_installed_version);
         self.store.close();
         self.store_direct_entry = false;
         self.refresh_error = None;
@@ -3607,6 +3701,8 @@ impl Management {
             self.catalog_search.clear();
             self.store.search.clear();
             self.store.last_row = None;
+            self.store.last_checked_update = None;
+            self.store_return = None;
             // A staged plan is deliberately reviewed before the write and grant
             // invalidation. Never let a new account confirm an old ZIP preview.
             // Retire a published worker just like blur, even on an inactive
@@ -3766,7 +3862,7 @@ impl Management {
             controls::Decision::Wait => None,
             controls::Decision::Cancel => {
                 self.suppress = true;
-                if self.uninstall_origin.is_some() {
+                if self.uninstall_origin.is_some() || self.store_return.is_some() {
                     // Visible Cancel and B share the same one-shot origin.
                     Some(Navigation::Back)
                 } else {
@@ -3985,6 +4081,12 @@ impl Management {
             return self.show_unconfirmed_stage(rows, &ctx, protected);
         }
         if !protected {
+            if !self.store.open && self.store.updates_checked
+                && self.store.last_checked_update.is_some()
+                && self.store.entries.is_none() && !self.store.failed && self.store.pending.is_none()
+            {
+                self.store.launch_fetch(f, ctx.clone());
+            }
             let loader_done = self.collect();
             let stage_focus = self.collect_stage(ctx.cumulative_frame_nr());
             let grants_done = self.grants.collect(owner);
@@ -4034,9 +4136,25 @@ impl Management {
                 if store_done && self.store.open {
                     let installed = installed_plugin_versions(self.catalog.as_ref());
                     let updates = self.store.entries.as_deref()
-                        .map(|entries| staging::compute_available_updates(&installed, entries))
+                        .map(|entries| store_update_candidates(&installed, entries))
                         .unwrap_or_default();
                     focus = Some(self.store.focus_after_fetch(&updates));
+                } else if (store_done || loader_done) && self.store.updates_checked
+                    && self.store.last_checked_update.is_some()
+                {
+                    focus = Some(qa_id("decky-manage-check-updates"));
+                    if let Some(entries) = self.store.entries.as_deref()
+                        && self.catalog.as_ref().is_some_and(|catalog| catalog.complete())
+                        && let Some((identity, installed_version)) = self.store.last_checked_update.take()
+                    {
+                        let installed = installed_plugin_versions(self.catalog.as_ref());
+                        let updates = store_update_candidates(&installed, entries);
+                        if let Some(candidate) = updates.iter().find(|candidate| {
+                            identity.matches(&candidate.available) && candidate.installed_version == installed_version
+                        }) {
+                            focus = Some(StoreIdentity::row_id(&candidate.available).with(&candidate.installed_version));
+                        }
+                    }
                 }
                 if let Some(id) = focus {
                     rows.focus.current = Some(id);
@@ -4282,7 +4400,7 @@ impl Management {
                         .store
                         .entries
                         .as_deref()
-                        .map(|entries| staging::compute_available_updates(&installed_versions, entries))
+                        .map(|entries| store_update_candidates(&installed_versions, entries))
                         .unwrap_or_default();
                     let body_active = body.active;
                     body.active &= !store_loading && !refresh;
@@ -4337,9 +4455,13 @@ impl Management {
                                 }
                             }
                             if !shown {
-                                mgmt_note(body, if search.is_empty() {
-                                    t!("All installed plugins are up to date.")
+                                mgmt_note(body, if updates_only && search.is_empty()
+                                    && !self.catalog.as_ref().is_some_and(|catalog| catalog.complete())
+                                {
+                                    t!("Unknown")
                                 } else {
+                                    // The empty filtered result is not a receipt that every
+                                    // installed artifact has an authoritative current version.
                                     t!("No results")
                                 });
                             }
@@ -4379,7 +4501,7 @@ impl Management {
                     None
                 }
                 StoreOutcome::Choose(entry) => {
-                    self.launch_stage_store_entry(f, ctx, entry);
+                    self.launch_stage_store_entry(f, ctx, entry, None);
                     Some(Navigation::Focus(BACK))
                 }
                 StoreOutcome::None => None,
@@ -4391,7 +4513,7 @@ impl Management {
         enum MainOutcome {
             Back,
             ReviewQuarantine(String),
-            StageStoreEntry(staging::StorePluginEntry),
+            StageStoreEntry(staging::StoreUpdateCandidate),
             Intent(controls::Intent),
             None,
         }
@@ -4511,7 +4633,7 @@ impl Management {
                     self.store
                         .entries
                         .as_deref()
-                        .map(|entries| staging::compute_available_updates(&installed_versions, entries))
+                        .map(|entries| store_update_candidates(&installed_versions, entries))
                 } else {
                     None
                 };
@@ -4565,7 +4687,7 @@ impl Management {
                     Some(controls::Intent::StageStoreUpdate(idx)) => computed_updates
                         .as_ref()
                         .and_then(|u| u.get(idx))
-                        .map_or(MainOutcome::None, |c| MainOutcome::StageStoreEntry(c.available.clone())),
+                        .map_or(MainOutcome::None, |c| MainOutcome::StageStoreEntry(c.clone())),
                     Some(intent) => MainOutcome::Intent(intent),
                     None => MainOutcome::None,
                 }
@@ -4575,15 +4697,23 @@ impl Management {
         let intent = match main_outcome {
             MainOutcome::Back => return Some(Navigation::Back),
             MainOutcome::ReviewQuarantine(name) => {
+                self.store_return = None;
+                self.store.last_checked_update = None;
                 return Some(self.review_quarantine(name, ctx.cumulative_frame_nr()));
             }
-            MainOutcome::StageStoreEntry(entry) => {
-                self.launch_stage_store_entry(f, ctx, entry);
+            MainOutcome::StageStoreEntry(candidate) => {
+                self.store.last_checked_update = None;
+                self.launch_stage_store_entry(f, ctx, candidate.available, Some(candidate.installed_version));
                 return Some(Navigation::Focus(BACK));
             }
             MainOutcome::Intent(intent) => intent,
             MainOutcome::None => return None,
         };
+        // A deliberate different route cannot inherit an old preview origin.
+        if !matches!(&intent, controls::Intent::Refresh | controls::Intent::CheckUpdates) {
+            self.store_return = None;
+            self.store.last_checked_update = None;
+        }
         match intent {
             controls::Intent::Refresh => self.launch_refresh(f, ctx),
             controls::Intent::SearchChanged => {
@@ -6046,6 +6176,114 @@ mod health_and_rollback_tests {
         assert!(is_npu_protected("odin3-npu-power"));
         assert!(is_npu_protected("Odin3 NPU Power 0.1.1"));
         assert!(!is_npu_protected("Alpha"));
+    }
+
+    fn store_origin_fixture(version: &str, artifact: &str) -> staging::StorePluginEntry {
+        staging::StorePluginEntry {
+            name: "Same name".into(),
+            author: "Synthetic".into(),
+            description: String::new(),
+            tags: Vec::new(),
+            version: version.into(),
+            download_url: format!("https://example.invalid/{artifact}"),
+        }
+    }
+
+    #[test]
+    fn w52_store_preview_back_restores_only_fresh_exact_artifact() {
+        let original = store_origin_fixture("2", "a");
+        let changed = store_origin_fixture("3", "a");
+        let other = store_origin_fixture("2", "b");
+        let update = staging::StoreUpdateCandidate {
+            plugin_name: original.name.clone(),
+            installed_version: "1".into(),
+            available: original.clone(),
+        };
+        let mut page = Management::default();
+        let mut section = SectionState::default();
+        page.open_store(&mut section);
+        page.store.search = controls::PluginSearch::fixture("same name");
+        page.store.updates_only_filter = true;
+        page.store.entries = Some(vec![other.clone(), original.clone()]);
+        // Fresh visits must not expose earlier checked catalog entries.
+        page.store.open_fresh();
+        assert!(page.store.entries.is_none());
+        page.store.search = controls::PluginSearch::fixture("same name");
+        page.store.updates_only_filter = true;
+        page.store.entries = Some(vec![other.clone(), original.clone()]);
+        // The activated row can differ from the previous pad-focused row.
+        page.store.last_row = Some(StoreIdentity::from_entry(&other));
+        page.remember_store_preview_origin(&original, None);
+        page.store.close();
+        page.store_direct_entry = false;
+        assert!(page.back(&mut section));
+        assert!(page.store.open && page.store_direct_entry && page.store.updates_only_filter);
+        assert!(page.store.search.filter().matches(["Same name"]));
+        assert!(page.store.entries.is_none() && page.stage_review.is_none());
+        assert_eq!(section.focus.current, Some(store_refresh_id()));
+
+        // Failure remains visibly unavailable, but a later explicit retry can
+        // restore the exact selected artifact, not a same-name replacement.
+        page.store.failed = true;
+        assert_eq!(page.store.focus_after_fetch(std::slice::from_ref(&update)), store_refresh_id());
+        assert_eq!(page.store.last_row, Some(StoreIdentity::from_entry(&original)));
+        page.store.failed = false;
+        page.store.entries = Some(vec![changed.clone(), other.clone(), original.clone()]);
+        assert_eq!(page.store.focus_after_fetch(std::slice::from_ref(&update)), StoreIdentity::row_id(&original));
+
+        page.store.entries = Some(vec![changed, other]);
+        assert_eq!(page.store.focus_after_fetch(std::slice::from_ref(&update)), store_refresh_id());
+        assert!(page.store.last_row.is_none());
+        assert!(page.back(&mut section));
+        assert!(!page.is_open());
+    }
+
+    #[test]
+    fn w52_checked_update_origin_preserves_exact_versions_and_refuses_ambiguous_suggestions() {
+        let original = store_origin_fixture("2.0.0", "a");
+        let other = store_origin_fixture("3.0.0", "b");
+        let installed = vec![(original.name.clone(), "1.0.0".to_owned())];
+        let updates = store_update_candidates(&installed, std::slice::from_ref(&original));
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].available, original);
+        assert!(store_update_candidates(&installed, &[original.clone(), other]).is_empty());
+
+        let mut page = Management::default();
+        let mut section = SectionState::default();
+        page.open(&mut section);
+        page.store.updates_checked = true;
+        page.remember_store_preview_origin(&original, Some("1.0.0".into()));
+        page.store.close();
+        assert!(page.back(&mut section));
+        assert!(!page.store.open && page.store.updates_checked && page.store.entries.is_none());
+        assert_eq!(section.focus.current, Some(qa_id("decky-manage-check-updates")));
+        assert_eq!(page.store.last_checked_update, Some((StoreIdentity::from_entry(&original), "1.0.0".into())));
+    }
+
+    #[test]
+    fn w52_store_return_duplicate_and_owner_retirement_are_fail_closed() {
+        let original = store_origin_fixture("2", "a");
+        let mut page = Management::default();
+        let mut section = SectionState::default();
+        page.open_store(&mut section);
+        page.store.last_row = Some(StoreIdentity::from_entry(&original));
+        page.store.entries = Some(vec![original.clone(), original.clone()]);
+        assert_eq!(page.store.focus_after_fetch(&[]), store_refresh_id());
+        assert!(page.store.last_row.is_none());
+
+        page.grants.sync_owner(Some(11));
+        page.remember_store_preview_origin(&original, None);
+        page.store.close();
+        assert!(page.store_return.is_some());
+        page.prepare_frame(Some(22), true, true, true);
+        assert!(page.store_return.is_none());
+        assert!(!page.restore_store_preview_origin(&mut section));
+
+        page.store.open_fresh();
+        page.remember_store_preview_origin(&original, None);
+        page.blur();
+        assert!(page.store_return.is_none());
+        assert!(!page.restore_store_preview_origin(&mut section));
     }
 
     #[test]

@@ -615,6 +615,55 @@ fn selection_must_stop(range: ClipTrimRangeMs, ticket: u64, clock: f64, ended: b
             ticket, frame_ticket, authorized, pts))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectionStep {
+    Continue,
+    RewindPaused,
+    Close,
+}
+
+fn selection_step(range: ClipTrimRangeMs, ticket: u64, clock: f64, ended: bool,
+    frame: Option<(u64, f64)>, authorized: bool, played: bool) -> SelectionStep
+{
+    // Native selection bounds use integral microseconds. Do not overflow or
+    // substitute the requested endpoint for an actual shorter decoder tail.
+    let Some(end_us) = range.end_ms.checked_mul(1_000) else { return SelectionStep::Close; };
+    let at_end = clock == end_us as f64 / 1e6;
+    let current_picture = frame.filter(|(frame_ticket, pts)|
+        selection_frame_allowed(range,ticket,*frame_ticket,authorized,*pts));
+    if ended {
+        // Native EOF is only published after a current-epoch submitted
+        // picture; local_frame_end can fall before the container's duration.
+        // Require a legal, actually decoded picture and a terminal clock
+        // no earlier than that picture and no later than the selected end.
+        if played && (at_end || selection_contains(range,clock))
+            && current_picture.is_some_and(|(_,pts)| clock >= pts)
+        {
+            return SelectionStep::RewindPaused;
+        }
+        return SelectionStep::Close;
+    }
+    if at_end && played && current_picture.is_some() {
+        // Let the final legal picture be submitted before native EOF.
+        return SelectionStep::Continue;
+    }
+    if selection_must_stop(range,ticket,clock,false,frame,authorized) {
+        SelectionStep::Close
+    } else {
+        SelectionStep::Continue
+    }
+}
+
+fn selection_readback(range: ClipTrimRangeMs, pts: f64) -> Option<String> {
+    if !selection_contains(range,pts) { return None; }
+    // Use actual picture PTS, not the nominal container duration or audio
+    // clock. Only the displayed rounding is clamped to the half-open range.
+    let ms = (((pts*1_000_000.0).round() as u64)/1000)
+        .clamp(range.start_ms,range.end_ms-1);
+    Some(if range.duration_ms()<1000 || ms%1000!=0 { format_trim_ms(ms) }
+        else { playback_whole_seconds(ms/1000) })
+}
+
 impl SelectionPreview {
     fn owns_draft(&self, active: Option<(u64, &TrimReviewKey)>) -> bool {
         active == Some((self.draft_instance, &self.key))
@@ -1270,22 +1319,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             let range = preview.key.range;
             let clock = s.player.position();
             let ended = s.player.status() == video::Status::Ended;
-            let in_range_picture = frame.as_ref().is_some_and(|f|
-                selection_frame_allowed(range,s.lease.ticket(),f.ticket,authorized,f.pts_seconds));
-            let at_end = clock == (range.end_ms * 1_000) as f64/1e6;
-            if at_end && ended && in_range_picture && s.selection_played {
-                // The last in-bounds picture was actually submitted before
-                // native EOF. Rewind paused and silent, no automatic new play.
-                s.selection_rewind();
-                frame = None;
-            } else if selection_must_stop(range, s.lease.ticket(), clock, ended,
-                frame.as_ref().map(|f| (f.ticket, f.pts_seconds)), authorized)
-                && !(at_end && !ended && in_range_picture && s.selection_played)
+            match selection_step(range,s.lease.ticket(),clock,ended,
+                frame.as_ref().map(|f| (f.ticket,f.pts_seconds)),authorized,s.selection_played)
             {
-                // The exact exclusive end can be reached during the poll
-                // uploading the final legal picture. That picture must still
-                // be submitted before native EOF; no outside PTS is allowed.
-                s.close();
+                SelectionStep::RewindPaused => {
+                    s.selection_rewind();
+                    frame = None;
+                }
+                SelectionStep::Close => s.close(),
+                SelectionStep::Continue => {}
             }
         }
         if s.closing.is_none() && !s.player.local_selection_audio_active() {
@@ -1401,8 +1443,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             let range = s.selection.as_ref().expect("selection header").key.range;
             let mode = if s.player.local_selection_audio_active() { t!("Preview selection (with sound)") }
                 else { t!("Preview selection (muted)") };
-            let current = presented_pts.filter(|pts|selection_contains(range,*pts))
-                .map(|pts| playback_readback_ms(pts,s.player.duration())).unwrap_or_else(|| "–:–".into());
+            let current = presented_pts.and_then(|pts| selection_readback(range,pts))
+                .unwrap_or_else(|| "–:–".into());
             let times = format!("{} · {} – {}", current,
                 format_trim_ms(range.start_ms),format_trim_ms(range.end_ms));
             let font = w::font_bold(16.0*scale);
@@ -1978,6 +2020,35 @@ mod tests{
         assert!(selection_must_stop(range, 9, 3.0, false, Some((9, 2.99)), true));
         assert!(selection_must_stop(range, 9, 5.0, false, Some((8, 5.0)), true));
         assert!(selection_must_stop(range, 9, 5.0, false, Some((9, 5.0)), false));
+    }
+
+    #[test]
+    fn w52_short_selection_actual_eof_rewinds_only_current_picture_and_readback_stays_inside() {
+        use SelectionStep::*;
+        for (range, pts, end) in [
+            (ClipTrimRangeMs{start_ms:17,end_ms:421}, 0.388,0.405),
+            (ClipTrimRangeMs{start_ms:29_850,end_ms:30_000},29.950,29.973),
+            (ClipTrimRangeMs{start_ms:29_999,end_ms:30_000},29.999,29.999_5),
+        ] {
+            let exclusive=range.end_ms as f64/1000.0;
+            let step=|clock,ended,frame,authorized,played|
+                selection_step(range,9,clock,ended,frame,authorized,played);
+            assert_eq!(step(end,true,Some((9,pts)),true,true),RewindPaused);
+            assert_eq!(step(exclusive,true,Some((9,pts)),true,true),RewindPaused);
+            assert_eq!(step(exclusive,false,Some((9,pts)),true,true),Continue);
+            assert_eq!(step(end,true,Some((8,pts)),true,true),Close);
+            assert_eq!(step(end,true,Some((9,pts)),false,true),Close);
+            assert_eq!(step(end,true,None,true,true),Close);
+            assert_eq!(step(end,true,Some((9,pts)),true,false),Close);
+            assert_eq!(step(end,true,Some((9,exclusive)),true,true),Close);
+            assert_eq!(step(pts-0.000_001,true,Some((9,pts)),true,true),Close);
+            assert_eq!(step(exclusive+0.000_001,true,Some((9,pts)),true,true),Close);
+            assert_eq!(step(f64::NAN,true,Some((9,pts)),true,true),Close);
+            assert!(selection_readback(range,exclusive).is_none());
+            assert!(selection_readback(range,range.start_ms as f64/1000.0-0.000_001).is_none());
+            assert_eq!(selection_readback(range,exclusive-0.000_000_1),
+                Some(format_trim_ms(range.end_ms-1)));
+        }
     }
 
     #[test]

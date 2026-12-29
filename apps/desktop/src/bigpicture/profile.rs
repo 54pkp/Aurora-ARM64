@@ -252,6 +252,8 @@ pub(crate) struct EditState {
     base: Option<ProfileEdit>,
     asked: bool,
     reloading: bool,
+    // A state snapshot from a previous login is not a new editor response.
+    awaiting_current_read: bool,
     batch: SaveBatch,
     asked_locations: HashSet<(Option<String>, Option<String>)>,
     pub active_field: Option<EditField>,
@@ -265,6 +267,10 @@ pub(crate) struct EditState {
 impl EditState {
     fn saving(&self) -> bool {
         self.batch.active() || self.reloading
+    }
+
+    fn cached<'a>(&self, state: &'a client::State) -> Option<&'a Result<ProfileEdit, String>> {
+        state.profile_edit.as_ref().filter(|_| !self.awaiting_current_read)
     }
 }
 
@@ -350,8 +356,20 @@ impl CardReads {
     }
 }
 
+// The current view belongs to the account that entered it, not to an ID
+// retained in State during account selection or a connecting phase.
+#[derive(Clone, Copy)]
+struct ProfileVisit {
+    page_epoch: u64,
+    viewer: SteamId,
+    visible_subject: SteamId,
+    session_revision: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct ProfileState {
+    visit: Option<ProfileVisit>,
+    session_revision: u64,
     requested: HashSet<SteamId>,
     games_requested: HashSet<SteamId>,
     /// (steam_id, list_tag, key): tag 1=Badges, 2=Reviews, 3=Groups.
@@ -371,6 +389,69 @@ pub(crate) struct ProfileState {
 }
 
 impl ProfileState {
+    fn visit_viewer(&self, page_epoch: u64, viewer: SteamId) -> SteamId {
+        self.visit.filter(|visit| visit.page_epoch == page_epoch && visit.viewer != 0)
+            .map_or(viewer, |visit| visit.viewer)
+    }
+
+    fn visit_subject(&self, page_epoch: u64, viewer: SteamId, raw: SteamId) -> SteamId {
+        if viewer == 0 || viewer != self.visit_viewer(page_epoch, viewer) {
+            0
+        } else if raw == 0 {
+            viewer
+        } else {
+            raw
+        }
+    }
+
+    pub(super) fn backdrop_subject(&self, page_epoch: u64, state: &client::State, raw: SteamId) -> Option<SteamId> {
+        let id = self.visit_subject(page_epoch, profile_viewer(state), raw);
+        (id != 0).then_some(id)
+    }
+
+    // Only the real active paint may bind a visit to a viewer. A covered
+    // paint can still hide expired content without claiming a new visit.
+    fn bind_visit(
+        &mut self, page_epoch: u64, viewer: SteamId, raw: SteamId, interactive: bool,
+    ) -> (SteamId, bool) {
+        let prior = self.visit.filter(|visit| visit.page_epoch == page_epoch);
+        let entrance = self.visit_viewer(page_epoch, viewer);
+        let subject = self.visit_subject(page_epoch, viewer, raw);
+        if !interactive {
+            return (subject, false);
+        }
+        let retired = prior.is_some_and(|visit| {
+            visit.visible_subject != subject || visit.session_revision != self.session_revision
+        });
+        self.visit = Some(ProfileVisit {
+            page_epoch,
+            viewer: entrance,
+            visible_subject: subject,
+            session_revision: self.session_revision,
+        });
+        (subject, retired)
+    }
+
+    fn retire_session(&mut self, actions: &mut Vec<Action>) {
+        if self.edit.batch.interrupt() {
+            actions.push(Action::Toast(t!("Could not confirm the write. Check the saved value before trying again.").into()));
+        }
+        self.session_revision = self.session_revision.wrapping_add(1);
+        self.edit = EditState { awaiting_current_read: true, ..Default::default() };
+        self.bind_comment_scope(0, 0);
+        self.comment_start.clear();
+        self.games_search.clear();
+        self.games_search_open = false;
+        self.games_sort = ProfileGameSort::default();
+        self.review_page = 1;
+        self.requested.clear();
+        self.games_requested.clear();
+        self.lists_requested.clear();
+        self.showcase_requested.clear();
+        self.social_requested.clear();
+        self.card_reads.bind(None);
+    }
+
     fn bind_comment_scope(&mut self, owner: SteamId, subject: SteamId) {
         let scope = (owner != 0 && subject != 0).then_some((owner, subject));
         if self.comment_scope != scope || scope.is_none() {
@@ -475,9 +556,11 @@ impl ProfileState {
 
     pub(crate) fn on_event(&mut self, event: &Event, client: &client::Client, my_id: SteamId, actions: &mut Vec<Action>) {
         match event {
-            Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::LoginFailed(_)
-            | Event::LoginCancelled | Event::ConnectionError { .. }
-            | Event::Link(client::Link::Offline | client::Link::Reconnecting { .. }) => self.card_reads.bind(None),
+            Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
+            | Event::LoginFailed(_) | Event::LoginCancelled | Event::ConnectionError { .. } => {
+                self.retire_session(actions);
+            }
+            Event::Link(client::Link::Offline | client::Link::Reconnecting { .. }) => self.card_reads.bind(None),
             Event::LaunchEpoch { owner, epoch }
                 if self.card_reads.owner_epoch.is_some_and(|binding| binding != (*owner, *epoch)) =>
                     self.card_reads.bind(None),
@@ -498,20 +581,6 @@ impl ProfileState {
                 self.comment_draft.clear();
                 self.comment_open = false;
             }
-            Event::LoggedIn { .. } => {
-                self.requested.clear();
-                self.games_requested.clear();
-                self.lists_requested.clear();
-                self.showcase_requested.clear();
-                self.social_requested.clear();
-                self.edit.asked_locations.clear();
-                self.edit.badges_asked = false;
-                self.edit.asked = false;
-                self.edit.reloading = false;
-                if self.edit.batch.interrupt() {
-                    actions.push(Action::Toast(t!("Could not confirm the write. Check the saved value before trying again.").into()));
-                }
-            }
             Event::Link(client::Link::Online) => {
                 self.requested.clear();
                 self.games_requested.clear();
@@ -531,6 +600,7 @@ impl ProfileState {
             Event::ProfileEdit(res) => {
                 if self.edit.asked {
                     self.edit.reloading = false;
+                    self.edit.awaiting_current_read = false;
                     if let Ok(e) = res {
                         refresh_draft(&mut self.edit.base, &mut self.edit.draft, e);
                     }
@@ -539,7 +609,7 @@ impl ProfileState {
             Event::ProfileSaved { what, result } => {
                 if *what == ProfileSave::Privacy {
                     // Privacy toast is handled by desktop Profile broadcast; reload draft on error.
-                    if result.is_err() {
+                    if result.is_err() && self.edit.asked && self.edit.draft.is_some() {
                         self.edit.reloading = true;
                         client.send(Command::LoadProfileEdit { language: lang() });
                     }
@@ -708,6 +778,42 @@ fn summarize_achievements(state: &client::State) -> Option<ProfileAchievementSum
         total,
         pct: achievement_unlock_pct(unlocked, total),
     })
+}
+
+fn profile_viewer(state: &client::State) -> SteamId {
+    if state.phase == client::state::Phase::LoggedIn { state.steam_id } else { 0 }
+}
+
+fn profile_surface_subject(
+    bp: &mut BigPicture, ui: &Ui, f: &mut Frame, page: Page, raw: SteamId,
+) -> SteamId {
+    let interactive = bp.page() == page && ui.is_enabled() && ui.is_visible();
+    let (subject, retired) = bp.profile.bind_visit(
+        bp.page_focus_epoch, profile_viewer(&f.app.state), raw, interactive,
+    );
+    if retired {
+        // Retire both a pending A/Enter and a held pointer from the preceding
+        // owner. Let the next real frame select from the new registrations.
+        bp.focus.current = None;
+        bp.preferred = None;
+        bp.focus.clear_page_geometry();
+        f.x = false;
+        f.y = false;
+        f.rb = false;
+        ui.memory_mut(|m| {
+            if let Some(focus) = m.focused() { m.surrender_focus(focus); }
+        });
+        ui.ctx().request_repaint();
+    }
+    subject
+}
+
+fn profile_unavailable_reason(state: &client::State) -> &'static str {
+    if profile_viewer(state) == 0 {
+        t!("This page needs a connection to Steam.")
+    } else {
+        t!("The active account changed. Open this profile again.")
+    }
 }
 
 fn set_focus(bp: &mut BigPicture, id: Id) {
@@ -1152,10 +1258,10 @@ fn profile_running_game_target(subject: SteamId, persona: &model::Persona) -> Op
 }
 
 pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, raw_id: SteamId) -> f32 {
-    let id = if raw_id == 0 { f.app.state.steam_id } else { raw_id };
+    let id = profile_surface_subject(bp, ui, f, Page::Profile(raw_id), raw_id);
     let s = f.s;
     if id == 0 {
-        if back_empty(bp, ui, f, top + 24.0 * s, icons::USER_CIRCLE, t!("Couldn't open this profile"), t!("This page needs a connection to Steam.")) {
+        if back_empty(bp, ui, f, top + 24.0 * s, icons::USER_CIRCLE, t!("Couldn't open this profile"), profile_unavailable_reason(&f.app.state)) {
             bp.back(f.now);
         }
         return 360.0 * s;
@@ -2263,7 +2369,7 @@ fn profile_comments(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, left: f32, 
 // ============================================================================
 
 pub(super) fn games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, raw_id: SteamId) -> f32 {
-    let id = if raw_id == 0 { f.app.state.steam_id } else { raw_id };
+    let id = profile_surface_subject(bp, ui, f, Page::ProfileGames(raw_id), raw_id);
     let s = f.s;
     let steam_skin = is_steam_skin(ui.ctx());
     let skin_t = steam_skin.then(|| super::steam_skin_modals::steam_surface_theme(&f.t));
@@ -2272,7 +2378,7 @@ pub(super) fn games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
     let mut y = top + 24.0 * s;
 
     if id == 0 {
-        if back_empty(bp, ui, f, y, icons::USER_CIRCLE, t!("Couldn't open this profile"), t!("This page needs a connection to Steam.")) {
+        if back_empty(bp, ui, f, y, icons::USER_CIRCLE, t!("Couldn't open this profile"), profile_unavailable_reason(&f.app.state)) {
             bp.back(f.now);
         }
         return y - top + 340.0 * s;
@@ -2411,7 +2517,7 @@ pub(super) fn games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
 // ============================================================================
 
 pub(super) fn badges_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, raw_id: SteamId) -> f32 {
-    let id = if raw_id == 0 { f.app.state.steam_id } else { raw_id };
+    let id = profile_surface_subject(bp, ui, f, Page::ProfileBadges(raw_id), raw_id);
     let s = f.s;
     let steam_skin = is_steam_skin(ui.ctx());
     let skin_t = steam_skin.then(|| super::steam_skin_modals::steam_surface_theme(&f.t));
@@ -2420,7 +2526,7 @@ pub(super) fn badges_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     let mut y = top + 24.0 * s;
 
     if id == 0 {
-        if back_empty(bp, ui, f, y, icons::USER_CIRCLE, t!("Couldn't open this profile"), t!("This page needs a connection to Steam.")) {
+        if back_empty(bp, ui, f, y, icons::USER_CIRCLE, t!("Couldn't open this profile"), profile_unavailable_reason(&f.app.state)) {
             bp.back(f.now);
         }
         return y - top + 340.0 * s;
@@ -2548,7 +2654,7 @@ pub(super) fn badges_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
 // ============================================================================
 
 pub(super) fn cards_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, raw_id: SteamId, app: AppId, foil: bool) -> f32 {
-    let id = if raw_id == 0 { f.app.state.steam_id } else { raw_id };
+    let id = profile_surface_subject(bp, ui, f, Page::ProfileCards(raw_id, app, foil), raw_id);
     let key = (id, app, foil);
     let scope = (!f.app.demo).then(|| CardReadScope::current(&f.app.state, key)).flatten();
     bp.profile.card_reads.bind(scope.map(CardReadScope::binding));
@@ -2561,7 +2667,9 @@ pub(super) fn cards_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
 
     if id == 0 || app == 0 {
         heading(ui, f, &mut y, t!("Card collection"));
-        if back_empty(bp, ui, f, y, icons::USER_CIRCLE, t!("Couldn't open this profile"), t!("This page needs a connection to Steam.")) {
+        let reason = if id == 0 { profile_unavailable_reason(&f.app.state) }
+            else { t!("This page needs a connection to Steam.") };
+        if back_empty(bp, ui, f, y, icons::USER_CIRCLE, t!("Couldn't open this profile"), reason) {
             bp.back(f.now);
         }
         return y - top + 340.0 * s;
@@ -2860,7 +2968,7 @@ fn first_profile_review_row(owner: SteamId, page: u32, reviews: &model::UserRevi
 }
 
 pub(super) fn reviews_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, raw_id: SteamId) -> f32 {
-    let id = if raw_id == 0 { f.app.state.steam_id } else { raw_id };
+    let id = profile_surface_subject(bp, ui, f, Page::ProfileReviews(raw_id), raw_id);
     let s = f.s;
     let steam_skin = is_steam_skin(ui.ctx());
     let skin_t = steam_skin.then(|| super::steam_skin_modals::steam_surface_theme(&f.t));
@@ -2870,7 +2978,7 @@ pub(super) fn reviews_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
     let mut y = top + 24.0 * s;
 
     if id == 0 {
-        if back_empty(bp, ui, f, y, icons::USER_CIRCLE, t!("Couldn't open this profile"), t!("This page needs a connection to Steam.")) {
+        if back_empty(bp, ui, f, y, icons::USER_CIRCLE, t!("Couldn't open this profile"), profile_unavailable_reason(&f.app.state)) {
             bp.back(f.now);
         }
         return y - top + 340.0 * s;
@@ -3019,7 +3127,7 @@ pub(super) fn reviews_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
 // ============================================================================
 
 pub(super) fn groups_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, raw_id: SteamId) -> f32 {
-    let id = if raw_id == 0 { f.app.state.steam_id } else { raw_id };
+    let id = profile_surface_subject(bp, ui, f, Page::ProfileGroups(raw_id), raw_id);
     let s = f.s;
     let steam_skin = is_steam_skin(ui.ctx());
     let skin_t = steam_skin.then(|| super::steam_skin_modals::steam_surface_theme(&f.t));
@@ -3028,7 +3136,7 @@ pub(super) fn groups_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     let mut y = top + 24.0 * s;
 
     if id == 0 {
-        if back_empty(bp, ui, f, y, icons::USER_CIRCLE, t!("Couldn't open this profile"), t!("This page needs a connection to Steam.")) {
+        if back_empty(bp, ui, f, y, icons::USER_CIRCLE, t!("Couldn't open this profile"), profile_unavailable_reason(&f.app.state)) {
             bp.back(f.now);
         }
         return y - top + 340.0 * s;
@@ -3124,9 +3232,9 @@ pub(super) fn groups_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
 
 pub(super) fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     let s = f.s;
-    let me = f.app.state.steam_id;
+    let me = profile_surface_subject(bp, ui, f, Page::ProfileEdit, 0);
     if me == 0 {
-        if back_empty(bp, ui, f, f.view.top() + 24.0 * s, icons::USER_CIRCLE, t!("Couldn't open this profile"), t!("This page needs a connection to Steam.")) {
+        if back_empty(bp, ui, f, f.view.top() + 24.0 * s, icons::USER_CIRCLE, t!("Couldn't open this profile"), profile_unavailable_reason(&f.app.state)) {
             bp.back(f.now);
         }
         return f.view.height();
@@ -3138,7 +3246,7 @@ pub(super) fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 
         f.app.client.send(Command::LoadProfileEdit { language: lang() });
     }
     if bp.profile.edit.draft.is_none() && !bp.profile.edit.reloading {
-        if let Some(Ok(e)) = &f.app.state.profile_edit {
+        if let Some(Ok(e)) = bp.profile.edit.cached(&f.app.state) {
             refresh_draft(&mut bp.profile.edit.base, &mut bp.profile.edit.draft, e);
         }
     }
@@ -3322,7 +3430,7 @@ pub(super) fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 
     let body_top = body_view.top() - bp.profile.edit.body_scroll.pos;
     let mut y = body_top + 6.0 * s;
 
-    if let (None, Some(Err(e))) = (&bp.profile.edit.draft, &f.app.state.profile_edit) {
+    if let (None, Some(Err(e))) = (&bp.profile.edit.draft, bp.profile.edit.cached(&f.app.state)) {
         let pt = skin_t.as_ref().unwrap_or(&f.t);
         paint::line(body_ui.painter(), pos2(body_left, y), Align2::LEFT_TOP, t!("Couldn't load your profile settings"), w::font_bold(24.0 * s), pt.text, body_w);
         y += 38.0 * s;
@@ -4376,6 +4484,114 @@ fn paint_profile_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_profile_visit_retires_identity_art_and_actions_across_account_switch() {
+        let mut state = client::State::default();
+        state.apply(&Event::LoggedIn { steam_id: 10, account: "fixture-one".into() });
+        state.apply(&Event::Link(client::Link::Online));
+        let long_name = "Synthetic long profile name ".repeat(14);
+        for (id, name, avatar) in [(20, long_name.as_str(), "old-avatar"), (30, "Current friend", "new-avatar")] {
+            state.apply(&Event::Personas(vec![model::Persona {
+                steam_id: id,
+                name: name.into(),
+                avatar_hash: Some(avatar.into()),
+                state: model::PersonaState::Online,
+                game_app_id: Some(17),
+                ..Default::default()
+            }]));
+            state.apply(&Event::Profile(model::ProfileInfo {
+                steam_id: id,
+                animated_avatar: Some(format!("fixture://{avatar}")),
+                ..Default::default()
+            }));
+        }
+        let mut profile = ProfileState::default();
+        let (old, retired) = profile.bind_visit(1, profile_viewer(&state), 20, true);
+        assert!(!retired);
+        assert_eq!(profile_display_name(&state, old), long_name.trim());
+        assert_eq!(profile_persona(&state, old).avatar_hash.as_deref(), Some("old-avatar"));
+        assert_eq!(state.profiles.get(&old).and_then(|p| p.animated_avatar.as_deref()), Some("fixture://old-avatar"));
+        let old_action = profile_running_game_target(old, &profile_persona(&state, old)).unwrap();
+
+        let (current, retired) = profile.bind_visit(2, profile_viewer(&state), 30, true);
+        assert!(!retired, "a fresh navigation must keep its own opener/input");
+        assert_eq!(profile_display_name(&state, current), "Current friend");
+        assert_eq!(profile_persona(&state, current).avatar_hash.as_deref(), Some("new-avatar"));
+        assert_ne!(profile_running_game_target(current, &profile_persona(&state, current)).unwrap().1, old_action.1);
+
+        state.apply(&Event::Connecting);
+        assert_eq!(state.steam_id, 10, "the connecting snapshot still has the old ID");
+        assert_eq!(profile.bind_visit(2, profile_viewer(&state), 30, false), (0, false));
+        assert_eq!(profile.bind_visit(2, profile_viewer(&state), 30, true), (0, true));
+        state.apply(&Event::LoggedIn { steam_id: 40, account: "fixture-two".into() });
+        assert_eq!(profile.bind_visit(2, profile_viewer(&state), 30, true), (0, false));
+        assert_eq!(profile.bind_visit(3, profile_viewer(&state), 0, true), (40, false));
+        assert_ne!(profile_display_name(&state, 40), long_name);
+        assert!(profile_persona(&state, 40).avatar_hash.is_none());
+        assert!(profile_running_game_target(40, &profile_persona(&state, 40)).is_none());
+    }
+
+    #[test]
+    fn w52_profile_editor_and_comment_drafts_require_current_account_data() {
+        let mut profile = ProfileState::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut actions = Vec::new();
+        let old = ProfileEdit { persona_name: "Private synthetic old draft".into(), ..Default::default() };
+        let mut cached = client::State::default();
+        cached.profile_edit = Some(Ok(old.clone()));
+        profile.edit.draft = Some(old.clone());
+        profile.edit.base = Some(old.clone());
+        profile.edit.asked = true;
+        profile.edit.active_field = Some(EditField::PersonaName);
+        profile.bind_comment_scope(10, 30);
+        profile.comment_open = true;
+        profile.comment_draft = "Synthetic old comment".into();
+        profile.comment_start.insert(30, 20);
+        profile.games_search = "synthetic search".into();
+        profile.games_search_open = true;
+        profile.review_page = 4;
+        assert!(profile.edit.cached(&cached).is_some());
+
+        // A direct login replacement need not be preceded by LoggedOut.
+        profile.on_event(&Event::LoggedIn { steam_id: 40, account: "fixture-two".into() }, &client, 40, &mut actions);
+        assert!(profile.edit.draft.is_none() && profile.edit.base.is_none() && profile.edit.active_field.is_none());
+        assert!(profile.edit.cached(&cached).is_none());
+        assert!(profile.comment_draft.is_empty() && !profile.comment_open && profile.comment_start.is_empty());
+        assert!(profile.games_search.is_empty() && !profile.games_search_open);
+        assert_eq!(profile.review_page, 1);
+        profile.on_event(&Event::ProfileEdit(Ok(old)), &client, 40, &mut actions);
+        profile.on_event(&Event::ProfileSaved { what: ProfileSave::Privacy, result: Err("synthetic late result".into()) }, &client, 40, &mut actions);
+        assert!(profile.edit.draft.is_none() && !profile.edit.reloading && rx.try_recv().is_err());
+
+        profile.edit.asked = true;
+        profile.on_event(&Event::ProfileEdit(Ok(ProfileEdit {
+            persona_name: "Current fixture".into(), ..Default::default()
+        })), &client, 40, &mut actions);
+        assert_eq!(profile.edit.draft.as_ref().map(|d| d.persona_name.as_str()), Some("Current fixture"));
+        assert!(!profile.edit.awaiting_current_read);
+    }
+
+    #[test]
+    fn w52_profile_backdrop_uses_the_current_authenticated_viewer() {
+        let mut bp = BigPicture::default();
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 10, account: "fixture-one".into() });
+        bp.open(Page::ProfileGames(30), 1.0);
+        assert_eq!(bp.profile_backdrop_subject(&state), Some(30));
+        bp.profile.bind_visit(bp.page_focus_epoch, 10, 30, true);
+        state.apply(&client::Event::Connecting);
+        assert_eq!(state.steam_id, 10);
+        assert_eq!(bp.profile_backdrop_subject(&state), None);
+        state.apply(&client::Event::LoggedIn { steam_id: 40, account: "fixture-two".into() });
+        assert_eq!(bp.profile_backdrop_subject(&state), None);
+        bp.open(Page::Profile(0), 2.0);
+        assert_eq!(bp.profile_backdrop_subject(&state), Some(40));
+        bp.back(3.0);
+        bp.back(4.0);
+        assert_eq!(bp.profile_backdrop_subject(&state), None);
+    }
 
     #[test]
     fn w52_profile_hero_keeps_long_name_and_level_in_their_lanes() {

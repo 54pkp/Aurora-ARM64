@@ -19265,8 +19265,17 @@ fn steam_downloads(
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let online = f.app.state.online();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let hist = native_current.and_then(|job| with_downloads(f.app, f.actions, |dl, cx|
+        let mut hist = native_current.and_then(|job| with_downloads(f.app, f.actions, |dl, cx|
             dl.native_throughput(cx.state, job)).flatten()).unwrap_or_default();
+        // Keep admitted byte counters/phase even if the worker just resumed
+        // or there is no exact fresh rate pair. The stale raw projected disk
+        // speed must not claim active disk work or animate the bar.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let current_metrics = native_current.map(|job| {
+            let (sample, drawn) = download_queue::qualify_top_rates(job.metrics, hist.rates);
+            hist.rates = drawn;
+            sample
+        });
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let hist = crate::builtin::downloads::NativeThroughputView {
             rates: Some(bp_download_totals(std::slice::from_ref(d), online)),
@@ -19303,10 +19312,22 @@ fn steam_downloads(
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let activity = None;
         let waiting_or_offline = re5_download_wait_status(activity).is_some();
-        let (net_bar, disk_bar, fallback_status) = re5_download_observed_bars(d, activity);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let bars_status = current_metrics.and_then(|sample| project_native_transfer(id, sample))
+            .unwrap_or_else(|| {
+                let mut status = (*d).clone();
+                status.speed = 0;
+                status.disk_speed = 0;
+                status
+            });
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let bar_source = &bars_status;
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let bar_source = d;
+        let (net_bar, disk_bar, fallback_status) = re5_download_observed_bars(bar_source, activity);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let eta = net.filter(|&rate| rate > 0)
-            .and_then(|_| native_current.and_then(|job| job.metrics.eta_seconds))
+            .and_then(|_| current_metrics.and_then(|sample| sample.eta_seconds))
             .map(|seconds| seconds.saturating_add(59)/60);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let eta = net.and_then(|rate| download_minutes_left(d, rate));
@@ -19396,7 +19417,8 @@ fn steam_downloads(
         }
         if let Some(bar) = &mut data.disk_bar && !bar.indeterminate {
             bar.fraction = re5_shown_width(ui.ctx(), hero_key.with(("disk-fill", d.disk_total)),
-                bar.fraction, f.now, frame, motion && (!waiting_or_offline || d.disk_speed > 0));
+                bar.fraction, f.now, frame, motion && disk.is_some()
+                    && (!waiting_or_offline || disk.is_some_and(|rate| rate > 0)));
         }
         ssv::paint_downloads_top_progress(&p, &layout, &data, hero_focused, s, preparing_motion, re5_paused_head_percent(d));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -20394,6 +20416,67 @@ mod re5_download_tests {
             let (_, real_prepare, _) = re5_download_observed_bars(&d, Some(TransferActivity::Preparing));
             assert!(real_prepare.unwrap().indeterminate);
         }
+    }
+
+    #[test]
+    fn w52_top_resume_freshness_keeps_measured_bars_without_stale_writing_or_eta() {
+        use client::download::{TransferActivity, TransferAmount, TransferPause, TransferReadback};
+        let offline = TransferReadback {
+            phase: TransferActivity::Offline,
+            network: TransferAmount { done: 20, total: Some(100) },
+            disk: TransferAmount { done: 9, total: Some(30) },
+            network_bps: 0, disk_bps: 5, reused_bytes: 0, eta_seconds: None,
+        };
+        let render = |sample, rates| {
+            let (qualified, drawn) = download_queue::qualify_top_rates(sample, rates);
+            let d = project_native_transfer(31, qualified).expect("same admitted worker");
+            let bars = re5_download_observed_bars(&d, Some(qualified.phase));
+            (qualified, drawn, bars)
+        };
+        let (held, drawn, (net, disk, _)) = render(offline, None);
+        assert_eq!(drawn, None);
+        assert_eq!(held.eta_seconds, None);
+        assert_eq!(net.unwrap().label, t!("Offline"));
+        let held_disk = disk.unwrap();
+        assert_eq!(held_disk.label, t!("Offline"));
+        assert_eq!(held_disk.percent, 30);
+        assert!(!held_disk.indeterminate);
+        let (_, drawn, (_, disk, _)) = render(offline, Some((0, 5)));
+        assert_eq!(drawn, Some((0, 5)));
+        let writing = disk.unwrap();
+        assert_eq!(writing.label, t!("Writing to disk"));
+        assert_eq!(writing.percent, held_disk.percent);
+
+        let paused = TransferReadback { phase: TransferActivity::Paused(TransferPause::Storage),
+            network_bps: 0, disk_bps: 0, ..offline };
+        let (held, drawn, (net, disk, label)) = render(paused, Some((0, 0)));
+        assert_eq!((held.network.done, held.disk.done), (20, 9));
+        assert_eq!(drawn, Some((0, 0))); // actual pause policy, not measured I/O
+        assert!(net.is_none() && disk.is_none());
+        assert_eq!(label.as_deref(), Some(i18n::steam_loc_or("#Downloads_State_Paused", "Paused").as_ref()));
+        let resumed = TransferReadback { phase: TransferActivity::Downloading,
+            network_bps: 12, disk_bps: 5, eta_seconds: Some(7), ..offline };
+        let (stale, drawn, (net, disk, _)) = render(resumed, Some((0, 0)));
+        assert_eq!(drawn, None);
+        assert_eq!((stale.network_bps, stale.disk_bps, stale.eta_seconds), (0, 0, None));
+        assert!((net.unwrap().fraction - 0.2).abs() < 0.0001);
+        assert_eq!(disk.unwrap().percent, 30);
+        let (fresh, drawn, (_, disk, _)) = render(resumed, Some((12, 5)));
+        assert_eq!(drawn, Some((12, 5)));
+        assert_eq!(fresh.eta_seconds, Some(7));
+        assert_eq!(disk.unwrap().percent, 30);
+        // A new worker's separate counters and rate receipt cannot inherit the
+        // preceding worker's disk-progress/ETA or paused zeros.
+        let replacement = TransferReadback {
+            network: TransferAmount { done: 1, total: Some(10) },
+            disk: TransferAmount { done: 2, total: Some(100) },
+            network_bps: 2, disk_bps: 1, eta_seconds: Some(5), ..resumed
+        };
+        let (new, drawn, (net, disk, _)) = render(replacement, Some((12, 5)));
+        assert_eq!(drawn, None);
+        assert_eq!(new.eta_seconds, None);
+        assert!((net.unwrap().fraction - 0.1).abs() < 0.0001);
+        assert_eq!(disk.unwrap().percent, 2);
     }
 
     #[test]

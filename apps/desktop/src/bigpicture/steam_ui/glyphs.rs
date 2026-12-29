@@ -123,6 +123,12 @@ mod tests {
 
     fn run_shapes(screen: Rect, mut draw: impl FnMut(&Painter)) -> Vec<Shape> {
         let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        for family in [w::font_bold(12.0).family, egui::FontFamily::Name("bold".into())] {
+            fonts.families.entry(family).or_insert_with(|| fallback.clone());
+        }
+        ctx.set_fonts(fonts);
         let mut out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -217,6 +223,59 @@ mod tests {
             for style in [GlyphStyle::FooterLight, GlyphStyle::OdinFooterLight, GlyphStyle::PressedFlash, GlyphStyle::TabFlank] {
                 let (fill, ink) = badge_colors(SteamGlyph::FaceConfirm, family, style, true);
                 assert!(crate::bigpicture::steam_skin::wcag_contrast_ratio(fill, ink) >= 7.0);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_tc_pin_footer_keeps_options_semantics_and_compact_ink() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 160.0));
+        let badges = [
+            (GlyphFamily::SteamDeck, SteamGlyph::Menu, None),
+            (GlyphFamily::Xbox, SteamGlyph::XboxStart, None),
+            (GlyphFamily::Xbox, SteamGlyph::View, None),
+            (GlyphFamily::SteamDeck, SteamGlyph::QuickAccess, None),
+            (GlyphFamily::SteamDeck, SteamGlyph::Steam, Some("STEAM")),
+            (GlyphFamily::SteamDeck, SteamGlyph::FaceConfirm, Some("A")),
+            (GlyphFamily::SteamDeck, SteamGlyph::FaceBack, Some("B")),
+            (GlyphFamily::Xbox, SteamGlyph::FaceX, Some("X")),
+            (GlyphFamily::Xbox, SteamGlyph::FaceY, Some("Y")),
+        ];
+        for s in [1.0, 1.25, 1.5] {
+            for fit in [1.0, 0.39] {
+                for style in [GlyphStyle::OdinHomeDeckLight, GlyphStyle::PressedFlash] {
+                    for (family, glyph, expected) in badges {
+                        let mut cell = Rect::NOTHING;
+                        let shapes = run_shapes(screen, |p| {
+                            let height = SpMetrics::FOOTER_GLYPH_HEIGHT * s;
+                            let width = measure_glyph(p, glyph, family, height, s);
+                            cell = Rect::from_min_size(pos2(20.0, 40.0), vec2(width, height) * fit);
+                            paint_glyph(p, cell, glyph, family, style, s);
+                        });
+                        assert!(!shapes.is_empty(), "{family:?} {glyph:?} {fit} {style:?}");
+                        let clip = cell.expand(0.05);
+                        assert!(
+                            shapes.iter().all(|shape| clip.contains_rect(shape.visual_bounding_rect())),
+                            "{family:?} {glyph:?} escaped {cell:?} at {fit} {style:?}"
+                        );
+                        assert_eq!(
+                            emitted_texts(&shapes),
+                            expected.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+                        );
+                        if matches!(glyph, SteamGlyph::Menu | SteamGlyph::XboxStart) {
+                            let (_, ink) = badge_colors(glyph, family, style, false);
+                            let bars: Vec<_> = shapes.iter().filter_map(|shape| match shape {
+                                Shape::Rect(bar) if bar.fill == ink => Some(bar.rect),
+                                _ => None,
+                            }).collect();
+                            assert_eq!(bars.len(), 3, "{family:?} must show Options, never Play");
+                            assert!(bars.windows(2).all(|pair| pair[0].bottom() < pair[1].top()));
+                            assert!(shapes.iter().any(|shape| matches!(shape, Shape::Rect(badge)
+                                if badge.fill != ink && badge.rect.height() < cell.height()
+                                && bars.iter().all(|bar| badge.rect.contains_rect(*bar)))));
+                        }
+                    }
+                }
             }
         }
     }

@@ -809,6 +809,12 @@ fn draw(
     ui: &mut Ui, t: &Theme, user_scale: f32, pad: &Device, view: &View, c: PadCalibration,
     leaving: bool, swap: bool, controls: Option<TestControls>, detail: Option<(Section, Option<Sample>, bool, bool)>,
 ) -> ((bool, bool, bool), Option<Section>) {
+    let wizard_observation = view.host == Some(super::TestOrigin::WizardObserve);
+    let lost_wizard = view.disconnected && view.host.is_some_and(super::TestOrigin::pins_instance);
+    // The wizard's stick test uses this same renderer, but its selected reader
+    // can only observe. An old write/probe receipt does not belong to this visit.
+    let show_test_actions = detail.is_none() && !wizard_observation && !lost_wizard;
+    let controls = controls.filter(|_| show_test_actions);
     let gyro = controls.and_then(|actions| actions.gyro);
     let c = c.clamped();
     let steam_skin = crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ui.ctx());
@@ -847,7 +853,7 @@ fn draw(
     if let Some((section, sample, capable, _)) = detail.filter(|(section, _, _, _)| *section != Section::General) {
         d.read_only_detail(section, sample, capable, view, c);
     } else if let Some(live) = view.live.as_ref()
-        .filter(|_| detail.is_none_or(|(_, sample, _, _)| sample.is_some())) {
+        .filter(|_| !view.disconnected && detail.is_none_or(|(_, sample, _, _)| sample.is_some())) {
         d.p.circle_stroke(d.point(951., 47.), 7. * s, Stroke::new(2. * s, text_col));
         d.label_box(d.box_at(1019.0, 47.0, 102.0, 52.0), Align2::LEFT_CENTER, t!("Raw"), dim_col, 18.0);
         d.p.circle_filled(d.point(1081., 47.), 7. * s, accent_col);
@@ -926,7 +932,9 @@ fn draw(
             kind!=0 && cal_ui.can_calibrate && !leaving && view.live.is_some());
     }
     let gyro_notice=gyro.and_then(gyro_status_notice);
-    let notice = if leaving {
+    let notice = if lost_wizard {
+        "" // The body already instructs the user to reselect; there is no selected input to release.
+    } else if leaving {
         t!("Release the controls and center the sticks to return.")
     } else if detail.is_some() {
         t!("Read-only")
@@ -952,14 +960,18 @@ fn draw(
     let (receipt, can_probe) = controls.map(|a| (a.receipt, a.can_probe))
         .unwrap_or((super::ProbeReceipt::NoEndpoint, false));
     let probe_label = format!("Y · {}", t!("Test vibration"));
-    let rumble_clicked = detail.is_none()
+    let rumble_clicked = show_test_actions
         && d.action(ui, "pad-test-vibration", 1, &probe_label, can_probe && !leaving);
-    if detail.is_some() { d.center(640.0, FOOTER_Y, 369.0, "LB / RB", dim_col, 20.0); }
+    if detail.is_some() {
+        d.center(640.0, FOOTER_Y, 369.0, "LB / RB", dim_col, 20.0);
+    } else if wizard_observation && !lost_wizard {
+        d.center(640.0, FOOTER_Y, 369.0, t!("Read-only"), dim_col, 20.0);
+    }
     // Keep the receipt's subject clear even for short localized values like "Off".
     let (count, interval) = controls.map(|c| (c.probe_count, c.probe_interval_ms)).unwrap_or_default();
     // Keep the sequence before the potentially lengthy driver receipt so it survives clipping.
     let sequence = super::probe_label(t!("Vibration test").to_owned(), count, interval);
-    if detail.is_none() {
+    if show_test_actions {
         d.center(640., 703., 1180., &format!("{sequence}: {}", receipt.label()), dim_col, 17.);
     }
     let button = if swap { "A" } else { "B" };
@@ -1355,6 +1367,121 @@ mod tests {
                 egui::Shape::Text(t) if t.galley.job.text == "SDL3  ·  0001:0002")));
             assert!(!lost.shapes.iter().any(|shape| matches!(&shape.shape,
                 egui::Shape::Rect(r) if r.rect == caps.0 && r.fill == steam_skin_settings::COLOR_ACCENT)));
+        }
+    }
+
+    #[test]
+    fn w52_right_stick_wizard_observes_paddle_without_actions_or_cross_connection_credit() {
+        use client::{ConnectionKind, ControllerFamily, DetectedController};
+        use super::super::{HOLD, ProbeReceipt, TestOrigin, wizard_disconnect_exit};
+        use std::time::{Duration, Instant};
+
+        let mut pad = DetectedController {
+            id: "fixture-right-stick-first".into(),
+            name: "Synthetic controller".into(),
+            backend: "SDL3",
+            family: ControllerFamily::Xbox,
+            vendor_id: 0x045e,
+            product_id: 0x02ea,
+            connection: ConnectionKind::Wired,
+            slot: None,
+            battery_percent: None,
+            has_rumble: true,
+            has_gyro: false,
+            live: LiveInput::default(),
+        };
+        let selected = Device::from(&pad);
+        let observer = || View {
+            host: Some(TestOrigin::WizardObserve),
+            selected_back_only: true,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let mut view = observer();
+        view.ingest_pads(&selected, std::slice::from_ref(&pad), false, now);
+        pad.live.raw_rx = 0.81;
+        pad.live.raw_ry = -0.42;
+        pad.live.rx = 0.64;
+        pad.live.ry = -0.28;
+        pad.live.paddles[0] = true;
+        let observed_at = now + Duration::from_millis(16);
+        view.ingest_pads(&selected, std::slice::from_ref(&pad), false, observed_at);
+        assert_eq!(view.seen.0 & (1 << 18), 1 << 18);
+        let active = view.clone();
+
+        pad.live.paddles[0] = false;
+        pad.live.raw_buttons = 0x2000; // existing selected-controller B hold
+        let back_at = observed_at + Duration::from_millis(16);
+        view.ingest_pads(&selected, std::slice::from_ref(&pad), false, back_at);
+        assert!(!view.exit);
+        view.ingest_pads(&selected, std::slice::from_ref(&pad), false, back_at + HOLD);
+        assert!(view.exit);
+        pad.live = LiveInput::default();
+        let release_at = back_at + HOLD + Duration::from_millis(16);
+        view.ingest_pads(&selected, std::slice::from_ref(&pad), false, release_at);
+        assert!(view.held.is_none());
+
+        // Loss while still observing is independent of the B return above.
+        view = active.clone();
+        view.ingest_pads(&selected, &[], false, release_at + Duration::from_millis(16));
+        assert!(view.disconnected && view.live.is_none() && view.seen.0 == 0 && !view.exit);
+        assert!(wizard_disconnect_exit(true, view.host, view.disconnected));
+        pad.id = "fixture-right-stick-reconnected".into(); // same name and model, new instance
+        view.ingest_pads(&selected, std::slice::from_ref(&pad), false, release_at + Duration::from_millis(32));
+        assert!(view.disconnected && view.bound.is_none());
+        let reselected = Device::from(&pad);
+        let mut fresh = observer();
+        fresh.ingest_pads(&reselected, std::slice::from_ref(&pad), false, release_at + Duration::from_millis(32));
+        assert!(fresh.live.is_some() && !fresh.disconnected && !fresh.exit && fresh.seen.0 == 0);
+
+        // A prior tester may have observed a pulse. A read-only visit must
+        // not present that receipt or register its disabled-looking action.
+        let controls = TestControls {
+            gyro: None,
+            can_probe: false,
+            probe_count: 2,
+            probe_interval_ms: Some(600),
+            receipt: ProbeReceipt::Unverified,
+        };
+        let active_axes = format_stick_axes([0.81, -0.42]);
+        let active_calibrated = format_stick_axes([0.64, -0.28]);
+        let back = t!("Hold {button} to return", button = "B");
+        let lost = t!("Controller disconnected. Return to settings and select it again.");
+        for zoom in [1.0_f32, 1.42, 1.5] {
+            let ctx = test_context(); // no skin override: default SteamGameMode
+            assert!(crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(&ctx));
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0 / zoom, 1080.0 / zoom));
+            for (device, observed, leaving, has_paddle, expected_status) in [
+                (&selected, &active, false, true, t!("Read-only")),
+                (&selected, &view, true, false, lost),
+                (&reselected, &fresh, false, false, t!("Read-only")),
+            ] {
+                let mut paddle_rect = Rect::NOTHING;
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let (_, at, s) = visual_canvas(ui.max_rect(), ui.clip_rect()).unwrap();
+                    paddle_rect = Rect::from_center_size(at + vec2(487., 454.) * s, vec2(53., 44.) * s);
+                    assert_eq!(
+                        draw_with_gyro(ui, &Theme::default(), zoom, device, observed,
+                            PadCalibration::default(), leaving, false, Some(controls)),
+                        (false, false, false)
+                    );
+                });
+                out.textures_delta.clear();
+                assert!(ctx.read_response(Id::unique("close-controller-test")).is_some());
+                assert!(ctx.read_response(Id::unique("pad-test-vibration")).is_none());
+                let text = |expected: &str| out.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(t) if t.galley.job.text == expected));
+                assert!(text(expected_status));
+                assert!(text(if leaving { t!("Returning…") } else { &back }));
+                assert_eq!(text(&active_axes), has_paddle);
+                assert_eq!(text(&active_calibrated), has_paddle);
+                assert_eq!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Rect(r) if r.rect == paddle_rect
+                        && r.fill == steam_skin_settings::COLOR_ACCENT)), has_paddle);
+                assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(t) if t.galley.job.text.contains(t!("Vibration test"))
+                        || t.galley.job.text.contains(t!("Test vibration")))));
+            }
         }
     }
 

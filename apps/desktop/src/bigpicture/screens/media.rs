@@ -2782,6 +2782,16 @@ impl TrimGesture {
     }
 }
 
+/// An explicit motion preview may wait for the cancelled endpoint decoder to
+/// relinquish its worker lease. It must never retarget a later draft or visit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrimMotionRequest {
+    key: TrimReviewKey,
+    visit: (u64, u64, u64),
+    draft_instance: u64,
+    input_instance: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TrimModalState {
     source_path: PathBuf,
@@ -2794,6 +2804,7 @@ struct TrimModalState {
     reviewed: bool,
     cursor_ms: u64,
     selected_recheck: Option<u64>,
+    motion_request: Option<TrimMotionRequest>,
     rail_pointer: TimelinePointer<TrimRailView>,
     review_frame: Option<u64>,
     draft_instance: u64,
@@ -2825,6 +2836,7 @@ impl TrimModalState {
             reviewed: false,
             cursor_ms: 0,
             selected_recheck: None,
+            motion_request: None,
             rail_pointer: TimelinePointer::default(),
             review_frame: None,
             draft_instance: next_media_d01_instance(),
@@ -2862,7 +2874,7 @@ impl TrimModalState {
             self.range.start_ms.saturating_add(delta_ms as u64)
         };
         let next=next.min(max_start);
-        if next!=self.range.start_ms {self.range.start_ms=next;self.reviewed=false;}
+        if next!=self.range.start_ms {self.range.start_ms=next;self.reviewed=false;self.motion_request=None;}
     }
 
     fn step_end(&mut self, delta_ms: i64) {
@@ -2875,11 +2887,12 @@ impl TrimModalState {
             self.range.end_ms.saturating_add(delta_ms as u64)
         };
         let next=next.clamp(min_end,max_end);
-        if next!=self.range.end_ms {self.range.end_ms=next;self.reviewed=false;}
+        if next!=self.range.end_ms {self.range.end_ms=next;self.reviewed=false;self.motion_request=None;}
     }
 
     fn place_cursor(&mut self, ms: u64) -> bool {
         if ms > self.total_duration_ms { return false; }
+        if self.cursor_ms != ms { self.motion_request = None; }
         self.cursor_ms=ms;
         true
     }
@@ -2895,6 +2908,7 @@ impl TrimModalState {
         if next == self.range { return false; }
         self.range = next;
         self.reviewed = false;
+        self.motion_request = None;
         true
     }
 
@@ -2922,7 +2936,40 @@ impl TrimModalState {
         self.reset_input();
     }
 
+    fn request_motion_preview(&mut self, key: TrimReviewKey, visit: (u64,u64,u64)) -> bool {
+        if self.motion_request.is_some() || self.review_key().as_ref() != Some(&key) {
+            return false;
+        }
+        self.prepare_motion_preview();
+        self.motion_request = Some(TrimMotionRequest {
+            key, visit, draft_instance: self.draft_instance, input_instance: self.input_instance,
+        });
+        true
+    }
+
+    fn take_motion_preview(&mut self, visit: (u64,u64,u64), visible: bool, endpoint_busy: bool)
+        -> Option<TrimReviewKey>
+    {
+        let pending = self.motion_request.as_ref()?;
+        if !visible || pending.visit != visit || pending.draft_instance != self.draft_instance
+            || pending.input_instance != self.input_instance
+            || self.review_key().as_ref() != Some(&pending.key)
+        {
+            self.motion_request = None;
+            return None;
+        }
+        if endpoint_busy { return None; }
+        self.motion_request.take().map(|request| request.key)
+    }
+
+    fn cancel_motion_preview(&mut self) -> bool {
+        if self.motion_request.take().is_none() { return false; }
+        self.prepare_motion_preview();
+        true
+    }
+
     fn reset_input(&mut self) {
+        self.motion_request = None;
         self.input_instance = next_media_d01_instance();
         self.rail_pointer = TimelinePointer::default();
         self.control_gestures.clear();
@@ -4964,6 +5011,12 @@ impl Gallery {
             self.pending_focus = Some(control_id(0));
             return true;
         }
+        if self.trim.as_mut().is_some_and(TrimModalState::cancel_motion_preview) {
+            // B cancels only the queued child, not the retained trim draft.
+            self.trim_child_return_edge = true;
+            self.pending_focus = Some(trim_control_id("preview-selection"));
+            return true;
+        }
         if self.trim.as_mut().is_some_and(|trim|trim.rail_pointer.cancel_held()) {
             return true;
         }
@@ -6220,7 +6273,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             if unconfirmed || !source_current {
                 bp.media.trim_review = None;
                 if let Some(t) = bp.media.trim.as_mut() { t.reviewed = false; }
-            } else {
+            } else if !bp.media.trim.as_ref().is_some_and(|t| t.motion_request.is_some()) {
                 bp.media.poll_trim_review(f.app, ui.ctx());
             }
             let frame = ui.ctx().cumulative_frame_nr();
@@ -6548,17 +6601,23 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             }
 
             // Motion playback uses the same immutable key, but never grants
-            // endpoint review or export. Wait for an in-flight endpoint seek
-            // to settle before offering this different, private decoder path.
+            // endpoint review or export. A fresh explicit request can retire
+            // the endpoint seek; it must wait for the actual worker lease to
+            // release, not for the entire (now irrelevant) decode to finish.
             let preview_id = trim_control_id("preview-selection");
             let preview_rect = edge(inner.left(), y, inner.width());
-            let can_preview = source_current && !mutating && !unconfirmed
+            let waiting_preview = bp.media.trim.as_ref().is_some_and(|t|t.motion_request.is_some());
+            let preview_eligible = source_current && !mutating && !unconfirmed
                 && !f.app.recording_trim.is_pending()
-                && !matches!(bp.media.trim_review.as_ref(), Some(TrimReview::Pending(_)))
                 && draft_key.as_ref().is_some_and(|key|
                     player::can_offer_selection(bp.media.album.as_ref(), bp.media.shared, key.range));
-            let preview = button(bp, preview_id, preview_rect, t!("Preview selection (muted)"),
-                can_preview, false, controls_clip);
+            let can_preview = preview_eligible && !waiting_preview;
+            // Keep the waiting row in the same focus graph while rejecting
+            // duplicate activations; a navigation/new edit can retire it.
+            let preview_pressed = button(bp, preview_id, preview_rect,
+                if waiting_preview { t!("Loading…") } else { t!("Preview selection (muted)") },
+                preview_eligible, false, controls_clip);
+            let preview = can_preview && preview_pressed;
             y += stride;
 
             let mut recheck = None;
@@ -6577,16 +6636,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 let right = edge(inner.right() - 44.0, y, 44.0);
                 let middle = Rect::from_min_max(pos2(left.right() + gap, y), pos2(right.left() - gap, y + btn_h));
                 let prev_job = button(bp, trim_control_id("job-prev"), left, "‹",
-                    !mutating && idx > 0, false, controls_clip);
+                    !mutating && !waiting_preview && idx > 0, false, controls_clip);
                 let next_job = button(bp, trim_control_id("job-next"), right, "›",
-                    !mutating && idx + 1 < jobs.len(), false, controls_clip);
+                    !mutating && !waiting_preview && idx + 1 < jobs.len(), false, controls_clip);
                 if prev_job || next_job {
                     let index = if prev_job { idx - 1 } else { idx + 1 };
                     if let Some(trim) = bp.media.trim.as_mut() { trim.selected_recheck = Some(jobs[index].0); }
                     ui.ctx().request_repaint();
                 }
                 if button(bp, trim_control_id("job-check"), middle, t!("Check saved clip"),
-                    !mutating && !prev_job && !next_job && !f.app.recording_trim.is_pending(), false, controls_clip)
+                    !mutating && !waiting_preview && !prev_job && !next_job && !f.app.recording_trim.is_pending(), false, controls_clip)
                 {
                     recheck = Some(job_id);
                 }
@@ -6594,7 +6653,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             }
             if retry {
                 let rect = edge(inner.left(), y, inner.width());
-                if button(bp, trim_retry_id(), rect, t!("Retry"), !mutating && recheck.is_none(), false, controls_clip) {
+                if button(bp, trim_retry_id(), rect, t!("Retry"), !mutating && !waiting_preview && recheck.is_none(), false, controls_clip) {
                     bp.media.trim_review = None;
                     if let Some(t) = bp.media.trim.as_mut() { t.prepare_motion_preview(); }
                     ui.ctx().request_repaint();
@@ -6608,8 +6667,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let review_presented = trim_review_presented(matching,
                 previews_visible && captions_visible && pointer_live && ui.is_enabled() && ui.is_visible(),
                 source_current, mutating);
-            let export_available = review_presented && reviewed && !unconfirmed && !preview && recheck.is_none()
-                && !f.app.recording_trim.is_pending();
+            let export_available = review_presented && reviewed && !unconfirmed && !preview
+                && !waiting_preview && recheck.is_none() && !f.app.recording_trim.is_pending();
             let export = button(bp, trim_export_id(), export_rect, t!("Export trimmed clip"), export_available, true, clip);
             bp.media.trim_body_nav = logical_nav.into_inner();
             // Only a previous complete frame can enable export. Drag/click,
@@ -6617,19 +6676,36 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             if cancel || dismissed {
                 bp.media.cancel_trim(&mut bp.focus);
                 ui.ctx().request_repaint();
-            } else if preview && can_preview && recheck.is_none()
-                && let Some(current) = bp.media.trim.as_ref().and_then(TrimModalState::review_key)
-                && draft_key.as_ref() == Some(&current)
-            {
-                if let Some(session) = player::Session::open_selection(
-                    &bp.media, f.app, ui.ctx(), current, preview_id, bp.page_focus_epoch)
+            } else if (preview && can_preview) || waiting_preview {
+                if preview && can_preview && recheck.is_none()
+                    && let Some(current) = draft_key.clone()
+                    && bp.media.trim.as_mut().is_some_and(|draft|
+                        draft.request_motion_preview(current, visit_identity))
                 {
-                    if let Some(draft) = bp.media.trim.as_mut() { draft.prepare_motion_preview(); }
-                    bp.media.local_player = Some(session);
-                } else {
-                    f.app.toast(f.now, player::disabled_reason(), "");
+                    bp.media.trim_review = None; // retire its receiver and signal worker cancellation
                 }
-                ui.ctx().request_repaint();
+                let visible = preview_eligible && pointer_live && recheck.is_none()
+                    && !bp.focus.moved && media_d01_visible(ui, preview_rect, controls_clip);
+                let endpoint_busy = TRIM_PREVIEW_BUSY.load(Ordering::Acquire);
+                let current = bp.media.trim.as_mut().and_then(|draft|
+                    draft.take_motion_preview(visit_identity, visible, endpoint_busy));
+                if let Some(current) = current {
+                    if let Some(session) = player::Session::open_selection(
+                        &bp.media, f.app, ui.ctx(), current, preview_id, bp.page_focus_epoch)
+                    {
+                        if let Some(draft) = bp.media.trim.as_mut() { draft.prepare_motion_preview(); }
+                        bp.media.local_player = Some(session);
+                    } else {
+                        f.app.toast(f.now, player::disabled_reason(), "");
+                    }
+                    ui.ctx().request_repaint();
+                } else if bp.media.trim.as_ref().is_some_and(|t|t.motion_request.is_some()) {
+                    ui.ctx().request_repaint_after(Duration::from_millis(35));
+                } else {
+                    // A retired request may not spontaneously start when the
+                    // old worker exits. The ordinary endpoint review can restart.
+                    ui.ctx().request_repaint();
+                }
             } else if let Some(job_id) = recheck {
                 if let Some(draft) = bp.media.trim.clone()
                     && let Some(admitted) = recheck_recording_trim(f.app, ui.ctx(), id, bp.page_focus_epoch,
@@ -10326,6 +10402,57 @@ mod tests {
             gallery.cancel_confirm(&mut bp.focus);
             assert!(gallery.confirm.is_none());
         }
+    }
+
+    #[test]
+    fn w52_short_trim_motion_request_waits_for_real_lease_and_b_retires_it() {
+        let root=tempfile::tempdir().unwrap();
+        let source=root.path().join("aurora_clip_42_100.mp4");
+        std::fs::write(&source,synthetic_movie_ms(500)).unwrap();
+        let bytes=std::fs::read(&source).unwrap();
+        let visible=entry_stamp(source.file_name().unwrap(),
+            &std::fs::symlink_metadata(&source).unwrap()).unwrap();
+        let mut trim=TrimModalState::open_bound(source.clone(),"synthetic".into(),
+            bytes.len() as u64,500,clip_trim_action_id(),visible).unwrap();
+        trim.place_cursor(100);
+        assert!(trim.set_cursor_endpoint(true));
+        trim.place_cursor(480);
+        assert!(trim.set_cursor_endpoint(false));
+        let mut gallery=Gallery::default();
+        let mut focus=Default::default();
+        gallery.begin_trim(&mut focus,trim);
+        let visit=(7,2,3);
+        let draft=gallery.trim.as_mut().unwrap();
+        let key=draft.review_key().unwrap();
+        assert_eq!(key.bounds_ms(),(100,480));
+        draft.record_presentation(10,true);
+        assert!(draft.request_motion_preview(key.clone(),visit));
+        assert!(!draft.previously_presented(11));
+        assert!(!draft.request_motion_preview(key.clone(),visit));
+        // The explicit request waits until a cancelled endpoint worker has
+        // truly released, rather than consuming a late endpoint result.
+        assert!(draft.take_motion_preview(visit,true,true).is_none());
+        assert!(draft.motion_request.is_some());
+        assert!(gallery.dismiss_active_dialog_or_fullscreen());
+        let draft=gallery.trim.as_mut().expect("B returns to exact trim draft");
+        assert_eq!(draft.review_key(),Some(key.clone()));
+        assert_eq!(draft.cursor_ms,480);
+        assert!(!draft.previously_presented(12));
+        assert!(draft.take_motion_preview(visit,true,false).is_none());
+        assert!(draft.request_motion_preview(key.clone(),visit));
+        assert!(draft.take_motion_preview((7,3,3),true,false).is_none());
+        assert!(draft.request_motion_preview(key.clone(),visit));
+        assert!(draft.take_motion_preview(visit,false,false).is_none());
+        assert!(draft.request_motion_preview(key.clone(),visit));
+        draft.step_end(-1);
+        assert!(draft.take_motion_preview(visit,true,false).is_none());
+        let current=draft.review_key().unwrap();
+        assert_eq!(current.bounds_ms(),(100,479));
+        assert!(draft.request_motion_preview(current.clone(),visit));
+        assert!(draft.take_motion_preview(visit,true,true).is_none());
+        assert_eq!(draft.take_motion_preview(visit,true,false),Some(current));
+        assert!(draft.take_motion_preview(visit,true,false).is_none());
+        assert_eq!(std::fs::read(source).unwrap(),bytes);
     }
 
     #[test]
