@@ -126,6 +126,15 @@ struct FilterControlPaint {
 }
 
 impl FilterControlPaint {
+    fn leading_rect(rect: Rect, clip: Rect) -> Rect {
+        if rect.height() > clip.height() {
+            let height = clip.height().max(0.0).min(paint::MIN_HIT_TARGET_PX);
+            Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + height))
+        } else {
+            rect
+        }
+    }
+
     fn visible(rect: Rect, clip: Rect) -> Option<Self> {
         if !primitives::rect_is_finite(rect) || !primitives::rect_is_finite(clip)
             || !rect.is_positive() || !clip.is_positive()
@@ -134,11 +143,7 @@ impl FilterControlPaint {
         }
         // A long translated row can be taller than the viewport. Its
         // leading hit band remains usable; a clipped tail alone never is.
-        let leading_bottom = if rect.height() > clip.height() {
-            rect.top() + clip.height().min(paint::MIN_HIT_TARGET_PX)
-        } else { rect.bottom() };
-        let leading = Rect::from_min_max(rect.min, pos2(rect.right(), leading_bottom));
-        clip.contains_rect(leading).then_some(Self { rect, clip })
+        clip.contains_rect(Self::leading_rect(rect, clip)).then_some(Self { rect, clip })
     }
 
     fn matches(self, other: Self) -> bool {
@@ -1137,16 +1142,21 @@ impl SteamosRowColumns {
     fn new(width: f32, scale: f32) -> Self {
         let unit = scale.min(width / 200.0);
         let icons_left = width - (20.0 + 64.0) * unit;
-        Self { unit, text_left: 34.0 * unit, text_right: icons_left - 10.0 * unit, icons_left }
+        // Leave the same radio-to-label gutter on all three compatibility rows.
+        Self { unit, text_left: 48.0 * unit, text_right: icons_left - 10.0 * unit, icons_left }
     }
     fn text_width(self) -> f32 { (self.text_right - self.text_left).max(1.0) }
     fn text_rect(self, r: Rect, top: f32, bottom: f32) -> Rect {
         Rect::from_min_max(pos2(r.left() + self.text_left, top),
             pos2(r.left() + self.text_right, bottom))
     }
-    fn icons(self, r: Rect) -> [Rect; 3] {
+    fn indicator(self, r: Rect, clip: Rect) -> Pos2 {
+        pos2(r.left() + 24.0 * self.unit, FilterControlPaint::leading_rect(r, clip).center().y)
+    }
+    fn icons(self, r: Rect, clip: Rect) -> [Rect; 3] {
+        let y = self.indicator(r, clip).y;
         std::array::from_fn(|i| Rect::from_center_size(
-            pos2(r.left() + self.icons_left + (10.0 + 22.0 * i as f32) * self.unit, r.center().y),
+            pos2(r.left() + self.icons_left + (10.0 + 22.0 * i as f32) * self.unit, y),
             vec2(20.0, 20.0) * self.unit))
     }
 }
@@ -1313,7 +1323,9 @@ fn draw_steamos_filter_row(body: &Ui, p: &Painter, focus: &mut Focus,
     let bg = if focused { Color32::WHITE } else { SpPalette::GREYNEUTRAL_6 };
     p.rect_filled(r, CornerRadius::ZERO, bg);
     let ink = if focused { SpPalette::FOCUS_INK } else { normal };
-    let c = pos2(r.left()+16.0*columns.unit, r.center().y);
+    // A row taller than its viewport is actionable from its leading band.
+    // Keep its radio and paint-only status marks visible with that band.
+    let c = columns.indicator(r, clip);
     p.circle_filled(c, 8.0*columns.unit, if chosen { CHECK } else { SpPalette::GREYNEUTRAL_2 });
     if chosen { p.circle_filled(c, 4.0*columns.unit, bg); }
     let label_rect = columns.text_rect(r, r.top(), r.top()+label_h);
@@ -1323,7 +1335,7 @@ fn draw_steamos_filter_row(body: &Ui, p: &Painter, focus: &mut Focus,
         wrapped_row_text(&p.with_clip_rect(desc_rect), desc_rect, desc, 13.0*s,
             if focused { FOCUS } else { MUTED });
     }
-    paint_steamos_statuses(p, columns.icons(r), mode, focused, normal);
+    paint_steamos_statuses(p, columns.icons(r, clip), mode, focused, normal);
     (r, activated && !chosen)
 }
 
@@ -1334,8 +1346,27 @@ fn actionable(rect: Rect, clip: Rect) -> bool {
     visible.is_positive() && visible.height() + 0.01 >= rect.height().min(clip.height()).min(paint::MIN_HIT_TARGET_PX)
 }
 
+struct FacetCheckboxLayout {
+    row: Rect,
+    label: Rect,
+    unit: f32,
+}
+
+impl FacetCheckboxLayout {
+    fn new(viewport: Rect, y: f32, h: f32, scale: f32) -> Self {
+        let inset = (16.0 * scale).min(viewport.width() * 0.12);
+        let row = Rect::from_min_size(pos2(viewport.left() + inset, y),
+            vec2((viewport.width() - 2.0 * inset).max(1.0), h));
+        let unit = scale.min(row.width() / 90.0);
+        let label = Rect::from_min_max(pos2(row.left() + 36.0 * unit, row.top()),
+            pos2(row.right() - 6.0 * unit, row.bottom()));
+        Self { row, label, unit }
+    }
+}
+
 fn checkbox_height(p: &Painter, viewport: Rect, row_h: f32, scale: f32, row: &Choice) -> f32 {
-    row_h.max(row_text_height(p, viewport.width() - 66.0 * scale, &row.label, 14.0 * scale, 6.0 * scale))
+    let layout = FacetCheckboxLayout::new(viewport, viewport.top(), row_h, scale);
+    row_h.max(row_text_height(p, layout.label.width(), &row.label, 14.0 * scale, 6.0 * scale))
 }
 
 fn centered_groups(m: &LibraryModel, selection: &FilterValues) -> Vec<(Group, Vec<Choice>)> {
@@ -1391,28 +1422,32 @@ fn checkbox_center_y(rect: Rect, scale: f32) -> f32 {
     rect.top() + 0.5 * rect.height().min((29.0 * scale).max(paint::MIN_HIT_TARGET_PX))
 }
 
+fn checkbox_role(row: &Choice) -> egui::Role {
+    // An already selected Played option can be unchecked. Its enum payload
+    // enforces a history predicate, not a persistent radio selection.
+    if row.id != drawer_scope_id(InstallScope::InstalledLocal) && matches!(&row.action,
+        Some(LibraryAction::SetInstallScope(_) | LibraryAction::SetFacetLanguage(_)
+            | LibraryAction::ToggleTag(_) | LibraryAction::ToggleDeckFilter(_))) {
+        egui::Role::RadioButton
+    } else {
+        egui::Role::CheckBox
+    }
+}
+
 fn draw_checkbox(state: &mut LibraryFilterDrawerState, body: &Ui, p: &Painter,
     viewport: Rect, y: f32, h: f32, s: f32, normal: Color32, row: &Choice, blocked: bool) -> bool {
-    let inset=(16.0*s).min(viewport.width()*0.12);
-    let r = Rect::from_min_size(pos2(viewport.left()+inset,y),vec2((viewport.width()-2.0*inset).max(1.0),h));
-    let role = if row.id == drawer_scope_id(InstallScope::InstalledLocal) {
-        egui::Role::CheckBox
-    } else if matches!(&row.action,
-        Some(LibraryAction::SetInstallScope(_) | LibraryAction::SetPlayed(_)
-            | LibraryAction::SetFacetLanguage(_) | LibraryAction::ToggleTag(_) | LibraryAction::ToggleDeckFilter(_))) {
-        egui::Role::RadioButton
-    } else { egui::Role::CheckBox };
+    let FacetCheckboxLayout { row: r, label, unit } = FacetCheckboxLayout::new(viewport, y, h, s);
+    let role = checkbox_role(row);
     let (_, activated) = state.gap16.live_input.control_meaning(body, &mut state.focus, row.id, r, viewport,
         blocked, row.action.clone().map(|action| (action, row.checked)),
         |focus| facet_hit(body, focus, row.id, r, viewport, &row.label, role, row.checked, row.action.is_some()));
     let focused=state.focus.current==Some(row.id) && row.action.is_some();
     if focused { p.rect_filled(r,CornerRadius::ZERO,Color32::WHITE); }
-    let unit=s.min(r.width()/90.0);
     let u=(16.0*unit/30.0).min(r.height()/32.0);
     check(p,Rect::from_center_size(pos2(r.left()+20.0*unit,checkbox_center_y(r,s)),vec2(30.0*u,30.0*u)),
         row.checked,u,focused,row.action.is_some());
-    wrapped_row_text(p, Rect::from_min_max(pos2(r.left()+36.0*unit,r.top()),pos2((r.right()-6.0*unit).max(r.left()+37.0*unit),r.bottom())),
-        &row.label,14.0*s,if focused{FOCUS}else{normal});
+    wrapped_row_text(&p.with_clip_rect(label), label, &row.label, 14.0*s,
+        if focused{FOCUS}else{normal});
     activated
 }
 
@@ -2340,6 +2375,56 @@ mod w40_library_filter_tests {
     }
 
     #[test]
+    fn w52_long_filter_label_uses_the_same_width_for_measure_and_paint() {
+        let ctx = egui::Context::default();
+        let mut matrix = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                let label = "Only include compatible games in this library";
+                let size = 14.0 * scale;
+                let natural = ui.painter().layout_no_wrap(label.into(), w::font(size), INK).size().x;
+                // Put the actual paint column just below one line, but the
+                // old 66-point allowance just above it.
+                let viewport = Rect::from_min_size(pos2(30.0, 40.0), vec2(natural + 70.0 * scale, 300.0));
+                let min = (29.0_f32 * scale).max(paint::MIN_HIT_TARGET_PX);
+                let row = Choice {
+                    id: Id::unique("w52-long-facet-label"),
+                    label: label.into(),
+                    checked: false,
+                    action: Some(LibraryAction::ToggleCategory(2)),
+                };
+                let h = checkbox_height(ui.painter(), viewport, min, scale, &row);
+                let layout = FacetCheckboxLayout::new(viewport, viewport.top(), h, scale);
+                let painted = ui.painter().layout(label.into(), w::font(size), INK, layout.label.width()).size().y;
+                let old = row_text_height(ui.painter(), viewport.width() - 66.0 * scale, label, size, 6.0 * scale);
+                matrix.push((painted, old, h, layout));
+            }
+        });
+        out.textures_delta.clear();
+        assert!(matrix.len() >= 4);
+        for (painted, old, h, layout) in matrix {
+            assert!(painted > old, "fixture must overflow the original one-line measurement");
+            assert!(painted < h && layout.row.contains_rect(layout.label));
+        }
+    }
+
+    #[test]
+    fn w52_played_facet_exposes_a_checkable_and_removable_value() {
+        let m = model(LibraryTab::AllGames, "");
+        let mut selection = FilterValues::from_model(&m, None);
+        for played in [true, false] {
+            let id = Id::unique(("gap16-played", played));
+            let row = choices(Group::Status, &m, &selection).into_iter().find(|row| row.id == id).unwrap();
+            assert_eq!(checkbox_role(&row), egui::Role::CheckBox);
+            assert!(!row.checked && selection.stage(row.action.unwrap()));
+            let row = choices(Group::Status, &m, &selection).into_iter().find(|row| row.id == id).unwrap();
+            assert_eq!(checkbox_role(&row), egui::Role::CheckBox);
+            assert!(row.checked && selection.stage(row.action.unwrap()));
+            assert_eq!(selection.played, None);
+        }
+    }
+
+    #[test]
     fn w40_language_receipts_keep_one_canonical_value_across_duplicate_labels() {
         let mut m = model(LibraryTab::Favorites, "");
         m.gap16_languages = vec!["English".into(), "english".into(), "  ENGLISH ".into(), "  ".into(),
@@ -2415,7 +2500,7 @@ mod w34_steamos_status_tests {
                     assert!(!activated);
                     assert!(row.height() > 60.0 * scale, "the long chosen label/description must wrap");
                     let columns = SteamosRowColumns::new(width, scale);
-                    let slots = columns.icons(row);
+                    let slots = columns.icons(row, viewport);
                     assert!(columns.text_width() > 0.0);
                     assert!(row.left() + columns.text_right < slots[0].left());
                     assert!(slots[0].right() < slots[1].left() && slots[1].right() < slots[2].left());
@@ -2454,6 +2539,26 @@ mod w34_steamos_status_tests {
         assert!(saw_full_row && saw_overflow, "the matrix must exercise both geometry contracts");
         assert_ne!(status_ink(false, true, INK), status_ink(true, true, INK));
         assert_ne!(status_ink(false, false, INK), status_ink(true, false, INK));
+    }
+
+    #[test]
+    fn w52_oversize_steamos_row_keeps_its_marks_in_the_revealed_hit_band() {
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let viewport = Rect::from_min_size(pos2(40.0, 70.0), vec2(260.0 * scale, 85.0));
+            let row = Rect::from_min_size(viewport.min, vec2(viewport.width(), 250.0));
+            let cols = SteamosRowColumns::new(row.width(), scale);
+            let leading = FilterControlPaint::leading_rect(row, viewport);
+            assert!(FilterControlPaint::visible(row, viewport).is_some());
+            assert!(!viewport.contains(row.center()));
+            let radio = cols.indicator(row, viewport);
+            assert!(leading.contains_rect(Rect::from_center_size(radio, Vec2::splat(16.0 * cols.unit))));
+            assert_eq!(radio.x, row.left() + 24.0 * cols.unit);
+            assert_eq!(cols.text_left, 48.0 * cols.unit);
+            assert!(cols.icons(row, viewport).iter().all(|r| leading.contains_rect(*r)));
+
+            let tail_only = row.translate(vec2(0.0, -row.height() + viewport.height()));
+            assert!(FilterControlPaint::visible(tail_only, viewport).is_none());
+        }
     }
 
     #[test]
@@ -2514,7 +2619,7 @@ mod w34_steamos_status_tests {
             let (revealed, initial, response) = frame(&mut focus, revealed_y, false, vec![]);
             assert!(!initial && viewport.contains_rect(revealed));
             assert_eq!(response.unwrap().interact_rect, revealed);
-            let icon = SteamosRowColumns::new(revealed.width(), scale).icons(revealed)[1].center();
+            let icon = SteamosRowColumns::new(revealed.width(), scale).icons(revealed, viewport)[1].center();
             assert!(revealed.contains(icon));
             assert!(!frame(&mut focus, revealed_y, false, pointer_event(icon, true)).1);
             assert!(frame(&mut focus, revealed_y, false, pointer_event(icon, false)).1);
@@ -2575,7 +2680,7 @@ mod w34_steamos_status_tests {
             };
             let (r, initial, response) = run(vec![]);
             assert!(!initial);
-            let pointer = SteamosRowColumns::new(r.width(),1.0).icons(r)[1].center();
+            let pointer = SteamosRowColumns::new(r.width(),1.0).icons(r, viewport)[1].center();
             let mut count = 0;
             for pressed in [true,false] {
                 let (_, activated, _) = run(vec![egui::Event::PointerMoved(pointer),
