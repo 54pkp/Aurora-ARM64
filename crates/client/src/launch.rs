@@ -1653,7 +1653,7 @@ mod managed_render_launch {
         ) -> Option<impl FnOnce(Self, u64) -> bool + Send + 'static> {
             let scope = View { owner: self.owner, login, playing: Some(self.app), revision: self.playing_revision };
             let original = book().capture_tearing_off(scope)?;
-            Some(move |current, login| {
+            Some(move |current: Self, login: u64| {
                 let current = View { owner: current.owner, login, playing: Some(current.app),
                     revision: current.playing_revision };
                 if current != scope { return false; }
