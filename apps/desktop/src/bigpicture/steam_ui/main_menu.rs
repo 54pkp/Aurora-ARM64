@@ -486,7 +486,15 @@ struct RunningRootOwner {
     owner: model::SteamId,
     login: u64,
     playing_revision: u64,
-    app: AppId,
+    app: Option<AppId>,
+    shortcut: Option<ShortcutRunningIdentity>,
+}
+
+impl RunningRootOwner {
+    fn opener(self) -> Option<Id> {
+        self.app.map(|_| running_game_item_id())
+            .or_else(|| self.shortcut.map(running_shortcut_item_id))
+    }
 }
 
 /// Local to one opened Menu, never shared with the power/quit confirmation path.
@@ -495,6 +503,10 @@ pub(crate) struct MainMenuSelection {
     // Unlike row receipts, the opener's logical owner survives B/Left and
     // the host's per-view reset within this same Menu instance.
     running_root_owner: Option<RunningRootOwner>,
+    // The scrim uses a stable egui ID too; a contact from the old stage
+    // must not dismiss the new one on a later release or repeated pass.
+    retired_pointer_down: bool,
+    retired_pointer_frame: Option<u64>,
     stamp: Option<MenuPresentation>,
     // A logical focus witness is not an activation receipt. It survives an
     // unsettled scroll, but only until the next active draw of this same pane.
@@ -518,21 +530,35 @@ impl MainMenuSelection {
         self.next.clear();
     }
 
-    fn observe_running_root(&mut self, owner: Option<RunningRootOwner>, focus: &mut Focus) {
-        let old = std::mem::replace(&mut self.running_root_owner, owner);
-        if old.is_none() || old == owner {
-            return;
+    fn observe_running_root(&mut self, owner: RunningRootOwner, focus: &mut Focus) -> bool {
+        let Some(old) = self.running_root_owner.replace(owner) else { return false };
+        if old == owner {
+            return false;
         }
 
-        focus.retire_drawer_pointer_for_repaint();
-        if focus.current == Some(running_game_item_id()) {
-            // Keep the host's fixed opener ID for Right/Back without letting
-            // a new launch inherit the previous card's focus.
-            focus.take_press();
+        // The first idle/running frame cannot spend an edge against a list
+        // with a different owner. Ordinary rows keep their semantic focus.
+        focus.take_press();
+        if old.opener().is_some_and(|opener| focus.current == Some(opener)) {
             focus.current = Some(main_menu_item_id("home"));
             focus.by_pointer = false;
             focus.moved = true;
         }
+        true
+    }
+
+    fn retire_stage_pointer(&mut self, ui: &Ui, retire: bool) -> bool {
+        let frame = ui.ctx().cumulative_frame_nr();
+        let touch = ui.input(|i| super::super::input::primary_projection(
+            &i.raw.events, self.retired_pointer_down || i.pointer.primary_down(),
+        ));
+        let held_from_old_stage = self.retired_pointer_down && (!touch.down_edge || touch.up_edge);
+        let blocked = retire || held_from_old_stage || touch.retired.is_some()
+            || self.retired_pointer_frame == Some(frame);
+        self.retired_pointer_down = blocked && touch.retired.unwrap_or(touch.held_after);
+        self.retired_pointer_frame = (blocked && (retire || touch.up_edge || self.retired_pointer_down))
+            .then_some(frame);
+        blocked
     }
 
     fn recording_focus_matches(&self, now: MenuPresentation, focused: Option<Id>) -> bool {
@@ -847,20 +873,29 @@ pub(crate) fn draw_with_shortcut(
     }
 
     let running_panel = running_panel && (model.running_game.is_some() || !local_rows.is_empty());
+    let mut stage_changed = false;
     if active && ui.is_enabled() && ui.is_visible() && !ui.ctx().will_discard() {
-        let owner = model.running_game.as_ref().map(|game| RunningRootOwner {
+        let owner = RunningRootOwner {
             owner: scope.owner,
             login: scope.login,
             playing_revision: scope.playing_revision,
-            app: game.app_id,
-        });
+            app: model.running_game.as_ref().map(|game| game.app_id),
+            shortcut: shortcut.map(|game| game.identity),
+        };
         if !running_panel {
-            selection.observe_running_root(owner, focus);
+            stage_changed = selection.observe_running_root(owner, focus);
         } else if selection.running_root_owner.is_none() {
             // Returning from a directly restored RunningGame pane should
             // inherit its first live owner, not whichever game is next.
-            selection.running_root_owner = owner;
+            selection.running_root_owner = Some(owner);
         }
+    }
+    if stage_changed {
+        scroll.cancel_drawer_gesture();
+    }
+    let pointer_blocked = selection.retire_stage_pointer(ui, stage_changed || !active);
+    if pointer_blocked {
+        focus.retire_drawer_pointer_for_repaint();
     }
     let right_width = if running_panel {
         running_controls_width(layout.bounds, s)
@@ -985,7 +1020,7 @@ pub(crate) fn draw_with_shortcut(
     }.intersect(layout.bounds);
     let before_clamp = scroll.pos;
     scroll.clamp(height, viewport.height());
-    let drag_blocked = scroll.drawer_gesture(ui, focus, drag_pane, active);
+    let drag_blocked = scroll.drawer_gesture(ui, focus, drag_pane, active && !pointer_blocked);
     scroll.clamp(height, viewport.height());
     let scroll_pos = scroll.pos;
     let wheel_input = ui.rect_contains_pointer(drag_pane.intersect(ui.clip_rect()))
@@ -1136,7 +1171,8 @@ pub(crate) fn draw_with_shortcut(
         menu::scroll_body(&body_ui, focus, scroll, viewport, left_content_h, stick_delta, active);
     }
 
-    let dismissed = dismissed_outside && !drag_blocked;
+    let dismissed = active && dismissed_outside && !pointer_blocked && !drag_blocked
+        && !ui.ctx().will_discard();
     // The row pass precedes focus-follow / wheel stepping. Recheck the
     // scroller here too, including an instantaneous reduced-motion snap.
     let settled = quiet && scroll.pos == scroll_pos && scroll.target == scroll_pos
@@ -1354,6 +1390,60 @@ mod tests {
         focus.by_pointer = false;
         assert_eq!(frame(&mut focus, &mut scroll, &mut selection, changed, vec![button(false)]), None);
         assert_eq!(focus.current, Some(resume));
+    }
+
+    #[test]
+    fn w52_root_stage_retires_held_touch_through_release() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
+        let idle = sample_idle_model(MainMenuRoute::Home);
+        let running = MainMenuModel {
+            running_game: Some(MainMenuRunningGame {
+                app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true, can_resume: true,
+                notes_available: false, recording_available: false, recording: None,
+                can_switch_windows: false,
+            }), ..sample_idle_model(MainMenuRoute::Home)
+        };
+        for scale in [1.42, 1.50] {
+            for (old, new) in [(&idle, &running), (&running, &idle)] {
+                let ctx = egui::Context::default();
+                paint::set_reduced_motion_ctx(&ctx, scale == 1.50);
+                let mut selection = MainMenuSelection::default();
+                let mut scroll = Scroller::default();
+                let mut focus = Focus::default();
+                let power = main_menu_item_id("power");
+                focus.current = Some(power);
+                let scope = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4 };
+                let next = MainMenuScope { playing_revision: 4, ..scope };
+                let pos = pos2(screen.right() - 20.0, screen.top() + 80.0);
+                // Wayland's primary pointer projection, well outside either body.
+                let button = |pressed| Event::PointerButton {
+                    pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                };
+                let mut frame = |model, scope, events, press, active| {
+                    let mut result = (None, false);
+                    ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), events, ..Default::default()
+                    }, |ui| {
+                        focus.begin_drawer(ui, None, press, |_| false, true);
+                        result = draw(&mut focus, &mut scroll, &mut selection, scope, ui,
+                            screen, scale, 1.0, 0.0, false, active, true, false, model, None);
+                    }).textures_delta.clear();
+                    (result, focus.current)
+                };
+                assert_eq!(frame(old, scope, vec![], false, true), ((None, false), Some(power)));
+                assert_eq!(frame(old, scope, vec![Event::PointerMoved(pos), button(true)], false, true),
+                    ((None, false), Some(power)));
+                assert_eq!(frame(new, next, vec![], true, true), ((None, false), Some(power)));
+                assert_eq!(frame(new, next, vec![], false, true), ((None, false), Some(power)));
+                assert_eq!(frame(new, next, vec![button(false)], false, true), ((None, false), Some(power)),
+                    "the old scrim contact cannot close or select in the changed stage");
+                assert_eq!(frame(new, next, vec![button(true)], false, true), ((None, false), Some(power)));
+                assert_eq!(frame(new, next, vec![button(false)], false, true), ((None, true), Some(power)),
+                    "a distinct new outside click still dismisses");
+            }
+        }
     }
 
     #[test]

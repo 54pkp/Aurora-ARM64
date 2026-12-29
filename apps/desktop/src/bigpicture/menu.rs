@@ -1068,6 +1068,7 @@ pub struct Menu {
     closing: Option<f64>,
     dir: Option<Dir>,
     press: bool,
+    press_keyboard_only: bool,
     stick: f32,
     main_menu_stick_input: bool,
     main_menu_selection: steam_ui::main_menu::MainMenuSelection,
@@ -1129,6 +1130,7 @@ impl Menu {
             closing: None,
             dir: None,
             press: false,
+            press_keyboard_only: false,
             stick: 0.0,
             main_menu_stick_input: false,
             main_menu_selection: steam_ui::main_menu::MainMenuSelection::default(),
@@ -1804,7 +1806,17 @@ impl Menu {
         accessibility_high_contrast: bool,
     ) -> Option<steam_ui::main_menu::MainMenuTarget> {
         ui.input(|i| self.keyboard(now, &i.raw.events));
+        let keyboard_only = std::mem::take(&mut self.press_keyboard_only);
         let (mut dir, mut press) = self.take_navigation(active);
+        if press && keyboard_only {
+            // The launcher adapter can map auto-repeat into Press::A. The
+            // newly presented drawer must never spend a still-held Enter/Space.
+            // Egui keeps normalized repeat flags in raw.events after consumption.
+            press = ui.input(|i| i.raw.events.iter().any(|event| matches!(event,
+                egui::Event::Key { key: egui::Key::Enter | egui::Key::Space,
+                    pressed: true, repeat: false, modifiers, .. }
+                    if modifiers.matches_logically(egui::Modifiers::NONE))));
+        }
         let mut active = active;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let moved = dir.is_some();
@@ -1920,6 +1932,7 @@ impl Menu {
                     // A non-keyboard confirm must be a new producer-owned
                     // accepted release, not a raw Press or pre-prompt edge.
                     if !self.is_force_quit() || !self.on_confirm() || std::mem::take(&mut self.force_quit_pad_confirm) {
+                        self.press_keyboard_only = *keyboard && (!self.press || self.press_keyboard_only);
                         self.press = true;
                     }
                 }
@@ -6975,6 +6988,112 @@ mod power_tests {
                 can_switch_windows: false,
             }),
             settings_update_pending: false,
+        }
+    }
+
+    #[test]
+    fn w52_held_keyboard_a_cannot_select_after_an_open_drawer_changes_stage() {
+        use egui::{Event, Key, Modifiers};
+        use steam_ui::main_menu::{MainMenuScope, MainMenuTarget};
+
+        for (scale, key) in [(1.42, Key::Enter), (1.50, Key::Space)] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 900.0));
+            let running = w26_menu_model(Some(42));
+            let idle = w26_menu_model(None);
+            let old = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4 };
+            let next = MainMenuScope { playing_revision: 4, ..old };
+            let mut menu = Menu::new(0.0);
+            menu.nav_sounds = false;
+            menu.focus.current = Some(steam_ui::main_menu::running_game_item_id());
+            let event = |pressed| Event::Key {
+                key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE,
+            };
+            let mut frame = |model, scope, extent, events, other_press| {
+                let mut picked = None;
+                ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), events, ..Default::default()
+                }, |ui| {
+                    let mut presses: Vec<_> = crate::bigpicture::input::keyboard_root(ui.ctx(), false, false)
+                        .into_iter().map(|key| (key, true)).collect();
+                    if other_press { presses.push((Press::A, false)); }
+                    menu.input_steam_launcher(&presses, 2.0);
+                    let active = !menu.take_frame_cancellation() && menu.closing.is_none();
+                    picked = menu.draw_steam_main(ui, screen, scale, extent, 2.0, active,
+                        true, model, None, None, None, scope, false);
+                }).textures_delta.clear();
+                (picked, menu.focus.current)
+            };
+            // Press during the sliding game root, then keep holding past the
+            // idle layout's first settled paint. Egui marks the later downs repeats.
+            let opener = Some(steam_ui::main_menu::running_game_item_id());
+            let home = Some(menu_id("home"));
+            assert_eq!(frame(&running, old, 0.8, vec![event(true)], false), (None, opener));
+            assert_eq!(frame(&idle, next, 1.0, vec![event(true)], false), (None, home));
+            assert_eq!(frame(&idle, next, 1.0, vec![event(true)], false), (None, home));
+            assert_eq!(frame(&idle, next, 1.0, vec![event(true)], true),
+                (Some(MainMenuTarget::Tab(Tab::Home)), home), "a fresh pad edge is not a keyboard repeat");
+            assert_eq!(frame(&idle, next, 1.0, vec![event(false)], false), (None, home));
+            assert_eq!(frame(&idle, next, 1.0, vec![event(true)], false),
+                (Some(MainMenuTarget::Tab(Tab::Home)), home));
+        }
+    }
+
+    #[test]
+    fn w52_running_menu_same_frame_a_idle_back_keeps_the_root_nonactivating() {
+        use steam_ui::main_menu::{MainMenuScope, MainMenuTarget};
+
+        for scale in [1.42, 1.50] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 900.0));
+            let mut state = client::State::default();
+            state.phase = client::state::Phase::LoggedIn;
+            state.steam_id = 1;
+            state.launch_epoch = 2;
+            state.playing = Some(42);
+            state.playing_revision = 3;
+            let old = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4 };
+            let next = MainMenuScope { playing_revision: 4, ..old };
+            let mut menu = Menu::new(0.0);
+            menu.nav_sounds = false;
+            menu.set_view(View::RunningGame(42));
+            menu.running_origin = RunningCardScope::current(&state, 42);
+            let frame = |menu: &mut Menu, state: &client::State, scope, presses: &[(Press, bool)], focused| {
+                let model = w26_menu_model(state.playing);
+                menu.input_steam_launcher(presses, 2.0);
+                menu.retire_stale_running_card(state, true);
+                if !focused { menu.blur(); }
+                let active = !menu.take_frame_cancellation() && focused && menu.closing.is_none();
+                let mut picked = None;
+                ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused, ..Default::default()
+                }, |ui| {
+                    picked = menu.draw_steam_main(ui, screen, scale, 1.0, 2.0, active, true,
+                        &model, None, None, None, scope, false);
+                }).textures_delta.clear();
+                picked
+            };
+            assert_eq!(frame(&mut menu, &state, old, &[], true), None);
+            assert_eq!(frame(&mut menu, &state, old, &[(Press::A, false)], true),
+                Some(MainMenuTarget::ResumeGame(42)));
+            for id in ["resume-game", "controller", "running-achievements", "running-guides", "stop"] {
+                assert!(menu.focus.exists(menu_id(id)), "{id} belongs only to the running pane");
+            }
+            menu.input_steam_launcher(&[(Press::A, false)], 2.0);
+            state.playing = None;
+            state.playing_revision += 1;
+            assert_eq!(frame(&mut menu, &state, next, &[(Press::B, false)], true), None);
+            assert_eq!(menu.view, View::Main);
+            assert!(menu.closing.is_none(), "Back returns from the pane instead of closing the root");
+            assert_eq!(frame(&mut menu, &state, next, &[], false), None);
+            assert_eq!(frame(&mut menu, &state, next, &[(Press::A, false)], true), None);
+            assert_eq!(menu.focus.current, Some(menu_id("home")));
+            for id in ["resume-game", "controller", "running-achievements", "running-guides", "stop"] {
+                assert!(!menu.focus.exists(menu_id(id)), "{id} was retired");
+            }
+            assert!(menu.focus.exists(menu_id("power")), "the idle power row is not the old game command");
+            assert_eq!(frame(&mut menu, &state, next, &[(Press::A, false)], true),
+                Some(MainMenuTarget::Tab(Tab::Home)));
         }
     }
 
