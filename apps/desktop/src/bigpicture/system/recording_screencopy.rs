@@ -2641,11 +2641,15 @@ mod tests{
     fn w52_surface_rotation_fake_ffmpeg_ring_preserves_only_the_bound_30s() -> Result<()> {
         // Same shell-backed child/receipt boundary as the Iris abort fixture.
         // Opaque synthetic blocks, not decodable media. No device or codec.
+        // Match RecordingManager's ring_<numeric session>_<six-digit index>.ts
+        // contract exactly. A named fixture session is rejected by the real
+        // concat/receipt basename guard before checking any source timestamps.
+        const PREFIX: &str = "ring_1700000000_";
         let fake = r#"
 set -eu
 i=0
 while [ "$i" -lt 15 ]; do
-  name=$(printf 'ring_syn_%06d.ts' "$i")
+  name=$(printf '%s%06d.ts' "$2" "$i")
   dd bs=1 count=320 of="$1/$name" 2>/dev/null
   i=$((i + 1))
 done
@@ -2654,21 +2658,23 @@ IFS= read -r ready
 [ "$ready" = "close" ]
 i=0
 while [ "$i" -lt 15 ]; do
-  printf 'ring_syn_%06d.ts,%d,%d\n' "$i" "$((i * 2))" "$(((i + 1) * 2))"
+  printf '%s%06d.ts,%d.000000,%d.000000\n' "$2" "$i" "$((i * 2))" "$(((i + 1) * 2))"
   i=$((i + 1))
 done
 cat >/dev/null
 "#;
         for lost in [false, true] {
             let dir = tempfile::tempdir()?;
-            let ledger = Arc::new(ReplayLedger::new(dir.path().to_owned(), "ring_syn_".into()));
+            let ledger = Arc::new(ReplayLedger::new(dir.path().to_owned(), PREFIX.into()));
             let mut cmd = media_command(Path::new("/bin/sh"));
-            cmd.args(["-c", fake, "--"]).arg(dir.path()).stdin(Stdio::piped()).stderr(Stdio::null());
+            cmd.args(["-c", fake, "--"]).arg(dir.path()).arg(PREFIX)
+                .stdin(Stdio::piped()).stderr(Stdio::null());
             let mut children = EncodeChildren::spawn_managed(cmd, None, OutputEvidence::SegmentReceipts)?;
             let pipe = children.take_receipt_pipe()?;
             let read = ledger.clone();
             let reader = thread::spawn(move || read_segment_receipts(pipe, &read));
             let mut encoder = Encoder { children, finalized: None, receipts: Some(reader), replay: Some(ledger.clone()) };
+            assert!(!replay_ring_ready(&ledger)?); // source/process alone is not a close receipt
             let out = encoder.children.video.stdin.as_mut().unwrap();
             let baseline = Spec { format: XR24, width: 2, height: 2, stride: 8 };
             let pts0 = 1_000_000_000;
@@ -2703,6 +2709,7 @@ cat >/dev/null
                 |s| s.next_seq < 15 && !s.ended && s.error.is_none()).unwrap();
             assert_eq!((state.error, state.next_seq), (None, 15));
             drop(state);
+            assert!(replay_ring_ready(&ledger)?);
             // Freeze before EOF; the last sample is the excluded half-open edge.
             let read = ledger.admit_at(30, at).map_err(io::Error::other)?;
             assert_eq!((read.begin, read.end), (0, 30_000));
@@ -2717,13 +2724,47 @@ cat >/dev/null
                 let segments = read.wait_closed().map_err(io::Error::other)?;
                 assert_eq!(segments.len(), 15);
                 let mut saved = Vec::new();
-                for segment in segments { saved.extend_from_slice(&std::fs::read(segment.path)?); }
+                for (index, segment) in segments.into_iter().enumerate() {
+                    let index = index as u64;
+                    assert_eq!(segment.seq, index);
+                    assert_eq!((segment.start_ms, segment.end_ms), (index * 2000, (index + 1) * 2000));
+                    assert_eq!(segment.path, dir.path().join(format!("{PREFIX}{index:06}.ts")));
+                    saved.extend_from_slice(&std::fs::read(segment.path)?);
+                }
                 assert_eq!(saved, expected); // first frame, row order, padding, and excluded tail
                 let stop = capture_stream_result(Err(cancelled()), true, true, StreamStatus::Occluded);
                 capture_end(stop, true, true, encoder.finish(|| Ok(())))?;
             }
             assert!(encoder.children.video.try_wait()?.is_some());
             assert!(encoder.receipts.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn w52_ring_close_reader_rejects_non_numeric_and_foreign_session() -> Result<()> {
+        // Equal CSV shape/timing cannot authorize a nonnumeric or foreign
+        // session basename. Neither case is accepted/readied or published.
+        let dir = tempfile::tempdir()?;
+        for (prefix, name, error) in [
+            ("ring_syn_", "ring_syn_000000.ts", "Invalid replay segment receipt"),
+            ("ring_1700000000_", "ring_1700000001_000000.ts", "Foreign replay segment"),
+        ] {
+            // A real, non-empty synthetic file does not confer ownership.
+            std::fs::write(dir.path().join(name), [0u8; 320])?;
+            let ledger = ReplayLedger::new(dir.path().to_owned(), prefix.into());
+            let now = Instant::now();
+            for i in 0..=20u64 {
+                ledger.note_source_frame(now, 1_000_000_000 + i * 100_000_000).map_err(io::Error::other)?;
+            }
+            let csv = format!("{name},0.000000,2.000000\n");
+            read_segment_receipts(csv.as_bytes(), &ledger);
+            {
+                let state = ledger.state.lock().unwrap();
+                assert_eq!((state.error, state.next_seq), (Some(error), 0));
+                assert!(state.closed.is_empty());
+            }
+            assert!(replay_ring_ready(&ledger).is_err());
         }
         Ok(())
     }
