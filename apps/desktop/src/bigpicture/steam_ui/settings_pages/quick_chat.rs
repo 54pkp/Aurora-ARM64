@@ -299,7 +299,7 @@ mod tests {
     fn w51_quick_chat_long_closed_fields_elide_without_mutating_option_identity() {
         let ctx=egui::Context::default();
         ui::install_fonts(&ctx);
-        let screen=Rect::from_min_size(Pos2::ZERO,vec2(960.0,540.0));
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(960.0,540.0));
         for factor in [1.0,1.25,1.5] {
             let s=1.42*factor;
             let row=Rect::from_min_size(pos2(20.0,30.0),vec2(540.0,row_height(s,24.0*s)));
