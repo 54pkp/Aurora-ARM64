@@ -7132,6 +7132,166 @@ impl Gallery {
     }
 }
 
+/// The settings Manage button is a distinct, local-only initial gallery
+/// intent. This is not a capture/delete grant and never opens a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) struct RecordingManageOwner {
+    owner: u64,
+    login: u64,
+    account_epoch: u64,
+}
+impl RecordingManageOwner {
+    fn admit(state:&client::State,account_epoch:u64,demo:bool,exiting:bool)->Option<Self> {
+        let owner=crate::offline_ui::session_owner(state)?;
+        (owner as u32!=0 && state.launch_epoch!=0 && account_epoch!=0 && !demo && !exiting)
+            .then_some(Self{owner,login:state.launch_epoch,account_epoch})
+    }
+}
+pub(in crate::bigpicture) fn recording_manage_owner(app:&SteamApp)->Option<RecordingManageOwner> {
+    RecordingManageOwner::admit(&app.state,app.qam_identity_epochs().0,app.demo,app.exiting)
+}
+
+#[derive(Clone)]
+struct RecordingManageEntry {
+    owner: RecordingManageOwner,
+    root: PathBuf,
+    parent_depth: usize,
+    destination: u64,
+    viewport: egui::ViewportId,
+    opener: Id,
+    applied: bool,
+    revoked: bool,
+}
+impl RecordingManageEntry {
+    fn after_push(owner:RecordingManageOwner,root:PathBuf,parent_depth:usize,origin:u64,
+        destination:u64,stack:&[Page],viewport:egui::ViewportId,opener:Id)->Option<Self> {
+        (destination==origin.wrapping_add(1) && stack.len()==parent_depth+1
+            && stack.ends_with(&[Page::Settings,Page::Media(0)]))
+            .then_some(Self{owner,root,parent_depth,destination,viewport,opener,applied:false,revoked:false})
+    }
+    fn same_destination(&self,stack:&[Page],visit:u64,viewport:egui::ViewportId)->bool {
+        visit==self.destination && viewport==self.viewport && stack.len()==self.parent_depth+1
+            && stack.ends_with(&[Page::Settings,Page::Media(0)])
+    }
+    fn current_owner(&self,owner:Option<RecordingManageOwner>,root:&Path)->bool {
+        !self.revoked && owner==Some(self.owner) && self.root.as_path()==root
+    }
+    fn returned_to_opener(&self,owner:Option<RecordingManageOwner>,root:&Path,stack:&[Page],
+        visit:u64,viewport:egui::ViewportId,focus:Option<Id>)->bool {
+        self.current_owner(owner,root) && viewport==self.viewport
+            && visit==self.destination.wrapping_add(1) && stack.len()==self.parent_depth
+            && stack.last()==Some(&Page::Settings) && focus==Some(self.opener)
+    }
+    fn initial_gallery(&mut self,owner:Option<RecordingManageOwner>,root:&Path,stack:&[Page],
+        visit:u64,viewport:egui::ViewportId,recording_revision:u64)->Option<Gallery> {
+        if self.applied || !self.current_owner(owner,root) || !self.same_destination(stack,visit,viewport) {return None;}
+        self.applied=true;
+        Some(Gallery{
+            scope:Some((self.owner.owner,0,self.root.clone())), scope_login_epoch:self.owner.login,
+            preview_visit:Some(visit), tab:MediaTab::Clips, shared:false, recording_revision,
+            refresh:true, ..Default::default()
+        })
+    }
+}
+fn recording_manage_entry_key(ctx:&egui::Context)->Id {Id::new(("recording-manage-clips",ctx.viewport_id()))}
+fn recording_manage_launcher(bp:&BigPicture,app:&SteamApp,ctx:&egui::Context)->bool {
+    bp.active && bp.is_steam_skin() && is_steam_skin(ctx) && !bp.in_game()
+        && !bp.pin_modal_open() && !bp.is_lock_screen_active() && !bp.osk_open()
+        && !bp.launch_dialog && !bp.launch_modal_owns_input() && !bp.cloud_conflict.is_open()
+        && bp.menu.is_none() && bp.quick_access.is_none() && !app.overlay.is_visible()
+        && super::super::handoff::focused(ctx)
+}
+
+/// Caller has already passed the recording settings' live scoped body gesture
+/// gate. Only an actual successful new Page::Media(0) push may mint the entry.
+pub(in crate::bigpicture) fn open_recording_manage_clips(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,
+    expected:RecordingManageOwner,origin:u64,opener:Id)->bool {
+    if recording_manage_owner(f.app)!=Some(expected) || !recording_manage_launcher(bp,f.app,ctx)
+        || bp.page()!=Page::Settings || !bp.settings.is_section(super::super::settings::GAME_RECORDING)
+        || bp.page_focus_epoch!=origin || ctx.current_pass_index()!=0 || ctx.will_discard(){return false;}
+    let depth=bp.stack.len();
+    let previous_focus=bp.focus.current;
+    let previous_pointer=bp.focus.by_pointer;
+    // The existing page stack remembers the real triggering row for Back,
+    // including when a touch activated the button without prior pad focus.
+    bp.focus.current=Some(opener); bp.focus.take_press();
+    bp.open(Page::Media(0),f.now);
+    let Some(entry)=RecordingManageEntry::after_push(expected,f.app.local.steam_root.clone(),depth,origin,
+        bp.page_focus_epoch,&bp.stack,ctx.viewport_id(),opener) else {
+        if bp.page()==Page::Settings && bp.page_focus_epoch==origin && bp.stack.len()==depth {
+            bp.focus.current=previous_focus; bp.focus.by_pointer=previous_pointer;
+        }
+        return false;
+    };
+    let key=recording_manage_entry_key(ctx);
+    ctx.data_mut(|d|d.insert_temp(key,entry));
+    bp.focus.take_press(); bp.recording_fresh_a=false;
+    ctx.request_repaint(); true
+}
+
+/// Rebind only the old exact Settings button on its direct B return; the
+/// recording settings visit correctly minted a *new* input lease/row id.
+pub(in crate::bigpicture) fn take_recording_manage_return(bp:&BigPicture,app:&SteamApp,ctx:&egui::Context)->bool {
+    if bp.page()!=Page::Settings || !bp.settings.is_section(super::super::settings::GAME_RECORDING)
+        || ctx.current_pass_index()!=0 || ctx.will_discard(){return false;}
+    let key=recording_manage_entry_key(ctx);
+    let Some(entry)=ctx.data(|d|d.get_temp::<RecordingManageEntry>(key)) else{return false;};
+    ctx.data_mut(|d|d.remove::<RecordingManageEntry>(key));
+    entry.returned_to_opener(recording_manage_owner(app),&app.local.steam_root,&bp.stack,
+        bp.page_focus_epoch,ctx.viewport_id(),bp.focus.current)
+}
+
+/// Consume the initial destination selection once. The receipt stays scoped
+/// to this visit only to fail closed across a login/root replacement and to
+/// restore the direct parent. Ordinary later media visits never inherit it.
+fn admit_recording_manage_page(bp:&mut BigPicture,ui:&Ui,f:&Frame,id:AppId)->bool {
+    let ctx=ui.ctx(); let key=recording_manage_entry_key(ctx);
+    let Some(mut entry)=ctx.data(|d|d.get_temp::<RecordingManageEntry>(key)) else {return true;};
+    if !entry.same_destination(&bp.stack,bp.page_focus_epoch,ctx.viewport_id()) || id!=0 {
+        if ctx.current_pass_index()==0 && !ctx.will_discard(){ctx.data_mut(|d|d.remove::<RecordingManageEntry>(key));}
+        return true;
+    }
+    let owner=recording_manage_owner(f.app);
+    let root=&f.app.local.steam_root;
+    let current=entry.current_owner(owner,root) && bp.is_steam_skin();
+    let real=ctx.current_pass_index()==0&&!ctx.will_discard();
+    if !current || (entry.applied && !bp.media.same_scope(f.app,0)) {
+        if real && !entry.revoked {
+            entry.revoked=true;
+            bp.media.reset_for_scope_change(&mut bp.focus);
+            bp.focus.take_press(); bp.recording_fresh_a=false;
+            ctx.data_mut(|d|d.insert_temp(key,entry));
+        }
+        // Do not start an ordinary/fresh scan of a replacement account on
+        // this old explicit path. Back remains the existing safe navigation.
+        paint::wrapped(ui.painter(),f.view.min+vec2(f.pad,20.0*f.s),t!("Unavailable"),
+            w::font(20.0*f.s),f.t.text_dim,(f.view.width()-2.0*f.pad).max(1.0),usize::MAX);
+        return false;
+    }
+    if !entry.applied {
+        if !real || !ui.is_enabled() || !ui.is_visible(){return false;}
+        let revision=f.app.recording_ui.media_revision(entry.owner.owner,0);
+        let Some(gallery)=entry.initial_gallery(owner,root,&bp.stack,bp.page_focus_epoch,ctx.viewport_id(),revision)
+            else{return false;};
+        // Navigation has already reset the old native Gallery. Reset the
+        // whole entry projection (filter, selection, previews, receipts),
+        // but keep a cancelled owned player until its existing workers join.
+        bp.media.reset_for_scope_change(&mut bp.focus);
+        let player=bp.media.local_player.take();
+        bp.media=Gallery{local_player:player,..gallery};
+        bp.focus.current=None; bp.focus.by_pointer=false;
+        bp.focus.take_press(); bp.recording_fresh_a=false;
+        ctx.data_mut(|d|d.insert_temp(key,entry));
+        ctx.request_repaint();
+        // First paint from the opening input never becomes a gallery action.
+        // A new scan is scheduled for the next ordinary current pass.
+        paint::wrapped(ui.painter(),f.view.min+vec2(f.pad,20.0*f.s),t!("Loading…"),
+            w::font(20.0*f.s),f.t.text_dim,(f.view.width()-2.0*f.pad).max(1.0),usize::MAX);
+        return false;
+    }
+    true
+}
+
 // Existing QAM's explicit, presented action is the only caller. Navigate
 // without opening/playing a file; the original Gallery worker selects it
 // only when the immutable receipt and current source both agree.
@@ -7223,6 +7383,7 @@ fn native_replay_page_valid(bp: &BigPicture, f: &Frame, ctx: &egui::Context, id:
 }
 
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -> f32 {
+    if !admit_recording_manage_page(bp,ui,f,id){return f.view.height();}
     if bp.media.storage_visit.is_some() {
         bp.media.crop = None;
         bp.media.clip_export = None;
@@ -10534,6 +10695,110 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
 
 #[cfg(test)]
 mod tests {
+    fn manage_recordings_fixture()->(client::State,super::RecordingManageOwner) {
+        let mut state=client::State::default();
+        state.phase=client::state::Phase::LoggedIn;
+        state.steam_id=model::account_to_steam_id(7);
+        state.launch_epoch=8;
+        state.account="synthetic".into();
+        let owner=super::RecordingManageOwner::admit(&state,9,false,false).unwrap();
+        (state,owner)
+    }
+
+    #[test]
+    fn w52_recording_manage_clips_one_shot_clears_old_screenshot_filter_and_selection() {
+        use super::{RecordingManageEntry,MediaTab,SortOrder,Gallery,SteamMediaOverlay};
+        use crate::bigpicture::Page;
+        use egui::{Id,ViewportId};
+        let (_,owner)=manage_recordings_fixture();
+        let root=PathBuf::from("synthetic-root");
+        let stack=[Page::Settings,Page::Media(0)];
+        let mut entry=RecordingManageEntry::after_push(owner,root.clone(),1,14,15,&stack,
+            ViewportId::ROOT,Id::new("manage-row")).unwrap();
+        let mut gallery=Gallery{tab:MediaTab::Screenshots,shared:true,sort:SortOrder::Name,
+            select_index:Some(27),fullscreen:true,filter_dropdown_open:true,
+            steam_overlay:Some(SteamMediaOverlay::Filter),game_picker_query:"old".into(),..Default::default()};
+        assert_eq!(gallery.tab,MediaTab::Screenshots);
+        assert!(gallery.shared && gallery.select_index.is_some());
+        gallery=entry.initial_gallery(Some(owner),&root,&stack,15,ViewportId::ROOT,23).unwrap();
+        assert_eq!(gallery.tab,MediaTab::Clips);
+        assert_eq!(gallery.tab.kind_filter(),Some(super::MediaKind::Clip));
+        assert!(!gallery.shared && gallery.select_index.is_none() && !gallery.fullscreen);
+        assert!(!gallery.filter_dropdown_open && gallery.steam_overlay.is_none() && gallery.game_picker_query.is_empty());
+        assert!(gallery.pending.is_none() && gallery.pending_viewer.is_none() && gallery.viewer_index.is_none());
+        assert!(gallery.album.is_none() && gallery.texture.is_none() && gallery.confirm.is_none() && gallery.explicit_replay.is_none());
+        assert_eq!(gallery.sort,SortOrder::default());
+        assert_eq!(gallery.scope,Some((owner.owner,0,root.clone())));
+        assert_eq!(gallery.scope_login_epoch,owner.login);
+        assert_eq!(gallery.preview_visit,Some(15));
+        assert_eq!(gallery.recording_revision,23);
+        assert!(gallery.refresh);
+        // This is an initial intent only; the normal tab controls still work.
+        gallery.tab=MediaTab::Screenshots;
+        assert!(entry.initial_gallery(Some(owner),&root,&stack,15,ViewportId::ROOT,23).is_none());
+        assert_eq!(gallery.tab,MediaTab::Screenshots);
+        assert_eq!(Gallery::default().tab,MediaTab::All,"ordinary fresh media path is unchanged");
+    }
+
+    #[test]
+    fn w52_recording_manage_clips_rejects_denied_push_and_replaced_owner_or_visit() {
+        use super::{RecordingManageEntry,RecordingManageOwner};
+        use crate::bigpicture::Page;
+        use egui::{Id,ViewportId};
+        let (mut state,owner)=manage_recordings_fixture();
+        let root=PathBuf::from("synthetic-root");
+        let id=Id::new("manage-row"); let vp=ViewportId::ROOT;
+        let stack=[Page::Settings,Page::Media(0)];
+        assert!(RecordingManageEntry::after_push(owner,root.clone(),1,14,14,&[Page::Settings],vp,id).is_none());
+        assert!(RecordingManageEntry::after_push(owner,root.clone(),1,14,15,&[Page::Settings,Page::Media(42)],vp,id).is_none());
+        assert!(RecordingManageEntry::after_push(owner,root.clone(),1,14,16,&stack,vp,id).is_none());
+        let mut entry=RecordingManageEntry::after_push(owner,root.clone(),1,14,15,&stack,vp,id).unwrap();
+        assert!(RecordingManageOwner::admit(&state,0,false,false).is_none());
+        assert!(RecordingManageOwner::admit(&state,9,true,false).is_none());
+        assert!(RecordingManageOwner::admit(&state,9,false,true).is_none());
+        assert!(entry.initial_gallery(None,&root,&stack,15,vp,0).is_none());
+        state.steam_id=model::account_to_steam_id(8);
+        let replacement=RecordingManageOwner::admit(&state,10,false,false).unwrap();
+        assert!(entry.initial_gallery(Some(replacement),&root,&stack,15,vp,0).is_none());
+        state.steam_id=owner.owner; state.launch_epoch=owner.login+1;
+        let relogin=RecordingManageOwner::admit(&state,10,false,false).unwrap();
+        assert!(entry.initial_gallery(Some(relogin),&root,&stack,15,vp,0).is_none());
+        assert!(entry.initial_gallery(Some(owner),Path::new("replacement-root"),&stack,15,vp,0).is_none());
+        assert!(entry.initial_gallery(Some(owner),&root,&stack,16,vp,0).is_none());
+        assert!(!entry.same_destination(&[Page::Settings,Page::Media(42)],15,vp));
+        assert!(!entry.applied);
+        entry.revoked=true;
+        assert!(entry.initial_gallery(Some(owner),&root,&stack,15,vp,0).is_none());
+        state.phase=client::state::Phase::default();
+        assert!(RecordingManageOwner::admit(&state,10,false,false).is_none());
+    }
+
+    #[test]
+    fn w52_recording_manage_clips_direct_b_restores_only_exact_settings_opener() {
+        use super::{RecordingManageEntry,RecordingManageOwner};
+        use crate::bigpicture::{BigPicture,Page};
+        use egui::{Id,ViewportId};
+        let (_,owner)=manage_recordings_fixture();
+        let root=PathBuf::from("synthetic-root");
+        let opener=Id::new("actual-manage-row");
+        let mut bp=BigPicture::default();
+        bp.open(Page::Settings,1.0);
+        let parent=bp.stack.len(); let origin=bp.page_focus_epoch;
+        bp.focus.current=Some(opener);
+        bp.open(Page::Media(0),2.0);
+        let entry=RecordingManageEntry::after_push(owner,root.clone(),parent,origin,bp.page_focus_epoch,
+            &bp.stack,ViewportId::ROOT,opener).unwrap();
+        assert!(!entry.returned_to_opener(Some(owner),&root,&bp.stack,bp.page_focus_epoch,ViewportId::ROOT,Some(opener)));
+        bp.back(3.0);
+        assert_eq!(bp.page(),Page::Settings);
+        assert_eq!(bp.focus.current,Some(opener));
+        assert!(entry.returned_to_opener(Some(owner),&root,&bp.stack,bp.page_focus_epoch,ViewportId::ROOT,bp.focus.current));
+        assert!(!entry.returned_to_opener(Some(RecordingManageOwner{account_epoch:owner.account_epoch+1,..owner}),
+            &root,&bp.stack,bp.page_focus_epoch,ViewportId::ROOT,bp.focus.current));
+        assert!(!entry.returned_to_opener(Some(owner),&root,&bp.stack,bp.page_focus_epoch.wrapping_add(1),ViewportId::ROOT,bp.focus.current));
+        assert!(!entry.returned_to_opener(Some(owner),&root,&bp.stack,bp.page_focus_epoch,ViewportId::ROOT,Some(Id::new("different row"))));
+    }
+
     #[test]
     fn w52_native_replay_delivery_never_substitutes_another_index_or_expired_proof() {
         use super::explicit_replay_delivery_admitted;
