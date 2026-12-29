@@ -2166,11 +2166,26 @@ mod row_renderer {
         band
     }
 
+    fn power_group_focus_span(
+        row: (Id, f32, f32), heading: (Id, f32), view: f32,
+    ) -> (Id, f32, f32) {
+        let (id, top, bottom) = row;
+        let (owner, heading_top) = heading;
+        if owner == id && heading_top >= 0.0 && heading_top < top && top < bottom
+            && bottom.is_finite() && view.is_finite() && bottom - heading_top <= view
+        {
+            (id, heading_top, bottom)
+        } else {
+            // Keep the real control reachable when the whole group does not fit.
+            row
+        }
+    }
+
     #[test]
     fn w52_power_group_bands_scroll_with_the_first_control_at_all_text_scales() {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let unit = 1.42;
             let long = "Idle timer settings ".repeat(5);
             for text in [1.0, 1.25, 1.5] {
@@ -2189,6 +2204,53 @@ mod row_renderer {
                 assert!((idle.bottom() - scrolled.bottom() - 117.0).abs() < 0.01);
             }
         });
+        // This geometry-only frame has no renderer to apply the font atlas deltas.
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_power_focus_reveals_its_heading_only_when_the_pair_fits() {
+        use crate::bigpicture::focus::Scroller;
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let unit = 1.42;
+        let owner = Id::unique(("bp-set-row", POWER, "power-battery-dim"));
+        let other = Id::unique(("bp-set-row", POWER, "power-ac-dim"));
+        for text in [1.0, 1.25, 1.5] {
+            let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let title = "When on battery and idle ".repeat(3);
+                let band = power_heading_band(
+                    ui.painter(), pos2(20.0, 320.0), 210.0, unit, text, false, &title,
+                );
+                let heading = (owner, band.top());
+                let row = (owner, band.bottom(), band.bottom() + 64.0 * unit);
+                let margin = 20.0 * unit;
+                let view = row.2 - heading.1 + 2.0 * margin;
+                let mut sc = Scroller::default();
+                let clipped_heading = band.top() + 12.0 * unit;
+                sc.target = clipped_heading;
+                sc.reveal(row.1, row.2, view, margin);
+                assert_eq!(sc.target, clipped_heading); // the card alone was already visible
+
+                let joined = power_group_focus_span(row, heading, view);
+                assert_eq!(joined, (owner, band.top(), row.2));
+                let mut paused = None;
+                let (start, end) =
+                    SettingsPageLayout::follow_row(&mut paused, Some(joined), false, true).unwrap();
+                sc.reveal(start, end, view, margin);
+                assert!(sc.target <= band.top());
+                assert!(row.2 <= sc.target + view + 0.01);
+                assert_eq!(
+                    SettingsPageLayout::follow_row(&mut paused, Some(joined), true, false),
+                    None,
+                ); // deliberate wheel scrolling still wins
+                assert_eq!(power_group_focus_span(row, heading, 72.0 * unit), row);
+                assert_eq!(power_group_focus_span(row, (other, band.top()), view), row);
+            });
+            // Geometry-only frames intentionally do not submit font textures.
+            frame.textures_delta.clear();
+        }
     }
 
     // Isolate Bluetooth text geometry from the common row renderer. The
@@ -3180,14 +3242,19 @@ mod row_renderer {
                     );
                     y = r.bottom();
                 }
-                // Advance the same cursor that supplies scroll height and
-                // focus bounds. Do not register the heading as an input row.
-                if steam_skin && steam_launcher && section == POWER
+                // The paint-only title scrolls with its actual control, but
+                // never joins the hit box, action area or focus roster.
+                let power_heading = if steam_skin && steam_launcher && section == POWER
                     && let Some(title) = power::power_group_heading(&row)
+                    && let Some(key) = super::row_key(&row)
                 {
-                    y = power_heading_band(&q, pos2(x, y), width, row_scale, text, index == 0, title)
-                        .bottom();
-                }
+                    let band = power_heading_band(&q, pos2(x, y), width, row_scale, text, index == 0, title);
+                    y = band.bottom();
+                    let id = Id::unique(("bp-set-row", section, key));
+                    Some((id, band.top() - row_top))
+                } else {
+                    None
+                };
                 // Scope headings are paint-only. Within the launcher Display list the
                 // existing row clip and scroll extent also contain their full height.
                 if steam_skin && steam_launcher && section == DISPLAY
@@ -4768,6 +4835,9 @@ mod row_renderer {
                             !storage_reveal || (!skin_overlay && child.is_enabled() && row_clip.contains_rect(r)),
                             None, act);
                     }
+                }
+                if body_input.active && let Some(heading) = power_heading && let Some(row) = reveal {
+                    reveal = Some(power_group_focus_span(row, heading, row_clip.height() - 8.0 * s));
                 }
             }
             if let Some((rect,headings))=sticky_header.as_ref(){
@@ -6445,7 +6515,7 @@ mod columns {
                 sc.pos = sc.target;
             }
             let animating = sc.step(ui);
-            if (display_pane || (root_owns_input && steam_launcher && section == SYSTEM))
+            if (display_pane || (root_owns_input && steam_launcher && matches!(section, SYSTEM | POWER)))
                 && Self::display_needs_final_scroll_paint(painted_scroll_pos, sc.pos, animating) {
                 ui.ctx().request_repaint();
             }
