@@ -647,6 +647,7 @@ pub struct Controls {
     pub(crate) light_route_revision: u64,
     pub raw_volume: Option<u16>,
     qam_observed_output_muted: Option<bool>,
+    decky_audio_observed_at: Option<Instant>,
     settings_output: Option<SettingsOutputWitness>,
     settings_output_generation: u64,
     settings_output_lease: Option<SettingsOutputLease>,
@@ -698,6 +699,34 @@ pub struct Controls {
     wifi_disconnect_ticket: Option<u64>,
 }
 
+#[cfg(test)]
+#[test]
+fn w52_decky_observed_output_mute_never_uses_optimistic_or_expired_state() {
+    let now = Instant::now();
+    let mut controls = Controls {
+        current: Some(Output { target: Target::Wire { id: 8, serial: 42, name: "fixture".into() },
+            label: "Fixture".into() }),
+        qam_observed_output_muted: Some(true),
+        decky_audio_observed_at: Some(now),
+        ..Default::default()
+    };
+    assert_eq!(controls.decky_output_mute(now, None), Some(true));
+    controls.qam_observed_output_muted = Some(false);
+    assert_eq!(controls.decky_output_mute(now, Some(now)), Some(false));
+    assert_eq!(controls.decky_output_mute(now + Duration::from_secs(5), None), None);
+    assert_eq!(controls.decky_output_mute(now, Some(now + Duration::from_millis(1))), None);
+    for (switching, pending_audio, audio_error, unavailable, loading) in [
+        (true,false,false,false,false), (false,true,false,false,false),
+        (false,false,true,false,false), (false,false,false,true,false),
+        (false,false,false,false,true),
+    ] {
+        let uncertain = Controls { switching, pending_audio, audio_error, unavailable, loading, ..controls.clone() };
+        assert_eq!(uncertain.decky_output_mute(now, None), None);
+    }
+    controls.current = None;
+    assert_eq!(controls.decky_output_mute(now, None), None);
+}
+
 impl Controls {
     pub(crate) fn wifi_scanning(&self) -> bool { self.wifi_scanning }
 
@@ -733,6 +762,21 @@ impl Controls {
 
     pub(in crate::bigpicture) fn qam_output_levels(&self) -> Option<(u16, bool)> {
         self.raw_volume.zip(self.qam_observed_output_muted)
+    }
+
+    /// Only an accepted current-route observation, never the optimistic
+    /// SystemStatus volume_muted or a pending write. The visit floor also
+    /// prevents publication of a pre-switch/pre-wake cached sample.
+    pub(in crate::bigpicture) fn decky_output_mute(&self, now: Instant, since: Option<Instant>) -> Option<bool> {
+        self.qam_audio_endpoint()?;
+        if self.pending_audio || self.audio_error { return None; }
+        let observed = self.decky_audio_observed_at?;
+        if since.is_some_and(|floor| observed < floor)
+            || now.checked_duration_since(observed)? >= Duration::from_secs(5)
+        {
+            return None;
+        }
+        self.qam_observed_output_muted
     }
 
     /// Parse the native active-port observation from the exact same sink
@@ -4147,6 +4191,7 @@ impl State {
             state.outputs = a.outputs.clone();
             state.raw_volume = Some(a.volume);
             state.qam_observed_output_muted = Some(a.muted);
+            state.decky_audio_observed_at = self.audio_at;
             state.settings_output = self.report.settings_output.clone();
             state.settings_output_lease=self.settings_output_lease.clone();
             status.volume_percent = Some(a.volume.min(100) as u8);

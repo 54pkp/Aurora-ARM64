@@ -7158,8 +7158,34 @@ fn show_with_geometry(
                 let ready = true;
                 let lock_screen_active = bp.pin_modal_open() || bp.is_lock_screen_active();
                 drawer.decky.set_lock_screen_active(lock_screen_active);
+                let live_scope = (ready && rows.active && !rows.ui.ctx().will_discard()
+                    && focused && !close && !lock_screen_active
+                    && logged_in && f.app.state.online() && !f.app.demo && !f.app.exiting
+                    && client::store::preview_root().is_none()
+                    && login != 0 && f.app.state.launch_epoch != 0
+                    && (playing.is_none() || game_instance != 0))
+                    .then_some(decky::LiveScope {
+                        owner: f.app.state.steam_id, transport: f.app.state.launch_epoch,
+                        login, playback: bp.playback, revision: f.app.state.playing_revision,
+                        game_instance, wake: wake_epoch, visit: drawer.visit, drawer: drawer.instance,
+                        viewport: rows.ui.ctx().viewport_id(),
+                    });
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let hud_level = live_scope.and_then(|_| ManagedHudSession::current(f.app, bp.playback))
+                    .filter(|_| f.app.state.launching.is_none()
+                        && !f.app.resume.as_ref().is_some_and(|manager| manager.has_pending()))
+                    .and_then(|scope| drawer.perf_profile.current_qam_hud_level(scope))
+                    .map(|level| level as u8);
+                #[cfg(not(target_arch = "aarch64"))]
+                let hud_level = None;
+                let live_now = Instant::now();
+                #[cfg(target_arch = "aarch64")]
+                let observed_mute = |since| bp.sys_status.controls.decky_output_mute(live_now, since);
+                #[cfg(not(target_arch = "aarch64"))]
+                let observed_mute = |_| None;
+                let live = drawer.decky.project_live(live_scope, live_now, hud_level, observed_mute);
                 decky_nav = drawer.decky.show(
-                    &mut rows, f, bp.playback, detail, ready, _decky_accessibility,
+                    &mut rows, f, bp.playback, detail, ready, _decky_accessibility, live,
                 );
                 false
             }

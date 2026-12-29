@@ -724,6 +724,26 @@ pub(super) fn native_friends_chat_rows(bp:&mut BigPicture,f:&mut Frame,ctx:&egui
     if steam_launcher {
         if let Some(review)=chat_filter::rows(bp,f,ctx){return review;}
         let mut rows=friends_chat_rows(&f.app.prefs,flags);
+        let (on, pending, failed) = f.app.prefs.friend_avatar_motion();
+        // The existing native autosave supplies the verified readback; while
+        // this visible row is awaiting it, avoid leaving stale pending chrome
+        // on an otherwise idle viewport.
+        if pending { ctx.request_repaint_after(std::time::Duration::from_secs(1)); }
+        let feedback = if pending { t!("Saving…") }
+            else if failed { t!("Could not save the preference. Try again.") } else { "" };
+        let motion = toggle_enabled("friends-avatar-motion",
+            t!("Enable Animated Avatars & Animated Avatar Frames in your Friends List and Chat"),
+            feedback, on, !pending, act(move |bp, f, ctx| {
+                if matches!(bp.page(), Page::Settings) && bp.settings.section == FRIENDS_CHAT
+                    && !f.app.demo && !f.app.exiting && !ctx.will_discard()
+                    && ctx.current_pass_index() == 0
+                    && f.app.prefs.queue_friend_avatar_motion(on) {
+                    ctx.request_repaint();
+                }
+            }));
+        let index = rows.iter().position(|row| matches!(row,Row::Toggle{key,..} if key=="friends-compact"))
+            .unwrap_or(rows.len());
+        rows.insert(index,motion);
         let manage=chat_filter::manage_row(bp,f,ctx);
         insert_chat_filter_before_font(&mut rows,manage);
         rows

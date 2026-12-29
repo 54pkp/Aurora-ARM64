@@ -1084,6 +1084,12 @@ pub struct Prefs {
     pub friends_ignore_away_sort: bool,
     pub friends_group_by_game: bool,
     pub friends_nickname_parens: bool,
+    // Missing older fields keep the original static avatar behavior.
+    friends_animated_avatars: bool,
+    #[serde(skip)]
+    friends_avatar_motion_pending: Option<bool>,
+    #[serde(skip)]
+    friends_avatar_motion_failed: bool,
     pub qam_friends_compact: bool,
     pub(crate) chat_font_size: ChatFontSize,
     chat_disable_inline_media: bool,
@@ -1443,6 +1449,97 @@ impl Prefs {
     }
 }
 
+
+impl Prefs {
+    /// The effective saved intention and the real transaction feedback. Never
+    /// expose a tentative enable as a successful preference or start motion.
+    pub(crate) fn friend_avatar_motion(&self) -> (bool, bool, bool) {
+        (self.friends_animated_avatars, self.friends_avatar_motion_pending.is_some(),
+            self.friends_avatar_motion_failed)
+    }
+
+    pub(crate) fn queue_friend_avatar_motion(&mut self, before: bool) -> bool {
+        if self.friends_avatar_motion_pending.is_some() || self.friends_animated_avatars != before {
+            return false;
+        }
+        self.friends_avatar_motion_failed = false;
+        self.friends_avatar_motion_pending = Some(!before);
+        true
+    }
+
+    fn save_friend_avatar_motion_transaction(
+        &mut self, mut write_read: impl FnMut(&mut Self) -> Option<bool>,
+    ) {
+        let Some(desired) = self.friends_avatar_motion_pending.take() else { return; };
+        let before = self.friends_animated_avatars;
+        self.friends_animated_avatars = desired;
+        if write_read(self) == Some(desired) {
+            self.friends_avatar_motion_failed = false;
+        } else {
+            self.friends_animated_avatars = before;
+            self.friends_avatar_motion_failed = true;
+            // One rollback to the previous value, not a durable persistence
+            // claim when the storage readback itself is unavailable.
+            let _ = write_read(self);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_friend_avatar_motion_save_readback_keeps_previous_on_failure() {
+    let mut prefs: Prefs = serde_json::from_str("{}").expect("legacy missing field");
+    assert_eq!(prefs.friend_avatar_motion(), (false, false, false));
+    assert!(prefs.queue_friend_avatar_motion(false));
+    assert_eq!(prefs.friend_avatar_motion(), (false, true, false));
+    assert!(!prefs.queue_friend_avatar_motion(false));
+    let mut writes = Vec::new();
+    prefs.save_friend_avatar_motion_transaction(|p| {
+        writes.push(p.friends_animated_avatars);
+        None
+    });
+    assert_eq!(writes, [true, false]);
+    assert_eq!(prefs.friend_avatar_motion(), (false, false, true));
+    assert!(prefs.queue_friend_avatar_motion(false));
+    prefs.save_friend_avatar_motion_transaction(|p| Some(p.friends_animated_avatars));
+    assert_eq!(prefs.friend_avatar_motion(), (true, false, false));
+    assert!(!prefs.queue_friend_avatar_motion(false));
+    assert!(prefs.queue_friend_avatar_motion(true));
+    prefs.save_friend_avatar_motion_transaction(|_| Some(true));
+    assert_eq!(prefs.friend_avatar_motion(), (true, false, true));
+}
+
+#[cfg(test)]
+#[test]
+fn w52_friend_avatar_motion_exact_eframe_storage_readback() {
+    #[derive(Default)]
+    struct MotionStorage(Option<String>, bool);
+    impl eframe::Storage for MotionStorage {
+        fn get_string(&self, _: &str) -> Option<String> { self.0.clone() }
+        fn set_string(&mut self, _: &str, value: String) { if !self.1 { self.0=Some(value); } }
+        fn remove_string(&mut self, _: &str) { self.0=None; }
+        fn flush(&mut self) {}
+    }
+    let mut storage=MotionStorage::default();
+    let mut prefs=Prefs::default();
+    assert!(prefs.queue_friend_avatar_motion(false));
+    let mut write=|p:&mut Prefs| {
+        eframe::set_value(&mut storage,"prefs",p);
+        eframe::get_value::<Prefs>(&storage,"prefs").map(|observed| observed.friends_animated_avatars)
+    };
+    prefs.save_friend_avatar_motion_transaction(&mut write);
+    assert_eq!(prefs.friend_avatar_motion(),(true,false,false));
+    drop(write);
+    assert_eq!(eframe::get_value::<Prefs>(&storage,"prefs").unwrap().friend_avatar_motion(),(true,false,false));
+    storage.1=true;
+    assert!(prefs.queue_friend_avatar_motion(true));
+    prefs.save_friend_avatar_motion_transaction(|p| {
+        eframe::set_value(&mut storage,"prefs",p);
+        eframe::get_value::<Prefs>(&storage,"prefs").map(|observed| observed.friends_animated_avatars)
+    });
+    assert_eq!(prefs.friend_avatar_motion(),(true,false,true));
+    assert!(eframe::get_value::<Prefs>(&storage,"prefs").unwrap().friend_avatar_motion().0);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct NetworkShareEdit {
@@ -2108,6 +2205,9 @@ impl Default for Prefs {
             friends_ignore_away_sort: false,
             friends_group_by_game: false,
             friends_nickname_parens: false,
+            friends_animated_avatars: false,
+            friends_avatar_motion_pending: None,
+            friends_avatar_motion_failed: false,
             qam_friends_compact: false,
             chat_font_size: ChatFontSize::default(),
             chat_disable_inline_media: false,
@@ -11710,6 +11810,17 @@ impl eframe::App for SteamApp {
                 eframe::get_value::<Prefs>(storage, "prefs")
                     .and_then(|observed| observed.bp_steam_networking_share_ip.get(&owner).copied())
             } else { None }
+        });
+        // Global native avatar motion intent uses the same eframe storage
+        // serialize/readback; no separate config write, no network request.
+        self.prefs.save_friend_avatar_motion_transaction(|prefs| {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            prefs.with_save_snapshot(flags, precompile, |snapshot| {
+                eframe::set_value(storage, "prefs", snapshot);
+            });
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            eframe::set_value(storage, "prefs", prefs);
+            eframe::get_value::<Prefs>(storage, "prefs").map(|observed| observed.friends_animated_avatars)
         });
         self.sync_network_share(); // only confirmed relaxation can change live publication
         // eframe restores its own "window" entry even with persist_window

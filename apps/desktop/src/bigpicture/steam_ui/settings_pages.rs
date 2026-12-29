@@ -4998,13 +4998,13 @@ mod row_renderer {
                         y += height;
                     }
                 }
-                // The Friends and Chat labels are paint-only; focus enters the
-                // real toggle below each heading without an extra stop.
+                // The native page starts with the nickname example card.
+                // Remaining section headings are paint-only (no focus stop).
                 if steam_skin && section == FRIENDS_CHAT
                     && let Row::Toggle { key, .. } = &row
                     && let Some(title) = match key.as_str() {
-                        "friends-nickname-parens" => Some(t!("Friends list")),
                         "friends-qam-compact" => Some(t!("Quick Access")),
+                        "friends-chat-disable-inline" => Some(t!("Chat")),
                         "notif-chat" => Some(t!("Chat notifications")),
                         _ => None,
                     }
@@ -5831,25 +5831,38 @@ mod row_renderer {
                         let brief = security_grouped && !security_more_open && enabled
                             && matches!(key.as_str(), "sec-pin-wake" | "sec-pin-desktop")
                             && bp.focus.current != Some(toggle_id);
-                        let note_geometry = !brief && !note.is_empty();
+                        let nickname_preview = steam_skin && steam_launcher && section == FRIENDS_CHAT
+                            && key == "friends-nickname-parens";
+                        let label = if nickname_preview {
+                            t!("Append nicknames to friends' names").to_owned()
+                        } else { label };
+                        let note_geometry = !nickname_preview && !brief && !note.is_empty();
                         let room = if steam_skin {
                             let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 44.0));
                             steam_skin_settings::settings_toggle_geometry(bounds, control_scale, note_geometry).label.width().max(1.0)
                         } else {
                             (width - 48.0 * s - 68.0 * s - 18.0 * s).max(80.0)
                         };
-                        let mut label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, settings_text_rows(steam_skin, 2));
+                        let label_rows = if nickname_preview || (steam_skin && section == FRIENDS_CHAT && key == "friends-avatar-motion") {
+                            4
+                        } else { settings_text_rows(steam_skin, 2) };
+                        let mut label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, label_rows);
                         let show_note = note_geometry && !(gap7_screen && matches!(key.as_str(), "gap7-family-copies" | "lib-whats-new"));
                         let note_g = show_note.then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room, settings_text_rows(steam_skin, 3)));
-                        let h = field_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some());
+                        let base_h = field_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some());
+                        let preview_h = if nickname_preview { (44.0 * row_scale).max(36.0 * control_scale) } else { 0.0 };
+                        let h = base_h + preview_h;
                         let r = column.next(&mut y, h, row_gap);
                         let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
+                        let toggle_row = if nickname_preview {
+                            Rect::from_min_max(shown.min, pos2(shown.right(), (shown.top()+base_h).min(shown.bottom())))
+                        } else { shown };
                         if steam_skin && enabled && hit.focused != pre_focused {
                             label_col = toggle_label_col(hit.focused);
-                            label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, settings_text_rows(steam_skin, 2));
+                            label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, label_rows);
                         }
                         if steam_skin {
-                            let geom = steam_skin_settings::settings_toggle_geometry(shown, control_scale, note_geometry);
+                            let geom = steam_skin_settings::settings_toggle_geometry(toggle_row, control_scale, note_geometry);
                             // A locked row stays static and retires any in-flight visual
                             // phase, without changing its existing action/permission gate.
                             let switch_secs = if reduced_motion || !enabled { 0.0 } else { SpMotion::TOGGLE_SECS };
@@ -5880,6 +5893,36 @@ mod row_renderer {
                             steam_skin_settings::paint_settings_toggle_text(
                                 &q, geom.label, label_g, note_g, (label_col, note_col), s,
                             );
+                            if nickname_preview {
+                                let example = model::Persona {
+                                    name: t!("Example friend").into(),
+                                    nickname: Some(t!("Nickname").into()),
+                                    state: model::PersonaState::Online,
+                                    ..Default::default()
+                                };
+                                let name = crate::bigpicture::steam_skin_views::friend_display_name(&example, true, on);
+                                let preview = Rect::from_min_max(
+                                    pos2(geom.label.left(), toggle_row.bottom()),
+                                    pos2(shown.right()-((16.0*control_scale).min(shown.width()*0.12)), shown.bottom()),
+                                );
+                                if let Some((avatar, text_rect)) = nickname_example_geometry(preview, row_scale) {
+                                    let p = q.with_clip_rect(preview.intersect(q.clip_rect()));
+                                    let accent = crate::bigpicture::steam_skin_views::FriendStatus::Online.accent_color();
+                                    p.rect_filled(avatar, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
+                                    p.rect_filled(Rect::from_min_max(
+                                        pos2(avatar.right()-(3.0*row_scale).min(avatar.width()),avatar.top()),avatar.max),
+                                        egui::CornerRadius::ZERO, accent);
+                                    // Anonymous silhouette, never actual profile art.
+                                    let mid=avatar.center();
+                                    p.circle_filled(pos2(mid.x,mid.y-avatar.height()*0.18),avatar.height()*0.15,SpPalette::GREYNEUTRAL_10);
+                                    p.circle_filled(pos2(mid.x,mid.y+avatar.height()*0.24),avatar.height()*0.25,SpPalette::GREYNEUTRAL_10);
+                                    let p=p.with_clip_rect(text_rect.intersect(p.clip_rect()));
+                                    paint::line(&p,pos2(text_rect.left(),text_rect.top()+text_rect.height()*0.26),
+                                        Align2::LEFT_CENTER,&name,w::font_semibold((14.0*row_scale).min(text_rect.height()*0.44)),if hit.focused {label_col} else {accent},text_rect.width());
+                                    paint::line(&p,pos2(text_rect.left(),text_rect.top()+text_rect.height()*0.73),
+                                        Align2::LEFT_CENTER,t!("Online"),w::font_medium((12.0*row_scale).min(text_rect.height()*0.40)),accent,text_rect.width());
+                                }
+                            }
                         } else {
                             let text_x = shown.left() + 24.0 * s;
                             let right = shown.right() - 24.0 * s;
@@ -5907,7 +5950,7 @@ mod row_renderer {
                             }
                         }
                         let primary = steam_skin.then(|| steam_skin_settings::settings_toggle_geometry(
-                            shown, control_scale, note_geometry).track);
+                            toggle_row, control_scale, note_geometry).track);
                         if steam_skin && steam_launcher && section == DISPLAY && key == "disp-auto-ui-scale"
                             && hit.focused && enabled
                             && let Some(target) = body_input.display_reveal_target(r, primary)
@@ -9770,5 +9813,31 @@ mod wave89_settings_parity_tests {
         assert!((layout.list.top() + downloads.top + downloads.height - 998.97).abs() < 0.1);
         assert!(layout.list.top() + cloud.top < layout.list.bottom());
         assert!(layout.list.top() + cloud.top + cloud.height > layout.list.bottom());
+    }
+}
+
+fn nickname_example_geometry(preview: Rect, scale: f32) -> Option<(Rect,Rect)> {
+    if !preview.is_positive() || !scale.is_finite() || scale<=0.0 { return None; }
+    let side=(36.0*scale).min(preview.height()*0.94).min(preview.width()*0.36);
+    let gap=(8.0*scale).min(preview.width()*0.10);
+    if side<=0.0 {return None;}
+    let avatar=Rect::from_min_size(pos2(preview.left(),preview.center().y-side*0.5),vec2(side,side));
+    let text=Rect::from_min_max(pos2(avatar.right()+gap,preview.top()),preview.max);
+    (text.is_positive() && preview.contains_rect(avatar) && preview.contains_rect(text)).then_some((avatar,text))
+}
+
+#[cfg(test)]
+#[test]
+fn w52_nickname_example_stays_below_the_switch_in_narrow_scaled_rows() {
+    for scale in [1.0,1.25,1.42,1.5] {
+        for width in [100.0,240.0,800.0] {
+            let toggle=Rect::from_min_size(pos2(0.0,0.0),vec2(width,44.0*scale));
+            let preview=Rect::from_min_size(pos2(12.0,toggle.bottom()),vec2(width-24.0,44.0*scale));
+            let geom=steam_skin_settings::settings_toggle_geometry(toggle,scale,false);
+            let (avatar,text)=nickname_example_geometry(preview,scale).expect("positive native example");
+            assert!(preview.contains_rect(avatar) && preview.contains_rect(text));
+            assert!(avatar.right()<text.left() && avatar.top()>=geom.track.bottom());
+            assert!(text.top()>=geom.track.bottom());
+        }
     }
 }

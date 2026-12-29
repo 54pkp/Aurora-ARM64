@@ -2190,8 +2190,8 @@ impl BackPaddleBindings {
     }
 }
 
-/// The editor's twenty independently addressable sources. The variant includes
-/// side and slot; UI row offsets are never wire identifiers.
+/// The original twenty wire slots and appended independent single-pad slots.
+/// The variant includes exact surface and slot; UI offsets are never wire IDs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all="snake_case")]
 #[repr(u8)]
@@ -2199,12 +2199,19 @@ pub enum NativeSource {
     LtFull, LtSoft, RtFull, RtSoft, LeftStickClick, LeftStickTouch, RightStickClick, RightStickTouch,
     LeftPadClick, LeftPadTouch, LeftPadUp, LeftPadDown, LeftPadLeft, LeftPadRight,
     RightPadClick, RightPadTouch, RightPadUp, RightPadDown, RightPadLeft, RightPadRight,
+    // Appended wire identities; a single surface is never a left/right pad.
+    SinglePadClick, SinglePadTouch, SinglePadUp, SinglePadDown, SinglePadLeft, SinglePadRight,
 }
 impl NativeSource {
     pub const ROWS:[Self;20]=[Self::LtFull,Self::LtSoft,Self::RtFull,Self::RtSoft,
         Self::LeftStickClick,Self::LeftStickTouch,Self::RightStickClick,Self::RightStickTouch,
         Self::LeftPadClick,Self::LeftPadTouch,Self::LeftPadUp,Self::LeftPadDown,Self::LeftPadLeft,Self::LeftPadRight,
         Self::RightPadClick,Self::RightPadTouch,Self::RightPadUp,Self::RightPadDown,Self::RightPadLeft,Self::RightPadRight];
+    pub const SINGLE:[Self;6]=[Self::SinglePadClick,Self::SinglePadTouch,Self::SinglePadUp,
+        Self::SinglePadDown,Self::SinglePadLeft,Self::SinglePadRight];
+    pub const COUNT:usize=26;
+    pub fn all()->impl Iterator<Item=Self>{Self::ROWS.into_iter().chain(Self::SINGLE)}
+    pub fn is_single_pad(self)->bool{Self::SINGLE.contains(&self)}
     pub fn bit(self)->u32 {1u32 << self as u8}
     pub fn inherited_label(self)->&'static str {
         match self { Self::LtFull => "LT (analog)", Self::RtFull => "RT (analog)",
@@ -2264,7 +2271,11 @@ impl NativeBindingGroup {
     pub fn validate(app: AppId, groups:&[Self])->bool {
         app != 0 && groups.len()<=128 && groups.iter().enumerate().all(|(i,g)| {
             let s=&g.scope;
-            !g.is_empty() && g.entries.len() + g.commands.len() <= NativeSource::ROWS.len()
+            !g.is_empty() && g.entries.len() + g.commands.len() <= NativeSource::COUNT
+                // The existing program bank serialization still has a 20-program cap.
+                && g.commands.len() <= NativeSource::ROWS.len()
+                && (!g.entries.keys().chain(g.commands.keys()).any(|s|s.is_single_pad()) ||
+                    (scoped_native_v2(app,s) && s.get("device").is_some_and(|d|d.get("gyro_source").is_none())))
                 && (g.commands.is_empty() || (scoped_native_v2(app,s)
                     && s.get("device").is_some_and(|d|d.get("gyro_source").is_none())))
                 && g.commands.iter().all(|(source, program)| !g.entries.contains_key(source) && program.valid())
@@ -2408,6 +2419,19 @@ impl NativeDpadMode {
     fn is_unchanged(&self)->bool{*self==Self::Unchanged}
 }
 
+/// Explicit new output behavior, not inferred from a legacy template or gain.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum NativeTouchMode {
+    #[default]
+    Inherit,
+    Directions,
+    RightStick,
+}
+impl NativeTouchMode {
+    pub const fn default_modes()->[Self;3]{[Self::Inherit;3]}
+    fn is_default_modes(modes:&[Self;3])->bool{*modes==Self::default_modes()}
+}
 /// Desired gain/inversion, independent for the real right stick and right pad,
 /// plus the optional independent physical D-pad behavior. Saved is not output ACK.
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
@@ -2424,6 +2448,10 @@ pub struct ScopedAxisTuning{
     pub left_stick_invert_y:bool,
     #[serde(default,skip_serializing_if="NativeDpadMode::is_unchanged")]
     pub dpad_mode:NativeDpadMode,
+    // Physical left, right, and independent single surface, in that order.
+    // Sparse old preferences never enable any new output.
+    #[serde(default="NativeTouchMode::default_modes",skip_serializing_if="NativeTouchMode::is_default_modes")]
+    pub touch_modes:[NativeTouchMode;3],
     // Separate proven physical IMU route. Missing or explicit inherit retains
     // exactly the old per-app/global fallback, not another device's choice.
     #[serde(default,skip_serializing_if="GyroBehaviorMode::is_inherit")]
@@ -2486,13 +2514,15 @@ pub fn selected_gyro_scope(base:&serde_json::Value,document:&LayoutDocument,
     result["set"]=serde_json::json!(name);result["index"]=serde_json::json!(i);Some(result)
 }
 impl Default for ScopedAxisTuning{
-    fn default()->Self{Self{right_stick_gain_pct:100,right_pad_gain_pct:100,right_stick_invert_y:false,right_pad_invert_y:false,left_stick:Default::default(),right_stick:Default::default(),left_stick_gain_pct:100,left_stick_invert_y:false,dpad_mode:NativeDpadMode::Unchanged,gyro_mode:GyroBehaviorMode::Inherit,gyro_gate:None}}
+    fn default()->Self{Self{right_stick_gain_pct:100,right_pad_gain_pct:100,right_stick_invert_y:false,right_pad_invert_y:false,left_stick:Default::default(),right_stick:Default::default(),left_stick_gain_pct:100,left_stick_invert_y:false,dpad_mode:NativeDpadMode::Unchanged,touch_modes:NativeTouchMode::default_modes(),gyro_mode:GyroBehaviorMode::Inherit,gyro_gate:None}}
 }
 impl ScopedAxisTuning{
     pub fn valid(self)->bool{(25..=200).contains(&self.right_stick_gain_pct) && (25..=200).contains(&self.right_pad_gain_pct)
-        && self.gyro_gate.is_none_or(ScopedGyroGate::valid) && self.sticks_valid()}
+        && self.gyro_gate.is_none_or(ScopedGyroGate::valid) && self.sticks_valid()
+        && self.touch_modes[0]!=NativeTouchMode::RightStick
+        && self.touch_modes[2]!=NativeTouchMode::RightStick}
     pub(crate) fn axis_adjusted(self)->bool{
-        self.right_stick_gain_pct!=100 || self.right_pad_gain_pct!=100 || self.right_stick_invert_y || self.right_pad_invert_y || self.stick_adjusted()
+        self.right_stick_gain_pct!=100 || self.right_pad_gain_pct!=100 || self.right_stick_invert_y || self.right_pad_invert_y || self.stick_adjusted() || self.touch_modes!=NativeTouchMode::default_modes()
     }
 }
 #[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
@@ -3361,6 +3391,14 @@ fn merge_native_sources_exact(v2:&NativeRoute,legacy:&NativeRoute)->NativeRoute 
 /// the route or the actual output write. The caller supplies its real id.
 fn clear_native_source_receipts(runtime:&mut ActionRuntime,device_id:&str){
     runtime.native_write.retain(|(device,_),_|device!=device_id);
+}
+// Capability failure is local to those touch sources. Do not clear
+// independent trigger, stick, or manual mapping receipts on the same pad.
+pub(crate) fn revoke_native_source_receipts_mask(device_id:&str,mask:u32){
+    if mask==0{return;}
+    if let Some(mut runtime)=ACTION_RUNTIME.get().and_then(|m|m.lock().ok()){
+        runtime.native_write.retain(|(device,source),_|device!=device_id || source.bit()&mask==0);
+    }
 }
 pub(crate) fn revoke_native_source_receipts(device_id:&str){
     // Call only outside the host write/foreground locks. Once called,
@@ -5702,4 +5740,45 @@ mod w42_private_action_set_tests {
         drop(dir);
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn w52_touch_sources_sparse_legacy_and_exact_scoped_readback(){
+    use NativeTouchMode::*;
+    let old=ScopedAxisTuning::default();
+    let json=serde_json::to_value(old).unwrap();
+    assert!(json.get("touch_modes").is_none());
+    assert_eq!(serde_json::from_value::<ScopedAxisTuning>(json).unwrap(),old);
+    assert_eq!(NativeSource::ROWS.len(),20);
+    assert_eq!(NativeSource::all().count(),26);
+    assert_eq!(NativeSource::RightPadRight as u8,19);
+    assert_eq!(NativeSource::SinglePadClick as u8,20);
+    assert_eq!(NativeSource::SinglePadRight as u8,25);
+    let scope=serde_json::json!({"scope_version":2,"owner":7,"login_epoch":2,"account":7,
+        "game":42,"choice":BindingChoice::Auto,"layout_sha256":"b".repeat(64),"copy_sha256":"c".repeat(64),
+        "device":{"backend":"SDL3","id":"fixture","generation":3,"epoch":"fixture","vendor":1,"product":2}});
+    let mut legacy=scope.clone();legacy.as_object_mut().unwrap().remove("scope_version");
+    let mut bindings=Vec::new();
+    assert!(!NativeBindingGroup::set(42,&mut bindings,&legacy,NativeSource::SinglePadClick,Some(NativeTarget::A)));
+    assert!(bindings.is_empty());
+    for source in NativeSource::all(){
+        assert!(NativeBindingGroup::set(42,&mut bindings,&scope,source,Some(NativeTarget::A)));
+    }
+    assert_eq!(bindings[0].entries.len(),26);
+    let raw=serde_json::to_string(&bindings).unwrap();
+    assert_eq!(serde_json::from_str::<Vec<NativeBindingGroup>>(&raw).unwrap(),bindings);
+    let mut axes=Vec::new();
+    let mode=ScopedAxisTuning{touch_modes:[Directions,RightStick,Inherit],..old};
+    assert!(NativeAxisGroup::set(42,&mut axes,&scope,old,mode));
+    assert_eq!(NativeAxisGroup::desired(42,&axes,&scope),Some(mode));
+    let persisted=serde_json::to_value(&axes).unwrap();
+    let restored:Vec<NativeAxisGroup>=serde_json::from_value(persisted).unwrap();
+    assert_eq!(NativeAxisGroup::desired(42,&restored,&scope),Some(mode));
+    let mut changed=scope.clone();changed["device"]["generation"]=4.into();
+    assert_eq!(NativeAxisGroup::desired(42,&axes,&changed),Some(old));
+    assert!(!NativeAxisGroup::set(42,&mut axes,&scope,old,old));
+    let invalid=ScopedAxisTuning{touch_modes:[RightStick,Inherit,Inherit],..old};
+    assert!(!NativeAxisGroup::set(42,&mut axes,&scope,mode,invalid));
+    assert!(NativeAxisGroup::set(42,&mut axes,&scope,mode,old));
+    assert!(axes.is_empty());
 }

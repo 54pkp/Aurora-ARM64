@@ -157,6 +157,78 @@ struct PanelAux {
     picker_local_count: Option<Option<usize>>,
 }
 
+// Native-only scoped scalar projection; none of these identifiers is serialized.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct LiveState {
+    pub(super) muted: Option<bool>,
+    pub(super) hud_level: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct LiveScope {
+    pub(super) owner: model::SteamId,
+    pub(super) transport: u64,
+    pub(super) login: u64,
+    pub(super) playback: crate::bigpicture::Playback,
+    pub(super) revision: u64,
+    pub(super) game_instance: u64,
+    pub(super) wake: u64,
+    pub(super) visit: u64,
+    pub(super) drawer: u64,
+    pub(super) viewport: egui::ViewportId,
+}
+
+#[derive(Default)]
+struct LiveVisit {
+    scope: Option<LiveScope>,
+    observed: bool,
+    floor: Option<Instant>,
+}
+
+impl LiveVisit {
+    fn observe(&mut self, scope: Option<LiveScope>, now: Instant) -> bool {
+        // A newly constructed drawer also has no evidence of when the
+        // preceding account's sample was taken. Require a read in this visit.
+        if !self.observed || self.scope != scope {
+            self.floor = Some(now);
+        }
+        self.observed = true;
+        self.scope = scope;
+        scope.is_some()
+    }
+
+    fn retire(&mut self) {
+        if self.scope.is_some() {
+            self.observe(None, Instant::now());
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_decky_live_scope_retires_pre_switch_and_pre_wake_audio() {
+    use crate::bigpicture::Playback;
+    let t = Instant::now();
+    let a = LiveScope { owner: 7, transport: 2, login: 3, playback: Playback::Steam(10),
+        revision: 4, game_instance: 5, wake: 6, visit: 7, drawer: 8, viewport: egui::ViewportId::ROOT };
+    let mut visit = LiveVisit::default();
+    assert!(visit.observe(Some(a), t));
+    assert_eq!(visit.floor, Some(t));
+    let b = LiveScope { playback: Playback::Steam(11), revision: 5, game_instance: 6, ..a };
+    let switched = t + Duration::from_millis(10);
+    assert!(visit.observe(Some(b), switched));
+    assert_eq!(visit.floor, Some(switched));
+    assert!(visit.observe(Some(b), switched + Duration::from_millis(1)));
+    assert_eq!(visit.floor, Some(switched));
+    let woke = switched + Duration::from_secs(1);
+    assert!(visit.observe(Some(LiveScope { wake: 7, ..b }), woke));
+    assert_eq!(visit.floor, Some(woke));
+    assert!(!visit.observe(None, woke + Duration::from_millis(1)));
+    let relogin = woke + Duration::from_millis(2);
+    assert!(visit.observe(Some(LiveScope { owner: 9, login: 9, ..b }), relogin));
+    assert_eq!(visit.floor, Some(relogin));
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     snapshot: Option<Snapshot>,
@@ -190,6 +262,7 @@ pub(super) struct Panel {
     revoked: bool,
     bound: Option<(crate::bigpicture::Playback, Option<u32>, model::SteamId, bool)>,
     bound_login_epoch: Option<(u64, u64)>,
+    live_visit: LiveVisit,
 }
 
 struct Snapshot {
@@ -530,6 +603,7 @@ impl Panel {
     }
 
     pub(super) fn cancel(&mut self) {
+        self.live_visit.retire();
         self.picker_changed();
         self.management.close();
         self.native_modals.retire();
@@ -573,6 +647,7 @@ impl Panel {
     }
 
     pub(super) fn pause_or_cancel(&mut self) {
+        self.live_visit.retire();
         self.native_modals.suspend();
         self.wine_versions.reset();
         if self.has_always_render_host() {
@@ -783,6 +858,18 @@ impl Panel {
         changed
     }
 
+    pub(super) fn project_live(
+        &mut self, scope: Option<LiveScope>, now: Instant, hud_level: Option<u8>,
+        observed_mute: impl FnOnce(Option<Instant>) -> Option<bool>,
+    ) -> LiveState {
+        let scope = scope.filter(|_| !self.fixture && !self.lock_screen_active && !isolated_probe());
+        if !self.live_visit.observe(scope, now) { return LiveState::default(); }
+        LiveState {
+            muted: observed_mute(self.live_visit.floor),
+            hud_level: hud_level.filter(|level| *level <= 4),
+        }
+    }
+
     pub(super) fn show(
         &mut self,
         rows: &mut DrawerRows<'_>,
@@ -791,6 +878,7 @@ impl Panel {
         detail_game: Option<u32>,
         context_ready: bool,
         accessibility: (bool, bool, u8),
+        mut live: LiveState,
     ) -> Option<Navigation> {
         let current = (
             target,
@@ -844,7 +932,7 @@ impl Panel {
             }
             d.insert_temp(Id::unique(native_modal::LIVE_LOCK_CTX_KEY), live_lock_screen);
         });
-        if live_lock_screen { self.native_modals.suspend(); }
+        if live_lock_screen { self.native_modals.suspend(); self.live_visit.retire(); live = LiveState::default(); }
         if self.status_toast.is_some_and(|(_, until)| Instant::now() >= until) {
             self.status_toast = None;
         }
@@ -970,7 +1058,7 @@ impl Panel {
                     let mut info = if self.fixture {
                         serde_json::json!({"language":"schinese","apps":[],"game":null})
                     } else {
-                        context::snapshot(f, target, detail_game)
+                        context::snapshot(f, target, detail_game, live)
                     };
                     if let Some(obj) = info.as_object_mut() {
                         let css = rows.ui.ctx().data(|d| d.get_temp::<String>(Id::unique(native_modal::LIVE_THEME_CTX_KEY)))
@@ -1004,7 +1092,7 @@ impl Panel {
                         if !live_lock_screen && !self.lock_screen_active { self.native_modals.resume(); }
                         h.resume();
                     }
-                    h.drain_ui_actions(f);
+                    h.drain_ui_actions(f, live);
                     if let Some(msg) = self.native_modals.take_status_toast()
                         && should_surface_status_toast(msg)
                     {
