@@ -258,6 +258,31 @@ impl ScalingFilter {
     pub const PRIMARY_FILTERS: [Self; 3] = [Self::Linear, Self::Nearest, Self::Fsr];
 }
 
+/// Sway v3 per-root texture choices. Zero restores/follows the native
+/// scene choice; it is never proof of a particular sampler.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum NativeTextureFilter { Native = 0, Linear = 1, Nearest = 2 }
+
+impl NativeTextureFilter {
+    pub fn from_wire(value: u32) -> Option<Self> {
+        match value { 0 => Some(Self::Native), 1 => Some(Self::Linear), 2 => Some(Self::Nearest), _ => None }
+    }
+    pub fn for_selection(choice: ScalingFilter) -> Option<Self> {
+        match choice {
+            ScalingFilter::Linear => Some(Self::Linear),
+            ScalingFilter::Nearest => Some(Self::Nearest),
+            ScalingFilter::Integer | ScalingFilter::Fsr => None,
+        }
+    }
+}
+
+/// Only an immutable, classified final launch and its current real process
+/// can clear independent scaler / frame-generation ownership. None is unknown.
+pub fn managed_texture_permission(owner:u64, login:u64, app:AppId, revision:u64, pid:u32, birth:u64) -> Option<bool> {
+    crate::launch::managed_texture_permission(owner, login, app, revision, pid, birth)
+}
+
 /// Portable power profile preset mapped 1:1 with `armada_power::ArmadaPowerProfile`
 /// (`org.armada.Power1.Profile`) in `apps/desktop`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1393,7 +1418,7 @@ fn merge_mangohud_config(existing: Option<&str>, overlay: OverlayLevel, fps_limi
 
 /// Actual Wine scaling family. Any explicit assignment/removal owns this
 /// whole route: a profile must not silently complete or replace it.
-const WINE_SCALING_KEYS: [&str; 3] = [
+pub(crate) const WINE_SCALING_KEYS: [&str; 3] = [
     "WINE_FULLSCREEN_INTEGER_SCALING", "WINE_FULLSCREEN_FSR", "WINE_FULLSCREEN_FSR_STRENGTH",
 ];
 
@@ -1405,7 +1430,8 @@ fn scaling_launch_route(filter: ScalingFilter, framegen: bool, reserved: bool) -
     use ScalingLaunchRoute as Route;
     match filter {
         ScalingFilter::Linear => Route::Default,
-        // No verified per-game nearest launch consumer. Integer changes
+        // No child-environment nearest consumer. The live Sway v3 request
+        // uses its separate authenticated per-root channel. Integer changes
         // geometry and must never be a silent substitute for Pixel.
         ScalingFilter::Nearest => Route::NearestUnavailable,
         _ if framegen => Route::FrameGeneration,

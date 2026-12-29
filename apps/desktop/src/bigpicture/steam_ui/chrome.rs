@@ -7145,6 +7145,30 @@ mod tests {
         assert_ne!(b_key, c_key);
         assert_eq!(inbound_key, Some(HeaderVoiceTarget::Incoming(session)));
 
+        // The actual admitted incoming set may change while the same generic
+        // incoming-list header route remains live. A new individual toast
+        // must not replace the header scope or invalidate another cell.
+        let mut state=client::State::default();
+        state.steam_id=session.account;
+        state.phase=client::state::Phase::LoggedIn;
+        state.link=client::Link::Online;
+        state.voice_session_scope=Some(session);
+        state.friends.insert(8,model::Relationship::Friend);
+        state.friends.insert(9,model::Relationship::Friend);
+        let first=model::voice::VoiceInviteTicket {session,peer:8,voice_chat:100,generation:1};
+        let second=model::voice::VoiceInviteTicket {peer:9,voice_chat:101,generation:2,..first};
+        state.voice.incoming_tickets=vec![first];
+        let before=super::super::voice_toast_projection(&state);
+        assert_eq!(HeaderVoiceTarget::from_projection(super::super::voice_projection(&state)),inbound_key);
+        state.voice.incoming_tickets.push(second);
+        let after=super::super::voice_toast_projection(&state);
+        assert_eq!(after.new_since(&before).collect::<Vec<_>>(),[VoiceNoticeKey::IncomingTicket(second)]);
+        assert_eq!(HeaderVoiceTarget::from_projection(super::super::voice_projection(&state)),inbound_key);
+        state.voice.incoming_tickets.retain(|ticket|*ticket!=first);
+        assert_eq!(HeaderVoiceTarget::from_projection(super::super::voice_projection(&state)),inbound_key);
+        state.voice.incoming_tickets.clear();
+        assert_eq!(HeaderVoiceTarget::from_projection(super::super::voice_projection(&state)),None);
+
         let screen = Rect::from_min_size(pos2(13.0, 7.0), vec2(600.0, 720.0));
         let layout = re5_header_layout_with_activity(screen, 1.5, Re5Left::Icon,
             Re5Indicators { download: true, bell: true, recording: true, party: true,

@@ -1807,6 +1807,7 @@ pub(crate) fn coalesce_feedback(toasts: &mut Vec<crate::app::Toast>, now: f64) {
     // or inbox items merely because preview privacy renders the same text.
     let mut seen = std::collections::HashSet::new();
     let mut replay_seen = std::collections::HashSet::new();
+    let mut shot_seen = std::collections::HashSet::new();
     toasts.retain(|toast| {
         if !(toast.until.is_finite() && toast.until > now) {
             return false;
@@ -1814,6 +1815,12 @@ pub(crate) fn coalesce_feedback(toasts: &mut Vec<crate::app::Toast>, now: f64) {
         if let Some(key) = toast.replay_feedback_key() {
             // Match the verified receipt, never localized text or duration.
             replay_seen.insert(key)
+        } else if let Some(key) = toast.screenshot_feedback_key() {
+            shot_seen.insert(key)
+        } else if toast.is_admitted_named_screenshot() {
+            // The local writer's actual named receipt was already admitted
+            // once by the receipt log; no guessed ID or localized-text merge.
+            true
         } else {
             !toast.is_feedback() || seen.insert((toast.is_screenshot(), toast.title.clone(), toast.body.clone()))
         }
@@ -2957,6 +2964,41 @@ fn w49_same_text_verified_replays_are_distinct_by_scoped_job_only() {
     assert!(!cards[7].is_feedback());
     coalesce_feedback(&mut cards, 5.0);
     assert_eq!(cards.iter().map(|t| t.until).collect::<Vec<_>>(), [6.0, 6.1, 6.2, 6.3, 6.4, 7.0, 8.0]);
+}
+
+#[cfg(test)]
+#[test]
+fn w52_verified_screenshot_tickets_keep_independent_deadlines_without_text_identity() {
+    use crate::app::{ScreenshotNoticeReceipt, Toast};
+    use std::num::NonZeroU64;
+    let launch = std::time::Instant::now();
+    let ticket = |serial| ScreenshotNoticeReceipt::Ticket(NonZeroU64::new(serial).unwrap());
+    let shot = |receipt, until| Toast::scoped_screenshot_for_test(
+        7, 1, 4, launch, receipt, "Saved", "", until);
+    let mut cards = vec![
+        shot(ticket(1), 5.0),
+        shot(ticket(2), 6.0),
+        Toast::scoped_screenshot_for_test(7, 1, 4, launch, ticket(1), "Changed", "source", 8.0),
+        Toast::scoped_screenshot_for_test(7, 1, 5, launch, ticket(1), "Saved", "", 6.1),
+        Toast::scoped_screenshot_for_test(8, 1, 4, launch, ticket(1), "Saved", "", 6.2),
+        shot(ScreenshotNoticeReceipt::AdmittedNamed, 6.3),
+        shot(ScreenshotNoticeReceipt::AdmittedNamed, 6.4),
+        shot(ScreenshotNoticeReceipt::Anonymous, 7.0),
+        shot(ScreenshotNoticeReceipt::Anonymous, 8.0),
+        Toast::chat_for_test("Saved", "", 8.0),
+        Toast::download_complete_for_test("Saved", "", 8.0),
+        shot(ticket(3), f64::NAN),
+    ];
+    coalesce_feedback(&mut cards, 3.0);
+    assert_eq!(cards.iter().map(|t| t.until).collect::<Vec<_>>(),
+        [5.0, 6.0, 6.1, 6.2, 6.3, 6.4, 7.0, 8.0, 8.0]);
+    assert_ne!(cards[0].screenshot_feedback_key(), cards[1].screenshot_feedback_key());
+    assert_eq!(cards[0].display_parts(true), cards[1].display_parts(true));
+    assert_eq!(steam_notice_elapsed_ms(&cards[0], 3.0), Some(3000));
+    assert_eq!(steam_notice_elapsed_ms(&cards[1], 3.0), Some(2000));
+    coalesce_feedback(&mut cards, 5.0);
+    assert_eq!(cards.iter().map(|t| t.until).collect::<Vec<_>>(),
+        [6.0, 6.1, 6.2, 6.3, 6.4, 7.0, 8.0, 8.0]);
 }
 
 #[cfg(test)]

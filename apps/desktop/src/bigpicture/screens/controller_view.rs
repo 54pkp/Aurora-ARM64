@@ -16,6 +16,55 @@ use std::time::{Duration, Instant};
 use ui::widgets as w;
 
 use view_only::{ReadOnlyVisit, ViewLayoutIntent, ViewLayoutSnapshot, ViewSelection, ViewSurface};
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+use super::controller_layout::SavedGyroViewConfig;
+// The native editor is not linked on Windows headless test hosts. They
+// exercise the same typed display projection with synthetic witnesses.
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+struct SavedGyroViewConfig;
+
+/// The layout document is the authenticated result of the single existing
+/// read flight; parsing/hashing is not repeated on the UI's render path.
+pub(super) struct ResolvedGyroViewDocument {
+    pub(super) document:LayoutDocument,
+    pub(super) digest:String,
+    pub(super) sets:Vec<client::ActionSetSummary>,
+}
+impl ResolvedGyroViewDocument {
+    pub(super) fn new(doc:&LayoutDocument)->Self{
+        use sha2::{Digest,Sha256};
+        let encoded=doc.write();
+        let (_,sets)=client::parse_vdf_summary(&encoded);
+        Self{document:doc.clone(),digest:format!("{:x}",Sha256::digest(encoded.as_bytes())),sets}
+    }
+}
+
+/// Typed projection of the saved record, never of actual applied output.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(super) struct SavedGyroView {
+    pub(super) scope:serde_json::Value,
+    pub(super) direct:Option<client::pads::ScopedAxisTuning>,
+    pub(super) inherited_device:Option<client::pads::ScopedGyroMode>,
+}
+impl SavedGyroView {
+    #[cfg(test)]
+    pub(super) fn test_projection(scope:serde_json::Value,direct:Option<client::pads::ScopedAxisTuning>,inherited_device:Option<client::pads::ScopedGyroMode>)->Self{
+        Self{scope,direct,inherited_device}
+    }
+
+    pub(super) fn matches_preset(&self,owner:SteamId,game:AppId,choice:&BindingChoice,
+        digest:&str,index:usize,name:&str)->bool{
+        self.scope.get("owner").and_then(|v|v.as_u64())==Some(owner)
+            && self.scope.get("game").and_then(|v|v.as_u64())==Some(u64::from(game))
+            && self.scope.get("choice").and_then(|v|serde_json::from_value::<BindingChoice>(v.clone()).ok()).as_ref()==Some(choice)
+            && self.scope.get("layout_sha256").and_then(|v|v.as_str())==Some(digest)
+            && self.scope.get("gyro_set_version").and_then(|v|v.as_u64())==Some(1)
+            && self.scope.get("index").and_then(|v|v.as_u64())==Some(index as u64)
+            && self.scope.get("set").and_then(|v|v.as_str())==Some(name)
+    }
+}
+
+
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ViewVisit {
@@ -112,6 +161,7 @@ struct ReadPayload {
     local_preview: Option<LayoutDocument>,
     template: Option<GameControllerLayout>,
     cfg: Option<ViewConfig>,
+    gyro_cfg: Option<SavedGyroViewConfig>,
 }
 
 const VIEW_READ_DEADLINE: Duration = Duration::from_secs(10);
@@ -129,6 +179,9 @@ struct ActiveView {
     choice: BindingChoice,
     title: String,
     snapshot: ViewLayoutSnapshot,
+    // Only the current authenticated read flight can supply these.
+    gyro_document: Option<ResolvedGyroViewDocument>,
+    gyro_cfg: Option<SavedGyroViewConfig>,
     selection: ViewSelection,
     // None is the existing already-resolved/test-only entry.
     read: Option<ReadState>,
@@ -182,7 +235,7 @@ impl ViewState {
         let payload = match flight.result.try_recv() {
             Ok(payload) => payload,
             Err(mpsc::TryRecvError::Empty) => return None,
-            Err(mpsc::TryRecvError::Disconnected) => ReadPayload { document: Err(()), local_preview: None, template: None, cfg: None },
+            Err(mpsc::TryRecvError::Disconnected) => ReadPayload { document: Err(()), local_preview: None, template: None, cfg: None, gyro_cfg: None },
         };
         let flight = self.flight.take().expect("one outstanding view read");
         (!flight.retired.load(Ordering::Acquire)).then_some((flight.key, payload))
@@ -308,6 +361,7 @@ fn begin(
     ) else { return false };
     state.active = Some(ActiveView {
         origin, scope, choice: choice.clone(), title: title.to_owned(), snapshot,
+        gyro_document: None, gyro_cfg: None,
         selection: ViewSelection::default(), read: None, opened_at: Instant::now(),
         phase_frame: ctx.cumulative_frame_nr(), context: ctx.clone(), old_scroll,
     });
@@ -617,8 +671,14 @@ fn spawn_read(key: ReadKey, wake: Context) -> Option<ReadFlight> {
             if cancel.load(Ordering::Acquire) || !read_revision_current(origin, &task.choice) {
                 return None;
             }
-            Some(ReadPayload { document, local_preview, template, cfg })
-        })).unwrap_or(Some(ReadPayload { document: Err(()), local_preview: None, template: None, cfg: None }));
+            // Capture saved controller data on this existing one-flight
+            // reader, never perform a cold file read during paint.
+            let gyro_cfg = if document.as_ref().is_ok_and(|doc|doc.is_some()) {
+                super::controller_layout::saved_gyro_view_config(origin.visit.game)
+            } else { None };
+            if cancel.load(Ordering::Acquire) || !read_revision_current(origin, &task.choice) { return None; }
+            Some(ReadPayload { document, local_preview, template, cfg, gyro_cfg })
+        })).unwrap_or(Some(ReadPayload { document: Err(()), local_preview: None, template: None, cfg: None, gyro_cfg: None }));
         if !cancel.load(Ordering::Acquire) {
             if let Some(payload) = payload {
                 let _ = send.try_send(payload);
@@ -657,6 +717,8 @@ fn publish_read(state: &mut ViewState, key: &ReadKey, payload: ReadPayload, ctx:
     ) else { view.read = Some(ReadState::Failed); return false; };
     let same_group = view.snapshot.same_selected_group(&snapshot,view.selection);
     view.snapshot = snapshot;
+    view.gyro_document = (status==ReadState::Ready).then(||document.as_ref().map(ResolvedGyroViewDocument::new)).flatten();
+    view.gyro_cfg = if status==ReadState::Ready { payload.gyro_cfg } else { None };
     view.read = Some(status);
     if !same_group || view.selection.group >= view.snapshot.group_count(view.selection) {
         view.selection.group = 0;
@@ -834,6 +896,24 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, game: AppI
     }
     let origin = live_origin(bp, ui, f, game);
     let saved = client::app_binding(game);
+    // Refresh only from same READY origin. Dropping a proof always revokes
+    // the projection, including a stale endpoint, change of set or login.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let gyro = bp.settings.layout_view.active.as_ref().filter(|view|
+        view.read==Some(ReadState::Ready) && origin.as_ref()==Some(&view.origin) && saved==view.choice
+            && owner_is_foreground(bp) && handoff::focused(ui.ctx()))
+        .and_then(|view|super::controller_layout::gyro_saved_view_scope(bp,f,game,
+            view.gyro_document.as_ref()?,view.gyro_cfg.as_ref()?));
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let gyro=None;
+    if let Some(view)=bp.settings.layout_view.active.as_mut(){
+        if view.read==Some(ReadState::Ready) && view.gyro_document.is_some() && view.gyro_cfg.is_some() {
+            // Fresh producer witnesses expire within 250 ms, even when
+            // nothing else animates on the read-only page.
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+        view.snapshot.set_gyro_readback(gyro);
+    }
     draw_active(bp, ui, origin.as_ref(), &saved, f.view.left() + f.pad, top, f.view.width() - 2.0 * f.pad, f.s)
 }
 
@@ -1258,7 +1338,7 @@ mod tests {
     }
 
     fn synthetic_payload(document: Result<Option<LayoutDocument>, ()>) -> ReadPayload {
-        ReadPayload { document, local_preview: None, template: None, cfg: None }
+        ReadPayload { document, local_preview: None, template: None, cfg: None, gyro_cfg: None }
     }
 
     #[test]
@@ -1296,7 +1376,7 @@ mod tests {
         start.textures_delta.clear();
         let key=bp.settings.layout_view.active.as_ref().unwrap().read_key();
         let mut stale=key.clone();stale.origin.preference_revision+=1;
-        let payload=||ReadPayload{document:Err(()),local_preview:Some(doc.clone()),template:None,cfg:None};
+        let payload=||ReadPayload{document:Err(()),local_preview:Some(doc.clone()),template:None,cfg:None,gyro_cfg:None};
         let mut ready=ctx.run_ui(fixture_input(vec![]),|ui|{
             assert!(!publish_read(&mut bp.settings.layout_view,&stale,payload(),ui.ctx()));
             assert!(publish_read(&mut bp.settings.layout_view,&key,payload(),ui.ctx()));
@@ -1320,7 +1400,7 @@ mod tests {
         let mut replaced=ctx.run_ui(fixture_input(vec![]),|ui|{
             bp.settings.layout_view.active.as_mut().unwrap().read=Some(ReadState::Checking);
             assert!(publish_read(&mut bp.settings.layout_view,&key,ReadPayload{
-                document:Err(()),local_preview:Some(changed.clone()),template:None,cfg:None,
+                document:Err(()),local_preview:Some(changed.clone()),template:None,cfg:None,gyro_cfg:None,
             },ui.ctx()));
             assert_eq!(bp.settings.layout_view.active.as_ref().unwrap().selection.group,0);
             bp.settings.layout_view.active.as_mut().unwrap().read=Some(ReadState::Checking);
@@ -1413,7 +1493,7 @@ mod tests {
         let expected = ViewLayoutSnapshot::from_resolved_snapshot(before.scope, &before.title, &choice,
             Some(&fresh), None, Some(&template), Some(&cfg), i18n::language().code()).unwrap();
         assert!(publish_read(state, &current, ReadPayload {
-            document: Ok(Some(fresh)), local_preview: None, template: Some(template), cfg: Some(cfg),
+            document: Ok(Some(fresh)), local_preview: None, template: Some(template), cfg: Some(cfg), gyro_cfg: None,
         }, &ctx));
         let view = state.active.as_ref().unwrap();
         assert_eq!(view.snapshot, expected);

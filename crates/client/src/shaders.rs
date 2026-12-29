@@ -613,6 +613,103 @@ fn selected_shader_stage(
     }
 }
 
+/// Presentation-only identity of the copy already chosen by an offline Play.
+/// It is deliberately not a LaunchCopyTicket, cannot be submitted/retried,
+/// and contains no skip capability. Capture only after the original checked
+/// selection; no synchronous filesystem work from the progress painter.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub struct OfflineShaderDisplayCopy {
+    owner: model::SteamId,
+    epoch: u64,
+    app: model::AppId,
+    after_turn: u64,
+    selected: PathBuf,
+    canonical: PathBuf,
+    volume: local::odin_storage::LibraryId,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl OfflineShaderDisplayCopy {
+    pub fn capture(
+        state: &crate::State, game: &model::InstalledGame,
+        volume: local::odin_storage::LibraryId,
+    ) -> Option<Self> {
+        if state.phase != crate::state::Phase::LoggedIn || state.account.is_empty()
+            || state.account == "demo" || !matches!(state.link, crate::Link::Offline)
+            || state.steam_id == 0 || state.launch_epoch == 0 || state.launching.is_some()
+            || state.playing.is_some() || game.app_id == 0
+            || game.state != model::InstallState::Installed
+            || volume.root() != game.library.as_path() || !volume.can_restore()
+        {
+            return None;
+        }
+        let folder = game.install_dir.file_name()?.to_str().filter(|s| local::is_valid_folder_name(s))?;
+        if game.install_dir != volume.root().join("steamapps/common").join(folder) {
+            return None;
+        }
+        let owner = state.steam_id;
+        let epoch = state.launch_epoch;
+        let after_turn = state.launch_scope.filter(|s| s.owner == owner && s.login_epoch == epoch)
+            .map_or(0, |s| s.turn);
+        Some(Self {
+            owner, epoch, app: game.app_id, after_turn,
+            selected: game.install_dir.clone(),
+            canonical: volume.canonical_root().join("steamapps/common").join(folder),
+            volume,
+        })
+    }
+
+    fn same_context(&self, state: &crate::State, scope: &crate::LaunchScope) -> bool {
+        state.phase == crate::state::Phase::LoggedIn
+            && !state.account.is_empty() && state.account != "demo"
+            && state.steam_id == self.owner && state.launch_epoch == self.epoch
+            && scope.owner == self.owner && scope.login_epoch == self.epoch
+            && scope.app_id == self.app && scope.turn > self.after_turn
+            && state.matches_launch_receipt(scope)
+    }
+
+    /// Only the post-State applied Begun belonging to the original offline
+    /// request may bind the display's popup instance. No new authorization.
+    pub fn admits_begun(&self, state: &crate::State, scope: &crate::LaunchScope) -> bool {
+        self.same_context(state, scope)
+            && scope.phase == crate::LaunchPhase::Prepare
+            && state.matches_applied_launch_outcome(scope, &crate::LaunchOutcome::Begun)
+    }
+
+    fn read(
+        &self, state: &crate::State, scope: &crate::LaunchScope,
+        rows: &[model::InstalledGame], complete: bool,
+        current: Option<&local::odin_storage::LibraryId>,
+    ) -> Option<crate::LaunchPreparationStage> {
+        if !self.same_context(state, scope) || !complete
+            || state.launch_outcome.as_ref().is_none_or(crate::LaunchOutcome::terminal)
+            || current.is_none_or(|v| self.volume.check(self.volume.root(), v).is_err())
+        {
+            return None;
+        }
+        let mut matching = rows.iter().filter(|row| row.app_id == self.app);
+        let row = matching.next()?;
+        if matching.next().is_some() || row.state != model::InstallState::Installed
+            || row.library.as_path() != self.volume.root() || row.install_dir != self.selected
+        {
+            return None;
+        }
+        // launch_preparation_for also accepts a canonical alias. The offline
+        // display requires BOTH actual original selected path and canonical
+        // identity, and only the current worker's state-applied receipt.
+        let receipt = state.launch_preparation_for(self.app, &self.selected)?;
+        if receipt.selected_dir != self.selected { return None; }
+        selected_shader_stage(state, scope, &self.selected, &self.canonical)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn read_current(
+        &self, state: &crate::State, scope: &crate::LaunchScope, local: &local::LocalState,
+    ) -> Option<crate::LaunchPreparationStage> {
+        let current = local::odin_storage::scanned_library(self.volume.root()).ok()?;
+        self.read(state, scope, &local.installations, local.incomplete_scans.is_empty(), Some(&current))
+    }
+}
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl crate::LaunchCopyTicket {
     /// Read only the exact actor-admitted copy's shader stage, without
@@ -1144,6 +1241,89 @@ mod tests {
         assert_eq!(selected_shader_stage(&state, &retry, &a, &a), None);
     }
 
+    #[test]
+    fn w52_offline_shader_display_requires_applied_turn_copy_volume_and_live_worker() {
+        use crate::{Event, LaunchOutcome as O, LaunchPhase, LaunchPreparationReceipt,
+            LaunchPreparationStage as Stage, LaunchScope, Link, ShaderPreparationTicket};
+        let volume = |mount| -> local::odin_storage::LibraryId {
+            serde_json::from_value(serde_json::json!({
+                "root":"/fixture/B", "canonical":"/fixture/B", "boot":"fixture",
+                "mount":mount, "unique_mount":mount, "mount_point":"/fixture/B",
+                "device":1, "root_inode":2, "apps_inode":3, "apps_device":1
+            })).unwrap()
+        };
+        let game = model::InstalledGame {
+            app_id: 42, name: "Same name".into(), library: "/fixture/B".into(),
+            install_dir: "/fixture/B/steamapps/common/Play".into(),
+            state: model::InstallState::Installed, size_on_disk: 0, last_updated: None,
+            last_update_bytes: None, last_played: None, playtime_minutes: None,
+        };
+        let mut other = game.clone();
+        other.library = "/fixture/A".into();
+        other.install_dir = "/fixture/A/steamapps/common/Play".into();
+        let rows = [game.clone()];
+        let mut state = crate::State::default();
+        for event in [
+            Event::LoggedIn { steam_id: 7, account: "fixture".into() },
+            Event::Link(Link::Offline),
+            Event::LaunchEpoch { owner: 7, epoch: 2 },
+        ] { state.apply(&event); }
+        let begun = LaunchScope { owner: 7, login_epoch: 2, app_id: 42,
+            turn: 5, phase: LaunchPhase::Prepare };
+        let old = LaunchScope { turn: 4, ..begun };
+        state.apply(&Event::LaunchScoped { scope: old, outcome: O::Begun });
+        state.apply(&Event::LaunchScoped { scope: old, outcome: O::Cancelled });
+        state.launching = None;
+        let original_volume = volume(11);
+        let anchor = OfflineShaderDisplayCopy::capture(&state, &game, original_volume.clone()).unwrap();
+        assert!(!anchor.admits_begun(&state, &old));
+        assert!(!anchor.admits_begun(&state, &begun)); // not applied
+        state.apply(&Event::LaunchScoped { scope: begun, outcome: O::Begun });
+        assert!(anchor.admits_begun(&state, &begun));
+        let scope = LaunchScope { phase: LaunchPhase::Spawn, ..begun };
+        assert_eq!(anchor.read(&state, &scope, &rows, true, Some(&original_volume)), None);
+        let ticket = ShaderPreparationTicket { scope, worker: 2, connection: 3,
+            canonical_copy: game.install_dir.clone() };
+        let pending = LaunchPreparationReceipt { ticket, selected_dir: game.install_dir.clone(), sequence: 1,
+            stage: Stage::ShaderCompiling { done: 0, total: 0 }, skip: None };
+        state.apply(&Event::LaunchPreparation(pending.clone()));
+        let current = state.launch_scope.unwrap();
+        assert_eq!(anchor.read(&state, &current, &rows, true, Some(&original_volume)), Some(pending.stage));
+        let active = LaunchPreparationReceipt { sequence: 2,
+            stage: Stage::ShaderCompiling { done: 2, total: 6 }, ..pending.clone() };
+        state.apply(&Event::LaunchPreparation(active.clone()));
+        assert_eq!(anchor.read(&state, &current, &rows, true, Some(&original_volume)), Some(active.stage));
+        assert_eq!(anchor.read(&state, &current, &[other.clone()], true, Some(&original_volume)), None);
+        assert_eq!(anchor.read(&state, &current, &[game.clone(), other.clone()], true, Some(&original_volume)), None);
+        assert_eq!(anchor.read(&state, &current, &rows, false, Some(&original_volume)), None);
+        assert_eq!(anchor.read(&state, &current, &rows, true, None), None);
+        assert_eq!(anchor.read(&state, &current, &rows, true, Some(&volume(12))), None);
+        // A different selected path cannot use the original canonical alias.
+        let wrong = LaunchPreparationReceipt {
+            selected_dir: other.install_dir.clone(), sequence: 3, ..active.clone()
+        };
+        state.apply(&Event::LaunchPreparation(wrong));
+        assert_eq!(anchor.read(&state, &current, &rows, true, Some(&original_volume)), None);
+        let next = LaunchPreparationReceipt { sequence: 4, ..active.clone() };
+        state.apply(&Event::LaunchPreparation(next.clone()));
+        state.apply(&Event::LaunchPreparation(pending));
+        assert_eq!(anchor.read(&state, &current, &rows, true, Some(&original_volume)), Some(next.stage));
+        let mut stale_worker = active.clone();
+        stale_worker.ticket.worker = 1;
+        stale_worker.sequence = 9;
+        state.apply(&Event::LaunchPreparation(stale_worker));
+        assert_eq!(anchor.read(&state, &current, &rows, true, Some(&original_volume)), Some(next.stage));
+        let failed = LaunchPreparationReceipt { sequence: 5, stage: Stage::ShaderReapFailed, ..next };
+        state.apply(&Event::LaunchPreparation(failed));
+        state.apply(&Event::LaunchScoped { scope, outcome: O::Failed("The shader worker has not exited.".into()) });
+        assert_eq!(anchor.read(&state, &scope, &rows, true, Some(&original_volume)), None);
+        let later = LaunchScope { turn: 6, ..begun };
+        state.apply(&Event::LaunchScoped { scope: later, outcome: O::Begun });
+        state.apply(&Event::LaunchPreparation(active));
+        assert_eq!(anchor.read(&state, &scope, &rows, true, Some(&original_volume)), None);
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 3 });
+        assert_eq!(anchor.read(&state, &later, &rows, true, Some(&original_volume)), None);
+    }
     #[test]
     fn shader_cache_requires_the_library_and_app() {
         let game = Path::new("/other/SteamApps/common/Game");

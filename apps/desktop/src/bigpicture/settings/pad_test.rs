@@ -1561,10 +1561,10 @@ fn reader_generation(id: &str) -> Option<u32> {
     client::ActionSetSummary::input_action_device_generation(id).filter(|g| *g != 0)
 }
 
-// An explicitly selected wizard gyro may never adopt a newly materialized
-// generation on the same ID. Keep the generic observer's existing behavior.
+// Neither wizard may adopt a newly materialized generation on a reusable
+// ID. A generic observer may still discover its original generation.
 fn wizard_generation_current(host: Option<TestOrigin>, expected: Option<u32>, current: Option<u32>) -> bool {
-    if host == Some(TestOrigin::WizardGyro) { expected == current }
+    if host.is_some_and(TestOrigin::pins_instance) { expected == current }
     else { expected.is_none_or(|generation| current == Some(generation)) }
 }
 
@@ -1742,6 +1742,9 @@ struct View {
     generation: Option<u32>,
     rebound_focus: Option<Id>,
     host: Option<TestOrigin>,
+    wizard_visit: Option<super::controller_wizard::WizardVisit>,
+    stick_observed_at: Option<Instant>,
+    stick_revision: u64,
     held: Option<(String, Instant)>,
     exit: bool,
     opening: Option<Buttons>,
@@ -1852,13 +1855,25 @@ impl View {
             && self.has_rumble && self.live.is_some() && same_gyro_controller(presented, self)
     }
 
-    fn resolve<'a>(&self, initial: &Device, pads: &'a [DetectedController]) -> Option<(&'a DetectedController, bool)> {
+    fn wizard_host_current(&self, current: Option<super::controller_wizard::WizardVisit>) -> bool {
+        self.host != Some(TestOrigin::WizardObserve)
+            || self.wizard_visit.is_some_and(|visit| visit.admits(TestOrigin::WizardObserve, current))
+    }
+
+    fn stick_sample_remaining(&self, now: Instant) -> Option<Duration> {
+        let age = now.checked_duration_since(self.stick_observed_at?)?;
+        let remaining = details::MAX_SAMPLE_AGE.checked_sub(age)?;
+        (!self.disconnected && self.live.is_some() && !remaining.is_zero()).then_some(remaining)
+    }
+
+    fn resolve<'a>(&self, initial: &Device, pads: &'a [DetectedController],
+        generation: impl Fn(&str) -> Option<u32>,
+    ) -> Option<(&'a DetectedController, bool)> {
         if self.disconnected { return None; }
         if let Some(visit) = &self.detail_visit {
             // The detail card is a physical visit, not a generic observer that
             // can follow a replacement Odin composite or reusable input slot.
-            return visit.resolve(pads, client::ActionSetSummary::input_action_device_generation)
-                .map(|pad| (pad, false));
+            return visit.resolve(pads, generation).map(|pad| (pad, false));
         }
         let bound = self.bound.as_deref().unwrap_or(initial);
         let transport_matches = |pad: &DetectedController| self.transport.is_none_or(|kind| kind == pad.connection);
@@ -1866,8 +1881,8 @@ impl View {
         if let Some(pad) = same.next() {
             return (same.next().is_none() && bound.matches(pad) && transport_matches(pad)
                 && bound.has_gyro == pad.has_gyro && addressable(pads, pad)
-                && ((self.host!=Some(TestOrigin::WizardGyro)&&self.generation.is_none())
-                    || wizard_generation_current(self.host,self.generation,reader_generation(&pad.id)))).then_some((pad, false));
+                && wizard_generation_current(self.host, self.generation, generation(&pad.id)))
+                .then_some((pad, false));
         }
         if self.exact_gyro_instance || self.host.is_some_and(TestOrigin::pins_instance) { return None; }
         // A changed instance ID has no stable meaning for external USB/Bluetooth twins.
@@ -1888,6 +1903,7 @@ impl View {
         self.details = None;
         self.bound = None;
         self.live = None;
+        self.stick_observed_at = None;
         self.transport = None;
         self.armed.clear();
         self.held = None;
@@ -1911,6 +1927,12 @@ impl View {
     }
 
     fn ingest_pads(&mut self, chosen: &Device, pads: &[DetectedController], swap: bool, now: Instant) -> bool {
+        self.ingest_pads_with_generation(chosen, pads, swap, now, reader_generation)
+    }
+
+    fn ingest_pads_with_generation(&mut self, chosen: &Device, pads: &[DetectedController],
+        swap: bool, now: Instant, generation: impl Fn(&str) -> Option<u32>,
+    ) -> bool {
         if self.retired { return false; }
         let mut previous = self.clone();
         let back = if swap { 0x1000 } else { 0x2000 };
@@ -1922,7 +1944,7 @@ impl View {
                 .filter(|p| !is_sysfs(p.backend) && p.id.trim() == chosen_id)
                 .count()
         };
-        if let Some((pad, rebound)) = self.resolve(chosen, pads) {
+        if let Some((pad, rebound)) = self.resolve(chosen, pads, &generation) {
             if rebound {
                 self.retire_probe();
                 *self = Self { selected_back_only: self.selected_back_only, host: self.host,
@@ -1938,7 +1960,11 @@ impl View {
                     self.motion_reason = MotionReason::VirtualXbox360 { target_profile: "xb360".into() };
                 }
                 self.bound = Some(Arc::new(next));
-                self.generation = reader_generation(&pad.id);
+                // The stick wizard retains the chosen generation, not a
+                // second lookup that may already describe a replacement.
+                if self.host != Some(TestOrigin::WizardObserve) {
+                    self.generation = generation(&pad.id);
+                }
             }
             self.transport = Some(pad.connection);
             self.has_rumble = pad.has_rumble;
@@ -1991,12 +2017,21 @@ impl View {
                     .then(|| self.live.as_ref().map(|previous| previous.raw_buttons)).flatten();
                 details.ingest(&pad.live, previous_buttons, now, motion_capable);
             }
+            if self.host == Some(TestOrigin::WizardObserve) {
+                let back_down = pad.live.raw_buttons & back != 0;
+                if self.stick_sample_remaining(now).is_none()
+                    || self.live.as_ref().is_some_and(|live| (live.raw_buttons & back != 0) != back_down)
+                {
+                    self.stick_revision = self.stick_revision.wrapping_add(1);
+                }
+                self.stick_observed_at = Some(now);
+            }
             self.live = Some(visible(&pad.live));
             self.stale = false;
         } else if !chosen_id.is_empty()
             && match_count == 0
             && !self.exact_gyro_instance
-            && self.host != Some(TestOrigin::WizardGyro)
+            && !self.host.is_some_and(TestOrigin::pins_instance)
             && self.detail_visit.is_none()
             && !self.stale
             && self.live.is_none()
@@ -2026,6 +2061,11 @@ impl View {
             self.seen = Buttons::default();
             self.opening = None;
             self.stale = false;
+            self.stick_observed_at = None;
+            if self.host == Some(TestOrigin::WizardObserve) {
+                self.armed.clear();
+                self.held = None;
+            }
             self.motion_reason = MotionReason::HardwareUnavailable;
         }
         // Only a release on this connection authorizes its next Back hold.
@@ -2080,7 +2120,12 @@ impl View {
             && self.gyro_report.is_some_and(|new| new.same_stream(old))) {
             previous.gyro_report = self.gyro_report;
         }
-        renewed || *self != previous
+        let stick_resumed = self.stick_sample_remaining(now).is_some()
+            && previous.stick_sample_remaining(now).is_none();
+        // Refresh the expiry deadline without repainting unchanged axes on
+        // every input publication.
+        previous.stick_observed_at = self.stick_observed_at;
+        renewed || stick_resumed || *self != previous
     }
 }
 
@@ -2105,12 +2150,13 @@ impl Test {
         swap: bool,
         rt: &tokio::runtime::Handle,
     ) -> Self {
-        let TestRequest { mut pad, transport, generation, display_name: label, origin, detail_visit, .. } = request;
+        let TestRequest { mut pad, transport, generation, display_name: label, origin,
+            detail_visit, wizard_visit, .. } = request;
         let read_only = origin.read_only();
         let shared = Arc::new(Mutex::new(View { transport: Some(transport), selected_back_only: read_only,
             host: Some(origin), generation,
             details: (origin == TestOrigin::CalibrationReadOnly).then(details::Tracking::default),
-            detail_visit, ..View::default() }));
+            detail_visit, wizard_visit, ..View::default() }));
         let data = shared.clone();
         let watch = pad.clone();
         // Match against the exact observed name. Only the display copy is sanitized.
@@ -2182,7 +2228,8 @@ impl Test {
             (None, None) => true,
             _ => false,
         };
-        let revision = latest.details.as_ref().map(details::Tracking::revision);
+        let revision = latest.details.as_ref().map(details::Tracking::revision)
+            .or_else(|| (latest.host == Some(TestOrigin::WizardObserve)).then_some(latest.stick_revision));
         // A same-device Back press/release or an observation lapse can
         // happen entirely between UI frames. Its continuity revision must
         // fence the quiet interval too; the current neutral word alone
@@ -2199,7 +2246,9 @@ impl Test {
         // publication that has expired. A real disconnect is a separate
         // terminal path; explicit keyboard/pointer Back stays usable.
         let release_observed = lost || !latest.exit
-            || latest.details.as_ref().is_some_and(|tracking| tracking.sample(now).is_some());
+            || latest.details.as_ref().is_some_and(|tracking| tracking.sample(now).is_some())
+            || (latest.host == Some(TestOrigin::WizardObserve)
+                && latest.stick_sample_remaining(now).is_some());
         let ready = self.quiet(now, input_clear && !back_held && release_observed);
         if ready { latest.retire_calibration(); }
         (ready, lost, now)
@@ -2838,8 +2887,8 @@ fn input_test_at_with_clock(
         // even when no controller observation has woken the reader yet.
         let observed_at = observation_clock();
         let bound = reader.bound.as_deref().unwrap_or(&test.pad);
-        let generation_lost = (reader.host==Some(TestOrigin::WizardGyro)||reader.generation.is_some())
-            && !wizard_generation_current(reader.host,reader.generation,reader_generation(&bound.id));
+        let generation_lost = (reader.host.is_some_and(TestOrigin::pins_instance) || reader.generation.is_some())
+            && !wizard_generation_current(reader.host, reader.generation, reader_generation(&bound.id));
         if !reader.disconnected && (generation_lost || reader.detail_visit.as_ref().is_some_and(|visit| {
             !visit.matches_generation(&test.pad.id, client::ActionSetSummary::input_action_device_generation)
         })) {
@@ -2853,13 +2902,23 @@ fn input_test_at_with_clock(
         visit.matches_host(bp, ui.ctx())
     });
     let host_lost = view.detail_visit.is_none() && view.host.is_some_and(|origin| {
-        !super::controller::controller_calibration_scope(bp)
+        !view.wizard_host_current(TestRequest::current_wizard_visit(bp, ui.ctx()))
+            || !super::controller::controller_calibration_scope(bp)
             || !origin.allows_panel(current_controller_panel(bp))
             || bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Settings)
     });
     if host_lost || (view.details.is_some() && !details_host_live) {
         finish_input_test(bp, ui);
         return true;
+    }
+    if view.host == Some(TestOrigin::WizardObserve) && !view.disconnected {
+        if let Some(remaining) = view.stick_sample_remaining(observation_now) {
+            ui.ctx().request_repaint_after(remaining);
+        } else {
+            // Keep the reselect/Back path, but never paint an expired range
+            // (or turn it into a neutral/centered sample).
+            view.live = None;
+        }
     }
     let test = bp.settings.input_test.as_mut().unwrap();
     let current_calibration = client::controller_settings().calibration;
@@ -3065,7 +3124,7 @@ fn input_test_at_with_clock(
     // suppresses held controls individually until neutral, so a drifting
     // stick or a broken trigger cannot trap the user in the tester.
     let input_clear = presses.is_empty() && ui.input(|i| i.keys_down.is_empty() && !i.pointer.any_down());
-    let (ready, lost, quiet_now) = if view.details.is_some() {
+    let (ready, lost, quiet_now) = if view.details.is_some() || view.host == Some(TestOrigin::WizardObserve) {
         test.calibration_exit_barrier(&observation_clock, input_clear, swap)
     } else {
         let held_selected_back = test.read_only && view.exit && view.live.as_ref().is_some_and(|live| {
@@ -3079,9 +3138,9 @@ fn input_test_at_with_clock(
             visit.restore_focus(bp, ui.ctx(), lost);
         } else if lost {
             focus_refresh(bp);
-            if view.host==Some(TestOrigin::WizardGyro) {
-                // The quiet release barrier completed. Restore the actual
-                // wizard Refresh row, not a replacement's old visual focus.
+            if view.host.is_some_and(TestOrigin::pins_instance) {
+                // Restore the current wizard's Refresh row, never a
+                // replacement's recycled visual focus or queued press.
                 bp.focus.take_press();
                 bp.focus.by_pointer=false;
                 bp.scroller("rows").pos=0.0;
@@ -3640,6 +3699,105 @@ mod selection_tests {
             view.ingest_pads(&chosen, std::slice::from_ref(&next), false, now);
             assert!(view.disconnected && view.bound.is_none() && view.rebound_focus.is_none());
         }
+    }
+
+    #[test]
+    fn w52_uinput_stick_wizard_retires_recycled_id_and_held_back() {
+        let now = Instant::now();
+        let selected = detected("recycled-slot", "Same model", "SDL3", 0);
+        let chosen = Device::from(&selected);
+        for (old, new) in [(Some(7), Some(8)), (Some(7), None), (None, Some(8))] {
+            let mut view = View {
+                host: Some(TestOrigin::WizardObserve),
+                selected_back_only: true,
+                transport: Some(selected.connection), generation: old, ..View::default()
+            };
+            let first = std::slice::from_ref(&selected);
+            assert!(view.ingest_pads_with_generation(&chosen, first, false, now, |_| old));
+            assert!(view.stick_sample_remaining(now).is_some());
+            let mut twin = selected.clone();
+            twin.live.raw_buttons = 0x2000;
+            twin.live.raw_lx = 0.9;
+            view.held = Some((chosen.id.clone(), now));
+            let twin = std::slice::from_ref(&twin);
+            assert!(view.ingest_pads_with_generation(&chosen, twin, false, now + HOLD, |_| new));
+            assert!(view.disconnected && view.live.is_none() && view.stick_observed_at.is_none());
+            assert!(view.held.is_none() && view.armed.is_empty() && !view.exit);
+            view.ingest_pads_with_generation(&chosen, twin, false, now + HOLD * 2, |_| new);
+            assert!(view.disconnected && view.live.is_none() && !view.exit);
+            let mut explicit = View {
+                host: Some(TestOrigin::WizardObserve), selected_back_only: true,
+                transport: Some(selected.connection), generation: new, ..View::default()
+            };
+            assert!(explicit.ingest_pads_with_generation(&chosen, twin, false, now + HOLD * 2, |_| new));
+            assert!(explicit.live.is_some() && explicit.held.is_none() && !explicit.exit);
+        }
+    }
+
+    #[test]
+    fn w52_uinput_stick_wizard_sample_and_active_visit_do_not_outlive_proof() {
+        use super::super::controller_wizard::{Panel, Step, WizardVisit};
+        let now = Instant::now();
+        let pad = detected("exact-slot", "Pad", "SDL3", 0);
+        let chosen = Device::from(&pad);
+        let panel = Some(Panel::Calibration(Step::LeftStick));
+        let root = egui::ViewportId::ROOT;
+        let visit = WizardVisit::capture(panel, 4, 6, root);
+        let mut view = View {
+            host: Some(TestOrigin::WizardObserve), wizard_visit: visit, selected_back_only: true,
+            generation: Some(4), ..View::default()
+        };
+        assert!(view.wizard_host_current(visit));
+        assert!(!view.wizard_host_current(WizardVisit::capture(panel, 4, 7, root)));
+        assert!(!view.wizard_host_current(WizardVisit::capture(panel, 5, 6, root)));
+        assert!(!view.wizard_host_current(WizardVisit::capture(
+            Some(Panel::Calibration(Step::RightStick)), 4, 6, root,
+        )));
+        let pads = std::slice::from_ref(&pad);
+        assert!(view.ingest_pads_with_generation(&chosen, pads, false, now, |_| Some(4)));
+        assert_eq!(view.stick_sample_remaining(now), Some(details::MAX_SAMPLE_AGE));
+        assert!(!view.ingest_pads_with_generation(
+            &chosen, pads, false, now + Duration::from_millis(1), |_| Some(4),
+        ));
+        let expired = now + details::MAX_SAMPLE_AGE + Duration::from_millis(1);
+        assert!(view.stick_sample_remaining(expired).is_none());
+        assert!(view.ingest_pads_with_generation(&chosen, pads, false, expired, |_| Some(4)));
+        assert!(view.stick_sample_remaining(expired).is_some());
+        assert!(view.ingest_pads_with_generation(&chosen, &[], false, expired, |_| None));
+        assert!(!view.ingest_pads_with_generation(&chosen, pads, false, expired, |_| Some(4)));
+        assert!(view.disconnected && view.live.is_none());
+    }
+
+    #[test]
+    fn w52_uinput_stick_wizard_quiet_cancel_rechecks_its_release_epoch() {
+        let now = Instant::now();
+        let pad = detected("stick-quiet", "Pad", "SDL3", 0);
+        let mut test = example();
+        test.pad = Device::from(&pad);
+        test.read_only = true;
+        test.leaving = true;
+        test.shared = Arc::new(Mutex::new(View {
+            host: Some(TestOrigin::WizardObserve), selected_back_only: true,
+            transport: Some(pad.connection), ..View::default()
+        }));
+        let publish = |test: &Test, pressed: u16, at: Instant| {
+            let mut sample = pad.clone();
+            sample.live.raw_buttons = pressed;
+            test.shared.lock().unwrap().ingest_pads_with_generation(
+                &test.pad, std::slice::from_ref(&sample), false, at, |_| None,
+            );
+        };
+        publish(&test, 0, now);
+        assert!(!test.calibration_exit_barrier(|| now, true, false).0);
+        publish(&test, 0x2000, now + Duration::from_millis(1));
+        let release = now + Duration::from_millis(2);
+        publish(&test, 0, release);
+        // The latest axes look neutral, but the intervening press consumed
+        // the old quiet window. Only a fresh quiet period may retire it.
+        let deadline = now + QUIET;
+        assert!(!test.calibration_exit_barrier(|| deadline, true, false).0);
+        assert!(test.calibration_exit_barrier(|| deadline + QUIET, true, false).0);
+        assert!(test.shared.lock().unwrap().retired);
     }
 
     #[test]

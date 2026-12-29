@@ -1,6 +1,7 @@
 //! Per-game layout chooser and controller overview. The optional handheld
 //! motion preview consumes UI observations only and never drives game input.
 mod gap10_press;
+mod gyro_scope;
 #[path = "gap11_r5.rs"]
 mod gap11;
 use super::{BigPicture, Frame, Page, heading, paint, summary_caption, template_mode_label};
@@ -32,6 +33,7 @@ use client::{BindingChoice, LayoutDocument};
 use egui::{CornerRadius, Id, Rect, Ui, pos2, vec2};
 use i18n::t;
 use model::AppId;
+use super::controller_view::{ResolvedGyroViewDocument,SavedGyroView};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Mutex, OnceLock};
@@ -2738,7 +2740,7 @@ fn native_ui_scope(bp:&BigPicture,f:&Frame,visit:Visit,saved:&BindingChoice,cfg:
     if let Some(i)=ctx.selected(cfg){return ctx.identity(i);}
     Some(ctx.scope)
 }
-/// The mode is an IMU endpoint preference, independent of action-set selection.
+/// Exact IMU endpoint preference, extended only by a proven unique selected base set.
 fn gyro_ui_scope(bp:&BigPicture,f:&Frame,visit:Visit,saved:&BindingChoice,endpoint:&NativeEndpoint)->Option<serde_json::Value>{
     use sha2::{Digest,Sha256};
     if !client::STANDALONE_ARM || visit.game==0 || !editable_key_source(saved)
@@ -2754,8 +2756,84 @@ fn gyro_ui_scope(bp:&BigPicture,f:&Frame,visit:Visit,saved:&BindingChoice,endpoi
         || (if f.app.state.online(){f.app.state.launch_epoch}else{0})!=actor_login
         || super::controller_view::selected_installation(bp,f,visit.game).as_ref()!=Some(&install)
         || client::app_binding(visit.game)!=*saved{return None;}
-    Some(identity)
+    gyro_scope::scope_for_document(identity,&doc,&controller_config(visit.game))
 }
+/// Read-only config snapshot for the existing bounded View Layout reader.
+/// Cold read never initializes the mutable editor store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SavedGyroViewConfig(GameControllerConfig);
+
+pub(super) fn saved_gyro_view_config(id:AppId)->Option<SavedGyroViewConfig>{
+    if id==0{return None;}
+    if let Some(store)=CONTROLLER_CONFIG_STORE.get(){
+        return store.try_lock().ok()?.games.get(&id).cloned().map(SavedGyroViewConfig);
+    }
+    let revision=client::preferences_revision();
+    let cold=read_controller_config_strict(&client::store::config_dir_for_read().join(CONTROLLER_CONFIG_FILENAME)).ok()?;
+    let cfg=cold.games.get(&id)?.clone();
+    if revision!=client::preferences_revision(){return None;}
+    if let Some(store)=CONTROLLER_CONFIG_STORE.get(){
+        if store.try_lock().ok()?.games.get(&id)!=Some(&cfg){return None;}
+    }
+    Some(SavedGyroViewConfig(cfg))
+}
+
+impl SavedGyroViewConfig {
+    fn still_current(&self,id:AppId)->bool{
+        // The read worker captured the cold existing file. If a live store
+        // was initialized since, it must still agree, never render its old
+        // snapshot over a changed or busy authoritative editor entry.
+        CONTROLLER_CONFIG_STORE.get().is_none_or(|store|
+            store.try_lock().ok().is_some_and(|guard|guard.games.get(&id)==Some(&self.0)))
+    }
+}
+
+fn saved_gyro_projection(id:AppId,cfg:&GameControllerConfig,scope:serde_json::Value)->Option<SavedGyroView>{
+    // Device-only legacy rows are inherited below, never mistaken for a
+    // selected base-set identity, and a missing row is not a saved Inherit.
+    if scope.get("gyro_set_version").and_then(|v|v.as_u64())!=Some(1){return None;}
+    NativeAxisGroup::desired(id,&cfg.native_axes,&scope)?;
+    let direct=cfg.native_axes.iter().find(|g|g.scope==scope).map(|g|g.tuning);
+    let base=client::pads::gyro_device_scope(&scope)?;
+    let inherited_device=cfg.native_axes.iter().find(|g|g.scope==base)
+        .map(|g|g.tuning.gyro_mode).filter(|mode|*mode!=ScopedGyroMode::Inherit);
+    Some(SavedGyroView{scope,direct,inherited_device})
+}
+
+/// Read only the same chosen endpoint, authenticated document and current
+/// real selected base set used by the edit path. A sole endpoint is accepted
+/// only by gyro_overview's existing unique proof; no first-device fallback.
+pub(super) fn gyro_saved_view_scope(bp:&BigPicture,f:&Frame,id:AppId,
+    source:&ResolvedGyroViewDocument,config:&SavedGyroViewConfig)->Option<SavedGyroView>{
+    if !client::STANDALONE_ARM || !f.app.state.online(){return None;}
+    let visit=visit(bp,f,id)?;
+    let saved=client::app_binding(id);
+    if !editable_key_source(&saved){return None;}
+    let install=super::controller_view::selected_installation(bp,f,id)?;
+    let stamp=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision(),
+        client::ActionSetSummary::selection_revision(id));
+    let selected=bp.settings.layout.gyro_native_endpoint.as_ref();
+    let endpoint=selected_gyro_endpoint(&client::poll_controllers(),selected)?;
+    let base=client::pads::scoped_gyro_editor_scope(visit.owner,stamp.0,id,&saved,&source.digest,&install.path,&endpoint)?;
+    let cfg=&config.0;
+    let mut identities=cfg.action_set_history.clone();
+    if let Some(scope)=cfg.action_set_scope.as_ref().filter(|scope|!identities.contains(scope)){
+        identities.push(scope.clone());
+    }
+    let exact=client::pads::selected_gyro_scope(&base,&source.document,&source.sets,&identities)?;
+    let result=saved_gyro_projection(id,cfg,exact)?;
+    if !config.still_current(id) || stamp!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,
+        client::preferences_revision(),client::ActionSetSummary::selection_revision(id))
+        || f.app.state.steam_id!=visit.owner || !f.app.state.online()
+        || client::app_binding(id)!=saved
+        || super::controller_view::selected_installation(bp,f,id).as_ref()!=Some(&install)
+        || selected_gyro_endpoint(&client::poll_controllers(),selected).as_ref()!=Some(&endpoint)
+        || client::pads::scoped_gyro_editor_scope(visit.owner,stamp.0,id,&saved,&source.digest,&install.path,&endpoint).as_ref()!=Some(&base){
+        return None;
+    }
+    Some(result)
+}
+
 fn scoped_gyro_saved(cfg:&GameControllerConfig,id:AppId,identity:Option<&serde_json::Value>)->Option<GyroBehaviorMode>{
     let identity=identity?;
     identity.get("device")?.get("gyro_source")?.as_str()?;
@@ -2809,7 +2887,7 @@ struct NativeViewCache {
 }
 struct GyroEditorPaint {
     frame:u64,visit:Visit,saved:BindingChoice,endpoint:NativeEndpoint,identity:serde_json::Value,
-    stamp:(u64,u64,u64,u64),expected:GameControllerConfig,
+    stamp:(u64,u64,u64,u64),expected:GameControllerConfig,caps:client::pads::GyroEditorCapabilities,
 }
 struct ConfigReview {
     native_scope:Option<serde_json::Value>,
@@ -2952,13 +3030,14 @@ impl ConfigReview {
             }
             ReviewKind::Deadzone=>(t!("Stick deadzone"),STICK_DEADZONES.iter().map(|v|format!("{v}%")).collect(),STICK_DEADZONES.iter().position(|v|*v==c.stick_deadzone_pct).unwrap_or(usize::MAX)),
             ReviewKind::Gyro=>{
-                let mut labels:Vec<String>=GyroBehaviorMode::CHOICES.iter().map(|v|v.label().into()).collect();
-                let selected=if let Some(ticket)=self.axis_ticket.as_ref(){
-                    labels[0]=format!("{}: {}",t!("Inherit"),if c.gyro_behavior==GyroBehaviorMode::Inherit{t!("Follow global")}else{c.gyro_behavior.label()});
-                    GyroBehaviorMode::from_scoped(ticket.tuning.gyro_mode)
-                }else{c.gyro_behavior};
-                (if self.axis_ticket.is_some(){t!("Per-controller gyro mode (saved)")}else{t!("Gyro behavior")},
-                    labels,GyroBehaviorMode::CHOICES.iter().position(|v|*v==selected).unwrap_or(usize::MAX))
+                if let Some(ticket)=self.axis_ticket.as_ref(){
+                    let labels=gyro_scope::choices(ticket).into_iter().map(|(label,_)|label).collect();
+                    let selected=GyroBehaviorMode::from_scoped(ticket.tuning.gyro_mode);
+                    return (t!("Per-controller gyro mode (saved)"),labels,
+                        GyroBehaviorMode::CHOICES.iter().position(|v|*v==selected).unwrap_or(usize::MAX));
+                }
+                (t!("Gyro behavior"),GyroBehaviorMode::CHOICES.iter().map(|v|v.label().into()).collect(),
+                    GyroBehaviorMode::CHOICES.iter().position(|v|*v==c.gyro_behavior).unwrap_or(usize::MAX))
             }
             ReviewKind::Paddle(slot)=>{
                 let saved=match slot{0=>c.back_paddles.l4.as_str(),1=>c.back_paddles.r4.as_str(),2=>c.back_paddles.l5.as_str(),3=>c.back_paddles.r5.as_str(),_=>""};
@@ -3061,9 +3140,8 @@ impl ConfigReview {
         if self.kind==ReviewKind::Gyro && client::STANDALONE_ARM{
             if self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()){return false;}
             let Some(ticket)=self.axis_ticket.as_ref().filter(|t|t.gyro)else{return false;};
-            let Some(&mode)=GyroBehaviorMode::CHOICES.get(index)else{return false;};
-            return scoped_axis_tuning_compare_write(bp,ui,f,scope.game,selected,ticket,
-                ScopedAxisTuning{gyro_mode:mode.scoped(),..ticket.tuning});
+            let Some(next)=gyro_scope::choices(ticket).get(index).and_then(|(_,next)|*next)else{return false;};
+            return scoped_axis_tuning_compare_write(bp,ui,f,scope.game,selected,ticket,next);
         }
         if self.kind==ReviewKind::ActionSet {
             return self.action_indices().get(index).is_some_and(|&i|self.sets.as_ref().is_some_and(|ctx|save_real_action_set(bp, f, scope,saved,ctx,i)));
@@ -3786,11 +3864,13 @@ impl Picker {
         let ctx=display.ready()?;
         if ctx.browse_default { return None; }
         let identity=client::pads::scoped_gyro_editor_scope(visit.owner,ctx.actor_login,visit.game,saved,&ctx.digest,&ctx.install.as_ref()?.path,&endpoint)?;
+        let caps=client::pads::gyro_editor_capabilities(&endpoint)?;
+        let identity=gyro_scope::scope_for_document(identity,&ctx.document,cfg)?;
         let mode=scoped_gyro_saved(cfg,visit.game,Some(&identity))?;
         if stamp!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision(),
             client::ActionSetSummary::selection_revision(visit.game)){return None;}
         self.gyro_editor_paint=Some(GyroEditorPaint{frame:ui.ctx().cumulative_frame_nr(),visit,saved:saved.clone(),
-            endpoint,identity,stamp,expected:cfg.clone()});
+            endpoint,identity,stamp,expected:cfg.clone(),caps});
         Some(mode)
     }
     fn open_gyro_review(&mut self,origin:ReviewOrigin,bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoice){
@@ -3803,7 +3883,7 @@ impl Picker {
             self.record_controller_save(false);return;
         };
         if ticket.endpoint!=painted.endpoint||ticket.scope!=painted.identity||ticket.stamp!=painted.stamp
-            ||ticket.expected!=painted.expected||ticket.visit!=painted.visit{
+            ||ticket.expected!=painted.expected||ticket.visit!=painted.visit||ticket.gyro_caps!=Some(painted.caps){
             self.record_controller_save(false);return;
         }
         let Some(mut review)=ConfigReview::capture(ReviewKind::Gyro,origin,scope,saved,bp,f,Some(&ticket.endpoint))else{
@@ -5073,14 +5153,34 @@ pub(super) fn read_only_sticks(ui: &egui::Context) -> Option<ReadOnlyStickSample
     reading
 }
 
+// A presented picker identifies one inventory revision and native reader.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CalPick {
+    inventory: u64,
+    generation: u32,
+}
+
+// Even an explicit reselection of the same reader has a new control owner.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct CalBinding {
+    serial: u64,
+    generation: u32,
+}
+
+impl CalBinding {
+    fn control_id(self, stem: Id) -> Id { stem.with(self) }
+}
+
 #[derive(Default)]
 struct CalFeed {
     at: Option<std::time::Instant>,
     pads: Vec<CalPad>,
     all_keys: Vec<String>,
     generations: BTreeMap<String, u32>,
+    inventory: u64,
     bound: Option<CalDevice>,
     bound_generation: Option<u32>,
+    binding_serial: u64,
     lost: bool,
 }
 
@@ -5089,44 +5189,104 @@ impl CalFeed {
         &mut self, next: &client::DetectionSnapshot, now: std::time::Instant,
         mut generation: impl FnMut(&str) -> Option<u32>,
     ) {
-        self.at = Some(now);
-        self.all_keys = next.controllers.iter().map(|p|
+        let gap = !self.fresh(now);
+        let mut all_keys: Vec<_> = next.controllers.iter().map(|p|
             client::pads::device_calibration_key(p.vendor_id,p.product_id,&p.name)).collect();
-        self.pads = next.controllers.iter().filter_map(|p| Some(CalPad {
+        all_keys.sort_unstable();
+        let mut pads: Vec<_> = next.controllers.iter().filter_map(|p| Some(CalPad {
             device: CalDevice::from_pad(p)?,
             axes: [p.live.raw_lx,p.live.raw_ly,p.live.raw_rx,p.live.raw_ry],
         })).collect();
-        self.pads.sort_by(|a,b| a.device.id.cmp(&b.device.id));
-        self.generations = self.pads.iter().filter_map(|p| generation(&p.device.id)
+        pads.sort_by(|a,b| a.device.id.cmp(&b.device.id));
+        let generations: BTreeMap<_, _> = pads.iter().filter_map(|p| generation(&p.device.id)
             .filter(|&g| g != 0).map(|g| (p.device.id.clone(), g))).collect();
-        if let Some(bound) = &self.bound
-            && (self.pads.iter().filter(|p| &p.device == bound).count() != 1
-                || self.generations.get(&bound.id).copied() != self.bound_generation)
-        { self.lost = true; }
+        if gap || all_keys != self.all_keys || generations != self.generations
+            || !pads.iter().map(|p| &p.device).eq(self.pads.iter().map(|p| &p.device))
+        {
+            self.inventory = self.inventory.saturating_add(1);
+        }
+        self.at = Some(now);
+        self.all_keys = all_keys;
+        self.pads = pads;
+        self.generations = generations;
+        if self.bound.as_ref().is_some_and(|bound| gap
+            || self.unique_pad(bound).is_none() || !self.unique_key(bound)
+            || self.generations.get(&bound.id).copied() != self.bound_generation)
+        {
+            self.lost = true;
+        }
     }
-    fn fresh(&self, now: std::time::Instant) -> bool {
-        self.at.is_some_and(|at| now.checked_duration_since(at).is_some_and(|age| age <= CAL_SAMPLE_MAX_AGE))
+
+    fn remaining(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        let remaining = CAL_SAMPLE_MAX_AGE.checked_sub(now.checked_duration_since(self.at?)?)?;
+        (!remaining.is_zero()).then_some(remaining)
     }
+
+    fn fresh(&self, now: std::time::Instant) -> bool { self.remaining(now).is_some() }
+
+    fn unique_pad(&self, d: &CalDevice) -> Option<&CalPad> {
+        // Ambiguity is about the backend ID, not just equal display metadata.
+        let mut same_id = self.pads.iter().filter(|p| p.device.id == d.id);
+        let pad = same_id.next()?;
+        (same_id.next().is_none() && &pad.device == d).then_some(pad)
+    }
+
     fn resolve(&self, d: &CalDevice, now: std::time::Instant) -> Option<&CalPad> {
         if !self.fresh(now) || self.lost || self.bound.as_ref() != Some(d) { return None; }
-        let mut matches = self.pads.iter().filter(|p| &p.device == d);
-        let pad = matches.next()?;
-        matches.next().is_none().then_some(pad)
+        self.unique_pad(d)
     }
+
     fn unique_key(&self, d: &CalDevice) -> bool {
         self.all_keys.iter().filter(|k| *k == &d.key).count() == 1
     }
-    fn bind(&mut self, d: &CalDevice) {
+
+    fn candidate(&self, d: &CalDevice, now: std::time::Instant) -> Option<CalPick> {
+        if !self.fresh(now) || self.inventory == u64::MAX || !self.unique_key(d) {
+            return None;
+        }
+        self.unique_pad(d)?;
+        Some(CalPick { inventory: self.inventory, generation: *self.generations.get(&d.id)? })
+    }
+
+    fn accepts_candidate(&self, d: &CalDevice, shown: CalPick, now: std::time::Instant,
+        generation: impl FnOnce(&str) -> Option<u32>,
+    ) -> bool {
+        self.candidate(d, now) == Some(shown) && generation(&d.id) == Some(shown.generation)
+    }
+
+    fn bind(&mut self, d: &CalDevice) -> bool {
+        let Some(next) = self.binding_serial.checked_add(1) else {
+            self.retire();
+            return false;
+        };
+        self.binding_serial = next;
         self.bound = Some(d.clone());
         self.bound_generation = self.generations.get(&d.id).copied();
         self.lost = false;
+        true
     }
 
+    fn binding(&self, d: &CalDevice, now: std::time::Instant,
+        generation: impl FnOnce(&str) -> Option<u32>,
+    ) -> Option<CalBinding> {
+        let expected = self.bound_generation?;
+        self.resolve(d, now)?;
+        (self.unique_key(d) && generation(&d.id) == Some(expected))
+            .then_some(CalBinding { serial: self.binding_serial, generation: expected })
+    }
+
+    fn authorizes(&self, d: &CalDevice, shown: CalBinding, side: cal_paint::StickCalibrationSide,
+        now: std::time::Instant, generation: impl FnOnce(&str) -> Option<u32>,
+    ) -> bool {
+        self.binding(d, now, generation) == Some(shown)
+            && self.resolve(d, now).and_then(|p| p.stick(side)).is_some()
+    }
+
+    #[cfg(test)]
     fn writeable(&self, d: &CalDevice, side: cal_paint::StickCalibrationSide,
-        now: std::time::Instant, generation: impl FnOnce(&str) -> Option<u32>) -> bool {
-        self.unique_key(d)
-            && self.bound_generation.is_some()
-            && generation(&d.id) == self.bound_generation
+        now: std::time::Instant, generation: impl FnOnce(&str) -> Option<u32>,
+    ) -> bool {
+        self.binding(d, now, generation).is_some()
             && self.resolve(d, now).and_then(|p| p.stick(side)).is_some()
     }
 
@@ -5179,10 +5339,20 @@ struct CalibrationVisit {
     side: cal_paint::StickCalibrationSide,
     feed: std::sync::Arc<Mutex<CalFeed>>,
     _subscription: Box<dyn Send + Sync>,
-    auto_bind: bool,
+    binding: Option<CalBinding>,
+    retired_binding: Option<CalBinding>,
+    presented_inventory: Option<u64>,
     draft: Option<CalDraft>,
     failed: bool,
     saved: bool,
+}
+
+#[derive(Default)]
+struct CalFrame {
+    candidates: Vec<(CalPad, CalPick)>,
+    live: Option<(f32, f32)>,
+    editable: Option<CalBinding>,
+    expiry: Option<std::time::Duration>,
 }
 
 impl CalibrationVisit {
@@ -5196,55 +5366,88 @@ impl CalibrationVisit {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }));
         Self { scope, epoch, side: cal_paint::StickCalibrationSide::Left, feed,
-            _subscription: guard, auto_bind: true, draft: None, failed: false, saved: false }
+            // A host hotplug can recreate this visit at a new editor epoch.
+            // Never turn that re-entry into permission to pick the new device.
+            _subscription: guard, binding: None, retired_binding: None, presented_inventory: None,
+            draft: None, failed: false, saved: false }
     }
     fn invalidate(&mut self) {
         self.feed.lock().unwrap_or_else(|e| e.into_inner()).retire();
         self.draft = None;
-        self.auto_bind = false;
+        self.retired_binding = self.binding.take().or(self.retired_binding);
         self.failed = false;
         self.saved = false;
     }
-    fn select(&mut self, d: &CalDevice) {
+
+    fn select(&mut self, d: &CalDevice, shown: CalPick) -> bool {
         let mut feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
-        if !feed.fresh(std::time::Instant::now()) || feed.pads.iter().filter(|p| &p.device == d).count() != 1 {
-            return;
+        let now = std::time::Instant::now();
+        let generation = client::ActionSetSummary::input_action_device_generation;
+        if !feed.accepts_candidate(d, shown, now, generation) { return false; }
+        if self.binding.is_some() && self.binding == feed.binding(d, now, generation)
+            && self.draft.as_ref().is_some_and(|old| old.device == *d)
+        {
+            return true;
         }
-        // An explicit reselection of an invalidated/reconnected endpoint
-        // must start a new draft instead of recycling the old visit's base.
-        let already_bound = !feed.lost && feed.bound.as_ref() == Some(d)
-            && feed.bound_generation == feed.generations.get(&d.id).copied();
-        feed.bind(d);
-        if already_bound && self.draft.as_ref().is_some_and(|old| old.device == *d) { return; }
+        // Re-selection seeds from the current authoritative preference, never
+        // an old draft, even if the reusable ID and model string look the same.
+        if !feed.bind(d) { return false; }
+        let Some(binding) = feed.binding(d, now, generation) else {
+            feed.retire();
+            return false;
+        };
+        drop(feed);
         let current = client::controller_settings();
         self.draft = Some(CalDraft::new(d.clone(), current.calibration_for(&d.key),
             current.device_calibrations.get(&d.key).copied()));
-        self.auto_bind = false;
+        self.binding = Some(binding);
         self.failed = false;
         self.saved = false;
+        true
     }
-    fn sync(&mut self) -> (Vec<CalPad>, Option<(f32,f32)>, bool) {
-        let (pads, live, writeable, invalidate) = {
+
+    fn sync(&mut self) -> CalFrame {
+        let (frame, invalidate) = {
             let feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
             let now = std::time::Instant::now();
-            let pads = if feed.fresh(now) { feed.pads.clone() } else { Vec::new() };
+            let generation = client::ActionSetSummary::input_action_device_generation;
+            let candidates = feed.pads.iter().filter_map(|p| {
+                let shown = feed.candidate(&p.device, now)?;
+                (generation(&p.device.id) == Some(shown.generation)).then(|| (p.clone(), shown))
+            }).collect();
             let d = self.draft.as_ref();
-            let pad = d.and_then(|d| feed.resolve(&d.device, now));
-            let live = pad.and_then(|p| p.stick(self.side));
-            let writeable = d.is_some_and(|d| feed.writeable(&d.device, self.side, now,
-                client::ActionSetSummary::input_action_device_generation)
-                && d.current_base(&client::controller_settings()));
-            (pads, live, writeable, d.is_some() && pad.is_none())
+            let current = d.and_then(|d| feed.binding(&d.device, now, generation));
+            let selected = current.filter(|binding| Some(*binding) == self.binding);
+            let live = selected.and_then(|_| feed.resolve(&d?.device, now)?.stick(self.side));
+            let editable = selected.filter(|_| live.is_some()
+                && d.is_some_and(|d| d.current_base(&client::controller_settings())));
+            (CalFrame { candidates, live, editable, expiry: feed.remaining(now) },
+                d.is_some() && selected.is_none())
         };
         if invalidate { self.invalidate(); }
-        if self.auto_bind && self.draft.is_none() && pads.len() == 1 {
-            self.select(&pads[0].device);
-            if self.draft.is_some() { return self.sync(); }
-        }
-        (pads,live,writeable)
+        frame
     }
-    fn commit(&mut self, scope: Visit, epoch: u64, input: Option<&Input>, wake: Option<InputStamp>) -> bool {
-        if self.scope != scope || self.epoch != epoch { return false; }
+
+    fn edit(&mut self, shown: CalBinding, side: cal_paint::StickCalibrationSide,
+        change: impl FnOnce(u16) -> u16,
+    ) -> bool {
+        if self.binding != Some(shown) || self.side != side { return false; }
+        let Some(draft) = self.draft.as_mut() else { return false; };
+        let feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
+        if !feed.authorizes(&draft.device, shown, side, std::time::Instant::now(),
+            client::ActionSetSummary::input_action_device_generation)
+        {
+            return false;
+        }
+        let index = (side == cal_paint::StickCalibrationSide::Right) as usize;
+        draft.raw[index] = change(draft.raw[index]).min(CAL_BACKEND_MAX);
+        true
+    }
+
+    fn commit(&mut self, shown: CalBinding, scope: Visit, epoch: u64,
+        input: Option<&Input>, wake: Option<InputStamp>,
+    ) -> bool {
+        if self.scope != scope || self.epoch != epoch || self.binding != Some(shown) { return false; }
         let Some(d) = self.draft.clone() else { return false; };
         let side = self.side;
         let feed = &self.feed;
@@ -5254,7 +5457,7 @@ impl CalibrationVisit {
             _ => false,
         };
         let valid = |feed: &CalFeed| {
-            feed.writeable(&d.device, side, std::time::Instant::now(),
+            feed.authorizes(&d.device, shown, side, std::time::Instant::now(),
                 client::ActionSetSummary::input_action_device_generation)
         };
         let gate = || {
@@ -5343,15 +5546,42 @@ fn draw_steam_calibration_page(
     let family = bp.active_glyph_family(bp.pads > 0);
     let mut session = session;
     let mut side = session.as_ref().map_or(Side::Left, |s| s.side);
-    let (pads, mut live, mut can_write) = session.as_mut().map_or((Vec::new(),None,false), |s| s.sync());
+    let CalFrame { candidates: pads, mut live, mut editable, expiry } =
+        session.as_mut().map_or_else(CalFrame::default, |s| s.sync());
+    if let Some(expiry) = expiry { ui.ctx().request_repaint_after(expiry); }
     let tab_id = |i| Id::unique(("bp-cal-tab",scope.owner,scope.game,scope.opened,epoch,i));
-    let slider_id = |s| Id::unique(("bp-cal-slider",scope.owner,scope.game,scope.opened,epoch,s));
-    let source_slider = slider_id(side);
+    let slider_id = |s, b: CalBinding| b.control_id(Id::unique(("bp-cal-slider",scope.owner,scope.game,scope.opened,epoch,s)));
+    let save_id = |b: CalBinding| b.control_id(Id::unique(("bp-cal-save",scope.owner,scope.game,scope.opened,epoch)));
+    let selector_id = |inventory| Id::unique(("bp-cal-device",scope.owner,scope.game,scope.opened,epoch,inventory));
+    let inventory = pads.first().map(|(_, pick)| pick.inventory);
+    let select_id = selector_id(inventory);
+    let (retired, previous_inventory) = session.as_mut().map_or((None,None), |s|
+        (s.retired_binding.take(), std::mem::replace(&mut s.presented_inventory, inventory)));
+    let selector_changed = previous_inventory.is_some() && previous_inventory != inventory;
+    let scope_changed = retired.is_some() || selector_changed;
+    if scope_changed {
+        let focus = bp.focus.current;
+        let retired_focus = retired.is_some_and(|b|
+            [slider_id(Side::Left,b), slider_id(Side::Right,b), save_id(b)].into_iter().any(|id| Some(id) == focus));
+        if retired_focus || (selector_changed && focus == Some(selector_id(previous_inventory))) {
+            bp.focus.current = Some(if inventory.is_some() { select_id } else { tab_id((side == Side::Right) as usize) });
+            bp.focus.by_pointer = false;
+            bp.focus.moved = true;
+        }
+        // A queued confirm from the old slider/save/picker must not select
+        // the successor, including when event and hotplug share a frame.
+        bp.focus.take_press();
+    }
+    let esc_back = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let ready = ready && !scope_changed && !esc_back;
+    let source_slider = editable.map(|binding| slider_id(side, binding));
     let dir = bp.focus.last_dir;
-    let horizontal_step = if navigation_ready && can_write && bp.focus.direction_source_id() == Some(source_slider) {
+    let horizontal_step = if navigation_ready && !scope_changed && !esc_back
+        && source_slider.is_some() && bp.focus.direction_source_id() == source_slider
+    {
         match dir { Some(Dir::Left) => -500i32, Some(Dir::Right) => 500, _ => 0 }
     } else { 0 };
-    if horizontal_step != 0 { bp.focus.redirect_direction(source_slider); }
+    if horizontal_step != 0 && let Some(id) = source_slider { bp.focus.redirect_direction(id); }
     let probe = cal_paint::CalibrationPageLayout::compute_for_side(view,side,cs);
     bp.preferred = bp.preferred.or(Some(tab_id(0)));
     let left = bp.focus.item(ui,tab_id(0),probe.tab_rect(0),ui.clip_rect(),Place::Page);
@@ -5360,23 +5590,26 @@ fn draw_steam_calibration_page(
     else if right.focused || right.activated { side = Side::Right; }
     if let Some(s) = session.as_mut() && s.side != side {
         s.side = side;
-        let (_,xy,enabled) = s.sync();
-        live = xy;
-        can_write = enabled;
+        let frame = s.sync();
+        live = frame.live;
+        editable = frame.editable;
+        if let Some(expiry) = frame.expiry { ui.ctx().request_repaint_after(expiry); }
     }
     let probe = cal_paint::CalibrationPageLayout::compute_for_side(view,side,cs);
-    let slider = slider_id(side);
     let index = (side == Side::Right) as usize;
     let mut slider_focused = false;
-    if can_write {
-        // Keep a single actual drag target; D-pad registration gives keyboard
-        // focus/scroll, while the separate drag response edits only the draft.
+    let can_write = editable.is_some();
+    if let Some(binding) = editable {
+        let slider = slider_id(side, binding);
+        // Keep one actual drag target. The old device's pointer capture and
+        // direction-source ID cannot be handed to a new binding.
         bp.focus.mark_steppable(slider);
         let hit = bp.focus.item(ui,slider,probe.slider_card,Rect::NOTHING,Place::Page);
         slider_focused = hit.focused;
-        if let Some(d) = session.as_mut().and_then(|s| s.draft.as_mut()) {
-            if horizontal_step != 0 && source_slider == slider {
-                d.raw[index] = (i32::from(d.raw[index])+horizontal_step).clamp(0,i32::from(CAL_BACKEND_MAX)) as u16;
+        if let Some(s) = session.as_mut() {
+            if horizontal_step != 0 && source_slider == Some(slider) {
+                s.edit(binding, side, |raw|
+                    (i32::from(raw)+horizontal_step).clamp(0,i32::from(CAL_BACKEND_MAX)) as u16);
             }
             let drag = ui.interact(probe.slider_card.intersect(ui.clip_rect()),slider.with("drag"),egui::Sense::click_and_drag());
             if ready && (drag.clicked() || drag.dragged()) && let Some(pos) = drag.interact_pointer_pos() {
@@ -5384,10 +5617,11 @@ fn draw_steam_calibration_page(
                 let start = probe.slider_card.left()+inset;
                 let track = (probe.slider_card.width()-2.0*inset).max(1.0);
                 let raw = (((pos.x-start)/track).clamp(0.0,1.0)*f32::from(cal_paint::CALIBRATION_SLIDER_MAX_RAW)).round() as u16;
-                d.raw[index] = raw.min(CAL_BACKEND_MAX);
-                bp.focus.current = Some(slider);
-                slider_focused = true;
-                ui.ctx().request_repaint();
+                if s.edit(binding, side, |_| raw) {
+                    bp.focus.current = Some(slider);
+                    slider_focused = true;
+                    ui.ctx().request_repaint();
+                }
             }
         }
     }
@@ -5396,29 +5630,11 @@ fn draw_steam_calibration_page(
     let title = if side==Side::Left { t!("Left Joystick Deadzone") } else { t!("Right Joystick Deadzone") };
     let instruction = if can_write { t!("Adjust the deadzone, then save. Back discards unsaved changes.") }
         else { t!("Select an available controller with a unique calibration profile.") };
-    let (layout,gauge) = cal_paint::paint_calibration_page(ui.painter(),view,cs,t!("Calibration & Advanced Settings"),
+    let (layout,_) = cal_paint::paint_calibration_page(ui.painter(),view,cs,t!("Calibration & Advanced Settings"),
         side,left.focused||right.focused,slider_focused,&[t!("Left Stick"),t!("Right Stick")],
-        raw,live.unwrap_or((0.0,0.0)),title,instruction);
-    if live.is_none() {
-        // Shared painter has no Option<axis> input; erase its neutral placeholder
-        // and restore measured rings. A disconnected sample is never centered.
-        let p = ui.painter().with_clip_rect(gauge.stage.intersect(ui.clip_rect()));
-        let r = gauge.dot_radius + 1.5*gauge.scale;
-        p.circle_filled(gauge.center,r,cal_paint::CALIBRATION_OUTER_FILL);
-        let inner = gauge.inner_radius(raw);
-        if inner > 0.5 {
-            if inner > r {
-                p.circle_filled(gauge.center,r,cal_paint::CALIBRATION_INNER_FILL);
-            } else {
-                p.circle_filled(gauge.center,inner,cal_paint::CALIBRATION_INNER_FILL);
-                p.circle_stroke(gauge.center,(inner-1.5*gauge.scale).max(0.5),
-                    egui::Stroke::new((2.0*gauge.scale).clamp(1.5,3.0),cal_paint::CALIBRATION_INNER_STROKE));
-            }
-        }
-        let msg = Rect::from_center_size(gauge.center + vec2(0.0,gauge.outer_radius+19.0*cs),
-            vec2((gauge.stage.width()-10.0*cs).max(1.0),30.0*cs));
-        cal_status(ui,msg,t!("No live stick sample"),cs);
-    }
+        // The painter already represents an unavailable sample, with rings
+        // preserved and no fabricated center dot.
+        raw,live.unwrap_or((f32::NAN,f32::NAN)),title,instruction);
     if !can_write {
         ui.painter().rect_filled(layout.slider_card,CornerRadius::same(4),
             egui::Color32::from_rgba_unmultiplied(14,20,27,118));
@@ -5432,11 +5648,10 @@ fn draw_steam_calibration_page(
     }
     // One explicit selector and one save control outside the original slider.
     // The selector changes only the inspected instance, never its configuration.
-    let select_id = Id::unique(("bp-cal-device",scope.owner,scope.game,scope.opened,epoch));
     let current = session.as_ref().and_then(|s| s.draft.as_ref()).and_then(|d|
-        pads.iter().position(|p| p.device == d.device));
+        pads.iter().position(|(p,_)| p.device == d.device));
     let current_label = current.map_or_else(||t!("Select controller").to_owned(),|i|
-        format!("{} ({}/{})",pads[i].device.name,i+1,pads.len()));
+        format!("{} ({}/{})",pads[i].0.device.name,i+1,pads.len()));
     let can_select = session.is_some() && !pads.is_empty();
     let pick = can_select.then(|| bp.focus.item(ui,select_id,select_rect,ui.clip_rect(),Place::Page));
     let state = if !can_select { cfg_paint::ControlVisualState::Disabled }
@@ -5447,22 +5662,24 @@ fn draw_steam_calibration_page(
         w::font_semibold(16.0*cs),ink,(select_rect.width()-20.0*cs).max(1.0));
     if ready && pick.is_some_and(|h| h.activated) && let Some(s) = session.as_mut() {
         let next = current.map_or(0,|i|(i+1)%pads.len());
-        s.select(&pads[next].device);
+        let (pad, shown) = &pads[next];
+        s.select(&pad.device, *shown);
         ui.ctx().request_repaint();
         return (page_h, false);
     }
     let dirty = can_write && session.as_ref().and_then(|s| s.draft.as_ref()).is_some_and(CalDraft::dirty);
-    let save_id = Id::unique(("bp-cal-save",scope.owner,scope.game,scope.opened,epoch));
-    let save_hit = dirty.then(||bp.focus.item(ui,save_id,save_rect,ui.clip_rect(),Place::Page));
+    let save_hit = editable.filter(|_| dirty)
+        .map(|binding| bp.focus.item(ui,save_id(binding),save_rect,ui.clip_rect(),Place::Page));
     let save_state = if !dirty { cfg_paint::ControlVisualState::Disabled }
         else if save_hit.as_ref().is_some_and(|h| h.focused) { bp.focus.hide_ring();cfg_paint::ControlVisualState::Focused }
         else {cfg_paint::ControlVisualState::Normal};
     let ink = cfg_paint::paint_control_plate(ui.painter(),save_rect,save_state,cs);
     paint::line(ui.painter(),save_rect.center(),egui::Align2::CENTER_CENTER,t!("Save"),
         w::font_semibold(16.0*cs),ink,(save_rect.width()-20.0*cs).max(1.0));
-    let esc_back = ui.input(|i| i.key_pressed(egui::Key::Escape));
-    if ready && !esc_back && save_hit.is_some_and(|h|h.activated) && let Some(s) = session.as_mut() {
-        let ok = s.commit(scope,epoch,input,wake);
+    if ready && save_hit.is_some_and(|h|h.activated)
+        && let (Some(s), Some(binding)) = (session.as_mut(), editable)
+    {
+        let ok = s.commit(binding,scope,epoch,input,wake);
         s.failed = !ok;
         s.saved = ok;
         ui.ctx().request_repaint();
@@ -6152,8 +6369,10 @@ fn draw_steam_configurator_editor(
                 let hit=mode.is_some().then(||bp.focus.item(ui,row_key("drop",0),control,body_clip,Place::Page));
                 let focused=hit.as_ref().is_some_and(|h|h.focused);
                 if focused{bp.focus.hide_ring();}
+                let readout=mode.zip(picker.gyro_editor_paint.as_ref()).map(|(mode,p)|gyro_scope::saved_label(mode,&p.identity,cfg,scope.game))
+                    .unwrap_or_else(||t!("Unavailable").into());
                 cfg_paint::paint_standalone_dropdown_row(&body_painter,card,cs,focused,t!("Per-controller gyro mode (saved)"),
-                    mode.map(GyroBehaviorMode::label).unwrap_or(t!("Unavailable")),
+                    &readout,
                     if mode.is_none(){State::Disabled}else if focused{State::Focused}else{State::Normal});
                 y+=card_h+card_gap;
                 if full && !bp.focus.moved && hit.as_ref().is_some_and(|h|editor_hit_ready(ui,f,ready,h,control,body_clip)){
@@ -7800,7 +8019,9 @@ fn gyro_overview_presentation(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
             let Some(install)=ctx.install.as_ref()else{return (label,None);};
             let Some(identity)=client::pads::scoped_gyro_editor_scope(scope.owner,ctx.actor_login,id,&saved,&ctx.digest,&install.path,endpoint)
                 else{return (label,None);};
-            let Some(mode)=scoped_gyro_saved(&controller_config(id),id,Some(&identity))else{return (label,None);};
+            let cfg=controller_config(id);
+            let Some(identity)=gyro_scope::scope_for_document(identity,&ctx.document,&cfg)else{return (label,None);};
+            let Some(mode)=scoped_gyro_saved(&cfg,id,Some(&identity))else{return (label,None);};
             (mode.label(),serde_json::to_string(&identity).ok())
         }
         G::SelectDevice | G::Stale=>{
@@ -7929,6 +8150,7 @@ fn w33_axis_choices_preserve_other_axes_and_native_modes(){
 pub(super) struct ScopedAxisEdit {
     visit:Visit,scope:serde_json::Value,endpoint:NativeEndpoint,
     stamp:(u64,u64,u64,u64),gyro:bool,
+    gyro_caps:Option<client::pads::GyroEditorCapabilities>,
     expected:GameControllerConfig,pub tuning:ScopedAxisTuning,
 }
 pub(super) fn scoped_axis_tuning_read(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
@@ -7954,7 +8176,8 @@ fn scoped_axis_tuning_read_domain(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
     let tuning=NativeAxisGroup::desired(id,&expected.native_axes,&scope)?;
     if stamp!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision(),
         client::ActionSetSummary::selection_revision(id)){return None;}
-    Some(ScopedAxisEdit{visit,scope,endpoint,stamp,gyro,expected,tuning})
+    let gyro_caps=if gyro{Some(client::pads::gyro_editor_capabilities(&endpoint)?)}else{None};
+    Some(ScopedAxisEdit{visit,scope,endpoint,stamp,gyro,gyro_caps,expected,tuning})
 }
 pub(super) fn scoped_axis_tuning_compare_write(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
     selected:Option<&NativeEndpoint>,ticket:&ScopedAxisEdit,next:ScopedAxisTuning)->bool{
@@ -7962,7 +8185,8 @@ pub(super) fn scoped_axis_tuning_compare_write(bp:&BigPicture,ui:&Ui,f:&Frame,id
     // selected device; a user selecting B while A's review is open revokes A.
     let Some(current)=scoped_axis_tuning_read_domain(bp,ui,f,id,selected,ticket.gyro)else{return false;};
     if current.visit!=ticket.visit || current.scope!=ticket.scope || current.expected!=ticket.expected
-        || current.endpoint!=ticket.endpoint || current.stamp!=ticket.stamp || current.tuning!=ticket.tuning || !next.valid(){return false;}
+        || current.endpoint!=ticket.endpoint || current.stamp!=ticket.stamp || current.tuning!=ticket.tuning
+        || current.gyro_caps!=ticket.gyro_caps || !next.valid() || (ticket.gyro && !gyro_scope::can_write(&current,next)){return false;}
     let mut store=controller_config_store().lock().unwrap_or_else(|e|e.into_inner());
     if store.get(id)!=ticket.expected{return false;}
     let mut cfg=ticket.expected.clone();
@@ -8807,7 +9031,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         (observed.as_ref(), roster.as_ref(), stamp),
                         ticket.gyro && ticket.visit == scope && review.scope == scope
                         && review.saved == saved && ticket.expected == review.expected
-                        && controller_config(id) == review.expected && !overview_busy(f, id)));
+                        && controller_config(id) == review.expected && !overview_busy(f, id)
+                        && client::pads::gyro_editor_capabilities(&ticket.endpoint)==ticket.gyro_caps));
                 if !current {
                     picker.back();
                     bp.focus.moved = true;
@@ -9927,7 +10152,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         for (row,(_,act)) in spec.binding_rows.iter_mut().zip(row_actions.iter()){
                             if *act==SteamRowAction::CycleGyroBehavior{
                                 row.input_label=t!("Per-controller gyro mode (saved)").into();
-                                row.mapped_action=gyro_mode.map(GyroBehaviorMode::label).unwrap_or(t!("Unavailable")).into();
+                                row.mapped_action=gyro_mode.zip(picker.gyro_editor_paint.as_ref())
+                                    .map(|(mode,p)|gyro_scope::saved_label(mode,&p.identity,&cfg,scope.game))
+                                    .unwrap_or_else(||t!("Unavailable").into());
                                 row.is_modified=gyro_mode.is_some_and(|mode|mode!=GyroBehaviorMode::Inherit);
                             }
                         }
@@ -13456,6 +13683,66 @@ mod tests {
     }
 
     #[test]
+    fn w52_uinput_calibration_picker_requires_current_unique_native_identity() {
+        let pad = ui_w07_cal_fixture("recycled", 50, "SDL3");
+        let device = CalDevice::from_pad(&pad).unwrap();
+        let mut snapshot = client::DetectionSnapshot {
+            backend: "SDL3", controllers: vec![pad.clone()], note: None,
+        };
+        let at = std::time::Instant::now();
+        let mut feed = CalFeed::default();
+        feed.ingest(&snapshot, at, |_| Some(7));
+        let shown = feed.candidate(&device, at).unwrap();
+        assert!(feed.accepts_candidate(&device, shown, at, |_| Some(7)));
+        assert!(!feed.accepts_candidate(&device, shown, at, |_| Some(8)));
+        // Same ID with different metadata is also ambiguous.
+        snapshot.controllers.push(ui_w07_cal_fixture("recycled", 51, "SDL3"));
+        feed.ingest(&snapshot, at, |_| Some(7));
+        assert!(feed.candidate(&device, at).is_none());
+        snapshot.controllers.pop();
+        feed.ingest(&snapshot, at, |_| Some(7));
+        let explicit = feed.candidate(&device, at).unwrap();
+        assert_ne!(shown.inventory, explicit.inventory);
+        assert!(!feed.accepts_candidate(&device, shown, at, |_| Some(7)));
+        assert!(feed.accepts_candidate(&device, explicit, at, |_| Some(7)));
+        feed.ingest(&snapshot, at, |_| None);
+        assert!(feed.candidate(&device, at).is_none());
+    }
+
+    #[test]
+    fn w52_uinput_calibration_owned_input_never_crosses_a_reselect_or_gap() {
+        use cal_paint::StickCalibrationSide as Side;
+        let pad = ui_w07_cal_fixture("same-device", 53, "SDL3");
+        let device = CalDevice::from_pad(&pad).unwrap();
+        let snapshot = client::DetectionSnapshot { backend: "SDL3", controllers: vec![pad], note: None };
+        let at = std::time::Instant::now();
+        let mut feed = CalFeed::default();
+        feed.ingest(&snapshot, at, |_| Some(7));
+        assert!(feed.bind(&device));
+        let old = feed.binding(&device, at, |_| Some(7)).unwrap();
+        assert!(feed.authorizes(&device, old, Side::Left, at, |_| Some(7)));
+        assert!(!feed.authorizes(&device, old, Side::Left, at, |_| Some(8)));
+        let after_gap = at + CAL_SAMPLE_MAX_AGE;
+        feed.ingest(&snapshot, after_gap, |_| Some(7));
+        assert!(feed.lost && feed.resolve(&device, after_gap).is_none());
+        assert!(!feed.authorizes(&device, old, Side::Left, after_gap, |_| Some(7)));
+        let pick = feed.candidate(&device, after_gap).unwrap();
+        assert!(feed.accepts_candidate(&device, pick, after_gap, |_| Some(7)));
+        assert!(feed.bind(&device));
+        let new = feed.binding(&device, after_gap, |_| Some(7)).unwrap();
+        assert_ne!(old, new);
+        for stem in ["slider", "save"] {
+            let id = Id::unique(stem);
+            assert_ne!(old.control_id(id), new.control_id(id));
+            assert_ne!(old.control_id(id).with("drag"), new.control_id(id).with("drag"));
+        }
+        assert!(!feed.authorizes(&device, old, Side::Right, after_gap, |_| Some(7)));
+        assert!(feed.authorizes(&device, new, Side::Right, after_gap, |_| Some(7)));
+        feed.ingest(&snapshot, after_gap, |_| Some(8));
+        assert!(!feed.authorizes(&device, new, Side::Right, after_gap, |_| Some(8)));
+    }
+
+    #[test]
     fn ui_w07_c05_draft_updates_only_selected_device_and_axis() {
         let d=CalDevice::from_pad(&ui_w07_cal_fixture("a",50,"SDL3")).unwrap();
         let other=CalDevice::from_pad(&ui_w07_cal_fixture("b",51,"SDL3")).unwrap();
@@ -13889,6 +14176,52 @@ mod w25_native_card_tests {
                 assert!(ctx.read_response(opener).is_none());
             }
         }
+    }
+
+    #[test]
+    fn w52_saved_gyro_view_exact_scope_explicit_inherited_and_absent(){
+        let doc=LayoutDocument::parse(r#""controller_mappings" {
+            "controller_type" "controller_steamdeck"
+            "actions" { "A" { "title" "First" } "B" { "title" "Second" } }
+            "preset" { "name" "A" "id" "0" }
+            "preset" { "name" "B" "id" "1" }
+        }"#).unwrap();
+        let source=ResolvedGyroViewDocument::new(&doc);
+        let owner=76561197960265729u64;
+        let base=serde_json::json!({"scope_version":2,"owner":owner,"login_epoch":9,"account":model::account_id(owner),
+            "game":42,"choice":BindingChoice::Auto,"layout_sha256":source.digest,"copy_sha256":"a".repeat(64),
+            "device":{"id":"fixture","backend":"SDL3","vendor":1,"product":2,"generation":7,"epoch":"fixture","gyro_source":"sdl3:7"}});
+        let mut physical=base.clone();
+        physical["device"].as_object_mut().unwrap().remove("gyro_source");
+        physical["set"]="A".into();physical["index"]=0.into();
+        let exact=client::pads::selected_gyro_scope(&base,&source.document,&source.sets,&[physical.clone()]).unwrap();
+        let default=ScopedAxisTuning::default();
+        let mut cfg=GameControllerConfig::default();
+        let absent=saved_gyro_projection(42,&cfg,exact.clone()).unwrap();
+        assert_eq!(absent.direct,None);
+        assert_eq!(absent.inherited_device,None);
+        let legacy=ScopedAxisTuning{gyro_mode:ScopedGyroMode::AsMouse,..default};
+        assert!(NativeAxisGroup::set(42,&mut cfg.native_axes,&base,default,legacy));
+        let inherited=saved_gyro_projection(42,&cfg,exact.clone()).unwrap();
+        assert_eq!(inherited.direct,None);
+        assert_eq!(inherited.inherited_device,Some(ScopedGyroMode::AsMouse));
+        let local=ScopedAxisTuning{gyro_mode:ScopedGyroMode::Off,..default};
+        assert!(NativeAxisGroup::set(42,&mut cfg.native_axes,&exact,default,local));
+        let current=saved_gyro_projection(42,&cfg,exact.clone()).unwrap();
+        assert_eq!(current.direct,Some(local));
+        assert!(current.matches_preset(owner,42,&BindingChoice::Auto,&source.digest,0,"A"));
+        assert!(!current.matches_preset(owner+1,42,&BindingChoice::Auto,&source.digest,0,"A"));
+        assert!(!current.matches_preset(owner,43,&BindingChoice::Auto,&source.digest,0,"A"));
+        assert!(!current.matches_preset(owner,42,&BindingChoice::Auto,&"f".repeat(64),0,"A"));
+        assert!(!current.matches_preset(owner,42,&BindingChoice::Auto,&source.digest,1,"B"));
+        for field in ["login_epoch","copy_sha256"] {
+            let mut changed=base.clone();
+            changed[field]=if field=="login_epoch"{10.into()}else{"b".repeat(64).into()};
+            assert!(client::pads::selected_gyro_scope(&changed,&source.document,&source.sets,&[physical.clone()]).is_none());
+        }
+        let mut changed=base.clone();changed["device"]["generation"]=8.into();
+        assert!(client::pads::selected_gyro_scope(&changed,&source.document,&source.sets,&[physical]).is_none());
+        assert!(saved_gyro_projection(42,&cfg,base).is_none());
     }
 
     #[test]

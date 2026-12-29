@@ -2,6 +2,8 @@
 //! This is not the dock profile writer, input/exit channel or a display command
 //! runner. Only a continuously identified, already active physical head may
 //! be changed; every other head is represented exactly as already configured.
+pub(crate) mod internal;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -90,7 +92,11 @@ impl Snapshot {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum Request { Poll, Begin { generation: u64, ticket: u64, target: Option<Mode> },
     BeginScale { generation: u64, ticket: u64, edit: ScaleSpec },
-    Confirm(u64), Cancel(u64), Finalize(u64) }
+    Confirm(u64), Cancel(u64), Finalize(u64), Internal(internal::Request) }
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum GuardianReply { Internal(internal::Reply), External(Snapshot) }
 
 /// Filter is a read-only guard: zwlr_output_configuration_head_v1 has
 /// set_scale but no setter for Sway's scale_filter.
@@ -211,6 +217,7 @@ pub(super) fn prepare(cmd: &mut Command, enabled: bool) -> io::Result<Option<(Ow
 struct Client {
     fd: OwnedFd, parent: Stamp, state: Snapshot, sequence: u64,
     awaiting: Option<u64>, scale_turn: Option<u64>, poll_at: Instant,
+    internal: internal::ClientState,
 }
 impl Client {
     fn init() -> Option<Self> {
@@ -229,15 +236,18 @@ impl Client {
         if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 { return None; }
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         Some(Self { fd, parent, state: Snapshot::unavailable("Checking managed output"),
-            sequence: 0, awaiting: None, scale_turn: None, poll_at: Instant::now() })
+            sequence: 0, awaiting: None, scale_turn: None, poll_at: Instant::now(),
+            internal: internal::ClientState::new() })
     }
     fn update(&mut self) {
         if stamp(self.parent.pid) != Some(self.parent) {
-            self.state = Snapshot::unavailable("Output guardian disconnected"); return;
+            self.state = Snapshot::unavailable("Output guardian disconnected");
+            self.internal.disconnect(); return;
         }
         for _ in 0..64 {
-            match receive::<Snapshot>(self.fd.as_raw_fd(), self.parent.pid) {
-                Ok(Some(s)) => {
+            match receive::<GuardianReply>(self.fd.as_raw_fd(), self.parent.pid) {
+                Ok(Some(GuardianReply::Internal(reply))) => self.internal.accept(reply.internal),
+                Ok(Some(GuardianReply::External(s))) => {
                     // A stale idle poll receipt cannot clear a newly accepted ticket.
                     if self.awaiting.is_none() || s.ticket == self.awaiting ||
                         s.generation != self.state.generation {
@@ -248,7 +258,8 @@ impl Client {
                     }
                 },
                 Ok(None) => break,
-                Err(_) => { self.state = Snapshot::unavailable("Output guardian disconnected"); self.awaiting = None; return; }
+                Err(_) => { self.state = Snapshot::unavailable("Output guardian disconnected"); self.awaiting = None;
+                    self.internal.disconnect(); return; }
             }
         }
         let now = Instant::now();
@@ -278,7 +289,7 @@ pub(crate) fn begin(generation: u64, target: Option<Mode>) -> Result<u64,String>
     let c = lock.as_mut().ok_or("No managed output guardian")?;
     c.update();
     if generation == 0 || c.state.generation != generation || c.state.armed() ||
-        c.awaiting.is_some() || c.state.phase == Phase::Unavailable ||
+        c.internal.busy() || c.awaiting.is_some() || c.state.phase == Phase::Unavailable ||
         target.is_some_and(|m| !m.valid() || !c.state.modes.contains(&m)) {
         return Err("Output changed or is not available for trial".into());
     }
@@ -325,7 +336,7 @@ pub(crate) fn apply_scale(
     let c=lock.as_mut().ok_or("No managed output guardian")?;
     c.update();
     if c.state!=*source || source.generation==0 || source.armed() || source.phase==Phase::Unavailable ||
-        c.awaiting.is_some() {return Err("Scale review no longer current".into());}
+        c.internal.busy() || c.awaiting.is_some() {return Err("Scale review no longer current".into());}
     let edit=ScaleSpec{turn:source.ticket,mode:source.current.ok_or("No exact scale mode")?,
         previous,wanted,filter:filter.into()};
     let ticket=c.sequence.checked_add(1).ok_or("Output ticket exhausted")?;
@@ -991,6 +1002,7 @@ struct Guard {
     native:Native, fd:OwnedFd, launcher:Stamp, stop:Arc<AtomicBool>,
     state:Snapshot, observation:Option<Observation>, trial:Option<Trial>,
     last_ticket:u64, next_check:Instant, epoch:Epoch,
+    internal: internal::InternalGuard,
 }
 impl Guard {
     fn publish(&self) {
@@ -1031,6 +1043,7 @@ impl Guard {
     fn begin(&mut self,g:u64,ticket:u64,target:Option<Mode>,scale_edit:Option<ScaleSpec>) {
         if self.trial.is_some() || ticket==0 || ticket<=self.last_ticket { return; }
         self.last_ticket=ticket;
+        if self.internal.active() { self.reject(ticket,"Internal resolution preview in progress"); return; }
         self.refresh();
         if g==0 || g!=self.state.generation {self.reject(ticket,"Output generation changed");return;}
         let Some(original)=self.observation.clone() else {self.reject(ticket,"Output unavailable");return;};
@@ -1131,6 +1144,7 @@ impl Guard {
         if let Some(t)=&self.trial {self.state.remaining_ms=t.remaining(now);}
         match r {
             Request::Poll=>self.publish(),
+            Request::Internal(request)=>self.internal.handle(&mut self.native,self.fd.as_raw_fd(),request,self.trial.is_some()),
             Request::Begin{generation,ticket,target}=>self.begin(generation,ticket,target,None),
             Request::BeginScale{generation,ticket,edit}=>self.begin(generation,ticket,None,Some(edit)),
             Request::Cancel(ticket) if self.trial.as_ref().is_some_and(|t|t.ticket==ticket)=>
@@ -1161,29 +1175,35 @@ impl Guard {
     fn run(mut self) {
         loop {
             if self.stop.load(Ordering::Acquire) || stamp(self.launcher.pid)!=Some(self.launcher) {
-                self.rollback("Client disconnected");break;
+                self.rollback("Client disconnected");
+                self.internal.rollback(&mut self.native,self.fd.as_raw_fd(),"Client disconnected");break;
             }
             if self.trial.as_ref().is_some_and(|t|t.expired(Instant::now())) {self.rollback("Preview timed out");}
+            self.internal.tick(&mut self.native,self.fd.as_raw_fd(),false);
             let wait = guard_wait_ms(Instant::now(), self.next_check,
-                self.trial.as_ref().map(|t| t.deadline));
+                self.trial.as_ref().map(|t| t.deadline).or_else(||self.internal.deadline()));
             let wake = match self.native.pump_wait(wait, Some(self.fd.as_raw_fd())) {
                 Ok(wake) => wake,
-                Err(_) => { self.rollback("Output manager disconnected"); break; },
+                Err(_) => { self.rollback("Output manager disconnected");
+                    self.internal.rollback(&mut self.native,self.fd.as_raw_fd(),"Output manager disconnected"); break; },
             };
             // The idle wait may span the full observation interval. A peer
             // or supervisor stop that occurred while asleep cannot authorize
             // an action after waking, including a final queued confirmation.
             if self.stop.load(Ordering::Acquire) || stamp(self.launcher.pid)!=Some(self.launcher) {
-                self.rollback("Client disconnected");break;
+                self.rollback("Client disconnected");
+                self.internal.rollback(&mut self.native,self.fd.as_raw_fd(),"Client disconnected");break;
             }
             if self.trial.as_ref().is_some_and(|t|t.expired(Instant::now())) {self.rollback("Preview timed out");}
             if wake.request_closed {
-                self.rollback("Client channel disconnected");break;
+                self.rollback("Client channel disconnected");
+                self.internal.rollback(&mut self.native,self.fd.as_raw_fd(),"Client channel disconnected");break;
             }
             if wake.request {
                 match receive::<Request>(self.fd.as_raw_fd(),self.launcher.pid) {
                     Ok(Some(req))=>self.handle(req),Ok(None)=>{},
-                    Err(_)=>{self.rollback("Client channel disconnected");break;},
+                    Err(_)=>{self.rollback("Client channel disconnected");
+                        self.internal.rollback(&mut self.native,self.fd.as_raw_fd(),"Client channel disconnected");break;},
                 }
             }
             let now=Instant::now();
@@ -1191,7 +1211,8 @@ impl Guard {
             if let Some(t)=&self.trial {
                 self.state.remaining_ms=t.remaining(now);
                 if now>=self.next_check && !self.current_trial() {self.rollback("Output scope changed");}
-            } else if now>=self.next_check {self.refresh();}
+            } else if now>=self.next_check && !self.internal.active() {self.refresh();}
+            self.internal.tick(&mut self.native,self.fd.as_raw_fd(),now>=self.next_check);
             if now>=self.next_check {self.next_check=now+GUARD_CHECK_INTERVAL;}
         }
     }
@@ -1211,7 +1232,8 @@ impl Guardian {
                 return;
             };
             Guard {native,fd,launcher,stop:alive,state:Snapshot::unavailable("Checking output manager"),
-                observation:None,trial:None,last_ticket:0,next_check:Instant::now(),epoch:Epoch::default()}.run();
+                observation:None,trial:None,last_ticket:0,next_check:Instant::now(),epoch:Epoch::default(),
+                internal:internal::InternalGuard::new()}.run();
         }).ok()?;
         Some(Self{stop,worker:Some(worker)})
     }

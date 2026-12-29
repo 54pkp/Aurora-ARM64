@@ -68,15 +68,19 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  	output_configure_scene(output, &root->root_scene->tree.node, 1.0f);
  
  	struct wlr_scene_output_state_options opts = {
-@@ -291,6 +293,7 @@
+@@ -291,6 +293,10 @@
++	if (!odin_scaling_prepare_filter(output)) return 0;
  	struct wlr_output_state pending;
  	wlr_output_state_init(&pending);
- 	if (!wlr_scene_output_build_state(output->scene_output, &pending, &opts)) {
+-	if (!wlr_scene_output_build_state(output->scene_output, &pending, &opts)) {
++	bool built = wlr_scene_output_build_state(output->scene_output, &pending, &opts);
++	bool filter_current = odin_scaling_finish_filter(output);
++	if (!built || !filter_current) {
 +		odin_scaling_commit(output, false);
  		wlr_output_state_finish(&pending);
  		return 0;
  	}
-@@ -306,12 +309,14 @@
+@@ -306,12 +312,14 @@
  	}
  
  	if (!wlr_output_commit_state(output->wlr_output, &pending)) {
@@ -91,7 +95,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  	}
  	wlr_output_state_finish(&pending);
  	return 0;
-@@ -319,6 +324,7 @@
+@@ -319,6 +327,7 @@
  
  static void handle_frame(struct wl_listener *listener, void *user_data) {
  	odin_game_input_revalidate();
@@ -388,7 +392,7 @@ diff --git a/sway/game_scaling.c b/sway/game_scaling.c
 new file mode 100644
 --- /dev/null
 +++ b/sway/game_scaling.c
-@@ -0,0 +1,903 @@
+@@ -0,0 +1,1068 @@
 +// Private independent native game scaling lease. No desktop/output mode mutation.
 +#ifndef _GNU_SOURCE
 +#define _GNU_SOURCE
@@ -404,6 +408,9 @@ new file mode 100644
 +#include <unistd.h>
 +#include <wayland-server-core.h>
 +#include <wlr/config.h>
++#if WLR_HAS_VULKAN_RENDERER
++#include <wlr/render/vulkan.h>
++#endif
 +#if WLR_HAS_DRM_BACKEND
 +#include <wlr/backend/drm.h>
 +#endif
@@ -436,6 +443,9 @@ new file mode 100644
 +#define BUSY 5
 +#define SCOPE_LOST 6
 +#define LIMIT 32768
++#define FILTER_NATIVE 0
++#define FILTER_LINEAR 1
++#define FILTER_NEAREST 2
 +struct scaling {
 +	struct wl_resource *resource;
 +	struct sway_seat *seat;
@@ -449,6 +459,10 @@ new file mode 100644
 +	struct wl_event_source *timeout, *owner_watch, *game_watch;
 +	wlr_scene_buffer_point_accepts_input_func_t native_input;
 +	uint32_t app, epoch, generation, seq, mode, configure, last_commit;
++	uint32_t filter, filter_configured, filter_sampled;
++	enum scale_filter_mode output_filter;
++	enum wlr_scale_filter_mode filter_previous, filter_installed;
++	bool filtered, filter_frame;
 +	uint32_t limit_width, limit_height, limit_serial, limit_before_seq, limit_output_commit, limit_connector_id;
 +	int limit_native_w, limit_native_h, limit_logical_w, limit_logical_h;
 +	uint32_t limit_actual_w, limit_actual_h;
@@ -466,6 +480,11 @@ new file mode 100644
 +};
 +static struct scaling *active;
 +static uint32_t epoch_counter, generation_counter;
++// Non-owning build identity only, never a resource or buffer reference.
++// If a synchronous scene callback revokes during the build, finish must
++// reject that prepared output state rather than accept a stale receipt.
++static uint32_t filter_build_epoch, filter_build_generation;
++static struct sway_output *filter_build_output;
 +
 +static pid_t peer(const struct wl_client *client) {
 +	pid_t pid;
@@ -644,6 +663,8 @@ new file mode 100644
 +	if (w != in->tw || h != in->th || out->scale != in->scale ||
 +			out->transform != in->transform || in->output->lx != in->ox ||
 +			in->output->ly != in->oy) return false;
++	if (in->filtered && in->output->scale_filter != in->output_filter) return false;
++	if (in->filter_frame && in->buffer->filter_mode != in->filter_installed) return false;
 +	if ((in->limit_pending || in->limit_owns_size) &&
 +			(!in->limit_connector_id || limit_connector(in) != in->limit_connector_id)) return false;
 +	struct wlr_surface_state *s = &in->surface->current;
@@ -739,6 +760,36 @@ new file mode 100644
 +	*x = in->src.x + *x * in->src.width / in->dst.width;
 +	*y = in->src.y + *y * in->src.height / in->dst.height;
 +	return wlr_surface_point_accepts_input(in->surface, *x, *y);
++}
++static uint32_t filter_wire(enum wlr_scale_filter_mode mode) {
++	switch (mode) {
++	case WLR_SCALE_FILTER_BILINEAR: return FILTER_LINEAR;
++	case WLR_SCALE_FILTER_NEAREST: return FILTER_NEAREST;
++	default: return FILTER_NATIVE; // not a known configured texture filter
++	}
++}
++// The native Sway scene traversal writes its filter choice every repaint.
++// Own the exact root only during this output's scene build. Restore even
++// when the build fails, and never overwrite an external replacement.
++static bool restore_filter_frame(struct scaling *in) {
++	if (!in->filter_frame) return true;
++	in->filter_frame = false;
++	if (!in->buffer || in->buffer->filter_mode != in->filter_installed)
++		return false;
++	in->buffer->filter_mode = in->filter_previous;
++	return true;
++}
++static void stop_filter(struct scaling *in) {
++	restore_filter_frame(in);
++	bool repaint = in->filtered && in->filter != FILTER_NATIVE;
++	in->filtered = false;
++	in->filter = in->filter_configured = in->filter_sampled = FILTER_NATIVE;
++	if (repaint && in->output && !in->output->node.destroying &&
++			in->output->enabled && in->output->wlr_output &&
++			in->output->wlr_output->enabled && in->output->scene_output) {
++		wlr_damage_ring_add_whole(&in->output->scene_output->damage_ring);
++		wlr_output_schedule_frame(in->output->wlr_output);
++	}
 +}
 +static void restore(struct scaling *in) {
 +	if (!in->modified) return;
@@ -889,11 +940,23 @@ new file mode 100644
 +	aurora_game_scaling_v1_send_result(resource, epoch, gen, seq, mode,
 +		REJECTED, 0,0,0,0, 0,0,0,0, 0);
 +}
++static void filtered_rejected(struct wl_resource *resource, uint32_t epoch,
++		uint32_t generation, uint32_t seq, uint32_t mode, uint32_t filter) {
++	if (wl_resource_get_version(resource) >= 3)
++		aurora_game_scaling_v1_send_filtered_result(resource, epoch, generation, seq,
++			mode, filter, REJECTED, 0, 0, 0,0,0,0, 0,0,0,0, 0);
++}
++static void apply_rejected(struct wl_resource *resource, uint32_t epoch,
++		uint32_t generation, uint32_t seq, uint32_t mode, bool filtered, uint32_t filter) {
++	if (filtered) filtered_rejected(resource, epoch, generation, seq, mode, filter);
++	else rejected(resource, epoch, generation, seq, mode);
++}
 +static void scaling_revoke_lease(struct scaling *in, uint32_t reason, bool notify) {
 +	if (!in || !in->epoch || in->restoring) return;
 +	in->restoring = true;
 +	uint32_t epoch = in->epoch;
-+	if (in->pending && notify) rejected(in->resource, epoch, in->generation, in->seq, in->mode);
++	if (in->pending && notify) apply_rejected(in->resource, epoch, in->generation,
++		in->seq, in->mode, in->filtered, in->filter);
 +	if (in->limit_pending && notify) limit_rejected(in->resource, epoch, in->generation, in->seq);
 +	in->pending = false;
 +	in->limit_pending = in->limit_buffer_ready = false;
@@ -912,6 +975,7 @@ new file mode 100644
 +	wl_list_remove(&in->configure_ack.link);
 +	if (in->owner_watch) { wl_event_source_remove(in->owner_watch); in->owner_watch = NULL; }
 +	if (in->game_watch) { wl_event_source_remove(in->game_watch); in->game_watch = NULL; }
++	stop_filter(in);
 +	restore(in);
 +	restore_limit(in);
 +	in->limit_configured = in->limit_acked = false;
@@ -1010,19 +1074,96 @@ new file mode 100644
 +	(void)l; (void)data;
 +	odin_scaling_revalidate();
 +}
++// Match wlroots 0.20.2 scale_length (rounded endpoints), source box
++// and buffer transform. Do not infer actual interpolation from a 1:1
++// render, direct scanout, or an unverified renderer.
++static bool scaled_texture_sample(struct scaling *in) {
++#if WLR_HAS_VULKAN_RENDERER
++	struct wlr_output *output = in->output->wlr_output;
++	if (!output->renderer || !wlr_renderer_is_vk(output->renderer)) return false;
++	struct wlr_scene_buffer *buffer = in->buffer;
++	struct wlr_scene_output *scene = in->output->scene_output;
++	int lx, ly;
++	if (!buffer->buffer || buffer->opacity <= 0 ||
++			!wlr_scene_node_coords(&buffer->node, &lx, &ly) ||
++			scene->x != in->ox || scene->y != in->oy ||
++			lx != in->ox + in->dst.x || ly != in->oy + in->dst.y ||
++			buffer->dst_width != in->dst.width || buffer->dst_height != in->dst.height)
++		return false;
++	struct wlr_fbox source = buffer->src_box;
++	if (!source.width && !source.height) {
++		source.width = buffer->buffer->width;
++		source.height = buffer->buffer->height;
++	}
++	if (!isfinite(source.width) || !isfinite(source.height) ||
++			source.width <= 0 || source.height <= 0) return false;
++	if (buffer->transform & 1) {
++		double tmp = source.width; source.width = source.height; source.height = tmp;
++	}
++	int x = lx - scene->x, y = ly - scene->y;
++	double w = round((x + in->dst.width) * in->scale) - round(x * in->scale);
++	double h = round((y + in->dst.height) * in->scale) - round(y * in->scale);
++	return w > 0 && h > 0 && (w != source.width || h != source.height);
++#else
++	(void)in;
++	return false;
++#endif
++}
 +static void sampled(struct wl_listener *l, void *data) {
 +	struct scaling *in = wl_container_of(l, in, sampled);
 +	struct wlr_scene_output_sample_event *event = data;
-+	if (in == active && (in->pending || (in->limit_pending && in->limit_buffer_ready)) &&
-+			event->output == in->output->scene_output)
-+		in->sample = true;
++	if (!(in == active && (in->pending || (in->limit_pending && in->limit_buffer_ready)) &&
++			event->output == in->output->scene_output)) return;
++	if (in->filtered) {
++		if (!in->filter_frame || in->buffer->filter_mode != in->filter_installed ||
++				!in->filter_configured) return;
++		in->filter_sampled = !event->direct_scanout && scaled_texture_sample(in) ?
++			in->filter_configured : FILTER_NATIVE;
++	}
++	in->sample = true;
 +}
 +void odin_scaling_prepare(struct sway_output *output) {
 +	odin_scaling_revalidate();
 +	if (active && active->output == output) {
 +		active->sample = false;
++		active->filter_configured = active->filter_sampled = FILTER_NATIVE;
 +		if (!active->limit_pending && !install(active)) odin_scaling_revoke();
 +	}
++}
++// Called after Sway's native output_configure_scene, only when a
++// real output frame will build. Do not damage or modify other nodes.
++bool odin_scaling_prepare_filter(struct sway_output *output) {
++	struct scaling *in = active;
++	if (!in || in->output != output || !in->filtered) return true;
++	if (!eligible(in) || !geometry_same(in) || in->filter_frame || filter_build_epoch) {
++		scaling_revoke_lease(in, SCOPE_LOST, true); return false;
++	}
++	in->filter_previous = in->buffer->filter_mode;
++	in->filter_installed = in->filter == FILTER_LINEAR ? WLR_SCALE_FILTER_BILINEAR :
++		in->filter == FILTER_NEAREST ? WLR_SCALE_FILTER_NEAREST : in->filter_previous;
++	in->filter_configured = filter_wire(in->filter_installed);
++	if (!in->filter_configured) {
++		scaling_revoke_lease(in, UNSUPPORTED, true); return false;
++	}
++	in->filter_frame = true;
++	filter_build_epoch = in->epoch;
++	filter_build_generation = in->generation;
++	filter_build_output = output;
++	in->buffer->filter_mode = in->filter_installed;
++	return true;
++}
++bool odin_scaling_finish_filter(struct sway_output *output) {
++	if (!filter_build_epoch) return true;
++	struct scaling *in = active;
++	bool same = in && in->output == output && filter_build_output == output &&
++		in->epoch == filter_build_epoch && in->generation == filter_build_generation;
++	filter_build_epoch = filter_build_generation = 0;
++	filter_build_output = NULL;
++	if (!same) return false;
++	if (!in->filter_frame || !restore_filter_frame(in) || !eligible(in) || !geometry_same(in)) {
++		scaling_revoke_lease(in, SCOPE_LOST, true); return false;
++	}
++	return true;
 +}
 +static void ready(struct scaling *in);
 +void odin_scaling_commit(struct sway_output *output, bool committed) {
@@ -1030,6 +1171,10 @@ new file mode 100644
 +	if (!in || in->output != output || (!in->pending && !in->limit_pending)) return;
 +	if (!committed) { scaling_revoke_lease(in, UNAVAILABLE, true); return; }
 +	if (!in->sample || !eligible(in) || !geometry_same(in)) return;
++	if (in->filtered && (in->filter_frame || !in->filter_configured ||
++			(in->filter && in->filter_configured != in->filter))) {
++		scaling_revoke_lease(in, GEOMETRY, true); return;
++	}
 +	if (in->limit_pending) {
 +		uint32_t w, h, commit = output->wlr_output->commit_seq;
 +		struct wlr_client_buffer *imported = in->surface->buffer;
@@ -1062,9 +1207,16 @@ new file mode 100644
 +	in->pending = false;
 +	in->last_commit = output->wlr_output->commit_seq;
 +	wl_event_source_timer_update(in->timeout, 0);
-+	aurora_game_scaling_v1_send_result(in->resource, in->epoch, in->generation, in->seq,
-+		in->mode, APPLIED, in->src.x,in->src.y,in->src.width,in->src.height,
-+		in->dst.x,in->dst.y,in->dst.width,in->dst.height, in->last_commit);
++	if (in->filtered) {
++		aurora_game_scaling_v1_send_filtered_result(in->resource, in->epoch, in->generation,
++			in->seq, in->mode, in->filter, APPLIED, in->filter_configured, in->filter_sampled,
++			in->src.x,in->src.y,in->src.width,in->src.height,
++			in->dst.x,in->dst.y,in->dst.width,in->dst.height, in->last_commit);
++	} else {
++		aurora_game_scaling_v1_send_result(in->resource, in->epoch, in->generation, in->seq,
++			in->mode, APPLIED, in->src.x,in->src.y,in->src.width,in->src.height,
++			in->dst.x,in->dst.y,in->dst.width,in->dst.height, in->last_commit);
++	}
 +}
 +static void ready(struct scaling *in) {
 +	aurora_game_scaling_v1_send_ready(in->resource, in->epoch, in->generation,
@@ -1110,6 +1262,8 @@ new file mode 100644
 +	if (!in->timeout) goto reject;
 +	in->epoch = ++epoch_counter; in->generation = ++generation_counter;
 +	in->seq = 0; in->mode = 0; in->last_commit = 0;
++	in->filtered = in->filter_frame = false;
++	in->filter = in->filter_configured = in->filter_sampled = FILTER_NATIVE;
 +	in->limit_pending = in->limit_owns_size = in->limit_buffer_ready = false;
 +	in->limit_configured = in->limit_acked = false;
 +	in->limit_width = in->limit_height = 0;
@@ -1145,8 +1299,9 @@ new file mode 100644
 +	in->surface = NULL; in->buffer = NULL; in->view = NULL; in->output = NULL; in->seat = NULL;
 +	aurora_game_scaling_v1_send_unavailable(resource, UNAVAILABLE);
 +}
-+static void apply(struct wl_client *client, struct wl_resource *resource,
-+		uint32_t epoch, uint32_t generation, uint32_t seq, uint32_t mode) {
++static void apply_common(struct wl_client *client, struct wl_resource *resource,
++		uint32_t epoch, uint32_t generation, uint32_t seq, uint32_t mode,
++		bool filtered, uint32_t filter) {
 +	struct scaling *in = wl_resource_get_user_data(resource);
 +	if (in != active || !epoch || epoch != in->epoch || generation != in->generation ||
 +			!seq || in->seq == UINT32_MAX || seq != in->seq + 1 ||
@@ -1154,7 +1309,7 @@ new file mode 100644
 +	if (in->pending || in->limit_pending) { scaling_revoke_lease(in, BUSY, true); goto reject; }
 +	in->seq = seq; // consume even refused valid attempts, never replay
 +	if (!eligible(in) || !geometry_same(in)) { scaling_revoke_lease(in, SCOPE_LOST, true); goto reject; }
-+	if (!quiet(in) || mode > 4) goto reject;
++	if (!quiet(in) || mode > 4 || (filtered && filter > FILTER_NEAREST)) goto reject;
 +	struct wlr_box src, dst;
 +	if (mode && !calculate(in->sw, in->sh, in->tw, in->th, mode, &src, &dst)) goto reject;
 +	// Integer refers to actual buffer pixels, not a misleading logical-only
@@ -1176,6 +1331,10 @@ new file mode 100644
 +				(int)floor(src.x + x * src.width / dst.width),
 +				(int)floor(src.y + y * src.height / dst.height), NULL)) goto reject;
 +	}
++	stop_filter(in);
++	in->filtered = filtered;
++	in->filter = filter;
++	in->output_filter = in->output->scale_filter;
 +	in->mode = mode;
 +	if (mode) { in->src = src; in->dst = dst; }
 +	in->pending = true;
@@ -1190,7 +1349,16 @@ new file mode 100644
 +	if (!in->seat->cursor->active_constraint) cursor_rebase(in->seat->cursor);
 +	return;
 +reject:
-+	rejected(resource, epoch, generation, seq, mode);
++	apply_rejected(resource, epoch, generation, seq, mode, filtered, filter);
++}
++static void apply(struct wl_client *client, struct wl_resource *resource,
++		uint32_t epoch, uint32_t generation, uint32_t seq, uint32_t mode) {
++	apply_common(client, resource, epoch, generation, seq, mode, false, FILTER_NATIVE);
++}
++static void apply_filtered(struct wl_client *client, struct wl_resource *resource,
++		uint32_t epoch, uint32_t generation, uint32_t seq, uint32_t mode, uint32_t filter) {
++	if (wl_resource_get_version(resource) < 3) return;
++	apply_common(client, resource, epoch, generation, seq, mode, true, filter);
 +}
 +static void set_limit(struct wl_client *client, struct wl_resource *resource,
 +		uint32_t epoch, uint32_t generation, uint32_t seq,
@@ -1227,6 +1395,7 @@ new file mode 100644
 +	if (logical_w <= 0 || logical_h <= 0) goto reject_size;
 +	// Stop old v1 geometry before changing the source. No focus, pointer
 +	// rebase, physical output mode or other window mutation is performed.
++	stop_filter(in);
 +	restore(in);
 +	in->mode = 0;
 +	in->limit_native_w = native_w; in->limit_native_h = native_h;
@@ -1268,7 +1437,7 @@ new file mode 100644
 +}
 +static const struct aurora_game_scaling_v1_interface implementation = {
 +	.destroy = destroy, .observe = observe, .apply = apply, .release = release,
-+	.set_limit = set_limit,
++	.set_limit = set_limit, .apply_filtered = apply_filtered,
 +};
 +static void unbind(struct wl_resource *resource) {
 +	struct scaling *in = wl_resource_get_user_data(resource);
@@ -1290,13 +1459,13 @@ new file mode 100644
 +void odin_scaling_init(struct wl_display *display) {
 +	// The same trusted executable identity is established by managed native
 +	// Sway initialization. No menu/IMU/capture lease or opt-in is inherited.
-+	wl_global_create(display, &aurora_game_scaling_v1_interface, 2, NULL, bind_scaling);
++	wl_global_create(display, &aurora_game_scaling_v1_interface, 3, NULL, bind_scaling);
 +}
 diff --git a/include/sway/game_scaling.h b/include/sway/game_scaling.h
 new file mode 100644
 --- /dev/null
 +++ b/include/sway/game_scaling.h
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,22 @@
 +#ifndef SWAY_GAME_SCALING_H
 +#define SWAY_GAME_SCALING_H
 +#include <stdbool.h>
@@ -1312,6 +1481,8 @@ new file mode 100644
 +void odin_scaling_revoke(void);
 +void odin_scaling_revalidate(void);
 +void odin_scaling_prepare(struct sway_output *output);
++bool odin_scaling_prepare_filter(struct sway_output *output);
++bool odin_scaling_finish_filter(struct sway_output *output);
 +void odin_scaling_commit(struct sway_output *output, bool committed);
 +bool odin_scaling_layout_to_surface(struct wlr_surface *surface, double lx, double ly, double *sx, double *sy);
 +bool odin_scaling_surface_to_layout(struct wlr_surface *surface, double sx, double sy, double *lx, double *ly);

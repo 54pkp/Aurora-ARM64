@@ -1,0 +1,378 @@
+//! Explicit Steam per-game account privacy. Local Aurora hiding/privacy and
+//! profile-wide privacy never share this view or the native action.
+use client::{Client, PrivateAppActorError, PrivateAppChangeResult, PrivateAppReadback,
+    PrivateAppViewState, PrivateAppWatch, State};
+use egui::Id;
+use model::{AppId, SteamId};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::bigpicture) struct Scope {
+    pub owner: SteamId,
+    pub epoch: u64,
+    pub app: AppId,
+    pub visit: Id,
+}
+
+impl Scope {
+    pub(in crate::bigpicture) fn current(self, state: &State) -> bool {
+        self.owner != 0 && self.epoch != 0 && self.app != 0
+            && super::super::identity::viewer(state) == Some(self.owner)
+            && state.launch_epoch == self.epoch && state.online()
+            && state.has_current_catalog_license(self.app)
+            && state.apps.as_ref().and_then(|apps| apps.get(&self.app))
+                .is_some_and(|row| row.app_id == self.app && row.kind.eq_ignore_ascii_case("game")
+                    && row.parent.is_none())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::bigpicture) enum Status {
+    Unread,
+    Loading,
+    Ready { private: bool, dlc: usize, mixed: bool },
+    Applying,
+    Unavailable,
+    Expired,
+    Busy,
+    Failed,
+    TimedOut,
+    Rejected,
+    MissingProof,
+    Interrupted,
+    Unconfirmed,
+    Mismatch,
+}
+
+impl Status {
+    pub(in crate::bigpicture) fn label(self) -> &'static str {
+        self.label_for_lang(i18n::language())
+    }
+    pub(in crate::bigpicture) fn label_for_lang(self, language: i18n::Lang) -> &'static str {
+        use i18n::t;
+        match self {
+            Self::Unread => t!("Unknown", @lang language),
+            Self::Loading => t!("Loading", @lang language),
+            Self::Ready { private: true, .. } => t!("Private", @lang language),
+            Self::Ready { private: false, .. } => t!("Public", @lang language),
+            Self::Applying => t!("Applying…", @lang language),
+            Self::Unavailable => t!("Unavailable", @lang language),
+            Self::Expired => t!("Selection expired", @lang language),
+            Self::Busy => t!("Busy", @lang language),
+            Self::Failed => t!("Failed to read Steam game privacy.", @lang language),
+            Self::TimedOut => t!("Request timed out", @lang language),
+            Self::Rejected => t!("Steam rejected the privacy request.", @lang language),
+            Self::MissingProof => t!("Steam returned no verified game privacy state.", @lang language),
+            Self::Interrupted => t!("Connection interrupted", @lang language),
+            Self::Unconfirmed => t!("Steam game privacy change unconfirmed. Refresh to check.", @lang language),
+            Self::Mismatch => t!("Steam game privacy did not match the requested state. Refresh to check.", @lang language),
+        }
+    }
+}
+
+fn error_status(err: PrivateAppActorError) -> Status {
+    use client::profile_edit::private_apps::{PrivateAppChangeError as C, PrivateAppError as R};
+    use PrivateAppActorError as E;
+    match err {
+        E::NotCurrent | E::StaleSnapshot | E::Read(R::ScopeChanged | R::WrongOwner) => Status::Expired,
+        E::Busy => Status::Busy,
+        E::Read(R::Offline | R::InvalidScope) => Status::Unavailable,
+        E::Read(R::Timeout) => Status::TimedOut,
+        E::Read(R::Rejected(_)) => Status::Rejected,
+        E::Read(R::MissingList | R::Malformed) => Status::MissingProof,
+        E::Read(R::Transport) => Status::Interrupted,
+        E::Change(C::NotIssued(R::ScopeChanged | R::WrongOwner)) => Status::Expired,
+        E::Change(C::NotIssued(R::Offline | R::InvalidScope)) => Status::Unavailable,
+        E::Change(C::ReadbackMismatch) => Status::Mismatch,
+        E::Change(_) => Status::Unconfirmed,
+    }
+}
+
+fn readback_status(read: &PrivateAppReadback, scope: Scope, state: &State) -> Option<Status> {
+    if !scope.current(state) || read.owner() != scope.owner || read.login_epoch() != scope.epoch
+        || read.app_id() != scope.app || !state.private_app_readback_current(read) { return None; }
+    let ids = read.app_ids()?;
+    if ids.first() != Some(&scope.app) { return None; }
+    let private = read.is_private(scope.app)?;
+    let mut mixed = false;
+    for &id in ids.get(1..)? { mixed |= read.is_private(id)? != private; }
+    Some(Status::Ready { private, dlc: ids.len().checked_sub(1)?, mixed })
+}
+
+/// A review can only be executed after the same visible page and a later
+/// independent input. It is consumed on attempt, not on success.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReviewGate {
+    scope: Scope,
+    shown_at: u64,
+    revision: u64,
+    desired: bool,
+}
+
+impl ReviewGate {
+    fn admits(self, scope: Option<Scope>, frame: u64, revision: u64) -> bool {
+        scope == Some(self.scope) && frame > self.shown_at && revision == self.revision
+    }
+}
+
+struct Review {
+    gate: ReviewGate,
+    readback: PrivateAppReadback,
+    opener: Id,
+    dlc: usize,
+}
+
+#[derive(Default)]
+pub(in crate::bigpicture) struct Panel {
+    scope: Option<Scope>,
+    frame: Option<u64>,
+    revision: u64,
+    watch: Option<PrivateAppWatch>,
+    review: Option<Review>,
+    pending: Option<tokio::sync::oneshot::Receiver<PrivateAppChangeResult>>,
+    fault: Option<Status>,
+}
+
+impl Panel {
+    fn bump(&mut self) { self.revision = self.revision.wrapping_add(1); }
+
+    pub(in crate::bigpicture) fn retire(&mut self) {
+        self.watch = None;
+        self.review = None;
+        self.pending = None;
+        self.fault = None;
+        self.scope = None;
+        self.frame = None;
+        self.bump();
+    }
+
+    pub(in crate::bigpicture) fn enter(&mut self, scope: Option<Scope>, frame: u64) {
+        if self.scope != scope || self.frame.is_some_and(|old| frame < old || frame.saturating_sub(old) > 1) {
+            self.retire();
+        }
+        self.scope = scope;
+        self.frame = scope.map(|_| frame);
+    }
+
+    pub(in crate::bigpicture) fn revision(&self) -> u64 { self.revision }
+    pub(in crate::bigpicture) fn reviewing(&self) -> bool { self.review.is_some() }
+    pub(in crate::bigpicture) fn waiting(&self) -> bool {
+        self.pending.is_some() || self.watch.as_ref().is_some_and(|w| matches!(w.state(),
+            PrivateAppViewState::Loading | PrivateAppViewState::Applying))
+    }
+
+    fn fail(&mut self, reason: Status) {
+        self.watch = None;
+        self.review = None;
+        self.pending = None;
+        self.fault = Some(reason);
+        self.bump();
+    }
+
+    pub(in crate::bigpicture) fn read(&mut self, scope: Scope, client: &Client, state: &State) {
+        if self.scope != Some(scope) || !scope.current(state) || self.pending.is_some()
+            || self.review.is_some() || self.waiting() { return; }
+        // This method is reached only from a real explicit Read/Refresh gesture.
+        self.watch = None;
+        self.fault = None;
+        self.bump();
+        self.watch = client.try_watch_private_app(state, scope.app);
+        if self.watch.is_none() { self.fault = Some(Status::Unavailable); }
+    }
+
+    fn readback(&self, scope: Scope, state: &State) -> Option<PrivateAppReadback> {
+        if self.scope != Some(scope) || self.pending.is_some() || self.fault.is_some() { return None; }
+        let PrivateAppViewState::Ready(read) = self.watch.as_ref()?.state() else { return None };
+        readback_status(&read, scope, state)?;
+        Some(read)
+    }
+
+    /// Only a real actor result with a fresh current selection is positive.
+    /// A queued send or old boolean is never rendered as the applied value.
+    pub(in crate::bigpicture) fn status(&mut self, state: &State) -> Status {
+        let Some(scope) = self.scope.filter(|s| s.current(state)) else {
+            if self.scope.is_some() { self.retire(); }
+            return Status::Unavailable;
+        };
+        if let Some(reply) = self.pending.as_mut() {
+            match reply.try_recv() {
+                Ok(Ok(read)) => {
+                    self.pending = None;
+                    if readback_status(&read, scope, state).is_none() {
+                        self.fail(Status::Unconfirmed);
+                        return Status::Unconfirmed;
+                    }
+                    self.bump();
+                }
+                Ok(Err(error)) => {
+                    self.fail(error_status(error));
+                    return self.fault.unwrap_or(Status::Unconfirmed);
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    self.fail(Status::Unconfirmed);
+                    return Status::Unconfirmed;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return Status::Applying,
+            }
+        }
+        if let Some(fault) = self.fault { return fault; }
+        match self.watch.as_ref().map(PrivateAppWatch::state) {
+            None => Status::Unread,
+            Some(PrivateAppViewState::Loading) => Status::Loading,
+            Some(PrivateAppViewState::Applying) => Status::Applying,
+            Some(PrivateAppViewState::Unavailable(error)) => {
+                let reason = error_status(error);
+                self.fail(reason);
+                reason
+            }
+            Some(PrivateAppViewState::Ready(read)) => {
+                if let Some(status) = readback_status(&read, scope, state) {
+                    if self.review.as_ref().is_some_and(|r|
+                        readback_status(&r.readback, scope, state).is_none()) {
+                        self.fail(Status::Expired);
+                        return Status::Expired;
+                    }
+                    status
+                } else {
+                    self.fail(Status::Expired);
+                    Status::Expired
+                }
+            }
+        }
+    }
+
+    pub(in crate::bigpicture) fn review_details(&self) -> Option<(bool, usize, Id)> {
+        self.review.as_ref().map(|r| (r.gate.desired, r.dlc, r.opener))
+    }
+
+    pub(in crate::bigpicture) fn begin_review(&mut self, scope: Scope, state: &State,
+        frame: u64, opener: Id, desired: bool) -> bool {
+        if self.review.is_some() || self.pending.is_some() { return false; }
+        let Some(readback) = self.readback(scope, state) else { return false };
+        let Some(Status::Ready { private, dlc, .. }) = readback_status(&readback, scope, state) else { return false };
+        if desired == private { return false; }
+        self.bump();
+        self.review = Some(Review {
+            gate: ReviewGate { scope, shown_at: frame, revision: self.revision, desired },
+            readback, opener, dlc,
+        });
+        true
+    }
+
+    pub(in crate::bigpicture) fn cancel_review(&mut self) -> Option<Id> {
+        let opener = self.review.take()?.opener;
+        self.bump();
+        Some(opener)
+    }
+
+    pub(in crate::bigpicture) fn confirm(&mut self, scope: Option<Scope>, state: &State,
+        client: &Client, frame: u64, revision: u64) -> bool {
+        // Consume before checking/queueing. Duplicate confirmation never
+        // retries a timed-out or uncertain native operation.
+        let Some(review) = self.review.take() else { return false };
+        self.bump();
+        if self.scope != scope || !review.gate.admits(scope, frame, revision)
+            || !review.gate.scope.current(state)
+            || readback_status(&review.readback, review.gate.scope, state).is_none() {
+            self.fail(Status::Expired);
+            return false;
+        }
+        let Some(intent) = review.readback.confirm_change(review.gate.desired) else {
+            self.fail(Status::Expired); return false;
+        };
+        let Some(reply) = client.try_set_private_app_confirmed(state, intent) else {
+            self.fail(Status::Unavailable); return false;
+        };
+        self.pending = Some(reply);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn scope(owner: u64, epoch: u64, app: AppId, visit: u64) -> Scope {
+        Scope { owner, epoch, app, visit: Id::new(visit) }
+    }
+
+    #[test]
+    fn w52_account_privacy_review_blocks_same_frame_old_owner_app_visit_and_generation() {
+        let live = scope(7, 9, 42, 1);
+        let r = ReviewGate { scope: live, shown_at: 10, revision: 3, desired: true };
+        assert!(!r.admits(Some(live), 10, 3));
+        assert!(r.admits(Some(live), 11, 3));
+        for wrong in [scope(8, 9, 42, 1), scope(7, 10, 42, 1),
+            scope(7, 9, 43, 1), scope(7, 9, 42, 2)] {
+            assert!(!r.admits(Some(wrong), 11, 3));
+        }
+        assert!(!r.admits(None, 11, 3));
+        assert!(!r.admits(Some(live), 11, 4));
+    }
+
+    #[test]
+    fn w52_account_privacy_panel_never_adopts_an_old_read_or_error_on_reentry() {
+        let live = scope(7, 9, 42, 1);
+        let mut panel = Panel::default();
+        panel.enter(Some(live), 1);
+        panel.fail(Status::Unconfirmed);
+        let rev = panel.revision();
+        panel.enter(Some(live), 2);
+        assert_eq!(panel.fault, Some(Status::Unconfirmed));
+        assert_eq!(panel.revision(), rev);
+        panel.enter(Some(scope(7, 10, 42, 1)), 3);
+        assert!(panel.fault.is_none());
+        assert!(panel.watch.is_none() && panel.pending.is_none() && panel.review.is_none());
+        panel.fail(Status::Failed);
+        panel.enter(Some(scope(7, 10, 42, 1)), 5);
+        assert!(panel.fault.is_none()); // missing painted visit invalidates readback
+        panel.enter(None, 6);
+        assert!(panel.scope.is_none());
+        assert!(panel.cancel_review().is_none());
+    }
+
+    #[test]
+    fn w52_account_privacy_scope_matches_current_personal_license_not_library_membership() {
+        use client::{CurrentCatalogLicense, Event, Link};
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+        state.apply(&Event::Apps(vec![
+            model::OwnedApp { app_id: 42, kind: "game".into(), ..Default::default() },
+            model::OwnedApp { app_id: 43, kind: "game".into(), ..Default::default() },
+        ]));
+        let receipt = |owner, epoch, turn, apps: Option<&[AppId]>|
+            Event::CurrentCatalogLicense(CurrentCatalogLicense { owner, epoch, turn,
+                apps: apps.map(|ids| std::sync::Arc::new(ids.iter().copied().collect())) });
+        let current = scope(7, 9, 42, 1);
+        assert!(!current.current(&state));
+        state.apply(&receipt(7, 9, 1, None));
+        state.apply(&receipt(8, 9, 1, Some(&[42])));
+        assert!(!current.current(&state));
+        state.apply(&receipt(7, 9, 1, Some(&[42])));
+        assert!(current.current(&state));
+        assert!(!scope(7, 9, 43, 1).current(&state)); // catalog row alone is not personal ownership
+        state.apply(&receipt(7, 9, 2, None));
+        assert!(!current.current(&state));
+        state.apply(&receipt(7, 9, 1, Some(&[42])));
+        assert!(!current.current(&state));
+        state.apply(&receipt(7, 9, 2, Some(&[42])));
+        assert!(current.current(&state));
+        state.apply(&Event::Link(Link::Offline));
+        assert!(!current.current(&state));
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 10 });
+        assert!(!current.current(&state));
+    }
+
+    #[test]
+    fn w52_account_privacy_error_never_projects_as_public() {
+        use client::profile_edit::private_apps::{PrivateAppChangeError as C, PrivateAppError as R};
+        for error in [PrivateAppActorError::NotCurrent, PrivateAppActorError::Busy,
+            PrivateAppActorError::StaleSnapshot, PrivateAppActorError::Read(R::Timeout),
+            PrivateAppActorError::Read(R::Offline),
+            PrivateAppActorError::Change(C::ReadbackMismatch),
+            PrivateAppActorError::Change(C::ReadbackUnconfirmed(R::Transport))] {
+            assert!(!matches!(error_status(error), Status::Ready { .. }));
+        }
+    }
+}

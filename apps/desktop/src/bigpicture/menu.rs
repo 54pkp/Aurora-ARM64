@@ -5232,6 +5232,25 @@ pub(super) fn scroll_body(
     scroll_body_with_follow(ui, focus, scroll, viewport, height, stick, active, true);
 }
 
+// Content is measured as a length, but the viewport is stored as two
+// f32 screen edges. Subtracting those edges need not recover the length
+// used by Rect::from_min_size (e.g. a seven-row centered context menu).
+// Only retire the positive round-trip residue if adding the SAME measured
+// length at the actual viewport origin agrees with its actual bottom.
+// There is no pixel/scale epsilon: any representable clipped bottom stays
+// scrollable, including the genuine three-row Manage aperture.
+fn scroll_body_height(viewport: Rect, height: f32) -> f32 {
+    let view = viewport.height();
+    if view.is_finite() && view > 0.0 && height.is_finite() && height > view
+        && viewport.top().is_finite() && viewport.bottom().is_finite()
+        && viewport.top() + height == viewport.bottom()
+    {
+        view
+    } else {
+        height
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn scroll_body_with_follow(
     ui: &Ui,
@@ -5254,17 +5273,171 @@ pub(super) fn scroll_body_with_follow(
             scroll.follow_drawer(focus, viewport, wheel != 0.0 || stick != 0.0);
         }
     }
-    scroll.clamp(height, viewport.height());
+    // One local extent governs both the actual scroll limits and the thumb.
+    // Do not change the viewport/clip, row geometry, focus or contact guards.
+    let height = scroll_body_height(viewport, height);
+    let view = viewport.height();
+    scroll.clamp(height, view);
     let pos = scroll.pos;
     if !scroll.step(ui) && pos != scroll.pos {
         ui.ctx().request_repaint();
     }
-    let view = viewport.height();
     if view > 0.0 && height > view {
         let thumb = (view * view / height).clamp(view.min(24.0), view);
         let offset = (pos / (height - view)).clamp(0.0, 1.0) * (view - thumb);
         let rect = Rect::from_min_size(pos2(viewport.right() - 8.0, viewport.top() + offset), vec2(3.0, thumb));
         ui.painter().rect_filled(rect, 2.0, Color32::from_white_alpha(76));
+    }
+}
+
+#[cfg(test)]
+mod w52_menu_viewport_rounding_tests {
+    use super::*;
+
+    fn scrollbar(rects: &[egui::epaint::ClippedShape], viewport: Rect) -> Option<Rect> {
+        rects.iter().find_map(|entry| match &entry.shape {
+            egui::Shape::Rect(shape)
+                if shape.fill == Color32::from_white_alpha(76)
+                    && shape.rect.left() == viewport.right() - 8.0
+                    && shape.rect.width() == 3.0 =>
+                Some(shape.rect),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn w52_full_context_menu_roundtrip_has_no_fake_scroll_extent() {
+        // Exact binary32 measurements from the observed seven-row menu.
+        let height = 469.199981689453125_f32;
+        let view = Rect::from_min_size(pos2(767.0, 308.0), vec2(386.0, height));
+        assert_eq!(view.height(), 469.199951171875_f32);
+        assert!(height > view.height());
+        assert_eq!(view.top() + height, view.bottom());
+        assert_eq!(scroll_body_height(view, height), view.height());
+
+        // Check the flat row/gap counts at the user scales, translated screen
+        // origins and the native three-row Manage aperture. Exact fits may
+        // round short or tall; neither creates a scroll range.
+        for scale in [1.0_f32, 1.15, 1.38, 1.42, 1.50, 1.42 * 1.15, 1.42 * 1.50] {
+            for (rows, gaps) in [(7.0, 2.0), (3.0, 0.0)] {
+                let row_h = 48.0 * scale;
+                let height = row_h * rows + (2.0 * scale).max(1.0) * gaps;
+                for top in [0.0, 73.625, 308.0, 308.5, 512.25] {
+                    let full = Rect::from_min_size(pos2(100.0, top), vec2(400.0, height));
+                    assert!(scroll_body_height(full, height) <= full.height(),
+                        "full rows do not scroll: scale={scale}, rows={rows}, top={top}");
+                    // Change the real lower edge by an actual representable
+                    // coordinate; don't swallow a small but genuine clip.
+                    let below = f32::from_bits(full.bottom().to_bits() - 1);
+                    let clipped = Rect::from_min_max(full.min, pos2(full.right(), below));
+                    if clipped.height() < height {
+                        assert_eq!(scroll_body_height(clipped, height), height,
+                            "real clipped bottom survives: scale={scale}, rows={rows}, top={top}");
+                    }
+                    // A Manage list with additional local actions or a
+                    // taller wrapped/content row must preserve its full length.
+                    assert_eq!(scroll_body_height(full, height + row_h), height + row_h);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_scroll_body_paint_and_clamp_share_the_actual_overflow() {
+        let height = 469.199981689453125_f32;
+        let full = Rect::from_min_size(pos2(767.0, 308.0), vec2(386.0, height));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let ctx = egui::Context::default();
+        let focus = Focus::default();
+        let mut scroll = Scroller::default();
+        scroll.pos = 0.25;
+        scroll.target = 1.0;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let body = clipped_child(ui, full, full);
+            scroll_body(&body, &focus, &mut scroll, full, height, 30.0, true);
+        });
+        out.textures_delta.clear();
+        assert_eq!((scroll.pos, scroll.target), (0.0, 0.0));
+        assert!(scrollbar(&out.shapes, full).is_none(), "fully visible menu paints no false thumb");
+
+        // A representable one-coordinate cut is real, even when its thumb
+        // fills nearly the entire aperture. No arbitrary near-zero threshold.
+        let clipped = Rect::from_min_max(full.min, pos2(full.right(),
+            f32::from_bits(full.bottom().to_bits() - 1)));
+        let max = height - clipped.height();
+        assert!(max > 0.0);
+        scroll.pos = max;
+        scroll.target = max;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let body = clipped_child(ui, clipped, clipped);
+            scroll_body(&body, &focus, &mut scroll, clipped, height, 0.0, true);
+        });
+        out.textures_delta.clear();
+        assert_eq!((scroll.pos, scroll.target), (max, max));
+        assert!(scrollbar(&out.shapes, clipped).is_some());
+    }
+
+    #[test]
+    fn w52_real_long_menu_follows_the_last_row_and_keeps_manual_scroll() {
+        let view = Rect::from_min_size(pos2(700.0, 300.0), vec2(400.0, 180.0));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        let last = Id::new("w52-menu-real-last-row");
+        let height = 720.0;
+        let row_h = 60.0;
+        let max = height - view.height();
+        focus.current = Some(last);
+
+        // The real Focus/Scroller path reveals an initially clipped last
+        // row; the initial focus edge is navigation, not an activation.
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            let body = clipped_child(ui, view, view);
+            let rect = Rect::from_min_size(pos2(view.left(), view.top() + height - row_h - scroll.pos),
+                vec2(view.width(), row_h));
+            let hit = focus.item(&body, last, rect, view, Place::Page);
+            assert!(hit.focused && !hit.activated);
+            assert!(hit.response.is_none());
+            focus.end(&[last], last);
+            scroll_body(&body, &focus, &mut scroll, view, height, 0.0, true);
+        });
+        out.textures_delta.clear();
+        assert_eq!(scroll.target, max);
+        assert_eq!(focus.current, Some(last));
+        assert!(scrollbar(&out.shapes, view).is_some());
+
+        // At the settled limit the last row is fully inside the real clip.
+        // The same existing key remains reachable and the thumb is at end.
+        scroll.pos = max;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            let body = clipped_child(ui, view, view);
+            let rect = Rect::from_min_size(pos2(view.left(), view.top() + height - row_h - scroll.pos),
+                vec2(view.width(), row_h));
+            let hit = focus.item(&body, last, rect, view, Place::Page);
+            assert!(hit.focused && !hit.activated && view.contains_rect(rect));
+            assert_eq!(hit.response.expect("visible last row").interact_rect, rect);
+            focus.end(&[last], last);
+            scroll_body(&body, &focus, &mut scroll, view, height, 0.0, true);
+        });
+        out.textures_delta.clear();
+        assert_eq!(scroll.target, max);
+        let thumb = scrollbar(&out.shapes, view).expect("real menu scrollbar");
+        assert!((thumb.bottom() - view.bottom()).abs() < 0.001);
+        assert!(thumb.height() < view.height());
+
+        // Real touch/stick/track displacement still uses the existing scroll
+        // target; do not snap back to focus or clear focus just to hide a bar.
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let body = clipped_child(ui, view, view);
+            scroll_body_with_follow(&body, &focus, &mut scroll, view, height, -60.0, true, false);
+        });
+        out.textures_delta.clear();
+        assert_eq!(scroll.target, max - 60.0);
+        assert_eq!(focus.current, Some(last));
+        assert!(scrollbar(&out.shapes, view).is_some());
     }
 }
 

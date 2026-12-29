@@ -11,6 +11,7 @@ pub(super) mod library_search;
 mod library_search_entry;
 mod friends_voice;
 mod group_voice;
+pub(super) mod account_privacy;
 
 /// The physical B host and touch cancellation share the same scoped pending
 /// confirmation consumer. Never manufacture a receipt or issue a voice command.
@@ -100,6 +101,14 @@ pub fn with_store<R>(app: &mut SteamApp, actions: &mut Vec<Action>, f: impl FnOn
 }
 
 pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
+    // A view that is no longer the real Steam Properties Privacy page never
+    // keeps its actor lease or pending confirmation for a later page visit.
+    if !matches!(bp.page(), Page::GameManage(_))
+        || bp.manage.property_tab != super::steam_ui::game_menus::GamePropertiesTab::Privacy
+        || !bp.is_steam_skin() || bp.in_game() || !bp.active || f.app.demo || f.app.exiting
+        || bp.is_lock_screen_active() || !f.app.state.online() {
+        bp.manage.account_privacy.enter(None, ui.ctx().cumulative_frame_nr());
+    }
     if !bp.stack.iter().any(|page| matches!(page, Page::DiscoveryQueue(_))) {
         let key = discovery_queue_anchor_key(ui.ctx());
         ui.ctx().data_mut(|data| data.remove::<DiscoveryQueueAnchors>(key));
@@ -7173,11 +7182,17 @@ fn project_collection_cards(
     cards:&mut Vec<super::steam_ui::library::LibraryCollectionCard>,
     memberships:&std::collections::HashMap<super::steam_ui::library::CollectionKey,std::collections::BTreeSet<AppId>>,
     eligible:&std::collections::BTreeSet<AppId>,
+    population:Option<(model::SteamId,&std::collections::BTreeSet<AppId>)>,
 ) {
     cards.retain_mut(|card| {
         let Some(members)=memberships.get(&card.key) else { return false; };
         let matching:Vec<_>=members.intersection(eligible).copied().collect();
         card.count=matching.len();
+        // Preserve the actual grid matches. If a match is outside the
+        // authenticated known population, no meaningful ratio can be shown.
+        card.eligible_total=population.filter(|(owner,known)| *owner==card.key.owner()
+            && matching.iter().all(|id|known.contains(id)))
+            .map(|(_,known)|members.intersection(known).count());
         card.collage_apps=matching.into_iter().take(4).collect();
         card.count>0
     });
@@ -7192,11 +7207,38 @@ fn w12_collection_root_filters_count_collage_and_membership() {
     let b=CollectionKey::LocalGroup{owner:41,id:2};
     idx.insert(a.clone(),"A".into(),[1,2,3,4,5].into_iter().collect(),true);
     idx.insert(b,"B".into(),[100].into_iter().collect(),true);
-    project_collection_cards(&mut idx.cards,&idx.members,&[2,3,5,999].into_iter().collect());
+    project_collection_cards(&mut idx.cards,&idx.members,&[2,3,5,999].into_iter().collect(),None);
     assert_eq!(idx.cards.len(),1);
     assert_eq!(idx.cards[0].count,3);
     assert_eq!(idx.cards[0].collage_apps,vec![2,3,5]);
     assert_eq!(idx.members[&a].len(),5);
+}
+
+#[cfg(test)]
+#[test]
+fn w52_collection_root_denominator_requires_known_same_owner_population() {
+    use super::steam_ui::library::{CollectionIndex,CollectionKey};
+    let known=[1,2,3].into_iter().collect();
+    let make=|| {
+        let mut idx=CollectionIndex::default();
+        idx.insert(CollectionKey::AccountDynamic{owner:41,id:"same".into()},"A".into(),
+            [1,2,3,999].into_iter().collect(),false);
+        idx.insert(CollectionKey::DeviceDynamic{owner:42,id:"same".into()},"A".into(),
+            [1,2,3,999].into_iter().collect(),false);
+        idx
+    };
+    let mut idx=make();
+    project_collection_cards(&mut idx.cards,&idx.members,&[2].into_iter().collect(),Some((41,&known)));
+    assert_eq!(idx.cards[0].count,1);
+    assert_eq!(idx.cards[0].eligible_total,Some(3));
+    assert_eq!(idx.cards[1].eligible_total,None);
+    let mut idx=make();
+    project_collection_cards(&mut idx.cards,&idx.members,&[2,999].into_iter().collect(),Some((41,&known)));
+    assert_eq!(idx.cards[0].count,2,"preserve actual matches even if a denominator is unproved");
+    assert_eq!(idx.cards[0].eligible_total,None);
+    let mut idx=make();
+    project_collection_cards(&mut idx.cards,&idx.members,&[2].into_iter().collect(),None);
+    assert!(idx.cards.iter().all(|card|card.eligible_total.is_none()));
 }
 
 fn library_filter_scope(bp:&BigPicture,f:&Frame)->Option<super::steam_ui::library::FilterScope> {
@@ -7272,7 +7314,7 @@ fn authorized_static_empty_cards_keep_exact_source_and_obey_filter() {
     assert!(current.members[&local].is_empty());
     assert_eq!(current.resolve(selected.as_ref(), 41), Some((key, "Same name".into())));
     assert!(current.resolve(selected.as_ref(), 42).is_none());
-    project_collection_cards(&mut current.cards, &current.members, &[42].into_iter().collect());
+    project_collection_cards(&mut current.cards, &current.members, &[42].into_iter().collect(),None);
     assert!(current.cards.is_empty());
     let removed = CollectionIndex::default();
     assert!(removed.resolve(selected.as_ref(), 41).is_none());
@@ -7650,6 +7692,24 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut typed_members = HashMap::new();
+    // This catalogue was captured from the current owner/login and verified
+    // hidden visibility in steam_library_inputs, not from raw archived IDs.
+    // Unknown game kinds/local-only rows are not proof of a denominator.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let known_eligible: Option<BTreeSet<AppId>> = if collection_root && !f.app.demo
+        && owner != 0 && super::identity::viewer(&f.app.state) == Some(owner)
+    {
+        collection_catalog.as_ref().zip(f.app.state.apps.as_ref()).map(|(catalog,apps)| {
+            catalog.iter().filter_map(|row| {
+                let super::collections::CollectionMemberRoute::Steam(id) = row.route else { return None; };
+                let app = apps.get(&id)?;
+                (row.owner==owner && id!=0 && app.app_id==id && !hidden.contains(&id)
+                    && matches!(app.kind.as_str(),"game"|"demo")).then_some(id)
+            }).collect()
+        })
+    } else { None };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let known_eligible: Option<BTreeSet<AppId>> = None;
     if filtered_collection_root {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let mut local_cards = Vec::new();
@@ -7657,7 +7717,8 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         collections.retain(|card| {
             if typed_groups.contains_key(&card.key) { local_cards.push(card.clone()); false } else { true }
         });
-        project_collection_cards(&mut collections,&collection_members,&eligible_collection_members);
+        project_collection_cards(&mut collections,&collection_members,&eligible_collection_members,
+            known_eligible.as_ref().map(|known|(owner,known)));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         collections.extend(local_cards);
         counts.collections=collections.len();
@@ -7677,6 +7738,21 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
                 CollectionMemberRoute::Shortcut(_) => !filtered_collection_root || shortcut_allowed(row),
             }).collect();
             card.count = matching.len();
+            // These typed rows are the uniquely resolved same-owner
+            // catalogue rows. The missing counter is never added to the total.
+            // Preserve visible matches rather than changing manual/shortcut
+            // membership if any row's eligibility is unknown.
+            card.eligible_total = known_eligible.as_ref()
+                .filter(|_| card.key.owner()==owner)
+                .and_then(|known| {
+                    let eligible_row=|row:&super::collections::CollectionCatalogRow|
+                        row.owner==owner && match row.route {
+                            CollectionMemberRoute::Steam(id) => known.contains(&id),
+                            CollectionMemberRoute::Shortcut(_) => true,
+                        };
+                    matching.iter().all(|row|eligible_row(row))
+                        .then(||rows.iter().filter(|row|eligible_row(row)).count())
+                });
             card.typed_collage = matching.iter().take(4).map(|row| match row.route {
                 CollectionMemberRoute::Steam(id) => CollectionCollageTile::Steam(id),
                 CollectionMemberRoute::Shortcut(id) => CollectionCollageTile::Shortcut {
@@ -7852,7 +7928,7 @@ fn collection_return_restores_exact_card_and_scroll_once() {
     let mut bp = BigPicture::default();
     let key = |owner, id: &str| CollectionKey::AccountStatic { owner, id: id.into() };
     let card = |key| LibraryCollectionCard { key, name: "renamed".into(), count: 0,
-        read_only_steam: true, collage_apps: vec![], typed_collage: vec![], typed_missing:0 };
+        eligible_total: None, read_only_steam: true, collage_apps: vec![], typed_collage: vec![], typed_missing:0 };
     let first = key(7, "first");
     let source = key(7, "second");
     let other = key(8, "second");
@@ -10851,6 +10927,26 @@ pub(crate) fn apply_gear_menu_action(
             if !is_soundtrack_app(&f.app.state, &f.app.local, id) {
                 with_library(f.app, f.actions, |lib, _| lib.toggle_game_private(id));
                 bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
+            }
+        }
+        GameGearAction::OpenAccountPrivacy(scope, origin) => {
+            let id = scope.app;
+            if origin != (bp.page_focus_epoch, bp.page_since.to_bits())
+                || !scope.current(&f.app.state) || !bp.is_steam_skin() || !bp.active || bp.in_game()
+                || f.app.demo || f.app.exiting || bp.is_lock_screen_active() || bp.pin_modal_open()
+                || bp.launch_dialog || bp.cloud_conflict.is_open() || bp.activate_product.is_open()
+                || ui.ctx().will_discard() || !super::handoff::focused(ui.ctx()) {
+                return;
+            }
+            // The Gear watch is deliberately dropped when its menu closes.
+            // This opens a new Properties visit; a new explicit fresh read is
+            // required before an independently visible confirmation.
+            bp.open(Page::GameManage(id), f.now);
+            if bp.page() == Page::GameManage(id) {
+                bp.manage.account_privacy_destination = Some((scope.owner, scope.epoch, id,
+                    bp.page_since.to_bits(), bp.page_focus_epoch));
+                bp.focus.take_press();
+                bp.focus.pause_frame();
             }
         }
         GameGearAction::OpenControllerLayout(id) => {
@@ -23344,11 +23440,18 @@ fn group_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mod
 }
 
 fn open_chat_reviewed(bp:&mut BigPicture,f:&mut Frame,target:ChatTarget) {
-    if super::identity::viewer(&f.app.state).is_none(){return;}
-    if bp.drafts.try_select(Some(target)){
-        bp.open(Page::Chat(target),f.now);
-    }else{
-        f.actions.push(Action::Toast(t!("Could not save draft").into()));
+    open_chat_reviewed_parts(bp, &f.app.state, f.now, &mut *f.actions, target);
+}
+
+fn open_chat_reviewed_parts(
+    bp: &mut BigPicture, state: &client::State, now: f64, actions: &mut Vec<Action>,
+    target: ChatTarget,
+) {
+    if super::identity::viewer(state).is_none() { return; }
+    if bp.drafts.try_select(Some(target)) {
+        bp.open(Page::Chat(target), now);
+    } else {
+        actions.push(Action::Toast(t!("Could not save draft").into()));
     }
 }
 
@@ -24773,28 +24876,30 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             ChatTarget::Group(group, room) => f.app.state.chat_groups.get(&group)
                 .is_some_and(|g| g.id == group && g.channel(room).is_some_and(|c| !c.voice_allowed)),
         };
-    let project_message = |index, from, time, ordinal, raw: &str, game: Option<&model::GameInvite>,
+    let state = &f.app.state;
+    let project_message = |index, from, time, ordinal, raw, game: Option<&model::GameInvite>,
         group: Option<&model::GroupInviteRef>, valid_origin: bool, record: ChatTarget, media: &[model::ChatMedia]| {
         let ticket = if valid_origin { group_invite_ui.ticket(target, from, time, ordinal, index, raw, group) } else { None };
-        let mut text = chat_invites::group_body(&f.app.state, raw, game, group, private_invite);
+        let mut text = chat_invites::group_body_cow(state, raw, game, group, private_invite);
         let phase = if !private_invite && let Some(ticket) = &ticket {
-            let (phase, label) = group_invite_ui.presentation(&f.app.state, ticket, invite_active);
+            let (phase, label) = group_invite_ui.presentation(state, ticket, invite_active);
+            let text = text.to_mut();
             text.push('\n');
             text.push_str(&label);
             phase
         } else { 0 };
         let sticker = ChatStickerRow::scoped(target, record, me, from, sticker_previews && valid_origin
-            && game.is_none() && group.is_none() && !matches!(f.app.state.friends.get(&from),
+            && game.is_none() && group.is_none() && !matches!(state.friends.get(&from),
                 Some(model::Relationship::Blocked | model::Relationship::Ignored)), media);
         (from, time, text, game.is_some() || group.is_some(), ticket, phase, index, group.is_some(), sticker)
     };
     let messages: Vec<_> = match target {
-        ChatTarget::Friend(id) => f.app.state.chats.get(&id).into_iter().flatten().enumerate()
-            .map(|(index, m)| project_message(index, m.from, m.time, 0, &m.text, m.invite.as_ref(),
+        ChatTarget::Friend(id) => state.chats.get(&id).into_iter().flatten().enumerate()
+            .map(|(index, m)| project_message(index, m.from, m.time, 0, m.text.as_str(), m.invite.as_ref(),
                 m.group_invite.as_ref(), m.friend == id, ChatTarget::Friend(m.friend), &m.media)).collect(),
-        ChatTarget::Group(group, room) => f.app.state.group_messages.get(&(group, room)).into_iter().flatten()
+        ChatTarget::Group(group, room) => state.group_messages.get(&(group, room)).into_iter().flatten()
             .enumerate().filter(|(_, m)| chat_invites::visible(m))
-            .map(|(index, m)| project_message(index, m.from, m.time, m.ordinal, &m.text, m.invite.as_ref(),
+            .map(|(index, m)| project_message(index, m.from, m.time, m.ordinal, m.text.as_str(), m.invite.as_ref(),
                 m.group_invite.as_ref(), m.group_id == group && m.chat_id == room && m.server_msg.is_none(),
                 ChatTarget::Group(m.group_id, m.chat_id), &m.media))
             .collect(),
@@ -25086,8 +25191,8 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                     if steam_skin { bp.focus.hide_ring(); steam_bubble_focused = true; }
                     else { bp.focus.ring_around(bubble, 16.0 * s); }
                 }
-                group_invite_ui.activate(bp, ui, f, ticket, *phase, widget, hit.focused, hit.activated,
-                    fully_visible && invite_active);
+                group_invite_ui.activate_in_transcript(bp, ui, &*f.app, f.view, f.now, &mut *f.actions,
+                    ticket, *phase, widget, hit.focused, hit.activated, fully_visible && invite_active);
                 // The invitation never follows generic links or copies the
                 // underlying invite code through the bubble context menu.
                 None
@@ -25134,7 +25239,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             if let Some(response) = response {
                 response.context_menu(|ui| {
                     if ui.button(t!("Copy")).clicked() {
-                        ui.ctx().copy_text(text.clone());
+                        ui.ctx().copy_text(text.as_ref().to_owned());
                         ui.close();
                     }
                 });
@@ -26967,7 +27072,7 @@ mod steam_skin_screens_tests {
             let mut groups = CollectionIndex::default();
             let key = CollectionKey::LocalGroup { owner: state.steam_id, id: 1 };
             groups.insert(key, "Synthetic set".into(), (*favorites).clone(), true);
-            project_collection_cards(&mut groups.cards, &groups.members, &grid);
+            project_collection_cards(&mut groups.cards, &groups.members, &grid,None);
             let group = groups.cards.first().map(|card| (card.count, card.collage_apps.clone()));
             (grid.into_iter().collect::<Vec<_>>(), favorite_cards, steam_os_count, group)
         };

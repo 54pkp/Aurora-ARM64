@@ -723,6 +723,22 @@ struct WifiVisitInventory {
     rows: WifiInventory,
     pressed: Option<WifiInventory>,
     pressed_frame: Option<u64>,
+    action_frame: u64,
+    actions: WifiVisitActions,
+    prior_actions: WifiVisitActions,
+    pressed_actions: WifiVisitActions,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+struct WifiVisitActions {
+    retry: Option<u64>,
+    disconnect: Option<u64>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn wifi_retry_visit_key(ctx: &egui::Context) -> Id {
+    Id::unique(("bp-wifi-saved-retry", ctx.viewport_id()))
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -743,6 +759,12 @@ fn reconcile_wifi_inventory(bp: &mut BigPicture, ctx: &egui::Context, scope: Rad
     let old = prior.filter(|v| v.scope == scope);
     let live = &bp.sys_status.controls;
     let rows = wifi_inventory(&live.wifi_networks, &live.saved_wifi);
+    let retry_key = wifi_retry_visit_key(ctx);
+    let retry = ctx.data(|d| d.get_temp::<(RadioSettingsVisit, u64)>(retry_key))
+        .filter(|(visit, ticket)| *visit == scope && live.wifi_networks.iter().any(|net|
+            live.wifi_saved_retry_available(*ticket, &net.bssid, Instant::now())))
+        .map(|(_, ticket)| ticket);
+    let actions = WifiVisitActions { retry, disconnect: live.wifi_disconnect_ticket() };
     let explicit_return = bp.settings.last_row_index.is_none() &&
         bp.focus.current.is_some() && bp.preferred == bp.focus.current &&
         bp.settings.last_focus == bp.focus.current;
@@ -770,17 +792,22 @@ fn reconcile_wifi_inventory(bp: &mut BigPicture, ctx: &egui::Context, scope: Rad
     // data fetched while processing this frame. Preserve the initial press
     // across multi-pass frames and all later inventory refreshes.
     let frame = ctx.cumulative_frame_nr();
-    let (pressed, pressed_frame) = if press {
+    let prior_actions = old.as_ref().map_or(WifiVisitActions::default(), |v|
+        if v.action_frame == frame { v.prior_actions } else { v.actions });
+    let (pressed, pressed_frame, pressed_actions) = if press {
         if old.as_ref().is_some_and(|v| v.pressed_frame == Some(frame)) {
-            (old.and_then(|v| v.pressed), Some(frame))
+            old.map(|v| (v.pressed, Some(frame), v.pressed_actions)).unwrap_or_default()
         } else {
-            (old.map(|v| v.rows), Some(frame))
+            (old.map(|v| v.rows), Some(frame), prior_actions)
         }
     } else if held || release {
-        old.map(|v| (v.pressed, v.pressed_frame)).unwrap_or((None, None))
-    } else { (None, None) };
+        old.map(|v| (v.pressed, v.pressed_frame, v.pressed_actions)).unwrap_or_default()
+    } else { (None, None, WifiVisitActions::default()) };
     // Temp data is per viewport/visit and never saved or sent.
-    ctx.data_mut(|d| d.insert_temp(key, WifiVisitInventory { scope, rows, pressed, pressed_frame }));
+    ctx.data_mut(|d| d.insert_temp(key, WifiVisitInventory {
+        scope, rows, pressed, pressed_frame, action_frame: frame,
+        actions, prior_actions, pressed_actions,
+    }));
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -791,6 +818,27 @@ fn wifi_pointer_target(ctx: &egui::Context, id: Id, origin: &WifiOrigin) -> bool
     let key = wifi_inventory_key(ctx);
     ctx.data(|d| d.get_temp::<WifiVisitInventory>(key))
         .is_some_and(|v| wifi_pressed_matches(v.pressed.as_ref(), id, origin))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_gesture_ticket(
+    inventory: &WifiVisitInventory, scope: RadioSettingsVisit, pointer_release: bool,
+    select: impl Fn(WifiVisitActions) -> Option<u64>,
+) -> Option<u64> {
+    if inventory.scope != scope { return None; }
+    let live = select(inventory.actions)?;
+    let presented = if pointer_release { inventory.pressed_actions } else { inventory.prior_actions };
+    (select(presented) == Some(live)).then_some(live)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn wifi_current_gesture(
+    ctx: &egui::Context, scope: RadioSettingsVisit, select: impl Fn(WifiVisitActions) -> Option<u64>,
+) -> Option<u64> {
+    let key = wifi_inventory_key(ctx);
+    let release = ctx.input(|i| i.pointer.primary_released());
+    ctx.data(|d| d.get_temp::<WifiVisitInventory>(key))
+        .and_then(|v| wifi_gesture_ticket(&v, scope, release, select))
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -807,6 +855,8 @@ pub(super) enum WifiModalState {
         open_network: bool,
         origin: WifiOrigin,
         scan_epoch: Option<u64>,
+        // Retrying a saved AP carries the exact previous failed submission.
+        manual_retry: Option<u64>,
         // A job receipt arrives asynchronously; never lose the field contents on rejection.
         submitted_at: Option<(Instant, u64)>,
         show_psk: bool,
@@ -4842,20 +4892,21 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
         out.push(wifi_reachability_row(reachability));
         if let Some(notice) = internet_wifi_notice(
             ctrl.radio_error == crate::bigpicture::system::RadioError::SshSessionActive,
-            ctrl.wifi_status.as_deref(),
+            if ctrl.wifi_hidden_join_pending() { Some(t!("Connecting…")) }
+            else { ctrl.wifi_status.as_deref() },
         ) {
             out.push(notice);
         }
         out.push(Row::Button {
             key: "net-wifi-scan".into(),
             icon: icons::SEARCH,
-            label: if ctrl.wifi_busy {
+            label: if ctrl.wifi_scanning() {
                 t!("Scanning Wi-Fi…").into()
             } else {
                 t!("Scan Wi-Fi").into()
             },
             danger: false,
-            checked: ctrl.wifi_busy,
+            checked: ctrl.wifi_scanning(),
             act: act(move |bp, f, ctx| {
                 if radio_settings_action(bp, f, ctx, INTERNET, scope) && !bp.sys_status.controls.wifi_busy {
                     bp.settings.wifi_card_attempt = None;
@@ -4883,6 +4934,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                     active_field: 0,
                     osk_open: true,
                     open_network: false,
+                    manual_retry: None,
                     submitted_at: None,
                     origin: WifiOrigin::Hidden,
                     scan_epoch: None,
@@ -4892,18 +4944,37 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             }),
         });
         if ctrl.wifi_detail.is_some() {
-            out.push(Row::Button {
-                key: "net-wifi-disconnect".into(),
-                icon: icons::SIGN_OUT,
-                label: t!("Disconnect Wi-Fi").into(),
-                danger: true,
-                checked: false,
-                act: act(|bp, _, ctx| {
-                    bp.settings.wifi_card_attempt = None;
-                    bp.system.disconnect_wifi(ctx);
-                }),
-            });
+            if let Some(ticket) = ctrl.wifi_disconnect_ticket() {
+                out.push(Row::Button {
+                    key: "net-wifi-disconnect".into(),
+                    icon: icons::SIGN_OUT,
+                    label: t!("Disconnect Wi-Fi").into(),
+                    danger: true,
+                    checked: false,
+                    act: act(move |bp, f, ctx| {
+                        if !radio_settings_action(bp, f, ctx, INTERNET, scope) { return; }
+                        if wifi_current_gesture(ctx, scope, |a| a.disconnect) != Some(ticket)
+                            || bp.sys_status.controls.wifi_disconnect_ticket() != Some(ticket)
+                            || !bp.system.disconnect_wifi(ticket, ctx)
+                        {
+                            restore_wifi_origin(bp, &WifiOrigin::Scan);
+                            f.actions.push(Action::Toast(t!("Wireless change not confirmed.").into()));
+                            return;
+                        }
+                        bp.settings.wifi_card_attempt = None;
+                    }),
+                });
+            } else {
+                out.push(Row::Info {
+                    label: t!("Disconnect Wi-Fi").into(),
+                    value: if ctrl.radios.ssh_active { t!("Wi-Fi changes blocked while SSH is active") }
+                        else { t!("Unavailable") }.into(),
+                });
+            }
         }
+        let retry_key = wifi_retry_visit_key(ctx);
+        let retry_ticket = ctx.data(|d| d.get_temp::<(RadioSettingsVisit, u64)>(retry_key))
+            .filter(|(visit, _)| *visit == scope).map(|(_, ticket)| ticket);
         let inventory_start = out.len();
         for (idx, net) in wifi_ap_rows(&ctrl.wifi_networks, steam_launcher) {
             let ssid = net.ssid.clone();
@@ -4912,7 +4983,11 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             let origin = WifiOrigin::ap(net, &ctrl.wifi_networks);
             let row_id = wifi_row(&wifi_ap_key(idx, &net.bssid));
             let scan_epoch = ctrl.wifi_scan_epoch;
-            let label = if steam_launcher {
+            let manual_retry = retry_ticket.filter(|ticket| steam_launcher
+                && ctrl.wifi_saved_retry_available(*ticket, &net.bssid, now));
+            let label = if steam_launcher && manual_retry.is_some() {
+                format!("{} · {}", steam_wifi_card_title(&ssid, None), t!("Re-enter password"))
+            } else if steam_launcher {
                 let phase = bp.settings.wifi_card_attempt.as_ref().and_then(|attempt| {
                     attempt.phase(net, &ctrl.wifi_networks, scan_epoch, ctrl.wifi_receipt_epoch,
                         ctrl.wifi_busy, ctrl.wifi_status.is_some(), now)
@@ -4964,12 +5039,23 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                     let (bssid, ssid, sec) = (net.bssid.clone(), net.ssid.clone(), net.security);
                     let saved = net.saved_uuid.is_some();
                     let scan_epoch = live.wifi_scan_epoch;
-                    if saved || !sec.requires_password() {
+                    if let Some(ticket) = manual_retry {
+                        if wifi_current_gesture(ctx, scope, |a| a.retry) != Some(ticket)
+                            || !live.wifi_saved_retry_available(ticket, &bssid, Instant::now())
+                        {
+                            return;
+                        }
+                    }
+                    if manual_retry.is_none() && (saved || !sec.requires_password()) {
                         let before_receipt = live.wifi_receipt_epoch;
-                        if bp.system.connect_wifi_ap(scan_epoch, &bssid, &ssid, sec, None, ctx) {
-                            remember_wifi_card(bp, &origin, scan_epoch, before_receipt);
-                        } else {
-                            f.actions.push(Action::Toast(t!("Wi-Fi connection not confirmed.").into()));
+                        match bp.system.connect_wifi_ap(scan_epoch, &bssid, &ssid, sec, None, None, ctx) {
+                            Ok(ticket) => {
+                                remember_wifi_card(bp, &origin, scan_epoch, before_receipt);
+                                if steam_launcher && saved && sec.requires_password() {
+                                    ctx.data_mut(|d| d.insert_temp(retry_key, (scope, ticket)));
+                                }
+                            }
+                            Err(reason) => f.actions.push(Action::Toast(wifi_admission_feedback(reason))),
                         }
                     } else {
                         bp.settings.wifi_card_attempt = None;
@@ -4984,6 +5070,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                             open_network: false,
                             origin: origin.clone(),
                             scan_epoch: Some(scan_epoch),
+                            manual_retry,
                             submitted_at: None,
                             show_psk: false,
                             error: None,
@@ -7632,6 +7719,16 @@ pub(super) fn wifi_back(bp: &mut BigPicture) -> bool {
     true
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn wifi_admission_feedback(reason: &str) -> String {
+    match reason {
+        "Blocked while an SSH session is active" => t!("Wi-Fi changes blocked while SSH is active").into(),
+        "Another Wi-Fi change is pending." => t!("Another Wi-Fi change is pending.").into(),
+        "Unavailable" => t!("Unavailable").into(),
+        _ => t!("Wi-Fi connection not confirmed.").into(),
+    }
+}
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn wifi_confirm_field_top(s: f32, heading: f32, detail: Option<f32>) -> f32 {
     (62.0 * s).max(32.0 * s + heading + detail.map_or(0.0, |h| h + 4.0 * s))
@@ -7776,6 +7873,7 @@ pub(super) fn show_wifi_modal(
             open_network,
             origin,
             scan_epoch,
+            manual_retry,
             submitted_at,
             show_psk,
             error,
@@ -7791,18 +7889,27 @@ pub(super) fn show_wifi_modal(
             let can_input = radio_settings_action(bp, f, ui.ctx(), INTERNET, *scope);
             if !can_input { *show_psk = false; }
             // Only accept a fresh receipt for this target. A previous status is not this job.
-            if let Some((at, before)) = submitted_at.as_mut() {
+            if let Some((at, ticket)) = *submitted_at {
+                use crate::bigpicture::system::RadioError;
                 let ctrl = &bp.sys_status.controls;
-                if !ctrl.wifi_busy && ctrl.wifi_status.is_some() && ctrl.wifi_receipt_epoch != *before {
+                if let Some(result) = ctrl.wifi_join_result(ticket, Instant::now()) {
                     let exact_visible = *hidden
                         || (ctrl.wifi_scan_device_ready && origin.confirmed_active(&ctrl.wifi_networks));
-                    if ctrl.wifi_receipt_epoch == before.wrapping_add(1) && exact_visible
-                        && ctrl.wifi_status.as_deref() == Some(format!("Connected to {ssid}").as_str())
-                    {
+                    if result.is_ok() && exact_visible {
                         bp.osk.reset_focus(); restore_wifi_origin(bp, origin); return true;
                     }
                     *submitted_at = None;
-                    *error = Some(t!("Could not connect. Check the network and try again.").into());
+                    if manual_retry.is_some() && origin.ap_index(&ctrl.wifi_networks)
+                        .is_some_and(|ix| ctrl.wifi_saved_retry_available(
+                            ticket, &ctrl.wifi_networks[ix].bssid, Instant::now()))
+                    {
+                        *manual_retry = Some(ticket);
+                        let key = wifi_retry_visit_key(ui.ctx());
+                        ui.ctx().data_mut(|d| d.insert_temp(key, (*scope, ticket)));
+                    }
+                    *error = Some(if result == Err(RadioError::SshSessionActive) {
+                        t!("Wi-Fi changes blocked while SSH is active").into()
+                    } else { t!("Could not connect. Check the network and try again.").into() });
                     wifi_retry_focus(bp, *active_field);
                 } else if at.elapsed() >= Duration::from_secs(25) {
                     *submitted_at = None;
@@ -7818,7 +7925,10 @@ pub(super) fn show_wifi_modal(
                     bp.osk.reset_focus(); restore_wifi_origin(bp, &WifiOrigin::Scan); return true;
                 };
                 let target = &live.wifi_networks[index];
-                if target.ssid != *ssid || target.security != *security {
+                if target.ssid != *ssid || target.security != *security
+                    || manual_retry.is_some_and(|ticket|
+                        !live.wifi_saved_retry_matches(ticket, &target.bssid, Instant::now()))
+                {
                     bp.osk.reset_focus(); restore_wifi_origin(bp, &WifiOrigin::Scan); return true;
                 }
                 // Preserve editor contents only for the same unique live AP.
@@ -7833,6 +7943,8 @@ pub(super) fn show_wifi_modal(
             let field_w = (card_w - 48.0 * s).max(1.0);
             let title = if *hidden {
                 t!("Connect to hidden network").to_string()
+            } else if manual_retry.is_some() {
+                format!("{} \u{00b7} {}", t!("Re-enter password"), ssid)
             } else {
                 format!("{} \u{00b7} {}", t!("Wi-Fi"), ssid)
             };
@@ -8032,8 +8144,7 @@ pub(super) fn show_wifi_modal(
                     let before = bp.sys_status.controls.wifi_receipt_epoch;
                     let mode = if empty_hidden { net_diag::WifiSecurity::Open } else { *security };
                     let accepted = if *hidden {
-                        bp.system.connect_wifi(ssid.clone(), needs_key.then(|| psk.clone()), mode, true, ui.ctx());
-                        true
+                        bp.system.connect_hidden_wifi(ssid.clone(), needs_key.then(|| psk.clone()), mode, ui.ctx())
                     } else {
                         let live = &bp.sys_status.controls;
                         let Some(index) = origin.ap_index(&live.wifi_networks) else {
@@ -8044,27 +8155,33 @@ pub(super) fn show_wifi_modal(
                             bp.osk.reset_focus(); restore_wifi_origin(bp, &WifiOrigin::Scan); return true;
                         }
                         if live.unavailable || live.pending_radio || !live.wifi_scan_device_ready {
-                            false
+                            Err("Unavailable")
                         } else {
                             let epoch = live.wifi_scan_epoch;
                             let bssid = target.bssid.clone();
                             *scan_epoch = Some(epoch);
                             bp.system.connect_wifi_ap(epoch, &bssid, ssid, mode,
-                                needs_key.then(|| psk.clone()), ui.ctx())
+                                needs_key.then(|| psk.clone()), *manual_retry, ui.ctx())
                         }
                     };
-                    *osk_open = false; *show_psk = false;
-                    if accepted {
-                        if let Some(epoch) = *scan_epoch {
-                            remember_wifi_card(bp, origin, epoch, before);
+                    *show_psk = false;
+                    match accepted {
+                        Ok(ticket) => {
+                            *osk_open = false;
+                            if let Some(epoch) = *scan_epoch {
+                                remember_wifi_card(bp, origin, epoch, before);
+                            }
+                            *submitted_at = Some((Instant::now(), ticket));
+                            *error = Some(if *hidden {
+                                t!("Connecting… Back does not cancel the connection.").into()
+                            } else { t!("Connecting…").into() });
+                            bp.focus.current = Some(wifi_field(*active_field));
+                            bp.osk.reset_focus();
                         }
-                        *submitted_at = Some((Instant::now(), before));
-                        *error = Some(t!("Connecting…").into());
-                        bp.focus.current = Some(wifi_field(*active_field));
-                        bp.osk.reset_focus();
-                    } else {
-                        *error = Some(t!("Wi-Fi connection not confirmed.").into());
-                        wifi_retry_focus(bp, *active_field);
+                        Err(reason) => {
+                            *error = Some(wifi_admission_feedback(reason));
+                            if !*osk_open { wifi_retry_focus(bp, *active_field); }
+                        }
                     }
                 }
             }
@@ -9018,6 +9135,29 @@ mod wave8_settings_tests {
     }
 
     #[test]
+    fn w52_wifi_gesture_rejects_a_retry_or_disconnect_replaced_since_press() {
+        let scope = wifi_synthetic_visit();
+        let earlier = WifiVisitActions { retry: Some(11), disconnect: Some(21) };
+        let refreshed = WifiVisitActions { retry: Some(12), disconnect: Some(22) };
+        let mut inventory = WifiVisitInventory {
+            scope, rows: Vec::new(), pressed: None, pressed_frame: Some(6), action_frame: 7,
+            actions: refreshed, prior_actions: earlier, pressed_actions: earlier,
+        };
+        for pointer in [false, true] {
+            assert_eq!(wifi_gesture_ticket(&inventory, scope, pointer, |a| a.retry), None);
+            assert_eq!(wifi_gesture_ticket(&inventory, scope, pointer, |a| a.disconnect), None);
+        }
+        inventory.prior_actions = refreshed;
+        assert_eq!(wifi_gesture_ticket(&inventory, scope, false, |a| a.retry), Some(12));
+        assert_eq!(wifi_gesture_ticket(&inventory, scope, true, |a| a.retry), None);
+        inventory.pressed_actions = refreshed;
+        assert_eq!(wifi_gesture_ticket(&inventory, scope, true, |a| a.disconnect), Some(22));
+        assert_eq!(wifi_gesture_ticket(&inventory, RadioSettingsVisit {
+            page_epoch: scope.page_epoch.wrapping_add(1), ..scope
+        }, true, |a| a.disconnect), None);
+    }
+
+    #[test]
     fn w50_wifi_release_reads_actual_viewport_inventory_without_context_reentry() {
         let ctx=egui::Context::default();
         let ap=net_diag::WifiNetwork {
@@ -9047,7 +9187,8 @@ mod wave8_settings_tests {
             assert_eq!(key,Id::unique(("bp-wifi-visit-inventory",egui::ViewportId::ROOT)));
             let frame=ctx.cumulative_frame_nr();
             let snapshot=WifiVisitInventory{scope,rows:rows.clone(),pressed:Some(rows.clone()),
-                pressed_frame:Some(frame)};
+                pressed_frame:Some(frame), action_frame: frame, actions: WifiVisitActions::default(),
+                prior_actions: WifiVisitActions::default(), pressed_actions: WifiVisitActions::default()};
             ctx.data_mut(|d|d.insert_temp(key,snapshot));
         }).textures_delta.clear();
         ctx.run_ui(input(false),|ui|{
@@ -9064,7 +9205,9 @@ mod wave8_settings_tests {
             ambiguous.extend(rows.clone());
             let frame=ctx.cumulative_frame_nr();
             ctx.data_mut(|d|d.insert_temp(key,WifiVisitInventory {
-                scope,rows:rows.clone(),pressed:Some(ambiguous),pressed_frame:Some(frame)
+                scope,rows:rows.clone(),pressed:Some(ambiguous),pressed_frame:Some(frame),
+                action_frame: frame, actions: WifiVisitActions::default(),
+                prior_actions: WifiVisitActions::default(), pressed_actions: WifiVisitActions::default(),
             }));
             assert!(!wifi_pointer_target(ctx,id,&origin));
             ctx.data_mut(|d|d.remove::<WifiVisitInventory>(key));
@@ -9169,7 +9312,7 @@ mod wave8_settings_tests {
         assert!(edit.changed); assert_eq!(secret, "test ");
         bp.settings.wifi_modal = Some(WifiModalState::Connect { ssid: "fixture".into(),
             security: net_diag::WifiSecurity::Wpa2, psk: secret, hidden: false, active_field: 1,
-            osk_open: true, open_network: false, origin: WifiOrigin::Scan, scope: wifi_synthetic_visit(), scan_epoch: None, submitted_at: None, show_psk: false, error: None });
+            osk_open: true, open_network: false, origin: WifiOrigin::Scan, scope: wifi_synthetic_visit(), scan_epoch: None, manual_retry: None, submitted_at: None, show_psk: false, error: None });
         assert!(wifi_back(&mut bp));
         let Some(WifiModalState::Connect { psk, osk_open, show_psk, .. }) = &mut bp.settings.wifi_modal else { panic!() };
         assert!(!*osk_open && !*show_psk);
@@ -9223,7 +9366,7 @@ mod wave8_settings_tests {
         let origin = Id::unique(("bp-set-row", INTERNET, "net-wifi-hidden"));
         bp.settings.wifi_modal = Some(WifiModalState::Connect { ssid: "fixture".into(),
             security: net_diag::WifiSecurity::Wpa2, psk: raw.into(), hidden: true, active_field: 1,
-            osk_open: false, open_network: false, origin: WifiOrigin::Hidden, scope: wifi_synthetic_visit(), scan_epoch: None, submitted_at: None, show_psk: false, error: None });
+            osk_open: false, open_network: false, origin: WifiOrigin::Hidden, scope: wifi_synthetic_visit(), scan_epoch: None, manual_retry: None, submitted_at: None, show_psk: false, error: None });
         wifi_retry_focus(&mut bp,1);
         assert_eq!(bp.focus.current,Some(wifi_field(1)));
         assert_eq!(bp.preferred,Some(wifi_field(1)));

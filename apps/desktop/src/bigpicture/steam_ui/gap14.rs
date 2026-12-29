@@ -167,7 +167,8 @@ pub(super) fn collections(
         let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
         if let Some(resp) = &hit.response {
             resp.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &card.name)
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(),
+                    super::library::collection_accessible_name(card))
             });
         }
         if activation.accepts_owner(card.key.owner())
@@ -201,13 +202,20 @@ pub(super) fn collections(
         p.text(
             pos2(rect.center().x, rect.top() + 278.0 * u),
             Align2::CENTER_CENTER,
-            format!("( {} )", card.count),
+            format!("( {} )", super::library::collection_count_text(card.count,card.eligible_total)),
             w::font(28.0 * u),
             Color32::from_gray(217),
         );
+        let badge = super::library::paint_collection_dynamic_badge(&p,&card.key,
+            Rect::from_min_max(pos2(rect.left(),rect.top()+300.0*u),rect.max),u);
         if card.read_only_steam {
-            p.text(pos2(rect.center().x, rect.top() + rect.height() * 0.91), Align2::CENTER_CENTER,
-                t!("Read-only"), w::font(21.0 * u), Color32::WHITE);
+            let label_pos = pos2(rect.center().x,rect.top()+rect.height()*0.91);
+            if let Some(badge) = badge {
+                paint::line(&p,label_pos,Align2::CENTER_CENTER,t!("Read-only"),w::font(21.0*u),
+                    Color32::WHITE,(2.0*(badge.left()-rect.center().x-4.0*u)).max(1.0));
+            } else {
+                p.text(label_pos,Align2::CENTER_CENTER,t!("Read-only"),w::font(21.0*u),Color32::WHITE);
+            }
         }
         if hit.focused {
             bp.focus.hide_ring();

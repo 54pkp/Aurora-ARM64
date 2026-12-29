@@ -706,6 +706,7 @@ fn client_wake_tier(e: &Event, passive_root: bool) -> ClientWakeTier {
         | Event::AntiCheatWarning { .. } | Event::SteamHandoffRequested { .. } | Event::RelaunchForSteamDrm { .. }
         | Event::ShaderCompile { .. } | Event::ShaderCompileDone { .. } | Event::InstallScript { .. }
         | Event::CloudReport { .. } | Event::CloudSyncing { .. } | Event::CloudSkipped { .. }
+        | Event::CloudInitialConflictCheck { .. }
         | Event::CloudPending(_) | Event::CloudPendingOwned { .. } | Event::GameLobby { .. }
         | Event::GameConnect { .. } => C::Game,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2240,17 +2241,31 @@ impl NativeReplayView {
     }
 }
 
-#[derive(Clone, Copy)]
-struct ScreenshotNoticeScope {
+// A native request uses the producer's actual nonzero serial. Older named
+// workers have already passed receipt-log deduplication; an anonymous renderer
+// acknowledgement has no stable identity and retains the legacy coalescing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ScreenshotNoticeReceipt {
+    Ticket(std::num::NonZeroU64),
+    AdmittedNamed,
+    Anonymous,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ScreenshotNoticeScope {
     owner: model::SteamId,
     app: model::AppId,
     epoch: u64,
+    login_generation: u64,
     launch: std::time::Instant,
+    receipt: ScreenshotNoticeReceipt,
 }
 
 impl ScreenshotNoticeScope {
-    fn remains_current(self, state: &client::State, game: Option<(model::AppId, std::time::Instant)>) -> bool {
+    fn remains_current(self, state: &client::State, game: Option<(model::AppId, std::time::Instant)>,
+        login_generation: u64) -> bool {
         notification_owner(state) == Some(self.owner) && state.launch_epoch == self.epoch
+            && login_generation == self.login_generation
             && state.launching.is_none()
             && ((game == Some((self.app, self.launch)) && state.playing == Some(self.app))
                 || (game.is_none() && state.playing.is_none()))
@@ -2466,6 +2481,31 @@ fn notification_policy_for_state(
     )
 }
 
+// The paint/overlay and FIFO paths use the same actual invitation witness.
+// Removing one ticket must retire its own card even when a second is live.
+fn retain_current_voice_toasts(
+    toasts: &mut Vec<Toast>,
+    voice: &crate::bigpicture::steam_ui::VoiceToastProjection,
+) {
+    toasts.retain(|toast| !matches!(toast.kind, ToastKind::Voice(key) if !voice.contains(key)));
+}
+
+fn new_voice_toasts<'a>(
+    before: &'a crate::bigpicture::steam_ui::VoiceToastProjection,
+    after: &'a crate::bigpicture::steam_ui::VoiceToastProjection,
+    policy: PopupPolicy,
+    permitted: bool,
+    event: &Event,
+) -> impl Iterator<Item = crate::bigpicture::steam_ui::VoiceNoticeKey> + use<'a> {
+    use crate::bigpicture::steam_ui::VoiceNoticeKey;
+    // A roster change can retire a notice, but cannot turn a cached ticket
+    // into a NEW invitation. Only an accepted actor voice state may add it.
+    let voice_update = matches!(event, Event::Voice(model::voice::VoiceEvent::State(_)));
+    after.new_since(before).filter(move |key|
+        permitted && policy.allows(ToastKind::Voice(*key))
+            && (voice_update || !matches!(key, VoiceNoticeKey::IncomingTicket(_))))
+}
+
 fn notification_owner(state: &client::State) -> Option<model::SteamId> {
     (state.steam_id != 0 && state.phase == client::state::Phase::LoggedIn).then_some(state.steam_id)
 }
@@ -2609,6 +2649,23 @@ impl Toast {
         self.is_screenshot() || matches!(self.kind, ToastKind::Feedback | ToastKind::ReplayFeedback(_))
     }
 
+    pub(crate) fn screenshot_feedback_key(&self) -> Option<ScreenshotNoticeScope> {
+        match self.kind {
+            ToastKind::ScopedScreenshotSaved(scope)
+                if matches!(scope.receipt, ScreenshotNoticeReceipt::Ticket(_)) => Some(scope),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_admitted_named_screenshot(&self) -> bool {
+        matches!(self.kind, ToastKind::ScopedScreenshotSaved(scope)
+            if scope.receipt == ScreenshotNoticeReceipt::AdmittedNamed)
+    }
+
+    pub(crate) fn is_download_complete(&self) -> bool {
+        matches!(self.kind, ToastKind::DownloadComplete)
+    }
+
     pub(crate) fn replay_feedback_key(&self) -> Option<ReplayFeedbackKey> {
         match self.kind {
             ToastKind::ReplayFeedback(key) => Some(key),
@@ -2650,6 +2707,20 @@ impl Toast {
     #[cfg(test)]
     pub(crate) fn saved_screenshot_for_test(title: &str, body: &str, until: f64) -> Self {
         Self { kind: ToastKind::Screenshot { saved: true }, title: title.into(), body: body.into(), until }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scoped_screenshot_for_test(owner: model::SteamId, epoch: u64,
+        login_generation: u64, launch: std::time::Instant, receipt: ScreenshotNoticeReceipt,
+        title: &str, body: &str, until: f64) -> Self {
+        Self { kind: ToastKind::ScopedScreenshotSaved(ScreenshotNoticeScope {
+            owner, app: 12, epoch, login_generation, launch, receipt,
+        }), title: title.into(), body: body.into(), until }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn download_complete_for_test(title: &str, body: &str, until: f64) -> Self {
+        Self { kind: ToastKind::DownloadComplete, title: title.into(), body: body.into(), until }
     }
 
     #[cfg(test)]
@@ -3129,6 +3200,98 @@ mod popup_policy_tests {
     }
 
     #[test]
+    fn w52_voice_toast_fifo_deltas_follow_each_authorized_ticket_not_peer_or_session() {
+        use crate::bigpicture::steam_ui::{voice_toast_projection, VoiceNoticeKey};
+        use crate::bigpicture::system::notif_rules::NotificationPolicy;
+        use model::voice::{VoiceEvent, VoiceInviteTicket, VoiceSessionScope, VoiceState};
+        let mut state=client::State::default();
+        let session=VoiceSessionScope {account:7,epoch:11};
+        state.apply(&Event::LoggedIn {steam_id:session.account,account:"synthetic".into()});
+        state.link=client::Link::Online;
+        state.apply(&Event::VoiceSessionScope(Some(session)));
+        let friends=|| Event::Friends(vec![(8,model::Relationship::Friend),(9,model::Relationship::Friend),
+            (10,model::Relationship::Friend)]);
+        state.apply(&friends());
+        let ticket=|peer,voice_chat,generation| VoiceInviteTicket {session,peer,voice_chat,generation};
+        let a=ticket(8,100,1);
+        let b=ticket(9,101,2);
+        let replacement=ticket(8,102,3);
+        let key=VoiceNoticeKey::IncomingTicket;
+        let update=|tickets:Vec<VoiceInviteTicket>| Event::Voice(VoiceEvent::State(VoiceState {
+            incoming:vec![8,9,10], incoming_tickets:tickets, ..Default::default()
+        }));
+        let rules=NotificationPolicy::default();
+        let allowed=PopupPolicy::from_flags_and_rules(false,true,true,false,false,&rules);
+        let quiet=PopupPolicy::from_flags_and_rules(true,true,true,false,false,&rules);
+        assert!(allowed.allows(ToastKind::Voice(key(a))));
+        assert!(!allowed.allows_sound(ToastKind::Voice(key(a))));
+        let mut cards=Vec::<Toast>::new();
+        let step=|state:&mut client::State,cards:&mut Vec<Toast>,event:&Event,now:f64,policy:PopupPolicy| {
+            let before=voice_toast_projection(state);
+            state.apply(event);
+            let after=voice_toast_projection(state);
+            super::retain_current_voice_toasts(cards,&after);
+            let keys=super::new_voice_toasts(&before,&after,policy,super::notification_owner(state).is_some(),event)
+                .collect::<Vec<_>>();
+            for &notice in &keys {
+                cards.push(Toast::preview(ToastKind::Voice(notice),now,false,
+                    || (i18n::tr_dyn(notice.label()),String::new())));
+            }
+            keys
+        };
+        let current=|cards:&[Toast]| cards.iter().filter_map(|card| match card.kind {
+            ToastKind::Voice(notice)=>Some(notice), _=>None,
+        }).collect::<Vec<_>>();
+        let invalid=[
+            VoiceInviteTicket {session:VoiceSessionScope {epoch:10,..session},..a},
+            VoiceInviteTicket {peer:10,voice_chat:0,..a},
+            VoiceInviteTicket {peer:10,generation:0,..a},
+            VoiceInviteTicket {peer:12,..a},
+        ];
+        assert!(step(&mut state,&mut cards,&update(invalid.to_vec()),0.0,allowed).is_empty());
+        assert!(cards.is_empty(),"roster peers or invalid actor tickets are not incoming notices");
+        assert_eq!(step(&mut state,&mut cards,&update(vec![a,a]),1.0,allowed),[key(a)]);
+        assert_eq!(step(&mut state,&mut cards,&update(vec![a,b,b]),2.0,allowed),[key(b)]);
+        assert_eq!(current(&cards),[key(a),key(b)]);
+        assert!(step(&mut state,&mut cards,&update(vec![b,a]),3.0,allowed).is_empty());
+        assert_eq!(current(&cards),[key(a),key(b)],"reorder/repeat cannot create a card");
+        assert_eq!(step(&mut state,&mut cards,&update(vec![b,replacement]),4.0,allowed),[key(replacement)]);
+        assert_eq!(current(&cards),[key(b),key(replacement)],"same friend new ticket retires only the old invitation");
+        assert!(cards.iter().all(|card| card.title==i18n::tr_dyn("Incoming voice call") && card.body.is_empty()));
+        let revoke=Event::Friends(vec![(8,model::Relationship::Friend),(10,model::Relationship::Friend)]);
+        assert!(step(&mut state,&mut cards,&revoke,4.1,allowed).is_empty());
+        assert_eq!(current(&cards),[key(replacement)],"current relationship loss retires B before paint");
+        assert!(step(&mut state,&mut cards,&friends(),4.2,allowed).is_empty(),
+            "roster restoration alone cannot announce a cached invitation");
+        assert!(step(&mut state,&mut cards,&update(vec![b,replacement]),4.3,allowed).is_empty());
+        cards.retain(|card|card.until>9.0);
+        assert!(cards.is_empty(),"real five-second display expiry");
+        assert!(step(&mut state,&mut cards,&update(vec![b,replacement]),9.1,allowed).is_empty(),
+            "an expired card cannot become a new invitation");
+        let c=ticket(10,103,4);
+        assert!(step(&mut state,&mut cards,&update(vec![c]),9.2,quiet).is_empty());
+        assert!(step(&mut state,&mut cards,&update(vec![c]),9.3,allowed).is_empty(),
+            "lifting the existing popup policy must not replay a suppressed invitation");
+
+        let next=VoiceSessionScope {epoch:12,..session};
+        assert!(step(&mut state,&mut cards,&Event::VoiceSessionScope(Some(next)),10.0,allowed).is_empty());
+        assert!(step(&mut state,&mut cards,&update(vec![a,b,c]),10.1,allowed).is_empty(),"old login tickets cannot return");
+        let next_a=VoiceInviteTicket {session:next,..a};
+        assert_eq!(step(&mut state,&mut cards,&update(vec![next_a]),10.2,allowed),[key(next_a)]);
+        assert_eq!(current(&cards),[key(next_a)]);
+        assert!(step(&mut state,&mut cards,&Event::LoggedIn {steam_id:7,account:"synthetic".into()},11.0,allowed).is_empty());
+        assert!(cards.is_empty(),"same-account relogin retires all prior ticket cards immediately");
+        assert!(step(&mut state,&mut cards,&update(vec![next_a]),11.1,allowed).is_empty());
+        assert!(cards.is_empty());
+        state.apply(&Event::LoggedIn {steam_id:77,account:"synthetic-other".into()});
+        state.link=client::Link::Online;
+        state.apply(&Event::VoiceSessionScope(Some(VoiceSessionScope {account:77,epoch:3})));
+        state.apply(&friends());
+        assert!(step(&mut state,&mut cards,&update(vec![a,next_a]),12.0,allowed).is_empty());
+        assert!(cards.is_empty(),"another account cannot borrow an old voice notice");
+    }
+
+    #[test]
     fn w32_fifo_notification_policy_follows_actual_playing_overlay_and_pre_inbox() {
         use crate::bigpicture::system::notif_rules::NotificationPolicy;
         use crate::bigpicture::steam_ui::VoiceNoticeKey;
@@ -3137,7 +3300,10 @@ mod popup_policy_tests {
         let mut state = w32_group_fixture(7);
         let compute = |state: &client::State, overlay| super::notification_policy_for_state(
             state, overlay, false, true, true, false, &rules);
-        let voice = ToastKind::Voice(VoiceNoticeKey::Incoming(model::voice::VoiceSessionScope { account: 7, epoch: 1 }));
+        let voice = ToastKind::Voice(VoiceNoticeKey::IncomingTicket(model::voice::VoiceInviteTicket {
+            session: model::voice::VoiceSessionScope { account: 7, epoch: 1 },
+            peer: 8, voice_chat: 9, generation: 1,
+        }));
         let old = model::Notification { id: 21, kind: 5, ..Default::default() };
         let fresh = model::Notification { id: 22, kind: 5, ..Default::default() };
         state.apply(&client::Event::Notifications(model::Notifications {
@@ -3403,7 +3569,8 @@ mod popup_policy_tests {
         let global = make_policy(None);
         let replay = ToastKind::ReplayFeedback(ReplayFeedbackKey::new(7, 12, 1, 1, 9));
         let launch = std::time::Instant::now();
-        let scope = ScreenshotNoticeScope { owner: 7, app: 12, epoch: 1, launch };
+        let scope = ScreenshotNoticeScope { owner: 7, app: 12, epoch: 1, login_generation: 4, launch,
+            receipt: super::ScreenshotNoticeReceipt::Ticket(std::num::NonZeroU64::new(1).unwrap()) };
         let capture = ToastKind::ScopedScreenshotSaved(scope);
         for unscoped in [ToastKind::DownloadComplete, ToastKind::Chat,
             ToastKind::Screenshot { saved: true }, ToastKind::Steam(13, 1)]
@@ -3431,19 +3598,21 @@ mod popup_policy_tests {
         state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
         state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 1 });
         state.playing = Some(12);
-        assert!(scope.remains_current(&state, Some((12, launch))));
-        assert!(!scope.remains_current(&state, None));
-        assert!(!scope.remains_current(&state, Some((12, launch + std::time::Duration::from_millis(1)))));
+        assert!(scope.remains_current(&state, Some((12, launch)), 4));
+        // A same-owner relogin can retire the receipt even before game/epoch changes.
+        assert!(!scope.remains_current(&state, Some((12, launch)), 5));
+        assert!(!scope.remains_current(&state, None, 4));
+        assert!(!scope.remains_current(&state, Some((12, launch + std::time::Duration::from_millis(1))), 4));
         state.playing = Some(13);
-        assert!(!scope.remains_current(&state, Some((12, launch))));
+        assert!(!scope.remains_current(&state, Some((12, launch)), 4));
         state.playing = None;
-        assert!(!scope.remains_current(&state, Some((12, launch))));
-        assert!(scope.remains_current(&state, None));
+        assert!(!scope.remains_current(&state, Some((12, launch)), 4));
+        assert!(scope.remains_current(&state, None, 4));
         state.launching = Some(12);
-        assert!(!scope.remains_current(&state, None));
+        assert!(!scope.remains_current(&state, None, 4));
         state.launching = None;
         state.apply(&client::Event::LoggedIn { steam_id: 8, account: "fixture".into() });
-        assert!(!scope.remains_current(&state, None));
+        assert!(!scope.remains_current(&state, None, 4));
     }
 
     #[test]
@@ -3584,7 +3753,10 @@ mod popup_policy_tests {
         use crate::bigpicture::steam_ui::VoiceNoticeKey;
         use extensions::Action;
         let kinds = [ToastKind::Feedback, ToastKind::Chat, ToastKind::Steam(13, 17),
-            ToastKind::Voice(VoiceNoticeKey::Incoming(model::voice::VoiceSessionScope { account: 7, epoch: 1 }))];
+            ToastKind::Voice(VoiceNoticeKey::IncomingTicket(model::voice::VoiceInviteTicket {
+                session: model::voice::VoiceSessionScope { account: 7, epoch: 1 },
+                peer: 8, voice_chat: 9, generation: 1,
+            }))];
         let mut local_feedback = kinds.map(|kind| Toast::preview(kind, 0.0, false,
             || ("synthetic receipt".into(), String::new()))).into_iter().collect();
         super::retire_login_notices(&mut local_feedback, &mut Vec::new(),
@@ -5716,6 +5888,26 @@ impl SteamApp {
         self.client_wakes.passive_root.store(self.bigpicture.passive_client_route(), Release);
     }
 
+    fn publish_initial_cloud_conflicts(
+        &mut self, ctx: &egui::Context, actions: &mut Vec<Action>, foreground_native: bool,
+    ) {
+        if ctx.will_discard() { return; }
+        // The native modal has now consumed its current frame's actual
+        // receipt. Hidden/covered roots cannot suppress a background notice.
+        let covered = (foreground_native && !self.overlay.is_visible()
+            && !self.confirm_exit && !self.bigpicture.is_lock_screen_active())
+            .then(|| self.bigpicture.cloud_conflict.painted_initial_conflict(ctx).cloned())
+            .flatten();
+        let allowed = !self.demo && !self.exiting && !self.login.cancelling
+            && self.login.signing_in.is_none();
+        let env = Env {
+            state: &self.state, local: &self.local, theme: &self.prefs.theme,
+            zoom: self.prefs.zoom, client: &self.client, actions,
+        };
+        self.registry.with_ext::<crate::builtin::library::Library, _>("library", env, |lib, cx|
+            lib.publish_initial_cloud_conflicts(cx, covered.as_ref(), allowed));
+    }
+
     pub fn toast(&mut self, now: f64, title: impl Into<String>, body: impl Into<String>) {
         self.push_toast(ToastKind::Feedback, now, title, body);
     }
@@ -5736,7 +5928,8 @@ impl SteamApp {
     // The overlay already verified an exact owner, app, launch and active/ended receipt.
     // Launcher-only screenshots stay on the unscoped route.
     pub(crate) fn toast_verified_screenshot(
-        &mut self, now: f64, app: model::AppId, launch: std::time::Instant, detail: &str,
+        &mut self, now: f64, app: model::AppId, launch: std::time::Instant,
+        receipt: ScreenshotNoticeReceipt, detail: &str,
     ) {
         if !self.screenshot_feedback_allowed() { return; }
         let Some(owner) = notification_owner(&self.state) else { return; };
@@ -5744,8 +5937,15 @@ impl SteamApp {
             self.toast_screenshot_result(now, true, detail);
             return;
         }
-        let proof = ScreenshotNoticeScope { owner, app, epoch: self.state.launch_epoch, launch };
-        if !proof.remains_current(&self.state, self.overlay.game) { return; }
+        let login_generation = self.qam_identity_epochs().0;
+        let proof = ScreenshotNoticeScope { owner, app, epoch: self.state.launch_epoch,
+            login_generation, launch, receipt };
+        if !proof.remains_current(&self.state, self.overlay.game, login_generation) { return; }
+        // A repeated admitted native ticket cannot extend a visible notice or
+        // replay its sound. Upstream one-shot/receipt gates remain authoritative
+        // for replays after expiry, including sound-only notices.
+        if matches!(receipt, ScreenshotNoticeReceipt::Ticket(_)) && self.toasts.iter()
+            .any(|toast| toast.screenshot_feedback_key() == Some(proof)) { return; }
         let global = self.refresh_popups();
         let policy = self.live_event_popup_policy(Some(app), global);
         let body = if policy.hide_chat_previews { "" } else { detail };
@@ -5943,8 +6143,8 @@ impl SteamApp {
         }
         // Retire old call generations (including same-account relogin) before
         // either renderer can copy a notice. No private caller/room names.
-        let voice=crate::bigpicture::steam_ui::voice_projection(&self.state);
-        self.toasts.retain(|t|!matches!(t.kind,ToastKind::Voice(key) if !voice.contains(key)));
+        let voice=crate::bigpicture::steam_ui::voice_toast_projection(&self.state);
+        retain_current_voice_toasts(&mut self.toasts, &voice);
         // A removed friend or retired transport cannot expose an already
         // queued presence toast to either the launcher or game overlay.
         let presence = &self.friend_presence;
@@ -5956,7 +6156,7 @@ impl SteamApp {
         let now = std::time::Instant::now();
         self.toasts.retain(|toast| match toast.kind {
             ToastKind::FriendPresence(notice) => presence.keeps_visible(state, notice),
-            ToastKind::ScopedScreenshotSaved(proof) => proof.remains_current(state, game),
+            ToastKind::ScopedScreenshotSaved(proof) => proof.remains_current(state, game, login),
             ToastKind::Controller(notice) => controller.is_some_and(|observer| observer.keeps_notice(notice, now)),
             _ => true,
         });
@@ -6341,7 +6541,7 @@ impl SteamApp {
             };
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let resumed_play = window_start == crate::launch_popup::StartReceipt::TransportResumed;
-            let voice_projection_before=crate::bigpicture::steam_ui::voice_projection(&self.state);
+            let voice_projection_before=crate::bigpicture::steam_ui::voice_toast_projection(&self.state);
             #[cfg(target_os="linux")]
             let voice_before = crate::bigpicture::input::VoicePttFence::observe(&self.state);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6472,13 +6672,14 @@ impl SteamApp {
                 self.reset_voice_ptt();
                 crate::bigpicture::input::revoke_voice_input(ctx);
             }
-            let voice_projection = crate::bigpicture::steam_ui::voice_projection(&self.state);
-            self.toasts.retain(|t| !matches!(t.kind, ToastKind::Voice(key) if !voice_projection.contains(key)));
-            for key in [voice_projection.incoming, voice_projection.call].into_iter().flatten() {
-                if !voice_projection_before.contains(key) && notification_owner(&self.state).is_some()
-                    && post_popups.allows(ToastKind::Voice(key)) && !self.demo {
-                    self.push_toast(ToastKind::Voice(key), now, i18n::tr_dyn(key.label()), "");
-                }
+            let voice_projection = crate::bigpicture::steam_ui::voice_toast_projection(&self.state);
+            retain_current_voice_toasts(&mut self.toasts, &voice_projection);
+            let permitted = notification_owner(&self.state).is_some() && !self.demo;
+            // Compare the exact accepted ticket set across THIS event's
+            // same authenticated session. A repeat poll, a suppressed
+            // notification or an expired display card cannot replay it.
+            for key in new_voice_toasts(&voice_projection_before, &voice_projection, post_popups, permitted, admitted) {
+                self.push_toast(ToastKind::Voice(key), now, i18n::tr_dyn(key.label()), "");
             }
             // QAM's account/login and game identities are independent of the
             // supervised client-lifecycle fence. A same-account LoggedIn is a
@@ -10210,6 +10411,7 @@ impl eframe::App for SteamApp {
                 actions: &mut actions,
             };
             self.registry.tick(env);
+            self.publish_initial_cloud_conflicts(&ctx, &mut actions, false);
             self.apply_actions(&ctx, actions);
             return;
         }
@@ -10553,6 +10755,7 @@ impl eframe::App for SteamApp {
             zoom: self.prefs.zoom, client: &self.client, actions: &mut actions,
         };
         self.registry.tick(env);
+        self.publish_initial_cloud_conflicts(&ctx, &mut actions, big_picture && signed_in);
         self.apply_actions(&ctx, actions);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         crate::builtin::downloads::held_ui::finish(&ctx, &self.state);

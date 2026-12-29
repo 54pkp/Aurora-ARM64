@@ -1098,6 +1098,14 @@ impl crate::Client {
     }
 }
 
+/// Frozen independent scaler ownership from the final command, not current preferences.
+pub(crate) fn managed_texture_permission(owner:u64, login:u64, app:AppId, revision:u64, pid:u32, birth:u64) -> Option<bool> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { managed_render_launch::texture_permission(owner, login, app, revision, pid, birth) }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = (owner, login, app, revision, pid, birth); None }
+}
+
 pub(crate) fn managed_launch_frame_limit_source(
     owner: u64, login: u64, app: AppId, revision: u64, pid: u32, birth: u64,
 ) -> Option<crate::perf_profile::LaunchFrameLimitSource> {
@@ -1142,15 +1150,16 @@ mod managed_render_launch {
     #[derive(Clone, Copy)]
     pub(super) struct ClassifiedPolicy {
         eligibility: Policy,
+        texture_clear: bool,
         frame_limit: Option<LaunchFrameLimitSource>,
     }
 
-    fn known_process_limit(fps: Option<u32>, injected: Option<u32>) -> ClassifiedPolicy {
+    fn known_process_limit(fps: Option<u32>, injected: Option<u32>, texture_clear: bool) -> ClassifiedPolicy {
         let source = match (fps, injected) {
             (Some(fps), Some(ours)) if fps == ours => LaunchFrameLimitSource::AuroraStaticRequest { fps },
             _ => LaunchFrameLimitSource::ExternalRequest,
         };
-        ClassifiedPolicy { eligibility: (true, false), frame_limit: Some(source) }
+        ClassifiedPolicy { eligibility: (true, false), texture_clear, frame_limit: Some(source) }
     }
 
     // Only keep the structural boundary, not a copy of the game's arguments.
@@ -1207,6 +1216,15 @@ mod managed_render_launch {
                 "MANGOHUD_CONFIG" => limit.mangohud = None,
                 _ => (),
             };
+            // Presence (even an explicit unset/disabled value) reserves the
+            // independent Wine scaler family. Never read a game's environ.
+            let scaler_keys = crate::perf_profile::WINE_SCALING_KEYS;
+            let mut reserved = std::collections::BTreeSet::new();
+            for key in scaler_keys {
+                if cmd.get_envs().any(|(k, _)| k == OsStr::new(key)) || inherited(key).is_some() {
+                    reserved.insert(key);
+                }
+            }
             let mut env = std::collections::BTreeMap::<&str, OsString>::new();
             for &key in POLICY_ENV {
                 let value = match cmd.get_envs().find(|(k, _)| *k == OsStr::new(key)) {
@@ -1249,11 +1267,13 @@ mod managed_render_launch {
                                 "--" => { words = tail; break; }
                                 "-i" | "--ignore-environment" | "-" => {
                                     env.clear();
+                                    reserved.clear();
                                     injected = InjectedFrameLimit::default();
                                 },
                                 "-u" | "--unset" => {
                                     let (&key, rest) = tail.split_first()?;
                                     if !is_env_name(key) { return None; }
+                                    if let Some(&k) = scaler_keys.iter().find(|&&k| k == key) { reserved.insert(k); }
                                     env.remove(key);
                                     clear_ownership(&mut injected, key);
                                     words = rest;
@@ -1262,6 +1282,7 @@ mod managed_render_launch {
                                 a if a.starts_with("--unset=") || a.starts_with("-u") => {
                                     let key = a.strip_prefix("--unset=").or_else(|| a.strip_prefix("-u"))?;
                                     if !is_env_name(key) { return None; }
+                                    if let Some(&k) = scaler_keys.iter().find(|&&k| k == key) { reserved.insert(k); }
                                     env.remove(key);
                                     clear_ownership(&mut injected, key);
                                 }
@@ -1273,6 +1294,7 @@ mod managed_render_launch {
                         while let Some((&arg, rest)) = words.split_first() {
                             let Some((name, value)) = arg.split_once('=') else { break };
                             if !is_env_name(name) { return None; }
+                            if let Some(&k) = scaler_keys.iter().find(|&&k| k == name) { reserved.insert(k); }
                             if let Some(&key) = POLICY_ENV.iter().find(|&&key| key == name) {
                                 env.insert(key, OsString::from(value));
                                 clear_ownership(&mut injected, key);
@@ -1328,7 +1350,7 @@ mod managed_render_launch {
                 return None;
             }
             if lsfg || vela {
-                return Some(ClassifiedPolicy { eligibility: (false, false), frame_limit: None });
+                return Some(ClassifiedPolicy { eligibility: (false, false), texture_clear: false, frame_limit: None });
             }
 
             let hud_flag = switch("MANGOHUD")?;
@@ -1339,7 +1361,7 @@ mod managed_render_launch {
             if dxvk && !get("DXVK_FRAME_RATE").is_empty() {
                 let fps = get("DXVK_FRAME_RATE").parse::<u32>().ok()?;
                 if fps != 0 {
-                    return Some(known_process_limit(Some(fps), injected.dxvk));
+                    return Some(known_process_limit(Some(fps), injected.dxvk, reserved.is_empty()));
                 }
             }
             if dxvk && (!get("DXVK_CONFIG_FILE").is_empty() || !get("DXVK_CONFIG").is_empty()) {
@@ -1361,9 +1383,9 @@ mod managed_render_launch {
                 }
                 // No inline cap statement is not evidence about MangoHud's own config.
                 let (active, known_fps) = fps_limit?;
-                if active { return Some(known_process_limit(known_fps, injected.mangohud)); }
+                if active { return Some(known_process_limit(known_fps, injected.mangohud, reserved.is_empty())); }
             }
-            Some(ClassifiedPolicy { eligibility: (true, true),
+            Some(ClassifiedPolicy { eligibility: (true, true), texture_clear: reserved.is_empty(),
                 frame_limit: Some(LaunchFrameLimitSource::NoKnownProcessRequest) })
         }
     }
@@ -1405,7 +1427,7 @@ mod managed_render_launch {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct Ticket {
-        expected: View, base: u64, root: Process, policy: Option<Policy>,
+        expected: View, base: u64, root: Process, policy: Option<Policy>, texture_clear: Option<bool>,
         allow_tearing: bool,
         resolution: Option<ManagedResolutionLimit>, frame_limit: Option<LaunchFrameLimitSource>,
         spawned_at: Instant,
@@ -1611,7 +1633,7 @@ mod managed_render_launch {
         fn register_with_resolution(&mut self, grant: &LaunchGeneration, root: Process, policy: Policy,
             resolution: Option<ManagedResolutionLimit>, frame_limit: Option<LaunchFrameLimitSource>, allow_tearing: bool) {
             self.register_ticket(
-                grant, root, Some(ClassifiedPolicy { eligibility: policy, frame_limit }),
+                grant, root, Some(ClassifiedPolicy { eligibility: policy, texture_clear: false, frame_limit }),
                 resolution, allow_tearing, Instant::now(),
             );
         }
@@ -1633,13 +1655,14 @@ mod managed_render_launch {
                 || view.revision != grant.base_revision || self.pending.is_some() {
                 return;
             }
+            let texture_clear = policy.map(|p| p.texture_clear && p.eligibility.0);
             let (policy, resolution, frame_limit, allow_tearing) = match policy {
                 Some(p) => (Some(p.eligibility), resolution, p.frame_limit, allow_tearing),
                 None => (None, None, None, false),
             };
             self.pending = Some(Ticket {
                 expected: View { playing: Some(grant.app), revision: grant.revision, ..view },
-                base: grant.base_revision, root, policy, resolution, frame_limit, allow_tearing,
+                base: grant.base_revision, root, policy, texture_clear, resolution, frame_limit, allow_tearing,
                 spawned_at: now,
             });
         }
@@ -1854,6 +1877,32 @@ mod managed_render_launch {
         }
 
         #[test]
+        fn w52_texture_permission_classifies_the_final_child_without_changing_existing_policy() {
+            let base = Command::new("/fixture/game");
+            let origin = CommandOrigin::of(&base, true);
+            let probe = |cmd: &Command, inherited: bool| {
+                origin.classified(cmd, |key| (inherited && key == "WINE_FULLSCREEN_FSR").then(|| OsString::from("1")))
+                    .map(|p| (p.eligibility, p.texture_clear))
+            };
+            assert_eq!(probe(&base, false), Some(((true, true), true)));
+            assert_eq!(probe(&base, true), Some(((true, true), false)));
+            let mut reserved = Command::new("/fixture/game");
+            reserved.env_remove("WINE_FULLSCREEN_INTEGER_SCALING");
+            assert_eq!(probe(&reserved, false), Some(((true, true), false)));
+            for args in [vec!["WINE_FULLSCREEN_FSR=1", "/fixture/game"],
+                         vec!["-u", "WINE_FULLSCREEN_FSR", "/fixture/game"]] {
+                let mut env = Command::new("/usr/bin/env"); env.args(args);
+                assert_eq!(probe(&env, false), Some(((true, true), false)));
+            }
+            let mut clean = Command::new("/usr/bin/env"); clean.args(["-i", "/fixture/game"]);
+            assert_eq!(probe(&clean, true), Some(((true, true), true)));
+            let mut foreign = Command::new("/unclassified/wrapper"); foreign.arg("/fixture/game");
+            assert_eq!(probe(&foreign, false), None);
+            let mut fg = Command::new("/usr/bin/lsfg-vk"); fg.arg("/fixture/game");
+            assert_eq!(probe(&fg, false), Some(((false, false), false)));
+        }
+
+        #[test]
         fn w19_render_launch_obeys_explicit_remove_and_inner_env() {
             let mut base = Command::new("/fixture/game");
             base.env_remove("ENABLE_VELA").env("MANGOHUD", "0");
@@ -1978,7 +2027,7 @@ mod managed_render_launch {
                 let issued = grant(before, 7);
                 b.issue(&issued);
                 b.register_ticket(&issued, child, Some(ClassifiedPolicy {
-                    eligibility: (true, true), frame_limit: None,
+                    eligibility: (true, true), texture_clear: false, frame_limit: None,
                 }), None, allowed, now);
                 assert_eq!(b.tearing_preference(active), None, "pending isn't this live launch");
                 b.advance_at(before, Some(active), Some(7), None, false, now);
@@ -2334,6 +2383,18 @@ mod managed_render_launch {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) fn policy(owner: u64, login: u64, app: AppId, revision: u64, pid: u32, birth: u64) -> Option<Policy> {
         verified_ticket(owner, login, app, revision, pid, birth)?.policy
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn texture_permission(owner:u64, login:u64, app:AppId, revision:u64, pid:u32, birth:u64) -> Option<bool> {
+        // Same live native launch/lineage verifier as the rendering owner.
+        // Audio's cached observations cannot confer sampler authority.
+        let scope = View { owner, login, playing: Some(app), revision };
+        let ticket = book().process_ticket(scope)?;
+        if ticket.texture_clear.is_none() || !verify_stable_process(
+            || book().process_ticket(scope).filter(|t| *t == ticket), pid, birth, process,
+        ) { return None; }
+        ticket.texture_clear
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

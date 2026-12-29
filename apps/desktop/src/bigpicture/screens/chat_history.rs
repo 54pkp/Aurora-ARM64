@@ -2,6 +2,7 @@
 //! histories, so elapsed time permits retry but does not prove a server error.
 use crate::bigpicture::steam_skin::SpPalette;
 use crate::bigpicture::steam_ui::modals::zoo;
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 const RETRY_AFTER: Duration = Duration::from_secs(30);
@@ -309,7 +310,7 @@ pub(super) fn preview_text(raw: &str, hide_chat_previews: bool) -> String {
         } else { String::new() };
     }
     // This budget belongs only to a preview, never the opened message or Copy.
-    let clean = sanitize_display_text(raw);
+    let clean = sanitize_display_cow(Cow::Borrowed(raw));
     let mut compact = String::new();
     for word in clean.split_whitespace() {
         if !compact.is_empty() {
@@ -434,6 +435,12 @@ pub(super) fn has_display_text(text: &str) -> bool {
 /// normalize CR/CRLF line endings, strip unsafe control/bidi characters,
 /// and clamp oversized payloads to `MAX_DISPLAY_CHARS` scalars with an ellipsis.
 pub(super) fn sanitize_display_text(raw: &str) -> String {
+    sanitize_display_cow(Cow::Borrowed(raw)).into_owned()
+}
+
+/// Borrow an unchanged input, or preserve its existing owned backing buffer.
+/// Callers that require an owned String can use the compatibility wrapper.
+pub(super) fn sanitize_display_cow(raw: Cow<'_, str>) -> Cow<'_, str> {
     let mut needs_clean = false;
     let mut count = 0usize;
     for ch in raw.chars() {
@@ -448,7 +455,7 @@ pub(super) fn sanitize_display_text(raw: &str) -> String {
         }
     }
     if !needs_clean {
-        return raw.to_owned();
+        return raw;
     }
     let mut out = String::with_capacity(raw.len().min(MAX_DISPLAY_CHARS.saturating_mul(4)));
     let mut written = 0usize;
@@ -477,7 +484,7 @@ pub(super) fn sanitize_display_text(raw: &str) -> String {
     if truncated {
         out.push('…');
     }
-    out
+    Cow::Owned(out)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2093,6 +2100,39 @@ mod tests {
         let clamped = sanitize_display_text(&huge);
         assert_eq!(clamped.chars().count(), MAX_DISPLAY_CHARS + 1);
         assert!(clamped.ends_with('…'));
+    }
+
+    #[test]
+    fn plain_display_borrows_exact_bytes_within_the_scalar_budget() {
+        let edge = "中".repeat(MAX_DISPLAY_CHARS);
+        for raw in ["", "ordinary text\n\t line", "组合 e\u{0301} 👩\u{200D}💻", edge.as_str()] {
+            let Cow::Borrowed(shown) = sanitize_display_cow(Cow::Borrowed(raw)) else {
+                panic!("unchanged text must borrow its input");
+            };
+            assert_eq!(shown, raw);
+            assert_eq!(shown.as_ptr(), raw.as_ptr());
+        }
+
+        let owned = String::from("already projected");
+        let ptr = owned.as_ptr();
+        let Cow::Owned(shown) = sanitize_display_cow(Cow::Owned(owned)) else {
+            panic!("owned input must not be copied into a new buffer");
+        };
+        assert_eq!(shown.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn display_cow_retains_cleaning_and_rendered_scalar_limit() {
+        let dirty = "开\r\n\x1b\u{0085}\u{202e}始\u{2029}\t行\u{2066}";
+        let result = sanitize_display_cow(Cow::Borrowed(dirty));
+        assert!(matches!(&result, Cow::Owned(_)));
+        assert_eq!(result.as_ref(), "开\n始\n\t行");
+
+        let edge = "星".repeat(MAX_DISPLAY_CHARS);
+        let invisible_tail = format!("{edge}\u{2067}\x1b");
+        let next_line = format!("{edge}\r\n后");
+        assert_eq!(sanitize_display_cow(Cow::Borrowed(&invisible_tail)).as_ref(), edge);
+        assert_eq!(sanitize_display_cow(Cow::Borrowed(&next_line)).as_ref(), format!("{edge}…"));
     }
 
     #[test]

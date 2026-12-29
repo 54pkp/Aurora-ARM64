@@ -1001,6 +1001,8 @@ pub struct ManageState {
     #[cfg(target_os = "linux")]
     pub(crate) gap5_tools: Option<Gap5Tools>,
     pub(crate) property_tab: GamePropertiesTab,
+    pub(crate) account_privacy: super::screens::account_privacy::Panel,
+    pub(crate) account_privacy_destination: Option<(model::SteamId, u64, AppId, u64, u64)>,
 }
 
 impl ManageState {
@@ -1084,6 +1086,10 @@ impl ManageState {
             local::manage::UninstallReview::revoke)
     }
     pub(crate) fn clear_uninstall_review(&mut self) {
+        // Called by actual arrive/leave/account and soundtrack cleanup. The
+        // independent privacy actor lease likewise cannot survive departure.
+        self.account_privacy.retire();
+        self.account_privacy_destination = None;
         self.revoke_uninstall_grant();
         self.confirm_uninstall = false;
         self.gear_uninstall_request = None;
@@ -1135,6 +1141,7 @@ impl ManageState {
             busy,
         );
         if app_changed {
+            self.account_privacy.retire();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             { self.review = None; self.next_focus = None; self.repair = None; }
             self.app_id = Some(app_id);
@@ -1198,6 +1205,17 @@ impl ManageState {
     /// (e.g. `BigPicture::back()`) stay on the Manage page instead of exiting
     /// with destructive flags left armed.
     pub(crate) fn cancel_inline_confirm(&mut self, focus: &mut Focus) -> bool {
+        // B cancels this explicit review without submitting anything. No
+        // pending owner lease survives Back out of the Privacy page.
+        if let Some(opener) = self.account_privacy.cancel_review() {
+            focus.take_press();
+            focus.pause_frame();
+            focus.current = Some(opener);
+            focus.by_pointer = false;
+            focus.moved = true;
+            return true;
+        }
+        self.account_privacy.retire();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if self.retire.as_ref().is_some_and(install::RetirePanel::committed) { return true; }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1584,7 +1602,9 @@ pub(crate) fn auto_update_label(mode: u8) -> &'static str {
     match mode {
         1 => t!("Only update when I launch it"),
         2 => t!("High priority: update before other games"),
-        _ => t!("Always keep this game updated"),
+        3 => t!("Always keep this game updated"),
+        0 => t!("Use the global setting"),
+        _ => t!("Unavailable"),
     }
 }
 
@@ -2570,8 +2590,12 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     )
     .activated
     {
-        let next = (snap.auto_update + 1) % 3;
-        with_library(f.app, f.actions, |lib, _| lib.set_game_auto_update(id, next));
+        let next = match snap.auto_update { 0 => 1, 1 => 3, 3 => 2, _ => 0 };
+        if let Some(owner) = super::identity::viewer(&f.app.state).filter(|_| !f.app.demo) {
+            with_library(f.app, f.actions, |lib, cx| {
+                lib.compare_game_auto_update(cx.state, owner, id, snap.auto_update, next);
+            });
+        }
     }
     y += row_step;
 

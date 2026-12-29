@@ -268,6 +268,14 @@ impl CollectionKey {
         }
     }
 
+    pub(super) fn is_explicit_dynamic(&self) -> bool {
+        match self {
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            Self::AccountDynamic { .. } | Self::DeviceDynamic { .. } => true,
+            _ => false,
+        }
+    }
+
     fn supports_edits(&self) -> bool {
         match self {
             Self::AccountStatic { .. } | Self::LocalStaticSnapshot { .. } => false,
@@ -291,11 +299,56 @@ pub(crate) struct LibraryCollectionCard {
     pub key: CollectionKey,
     pub name: String,
     pub count: usize,
+    /// Eligible same-owner catalogue population before this root filter.
+    /// None means unknown; never substitute raw membership or missing rows.
+    pub eligible_total: Option<usize>,
     pub read_only_steam: bool,
     /// Up to 4 AppIds for the 2×2 cover collage thumbnail.
     pub collage_apps: Vec<AppId>,
     pub typed_collage: Vec<CollectionCollageTile>,
     pub typed_missing: usize,
+}
+
+// A total is usable only when the producer has actually supplied the
+// eligible same-scope denominator. The current projection knows the filtered
+// count; never synthesize its total from artwork, names or unavailable rows.
+pub(super) fn collection_count_text(matched: usize, eligible: Option<usize>) -> String {
+    match eligible.filter(|&total| total > matched) {
+        Some(total) => format!("{matched}/{total}"),
+        None => matched.to_string(),
+    }
+}
+
+pub(super) fn collection_accessible_name(card: &LibraryCollectionCard) -> String {
+    if card.key.is_explicit_dynamic() {
+        format!("{} · {} · {}", card.name, t!("Dynamic collections"), collection_count_text(card.count, card.eligible_total))
+    } else { card.name.clone() }
+}
+
+// Paint-only explicit dynamic-rule badge, never a second hit region. Both
+// typed dynamic sources are read-only; LocalGroup or display text alone is
+// not evidence of a dynamic rule.
+pub(super) fn paint_collection_dynamic_badge(p: &Painter, key: &CollectionKey,
+    area: Rect, unit: f32) -> Option<Rect> {
+    if !key.is_explicit_dynamic() || !primitives::rect_is_finite(area) || !area.is_positive()
+        || !unit.is_finite() || unit <= 0.0 { return None; }
+    let pad = (5.0 * unit).min(area.height() * 0.1).min(area.width() * 0.05);
+    let side = (34.0 * unit).min(area.height() - 2.0*pad).min(area.width() * 0.24);
+    if side <= 0.0 { return None; }
+    let rect = Rect::from_min_size(pos2(area.right()-pad-side,area.bottom()-pad-side),vec2(side,side));
+    let p = p.with_clip_rect(p.clip_rect().intersect(area));
+    let c = rect.center();
+    let radius = side * 0.5;
+    let ink = Color32::WHITE;
+    let stroke = Stroke::new((side * 0.065).max(1.0), ink);
+    p.circle_filled(c,radius,Color32::from_black_alpha(210));
+    p.circle_stroke(c,radius*0.48,stroke);
+    for i in 0..8 {
+        let angle = i as f32 * std::f32::consts::TAU / 8.0;
+        let dir = vec2(angle.cos(),angle.sin());
+        p.line_segment([c+dir*(radius*0.48),c+dir*(radius*0.73)],stroke);
+    }
+    Some(rect)
 }
 
 /// Cards and their detail memberships are built from the same scoped key.
@@ -311,7 +364,7 @@ impl CollectionIndex {
         if let Entry::Vacant(entry) = self.members.entry(key.clone()) {
             self.cards.push(LibraryCollectionCard {
                 read_only_steam: !(may_edit && key.supports_edits()),
-                key, name, count: members.len(),
+                key, name, count: members.len(), eligible_total: None,
                 collage_apps: members.iter().copied().take(4).collect(),
                 typed_collage: Vec::new(),
                 typed_missing:0,
@@ -1742,6 +1795,14 @@ fn is_high_contrast_ctx(ctx: &egui::Context) -> bool {
 
 // ---------- Authoritative SteamOS Library Renderer ----------
 
+struct HiddenRootFrame {
+    offer: super::super::collections::LibraryHiddenRootOffer,
+    active: bool,
+    recovering: bool,
+    accepted: std::cell::Cell<Option<(u64,u64)>>,
+    registered: std::cell::Cell<Option<(Rect,Rect)>>,
+}
+
 struct LibraryDrawInput<'a> {
     view: Rect,
     top: f32,
@@ -1752,6 +1813,7 @@ struct LibraryDrawInput<'a> {
     theme: &'a Theme,
     // Frame-local UI intent: never leaks into another tab/identity or into the default skin.
     create_program: Option<&'a std::cell::Cell<bool>>,
+    hidden_root: Option<&'a HiddenRootFrame>,
     shortcut_recent_options: bool,
     x: bool,
     y: bool,
@@ -2199,14 +2261,49 @@ pub(crate) fn draw(
             .filter(|_| f.app.state.launch_epoch != 0)
             .map(|owner| (owner, f.app.state.launch_epoch))
     } else { None };
-    let returned_collection = live_collection_scope.and_then(|(owner, login)| {
-        take_nested_collection_return(bp, ui, model, owner, login)
+    let root = model.active_tab == LibraryTab::Collections && model.drilled_collection.is_none();
+    let hidden_offer = if root && steam_layout && !model.search_open && model.search_query.is_empty()
+        && model.filter_scope.is_some_and(|scope| super::super::identity::viewer(&f.app.state) == Some(scope.owner))
+    {
+        super::super::collections::library_hidden_root_offer(bp, f)
+    } else { None };
+    let returned_hidden = if root && steam_layout && !covered && bp.active
+        && ui.ctx().viewport_id() == egui::ViewportId::ROOT
+        && !super::super::shortcuts::library_import_transition(ui.ctx())
+    {
+        super::super::collections::restore_library_preview_focus(bp,ui,f)
+    } else { None };
+    let hidden_id = super::super::collections::library_hidden_root_id();
+    if let Some(target) = returned_hidden
+        && (target != hidden_id || hidden_offer.is_none_or(|offer| offer.count.is_none()))
+    {
+        // No genuine opener is available: return to the real root rail,
+        // not an old coordinate below a now shorter collection projection.
+        let scroll = bp.scroller("page");
+        scroll.cancel_drawer_gesture();
+        scroll.pos = 0.0;
+        scroll.target = 0.0;
+    }
+    let hidden_root = hidden_offer.map(|offer| HiddenRootFrame {
+        offer,
+        active: returned_hidden.is_none() && live_collection_scope.is_some_and(|(owner,_)| owner==offer.owner)
+            && super::super::handoff::focused(ui.ctx()) && !ui.ctx().will_discard()
+            && !super::super::shortcuts::library_import_transition(ui.ctx())
+            && !f.start && !f.x && !f.y && !f.lb && !f.rb && !f.lt && !f.rt,
+        recovering: returned_hidden.is_some(),
+        accepted: std::cell::Cell::new(None),
+        registered: std::cell::Cell::new(None),
     });
+    let returned_collection = if returned_hidden.is_none() {
+        live_collection_scope.and_then(|(owner, login)| take_nested_collection_return(bp, ui, model, owner, login))
+    } else { None };
     let top = if let Some(id) = returned_collection {
         bp.focus.pause_frame();
         bp.focus.suppress_drawer_pointer();
         bp.focus.current = Some(id);
         bp.focus.by_pointer = false;
+        f.view.top() - bp.scroller("page").pos
+    } else if returned_hidden.is_some() {
         f.view.top() - bp.scroller("page").pos
     } else { top };
     let sort_open = bp.library_filter_drawer.as_ref().is_some_and(LibraryFilterDrawerState::is_sort_menu);
@@ -2289,7 +2386,7 @@ pub(crate) fn draw(
         });
     let tab_restored = tab_scroll.as_mut().and_then(|memory| memory.take(
         model, f.view, f.s, scroll_frame, tab_rail_pinned && returned_collection.is_none()
-            && bp.focus.current == Some(model.active_tab.id())
+            && returned_hidden.is_none() && bp.focus.current == Some(model.active_tab.id())
             && bp.scroller("page").pos == 0.0,
     ));
     let top = if let Some(offset) = tab_restored {
@@ -2302,7 +2399,8 @@ pub(crate) fn draw(
         bp.focus.moved = false;
         f.view.top() - offset
     } else { top };
-    let options_available = !covered && !model.search_open && super::super::handoff::focused(ui.ctx());
+    let options_available = !covered && returned_hidden.is_none()
+        && !model.search_open && super::super::handoff::focused(ui.ctx());
     let keyboard_ready = options_available && ui.is_visible() && !chrome::footer_cover_owns_input(bp, ui.ctx());
     let keyboard_options = keyboard_ready && super::super::input::take_footer_key(ui.ctx(), egui::Key::F9);
     let page_options = steam_layout && options_available && f.start;
@@ -2310,7 +2408,7 @@ pub(crate) fn draw(
     if keyboard_options {
         bp.gap6_keyboard_edge();
     }
-    let motion = (steam_layout && !covered && !reduced_motion && !model.search_open
+    let motion = (steam_layout && !covered && returned_hidden.is_none() && !reduced_motion && !model.search_open
         && bp.slide.abs() < 0.001 && super::super::handoff::focused(ui.ctx()))
         .then(|| {
             let scope = Id::new(("mt14-library", f.app.state.steam_id, bp.page_since.to_bits(),
@@ -2342,6 +2440,7 @@ pub(crate) fn draw(
             model_source: Some(model),
             theme: &f.t,
             create_program: Some(&create_program),
+            hidden_root: hidden_root.as_ref(),
             shortcut_recent_options: w08.is_some() && steam_layout,
             x: f.x,
             y: f.y,
@@ -2366,6 +2465,42 @@ pub(crate) fn draw(
         },
         model,
     );
+    if let Some(target) = returned_hidden {
+        let mut target = target;
+        if target == hidden_id {
+            if let Some((rect, clip)) = hidden_root.as_ref().and_then(|root| root.registered.get())
+                && bp.focus.exists(hidden_id) && rect.is_positive() && clip.is_positive()
+                && rect.height() <= clip.height() && rect.left() >= clip.left() && rect.right() <= clip.right()
+            {
+                if !clip.contains_rect(rect) {
+                    // The same actual opener may move after a root reflow.
+                    // Retain the saved offset whenever it is still visible.
+                    let scroll = bp.scroller("page");
+                    let start = scroll.pos + rect.top() - clip.top();
+                    scroll.reveal(start,start+rect.height(),clip.height(),0.0);
+                }
+            } else {
+                target = LibraryTab::Collections.id();
+                let scroll = bp.scroller("page");
+                scroll.cancel_drawer_gesture();
+                scroll.pos = 0.0;
+                scroll.target = 0.0;
+            }
+        }
+        super::super::collections::finish_library_preview_focus(bp,target);
+        ui.ctx().request_repaint();
+        return (height,None);
+    }
+    if let Some(root) = hidden_root.as_ref()
+        && action.is_none() && !ui.ctx().will_discard()
+        && root.accepted.get() == Some((ui.ctx().cumulative_frame_nr(),ui.ctx().cumulative_pass_nr()))
+        && root.offer.current(bp,f)
+        && super::super::collections::open_hidden_from_library(bp,ui,f)
+    {
+        // The actual root button already consumed this input. The host must
+        // not dispatch another LibraryAction after the page transition.
+        return (height,None);
+    }
     if create_program.get() && !covered && steam_layout && model.active_tab == LibraryTab::NonSteam
         && !super::super::shortcuts::library_import_transition(ui.ctx())
     {
@@ -2779,8 +2914,12 @@ fn draw_inner(
                         None,
                     )
                 };
-                activation.finish(ui);
                 let body = clip.intersect(view);
+                let result = if let Some(root) = input.hidden_root {
+                    (draw_hidden_root_entry(bp,ui,root,&mut activation,content_left,result.0,content_w,
+                        body,s,action.is_none() && result.1.is_none()),result.1)
+                } else { result };
+                activation.finish(ui);
                 follow_root_collection_order(bp, ui, &ordered, body);
                 if recovered.is_some() && recovered == bp.focus.current
                     && let Some((rect, Place::Page)) = bp.focus.focused()
@@ -3311,6 +3450,7 @@ impl LibraryCardActivation {
             (&model.search_query, model.search_open), model.shortcut_revision,
             model.import_scope.map(|scope| (scope.parent, scope.login, scope.viewport)),
             input.family_state.map(|state| state.launch_epoch),
+            input.hidden_root.map(|root| root.offer.paint_scope()),
         ));
         let frame = ui.ctx().cumulative_frame_nr();
         let mut history = ui.data(|d| d.get_temp::<CardPaintHistory>(key)).unwrap_or_default();
@@ -5023,6 +5163,12 @@ fn draw_collections_grid(
         );
         let id = collection_card_id(&col_card.key);
         let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
+        if col_card.key.is_explicit_dynamic()
+            && let Some(response) = hit.response.as_ref()
+        {
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button,ui.is_enabled(),
+                collection_accessible_name(col_card)));
+        }
         let qa_rect = rect.intersect(clip);
         if qa_rect.is_positive() {
             super::super::qa_state::record_focus_label(id, qa_rect, &col_card.name);
@@ -5091,6 +5237,42 @@ fn draw_collections_grid(
 
     let rows = model.collections.len().div_ceil(cols);
     (y + rows as f32 * row_h, action)
+}
+
+// One explicit entry shared by both root layouts, outside the normal
+// collection cards and the manager action. Position/visual parity is still
+// pending a same-state capture; no guessed official collection ID is added.
+fn draw_hidden_root_entry(bp: &mut BigPicture, ui: &Ui, root: &HiddenRootFrame,
+    activation: &mut LibraryCardActivation, left: f32, y: f32, width: f32,
+    clip: Rect, s: f32, no_other_action: bool) -> f32 {
+    let id = super::super::collections::library_hidden_root_id();
+    let rect = Rect::from_min_size(pos2(left,y+16.0*s),
+        vec2(width.min((380.0*s).max(paint::MIN_HIT_TARGET_PX)),paint::row_height(44.0,s)));
+    let count = root.offer.count;
+    let actionable = root.active && count.is_some() && no_other_action && ui.is_enabled()
+        && ui.is_visible() && ui.opacity() >= 0.99 && !ui.ctx().will_discard()
+        && activation.accepts_owner(root.offer.owner)
+        && rect.width() >= paint::MIN_HIT_TARGET_PX
+        && !ui.input(|i| i.key_pressed(egui::Key::Escape));
+    if actionable {
+        let label = format!("{} ({})",t!("Hidden"),count.unwrap_or_default());
+        let hit = primitives::sp_button(ui,&mut bp.focus,id,rect,clip,None,&label,
+            SpButtonKind::Neutral,None,s);
+        if bp.focus.exists(id) { root.registered.set(Some((rect,clip))); }
+        if activation.allow(bp,ui,id,rect,clip,&hit) {
+            root.accepted.set(Some((ui.ctx().cumulative_frame_nr(),ui.ctx().cumulative_pass_nr())));
+        }
+    } else {
+        // Retire an old pointer lease on covered/discarded/unavailable paint.
+        activation.paint.visible(id,rect,false);
+        if root.recovering && count.is_some() {
+            let _ = bp.focus.item(ui,id,rect,Rect::NOTHING,Place::Page);
+            if bp.focus.exists(id) { root.registered.set(Some((rect,clip))); }
+        }
+        let value = count.map(|count| count.to_string()).unwrap_or_else(|| t!("Unavailable").to_owned());
+        primitives::sp_row_info(ui.painter(),rect,t!("Hidden"),&value,s);
+    }
+    rect.bottom()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5165,9 +5347,10 @@ fn paint_collection_collage_card(
     // Bottom collection metadata band (strictly outside any game capsule).
     let p = ui.painter();
     let pad_x = 12.0 * s;
+    let count_text = collection_count_text(card.count,card.eligible_total);
     let count_str = if card.typed_missing > 0 {
-        format!("{} · {} {}", card.count, card.typed_missing, t!("Unavailable"))
-    } else { card.count.to_string() };
+        format!("{} · {} {}", count_text, card.typed_missing, t!("Unavailable"))
+    } else { count_text };
     let count_font = w::font_bold(SpTypography::ACTIVITY_META * s);
     let count_w = paint::text_width(p, &count_str, count_font.clone());
 
@@ -5204,6 +5387,9 @@ fn paint_collection_collage_card(
             CollectionKey::AccountStatic { .. } => "Steam",
         }
     };
+    let badge = paint_collection_dynamic_badge(p,&card.key,
+        Rect::from_min_max(pos2(shown.left(),mosaic_rect.bottom()+28.0*s),shown.max),s);
+    let origin_right = badge.map_or(shown.right()-pad_x,|r|r.left()-6.0*s);
     paint::line(
         p,
         pos2(shown.left() + pad_x, mosaic_rect.bottom() + 33.0 * s),
@@ -5211,7 +5397,7 @@ fn paint_collection_collage_card(
         origin_label,
         w::font(SpTypography::FIELD_DESC * s),
         SpPalette::LABEL_SUBTEXT,
-        (shown.width() - pad_x * 2.0).max(1.0),
+        (origin_right-shown.left()-pad_x).max(1.0),
     );
 
     p.rect_stroke(
@@ -10338,6 +10524,7 @@ mod tests {
                     key: CollectionKey::AccountStatic { owner: 7, id: "uc-rpg".into() },
                     name: "Steam RPGs".into(),
                     count: 12,
+                    eligible_total: None,
                     read_only_steam: true,
                     collage_apps: vec![1091500, 1145360, 367520, 1245620],
                     typed_collage: Vec::new(),
@@ -10347,6 +10534,7 @@ mod tests {
                     key: CollectionKey::LocalGroup { owner: 7, id: 42 },
                     name: "Handheld Picks".into(),
                     count: 5,
+                    eligible_total: None,
                     read_only_steam: false,
                     collage_apps: vec![1145360, 367520],
                     typed_collage: Vec::new(),
@@ -10485,6 +10673,7 @@ mod tests {
             model_source: None,
             theme,
             create_program: None,
+            hidden_root: None,
             shortcut_recent_options: false,
             x: false,
             y: false,
@@ -14131,6 +14320,101 @@ mod tests {
     }
 
     #[test]
+    fn w52_hidden_root_visible_receipt_same_scope_touch_and_controller() {
+        let ctx=egui::Context::default();
+        let view=Rect::from_min_size(Pos2::ZERO,vec2(900.,600.));
+        let theme=Theme::default();
+        let mut model=sample_model(LibraryTab::Collections);
+        model.collections.clear();
+        let owner=model.filter_scope.unwrap().owner;
+        let id=super::super::super::collections::library_hidden_root_id();
+        let mut bp=BigPicture::default();
+        let pos=pos2(120.,120.);
+        let edge=|pressed|egui::Event::PointerButton {pos,pressed,button:egui::PointerButton::Primary,
+            modifiers:egui::Modifiers::NONE};
+        let frame=|bp:&mut BigPicture, count, offer_owner, login, active, recovering, confirm, events| {
+            let offer=super::super::super::collections::LibraryHiddenRootOffer::fixture(
+                offer_owner,7,login,11,count);
+            let root=HiddenRootFrame {offer,active,recovering,
+                accepted:std::cell::Cell::new(None),registered:std::cell::Cell::new(None)};
+            let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(view),focused:true,events,..Default::default()},|ui|{
+                ui.set_clip_rect(view);
+                bp.focus.current=Some(id);
+                bp.focus.begin(ui,None,confirm);
+                let mut input=base_draw_input(view,&theme);
+                input.hidden_root=Some(&root);
+                let mut activation=LibraryCardActivation::begin(bp,ui,&input,&model,"hidden-root-fixture",false);
+                let _=draw_hidden_root_entry(bp,ui,&root,&mut activation,30.,80.,600.,view,1.,true);
+                activation.finish(ui);
+                bp.focus.end(&[id],LibraryTab::Collections.id());
+            });
+            out.textures_delta.clear();
+            (root.accepted.get().is_some(),root.registered.get().is_some())
+        };
+        for count in [Some(0),Some(1),Some(12_000)] {
+            assert_eq!(frame(&mut bp,count,owner,2,true,false,false,vec![]),(false,true));
+            assert_eq!(frame(&mut bp,count,owner,2,true,false,true,vec![]),(true,true));
+        }
+        assert_eq!(frame(&mut bp,None,owner,2,true,false,true,vec![]),(false,false));
+        assert_eq!(frame(&mut bp,Some(1),owner+1,2,true,false,true,vec![]),(false,false));
+        assert_eq!(frame(&mut bp,Some(1),owner,2,true,false,false,vec![egui::Event::PointerMoved(pos)]),(false,true));
+        assert_eq!(frame(&mut bp,Some(1),owner,2,true,false,false,vec![edge(true)]),(false,true));
+        assert_eq!(frame(&mut bp,Some(1),owner,2,true,false,false,vec![edge(false)]),(true,true));
+        assert_eq!(frame(&mut bp,Some(1),owner,2,true,false,false,vec![edge(true)]),(false,true));
+        assert_eq!(frame(&mut bp,Some(1),owner,3,true,false,false,vec![edge(false)]),(false,true),
+            "same owner in a later UI login cannot inherit the old down");
+        assert_eq!(frame(&mut bp,Some(1),owner,3,false,true,true,vec![]),(false,true),
+            "recovery registers the actual opener without accepting inherited input");
+        assert_eq!(frame(&mut bp,Some(1),owner,3,false,false,true,vec![]),(false,false));
+    }
+
+    #[test]
+    fn w52_dynamic_collection_badges_are_typed_only_and_count_denominators_are_not_guessed() {
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(900.,600.));
+        let model=sample_model(LibraryTab::Collections);
+        let mut card=model.collections[0].clone();
+        card.name="An exceptionally long identical name for dynamic and static collection fixtures".into();
+        let owner=model.filter_scope.unwrap().owner;
+        let keys=[
+            CollectionKey::AccountDynamic {owner,id:"same".into()},
+            CollectionKey::DeviceDynamic {owner,id:"same".into()},
+            CollectionKey::AccountStatic {owner,id:"same".into()},
+            CollectionKey::LocalGroup {owner,id:7},
+        ];
+        assert_ne!(collection_card_id(&keys[0]),collection_card_id(&keys[1]));
+        assert_ne!(collection_card_id(&keys[0]),collection_card_id(&keys[2]));
+        assert_eq!(collection_count_text(0,None),"0");
+        assert_eq!(collection_count_text(0,Some(6)),"0/6");
+        assert_eq!(collection_count_text(3,Some(8)),"3/8");
+        assert_eq!(collection_count_text(8,Some(8)),"8");
+        assert_eq!(collection_count_text(5,Some(2)),"5");
+        for dpr in [1.0,1.25,1.42,1.5,2.0] {
+            ctx.set_pixels_per_point(dpr);
+            let mut observed=Vec::new();
+            let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui|{
+                for (i,key) in keys.iter().enumerate() {
+                    card.key=key.clone();
+                    card.count=if i==0 {0} else {12_000};
+                    let area=Rect::from_min_size(pos2(25.,40.+i as f32*80.),vec2(270.,56.));
+                    let badge=paint_collection_dynamic_badge(ui.painter(),&card.key,area,1.5);
+                    observed.push((area,badge,collection_accessible_name(&card)));
+                }
+            });
+            out.textures_delta.clear();
+            for (i,(area,badge,label)) in observed.into_iter().enumerate() {
+                assert_eq!(badge.is_some(),i<2);
+                if let Some(badge)=badge {
+                    assert!(area.contains_rect(badge) && badge.center().x>area.center().x);
+                    assert!(label.contains(t!("Dynamic collections")));
+                } else {
+                    assert_eq!(label,card.name);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn w47_root_collection_removal_returns_only_to_a_real_identity_or_empty_control() {
         let mut model = sample_model(LibraryTab::Collections);
         model.can_manage_local_collections = false;
@@ -14297,7 +14581,7 @@ mod tests {
         model.can_manage_local_collections = false;
         model.collections = (0..36).map(|n| LibraryCollectionCard {
             key: CollectionKey::LocalGroup { owner: 7, id: n },
-            name: format!("Collection {n:02}"), count: n as usize, read_only_steam: false,
+            name: format!("Collection {n:02}"), count: n as usize, eligible_total: None, read_only_steam: false,
             collage_apps: Vec::new(),
             typed_collage: Vec::new(),
             typed_missing:0,
@@ -14354,7 +14638,7 @@ mod tests {
         model.collections = (0..44).map(|n| LibraryCollectionCard {
             key: CollectionKey::AccountStatic { owner: 7, id: format!("w201-{n}") },
             // Keep this geometry fixture in lexical as well as numeric order.
-            name: format!("Collection {n:02}"), count: n, read_only_steam: true,
+            name: format!("Collection {n:02}"), count: n, eligible_total: None, read_only_steam: true,
             collage_apps: Vec::new(),
             typed_collage: Vec::new(),
             typed_missing:0,
@@ -14559,12 +14843,25 @@ mod tests {
         assert_eq!(model.steamos_filter, SteamOsFilter::All);
         assert_eq!(drawer.draft_for(&model).unwrap().steamos_filter, SteamOsFilter::Compatible);
         settle(&mut drawer, &model);
-        seek(&mut drawer, &model, drawer_scope_id(InstallScope::InstalledLocal), Dir::Down);
+        // The live centered sheet now has a real explicit Status group.
+        // Enter by fresh A, then walk its enabled children; the default All
+        // scope is below Installed in this group's measured reading order.
+        seek(&mut drawer, &model, gap16_filter::Group::Status.id(), Dir::Down);
+        settle(&mut drawer, &model);
+        assert!(!drawer.handle_press(Press::A, clock.get()));
+        assert_eq!(frame(&mut drawer, &model, 0.05), (None, false, vec![]));
+        assert_eq!(drawer.gap16.edit, Some(gap16_filter::Group::Status));
+        seek(&mut drawer, &model, drawer_scope_id(InstallScope::InstalledLocal), Dir::Up);
         settle(&mut drawer, &model);
         assert!(!drawer.handle_press(Press::A, clock.get()));
         assert_eq!(frame(&mut drawer, &model, 0.05), (None, false, vec![]));
         assert_eq!(model.install_scope, InstallScope::All);
         assert_eq!(drawer.draft_for(&model).unwrap().install_scope, InstallScope::InstalledLocal);
+        settle(&mut drawer, &model);
+        assert!(!drawer.handle_press(Press::B, clock.get()));
+        assert_eq!(frame(&mut drawer, &model, 0.05), (None, false, vec![]));
+        assert_eq!(drawer.focus.current, Some(gap16_filter::Group::Status.id()));
+        assert_eq!(drawer.gap16.edit, None);
         settle(&mut drawer, &model);
         seek(&mut drawer, &model, Id::unique("bp-filter-cancel"), Dir::Down);
         assert!(!drawer.handle_press(Press::Move(Dir::Right), clock.get()));

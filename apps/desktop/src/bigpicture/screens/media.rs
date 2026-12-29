@@ -659,10 +659,50 @@ enum EntrySource {
     Recordings,
 }
 
+// Sorting keeps the established snapshots/keys; the displayed timestamp
+// has a separate provenance. A filename alone is not a recording receipt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MediaTime {
+    Recorded(u64),
+    Modified(u64),
+    CloudCreated(u64),
+    #[default]
+    Unknown,
+}
+
+impl MediaTime {
+    fn modified(value: Option<SystemTime>) -> Self {
+        value.and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|elapsed| elapsed.as_secs()).filter(|&secs| secs != 0)
+            .map(Self::Modified).unwrap_or_default()
+    }
+
+    fn recording(parsed: Option<u64>, owned: bool, file_time: Option<SystemTime>) -> Self {
+        // Only an already admitted exact managed publication gives its
+        // producer-assigned recording-name timestamp meaning. It is not a
+        // claim about the first decoded frame or the trim/export finish.
+        if let Some(secs) = parsed.filter(|&secs| secs != 0
+            && SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs)).is_some())
+            && owned
+        {
+            return Self::Recorded(secs);
+        }
+        Self::modified(file_time)
+    }
+
+    fn seconds(self) -> Option<u64> {
+        match self {
+            Self::Recorded(secs) | Self::Modified(secs) | Self::CloudCreated(secs) if secs != 0 => Some(secs),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MediaEntry {
     thumb_stamp: Option<FileStamp>,
     modified: SystemTime,
+    display_time: MediaTime,
     name: std::ffi::OsString,
     size_bytes: u64,
     duration_ms: Option<u64>,
@@ -744,6 +784,7 @@ struct Album {
     names: Vec<std::ffi::OsString>,
     thumb_stamps: Vec<Option<FileStamp>>,
     modified: Vec<SystemTime>,
+    display_times: Vec<MediaTime>,
     sizes: Vec<u64>,
     durations: Vec<Option<u64>>,
     sources: Vec<EntrySource>,
@@ -1042,6 +1083,7 @@ fn scan_filtered_impl(
                     files.push(MediaEntry {
                         thumb_stamp: Some(thumb_stamp),
                         modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                        display_time: MediaTime::modified(meta.modified().ok()),
                         name, size_bytes: meta.len(), duration_ms: None,
                         source: EntrySource::GameShots(game_shots.len()),
                     });
@@ -1082,6 +1124,7 @@ fn scan_filtered_impl(
                 } else { None };
                 files.push(MediaEntry {
                     thumb_stamp, name, modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                    display_time: MediaTime::modified(meta.modified().ok()),
                     size_bytes: meta.len(), duration_ms, source: EntrySource::Primary,
                 });
             }
@@ -1153,6 +1196,7 @@ fn scan_filtered_impl(
                 files.push(MediaEntry {
                     thumb_stamp: entry_stamp(&entry.file_name(), &meta),
                     modified,
+                    display_time: MediaTime::recording(parsed_ts, publication.is_some(), meta.modified().ok()),
                     name,
                     size_bytes: meta.len(),
                     duration_ms,
@@ -1170,6 +1214,7 @@ fn scan_filtered_impl(
 
     sort_entries(&mut files, order);
     let modified = files.iter().map(|entry| entry.modified).collect();
+    let display_times = files.iter().map(|entry| entry.display_time).collect();
     let thumb_stamps = files.iter().map(|entry| entry.thumb_stamp).collect();
     let sizes = files.iter().map(|entry| entry.size_bytes).collect();
     let durations = files.iter().map(|entry| entry.duration_ms).collect();
@@ -1184,6 +1229,7 @@ fn scan_filtered_impl(
         names,
         thumb_stamps,
         modified,
+        display_times,
         sizes,
         durations,
         sources,
@@ -1696,7 +1742,7 @@ impl Album {
         { return None; }
         if let Some(i) = self.names.iter().enumerate().position(|(i, n)|
             self.sources[i] == EntrySource::Recordings && n.as_os_str() == name) {
-            self.names.remove(i); self.thumb_stamps.remove(i); self.modified.remove(i); self.sizes.remove(i);
+            self.names.remove(i); self.thumb_stamps.remove(i); self.modified.remove(i); self.display_times.remove(i); self.sizes.remove(i);
             self.durations.remove(i); self.sources.remove(i);
         }
         let i = self.names.iter().enumerate().position(|(i, n)|
@@ -1704,6 +1750,8 @@ impl Album {
             .unwrap_or(self.names.len());
         self.names.insert(i, name.to_os_string()); self.thumb_stamps.insert(i, Some(opened_stamp));
         self.modified.insert(i, modified);
+        // upsert_trim receives the already verified local publication stamp.
+        self.display_times.insert(i, MediaTime::recording(ts, true, meta.modified().ok()));
         self.sizes.insert(i, meta.len()); self.durations.insert(i, duration);
         self.sources.insert(i, EntrySource::Recordings);
         Some(())
@@ -1964,6 +2012,9 @@ impl Album {
                     self.names.remove(self.at);
                     self.thumb_stamps.remove(self.at);
                     self.modified.remove(self.at);
+                    if self.at < self.display_times.len() {
+                        self.display_times.remove(self.at);
+                    }
                     if self.at < self.sizes.len() {
                         self.sizes.remove(self.at);
                     }
@@ -2078,16 +2129,16 @@ impl CloudGalleryQuery {
         )
     }
 
-    fn available<'a>(&self, hub: &'a client::hub::Cache)
-        -> (Vec<&'a client::hub::FileEntry>, Option<(u32, String)>)
+    fn available_pages<'a>(&self, hub: &'a client::hub::Cache)
+        -> (Vec<&'a client::hub::FilePage>, Option<(u32, String)>)
     {
         let per_page = u64::from(client::hub::USER_PAGE);
         let mut last = MEDIA_CLOUD_PAGE_LIMIT;
-        let mut entries = Vec::new();
+        let mut pages = Vec::new();
         for number in 1..=MEDIA_CLOUD_PAGE_LIMIT {
             if number > last { break; }
             let key = self.key(number);
-            let Some(result) = hub.files.get(&key) else { return (entries, Some((number, key))); };
+            let Some(result) = hub.files.get(&key) else { return (pages, Some((number, key))); };
             let Ok(page) = result else { break; };
             // The server total describes pre-filtered page positions. An empty
             // filtered page does not mean EOF; never count our deduplicated rows.
@@ -2095,18 +2146,27 @@ impl CloudGalleryQuery {
                 .clamp(1, u64::from(MEDIA_CLOUD_PAGE_LIMIT)) as u32;
             if number > limit || page.items.len() > per_page as usize { break; }
             last = last.min(limit);
-            entries.extend(&page.items);
+            pages.push(page);
         }
-        (entries, None)
+        (pages, None)
+    }
+
+    #[cfg(test)]
+    fn available<'a>(&self, hub: &'a client::hub::Cache)
+        -> (Vec<&'a client::hub::FileEntry>, Option<(u32, String)>)
+    {
+        let (pages, next) = self.available_pages(hub);
+        (pages.into_iter().flat_map(|page| page.items.iter()).collect(), next)
     }
 
     fn current_shot(&self, hub: &client::hub::Cache, shot: &CloudShot) -> bool {
         let key = self.key(1);
         if key != shot.key { return false; }
-        let (items, _) = self.available(hub);
-        // A conflict on any loaded page retires even an already-open viewer.
+        let (pages, _) = self.available_pages(hub);
+        // Do not authorize a viewer from a sort cache. A conflict on any
+        // loaded page retires even an already-open viewer.
         unique_cloud_shots(&key, self.owner, self.filter.app_id,
-            items.into_iter().filter(|item| item.id == shot.file_id))
+            pages.into_iter().flat_map(|page| page.items.iter()).filter(|item| item.id == shot.file_id))
             .iter().any(|current| current == shot)
     }
 }
@@ -2179,8 +2239,8 @@ fn unique_cloud_shots<'a>(key: &str, owner: u64, scope: AppId,
     records.into_values().flatten().collect()
 }
 
-fn merged_cloud_shots<'a>(key: &str, owner: u64, scope: AppId, album: Option<&Album>,
-    items: impl IntoIterator<Item = &'a client::hub::FileEntry>, sort: SortOrder)
+fn pair_cloud_shots<'a>(key: &str, owner: u64, scope: AppId, album: Option<&Album>,
+    items: impl IntoIterator<Item = &'a client::hub::FileEntry>)
     -> (Vec<CloudShot>, std::collections::HashSet<usize>)
 {
     let mut matched_local = std::collections::HashSet::new();
@@ -2217,6 +2277,17 @@ fn merged_cloud_shots<'a>(key: &str, owner: u64, scope: AppId, album: Option<&Al
             } else { true }
         });
     }
+    (shots, matched_local)
+}
+
+// Preserve the old cloud-only order as a comparison oracle for offline
+// tests. The shelf's mixed comparator already orders every published ID.
+#[cfg(test)]
+fn merged_cloud_shots<'a>(key: &str, owner: u64, scope: AppId, album: Option<&Album>,
+    items: impl IntoIterator<Item = &'a client::hub::FileEntry>, sort: SortOrder)
+    -> (Vec<CloudShot>, std::collections::HashSet<usize>)
+{
+    let (mut shots, matched_local) = pair_cloud_shots(key, owner, scope, album, items);
     shots.sort_by(|a, b| {
         let tie = || a.file_id.cmp(&b.file_id);
         match sort {
@@ -2284,26 +2355,116 @@ fn civil_ymd_from_unix_days(days_since_epoch: i64) -> (i64, u32, u32) {
     (y + i64::from(m <= 2), m as u32, d as u32)
 }
 
-fn format_media_date_group(modified: SystemTime, now_unix: u64) -> String {
-    let ts = modified
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .ok()
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    if ts == 0 {
-        return t!("Never").to_owned();
+// Same native timezone policy as the date/time shown in the desktop:
+// ask libc about this exact instant (including historical DST), not the
+// current offset. If conversion fails, do not pass UTC off as local time.
+fn local_media_epoch(secs: u64) -> Option<i64> {
+    let clock = libc::time_t::try_from(secs).ok()?;
+    let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: libc writes only this caller-owned tm on a non-null return.
+    let offset = unsafe {
+        if libc::localtime_r(&clock, local.as_mut_ptr()).is_null() { return None; }
+        local.assume_init().tm_gmtoff as i64
+    };
+    i64::try_from(secs).ok()?.checked_add(offset)
+}
+
+fn format_media_local_day(local: i64) -> String {
+    let (year, month, day) = civil_ymd_from_unix_days(local.div_euclid(86_400));
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn format_media_date_group(time: MediaTime, now_unix: u64, local: impl Fn(u64) -> Option<i64>) -> String {
+    let Some(secs) = time.seconds() else { return t!("Unknown").to_owned(); };
+    let Some(item) = local(secs) else { return t!("Unknown").to_owned(); };
+    // A future same-day value is an absolute date, never "Today".
+    if secs > now_unix {
+        return format_media_local_day(item);
     }
-    let today = now_unix / 86_400;
-    let item_day = ts / 86_400;
-    let diff = today.saturating_sub(item_day);
-    match diff {
-        0 => t!("Today").to_owned(),
-        1 => t!("Yesterday").to_owned(),
-        2..=30 => t!("{n} days ago", n = diff),
-        _ => {
-            let (year, month, day) = civil_ymd_from_unix_days(item_day as i64);
-            format!("{year:04}-{month:02}-{day:02}")
+    let Some(now) = local(now_unix) else { return format_media_local_day(item); };
+    match now.div_euclid(86_400).checked_sub(item.div_euclid(86_400)) {
+        Some(0) => t!("Today").to_owned(),
+        Some(1) => t!("Yesterday").to_owned(),
+        Some(diff @ 2..=30) => t!("{n} days ago", n = diff),
+        _ => format_media_local_day(item),
+    }
+}
+
+fn format_media_timestamp(time: MediaTime, local: impl Fn(u64) -> Option<i64>) -> String {
+    let label = match time {
+        MediaTime::Modified(_) => t!("Modified").to_owned(),
+        // Reuse translated labels, without claiming a frame capture time.
+        MediaTime::Recorded(_) => format!("{} · {}", t!("Game Recording"), t!("DATE")),
+        MediaTime::CloudCreated(_) | MediaTime::Unknown => t!("DATE").to_owned(),
+    };
+    let Some(epoch) = time.seconds().and_then(local) else {
+        return format!("{label}: {}", t!("Unknown"));
+    };
+    let wall = epoch.rem_euclid(86_400);
+    format!("{label}: {} {:02}:{:02}", format_media_local_day(epoch), wall / 3600, wall / 60 % 60)
+}
+
+fn media_row_time(row: &SteamMediaRow, album: Option<&Album>) -> MediaTime {
+    if let Some(shot) = &row.cloud {
+        return if shot.created == 0 { MediaTime::Unknown } else { MediaTime::CloudCreated(shot.created) };
+    }
+    album.and_then(|album| {
+        let key = row.thumb.as_ref()?;
+        // A stale cached row cannot acquire the replacement's date by index.
+        if album.thumb_stamps.get(row.index).copied().flatten() != Some(key.stamp)
+            || album.entry_path(row.index).as_ref() != Some(&key.path)
+        {
+            return None;
         }
+        album.display_times.get(row.index).copied()
+    }).unwrap_or_default()
+}
+
+// Presentation only: never use the filter caption or game display name as
+// identity. Local and cloud rows keep their original selection/ordering keys.
+fn media_row_game_name(row: &SteamMediaRow, resolve: impl Fn(AppId) -> String) -> String {
+    row.app_id.filter(|&id| id != 0).map(resolve)
+        .unwrap_or_else(|| t!("Unknown game").to_owned())
+}
+
+// Retain the established card, title, badge and hit geometry. Give the exact
+// game, duration/size and date independent bounded ink instead of one long
+// metadata string whose game title can eat the real readbacks.
+fn paint_media_list_identity_row(
+    p: &egui::Painter, layout: &steam_skin_views::MediaListRowLayout,
+    view: &MediaItemView, game_name: &str, dated: &str,
+    texture: Option<(egui::TextureId, [usize; 2])>, selected: bool, focused: bool, scale: f32,
+) {
+    let mut shell = view.clone();
+    if shell.title.is_empty() { shell.title = game_name.to_owned(); }
+    shell.game_name.clear();
+    // Keep timestamp: the shared painter also uses it for the original
+    // right-card blue duration/type readback. Clearing it would mislabel
+    // a recording as a screenshot.
+    steam_skin_views::paint_media_list_row(p, layout, &shell, texture, selected, focused, scale);
+    let s = if scale.is_finite() && scale > 0.0 { scale.clamp(0.5, 3.0) } else { 1.0 };
+    let card = layout.left_card;
+    let pad = (16.0 * s).min(card.width() * 0.15);
+    let title_bottom = card.top() + 14.0 * s + (card.height() * 0.45).max(20.0 * s);
+    let top = title_bottom.min(card.bottom());
+    let bottom = (card.bottom() - 4.0 * s).max(top);
+    let rect = Rect::from_min_max(pos2(card.left() + pad, top), pos2(card.right() - pad, bottom));
+    if !rect.is_positive() { return; }
+    // Replace only the old left metadata ink (right card, title, badge and
+    // selection frame were already painted). The inset excludes the frame.
+    let metadata = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    let background = if selected && !focused { steam_skin_views::STEAM_SURFACE_HOVER }
+        else { steam_skin_views::MEDIA_LIST_CARD_BG };
+    metadata.rect_filled(rect, CornerRadius::ZERO, background);
+    let lines = [game_name, view.timestamp.as_str(), dated];
+    let count = lines.iter().filter(|line| !line.is_empty()).count().max(1);
+    let h = rect.height() / count as f32;
+    for (i, line) in lines.into_iter().filter(|line| !line.is_empty()).enumerate() {
+        let band = Rect::from_min_size(pos2(rect.left(), rect.top() + i as f32 * h), vec2(rect.width(), h));
+        steam_skin_views::fit_label(
+            &metadata, band, Align2::LEFT_CENTER, line, w::font_medium(13.0 * s),
+            steam_skin_views::STEAM_TEXT_MUTED,
+        );
     }
 }
 
@@ -2331,11 +2492,12 @@ fn build_steam_media_items(
             let timestamp = match recording_duration.as_deref() {
                 Some(duration) => {
                     let size = album.sizes.get(index).copied().unwrap_or(0);
+                    let duration = if duration.is_empty() { t!("Duration unknown") } else { duration };
                     if size > 0 {
-                        let duration = if duration.is_empty() { t!("Duration unknown") } else { duration };
                         format!("{duration} · {}", recording::format_size_bytes(size))
                     } else {
-                        t!("Game clips").to_owned()
+                        // A missing size cannot suppress a measured duration.
+                        duration.to_owned()
                     }
                 }
                 None => String::new(),
@@ -2349,7 +2511,11 @@ fn build_steam_media_items(
                 modified,
                 view: MediaItemView {
                     title: std::mem::take(titles.get_mut(index)?),
-                    game_name: game_name.to_owned(),
+                    game_name: if scope_id != 0 {
+                        game_name.to_owned()
+                    } else {
+                        app_id.map(|id| format!("App #{id}")).unwrap_or_else(|| t!("Unknown game").to_owned())
+                    },
                     timestamp,
                     local_only: true,
                 },
@@ -2373,20 +2539,26 @@ fn steam_row_sort_name<'a>(row: &'a SteamMediaRow, album: Option<&'a Album>) -> 
     }
 }
 
+fn compare_steam_rows(a: &SteamMediaRow, b: &SteamMediaRow, album: Option<&Album>, order: SortOrder)
+    -> std::cmp::Ordering
+{
+    compare_media(order, (a.modified, steam_row_sort_name(a, album)),
+        (b.modified, steam_row_sort_name(b, album)))
+        .then_with(|| match (&a.cloud, &b.cloud) {
+            (None, None) => a.index.cmp(&b.index),
+            (Some(a), Some(b)) => a.file_id.cmp(&b.file_id),
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+        })
+}
+
+#[cfg(test)]
 fn ordered_steam_rows<'a>(local: &'a [SteamMediaRow], cloud: &'a [SteamMediaRow],
-    album: Option<&Album>, order: SortOrder) -> Vec<&'a SteamMediaRow> {
+    album: Option<&Album>, order: SortOrder) -> Vec<&'a SteamMediaRow>
+{
     let mut rows: Vec<_> = local.iter().chain(cloud).collect();
-    // The scanner already orders the local album. Do not re-sort it every frame
-    // when there is no cloud result. Never use a display position as a file ID.
     if !cloud.is_empty() {
-        rows.sort_by(|a, b| compare_media(order,
-            (a.modified, steam_row_sort_name(a, album)), (b.modified, steam_row_sort_name(b, album)))
-            .then_with(|| match (&a.cloud, &b.cloud) {
-                (None, None) => a.index.cmp(&b.index),
-                (Some(a), Some(b)) => a.file_id.cmp(&b.file_id),
-                (None, Some(_)) => std::cmp::Ordering::Less,
-                (Some(_), None) => std::cmp::Ordering::Greater,
-            }));
+        rows.sort_by(|a, b| compare_steam_rows(a, b, album, order));
     }
     rows
 }
@@ -4225,6 +4397,161 @@ impl MediaPagePaint {
             && self.filter.total_matching == count
     }
 }
+#[derive(PartialEq, Eq)]
+struct CloudProjectionKey {
+    scope: MediaD01Scope,
+    query: String,
+    tab: MediaTab,
+    sort: SortOrder,
+}
+
+// Hub's eviction recency is not a revision. Compare the exact record inputs
+// against the currently admitted pages, without cloning them on a cache hit.
+struct CloudEntryWitness {
+    creator: u64,
+    app_id: AppId,
+    file_id: u64,
+    created: u64,
+    updated: u64,
+    size: u64,
+    mature: bool,
+    spoiler: bool,
+    title: String,
+    preview: Option<String>,
+    image: Option<String>,
+}
+
+impl CloudEntryWitness {
+    fn capture(item: &client::hub::FileEntry) -> Self {
+        Self {
+            creator: item.creator, app_id: item.app_id, file_id: item.id,
+            created: item.created, updated: item.updated, size: item.size,
+            mature: item.mature, spoiler: item.spoiler, title: item.title.clone(),
+            preview: item.preview.clone(), image: item.image.clone(),
+        }
+    }
+
+    fn matches(&self, item: &client::hub::FileEntry) -> bool {
+        self.creator == item.creator && self.app_id == item.app_id && self.file_id == item.id
+            && self.created == item.created && self.updated == item.updated && self.size == item.size
+            && self.mature == item.mature && self.spoiler == item.spoiler
+            && self.title == item.title && self.preview == item.preview && self.image == item.image
+    }
+}
+
+struct CloudPageWitness {
+    total: u64,
+    items: Vec<CloudEntryWitness>,
+}
+
+impl CloudPageWitness {
+    fn capture(page: &client::hub::FilePage) -> Self {
+        Self { total: page.total, items: page.items.iter().map(CloudEntryWitness::capture).collect() }
+    }
+
+    fn matches(&self, page: &client::hub::FilePage) -> bool {
+        self.total == page.total && self.items.len() == page.items.len()
+            && self.items.iter().zip(&page.items).all(|(prior, live)| prior.matches(live))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SteamShelfIndex { Local(usize), Cloud(usize) }
+
+impl SteamShelfIndex {
+    fn row<'a>(self, local: &'a [SteamMediaRow], cloud: &'a [SteamMediaRow]) -> &'a SteamMediaRow {
+        match self {
+            Self::Local(pos) => &local[pos],
+            Self::Cloud(pos) => &cloud[pos],
+        }
+    }
+}
+
+struct CloudShelfRows {
+    cloud: Vec<SteamMediaRow>,
+    order: Vec<SteamShelfIndex>,
+}
+
+impl CloudShelfRows {
+    fn rows<'a>(&'a self, local: &'a [SteamMediaRow]) -> impl Iterator<Item = &'a SteamMediaRow> {
+        self.order.iter().map(move |position| position.row(local, &self.cloud))
+    }
+}
+
+struct CloudProjectionSnapshot {
+    key: CloudProjectionKey,
+    // An immutable local paint publication; receiving/clearing an Album
+    // retires page_paint. Weak holds the publication identity without keeping
+    // private local paths, thumbnails, or directory authority alive.
+    local: std::sync::Weak<MediaPagePaint>,
+    pages: Vec<CloudPageWitness>,
+    game_names: std::collections::HashMap<AppId, Option<String>>,
+    shelf: Option<Arc<CloudShelfRows>>,
+}
+
+#[derive(Default)]
+struct CloudGalleryProjection {
+    snapshot: Option<CloudProjectionSnapshot>,
+    #[cfg(test)]
+    sort_passes: usize,
+}
+
+impl CloudGalleryProjection {
+    fn clear(&mut self) { self.snapshot = None; }
+
+    fn project<'n>(&mut self, key: CloudProjectionKey, pages: &[&client::hub::FilePage],
+        local: &Arc<MediaPagePaint>, album: Option<&Album>, game_name: impl Fn(AppId) -> Option<&'n str>)
+        -> Option<Arc<CloudShelfRows>>
+    {
+        if !key.scope.online || !matches!(key.tab, MediaTab::All | MediaTab::Screenshots)
+            || pages.iter().all(|page| page.items.is_empty()) {
+            self.clear();
+            return None;
+        }
+        let local_identity = Arc::downgrade(local);
+        if let Some(hit) = &self.snapshot
+            && hit.key == key && hit.local.ptr_eq(&local_identity)
+            && hit.pages.len() == pages.len()
+            && hit.pages.iter().zip(pages).all(|(old, live)| old.matches(live))
+            && hit.game_names.iter().all(|(&id, name)| game_name(id) == name.as_deref())
+        {
+            return hit.shelf.clone();
+        }
+
+        let (shots, _) = pair_cloud_shots(&key.query, key.scope.owner, key.scope.game, album,
+            pages.iter().flat_map(|page| page.items.iter()));
+        let mut game_names = std::collections::HashMap::<AppId, Option<String>>::new();
+        let cloud: Vec<_> = shots.into_iter().map(|shot| {
+            let modified = SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(shot.created))
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let name = game_names.entry(shot.app_id).or_insert_with(|| game_name(shot.app_id).map(str::to_owned));
+            let view = MediaItemView { title: shot.title.clone(),
+                game_name: name.clone().unwrap_or_else(|| format!("App #{}", shot.app_id)),
+                timestamp: String::new(), local_only: false };
+            SteamMediaRow { app_id: Some(shot.app_id), modified, view,
+                cloud: Some(shot), thumb: None, recording_duration: None, index: 0 }
+        }).collect();
+        let shelf = if cloud.is_empty() {
+            // The scanner already orders the local-only shelf.
+            None
+        } else {
+            let mut order: Vec<_> = (0..local.rows.len()).map(SteamShelfIndex::Local)
+                .chain((0..cloud.len()).map(SteamShelfIndex::Cloud)).collect();
+            order.sort_by(|a, b| compare_steam_rows(a.row(&local.rows, &cloud),
+                b.row(&local.rows, &cloud), album, key.sort));
+            #[cfg(test)]
+            { self.sort_passes += 1; }
+            Some(Arc::new(CloudShelfRows { cloud, order }))
+        };
+        self.snapshot = Some(CloudProjectionSnapshot {
+            key, local: local_identity,
+            pages: pages.iter().map(|page| CloudPageWitness::capture(page)).collect(),
+            game_names, shelf: shelf.clone(),
+        });
+        shelf
+    }
+}
+
 fn cached_media_caption(ui: &Ui, slot: &'static str, version: Id, make: impl FnOnce() -> String) -> Arc<str> {
     let id = Id::unique(slot);
     if let Some((_, hit)) = ui.ctx().data(|d| d.get_temp::<(Id, Arc<str>)>(id)).filter(|(k, _)| *k == version) {
@@ -4320,6 +4647,7 @@ pub(in crate::bigpicture) struct Gallery {
     pending_playback: Option<PendingPlayback>,
     local_player: Option<player::Session>,
     cloud_asked: Option<String>,
+    cloud_projection: CloudGalleryProjection,
     cloud_fullscreen: Option<CloudShot>,
     pub(in crate::bigpicture) step: i8,
 }
@@ -4934,11 +5262,13 @@ impl Gallery {
             && self.matches_login(app.state.steam_id, id, &app.local.steam_root, app.state.launch_epoch)
     }
 
+    fn cloud_gallery_authorized(&self, app: &SteamApp, same: bool) -> bool {
+        same && !self.shared && !app.demo && app.state.online() && app.state.steam_id as u32 != 0
+            && matches!(self.tab, MediaTab::All | MediaTab::Screenshots)
+    }
+
     fn cloud_query(&self, app: &SteamApp, id: AppId, same: bool) -> Option<CloudGalleryQuery> {
-        if !(same && !self.shared && !app.demo && app.state.online() && app.state.steam_id as u32 != 0
-            && matches!(self.tab, MediaTab::All | MediaTab::Screenshots)) {
-            return None;
-        }
+        if !self.cloud_gallery_authorized(app, same) { return None; }
         Some(CloudGalleryQuery {
             owner: app.state.steam_id,
             filter: client::hub::UserFilter { app_id: id, ..Default::default() },
@@ -4972,6 +5302,7 @@ impl Gallery {
         self.asset_return_pending = false;
         self.steam_shelf_return = None;
         self.fullscreen = true;
+        self.cloud_projection.clear();
         self.cloud_fullscreen = None;
         self.steam_cloud_return = None;
         self.focus_before_fullscreen = Some(origin);
@@ -5664,6 +5995,7 @@ impl Gallery {
             || self.trim.is_some()
             || self.steam_overlay.is_some();
         self.fullscreen = false;
+        self.cloud_projection.clear();
         self.cloud_fullscreen = None;
         self.steam_cloud_return = None;
         self.filter_dropdown_open = false;
@@ -5829,6 +6161,7 @@ impl Gallery {
             sort_changed = true;
         }
         if tab_changed || sort_changed {
+            self.cloud_projection.clear();
             // A prior scan must not override a more recent controller choice.
             self.pending = None;
             self.pending_focus_clip = None;
@@ -6288,11 +6621,15 @@ fn native_replay_page_valid(bp: &BigPicture, f: &Frame, ctx: &egui::Context, id:
 }
 
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -> f32 {
-    if bp.media.storage_visit.is_some() { return storage_media_page(bp,ui,f,id); }
+    if bp.media.storage_visit.is_some() {
+        bp.media.cloud_projection.clear();
+        return storage_media_page(bp,ui,f,id);
+    }
     let gallery = &mut bp.media;
-    if gallery.preview_visit.replace(bp.page_focus_epoch).is_some_and(|old| old != bp.page_focus_epoch)
-        && !gallery.pending_trim_focus && gallery.explicit_replay.is_none()
-    {
+    let visit_changed = gallery.preview_visit.replace(bp.page_focus_epoch)
+        .is_some_and(|old| old != bp.page_focus_epoch);
+    if visit_changed { gallery.cloud_projection.clear(); }
+    if visit_changed && !gallery.pending_trim_focus && gallery.explicit_replay.is_none() {
         gallery.pending = None;
         gallery.pending_passive_scan = false;
         gallery.pending_recording_focus = false;
@@ -6320,6 +6657,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     let area = f.view.shrink2(vec2(f.pad, 12.0 * f.s));
     let steam_skin = is_steam_skin(ui.ctx());
     let same = bp.media.same_scope(f.app, id);
+    if !steam_skin || !bp.media.cloud_gallery_authorized(f.app, same) {
+        bp.media.cloud_projection.clear();
+    }
     if !same {
         bp.media.reset_for_scope_change(&mut bp.focus);
     } else {
@@ -8001,6 +8341,12 @@ fn cancel_media_recording_review(app: &mut SteamApp) {
     }
 }
 
+fn known_steam_media_game_name(app: &SteamApp, id: AppId) -> Option<&str> {
+    if id == 0 { return Some(t!("All Games")); }
+    app.state.app_name(id)
+        .or_else(|| app.local.games.iter().find(|g| g.app_id == id).map(|g| g.name.as_str()))
+}
+
 fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: Rect, same: bool) -> f32 {
     use super::super::steam_skin::SpPalette;
 
@@ -8049,24 +8395,9 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     // Align with `tb1d1.media.grid` / `tb1d1.media.list`: deep `#0E141B` SteamOS canvas.
     p.rect_filled(area, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
 
-    let resolve_game_name = |app_id: AppId| -> String {
-        if app_id == 0 {
-            return t!("All Games").to_owned();
-        }
-        f.app
-            .state
-            .app_name(app_id)
-            .or_else(|| {
-                f.app
-                    .local
-                    .games
-                    .iter()
-                    .find(|g| g.app_id == app_id)
-                    .map(|g| g.name.as_str())
-            })
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("App #{app_id}"))
-    };
+    let known_name = |app_id| known_steam_media_game_name(f.app, app_id);
+    let resolve_game_name = |app_id| known_name(app_id).filter(|name| !name.trim().is_empty()).map(str::to_owned)
+        .unwrap_or_else(|| format!("App #{app_id}"));
     let game_title = resolve_game_name(id);
     let total_shots = bp.media.album.as_ref().filter(|_| same).map_or(0, |a| a.names.len());
     let active_idx = bp
@@ -8075,8 +8406,8 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         .as_ref()
         .map_or(0, |a| a.at.min(a.names.len().saturating_sub(1)));
     let page = bp.media.page_paint(same, id, &game_title, steam_album_window(total_shots), total_shots);
-    let (cloud_rows, _matched_local) = if let Some(query) = bp.media.cloud_query(f.app, id, same) {
-        let (entries, next) = query.available(&f.app.state.hub);
+    let shelf = if let Some(query) = bp.media.cloud_query(f.app, id, same) {
+        let (pages, next) = query.available_pages(&f.app.state.hub);
         if bp.media.cloud_asked.as_ref().is_some_and(|key| f.app.state.hub.files.contains_key(key)) {
             bp.media.cloud_asked = None;
         }
@@ -8091,22 +8422,20 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                 language: query.language.clone(),
             }));
         }
-        merged_cloud_shots(&query.key(1), query.owner, id, bp.media.album.as_ref().filter(|_| same),
-            entries, bp.media.sort)
+        bp.media.cloud_projection.project(CloudProjectionKey {
+            scope, query: query.key(1), tab: bp.media.tab, sort: bp.media.sort,
+        }, &pages, &page, bp.media.album.as_ref().filter(|_| same), &known_name)
     } else {
         bp.media.cloud_asked = None;
-        Default::default()
+        bp.media.cloud_projection.clear();
+        None
     };
-    let mut cloud_items = Vec::new();
-    for shot in cloud_rows {
-        let modified = SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(shot.created))
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        let view = MediaItemView { title: shot.title.clone(), game_name: resolve_game_name(shot.app_id),
-            timestamp: String::new(), local_only: false };
-        cloud_items.push(SteamMediaRow { app_id: Some(shot.app_id), modified, view,
-            cloud: Some(shot), thumb: None, recording_duration: None, index: 0 });
-    }
-    let page_items = ordered_steam_rows(&page.rows, &cloud_items, bp.media.album.as_ref().filter(|_| same), bp.media.sort);
+    // The order contains positions only into these live, immutable inputs.
+    // All existing focus/reveal and file actions still use their original IDs.
+    let page_items: Vec<_> = match shelf.as_deref() {
+        Some(shelf) => shelf.rows(&page.rows).collect(),
+        None => page.rows.iter().collect(),
+    };
     let pad_x = (steam_skin_views::MEDIA_GRID_PAD_X_CSS * scale).min(area.width() * 0.12);
     let view_mode = bp.media.view_mode;
     let viewport_top = match view_mode {
@@ -8223,11 +8552,8 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         let mut last_game: Option<(Option<AppId>, String)> = None;
 
         for (row_idx, row) in page_items.iter().enumerate() {
-            let date_label = format_media_date_group(row.modified, now_unix);
-            let item_game = row
-                .app_id
-                .map(&resolve_game_name)
-                .unwrap_or_else(|| row.view.game_name.clone());
+            let date_label = format_media_date_group(media_row_time(row, bp.media.album.as_ref()), now_unix, local_media_epoch);
+            let item_game = media_row_game_name(row, &resolve_game_name);
             let date_changed = last_date.as_deref() != Some(date_label.as_str());
             if date_changed {
                 if last_date.is_some() {
@@ -8523,14 +8849,11 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                                 || bp.media.visible_card_thumb(row, f.app, ui.ctx()),
                                 |shot| cloud_texture(ui.ctx(), shot.thumb_url())));
                             let tex = thumb.and_then(CardThumb::texture);
-                            steam_skin_views::paint_media_list_row(
-                                &grid_p,
-                                layout,
-                                &row.view,
-                                tex,
-                                row.cloud.is_none() && abs_idx == active_idx,
-                                tile_hit.focused,
-                                scale,
+                            let item_game = media_row_game_name(row, &resolve_game_name);
+                            let dated = format_media_timestamp(media_row_time(row, bp.media.album.as_ref()), local_media_epoch);
+                            paint_media_list_identity_row(
+                                &grid_p, layout, &row.view, &item_game, &dated, tex,
+                                row.cloud.is_none() && abs_idx == active_idx, tile_hit.focused, scale,
                             );
                             paint_card_status(&grid_p, layout.thumb_rect, thumb, scale);
                             if interact && requested_tab.is_none() && tile_hit.activated && !bp.focus.moved {
@@ -9793,7 +10116,7 @@ mod tests {
         let mut album = Album {
             dir: None, path: PathBuf::new(), game_shots: Vec::new(), recordings_dir: None,
             recordings_path: None, names: vec!["old".into(), "card".into()],
-            thumb_stamps: vec![None, Some(FileStamp(1, 2, 3, 4, 5, (0, 0)))], modified: Vec::new(),
+            thumb_stamps: vec![None, Some(FileStamp(1, 2, 3, 4, 5, (0, 0)))], modified: Vec::new(), display_times: vec![MediaTime::Unknown; 2],
             sizes: Vec::new(), durations: Vec::new(), sources: vec![EntrySource::Primary; 2],
             at: 1, label: String::new(), inspected: None, selected_id: None,
         };
@@ -9812,7 +10135,7 @@ mod tests {
             game_shots: Vec::new(), recordings_dir: None, recordings_path: None,
             names: vec!["a.mp4".into(), "b.mp4".into()],
             thumb_stamps: stamps.into_iter().map(Some).collect(),
-            modified: vec![SystemTime::UNIX_EPOCH; 2], sizes: vec![1, 1],
+            modified: vec![SystemTime::UNIX_EPOCH; 2], display_times: vec![MediaTime::Unknown; 2], sizes: vec![1, 1],
             durations: vec![Some(3000); 2], sources: vec![EntrySource::Primary; 2],
             at: 0, label: "a.mp4".into(), inspected: Some(stamps[0]),
             selected_id: Some(FileIdentity(stamps[0].0, stamps[0].1)),
@@ -10591,7 +10914,7 @@ mod tests {
             dir: None, path: PathBuf::from("/synthetic/screenshots"), game_shots: Vec::new(),
             recordings_dir: None, recordings_path: None, names: vec!["shot.png".into()],
             thumb_stamps: vec![None], modified: vec![SystemTime::UNIX_EPOCH + Duration::from_secs(12345)],
-            sizes: vec![321], durations: vec![None], sources: vec![EntrySource::Primary], at: 0,
+            display_times: vec![MediaTime::Modified(12345)], sizes: vec![321], durations: vec![None], sources: vec![EntrySource::Primary], at: 0,
             label: "Fixture".into(), inspected: None, selected_id: None,
         };
         let owner = 76561197960265729;
@@ -10626,6 +10949,177 @@ mod tests {
         result: Result<client::hub::FilePage, String>)
     {
         hub.apply(&client::hub::Response::Files { key: query.key(number), result });
+    }
+
+    fn cloud_projection_local_fixture(count: usize) -> Arc<MediaPagePaint> {
+        let rows = (0..count).map(|index| SteamMediaRow {
+            app_id: Some(42), cloud: None, thumb: None, recording_duration: None, index,
+            modified: SystemTime::UNIX_EPOCH + Duration::from_secs(12000 + (index % 9) as u64),
+            view: MediaItemView {
+                title: if index % 2 == 0 { "card.PNG".into() } else { "écran.png".into() },
+                game_name: "Fixture".into(), timestamp: String::new(), local_only: true,
+            },
+        }).collect();
+        Arc::new(MediaPagePaint {
+            id: 42, name: "Fixture".into(), window: steam_album_window(count),
+            tab: MediaTab::All, lang: i18n::language(), valid_album: count != 0, shared: false,
+            rows, filter: MediaFilterState {
+                selected_game: Some("Fixture".into()), dropdown_open: false, total_matching: count,
+            },
+        })
+    }
+
+    fn cloud_projection_test_key(query: &CloudGalleryQuery, sort: SortOrder) -> CloudProjectionKey {
+        CloudProjectionKey {
+            scope: MediaD01Scope { owner: query.owner, login: 1, visit: 2, online: true,
+                game: query.filter.app_id },
+            query: query.key(1), tab: MediaTab::All, sort,
+        }
+    }
+
+    #[test]
+    fn w52_cloud_projection_sorts_thousand_mixed_rows_once_per_snapshot() {
+        let owner = 76561197960265729;
+        let query = CloudGalleryQuery { owner, filter: client::hub::UserFilter { app_id: 42,
+            ..Default::default() }, language: "english".into() };
+        let mut hub = client::hub::Cache::default();
+        let per_page = u64::from(client::hub::USER_PAGE);
+        let total = per_page * u64::from(MEDIA_CLOUD_PAGE_LIMIT);
+        let local = cloud_projection_local_fixture(1000 - total as usize);
+        for number in 1..=MEDIA_CLOUD_PAGE_LIMIT {
+            let from = (u64::from(number) - 1) * per_page;
+            let items = (from..from + per_page).map(|i| {
+                let mut item = cloud_fixture(i + 1, 42, owner);
+                item.title = ["card.PNG", "card.png", "écran.png"][(i % 3) as usize].into();
+                item.created = 12000 + i % 9;
+                item
+            }).collect();
+            publish_cloud_page(&mut hub, &query, number,
+                Ok(client::hub::FilePage { total, items }));
+        }
+        let (pages, next) = query.available_pages(&hub);
+        assert!(next.is_none());
+        assert_eq!(pages.len(), MEDIA_CLOUD_PAGE_LIMIT as usize);
+        let mut cached = CloudGalleryProjection::default();
+        for (index, sort) in [SortOrder::Newest, SortOrder::Oldest, SortOrder::Name].into_iter().enumerate() {
+            let (shots, _) = merged_cloud_shots(&query.key(1), owner, 42, None,
+                pages.iter().flat_map(|p| p.items.iter()), sort);
+            let baseline: Vec<_> = shots.into_iter().map(|shot| SteamMediaRow {
+                modified: SystemTime::UNIX_EPOCH + Duration::from_secs(shot.created),
+                view: MediaItemView { title: shot.title.clone(), game_name: "Fixture".into(),
+                    timestamp: String::new(), local_only: false },
+                app_id: Some(42), cloud: Some(shot), thumb: None, recording_duration: None, index: 0,
+            }).collect();
+            let expected: Vec<_> = ordered_steam_rows(&local.rows, &baseline, None, sort)
+                .into_iter().map(SteamMediaRow::focus_id).collect();
+            let first = cached.project(cloud_projection_test_key(&query, sort), &pages, &local,
+                None, |_| Some("Fixture")).unwrap();
+            assert_eq!(expected.len(), 1000);
+            assert_eq!(cached.sort_passes, index + 1);
+            for _ in 0..32 {
+                let hit = cached.project(cloud_projection_test_key(&query, sort), &pages, &local,
+                    None, |_| Some("Fixture")).unwrap();
+                assert!(Arc::ptr_eq(&first, &hit));
+                assert!(hit.rows(&local.rows).map(SteamMediaRow::focus_id).eq(expected.iter().copied()));
+                assert_eq!(cached.sort_passes, index + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_cloud_projection_requires_exact_live_content_and_clears_after_revocation() {
+        let owner = 76561197960265729;
+        let query = CloudGalleryQuery { owner, filter: client::hub::UserFilter { app_id: 42,
+            ..Default::default() }, language: "english".into() };
+        let mut hub = client::hub::Cache::default();
+        let first = cloud_fixture(4, 42, owner);
+        let frozen = CloudShot::from_entry(&query.key(1), owner, 42, &first).unwrap();
+        let original = client::hub::FilePage { total: 2, items: vec![first, cloud_fixture(8, 42, owner)] };
+        publish_cloud_page(&mut hub, &query, 1, Ok(original.clone()));
+        let local = cloud_projection_local_fixture(2);
+        let mut cached = CloudGalleryProjection::default();
+        let project = |cached: &mut CloudGalleryProjection, hub: &client::hub::Cache,
+            key, page: &Arc<MediaPagePaint>, name: &'static str| {
+            let (pages, _) = query.available_pages(hub);
+            cached.project(key, &pages, page, None, |_| Some(name))
+        };
+        let key = || cloud_projection_test_key(&query, SortOrder::Name);
+        let before = project(&mut cached, &hub, key(), &local, "Before").unwrap();
+        // Same content from a new cache value is a hit; no pointer is used to
+        // accept a cloud payload, and a same-length in-place change must miss.
+        publish_cloud_page(&mut hub, &query, 1, Ok(original));
+        assert!(Arc::ptr_eq(&before, &project(&mut cached, &hub, key(), &local, "Before").unwrap()));
+        let edits: [fn(&mut client::hub::FileEntry); 7] = [
+            |i| i.image = Some("https://steamuserimages-a.akamaihd.net/ugc/1/next.png".into()),
+            |i| i.title = "new!.png".into(),
+            |i| i.created += 1,
+            |i| i.size += 1,
+            |i| i.updated += 1,
+            |i| i.spoiler = true,
+            |i| i.mature = true,
+        ];
+        let mut last = before;
+        for (index, edit) in edits.into_iter().enumerate() {
+            edit(&mut hub.files.get_mut(&query.key(1)).unwrap().as_mut().unwrap().items[0]);
+            let next = project(&mut cached, &hub, key(), &local, "Before").unwrap();
+            assert!(!Arc::ptr_eq(&last, &next));
+            assert_eq!(cached.sort_passes, index + 2);
+            assert_eq!(next.cloud.len(), 2);
+            assert!(!query.current_shot(&hub, &frozen), "a sorted row is not viewer authority");
+            last = next;
+        }
+        let renamed = project(&mut cached, &hub, key(), &local, "After").unwrap();
+        assert!(!Arc::ptr_eq(&last, &renamed));
+        assert!(renamed.cloud.iter().all(|row| row.view.game_name == "After"));
+        let mut reopened = key();
+        reopened.scope.login += 1;
+        reopened.scope.visit += 1;
+        assert!(!Arc::ptr_eq(&renamed, &project(&mut cached, &hub, reopened, &local, "After").unwrap()));
+        // A retained second page cannot resurrect invalidated first-page rows.
+        publish_cloud_page(&mut hub, &query, 2, Ok(client::hub::FilePage {
+            total: 60, items: vec![cloud_fixture(34, 42, owner)] }));
+        publish_cloud_page(&mut hub, &query, 1, Err("revoked".into()));
+        assert!(project(&mut cached, &hub, key(), &local, "After").is_none());
+        assert!(cached.snapshot.is_none());
+        let mut offline = key();
+        offline.scope.online = false;
+        assert!(project(&mut cached, &hub, offline, &local, "After").is_none());
+        assert!(cached.snapshot.is_none());
+    }
+
+    #[test]
+    fn w52_cloud_projection_rejoins_local_publication_without_retargeting_focus() {
+        let owner = 76561197960265729;
+        let query = CloudGalleryQuery { owner, filter: client::hub::UserFilter { app_id: 42,
+            ..Default::default() }, language: "english".into() };
+        let source = client::hub::FilePage { total: 2, items: vec![cloud_fixture(1, 42, owner),
+            cloud_fixture(2, 42, owner + 1)] };
+        let mut album = Album {
+            dir: None, path: PathBuf::from("/synthetic/screenshots"), game_shots: Vec::new(),
+            recordings_dir: None, recordings_path: None, names: vec!["shot.png".into()],
+            thumb_stamps: vec![None], modified: vec![SystemTime::UNIX_EPOCH + Duration::from_secs(12345)],
+            display_times: vec![MediaTime::Modified(12345)], sizes: vec![320], durations: vec![None], sources: vec![EntrySource::Primary], at: 0,
+            label: "Fixture".into(), inspected: None, selected_id: None,
+        };
+        let mut cached = CloudGalleryProjection::default();
+        let local = cloud_projection_local_fixture(1);
+        let key = || cloud_projection_test_key(&query, SortOrder::Name);
+        let shelf = cached.project(key(), &[&source], &local, Some(&album), |_| None).unwrap();
+        let vanished = shelf.cloud[0].focus_id();
+        assert_eq!(shelf.rows(&local.rows).count(), 2);
+        assert_eq!(shelf.cloud[0].cloud.as_ref().unwrap().file_id, 1);
+        // Same path, name, and length of local inventory, different published
+        // snapshot. The exact same-title local counterpart now wins pairing.
+        album.sizes[0] = 321;
+        let new_local = cloud_projection_local_fixture(1);
+        assert!(cached.project(key(), &[&source], &new_local, Some(&album), |_| None).is_none());
+        let rows: Vec<_> = new_local.rows.iter().collect();
+        let plan = MediaShelfReturn { tile: Some(vanished), fraction: Some(0.3), visit: Some(2) };
+        assert_eq!(plan.resolve(&rows, false), (steam_shelf_neutral_focus(false), None, None));
+        assert_eq!(rows[0].focus_id(), local.rows[0].focus_id());
+        assert_eq!(cached.sort_passes, 1);
+        cached.clear();
+        assert!(cached.snapshot.is_none());
     }
 
     #[test]
@@ -10911,12 +11405,131 @@ mod tests {
     }
 
     #[test]
+    fn w52_media_row_local_clock_and_provenance_are_explicit() {
+        let day = 86_400u64;
+        let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(20_500 * day + 15 * 3600);
+        let modified = MediaTime::modified(Some(mtime));
+        let ts = modified.seconds().unwrap();
+        assert_eq!(MediaTime::recording(Some(ts + 3600), false, Some(mtime)), modified);
+        assert_eq!(MediaTime::recording(Some(ts + 3600), true, Some(mtime)), MediaTime::Recorded(ts + 3600));
+        assert_eq!(MediaTime::recording(Some(0), true, Some(mtime)), modified);
+        assert_eq!(MediaTime::modified(None), MediaTime::Unknown);
+        assert_eq!(MediaTime::modified(Some(SystemTime::UNIX_EPOCH)), MediaTime::Unknown);
+        assert_eq!(MediaTime::modified(SystemTime::UNIX_EPOCH.checked_sub(Duration::from_secs(1))), MediaTime::Unknown);
+        let utc = |secs| i64::try_from(secs).ok();
+        let east = |secs| i64::try_from(secs).ok()?.checked_add(8 * 3600);
+        let west = |secs| i64::try_from(secs).ok()?.checked_sub(8 * 3600);
+        let now = ts + 2 * 3600;
+        crate::builtin::with_language(i18n::Lang::English, || {
+            assert_eq!(format_media_date_group(modified, now, utc), "Today");
+            assert_eq!(format_media_date_group(modified, now, east), "Yesterday");
+            assert_eq!(format_media_date_group(modified, now, west), "Today");
+            // Same-day future, next-day future, and missing timezone all
+            // decline today's relative label.
+            for clock in [now + 60, now + day] {
+                let label = format_media_date_group(MediaTime::Recorded(clock), now, utc);
+                assert_ne!(label, "Today");
+                assert!(label.contains('-'));
+            }
+            assert_eq!(format_media_date_group(MediaTime::Unknown, now, utc), "Unknown");
+            assert_eq!(format_media_date_group(modified, now, |_| None), "Unknown");
+            assert!(format_media_timestamp(modified, east).starts_with("Modified: "));
+            assert!(format_media_timestamp(modified, east).ends_with("23:00"));
+            assert!(format_media_timestamp(MediaTime::Recorded(ts), east).starts_with("Game Recording"));
+            assert!(!format_media_timestamp(MediaTime::CloudCreated(ts), east).starts_with("Modified"));
+            assert!(format_media_timestamp(MediaTime::Unknown, utc).ends_with("Unknown"));
+            // Distinct offsets on either side of DST are evaluated for the
+            // actual timestamp, not borrowed from the current instant.
+            let transition = |secs| i64::try_from(secs).ok()?.checked_add(if secs < now { 3600 } else { 7200 });
+            assert!(format_media_timestamp(modified, transition).ends_with("16:00"));
+            assert!(format_media_timestamp(MediaTime::Recorded(now), transition).ends_with("19:00"));
+        });
+    }
+
+    #[test]
+    fn w52_media_row_exact_game_and_time_never_adopt_filter_or_replacement() {
+        let mut row = synthetic_strip_row("same.png", 10, 0);
+        row.view.game_name = "All Games".into();
+        let resolve = |app| match app {
+            101 => "Exact first game".to_owned(),
+            202 => "Exact second game".to_owned(),
+            _ => format!("App #{app}"),
+        };
+        crate::builtin::with_language(i18n::Lang::English, || {
+            row.app_id = Some(101);
+            assert_eq!(media_row_game_name(&row, resolve), "Exact first game");
+            row.app_id = Some(202);
+            assert_eq!(media_row_game_name(&row, resolve), "Exact second game");
+            row.app_id = Some(999);
+            assert_eq!(media_row_game_name(&row, resolve), "App #999");
+            for id in [None, Some(0)] {
+                row.app_id = id;
+                assert_eq!(media_row_game_name(&row, resolve), "Unknown game");
+            }
+        });
+        // A copied title/index alone cannot attach cached local time to
+        // another row; the exact path and file stamp must still agree.
+        let temp = tempfile::tempdir().unwrap();
+        let a = FileStamp(1, 2, 1, 4, 5, (6, 7));
+        let b = FileStamp(1, 3, 1, 4, 5, (6, 7));
+        let mut album = w44_option_album(temp.path(), [a, b]);
+        album.display_times = vec![MediaTime::Modified(5), MediaTime::Recorded(9)];
+        let rows = build_steam_media_items(&album, "All Games", 0, steam_album_window(2), MediaTab::All);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.view.game_name != "All Games"));
+        assert_eq!(media_row_time(&rows[0], Some(&album)), MediaTime::Modified(5));
+        assert_eq!(media_row_time(&rows[1], Some(&album)), MediaTime::Recorded(9));
+        album.thumb_stamps[0] = Some(b);
+        assert_eq!(media_row_time(&rows[0], Some(&album)), MediaTime::Unknown);
+        assert_eq!(media_row_time(&rows[1], Some(&album)), MediaTime::Recorded(9));
+        assert_eq!(media_row_time(&rows[1], None), MediaTime::Unknown);
+        assert_eq!(media_row_time(&row, Some(&album)), MediaTime::Unknown);
+    }
+
+    #[test]
+    fn w52_media_row_identity_metadata_preserves_clip_type_and_bounded_readbacks_at_scale() {
+        fn collect_text(shape: &egui::Shape, text: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => text.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => for shape in shapes { collect_text(shape, text); },
+                _ => {}
+            }
+        }
+        crate::builtin::with_language(i18n::Lang::English, || {
+            for scale in [1.0_f32, 1.25, 1.5] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 600.0));
+                let title = "Long synthetic recording title ".repeat(8);
+                let view = MediaItemView { title, game_name: "Wrong filter".into(),
+                    timestamp: "2:59 · 42 MB".into(), local_only: true };
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let layout = steam_skin_views::layout_media_list_single_row(
+                        Rect::from_min_size(pos2(16.0, 16.0), vec2(1000.0, 123.0 * scale)), scale);
+                    paint_media_list_identity_row(
+                        ui.painter(), &layout, &view, "Exact game fixture",
+                        "Modified: 2026-12-28 23:30", None, true, false, scale,
+                    );
+                });
+                let mut text = Vec::new();
+                for shape in &out.shapes { collect_text(&shape.shape, &mut text); }
+                out.textures_delta.clear();
+                assert!(text.iter().any(|t| t.contains("Exact game fixture")));
+                assert!(text.iter().any(|t| t.contains("Modified: 2026-12-28 23:30")));
+                assert!(text.iter().any(|t| t.contains("2:59 · 42 MB")));
+                assert!(text.iter().all(|t| !t.contains("Wrong filter") && !t.contains("Screenshots")));
+            }
+        });
+    }
+
+    #[test]
     fn deterministic_sort_breaks_timestamp_and_case_ties_consistently() {
         let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
         let t2 = SystemTime::UNIX_EPOCH + Duration::from_secs(200);
         let entry = |secs: SystemTime, name: &str| MediaEntry {
             thumb_stamp: None,
             modified: secs,
+            display_time: MediaTime::modified(Some(secs)),
             name: name.into(),
             size_bytes: 0,
             duration_ms: None,
@@ -13583,10 +14196,11 @@ mod tests {
         let three_days = SystemTime::UNIX_EPOCH + Duration::from_secs(now - 3 * day);
         let older = SystemTime::UNIX_EPOCH + Duration::from_secs(now - 60 * day);
         crate::builtin::with_language(i18n::Lang::English, || {
-            assert_eq!(format_media_date_group(today, now), "Today");
-            assert_eq!(format_media_date_group(yesterday, now), "Yesterday");
-            assert_eq!(format_media_date_group(three_days, now), "3 days ago");
-            assert!(format_media_date_group(older, now).contains('-'));
+            let utc = |secs| i64::try_from(secs).ok();
+            assert_eq!(format_media_date_group(MediaTime::modified(Some(today)), now, utc), "Today");
+            assert_eq!(format_media_date_group(MediaTime::modified(Some(yesterday)), now, utc), "Yesterday");
+            assert_eq!(format_media_date_group(MediaTime::modified(Some(three_days)), now, utc), "3 days ago");
+            assert!(format_media_date_group(MediaTime::modified(Some(older)), now, utc).contains('-'));
         });
     }
 }

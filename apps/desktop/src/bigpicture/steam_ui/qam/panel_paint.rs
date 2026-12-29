@@ -512,6 +512,7 @@ pub enum QamTabIcon {
     Performance,
     Soundtrack,
     Help,
+    Voice,
     Plugins,
 }
 
@@ -676,6 +677,18 @@ pub fn paint_rail_icon(
                 Stroke::new(2.2 * u, cut),
             );
             p.circle_filled(at(0.2, 3.5), 1.4 * u, cut);
+        }
+        QamTabIcon::Voice => {
+            // Aurora's call affordance; the stock icon shapes are unchanged.
+            let stroke = Stroke::new(1.8 * u, ink);
+            p.rect_stroke(
+                Rect::from_min_max(at(-3.0, -9.0), at(3.0, 1.0)), corner_radius(3.0 * u),
+                stroke, StrokeKind::Inside,
+            );
+            p.line(vec![at(-6.0, 0.0), at(-5.0, 3.0), at(-2.5, 5.0), at(2.5, 5.0),
+                at(5.0, 3.0), at(6.0, 0.0)], stroke);
+            p.line_segment([at(0.0, 5.0), at(0.0, 9.0)], stroke);
+            p.line_segment([at(-3.0, 9.0), at(3.0, 9.0)], stroke);
         }
         QamTabIcon::Plugins => {
             // Vertical 2-prong electric plug shifted slightly lower to match golden slot center.

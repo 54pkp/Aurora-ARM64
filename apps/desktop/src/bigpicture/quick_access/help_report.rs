@@ -277,8 +277,14 @@ struct Editor {
 }
 impl Editor {
     fn new(scope: Scope, text: String, frame: u64) -> Self {
+        Self::with_ui_language(scope, text, frame, i18n::language() == i18n::Lang::SimplifiedChinese)
+    }
+
+    fn with_ui_language(scope: Scope, text: String, frame: u64, chinese_ui: bool) -> Self {
         let mut keyboard = osk::OskState::game_draft();
-        keyboard.allow_pinyin(i18n::language() == i18n::Lang::SimplifiedChinese);
+        // The nonsecret draft can use any enabled layout. UI language only
+        // chooses the initial layout; this private draft must not learn.
+        keyboard.configure_private_field_pinyin(true, chinese_ui);
         keyboard.sync_target(egui::Id::unique(("qam-report-editor", scope.account, scope.login, scope.drawer, scope.visit)), &text);
         Self {
             text, keyboard, input: Default::default(), events: Vec::new(),
@@ -401,6 +407,9 @@ impl Editor {
         if self.cancel { return Some(false); }
         let frame = ui.ctx().cumulative_frame_nr();
         if frame <= self.opened { ui.ctx().request_repaint(); return None; }
+        // The current owner needs the same layout for physical edits and
+        // draft geometry as for the shared overlay drawn later in this pass.
+        self.keyboard.sync_prefs(ui.ctx());
         let mut input = std::mem::take(&mut self.input);
         if !self.accepts_edit(frame) { input = Default::default(); }
         let events = self.take_events(frame);
@@ -715,6 +724,159 @@ mod tests {
         assert_eq!(flow.draft(), "prior unsent");
         assert_eq!(flow.stage, Stage::Editing);
         assert!(flow.receipt().is_none());
+    }
+
+    struct W52ReportLanguage {
+        ctx: Context,
+        screen: Rect,
+        theme: ui::Theme,
+    }
+
+    impl W52ReportLanguage {
+        fn new() -> Self {
+            let ctx = Context::default();
+            ui::install_fonts(&ctx);
+            crate::bigpicture::steam_skin_switch::publish_active_skin(
+                &ctx, crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+            );
+            Self {
+                ctx,
+                screen: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)),
+                theme: ui::Theme::daylight(),
+            }
+        }
+
+        fn allow_chinese(&self, allowed: bool) {
+            use crate::bigpicture::osk_prefs::{OskInputLanguage, OskPreferences};
+            let mut enabled_languages = vec![OskInputLanguage::EnUsQwerty];
+            if allowed { enabled_languages.push(OskInputLanguage::ZhCnPinyin); }
+            let prefs = OskPreferences { enabled_languages, key_hover_haptics: false, ..Default::default() };
+            self.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_osk_prefs"), prefs));
+        }
+
+        fn frame(&self, flow: &mut Flow, now: f64, events: Vec<Event>, open: bool, presses: &[Press]) {
+            let mut input = Some((open, presses));
+            let mut out = self.ctx.run_ui(egui::RawInput {
+                focused: true,
+                screen_rect: Some(self.screen),
+                time: Some(now),
+                events,
+                ..Default::default()
+            }, |ui| {
+                if let Some((open, presses)) = input.take() {
+                    if open {
+                        assert_eq!(flow.stage, Stage::Editing);
+                        assert!(!flow.editor_open());
+                        let mut editor = Editor::with_ui_language(
+                            flow.scope().unwrap(), flow.draft().to_owned(), ui.ctx().cumulative_frame_nr(), false,
+                        );
+                        editor.keyboard.nav_sounds = false;
+                        flow.editor = Some(editor);
+                    }
+                    for &press in presses { flow.editor_press(press, false); }
+                }
+                flow.capture_text(ui.ctx(), true);
+                flow.draw_editor(ui, self.screen, 1.0, &self.theme, now, true);
+            });
+            out.textures_delta.clear();
+        }
+
+        fn settle(&self, flow: &mut Flow, t: f64) {
+            self.frame(flow, t, vec![], true, &[]);
+            self.frame(flow, t + 0.02, vec![], false, &[]);
+            self.frame(flow, t + 0.25, vec![], false, &[]);
+        }
+
+        fn globe() -> egui::Id { egui::Id::unique(("bp-osk-k", 4usize, 1usize)) }
+
+        fn press_globe(&self, flow: &mut Flow, t: f64) {
+            let editor = flow.editor.as_mut().unwrap();
+            assert!(editor.keyboard.focus.exists(Self::globe()), "Globe must be painted and registered");
+            editor.keyboard.focus.current = Some(Self::globe());
+            self.frame(flow, t, vec![], false, &[Press::A]);
+        }
+    }
+
+    #[test]
+    fn w52_report_english_globe_accepts_enabled_chinese_and_preserves_multiline_draft() {
+        let h = W52ReportLanguage::new();
+        h.allow_chinese(true);
+        let mut flow = Flow::default();
+        flow.observe(Some(scope()), true);
+        assert!(flow.open());
+        flow.restore_draft("Synthetic draft".into());
+
+        h.settle(&mut flow, 1.0);
+        assert_eq!(flow.editor.as_ref().unwrap().keyboard.qa_language(), "EnUsQwerty");
+        h.press_globe(&mut flow, 1.30);
+        assert_eq!(flow.editor.as_ref().unwrap().keyboard.qa_language(), "ZhCnPinyin");
+        h.frame(&mut flow, 1.40, vec![
+            Event::Paste("\r\n\u{6b65}\u{9aa4} 2".into()), key(Key::Enter, false),
+        ], false, &[Press::Rt]);
+        assert_eq!(flow.editor.as_ref().unwrap().text, "Synthetic draft\n\u{6b65}\u{9aa4} 2");
+        assert_eq!(flow.draft(), "Synthetic draft", "paste frame cannot commit via competing Done");
+        h.frame(&mut flow, 1.50, vec![], false, &[Press::B, Press::Rt]);
+        assert!(!flow.editor_open());
+        assert_eq!(flow.draft(), "Synthetic draft");
+        assert_eq!(flow.stage, Stage::Editing);
+        assert!(flow.request.is_none() && flow.receipt().is_none());
+    }
+
+    #[test]
+    fn w52_report_globe_obeys_disabled_and_live_revoked_chinese() {
+        let h = W52ReportLanguage::new();
+        h.allow_chinese(false);
+        let mut flow = Flow::default();
+        flow.observe(Some(scope()), true);
+        assert!(flow.open());
+        h.settle(&mut flow, 2.0);
+        let k = &flow.editor.as_ref().unwrap().keyboard;
+        assert_eq!(k.qa_language(), "EnUsQwerty");
+        assert!(!k.focus.exists(W52ReportLanguage::globe()), "no unavailable layout choice");
+
+        h.allow_chinese(true);
+        h.frame(&mut flow, 2.35, vec![], false, &[]);
+        h.press_globe(&mut flow, 2.45);
+        assert_eq!(flow.editor.as_ref().unwrap().keyboard.qa_language(), "ZhCnPinyin");
+
+        h.allow_chinese(false);
+        h.frame(&mut flow, 2.55, vec![], false, &[]);
+        let k = &flow.editor.as_ref().unwrap().keyboard;
+        assert_eq!(k.qa_language(), "EnUsQwerty");
+        assert!(!k.focus.exists(W52ReportLanguage::globe()));
+        assert!(flow.request.is_none() && flow.receipt().is_none());
+    }
+
+    #[test]
+    fn w52_report_reopened_scope_does_not_inherit_chinese_or_old_input() {
+        let h = W52ReportLanguage::new();
+        h.allow_chinese(true);
+        let mut flow = Flow::default();
+        let owner = scope();
+        flow.observe(Some(owner), true);
+        assert!(flow.open());
+        flow.restore_draft("Earlier local draft".into());
+        h.settle(&mut flow, 3.0);
+        h.press_globe(&mut flow, 3.30);
+        assert_eq!(flow.editor.as_ref().unwrap().keyboard.qa_language(), "ZhCnPinyin");
+        h.frame(&mut flow, 3.40, vec![Event::Paste("\nOld visit only".into())], false, &[]);
+        assert_eq!(flow.editor.as_ref().unwrap().text, "Earlier local draft\nOld visit only");
+
+        flow.observe(Some(Scope { visit: owner.visit + 1, ..owner }), true);
+        assert!(!flow.editor_open());
+        assert!(flow.owns_input(), "retiring owner still shields stale input");
+        assert!(flow.open());
+        h.frame(&mut flow, 3.50, vec![Event::Text("stale".into()), key(Key::Enter, false)], true, &[Press::A]);
+        h.frame(&mut flow, 3.52, vec![Event::Paste("old release".into())], false, &[]);
+        h.frame(&mut flow, 3.75, vec![], false, &[]);
+        let editor = flow.editor.as_ref().unwrap();
+        assert_eq!(editor.keyboard.qa_language(), "EnUsQwerty");
+        assert_eq!(editor.text, "Earlier local draft");
+        h.frame(&mut flow, 3.85, vec![], false, &[Press::B]);
+        assert!(!flow.editor_open());
+        assert_eq!(flow.stage, Stage::Editing);
+        assert_eq!(flow.draft(), "Earlier local draft");
+        assert!(flow.request.is_none() && flow.receipt().is_none());
     }
 
     #[test]

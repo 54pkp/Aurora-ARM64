@@ -18,7 +18,7 @@ use egui::{Align2, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
 use model::{AppId, SteamId, WorkshopEntry};
 use ui::{icons, widgets as w};
-use std::{collections::BTreeSet, path::{Path, PathBuf}, sync::mpsc, time::{Duration, Instant}};
+use std::{collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}, sync::mpsc, time::{Duration, Instant}};
 
 const CATALOG_PAGE_SIZE: u64 = 30;
 use crate::app::NATIVE_WORKSHOP_REQUEST_BASE as WORKSHOP_REQ_BASE;
@@ -120,8 +120,9 @@ struct Record {
     public_votes: Option<CommunityVotes>,
     related: Vec<(u64, String)>,
     dependencies: DependencyCoverage,
-    // A missing time_subscribed is not proof of an unsubscribe.
-    detail_subscribed: bool,
+    // Only positive, scoped reads are subscription evidence; missing
+    // time_subscribed does not prove an unsubscribe.
+    positive_subscribed: bool,
     detail_cached: bool,
     change: Option<bool>,
     change_error: Option<ChangeError>,
@@ -137,7 +138,23 @@ impl Record {
     }
 
     fn subscription(&self) -> Option<bool> {
-        self.change.or(self.detail_subscribed.then_some(true))
+        self.change.or(self.positive_subscribed.then_some(true))
+    }
+
+    fn observe_subscription_positive(&mut self) {
+        self.positive_subscribed = true;
+        // The latest exact positive resolves an earlier unconfirmed
+        // Subscribe outcome; retain an unrelated failed Unsubscribe notice.
+        if self.change_error == Some(ChangeError::Subscribe) {
+            self.change_error = None;
+        }
+        if self.change == Some(false) {
+            // A later positive read supersedes the old confirmed removal.
+            // Keep the historical Keep-files receipt separate from current
+            // membership, and do not present an old transfer as a new one.
+            self.change = None;
+            self.download = None;
+        }
     }
 
     fn summary(&self) -> &'static str {
@@ -620,6 +637,17 @@ impl SyncFailure {
     }
 }
 
+// One UI-local ordered clock is shared with native query/detail attempts.
+// The backend mutation ticket identifies the attempt, not its ordering versus
+// a read. Both issuing and settling a mutation fence earlier reads.
+#[derive(Clone, Copy)]
+struct SubscriptionBarrier {
+    order: u64,
+    pending: Option<WorkshopMutationTicket>,
+}
+
+const MAX_SUBSCRIPTION_BARRIERS: usize = 96;
+
 #[derive(Default)]
 pub(crate) struct History {
     local_inventory: LocalInventoryCache,
@@ -654,6 +682,8 @@ pub(crate) struct History {
     search_osk_visit: Option<(SteamId, AppId, u64)>,
     search_back_frame: Option<u64>,
     next_req: u64,
+    subscription_barriers: BTreeMap<(AppId, u64), SubscriptionBarrier>,
+    subscription_retired_floor: u64,
     browse_page: u32,
     browse_total: u64,
     browse_items: Vec<WorkshopEntry>,
@@ -1337,6 +1367,45 @@ impl History {
         self.next_req
     }
 
+    fn subscription_read_fresh(&self, app: AppId, item: u64, issued: u64) -> bool {
+        // A bounded record-cache eviction must not turn an old reply into
+        // fresh evidence. Retiring a settled barrier also advances a local
+        // floor; pending barriers cannot be evicted.
+        issued >= self.subscription_retired_floor
+            && self.subscription_barriers.get(&(app, item))
+                .is_none_or(|barrier| barrier.pending.is_none() && issued > barrier.order)
+    }
+
+    fn begin_subscription_barrier(&mut self, ticket: WorkshopMutationTicket) -> bool {
+        let key = (ticket.app_id, ticket.file_id);
+        if self.subscription_barriers.get(&key).is_some_and(|b| b.pending.is_some()) {
+            return false;
+        }
+        if !self.subscription_barriers.contains_key(&key)
+            && self.subscription_barriers.len() >= MAX_SUBSCRIPTION_BARRIERS
+        {
+            let Some((&old, barrier)) = self.subscription_barriers.iter()
+                .filter(|(_, b)| b.pending.is_none())
+                .min_by_key(|(_, b)| b.order)
+            else { return false; };
+            self.subscription_retired_floor = self.subscription_retired_floor.max(barrier.order);
+            self.subscription_barriers.remove(&old);
+        }
+        let order = self.allocate_req();
+        self.subscription_barriers.insert(key, SubscriptionBarrier { order, pending: Some(ticket) });
+        true
+    }
+
+    fn settle_subscription_barrier(&mut self, ticket: WorkshopMutationTicket) -> bool {
+        let key = (ticket.app_id, ticket.file_id);
+        if !self.subscription_barriers.get(&key).is_some_and(|b| b.pending == Some(ticket)) {
+            return false;
+        }
+        let order = self.allocate_req();
+        self.subscription_barriers.insert(key, SubscriptionBarrier { order, pending: None });
+        true
+    }
+
     fn build_query_command(&mut self, app: AppId, tab: WorkshopTab, language: &'static str) -> Option<Command> {
         if app == 0 || self.owner == 0 || self.catalog_app != app || self.disconnected {
             return None;
@@ -1389,6 +1458,9 @@ impl History {
             return Some(sub);
         }
         if self.catalog_app == app && !self.blocked.contains_key(&(app, id))
+            && !self.items.get(&id).is_some_and(|row| row.app != 0 && row.app != app)
+            && self.sub_revision != 0
+            && self.subscription_read_fresh(app, id, self.sub_revision)
             && self.sub_items.iter().any(|e| e.id == id) {
             return Some(true);
         }
@@ -1414,9 +1486,16 @@ impl History {
                 && self.is_subscribed_in_view(app, item) != Some(true) => true,
             _ => return None,
         };
+        let previously_subscribed = self.is_subscribed_in_view(app, item) == Some(true);
         let ticket = WorkshopMutationTicket::new(owner, app, item, subscribe)?;
+        if !self.begin_subscription_barrier(ticket) { return None; }
         let row = self.items.get_or_default(item);
         row.app = app;
+        // Keep the last confirmed state while the mutation is pending, even
+        // when it was supplied only by the exact subscribed catalogue page.
+        if previously_subscribed && row.subscription().is_none() {
+            row.observe_subscription_positive();
+        }
         if subscribe {
             // Do not clear confirmed local evidence merely because a request
             // was issued. Success retires it; failure preserves the old state.
@@ -1451,7 +1530,7 @@ impl History {
         for parent in self.items.values_mut().filter(|row| row.app == app) {
             let n = parent.related.len();
             parent.related.retain(|(child, _)| *child != file);
-            if parent.related.len() != n && reason != WorkshopItemFailure::Hidden {
+            if parent.related.len() != n {
                 parent.dependencies = DependencyCoverage::Incomplete;
             }
         }
@@ -1533,7 +1612,7 @@ impl History {
                 // A failure never creates a Record or overwrites last-known
                 // subscription/installed evidence. Moderation is not absence.
                 match *result {
-                    Ok(item) => match self.apply_detail_item(visit.app, visit.item, &item) {
+                    Ok(item) => match self.apply_detail_item(visit.app, visit.item, &item, read.ticket.attempt) {
                         Ok(()) => DetailReadState::Ready,
                         Err(reason) => DetailReadState::Failed(reason),
                     },
@@ -1603,7 +1682,7 @@ impl History {
         }
     }
 
-    fn apply_detail_item(&mut self, app: AppId, file_id: u64, item: &hub::Item) -> Result<(), WorkshopItemFailure> {
+    fn apply_detail_item(&mut self, app: AppId, file_id: u64, item: &hub::Item, issued: u64) -> Result<(), WorkshopItemFailure> {
         let e = &item.entry;
         if file_id == 0 || file_id != e.id || app == 0 || e.app_id != app || item.file_type != 0 {
             return Err(WorkshopItemFailure::Rejected);
@@ -1664,15 +1743,25 @@ impl History {
                 }
             }
             related = merged;
-            if coverage.incomplete || coverage.order.iter().any(|id| {
-                self.blocked.get(&(app, *id)).is_some_and(|reason| *reason != WorkshopItemFailure::Hidden)
-            }) {
+            // A privacy-filtered or discarded child is not proof that the
+            // entire set is ready. Keep only the already accepted visible
+            // rows; never surface the hidden identities or their count.
+            if coverage.incomplete || !coverage.hidden.is_empty() || !hidden.is_empty()
+                || !coverage.unresolved.is_empty()
+                || coverage.order.len() > client::workshop::MAX_DEPENDENCY_ITEMS
+                || coverage.order.iter().any(|id| !visible(*id)
+                    || !related.iter().any(|(child, _)| child == id))
+                || item.required.iter().any(|child| !same_app(&child) || !coverage.order.contains(&child.id))
+            {
                 DependencyCoverage::Incomplete
             } else if coverage.order.is_empty() && coverage.hidden.is_empty() {
                 DependencyCoverage::Empty
             } else {
                 DependencyCoverage::Complete
             }
+        } else if !item.required.is_empty() || !hidden.is_empty() {
+            // The provider did not supply the full declared coverage.
+            DependencyCoverage::Incomplete
         } else {
             DependencyCoverage::Unchecked
         };
@@ -1681,6 +1770,7 @@ impl History {
                 *name = prev.clone();
             }
         }
+        let positive = item.subscribed && self.subscription_read_fresh(app, file_id, issued);
         let row = self.items.get_or_default(file_id);
         row.app = e.app_id;
         let fresh_title = title(&e.title);
@@ -1694,7 +1784,9 @@ impl History {
         row.creator = e.creator;
         row.public_votes = CommunityVotes::reported(e.votes_up, e.votes_down);
         row.detail_cached = true;
-        row.detail_subscribed = item.subscribed;
+        if positive && row.pending.is_none() {
+            row.observe_subscription_positive();
+        }
         row.related = related;
         row.dependencies = dependencies;
         Ok(())
@@ -1746,9 +1838,12 @@ impl History {
                 self.queue_detail_reply(ticket, result, Instant::now());
             }
             Event::WorkshopMutationResult { ticket, result } => {
-                if ticket.owner != self.owner || self.blocked.contains_key(&(ticket.app_id, ticket.file_id)) {
+                if ticket.owner != self.owner || !self.settle_subscription_barrier(*ticket) {
                     return;
                 }
+                // A reply can settle its barrier even if the bounded row was
+                // evicted or hidden, but it cannot recreate private metadata.
+                if self.blocked.contains_key(&(ticket.app_id, ticket.file_id)) { return; }
                 let Some(row) = self.items.get_mut(&ticket.file_id) else { return };
                 if row.app != ticket.app_id || row.pending != Some(*ticket) { return; }
                 // Only this exact attempt can consume this row, once. The unscoped
@@ -1818,6 +1913,19 @@ impl History {
                         self.sub_items = items.iter()
                             .filter(|row| row.id != 0 && seen.insert(row.id) && !self.blocked.contains_key(&(self.catalog_app, row.id)))
                             .cloned().collect();
+                        let app = self.catalog_app;
+                        // Only the accepted subscribed query is positive
+                        // membership evidence. Browse results and omissions
+                        // in a page have no such authority. Do not populate
+                        // History with unrelated catalogue-only rows.
+                        for item in &self.sub_items {
+                            if self.subscription_read_fresh(app, item.id, *request_id)
+                                && let Some(row) = self.items.get_mut(&item.id)
+                                && row.app == app && row.pending.is_none()
+                            {
+                                row.observe_subscription_positive();
+                            }
+                        }
                     }
                 }
             }
@@ -1917,6 +2025,19 @@ impl History {
                 && seen.insert(*child) && !self.blocked.contains_key(&(app, *child))
                 && !self.items.get(child).is_some_and(|r| r.app != 0 && r.app != app))
             .map(|(child, name)| (*child, name.as_str()))
+    }
+
+    fn dependency_coverage_in_view(&self, app: AppId, parent: u64) -> DependencyCoverage {
+        let Some(row) = self.detail(app, parent) else { return DependencyCoverage::Unchecked };
+        if row.related.len() != self.visible_dependencies(app, parent).count()
+            || (row.dependencies == DependencyCoverage::Unchecked && !row.related.is_empty())
+        {
+            // Other exact replies may hide a child after the parent read;
+            // ancestor/cycle and scope filters may also remove visible rows.
+            DependencyCoverage::Incomplete
+        } else {
+            row.dependencies
+        }
     }
 
     fn dependency_context(&self, app: AppId, id: u64) -> Option<(u64, &str)> {
@@ -3467,10 +3588,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             if let Some(ok) = download {
                 caption(ui, f, &mut y, if ok { t!("Last download succeeded") } else { t!("Last download failed") });
             }
-            let dependencies_incomplete = item.dependencies == DependencyCoverage::Incomplete;
+            let dependency_coverage = bp.workshop.dependency_coverage_in_view(app, id);
+            let dependencies_incomplete = dependency_coverage == DependencyCoverage::Incomplete;
             if dependencies_incomplete {
                 caption(ui, f, &mut y, t!("Some required items could not be verified."));
-            } else if item.dependencies == DependencyCoverage::Empty {
+            } else if dependency_coverage == DependencyCoverage::Empty {
                 caption(ui, f, &mut y, t!("No required items."));
             }
             if !related.is_empty() {
@@ -4883,7 +5005,9 @@ mod tests {
                 && self.owner != 0 && !self.disconnected
                 && (self.language.is_empty() || language == self.language)
             {
-                let _ = self.apply_detail_item(item.entry.app_id, *file_id, item);
+                // Legacy synthetic reads do not carry a native issue order;
+                // they cannot overturn later confirmed mutations.
+                let _ = self.apply_detail_item(item.entry.app_id, *file_id, item, 0);
             }
         }
     }
@@ -5134,6 +5258,164 @@ mod tests {
         assert!(h.poll_detail_read(visit, now).is_none());
         assert!(matches!(h.detail_read.as_ref().map(|read| &read.state), Some(DetailReadState::Ready)));
         assert_eq!(h.detail_failure(visit), None);
+    }
+
+    #[test]
+    fn w52_workshop_positive_detail_must_be_issued_after_exact_mutation_settlement() {
+        let visit = DetailVisit { parent: None, ..detail_visit(7) };
+        let now = Instant::now();
+        let positive = Ok(Item { entry: file(7, 11), subscribed: true, ..Default::default() });
+        for before in [true, false] {
+            let mut h = detail_history(visit);
+            h.reset_catalog_for_app(11);
+            h.fixture_item(&detail());
+            // Both a response already staged at gesture time and a read
+            // issued while the mutation is pending must lose to settlement.
+            let old = if before {
+                let old = h.start_detail_read(visit, now).unwrap();
+                h.queue_detail_reply(&old, &positive, now);
+                Some(old)
+            } else { None };
+            let keep = h.fixture_attempt(11, 7, false);
+            let old = old.unwrap_or_else(|| h.start_detail_read(visit, now).unwrap());
+            h.event(&Event::WorkshopMutationResult { ticket: keep, result: Ok(()) });
+            h.queue_detail_reply(&old, &positive, now);
+            assert!(h.poll_detail_read(visit, now).is_none());
+            assert_eq!(h.detail(11, 7).unwrap().subscription(), Some(false));
+            assert!(h.detail(11, 7).unwrap().kept_files);
+
+            // A new same-owner, same-item visit accepts only its own read.
+            let fresh_visit = DetailVisit { page_epoch: visit.page_epoch + 1, ..visit };
+            h.align_detail_visit(Some(fresh_visit));
+            let fresh = h.start_detail_read(fresh_visit, now).unwrap();
+            h.queue_detail_reply(&old, &positive, now);
+            assert!(h.poll_detail_read(fresh_visit, now).is_some());
+            assert_eq!(h.is_subscribed_in_view(11, 7), Some(false));
+            h.queue_detail_reply(&fresh, &positive, now);
+            assert!(h.poll_detail_read(fresh_visit, now).is_none());
+            let row = h.detail(11, 7).unwrap();
+            assert_eq!(row.subscription(), Some(true));
+            assert_eq!(row.status(), t!("Subscribed"));
+            assert!(row.kept_files, "historical Keep receipt is not erased or used as current membership");
+            assert!(h.rearm_detail_read(fresh_visit));
+            let no_time = h.start_detail_read(fresh_visit, now).unwrap();
+            h.queue_detail_reply(&no_time, &Ok(Item { entry: file(7, 11), subscribed: false, ..Default::default() }), now);
+            assert!(h.poll_detail_read(fresh_visit, now).is_none());
+            assert_eq!(h.is_subscribed_in_view(11, 7), Some(true), "absence of positive detail evidence is not an unsubscribe");
+        }
+    }
+
+    #[test]
+    fn w52_workshop_positive_catalogue_is_exact_and_unrelated_mutation_does_not_erase_evidence() {
+        let (mut h, target) = tracked_fixture();
+        h.fixture_subscribed_child();
+        h.fixture_receipt(11, 7, false, Ok(()));
+        h.fixture_receipt(11, 8, false, Ok(()));
+        let entry = |id| WorkshopEntry { id, ..Default::default() };
+        let issue = |h: &mut History, tab| {
+            let Command::QueryNativeWorkshop { request_id, .. } =
+                h.build_query_command(11, tab, "english").unwrap() else { panic!("query") };
+            request_id
+        };
+        let reply = |request_id, ids: &[u64]| Event::WorkshopResults {
+            request_id, total: ids.len() as u64, items: ids.iter().copied().map(entry).collect(),
+        };
+        let browse = issue(&mut h, WorkshopTab::Browse);
+        h.event(&reply(browse, &[7, 8]));
+        assert_eq!(h.is_subscribed_in_view(11, 7), Some(false));
+        assert_eq!(h.is_subscribed_in_view(11, 8), Some(false));
+        let prior = issue(&mut h, WorkshopTab::Subscribed);
+        let in_flight = h.fixture_attempt(11, 7, true);
+        h.event(&reply(prior, &[7, 8]));
+        assert_eq!(h.is_subscribed_in_view(11, 7), Some(false));
+        assert_eq!(h.is_subscribed_in_view(11, 8), Some(true), "unrelated item's fresh positive still counts");
+        h.event(&Event::WorkshopMutationResult { ticket: in_flight, result: Err("unconfirmed".into()) });
+        assert_eq!(h.is_subscribed_in_view(11, 7), Some(false));
+        let missing = issue(&mut h, WorkshopTab::Subscribed);
+        h.event(&reply(missing, &[]));
+        assert_eq!(h.is_subscribed_in_view(11, 7), Some(false));
+        assert_eq!(h.is_subscribed_in_view(11, 8), Some(true), "one page's omission proves nothing");
+        let fresh = issue(&mut h, WorkshopTab::Subscribed);
+        h.event(&reply(prior, &[7]));
+        assert_eq!(h.is_subscribed_in_view(11, 7), Some(false));
+        h.event(&reply(fresh, &[7]));
+        assert_eq!(h.is_subscribed_in_view(11, 7), Some(true));
+        assert_eq!(h.detail(11, 7).unwrap().summary(), t!("Subscribed"));
+        assert!(h.track_command(target, Command::WorkshopSubscribe { app_id: 11, file_id: 7 }).is_none());
+
+        let retired = issue(&mut h, WorkshopTab::Subscribed);
+        h.bind(42);
+        h.reset_catalog_for_app(11);
+        let replacement = issue(&mut h, WorkshopTab::Subscribed);
+        h.event(&reply(retired, &[7]));
+        assert_eq!(h.is_subscribed_in_view(11, 7), None);
+        h.event(&reply(replacement, &[8]));
+        assert_eq!(h.is_subscribed_in_view(11, 8), Some(true));
+    }
+
+    #[test]
+    fn w52_workshop_barriers_remain_bounded_without_admitting_retired_or_pending_read() {
+        let mut h = History::default();
+        h.bind(41);
+        let stale = h.allocate_req();
+        let pending = WorkshopMutationTicket::new(41, 11, 7, false).unwrap();
+        assert!(h.begin_subscription_barrier(pending));
+        let during = h.allocate_req();
+        for id in 8..(8 + MAX_SUBSCRIPTION_BARRIERS as u64 + 2) {
+            let ticket = WorkshopMutationTicket::new(41, 11, id, true).unwrap();
+            assert!(h.begin_subscription_barrier(ticket));
+            assert!(h.settle_subscription_barrier(ticket));
+        }
+        assert!(h.subscription_barriers.len() <= MAX_SUBSCRIPTION_BARRIERS);
+        assert!(h.subscription_barriers.contains_key(&(11, 7)));
+        assert!(!h.subscription_read_fresh(11, 7, during));
+        assert!(!h.subscription_read_fresh(11, 8, stale), "evicted settled item cannot admit old reply");
+        assert!(h.settle_subscription_barrier(pending));
+        assert!(!h.subscription_read_fresh(11, 7, during));
+        let fresh = h.allocate_req();
+        assert!(h.subscription_read_fresh(11, 7, fresh));
+        assert!(h.subscription_read_fresh(11, 8, fresh));
+    }
+
+    #[test]
+    fn w52_workshop_dependency_coverage_never_calls_visible_subset_complete() {
+        let visit = DetailVisit { parent: None, ..detail_visit(7) };
+        let now = Instant::now();
+        let mut h = detail_history(visit);
+        h.fixture_subscribed_child();
+        h.local_inventory.key = Some((11, PathBuf::from("synthetic-library")));
+        h.local_inventory.ready = true;
+        h.local_inventory.result = Some(LocalInventory { installed: [8].into_iter().collect(), ..Default::default() });
+        let complete = |order| hub::WorkshopDependencies { order, ..Default::default() };
+        w34_apply_signed_dependencies(&mut h, visit, vec![file(8, 11)], complete(vec![8]), now);
+        assert_eq!(h.dependency_coverage_in_view(11, 7), DependencyCoverage::Complete);
+        assert_eq!(h.missing_dependency_count(11, 7), (0, 0));
+        let cases = [
+            (vec![file(8, 11), file(9, 11)],
+             hub::WorkshopDependencies { hidden: vec![9], ..complete(vec![8, 9]) }),
+            (vec![file(8, 11)], complete(vec![8, 0, 7, 99])),
+            (vec![file(8, 11), file(10, 12)], complete(vec![8, 10])),
+            (vec![file(8, 11)],
+             hub::WorkshopDependencies { unresolved: vec![12], ..complete(vec![8, 12]) }),
+            (vec![file(8, 11)], complete(std::iter::once(8).chain(100..100 + client::workshop::MAX_DEPENDENCY_ITEMS as u64).collect())),
+        ];
+        for (required, coverage) in cases {
+            w34_apply_signed_dependencies(&mut h, visit, required, coverage, now);
+            assert_eq!(h.dependency_coverage_in_view(11, 7), DependencyCoverage::Incomplete);
+            let ids: Vec<_> = h.related_rows(11, 7).into_iter().map(|(id, _, _)| id).collect();
+            assert_eq!(ids, [8], "visible real item remains usable; hidden/invalid IDs never appear");
+            assert_eq!(h.missing_dependency_count(11, 7), (0, 0), "the visible subset is ready, not the full set");
+        }
+        w34_apply_signed_dependencies(&mut h, visit, vec![file(8, 11)], complete(vec![8]), now);
+        h.dependency_path = vec![8, 7];
+        assert_eq!(h.dependency_coverage_in_view(11, 7), DependencyCoverage::Incomplete);
+        h.dependency_path.clear();
+        assert_eq!(h.dependency_coverage_in_view(11, 7), DependencyCoverage::Complete);
+        h.hide(11, 8); // later positive redaction removes an already cached child
+        assert_eq!(h.dependency_coverage_in_view(11, 7), DependencyCoverage::Incomplete);
+        assert!(h.related_rows(11, 7).is_empty());
+        w34_apply_signed_dependencies(&mut h, visit, vec![], complete(vec![]), now);
+        assert_eq!(h.dependency_coverage_in_view(11, 7), DependencyCoverage::Empty);
     }
 
     #[test]

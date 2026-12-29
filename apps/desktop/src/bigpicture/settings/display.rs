@@ -6,6 +6,8 @@ use display_ergonomics::{NightControl, NightTint, NightWallTime};
 
 #[path = "reader.rs"]
 mod reader_panel;
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+mod internal_mode;
 
 fn color_preset_label(preset: color_pass::ColorPreset) -> &'static str {
     use color_pass::ColorPreset;
@@ -670,6 +672,10 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     if steam_skin {
         if !bp.in_game() {
             restore_retired_display_scale_focus(bp, f, ctx);
+        }
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        if !bp.in_game() {
+            out.splice(0..0, internal_mode::rows(bp,f,ctx,launcher_scope));
         }
         let overview = steam_display_rows(out, settings_brightness_row(bp, ctx, f.app.demo));
         if bp.in_game() {
@@ -1429,6 +1435,16 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
             Row::Choice { key, .. } if key == "disp-resolution" => {
                 if scope == LauncherOutputScope::External { resolution.push(row); }
             }
+            Row::Toggle { key, .. } | Row::Choice { key, .. } if key == "disp-internal-auto-resolution"
+                || key == "disp-internal-resolution" => {
+                if scope == LauncherOutputScope::InternalOnly { resolution.push(row); }
+            }
+            Row::Button { key, .. } if key == "disp-internal-resolution-confirm"
+                || key == "disp-internal-resolution-cancel" => {
+                if scope == LauncherOutputScope::InternalOnly { resolution.push(row); }
+            }
+            Row::Info { label, .. } if scope == LauncherOutputScope::InternalOnly
+                && label == t!("Automatically Set Resolution") => resolution.push(row),
             Row::Choice { key, .. } if key == "disp-max-game-resolution" => resolution.push(row),
             Row::Choice { key, .. } if key == "disp-dock-scaling" => {
                 if dock_visible { advanced.push(row); }

@@ -137,6 +137,12 @@ pub use session::notifications::{
     NotificationDelivery, NotificationPreference, NotificationPreferenceResult,
     NotificationPreferencesError, NotificationPreferencesSnapshot, NotificationPreferencesState,
 };
+#[doc(hidden)]
+pub use session::private_apps::PrivateAppRequest;
+pub use session::private_apps::{
+    ConfirmedPrivateAppIntent, PrivateAppActorError, PrivateAppChangeResult,
+    PrivateAppReadback, PrivateAppViewState, PrivateAppWatch,
+};
 pub use store::SavedAccount;
 
 use model::{
@@ -1437,6 +1443,8 @@ pub enum Command {
     LoadNotifications,
     #[doc(hidden)]
     NotificationPreferences(NotificationPreferencesRequest),
+    #[doc(hidden)]
+    PrivateApps(PrivateAppRequest),
     /// Mark notifications as read (empty = all).
     MarkNotificationsRead { ticket: std::sync::Weak<()>, ids: Vec<u64>, read: NotificationReadRequest },
     /// Your Steam Support requests.
@@ -1916,6 +1924,7 @@ impl std::fmt::Debug for Command {
             Command::LoadCardSet { steam_id, app_id, foil } => f.debug_struct("LoadCardSet").field("steam_id", steam_id).field("app_id", app_id).field("foil", foil).finish(),
             Command::LoadNotifications => f.write_str("LoadNotifications"),
             Command::NotificationPreferences(_) => f.write_str("NotificationPreferences"),
+            Command::PrivateApps(_) => f.write_str("PrivateApps(<redacted>)"),
             Command::MarkNotificationsRead { ids, .. } => f.debug_struct("MarkNotificationsRead").field("count", &ids.len()).finish(),
             Command::LoadSupportTickets => f.write_str("LoadSupportTickets"),
             Command::LoadSupportTicket { id, url } => f.debug_struct("LoadSupportTicket").field("id", id).field("url", url).finish(),
@@ -2562,6 +2571,9 @@ pub enum Event {
     /// Result of a Steam Cloud sync. `held_launch` is set when the game
     /// wasn't started because of conflicts (its launch arguments).
     CloudReport { report: model::CloudReport, held_launch: Option<LaunchArgs> },
+    /// Read-only, non-launch Check produced this exact actionable conflict.
+    /// Presentation only: never authorizes a write, a choice, or a launch.
+    CloudInitialConflictCheck { owner: SteamId, epoch: u64, app_id: AppId, read: u64, review: Arc<()> },
     /// Independently signed worker result, including an empty successful list.
     CloudSourceRead { source: CloudReportSource, read: u64, request: Option<u64>, report: model::CloudReport },
     /// The selected read did not yield a verified result for this copy.
@@ -3539,6 +3551,31 @@ impl Client {
         Some(rx)
     }
 
+    /// Explicitly inspect the current personally owned game and its proved DLC.
+    /// Keep the handle only while this exact properties view is open. The
+    /// readback is unknown until the native actor returns a matching Get.
+    pub fn try_watch_private_app(&self, state: &State, app_id: AppId) -> Option<PrivateAppWatch> {
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return None };
+        let selection = state.private_app_selection(app_id)?;
+        let (request, view) = PrivateAppRequest::watch(selection);
+        tx.send(session::Queued::new(Command::PrivateApps(request), inbox)).ok()?;
+        Some(view)
+    }
+
+    /// Submit an explicit desired change confirmed against one live readback.
+    /// Admission does not indicate success; await the independent native Get
+    /// after Toggle. Dropping the view or reply retires the request, not an
+    /// already issued server operation. Never auto-retry an uncertain write.
+    pub fn try_set_private_app_confirmed(
+        &self, state: &State, confirmed: ConfirmedPrivateAppIntent,
+    ) -> Option<tokio::sync::oneshot::Receiver<PrivateAppChangeResult>> {
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return None };
+        if !state.private_app_readback_current(confirmed.readback()) { return None; }
+        let (request, reply) = PrivateAppRequest::set(confirmed);
+        tx.send(session::Queued::new(Command::PrivateApps(request), inbox)).ok()?;
+        Some(reply)
+    }
+
     /// Queue an explicitly selected notification read without changing the badge.
     pub fn request_notification_read(&self, state: &mut State, id: Option<u64>) -> bool {
         let Some(cmd) = state.notification_read(id) else { return false; };
@@ -3562,6 +3599,27 @@ impl Client {
             && !ticket.language.is_empty()
             && matches!(&self.tx, ClientTx::Engine(..))
             && self.send_with_review(Command::LoadStoreRecommendations { ticket }, None)
+    }
+
+    /// Enqueue the original reviewed integrity request on the real engine
+    /// channel. True is transport admission only, never actor acceptance,
+    /// progress or a terminal verification result.
+    pub fn try_enqueue_verify_scoped(&self, request: IntegrityVerifyRequest) -> bool {
+        matches!(&self.tx, ClientTx::Engine(..))
+            && self.send_with_review(Command::VerifyGameScoped { request }, None)
+    }
+
+    /// The exact accepted worker ticket is required; no AppID-only fallback.
+    /// True means the cancellation request entered the real actor transport.
+    pub fn try_enqueue_cancel_verify_scoped(&self, ticket: IntegrityVerifyTicket) -> bool {
+        matches!(&self.tx, ClientTx::Engine(..))
+            && self.send_with_review(Command::CancelVerifyScoped { ticket }, None)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn try_enqueue_cancel_move_scoped(&self, ticket: odin_storage::MoveTicket) -> bool {
+        matches!(&self.tx, ClientTx::Engine(..))
+            && self.send_with_review(Command::CancelMoveScoped { ticket }, None)
     }
 
     /// Try to enqueue one already-reviewed move on the engine channel.
@@ -3606,7 +3664,7 @@ impl Client {
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if matches!(&cmd, Command::ManualDownloadScoped(_)) { return; } // engine-owned manual API
-        if matches!(&cmd, Command::CheckAppBeta(_) | Command::PeerContentSettings(_) | Command::NotificationPreferences(_)) { return; } // use deliberate scoped APIs above
+        if matches!(&cmd, Command::CheckAppBeta(_) | Command::PeerContentSettings(_) | Command::NotificationPreferences(_) | Command::PrivateApps(_)) { return; } // use deliberate scoped APIs above
         if matches!(&cmd, Command::LogOut | Command::CancelLogin | Command::LoginQr | Command::LoginSaved { .. }
             | Command::LoginPassword { .. } | Command::StartOffline { .. })
             || !cfg!(all(target_os = "linux", target_arch = "aarch64")) && matches!(&cmd, Command::GoOffline)
@@ -3856,6 +3914,39 @@ mod detail_social;
 mod w13_explicit_admission_tests {
     use super::*;
 
+    #[test]
+    fn w52_integrity_transport_admission_preserves_request_ticket_and_definite_rejection() {
+        let ticket = w28_integrity_fixture(10, 3, 42, 7, 9);
+        let request = ticket.request().clone();
+        let newer = w28_integrity_fixture(10, 4, 42, 8, 10);
+        let (custom_tx, mut custom_rx) = mpsc::unbounded_channel();
+        let custom = Client::from_sender(custom_tx);
+        assert!(!custom.try_enqueue_verify_scoped(request.clone()));
+        assert!(!custom.try_enqueue_cancel_verify_scoped(ticket.clone()));
+        assert!(matches!(custom_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+
+        // Real engine transport, but no actor/CM or local storage operation.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let engine = Client { tx: ClientTx::Engine(tx, session::CloudInbox::default()), ..custom };
+        assert!(engine.try_enqueue_verify_scoped(request.clone()));
+        let queued = rx.try_recv().unwrap();
+        assert!(matches!(queued.transfer_parts().0,
+            Command::VerifyGameScoped { request: sent } if sent == &request));
+        assert!(engine.try_enqueue_cancel_verify_scoped(ticket.clone()));
+        let queued = rx.try_recv().unwrap();
+        assert!(matches!(queued.transfer_parts().0,
+            Command::CancelVerifyScoped { ticket: sent } if sent == &ticket));
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        // Neither transport result is an actor admission/terminal event, or
+        // a permit to silently rebind a request to the next login/worker.
+        let state = State::default();
+        assert!(state.integrity_verifies.is_empty());
+        rx.close();
+        assert!(!engine.try_enqueue_verify_scoped(newer.request().clone()));
+        assert!(!engine.try_enqueue_cancel_verify_scoped(newer));
+        assert!(rx.try_recv().is_err());
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     #[test]
     fn w34_reviewed_move_enqueue_is_not_actor_acceptance() {
@@ -3873,6 +3964,7 @@ mod w13_explicit_admission_tests {
         let (custom_tx, mut custom_rx) = mpsc::unbounded_channel();
         let custom = Client::from_sender(custom_tx);
         assert!(!custom.try_enqueue_reviewed_move(game.clone(), dest.clone(), selection.clone()));
+        assert!(!custom.try_enqueue_cancel_move_scoped(ticket.clone()));
         assert!(matches!(custom_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
         // The unrelated ordinary send keeps its existing behavior.
         custom.send(Command::MoveGame { game: game.clone(), dest_library: dest.clone(), selection: Ok(selection.clone()) });
@@ -3906,8 +3998,16 @@ mod w13_explicit_admission_tests {
         assert!(state.move_status(ticket.app()).is_none());
         state.apply(&Event::MoveAccepted(snapshot));
         assert_eq!(state.move_status(ticket.app()).unwrap().ticket, ticket);
+        let reviewed_phase = state.move_status(ticket.app()).unwrap().phase;
+        assert!(engine.try_enqueue_cancel_move_scoped(ticket.clone()));
+        let queued = rx.try_recv().unwrap();
+        assert!(matches!(queued.transfer_parts().0, Command::CancelMoveScoped { ticket: sent } if sent == &ticket));
+        // Queue success alone changes no worker phase.
+        assert_eq!(state.move_status(ticket.app()).unwrap().phase, reviewed_phase);
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
 
         rx.close();
+        assert!(!engine.try_enqueue_cancel_move_scoped(ticket));
         assert!(!engine.try_enqueue_reviewed_move(game, dest, selection));
         assert!(rx.try_recv().is_err());
     }

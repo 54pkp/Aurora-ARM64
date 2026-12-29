@@ -598,7 +598,7 @@ struct GameSettings {
     /// Version branch ("" = installed/public).
     branch: String,
     beta_code: String,
-    /// 0 always, 1 on launch, 2 high priority.
+    /// Stable disk values: 0 inherits, 1 on launch, 2 high priority, 3 explicit normal.
     auto_update: u8,
     /// 0 global, 1 allow, 2 never.
     background: u8,
@@ -2349,6 +2349,62 @@ impl FamilyLaunchBlock {
             Self::PreferredLenderBusy => format!("{} · {}", t!("Preferred copy in use"), t!("View copies")),
         }
     }
+
+    /// The final launch gate retains a negative fact even when the shorter
+    /// display lifetime expires. Attribute a copy only from fresh, verified
+    /// same-viewer occupancy; do not change the gate or cloud continuation.
+    fn final_launch_notice(self, state: &client::State, id: AppId) -> String {
+        use client::family;
+        let viewer = family::family_guard_scope(state)
+            .filter(family::FamilyGuardScope::has_connection_identity)
+            .and_then(|_| family::viewer(state));
+        let status = family::inspect(state, id);
+        let occupancy = viewer.and_then(|_| family::copy_occupancy(state,id));
+        let title = final_launch_copy_title(self, viewer, &status, occupancy.as_ref());
+        if title == t!("All family copies in use") {
+            // Keep the verified full-pool warning unchanged.
+            return title.into();
+        }
+        // A toast has no action button. Give the actual existing navigation
+        // destination as a breadcrumb, not a non-functional "View copies".
+        format!("{title} · {} → {}", t!("Library"), t!("Game details"))
+    }
+}
+
+fn final_launch_copy_title(block: FamilyLaunchBlock, viewer: Option<SteamId>,
+    status: &client::family::AppFamilyStatus, occupancy: Option<&client::family::CopyOccupancy>,
+) -> &'static str {
+    use client::family::{CopySource,LenderConflict,Ownership};
+    let unknown=t!("Copy availability unknown");
+    let (Some(me),Some(occupancy),Some(conflict)) = (
+        viewer.filter(|&id|id!=0),occupancy,status.conflict()) else {return unknown;};
+    match (block,conflict) {
+        (FamilyLaunchBlock::AllCopiesInUse,
+            LenderConflict::AllCopiesInUse{active_players,total_copies,..})
+            if *total_copies>0 && active_players.len()==*total_copies
+                && occupancy.in_use_by_others()==*total_copies => t!("All family copies in use"),
+        (FamilyLaunchBlock::PreferredLenderBusy,
+            LenderConflict::PreferredLenderBusy{lender,active_player,free_copies,total_copies})
+            if *lender!=0 && *active_player!=0 && *active_player!=me
+                && *free_copies>0 && *free_copies<*total_copies
+                && occupancy.in_use_by_others()==total_copies-free_copies
+                && occupancy.reported_holder(*lender)==Some(*active_player)
+        => match &status.ownership {
+            // A directly owned app requires the viewer's own copy even if
+            // different catalogue preferred-source metadata is present.
+            Ownership::Owned{family_copies,..}
+                if *lender==me && family_copies==total_copies => t!("Your copy is in use"),
+            // Preferred is a real explicit borrowed selection, not simply a
+            // favourite, available alternate, or sole catalogue lender.
+            Ownership::Borrowed{lender:Some(selected),owners,preferred_selected:true}
+                if *lender!=me && selected==lender && !owners.contains(&me)
+                    && owners.contains(lender) && owners.len()==*total_copies
+                    && occupancy.matches_owners(owners)
+                    && status.source==CopySource::Preferred(*lender) => t!("Preferred copy in use"),
+            _=>unknown,
+        },
+        _=>unknown,
+    }
 }
 
 pub(crate) fn setup_state(ctx: &Ctx, id: AppId, installed: bool) -> Setup {
@@ -2363,6 +2419,16 @@ pub(crate) fn setup_state(ctx: &Ctx, id: AppId, installed: bool) -> Setup {
 
 pub type SharedLibraryLayout = Arc<Mutex<Vec<themes::Node>>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PropertyHiddenReview {
+    pub owner: SteamId,
+    pub login: u64,
+    pub app: AppId,
+    pub revision: u64,
+    pub hidden: bool,
+    pub writable: bool,
+}
+
 /// Shared by the hidden list and its action, so neither can cross a sign-in.
 mod managed_hidden_policy {
     pub(super) fn same_owner(owner: u64, live: u64, account: Option<u64>, snapshot: Option<u64>) -> bool {
@@ -2371,6 +2437,17 @@ mod managed_hidden_policy {
 
     pub(super) fn remove(allowed: bool, hidden: &mut std::collections::BTreeSet<u32>, id: u32) -> bool {
         allowed && id != 0 && hidden.remove(&id)
+    }
+
+    // An old release or repeated request is never interpreted as a toggle.
+    pub(super) fn compare_set(allowed: bool, hidden: &mut std::collections::BTreeSet<u32>,
+        id: u32, expected: bool, desired: bool) -> bool
+    {
+        if !allowed || id == 0 || expected == desired || hidden.contains(&id) != expected {
+            return false;
+        }
+        let changed = if desired { hidden.insert(id) } else { hidden.remove(&id) };
+        changed && hidden.contains(&id) == desired
     }
 
     #[cfg(test)]
@@ -2387,6 +2464,19 @@ mod managed_hidden_policy {
             ] {
                 assert!(!same_owner(owner, live, account, snapshot));
             }
+        }
+
+        #[test]
+        fn w52_hidden_property_compare_rejects_stale_and_duplicate_edges() {
+            let mut hidden = [20].into_iter().collect();
+            assert!(!compare_set(false,&mut hidden,10,false,true));
+            assert!(!compare_set(true,&mut hidden,0,false,true));
+            assert!(compare_set(true,&mut hidden,10,false,true));
+            assert!(!compare_set(true,&mut hidden,10,false,true));
+            assert!(!compare_set(true,&mut hidden,10,true,true));
+            assert!(compare_set(true,&mut hidden,10,true,false));
+            assert!(!compare_set(true,&mut hidden,10,true,false));
+            assert_eq!(hidden,[20].into_iter().collect());
         }
 
         #[test]
@@ -2662,6 +2752,232 @@ struct ShortcutPrefixChoice {
     history: Option<shortcut_launch_history::Target>,
 }
 
+/// Opaque read-only presentation identity; never authorizes cloud actions.
+#[derive(Clone)]
+pub(crate) struct InitialCloudConflictKey {
+    owner: SteamId,
+    epoch: u64,
+    app: AppId,
+    turn: u64,
+    read: u64,
+    review: Arc<()>,
+}
+
+impl InitialCloudConflictKey {
+    pub(crate) fn current(
+        state: &client::State, owner: SteamId, epoch: u64,
+        app: AppId, read: u64, review: &Arc<()>,
+    ) -> Option<Self> {
+        use client::state::CurrentCloudPresentation::Conflict;
+        if owner == 0 || epoch == 0 || app == 0 || read == 0
+            || owner != state.steam_id || epoch != state.launch_epoch
+            || state.account == "demo"
+            || state.current_cloud_presentation(app) != Some(Conflict)
+        {
+            return None;
+        }
+        let stamp = state.cloud_readout_stamp(app)?;
+        let report = state.cloud.get(&app)?;
+        if stamp.owner != owner || stamp.epoch != epoch || stamp.app_id != app
+            || stamp.turn == 0 || stamp.quota_read != read || !stamp.quota_finished
+            || report.finished == 0 || report.uploaded != 0 || report.downloaded != 0
+            || report.review_changed || !report.errors.is_empty() || report.conflicts.is_empty()
+            || !report.review.as_ref().is_some_and(|token| Arc::ptr_eq(token, review))
+            || crate::bigpicture::cloud_conflict::verified_origin(state, report) != Some(None)
+        {
+            return None;
+        }
+        Some(Self { owner, epoch, app, turn: stamp.turn, read, review: review.clone() })
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        (self.owner, self.epoch, self.app, self.turn, self.read)
+            == (other.owner, other.epoch, other.app, other.turn, other.read)
+            && Arc::ptr_eq(&self.review, &other.review)
+    }
+
+    fn still_current(&self, state: &client::State) -> bool {
+        Self::current(state, self.owner, self.epoch, self.app, self.read, &self.review)
+            .is_some_and(|current| self.same(&current))
+    }
+}
+
+#[derive(Default)]
+struct InitialCloudConflictNotices {
+    pending: BTreeMap<AppId, InitialCloudConflictKey>,
+    seen: HashMap<AppId, (SteamId, u64, u64)>,
+}
+
+impl InitialCloudConflictNotices {
+    fn retire(&mut self, state: &client::State) {
+        self.pending.retain(|_, key| key.still_current(state));
+        self.seen.retain(|_, (owner, epoch, _)| *owner == state.steam_id
+            && *epoch == state.launch_epoch);
+    }
+
+    fn observe(&mut self, state: &client::State, owner: SteamId, epoch: u64,
+        app: AppId, read: u64, review: &Arc<()>,
+    ) {
+        self.retire(state);
+        let Some(key) = InitialCloudConflictKey::current(state, owner, epoch, app, read, review)
+        else { return; };
+        if self.seen.insert(app, (owner, epoch, key.turn)) == Some((owner, epoch, key.turn)) {
+            return;
+        }
+        self.pending.insert(app, key);
+    }
+
+    fn take_for_display(&mut self, state: &client::State,
+        covered: Option<&InitialCloudConflictKey>,
+    ) -> usize {
+        if self.pending.is_empty() { return 0; }
+        self.retire(state);
+        // A consumed or modal-covered turn stays seen, even when its modal
+        // closes. A different App or newer paired turn is not suppressed.
+        std::mem::take(&mut self.pending).into_values()
+            .filter(|key| !covered.is_some_and(|modal| modal.same(key)))
+            .count()
+    }
+}
+
+#[cfg(test)]
+mod w52_initial_cloud_conflict_tests {
+    use super::*;
+    use client::{Event, Link, State};
+
+    fn logged_in() -> State {
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+        state.apply(&Event::Link(Link::Online));
+        state
+    }
+
+    fn conflict(app: AppId) -> model::CloudReport {
+        model::CloudReport {
+            app_id: app, finished: 1, review: Some(Arc::new(())),
+            conflicts: vec![model::CloudConflict {
+                name: "synthetic".into(), local_size: 4, local_time: 1,
+                cloud_time: 2, cloud_size: 8,
+            }],
+            files: vec![model::CloudFile {
+                name: "synthetic".into(), raw: "synthetic".into(),
+                size: 8, size_reported: true, time: 2,
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn apply_check(state: &mut State, read: u64, report: &model::CloudReport) {
+        let app_id = report.app_id;
+        state.apply(&Event::CloudSyncing { app_id });
+        state.apply(&Event::CloudQuotaReadStarted { owner: 7, epoch: 9, app_id, read });
+        if let Some(review) = &report.review {
+            state.apply(&Event::CloudReviewOrigin {
+                owner: 7, epoch: 9, app_id, report: review.clone(), origin: None,
+            });
+        }
+        state.apply(&Event::CloudReport { report: report.clone(), held_launch: None });
+        // Unknown quota is not a failed check or a missing terminal receipt.
+        state.apply(&Event::CloudQuotaReadFinished { owner: 7, epoch: 9, app_id, read, limit: None });
+    }
+
+    fn observe(notices: &mut InitialCloudConflictNotices, state: &State,
+        read: u64, report: &model::CloudReport)
+    {
+        notices.observe(state, 7, 9, report.app_id, read, report.review.as_ref().unwrap());
+    }
+
+    #[test]
+    fn notice_deduplicates_each_exact_turn_and_keeps_apps_independent() {
+        let mut state = logged_in();
+        let mut notices = InitialCloudConflictNotices::default();
+        let a = conflict(42);
+        let b = conflict(43);
+        apply_check(&mut state, 11, &a);
+        apply_check(&mut state, 12, &b);
+        // Normal untyped CloudReport is not sufficient to enqueue any notice.
+        assert_eq!(notices.take_for_display(&state, None), 0);
+        observe(&mut notices, &state, 11, &a);
+        observe(&mut notices, &state, 11, &a);
+        observe(&mut notices, &state, 12, &b);
+        let a_modal = InitialCloudConflictKey::current(&state, 7, 9, 42, 11,
+            a.review.as_ref().unwrap()).unwrap();
+        // Foreground A suppresses only A; the background B still notifies.
+        assert_eq!(notices.take_for_display(&state, Some(&a_modal)), 1);
+        observe(&mut notices, &state, 11, &a);
+        observe(&mut notices, &state, 12, &b);
+        assert_eq!(notices.take_for_display(&state, None), 0);
+        let next = conflict(42);
+        apply_check(&mut state, 13, &next);
+        observe(&mut notices, &state, 11, &a);
+        observe(&mut notices, &state, 13, &next);
+        // A former A modal cannot suppress a new A turn.
+        assert_eq!(notices.take_for_display(&state, Some(&a_modal)), 1);
+        observe(&mut notices, &state, 13, &next);
+        assert_eq!(notices.take_for_display(&state, None), 0);
+    }
+
+    #[test]
+    fn notice_rejects_wrong_identity_unknown_failure_changed_and_transfer() {
+        let mut state = logged_in();
+        let mut notices = InitialCloudConflictNotices::default();
+        let a = conflict(42);
+        apply_check(&mut state, 11, &a);
+        let token = a.review.as_ref().unwrap();
+        notices.observe(&state, 8, 9, 42, 11, token);
+        notices.observe(&state, 7, 8, 42, 11, token);
+        notices.observe(&state, 7, 9, 43, 11, token);
+        notices.observe(&state, 7, 9, 42, 10, token);
+        notices.observe(&state, 7, 9, 42, 11, &Arc::new(()));
+        assert_eq!(notices.take_for_display(&state, None), 0);
+        for (read, mutate) in [
+            (12, 0), (13, 1), (14, 2), (15, 3), (16, 4), (17, 5), (18, 6)
+        ] {
+            let mut bad = conflict(42);
+            match mutate {
+                0 => bad.finished = 0,
+                1 => bad.errors.push((String::new(), "fixture failure".into())),
+                2 => bad.review_changed = true,
+                3 => bad.uploaded = 1,
+                4 => bad.downloaded = 1,
+                5 => bad.conflicts.clear(),
+                _ => bad.errors.push((String::new(), "Cloud operation was cancelled.".into())),
+            }
+            apply_check(&mut state, read, &bad);
+            observe(&mut notices, &state, read, &bad);
+            assert_eq!(notices.take_for_display(&state, None), 0);
+        }
+    }
+
+    #[test]
+    fn notice_retires_before_display_on_disconnect_switch_or_new_begin() {
+        let mut state = logged_in();
+        let mut notices = InitialCloudConflictNotices::default();
+        let a = conflict(42);
+        apply_check(&mut state, 11, &a);
+        observe(&mut notices, &state, 11, &a);
+        state.apply(&Event::CloudSyncing { app_id: 42 });
+        assert_eq!(notices.take_for_display(&state, None), 0);
+        let b = conflict(43);
+        apply_check(&mut state, 12, &b);
+        observe(&mut notices, &state, 12, &b);
+        state.apply(&Event::Link(Link::Offline));
+        assert_eq!(notices.take_for_display(&state, None), 0);
+        state.apply(&Event::Link(Link::Online));
+        observe(&mut notices, &state, 12, &b);
+        assert_eq!(notices.take_for_display(&state, None), 0);
+        let mut state = logged_in();
+        let c = conflict(44);
+        apply_check(&mut state, 13, &c);
+        observe(&mut notices, &state, 13, &c);
+        state.apply(&Event::LoggedIn { steam_id: 8, account: "other fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 8, epoch: 10 });
+        state.apply(&Event::Link(Link::Online));
+        assert_eq!(notices.take_for_display(&state, None), 0);
+    }
+}
+
 #[derive(Default)]
 pub struct Library {
     pending_dlc: BTreeMap<u64,FrozenDlcReview>,
@@ -2773,6 +3089,7 @@ pub struct Library {
     /// Launch waiting on a Steam Cloud conflict choice.
     cloud_hold: Option<CloudHold>,
     cloud_toast_turns: HashMap<AppId, (SteamId, u64, u64)>,
+    initial_cloud_conflicts: InitialCloudConflictNotices,
     flags: Option<super::settings::SharedFlags>,
     /// Present only after a scan was blocked by the local update window.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2890,6 +3207,13 @@ impl Extension for Library {
     }
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        if matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
+            | client::Event::LaunchEpoch { .. } | client::Event::Link(_)
+            | client::Event::Connecting | client::Event::ConnectionError { .. }
+            | client::Event::LoginCancelled | client::Event::LoginFailed(_))
+        {
+            self.initial_cloud_conflicts.retire(ctx.state);
+        }
         #[cfg(all(target_os="linux",target_arch="aarch64"))]
         {
             let context=if let client::Event::LaunchEpoch{owner,epoch}=event {
@@ -3259,6 +3583,9 @@ impl Extension for Library {
                     hold.cancel_rejected = true;
                     hold.cancel_wait = None;
                 }
+            }
+            client::Event::CloudInitialConflictCheck { owner, epoch, app_id, read, review } => {
+                self.initial_cloud_conflicts.observe(ctx.state, *owner, *epoch, *app_id, *read, review);
             }
             client::Event::CloudReport { report, held_launch } => {
                 // A legacy AppID report cannot retire a choice or authorize a launch.
@@ -4452,8 +4779,15 @@ impl Library {
         due.sort_by_key(|(id, _)| self.games.get(id).is_none_or(|s| s.auto_update != 2));
     }
 
-    /// Like Steam: queue games that need an update, unless auto-updates are
-    /// off (globally, or "only when I launch it" for the game).
+    /// Four persisted policies have distinct intent, independently of the
+    /// dispatcher's global transfer admission and recovery safeguards.
+    fn automatic_update_intent(mode: u8, inherited: bool) -> bool {
+        match mode { 0 => inherited, 1 => false, 2 | 3 => true, _ => false }
+    }
+
+    /// Like Steam: queue games that need an update. The global transfer gate
+    /// is still required here and in the actor; an explicit setting is not a
+    /// manual install or permission to bypass that gate.
     fn auto_update(&mut self, ctx: &mut Ctx) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.deferred_update = None; }
@@ -4499,7 +4833,7 @@ impl Library {
                 }
                 false
             })
-            .filter(|g| self.games.get(&g.app_id).is_none_or(|s| s.auto_update != 1))
+            .filter(|g| Self::automatic_update_intent(self.games.get(&g.app_id).map_or(0, |s| s.auto_update), flags.auto_updates))
             .filter(|g| !ctx.state.download_queue.contains(&g.app_id))
             .filter(|g| {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -8669,6 +9003,18 @@ impl Library {
         }
     }
 
+    /// Called after the native foreground has had its current render pass.
+    /// Action::Toast uses the existing private feedback route; no save
+    /// names, account, or transfer-success language is emitted.
+    pub(crate) fn publish_initial_cloud_conflicts(
+        &mut self, ctx: &mut Ctx, covered: Option<&InitialCloudConflictKey>, allowed: bool,
+    ) {
+        let count = self.initial_cloud_conflicts.take_for_display(ctx.state, covered);
+        if allowed {
+            for _ in 0..count { ctx.toast(t!("Steam Cloud conflict")); }
+        }
+    }
+
     /// Used by the handheld install/manage/menu views and their tests.
     pub(crate) fn launch_dialog_pending(&self) -> bool {
         self.launch_dialog_pending_for(false)
@@ -8829,7 +9175,7 @@ impl Library {
         // after the unrelated installation/volume gates. Spare family copies
         // cannot silently replace the selected/personal copy.
         if let Some(block) = family_launch_block(ctx.state, id) {
-            ctx.toast(block.notice());
+            ctx.toast(block.final_launch_notice(ctx.state,id));
             return;
         }
         let Some(ticket) = client::LaunchCopyTicket::issue(ctx.state.steam_id, ctx.state.launch_epoch, game, volume) else {
@@ -8889,7 +9235,7 @@ impl Library {
             return;
         }
         if let Some(block) = family_launch_block(ctx.state, id) {
-            ctx.toast(block.notice());
+            ctx.toast(block.final_launch_notice(ctx.state,id));
             return;
         }
         // ARM confirms the current route in the session. A cold synchronous
@@ -8989,7 +9335,7 @@ impl Library {
             // The notice may outlive the running-copy report. Recheck here
             // without interfering with Cancel or recording a launch receipt.
             if let Some(block) = family_launch_block(ctx.state, id) {
-                ctx.toast(block.notice());
+                ctx.toast(block.final_launch_notice(ctx.state,id));
             } else {
                 if let Some(f) = &self.flags {
                     f.lock().unwrap().drm_host_ack = true;
@@ -13089,6 +13435,28 @@ mod themed_library_tests {
     }
 
     #[test]
+    fn w52_auto_update_four_stored_modes_and_legacy_unknown_roundtrip() {
+        for (mode, off, on) in [
+            (0,false,true),(1,false,false),(2,true,true),(3,true,true),(255,false,false)
+        ] {
+            assert_eq!(Library::automatic_update_intent(mode,false),off);
+            assert_eq!(Library::automatic_update_intent(mode,true),on);
+            let json=format!(r#"{{"games":{{"42":{{"auto_update":{mode}}}}}}}"#);
+            let old: Saved=serde_json::from_str(&json).unwrap();
+            assert_eq!(old.games[&42].auto_update,mode);
+            let round:Saved=serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+            assert_eq!(round.games[&42].auto_update,mode);
+        }
+        let mut lib=Library::default();
+        for mode in [0,1,2,3] {
+            lib.set_game_auto_update(42,mode);
+            assert_eq!(lib.game_manage_snapshot(42).auto_update,mode);
+        }
+        lib.set_game_auto_update(42,255);
+        assert_eq!(lib.game_manage_snapshot(42).auto_update,3);
+    }
+
+    #[test]
     fn automatic_update_priority_keeps_libraries_and_tie_order() {
         let mut lib = Library::default();
         lib.set_game_auto_update(4, 2);
@@ -13331,7 +13699,7 @@ impl Library {
     pub(crate) fn download_update_mode(&self, owner: model::SteamId, id: AppId) -> Option<u8> {
         (owner != 0 && self.account == Some(owner))
             .then(|| self.games.get(&id).map_or(0, |g| g.auto_update))
-            .filter(|mode| *mode <= 2)
+            .filter(|mode| *mode <= 3)
     }
 
     /// next_update_check arms a *library scan*, never a particular job. The
@@ -13451,6 +13819,46 @@ impl Library {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let cache_owner = self.collections_base.as_ref().map(|(id, _)| *id);
         managed_hidden_policy::same_owner(owner, current, self.account, cache_owner).then_some(&self.hidden)
+    }
+
+    /// Current account library property, not the local anonymous snapshot or
+    /// a device collection. Require a loaded current cloud baseline before
+    /// presenting an actionable boolean; unavailable does not mean unchecked.
+    pub(crate) fn property_hidden_review(&self, state: &client::State, owner: SteamId,
+        id: AppId) -> Option<PropertyHiddenReview>
+    {
+        if !state.online() || state.phase != client::state::Phase::LoggedIn
+            || state.account == "demo" || state.launch_epoch == 0 || id == 0
+            || !self.collections_loaded
+            || self.collections_base.as_ref().map(|b| b.0) != Some(owner)
+            || state.apps.as_ref().and_then(|apps| apps.get(&id))
+                .is_none_or(|app| app.app_id != id || app.is_dlc())
+        { return None; }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !self.active_collection_account(state)
+            || matches!(self.collections_view, Some(CollectionsView::Device(_))) { return None; }
+        let hidden = self.managed_hidden(owner, state.steam_id)?.contains(&id);
+        let writable = !self.collections_saving
+            && self.collections_retry.is_none_or(|at| std::time::Instant::now() >= at);
+        Some(PropertyHiddenReview { owner, login: state.launch_epoch, app: id,
+            revision: self.collections_rev, hidden, writable })
+    }
+
+    /// Recheck the entire review and read back the actual local managed
+    /// membership before invalidating caches. Existing async cloud sync
+    /// retains its own guards and receipt; this does not claim a remote ack.
+    pub(crate) fn set_property_hidden(&mut self, ctx: &mut Ctx,
+        expected: PropertyHiddenReview, desired: bool) -> bool
+    {
+        let allowed = expected.writable
+            && self.property_hidden_review(ctx.state, expected.owner, expected.app) == Some(expected);
+        if !managed_hidden_policy::compare_set(allowed, &mut self.hidden, expected.app,
+            expected.hidden, desired) { return false; }
+        if self.managed_hidden(expected.owner,ctx.state.steam_id)
+            .map(|items| items.contains(&expected.app)) != Some(desired) { return false; }
+        self.bump_collections_rev();
+        self.sync_collections(ctx);
+        true
     }
 
     pub(crate) fn restore_managed_hidden(&mut self, ctx: &mut Ctx, owner: u64, id: AppId) -> bool {
@@ -13691,7 +14099,35 @@ impl Library {
     }
 
     pub(crate) fn set_game_auto_update(&mut self, id: AppId, mode: u8) {
-        self.games.entry(id).or_default().auto_update = mode.min(2);
+        if id != 0 && mode <= 3 {
+            self.games.entry(id).or_default().auto_update = mode;
+        }
+    }
+
+    /// A raw stored policy observed for the current account/app. Unknown
+    /// discriminants are returned as raw data, not mapped to a known choice.
+    pub(crate) fn game_auto_update_review(&self, state: &client::State,
+        owner: SteamId, id: AppId) -> Option<u8>
+    {
+        if owner == 0 || owner != state.steam_id || self.account != Some(owner)
+            || state.account == "demo" || state.launch_epoch == 0 || id == 0
+            || state.apps.as_ref().and_then(|apps| apps.get(&id))
+                .is_none_or(|app| app.app_id != id || app.is_dlc())
+        {return None;}
+        Some(self.games.get(&id).map_or(0,|s|s.auto_update))
+    }
+
+    /// Compare the actual displayed stored value and current owner. Even an
+    /// unrecognized old value can be explicitly corrected, but is not treated
+    /// as a confirmed inherited or high-priority value.
+    pub(crate) fn compare_game_auto_update(&mut self, state: &client::State,
+        owner: SteamId, id: AppId, expected: u8, desired: u8) -> bool
+    {
+        if desired > 3 || self.game_auto_update_review(state,owner,id)!=Some(expected) {
+            return false;
+        }
+        if expected != desired { self.set_game_auto_update(id, desired); }
+        self.download_update_mode(owner, id) == Some(desired)
     }
 
     fn sync_background_download_overrides(&self) {
@@ -14317,6 +14753,81 @@ fn w24_family_launch_gate_never_substitutes_busy_preferred_or_personal_copy() {
     assert_eq!(family_launch_block(&state, 202), None);
     state.apply(&client::Event::Link(client::Link::Offline));
     assert_eq!(family_launch_block(&state, 202), None);
+}
+
+#[test]
+fn w52_final_family_copy_notice_uses_actual_required_copy_and_fresh_report() {
+    use client::family::{self,CopySource,Ownership};
+    use FamilyLaunchBlock::*;
+    let mut state=w24_family_test_state();
+    w24_family_report(&mut state,202,&[(10,7)]);
+    let block=family_launch_block(&state,202).expect("the occupied personal copy blocks");
+    assert_eq!(block,PreferredLenderBusy);
+    let status=family::inspect(&state,202);
+    assert!(matches!(&status.ownership,Ownership::Owned{preferred_lender:Some(8),..}));
+    let occupancy=family::copy_occupancy(&state,202).expect("fresh test report");
+    assert_eq!(final_launch_copy_title(block,Some(7),&status,Some(&occupancy)),t!("Your copy is in use"));
+    let own=block.final_launch_notice(&state,202);
+    assert!(own.starts_with(t!("Your copy is in use")));
+    assert!(!own.contains(t!("Preferred copy in use")));
+    assert!(!own.contains(t!("View copies")));
+    assert!(own.contains(t!("Game details")));
+    // Loss of display freshness does not lift the existing negative gate.
+    assert_eq!(final_launch_copy_title(block,Some(7),&status,None),t!("Copy availability unknown"));
+    assert_eq!(family_launch_block(&state,202),Some(block));
+    assert_eq!(final_launch_copy_title(block,None,&status,Some(&occupancy)),t!("Copy availability unknown"));
+    let mut contradictory=status.clone();
+    contradictory.ownership=Ownership::Unknown;
+    assert_eq!(final_launch_copy_title(block,Some(7),&contradictory,Some(&occupancy)),t!("Copy availability unknown"));
+
+    w24_family_report(&mut state,201,&[(10,8)]);
+    let block=family_launch_block(&state,201).expect("explicit preferred occupied");
+    assert_eq!(block,PreferredLenderBusy);
+    let status=family::inspect(&state,201);
+    let occupancy=family::copy_occupancy(&state,201).expect("fresh borrowed report");
+    let borrowed=block.final_launch_notice(&state,201);
+    assert!(borrowed.starts_with(t!("Preferred copy in use")));
+    assert!(borrowed.contains(t!("Game details")));
+    assert!(!borrowed.contains(t!("View copies")));
+    let mut unconfirmed=status.clone();
+    unconfirmed.source=CopySource::Multiple;
+    assert_eq!(final_launch_copy_title(block,Some(7),&unconfirmed,Some(&occupancy)),t!("Copy availability unknown"));
+    if let Ownership::Borrowed{preferred_selected,..}=&mut unconfirmed.ownership{*preferred_selected=false;}
+    unconfirmed.source=CopySource::Preferred(8);
+    assert_eq!(final_launch_copy_title(block,Some(7),&unconfirmed,Some(&occupancy)),t!("Copy availability unknown"));
+    w24_family_report(&mut state,201,&[(10,8),(9,9)]);
+    assert_eq!(family_launch_block(&state,201),Some(AllCopiesInUse));
+    assert_eq!(AllCopiesInUse.final_launch_notice(&state,201),AllCopiesInUse.notice());
+    w24_family_report(&mut state,201,&[(9,9)]);
+    assert_eq!(family_launch_block(&state,201),None);
+}
+
+#[cfg(all(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+#[test]
+fn w52_final_family_copy_notice_actual_launch_dispatch_is_still_inert() {
+    for (id,owner,expected) in [(202,7,t!("Your copy is in use")),
+        (201,8,t!("Preferred copy in use"))] {
+        let game=InstalledGame{app_id:id,name:"Fixture".into(),
+            install_dir:"w52-family-no-game".into(),library:"w52-family-no-library".into(),
+            size_on_disk:0,last_updated:None,last_update_bytes:None,last_played:None,
+            playtime_minutes:None,state:model::InstallState::Installed};
+        let mut state=w24_family_test_state();
+        w24_family_report(&mut state,id,&[(10,owner)]);
+        let mut lib=Library::default();
+        let local=local::LocalState{games:vec![game],..Default::default()};
+        let theme=Theme::default();
+        let mut registry=extensions::Registry::default();
+        let mut actions=Vec::new();
+        let (tx,mut commands)=tokio::sync::mpsc::unbounded_channel();
+        let client=client::Client::from_sender(tx);
+        {
+            let mut ctx=Ctx::new(&state,&local,&theme,1.0,&client,&mut registry,&mut actions);
+            lib.run_main_action(&mut ctx,id);
+        }
+        assert!(commands.try_recv().is_err(),"negative gate emits neither launch nor preference write");
+        assert!(matches!(actions.as_slice(),[extensions::Action::Toast(text)]
+            if text.starts_with(expected) && text.contains(t!("Game details")) && !text.contains(t!("View copies"))));
+    }
 }
 
 #[cfg(all(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
