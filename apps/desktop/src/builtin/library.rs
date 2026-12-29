@@ -598,7 +598,7 @@ struct GameSettings {
     /// Version branch ("" = installed/public).
     branch: String,
     beta_code: String,
-    /// 0 always, 1 on launch, 2 high priority.
+    /// Stable disk values: 0 inherits, 1 on launch, 2 high priority, 3 explicit normal.
     auto_update: u8,
     /// 0 global, 1 allow, 2 never.
     background: u8,
@@ -2363,6 +2363,16 @@ pub(crate) fn setup_state(ctx: &Ctx, id: AppId, installed: bool) -> Setup {
 
 pub type SharedLibraryLayout = Arc<Mutex<Vec<themes::Node>>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PropertyHiddenReview {
+    pub owner: SteamId,
+    pub login: u64,
+    pub app: AppId,
+    pub revision: u64,
+    pub hidden: bool,
+    pub writable: bool,
+}
+
 /// Shared by the hidden list and its action, so neither can cross a sign-in.
 mod managed_hidden_policy {
     pub(super) fn same_owner(owner: u64, live: u64, account: Option<u64>, snapshot: Option<u64>) -> bool {
@@ -2371,6 +2381,17 @@ mod managed_hidden_policy {
 
     pub(super) fn remove(allowed: bool, hidden: &mut std::collections::BTreeSet<u32>, id: u32) -> bool {
         allowed && id != 0 && hidden.remove(&id)
+    }
+
+    // An old release or repeated request is never interpreted as a toggle.
+    pub(super) fn compare_set(allowed: bool, hidden: &mut std::collections::BTreeSet<u32>,
+        id: u32, expected: bool, desired: bool) -> bool
+    {
+        if !allowed || id == 0 || expected == desired || hidden.contains(&id) != expected {
+            return false;
+        }
+        let changed = if desired { hidden.insert(id) } else { hidden.remove(&id) };
+        changed && hidden.contains(&id) == desired
     }
 
     #[cfg(test)]
@@ -2387,6 +2408,19 @@ mod managed_hidden_policy {
             ] {
                 assert!(!same_owner(owner, live, account, snapshot));
             }
+        }
+
+        #[test]
+        fn w52_hidden_property_compare_rejects_stale_and_duplicate_edges() {
+            let mut hidden = [20].into_iter().collect();
+            assert!(!compare_set(false,&mut hidden,10,false,true));
+            assert!(!compare_set(true,&mut hidden,0,false,true));
+            assert!(compare_set(true,&mut hidden,10,false,true));
+            assert!(!compare_set(true,&mut hidden,10,false,true));
+            assert!(!compare_set(true,&mut hidden,10,true,true));
+            assert!(compare_set(true,&mut hidden,10,true,false));
+            assert!(!compare_set(true,&mut hidden,10,true,false));
+            assert_eq!(hidden,[20].into_iter().collect());
         }
 
         #[test]
@@ -4452,8 +4486,15 @@ impl Library {
         due.sort_by_key(|(id, _)| self.games.get(id).is_none_or(|s| s.auto_update != 2));
     }
 
-    /// Like Steam: queue games that need an update, unless auto-updates are
-    /// off (globally, or "only when I launch it" for the game).
+    /// Four persisted policies have distinct intent, independently of the
+    /// dispatcher's global transfer admission and recovery safeguards.
+    fn automatic_update_intent(mode: u8, inherited: bool) -> bool {
+        match mode { 0 => inherited, 1 => false, 2 | 3 => true, _ => false }
+    }
+
+    /// Like Steam: queue games that need an update. The global transfer gate
+    /// is still required here and in the actor; an explicit setting is not a
+    /// manual install or permission to bypass that gate.
     fn auto_update(&mut self, ctx: &mut Ctx) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.deferred_update = None; }
@@ -4499,7 +4540,7 @@ impl Library {
                 }
                 false
             })
-            .filter(|g| self.games.get(&g.app_id).is_none_or(|s| s.auto_update != 1))
+            .filter(|g| Self::automatic_update_intent(self.games.get(&g.app_id).map_or(0, |s| s.auto_update), flags.auto_updates))
             .filter(|g| !ctx.state.download_queue.contains(&g.app_id))
             .filter(|g| {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -13089,6 +13130,28 @@ mod themed_library_tests {
     }
 
     #[test]
+    fn w52_auto_update_four_stored_modes_and_legacy_unknown_roundtrip() {
+        for (mode, off, on) in [
+            (0,false,true),(1,false,false),(2,true,true),(3,true,true),(255,false,false)
+        ] {
+            assert_eq!(Library::automatic_update_intent(mode,false),off);
+            assert_eq!(Library::automatic_update_intent(mode,true),on);
+            let json=format!(r#"{{"games":{{"42":{{"auto_update":{mode}}}}}}}"#);
+            let old: Saved=serde_json::from_str(&json).unwrap();
+            assert_eq!(old.games[&42].auto_update,mode);
+            let round:Saved=serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+            assert_eq!(round.games[&42].auto_update,mode);
+        }
+        let mut lib=Library::default();
+        for mode in [0,1,2,3] {
+            lib.set_game_auto_update(42,mode);
+            assert_eq!(lib.game_manage_snapshot(42).auto_update,mode);
+        }
+        lib.set_game_auto_update(42,255);
+        assert_eq!(lib.game_manage_snapshot(42).auto_update,3);
+    }
+
+    #[test]
     fn automatic_update_priority_keeps_libraries_and_tie_order() {
         let mut lib = Library::default();
         lib.set_game_auto_update(4, 2);
@@ -13331,7 +13394,7 @@ impl Library {
     pub(crate) fn download_update_mode(&self, owner: model::SteamId, id: AppId) -> Option<u8> {
         (owner != 0 && self.account == Some(owner))
             .then(|| self.games.get(&id).map_or(0, |g| g.auto_update))
-            .filter(|mode| *mode <= 2)
+            .filter(|mode| *mode <= 3)
     }
 
     /// next_update_check arms a *library scan*, never a particular job. The
@@ -13451,6 +13514,46 @@ impl Library {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let cache_owner = self.collections_base.as_ref().map(|(id, _)| *id);
         managed_hidden_policy::same_owner(owner, current, self.account, cache_owner).then_some(&self.hidden)
+    }
+
+    /// Current account library property, not the local anonymous snapshot or
+    /// a device collection. Require a loaded current cloud baseline before
+    /// presenting an actionable boolean; unavailable does not mean unchecked.
+    pub(crate) fn property_hidden_review(&self, state: &client::State, owner: SteamId,
+        id: AppId) -> Option<PropertyHiddenReview>
+    {
+        if !state.online() || state.phase != client::state::Phase::LoggedIn
+            || state.account == "demo" || state.launch_epoch == 0 || id == 0
+            || !self.collections_loaded
+            || self.collections_base.as_ref().map(|b| b.0) != Some(owner)
+            || state.apps.as_ref().and_then(|apps| apps.get(&id))
+                .is_none_or(|app| app.app_id != id || app.is_dlc())
+        { return None; }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !self.active_collection_account(state)
+            || matches!(self.collections_view, Some(CollectionsView::Device(_))) { return None; }
+        let hidden = self.managed_hidden(owner, state.steam_id)?.contains(&id);
+        let writable = !self.collections_saving
+            && self.collections_retry.is_none_or(|at| std::time::Instant::now() >= at);
+        Some(PropertyHiddenReview { owner, login: state.launch_epoch, app: id,
+            revision: self.collections_rev, hidden, writable })
+    }
+
+    /// Recheck the entire review and read back the actual local managed
+    /// membership before invalidating caches. Existing async cloud sync
+    /// retains its own guards and receipt; this does not claim a remote ack.
+    pub(crate) fn set_property_hidden(&mut self, ctx: &mut Ctx,
+        expected: PropertyHiddenReview, desired: bool) -> bool
+    {
+        let allowed = expected.writable
+            && self.property_hidden_review(ctx.state, expected.owner, expected.app) == Some(expected);
+        if !managed_hidden_policy::compare_set(allowed, &mut self.hidden, expected.app,
+            expected.hidden, desired) { return false; }
+        if self.managed_hidden(expected.owner,ctx.state.steam_id)
+            .map(|items| items.contains(&expected.app)) != Some(desired) { return false; }
+        self.bump_collections_rev();
+        self.sync_collections(ctx);
+        true
     }
 
     pub(crate) fn restore_managed_hidden(&mut self, ctx: &mut Ctx, owner: u64, id: AppId) -> bool {
@@ -13691,7 +13794,35 @@ impl Library {
     }
 
     pub(crate) fn set_game_auto_update(&mut self, id: AppId, mode: u8) {
-        self.games.entry(id).or_default().auto_update = mode.min(2);
+        if id != 0 && mode <= 3 {
+            self.games.entry(id).or_default().auto_update = mode;
+        }
+    }
+
+    /// A raw stored policy observed for the current account/app. Unknown
+    /// discriminants are returned as raw data, not mapped to a known choice.
+    pub(crate) fn game_auto_update_review(&self, state: &client::State,
+        owner: SteamId, id: AppId) -> Option<u8>
+    {
+        if owner == 0 || owner != state.steam_id || self.account != Some(owner)
+            || state.account == "demo" || state.launch_epoch == 0 || id == 0
+            || state.apps.as_ref().and_then(|apps| apps.get(&id))
+                .is_none_or(|app| app.app_id != id || app.is_dlc())
+        {return None;}
+        Some(self.games.get(&id).map_or(0,|s|s.auto_update))
+    }
+
+    /// Compare the actual displayed stored value and current owner. Even an
+    /// unrecognized old value can be explicitly corrected, but is not treated
+    /// as a confirmed inherited or high-priority value.
+    pub(crate) fn compare_game_auto_update(&mut self, state: &client::State,
+        owner: SteamId, id: AppId, expected: u8, desired: u8) -> bool
+    {
+        if desired > 3 || self.game_auto_update_review(state,owner,id)!=Some(expected) {
+            return false;
+        }
+        if expected != desired { self.set_game_auto_update(id, desired); }
+        self.download_update_mode(owner, id) == Some(desired)
     }
 
     fn sync_background_download_overrides(&self) {

@@ -1584,7 +1584,9 @@ pub(crate) fn auto_update_label(mode: u8) -> &'static str {
     match mode {
         1 => t!("Only update when I launch it"),
         2 => t!("High priority: update before other games"),
-        _ => t!("Always keep this game updated"),
+        3 => t!("Always keep this game updated"),
+        0 => t!("Use the global setting"),
+        _ => t!("Unavailable"),
     }
 }
 
@@ -2570,8 +2572,12 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     )
     .activated
     {
-        let next = (snap.auto_update + 1) % 3;
-        with_library(f.app, f.actions, |lib, _| lib.set_game_auto_update(id, next));
+        let next = match snap.auto_update { 0 => 1, 1 => 3, 3 => 2, _ => 0 };
+        if let Some(owner) = super::identity::viewer(&f.app.state).filter(|_| !f.app.demo) {
+            with_library(f.app, f.actions, |lib, cx| {
+                lib.compare_game_auto_update(cx.state, owner, id, snap.auto_update, next);
+            });
+        }
     }
     y += row_step;
 
