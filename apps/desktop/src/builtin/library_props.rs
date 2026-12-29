@@ -635,7 +635,7 @@ impl Library {
 
     /// File management uses the native check, never a browser or a sync.
     fn cloud_file_list(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, dir: &std::path::Path) {
-        use super::cloud_browser::{Selection, file_size_label, file_row_id};
+        use super::cloud_browser::{Selection, file_size_label, with_file_row};
         let state = ctx.state;
         let report = Self::current_cloud_property_report(state, app, state.cloud.get(&app));
         let live = crate::offline_ui::cloud_live(state);
@@ -732,7 +732,7 @@ impl Library {
             ui.set_width(ui.available_width());
             egui::ScrollArea::vertical().id_salt(scroll_scope).max_height(260.0).show(ui, |ui| {
                 for f in &r.files {
-                    ui.push_id(file_row_id(list_scope, f), |ui| {
+                    with_file_row(ui, list_scope, f, |ui| {
                         let unambiguous = browser.displayed_row_selectable(f);
                         ui.horizontal(|ui| {
                             ui.label(w::text(icons::NOTE, 13.0, t.text_faint));

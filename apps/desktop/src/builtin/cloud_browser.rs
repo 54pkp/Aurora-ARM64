@@ -139,6 +139,17 @@ pub(super) fn file_row_id(scope: egui::Id, file: &model::CloudFile) -> egui::Id 
     scope.with(("cloud-file", &file.raw, &file.name, file.size, file.time))
 }
 
+/// Give the actual auto-ID widgets an exact row root. A salted child scope
+/// alone still uses its parent's auto counter as part of the unique widget ID.
+pub(super) fn with_file_row<R>(
+    ui: &mut egui::Ui,
+    list: egui::Id,
+    file: &model::CloudFile,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    ui.scope_builder(egui::UiBuilder::new().scope_id(file_row_id(list, file)), contents)
+}
+
 fn same_turn(a: client::state::CloudReadoutStamp, b: client::state::CloudReadoutStamp) -> bool {
     a.owner == b.owner && a.epoch == b.epoch && a.app_id == b.app_id && a.turn == b.turn
 }
@@ -717,8 +728,8 @@ mod tests {
         assert_ne!(row, file_row_id(scope, &changed), "replaced version is not same control");
         let scroll = browser.scroll_identity().unwrap();
 
-        // Exercise the same egui push_id and real button as the renderer,
-        // with an order reversal but no click, file access or cloud command.
+        // Exercise the production row scope and real button with the
+        // renderer's nested layouts and reorder, without a click or cloud command.
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
         let theme = ui::Theme::daylight();
@@ -728,10 +739,17 @@ mod tests {
             let mut next = [egui::Id::NULL; 2];
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 for i in order {
-                    ui.push_id(file_row_id(scope, &report.files[i]), |ui| {
-                        let button = ui::widgets::icon_button_sized(ui, &theme, ui::icons::TRASH, "synthetic", false, 0, 22.0);
-                        assert!(!button.clicked());
-                        next[i] = button.id;
+                    with_file_row(ui, scope, &report.files[i], |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("synthetic");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add_enabled_ui(true, |ui| {
+                                    let button = ui::widgets::icon_button_sized(ui, &theme, ui::icons::TRASH, "synthetic", false, 0, 22.0);
+                                    assert!(!button.clicked());
+                                    next[i] = button.id;
+                                });
+                            });
+                        });
                     });
                 }
             });
