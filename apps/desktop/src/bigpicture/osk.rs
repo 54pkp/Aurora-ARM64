@@ -2583,9 +2583,10 @@ enum PhysicalEdit {
     ChatPaste(String),
     CancelChatPreedit,
     ExtendChatSelection(OverlayAction),
-    // A Key+Text pair already claimed by the frame's visible candidate
-    // page remains a candidate (or a retired event), never literal text.
-    Candidate { slot: usize, repeat: bool },
+    // A Key+Text pair claimed at capture remains a candidate (or a retired
+    // event), never literal text. Only an explicit Space with no visible
+    // candidates can finish the raw spelling instead of selecting a word.
+    Candidate { slot: usize, repeat: bool, raw_space: bool },
     Backspace { word: bool, repeat: bool },
     BackspaceRelease,
     Action(OverlayAction),
@@ -2807,7 +2808,8 @@ fn edit_physical_with_managed_paste(
                     && let Some(slot) = physical_candidate(*key, text)
                     && (*key == Key::Space || slot < state.pinyin.candidates().len())
                 {
-                    pairs.push((at, slot, *repeat));
+                    let raw_space = *key == Key::Space && state.pinyin.candidates().is_empty();
+                    pairs.push((at, slot, *repeat, raw_space));
                 }
             }
         });
@@ -2826,13 +2828,13 @@ fn edit_physical_with_managed_paste(
         }
         let at = position;
         position += 1;
-        if let Some(&(start, slot, repeat)) = pairs.peek() {
+        if let Some(&(start, slot, repeat, raw_space)) = pairs.peek() {
             if at == start {
                 return false;
             }
             if at == start + 1 && matches!(event, Event::Text(_)) {
                 pairs.next();
-                edits.push(PhysicalEdit::Candidate { slot, repeat });
+                edits.push(PhysicalEdit::Candidate { slot, repeat, raw_space });
                 return false;
             }
         }
@@ -2948,14 +2950,22 @@ fn edit_physical_with_managed_paste(
         } else {
             state.physical_backspace = None;
         }
-        if let PhysicalEdit::Candidate { slot, repeat } = &edit {
+        if let PhysicalEdit::Candidate { slot, repeat, raw_space } = &edit {
             // Candidate identity belongs to the visible preedit at capture,
             // not the current string length. A prior candidate/correction
             // may retire every syllable; consume the remainder of that queue
             // instead of reinterpreting its already-consumed Key+Text pairs.
             // A correction or page turn wins; a held key cannot pick an
             // unseen suffix. Standalone Text/Paste remains literal.
-            if !state.pinyin.is_empty() && index == 0 && !navigating && !*repeat && !has_paste {
+            // A real first Space on an unmatched spelling is an explicit
+            // literal commit, not a visible candidate selection. Preserve
+            // its order before a later physical Paste; a managed reply or
+            // earlier edit still owns index zero, and stale/repeat picks
+            // remain fenced. Visible candidates keep the paste-wide veto.
+            let raw_commit = *raw_space && *slot == 0 && state.pinyin.candidates().is_empty();
+            let visible_pick = !*raw_space && state.pinyin.candidates().get(*slot).is_some();
+            if !state.pinyin.is_empty() && index == 0 && !navigating && !*repeat
+                && (raw_commit || (visible_pick && !has_paste)) {
                 if let Some(max) = alias_max_chars {
                     let word = state.pinyin.candidates().get(*slot).copied()
                         .unwrap_or_else(|| state.pinyin.preedit());
@@ -2968,8 +2978,9 @@ fn edit_physical_with_managed_paste(
                 state.reset_preedit_keys();
                 if let Some(word) = state.pinyin.commit(*slot) {
                     handled = insert_text_at_caret(state, text, word, alias_max_chars, false);
-                } else {
+                } else if raw_commit {
                     // Space also mirrors the OSK's literal spelling fallback.
+                    // A formerly visible slot never falls back to raw text.
                     let raw = state.pinyin.preedit().to_owned();
                     if alias_max_chars.is_some_and(|max| raw.chars().count() > alias_room_for_insert(state, text, max)) {
                         continue;
@@ -9211,8 +9222,12 @@ mod tests {
         let mut state = OskState::local_draft();
         let mut text = "old".to_owned();
         state.sync_target(Id::new("synthetic first field"), &text);
+        // Like the launcher, establish the current field's input policy
+        // before editing. A change of policy must retire old selection.
+        state.allow_pinyin(true);
         apply_overlay_action(&mut state, &mut text, OverlayAction::SelectAll, None, false);
         preedit(&mut state, "shi");
+        assert!(state.selected_all);
         let before = state.pinyin.revision();
         assert!(!edit_launcher_physical_segment(&mut state, &mut text, &ctx,
             true, true, false, Some("\u{0000}".into())).0);
@@ -9264,8 +9279,10 @@ mod tests {
         let mut state=OskState::local_draft();
         let mut text=String::from("original");
         state.sync_target(Id::unique("w52-paste-synthetic"),&text);
+        state.allow_pinyin(true);
         let _=apply_overlay_action(&mut state,&mut text,OverlayAction::SelectAll,None,false);
         preedit(&mut state,"shi");
+        assert!(state.selected_all);
         assert!(state.pinyin.next_page());
         let revision=state.pinyin.revision();
         let caret=state.caret;
@@ -9277,6 +9294,16 @@ mod tests {
         assert_eq!(state.pinyin.preedit(),"shi");
         assert_eq!((state.pinyin.page(),state.pinyin.revision()),(2,revision));
         assert!(state.selected_all);
+        // Ctrl+V is also a request, not a textual edit.
+        state.ctrl = true;
+        actions.clear();
+        compose(&mut state,OverlayAction::Char('v'),&mut actions);
+        assert_eq!(actions,[OverlayAction::Char('v')]);
+        let request=apply_overlay_action(&mut state,&mut text,actions[0],None,false);
+        assert!(request.request_paste && !request.changed);
+        assert!(state.selected_all);
+        assert_eq!(state.caret,caret);
+        assert_eq!((state.pinyin.page(),state.pinyin.revision()),(2,revision));
         for literal in ["","\u{2028}","\u{0000}"] {
             ctx.input_mut(|i|i.events.push(egui::Event::Paste(literal.into())));
             assert!(!edit_physical(&mut state,&mut text,&ctx,true,false,true));
@@ -9664,6 +9691,80 @@ mod tests {
         assert!(edit_physical(&mut state,&mut text,&ctx,true,false,true));
         assert_eq!(text,"旧fps55!");
         assert!(!state.composing());
+    }
+
+    #[test]
+    fn w52_empty_space_raw_commit_is_ordered_but_visible_or_retired_candidates_stay_fenced() {
+        use egui::{Event,Key,Modifiers};
+        let key = |code,repeat| Event::Key { key:code, physical_key:None, pressed:true,repeat,modifiers:Modifiers::NONE };
+        let ctx=egui::Context::default();
+        ctx.input_mut(|input| input.raw.focused = true);
+        let mut state=OskState::default();
+        let mut text="old".to_owned();
+        state.sync_target(Id::unique("synthetic-paste-order"),&text);
+        preedit(&mut state,"fps");
+        assert!(state.pinyin.candidates().is_empty());
+        ctx.input_mut(|i| i.events.extend([key(Key::Space,false),Event::Text(" ".into()),
+            Event::Paste("!".into()),key(Key::Enter,false)]));
+        assert!(edit_physical(&mut state,&mut text,&ctx,true,false,true));
+        assert_eq!(text,"oldfps!");
+        assert!(!state.composing());
+        assert!(!ctx.input(|i|i.key_pressed(Key::Enter)));
+
+        // A visible candidate in a frame with paste still has no authority
+        // to insert before the literal payload.
+        preedit(&mut state,"shi");
+        assert!(!state.pinyin.candidates().is_empty());
+        let revision=state.pinyin.revision();
+        ctx.input_mut(|i| {
+            i.events.clear();
+            i.events.extend([key(Key::Space,false),Event::Text(" ".into()),Event::Paste("\u{0000}".into())]);
+        });
+        assert!(!edit_physical(&mut state,&mut text,&ctx,true,false,true));
+        assert_eq!(text,"oldfps!");
+        assert_eq!((state.pinyin.preedit(),state.pinyin.revision()),("shi",revision));
+        ctx.input_mut(|i| {
+            i.events.clear();
+            i.events.extend([key(Key::Space,false),Event::Text(" ".into()),Event::Paste("?".into())]);
+        });
+        assert!(edit_physical(&mut state,&mut text,&ctx,true,false,true));
+        assert_eq!(text,"oldfps!?");
+        assert!(!state.composing());
+
+        // An earlier rejected literal/managed payload, or a repeat, cannot
+        // re-authorize a Space aimed at the old composition.
+        for (paste_first, repeat) in [(true,false),(false,true)] {
+            state.cancel_preedit();
+            preedit(&mut state,"fps");
+            let revision=state.pinyin.revision();
+            ctx.input_mut(|i| {
+                i.events.clear();
+                if paste_first { i.events.push(Event::Paste("\u{0000}".into())); }
+                i.events.extend([key(Key::Space,repeat),Event::Text(" ".into())]);
+                if !paste_first { i.events.push(Event::Paste("\u{0000}".into())); }
+            });
+            assert!(!edit_physical(&mut state,&mut text,&ctx,true,false,true));
+            assert_eq!(text,"oldfps!?");
+            assert_eq!((state.pinyin.preedit(),state.pinyin.revision()),("fps",revision));
+        }
+        // The managed visit's already validated reply occupies the first
+        // edit position, even when the literal itself is rejected.
+        state.cancel_preedit();
+        preedit(&mut state,"fps");
+        let revision=state.pinyin.revision();
+        ctx.input_mut(|i| {
+            i.events.clear();
+            i.events.extend([key(Key::Space,false),Event::Text(" ".into())]);
+        });
+        assert!(!edit_launcher_physical_segment(&mut state,&mut text,&ctx,true,true,false,
+            Some("\u{0000}".into())).0);
+        assert_eq!(text,"oldfps!?");
+        assert_eq!((state.pinyin.preedit(),state.pinyin.revision()),("fps",revision));
+        // Genuine policy revocation still retires the old field's selection.
+        apply_overlay_action(&mut state,&mut text,OverlayAction::SelectAll,None,false);
+        assert!(state.selected_all);
+        state.allow_pinyin(false);
+        assert!(!state.selected_all && !state.composing());
     }
 
     #[test]

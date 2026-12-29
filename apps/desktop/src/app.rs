@@ -3349,9 +3349,11 @@ mod popup_policy_tests {
     fn w32_group_fixture(owner: model::SteamId) -> client::State {
         let mut state = client::State::default();
         state.apply(&client::Event::LoggedIn { steam_id: owner, account: "synthetic".into() });
-        state.launch_epoch = 1;
+        // Publish the authenticated actor epoch through the real reducer:
+        // merely assigning launch_epoch leaves the private inbox witness unarmed.
+        state.apply(&client::Event::LaunchEpoch { owner, epoch: 1 });
+        state.apply(&client::Event::Link(client::Link::Online));
         state.connection_attempt = Some(1);
-        state.link = client::Link::Online;
         state.apply(&client::Event::ChatGroups(vec![model::ChatGroup {
             id: 100, name: "Synthetic group".into(), default_chat_id: 10,
             desktop_notification_level: 4,
@@ -3778,9 +3780,9 @@ mod popup_policy_tests {
         // The authenticated reducer now rejects legacy unstamped snapshots
         // for that scope. Use the actor's live-ticket, ordered snapshot form.
         let ticket = std::sync::Arc::new(());
-        let snapshot = |owner, login_epoch, refresh, items: Vec<model::Notification>| {
+        let snapshot = |owner, login_epoch, refresh, ticket: &std::sync::Arc<()>, items: Vec<model::Notification>| {
             client::Event::NotificationSnapshot {
-                owner, login_epoch, refresh, ticket: std::sync::Arc::downgrade(&ticket),
+                owner, login_epoch, refresh, ticket: std::sync::Arc::downgrade(ticket),
                 data: model::Notifications { unread: items.len() as u32, items, ..Default::default() },
             }
         };
@@ -3788,8 +3790,18 @@ mod popup_policy_tests {
             unread: 1, items: vec![old.clone()], ..Default::default()
         }));
         assert!(!state.has_notification(old.id), "legacy payload cannot replace the authenticated inbox");
-        state.apply(&snapshot(7, 1, 1, vec![old.clone()]));
+        assert!(state.online() && state.launch_epoch == 1);
+        let retired_before_first = {
+            let stale_ticket = std::sync::Arc::new(());
+            snapshot(7, 1, 1, &stale_ticket, vec![old.clone()])
+        }; // The actor's last strong ticket has gone away.
+        state.apply(&retired_before_first);
+        assert!(!state.has_notification(old.id) && !state.notification_live());
+        assert_eq!(state.notification_refresh, 0);
+        state.apply(&snapshot(7, 1, 1, &ticket, vec![old.clone()]));
         assert!(state.has_notification(old.id), "first genuine inbox snapshot must be installed");
+        assert!(state.notification_live());
+        assert_eq!(state.notification_refresh, 1);
         assert!(!state.has_notification(fresh.id));
         let arrive = [old, fresh];
         let before_start = compute(&state, false);
@@ -3824,17 +3836,32 @@ mod popup_policy_tests {
         assert!(w32_consume_group(&mut state, &w32_group_message(8, 10, 11, 1), stopped, false, false));
         // A foreign owner, old epoch or repeated refresh is not new inbox
         // history and cannot prematurely make the new arrival look seen.
-        for stale in [snapshot(8, 1, 2, arrive.to_vec()), snapshot(7, 99, 2, arrive.to_vec()),
-            snapshot(7, 1, 1, arrive.to_vec())] {
+        for stale in [snapshot(8, 1, 2, &ticket, arrive.to_vec()), snapshot(7, 99, 2, &ticket, arrive.to_vec()),
+            snapshot(7, 1, 1, &ticket, arrive.to_vec())] {
             state.apply(&stale);
             assert!(state.has_notification(21));
             assert!(!state.has_notification(22));
+            assert_eq!(state.notification_refresh, 1);
         }
+        // The actor replaces its capability on a new successful refresh.
+        // Even the next sequence from a retired ticket cannot update history.
+        let retired = snapshot(7, 1, 2, &ticket, arrive.to_vec());
+        drop(ticket);
+        assert!(!state.notification_live());
+        state.apply(&retired);
+        assert!(state.has_notification(21) && !state.has_notification(22));
+        assert_eq!(state.notification_refresh, 1);
         assert_eq!(super::unseen_notification_previews(&arrive, &state, stopped, &[], 0.0)
             .map(|n| n.id).collect::<Vec<_>>(), [22]);
+        state.apply(&client::Event::NotificationsArrived(arrive.to_vec()));
+        assert!(state.has_notification(21) && !state.has_notification(22),
+            "arrival is not an authoritative inbox refresh");
         // Once the inbox updates, the very same arrived record isn't unseen.
-        state.apply(&snapshot(7, 1, 2, arrive.to_vec()));
+        let fresh_ticket = std::sync::Arc::new(());
+        state.apply(&snapshot(7, 1, 2, &fresh_ticket, arrive.to_vec()));
         assert!(state.has_notification(21) && state.has_notification(22));
+        assert!(state.notification_live());
+        assert_eq!(state.notification_refresh, 2);
         assert!(super::unseen_notification_previews(&arrive, &state, stopped, &[], 0.0).next().is_none());
         state.apply(&client::Event::GameStarted { app_id: 8 });
         let restarted = compute(&state, false);
