@@ -452,15 +452,18 @@ fn local_notification_cell(
         };
     };
     let observed = observation.cloned();
-    toggle_enabled(
-        key, label, disabled.map_or(note, |reason| reason), on, disabled.is_none(),
+    let action = if disabled.is_none() {
         act(move |bp, f, ctx| {
             // The intended target is the original rendered value, not a toggle
             // of an asynchronously replaced policy. Storage rechecks sound gates.
             f.actions.extend(apply_live_notif_change(&mut bp.settings.notif_policy,
                 observed.as_ref(), notif_rules::PolicyEdit::Cell(category, channel, !on), ctx));
-        }),
-    )
+        })
+    } else {
+        // A disabled painted row has no edit, even if its callback is retained.
+        act(|_, _, _| {})
+    };
+    toggle_enabled(key, label, disabled.map_or(note, |reason| reason), on, disabled.is_none(), action)
 }
 
 fn controller_connection_title() -> String {
@@ -612,11 +615,12 @@ fn local_notification_event_rows_observed(policy: &notif_rules::NotificationPoli
     });
     rows.extend([
         local_notification_cell(policy, observation, readable, "notif-chat-message-toast",
-            t!("Direct chat message pop-ups"), EventCategory::ChatMessage, Channel::Popup,
+            &format!("{} · {}", t!("New chat messages"), t!("Pop-ups")), EventCategory::ChatMessage, Channel::Popup,
             t!("The shared chat, Steam inbox and quiet-mode settings still apply.")),
         local_notification_cell(policy, observation, readable, "notif-chat-message-sound",
             t!("Direct chat message sound"), EventCategory::ChatMessage, Channel::Sound,
-            t!("Play a sound for incoming messages without showing their contents.")),
+            &format!("{} · {}", t!("Direct chat message sound"),
+                t!("Play a sound for incoming messages without showing their contents."))),
         local_notification_cell(policy, observation, readable, "notif-chat-message-ingame",
             t!("Chat pop-ups while playing"), EventCategory::ChatMessage, Channel::WhilePlaying,
             t!("The pop-up and quiet-mode settings still apply.")),
@@ -666,7 +670,7 @@ fn event_matrix_title(index: usize) -> &'static str {
         5 => t!("Screenshot saved"),
         6 => t!("Friend starts a game"),
         7 => t!("Friend online"),
-        8 => t!("Direct chat message"),
+        8 => t!("New chat messages"),
         _ => unreachable!("validated event matrix index"),
     }
 }
