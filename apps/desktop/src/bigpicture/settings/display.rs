@@ -1634,7 +1634,8 @@ mod w09_st04_scale_tests {
         ] {
             let ctx = egui::Context::default();
             let draft = sc_scale_01_seed_preview(&ctx, section, owner, edit);
-            let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+            let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+            output.textures_delta.clear();
             // Frame continuity alone cannot prove this is the original visit.
             assert_eq!(scale_preview(&ctx, section), Some(draft));
             assert!(refresh_scale_preview(&ctx, section, 8, true).is_none());

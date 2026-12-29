@@ -1497,7 +1497,7 @@ mod w16_charge_pref_tests{
                 for (press, expected) in [(true, false), (false, false), (true, true)] {
                     let mut activated = false;
                     let mut edge = Some(press);
-                    let _ = ctx.run_ui(egui::RawInput {
+                    let mut output = ctx.run_ui(egui::RawInput {
                         screen_rect: Some(screen), focused: true, ..Default::default()
                     }, |ui| {
                         focus.begin(ui, None, edge.take().unwrap_or(false));
@@ -1508,6 +1508,7 @@ mod w16_charge_pref_tests{
                         assert!(hit.focused && ui.clip_rect().contains_rect(rect));
                         activated |= hit.activated;
                     });
+                    output.textures_delta.clear();
                     assert_eq!(settings.last_focus, Some(target));
                     assert!(settings.pending_step.is_none());
                     assert_eq!(activated, expected);

@@ -905,7 +905,7 @@ mod tests {
         use crate::bigpicture::steam_ui::controller::controller_calibration_paint::controller_deep_bridge::stacked_property_controller;
 
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for scale in [0.85, 1.0, 1.25, 1.5] {
                 let title = "Long localized game title ".repeat(40);
                 let layout = stacked_property_controller(
@@ -925,12 +925,13 @@ mod tests {
                 assert_eq!(selector_hit_rect(row, field, row), row);
             }
         });
+        output.textures_delta.clear();
     }
 
     #[test]
     fn w51_sort_name_field_stays_reachable_under_wrapped_copy() {
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for scale in [0.85, 1.0, 1.25, 1.5] {
                 for width in [320.0, 640.0, 1000.0] {
                     let l = layout(ui, 16.0, 24.0, width, scale, 44.0,
@@ -944,6 +945,7 @@ mod tests {
                 }
             }
         });
+        output.textures_delta.clear();
     }
 
     #[test]
