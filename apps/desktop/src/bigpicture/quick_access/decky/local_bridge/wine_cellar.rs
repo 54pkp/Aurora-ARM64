@@ -1039,11 +1039,14 @@ fn is_safe_installed_dir(dir: &Path) -> bool {
     !local::is_symlink_or_reparse(&proton_meta) && proton_meta.is_file()
 }
 
-fn is_valid_catalog_entry(entry: &CompatToolEntry) -> bool {
+fn is_valid_catalog_label(entry: &CompatToolEntry) -> bool {
     is_valid_tool_name(&entry.name)
         && !entry.display.trim().is_empty()
         && protocol::inert_text(&entry.display, protocol::MAX_DISPLAY_CHARS, false)
-        && entry.dir.as_deref().is_none_or(is_safe_installed_dir)
+}
+
+fn is_valid_catalog_entry(entry: &CompatToolEntry) -> bool {
+    is_valid_catalog_label(entry) && entry.dir.as_deref().is_none_or(is_safe_installed_dir)
 }
 
 /// Audit `<steam_root>/compatibilitytools.d` directory entries strictly read-only,
@@ -1168,7 +1171,6 @@ fn build_installed_tools(
 ) -> Vec<CompatToolEntry> {
     let mut entries: Vec<CompatToolEntry> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut live_names: BTreeSet<String> = BTreeSet::new();
 
     if let Some(root) = steam_root {
         for discovered in local::compat::compat_tools(root) {
@@ -1177,22 +1179,28 @@ fn build_installed_tools(
             }
             let tool = CompatToolEntry::from(&discovered);
             let key = tool.name.to_ascii_lowercase();
-            if require_live_snapshot {
-                if !discovered.is_available_on_disk() {
-                    continue;
-                }
-                // The native registry also validates non-Proton commandlines;
-                // the legacy Proton-only catalog filter below must not strip
-                // their independently verified snapshot labels.
-                live_names.insert(key.clone());
-            }
-            if !is_valid_catalog_entry(&tool) {
+            let valid = if require_live_snapshot {
+                // RequestState is a read-only catalog projection. For each
+                // currently verified registry entry, including a non-Proton
+                // commandline, take both key and display from that same entry.
+                discovered.is_available_on_disk() && is_valid_catalog_label(&tool)
+            } else {
+                // The write planner keeps its existing directory/launcher checks.
+                is_valid_catalog_entry(&tool)
+            };
+            if !valid {
                 continue;
             }
             if seen.insert(key) {
                 entries.push(tool);
             }
         }
+    }
+
+    if require_live_snapshot {
+        // Initial RequestState and subsequent refreshes must agree. A matching
+        // old hint is not current display/architecture or installation evidence.
+        return entries;
     }
 
     if let Some(rows) = snapshot_tools.and_then(Value::as_array) {
@@ -1213,9 +1221,6 @@ fn build_installed_tools(
                 continue;
             }
             let key = name.to_ascii_lowercase();
-            if require_live_snapshot && !live_names.contains(&key) {
-                continue;
-            }
             if seen.insert(key) {
                 entries.push(CompatToolEntry {
                     name: name.to_owned(),
@@ -1337,9 +1342,9 @@ pub(super) fn find_compat_vdf_tool_dir(
 }
 
 /// Build a read-only `compatTools` JSON array for `RequestState`.
-/// With a verified local root, a host snapshot may supply metadata, not
-/// evidence of installation. Only currently discoverable tools can appear
-/// in that case, including non-Proton entries with a real local commandline.
+/// With a verified local root, both identity and display come from current
+/// local discovery, including non-Proton entries with a real local commandline.
+/// An older host snapshot cannot supply labels for a replacement registration.
 ///
 /// Fails closed (`None`) when `snapshot_tools` is malformed or when neither a
 /// verified snapshot array nor a verified Steam root is available.
@@ -2780,7 +2785,7 @@ mod tests {
         fs::write(lux.join("luxtorpeda"), b"synthetic fixture, not executed").unwrap();
         fs::write(
             lux.join("compatibilitytool.vdf"),
-            r#""compatibilitytools" { "compat_tools" { "Luxtorpeda" { "install_path" "." "commandline" "/luxtorpeda %verb%" } } }"#,
+            r#""compatibilitytools" { "compat_tools" { "Luxtorpeda" { "install_path" "." "commandline" "/luxtorpeda %verb%" "display_name" "Luxtorpeda current build" } } }"#,
         ).unwrap();
         let partial = compat.join("GE-Proton-interrupted");
         fs::create_dir_all(&partial).unwrap();
@@ -2790,11 +2795,14 @@ mod tests {
         ).unwrap();
         let snapshot = json!([
             {"strToolName": "ge-proton10-34", "strDisplayName": "Duplicate"},
-            {"strToolName": "Luxtorpeda", "strDisplayName": "Luxtorpeda"},
+            {"strToolName": "luxtorpeda", "strDisplayName": "Luxtorpeda stale ARM64 hint"},
             {"strToolName": "GE-Proton-interrupted", "strDisplayName": "Interrupted"},
             {"strToolName": "GE-Proton-removed", "strDisplayName": "Removed"}
         ]);
         let merged = compat_tools_snapshot(Some(&snapshot), Some(&root)).unwrap();
+        // The real manager refresh omits the old host snapshot entirely.
+        let refreshed = compat_tools_snapshot(None, Some(&root)).unwrap();
+        assert_eq!(refreshed, merged);
         let merged_rows = merged.as_array().unwrap();
         assert_eq!(
             merged_rows
@@ -2803,7 +2811,11 @@ mod tests {
                 .count(),
             1
         );
-        assert!(merged_rows.iter().any(|r| r["strToolName"] == "Luxtorpeda"));
+        let native_row = merged_rows.iter().find(|r| r["strToolName"] == "Luxtorpeda")
+            .expect("live non-Proton tool survives a root-only refresh");
+        assert_eq!(native_row["strDisplayName"], "Luxtorpeda current build");
+        // Adding its read-only row does not make its directory a Proton write target.
+        assert!(!installed_tools(None, Some(&root)).iter().any(|entry| entry.name == "Luxtorpeda"));
         assert!(!merged_rows.iter().any(|r| r["strToolName"] == "GE-Proton-interrupted"));
         assert!(!merged_rows.iter().any(|r| r["strToolName"] == "GE-Proton-removed"));
 
