@@ -11557,8 +11557,17 @@ fn steam_quick_settings_rows(
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let microphone_pct = resolve_microphone_pct(mic_level_pct, mic_live_pct, can_set_mic);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let microphone_placeholder = !f.app.demo && microphone_pct.is_none()
+        && !sys.controls.qam_microphone_confirmed_absent();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let microphone_placeholder = false;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let microphone_disabled = if sys.controls.pending_mixer || sys.controls.switching { Some(t!("Busy")) }
-        else if !can_set_mic { Some(t!("Read-only")) } else { None };
+        else if microphone_placeholder {
+            if sys.controls.unavailable || f.app.exiting { Some(t!("Unavailable")) }
+            else if sys.controls.qam_microphone_read_pending() { Some(t!("Loading…")) }
+            else { Some(t!("Unknown")) }
+        } else if !can_set_mic { Some(t!("Read-only")) } else { None };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let microphone_disabled = (!can_set_mic).then(|| t!("Read-only"));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -11636,7 +11645,7 @@ fn steam_quick_settings_rows(
         && native_qam_uncovered(bp, &ctx);
     let availability = QuickSettingsAvailability {
         airplane_disabled, wifi_disabled, bluetooth_disabled, bluetooth_navigation_available,
-        brightness_disabled, microphone_disabled,
+        brightness_disabled, microphone_disabled, microphone_placeholder,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         microphone_muted: mic_readback.and_then(|(_, _, gain, muted)| {
             let observed = gain?.min(100);

@@ -1101,6 +1101,65 @@ fn wire_node(text: &str, media_class: &str) -> Option<Output> {
     })
 }
 
+// The tolerant status parser intentionally skips malformed rows. An empty
+// parsed vector alone is not evidence that the audio source section was empty.
+fn wpctl_status_confirms_empty_sources(raw: &str) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section { BeforeAudio, Audio, Sinks, Sources, Filters, Streams, Complete }
+    use Section::*;
+    if raw.len() > 4 * 1024 * 1024 { return false; }
+    let mut section = BeforeAudio;
+    for line in raw.lines() {
+        let text = line.trim();
+        if text.is_empty() { continue; }
+        let top = !line.starts_with([' ', '\t', '│', '├', '└']);
+        if top {
+            if text == "Audio" {
+                if section != BeforeAudio { return false; }
+                section = Audio;
+            } else if !matches!(section, BeforeAudio | Complete) {
+                if section != Streams || !matches!(text, "Video" | "Settings") { return false; }
+                section = Complete;
+            }
+            continue;
+        }
+        if matches!(section, BeforeAudio | Complete) { continue; }
+        let clean = text.trim_start_matches([' ', '\t', '│', '├', '└', '─']).trim();
+        if clean.is_empty() { continue; }
+        match clean {
+            "Sinks:" if section == Audio => section = Sinks,
+            "Sources:" if section == Sinks => section = Sources,
+            "Filters:" if section == Sources => section = Filters,
+            "Streams:" if matches!(section, Sources | Filters) => section = Streams,
+            "Sinks:" | "Sources:" | "Filters:" | "Streams:" => return false,
+            // Anything except a known next header is an actual or malformed
+            // source row. Neither can establish absence.
+            _ if section == Sources => return false,
+            _ => {}
+        }
+    }
+    section == Complete
+}
+
+#[cfg(test)]
+#[test]
+fn w52_empty_audio_sources_requires_explicit_complete_ordered_status_section() {
+    let empty = "PipeWire fixture\nAudio\n ├─ Devices:\n ├─ Sinks:\n │ * 31. Synthetic output [vol: 0.50]\n ├─ Sources:\n │\n ├─ Filters:\n └─ Streams:\nVideo\n";
+    assert!(wpctl_status_confirms_empty_sources(empty));
+    assert!(wpctl_status_confirms_empty_sources(&empty.replace(" ├─ Filters:\n", "")));
+    for invalid in [
+        "".to_owned(), "Audio\n ├─ Sinks:\n ├─ Sources:\n".to_owned(),
+        empty.replace(" ├─ Sources:\n", ""),
+        empty.replace(" ├─ Sources:\n │\n", " ├─ Sources:\n │ * 17. Synthetic input\n"),
+        empty.replace(" ├─ Sources:\n │\n", " ├─ Sources:\n │ broken input row\n"),
+        empty.replace(" ├─ Sources:\n", " ├─ Sources:\n ├─ Sources:\n"),
+        empty.replace("Video\n", ""), empty.replace("Audio\n", "Video\n"),
+        empty.replace(" └─ Streams:\n", ""), format!("{empty}Audio\n"),
+    ] {
+        assert!(!wpctl_status_confirms_empty_sources(&invalid), "{invalid}");
+    }
+}
+
 // Microphone controls require the same positive identity as the Settings
 // input graph and must not interpret an output monitor as a capture source.
 fn wire_mic_node(text: &str) -> Option<Output> {
@@ -1544,16 +1603,16 @@ impl<E: Executor> Host<E> {
     }
 
     fn read_mixer_snapshot(&mut self, priority: Option<PulsePriority>) -> MixerSnapshot {
-        let wpctl_snap = self
-            .exec
-            .command("wpctl", &["status"])
-            .as_deref()
-            .map(parse_wpctl_status);
+        let wpctl_raw = self.exec.command("wpctl", &["status"]);
+        let no_sources = wpctl_raw.as_deref().is_some_and(wpctl_status_confirms_empty_sources);
+        let wpctl_snap = wpctl_raw.as_deref().map(parse_wpctl_status);
         // Prioritize the exact, bracketed identity/levels within the existing
         // probe budget. A missing [vol:] or status must not spend it on a
         // redundant alias/number read before inspect. A contradictory actual
         // graph is still a failure; aliases remain observation-only fallback.
-        let mic = self.default_mic_target().and_then(|target| {
+        let inspected_mic = self.default_mic_target();
+        let concrete_mic_observed = inspected_mic.is_some();
+        let mic = inspected_mic.and_then(|target| {
             let Target::Wire { id, serial, name } = &target else { return None };
             if wpctl_snap.as_ref().is_some_and(|s| s.conflicts_with_default_source(*id)) {
                 return None;
@@ -1600,6 +1659,12 @@ impl<E: Executor> Host<E> {
             .as_deref()
             .map(parse_pactl_list_cards_bluetooth)
             .unwrap_or_default();
+        // Preserve a positive inspect even if its level read later failed.
+        // Only the existing successful, complete, empty Sources section plus
+        // no independent source evidence is a confirmed absent source.
+        let observed_no_mic_source = no_sources && !concrete_mic_observed
+            && mic_source_id.is_none() && mic_volume_pct.is_none()
+            && mic_muted.is_none() && mic_target.is_none();
         MixerSnapshot {
             streams,
             stream_backend,
@@ -1607,6 +1672,7 @@ impl<E: Executor> Host<E> {
             mic_volume_pct,
             mic_muted,
             mic_target,
+            observed_no_mic_source,
             bt_audio_cards,
         }
     }

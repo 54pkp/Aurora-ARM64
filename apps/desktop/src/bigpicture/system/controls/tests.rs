@@ -2215,6 +2215,62 @@ fn w16_monitor(now: Instant, mic: MixerSnapshot) -> SystemMonitor {
 }
 
 #[test]
+fn w52_qam_mic_absence_requires_fresh_complete_same_route_observation() {
+    let now = Instant::now();
+    let mut state = State::default();
+    state.refresh.last = Some(now);
+    state.queued.read_mixer = true;
+    let pending = state.cached_at(now);
+    assert!(pending.controls.qam_microphone_read_pending());
+    assert!(!pending.controls.qam_microphone_confirmed_absent() && !pending.can_set_mic);
+    assert!(pending.controls.qam_microphone_readback().is_none());
+
+    state.queued.read_mixer = false;
+    state.mixer_at = Some(now);
+    state.report.mixer = Some(MixerSnapshot::default());
+    let unknown = state.cached_at(now);
+    assert!(!unknown.controls.qam_microphone_read_pending());
+    assert!(!unknown.controls.qam_microphone_confirmed_absent() && !unknown.can_set_mic);
+
+    let absent = MixerSnapshot { observed_no_mic_source: true, ..Default::default() };
+    state.report.mixer = Some(absent.clone());
+    assert!(state.cached_at(now).controls.qam_microphone_confirmed_absent());
+    state.queued.read_mixer = true; // a still-fresh proof survives passive refresh
+    assert!(state.cached_at(now).controls.qam_microphone_confirmed_absent());
+    assert!(!state.cached_at(now + MIXER_SAMPLE_VALID).controls.qam_microphone_confirmed_absent());
+    state.queued.read_mixer = false;
+
+    let later = now + Duration::from_millis(1);
+    state.qam_mic_absence_floor = Some(later);
+    assert!(!state.cached_at(later).controls.qam_microphone_confirmed_absent());
+    state.mixer_at = Some(later);
+    assert!(state.cached_at(later).controls.qam_microphone_confirmed_absent());
+    state.mixer_publish_floor = Some(later + Duration::from_millis(1));
+    assert!(!state.cached_at(later).controls.qam_microphone_confirmed_absent());
+
+    let newer = later + Duration::from_millis(2);
+    state.mixer_at = Some(newer);
+    let mut contradictory = w16_mic(42, Some(0), Some(false));
+    contradictory.observed_no_mic_source = true;
+    state.report.mixer = Some(contradictory);
+    let actual = state.cached_at(newer);
+    assert!(!actual.controls.qam_microphone_confirmed_absent());
+    assert_eq!(actual.controls.qam_observed_microphone_gain(), Some(0));
+    assert!(actual.can_set_mic);
+    let alias = MixerSnapshot { observed_no_mic_source: true,
+        mic_source_id: Some("@DEFAULT_SOURCE@".into()), ..Default::default() };
+    state.report.mixer = Some(alias);
+    let unknown = state.cached_at(newer);
+    assert!(!unknown.controls.qam_microphone_confirmed_absent());
+    assert!(unknown.controls.qam_microphone_readback().is_none() && !unknown.can_set_mic);
+    state.report.mixer = Some(absent);
+    assert!(!state.cached_at(later).controls.qam_microphone_confirmed_absent(),
+        "future observation cannot prove absence");
+    state.unavailable = true;
+    assert!(!state.cached_at(newer).controls.qam_microphone_confirmed_absent());
+}
+
+#[test]
 fn w50_settings_mic_read_recheck_uses_original_age_and_never_overlaps_active_mixer() {
     let now = Instant::now();
     let mut state = State::default();
