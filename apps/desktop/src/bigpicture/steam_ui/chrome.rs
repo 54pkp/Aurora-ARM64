@@ -38,17 +38,21 @@ pub(crate) fn top_search_id() -> Id {
     Id::unique("bp-top-search")
 }
 
-/// Register the actual clickable focus item and its static localized action.
 /// Never export the typed query (which may contain a private name or identifier).
-fn top_search_hit(focus: &mut super::super::focus::Focus, ui: &Ui, rect: Rect, clip: Rect)
-    -> super::super::focus::Hit
-{
-    let hit = focus.item(ui, top_search_id(), rect, clip, Place::Bar);
+fn expose_top_search_hit(ui: &Ui, rect: Rect, clip: Rect, hit: &super::super::focus::Hit) {
     let label = t!("Search");
     if let Some(response) = &hit.response {
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
         super::super::qa_state::record_focus_label(top_search_id(), rect.intersect(clip), label);
     }
+}
+
+#[cfg(test)]
+fn top_search_hit(focus: &mut super::super::focus::Focus, ui: &Ui, rect: Rect, clip: Rect)
+    -> super::super::focus::Hit
+{
+    let hit = focus.item(ui, top_search_id(), rect, clip, Place::Bar);
+    expose_top_search_hit(ui, rect, clip, &hit);
     hit
 }
 
@@ -1796,14 +1800,28 @@ fn download_worker_hero(worker: CapsuleWorker) -> Id {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HeaderStatusAction {
-    Settings, Download, Bell, Voice, Avatar, Wifi, Battery, Connection,
+    Settings, Download, Bell, Voice, Avatar, Wifi, Battery, Connection, Search,
 }
 
 impl HeaderStatusAction {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Settings, Self::Download, Self::Bell, Self::Voice,
-        Self::Avatar, Self::Wifi, Self::Battery, Self::Connection,
+        Self::Avatar, Self::Wifi, Self::Battery, Self::Connection, Self::Search,
     ];
+
+    fn id(self) -> Id {
+        match self {
+            Self::Settings => top_settings_id(),
+            Self::Download => top_download_id(),
+            Self::Bell => top_bell_id(),
+            Self::Voice => top_voice_id(),
+            Self::Avatar => top_avatar_id(),
+            Self::Wifi => HomeStatusLink::Wifi.id(),
+            Self::Battery => HomeStatusLink::Battery.id(),
+            Self::Connection => Id::unique("bp-steam-connection-settings"),
+            Self::Search => top_search_id(),
+        }
+    }
 }
 
 type HeaderStatusRects = [Option<Rect>; HeaderStatusAction::ALL.len()];
@@ -1830,6 +1848,7 @@ impl HeaderVoiceTarget {
 struct HeaderStatusIdentity {
     connection: Option<(SteamConnectionStatus, u64)>,
     voice: Option<HeaderVoiceTarget>,
+    download: Option<CapsuleWorker>,
 }
 
 /// Header navigation uses the last frame's focus geometry. A press must not
@@ -1856,7 +1875,7 @@ impl HeaderStatusGate {
         pressed_at: Option<Pos2>, connection: Option<(SteamConnectionStatus, u64)>,
     ) -> bool {
         self.show_with_identity(frame, scope, cells, pressed_at, HeaderStatusIdentity {
-            connection, voice: None,
+            connection, ..Default::default()
         }).0
     }
 
@@ -1886,8 +1905,12 @@ impl HeaderStatusGate {
         if voice_changed {
             self.retire(HeaderStatusAction::Voice);
         }
+        if self.identity.download != identity.download {
+            self.retire(HeaderStatusAction::Download);
+        }
         self.identity = identity;
-        if self.frame != Some(frame) {
+        let new_frame = self.frame != Some(frame);
+        if new_frame {
             self.previous = if self.frame.is_some_and(|old| old.saturating_add(1) == frame) {
                 self.shown
             } else {
@@ -1899,7 +1922,9 @@ impl HeaderStatusGate {
             self.pointer = None;
         }
         self.shown = cells;
-        if let Some(pos) = pressed_at {
+        // A later paint pass may see the same down; never re-arm it after
+        // a cell moved during this frame.
+        if let Some(pos) = pressed_at.filter(|_| new_frame) {
             let mut at = HeaderStatusAction::ALL.into_iter()
                 .filter(|&action| self.stable(action) && self.visible(action).is_some_and(|r| r.contains(pos)));
             self.pointer = at.next().filter(|_| at.next().is_none());
@@ -1928,22 +1953,50 @@ impl HeaderStatusGate {
     }
 }
 
-/// Egui can still report the release on the canonical widget ID. A retired
-/// voice press must not open the replacement target or select it by pointer.
-fn header_voice_shortcut_hit(
-    focus: &mut super::super::focus::Focus, ui: &Ui, rect: Rect, clip: Rect,
-    contacts: &HeaderStatusGate, pointer_at: Option<Pos2>,
+/// A confirm from a retired cell must not reach the pane or its fallback.
+fn retire_header_status_confirm(focus: &mut super::super::focus::Focus, contacts: &HeaderStatusGate) {
+    // Direction uses the previous paint. If an A arrives with that movement,
+    // the old header cell must still exist before the resulting focus can act.
+    let source = focus.direction_source_id();
+    if let Some(current) = focus.current
+        && focus.controller_press_on(current)
+        && HeaderStatusAction::ALL.into_iter().any(|action| {
+            let id = action.id();
+            (id == current || Some(id) == source) && !contacts.stable(action)
+        })
+    {
+        let _ = focus.take_press();
+    }
+}
+
+/// Egui may report a release on a surviving widget ID after reflow or target
+/// replacement. Rejection also undoes the click's focus assignment.
+fn header_status_hit(
+    focus: &mut super::super::focus::Focus, ui: &Ui, action: HeaderStatusAction, rect: Rect,
+    clip: Rect, contacts: &HeaderStatusGate, pointer_at: Option<Pos2>,
 ) -> super::super::focus::Hit {
-    let id = top_voice_id();
+    let id = action.id();
     let prior = (focus.current, focus.by_pointer);
     let mut hit = focus.item(ui, id, rect, clip, Place::Bar);
-    let accepted = contacts.activates(HeaderStatusAction::Voice, &hit, pointer_at);
+    let accepted = contacts.activates(action, &hit, pointer_at);
     if hit.activated && !accepted && hit.response.as_ref().is_some_and(|r| r.clicked()) {
         (focus.current, focus.by_pointer) = prior;
         hit.focused = prior.0 == Some(id);
     }
     hit.activated = accepted;
     hit
+}
+
+fn header_search_target(layout: &TopBarLayout, screen: Rect, clip: Rect) -> Option<Rect> {
+    let cell = layout.search_rect;
+    let container = if layout.bar_rect.contains_rect(cell) { layout.bar_rect } else { screen };
+    layout.live
+        .filter(|cells| matches!(cells.left, Re5Left::Icon | Re5Left::Expanded))
+        .and_then(|_| visible_header_target(cell, container, screen.intersect(clip)))
+}
+
+fn header_notification_label(unread: usize) -> String {
+    format!("{} · {}: {unread}", t!("Notifications"), t!("Unread"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2041,7 +2094,7 @@ fn draw_home_status_links(
     let mut focused = None;
     for link in [HomeStatusLink::Wifi, HomeStatusLink::Battery] {
         let Some(visible) = contacts.visible(link.action()) else { continue; };
-        let hit = bp.focus.item(ui, link.id(), visible, clip, Place::Bar);
+        let hit = header_status_hit(&mut bp.focus, ui, link.action(), visible, clip, contacts, pointer_at);
         if let Some(resp) = &hit.response {
             let label = link.label();
             if link == HomeStatusLink::Wifi {
@@ -2055,6 +2108,10 @@ fn draw_home_status_links(
                 // tooltip/accessibility text. QA keeps the same navigation ID.
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{label} · {reason}")));
                 resp.clone().on_hover_text(format!("{} · {reason}", t!("Wi-Fi")));
+            } else if let Some(percent) = bp.sys_status.battery_percent.filter(|pct| *pct <= 100) {
+                let reading = format!("{label} · {}: {percent}%", t!("Battery"));
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, reading.as_str()));
+                resp.clone().on_hover_text(reading);
             } else {
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
             }
@@ -2064,7 +2121,7 @@ fn draw_home_status_links(
             bp.focus.hide_ring();
             focused = Some((link.id(), visible));
         }
-        if contacts.activates(link.action(), &hit, pointer_at) {
+        if hit.activated {
             // open/Back use the remembered origin, including this Home link.
             bp.open_settings_at(link.section(), now);
             return None;
@@ -2370,6 +2427,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         else { super::voice_projection(&f.app.state) };
     let voice_link = voice.header_link();
     let voice_key = HeaderVoiceTarget::from_projection(voice);
+    let voice_label = voice.label();
     // A cached room membership is not a current voice receipt.
     let party = voice_link.is_some();
     // Odin only has a manual updater; do not translate "not checked" or ordinary
@@ -2403,7 +2461,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
             #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
             { None }
         },
-        || voice.label())).flatten();
+        || voice_label.clone())).flatten();
     let frame_ctx = ui.ctx().clone();
     let frame_time = f.now;
     let launcher_root = steam_skin && !bp.in_game()
@@ -2454,7 +2512,9 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     } else { None };
     use HeaderStatusAction as Status;
     let mut targets = [None; HeaderStatusAction::ALL.len()];
+    let search_clip = screen.intersect(ui.clip_rect());
     if interactive {
+        targets[Status::Search as usize] = header_search_target(&layout, screen, search_clip);
         targets[Status::Settings as usize] = layout.live.and_then(|cells| cells.settings).and_then(visible);
         targets[Status::Download as usize] = link.map(|(rect, _, _)| rect);
         targets[Status::Bell as usize] = visible(layout.bell_rect);
@@ -2492,12 +2552,16 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let visit = bp.page_focus_epoch;
     let contacts_id = Id::unique("bp-header-status-contacts").with(ui.ctx().viewport_id());
     let mut contacts = ui.ctx().data(|data| data.get_temp::<HeaderStatusGate>(contacts_id)).unwrap_or_default();
-    let connection_id=Id::unique("bp-steam-connection-settings");
+    let connection_id = Status::Connection.id();
     let connection_key=targets[Status::Connection as usize].map(|_|(steam_status,f.app.qam_identity_epochs().0));
     let (connection_changed, voice_changed) = contacts.show_with_identity(
         ui.ctx().cumulative_frame_nr(), (visit, owner, f.app.state.launch_epoch), targets, pressed_at,
-        HeaderStatusIdentity { connection: connection_key, voice: voice_key },
+        HeaderStatusIdentity {
+            connection: connection_key, voice: voice_key,
+            download: link.map(|(_, worker, _)| worker),
+        },
     );
+    retire_header_status_confirm(&mut bp.focus, &contacts);
     if bp.focus.current == Some(connection_id)
         && (connection_changed || contacts.visible(Status::Connection).is_none())
     {
@@ -2509,28 +2573,25 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let mut register_right = interactive;
 
     if interactive {
-        let search_clip = screen.intersect(ui.clip_rect());
-        let search_container = if layout.bar_rect.contains_rect(layout.search_rect) { layout.bar_rect } else { screen };
-        if layout.live.is_some_and(|cells| matches!(cells.left, Re5Left::Icon | Re5Left::Expanded))
-            && let Some(rect) = visible_header_target(layout.search_rect, search_container, search_clip) {
-        let search_hit = top_search_hit(&mut bp.focus, ui, rect, search_clip);
-        search_focused = search_hit.focused;
-        if search_hit.focused {
-            bp.focus.hide_ring();
-        }
-        if search_hit.activated {
-            register_right = false;
-            if route_page == Page::Search {
-                bp.search_osk_open = true;
-                bp.osk.reset_focus();
-            } else {
-                bp.open(Page::Search, f.now);
+        if let Some(rect) = contacts.visible(Status::Search) {
+            let hit = header_status_hit(
+                &mut bp.focus, ui, Status::Search, rect, search_clip, &contacts, pointer_at,
+            );
+            expose_top_search_hit(ui, rect, search_clip, &hit);
+            search_focused = hit.focused;
+            if hit.focused { bp.focus.hide_ring(); }
+            if hit.activated {
+                register_right = false;
+                if route_page == Page::Search {
+                    bp.search_osk_open = true;
+                    bp.osk.reset_focus();
+                } else {
+                    bp.open(Page::Search, f.now);
+                }
             }
         }
-
-        }
         if register_right && let Some(rect) = contacts.visible(Status::Settings) {
-            let hit = bp.focus.item(ui, top_settings_id(), rect, clip, Place::Bar);
+            let hit = header_status_hit(&mut bp.focus, ui, Status::Settings, rect, clip, &contacts, pointer_at);
             if let Some(resp) = &hit.response {
                 resp.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), t!("Settings"))
@@ -2539,7 +2600,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
             if hit.focused {
                 bp.focus.hide_ring();
             }
-            if contacts.activates(Status::Settings, &hit, pointer_at) {
+            if hit.activated {
                 register_right = false;
                 bp.open(Page::Settings, f.now);
             }
@@ -2547,7 +2608,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         }
 
         if register_right && let Some(rect)=contacts.visible(Status::Connection) {
-            let hit=bp.focus.item(ui,connection_id,rect,clip,Place::Bar);
+            let hit=header_status_hit(&mut bp.focus, ui, Status::Connection, rect, clip, &contacts, pointer_at);
             if let Some(response)=&hit.response {
                 connection_link = Some(rect);
                 let label=steam_status.label();
@@ -2558,7 +2619,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
                 super::super::qa_state::record_focus_label(connection_id,rect,label);
             }
             if hit.focused { bp.focus.hide_ring(); connection_focused=Some(rect); }
-            if contacts.activates(Status::Connection,&hit,pointer_at)
+            if hit.activated
                 && steam_connection_status(f)==steam_status
                 && crate::offline_ui::session_owner(&f.app.state)==Some(owner)
                 && f.app.qam_identity_epochs().0==connection_key.map(|(_,login)|login).unwrap_or_default()
@@ -2580,7 +2641,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
             if gate.previous != Some(worker) && bp.focus.current == Some(top_download_id()) {
                 bp.focus.current = None;
             }
-            let dl_hit = bp.focus.item(ui, top_download_id(), dl_rect, clip, Place::Bar);
+            let dl_hit = header_status_hit(&mut bp.focus, ui, Status::Download, dl_rect, clip, &contacts, pointer_at);
             dl_focused = dl_hit.focused;
             if dl_hit.focused { bp.focus.hide_ring(); }
             let pointer_click = dl_hit.response.as_ref().is_some_and(|r| r.clicked());
@@ -2608,7 +2669,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
                 }
                 super::super::qa_state::record_focus_label(top_download_id(), dl_rect, &accessible);
             }
-            let navigate = contacts.activates(Status::Download, &dl_hit, pointer_at)
+            let navigate = dl_hit.activated
                 && gate.accepts(worker, pointer_click)
                 && header_download(f).and_then(|r| r.focus_target()) == Some(worker);
             if navigate
@@ -2630,24 +2691,35 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         }
 
         if register_right && let Some(rect) = contacts.visible(Status::Bell) {
-        let bell_hit = bp.focus.item(ui, top_bell_id(), rect, clip, Place::Bar);
-        bell_focused = bell_hit.focused;
-        if bell_hit.focused {
-            bp.focus.hide_ring();
-        }
-        if contacts.activates(Status::Bell, &bell_hit, pointer_at) {
-            register_right = false;
-            bp.open_quick_access(&ui.ctx().clone(), quick_access::Section::Notifications, f.now);
-        }
-
+            let hit = header_status_hit(&mut bp.focus, ui, Status::Bell, rect, clip, &contacts, pointer_at);
+            if let Some(response) = &hit.response {
+                let label = header_notification_label(unread);
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label.as_str()));
+                if contacts.stable(Status::Bell) {
+                    let _ = response.clone().on_hover_text(label);
+                }
+                super::super::qa_state::record_focus_label(top_bell_id(), rect, t!("Notifications"));
+            }
+            bell_focused = hit.focused;
+            if hit.focused { bp.focus.hide_ring(); }
+            if hit.activated {
+                register_right = false;
+                bp.open_quick_access(&ui.ctx().clone(), quick_access::Section::Notifications, f.now);
+            }
         }
         if register_right && let Some(link) = voice_link
             && let Some(rect) = contacts.visible(Status::Voice)
         {
             let id = top_voice_id();
-            let hit = header_voice_shortcut_hit(&mut bp.focus, ui, rect, clip, &contacts, pointer_at);
+            let hit = header_status_hit(&mut bp.focus, ui, Status::Voice, rect, clip, &contacts, pointer_at);
             if let Some(response) = &hit.response {
-                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, link.label()));
+                // The transport warning can occupy the shared reason pill.
+                // Keep the independent scoped call readable on its own cell.
+                let label = voice_label.as_deref().unwrap_or_else(|| link.label());
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+                if contacts.stable(Status::Voice) {
+                    let _ = response.clone().on_hover_text(label);
+                }
                 super::super::qa_state::record_focus_label(id, rect, link.label());
             }
             if hit.focused { bp.focus.hide_ring(); voice_focused = Some(rect); }
@@ -2660,11 +2732,11 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         // An anonymous avatar is a status icon, not a dead-end profile button.
         if register_right && let Some(rect) = contacts.visible(Status::Avatar)
         {
-            let hit = bp.focus.item(ui, top_avatar_id(), rect, clip, Place::Bar);
+            let hit = header_status_hit(&mut bp.focus, ui, Status::Avatar, rect, clip, &contacts, pointer_at);
             if hit.focused {
                 bp.focus.hide_ring();
             }
-            if contacts.activates(Status::Avatar, &hit, pointer_at) {
+            if hit.activated {
                 register_right = false;
                 bp.open(Page::Profile(owner), f.now);
             }
@@ -2683,7 +2755,6 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         None
     };
     if !primary_down { contacts.pointer = None; }
-    ui.ctx().data_mut(|data| data.insert_temp(contacts_id, contacts));
 
     // Focus activation can open QAM or navigate in this frame. Re-resolve the live
     // `<Header>` group before painting the backdrop and left slot.
@@ -2691,6 +2762,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let high_contrast = chrome_high_contrast(bp);
     let group = resolve_header_group(bp, ui, &page, false);
     if group == SteamHeaderGroup::Hidden {
+        ui.ctx().data_mut(|data| data.insert_temp(contacts_id, HeaderStatusGate::default()));
         return;
     }
     let suppressed = matches!(group, SteamHeaderGroup::OverlaySuppressed { .. });
@@ -2707,6 +2779,14 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         adjust_launcher_search_field(bp, &frame_ctx, screen, s, &page, group, &mut next);
         next
     };
+    if suppressed || page != route_page || group != initial_group || !register_right
+        || bp.page_focus_epoch != visit || paint_layout != layout
+    {
+        // The input pass can navigate before the final paint. Its former
+        // geometry is not proof that the destination actually showed it.
+        for action in HeaderStatusAction::ALL { contacts.retire(action); }
+    }
+    ui.ctx().data_mut(|data| data.insert_temp(contacts_id, contacts));
     if let Some((anchor, detail, contact)) = rate_tip
         && register_right && !suppressed && page == route_page && group == initial_group
         && bp.page_focus_epoch == visit
@@ -7070,7 +7150,7 @@ mod tests {
                     pressed.filter(|p| *p).map(|_| pos), ident(key)).1;
                 if changed && focus.current == Some(top_voice_id()) { focus.current = None; }
                 let prior = focus.current;
-                let hit = header_voice_shortcut_hit(&mut focus, ui, voice,
+                let hit = header_status_hit(&mut focus, ui, A::Voice, voice,
                     layout.bar_rect.intersect(ui.clip_rect()), &gate, Some(pos));
                 if pressed == Some(false) {
                     assert!(hit.response.as_ref().is_some_and(|r| r.clicked()), "same egui widget");
@@ -7079,6 +7159,195 @@ mod tests {
                 }
             });
             out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_dense_header_reflow_retires_search_touch_and_removed_voice_confirm() {
+        use HeaderStatusAction as A;
+        use model::voice::{CallTarget, VoiceCallScope, VoiceSessionScope};
+        use super::super::super::focus::Focus;
+
+        for scale in [1.25, 1.5] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(pos2(17.0, 9.0), vec2(875.0, 600.0));
+            let scope = (11, 7, 20);
+            let flags = Re5Indicators {
+                download: true, settings: true, bell: true, recording: true, party: true,
+                bluetooth: true, battery: true, avatar: true, ..Default::default()
+            };
+            let activity = Re5Activity {
+                cloud_sync: true, recording_save: true, clock_ink_width: Some(220.0),
+            };
+            let layout = |flags, activity| re5_header_layout_with_activity(
+                screen, scale, Re5Left::Icon, flags, true, Some(225.0), activity,
+            );
+            let dense = layout(flags, activity);
+            let reflow = layout(flags, Re5Activity { cloud_sync: false, ..activity });
+            let without_voice = layout(Re5Indicators { party: false, ..flags }, activity);
+            let search_before = header_search_target(&dense, screen, screen).unwrap();
+            let search_after = header_search_target(&reflow, screen, screen).unwrap();
+            let common = search_before.intersect(search_after);
+            assert_ne!(search_before, search_after);
+            assert!(common.is_positive(), "same Search ID remains under the old contact");
+            let pos = common.center();
+
+            let identity = HeaderStatusIdentity {
+                connection: Some((SteamConnectionStatus::NetworkUnreachable, 20)),
+                voice: Some(HeaderVoiceTarget::Call(VoiceCallScope {
+                    session: VoiceSessionScope { account: 7, epoch: 20 },
+                    generation: 2,
+                    target: CallTarget::Friend(8),
+                })),
+                download: Some(CapsuleWorker { owner: 7, app: 42, job: 1 }),
+            };
+            let mut gate = HeaderStatusGate::default();
+            let mut focus = Focus::default();
+            focus.current = Some(A::Avatar.id());
+            let mut run = |layout: &TopBarLayout, identity, touch: Option<bool>, confirm, fallback| {
+                let events = touch.map_or_else(Vec::new, |pressed| vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                        pressed, modifiers: egui::Modifiers::NONE },
+                ]);
+                let mut result = (false, Vec::new());
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                    |ui| {
+                        if fallback { focus.current = Some(A::Voice.id()); }
+                        focus.begin(ui, fallback.then_some(Dir::Right), confirm);
+                        if fallback {
+                            // This direction was resolved from the previous
+                            // real voice row, before the new layout removed it.
+                            assert_eq!(focus.direction_source_id(), Some(A::Voice.id()));
+                            assert_eq!(focus.current, Some(A::Avatar.id()));
+                        }
+                        let live = layout.live.unwrap();
+                        let clip = layout.bar_rect.intersect(ui.clip_rect());
+                        let mut cells = [None; A::ALL.len()];
+                        cells[A::Search as usize] = header_search_target(layout, screen, ui.clip_rect());
+                        for (action, rect) in [
+                            (A::Download, layout.download_rect), (A::Voice, live.party),
+                            (A::Bell, Some(layout.bell_rect)), (A::Avatar, live.avatar_hit),
+                        ] {
+                            cells[action as usize] = rect.and_then(|r| visible_header_target(r, layout.bar_rect, clip));
+                        }
+                        gate.show_with_identity(
+                            ui.ctx().cumulative_frame_nr(), scope, cells,
+                            touch.filter(|down| *down).map(|_| pos), identity,
+                        );
+                        retire_header_status_confirm(&mut focus, &gate);
+                        for action in [A::Search, A::Download, A::Bell, A::Voice, A::Avatar] {
+                            let Some(rect) = gate.visible(action) else { continue; };
+                            let hit = header_status_hit(&mut focus, ui, action, rect, clip, &gate, touch.map(|_| pos));
+                            if action == A::Search {
+                                result.0 = hit.response.as_ref().is_some_and(|r| r.clicked());
+                            }
+                            if hit.activated { result.1.push(action.id()); }
+                        }
+                        if touch == Some(false) { gate.pointer = None; }
+                    });
+                out.textures_delta.clear();
+                (result, focus.current)
+            };
+
+            assert!(run(&dense, identity, None, false, false).0.1.is_empty());
+            assert!(run(&dense, identity, Some(true), false, false).0.1.is_empty());
+            let ((clicked, actions), focused) = run(&reflow, identity, Some(false), false, false);
+            assert!(clicked, "egui still reports release on the same Search widget ID");
+            assert!(actions.is_empty(), "retired Search contact opens neither Search nor its neighbor");
+            assert_eq!(focused, Some(A::Avatar.id()), "the retired release cannot steal focus");
+            assert!(run(&reflow, identity, Some(true), false, false).0.1.is_empty());
+            assert_eq!(run(&reflow, identity, Some(false), false, false).0.1, vec![A::Search.id()]);
+
+            let retired = HeaderStatusIdentity { voice: None, ..identity };
+            assert!(run(&without_voice, retired, None, true, true).0.1.is_empty());
+            assert_eq!(run(&without_voice, retired, None, true, false).0.1, vec![A::Avatar.id()]);
+
+            // Same-container replay can expose A->B->A geometry and the
+            // same down again. It must not resurrect the original contact.
+            let search_cells = |rect| {
+                let mut cells = [None; A::ALL.len()];
+                cells[A::Search as usize] = Some(rect);
+                cells
+            };
+            let mut replay = HeaderStatusGate::default();
+            replay.show_with_identity(1, scope, search_cells(search_before), None, identity);
+            replay.show_with_identity(2, scope, search_cells(search_before), Some(pos), identity);
+            assert!(replay.accepts(A::Search, true, Some(pos)));
+            replay.show_with_identity(2, scope, search_cells(search_after), Some(pos), identity);
+            replay.show_with_identity(2, scope, search_cells(search_before), Some(pos), identity);
+            assert!(!replay.accepts(A::Search, true, Some(pos)));
+
+            let worker = identity.download.unwrap();
+            let replaced = HeaderStatusIdentity {
+                download: Some(CapsuleWorker { job: worker.job + 1, ..worker }), ..identity
+            };
+            let mut cells = [None; A::ALL.len()];
+            let download = dense.download_rect.unwrap();
+            cells[A::Download as usize] = Some(download);
+            let mut worker_gate = HeaderStatusGate::default();
+            worker_gate.show_with_identity(1, scope, cells, None, identity);
+            worker_gate.show_with_identity(2, scope, cells, Some(download.center()), identity);
+            assert!(worker_gate.accepts(A::Download, true, Some(download.center())));
+            worker_gate.show_with_identity(3, scope, cells, None, replaced);
+            assert!(!worker_gate.accepts(A::Download, true, Some(download.center())));
+            assert!(!worker_gate.accepts(A::Download, false, None));
+        }
+    }
+
+    #[test]
+    fn w52_dense_header_paints_independent_status_lanes_with_long_clock() {
+        use SteamConnectionStatus as S;
+        for scale in [1.25, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(pos2(17.0, 9.0), vec2(875.0, 600.0));
+            let clock = "11:59:59 PM (UTC+08:00)";
+            let mut actual = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let connect = select_header_reason(S::NetworkUnreachable, || None, || None).unwrap();
+                let measured = ui.painter().layout_no_wrap(clock.to_owned(),
+                    w::font_medium(16.0 * scale), SpPalette::HIGH_EMPHASIS).size().x;
+                let layout = re5_header_layout_with_activity(
+                    screen, scale, Re5Left::Icon,
+                    Re5Indicators { download: true, settings: true, bell: true, recording: true,
+                        party: true, bluetooth: true, battery: true, avatar: true, ..Default::default() },
+                    true, header_reason_width(ui.ctx(), SteamHeaderGroup::for_route(&Page::Tab(Tab::Home)),
+                        Some(&connect), scale),
+                    Re5Activity { cloud_sync: true, recording_save: true, clock_ink_width: Some(measured) },
+                );
+                let live = layout.live.unwrap();
+                let mut state = sample_top_state();
+                state.battery_percent = Some(4);
+                state.clock_text = clock;
+                state.recording = HeaderRecording::BackgroundReplay;
+                state.bluetooth = HeaderBluetooth::Connected;
+                let cells = [Some(layout.search_rect), live.reason, layout.download_rect, live.cloud_sync,
+                    live.settings, Some(layout.bell_rect), layout.recording_rect, live.recording_save,
+                    live.party, layout.bt_rect, Some(layout.wifi_rect), layout.battery_rect,
+                    Some(layout.clock_rect), live.avatar_hit].map(Option::unwrap);
+                for (i, cell) in cells.into_iter().enumerate() {
+                    assert!(cell.is_positive() && layout.bar_rect.contains_rect(cell));
+                    for other in cells.iter().skip(i+1) {
+                        assert!(!cell.intersect(*other).is_positive());
+                    }
+                }
+                paint_top_bar_with_radio_and_full(ui.painter(), &layout, &state, Some(PageChrome::Home),
+                    None, HeaderWifi::Disconnected, false);
+                assert!(paint_header_activity_badges(ui.painter(), &layout, HeaderCloud::Conflict,
+                    true, 1.0, false, false));
+                assert!(live.reason.unwrap().contains_rect(
+                    paint_steam_connection_reason(ui.painter(), &layout, &connect).unwrap()));
+                assert!(header_notification_label(state.unread_notifications).ends_with(": 3"));
+                actual = Some(layout);
+            });
+            out.textures_delta.clear();
+            let actual = actual.unwrap();
+            let live = actual.live.unwrap();
+            let has_text = |text, cell: Rect| out.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(t) if t.galley.job.text == text && cell.contains_rect(shape.clip_rect)));
+            assert!(has_text(clock, actual.clock_rect), "long time survives in its own lane");
+            assert!(has_text(icons::CLOCK, live.recording_save.unwrap()), "save remains distinct from replay");
         }
     }
 
