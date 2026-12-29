@@ -1553,6 +1553,11 @@ fn w51_audio_route_selector_uses_real_width_with_separate_caret_and_focus_readou
             let wrapped=Rect::from_min_size(bounds.min,vec2(needed+2.0*s,40.0*s));
             let two=audio_route_face_galley(ui.painter(),wrapped,two_line,None,font.clone(),Color32::WHITE);
             assert!(!two.elided && two.rows.len()==2 && two.size().y<=wrapped.height()+0.01);
+            assert_eq!(two.job.text, two_line);
+            assert!(two.size().x <= wrapped.width() + 0.01);
+            let reviewed = audio_route_face_galley(ui.painter(),wrapped,"Front",Some(two_line),font.clone(),Color32::WHITE);
+            assert!(!reviewed.elided && reviewed.rows.len() == 2 && reviewed.job.text == two_line);
+            assert!(reviewed.job.sections.iter().all(|section| section.format.font_id == font));
             let narrow=Rect::from_min_size(bounds.min,vec2(88.0*s,40.0*s));
             let limited=audio_route_face_galley(ui.painter(),narrow,compact,Some(full),font,Color32::WHITE);
             assert!(limited.size().y<=narrow.height()+0.01 && limited.rows.len()<=2);
@@ -1810,7 +1815,29 @@ fn audio_route_selector_key(section: usize, key: &str) -> bool {
 fn audio_route_face_galley(p: &Painter, bounds: Rect, value: &str, full: Option<&str>,
     font: egui::FontId, ink: Color32) -> std::sync::Arc<egui::Galley>
 {
-    let measure = |text: &str, rows| layout_wrapped(p,text,font.clone(),ink,bounds.width(),rows);
+    let measure = |text: &str, rows| {
+        let natural = layout_wrapped(p,text,font.clone(),ink,bounds.width(),rows);
+        if natural.elided || natural.rows.len() != 2 || natural.size().y <= bounds.height() {
+            return natural;
+        }
+        // Geist's 1.30em default line box overflows two 20px slots at 16px.
+        // Trim only the leading, keeping the requested glyph size. epaint
+        // rounds each row independently, so budget whole physical pixels.
+        let ppp = p.ctx().pixels_per_point();
+        let line = (bounds.height() * 0.5 * ppp).floor() / ppp;
+        if line < font.size { return natural; }
+        let mut job = (*natural.job).clone();
+        for section in &mut job.sections {
+            section.format.line_height = Some(line);
+        }
+        let tight = p.layout_job(job);
+        // A fallback face may need all its leading for accents or descenders.
+        // Never accept a shorter logical box if its ink crosses a row edge.
+        if tight.rows.iter().all(|row| {
+            let ink = row.visuals.mesh_bounds;
+            ink.top() >= -0.01 && ink.bottom() <= row.size.y + 0.01
+        }) { tight } else { natural }
+    };
     let fits = |g: &egui::Galley| !g.elided && g.size().x <= bounds.width()+0.01
         && g.size().y <= bounds.height()+0.01;
     if let Some(full) = full {
