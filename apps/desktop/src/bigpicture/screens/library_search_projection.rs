@@ -450,6 +450,9 @@ pub(super) enum PartialStatus {
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Projection<T> {
     Unavailable,
+    // A short query must be explicitly submitted. No provider request or
+    // automatic debounce is pending yet.
+    AwaitingSubmit,
     Loading,
     Error(String),
     Empty,
@@ -470,7 +473,8 @@ impl AllSourceState {
             Projection::Ready(_) => Self::Matches,
             Projection::Loading | Projection::Partial(_, PartialStatus::Loading) => Self::Loading,
             Projection::Error(_) => Self::Failed,
-            Projection::Unavailable | Projection::Partial(_, PartialStatus::Offline) => Self::Unknown,
+            Projection::Unavailable | Projection::AwaitingSubmit
+                | Projection::Partial(_, PartialStatus::Offline) => Self::Unknown,
         }
     }
 }

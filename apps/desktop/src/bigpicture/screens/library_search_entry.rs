@@ -98,7 +98,8 @@ impl SearchTab {
     }
 
     fn label_for_lang(self, lang: i18n::Lang) -> String {
-        i18n::steam_loc_for_lang(lang, self.token(), self.official_fallback(lang))
+        let fallback = self.official_fallback(lang);
+        nonblank_search_label(i18n::steam_loc_for_lang(lang, self.token(), fallback), fallback)
     }
 
     fn projection_scope(self) -> Scope {
@@ -122,6 +123,12 @@ impl SearchTab {
     }
 }
 
+// An installed locale bundle may contain a present but blank value. Do not
+// allocate an untitled tab or unlabelled notice: use its same-locale fallback.
+fn nonblank_search_label(value: String, fallback: &str) -> String {
+    if value.trim().is_empty() { fallback.to_owned() } else { value }
+}
+
 fn search_locale_index(lang: i18n::Lang) -> usize {
     match lang {
         i18n::Lang::English => 0,
@@ -141,7 +148,8 @@ fn in_library_fallback(lang: i18n::Lang) -> &'static str {
 }
 
 fn in_library_badge(lang: i18n::Lang) -> String {
-    i18n::steam_loc_for_lang(lang, IN_LIBRARY_TOKEN, in_library_fallback(lang))
+    let fallback = in_library_fallback(lang);
+    nonblank_search_label(i18n::steam_loc_for_lang(lang, IN_LIBRARY_TOKEN, fallback), fallback)
 }
 
 /// The verified result owns titles/order. The separate stamp also fences
@@ -527,7 +535,8 @@ fn idle_store_notice(owner: &Owner) -> Option<&'static str> {
 }
 
 fn empty_store_results_label() -> String {
-    i18n::steam_loc_or("#Search_NoResults", t!("No results"))
+    let fallback = t!("No results");
+    nonblank_search_label(i18n::steam_loc_or("#Search_NoResults", fallback), fallback)
 }
 
 /// The official grid displays its shared empty state only for a non-empty
@@ -535,6 +544,20 @@ fn empty_store_results_label() -> String {
 /// typed zero-hit result; unavailable/restricted/partial notices remain.
 fn complete_search_empty_label(query_empty: bool) -> Option<String> {
     (!query_empty).then(empty_store_results_label)
+}
+
+fn store_before_poll<T>(query: &str, editor_fenced: bool) -> Projection<T> {
+    // Match the field's dispatch policy. A lone ideograph can auto-submit;
+    // a lone Latin/other non-Han character does not have a debounce deadline.
+    if !editor_fenced && !query.is_empty() && !super::store_auto_query(query) {
+        Projection::AwaitingSubmit
+    } else {
+        Projection::Loading
+    }
+}
+
+fn store_submit_notice(query: &str) -> String {
+    t!("Search the store for “{q}”", q = query).to_string()
 }
 
 fn projected_store_stage<T>(waiting_for_locale: bool, rows: &Projection<T>)
@@ -545,7 +568,8 @@ fn projected_store_stage<T>(waiting_for_locale: bool, rows: &Projection<T>)
         Projection::Loading | Projection::Partial(_, PartialStatus::Loading) => Stage::Loading,
         Projection::Ready(_) | Projection::Empty => Stage::Ready,
         Projection::Error(_) => Stage::Failed,
-        Projection::Unavailable | Projection::Partial(_, PartialStatus::Offline) => Stage::Unavailable,
+        Projection::Unavailable | Projection::AwaitingSubmit
+            | Projection::Partial(_, PartialStatus::Offline) => Stage::Unavailable,
     }
 }
 
@@ -2115,7 +2139,7 @@ impl Entry {
                                 // can advance the Store slot. Short explicit queries
                                 // are still issued once their live submission matches.
                                 if super::store_auto_query(&query) { stage = Stage::Debounce; }
-                                return (false, Projection::Loading);
+                                return (false, store_before_poll(&query, self.editor_fenced));
                             };
                             let result = search_store(st, cx, &query, fresh);
                             let waiting_for_locale = result.is_none() && self.owner.country.is_none();
@@ -2141,6 +2165,7 @@ impl Entry {
                 Some(0) => All::Empty,
                 Some(_) => All::Matches,
             };
+            let store_awaits_submit = matches!(store_rows.as_ref(), Some(Projection::AwaitingSubmit));
             let store_source_state = if query_empty { All::Empty } else {
                 store_rows.as_ref().map_or(All::Unknown, All::from_projection)
             };
@@ -2536,6 +2561,9 @@ impl Entry {
                                 Projection::Unavailable if store_offline => {
                                     notice(ui, left, s, &mut y, t!("Offline"), false);
                                 }
+                                Projection::AwaitingSubmit => {
+                                    notice(ui, left, s, &mut y, &store_submit_notice(&query), false);
+                                }
                                 other => status_notice_ref(ui, left, s, &mut y, other, true),
                             }
                         }
@@ -2558,6 +2586,9 @@ impl Entry {
                             notice(ui, left, s, &mut y, t!("The store didn't load"), true),
                         All::Unknown if all_offline =>
                             notice(ui, left, s, &mut y, t!("Offline"), false),
+                        All::Unknown if store_awaits_submit && library_source == All::Empty
+                            && friends_source == All::Empty =>
+                            notice(ui, left, s, &mut y, &store_submit_notice(&query), false),
                         All::Failed | All::Unknown | All::Matches =>
                             notice(ui, left, s, &mut y, t!("Some search results are unavailable"), false),
                     },
@@ -2565,7 +2596,8 @@ impl Entry {
             }
 
             if self.ext.tab == SearchTab::All && !cards.is_empty()
-                && [library_source, friends_source, store_source_state].contains(&All::Unknown)
+                && ([library_source, friends_source].contains(&All::Unknown)
+                    || (!store_awaits_submit && store_source_state == All::Unknown))
             {
                 // A partial Library projection already paints its own literal
                 // offline reason below. Do not duplicate the status.
@@ -3033,7 +3065,7 @@ fn status_notice_ref<T>(ui: &Ui, left: f32, s: f32, y: &mut f32, status: &Projec
             };
             notice(ui, left, s, y, &label, false);
         },
-        Projection::Ready(_) | Projection::Partial(_, _) => {}
+        Projection::Ready(_) | Projection::Partial(_, _) | Projection::AwaitingSubmit => {}
     }
 }
 
@@ -3218,6 +3250,30 @@ mod tests {
         assert_eq!(bp.focus.current, Some(other), "no stealing an already moved focus");
         assert!(!ext.observe_keyboard(true, true, false));
         assert!(!ext.observe_keyboard(false, true, true), "no old keyboard return on new owner/visit");
+    }
+
+    #[test]
+    fn w52_short_unsubmitted_store_is_not_loading_or_confirmed_empty() {
+        use projection::AllSourceState as All;
+        for query in ["v", "\u{ff56}", "\u{436}"] {
+            let waiting = store_before_poll::<Vec<u32>>(query, false);
+            assert_eq!(waiting, Projection::AwaitingSubmit);
+            assert!(!complete_empty_category(&waiting));
+            assert_eq!(projection::all_sources_state([
+                All::Empty, All::Empty, All::from_projection(&waiting),
+            ]), All::Unknown);
+        }
+        for (query, fenced) in [("英", false), ("ying", false), ("v", true)] {
+            assert_eq!(store_before_poll::<Vec<u32>>(query, fenced), Projection::Loading);
+        }
+    }
+
+    #[test]
+    fn w52_blank_bundle_value_keeps_current_locale_control_label() {
+        for value in ["", " \t", "\u{3000}\u{a0}"] {
+            assert_eq!(nonblank_search_label(value.into(), "Biblioth\u{e8}que"), "Biblioth\u{e8}que");
+        }
+        assert_eq!(nonblank_search_label("Todos".into(), "All"), "Todos");
     }
 
     #[test]
