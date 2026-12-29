@@ -494,6 +494,12 @@ impl SoundtrackAction {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SoundtrackCardIntent {
+    Details,
+    Transport(SoundtrackAction),
+}
+
 /// Register the card's real controls once. Clipped or unarmed items can be
 /// revealed using focus, but no pointer or confirm may dispatch from them.
 pub(crate) fn soundtrack_card(
@@ -501,20 +507,48 @@ pub(crate) fn soundtrack_card(
     card: Rect,
     layout: super::panel_paint::SoundtrackCardLayout,
     title: &str,
+    album: Option<&str>,
     identity: Id,
+    detail_id: Option<Id>,
     controls: [(SoundtrackAction, bool); 3],
-    armed: bool,
-) -> (Option<SoundtrackAction>, bool) {
+    detail_armed: bool,
+    transport_armed: bool,
+) -> (Option<SoundtrackCardIntent>, bool) {
     let viewport = rows.clip.intersect(rows.ui.clip_rect());
     let mut intent = None;
     let mut pressed = false;
+    let mut summary_focused = false;
+    if let (Some(id), Some(album)) = (detail_id, album) {
+        let rect = layout.title;
+        let complete = super::rail::complete_activity_row(rect, viewport).is_some();
+        let live = detail_armed && complete && rows.active;
+        let hit = rows.focus.item(
+            rows.ui, id, rect, if live { rect } else { Rect::NOTHING }, rows.place,
+        );
+        let pointer_ok = activity_pointer_allows(
+            rows.ui, ActivityPressDomain::Soundtrack, id, rect, live, hit.response.as_ref(),
+        );
+        if let Some(response) = hit.response {
+            let label = format!("{title}\n{album}");
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+            let _ = response.on_hover_text(label);
+        }
+        summary_focused = hit.focused && complete;
+        if hit.focused {
+            rows.focus.hide_ring();
+        }
+        pressed |= hit.activated;
+        if live && hit.activated && pointer_ok {
+            intent = Some(SoundtrackCardIntent::Details);
+        }
+    }
     let visual = std::array::from_fn(|i| {
         let (action, available) = controls[i];
         let rect = layout.controls[i];
         let complete = super::rail::complete_activity_row(rect, viewport).is_some();
         let mut focused = false;
         if available {
-            let live = armed && complete && rows.active;
+            let live = transport_armed && complete && rows.active;
             let id = identity.with(action);
             let hit = rows.focus.item(
                 rows.ui,
@@ -539,14 +573,82 @@ pub(crate) fn soundtrack_card(
             }
             pressed |= hit.activated;
             if live && hit.activated && pointer_ok && intent.is_none() {
-                intent = Some(action);
+                intent = Some(SoundtrackCardIntent::Transport(action));
             }
         }
         super::panel_paint::SoundtrackControlVisual { glyph: action.glyph(), available, focused }
     });
     let painter = rows.ui.painter().with_clip_rect(viewport);
-    super::panel_paint::paint_soundtrack_card(&painter, card, layout, title, visual, rows.s);
+    super::panel_paint::paint_soundtrack_card(
+        &painter, card, layout, title, album, summary_focused, visual, rows.s,
+    );
     (intent, pressed)
+}
+
+#[test]
+fn w52_soundtrack_summary_registers_exact_a_and_touch_at_narrow_150_percent() {
+    use egui::{Event, Modifiers, PointerButton, Pos2};
+    use super::super::super::menu::DrawerRows;
+
+    for (scale, width) in [(1.0, 268.0), (1.5, 157.0), (1.5, 268.0)] {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let theme = ui::Theme::daylight();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(550.0, 500.0));
+        let card = Rect::from_min_size(pos2(40.0, 50.0), vec2(width, 138.0 * scale));
+        let layout = super::panel_paint::SoundtrackCardLayout::new(card, scale, true).unwrap();
+        assert!(layout.title.is_positive() && card.contains_rect(layout.title));
+        assert!(layout.controls.iter().all(|button| {
+            button.is_positive() && card.contains_rect(*button) && button.top() > layout.title.bottom()
+        }));
+        let sliced = Rect::from_min_max(screen.min, pos2(layout.title.right() - 2.0, screen.bottom()));
+        let old = Id::new("fake-detail/9");
+        let replacement = Id::new("fake-detail/10");
+        let transport = Id::new("fake-controls");
+        let pos = layout.title.center();
+        let button = |pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let mut focus = Focus::default();
+        let mut frame = |clip, id, selected, armed, a, events| {
+            let mut intent = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), events, ..Default::default()
+            }, |ui| {
+                if a {
+                    focus.current = Some(selected);
+                    focus.by_pointer = false;
+                }
+                focus.begin(ui, None, a);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip, span: Rangef::new(card.left(), card.right()),
+                    y: card.top(), s: scale, active: true, place: Place::Page, open_style: true,
+                };
+                (intent, _) = soundtrack_card(
+                    &mut rows, card, layout, "曲目 длинное название για δοκιμή", Some("Álbum de prueba очень длинное"),
+                    transport, Some(id), soundtrack_controls(false, true, true), armed, true,
+                );
+                assert!(rows.focus.exists(id)); // even clipped: retained for focus reveal
+            });
+            out.textures_delta.clear();
+            intent
+        };
+        assert_eq!(frame(sliced, old, old, true, true, vec![]), None);
+        assert_eq!(frame(screen, old, old, false, true, vec![]), None);
+        assert_eq!(frame(screen, old, old, true, true, vec![]), Some(SoundtrackCardIntent::Details));
+        assert_eq!(frame(screen, old, transport.with(SoundtrackAction::Pause), true, true, vec![]),
+            Some(SoundtrackCardIntent::Transport(SoundtrackAction::Pause)));
+        assert_eq!(frame(screen, old, old, true, false, vec![Event::PointerMoved(pos)]), None);
+        assert_eq!(frame(screen, old, old, true, false, vec![button(true)]), None);
+        assert_eq!(frame(sliced, old, old, true, false, vec![button(false)]), None);
+        assert_eq!(frame(screen, old, old, true, false, vec![]), None);
+        assert_eq!(frame(screen, old, old, true, false, vec![button(true)]), None);
+        assert_eq!(frame(screen, replacement, replacement, true, false, vec![button(false)]), None);
+        assert_eq!(frame(screen, replacement, replacement, true, false, vec![]), None);
+        assert_eq!(frame(screen, replacement, replacement, true, false, vec![button(true)]), None);
+        assert_eq!(frame(screen, replacement, replacement, true, false, vec![button(false)]),
+            Some(SoundtrackCardIntent::Details));
+    }
 }
 
 #[test]

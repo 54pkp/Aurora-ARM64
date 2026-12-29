@@ -1320,6 +1320,7 @@ pub struct BigPicture {
     // typed source row. Parent section return itself keeps its old contract.
     qam_bluetooth_return: Option<(Page, usize, u64, quick_access::BluetoothQamRecall)>,
     qam_voice_return: Option<QamVoiceReturn>,
+    qam_soundtrack_return: Option<quick_access::QamSoundtrackReturn>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     managed_game_hud_profile: quick_access::ManagedHudProfile,
     pub(crate) system: system::SystemMonitor,
@@ -1773,6 +1774,7 @@ impl BigPicture {
     }
 
     pub fn open_quick_access(&mut self, ctx: &egui::Context, section: quick_access::Section, now: f64) {
+        self.qam_soundtrack_return = None;
         self.force_quit = None;
         self.qam_voice_return = None;
         self.close_m3_overlays();
@@ -1790,6 +1792,7 @@ impl BigPicture {
     }
 
     pub fn open_menu(&mut self, now: f64) {
+        self.qam_soundtrack_return = None;
         self.force_quit = None;
         self.qam_return_section = None;
         self.qam_bluetooth_return = None;
@@ -3622,6 +3625,8 @@ impl BigPicture {
     }
 
     fn arrive(&mut self, now: f64, slide: f32) {
+        // Only the exact direct Media detail visit can restore its QAM row.
+        self.qam_soundtrack_return = None;
         // Navigation has already installed the destination. Retire the
         // Settings Audio worker before any other paint or page transition
         // can leave a live old write ticket. In-page pickers never arrive.
@@ -10836,6 +10841,17 @@ impl BigPicture {
                             }
                         }
                         if !search_owns_back {
+                            if !reader_cover_at_start && !private_beta_owned && !private_beta_fenced
+                                && !typing && !top_input.pointer && !top_input.unsettled
+                                && !settings_dropdown_frame.blocks_background && !view_layout_frame
+                                && self.page_focus_frame_current(&page, input_page_epoch)
+                                && quick_access::return_from_qam_soundtrack_detail(self, app, &ctx, now)
+                            {
+                                dispatch_accessibility_reader(focus::reader::revoke_frame(&ctx));
+                                nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
+                                ctx.request_repaint();
+                                return;
+                            }
                             self.back(now);
                         }
                         if chat_back_frame {
