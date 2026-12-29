@@ -2940,7 +2940,13 @@ mod sdl_dyn {
         }
     }
 
+    #[cfg(target_os = "windows")]
     pub fn read_raw(sdl: &Sdl, gp: Gp) -> (u16, bool, bool, [bool; 4], [i16; 4], [i16; 2], SensorPoll) {
+        read_raw_with_sensor_poll(sdl, gp, true)
+    }
+
+    pub fn read_raw_with_sensor_poll(sdl: &Sdl, gp: Gp, poll_sensors: bool)
+        -> (u16, bool, bool, [bool; 4], [i16; 4], [i16; 2], SensorPoll) {
         let b = |i| unsafe { (sdl.button)(gp, i) };
         let a = |i| unsafe { (sdl.axis)(gp, i) };
         let buttons = BUTTONS.iter().filter(|(i, _)| b(*i)).fold(0, |acc, (_, bit)| acc | bit);
@@ -2949,7 +2955,7 @@ mod sdl_dyn {
         let touchpad = b(20);
         let sticks = [a(0), flip(a(1)), a(2), flip(a(3))];
         let triggers = [a(4), a(5)];
-        let sensors = sdl.get_sensor_data.map_or_else(SensorPoll::default, |get_data| {
+        let sensors = sdl.get_sensor_data.filter(|_| poll_sensors).map_or_else(SensorPoll::default, |get_data| {
             let mut accel = [0.0f32; 3];
             let mut gyro = [0.0f32; 3];
             let has_a = unsafe { get_data(gp, SENSOR_ACCEL, accel.as_mut_ptr(), 3) };
@@ -3098,6 +3104,24 @@ mod sdl_dyn {
             }
             has(gp, SENSOR_GYRO) && enable(gp, SENSOR_GYRO, true)
         }
+    }
+
+    /// The Deck UHID route authenticates timed gyroscope events only.
+    /// Called on its existing SDL handle after the current owner lease is
+    /// proven, never by the UI and never via a sibling motion device.
+    #[cfg(not(windows))]
+    pub fn enable_deck_gyro(sdl: &Sdl, gp: Gp) -> bool {
+        let (Some(has), Some(enable)) = (sdl.has_sensor, sdl.set_sensor_enabled) else {
+            tracing::debug!("controllers: Deck timed gyro SDL sensor API unavailable");
+            return false;
+        };
+        if !unsafe { (sdl.connected)(gp) } || !unsafe { has(gp, SENSOR_GYRO) } {
+            tracing::debug!("controllers: proven Deck handle does not currently advertise SDL gyro");
+            return false;
+        }
+        let enabled = unsafe { enable(gp, SENSOR_GYRO, true) };
+        tracing::debug!(enabled, "controllers: proven Deck SDL gyro enable receipt");
+        enabled
     }
 
     pub fn connection_and_battery(sdl: &Sdl, gp: Gp) -> (super::ConnectionKind, Option<u8>) {
@@ -4935,6 +4959,38 @@ mod deck_uhid_identity {
         generation.is_some() && !changed && !neutral
     }
 
+    // Opening the SDL gamepad can precede InputPlumber's owner proof and
+    // sensor initialization. A single early false result must not strand a
+    // legitimate live connection forever. Only the exact current proof
+    // generation may invoke the already-supported SDL gyro enable operation.
+    const DECK_GYRO_RETRY: Duration = Duration::from_millis(500);
+
+    #[derive(Default)]
+    pub(super) struct DeckGyroEnable {
+        generation: Option<u32>,
+        last_attempt: Option<Instant>,
+        enabled: bool,
+    }
+
+    impl DeckGyroEnable {
+        pub(super) fn ready(&mut self, generation: Option<u32>, now: Instant,
+            enable: impl FnOnce() -> bool) -> bool {
+            let generation = generation.filter(|g| *g != 0);
+            if self.generation != generation {
+                *self = Self { generation, ..Self::default() };
+            }
+            if generation.is_none() { return false; }
+            if self.enabled { return true; }
+            if self.last_attempt.is_some_and(|at| now.checked_duration_since(at)
+                .is_none_or(|age| age < DECK_GYRO_RETRY)) { return false; }
+            self.last_attempt = Some(now);
+            self.enabled = enable();
+            // This iteration's event batch was already drained before the
+            // enable call. A successful enable permits only later reports.
+            false
+        }
+    }
+
     #[derive(Default)]
     pub(super) struct DeckProof {
         candidate: Option<DeckBinding>,
@@ -5119,6 +5175,63 @@ mod deck_uhid_identity {
             assert_eq!(state.generation(42, 11, now), Some(24));
             assert!(state.select(None));
             assert_eq!(state.generation(42, 11, now), None);
+        }
+
+        #[test]
+        fn w51_deck_gyro_cold_enable_retries_only_on_fresh_proof_and_fences_queued_events() {
+            let start = Instant::now();
+            let mut gate = DeckGyroEnable::default();
+            let calls = Cell::new(0);
+            let enable = |success| { calls.set(calls.get() + 1); success };
+            assert!(!gate.ready(None, start, || panic!("no owner proof")));
+            assert!(!gate.ready(Some(0), start, || panic!("zero generation")));
+            assert!(!gate.ready(Some(21), start, || enable(false)));
+            assert_eq!(calls.get(), 1);
+            assert!(!gate.ready(Some(21), start + Duration::from_millis(499), || panic!("too early")));
+            assert!(!gate.ready(Some(21), start + DECK_GYRO_RETRY, || enable(true))); // already-drained batch
+            assert_eq!(calls.get(), 2);
+            assert!(gate.ready(Some(21), start + DECK_GYRO_RETRY + Duration::from_millis(1),
+                || panic!("do not re-enable on every poll")));
+            assert!(!gate.ready(None, start + DECK_GYRO_RETRY + Duration::from_millis(2), || panic!("lost proof")));
+            assert!(!gate.ready(Some(22), start + DECK_GYRO_RETRY + Duration::from_millis(3), || enable(true)));
+            assert!(gate.ready(Some(22), start + DECK_GYRO_RETRY + Duration::from_millis(4),
+                || panic!("same new owner")));
+            assert!(!gate.ready(Some(23), start + DECK_GYRO_RETRY + Duration::from_millis(5), || enable(false)));
+            assert!(!gate.ready(Some(23), start + DECK_GYRO_RETRY + Duration::from_millis(6),
+                || panic!("old enable never transfers")));
+            assert_eq!(calls.get(), 4);
+        }
+
+        #[test]
+        fn w51_deck_gyro_current_owner_can_publish_only_a_later_timed_sample() {
+            use super::super::{gyro, selected_sdl_gyro_report};
+            let now = Instant::now();
+            let mut proof = DeckProof::default();
+            let mut sensor = DeckGyroEnable::default();
+            let mut reports = gyro::FreshSdlRates::default();
+            assert!(proof.select(Some(binding())));
+            assert!(!sensor.ready(proof.generation(42, 11, now), now, || panic!("unproven owner")));
+            proof.observe(Some((bus(BusFixture::Stable).unwrap(), now)), now, || 51);
+            let generation = proof.generation(42, 11, now);
+            assert!(!sensor.ready(generation, now, || true)); // enable success cannot reuse queued event
+            assert!(reports.current_report(now).is_none());
+            let later = now + Duration::from_millis(1);
+            assert!(sensor.ready(proof.generation(42, 11, later), later, || panic!("already enabled")));
+            let report = gyro::TimedRate { clock: gyro::MotionClock::SdlDevice, ns: 73,
+                degrees_per_second: [1.0, 2.0, 3.0] };
+            assert!(reports.accept(report, later));
+            let sample = selected_sdl_gyro_report(reports.current_report(later),
+                proof.generation(42, 11, later).map(u64::from), None, later).unwrap();
+            assert_eq!(sample.stamp.generation, 51);
+            assert_eq!(sample.stamp.timestamp_ns, 73);
+            assert_eq!(sample.acceleration, None);
+            assert!(!reports.accept(report, later)); // duplicate is not new live motion
+            proof.observe(None, later, || panic!("failed owner proof cannot mint"));
+            assert!(!sensor.ready(proof.generation(42, 11, later), later, || panic!("lost owner")));
+            reports.discard(); // same production retirement path
+            assert!(selected_sdl_gyro_report(reports.current_report(later),
+                proof.generation(42, 11, later).map(u64::from), None, later).is_none());
+            assert!(reports.current_report(later).is_none());
         }
 
         #[test]
@@ -5823,7 +5936,11 @@ mod platform {
     }
     impl DeckUhidLease {
         fn select(&mut self, candidate: Option<DeckBinding>) {
+            let had_candidate = self.proof.candidate().is_some();
             if self.proof.select(candidate) {
+                if had_candidate { super::publish_native_gyro_endpoints(Vec::new()); }
+                tracing::debug!(candidate_ready = self.proof.candidate().is_some(),
+                    "controllers: Deck raw binding changed; retired prior owner proof");
                 self.checked = None;
                 self.pending = None;
             }
@@ -5838,7 +5955,15 @@ mod platform {
                     Err(TryRecvError::Empty) => return,
                 };
                 self.pending = None;
-                self.proof.observe(reply, Instant::now(), next_sdl_connection);
+                let sampled_at = Instant::now();
+                let identity = self.proof.candidate().map(|b| (b.instance, b.connection));
+                let old = identity.and_then(|(instance, connection)|
+                    self.proof.generation(instance, connection, sampled_at));
+                tracing::debug!(owner_proven = reply.is_some(), "controllers: Deck owner probe receipt");
+                self.proof.observe(reply, sampled_at, next_sdl_connection);
+                let new = identity.and_then(|(instance, connection)|
+                    self.proof.generation(instance, connection, sampled_at));
+                if old != new { super::publish_native_gyro_endpoints(Vec::new()); }
             }
             let Some(binding) = self.proof.candidate() else { return; };
             if self.checked.is_some_and(|t| now.saturating_duration_since(t) < DECK_OWNER_REPROBE) { return; }
@@ -5890,6 +6015,7 @@ mod platform {
         deck_proof_required: bool,
         deck_open: Option<DeckHidraw>,
         deck_generation: Option<u32>,
+        deck_gyro: deck_uhid_identity::DeckGyroEnable,
         deck_button_gate: super::action_layers::ExtendedButtonsGate,
         vpad: Option<crate::vpad::VirtualXboxPad>,
         aim: super::gyro::AimStream,
@@ -6353,6 +6479,7 @@ mod platform {
                 let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
                 if !reader_needed() {
                     publish_summary_if_changed(&mut last_summary, ConnectedPadSummary::default());
+                    super::publish_native_gyro_endpoints(Vec::new());
                     parked_vpads.clear();
                     let mut retired_receipts=Vec::new();
                     let mut retired_r5=Vec::new();
@@ -6410,6 +6537,7 @@ mod platform {
             }
             if force {
                 deck_uhid.select(None);
+                super::publish_native_gyro_endpoints(Vec::new());
                 super::revoke_gyro_foreground();
                 // Retire the old launch inventory before SDL teardown. A
                 // concurrent launch must not inherit the previous device.
@@ -6521,7 +6649,10 @@ mod platform {
                         );
                         sdl_dyn::add_mapping(sdl, fixed);
                     }
-                    let has_gyro = sdl_dyn::enable_sensors(sdl, gp);
+                    // The Deck UHID path cannot enable its sensor before
+                    // the matching fresh owner lease; an ordinary SDL pad
+                    // retains the original enable behavior.
+                    let has_gyro = !deck_proof_required && sdl_dyn::enable_sensors(sdl, gp);
                     tracing::info!(
                         "controllers: detected \"{}\" ({}, vid={:04x}, pid={:04x})",
                         name,
@@ -6561,6 +6692,7 @@ mod platform {
                         transport_origin: super::transport_origin::Binding::opened(
                             Path::new(&path_str), evdev_kernel.as_deref(), None, Instant::now()),
                         deck_proof_required, deck_open, deck_generation: None,
+                        deck_gyro: Default::default(),
                         deck_button_gate: Default::default(),
                         vpad: None,
                         aim: Default::default(),
@@ -6714,6 +6846,26 @@ mod platform {
                 // Even a valid new lease cannot consume the already-drained
                 // event batch that predates its publication.
                 let deck_ready = deck_uhid_identity::sample_ready(deck_generation, deck_changed, flush_neutral);
+                if o.deck_proof_required {
+                    let now = Instant::now();
+                    let generation = deck_generation.filter(|g| !deck_changed && !flush_neutral
+                        && cfg.families.is_enabled(o.family)
+                        && deck_uhid.proof.generation(o.id, o.launcher_id, now) == Some(*g));
+                    let was_gyro = o.has_gyro;
+                    let gp = o.gp;
+                    o.has_gyro = o.deck_gyro.ready(generation, now, || {
+                        (unsafe { (sdl.connected)(gp) }) && sdl_dyn::enable_deck_gyro(sdl, gp)
+                    });
+                    if was_gyro && !o.has_gyro {
+                        o.sdl_rates.discard();
+                        o.gyro_endpoint.revoke();
+                        o.aim.retire_live();
+                        o.gyro_output_aim.retire_live();
+                        o.gyro_route_clock = None;
+                        o.gyro_scope = None;
+                        super::revoke_gyro_device(o.launcher_id);
+                    }
+                }
                 if deck_changed {o.native_source_gate=Default::default();o.native_dpad_gate.revoke();o.r5=Default::default();o.r5_scope=None;}
                 let pad_cal = cfg.calibration_for(&o.cal_key);
                 if let Some(stamp) = rumble_targets.remove(o.scoped_id(&pair).as_ref()) {
@@ -6724,7 +6876,9 @@ mod platform {
                         super::record_pulse(Some(stamp), false);
                     }
                 }
-                let (buttons, misc, touchpad, paddles, sticks, triggers, sensors) = sdl_dyn::read_raw(sdl, o.gp);
+                // The proof-required Deck route never consumes polled acceleration/gyro.
+                let (buttons, misc, touchpad, paddles, sticks, triggers, sensors) =
+                    sdl_dyn::read_raw_with_sensor_poll(sdl, o.gp, !o.deck_proof_required);
                 let (paddles, rear_sample_valid, rear_aux_source) = if o.deck_proof_required {
                     (o.deck_button_gate.sample(deck_ready, paddles), deck_ready, None)
                 } else {
@@ -6860,7 +7014,12 @@ mod platform {
                 // native vpad roster. The verified companion can use AsMouse,
                 // but never gains a second pad or action-set binding authority.
                 let source_id=if sdl_gyro_selected {
-                    sdl_generation.filter(|_|o.has_gyro).map(|g|format!("sdl3:{g}"))
+                    // On the timed-only Deck route a successful enable is
+                    // not an editor endpoint if SDL's timed queue is unavailable
+                    // or this drain failed. An idle but healthy queue is valid
+                    // for configuration only, still not a calibration sample.
+                    sdl_generation.filter(|_|o.has_gyro && (!o.deck_proof_required || gyro_stream_ok))
+                        .map(|g|format!("sdl3:{g}"))
                 }else if pair.bound_primary(o.kernel_input.as_deref()){
                     bound_imu.map(|imu|format!("odin:{}",imu.generation)).or_else(||{
                         pair.aux.imu.as_ref().filter(|imu|imu.clock.is_some()).map(|imu|format!("odin:{}",imu.generation))
