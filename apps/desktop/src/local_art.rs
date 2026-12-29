@@ -22,6 +22,11 @@ const MAX_ENTRIES: usize = 512;
 const MAX_CACHED_BYTES: usize = 32 * 1024 * 1024;
 const REVALIDATE: Duration = Duration::from_secs(5);
 const QUEUE_BACKOFF: Duration = Duration::from_millis(160);
+const CAPACITY_BACKOFF: Duration = Duration::from_secs(2);
+const CAPACITY_RECHECK: Duration = Duration::from_secs(30);
+// A paint-scoped lookup is the demand signal this loader owns. Do not pin
+// sources forever or treat background/legacy lookups as visible demand.
+const PAINT_KEEP: Duration = Duration::from_secs(1);
 const PREFIX: &str = "file:///aurora-local-art/";
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -77,6 +82,9 @@ struct Slot {
     mutation: Option<u64>,
     next_probe: Instant,
     touched: Instant,
+    painted: Option<Instant>,
+    capacity_hint: Option<(usize, Instant)>,
+    prefer_mutation: bool,
     ready: Option<Source>,
     waiters: Vec<Wake>,
 }
@@ -84,8 +92,22 @@ impl Slot {
     fn new(now: Instant) -> Self {
         Self {
             revision: ticket(), request: None, mutation: None,
-            next_probe: now, touched: now, ready: None, waiters: Vec::new(),
+            next_probe: now, touched: now, painted: None, capacity_hint: None,
+            prefer_mutation: false, ready: None, waiters: Vec::new(),
         }
+    }
+    fn note_lookup(&mut self, now: Instant, in_paint: bool) {
+        self.touched = now;
+        if in_paint {
+            self.painted = Some(now);
+        }
+    }
+    fn paint_demand(&self, now: Instant) -> bool {
+        self.painted.is_some_and(|last| now.saturating_duration_since(last) < PAINT_KEEP)
+    }
+    fn defer_capacity(&mut self, len: usize, now: Instant) {
+        self.capacity_hint = Some((len, now + CAPACITY_RECHECK));
+        self.next_probe = now + CAPACITY_BACKOFF;
     }
     fn idle(&self) -> bool {
         self.request.is_none() && self.mutation.is_none()
@@ -106,23 +128,27 @@ struct Registry {
     cached_bytes: usize,
 }
 impl Registry {
-    fn pull_source(&mut self, key: ArtKey) {
+    fn pull_source(&mut self, key: ArtKey) -> Option<usize> {
         if let Some(old) = self.slots.get_mut(&key).and_then(|slot| slot.ready.take()) {
             self.uris.remove(&old.uri);
-            self.cached_bytes -= old.body.len();
+            let len = old.body.len();
+            self.cached_bytes -= len;
+            Some(len)
+        } else {
+            None
         }
     }
 
-    fn evict_slot(&mut self) -> bool {
+    fn evict_slot(&mut self, now: Instant) -> bool {
         let Some((&key, _)) = self.slots.iter().filter(|(_, s)| s.idle())
-            .min_by_key(|(_, s)| s.touched) else { return false };
-        self.pull_source(key);
+            .min_by_key(|(key, s)| (s.paint_demand(now), s.touched, **key)) else { return false };
+        let _ = self.pull_source(key);
         self.slots.remove(&key);
         true
     }
 
     fn slot(&mut self, key: ArtKey, now: Instant) -> Option<&mut Slot> {
-        if !self.slots.contains_key(&key) && self.slots.len() >= MAX_ENTRIES && !self.evict_slot() {
+        if !self.slots.contains_key(&key) && self.slots.len() >= MAX_ENTRIES && !self.evict_slot(now) {
             return None;
         }
         Some(self.slots.entry(key).or_insert_with(|| Slot::new(now)))
@@ -141,6 +167,68 @@ impl Registry {
         )
     }
 
+    fn additional_room(&self, key: ArtKey, len: usize) -> usize {
+        let replaced = self.slots[&key].ready.as_ref().map_or(0, |s| s.body.len());
+        (self.cached_bytes - replaced + len).saturating_sub(MAX_CACHED_BYTES)
+    }
+
+    fn can_admit(&self, key: ArtKey, len: usize, now: Instant) -> bool {
+        let needed = self.additional_room(key, len);
+        needed == 0 || self.slots[&key].prefer_mutation || self.slots.iter()
+            .filter(|(other, s)| **other != key && !s.paint_demand(now))
+            .filter_map(|(_, s)| s.ready.as_ref())
+            .map(|s| s.body.len())
+            .sum::<usize>() >= needed
+    }
+
+    fn retry_due(&mut self, key: ArtKey, now: Instant) -> bool {
+        let slot = &self.slots[&key];
+        if now < slot.next_probe {
+            return false;
+        }
+        if let Some((len, recheck)) = slot.capacity_hint {
+            if now < recheck && !self.can_admit(key, len, now) {
+                // Do not queue a read or schedule a repaint while the same
+                // painted residents still fill the budget.
+                self.slots.get_mut(&key).unwrap().next_probe = now + CAPACITY_BACKOFF;
+                return false;
+            }
+        }
+        true
+    }
+
+    fn make_room(&mut self, key: ArtKey, len: usize, now: Instant) -> bool {
+        let mut needed = self.additional_room(key, len);
+        if needed == 0 {
+            return true;
+        }
+        // Do not sacrifice even one resident for a result that still would not
+        // fit. The same fixed-budget visible set cannot be made complete by
+        // continuously replacing one of its own compressed sources.
+        if !self.can_admit(key, len, now) {
+            return false;
+        }
+        let prefer = self.slots[&key].prefer_mutation;
+        let mut victims: Vec<_> = self.slots.iter().filter_map(|(&other, s)| {
+            let painted = s.paint_demand(now);
+            (other != key && (!painted || prefer) && s.ready.is_some())
+                .then_some((painted, s.touched, other))
+        }).collect();
+        victims.sort_unstable();
+        for (_, _, victim) in victims {
+            if let Some(bytes) = self.pull_source(victim) {
+                self.slots.get_mut(&victim).unwrap().defer_capacity(bytes, now);
+                needed = needed.saturating_sub(bytes);
+                if needed == 0 {
+                    return true;
+                }
+            }
+        }
+        // A validated single source is smaller than the total budget.
+        debug_assert_eq!(needed, 0);
+        false
+    }
+
     fn publish(&mut self, job: &Probe, root: &Path, mut result: Option<Source>, now: Instant) -> Vec<Wake> {
         if !self.accepts_probe(job) {
             return Vec::new();
@@ -154,35 +242,44 @@ impl Registry {
         }) {
             result = None;
         }
-        self.pull_source(job.key);
-        if let Some(source) = result {
-            // Pending slots are bounded by the queue. If they occupy the budget,
-            // drop only their retained published bodies, not their probe tickets.
-            while self.cached_bytes + source.body.len() > MAX_CACHED_BYTES {
-                let oldest = self.slots.iter().filter(|(_, s)| s.ready.is_some())
-                    .min_by_key(|(_, s)| s.touched).map(|(&k, _)| k);
-                let Some(key) = oldest else { break };
-                self.pull_source(key);
-                if let Some(s) = self.slots.get_mut(&key) {
-                    s.next_probe = now;
-                }
+        let mut blocked = None;
+        if let Some(source) = &result {
+            let len = source.body.len();
+            if len > MAX_BYTES as usize {
+                result = None;
+            } else if !self.make_room(job.key, len, now) {
+                blocked = Some(len);
+                result = None;
             }
+        }
+        let changed = self.slots[&job.key].ready.as_ref().map(|s| s.uri.as_str())
+            != result.as_ref().map(|s| s.uri.as_str());
+        let _ = self.pull_source(job.key);
+        if let Some(source) = result {
             self.cached_bytes += source.body.len();
             self.uris.insert(source.uri.clone(), job.key);
             self.slots.get_mut(&job.key).unwrap().ready = Some(source);
         }
         let slot = self.slots.get_mut(&job.key).unwrap();
         slot.request = None;
+        slot.prefer_mutation = false;
+        slot.capacity_hint = None;
         slot.next_probe = now + REVALIDATE;
-        std::mem::take(&mut slot.waiters)
+        if let Some(len) = blocked {
+            slot.defer_capacity(len, now);
+        }
+        let waiters = std::mem::take(&mut slot.waiters);
+        if changed { waiters } else { Vec::new() }
     }
 
     fn apply_mutation(&mut self, key: ArtKey, id: u64) {
-        self.pull_source(key);
+        let _ = self.pull_source(key);
         if let Some(slot) = self.slots.get_mut(&key) {
             slot.revision = id;
             slot.request = None;
             slot.mutation = Some(id);
+            slot.capacity_hint = None;
+            slot.prefer_mutation = false;
         }
     }
 
@@ -192,6 +289,9 @@ impl Registry {
             return None;
         }
         slot.mutation = None;
+        // An explicit change/reset retires the old URI immediately and does
+        // not wait for the passive capacity cooldown.
+        slot.prefer_mutation = true;
         slot.next_probe = now;
         Some(std::mem::take(&mut slot.waiters))
     }
@@ -560,7 +660,7 @@ pub(crate) fn lookup(app: model::AppId, kind: &str) -> Option<String> {
     let now = Instant::now();
     let mut known = KNOWN.lock().ok()?;
     let slot = known.slot(key, now)?;
-    slot.touched = now;
+    slot.note_lookup(now, wake.is_some());
     let uri = slot.ready.as_ref().map(|s| s.uri.clone());
     if slot.mutation.is_some() || slot.request.is_some() {
         if let Some(w) = &wake {
@@ -568,9 +668,10 @@ pub(crate) fn lookup(app: model::AppId, kind: &str) -> Option<String> {
         }
         return uri;
     }
-    if now < slot.next_probe {
+    if !known.retry_due(key, now) {
         return uri;
     }
+    let slot = known.slots.get_mut(&key)?;
     let id = ticket();
     let probe = Probe { key, revision: slot.revision, id };
     let retry = match PROBES.try_send(probe) {
@@ -666,6 +767,141 @@ mod tests {
         let id = ticket();
         slot.request = Some(id);
         Probe { key, id, revision: slot.revision }
+    }
+
+    fn synthetic(root: &Path, job: &Probe, len: usize) -> Source {
+        let (app, kind) = job.key;
+        let stamp = Fingerprint {
+            len: len as u64,
+            modified: std::time::UNIX_EPOCH,
+            created: None,
+            #[cfg(any(unix, windows))]
+            identity: (1, u64::from(app)),
+        };
+        let identity = Registered {
+            path: root.join(app.to_string()).join(format!("{kind}.png")),
+            app, kind, ext: "png", stamp,
+        };
+        Source {
+            uri: token(&identity, job.revision), identity,
+            body: Bytes::from(vec![0; len]), size: egui::vec2(2.0, 2.0),
+        }
+    }
+
+    fn publish_synthetic(
+        reg: &mut Registry, root: &Path, key: ArtKey, len: usize, now: Instant, wake: &Wake,
+    ) -> (String, usize) {
+        let job = pending(reg, key, now);
+        reg.slots.get_mut(&key).unwrap().wait_for(wake);
+        let source = synthetic(root, &job, len);
+        let uri = source.uri.clone();
+        (uri, reg.publish(&job, root, Some(source), now).len())
+    }
+
+    #[test]
+    fn w52_local_art_three_large_covers_do_not_rotate_visible_residents() {
+        const LEN: usize = 12 * 1024 * 1024;
+        let root = Path::new("custom-art");
+        let [a, b, c] = [(101, "capsule"), (102, "capsule"), (103, "capsule")];
+        let mut reg = Registry::default();
+        let now = Instant::now();
+        let wake = Wake::from_context(&egui::Context::default());
+        for key in [a, b, c] {
+            reg.slot(key, now).unwrap().note_lookup(now, true);
+        }
+        let (a_uri, a_wake) = publish_synthetic(&mut reg, root, a, LEN, now, &wake);
+        let (b_uri, b_wake) = publish_synthetic(&mut reg, root, b, LEN, now, &wake);
+        let (c_uri, c_wake) = publish_synthetic(&mut reg, root, c, LEN, now, &wake);
+        assert_eq!((a_wake, b_wake, c_wake), (1, 1, 0));
+        assert_eq!(reg.cached_bytes, 2 * LEN);
+        assert!(reg.source_for(&c_uri).is_none());
+        assert_eq!(reg.slots[&c].next_probe, now + CAPACITY_BACKOFF);
+        assert_eq!(reg.slots[&c].capacity_hint, Some((LEN, now + CAPACITY_RECHECK)));
+
+        let mut extra_probes = 0;
+        for step in 1..=60 {
+            let frame = now + Duration::from_millis(step * 100);
+            for key in [a, b, c] {
+                reg.slots.get_mut(&key).unwrap().note_lookup(frame, true);
+            }
+            if reg.retry_due(c, frame) { extra_probes += 1; }
+            assert!(reg.source_for(&a_uri).is_some());
+            assert!(reg.source_for(&b_uri).is_some());
+            assert_eq!(reg.cached_bytes, 2 * LEN);
+        }
+        assert_eq!(extra_probes, 0);
+
+        // On genuine new demand, previously offscreen bytes can be reclaimed.
+        let scrolled = now + Duration::from_secs(8);
+        for key in [b, c] {
+            reg.slots.get_mut(&key).unwrap().note_lookup(scrolled, true);
+        }
+        assert!(reg.retry_due(c, scrolled));
+        let (c_uri, c_wake) = publish_synthetic(&mut reg, root, c, LEN, scrolled, &wake);
+        assert_eq!(c_wake, 1);
+        assert!(reg.source_for(&a_uri).is_none());
+        assert!(reg.source_for(&b_uri).is_some());
+        assert!(reg.source_for(&c_uri).is_some());
+        assert_eq!(reg.cached_bytes, 2 * LEN);
+        assert_eq!(reg.slots[&a].next_probe, scrolled + CAPACITY_BACKOFF);
+    }
+
+    #[test]
+    fn w52_local_art_cold_lru_and_explicit_change_respect_capacity() {
+        const LEN: usize = 12 * 1024 * 1024;
+        let root = Path::new("custom-art");
+        let [a, b, c] = [(104, "capsule"), (105, "capsule"), (106, "capsule")];
+        let now = Instant::now();
+        let mut reg = Registry::default();
+        let wake = Wake::from_context(&egui::Context::default());
+        reg.slot(a, now).unwrap().note_lookup(now, true);
+        let (a_uri, _) = publish_synthetic(&mut reg, root, a, LEN, now, &wake);
+        let later = now + Duration::from_millis(1);
+        // b is newer than a by LRU, but was not requested while painting.
+        reg.slot(b, later).unwrap().note_lookup(later, false);
+        let (b_uri, _) = publish_synthetic(&mut reg, root, b, LEN, later, &wake);
+        reg.slot(c, later).unwrap().note_lookup(later, true);
+        let (c_uri, _) = publish_synthetic(&mut reg, root, c, LEN, later, &wake);
+        assert!(reg.source_for(&a_uri).is_some());
+        assert!(reg.source_for(&b_uri).is_none());
+        assert!(reg.source_for(&c_uri).is_some());
+        assert!(!reg.retry_due(b, later));
+
+        let retired = pending(&mut reg, b, later);
+        let change = ticket();
+        reg.apply_mutation(b, change);
+        assert!(!reg.accepts_probe(&retired));
+        assert!(reg.finish_mutation(b, change, later).is_some());
+        assert!(reg.retry_due(b, later));
+        let (new_b, count) = publish_synthetic(&mut reg, root, b, LEN, later, &wake);
+        assert_ne!(b_uri, new_b);
+        assert_eq!(count, 1);
+        assert!(reg.source_for(&new_b).is_some());
+        assert!(reg.source_for(&b_uri).is_none());
+        assert_eq!(reg.cached_bytes, 2 * LEN);
+        assert!(!reg.slots[&b].prefer_mutation);
+    }
+
+    #[test]
+    fn w52_local_art_revalidation_only_wakes_for_publication_changes() {
+        let root = Path::new("custom-art");
+        let key = (107, "capsule");
+        let now = Instant::now();
+        let mut reg = Registry::default();
+        let wake = Wake::from_context(&egui::Context::default());
+        let (uri, count) = publish_synthetic(&mut reg, root, key, 256, now, &wake);
+        assert_eq!(count, 1);
+        let time = now + REVALIDATE;
+        let (same, count) = publish_synthetic(&mut reg, root, key, 256, time, &wake);
+        assert_eq!((same, count), (uri.clone(), 0));
+        assert!(reg.source_for(&uri).is_some());
+        for (delay, expected) in [(2, 1), (3, 0)] {
+            let time = now + REVALIDATE * delay;
+            let job = pending(&mut reg, key, time);
+            reg.slots.get_mut(&key).unwrap().wait_for(&wake);
+            assert_eq!(reg.publish(&job, root, None, time).len(), expected);
+            assert!(reg.source_for(&uri).is_none());
+        }
     }
 
     #[test]
