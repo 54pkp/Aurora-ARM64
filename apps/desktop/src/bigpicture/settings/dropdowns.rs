@@ -855,9 +855,7 @@ impl ModePreviewUi {
 
 pub(super) fn same_mode_selector_source(reviewed: &dock_profile::ModeSnapshot, current: &dock_profile::ModeSnapshot) -> bool {
     display::managed_mode_ready(reviewed) && display::managed_mode_ready(current)
-        && reviewed.generation == current.generation && reviewed.connector == current.connector
-        && reviewed.current == current.current && reviewed.automatic == current.automatic
-        && display::exact_mode_choices(reviewed) == display::exact_mode_choices(current)
+        && dock_profile::same_mode_review(reviewed, current)
 }
 pub(super) fn display_mode_preview_pending(bp: &BigPicture) -> bool { bp.settings.listed_dropdown.mode_preview.is_some() }
 pub(super) fn display_mode_saved_snapshot(bp:&BigPicture,snap:&dock_profile::ModeSnapshot)->dock_profile::ModeSnapshot {
@@ -876,7 +874,7 @@ pub(super) fn begin_display_mode_preview(bp: &mut BigPicture, f: &mut Frame, ctx
     }
     if target.is_none() && current.automatic || target.is_some() && !current.automatic && current.current == target { return; }
     let started=std::time::Instant::now();
-    match dock_profile::begin_preview(current.generation,target) {
+    match dock_profile::begin_preview(reviewed, target) {
         Ok(ticket) => {
             let Some(preview) = ModePreviewUi::new(&current,target,ticket,started,ctx.cumulative_frame_nr()) else {
                 let _=dock_profile::cancel_preview(ticket); return;

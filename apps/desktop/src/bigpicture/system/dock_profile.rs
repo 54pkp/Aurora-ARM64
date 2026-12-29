@@ -544,7 +544,7 @@ mod managed_mode_adapter {
         recovery_ready: bool,
         settled: Option<(u64, ConfirmedOutputMode)>,
         error: Option<(u64, u64, String)>,
-        scale_edits: Vec<(ModeSnapshot, ScalingMode)>,
+        scale_edits: Vec<ScopedImageScale>,
     }
     pub(super) static STATE: Mutex<Adapter> = Mutex::new(Adapter {
         active: None, recovery_ready: false, settled: None, error: None, scale_edits: Vec::new(),
@@ -617,13 +617,10 @@ mod managed_mode_adapter {
                 Err(err) => { self.recovery_ready = false; Err(err) }
             }
         }
-        pub(super) fn take_scale_edit(&mut self, snap: &ModeSnapshot) -> Option<ScalingMode> {
+        pub(super) fn take_scale_edit(&mut self, snap: &ModeSnapshot) -> Option<ScopedImageScale> {
             let queued = std::mem::take(&mut self.scale_edits);
             if self.blocked(snap) { return None; }
-            queued
-                .into_iter()
-                .rev()
-                .find_map(|(source, scale)| same_dock_scope(&source, snap).then_some(scale))
+            queued.into_iter().rev().find(|edit| same_managed_mode(&edit.source, snap))
         }
     }
 
@@ -636,6 +633,10 @@ mod managed_mode_adapter {
             return snap;
         };
         state.refresh_unconfirmed(&snap);
+        public_snapshot(&state, snap)
+    }
+
+    fn public_snapshot(state: &Adapter, mut snap: ModeSnapshot) -> ModeSnapshot {
         let success = state.settled.as_ref().is_some_and(|(ticket, saved)|
             snap.ticket == Some(*ticket) && saved.matches_current(&snap) && saved.automatic == snap.automatic);
         if snap.phase == ModePhase::Confirmed && (snap.remaining_ms > 0 || !success) {
@@ -656,40 +657,35 @@ mod managed_mode_adapter {
         snap
     }
 
-    pub(super) fn begin(generation: u64, target: Option<OutputMode>) -> Result<u64, String> {
+    pub(super) fn begin(reviewed: &ModeSnapshot, target: Option<OutputMode>) -> Result<u64, String> {
         let mut state = STATE.try_lock().map_err(|_| "Dock settings transaction busy")?;
         let snap = backend::snapshot();
         state.refresh_unconfirmed(&snap);
         if state.blocked(&snap) { return Err("Dock settings transaction or preference recovery busy".into()); }
-        let mut txn = ModeTransaction::prepare(&snap, generation, target, Instant::now())?;
-        // Never let an earlier rounded-mode or scaling edit run during this ticket.
+        // Compare the same public view the selector reviewed, under the
+        // adapter mutex. The guardian separately rechecks its live generation.
+        if !same_mode_review(reviewed, &public_snapshot(&state, snap.clone())) {
+            return Err("External output changed since the mode selector opened".into());
+        }
+        let mut txn = ModeTransaction::prepare(&snap, reviewed.generation, target, Instant::now())?;
+        // Never let an earlier scaling edit run during this ticket.
         state.scale_edits.clear();
-        let ticket = backend::begin(generation, target)?;
+        let ticket = backend::begin(reviewed.generation, target)?;
         if ticket == 0 { return Err("Invalid output preview ticket".into()); }
         txn.ticket = ticket;
         state.active = Some(txn); state.settled = None; state.error = None;
         Ok(ticket)
     }
 
-    pub(super) fn enqueue_scale(
-        source: &ModeSnapshot,
-        connector: String,
-        scale: ScalingMode,
-    ) -> Result<(), String> {
+    pub(super) fn enqueue_scale(edit: ScopedImageScale) -> Result<(), String> {
         let mut state = STATE.try_lock().map_err(|_| "Dock settings transaction busy")?;
         let snap = backend::snapshot();
         state.refresh_unconfirmed(&snap);
-        if state.blocked(&snap)
-            || snap.generation == 0
-            || snap.connector != connector
-            || !is_external_connector_name(&connector)
-            || snap.current.is_none_or(|m| !snap.modes.contains(&m))
-            || !same_dock_scope(source, &snap)
-        {
-            return Err("No unambiguous current external output or mode preview is active".into());
+        if state.blocked(&snap) || !same_managed_mode(&edit.source, &snap) {
+            return Err("External output changed or a mode preview is active".into());
         }
-        state.scale_edits.retain(|(prior, _)| prior.connector != connector);
-        state.scale_edits.push((snap, scale));
+        state.scale_edits.retain(|prior| prior.source.connector != edit.source.connector);
+        state.scale_edits.push(edit);
         Ok(())
     }
 
@@ -811,11 +807,11 @@ pub(crate) fn mode_snapshot() -> ModeSnapshot {
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     { unavailable_mode_snapshot("Managed external output modes are unavailable on this platform") }
 }
-pub(crate) fn begin_preview(generation: u64, target: Option<OutputMode>) -> Result<u64, String> {
+pub(crate) fn begin_preview(reviewed: &ModeSnapshot, target: Option<OutputMode>) -> Result<u64, String> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    { managed_mode_adapter::begin(generation, target) }
+    { managed_mode_adapter::begin(reviewed, target) }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    { let _ = (generation, target); Err("Managed external output modes are unavailable".into()) }
+    { let _ = (reviewed, target); Err("Managed external output modes are unavailable".into()) }
 }
 pub(crate) fn confirm_preview(ticket: u64) -> Result<(), String> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -986,6 +982,13 @@ fn output_scale(plan: &ActiveOutputPlan) -> Result<(f64, &'static str), String> 
         ScalingMode::Stretch => return Err("Sway does not support non-uniform application stretching".into()),
     };
     Ok((scale, filter))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn managed_scale_choices(plan: &ActiveOutputPlan) -> Vec<ScalingMode> {
+    ScalingMode::ALL.into_iter().filter(|&scaling| {
+        output_scale(&ActiveOutputPlan { scaling, ..plan.clone() }).is_ok()
+    }).collect()
 }
 
 #[cfg(any(test,target_os="linux"))]
@@ -1212,6 +1215,29 @@ impl DockReceipt {
 
 #[cfg(any(test, target_os = "linux"))]
 impl DockReceipt {
+    /// A rounded profile is presentation only. The independent Sway
+    /// observation and the receipt must agree on the full mode, not just Hz.
+    pub(crate) fn image_output_generation(
+        &self, output: &super::display_ergonomics::live_output::Output,
+    ) -> Option<u64> {
+        #[cfg(any(test, target_arch = "aarch64"))]
+        {
+            let source = self.source.as_ref()?;
+            let mode = source.current?;
+            (same_managed_mode(source, source)
+                && is_external_connector_name(&source.connector)
+                && output.id.0 == source.connector
+                && output.power != Some(false)
+                && output.mode == Some((mode.width, mode.height, mode.mhz)))
+                .then_some(source.generation)
+        }
+        #[cfg(not(any(test, target_arch = "aarch64")))]
+        {
+            let _ = output;
+            None
+        }
+    }
+
     /// Both witnesses must come from the same managed connector generation,
     /// exact mode and review turn. A new connection with the same name/EDID
     /// is not the original image edit target.
@@ -1249,32 +1275,42 @@ pub(crate) fn dock_receipt() -> DockReceipt {
     receipt
 }
 
-#[cfg(target_os="linux")]
-pub(crate) enum DockEdit { Scale(String,ScalingMode), Mode(String,DisplayMode) }
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+enum DockEdit { Scale(String,ScalingMode), Mode(String,DisplayMode) }
 
-#[cfg(target_os="linux")]
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 static EDITS: std::sync::Mutex<Vec<DockEdit>> = std::sync::Mutex::new(Vec::new());
 
-#[cfg(target_os="linux")]
-pub(crate) fn enqueue_dock_edit(edit: DockEdit) {
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+struct ScopedImageScale {
+    source: ModeSnapshot,
+    observed: super::display_ergonomics::live_output::Output,
+    scale: ScalingMode,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn enqueue_image_scale(
+    reviewed: &DockReceipt,
+    observed: &super::display_ergonomics::live_output::Output,
+    scale: ScalingMode,
+) -> Result<(), String> {
     #[cfg(target_arch = "aarch64")]
     {
-        let source = crate::odin_sway::output_mode::snapshot();
-        let result = match edit {
-            DockEdit::Scale(id, scale) => managed_mode_adapter::enqueue_scale(&source, id, scale),
-            DockEdit::Mode(_, _) => Err("Use the exact managed output mode preview".into()),
-        };
-        if let Err(detail) = result {
-            let mut receipt = DockReceipt::for_source(&source);
-            receipt.detail = detail;
-            *RECEIPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(receipt);
-        }
+        // Never rebind a click or rollback to a new live guardian snapshot.
+        // The worker compares this original scope under its adapter mutex.
+        let source = reviewed.source.as_ref()
+            .filter(|_| reviewed.image_output_generation(observed).is_some())
+            .ok_or("External image scale was not confirmed")?;
+        managed_mode_adapter::enqueue_scale(ScopedImageScale {
+            source: source.clone(),
+            observed: observed.clone(),
+            scale,
+        })
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        let _ = edit;
-        let mut receipt = dock_receipt(); receipt.detail = "Managed dock settings are unavailable on this platform".into();
-        *RECEIPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(receipt);
+        let _ = (reviewed, observed, scale);
+        Err("Managed dock settings are unavailable on this platform".into())
     }
 }
 
@@ -1300,7 +1336,6 @@ fn exact_sway_mode(value: &serde_json::Value) -> Option<OutputMode> {
         && mode.mhz > 0 && mode.mhz <= 1_000_000).then_some(mode)
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn same_exact_mode_roster(old: &[OutputMode], current: &[OutputMode]) -> bool {
     if old.is_empty() || old.len() != current.len() { return false; }
     let keys = |modes: &[OutputMode]| {
@@ -1311,6 +1346,21 @@ fn same_exact_mode_roster(old: &[OutputMode], current: &[OutputMode]) -> bool {
     // Preserve duplicate multiplicity (ambiguous wire modes are not collapsed),
     // but do not mistake independent enumeration order for a timing change.
     keys(old) == keys(current)
+}
+
+/// Same hardware target, exact reviewed roster and same settled turn. A
+/// later ticket can return to the same mode without being the reviewed turn.
+pub(crate) fn same_mode_review(reviewed: &ModeSnapshot, current: &ModeSnapshot) -> bool {
+    reviewed.generation != 0 && reviewed.generation == current.generation
+        && is_external_connector_name(&reviewed.connector) && reviewed.connector == current.connector
+        && reviewed.current == current.current
+        && reviewed.current.is_some_and(|mode| reviewed.modes.contains(&mode))
+        && same_exact_mode_roster(&reviewed.modes, &current.modes)
+        && reviewed.automatic == current.automatic
+        && reviewed.ticket == current.ticket
+        && reviewed.phase == current.phase
+        && matches!(current.phase, ModePhase::Idle | ModePhase::Confirmed | ModePhase::Reverted | ModePhase::Failed)
+        && reviewed.remaining_ms == 0 && current.remaining_ms == 0
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1357,39 +1407,62 @@ fn same_managed_mode(old: &ModeSnapshot, new: &ModeSnapshot) -> bool {
         && !(new.phase == ModePhase::Confirmed && new.remaining_ms > 0)
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn scoped_image_output(
+    outputs: &serde_json::Value,
+    source: &ModeSnapshot,
+    id: &super::display_ergonomics::live_output::Identity,
+) -> Option<super::display_ergonomics::live_output::Output> {
+    use super::display_ergonomics::live_output::{parse, unique_image_output};
+    if id.0 != source.connector { return None; }
+    exact_active_sway_output(outputs, source)?;
+    unique_image_output(&parse(outputs), id).cloned()
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn apply_managed_scale(plan: &ActiveOutputPlan, old: &ModeSnapshot, before: &serde_json::Value) -> Result<(), String> {
+enum ScaleApplyError {
+    NotSent(String),
+    Unverified(String),
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn apply_managed_scale(
+    plan: &ActiveOutputPlan, old: &ModeSnapshot, before: &serde_json::Value,
+    reviewed: &super::display_ergonomics::live_output::Output,
+) -> Result<(), ScaleApplyError> {
     use crate::odin_sway::output_mode;
     if plan.managed_image_connector() != Some(old.connector.as_str())
-        || exact_active_sway_output(before, old).is_none()
-        || !same_managed_mode(old, &output_mode::snapshot()) { return Err("External output changed before scale edit".into()); }
-    let (scale, filter) = output_scale(plan)?;
+        || !scoped_image_output(before, old, &reviewed.id).is_some_and(|seen| seen.same_image_as(reviewed))
+        || !same_managed_mode(old, &output_mode::snapshot()) {
+        return Err(ScaleApplyError::NotSent("External output or image scale changed before scale edit".into()));
+    }
+    let (scale, filter) = output_scale(plan).map_err(ScaleApplyError::NotSent)?;
     // Explicit pre-existing image-scale control only. Never enable the head,
     // write its mode, change the internal display or call old physical route.
     sway_cmd(&["--".into(), "output".into(), plan.connector_id.clone(), "scale".into(),
-        format!("{scale:.6}"), "scale_filter".into(), filter.into()])?;
-    let after = sway_outputs()?;
+        format!("{scale:.6}"), "scale_filter".into(), filter.into()]).map_err(ScaleApplyError::Unverified)?;
+    let after = sway_outputs().map_err(ScaleApplyError::Unverified)?;
     let current = output_mode::snapshot();
-    if !same_managed_mode(old, &current) || !exact_active_sway_output(&after, &current)
-        .is_some_and(|o| o["scale"].as_f64().is_some_and(|v| (v-scale).abs() <= 1.0/120.0)) {
-        return Err("External scale readback or same mode not confirmed".into());
+    if !same_managed_mode(old, &current) || !scoped_image_output(&after, &current, &reviewed.id)
+        .is_some_and(|seen| seen.image_scale_for(plan).is_some()) {
+        return Err(ScaleApplyError::Unverified("External scale readback or same mode not confirmed".into()));
     }
     Ok(())
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn restore_managed_scale(previous: &ActiveOutputPlan, attempted: &ActiveOutputPlan, before: &ModeSnapshot) -> bool {
+fn restore_managed_scale(
+    previous: &ActiveOutputPlan, attempted: &ActiveOutputPlan, before: &ModeSnapshot,
+    reviewed: &super::display_ergonomics::live_output::Output,
+) -> bool {
     let current = crate::odin_sway::output_mode::snapshot();
     if !same_managed_mode(before, &current) { return false; }
     let Ok(observed) = sway_outputs() else { return false; };
-    let Some(actual) = exact_active_sway_output(&observed, &current).and_then(|o| o["scale"].as_f64()) else { return false; };
-    let Ok((prior, _)) = output_scale(previous) else { return false; };
-    let Ok((wanted, _)) = output_scale(attempted) else { return false; };
-    // An already restored observation needs no new call; a third value
-    // belongs to another edit and cannot be overwritten by this rollback.
-    if (actual-prior).abs() <= 1.0/120.0 { return true; }
-    if (actual-wanted).abs() > 1.0/120.0 { return false; }
-    apply_managed_scale(previous, &current, &observed).is_ok()
+    let Some(actual) = scoped_image_output(&observed, &current, &reviewed.id) else { return false; };
+    // A third scale/filter or a different monitor belongs to another scope.
+    if actual.same_image_as(reviewed) { return true; }
+    if !actual.may_restore_image(reviewed, attempted) { return false; }
+    apply_managed_scale(previous, &current, &observed, &actual).is_ok()
 }
 
 /// The saved active plan can describe a previous connection. On an
@@ -1480,22 +1553,25 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
         receipt.modes.sort_by_key(|m| (m.width, m.height, m.refresh_hz));
         if !state.blocked(&snap) {
             let previous = dock.clone();
-            if let Some(scale) = edit {
-                dock.set_active_scaling(scale);
+            if let Some(edit) = edit {
+                dock.set_active_scaling(edit.scale);
                 let mut plan = dock.active_plan.clone();
                 plan.display_mode = mode;
-                let old_scale_verified = output_scale(previous.active_plan()).is_ok_and(|(scale, _)|
-                    output["scale"].as_f64().is_some_and(|actual| (actual-scale).abs() <= 1.0/120.0));
-                let result = if !old_scale_verified { Err("Current external scale is not safely restorable".into()) }
-                    else if let Ok(all) = &before { apply_managed_scale(&plan, &snap, all) }
-                    else { Err("No current Sway output".into()) };
+                let old_scale_verified = edit.observed.image_scale_for(previous.active_plan()).is_some();
+                let result = if !old_scale_verified {
+                    Err(ScaleApplyError::NotSent("Current external scale is not safely restorable".into()))
+                } else if let Ok(all) = &before {
+                    apply_managed_scale(&plan, &snap, all, &edit.observed)
+                } else {
+                    Err(ScaleApplyError::NotSent("No current Sway output".into()))
+                };
                 match result {
                     Ok(()) => {
                         // The exact confirmed mode map is unchanged. Persist
                         // only an explicit image-scale edit after its readback.
                         if let Err(err) = dock.save_to_disk() {
                             receipt.detail = format!("External scale applied; profile not saved: {err}");
-                            let restored = restore_managed_scale(previous.active_plan(), &plan, &snap);
+                            let restored = restore_managed_scale(previous.active_plan(), &plan, &snap, &edit.observed);
                             receipt.detail.push_str(if restored { "; previous image scale confirmed" } else { "; previous image scale not confirmed" });
                             dock = previous;
                         } else {
@@ -1504,12 +1580,15 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
                                 snap.current.unwrap().mhz/1000, snap.current.unwrap().mhz%1000, plan.scaling);
                         }
                     }
-                    Err(err) => {
-                        receipt.detail = err;
-                        if old_scale_verified {
-                            let restored = restore_managed_scale(previous.active_plan(), &plan, &snap);
-                            receipt.detail.push_str(if restored { "; previous image scale confirmed" } else { "; previous image scale not confirmed" });
-                        }
+                    Err(ScaleApplyError::NotSent(detail)) => {
+                        // No command was sent: don't overwrite someone else's scale.
+                        receipt.detail = detail;
+                        dock = previous;
+                    }
+                    Err(ScaleApplyError::Unverified(detail)) => {
+                        receipt.detail = detail;
+                        let restored = restore_managed_scale(previous.active_plan(), &plan, &snap, &edit.observed);
+                        receipt.detail.push_str(if restored { "; previous image scale confirmed" } else { "; previous image scale not confirmed" });
                         dock = previous;
                     }
                 }
@@ -1834,6 +1913,60 @@ mod tests {
     }
 
     #[test]
+    fn w52_dock_scale_worker_refuses_replaced_identity_and_external_scale_drift() {
+        use super::super::display_ergonomics::live_output::Identity;
+        let exact = OutputMode { width: 1920, height: 1080, mhz: 59_940 };
+        let mut snap = mode_fixture(7, None, exact, ModePhase::Idle, false);
+        snap.modes = vec![exact];
+        let id = Identity("DP-1".into(), ["Synthetic".into(), "Dock".into(), "panel-1".into()]);
+        let row = serde_json::json!({
+            "name":"DP-1","make":"Synthetic","model":"Dock","serial":"panel-1","active":true,"power":true,
+            "current_mode":{"width":1920,"height":1080,"refresh":59940},
+            "modes":[{"width":1920,"height":1080,"refresh":59940}],
+            "scale":1.0,"scale_filter":"nearest"
+        });
+        let read = |row: &serde_json::Value| scoped_image_output(&serde_json::json!([row]), &snap, &id);
+        let reviewed = read(&row).expect("known external exact mode");
+        let mut changed = row.clone();
+        changed["serial"] = "panel-2".into();
+        assert!(read(&changed).is_none());
+        changed = row.clone();
+        changed["current_mode"]["refresh"] = 60_000.into();
+        assert!(read(&changed).is_none());
+        changed = row.clone();
+        changed["scale"] = 1.25.into();
+        assert!(!read(&changed).unwrap().same_image_as(&reviewed));
+        changed = row.clone();
+        changed["scale_filter"] = "linear".into();
+        assert!(!read(&changed).unwrap().same_image_as(&reviewed));
+        changed = row.clone();
+        changed["power"] = false.into();
+        assert!(read(&changed).is_none());
+        assert!(scoped_image_output(&serde_json::json!([]), &snap, &id).is_none());
+    }
+
+    #[test]
+    fn w52_mode_begin_review_tracks_exact_roster_and_settled_ticket() {
+        let a = OutputMode { width: 1920, height: 1080, mhz: 59_940 };
+        let b = OutputMode { width: 1280, height: 720, mhz: 59_940 };
+        let mut reviewed = mode_fixture(7, Some(13), a, ModePhase::Confirmed, false);
+        reviewed.remaining_ms = 0;
+        reviewed.modes = vec![a, b];
+        let reordered = ModeSnapshot { modes: vec![b, a], ..reviewed.clone() };
+        assert!(same_mode_review(&reviewed, &reordered), "independent mode-roster order is irrelevant");
+        for current in [
+            ModeSnapshot { current: Some(b), ..reviewed.clone() },
+            ModeSnapshot { ticket: Some(14), ..reviewed.clone() },
+            ModeSnapshot { remaining_ms: 1, ..reviewed.clone() },
+            ModeSnapshot { modes: vec![a, a], ..reviewed.clone() },
+            ModeSnapshot { generation: 8, ..reviewed.clone() },
+            ModeSnapshot { automatic: true, ..reviewed.clone() },
+        ] {
+            assert!(!same_mode_review(&reviewed, &current));
+        }
+    }
+
+    #[test]
     fn w52_dock_live_roster_rejects_stale_same_timing_missing_or_changed_modes() {
         let low = OutputMode { width: 1920, height: 1080, mhz: 59_940 };
         let high = OutputMode { mhz: 60_000, ..low };
@@ -1979,7 +2112,7 @@ mod tests {
     fn w24_nonmanaged_mode_api_never_writes_output() {
         let snapshot=mode_snapshot();
         assert_eq!(snapshot.phase,ModePhase::Unavailable); assert!(snapshot.modes.is_empty());
-        assert!(begin_preview(1,None).is_err()); assert!(confirm_preview(1).is_err()); assert!(cancel_preview(1).is_err());
+        assert!(begin_preview(&snapshot, None).is_err()); assert!(confirm_preview(1).is_err()); assert!(cancel_preview(1).is_err());
     }
 
     #[test]
@@ -1989,6 +2122,7 @@ mod tests {
         plan.connector_id="DP-1".into();
         plan.display_mode=DisplayMode::new(3840,2160,60);
         let before=serde_json::json!({"name":"DP-1","modes":[{"width":3840,"height":2160,"refresh":59940}]});
+        assert_eq!(managed_scale_choices(&plan), ScalingMode::ALL);
         for mode in ScalingMode::ALL {
             plan.scaling=mode;
             let (args,rate,scale)=verify_mode_args(&plan,&before).unwrap();
@@ -1997,7 +2131,9 @@ mod tests {
             assert_eq!(scale,if mode==ScalingMode::Native {1.0} else {2.0});
             assert!(!args.iter().any(|v|matches!(v.as_str(),"DSI-1"|"dpms"|"disable"|"power")));
         }
-        plan.display_mode=DisplayMode::new(1920,1200,60);
+        plan.display_mode=DisplayMode::new(1920,1200,60); // same rate, different aspect
+        assert!(!managed_scale_choices(&plan).contains(&ScalingMode::Stretch));
+        assert!(managed_scale_choices(&plan).contains(&ScalingMode::Fit));
         plan.scaling=ScalingMode::Stretch;
         assert!(output_scale(&plan).is_err());
         plan.scaling=ScalingMode::Fit;
