@@ -3430,6 +3430,8 @@ pub(super) fn show_with_picture_scale(
             } else {
                 None
             };
+            root_glass_motion(ui.ctx(), DrawerEdge::Left, menu.opened, now, menu.closing,
+                Menu::slide_secs(steam_skin), immediate);
             menu.draw_steam_main(
                 ui,
                 menu_screen,
@@ -4662,7 +4664,7 @@ fn menu_motion_immediate(ctx:&egui::Context,instant:bool)->bool{
     instant||paint::is_reduced_motion_ctx(ctx)
 }
 
-/// One normalized extent drives both the drawer edge and its backdrop.
+/// Normalized drawer edge motion. Root glass may carry its own clock across sides.
 #[derive(Clone, Copy)]
 pub(super) struct DrawerOpen {
     at: f64,
@@ -4698,6 +4700,136 @@ impl DrawerOpen {
         let open = self.from + (1.0 - self.from) * progress;
         open * closing.map_or(1.0, |at| 1.0 - ease((now - at) as f32 / secs))
     }
+}
+
+// Presentation-only receipt: no retained pixels, callback, input or permission.
+// A previous actual painter submission is transferable at most one adjacent
+// ROOT frame, and only on the explicit opposite-side swap from BigPicture.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct RootGlassScope {
+    pub owner: SteamId,
+    pub login: u64,
+    pub page: u64,
+    pub playing: Option<AppId>,
+    pub playing_revision: u64,
+    pub screen: Rect,
+    pub body: Rect,
+    pub picture_scale: f32,
+    pub ppp: f32,
+    pub text_scale: u8,
+    pub high_contrast: bool,
+}
+
+#[derive(Clone, Copy)]
+struct GlassMotion {
+    opened: f64,
+    now: f64,
+    closing: Option<f64>,
+    seconds: f32,
+    instant: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RootGlassPaint {
+    frame: u64,
+    side: DrawerEdge,
+    pub extent: f32,
+    opened: f64,
+    clock: Option<DrawerOpen>,
+    closing: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+struct RootGlassFrame {
+    scope: RootGlassScope,
+    frame: u64,
+    side: DrawerEdge,
+    previous: Option<RootGlassPaint>,
+    motion: Option<GlassMotion>,
+    painted: Option<RootGlassPaint>,
+}
+
+fn root_glass_key() -> Id { Id::unique("root-drawer-glass-proven-paint") }
+
+fn root_glass_pass(ctx: &egui::Context) -> bool {
+    ctx.viewport_id() == egui::ViewportId::ROOT && ctx.current_pass_index() == 0
+        && !ctx.will_discard() && super::handoff::focused(ctx)
+}
+
+pub(super) fn begin_root_glass(
+    ctx: &egui::Context, scope: Option<(RootGlassScope, DrawerEdge)>,
+    switch: Option<(DrawerEdge, DrawerEdge)>,
+) {
+    let frame = ctx.cumulative_frame_nr();
+    let live = root_glass_pass(ctx);
+    ctx.data_mut(|d| {
+        let key = root_glass_key();
+        let old = d.get_temp::<RootGlassFrame>(key);
+        d.remove::<RootGlassFrame>(key);
+        let Some((scope, side)) = scope.filter(|(scope, _)| live && !scope.high_contrast) else { return; };
+        let previous = old.filter(|old| old.scope == scope && old.frame.checked_add(1) == Some(frame))
+            .and_then(|old| old.painted)
+            .filter(|old| old.side == side || switch == Some((old.side, side)));
+        d.insert_temp(key, RootGlassFrame { scope, frame, side, previous, motion: None, painted: None });
+    });
+}
+
+pub(super) fn root_glass_motion(
+    ctx: &egui::Context, side: DrawerEdge, opened: f64, now: f64, closing: Option<f64>, seconds: f32, instant: bool,
+) {
+    if !root_glass_pass(ctx) { return; }
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        if let Some(mut value) = d.get_temp::<RootGlassFrame>(root_glass_key())
+            && value.frame == frame && value.side == side {
+            value.motion = Some(GlassMotion { opened, now, closing, seconds, instant });
+            d.insert_temp(root_glass_key(), value);
+        }
+    });
+}
+
+pub(super) fn root_glass_sample(
+    ctx: &egui::Context, side: DrawerEdge, panel: f32,
+) -> Option<RootGlassPaint> {
+    if !root_glass_pass(ctx) || !panel.is_finite() { return None; }
+    let frame = ctx.cumulative_frame_nr();
+    let value = ctx.data(|d| d.get_temp::<RootGlassFrame>(root_glass_key()))?;
+    if value.frame != frame || value.side != side || value.painted.is_some() { return None; }
+    let motion = value.motion?;
+    if !motion.now.is_finite() || !motion.opened.is_finite() { return None; }
+    let clock = value.previous.filter(|_| !motion.instant).and_then(|old| {
+        if old.side != side {
+            // Start from the last emitted mask, not an extrapolated old edge.
+            Some(DrawerOpen { at: motion.now, from: old.extent })
+        } else if old.closing.is_some() && motion.closing.is_none() && old.clock.is_some() {
+            Some(DrawerOpen { at: motion.now, from: old.extent })
+        } else if old.opened == motion.opened {
+            old.clock
+        } else {
+            None // A new same-side instance without the closing reversal.
+        }
+    });
+    let extent = clock.and_then(|clock| clock.position(motion.now, motion.closing, motion.seconds, motion.instant))
+        .map_or(panel, |(glass, animating)| {
+            // A delayed first paint may finish after the independent edge.
+            if animating { ctx.request_repaint(); }
+            glass
+        });
+    Some(RootGlassPaint { frame, side, extent: extent.clamp(0.0, 1.0), opened: motion.opened,
+        clock, closing: motion.closing })
+}
+
+// Called only after the existing body mask was actually submitted by the
+// production painter. A missing/empty/cropped/hidden paint cannot seed a swap.
+pub(super) fn record_root_glass(ctx: &egui::Context, paint: RootGlassPaint) {
+    if !root_glass_pass(ctx) || paint.frame != ctx.cumulative_frame_nr() || paint.extent <= 0.0 { return; }
+    ctx.data_mut(|d| {
+        if let Some(mut value) = d.get_temp::<RootGlassFrame>(root_glass_key())
+            && value.frame == paint.frame && value.side == paint.side && value.painted.is_none() {
+            value.painted = Some(paint);
+            d.insert_temp(root_glass_key(), value);
+        }
+    });
 }
 
 #[cfg(test)]
