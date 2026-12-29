@@ -798,9 +798,15 @@ pub(super) mod tech {
                     } else { (ChangeKind::Replace, ids) };
                     Pending::Review(ReviewChange { owner: source.owner, id, before, kind, after })
                 }
-                ("collection_sync_local", None) => Pending::Import(CandidateInput {
-                    name: name.to_owned(), category: Some("Plugin".into()), appids: members(&args["appids"], false)?.into_iter().collect(),
-                }),
+                ("collection_sync_local", None) => {
+                    let ids = members(&args["appids"], false)?;
+                    if !visible_edit(snapshot, &BTreeSet::new(), &ids) { return None; }
+                    Pending::Import(CandidateInput {
+                        name: name.to_owned(),
+                        category: Some("Plugin".into()),
+                        appids: ids.into_iter().collect(),
+                    })
+                }
                 _ => return None,
             };
             let mut map = source.proposals.lock().ok()?;
@@ -1131,7 +1137,8 @@ pub(super) mod tech {
         #[test]
         fn p08_disclosure_scopes_proposals_and_revokes_late_requests() {
             let args=json!({"name":"DX12","appids":[10,20]});
-            let mut data=json!({"apps":[],"collections":[]});
+            let apps = json!([{"appid":10,"display_name":"Ten"},{"appid":20,"display_name":"Twenty"}]);
+            let mut data=json!({"apps":apps.clone(),"collections":[]});
             assert!(Source::disclosed(718,719,"Tech Collections","1",&mut data).is_none());
             assert!(Source::disclosed(718,718,"Odin3 NPU Power","1",&mut data).is_none());
             let source=Source::disclosed(718,718,"Tech Collections","1",&mut data).unwrap();
@@ -1141,7 +1148,7 @@ pub(super) mod tech {
             data["accountScope"]=json!(source.scope);
             assert_eq!(stage(&data,"collection_sync_local",&args).unwrap()["saved"],false);
             assert_eq!(source.review_snapshot().unwrap().0,[input("DX12","Plugin",&[10,20])]);
-            let mut other=json!({"apps":[],"collections":[]});
+            let mut other=json!({"apps":apps,"collections":[]});
             let other_source=Source::disclosed(719,719,"Tech Collections","1",&mut other).unwrap();
             other["accountScope"]=json!(source.scope);
             stage(&other,"collection_sync_local",&args);
@@ -1348,6 +1355,34 @@ pub(super) mod tech {
             let review = review_test(&source,&store);
             assert_eq!(review.candidates()[0].duplicate,DuplicateStatus::RemoveMembers);
             assert_eq!(store.writes,0);
+        }
+
+        #[test]
+        fn p08_new_plugin_suggestion_requires_complete_visible_membership() {
+            let (source, mut data) = disclosed_test(718);
+            data["apps"] = json!([
+                {"appid":10,"display_name":"Ten"},
+                {"appid":20,"display_name":"Twenty"},
+                {"appid":30,"display_name":"Thirty","hidden":true},
+                {"appid":40,"display_name":"Forty","private":true},
+                {"appid":50,"display_name":""}
+            ]);
+            let proposal = |ids: &[u32]| json!({"name":"Fixture shelf","appids":ids});
+            let denied = json!({"ok":false,"saved":false,"requiresNativeReview":true});
+            for missing in [30, 40, 50, 60] {
+                assert_eq!(stage(&data, "collection_sync_local", &proposal(&[10, missing])), Some(denied.clone()));
+                assert_eq!(source.count(), 0);
+            }
+            assert_eq!(stage(&data, "collection_sync_local", &proposal(&[20, 10, 10])), Some(denied));
+            let carrier = source.proposals();
+            let preview = ManualPreview::new(718, Some(718), "Tech Collections", &BTreeSet::from([10, 20]),
+                &[], &carrier).unwrap();
+            assert_eq!(preview.candidates().len(), 1);
+            assert_eq!(preview.candidates()[0].appids, BTreeSet::from([10, 20]));
+            assert_eq!(preview.selected_count(), 0);
+            let refreshed = ManualPreview::new(718, Some(718), "Tech Collections", &BTreeSet::from([10]),
+                &[], &carrier).unwrap();
+            assert!(refreshed.candidates().is_empty());
         }
 
         #[test]

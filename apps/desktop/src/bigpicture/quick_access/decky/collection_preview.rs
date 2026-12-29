@@ -448,7 +448,9 @@ impl ManualPreview {
         let mut skipped_duplicate_candidates = 0usize;
         let mut valid_rows: Vec<(String, String, Option<String>, BTreeSet<u32>, bool)> = Vec::new();
 
-        for input in inputs.iter().filter(|i| i.name != NATIVE_VIEW).chain(&suggested) {
+        let catalog = inputs.iter().filter(|i| i.name != NATIVE_VIEW).map(|i| (i, false));
+        let scoped = suggested.iter().map(|i| (i, true));
+        for (input, require_all_visible) in catalog.chain(scoped) {
             let Some(clean_name) = title(&input.name) else {
                 skipped_invalid += 1;
                 continue;
@@ -473,6 +475,13 @@ impl ManualPreview {
                 skipped_invalid += 1;
                 continue;
             }
+            let exact_input = input.appids.iter().all(|id| *id != 0 && visible_apps.contains(id));
+            // A scoped proposal describes one exact group of games. If the
+            // live catalog has changed, don't turn it into a smaller suggestion.
+            if require_all_visible && !exact_input {
+                skipped_invalid += 1;
+                continue;
+            }
             let filtered_apps: BTreeSet<u32> = input
                 .appids
                 .iter()
@@ -492,7 +501,6 @@ impl ManualPreview {
                 .filter(|c| c.len() <= MAX_CATEGORY_LEN)
                 .map(str::to_owned);
             // A filtered hidden/invalid extra ID must not certify an exact replay.
-            let exact_input = input.appids.iter().all(|id| *id != 0 && visible_apps.contains(id));
             valid_rows.push((normalized, clean_name.to_owned(), category, filtered_apps, exact_input));
         }
 
