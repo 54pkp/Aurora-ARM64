@@ -443,8 +443,10 @@ fn same_live_report(a: &CloudReport, b: &CloudReport) -> bool {
 fn same_review_rows(a: &CloudReport, b: &CloudReport) -> bool {
     a.conflicts.iter().map(|c| (&c.name, c.local_time, c.local_size, c.cloud_time, c.cloud_size))
         .eq(b.conflicts.iter().map(|c| (&c.name, c.local_time, c.local_size, c.cloud_time, c.cloud_size)))
-        && a.files.iter().map(|f| (&f.name, &f.raw, f.time, f.size))
-            .eq(b.files.iter().map(|f| (&f.name, &f.raw, f.time, f.size)))
+        // A legacy/unknown size and a verified zero are different visible
+        // versions even when the numeric metadata and opaque token agree.
+        && a.files.iter().map(|f| (&f.name, &f.raw, f.time, f.size, f.size_reported))
+            .eq(b.files.iter().map(|f| (&f.name, &f.raw, f.time, f.size, f.size_reported)))
 }
 
 fn report_ready(report: &CloudReport) -> bool {
@@ -777,6 +779,7 @@ pub(crate) struct ReviewSession {
     hold_cancel_rejected: bool,
     opened_frame: u64,
     last_presented_frame: Option<u64>,
+    last_input_scope: Option<(u64, SteamId, u64)>,
     presentation_visit: u64,
     reading: ReviewReading,
     confirm_latched: bool,
@@ -814,6 +817,7 @@ impl ReviewSession {
             hold_cancel: None, hold_cancel_failed: false, hold_cancel_rejected: false,
             opened_frame: frame,
             last_presented_frame: None,
+            last_input_scope: None,
             presentation_visit: REVIEW_VISITS.fetch_add(1, Ordering::Relaxed),
             reading: ReviewReading::default(),
             confirm_latched: false,
@@ -1059,6 +1063,9 @@ impl ReviewSession {
         // cancellation fails and this review remains visible, Continue must
         // not retain an affirmative selection the user just abandoned.
         self.pending_source = None;
+        // A Cancel veto also retires a down contact on the old source, even
+        // when no choice was staged yet and a held-cancel send fails.
+        self.source_revision = self.source_revision.wrapping_add(1);
         // set_focus preserves the existing one-shot latch if A already
         // owned Cancel; repeated A isn't a new cancellation request.
         self.set_focus(ReviewControl::Action(ConflictAction::Cancel));
@@ -1075,6 +1082,18 @@ impl ReviewSession {
         self.last_presented_frame = visible.then_some(frame);
         if interrupted { self.reset_controls(frame); }
         interrupted
+    }
+
+    /// A contiguous render is not proof of the same input visit. The root
+    /// page can change without skipping this modal, for example during a
+    /// focus re-entry. Never carry the previous visit's staged source.
+    fn observe_input_scope(&mut self, frame: u64, page_visit: u64, owner: SteamId, epoch: u64) -> bool {
+        let scope = (page_visit, owner, epoch);
+        let changed = self.last_input_scope.replace(scope).is_some_and(|old| old != scope);
+        if changed {
+            self.reset_controls(frame);
+        }
+        changed
     }
 
     fn reset_controls(&mut self, frame: u64) {
@@ -1987,6 +2006,9 @@ pub(crate) fn show(
 
     let Some(session) = bp.cloud_conflict.session.as_mut() else { return };
     session.observe_presentation(frame, input_visible);
+    if session.observe_input_scope(frame, page_visit, f.app.state.steam_id, f.app.state.launch_epoch) {
+        ui.ctx().request_repaint();
+    }
     session.retire_stale_source(frame);
     let armed = session.armed(frame);
     if session.manual_retry.is_some() || session.active_held_retry().is_some_and(|r| !r.rejected) {
@@ -2222,6 +2244,12 @@ pub(crate) fn show(
     let warning_visible = review_fully_visible(warning_rect, inner.intersect(modal_clip));
     let reading_visible = body.reading.height() >= 24.0 * s && review_fully_visible(body.reading, modal_clip);
     let can_show_choice = warning_visible && reading_visible;
+    // A reflow that hides the comparison or the overwrite warning cannot
+    // preserve the affirmative highlight for a later, newly visible visit.
+    if !can_show_choice && session.pending_source.is_some() {
+        session.reset_controls(frame);
+        ui.ctx().request_repaint();
+    }
     let scroll = if ready {
         presses.iter().filter_map(|&(press, _)| match press {
             Press::Scroll(n) => Some(i32::from(n)),
@@ -3801,6 +3829,60 @@ mod tests {
         assert_eq!(session.click_control(Action(Cancel), 17), None);
         assert!(!session.observe_presentation(18, true));
         assert_eq!(session.click_control(Action(Cancel), 18), Some(Cancel));
+    }
+
+    #[test]
+    fn w52_cloud_consecutive_scope_change_retires_choice_and_cancel_contact() {
+        use ConflictAction::*;
+        use ReviewControl::*;
+        let mut modal = inert_launch_review();
+        let session = modal.session.as_mut().unwrap();
+        let scope = (41, 1, 9);
+        assert!(!session.observe_presentation(10, true));
+        assert!(!session.observe_input_scope(10, scope.0, scope.1, scope.2));
+        assert!(!session.observe_presentation(11, true));
+        assert!(!session.observe_input_scope(11, scope.0, scope.1, scope.2));
+        assert_eq!(session.click_control(Action(KeepLocalUpload), 11), None);
+        assert_eq!(session.selected_source(), Some(KeepLocalUpload));
+        // Same report, consecutive paints, but a new root focus visit.
+        assert!(!session.observe_presentation(12, true));
+        assert!(session.observe_input_scope(12, 42, scope.1, scope.2));
+        assert_eq!(session.focused_control(), Action(Cancel));
+        assert_eq!(session.selected_source(), None);
+        assert_eq!(session.click_control(Continue, 12), None);
+        assert_eq!(session.click_control(Action(KeepLocalUpload), 12), None);
+        assert!(!session.observe_input_scope(13, 42, scope.1, scope.2));
+        assert_eq!(session.click_control(Continue, 13), None);
+        assert_eq!(session.click_control(Action(UseCloudWithBackup), 13), None);
+        assert_eq!(session.selected_source(), Some(UseCloudWithBackup));
+        assert_eq!(session.click_control(Continue, 14), Some(UseCloudWithBackup));
+        // Cancel with no staged source must still retire an old contact.
+        let rect = Rect::from_min_size(pos2(5.0, 5.0), vec2(200.0, 100.0));
+        let id = Id::new("synthetic-cloud-contact");
+        let old = session.pointer_control_id(id, Action(KeepLocalUpload), rect);
+        assert_eq!(session.handle_press(Press::B, 15), Some(Cancel));
+        session.hold_cancel_failed = true;
+        assert_ne!(old, session.pointer_control_id(id, Action(KeepLocalUpload), rect));
+        assert_eq!(session.selected_source(), None);
+    }
+
+    #[test]
+    fn w52_cloud_size_provenance_change_invalidates_even_same_arc_choice() {
+        use ConflictAction::*;
+        use ReviewControl::*;
+        let mut modal = inert_launch_review();
+        let session = modal.session.as_mut().unwrap();
+        assert_eq!(session.click_control(Action(KeepLocalUpload), 11), None);
+        let mut newer = session.report.clone();
+        newer.files[0].size_reported = false;
+        assert!(Arc::ptr_eq(session.report.review.as_ref().unwrap(), newer.review.as_ref().unwrap()));
+        assert!(report_ready(&newer));
+        assert_ne!(ConflictSummary::from_report(&session.report, session.drive).cloud_size_label(),
+            ConflictSummary::from_report(&newer, session.drive).cloud_size_label());
+        assert!(!session.same_receipt(1, 440, &newer));
+        assert!(!session.admits_dispatch(KeepLocalUpload, 1, true, Some(&newer)));
+        modal.revalidate(12, 1, true, |_| false, None, None, |_| Some(&newer));
+        assert!(!modal.is_open());
     }
 
     #[test]
