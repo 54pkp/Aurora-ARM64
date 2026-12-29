@@ -766,6 +766,7 @@ pub(super) const ALIAS_FIELD: &str = "ctrl-detail-alias-field";
 const ALIAS_SAVE: &str = "ctrl-detail-alias-save";
 const ALIAS_CANCEL: &str = "ctrl-detail-alias-cancel";
 const ALIAS_CLEAR: &str = "ctrl-detail-alias-clear";
+const ALIAS_MAX_CHARS: usize = 80;
 
 #[derive(Clone)]
 struct AliasDraft {
@@ -908,7 +909,9 @@ fn edit_pref(bp: &BigPicture, f: &mut Frame, ctx: &egui::Context, visit: &Device
 }
 
 fn new_alias_keyboard() -> std::sync::Arc<std::sync::Mutex<crate::bigpicture::osk::OskState>> {
-    std::sync::Arc::new(std::sync::Mutex::new(crate::bigpicture::osk::OskState::local_draft()))
+    let mut state = crate::bigpicture::osk::OskState::local_draft();
+    state.configure_private_field_pinyin(true, i18n::language() == i18n::Lang::SimplifiedChinese);
+    std::sync::Arc::new(std::sync::Mutex::new(state))
 }
 
 fn personalization_rows(owner: &DeviceDetailVisit, target: pad_details::DevicePreferenceTarget,
@@ -954,6 +957,12 @@ fn personalization_rows(owner: &DeviceDetailVisit, target: pad_details::DevicePr
     rows
 }
 
+fn cancel_alias_edit(bp: &mut BigPicture, ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove::<AliasDraft>(alias_draft_id()));
+    focus_device_detail(bp, ALIAS_EDIT, None);
+    ctx.request_repaint();
+}
+
 fn alias_editor_rows(owner: &DeviceDetailVisit, target: pad_details::DevicePreferenceTarget, draft: &AliasDraft) -> Vec<Row> {
     let owner = owner.clone();
     let edit_visit = owner.clone();
@@ -985,10 +994,8 @@ fn alias_editor_rows(owner: &DeviceDetailVisit, target: pad_details::DevicePrefe
                 }
             }
         })),
-        panel_button(ALIAS_CANCEL, icons::CARET_LEFT, t!("Cancel"), act(move |bp, _, ctx| {
-            ctx.data_mut(|data| data.remove::<AliasDraft>(alias_draft_id()));
-            focus_device_detail(bp, ALIAS_EDIT, None);
-            ctx.request_repaint();
+        panel_button(ALIAS_CANCEL, icons::CARET_LEFT, t!("Cancel"), act(|bp, _, ctx| {
+            cancel_alias_edit(bp, ctx);
         })),
     ]
 }
@@ -1020,14 +1027,11 @@ pub(super) fn draw_alias_keyboard(bp: &mut BigPicture, ui: &egui::Ui, f: &mut Fr
     if !ui.is_enabled() || alias_authorized(bp, f, ui.ctx(), &draft.visit, &draft.target).is_none() { return; }
     let mut osk_state = keyboard.lock().unwrap_or_else(|e| e.into_inner());
     osk_state.sync_target(controller_calibration_row_id(ALIAS_FIELD), &draft.text);
-    osk::edit_physical_segment(&mut osk_state, &mut draft.text, ui.ctx(), true, false, true, false);
-    let actions = osk::draw_overlay(&mut osk_state, ui, &f.t, f.s, ui.ctx().content_rect(), f.now, t!("Done"), nav);
-    let mut close = false;
-    for action in actions {
-        let result = osk::apply_overlay_action(&mut osk_state, &mut draft.text, action, Some(80), false);
-        if result.hide || result.submitted { close = true; break; }
-    }
-    if draft.text.chars().count() > 80 { draft.text = draft.text.chars().take(80).collect(); }
+    osk::edit_alias_physical(&mut osk_state, &mut draft.text, ui.ctx(), ALIAS_MAX_CHARS);
+    let close = osk::edit_alias_overlay(
+        &mut osk_state, &mut draft.text, ALIAS_MAX_CHARS,
+        ui, &f.t, f.s, ui.ctx().content_rect(), f.now, t!("Done"), nav,
+    );
     if close {
         draft.keyboard = None;
         focus_device_detail(bp, ALIAS_SAVE, None);
@@ -2406,6 +2410,27 @@ mod ui_w06_settings_controller {
         focus_device_detail(&mut bp, ALIAS_FIELD, None);
         assert!(back_hub(&mut bp));
         assert!(bp.settings.controller_hub.as_ref().is_some_and(|hub| hub.pane == HubPane::Details));
+        assert_eq!(bp.focus.current, Some(controller_calibration_row_id(ALIAS_EDIT)));
+    }
+
+    #[test]
+    fn w52_alias_cancel_discards_the_edited_draft_on_the_same_device_visit() {
+        let ctx = egui::Context::default();
+        let mut bp = fixture_page();
+        let snapshot = client::DetectionSnapshot {
+            controllers: vec![fixture_pad("alias-cancel-synthetic")], ..Default::default()
+        };
+        let (_, visit) = detail_test_fixture(&mut bp, &ctx, &snapshot, &snapshot.controllers[0], None);
+        let target = pad_details::DevicePreferenceTarget::Connection(visit.owner.endpoint.clone());
+        let draft = AliasDraft { visit: visit.owner.clone(), target, text: "未保存🧪".into(),
+            keyboard: Some(new_alias_keyboard()) };
+        ctx.data_mut(|d| d.insert_temp(alias_draft_id(), draft));
+        focus_device_detail(&mut bp, ALIAS_FIELD, None);
+        assert_eq!(alias_field_state(&ctx).unwrap().0, "未保存🧪");
+
+        cancel_alias_edit(&mut bp, &ctx);
+        assert!(alias_field_state(&ctx).is_none());
+        assert!(device_detail_visit(&ctx).is_some_and(|owner| owner == visit.owner));
         assert_eq!(bp.focus.current, Some(controller_calibration_row_id(ALIAS_EDIT)));
     }
 
