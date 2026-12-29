@@ -11,6 +11,7 @@ use ui::Theme;
 use crate::bigpicture::handoff;
 
 pub(crate) mod client_lifecycle;
+pub(crate) mod chat_tab_restore;
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod odin_protocol;
@@ -1095,6 +1096,7 @@ pub struct Prefs {
     chat_disable_inline_media: bool,
     #[serde(skip)]
     chat_inline_policy_revision: u64,
+    pub(crate) chat_tab_restore: chat_tab_restore::Saved,
     pub overlay_enabled: bool,
     #[serde(default)]
     pub fps_counter: crate::builtin::settings::FpsCorner,
@@ -2212,6 +2214,7 @@ impl Default for Prefs {
             chat_font_size: ChatFontSize::default(),
             chat_disable_inline_media: false,
             chat_inline_policy_revision: 0,
+            chat_tab_restore: Default::default(),
             overlay_enabled: true,
             fps_counter: crate::builtin::settings::FpsCorner::Off,
             fps_high_contrast: false,
@@ -5793,6 +5796,7 @@ pub struct SteamApp {
     boot_media_started: bool,
     pub registry: Registry,
     pub prefs: Prefs,
+    pub(crate) chat_tab_restore_session: chat_tab_restore::Session,
     #[cfg(target_os = "linux")]
     compatibility_preferences: CompatibilityPreferences,
     pub saved: Vec<SavedAccount>,
@@ -6511,6 +6515,7 @@ impl SteamApp {
             local_rx,
             registry,
             prefs,
+            chat_tab_restore_session: Default::default(),
             #[cfg(target_os = "linux")]
             compatibility_preferences,
             saved,
@@ -6874,6 +6879,11 @@ impl SteamApp {
                 && (!proof.key.native_target(state, covered) || !self.replay_popup_allowed(proof))) {
             self.clear_replay_navigation();
         }
+    }
+
+    pub(crate) fn chat_tab_restore_scope(&self) -> Option<chat_tab_restore::Scope> {
+        let owner = self.notification_app_owner()?;
+        self.chat_tab_restore_session.current(&self.state).filter(|scope| scope.owner == owner)
     }
 
     pub(crate) fn notification_app_owner(&self) -> Option<model::SteamId> {
@@ -7369,6 +7379,11 @@ impl SteamApp {
                 _ => None,
             };
             self.state.apply(admitted);
+            // Local inactive chat bookmarks only: observe the admitted FIFO
+            // event and actual post-state, never start a read or navigation.
+            if !self.demo && !self.exiting {
+                self.chat_tab_restore_session.observe(&self.state, admitted, &mut self.prefs.chat_tab_restore);
+            }
             // Revoke a claimed pending worker in this very account/game event,
             // before the subsequent native layer or Gallery paint.
             if self.replay_navigation.as_ref().is_some_and(|proof|

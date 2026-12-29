@@ -1486,6 +1486,11 @@ pub struct BigPicture {
     preferred: Option<Id>,
     // Identity of a page visit, even when reopening the same route.
     page_focus_epoch: u64,
+    // Inactive bookmarks are separate from page stack, drafts and history.
+    chat_tab_restore_view: Option<crate::app::chat_tab_restore::View>,
+    chat_tab_restore_request: u64,
+    chat_tab_restore_input: Option<(crate::app::chat_tab_restore::Scope, u64)>,
+    chat_tab_restore_open: Option<(crate::app::chat_tab_restore::Scope, u64, ChatTarget, u64)>,
     home_manage: Option<(SteamId, Id, AppId)>,
     scroll: HashMap<String, Scroller>,
     /// When the page changed, and from which side it slides in (-1, 0, 1).
@@ -2324,6 +2329,16 @@ impl BigPicture {
 
     pub fn on_event(&mut self, event: &client::Event, client: &client::Client, my_id: SteamId, actions: &mut Vec<Action>) {
         self.bind_chat_account_with_notice(my_id, actions);
+        if matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
+            | client::Event::Connecting | client::Event::ConnectingScoped { .. }
+            | client::Event::LoginFailed(_) | client::Event::LoginCancelled
+            | client::Event::ConnectionError { .. } | client::Event::ConnectionErrorScoped { .. }
+            | client::Event::LaunchEpoch { .. })
+            || matches!(event, client::Event::Link(link) if *link != client::Link::Online) {
+            self.chat_tab_restore_view = None;
+            self.chat_tab_restore_open = None;
+            self.chat_tab_restore_input = None;
+        }
         if matches!(event, client::Event::Link(link) if !matches!(link, client::Link::Online))
             || matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
                 | client::Event::LoginFailed(_) | client::Event::LoginCancelled | client::Event::ConnectionError { .. }
@@ -3025,6 +3040,9 @@ impl BigPicture {
     }
 
     fn leave_unchecked(&mut self, ctx: &egui::Context) {
+        self.chat_tab_restore_view = None;
+        self.chat_tab_restore_open = None;
+        self.chat_tab_restore_input = None;
         self.settings.retire_chat_filter_visit();
         steam_ui::compat_feedback::retire(self);
         dispatch_accessibility_reader(focus::reader::revoke_frame(ctx));
@@ -3873,6 +3891,8 @@ impl BigPicture {
     }
 
     fn arrive(&mut self, now: f64, slide: f32) {
+        self.chat_tab_restore_view = None;
+        self.chat_tab_restore_open = None;
         self.settings.retire_chat_filter_visit();
         // A different page visit cannot retain even a local microphone test.
         client::voice::local_monitor::revoke_all();
@@ -4233,8 +4253,21 @@ impl BigPicture {
             self.memory.remove(&key);
             self.scroll.retain(|k, _| !k.starts_with(&key));
         }
+        let target = page.chat_target();
         self.stack.push(page);
         self.arrive(now, 1.0);
+        self.remember_explicit_chat_open(target);
+    }
+
+    // Only a successful push/replace from this native frame's actual
+    // activation batch can produce a receipt. Back, startup seeds, direct
+    // stack restoration and failed draft navigation never enter here.
+    fn remember_explicit_chat_open(&mut self, target: Option<ChatTarget>) {
+        if let (Some(target), Some((scope, revision))) = (target, self.chat_tab_restore_input) {
+            if self.page() == Page::Chat(target) {
+                self.chat_tab_restore_open = Some((scope, revision, target, self.page_focus_epoch));
+            }
+        }
     }
 
     /// Opening a fresh Properties visit clears old confirmations. Queue the
@@ -4258,6 +4291,7 @@ impl BigPicture {
         if matches!(page, Page::Settings) {
             self.settings.reset_for_reopen();
         }
+        let target = page.chat_target();
         let key = self.page_state_key_at(&page, self.stack.len().saturating_sub(1));
         self.memory.remove(&key);
         self.scroll.retain(|k, _| !k.starts_with(&key));
@@ -4271,6 +4305,7 @@ impl BigPicture {
             self.qam_bluetooth_return = None;
         }
         self.arrive(now, 0.0);
+        self.remember_explicit_chat_open(target);
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -10268,6 +10303,24 @@ impl BigPicture {
     }
 
     fn frame(&mut self, app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let ctx = ui.ctx().clone();
+        self.chat_tab_restore_input = None;
+        self.chat_tab_restore_open = None;
+        self.frame_inner(app, ui, actions);
+        self.chat_tab_restore_input = None;
+        if let Some((scope, revision, target, visit)) = self.chat_tab_restore_open.take()
+            && self.active && !self.deck_preview && !ctx.will_discard()
+            && ctx.current_pass_index() == 0 && handoff::focused(&ctx)
+            && self.page_focus_epoch == visit && self.page() == Page::Chat(target)
+            && app.chat_tab_restore_scope() == Some(scope)
+        {
+            // A bookmark is only a typed identifier. No read/send is initiated.
+            app.chat_tab_restore_session.record(&app.state, &mut app.prefs.chat_tab_restore,
+                scope, revision, target.into());
+        }
+    }
+
+    fn frame_inner(&mut self, app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         // Early return, hidden body or a discarded pass cannot retain proof.
         self.retire_chat_notice();
         self.recording_fresh_a = false;
@@ -11113,6 +11166,11 @@ impl BigPicture {
             Self::storage_shortcut_batch(&mut presses, storage_shortcut_ready
                 && !settings_dropdown_frame.blocks_background && !view_layout_frame);
         }
+        // The accepted navigation path below still owns the actual hit.
+        // This separate receipt establishes a real current activation source,
+        // never an ordinary startup or a synthetic programmatic page change.
+        let chat_tab_restore_gesture = presses.iter().any(|(p, _)| matches!(p, Press::A | Press::Y))
+            || ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
         let mut dir = None;
         let mut press = false;
         let mut deferred_settings_body_confirm = false;
@@ -11955,6 +12013,14 @@ impl BigPicture {
         if storage_shortcut_page && !storage_shortcut_candidate {
             x = false;
             y = false;
+        }
+        if self.active && !self.deck_preview && self.is_steam_skin() && chat_tab_restore_gesture
+            && !root_return_replay && !ctx.will_discard() && ctx.current_pass_index() == 0
+            && !pin_open && !family_owns_input && handoff::focused(&ctx)
+            && let Some(scope) = app.chat_tab_restore_scope()
+            && app.prefs.chat_tab_restore.enabled(scope.owner)
+        {
+            self.chat_tab_restore_input = Some((scope, app.prefs.chat_tab_restore.revision()));
         }
         let mut f = Frame { app, actions, t: t.clone(), s, view: page_view, pad, now, x, y, lt, rt, lb, rb, start, stick_scroll };
 
@@ -16238,6 +16304,51 @@ mod layout_tests {
         bp.active = true;
         bp.bind_chat_account(0);
         assert!(!bp.direct_chat_open(2));
+    }
+
+    #[test]
+    fn w52_remember_chat_requires_explicit_successful_navigation_not_back_or_blocked_draft() {
+        use crate::app::chat_tab_restore::{Saved, Session};
+        let mut state=client::State::default();
+        let mut saved=Saved::default();
+        let mut session=Session::default();
+        for event in [client::Event::LoggedIn{steam_id:11,account:"synthetic".into()},
+            client::Event::LaunchEpoch{owner:11,epoch:7}, client::Event::Link(client::Link::Online)] {
+            state.apply(&event);
+            session.observe(&state,&event,&mut saved);
+        }
+        let scope=session.current(&state).unwrap();
+        assert!(saved.set_enabled(11,0,true));
+        let mut bp=BigPicture{active:true,..Default::default()};
+        bp.bind_chat_account(11);
+        // Ordinary programmatic open (no actual frame activation witness) must
+        // not be treated as remembered user navigation.
+        bp.open(Page::Chat(ChatTarget::Friend(21)),1.0);
+        assert!(bp.chat_tab_restore_open.is_none());
+        bp.chat_tab_restore_input=Some((scope,saved.revision()));
+        bp.open(Page::Chat(ChatTarget::Friend(22)),2.0);
+        assert!(bp.chat_tab_restore_open.is_some_and(|(owner,rev,target,visit)|
+            owner==scope && rev==saved.revision() && target==ChatTarget::Friend(22)
+                && visit==bp.page_focus_epoch));
+        bp.chat_tab_restore_input=None;
+        bp.back(3.0);
+        assert!(bp.chat_tab_restore_open.is_none());
+        assert!(saved.enabled(11)); // ordinary Back has no close operation
+
+        // Fill actual session-only draft parking slots. cfg(test) disables
+        // the optional disk path; the blocked navigation must retain its owner.
+        let mut bp=BigPicture{active:true,..Default::default()};
+        bp.bind_chat_account(11);
+        for id in 100..117 {
+            bp.open(Page::Chat(ChatTarget::Friend(id)),id as f64);
+            assert_eq!(bp.page(),Page::Chat(ChatTarget::Friend(id)));
+            bp.drafts.text="synthetic draft".into();
+        }
+        bp.chat_tab_restore_input=Some((scope,saved.revision()));
+        bp.open(Page::Chat(ChatTarget::Friend(120)),120.0);
+        assert_eq!(bp.page(),Page::Chat(ChatTarget::Friend(116)));
+        assert_eq!(bp.drafts.text,"synthetic draft");
+        assert!(bp.chat_tab_restore_open.is_none());
     }
 
     #[test]

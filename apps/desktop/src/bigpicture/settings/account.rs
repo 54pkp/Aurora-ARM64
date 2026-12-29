@@ -718,6 +718,31 @@ pub(super) fn friends_chat_rows(prefs: &crate::app::Prefs, flags: AppFlags) -> V
     rows
 }
 
+fn remember_open_chats_row(f: &Frame) -> Row {
+    let label = t!("Remember open chats");
+    let Some(scope) = f.app.chat_tab_restore_scope() else {
+        return Row::Info { label: label.into(), value: t!("Unavailable").into() };
+    };
+    let before = f.app.prefs.chat_tab_restore.revision();
+    let on = f.app.prefs.chat_tab_restore.enabled(scope.owner);
+    let can_toggle = f.app.prefs.chat_tab_restore.can_toggle(scope.owner);
+    let note = if can_toggle {
+        t!("Restore remembered chats from Friends when requested. Chats never open automatically.")
+    } else { t!("Remembered chat preference is unavailable for this account.") };
+    toggle_enabled("friends-chat-remember-open", label, note,
+        on, can_toggle, act(move |bp, f, ctx| {
+            if matches!(bp.page(), Page::Settings) && bp.settings.section == FRIENDS_CHAT
+                && !f.app.exiting && !ctx.will_discard() && ctx.current_pass_index() == 0
+                && super::super::handoff::focused(ctx)
+                && f.app.chat_tab_restore_scope() == Some(scope)
+                && f.app.prefs.chat_tab_restore.set_enabled(scope.owner, before, !on)
+            {
+                bp.chat_tab_restore_view = None;
+                ctx.request_repaint();
+            }
+        }))
+}
+
 pub(super) fn native_friends_chat_rows(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,
     flags:AppFlags,steam_launcher:bool)->Vec<Row>
 {
@@ -744,6 +769,9 @@ pub(super) fn native_friends_chat_rows(bp:&mut BigPicture,f:&mut Frame,ctx:&egui
         let index = rows.iter().position(|row| matches!(row,Row::Toggle{key,..} if key=="friends-compact"))
             .unwrap_or(rows.len());
         rows.insert(index,motion);
+        let remember = rows.iter().position(|row| matches!(row, Row::Toggle{key,..} if key == "friends-chat-disable-inline"))
+            .map_or(rows.len(), |index| index + 1);
+        rows.insert(remember, remember_open_chats_row(f));
         let manage=chat_filter::manage_row(bp,f,ctx);
         insert_chat_filter_before_font(&mut rows,manage);
         rows
