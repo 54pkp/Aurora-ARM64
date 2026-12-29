@@ -266,7 +266,7 @@ impl DeviceDetailTestVisit {
     }
 }
 
-fn focus_device_detail(bp: &mut BigPicture, key: &str, index: Option<usize>) {
+pub(super) fn focus_device_detail(bp: &mut BigPicture, key: &str, index: Option<usize>) {
     let row = controller_calibration_row_id(key);
     bp.settings.controller_calibration_transition = Some((row, index));
     bp.settings.rows_paused = Some(row);
@@ -491,7 +491,14 @@ pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Co
     }
     let devices = return_snapshot.unwrap_or_else(|| bp.settings.observe_controllers(bp.pads, ctx).0.clone());
     pad_details::reconcile_device_preferences(ctx, preference_scope(f), &devices.controllers);
-    controller_root_rows(bp, ctx, steam_skin, &f.app.prefs, &client::controller_settings(), &devices)
+    let rows = controller_root_rows(bp, ctx, steam_skin, &f.app.prefs, &client::controller_settings(), &devices);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let rows = {
+        let mut rows = rows;
+        pad_test::odin_game::insert(bp, f, ctx, &mut rows);
+        rows
+    };
+    rows
 }
 
 // Keep presentation independent of hardware discovery. Both skins build the
