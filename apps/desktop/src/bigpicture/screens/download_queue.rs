@@ -222,7 +222,13 @@ impl Review {
             return None;
         }
         let target = if state.download_queue.contains(&id) {
-            if held_ui::worker_active(state, id) { return None; }
+            // The queue actor requires exactly one pending match. A raw
+            // list or a stale revision with no admitted catalog is not one.
+            if !state.held.catalog_ready || held_ui::worker_active(state, id)
+                || state.download_queue.iter().filter(|&&app| app == id).count() != 1
+            {
+                return None;
+            }
             state.held.queued_target()?
         } else {
             active_target(id, state.held.worker(), state.downloads.get(&id))?
@@ -255,7 +261,9 @@ impl Review {
             Event::HeldDownloads { owner, state } if *owner == self.owner => match self.target {
                 Target::Active { job, .. } => state.worker() != Some((self.id, job))
                     || state.has(self.id) || held_pause(state, self.id) != self.held_pause,
-                Target::Queued { .. } => state.queued_target() != Some(self.target),
+                Target::Queued { .. } => !state.catalog_ready || state.has(self.id)
+                    || state.worker().is_some_and(|(app, _)| app == self.id)
+                    || state.queued_target() != Some(self.target),
             },
             Event::LaunchEpoch { owner, epoch } => *owner == self.owner && *epoch > self.login_epoch,
             Event::Link(link) => (*link == client::Link::Online) != self.online,
@@ -781,11 +789,21 @@ fn active_review_sample(
     (expected_pause == observed_pause).then_some(live.metrics)
 }
 
-#[cfg(test)]
-fn active_review_is_sampled(
+fn review_evidence(
     review: Review, frame: Option<&crate::builtin::downloads::NativeQueueFrame>,
-) -> bool {
-    matches!(review.target, Target::Queued { .. }) || active_review_sample(review, frame).is_some()
+) -> (bool, Option<TransferReadback>) {
+    if review.expired { return (false, None); }
+    match review.target {
+        Target::Active { .. } => {
+            let sampled = active_review_sample(review, frame);
+            (sampled.is_some(), sampled)
+        }
+        Target::Queued { .. } => {
+            // The initial row and the modal use the same admitted queue.
+            // The actor's revision remains the independent write check.
+            (frame.is_some_and(|f| published_pending_target(f, review.id)), None)
+        }
+    }
 }
 
 fn review_visual_state(
@@ -894,11 +912,17 @@ fn queued_cancel_neighbor(
         .find(|&(_, id)| id != 0 && id != removed && usable(id))
 }
 
+fn published_pending_target(frame: &crate::builtin::downloads::NativeQueueFrame, id: AppId) -> bool {
+    id != 0 && frame.queue_published && frame.catalog_ready
+        && frame.worker.is_none_or(|(app, _)| app != id)
+        && frame.upcoming.iter().filter(|&&app| app == id).count() == 1
+}
+
 fn published_cancel_neighbor(
     frame: &crate::builtin::downloads::NativeQueueFrame,
     removed: AppId,
 ) -> Option<(usize, AppId, usize)> {
-    if !frame.queue_published { return None; }
+    if !published_pending_target(frame, removed) { return None; }
     let (n, id) = queued_cancel_neighbor(&frame.upcoming, removed,
         |id| frame.worker.is_none_or(|(worker, _)| worker != id))?;
     Some((n, id, frame.upcoming.len()))
@@ -946,17 +970,15 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
         Target::Queued { .. } => (t!("Remove from queue"), t!("Removing this task may stop automatic updates for this version.")),
         Target::Active { .. } => (t!("Cancel download"), t!("Canceling may delete partial files and stop automatic updates for this version.")),
     };
-    let (observed, network_rate) = if matches!(review.target, Target::Active { .. }) {
-        super::with_downloads(f.app, f.actions, |dl, cx| {
-            let live = dl.native_queue_frame(cx.state);
-            let sampled = active_review_sample(review, live.as_ref());
-            let rate = sampled.filter(|v| v.network_bps > 0).map(|v| dl.tv_rate(v.network_bps));
-            (sampled, rate)
-        }).unwrap_or_default()
-    } else { (None, None) };
-    if matches!(review.target, Target::Active { .. }) && observed.is_none() {
+    let (admitted, observed, network_rate) = super::with_downloads(f.app, f.actions, |dl, cx| {
+        let live = dl.native_queue_frame(cx.state);
+        let (admitted, sampled) = review_evidence(review, live.as_ref());
+        let rate = sampled.filter(|v| v.network_bps > 0).map(|v| dl.tv_rate(v.network_bps));
+        (admitted, sampled, rate)
+    }).unwrap_or_default();
+    if !admitted {
         // Lost proof retires the review itself (including any held press).
-        // Never rebind an open confirmation to a new worker or show its bytes.
+        // Never rebind an open confirmation to a new task or show its bytes.
         if ui.ctx().current_pass_index() == 0 {
             f.actions.push(extensions::Action::Toast(t!("Unavailable").to_owned()));
         }
@@ -1499,6 +1521,36 @@ mod tests {
     }
 
     #[test]
+    fn w52_queued_review_requires_a_current_published_pending_target() {
+        use crate::builtin::downloads::NativeQueueFrame;
+        const REVIEWED: AppId = 17;
+        let current = NativeQueueFrame {
+            worker: Some((42, 12)), current: None, upcoming: vec![25, REVIEWED, 99],
+            queue_published: true, catalog_ready: true, last_result: None,
+        };
+        let review = Review {
+            id: REVIEWED, target: Target::Queued { revision: 91 }, ..active_review_fixture()
+        };
+        let (admitted, sample) = review_evidence(review, Some(&current));
+        assert!(admitted && sample.is_none());
+        assert!(!review_evidence(review, None).0);
+        assert!(!review_evidence(Review { expired: true, ..review }, Some(&current)).0);
+        assert_eq!(published_cancel_neighbor(&current, REVIEWED), Some((2, 99, 3)));
+
+        for unavailable in [
+            NativeQueueFrame { queue_published: false, ..current.clone() },
+            NativeQueueFrame { catalog_ready: false, ..current.clone() },
+            NativeQueueFrame { worker: Some((REVIEWED, 13)), ..current.clone() },
+            NativeQueueFrame { upcoming: vec![25, 99], ..current.clone() },
+            NativeQueueFrame { upcoming: vec![25, REVIEWED, REVIEWED, 99], ..current.clone() },
+        ] {
+            assert!(!review_evidence(review, Some(&unavailable)).0);
+            assert_eq!(published_cancel_neighbor(&unavailable, REVIEWED), None);
+        }
+        assert!(!published_pending_target(&current, 0));
+    }
+
+    #[test]
     fn w43_review_metrics_never_reuse_wire_time_or_announce_completion_after_pause() {
         let mut raw = DownloadStatus {
             app_id: 42, phase: Phase::Downloading, downloaded: 1_049_999, download_total: 1_050_000,
@@ -1635,7 +1687,7 @@ mod tests {
         };
         // Raw AppId-keyed bytes still look actionable, even before a new job ticks.
         assert_eq!(active_target(review.id, frame.worker, Some(&status)), Some(review.target));
-        assert!(!active_review_is_sampled(review, Some(&frame)));
+        assert!(!review_evidence(review, Some(&frame)).0);
         let live = NativeTransfer {
             owner: review.owner, login_epoch: review.login_epoch, app: review.id, job: 12,
             metrics: client::download::transfer_readback(&status, true, None),
@@ -1649,14 +1701,14 @@ mod tests {
             NativeTransfer { cancellable: false, ..live },
         ] {
             frame.current = Some(invalid);
-            assert!(!active_review_is_sampled(review, Some(&frame)));
+            assert!(!review_evidence(review, Some(&frame)).0);
         }
         frame.current = Some(live);
-        assert!(active_review_is_sampled(review, Some(&frame)));
+        assert!(review_evidence(review, Some(&frame)).0);
         frame.worker = Some((review.id, 13));
-        assert!(!active_review_is_sampled(review, Some(&frame)));
-        assert!(!active_review_is_sampled(review, None));
-        assert!(active_review_is_sampled(Review { target: Target::Queued { revision: 8 }, ..review }, None));
+        assert!(!review_evidence(review, Some(&frame)).0);
+        assert!(!review_evidence(review, None).0);
+        assert!(!review_evidence(Review { target: Target::Queued { revision: 8 }, ..review }, None).0);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! like Steam's "Compare achievements".
 
 use super::{HubView, Io, View};
-use crate::bigpicture::{self as bp,RunningAchievementControl as AchControl};
+use crate::bigpicture::{self as bp,RunningAchievementControl as AchControl,LauncherAchievementControl as PadControl};
 use crate::builtin::achievement_summary::{completion_stats, model_global_percent};
 use client::Command;
 use client::hub::Request;
@@ -15,6 +15,12 @@ use ui::{Theme, icons, widgets as w};
 pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: AppId, friend: Option<SteamId>) {
     let selection_id = egui::Id::new(("achievement-selection", ui.ctx().viewport_id(), io.overlay));
     let running=bp::running_achievement_input(ui,io.state,app,friend);
+    // The running overlay owns a different, sealed native input route. Never
+    // attach the launcher search or tab state to that surface.
+    let detail_page = running.is_none() && !io.overlay
+        && crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ui.ctx());
+    if !detail_page { hv.ach_page = AchievementPage::default(); }
+    let launcher=detail_page.then(||bp::launcher_achievement_input(ui,io.state,app,friend)).flatten();
     if let Some(input)=running{
         ui.ctx().data_mut(|d| { d.remove::<AchievementSelection>(selection_id); });
         if !input.allowed{return;}
@@ -44,6 +50,7 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         ui.ctx().data_mut(|d| { d.remove::<AchievementSelection>(selection_id); });
         hv.ach_filter = 0;
         hv.ach_sort = 0;
+        hv.ach_page = AchievementPage::default();
     }
     // A new account/epoch must not inherit a comparison selection from the
     // prior private view. The State already retires the account's records;
@@ -57,6 +64,10 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
     let Some(owner) = scope.owner else {
         return w::empty(ui, t, icons::TROPHY, t!("Sign in to view achievements."), "");
     };
+    if detail_page && scope.epoch == 0 {
+        hv.ach_page = AchievementPage::default();
+        return w::empty(ui,t,icons::TROPHY,t!("Achievements"),t!("Unavailable"));
+    }
     let online = io.state.online();
     let comparison_key = scope_key.with("comparison-subject");
     let comparison_changed = ui.ctx().data_mut(|d| {
@@ -81,8 +92,30 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
     let friend = friend.filter(|f| *f != 0 && *f != owner);
     let detail_scope = DetailScope { owner, epoch: scope.epoch, app, friend };
     let name = io.state.app_name(app).unwrap_or_default().to_string();
+    let state = io.state;
+    let view = resolve_achievement_view(state, app);
+    if detail_page {
+        if hv.ach_page.bind(AchievementPageScope {
+            owner, epoch: scope.epoch, app, friend, online, language: lang.clone(),
+        }) {
+            hv.ach_filter=0;
+            hv.ach_sort=0;
+            ui.ctx().data_mut(|d| { d.remove::<AchievementSelection>(selection_id); });
+        }
+        // This is solely the logged-in player's real history. No other
+        // comparison subject contributes hours, and no cache implies zero.
+        if online && scope.epoch != 0 && hv.should_request(
+            format!("{}/own-history", scope.request_key(owner, &lang, None)),
+            state.player_games.contains_key(&owner) && !refresh,
+        ) {
+            io.send(Command::LoadPlayerGames { steam_id: owner, language: lang.clone() });
+        }
+    }
     ui.add_space(14.0);
-    // Header: the game and the page.
+    if detail_page {
+        detail_header(ui, t, app, &name, header_progress(&view), own_playtimes(state, scope));
+    } else {
+    // Existing desktop and running menu header are independent.
     ui.horizontal(|ui| {
         let (r, resp) = ui.allocate_exact_size(vec2(138.0, 64.0), Sense::click());
         w::image_or_title(ui, t, r, &art::header(app), &name, CornerRadius::same(4));
@@ -97,6 +130,7 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
             ui.label(w::text(t!("Achievements"), 13.5, t.text_dim));
         });
     });
+    }
     ui.add_space(12.0);
     if !online && matches!(io.state.achievement_list.get(&app), Some(Ok(_))) {
         caption_cached(ui, t);
@@ -106,32 +140,32 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
             ui.label(w::text(t!("Couldn't refresh achievements. Showing previous results."), 13.0, t.text_dim));
             if io.state.online() {
                 let response=w::button(ui,t,Some(icons::REFRESH),t!("Try again"),w::Kind::Secondary,w::Size::Sm);
-                let accepted=if running.is_some(){bp::running_achievement_control(ui,&response,AchControl::RetryRefresh)}else{response.clicked()};
+                let accepted=if running.is_some(){bp::running_achievement_control(ui,&response,AchControl::RetryRefresh)}
+                else if launcher.is_some(){bp::launcher_achievement_control(ui,&response,PadControl::RetryRefresh)}else{response.clicked()};
                 if accepted{io.send(Command::LoadAchievements{app_id:app,language:lang.clone()});}
             }
         });
     }
-    let view = resolve_achievement_view(io.state, app);
     if running.is_some() || refresh || comparison_changed || !matches!(&view, AchievementView::Loaded(_)) {
         ui.ctx().data_mut(|d| { d.remove::<AchievementSelection>(selection_id); });
     }
     let mine = match view {
         AchievementView::Unavailable => return w::empty(ui, t, icons::TROPHY, t!("Sign in to view achievements."), ""),
         AchievementView::Loading { progress } => {
-            if let Some((done, total)) = progress { summary_only(ui, t, io.state, done, total); }
+            if !detail_page { if let Some((done, total)) = progress { summary_only(ui, t, io.state, done, total); } }
             return w::loading(ui, t, &t!("Loading achievements…"));
         }
         AchievementView::OfflineEmpty => return w::empty(ui, t, icons::TROPHY, t!("You're offline"), t!("Achievement list has not been synced.")),
         AchievementView::OfflineSummary { done, total } => {
-            summary_only(ui, t, io.state, done, total);
+            if !detail_page { summary_only(ui, t, io.state, done, total); }
             ui.label(w::text(t!("You're offline"), 12.5, t.text_dim));
             return;
         }
         AchievementView::Error { error, progress } => {
-            if let Some((done, total)) = progress { summary_only(ui, t, io.state, done, total); }
+            if !detail_page { if let Some((done, total)) = progress { summary_only(ui, t, io.state, done, total); } }
             let e = error.to_string();
             let message=t!("Couldn't load achievements: {error}", error=e);
-            let again=if running.is_some(){
+            let again=if running.is_some()||launcher.is_some(){
                 let mut accepted=false;
                 ui.vertical_centered(|ui|{
                     ui.add_space(40.0);
@@ -141,7 +175,8 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
                     ui.add_space(8.0);
                     if io.state.online(){
                         let response=w::button(ui,t,Some(icons::REFRESH),t!("Try again"),w::Kind::Secondary,w::Size::Sm);
-                        accepted=bp::running_achievement_control(ui,&response,AchControl::RetryError);
+                        accepted=if running.is_some(){bp::running_achievement_control(ui,&response,AchControl::RetryError)}
+                            else{bp::launcher_achievement_control(ui,&response,PadControl::RetryError)};
                     }
                 });
                 accepted
@@ -160,11 +195,15 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         _ => vec![None; mine.len()],
     };
 
-    // Summary bars.
+    // The new detail header already contains the player's full progress.
+    // Preserve the existing comparison summary and its explicit subject.
+    if !detail_page || friend.is_some() {
     w::card(t).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        let done = mine.iter().filter(|a| a.unlocked).count();
-        summary(ui, t, &art::avatar(io.state.me().and_then(|m| m.avatar_hash.as_deref())), &t!("You"), done, mine.len());
+        if !detail_page {
+            let done = mine.iter().filter(|a| a.unlocked).count();
+            summary(ui, t, &art::avatar(io.state.me().and_then(|m| m.avatar_hash.as_deref())), &t!("You"), done, mine.len());
+        }
         if let Some(f) = friend {
             ui.add_space(10.0);
             let p = io.state.persona(f);
@@ -199,9 +238,43 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         }
     });
     ui.add_space(10.0);
+    }
 
+    if detail_page {
+        ui.vertical_centered(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (global, token, fallback) in [
+                    (false, "#Achievements_Tab_MyAchievements", "My Achievements"),
+                    (true, "#Achievements_Tab_GlobalAchievements", "Global Achievements"),
+                ] {
+                    let label = i18n::steam_loc_or(token, fallback);
+                    let response=ui.selectable_label(hv.ach_page.global == global,label);
+                    let hit=if launcher.is_some(){bp::launcher_achievement_control(ui,&response,PadControl::Tab(global))}
+                        else{response.clicked()};
+                    if hit && !hv.ach_page.editing && !ui.ctx().will_discard() {
+                        if hv.ach_page.global != global {
+                            hv.ach_page.global = global;
+                            ui.ctx().data_mut(|d| { d.remove::<AchievementSelection>(selection_id); });
+                        }
+                    }
+                }
+            });
+        });
+        let previous_query = hv.ach_page.query.clone();
+        if launcher.is_some(){
+            if let Some(text)=bp::launcher_achievement_take_search(ui){
+                hv.ach_page.draft=text;hv.ach_page.submit_search();
+            }
+        }
+        ui.add_enabled_ui(launcher.is_none_or(|i|i.allowed),|ui|detail_search(ui, t, &mut hv.ach_page, launcher));
+        if hv.ach_page.editing || previous_query != hv.ach_page.query {
+            ui.ctx().data_mut(|d| { d.remove::<AchievementSelection>(selection_id); });
+        }
+        ui.add_space(8.0);
+    }
     // Compare picker, filter and order.
     let mut subject_changed = false;
+    ui.add_enabled_ui(!detail_page || !hv.ach_page.editing, |ui| {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
         ui.label(w::text(t!("Compare with"), 13.0, t.text_dim));
@@ -232,6 +305,28 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
             }else{
                 ui.label(w::text(&current,13.0,t.text_dim));
             }
+        }else if let Some(input)=launcher {
+            // Ordinary launcher comparison opens its own real rows, not
+            // an inaccessible popup and not the running-menu authorization.
+            if online {
+                let response=w::button(ui,t,None,&current,w::Kind::Secondary,w::Size::Sm);
+                if bp::launcher_achievement_control(ui,&response,PadControl::Compare){
+                    bp::launcher_achievement_compare(ui,!input.compare_open);
+                }
+                if input.compare_open{
+                    ui.vertical(|ui|{
+                        let response=ui.selectable_label(friend.is_none(),t!("Nobody"));
+                        if bp::launcher_achievement_control(ui,&response,PadControl::Friend(None)){pick=Some(None);}
+                        for p in io.state.friend_list(){
+                            if p.steam_id==0||p.steam_id==owner{continue;}
+                            let response=ui.selectable_label(friend==Some(p.steam_id),&p.name);
+                            if bp::launcher_achievement_control(ui,&response,PadControl::Friend(Some(p.steam_id))){
+                                pick=Some(Some(p.steam_id));
+                            }
+                        }
+                    });
+                }
+            }else{ui.label(w::text(&current,13.0,t.text_dim));}
         }else if online{
             egui::ComboBox::from_id_salt(("ach-compare",owner,scope.epoch,app)).selected_text(current).width(200.0).show_ui(ui,|ui|{
                 if ui.selectable_label(friend.is_none(),t!("Nobody")).clicked(){pick=Some(None);}
@@ -244,6 +339,7 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
             ui.label(w::text(&current,13.0,t.text_dim));
         }
         if let Some(f)=pick{
+            if launcher.is_some(){bp::launcher_achievement_compare(ui,false);}
             subject_changed = f != friend;
             if running.is_some() || io.overlay{
                 if let Some(last)=hv.stack.last_mut(){
@@ -259,11 +355,18 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
                 ui.add_space(6.0);
                 running_segments(ui,t,&mut hv.ach_sort,&[(0,t!("Default order")),(1,t!("Recently unlocked")),(2,t!("Rarest first"))],AchControl::Sort);
             });
+        }else if let Some(input)=launcher{
+            ui.add_enabled_ui(!input.compare_open,|ui|{
+                launcher_segments(ui,t,&mut hv.ach_filter,&[(0,t!("All")),(1,t!("Unlocked")),(2,t!("Locked"))],PadControl::Filter);
+                ui.add_space(6.0);
+                launcher_segments(ui,t,&mut hv.ach_sort,&[(0,t!("Default order")),(1,t!("Recently unlocked")),(2,t!("Rarest first"))],PadControl::Sort);
+            });
         }else{
             w::segmented(ui,t,&mut hv.ach_filter,&[(0,&t!("All")),(1,&t!("Unlocked")),(2,&t!("Locked"))]);
             ui.add_space(6.0);
             w::segmented(ui,t,&mut hv.ach_sort,&[(0,&t!("Default order")),(1,&t!("Recently unlocked")),(2,&t!("Rarest first"))]);
         }
+    });
     });
     if subject_changed {
         ui.ctx().data_mut(|d| { d.remove::<AchievementSelection>(selection_id); });
@@ -271,8 +374,11 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
     }
     ui.add_space(10.0);
 
-    let list = filtered_achievements(&mine, &matched, hv.ach_filter, hv.ach_sort);
-    if hv.ach_filter != 0 {
+    let mut list = filtered_achievements(&mine, &matched, hv.ach_filter, hv.ach_sort);
+    if detail_page {
+        apply_detail_projection(&mut list, &matched, &hv.ach_page, hv.ach_sort);
+    }
+    if hv.ach_filter != 0 || (detail_page && !hv.ach_page.query.is_empty()) {
         // The bar above is the whole game's completion, not a falsely perfect
         // filtered subset. Make the displayed subset's denominator explicit.
         ui.label(w::text(t!("Showing {shown} of {total} achievements", shown = list.len(), total = mine.len()), 13.0, t.text_dim));
@@ -280,18 +386,21 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
     if list.is_empty() {
         ui.ctx().data_mut(|d| { d.remove::<AchievementSelection>(selection_id); });
         w::empty(ui, t, icons::TROPHY, t!("Nothing to show with this filter."), "");
-        if hv.ach_filter != 0 {
+        if hv.ach_filter != 0 || (detail_page && !hv.ach_page.query.is_empty()) {
             ui.vertical_centered(|ui| {
                 let response=w::button(ui,t,None,t!("All"),w::Kind::Secondary,w::Size::Sm);
-                let accepted=if running.is_some(){bp::running_achievement_control(ui,&response,AchControl::Clear)}else{response.clicked()};
-                if accepted{hv.ach_filter=0;}
+                let accepted=if running.is_some(){bp::running_achievement_control(ui,&response,AchControl::Clear)}
+                else if launcher.is_some(){bp::launcher_achievement_control(ui,&response,PadControl::Clear)}else{response.clicked()};
+                if accepted{hv.ach_filter=0;if detail_page { hv.ach_page.clear_search(); }}
             });
         }
         return;
     }
     // The running overlay has a separate native control allowlist. This is a
     // read-only inline detail, not a new controller action on that surface.
-    let allow_details = running.is_none() && detail_scope.is_bound();
+    let allow_details = running.is_none() && detail_scope.is_bound()
+        && (!detail_page || !hv.ach_page.editing)
+        && launcher.is_none_or(|input|!input.compare_open);
     let counts = if allow_details { achievement_key_counts(&mine) } else { HashMap::new() };
     let frame = ui.ctx().cumulative_frame_nr();
     let held = ui.ctx().data(|d| d.get_temp::<AchievementSelection>(selection_id));
@@ -318,10 +427,16 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         }
         let other = matched[idx];
         let key = detail_key(a, other, &counts);
-        let button_id = key.map(|key| ui.make_persistent_id(AchievementRowSalt((
-            "achievement-row", detail_scope, key, a.icon_gray.as_str(), a.description.as_str(),
-        ))));
-        if row(ui, t, a, other, friend.is_some(), button_id, expanded) {
+        let button_id = key.map(|key| {
+            let id = ui.make_persistent_id(AchievementRowSalt((
+                "achievement-row", detail_scope, key, a.icon_gray.as_str(), a.description.as_str(),
+            )));
+            // The old pressed result cannot follow a new filter/tab/query.
+            if detail_page { id.with(AchievementRowSalt((
+                &hv.ach_page.scope, hv.ach_page.global, &hv.ach_page.query, hv.ach_filter, hv.ach_sort,
+            ))) } else { id }
+        });
+        if row(ui, t, a, other, friend.is_some(), button_id, expanded, launcher.is_some()) {
             if let Some((name, icon)) = key {
                 ui.ctx().data_mut(|d| {
                     if expanded {
@@ -341,6 +456,234 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         }
         ui.add_space(4.0);
     }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct AchievementPageScope {
+    owner: SteamId,
+    epoch: u64,
+    app: AppId,
+    friend: Option<SteamId>,
+    online: bool,
+    language: String,
+}
+
+#[derive(Default)]
+pub(super) struct AchievementPage {
+    scope: Option<AchievementPageScope>,
+    global: bool,
+    query: String,
+    draft: String,
+    editing: bool,
+    composing: bool,
+}
+
+impl AchievementPage {
+    fn bind(&mut self, scope: AchievementPageScope) -> bool {
+        if self.scope.as_ref() != Some(&scope) {
+            *self = Self { scope: Some(scope), ..Default::default() };
+            true
+        } else { false }
+    }
+
+    fn submit_search(&mut self) {
+        self.query = self.draft.trim().chars().take(256).collect();
+        self.draft.clone_from(&self.query);
+        self.editing = false;
+        self.composing = false;
+    }
+
+    fn cancel_search(&mut self) {
+        self.draft.clone_from(&self.query);
+        self.editing = false;
+        self.composing = false;
+    }
+
+    fn clear_search(&mut self) {
+        self.query.clear();
+        self.draft.clear();
+        self.editing = false;
+        self.composing = false;
+    }
+}
+
+fn detail_search(ui: &mut Ui, t: &Theme, page: &mut AchievementPage, launcher:Option<bp::LauncherAchievementInput>) {
+    let mut escape = false;
+    let mut enter = false;
+    let mut ime_frame = page.composing;
+    if page.editing && ui.is_enabled() {
+        // Give IME candidate commit/cancel its own frame; Enter must not
+        // submit a draft while the native TextEdit is still composing.
+        ui.input(|i| {
+            for event in &i.events {
+                if let egui::Event::Ime(event) = event {
+                    ime_frame = true;
+                    match event {
+                        egui::ImeEvent::Preedit { text, .. } => page.composing = !text.is_empty(),
+                        egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => page.composing = false,
+                        _ => {}
+                    }
+                }
+            }
+        });
+    }
+    if page.editing && ui.is_enabled() && !ime_frame {
+        escape = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if !escape {
+            enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        }
+    }
+    let mut response = None;
+    let mut submit = false;
+    let mut cancel = launcher.is_some_and(|input|input.cancel_search);
+    ui.horizontal_wrapped(|ui| {
+        let field_scope = egui::Id::new(AchievementRowSalt(("achievement-detail-search", &page.scope)));
+        ui.push_id(field_scope, |ui| {
+            let width = ui.available_width().min(300.0).max(1.0);
+            let field = if width >= 72.0 {
+                w::search(ui, t, &mut page.draft, t!("Search"), width)
+            } else {
+                ui.add(egui::TextEdit::singleline(&mut page.draft).hint_text(t!("Search")).desired_width(width))
+            };
+            let osk_requested=launcher.is_some() && bp::launcher_achievement_control(ui,&field,PadControl::Search)
+                && bp::launcher_achievement_request_search(ui,&page.draft);
+            if osk_requested {
+                // Root owns a separate copy; cancellation leaves the committed
+                // query untouched. No old inline editor competes for input.
+                page.cancel_search();
+                field.surrender_focus();
+            } else if field.has_focus() || field.gained_focus() { page.editing = true; }
+            response = Some(field);
+        });
+        if page.editing || page.draft != page.query {
+            let action = w::button(ui,t,Some(icons::SEARCH),t!("Search"),w::Kind::Secondary,w::Size::Sm);
+            submit = (if launcher.is_some(){bp::launcher_achievement_control(ui,&action,PadControl::Submit)}
+                else{action.clicked()}) && !ime_frame && !page.composing;
+            let action=w::button(ui,t,None,t!("Cancel"),w::Kind::Secondary,w::Size::Sm);
+            cancel |= if launcher.is_some(){bp::launcher_achievement_control(ui,&action,PadControl::Cancel)}
+                else{action.clicked()};
+        }
+    });
+    if ui.ctx().will_discard() { return; }
+    if escape || cancel {
+        page.cancel_search();
+        if let Some(r) = response { r.surrender_focus(); }
+    } else if enter || submit {
+        page.submit_search();
+        if let Some(r) = response { r.surrender_focus(); }
+    }
+    if launcher.is_some(){bp::launcher_achievement_editing(ui,page.editing);}
+}
+
+fn header_progress(view: &AchievementView<'_>) -> Option<(usize, usize)> {
+    match view {
+        AchievementView::Loaded(rows) => Some((rows.iter().filter(|a| a.unlocked).count(), rows.len())),
+        AchievementView::Empty => Some((0, 0)),
+        AchievementView::Loading { progress } | AchievementView::Error { progress, .. } => *progress,
+        AchievementView::OfflineSummary { done, total } => Some((*done, *total)),
+        _ => None,
+    }
+}
+
+fn own_playtimes(state: &client::State, scope: AchievementScope) -> Option<(u64, u64)> {
+    let owner = scope.owner?;
+    if scope.epoch == 0 || !scope.same_view(AchievementScope::read(state, scope.app)) {
+        return None;
+    }
+    let mut matching = state.player_games.get(&owner)?.as_ref().ok()?.iter()
+        .filter(|game| game.app_id == scope.app);
+    let game = matching.next()?;
+    if matching.next().is_some() { return None; }
+    Some((game.playtime_minutes, game.playtime_2weeks))
+}
+
+fn detail_header(ui: &mut Ui, t: &Theme, app: AppId, name: &str,
+    progress: Option<(usize, usize)>, playtime: Option<(u64,u64)>)
+{
+    // Portrait library art, not a friend's avatar or the wide web header.
+    // At small widths stack the actual cover and measured stats instead of
+    // forcing the progress/long localized labels past the body clip.
+    let header = |ui: &mut Ui| {
+        ui.add(egui::Label::new(w::text_bold(name, 24.0, t.text)).wrap());
+        ui.add_space(10.0);
+        w::card(t).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if let Some((done, all)) = progress {
+                let (done, all, pct, ratio) = completion_stats(done, all);
+                ui.add(egui::Label::new(w::text_semibold(
+                    t!("{done} of {all} ({pct}%)", done=done, all=all,pct=pct), 14.0,t.text)).wrap());
+                w::progress(ui, t, ratio, ui.available_width());
+            } else {
+                ui.label(w::text(t!("Achievements"), 14.0, t.text_dim));
+                ui.label(w::text(t!("Unavailable"), 13.0, t.text_faint));
+            }
+            ui.add_space(7.0);
+            ui.horizontal_wrapped(|ui| {
+                for (label, minutes) in [
+                    (i18n::steam_loc_or("#Achievements_HeaderStats_Playtime_Label", "Hours Played"),
+                        playtime.map(|p| p.0)),
+                    (i18n::steam_loc_or("#Achievements_HeaderStats_PlaytimeRecent_Label", "Past 2 weeks"),
+                        playtime.map(|p| p.1)),
+                ] {
+                    ui.vertical(|ui| {
+                        ui.add(egui::Label::new(w::text(label, 12.0, t.text_dim)).wrap());
+                        ui.label(w::text_semibold(minutes.map(ui::playtime).unwrap_or_else(|| "—".into()), 16.0, t.text));
+                    });
+                }
+            });
+        });
+    };
+    let cover = |ui: &mut Ui| {
+        let width=ui.available_width().min(144.0).max(1.0);
+        let (r, _) = ui.allocate_exact_size(vec2(width,width*1.5),Sense::hover());
+        w::image_or_title(ui,t,r,&art::capsule(app),name,CornerRadius::same(4));
+    };
+    if ui.available_width() >= 520.0 {
+        ui.horizontal(|ui| {
+            cover(ui);
+            ui.add_space(14.0);
+            ui.vertical(header);
+        });
+    } else {
+        cover(ui);
+        header(ui);
+    }
+}
+
+fn apply_detail_projection(rows: &mut Vec<(usize, &Achievement)>, matched: &[Option<&Achievement>],
+    page: &AchievementPage, sort: u8)
+{
+    let query = page.query.to_lowercase();
+    if !query.is_empty() {
+        rows.retain(|(idx, row)| {
+            let other = matched.get(*idx).copied().flatten();
+            // Match only what the current viewer can read. A masked name,
+            // description or rarity cannot be discovered by probing search.
+            let (name, desc, _) = display_achievement_copy(row, other, false);
+            name.to_lowercase().contains(&query) || desc.to_lowercase().contains(&query)
+        });
+    }
+    if page.global && sort == 0 {
+        rows.sort_by(|(ai,a),(bi,b)| {
+            let left = visible_rarity(a,matched.get(*ai).copied().flatten());
+            let right = visible_rarity(b,matched.get(*bi).copied().flatten());
+            match (left,right) {
+                (Some(a),Some(b)) => b.total_cmp(&a),
+                (Some(_),None) => std::cmp::Ordering::Less,
+                (None,Some(_)) => std::cmp::Ordering::Greater,
+                (None,None) => std::cmp::Ordering::Equal,
+            }
+        });
+    }
+}
+
+fn launcher_segments(ui:&mut Ui,t:&Theme,value:&mut u8,options:&[(u8,&str)],key:impl Fn(u8)->PadControl){
+    ui.horizontal_wrapped(|ui|{
+        for (opt,label) in options{
+            let response=w::button(ui,t,None,label,if *value==*opt{w::Kind::Primary}else{w::Kind::Secondary},w::Size::Sm);
+            if bp::launcher_achievement_control(ui,&response,key(*opt)){*value=*opt;}
+        }
+    });
 }
 
 /// Scoped segmented controls preserve the real filter/sort state and expose
@@ -678,14 +1021,15 @@ fn achievement_detail(ui: &mut Ui, t: &Theme, row: &Achievement, friend: Option<
 
 fn row(
     ui: &mut Ui, t: &Theme, a: &Achievement, other: Option<&Achievement>,
-    compare: bool, button_id: Option<egui::Id>, expanded: bool,
+    compare: bool, button_id: Option<egui::Id>, expanded: bool, launcher:bool,
 ) -> bool {
     let width = ui.available_width().max(0.0);
     let layout = row_layout(width, compare);
     let (auto_id, r) = ui.allocate_space(vec2(width, 72.0));
     let (id, sense) = button_id.map_or((auto_id, Sense::hover()), |id| (id, Sense::click()));
     let resp = ui.interact(r, id, sense);
-    let clicked = button_id.is_some() && resp.clicked() && !ui.ctx().will_discard();
+    let launcher_response=button_id.filter(|_|launcher).map(|id|(id,resp.clone()));
+    let clicked=launcher_response.is_none()&&button_id.is_some()&&resp.clicked()&&!ui.ctx().will_discard();
     let focused = resp.has_focus();
     let bg = if expanded || resp.hovered() { t.surface_hover } else { t.surface };
     ui.painter().rect_filled(r, t.corner_small(), bg);
@@ -765,7 +1109,8 @@ fn row(
             ui.painter().vline(r.right() - layout.divider_offset, (r.top() + 10.0)..=(r.bottom() - 10.0), egui::Stroke::new(1.0, t.border));
         }
     }
-    clicked
+    // The native focus rectangle belongs on top of the actual row fill.
+    launcher_response.map_or(clicked,|(id,response)|bp::launcher_achievement_control(ui,&response,PadControl::Row(id)))
 }
 
 #[cfg(test)]
@@ -782,6 +1127,42 @@ mod tests {
             hidden,
             ..Achievement::default()
         }
+    }
+
+    #[test]
+    fn w52_detail_query_cancel_scope_and_masked_global_order() {
+        let mut page = AchievementPage::default();
+        let scope = AchievementPageScope {
+            owner: 1, epoch: 3, app: 9, friend: None, online: true, language: "english".into(),
+        };
+        page.bind(scope.clone());
+        page.draft = "visible".into();
+        page.submit_search();
+        page.draft = "private secret".into();
+        page.editing = true;
+        page.cancel_search();
+        assert_eq!(page.query, "visible");
+        assert_eq!(page.draft, "visible");
+        let mut rows = vec![
+            ach("Visible", "a", "ag", true, false),
+            ach("Private secret", "b", "bg", false, true),
+            ach("Other visible", "c", "cg", false, false),
+        ];
+        rows[0].global_percent=20.0;
+        rows[1].global_percent=99.0;
+        rows[2].global_percent=80.0;
+        let matched=vec![None;3];
+        let mut list=filtered_achievements(&rows,&matched,0,0);
+        page.global=true;
+        apply_detail_projection(&mut list,&matched,&page,0);
+        assert_eq!(list.iter().map(|(i,_)| *i).collect::<Vec<_>>(), vec![2,0]);
+        page.draft="private secret".into();
+        page.submit_search();
+        let mut list=filtered_achievements(&rows,&matched,0,0);
+        apply_detail_projection(&mut list,&matched,&page,0);
+        assert!(list.is_empty());
+        page.bind(AchievementPageScope { online:false, ..scope });
+        assert!(!page.global && !page.editing && page.query.is_empty() && page.draft.is_empty());
     }
 
     #[test]
@@ -879,6 +1260,26 @@ mod tests {
         state.apply(&client::Event::LoggedIn { steam_id: 41, account: "fixture".into() });
         state.apply(&client::Event::LaunchEpoch { owner: 41, epoch: 3 });
         state
+    }
+
+    #[test]
+    fn w52_detail_history_only_uses_unique_current_owner_and_app() {
+        let mut state = owned_fixture();
+        let app=100;
+        let game=|id, total, recent| model::PlayerGame {
+            app_id:id, name:"Synthetic".into(), playtime_minutes:total,
+            playtime_2weeks:recent, last_played:None, icon:None,
+        };
+        let scope=AchievementScope::read(&state,app);
+        state.player_games.insert(42,Ok(vec![game(app,999,999)]));
+        assert_eq!(own_playtimes(&state,scope),None);
+        state.player_games.insert(41,Ok(vec![game(app,320,44),game(102,120,4)]));
+        assert_eq!(own_playtimes(&state,scope),Some((320,44)));
+        state.player_games.insert(41,Ok(vec![game(app,320,44),game(app,12,3)]));
+        assert_eq!(own_playtimes(&state,scope),None);
+        state.player_games.insert(41,Ok(vec![game(app,320,44)]));
+        assert_eq!(own_playtimes(&state,AchievementScope{epoch:scope.epoch+1,..scope}),None);
+        assert_eq!(own_playtimes(&state,AchievementScope{owner:Some(42),..scope}),None);
     }
 
     #[test]

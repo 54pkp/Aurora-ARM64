@@ -591,6 +591,41 @@ struct DeckLine {
     key: Option<DeckKey>,
     text: String,
     heading: bool,
+    // A verified empty group heading is a read-only focus target; a guessed
+    // or unavailable individual command is not.
+    focusable: bool,
+}
+
+struct DiagramFocus<'a> {
+    focus: &'a mut Focus,
+    scope: ReadOnlyVisit,
+    selection: ViewSelection,
+}
+
+impl DiagramFocus<'_> {
+    fn id(scope: ReadOnlyVisit, selection: ViewSelection, lane: usize, row: usize, text: &str) -> Id {
+        scope.back_id().with(("diagram-read-only", selection.surface == ViewSurface::Desktop,
+            selection.group, lane, row, text))
+    }
+
+    fn line(&mut self, ui: &Ui, lane: usize, row: usize, line: &DeckLine, rect: Rect, s: f32) -> bool {
+        if !line.focusable { return false; }
+        let id = Self::id(self.scope, self.selection, lane, row, &line.text);
+        // Register in content coordinates even when scrolled offscreen, like
+        // the complete list below. Pointer hits remain confined to the visible row.
+        let hit = self.focus.item(ui, id, rect, ui.clip_rect(), Place::Page);
+        // Deliberately ignore activation: this page cannot edit bindings.
+        if hit.focused {
+            if paint::is_steam_skin_ctx(ui.ctx()) {
+                ui.painter().with_clip_rect(ui.clip_rect().intersect(rect))
+                    .rect_filled(rect, paint::radius(2.0 * s), SpPalette::GREYNEUTRAL_8);
+                self.focus.hide_ring();
+                return true;
+            }
+            self.focus.ring_around_clipped(rect, 2.0 * s, ui.clip_rect());
+        }
+        false
+    }
 }
 
 fn deck_control_rows(group: Option<&DocumentGroup>, controls: &[(Control, DeckKey)]) -> Vec<DeckLine> {
@@ -599,11 +634,12 @@ fn deck_control_rows(group: Option<&DocumentGroup>, controls: &[(Control, DeckKe
         let matched: Vec<_> = group.into_iter().flat_map(|g| &g.bindings)
             .filter(|b| b.control == Some(control)).collect();
         if matched.is_empty() {
-            rows.push(DeckLine { key: Some(key), text: if group.is_some() { t!("Unassigned") } else { t!("Unknown") }.into(), heading: false });
+            rows.push(DeckLine { key: Some(key), text: if group.is_some() { t!("Unassigned") } else { t!("Unknown") }.into(), heading: false, focusable: false });
         } else {
             for binding in matched {
                 rows.push(DeckLine { key: Some(key),
-                    text: format!("{} · {}", control.name(), binding.label), heading: false });
+                    text: format!("{} · {}", control.name(), binding.label), heading: false,
+                    focusable: !binding.label.trim().is_empty() });
             }
         }
     }
@@ -617,15 +653,17 @@ fn optional_deck_control(group: Option<&DocumentGroup>, control: Control, key: D
 }
 
 fn trackpad_rows(group: Option<&DocumentGroup>, left: bool) -> Vec<DeckLine> {
-    let mut rows = vec![DeckLine { key: None, text: if left { t!("Left Trackpad") } else { t!("Right Trackpad") }.into(), heading: true }];
+    let mut rows = vec![DeckLine { key: None, text: if left { t!("Left Trackpad") } else { t!("Right Trackpad") }.into(), heading: true,
+        focusable: group.is_some() }];
     let source = if left { "left_trackpad" } else { "right_trackpad" };
     let key = DeckKey::Cap(if left { "L" } else { "R" });
     for binding in group.into_iter().flat_map(|g| &g.bindings).filter(|b| b.source == source) {
         rows.push(DeckLine { key: Some(key), heading: false,
+            focusable: !binding.label.trim().is_empty(),
             text: if binding.input.is_empty() { binding.label.clone() } else { format!("{} · {}", binding.input, binding.label) } });
     }
     if rows.len() == 1 {
-        rows.push(DeckLine { key: Some(key), text: if group.is_some() { t!("Unassigned") } else { t!("Unknown") }.into(), heading: false });
+        rows.push(DeckLine { key: Some(key), text: if group.is_some() { t!("Unassigned") } else { t!("Unknown") }.into(), heading: false, focusable: false });
     }
     rows
 }
@@ -656,8 +694,9 @@ fn deck_key(p: &egui::Painter, rect: Rect, key: DeckKey, s: f32) {
 
 /// Column height follows actual wrapped galleys; nothing can enter a
 /// neighbour lane. The complete focusable binding list below remains intact.
-fn paint_deck_lines(p: &egui::Painter, x: f32, top: f32, width: f32, s: f32,
-    rows: &[DeckLine], align_right: bool) -> f32
+fn paint_deck_lines(ui: &Ui, p: &egui::Painter, x: f32, top: f32, width: f32, s: f32,
+    rows: &[DeckLine], align_right: bool, lane: usize, first_row: usize,
+    diagram_focus: &mut Option<DiagramFocus<'_>>) -> f32
 {
     let mut y = top;
     let width = width.max(1.0);
@@ -675,6 +714,12 @@ fn paint_deck_lines(p: &egui::Painter, x: f32, top: f32, width: f32, s: f32,
         let text = cfg_paint::summary_text(p, &row.text, label_w, font_size, ink);
         let height = text.size().y.max(if row.key.is_some() { cap } else { 0.0 });
         let row_rect = Rect::from_min_size(pos2(x, y), vec2(width, height));
+        let focused = diagram_focus.as_mut().is_some_and(|f|
+            f.line(ui, lane, first_row + index, row, row_rect, s));
+        let ink = if focused { Color32::WHITE } else { ink };
+        let text = if focused {
+            cfg_paint::summary_text(p, &row.text, label_w, font_size, ink)
+        } else { text };
         let clipped = p.with_clip_rect(p.clip_rect().intersect(row_rect));
         let (label_x, align) = match (align_right, row.heading) {
             (true, true) => {
@@ -703,6 +748,11 @@ fn paint_deck_lines(p: &egui::Painter, x: f32, top: f32, width: f32, s: f32,
 }
 
 fn paint_handheld_diagram(ui: &Ui, rect: Rect, s: f32, group: Option<&DocumentGroup>) -> f32 {
+    paint_handheld_diagram_focused(ui, rect, s, group, None)
+}
+
+fn paint_handheld_diagram_focused(ui: &Ui, rect: Rect, s: f32, group: Option<&DocumentGroup>,
+    mut diagram_focus: Option<DiagramFocus<'_>>) -> f32 {
     use Control::*;
     use DeckKey as K;
     let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(Rect::from_min_max(
@@ -736,17 +786,17 @@ fn paint_handheld_diagram(ui: &Ui, rect: Rect, s: f32, group: Option<&DocumentGr
     view_device::paint_handheld(&p,device);
     let side_bottom = if wide {
         let side_w = ((width-device_w)*0.5-gap).max(1.0);
-        paint_deck_lines(&p,rect.left(),rect.top(),side_w,s,&left,true)
-            .max(paint_deck_lines(&p,device.right()+gap,rect.top(),side_w,s,&right,false))
+        paint_deck_lines(ui,&p,rect.left(),rect.top(),side_w,s,&left,true,0,0,&mut diagram_focus)
+            .max(paint_deck_lines(ui,&p,device.right()+gap,rect.top(),side_w,s,&right,false,1,0,&mut diagram_focus))
             .max(device.bottom())
     } else if width >= 260.0 * s {
         let lane = ((width-gap)*0.5).max(1.0);
         let top = device.bottom()+gap;
-        paint_deck_lines(&p,rect.left(),top,lane,s,&left,false)
-            .max(paint_deck_lines(&p,rect.left()+lane+gap,top,lane,s,&right,false))
+        paint_deck_lines(ui,&p,rect.left(),top,lane,s,&left,false,0,0,&mut diagram_focus)
+            .max(paint_deck_lines(ui,&p,rect.left()+lane+gap,top,lane,s,&right,false,1,0,&mut diagram_focus))
     } else {
-        let top = paint_deck_lines(&p,rect.left(),device.bottom()+gap,width,s,&left,false);
-        paint_deck_lines(&p,rect.left(),top+gap,width,s,&right,false)
+        let top = paint_deck_lines(ui,&p,rect.left(),device.bottom()+gap,width,s,&left,false,0,0,&mut diagram_focus);
+        paint_deck_lines(ui,&p,rect.left(),top+gap,width,s,&right,false,1,0,&mut diagram_focus)
     };
     let mut bottom = side_bottom + gap * 2.0;
     if wide { bottom = bottom.max(rect.top()+width*0.30); }
@@ -758,13 +808,14 @@ fn paint_handheld_diagram(ui: &Ui, rect: Rect, s: f32, group: Option<&DocumentGr
     let inset = if wide { width * 0.075 } else { 0.0 };
     let usable = width-inset;
     let col_w = ((usable-gap*(cols-1) as f32)/cols as f32).max(1.0);
-    for chunk in groups.chunks(cols) {
+    for (chunk_index, chunk) in groups.chunks(cols).enumerate() {
         let mut end = bottom;
         for (index,(heading,rows)) in chunk.iter().enumerate() {
             let x = rect.left()+inset+index as f32*(col_w+gap);
-            let head = DeckLine { key: None, text: (*heading).into(), heading: true };
-            let next = paint_deck_lines(&p,x,bottom,col_w,s,std::slice::from_ref(&head),false);
-            end = end.max(paint_deck_lines(&p,x,next,col_w,s,rows,false));
+            let head = DeckLine { key: None, text: (*heading).into(), heading: true, focusable: group.is_some() };
+            let lane = 2 + chunk_index * cols + index;
+            let next = paint_deck_lines(ui,&p,x,bottom,col_w,s,std::slice::from_ref(&head),false,lane,0,&mut diagram_focus);
+            end = end.max(paint_deck_lines(ui,&p,x,next,col_w,s,rows,false,lane,1,&mut diagram_focus));
         }
         bottom = end + gap;
     }
@@ -967,6 +1018,8 @@ pub(super) fn draw_selected(
     }
     let diagram=Rect::from_min_size(pos2(left,y+gap),vec2(width,(width*0.30).max(1.0)));
     y = match doc.and_then(|doc| doc.kind) {
+        Some(SummaryDeviceKind::SteamDeck) if group.is_some() =>
+            paint_handheld_diagram_focused(ui,diagram,s,group,Some(DiagramFocus { focus, scope, selection })),
         Some(kind) if group.is_some() => paint_document_diagram(ui,diagram,s,kind,group.unwrap()),
         Some(SummaryDeviceKind::Xbox) => {
             // A known other device retains its real silhouette even when its
@@ -1436,6 +1489,120 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w52_view_callout_focus_uses_measured_read_only_rows_at_all_scales() {
+        use crate::bigpicture::focus::Dir;
+        let doc = LayoutDocument::parse(W26_LAYOUT).unwrap();
+        let snapshot = ViewLayoutSnapshot::from_resolved_snapshot(
+            visit(), "Fixture", &BindingChoice::Auto, Some(&doc), None, None, None, "en",
+        ).unwrap();
+        let before = snapshot.clone();
+        let selection = ViewSelection::default();
+        let group = snapshot.displayed_document(selection).unwrap().group(selection).unwrap();
+        let face = deck_control_rows(Some(group), &[(Control::A, DeckKey::Glyph(SteamGlyph::FaceConfirm))]);
+        assert!(face[0].focusable);
+        let head = DiagramFocus::id(visit(), selection, 6, 0, t!("Face Buttons"));
+        let command = DiagramFocus::id(visit(), selection, 6, 1, &face[0].text);
+        let empty_gyro = DiagramFocus::id(visit(), selection, 4, 0, t!("Gyro"));
+        let empty_command = DiagramFocus::id(visit(), selection, 4, 1, t!("Unassigned"));
+        assert_ne!(command, DiagramFocus::id(visit(), ViewSelection { group: 1, ..selection }, 6, 1, &face[0].text));
+        assert_ne!(command, DiagramFocus::id(ReadOnlyVisit { generation: 10, ..visit() }, selection, 6, 1, &face[0].text));
+
+        for scale in [1.0, 1.25, 1.5] {
+            for width in [340.0, 1700.0] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"),
+                    crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode));
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width + 20.0, 6000.0));
+                let mut focus = Focus::default();
+                focus.current = Some(head);
+                let mut run = |dir, press, height, offset, events| {
+                    let screen = Rect::from_min_size(screen.min, vec2(screen.width(), height));
+                    ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                        focus.begin(ui, dir, press);
+                        let (_, intent) = draw_selected(ui, &mut focus, 10.0, offset, width, scale,
+                            visit(), &snapshot, &BindingChoice::Auto, selection, false, true);
+                        assert_eq!(intent, None, "no callout changes bindings or selection");
+                        assert!(focus.exists(head) && focus.exists(command) && focus.exists(empty_gyro));
+                        assert!(!focus.exists(empty_command));
+                        // The original complete list still has the real binding.
+                        assert!(focus.exists(visit().key(2)));
+                        focus.end(&[visit().surface_id(ViewSurface::Gamepad)], visit().back_id());
+                    })
+                };
+                // First paint registers the actual geometry. A D-pad move from
+                // the face heading selects the first real command in that lane.
+                let mut out = run(None, false, 6000.0, 0.0, vec![]);
+                out.textures_delta.clear();
+                let mut out = run(Some(Dir::Down), true, 6000.0, 0.0, vec![]);
+                out.textures_delta.clear();
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_8)));
+                // Geometry/IDs remain meaningful outside the viewport for the
+                // host's existing reveal-on-directional-move scroller.
+                let mut out = run(None, false, 120.0, 0.0, vec![]);
+                out.textures_delta.clear();
+                drop(run);
+                assert_eq!(focus.current, Some(command));
+                let (rect, place) = focus.focused().expect("registered offscreen command");
+                assert_eq!(place, Place::Page);
+                assert!(rect.top() > 120.0);
+                assert!(rect.left() >= 9.0 && rect.right() <= width + 11.0);
+                assert!(rect.is_positive() && rect.is_finite());
+            }
+        }
+        assert_eq!(snapshot, before);
+    }
+
+    #[test]
+    fn w52_view_callout_click_only_focuses_and_back_leaves() {
+        let doc = LayoutDocument::parse(W26_LAYOUT).unwrap();
+        let snapshot = ViewLayoutSnapshot::from_resolved_snapshot(
+            visit(), "Fixture", &BindingChoice::Auto, Some(&doc), None, None, None, "en",
+        ).unwrap();
+        let before = snapshot.clone();
+        let selection = ViewSelection::default();
+        let group = snapshot.displayed_document(selection).unwrap().group(selection).unwrap();
+        let face = deck_control_rows(Some(group), &[(Control::A, DeckKey::Glyph(SteamGlyph::FaceConfirm))]);
+        let target = DiagramFocus::id(visit(), selection, 6, 1, &face[0].text);
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0,0.0), vec2(1200.0,3200.0));
+        let mut focus = Focus::default();
+        focus.current = Some(target);
+        let mut frame = |focus: &mut Focus, events, back| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                let (_, intent) = draw_selected(ui, focus, 10.0, 0.0, 1180.0, 1.0,
+                    visit(), &snapshot, &BindingChoice::Auto, selection, back, true);
+                assert_eq!(intent, if back { Some(ViewLayoutIntent::Back) } else { None });
+            });
+            out.textures_delta.clear();
+        };
+        frame(&mut focus, vec![], false);
+        let pos = focus.focused().unwrap().0.center();
+        focus.current = Some(visit().back_id());
+        let edge = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+            pressed, modifiers: egui::Modifiers::NONE };
+        frame(&mut focus, vec![egui::Event::PointerMoved(pos),edge(true)], false);
+        frame(&mut focus, vec![edge(false)], false);
+        assert_eq!(focus.current, Some(target));
+        frame(&mut focus, vec![], true);
+        assert_eq!(snapshot, before);
+
+        let unknown = ViewLayoutSnapshot::from_snapshot(visit(), "Fixture", &BindingChoice::Auto,
+            None, None, None, "en").unwrap();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            let _ = draw_selected(ui, &mut focus, 10.0, 0.0, 1180.0, 1.0,
+                visit(), &unknown, &BindingChoice::Auto, selection, false, true);
+            assert!(!focus.exists(target));
+            assert!(!focus.exists(DiagramFocus::id(visit(), selection, 4, 0, t!("Gyro"))));
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

@@ -450,6 +450,9 @@
 
 # --- Store preferences / mature content ---
 "Store preferences" = "Настройки магазина"
+"Microtrailers" = "Короткие трейлеры"
+"Check which Steam account is signed in in your browser." = "Проверьте, в какой аккаунт Steam вы вошли в браузере."
+"Browser availability not verified" = "Доступность браузера не подтверждена"
 "Mature content" = "Контент для взрослых"
 "Choose which kinds of content the store shows. Hidden games don't appear in lists, and opening one asks first." = "Выберите, какой контент показывать в магазине. Скрытые игры не появляются в списках, а при открытии сначала будет предупреждение."
 "Some nudity or sexual content" = "Немного наготы или сексуального контента"

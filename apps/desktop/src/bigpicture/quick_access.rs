@@ -6588,6 +6588,8 @@ struct QamPerfEditFrame {
     fps_pad_scope: Option<Id>,
     fps_pad_hold: Option<QamFpsPadHold>,
     color_revision: Option<u64>,
+    gpu_proof: Option<perf_profile::GpuEditProof>,
+    gpu_rail: Option<(Id, Rect, Rect)>,
 }
 
 #[derive(Clone, Default)]
@@ -6610,7 +6612,7 @@ fn begin_qam_perf_edits(ctx: &egui::Context, owner: Id, viewport: Rect, input: Q
         gate.current = Some(QamPerfEditFrame {
             number, owner, profile: None, viewport, input, rows: Vec::new(),
             fps: None, fps_keys_owned: false, fps_pad_scope: None, fps_pad_hold: None,
-            color_revision: None,
+            color_revision: None, gpu_proof: None, gpu_rail: None,
         });
     });
 }
@@ -6633,10 +6635,31 @@ fn qam_perf_edit_profile(
                 frame.fps_keys_owned = false;
                 frame.fps_pad_scope = None;
                 frame.fps_pad_hold = None;
+                frame.gpu_proof = None;
+                frame.gpu_rail = None;
                 frame.profile = profile;
             }
         }
     });
+}
+
+fn qam_perf_gpu_proof(ctx: &egui::Context, proof: perf_profile::GpuEditProof) {
+    ctx.data_mut(|data| {
+        let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        if let Some(frame) = &mut gate.current {
+            if frame.gpu_proof.as_ref() != Some(&proof) {
+                frame.gpu_rail = None;
+                frame.rows.retain(|(item, _)| !is_gpu_perf_edit(*item));
+            }
+            frame.gpu_proof = Some(proof);
+        }
+    });
+}
+
+fn is_gpu_perf_edit(item: Id) -> bool {
+    ["perf-manual-gpu", "perf-gpu-select-supported", "perf-gpu-mhz",
+        "perf-manual-gpu-takeover", "perf-manual-gpu-retry"]
+        .into_iter().any(|key| item == qa_id(key))
 }
 
 fn end_qam_perf_edits(ctx: &egui::Context) -> Option<(Id, Rect)> {
@@ -6672,13 +6695,17 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
         );
         let full = enabled && field.is_finite() && field.is_positive() && clip.contains_rect(field);
         let is_color = item == qa_id("display-color-preset");
+        let is_gpu = is_gpu_perf_edit(item);
         let eligible = full && frame.input.eligible && !discard
-            && (!is_color || frame.color_revision.is_some());
+            && (!is_color || frame.color_revision.is_some())
+            && (!is_gpu || frame.gpu_proof.as_ref().is_some_and(|proof|
+                item == qa_id("perf-manual-gpu") || proof.writable()));
         let stable = eligible && gate.previous.as_ref().is_some_and(|before| {
             before.number.checked_add(1) == Some(frame.number)
                 && before.owner == frame.owner && before.profile == frame.profile
                 && before.viewport == frame.viewport && before.rows.contains(&(item, field))
                 && (!is_color || before.color_revision == frame.color_revision)
+                && (!is_gpu || before.gpu_proof == frame.gpu_proof)
         });
         if eligible {
             frame.rows.push((item, field));
@@ -6842,6 +6869,9 @@ fn qam_perf_fps_edit<T>(
 
 fn qa_value_step(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hit: &Hit) -> i32 {
     qam_perf_row_edit(rows, step, item, rect, hit).unwrap_or_else(|| {
+        if is_steam_skin(rows.ui.ctx()) && is_gpu_perf_edit(item) {
+            return 0; // no current managed GPU proof, no input authority
+        }
         if rows.active && (hit.activated || rect.intersect(rows.clip).is_positive()) {
             step.for_item(item, hit.activated)
         } else {
@@ -7063,6 +7093,10 @@ pub(super) fn qa_button(
         rows.s,
         &palette,
     );
+    if is_gpu_perf_edit(id) {
+        return qam_perf_row_edit(rows, Step { item: None, delta: 0 }, id, rect, &hit)
+            .is_some_and(|direction| direction > 1);
+    }
     hit.activated
 }
 
@@ -7497,7 +7531,10 @@ fn qa_notch_slider(
     if steam_skin && let Some(revision) = color_revision {
         return qam_color_rail_edit(rows, step, item, visible, bar, hit.focused, revision, count, selected);
     }
-    let guarded_perf_track = steam_skin && matches!(key, "perf-profile-scaling" | "perf-gpu-mhz" | "perf-profile-overlay");
+    if steam_skin && key == "perf-gpu-mhz" {
+        return qam_scoped_notch_rail_edit(rows, step, item, visible, bar, hit.focused, None, count, selected);
+    }
+    let guarded_perf_track = steam_skin && matches!(key, "perf-profile-scaling" | "perf-profile-overlay");
     let pointer = if guarded_perf_track {
         steam_perf_track_pointer(rows, visible, bar, key == "perf-profile-overlay")
     } else {
@@ -7542,6 +7579,16 @@ fn qam_color_rail_edit(
     rows: &DrawerRows<'_>, step: Step, item: Id, visible: Rect, bar: Rect,
     focused: bool, revision: u64, count: usize, selected: usize,
 ) -> Option<usize> {
+    qam_scoped_notch_rail_edit(rows, step, item, visible, bar, focused, Some(revision), count, selected)
+}
+
+// Color and manual GPU keep distinct evidence. GPU uses the exact managed
+// capability and ordered target list, never a color revision or a hash of it.
+#[allow(clippy::too_many_arguments)]
+fn qam_scoped_notch_rail_edit(
+    rows: &DrawerRows<'_>, step: Step, item: Id, visible: Rect, bar: Rect,
+    focused: bool, color_revision: Option<u64>, count: usize, selected: usize,
+) -> Option<usize> {
     let ctx = rows.ui.ctx();
     let clip = rows.clip.intersect(rows.ui.clip_rect()).intersect(visible);
     let grab = bar.expand2(vec2(12.0 * rows.s, 15.0 * rows.s)).intersect(clip);
@@ -7554,20 +7601,36 @@ fn qam_color_rail_edit(
     let (number, owner, eligible, stable, touch, delta) = ctx.data_mut(|data| {
         let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
         let frame = gate.current.as_mut()?;
+        let current_proof = color_revision.map_or_else(
+            || frame.gpu_proof.as_ref().is_some_and(perf_profile::GpuEditProof::writable),
+            |revision| frame.color_revision == Some(revision),
+        );
         let eligible = rows.active && rows.ui.is_enabled() && frame.input.eligible && !discard
-            && frame.color_revision == Some(revision)
-            && grab.is_finite() && grab.is_positive() && bar.is_finite() && bar.is_positive();
+            && current_proof && grab.is_finite() && grab.is_positive()
+            && bar.is_finite() && bar.is_positive();
         let stable = eligible && gate.previous.as_ref().is_some_and(|before| {
+            let same_proof = color_revision.map_or_else(
+                || before.gpu_proof == frame.gpu_proof
+                    && before.gpu_rail == Some((item, bar, visible)),
+                |revision| before.color_revision == Some(revision),
+            );
             before.number.checked_add(1) == Some(frame.number)
                 && before.owner == frame.owner && before.profile == frame.profile
-                && before.viewport == frame.viewport && before.color_revision == Some(revision)
+                && before.viewport == frame.viewport && same_proof
                 && before.rows.contains(&(item, grab))
         });
-        if eligible { frame.rows.push((item, grab)); }
+        if eligible {
+            frame.rows.push((item, grab));
+            if color_revision.is_none() { frame.gpu_rail = Some((item, bar, visible)); }
+        }
         let delta = if focused && frame.input.focus == Some(item) {
             step.for_item(item, frame.input.a)
         } else { 0 };
-        Some((frame.number, frame.owner.with((frame.profile, item, revision)), eligible,
+        let owner = color_revision.map_or_else(
+            || frame.owner.with((frame.profile, item, "gpu-rail")),
+            |revision| frame.owner.with((frame.profile, item, revision)),
+        );
+        Some((frame.number, owner, eligible,
             stable, frame.input.touch && !frame.input.a && delta == 0, delta))
     })?;
     if eligible && !stable && (focused || over) { ctx.request_repaint(); }
@@ -9663,7 +9726,13 @@ fn steam_quick_settings_rows(
         free &= !controls.show_mic_mute(rows, bp, f, step, free && audio_ready);
         free &= !controls.show_mixer(rows, bp, f, step, free && audio_ready);
         rows.active = rows_were_active && !revealing;
+        let recording_page_before = bp.page_focus_epoch;
         free &= !recording.show(rows, bp, f, free, drawer_instance, drawer_visit);
+        if bp.page_focus_epoch != recording_page_before && matches!(bp.page(), Page::Media(_)) {
+            *action_admitted = true;
+            rows.active = rows_were_active;
+            return true; // successful explicit recording navigation closes the drawer
+        }
         if action.is_none() && accepts_quick_writes && !free && !revealing { *action_admitted = true; }
         draw_offline_switch(rows, bp, f, free);
         rows.active = rows_were_active;
@@ -10479,12 +10548,139 @@ fn draw_qam_covered_replay_row(
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReplayNavRowKey {
+    receipt: crate::app::ReplayFeedbackKey,
+    drawer: u64,
+    visit: u64,
+    page: u64,
+    viewport: egui::ViewportId,
+    rect: [u32; 4],
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+struct ReplayNavGesture {
+    gate: QamPresentedGate<ReplayNavRowKey>,
+    pointer: Option<ReplayNavRowKey>,
+    focused: Option<(ReplayNavRowKey, u64)>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl ReplayNavGesture {
+    fn observe(&mut self, key: Option<ReplayNavRowKey>, frame: u64) -> bool {
+        if key.is_none() || frame < self.gate.last_frame
+            || frame > self.gate.last_frame.saturating_add(1)
+            || self.pointer.is_some_and(|old| Some(old) != key)
+            || self.focused.is_some_and(|(old, _)| Some(old) != key) {
+            self.pointer = None;
+            self.focused = None;
+        }
+        self.gate.observe(key, frame)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn draw_replay_navigation_row(rows: &mut DrawerRows<'_>, gesture: &mut ReplayNavGesture,
+    mut key: ReplayNavRowKey, eligible: bool) -> bool {
+    let label = t!("Media");
+    let ctx = rows.ui.ctx().clone();
+    let frame = ctx.cumulative_frame_nr();
+    let s = rows.s;
+    let width = rows.span.span() + 2.0*steam_skin_panels::QAM_CONTENT_PAD_X*s;
+    let (pad, icon_w, galley) = manual_caption_size(rows.ui.painter(), width, s, label);
+    let rect = steam_qam_field_rect(rows, (galley.size().y + 18.0*s).max(48.0*s)/s);
+    key.rect = [rect.left(), rect.top(), rect.right(), rect.bottom()].map(f32::to_bits);
+    let full = manual_whole_row(rect, rows.clip, rows.ui.clip_rect());
+    let enabled = eligible && rows.active && rows.ui.is_enabled() && !ctx.will_discard();
+    let interactive = enabled && full.is_some() && rows.ui.is_visible();
+    let armed = gesture.observe(interactive.then_some(key), frame);
+    // Clipped rows may reveal/scroll but never activate.
+    let hit = enabled.then(|| rows.focus.item(rows.ui, qa_id("recording-media-receipt"),
+        rect, full.unwrap_or(Rect::NOTHING), rows.place));
+    let focused = hit.as_ref().is_some_and(|hit| hit.focused);
+    let prior_focus = gesture.focused.is_some_and(|(old, at)|
+        old == key && at.checked_add(1) == Some(frame));
+    if focused { rows.focus.hide_ring(); }
+    let (pressed, down, released, origin, position) = rows.ui.input(|i| {
+        let p = &i.pointer;
+        (p.primary_pressed(), p.primary_down(), p.primary_released(), p.press_origin(), p.interact_pos())
+    });
+    let pointer_busy = pressed || down || released;
+    let activated = hit.as_ref().is_some_and(|hit| hit.activated);
+    let clicked = hit.as_ref().and_then(|hit| hit.response.as_ref()).is_some_and(|r| r.clicked());
+    if pressed && interactive && armed && origin.is_some_and(|p| rect.contains(p)) {
+        gesture.pointer = Some(key);
+    }
+    // A drag off, clipping, replacement or old release cannot carry intent.
+    if !pointer_busy || down && position.is_none_or(|p| !rect.contains(p)) { gesture.pointer = None; }
+    let pointer_ok = released && clicked && interactive && armed
+        && position.is_some_and(|p| rect.contains(p)) && gesture.pointer == Some(key);
+    if released { gesture.pointer = None; }
+    let pad_ok = !pointer_busy && activated && focused && prior_focus && interactive && armed;
+    gesture.focused = (interactive && focused).then_some((key, frame));
+    let accept = pointer_ok || pad_ok;
+    if accept { gesture.gate.spend(frame); }
+    else if gesture.gate.presented(frame, interactive, !pointer_busy && !activated)
+        || interactive && !armed && (released || activated) {
+        ctx.request_repaint();
+    }
+    let visible = rect.intersect(rows.clip).intersect(rows.ui.clip_rect());
+    if visible.is_positive() {
+        let palette = SteamSkinPalette::steam_deck_dark();
+        let mut painter = rows.ui.painter().with_clip_rect(visible);
+        if !enabled { painter.set_opacity(rows.ui.opacity() * 0.55); }
+        if focused {
+            steam_skin_panels::paint_qam_focused_surface(&painter, rect,
+                paint::radius(rect.width().min(rect.height())*0.5), s);
+        } else { steam_skin_panels::paint_qam_field_surface(&painter, rect, false, s); }
+        paint::line(&painter, pos2(rect.left()+pad, rect.center().y), Align2::LEFT_CENTER,
+            icons::IMAGE, w::font(19.0*s), palette.text_primary, icon_w);
+        paint::line_galley(&painter,pos2(rect.left()+pad+icon_w,rect.center().y),
+            Align2::LEFT_CENTER,label,galley,palette.text_primary);
+    }
+    accept
+}
+
+#[test]
+fn w52_replay_media_gesture_never_rebinds_new_job_or_visit() {
+    let mut key = ReplayNavRowKey {
+        receipt: crate::app::ReplayFeedbackKey::new(11, 22, 33, 44, 55),
+        drawer: 4, visit: 5, page: 6, viewport: egui::ViewportId::ROOT, rect: [1,2,3,4],
+    };
+    let mut gesture = ReplayNavGesture::default();
+    assert!(!gesture.observe(Some(key), 10));
+    assert!(gesture.gate.presented(10, true, true));
+    assert!(gesture.observe(Some(key), 11));
+    gesture.pointer = Some(key);
+    gesture.focused = Some((key, 11));
+    key.receipt = crate::app::ReplayFeedbackKey::new(11, 22, 33, 44, 56);
+    assert!(!gesture.observe(Some(key), 12));
+    assert!(gesture.pointer.is_none() && gesture.focused.is_none());
+    assert!(gesture.gate.presented(12, true, true));
+    assert!(gesture.observe(Some(key), 13));
+    gesture.pointer = Some(key);
+    key.rect[0] = 2;
+    assert!(!gesture.observe(Some(key), 13));
+    assert!(gesture.pointer.is_none());
+    key.visit += 1;
+    assert!(!gesture.observe(Some(key), 14));
+    assert!(gesture.gate.presented(14, true, true));
+    assert!(gesture.observe(Some(key), 15));
+    gesture.pointer = Some(key);
+    assert!(!gesture.observe(Some(key), 18)); // hidden frames break the press lease
+    assert!(gesture.pointer.is_none());
+    assert!(!gesture.observe(None, 19));
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Default)]
 struct SteamQamRecording {
     toggle: QamPresentedGate<QamRecordingButtonKey>,
     cancel: QamPresentedGate<QamRecordingButtonKey>,
     confirm: QamPresentedGate<QamRecordingButtonKey>,
     replay: QamCoveredReplayGesture,
+    replay_nav: ReplayNavGesture,
     replay_notice: Option<(QamRecordingSession, std::time::Instant,
         Option<crate::app::client_lifecycle::RecentRecordingState>, &'static str)>,
     review: Option<SteamQamRecordingReview>,
@@ -10512,6 +10708,7 @@ impl SteamQamRecording {
         self.cancel = QamPresentedGate::default();
         self.confirm = QamPresentedGate::default();
         self.replay.retire_presentation();
+        self.replay_nav = ReplayNavGesture::default();
         self.replay_notice = None;
         if app.recording_ui.is_reviewing(crate::app::client_lifecycle::RecordingSurface::QuickAccess) {
             app.recording_ui.cancel_unconfirmed();
@@ -10646,6 +10843,32 @@ impl SteamQamRecording {
         // A real result is separate from the request admission. Never label
         // the accepted SaveManual call as a saved clip.
         draw_qam_recording_receipt(rows, info);
+        // HUD is passive. Only this dedicated native row can navigate, after
+        // the same original game has actually exited and this drawer owns input.
+        let nav = bp.replay_navigation_launcher(f.app, &ctx).then(||
+            f.app.replay_navigation().map(|proof| (proof.key, proof.asset.duration_ms))).flatten();
+        if let Some((receipt, duration_ms)) = nav {
+            let seconds = qam_clip_seconds(duration_ms);
+            draw_qam_recording_note(rows, &t!("Clip saved locally ({seconds}s)", seconds = seconds));
+            let key = ReplayNavRowKey { receipt, drawer, visit, page: page_epoch,
+                viewport: ctx.viewport_id(), rect: [0;4] };
+            let nav_eligible = owns_input && action_free && !control.reviewing
+                && !control.awaiting_return && !control.review_elsewhere
+                && bp.focus_arbitrator.active_layer() == super::focus_arbitrator::ForegroundLayer::RightQam;
+            if draw_replay_navigation_row(rows, &mut self.replay_nav, key, nav_eligible) {
+                // Revalidate the exact original receipt, owner and public
+                // launcher scope at the committing edge, not the label.
+                if nav_eligible && page_epoch == bp.page_focus_epoch
+                    && super::screens::media::open_replay_media(bp, f, &ctx, receipt) {
+                    rows.focus.take_press();
+                    play_sound(&ctx, bp, f, Cue::Confirm);
+                    return true;
+                }
+                rows.focus.take_press();
+                ctx.request_repaint();
+                return true;
+            }
+        } else { self.replay_nav = ReplayNavGesture::default(); }
         if control.reviewing || control.awaiting_return || control.review_elsewhere {
             if control.awaiting_return { rows.note(t!("Return to the game to start recording")); }
             if control.reviewing {

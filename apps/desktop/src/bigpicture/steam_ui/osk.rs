@@ -317,12 +317,7 @@ pub(crate) fn paint_host_cap_with_shine(
     if let SteamOskKeyKind::ExtraCharacter(fallback) = cap.kind {
         let family = w::font_semibold(14.0).family;
         if let Some(name) = fallback {
-            if paint_emoji_color_scalar(&p, rect, cap.label, s, ink, &family) {
-                return;
-            }
-            // Don't render unshaped joiner/flag fragments as a fake single glyph.
-            let label = if cap.label.chars().count() > 1 { "" } else { cap.label };
-            extra_paint::paint_label(&p, rect, label, Some(name), s, ink, family);
+            paint_emoji_label(&p, rect, cap.label, name, s, ink);
         } else {
             extra_paint::paint_label(&p, rect, cap.label, None, s, ink, family);
         }
@@ -525,6 +520,23 @@ pub(crate) fn paint_emoji_inactive_arrow(p: &Painter, rect: Rect, label: &str, s
     p.rect_filled(rect, egui::CornerRadius::ZERO, colors.key_modifier);
     p.text(rect.center(), Align2::CENTER_CENTER, label,
         w::font_medium((16.0 * sanitize_scale(s)).clamp(12.0, 23.0)), colors.key_text.gamma_multiply(0.4));
+}
+
+/// Use the identical platform glyph/fitted name fallback in caps and holds.
+/// A joined emoji is never painted as separate misleading scalar fragments.
+pub(crate) fn paint_emoji_label(p: &Painter, rect: Rect, glyph: &str, name: &str, s: f32, ink: Color32) {
+    let family = w::font_semibold(14.0).family;
+    if paint_emoji_color_scalar(p, rect, glyph, s, ink, &family) { return; }
+    let label = if glyph.chars().count() > 1 { "" } else { glyph };
+    let compact = match glyph {
+        "\u{1f44b}\u{1f3fb}" => Some("W1"),
+        "\u{1f44b}\u{1f3fc}" => Some("W2"),
+        "\u{1f44b}\u{1f3fd}" => Some("W3"),
+        "\u{1f44b}\u{1f3fe}" => Some("W4"),
+        "\u{1f44b}\u{1f3ff}" => Some("W5"),
+        _ => None,
+    };
+    extra_paint::paint_label_with_compact(p, rect, label, Some(name), compact, s, ink, family);
 }
 
 fn paint_emoji_color_scalar(

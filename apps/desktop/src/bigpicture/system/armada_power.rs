@@ -3274,6 +3274,50 @@ struct ChargeKernelSample { supply:(u64,u64), attribute:(u64,u64), pct:u8 }
 #[cfg(any(test, target_os = "linux"))]
 enum ChargeKernelProbe { Unknown, Unsupported, Measured(ChargeKernelSample) }
 
+// Missing attributes and an absent battery are different observations. Keep
+// the raw value and inode together so a transient read failure or replacement
+// cannot acquire a hardware percentage or certify lack of kernel support.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChargeKernelObservation {
+    supply: (u64, u64),
+    present: Option<(String, (u64, u64))>,
+    threshold: Option<(String, (u64, u64))>,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Debug, PartialEq, Eq)]
+enum ChargeKernelCandidate {
+    Absent,
+    Present(Option<ChargeKernelSample>),
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn confirmed_charge_kernel_candidate(
+    first: &ChargeKernelObservation,
+    last: &ChargeKernelObservation,
+) -> Option<ChargeKernelCandidate> {
+    if first != last {
+        return None;
+    }
+    match last.present.as_ref().map(|(raw, _)| raw.trim()) {
+        Some("0") => {
+            return last.threshold.is_none().then_some(ChargeKernelCandidate::Absent);
+        }
+        Some("1") | None => {}
+        _ => return None,
+    }
+    let Some((raw, attribute)) = &last.threshold else {
+        return Some(ChargeKernelCandidate::Present(None));
+    };
+    let pct = raw.trim().parse::<u8>().ok().filter(|p| (1..=100).contains(p))?;
+    Some(ChargeKernelCandidate::Present(Some(ChargeKernelSample {
+        supply: last.supply,
+        attribute: *attribute,
+        pct,
+    })))
+}
+
 #[cfg(any(test, target_os = "linux"))]
 fn read_only_charge_if_still_observed(before: &ChargeKernelSample, now: ChargeKernelProbe) -> ChargeProbe {
     // Capability discovery may block while a battery disappears, is replaced,
@@ -3314,21 +3358,41 @@ fn read_charge_kernel()->ChargeKernelProbe {
                 },
                 _=>return None,
             }
-            match read_at(&dir,c"present"){
-                Ok((s,_))if s.trim()=="0"=>continue,
-                Ok((s,_))if s.trim()=="1"=>{},
-                Err(e)if e.kind()==ErrorKind::NotFound=>{},
-                _=>return None,
-            }
-            primary+=1;if primary!=1{return None;} // native call has no per-device selector.
-            let read=match read_at(&dir,c"charge_control_end_threshold"){
-                Ok(v)=>v,Err(e)if e.kind()==ErrorKind::NotFound=>continue,_=>return None,
+            let read_optional = |name: &std::ffi::CStr| match read_at(&dir, name) {
+                Ok(value) => Some(Some(value)),
+                Err(e) if e.kind() == ErrorKind::NotFound => Some(None),
+                _ => None,
             };
-            let pct=read.0.trim().parse::<u8>().ok().filter(|p|(1..=100).contains(p))?;
-            if entry.path().canonicalize().ok()?!=path{return None;}
-            let again=fs::metadata(&path).ok()?;
-            if (again.dev(),again.ino())!=key||read_at(&dir,c"charge_control_end_threshold").ok()?!=read{return None;}
-            found=Some(ChargeKernelSample{supply:key,attribute:read.1,pct});
+            let present = read_optional(c"present")?;
+            let absent = match present.as_ref().map(|(raw, _)| raw.trim()) {
+                Some("0") => true,
+                Some("1") | None => false,
+                _ => return None,
+            };
+            let threshold = || {
+                if absent { Some(None) } else { read_optional(c"charge_control_end_threshold") }
+            };
+            let first = ChargeKernelObservation { supply: key, present, threshold: threshold()? };
+            // Bracket both threshold reads with presence observations, so a
+            // removal during the second threshold read cannot certify it.
+            let mut last = ChargeKernelObservation {
+                supply: key,
+                threshold: threshold()?,
+                present: read_optional(c"present")?,
+            };
+            // Recheck the named supply after the repeated pinned read, even
+            // when the attribute is missing or the battery reports absent.
+            if entry.path().canonicalize().ok()? != path { return None; }
+            let again = fs::metadata(&path).ok()?;
+            last.supply = (again.dev(), again.ino());
+            match confirmed_charge_kernel_candidate(&first, &last)? {
+                ChargeKernelCandidate::Absent => continue,
+                ChargeKernelCandidate::Present(sample) => {
+                    primary += 1;
+                    if primary != 1 { return None; } // native call has no per-device selector.
+                    found = sample;
+                }
+            }
         }
         if primary==0{return None;} // absent battery is not evidence of kernel support.
         Some(found)
@@ -4622,6 +4686,53 @@ mod w16_charge_transaction_tests{
     use std::cell::Cell;
     fn cap(g:u64,pct:u8)->ChargeCapability{ChargeCapability{generation:ChargeGeneration{supply:(1,g),attribute:(2,g),bus:"0123456789abcdef0123456789abcdef".into(),owner:":1.7".into()},threshold_pct:pct}}
     fn request()->ChargeRequest{ChargeRequest{ticket:9,before:cap(1,70),policy:ChargeLimitPolicy{enabled:true,threshold_pct:80}}}
+    #[test]
+    fn w52_charge_kernel_requires_stable_present_and_threshold_even_when_missing() {
+        use ChargeKernelCandidate::{Absent, Present};
+        let observed = ChargeKernelObservation {
+            supply: (1, 2),
+            present: Some(("1\n".into(), (1, 3))),
+            threshold: Some(("80\n".into(), (1, 4))),
+        };
+        assert_eq!(confirmed_charge_kernel_candidate(&observed, &observed),
+            Some(Present(Some(ChargeKernelSample { supply: (1, 2), attribute: (1, 4), pct: 80 }))));
+
+        let missing = ChargeKernelObservation { threshold: None, ..observed.clone() };
+        assert_eq!(confirmed_charge_kernel_candidate(&missing, &missing), Some(Present(None)));
+        let absent = ChargeKernelObservation {
+            present: Some(("0\n".into(), (1, 3))), threshold: None, ..observed.clone()
+        };
+        assert_eq!(confirmed_charge_kernel_candidate(&absent, &absent), Some(Absent));
+
+        for changed in [
+            missing.clone(),
+            absent.clone(),
+            ChargeKernelObservation { supply: (1, 9), ..observed.clone() },
+            ChargeKernelObservation { present: None, ..observed.clone() },
+            ChargeKernelObservation { present: Some(("1\n".into(), (1, 8))), ..observed.clone() },
+            ChargeKernelObservation { threshold: Some(("80\n".into(), (1, 8))), ..observed.clone() },
+            ChargeKernelObservation { threshold: Some(("90\n".into(), (1, 4))), ..observed.clone() },
+        ] {
+            assert_eq!(confirmed_charge_kernel_candidate(&observed, &changed), None);
+            assert_eq!(confirmed_charge_kernel_candidate(&changed, &observed), None);
+        }
+        assert_eq!(confirmed_charge_kernel_candidate(&missing, &absent), None);
+        assert_eq!(confirmed_charge_kernel_candidate(&missing,
+            &ChargeKernelObservation { supply: (1, 9), ..missing.clone() }), None);
+        for invalid in [
+            ChargeKernelObservation { threshold: Some(("0\n".into(), (1, 4))), ..observed.clone() },
+            ChargeKernelObservation { threshold: Some(("101\n".into(), (1, 4))), ..observed.clone() },
+            ChargeKernelObservation { present: Some(("unknown".into(), (1, 3))), ..observed.clone() },
+        ] {
+            assert_eq!(confirmed_charge_kernel_candidate(&invalid, &invalid), None);
+        }
+        // An existing kernel without a present attribute remains supported
+        // by the same stable, uniquely selected threshold readback.
+        let legacy = ChargeKernelObservation { present: None, ..observed.clone() };
+        assert_eq!(confirmed_charge_kernel_candidate(&legacy, &legacy),
+            confirmed_charge_kernel_candidate(&observed, &observed));
+    }
+
     #[test]
     fn w45_charge_provider_failure_does_not_certify_removed_or_changed_battery() {
         let old = ChargeKernelSample { supply: (1, 2), attribute: (1, 3), pct: 80 };

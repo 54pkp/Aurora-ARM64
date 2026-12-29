@@ -231,12 +231,17 @@ pub(crate) fn save(owner: u64, before: &QuickSet, after: &QuickSet) -> io::Resul
             }
             let Phase::Ready(record) = &cache.phase else { return Err(denied(io::ErrorKind::WouldBlock)) };
             let base = record.clone();
-            let Some(desired) = base.edited(before, after)? else { return Ok(()) };
+            let desired = base.edited(before, after)?;
             let epoch = cache.epoch;
             cache.phase = Phase::Saving;
             (base, desired, epoch)
         };
-        let result = store::commit(owner, &base, &desired, engine, epoch);
+        // A no-op against the rendered snapshot is not proof that it still
+        // matches disk. Verify without creating a file or advancing revision.
+        let result = match &desired {
+            Some(next) => store::commit(owner, &base, next, engine, epoch),
+            None => store::verify_unchanged(&base, store::load),
+        };
         let mut cache = engine.cache.lock().map_err(|_| denied(io::ErrorKind::Other))?;
         if !cache.matches(owner, epoch) || !matches!(&cache.phase, Phase::Saving) {
             return Err(denied(io::ErrorKind::WouldBlock));

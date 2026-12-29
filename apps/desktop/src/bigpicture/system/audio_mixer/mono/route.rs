@@ -234,6 +234,13 @@ impl Graph {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Readback {
+    Confirmed,
+    Unavailable,
+    Revoked,
+}
+
 #[derive(Debug)]
 struct Plan {
     target: Target,
@@ -294,6 +301,25 @@ impl Plan {
         Some(vec!["-n".into(),"default".into(),"0".into(), ROUTE_KEY.into(),
             json!({"name": name}).to_string(), TYPE_JSON.into()])
     }
+    fn readback(
+        &self,
+        graph: Option<&Graph>,
+        pid: u32,
+        inlet: Option<&Node>,
+        outlet: Option<&Node>,
+    ) -> Readback {
+        let Some(graph) = graph else { return Readback::Unavailable };
+        if self.same_policy(graph) && self.same_target(graph) && graph.default == self.inlet
+            && graph.pair(self, pid, &self.target).is_some_and(|(i, o)| {
+                inlet == Some(&i) && outlet == Some(&o) && graph.no_bypass(&self.target, &o)
+            })
+        {
+            Readback::Confirmed
+        } else {
+            Readback::Revoked
+        }
+    }
+
     fn can_restore(&self, graph: &Graph, pid: u32, published: Option<&Node>) -> bool {
         self.same_policy(graph) && self.same_target(graph) && graph.default == self.inlet
             && graph.owned(&self.inlet,"Audio/Sink",&self.group,pid)
@@ -441,12 +467,19 @@ mod runtime {
             }
             false
         }
-        pub(crate) fn confirmed(&mut self, current: &impl Fn()->bool) -> bool {
-            if !current() || !self.alive() { return false; }
-            let Some(graph) = observe(current) else { return false };
-            self.plan.same_policy(&graph) && self.plan.same_target(&graph) && graph.default == self.plan.inlet
-                && graph.pair(&self.plan,self.child.id(),&self.plan.target).is_some_and(|(i,o)|
-                    self.inlet.as_ref() == Some(&i) && self.outlet.as_ref() == Some(&o) && graph.no_bypass(&self.plan.target,&o))
+        fn confirmed(&mut self, current: &impl Fn() -> bool) -> bool {
+            self.readback(current) == Readback::Confirmed
+        }
+
+        pub(crate) fn readback(&mut self, current: &impl Fn() -> bool) -> Readback {
+            if !current() || !self.alive() {
+                return Readback::Revoked;
+            }
+            let graph = observe(current);
+            if !current() || !self.alive() {
+                return Readback::Revoked;
+            }
+            self.plan.readback(graph.as_ref(), self.child.id(), self.inlet.as_ref(), self.outlet.as_ref())
         }
         pub(crate) fn release(&mut self) -> bool {
             if self.released { return true; }
@@ -572,6 +605,29 @@ mod tests {
         broken[7]["info"]["props"]["pipewire.sec.pid"] = json!(45);
         assert!(graph(&broken,&p.inlet).unwrap().pair(&p,44,&p.target).is_none());
     }
+    #[test]
+    fn w52_mono_readback_distinguishes_torn_sample_from_route_revocation() {
+        let mut rows = graph_rows();
+        let original = graph(&rows, "alsa_output.card.stereo").unwrap();
+        let plan = Plan::new(&original, "test").unwrap();
+        create(&mut rows, &plan);
+        let active = graph(&rows, &plan.inlet).unwrap();
+        let (inlet, outlet) = active.pair(&plan, 44, &plan.target).unwrap();
+        let classify = |observation: Option<&Graph>| {
+            plan.readback(observation, 44, Some(&inlet), Some(&outlet))
+        };
+        assert_eq!(classify(Some(&active)), Readback::Confirmed);
+        let torn = graph(&rows, "alsa_output.card.stereo");
+        assert!(torn.is_none());
+        assert_eq!(classify(torn.as_ref()), Readback::Unavailable);
+        assert_eq!(classify(Some(&active)), Readback::Confirmed);
+        assert_eq!(classify(Some(&original)), Readback::Revoked);
+
+        rows[4]["info"]["props"]["object.serial"] = json!(500);
+        let replaced = graph(&rows, &plan.inlet).unwrap();
+        assert_eq!(classify(Some(&replaced)), Readback::Revoked);
+    }
+
     #[test]
     fn w50_mono_rollback_never_overrides_external_choice_replacement_or_torn_default() {
         let mut rows = graph_rows();
