@@ -1,0 +1,711 @@
+//! Account-scoped per-game Steam privacy over the authenticated CM connection.
+//! This is not profile-wide privacy, nor the local Aurora private-library flag.
+use std::collections::BTreeSet;
+use std::future::Future;
+
+use model::{AppId, SteamId};
+use net::{Connection, Packet, emsg, eresult};
+use prost::Message;
+use proto::CMsgProtoBufHeader;
+
+const GET_METHOD: &str = "AccountPrivateApps.GetPrivateAppList#1";
+const TOGGLE_METHOD: &str = "AccountPrivateApps.ToggleAppPrivacy#1";
+const CHANGED_METHOD: &str = "AccountPrivateAppsClient.NotifyPrivateAppListChanged#1";
+// This account-wide list is only used to project the explicitly selected IDs.
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct PrivateAppScope {
+    owner: SteamId,
+    login_epoch: u64,
+    connection_generation: u64,
+    ownership_revision: u64,
+    app_id: AppId,
+    ids: Vec<AppId>,
+}
+
+impl PrivateAppScope {
+    /// The caller is the authenticated session's current ownership authority:
+    /// pass one proven Steam game and its exact, proven owned DLC selection,
+    /// never all catalog DLC, a shortcut ID, or an inferred parent/child set.
+    pub fn from_owned_selection(
+        owner: SteamId,
+        login_epoch: u64,
+        connection_generation: u64,
+        ownership_revision: u64,
+        app_id: AppId,
+        owned_dlc: &[AppId],
+    ) -> Result<Self, PrivateAppError> {
+        let valid_id = |id: AppId| id != 0 && i32::try_from(id).is_ok();
+        if owner == 0
+            || login_epoch == 0
+            || connection_generation == 0
+            || ownership_revision == 0
+            || !valid_id(app_id)
+            || owned_dlc.iter().any(|&id| !valid_id(id) || id == app_id)
+        {
+            return Err(PrivateAppError::InvalidScope);
+        }
+        let mut ids = owned_dlc.to_vec();
+        ids.sort_unstable();
+        if ids.windows(2).any(|ids| ids[0] == ids[1]) {
+            return Err(PrivateAppError::InvalidScope);
+        }
+        ids.insert(0, app_id);
+        Ok(Self {
+            owner,
+            login_epoch,
+            connection_generation,
+            ownership_revision,
+            app_id,
+            ids,
+        })
+    }
+
+    pub fn owner(&self) -> SteamId {
+        self.owner
+    }
+    pub fn app_id(&self) -> AppId {
+        self.app_id
+    }
+    pub fn app_ids(&self) -> &[AppId] {
+        &self.ids
+    }
+}
+
+pub struct PrivateAppSnapshot {
+    scope: PrivateAppScope,
+    marked: BTreeSet<AppId>,
+}
+
+impl PrivateAppSnapshot {
+    pub fn scope(&self) -> &PrivateAppScope {
+        &self.scope
+    }
+
+    /// A known absence is false only for an ID in this authoritative scope.
+    pub fn is_private(&self, id: AppId) -> Option<bool> {
+        self.scope
+            .ids
+            .contains(&id)
+            .then(|| self.marked.contains(&id))
+    }
+
+    /// Consume a scoped read after an explicit confirmation. This is a desired
+    /// value, not a blind inversion, so a retry cannot invert the new value.
+    pub fn confirm_change(self, private: bool) -> ConfirmedPrivateAppChange {
+        ConfirmedPrivateAppChange {
+            scope: self.scope,
+            private,
+        }
+    }
+}
+
+pub struct ConfirmedPrivateAppChange {
+    scope: PrivateAppScope,
+    private: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum PrivateAppError {
+    #[error("No exact owned Steam app and DLC selection")]
+    InvalidScope,
+    #[error("The private-app scope changed or was cancelled")]
+    ScopeChanged,
+    #[error("Private apps require an authenticated online Steam connection")]
+    Offline,
+    #[error("The private-app response belongs to another account")]
+    WrongOwner,
+    #[error("The Steam private-app request timed out")]
+    Timeout,
+    #[error("The Steam private-app request was interrupted")]
+    Transport,
+    #[error("Steam returned no authoritative private-app list")]
+    MissingList,
+    #[error("Invalid Steam private-app response")]
+    Malformed,
+    #[error("Steam rejected the private-app request (result {0})")]
+    Rejected(i32),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum PrivateAppChangeError {
+    #[error("Private-app change was not issued: {0}")]
+    NotIssued(PrivateAppError),
+    #[error("No successful acknowledgement for the private-app change: {0}")]
+    ToggleUnconfirmed(PrivateAppError),
+    #[error("Private-app update acknowledged without a verified readback: {0}")]
+    ReadbackUnconfirmed(PrivateAppError),
+    #[error("Steam readback did not match the requested state for every selected app and DLC")]
+    ReadbackMismatch,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct GetPrivateAppListRequest {}
+
+#[derive(Clone, PartialEq, Message)]
+struct ToggleAppPrivacyRequest {
+    // The observed writer emits unpacked int32; protobuf also reads packed int32.
+    #[prost(int32, repeated, packed = "false", tag = "1")]
+    app_ids: Vec<i32>,
+    #[prost(bool, optional, tag = "2")]
+    private: Option<bool>,
+}
+
+impl ToggleAppPrivacyRequest {
+    fn for_scope(scope: &PrivateAppScope, private: bool) -> Self {
+        Self {
+            app_ids: scope.ids.iter().map(|&id| id as i32).collect(),
+            // Some(false) serializes the explicit request to remove the flag.
+            private: Some(private),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct ToggleAppPrivacyResponse {}
+
+#[derive(Clone, PartialEq, Message)]
+struct PrivateAppList {
+    #[prost(int32, repeated, packed = "false", tag = "1")]
+    app_ids: Vec<i32>,
+}
+
+// Same payload layout in the Get reply and the list-changed notification.
+#[derive(Clone, PartialEq, Message)]
+struct PrivateAppListPayload {
+    #[prost(message, optional, tag = "1")]
+    private_apps: Option<PrivateAppList>,
+}
+
+fn check_owner(packet: &Packet, owner: SteamId) -> Result<(), PrivateAppError> {
+    if packet
+        .header
+        .steamid
+        .is_some_and(|id| id != 0 && id != owner)
+    {
+        return Err(PrivateAppError::WrongOwner);
+    }
+    Ok(())
+}
+
+fn check_scope(
+    conn: &Connection,
+    scope: &PrivateAppScope,
+    still_current: &impl Fn(&PrivateAppScope) -> bool,
+) -> Result<(), PrivateAppError> {
+    if !still_current(scope) {
+        return Err(PrivateAppError::ScopeChanged);
+    }
+    if conn.is_closed() || !conn.is_logged_on() {
+        return Err(PrivateAppError::Offline);
+    }
+    if conn.steam_id() != scope.owner {
+        return Err(PrivateAppError::WrongOwner);
+    }
+    Ok(())
+}
+
+fn decode_reply<T: Message + Default>(
+    packet: &Packet,
+    owner: SteamId,
+    method: &str,
+) -> Result<T, PrivateAppError> {
+    if packet.emsg != emsg::SERVICE_METHOD_RESPONSE
+        || packet
+            .header
+            .target_job_name
+            .as_deref()
+            .is_some_and(|name| !name.is_empty() && name != method)
+        || packet.body.len() > MAX_RESPONSE_BYTES
+    {
+        return Err(PrivateAppError::Malformed);
+    }
+    check_owner(packet, owner)?;
+    match packet.header.eresult {
+        Some(eresult::OK) => packet.body().map_err(|_| PrivateAppError::Malformed),
+        Some(code) => Err(PrivateAppError::Rejected(code)),
+        None => Err(PrivateAppError::Malformed),
+    }
+}
+
+async fn rpc<Req: Message, Res: Message + Default>(
+    conn: &Connection,
+    owner: SteamId,
+    method: &str,
+    request: &Req,
+) -> Result<Res, PrivateAppError> {
+    let header = CMsgProtoBufHeader {
+        steamid: Some(owner),
+        target_job_name: Some(method.into()),
+        ..Default::default()
+    };
+    // Existing job matching and timeout. Never choose the non-authenticated
+    // unified message, even if the connection loses its login during issuance.
+    let packet = conn
+        .request_with(emsg::SERVICE_METHOD_CALL_FROM_CLIENT, header, request)
+        .await
+        .map_err(|err| match err {
+            net::Error::Timeout => PrivateAppError::Timeout,
+            _ => PrivateAppError::Transport,
+        })?;
+    decode_reply(&packet, owner, method)
+}
+
+fn checked_ids(payload: PrivateAppListPayload) -> Result<Vec<i32>, PrivateAppError> {
+    let list = payload.private_apps.ok_or(PrivateAppError::MissingList)?;
+    if list.app_ids.iter().any(|&id| id <= 0) {
+        return Err(PrivateAppError::Malformed);
+    }
+    Ok(list.app_ids)
+}
+
+fn snapshot(
+    scope: PrivateAppScope,
+    payload: PrivateAppListPayload,
+) -> Result<PrivateAppSnapshot, PrivateAppError> {
+    let account_ids: BTreeSet<i32> = checked_ids(payload)?.into_iter().collect();
+    let marked = scope
+        .ids
+        .iter()
+        .copied()
+        .filter(|&id| account_ids.contains(&(id as i32)))
+        .collect();
+    Ok(PrivateAppSnapshot { scope, marked })
+}
+
+/// Fetch afresh. The live actor guard must compare the exact owner/login epoch/
+/// connection generation/ownership revision plus IDs and retire cancelled work.
+/// Re-check the scope at later consumption; this observation is not an auth token.
+pub async fn read(
+    conn: &Connection,
+    scope: PrivateAppScope,
+    still_current: impl Fn(&PrivateAppScope) -> bool,
+) -> Result<PrivateAppSnapshot, PrivateAppError> {
+    check_scope(conn, &scope, &still_current)?;
+    let result = rpc(conn, scope.owner, GET_METHOD, &GetPrivateAppListRequest {}).await;
+    check_scope(conn, &scope, &still_current)?;
+    snapshot(scope, result?)
+}
+
+async fn change_once<T, R>(
+    scope: &PrivateAppScope,
+    private: bool,
+    check: impl Fn() -> Result<(), PrivateAppError>,
+    toggle: impl FnOnce(ToggleAppPrivacyRequest) -> T,
+    readback: impl FnOnce() -> R,
+) -> Result<PrivateAppSnapshot, PrivateAppChangeError>
+where
+    T: Future<Output = Result<ToggleAppPrivacyResponse, PrivateAppError>>,
+    R: Future<Output = Result<PrivateAppListPayload, PrivateAppError>>,
+{
+    use PrivateAppChangeError as Error;
+    let request = ToggleAppPrivacyRequest::for_scope(scope, private);
+    check().map_err(Error::NotIssued)?;
+    let receipt = toggle(request).await;
+    check().map_err(Error::ToggleUnconfirmed)?;
+    receipt.map_err(Error::ToggleUnconfirmed)?;
+
+    let reply = readback().await;
+    check().map_err(Error::ReadbackUnconfirmed)?;
+    let observed = snapshot(scope.clone(), reply.map_err(Error::ReadbackUnconfirmed)?)
+        .map_err(Error::ReadbackUnconfirmed)?;
+    if scope
+        .ids
+        .iter()
+        .all(|&id| observed.is_private(id) == Some(private))
+    {
+        Ok(observed)
+    } else {
+        Err(Error::ReadbackMismatch)
+    }
+}
+
+/// Send one explicitly confirmed set, then Get again on the same guarded
+/// connection. An empty Toggle response alone does not prove a change. Never
+/// auto-retry, fall back, roll back, or claim a cancelled in-flight send was
+/// undone. Future actor/UI wiring must own confirmation, guard and delivery.
+pub async fn set_confirmed_and_read_back(
+    conn: &Connection,
+    change: ConfirmedPrivateAppChange,
+    still_current: impl Fn(&PrivateAppScope) -> bool,
+) -> Result<PrivateAppSnapshot, PrivateAppChangeError> {
+    let scope = &change.scope;
+    let read_request = GetPrivateAppListRequest {};
+    change_once(
+        scope,
+        change.private,
+        || check_scope(conn, scope, &still_current),
+        |request| async move { rpc(conn, scope.owner, TOGGLE_METHOD, &request).await },
+        || rpc(conn, scope.owner, GET_METHOD, &read_request),
+    )
+    .await
+}
+
+/// Decode only an invalidation hint. The actor must associate the incoming
+/// event with its current authenticated connection; a push cannot confirm a
+/// write or populate an authoritative snapshot.
+pub fn list_changed_hint(packet: &Packet, current_owner: SteamId) -> bool {
+    current_owner != 0
+        && packet.emsg == emsg::SERVICE_METHOD
+        && packet.header.target_job_name.as_deref() == Some(CHANGED_METHOD)
+        && packet.body.len() <= MAX_RESPONSE_BYTES
+        && check_owner(packet, current_owner).is_ok()
+        && packet
+            .body::<PrivateAppListPayload>()
+            .ok()
+            .and_then(|body| checked_ids(body).ok())
+            .is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, future::ready};
+
+    fn scope() -> PrivateAppScope {
+        PrivateAppScope::from_owned_selection(7, 10, 11, 12, 42, &[101, 100]).unwrap()
+    }
+
+    fn payload(ids: &[i32]) -> PrivateAppListPayload {
+        PrivateAppListPayload {
+            private_apps: Some(PrivateAppList {
+                app_ids: ids.to_vec(),
+            }),
+        }
+    }
+
+    fn packet(method: &str, result: Option<i32>, body: Vec<u8>) -> Packet {
+        Packet {
+            emsg: emsg::SERVICE_METHOD_RESPONSE,
+            header: CMsgProtoBufHeader {
+                target_job_name: Some(method.into()),
+                steamid: Some(7),
+                eresult: result,
+                ..Default::default()
+            },
+            body,
+        }
+    }
+
+    #[test]
+    fn private_app_wire_matches_exact_ids_explicit_false_and_nested_list() {
+        assert!(GetPrivateAppListRequest {}.encode_to_vec().is_empty());
+        let s = scope();
+        let request = ToggleAppPrivacyRequest::for_scope(&s, false);
+        assert_eq!(request.encode_to_vec(), [8, 42, 8, 100, 8, 101, 16, 0]);
+        let request = ToggleAppPrivacyRequest::for_scope(&s, true);
+        assert_eq!(request.encode_to_vec(), [8, 42, 8, 100, 8, 101, 16, 1]);
+        assert_eq!(
+            ToggleAppPrivacyRequest::decode(&[10, 3, 42, 100, 101, 16, 1][..]).unwrap(),
+            request
+        );
+        let once = [10, 6, 8, 42, 8, 100, 8, 101];
+        let packed = [10, 5, 10, 3, 42, 100, 101];
+        for bytes in [&once[..], &packed[..]] {
+            assert_eq!(
+                checked_ids(PrivateAppListPayload::decode(bytes).unwrap()).unwrap(),
+                [42, 100, 101]
+            );
+        }
+    }
+
+    #[test]
+    fn private_app_scope_rejects_invalid_ids_and_never_projects_other_apps() {
+        for (base, dlc) in [
+            (0, &[][..]),
+            (u32::MAX, &[][..]),
+            (42, &[42][..]),
+            (42, &[100, 100][..]),
+            (42, &[0][..]),
+            (42, &[u32::MAX][..]),
+        ] {
+            assert!(matches!(
+                PrivateAppScope::from_owned_selection(7, 10, 11, 12, base, dlc),
+                Err(PrivateAppError::InvalidScope)
+            ));
+        }
+        for (owner, login, generation, revision) in [
+            (0, 10, 11, 12),
+            (7, 0, 11, 12),
+            (7, 10, 0, 12),
+            (7, 10, 11, 0),
+        ] {
+            assert!(matches!(
+                PrivateAppScope::from_owned_selection(owner, login, generation, revision, 42, &[]),
+                Err(PrivateAppError::InvalidScope)
+            ));
+        }
+        let seen = snapshot(scope(), payload(&[42, 101, 666, 101])).unwrap();
+        assert_eq!(seen.is_private(42), Some(true));
+        assert_eq!(seen.is_private(100), Some(false));
+        assert_eq!(seen.is_private(101), Some(true));
+        assert_eq!(seen.is_private(666), None);
+        assert_eq!(seen.scope().app_ids(), &[42, 100, 101]);
+        let intent = seen.confirm_change(false);
+        assert!(!intent.private);
+        assert_eq!(intent.scope.app_ids(), &[42, 100, 101]);
+    }
+
+    #[test]
+    fn private_app_missing_list_is_unknown_but_explicit_empty_is_false() {
+        let absent = PrivateAppListPayload::decode(&[][..]).unwrap();
+        assert!(matches!(
+            snapshot(scope(), absent),
+            Err(PrivateAppError::MissingList)
+        ));
+        let empty = PrivateAppListPayload::decode(&[10, 0][..]).unwrap();
+        assert_eq!(
+            snapshot(scope(), empty).unwrap().is_private(42),
+            Some(false)
+        );
+        for bad in [-1, 0] {
+            assert!(matches!(
+                snapshot(scope(), payload(&[42, bad])),
+                Err(PrivateAppError::Malformed)
+            ));
+        }
+    }
+
+    #[test]
+    fn private_app_reply_needs_explicit_ok_and_the_correlated_envelope() {
+        let dec = |p: &Packet| decode_reply::<ToggleAppPrivacyResponse>(p, 7, TOGGLE_METHOD);
+        let ok = packet(TOGGLE_METHOD, Some(eresult::OK), vec![]);
+        assert!(dec(&ok).is_ok());
+        let absent = packet(TOGGLE_METHOD, None, vec![]);
+        assert_eq!(dec(&absent).unwrap_err(), PrivateAppError::Malformed);
+        let denied = packet(TOGGLE_METHOD, Some(eresult::ACCESS_DENIED), vec![]);
+        assert_eq!(
+            dec(&denied).unwrap_err(),
+            PrivateAppError::Rejected(eresult::ACCESS_DENIED)
+        );
+        assert_eq!(
+            dec(&packet(GET_METHOD, Some(eresult::OK), vec![])).unwrap_err(),
+            PrivateAppError::Malformed
+        );
+        assert_eq!(
+            dec(&packet(TOGGLE_METHOD, Some(eresult::OK), vec![8])).unwrap_err(),
+            PrivateAppError::Malformed
+        );
+        let mut foreign = ok.clone();
+        foreign.header.steamid = Some(999);
+        assert_eq!(dec(&foreign).unwrap_err(), PrivateAppError::WrongOwner);
+        let mut unrelated = ok;
+        unrelated.emsg = emsg::SERVICE_METHOD;
+        assert_eq!(dec(&unrelated).unwrap_err(), PrivateAppError::Malformed);
+    }
+
+    #[test]
+    fn private_app_push_is_only_a_well_formed_invalidation_hint() {
+        let mut p = packet(CHANGED_METHOD, None, payload(&[42]).encode_to_vec());
+        p.emsg = emsg::SERVICE_METHOD;
+        assert!(list_changed_hint(&p, 7));
+        assert!(!list_changed_hint(&p, 0));
+        assert!(!list_changed_hint(&p, 8));
+        p.header.target_job_name =
+            Some("AccountPrivateApsClient.NotifyPrivateAppListChanged#1".into());
+        assert!(!list_changed_hint(&p, 7));
+        p.header.target_job_name = Some(CHANGED_METHOD.into());
+        p.body = vec![10];
+        assert!(!list_changed_hint(&p, 7));
+    }
+
+    #[tokio::test]
+    async fn private_app_offline_never_issues_a_real_operation() {
+        let conn = Connection::closed();
+        assert!(matches!(
+            read(&conn, scope(), |_| true).await,
+            Err(PrivateAppError::Offline)
+        ));
+        let intent = snapshot(scope(), payload(&[]))
+            .unwrap()
+            .confirm_change(true);
+        assert!(matches!(
+            set_confirmed_and_read_back(&conn, intent, |_| true).await,
+            Err(PrivateAppChangeError::NotIssued(PrivateAppError::Offline))
+        ));
+    }
+
+    #[tokio::test]
+    async fn private_app_change_reads_back_every_target_and_never_retries() {
+        let calls = Cell::new(0);
+        for (desired, ids, verified) in [
+            (true, &[42, 100, 101, 666][..], true),
+            (true, &[42, 100][..], false),
+            (false, &[666][..], true),
+            (false, &[101][..], false),
+        ] {
+            let before = calls.get();
+            let result = change_once(
+                &scope(),
+                desired,
+                || Ok(()),
+                |request| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!(request.app_ids, [42, 100, 101]);
+                    assert_eq!(request.private, Some(desired));
+                    ready(Ok(ToggleAppPrivacyResponse {}))
+                },
+                || {
+                    calls.set(calls.get() + 1);
+                    ready(Ok(payload(ids)))
+                },
+            )
+            .await;
+            assert_eq!(calls.get(), before + 2);
+            if verified {
+                let seen = result.unwrap();
+                assert!(
+                    seen.scope
+                        .ids
+                        .iter()
+                        .all(|&id| seen.is_private(id) == Some(desired))
+                );
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(PrivateAppChangeError::ReadbackMismatch)
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn private_app_cancel_and_stale_scope_close_before_issuing_or_publishing() {
+        let expected = scope();
+        let guard_state = Cell::new(Some((7, 10, 11, 12)));
+        let check = || {
+            let captured = (
+                expected.owner,
+                expected.login_epoch,
+                expected.connection_generation,
+                expected.ownership_revision,
+            );
+            if guard_state.get() == Some(captured) {
+                Ok(())
+            } else {
+                Err(PrivateAppError::ScopeChanged)
+            }
+        };
+        let toggle_called = Cell::new(false);
+        let read_called = Cell::new(false);
+        guard_state.set(None);
+        let result = change_once(
+            &expected,
+            true,
+            check,
+            |_| {
+                toggle_called.set(true);
+                ready(Ok(ToggleAppPrivacyResponse {}))
+            },
+            || {
+                read_called.set(true);
+                ready(Ok(payload(&[42, 100, 101])))
+            },
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(PrivateAppChangeError::NotIssued(
+                PrivateAppError::ScopeChanged
+            ))
+        ));
+        assert!(!toggle_called.get() && !read_called.get());
+
+        guard_state.set(Some((7, 10, 11, 12)));
+        let changed_owner_then_back = change_once(
+            &expected,
+            true,
+            check,
+            |_| {
+                guard_state.set(Some((7, 13, 14, 12)));
+                ready(Ok(ToggleAppPrivacyResponse {}))
+            },
+            || {
+                read_called.set(true);
+                ready(Ok(payload(&[42, 100, 101])))
+            },
+        )
+        .await;
+        assert!(matches!(
+            changed_owner_then_back,
+            Err(PrivateAppChangeError::ToggleUnconfirmed(
+                PrivateAppError::ScopeChanged
+            ))
+        ));
+        assert!(!read_called.get());
+
+        guard_state.set(Some((7, 10, 11, 12)));
+        let changed_ownership = change_once(
+            &expected,
+            true,
+            check,
+            |_| ready(Ok(ToggleAppPrivacyResponse {})),
+            || {
+                guard_state.set(Some((7, 10, 11, 15)));
+                ready(Ok(payload(&[42, 100, 101])))
+            },
+        )
+        .await;
+        assert!(matches!(
+            changed_ownership,
+            Err(PrivateAppChangeError::ReadbackUnconfirmed(
+                PrivateAppError::ScopeChanged
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn private_app_failed_toggle_and_failed_readback_cannot_confirm() {
+        let read_called = Cell::new(false);
+        for error in [
+            PrivateAppError::Timeout,
+            PrivateAppError::Rejected(eresult::ACCESS_DENIED),
+            PrivateAppError::Malformed,
+        ] {
+            let result = change_once(
+                &scope(),
+                true,
+                || Ok(()),
+                |_| ready(Err(error)),
+                || {
+                    read_called.set(true);
+                    ready(Ok(payload(&[42, 100, 101])))
+                },
+            )
+            .await;
+            assert!(
+                matches!(result, Err(PrivateAppChangeError::ToggleUnconfirmed(e)) if e == error)
+            );
+            assert!(!read_called.get());
+        }
+        let result = change_once(
+            &scope(),
+            false,
+            || Ok(()),
+            |_| ready(Ok(ToggleAppPrivacyResponse {})),
+            || ready(Ok(PrivateAppListPayload::default())),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(PrivateAppChangeError::ReadbackUnconfirmed(
+                PrivateAppError::MissingList
+            ))
+        ));
+        let result = change_once(
+            &scope(),
+            false,
+            || Ok(()),
+            |_| ready(Ok(ToggleAppPrivacyResponse {})),
+            || ready(Err(PrivateAppError::Timeout)),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(PrivateAppChangeError::ReadbackUnconfirmed(
+                PrivateAppError::Timeout
+            ))
+        ));
+    }
+}
