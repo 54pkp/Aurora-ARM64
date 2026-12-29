@@ -2322,7 +2322,7 @@ fn draw_soundtrack_tracks(
         // request is not a playback receipt; only the service snapshot is.
         let live_rows = soundtrack_detail_rows(f.app, id);
         if soundtrack_detail_key(bp, f.app, id, &live_rows) == Some(key)
-            && !super::soundtrack::play(f.app, id, &album.root_dir, track)
+            && !super::soundtrack::play(f.app, id, &album, track)
         {
             f.actions.push(Action::Toast(t!("Unavailable").into()));
         }
