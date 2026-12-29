@@ -366,9 +366,18 @@ struct ProfileVisit {
     session_revision: u64,
 }
 
+// A focus epoch changes on Back, but the parent stack entry was not
+// opened again. Keep the original viewer separately from the paint epoch.
+struct ProfileStackVisit {
+    page: Page,
+    viewer: SteamId,
+    session_revision: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct ProfileState {
     visit: Option<ProfileVisit>,
+    stack_visits: HashMap<usize, ProfileStackVisit>,
     session_revision: u64,
     requested: HashSet<SteamId>,
     games_requested: HashSet<SteamId>,
@@ -405,8 +414,33 @@ impl ProfileState {
     }
 
     pub(super) fn backdrop_subject(&self, page_epoch: u64, state: &client::State, raw: SteamId) -> Option<SteamId> {
+        let visit = self.visit.filter(|visit|
+            visit.page_epoch == page_epoch && visit.session_revision == self.session_revision)?;
         let id = self.visit_subject(page_epoch, profile_viewer(state), raw);
-        (id != 0).then_some(id)
+        // The backdrop paints before the body binds the new epoch. It must
+        // not use a raw subject (including a former self ID) on that frame.
+        (id != 0 && id == visit.visible_subject).then_some(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_stacked_visit(
+        &mut self, page_epoch: u64, depth: usize, page: &Page, returning: bool,
+        viewer: SteamId, raw: SteamId, interactive: bool,
+    ) -> (SteamId, bool) {
+        let new_epoch = self.visit.is_none_or(|visit| visit.page_epoch != page_epoch);
+        if interactive && new_epoch {
+            self.stack_visits.retain(|&index, _| index <= depth);
+            if !returning {
+                self.stack_visits.insert(depth, ProfileStackVisit {
+                    page: page.clone(), viewer, session_revision: self.session_revision,
+                });
+            }
+        }
+        let admitted = viewer != 0 && self.stack_visits.get(&depth).is_some_and(|entry| {
+            &entry.page == page && entry.viewer == viewer && entry.session_revision == self.session_revision
+        });
+        let (subject, retired) = self.bind_visit(page_epoch, if admitted { viewer } else { 0 }, raw, interactive);
+        (subject, retired || (interactive && new_epoch && !admitted))
     }
 
     // Only the real active paint may bind a visit to a viewer. A covered
@@ -788,9 +822,17 @@ fn profile_surface_subject(
     bp: &mut BigPicture, ui: &Ui, f: &mut Frame, page: Page, raw: SteamId,
 ) -> SteamId {
     let interactive = bp.page() == page && ui.is_enabled() && ui.is_visible();
-    let (subject, retired) = bp.profile.bind_visit(
-        bp.page_focus_epoch, profile_viewer(&f.app.state), raw, interactive,
+    let backdrop_unbound = interactive
+        && bp.profile.visit.is_none_or(|visit| visit.page_epoch != bp.page_focus_epoch);
+    let (subject, retired) = bp.profile.bind_stacked_visit(
+        bp.page_focus_epoch, bp.stack.len(), &page, bp.slide < 0.0,
+        profile_viewer(&f.app.state), raw, interactive,
     );
+    if backdrop_unbound && subject != 0
+        && f.app.state.profiles.get(&subject).is_some_and(|info| info.background.is_some())
+    {
+        ui.ctx().request_repaint();
+    }
     if retired {
         // Retire both a pending A/Enter and a held pointer from the preceding
         // owner. Let the next real frame select from the new registrations.
@@ -868,6 +910,17 @@ enum ProfileGamesData {
 }
 
 fn resolve_profile_games(state: &client::State, local: &local::LocalState, id: SteamId, mine: bool) -> ProfileGamesData {
+    // A previously loaded list is not proof of current disclosure. Check
+    // the same visibility/friend relation as the parent before any cache.
+    let (_, open, visibility) = profile_disclosure(state, id);
+    if !open {
+        return ProfileGamesData::Error("private".into());
+    }
+    if !mine && !can_fetch(state) && visibility == Visibility::Unknown {
+        // Offline may retire ProfileInfo without retiring old PlayerGames.
+        // The remaining list alone cannot establish the owner's visibility.
+        return ProfileGamesData::Offline;
+    }
     match state.player_games.get(&id) {
         Some(Ok(g)) if mine && g.is_empty() => ProfileGamesData::Loaded(local_player_games(state, local)),
         Some(Ok(g)) => ProfileGamesData::Loaded(g.clone()),
@@ -1140,21 +1193,25 @@ fn plain_markup(raw: &str) -> String {
         .to_string()
 }
 
+fn profile_disclosure(state: &client::State, id: SteamId) -> (bool, bool, Visibility) {
+    let mine = id != 0 && id == state.steam_id;
+    let friend = state.friends.get(&id) == Some(&Relationship::Friend);
+    let visibility = state.profiles.get(&id).map(|i| i.visibility).unwrap_or_default();
+    let open = id != 0 && (mine || match visibility {
+        Visibility::Public | Visibility::Unknown => true,
+        Visibility::FriendsOnly => friend,
+        Visibility::Private => false,
+    });
+    (mine, open, visibility)
+}
+
 fn ensure_profile_loaded(bp: &mut BigPicture, f: &Frame, id: SteamId) -> (bool, bool, Visibility) {
-    let mine = id != 0 && id == f.app.state.steam_id;
+    let (mine, open, visibility) = profile_disclosure(&f.app.state, id);
     let online = can_fetch(&f.app.state);
     if id != 0 && online && !f.app.state.profiles.contains_key(&id) && bp.profile.requested.insert(id) {
         f.app.client.send(Command::LoadProfile { steam_id: id });
     }
-    let friend = f.app.state.friends.get(&id) == Some(&Relationship::Friend);
-    let visibility = f.app.state.profiles.get(&id).map(|i| i.visibility).unwrap_or_default();
-    let open = mine
-        || match visibility {
-            Visibility::Public | Visibility::Unknown => true,
-            Visibility::FriendsOnly => friend,
-            Visibility::Private => false,
-        };
-    if id != 0 && online && open && !f.app.state.player_games.contains_key(&id) && bp.profile.games_requested.insert(id) {
+    if online && open && !f.app.state.player_games.contains_key(&id) && bp.profile.games_requested.insert(id) {
         f.app.client.send(Command::LoadPlayerGames { steam_id: id, language: lang() });
     }
     (mine, open, visibility)
@@ -4573,24 +4630,119 @@ mod tests {
         assert!(!profile.edit.awaiting_current_read);
     }
 
+    fn bind_profile_test_page(bp: &mut BigPicture, state: &client::State, raw: SteamId, active: bool) -> (SteamId, bool) {
+        let page = bp.page();
+        bp.profile.bind_stacked_visit(bp.page_focus_epoch, bp.stack.len(), &page, bp.slide < 0.0,
+            profile_viewer(state), raw, active)
+    }
+
     #[test]
     fn w52_profile_backdrop_uses_the_current_authenticated_viewer() {
         let mut bp = BigPicture::default();
         let mut state = client::State::default();
         state.apply(&client::Event::LoggedIn { steam_id: 10, account: "fixture-one".into() });
         bp.open(Page::ProfileGames(30), 1.0);
+        assert_eq!(bp.profile_backdrop_subject(&state), None);
+        assert_eq!(bind_profile_test_page(&mut bp, &state, 30, false), (0, false));
+        assert_eq!(bp.profile_backdrop_subject(&state), None);
+        assert_eq!(bind_profile_test_page(&mut bp, &state, 30, true), (30, false));
         assert_eq!(bp.profile_backdrop_subject(&state), Some(30));
-        bp.profile.bind_visit(bp.page_focus_epoch, 10, 30, true);
         state.apply(&client::Event::Connecting);
         assert_eq!(state.steam_id, 10);
         assert_eq!(bp.profile_backdrop_subject(&state), None);
         state.apply(&client::Event::LoggedIn { steam_id: 40, account: "fixture-two".into() });
         assert_eq!(bp.profile_backdrop_subject(&state), None);
         bp.open(Page::Profile(0), 2.0);
+        assert_eq!(bp.profile_backdrop_subject(&state), None);
+        assert_eq!(bind_profile_test_page(&mut bp, &state, 0, true), (40, false));
         assert_eq!(bp.profile_backdrop_subject(&state), Some(40));
         bp.back(3.0);
+        assert_eq!(bp.profile_backdrop_subject(&state), None);
+        assert_eq!(bind_profile_test_page(&mut bp, &state, 30, true), (0, true));
         bp.back(4.0);
         assert_eq!(bp.profile_backdrop_subject(&state), None);
+    }
+
+    #[test]
+    fn w52_profile_back_keeps_same_owner_opener_and_retires_old_ancestor() {
+        let mut bp = BigPicture::default();
+        let mut state = client::State::default();
+        state.apply(&Event::LoggedIn { steam_id: 10, account: "fixture-one".into() });
+        state.apply(&Event::Link(client::Link::Online));
+        bp.open(Page::Profile(10), 1.0);
+        assert_eq!(bind_profile_test_page(&mut bp, &state, 10, true), (10, false));
+        let opener = Id::unique(("bp-prof-link", 10_u64, "games"));
+        set_focus(&mut bp, opener);
+        bp.open(Page::ProfileGames(10), 2.0);
+        assert_eq!(bind_profile_test_page(&mut bp, &state, 10, true), (10, false));
+        state.apply(&Event::Link(client::Link::Offline));
+        bp.back(3.0);
+        assert_eq!(bp.profile_backdrop_subject(&state), None);
+        assert_eq!(bind_profile_test_page(&mut bp, &state, 10, true), (10, false));
+        assert_eq!(bp.focus.current, Some(opener));
+        assert_eq!(bp.profile_backdrop_subject(&state), Some(10));
+
+        // A second friend route and a late previous profile cannot rebind
+        // the parent to another account or make the old backdrop eligible.
+        bp.open(Page::Profile(30), 4.0);
+        state.apply(&Event::Profile(model::ProfileInfo {
+            steam_id: 10, background: Some("fixture://previous".into()), ..Default::default()
+        }));
+        assert_eq!(bind_profile_test_page(&mut bp, &state, 30, true), (30, false));
+        assert_eq!(bp.profile_backdrop_subject(&state), Some(30));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let login = Event::LoggedIn { steam_id: 40, account: "fixture-two".into() };
+        state.apply(&login);
+        bp.profile.on_event(&login, &client, 40, &mut Vec::new());
+        bp.back(5.0);
+        assert_eq!(bp.profile_backdrop_subject(&state), None);
+        assert_eq!(bind_profile_test_page(&mut bp, &state, 10, false), (0, false));
+        assert_eq!(bind_profile_test_page(&mut bp, &state, 10, true), (0, true));
+        assert_eq!(bp.profile_backdrop_subject(&state), None);
+
+        // Even the original numeric account ID on a new signed-in session
+        // cannot revive the prior entry, but an explicit new visit can.
+        let relogin = Event::LoggedIn { steam_id: 10, account: "fixture-one".into() };
+        state.apply(&relogin);
+        bp.profile.on_event(&relogin, &client, 10, &mut Vec::new());
+        assert_eq!(bind_profile_test_page(&mut bp, &state, 10, true), (0, true));
+        bp.back(6.0);
+        bp.open(Page::Profile(10), 7.0);
+        assert_eq!(bind_profile_test_page(&mut bp, &state, 10, true), (10, false));
+    }
+
+    #[test]
+    fn w52_profile_games_never_projects_cached_rows_after_visibility_is_revoked() {
+        let mut state = client::State::default();
+        let local = local::LocalState::default();
+        state.apply(&Event::LoggedIn { steam_id: 10, account: "fixture-one".into() });
+        state.apply(&Event::Link(client::Link::Online));
+        let friend = 30;
+        state.friends.insert(friend, Relationship::Friend);
+        state.apply(&Event::Profile(model::ProfileInfo {
+            steam_id: friend, visibility: Visibility::FriendsOnly, ..Default::default()
+        }));
+        state.player_games.insert(friend, Ok(vec![model::PlayerGame {
+            app_id: 17, name: "Synthetic row".into(), playtime_minutes: 0,
+            playtime_2weeks: 0, last_played: None, icon: None,
+        }]));
+        assert!(matches!(resolve_profile_games(&state, &local, friend, false),
+            ProfileGamesData::Loaded(games) if games.len() == 1));
+        state.friends.insert(friend, Relationship::Blocked);
+        assert!(!profile_can_open_chat(&state, friend));
+        assert!(matches!(resolve_profile_games(&state, &local, friend, false),
+            ProfileGamesData::Error(reason) if reason == "private"));
+        state.friends.insert(friend, Relationship::Friend);
+        state.apply(&Event::Profile(model::ProfileInfo {
+            steam_id: friend, visibility: Visibility::Private, ..Default::default()
+        }));
+        assert!(matches!(resolve_profile_games(&state, &local, friend, false),
+            ProfileGamesData::Error(reason) if reason == "private"));
+        state.apply(&Event::Link(client::Link::Offline));
+        assert!(!state.profiles.contains_key(&friend) && state.player_games.contains_key(&friend));
+        assert!(matches!(resolve_profile_games(&state, &local, friend, false), ProfileGamesData::Offline));
+        assert!(matches!(resolve_profile_games(&state, &local, 10, true), ProfileGamesData::Loaded(_)));
     }
 
     #[test]
