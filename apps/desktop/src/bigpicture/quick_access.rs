@@ -2522,6 +2522,7 @@ struct QamInputScope {
 struct QamSoundtrackScope {
     owner: SteamId,
     login: u64,
+    drawer: u64,
     visit: u64,
     page: u64,
     wake: u64,
@@ -2553,11 +2554,65 @@ impl QamSoundtrackWitness {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct QamSoundtrackCatalogKey {
+    turn: u64,
+    label: Id,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct QamSoundtrackBookmark {
+    app: AppId,
+    generation: u64,
+    catalog: QamSoundtrackCatalogKey,
+}
+
+impl QamSoundtrackBookmark {
+    fn detail_id(self, scope: QamSoundtrackScope) -> Id {
+        Id::unique(("bp-qa", "soundtrack-detail", scope, self))
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct QamSoundtrackMetadata<'a> {
+    album: &'a str,
+    bookmark: QamSoundtrackBookmark,
+}
+
+fn qam_soundtrack_metadata<'a>(
+    state: &'a client::State,
+    snapshot: &super::soundtrack::Snapshot,
+) -> Option<QamSoundtrackMetadata<'a>> {
+    // The caller must already hold an exact current transport snapshot.
+    // Metadata comes only from that AppID's licensed, accepted in-memory catalog.
+    let id = snapshot.app_id;
+    if snapshot.generation == 0 || snapshot.title.trim().is_empty()
+        || !state.has_current_catalog_license(id)
+    {
+        return None;
+    }
+    let turn = state.current_catalog_license.as_ref()?.turn;
+    let row = state.apps.as_ref()?.get(&id)?;
+    let album = row.name.trim();
+    if turn == 0 || row.app_id != id || !local::is_music_kind(&row.kind)
+        || album.is_empty() || album.len() > 4096 || album.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(QamSoundtrackMetadata { album, bookmark: QamSoundtrackBookmark {
+        app: id, generation: snapshot.generation,
+        catalog: QamSoundtrackCatalogKey { turn, label: Id::new((album, &snapshot.title)) },
+    } })
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct QamSoundtrackPaintKey {
     scope: QamSoundtrackScope,
     shown: QamSoundtrackWitness,
     card: Rect,
+    clip: Rect,
+    paint_metrics: (u32, u32),
+    detail: Option<QamSoundtrackBookmark>,
 }
 
 impl QamSoundtrackPaintKey {
@@ -2567,9 +2622,13 @@ impl QamSoundtrackPaintKey {
         ))
     }
 
+    fn detail_id(self) -> Option<Id> {
+        self.detail.map(|detail| detail.detail_id(self.scope))
+    }
+
     fn has_action_focus(self, id: Id) -> bool {
         let identity = self.identity();
-        self.shown.controls().into_iter().any(|(action, available)| {
+        self.detail_id() == Some(id) || self.shown.controls().into_iter().any(|(action, available)| {
             available && identity.with(action) == id
         })
     }
@@ -2594,7 +2653,7 @@ fn retire_qam_soundtrack_focus(
     let browse = qa_id("browse-soundtracks");
     if !qam_soundtrack_lost_focus(rows.focus.current, old, new)
         || !rows.active || !rows.ui.is_enabled() || !rows.ui.is_visible()
-        || rows.ui.ctx().will_discard() || !rows.focus.exists(browse)
+        || rows.ui.ctx().will_discard()
     {
         return;
     }
@@ -2629,77 +2688,330 @@ fn draw_qam_soundtrack(
     gate: &mut QamPresentedGate<QamSoundtrackPaintKey>,
     scope: Option<QamSoundtrackScope>,
     admit_input: bool,
+    detail_admit: bool,
     input_neutral: bool,
-) {
+) -> Option<QamSoundtrackBookmark> {
+    use qam::activity::SoundtrackCardIntent as Intent;
     let ctx = rows.ui.ctx().clone();
     let frame = ctx.cumulative_frame_nr();
     let Some(scope) = scope else {
+        if admit_input { retire_qam_soundtrack_focus(rows, gate.scope, None); }
         gate.observe(None, frame);
-        return;
+        return None;
     };
-    // A visible Linux drawer must pick up asynchronous native responses even
-    // if the renderer has no other animation or user input.
+    // Observe only the native worker's published readback; no I/O or media request.
     if cfg!(target_os = "linux") {
         ctx.request_repaint_after(Duration::from_millis(250));
     }
     let Some(snapshot) = super::soundtrack::snapshot(app) else {
-        if admit_input {
-            retire_qam_soundtrack_focus(rows, gate.scope, None);
-        }
+        if admit_input { retire_qam_soundtrack_focus(rows, gate.scope, None); }
         gate.observe(None, frame);
-        return;
+        return None;
     };
     let shown = QamSoundtrackWitness::from_snapshot(&snapshot);
-    let card = rows.next_rect(90.0);
-    let Some(layout) = qam::panel_paint::SoundtrackCardLayout::new(card, rows.s) else {
+    let metadata = qam_soundtrack_metadata(&app.state, &snapshot);
+    let detail = metadata.as_ref().map(|m| m.bookmark);
+    let card = rows.next_rect(if detail.is_some() { 138.0 } else { 90.0 });
+    let Some(layout) = qam::panel_paint::SoundtrackCardLayout::new(card, rows.s, detail.is_some()) else {
+        if admit_input { retire_qam_soundtrack_focus(rows, gate.scope, None); }
         gate.observe(None, frame);
-        return;
+        return None;
     };
-    let viewport = rows.clip.intersect(rows.ui.clip_rect());
-    let full = layout.controls.into_iter().all(|rect| viewport.contains_rect(rect));
-    let visible = admit_input && full && rows.active && rows.ui.is_enabled()
+    let clip = rows.clip.intersect(rows.ui.clip_rect());
+    let transport_full = layout.controls.into_iter().all(|rect|
+        qam::rail::complete_activity_row(rect, clip).is_some());
+    let detail_full = detail.is_some() && qam::rail::complete_activity_row(layout.title, clip).is_some();
+    let visible = admit_input && (transport_full || detail_full) && rows.active && rows.ui.is_enabled()
         && rows.ui.is_visible() && !ctx.will_discard();
-    let key = QamSoundtrackPaintKey { scope, shown, card };
-    if admit_input {
-        retire_qam_soundtrack_focus(rows, gate.scope, Some(key));
-    }
+    let key = QamSoundtrackPaintKey {
+        scope, shown, card, clip, detail,
+        paint_metrics: (rows.s.to_bits(), ctx.pixels_per_point().to_bits()),
+    };
+    if admit_input { retire_qam_soundtrack_focus(rows, gate.scope, Some(key)); }
     let armed = gate.observe(visible.then_some(key), frame);
     let (intent, pressed) = qam::activity::soundtrack_card(
-        rows, card, layout, &snapshot.title, key.identity(), shown.controls(), armed,
+        rows, card, layout, &snapshot.title, metadata.as_ref().map(|m| m.album),
+        key.identity(), key.detail_id(), shown.controls(),
+        armed && detail_full && detail_admit, armed && transport_full,
     );
-    if let Some(action) = intent {
+    if let Some(intent) = intent {
         gate.spend(frame);
-        // Never reinterpret a pending toggle or skip using the replacement
-        // track/session. The backend checks this generation again at dispatch.
-        if let Some(current) = super::soundtrack::snapshot(app)
-            && let Some(command) = qam_soundtrack_command(
-                shown, QamSoundtrackWitness::from_snapshot(&current), action,
-            )
-        {
-            let _accepted = super::soundtrack::transport(app, shown.generation, command);
+        ctx.request_repaint();
+        let current = super::soundtrack::snapshot(app)?;
+        match intent {
+            Intent::Details => {
+                // Re-read the whole originally presented track and exact catalog row.
+                // The visible caption and hover text are not identity or authority.
+                (current == snapshot && metadata == qam_soundtrack_metadata(&app.state, &current))
+                    .then_some(detail).flatten()
+            }
+            Intent::Transport(action) => {
+                if let Some(command) = qam_soundtrack_command(shown, QamSoundtrackWitness::from_snapshot(&current), action) {
+                    let _accepted = super::soundtrack::transport(app, shown.generation, command);
+                }
+                None
+            }
         }
-        ctx.request_repaint();
-        return;
+    } else {
+        let pointer_neutral = rows.ui.input(|i| {
+            !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released()
+        });
+        if gate.presented(frame, visible, pointer_neutral && input_neutral && !pressed) {
+            ctx.request_repaint();
+        }
+        None
     }
-    let pointer_neutral = rows.ui.input(|i| {
-        !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QamSoundtrackForeground {
+    owner: SteamId,
+    login: u64,
+    launch: u64,
+    game_instance: u64,
+    game: Option<AppId>,
+    game_revision: u64,
+    playback: super::Playback,
+    wake: u64,
+    viewport: egui::ViewportId,
+    configure: Option<u64>,
+}
+
+impl QamSoundtrackForeground {
+    fn current(bp: &BigPicture, app: &crate::app::SteamApp, ctx: &egui::Context) -> Option<Self> {
+        let state = &app.state;
+        let (login, game_instance) = app.qam_identity_epochs();
+        let configure = super::qam_visible_configure_generation(ctx, bp.in_game());
+        if !bp.active || !bp.is_steam_skin() || bp.chat_input_blocked || bp.recording_drawer_blocked()
+            || !native_qam_uncovered(bp, ctx) || !super::handoff::focused(ctx) || ctx.will_discard()
+            || ctx.current_pass_index() != 0 || bp.quick_access.is_some()
+            || bp.library_filter_drawer.is_some() || bp.chat_emoticon_picker
+            || app.demo || app.exiting || app.login.cancelling || app.login.signing_in.is_some()
+            || state.phase != client::state::Phase::LoggedIn || state.steam_id == 0 || login == 0
+            || state.launch_epoch == 0 || state.launching.is_some()
+            || (state.playing.is_some() && (state.playing_revision == 0 || game_instance == 0))
+            || (bp.in_game() && configure.is_none())
+        {
+            return None;
+        }
+        Some(Self {
+            owner: state.steam_id, login, launch: state.launch_epoch, game_instance,
+            game: state.playing, game_revision: state.playing_revision, playback: bp.playback,
+            wake: current_wake_epoch(), viewport: ctx.viewport_id(), configure,
+        })
+    }
+}
+
+pub(super) struct QamSoundtrackReturn {
+    origin: Page,
+    depth: usize,
+    opened: u64,
+    surface: super::PictureSurface,
+    foreground: QamSoundtrackForeground,
+    bookmark: QamSoundtrackBookmark,
+    scroll: f32,
+}
+
+impl QamSoundtrackReturn {
+    fn exact_visit(&self, page: &Page, depth: usize, opened: u64) -> bool {
+        page == &Page::Game(self.bookmark.app) && depth == self.depth + 1 && opened == self.opened
+    }
+}
+
+fn open_qam_soundtrack_detail(
+    bp: &mut BigPicture, app: &crate::app::SteamApp, ctx: &egui::Context,
+    bookmark: QamSoundtrackBookmark, scroll: f32, now: f64,
+) -> bool {
+    use super::focus_arbitrator::{FocusEvent, ForegroundLayer};
+    let Some(foreground) = QamSoundtrackForeground::current(bp, app, ctx) else { return false; };
+    if bp.focus_arbitrator.active_layer() != ForegroundLayer::RightQam {
+        return false;
+    }
+    let same = super::soundtrack::snapshot(app).as_ref()
+        .and_then(|snapshot| qam_soundtrack_metadata(&app.state, snapshot))
+        .map(|m| m.bookmark);
+    if same != Some(bookmark) {
+        return false;
+    }
+    let origin = bp.page();
+    let page = Page::Game(bookmark.app);
+    if page == origin {
+        return false;
+    }
+    let depth = bp.stack.len();
+    let surface = bp.surface;
+    bp.open(page.clone(), now);
+    if bp.stack.len() != depth + 1 || bp.page() != page {
+        // Existing page admission (including draft handling) declined navigation.
+        return false;
+    }
+    bp.qam_soundtrack_return = Some(QamSoundtrackReturn {
+        origin, depth, opened: bp.page_focus_epoch, surface, foreground, bookmark, scroll,
     });
-    if gate.presented(frame, visible, pointer_neutral && input_neutral && !pressed) {
-        ctx.request_repaint();
+    if bp.focus_arbitrator.active_layer() == ForegroundLayer::RightQam {
+        bp.apply_focus_event(FocusEvent::CloseTopOverlay);
     }
+    bp.queued.clear();
+    bp.handoff_tap = None;
+    bp.osk.cancel_confirm();
+    ctx.request_repaint();
+    true
+}
+
+fn qam_soundtrack_return_focus(
+    scope: QamSoundtrackScope, origin: QamSoundtrackBookmark, current: Option<QamSoundtrackBookmark>,
+) -> Id {
+    if current == Some(origin) { origin.detail_id(scope) } else { qa_id("browse-soundtracks") }
+}
+
+/// Called only from the existing physical Back handler after higher-priority
+/// owners had their turn. Ordinary Back remains authoritative on stale identity.
+pub(super) fn return_from_qam_soundtrack_detail(
+    bp: &mut BigPicture, app: &crate::app::SteamApp, ctx: &egui::Context, now: f64,
+) -> bool {
+    use super::focus_arbitrator::{FocusEvent, ForegroundLayer};
+    let Some(saved) = bp.qam_soundtrack_return.take() else { return false; };
+    if !saved.exact_visit(&bp.page(), bp.stack.len(), bp.page_focus_epoch)
+        || QamSoundtrackForeground::current(bp, app, ctx) != Some(saved.foreground)
+        || !matches!(bp.focus_arbitrator.active_layer(),
+            ForegroundLayer::LauncherBase | ForegroundLayer::InGameOverlay { .. }
+                | ForegroundLayer::InGameActive { .. })
+        || bp.focus_arbitrator.active_layer().game_app_id().is_some_and(|id|
+            saved.foreground.game != Some(id) && saved.foreground.playback.profile() != Some(id))
+        || ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released())
+    {
+        return false;
+    }
+    let current = super::soundtrack::snapshot(app).as_ref()
+        .and_then(|snapshot| qam_soundtrack_metadata(&app.state, snapshot))
+        .map(|m| m.bookmark);
+    bp.back(now);
+    if bp.stack.len() != saved.depth || bp.page() != saved.origin {
+        // The ordinary Back already received this edge. Do not retry it.
+        return true;
+    }
+    bp.surface = saved.surface;
+    bp.queued.clear();
+    bp.handoff_tap = None;
+    let mut drawer = QuickAccess::new(now, Section::Media);
+    drawer.reopening_input = true;
+    drawer.pending = PendingInput { block_activate: true, ..Default::default() };
+    drawer.body_input_gate.selected(drawer.active_steam_tab());
+    let scope = QamSoundtrackScope {
+        owner: saved.foreground.owner, login: saved.foreground.login, drawer: drawer.instance,
+        visit: drawer.visit, page: bp.page_focus_epoch, wake: saved.foreground.wake,
+        viewport: saved.foreground.viewport,
+    };
+    let section = &mut drawer.sections[Section::Media.index()];
+    section.focus.redirect_direction(qam_soundtrack_return_focus(scope, saved.bookmark, current));
+    if current == Some(saved.bookmark) && saved.scroll.is_finite() && saved.scroll >= 0.0 {
+        section.scroll.pos = saved.scroll;
+        section.scroll.target = saved.scroll;
+    }
+    bp.quick_access = Some(drawer);
+    bp.apply_focus_event(FocusEvent::OpenRightQam);
+    ctx.request_repaint();
+    true
+}
+
+#[cfg(test)]
+fn w52_qam_soundtrack_catalog_fixture() -> client::State {
+    use client::Event;
+    let mut s = client::State::default();
+    s.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+    s.apply(&Event::Link(client::Link::Online));
+    s.apply(&Event::LaunchEpoch { owner: 7, epoch: 1 });
+    s.apply(&Event::Apps(vec![
+        model::OwnedApp { app_id: 10, name: "Álbum de prueba".into(), kind: "music".into(), ..Default::default() },
+        model::OwnedApp { app_id: 11, name: "Álbum de prueba".into(), kind: "music".into(), ..Default::default() },
+        model::OwnedApp { app_id: 12, name: "Do not borrow this title".into(), kind: "game".into(), ..Default::default() },
+    ]));
+    s.apply(&Event::CurrentCatalogLicense(client::CurrentCatalogLicense { owner: 7, epoch: 1, turn: 1, apps: None }));
+    s.apply(&Event::CurrentCatalogLicense(client::CurrentCatalogLicense {
+        owner: 7, epoch: 1, turn: 1,
+        apps: Some(std::sync::Arc::new([10_u32, 11, 12].into_iter().collect())),
+    }));
+    s
+}
+
+#[test]
+fn w52_qam_soundtrack_detail_authorizes_only_exact_catalog_app_and_track() {
+    let mut state = w52_qam_soundtrack_catalog_fixture();
+    let shown = super::soundtrack::Snapshot {
+        app_id: 10, title: "曲目 №1".into(), paused: false, generation: 9,
+        can_previous: true, can_next: true,
+    };
+    let a = qam_soundtrack_metadata(&state, &shown).unwrap();
+    assert_eq!(a.album, "Álbum de prueba");
+    assert_eq!(a.bookmark.app, 10);
+    let other = super::soundtrack::Snapshot { app_id: 11, ..shown.clone() };
+    let b = qam_soundtrack_metadata(&state, &other).unwrap();
+    assert_eq!(a.album, b.album);
+    assert_ne!(a.bookmark, b.bookmark);
+    assert!(qam_soundtrack_metadata(&state, &super::soundtrack::Snapshot { app_id: 12, ..shown.clone() }).is_none());
+    assert!(qam_soundtrack_metadata(&state, &super::soundtrack::Snapshot { app_id: 99, ..shown.clone() }).is_none());
+    assert!(qam_soundtrack_metadata(&state, &super::soundtrack::Snapshot { generation: 0, ..shown.clone() }).is_none());
+    let pause = super::soundtrack::Snapshot { paused: true, ..shown.clone() };
+    assert_eq!(qam_soundtrack_metadata(&state, &pause).unwrap().bookmark, a.bookmark);
+    let skip = super::soundtrack::Snapshot { generation: 10, ..shown.clone() };
+    assert_ne!(qam_soundtrack_metadata(&state, &skip).unwrap().bookmark, a.bookmark);
+    state.apply(&client::Event::CurrentCatalogLicense(client::CurrentCatalogLicense {
+        owner: 7, epoch: 1, turn: 2, apps: None,
+    }));
+    assert!(qam_soundtrack_metadata(&state, &shown).is_none());
+    state.apply(&client::Event::Link(client::Link::Offline));
+    assert!(qam_soundtrack_metadata(&state, &shown).is_none());
+}
+
+#[test]
+fn w52_qam_soundtrack_detail_back_is_exact_and_falls_to_browse_on_stale_readback() {
+    let mut bp = BigPicture::default();
+    let scope = QamSoundtrackScope {
+        owner: 7, login: 6, drawer: 5, visit: 1, page: 42, wake: 3, viewport: egui::ViewportId::ROOT,
+    };
+    let mark = QamSoundtrackBookmark {
+        app: 10, generation: 11, catalog: QamSoundtrackCatalogKey { turn: 12, label: Id::new("synthetic") },
+    };
+    let current = QamSoundtrackForeground {
+        owner: 7, login: 6, launch: 5, game_instance: 4, game: None, game_revision: 0,
+        playback: super::Playback::Idle, wake: 3, viewport: scope.viewport, configure: None,
+    };
+    let saved = QamSoundtrackReturn {
+        origin: Page::Tab(Tab::Home), depth: 0, opened: 41, surface: super::PictureSurface::Launcher,
+        foreground: current, bookmark: mark, scroll: 20.0,
+    };
+    assert!(saved.exact_visit(&Page::Game(10), 1, 41));
+    assert!(!saved.exact_visit(&Page::Game(11), 1, 41));
+    assert!(!saved.exact_visit(&Page::Game(10), 2, 41));
+    assert!(!saved.exact_visit(&Page::Game(10), 1, 42));
+    assert_ne!(saved.foreground, QamSoundtrackForeground { login: 8, ..current });
+    assert_ne!(saved.foreground, QamSoundtrackForeground { wake: 4, ..current });
+    assert_ne!(saved.foreground, QamSoundtrackForeground { configure: Some(4), ..current });
+    assert_eq!(qam_soundtrack_return_focus(scope, mark, Some(mark)), mark.detail_id(scope));
+    for retired in [None, Some(QamSoundtrackBookmark { generation: 13, ..mark }),
+        Some(QamSoundtrackBookmark { app: 11, ..mark }),
+        Some(QamSoundtrackBookmark { catalog: QamSoundtrackCatalogKey { turn: 13, ..mark.catalog }, ..mark })]
+    {
+        assert_eq!(qam_soundtrack_return_focus(scope, mark, retired), qa_id("browse-soundtracks"));
+    }
+    // Even an ordinary unrelated stack arrival retires this exact ticket.
+    bp.qam_soundtrack_return = Some(saved);
+    bp.open(Page::Game(11), 2.0);
+    assert!(bp.qam_soundtrack_return.is_none());
 }
 
 #[test]
 fn w52_qam_soundtrack_only_retires_focus_from_the_obsolete_card_action() {
     use qam::activity::SoundtrackAction as A;
     let scope = QamSoundtrackScope {
-        owner: 9, login: 1, visit: 2, page: 3, wake: 4, viewport: egui::ViewportId::ROOT,
+        owner: 9, login: 1, drawer: 6, visit: 2, page: 3, wake: 4, viewport: egui::ViewportId::ROOT,
     };
     let shown = QamSoundtrackWitness {
         app_id: 1, generation: 7, paused: false, can_previous: false, can_next: true,
     };
     let key = QamSoundtrackPaintKey {
         scope, shown, card: Rect::from_min_size(pos2(10.0, 20.0), vec2(260.0, 90.0)),
+        clip: Rect::EVERYTHING, paint_metrics: (0, 0), detail: None,
     };
     let focused = Some(key.identity().with(A::Pause));
     let reflow = QamSoundtrackPaintKey { card: key.card.translate(vec2(10.0, 0.0)), ..key };
@@ -2743,13 +3055,13 @@ fn w44_qam_soundtrack_never_retargets_stale_or_unavailable_actions() {
 #[test]
 fn w44_qam_soundtrack_requires_current_neutral_paint_and_retires_covered_input() {
     let scope = QamSoundtrackScope {
-        owner: 9, login: 1, visit: 2, page: 3, wake: 4, viewport: egui::ViewportId::ROOT,
+        owner: 9, login: 1, drawer: 6, visit: 2, page: 3, wake: 4, viewport: egui::ViewportId::ROOT,
     };
     let shown = QamSoundtrackWitness {
         app_id: 1, generation: 7, paused: false, can_previous: true, can_next: true,
     };
     let card = Rect::from_min_size(pos2(10.0, 20.0), vec2(260.0, 90.0));
-    let key = QamSoundtrackPaintKey { scope, shown, card };
+    let key = QamSoundtrackPaintKey { scope, shown, card, clip: Rect::EVERYTHING, paint_metrics: (0, 0), detail: None };
     let mut gate = QamPresentedGate::default();
     assert!(!gate.observe(Some(key), 30));
     assert!(!gate.presented(30, true, false));
@@ -6045,6 +6357,7 @@ fn show_with_geometry(
     let body_active = qam_body_input_active(&mut body_ui, active, body_input_blocked || !scoped_input_active);
     let mut close = header_close;
     let mut voice_origin = None;
+    let mut soundtrack_opened = false;
     if pinned {
         let bounds = Rect::from_min_max(pos2(content_pane.left(), banner_top), pos2(content_pane.right(), body_top));
         let clip = bounds.intersect(outer_clip);
@@ -6447,26 +6760,39 @@ fn show_with_geometry(
                 &mut rows, bp, f, steam_skin, &palette, &mut drawer.notification_preferences_open,
             ),
             Section::Media => {
-                let browse = t!("Browse soundtracks");
-                let browse_id = qa_id("browse-soundtracks");
-                let open = help_action(&mut rows, browse_id, browse, true, gap12).0;
-                if open && bp.browse_soundtracks_from_qam(f.now) {
-                    section.soundtrack_presented = QamPresentedGate::default();
+                let scope = (steam_skin && modal_clear && bp.active && !close
+                    && logged_in && login != 0 && !f.app.demo && !f.app.exiting)
+                    .then(|| QamSoundtrackScope {
+                        owner: f.app.state.steam_id, login, drawer: drawer.instance, visit: drawer.visit,
+                        page: bp.page_focus_epoch, wake: wake_epoch, viewport: rows.ui.ctx().viewport_id(),
+                    });
+                let admit = !close && !animating && !body_input_blocked
+                    && !input.block_activate && native_qam_uncovered(bp, rows.ui.ctx());
+                let detail_admit = source_active && !native_recalling && !editing
+                    && input.dir.is_none() && input.stick == 0.0;
+                let neutral = !input.press && input.dir.is_none() && input.stick == 0.0;
+                let detail = draw_qam_soundtrack(
+                    &mut rows, f.app, &mut section.soundtrack_presented, scope,
+                    admit, detail_admit, neutral,
+                );
+                if let Some(detail) = detail
+                    && open_qam_soundtrack_detail(bp, f.app, rows.ui.ctx(), detail, section.scroll.pos, f.now)
+                {
+                    soundtrack_opened = true;
                     play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
                     true
                 } else {
-                    if open { rows.ui.ctx().request_repaint(); }
-                    let scope = (steam_skin && modal_clear && bp.active && !close
-                        && logged_in && login != 0 && !f.app.demo && !f.app.exiting)
-                        .then(|| QamSoundtrackScope {
-                            owner: f.app.state.steam_id, login, visit: drawer.visit,
-                            page: bp.page_focus_epoch, wake: wake_epoch, viewport: rows.ui.ctx().viewport_id(),
-                        });
-                    let admit = !open && !animating && !body_input_blocked
-                        && !input.block_activate && native_qam_uncovered(bp, rows.ui.ctx());
-                    draw_qam_soundtrack(&mut rows, f.app, &mut section.soundtrack_presented, scope,
-                        admit, !input.press && input.dir.is_none() && input.stick == 0.0);
-                    false
+                    let browse = help_action(
+                        &mut rows, qa_id("browse-soundtracks"), t!("Browse soundtracks"), true, gap12,
+                    ).0;
+                    if browse && bp.browse_soundtracks_from_qam(f.now) {
+                        section.soundtrack_presented = QamPresentedGate::default();
+                        play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
+                        true
+                    } else {
+                        if browse { rows.ui.ctx().request_repaint(); }
+                        false
+                    }
                 }
             }
             Section::Friends => {
@@ -6887,7 +7213,7 @@ fn show_with_geometry(
     }
     let native_paint = painted_scope.zip(steam_layout).and_then(|(scope, layout)| {
         let visible = layout.visible_panel().intersect(ui.clip_rect());
-        if voice_origin.is_some() || bp.surface != super::PictureSurface::Drawer
+        if voice_origin.is_some() || soundtrack_opened || bp.surface != super::PictureSurface::Drawer
             || !visible.is_positive() || !ui.is_rect_visible(visible)
         {
             return None;
@@ -6922,7 +7248,7 @@ fn show_with_geometry(
     }
     if let Some(origin) = voice_origin {
         bp.qam_voice_return = Some(super::QamVoiceReturn { drawer, origin });
-    } else {
+    } else if !soundtrack_opened {
         bp.quick_access = Some(drawer);
     }
     native_paint
