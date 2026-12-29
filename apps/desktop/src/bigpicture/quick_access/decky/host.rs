@@ -512,8 +512,18 @@ enum HostUiAction {
     NavigateApp { appid: u32 },
     NavigateExternalUrl { url: String },
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageOffer {
+    Accepted,
+    Full,
+    Closed,
+}
+
 pub(super) struct Host {
     actions: Option<mpsc::Sender<Action>>,
+    // This is only an in-view receipt. The renderer protocol does not
+    // prove the current DOM route, so never retain or replay a Back key.
+    back_pressure_until: Option<Instant>,
     events: mpsc::Receiver<Notice>,
     pending_notices: VecDeque<Notice>,
     ui_actions: mpsc::Receiver<HostUiAction>,
@@ -567,6 +577,7 @@ pub(super) struct Host {
 // Non-blocking backstop slightly above renderer::mount_timeout() (12s) so a
 // stalled bundle load or loader handshake never leaves the view stuck forever.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
+const BACK_PRESSURE_NOTICE: Duration = Duration::from_secs(3);
 const TELEMETRY_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const TELEMETRY_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 // Refresh unversioned hardware/catalog facts occasionally without building the
@@ -1039,6 +1050,7 @@ impl Host {
         });
         Self {
             actions: Some(actions),
+            back_pressure_until: None,
             events,
             pending_notices: VecDeque::new(),
             ui_actions,
@@ -1098,19 +1110,41 @@ impl Host {
     fn page(&mut self, action: &str, data: Value) {
         self.send(Action::Page(json!({"action":action,"data":data})));
     }
-    fn page_best_effort(&mut self, action: &str, data: Value) -> bool {
-        let Some(actions) = &self.actions else {
-            self.fail(Fault::Renderer);
-            return false;
+    fn offer_page(&mut self, action: &str, data: Value) -> PageOffer {
+        let result = match &self.actions {
+            Some(actions) => match actions.try_send(Action::Page(json!({"action":action,"data":data}))) {
+                Ok(()) => PageOffer::Accepted,
+                Err(mpsc::error::TrySendError::Full(_)) => PageOffer::Full,
+                Err(mpsc::error::TrySendError::Closed(_)) => PageOffer::Closed,
+            },
+            None => PageOffer::Closed,
         };
-        match actions.try_send(Action::Page(json!({"action":action,"data":data}))) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(_)) => false,
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.fail(Fault::Renderer);
-                false
+        if result == PageOffer::Closed {
+            self.fail(Fault::Renderer);
+        }
+        result
+    }
+
+    fn page_best_effort(&mut self, action: &str, data: Value) -> bool {
+        self.offer_page(action, data) == PageOffer::Accepted
+    }
+
+    fn accept_page_key(&mut self, press: Press, key: &'static str) -> bool {
+        let result = self.offer_page("key", json!(key));
+        if press == Press::B {
+            self.back_pressure_until = (result == PageOffer::Full).then(|| Instant::now() + BACK_PRESSURE_NOTICE);
+            if self.back_pressure_until.is_some() {
+                self.ctx.request_repaint();
             }
         }
+        result == PageOffer::Accepted
+    }
+
+    fn back_pressure_notice(&self, now: Instant) -> Option<&'static str> {
+        (self.back_pressure_until.is_some_and(|until| now < until)
+            && self.failure.is_none() && !self.paused && self.image.is_some()
+            && !self.preempts_collection_input())
+            .then(|| t!("Plugin view is busy. Press Back again or use the Back button."))
     }
     fn sync_language(&mut self, language: &str) {
         if self.fixture || self.language == language {
@@ -1133,6 +1167,7 @@ impl Host {
         // select loop and tears down its Loader session, bridge sockets, and
         // renderer child without blocking the UI thread.
         self.actions = None;
+        self.back_pressure_until = None;
         self.events.close();
         while self.events.try_recv().is_ok() {}
         self.pending_notices.clear();
@@ -1171,6 +1206,7 @@ impl Host {
         self.always_render && self.failure.is_none() && !self.fixture && self.loopback_view.is_none()
     }
     pub(super) fn pause(&mut self) {
+        self.back_pressure_until = None;
         self.launch_options.retire();
         self.loopback_view = None;
         self.cancel_touch();
@@ -1399,6 +1435,9 @@ impl Host {
     }
 
     pub(super) fn input(&mut self, p: Press) -> bool {
+        if p != Press::B {
+            self.back_pressure_until = None;
+        }
         if p == Press::QuickAccess || self.failure.is_some() {
             return false;
         }
@@ -1472,7 +1511,10 @@ impl Host {
             return true;
         }
         let Some(k) = key(p) else { return false };
-        if !self.page_best_effort("key", json!(k)) {
+        // Full keeps this physical Back at its owning layer and exposes
+        // explicit recovery. Closed still tears down into the existing native
+        // renderer recovery; neither result emits a second Back.
+        if !self.accept_page_key(p, k) {
             return true;
         }
         // The page takes pad ownership and rechecks focus scope around its
@@ -1570,6 +1612,9 @@ impl Host {
             return self.take_renderer_recovery_focus();
         }
         while let Some(event) = self.pending_notices.pop_front().or_else(|| self.events.try_recv().ok()) {
+            if matches!(&event, Notice::Back | Notice::Failure(_) | Notice::Ask(_) | Notice::Keyboard(_)) {
+                self.back_pressure_until = None;
+            }
             match event {
                 Notice::Back => {
                     self.teardown();
@@ -2248,6 +2293,7 @@ impl Host {
             .data(|d| d.get_temp::<bool>(egui::Id::unique(super::native_modal::LIVE_LOCK_CTX_KEY)))
             .unwrap_or(false);
         if lock_screen {
+            self.back_pressure_until = None;
             self.close_loopback_webview();
         }
         let nav = self.update(ctx);
@@ -2295,6 +2341,11 @@ impl Host {
             return self.review(rows, plugin);
         }
         let steam_skin = crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(rows.ui.ctx());
+        let now = Instant::now();
+        let back_pressure = rows.active.then(|| self.back_pressure_notice(now)).flatten();
+        if back_pressure.is_some() && let Some(until) = self.back_pressure_until {
+            rows.ui.ctx().request_repaint_after(until.saturating_duration_since(now));
+        }
         let view_read_only = self.view_read_only.load(Ordering::Relaxed);
         let name = if displayable(&plugin.name) { plugin.name.as_str() } else { t!("Unknown") };
         if steam_skin {
@@ -2358,7 +2409,7 @@ impl Host {
                     pos2(panel_span.center() - size.x * fit * 0.5, full_rect.top()),
                     size * fit,
                 );
-                let overlay_notice = self.steam_non_blocking_notice();
+                let overlay_notice = back_pressure.or_else(|| self.steam_non_blocking_notice());
                 if let Some(image) = &self.image {
                     body.ui.painter().image(
                         image.id(),
@@ -2426,6 +2477,9 @@ impl Host {
                 return self.explicit_reconnect(activated);
             }
             return None;
+        }
+        if let Some(notice) = back_pressure {
+            rows.note(notice);
         }
         if self.save_failed.is_some() {
             rows.note(t!("Could not save permanent permission. The request was not run."));
@@ -2675,6 +2729,7 @@ mod tests {
         let (_ui_tx, ui_actions) = mpsc::channel(8);
         let host = Host {
             actions: Some(actions),
+            back_pressure_until: None,
             events,
             pending_notices: VecDeque::new(),
             ui_actions,
@@ -4134,6 +4189,64 @@ mod tests {
         assert!(h2.image.is_some());
         assert!(h2.failure.is_none());
         assert!(!events2.is_closed());
+    }
+
+    #[test]
+    fn w52_decky_full_back_has_visible_recovery_and_never_replays() {
+        let (mut host, _events, mut actions) = telemetry_host();
+        fill_telemetry_queue(&mut host);
+        assert!(host.input(Press::B), "a full page must keep B out of the native parent");
+        assert_eq!(host.failure, None);
+        assert!(host.back_pressure_notice(Instant::now()).is_some());
+        assert!(host.back_pressure_notice(host.back_pressure_until.unwrap()).is_none());
+        drain_telemetry_fixture_input(&mut actions, 8);
+        assert!(matches!(actions.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        let ctx = host.ctx.clone();
+        assert!(host.update(&ctx).is_none());
+        assert!(matches!(actions.try_recv(), Err(mpsc::error::TryRecvError::Empty)), "drain and redraw are not a new press");
+        assert!(host.input(Press::B));
+        let Ok(Action::Page(accepted)) = actions.try_recv() else { panic!("missing new Back") };
+        assert_eq!(accepted, json!({"action":"key","data":"back"}));
+        assert!(matches!(actions.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert!(host.back_pressure_notice(Instant::now()).is_none());
+    }
+
+    #[test]
+    fn w52_decky_full_back_never_targets_a_review_or_a_resumed_host() {
+        let (mut host, events, mut actions) = telemetry_host();
+        fill_telemetry_queue(&mut host);
+        assert!(host.input(Press::B));
+        drain_telemetry_fixture_input(&mut actions, 8);
+        host.pause();
+        host.resume_renderer();
+        let Ok(Action::Page(hide)) = actions.try_recv() else { panic!("missing hide") };
+        let Ok(Action::Page(show)) = actions.try_recv() else { panic!("missing show") };
+        assert_eq!(hide, json!({"action":"visible","data":false}));
+        assert_eq!(show, json!({"action":"visible","data":true}));
+        assert!(host.back_pressure_notice(Instant::now()).is_none());
+        assert!(matches!(actions.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+
+        fill_telemetry_queue(&mut host);
+        assert!(host.input(Press::B));
+        drain_telemetry_fixture_input(&mut actions, 8);
+        events.try_send(Notice::Ask(Review::bridge(8, Instant::now() + Duration::from_secs(30), false, "", false))).ok().expect("fake review delivery");
+        let ctx = host.ctx.clone();
+        assert!(matches!(host.update(&ctx), Some(Navigation::Focus("decky-deny"))));
+        assert!(host.back_pressure_notice(Instant::now()).is_none());
+        assert_eq!(host.reviews.front().map(|r| r.id), Some(8));
+        assert!(matches!(actions.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn w52_decky_closed_back_is_renderer_recovery_not_queue_pressure() {
+        let (mut host, _events, actions) = telemetry_host();
+        drop(actions);
+        assert!(host.input(Press::B), "the failing renderer action is consumed only once");
+        assert_eq!(host.failure, Some(Fault::Renderer));
+        assert!(host.back_pressure_notice(Instant::now()).is_none());
+        let ctx = host.ctx.clone();
+        assert!(matches!(host.update(&ctx), Some(Navigation::Focus("decky-host-reconnect"))));
+        assert!(host.update(&ctx).is_none());
     }
 
     #[test]

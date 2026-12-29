@@ -151,11 +151,20 @@ struct PanelAux {
     perf_store: client::perf_profile::ProfileStore,
     armada_tweaks_active: bool,
     rollback_versions: BTreeMap<String, String>,
+    picker_install: Option<PickerInstallScope>,
+    // Keep a scan-only inventory count distinct from the verified projection.
+    // Some(None) means a check is in flight or no count was readable.
+    picker_local_count: Option<Option<usize>>,
 }
 
 #[derive(Default)]
 pub(super) struct Panel {
     snapshot: Option<Snapshot>,
+    picker_principal: Option<PickerPrincipal>,
+    picker_install: Option<PickerInstallScope>,
+    picker_probe: Option<Receiver<Option<PickerInstallScope>>>,
+    picker_checking_same_root: bool,
+    picker_refresh_focus: Option<Id>,
     aux: PanelAux,
     snapshot_rev: u64,
     overlap_key: Option<(Option<u32>, u64, client::perf_profile::PerformanceProfile, model::SteamId, bool)>,
@@ -186,6 +195,68 @@ pub(super) struct Panel {
 struct Snapshot {
     local: Inventory,
     runtime: Result<(), Failure>,
+}
+
+// A previous Loader projection is presentation data, never an open receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PickerPrincipal {
+    owner: model::SteamId,
+    logged_in: bool,
+    login_epoch: (u64, u64),
+    isolated: bool,
+}
+
+impl PickerPrincipal {
+    fn can_retain(self) -> bool {
+        self.owner != 0 && self.logged_in && !self.isolated
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PickerInstallScope {
+    home: std::path::PathBuf,
+    objects: [super::decky_picker_contract::ObjectProof; 3],
+}
+
+impl PickerInstallScope {
+    // Only on the existing refresh worker. Match opened directory identity,
+    // including mount, rather than trusting a path string or Loader reply.
+    fn observe(home: &std::path::Path) -> Option<Self> {
+        // An OS-managed home alias (for example /home -> /var/home)
+        // need not rewrite the named provider. Never resolve links in the
+        // two provider directories themselves.
+        let home_dir = std::fs::canonicalize(home).ok()?;
+        let root = home_dir.join("homebrew");
+        let plugins = root.join("plugins");
+        let objects = [
+            native_modal::object_proof(&home_dir)?,
+            native_modal::object_proof(&root)?,
+            native_modal::object_proof(&plugins)?,
+        ];
+        objects.iter().all(|proof| proof.directory).then(|| Self {
+            home: home.to_path_buf(),
+            objects,
+        })
+    }
+}
+
+fn is_probe_fixture(inventory: &Inventory) -> bool {
+    !inventory.unavailable
+        && matches!(inventory.plugins.as_slice(), [item] if item.name == "Aurora Probe"
+            && item.status == Status::Unknown && item.version.as_deref() == Some("1.0.0")
+            && !item.root && item.api_version == Some(1))
+}
+
+fn retain_picker_on_failure(
+    principal: Option<PickerPrincipal>,
+    previous: Option<&PickerInstallScope>,
+    observed: Option<&PickerInstallScope>,
+    failure: Failure,
+) -> bool {
+    principal.is_some_and(PickerPrincipal::can_retain)
+        && previous.is_some() && previous == observed
+        && matches!(failure, Failure::Interrupted | Failure::NoLoader | Failure::Unreachable
+            | Failure::Timeout | Failure::Busy | Failure::Invalid | Failure::Rejected)
 }
 
 pub(super) enum Navigation {
@@ -369,6 +440,20 @@ impl Drop for Panel {
 }
 
 impl Panel {
+    fn sync_picker_principal(&mut self, next: PickerPrincipal) -> bool {
+        let changed = self.picker_principal.replace(next).is_some_and(|old| old != next);
+        if changed {
+            self.cancel();
+            self.snapshot = None;
+            self.picker_install = None;
+            self.aux = PanelAux::default();
+            self.recovery = DisconnectRecovery::default();
+            self.picker_input_fence = true;
+            update_cached_plugin_names(&Inventory::default(), false);
+        }
+        changed
+    }
+
     fn picker_changed(&mut self) {
         self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
         self.overlap_key = None;
@@ -410,16 +495,18 @@ impl Panel {
         let Some(snapshot) = &self.snapshot else {
             return super::perf_status::DeckyPluginsStatus::Unavailable;
         };
+        use super::perf_status::DeckyPluginsStatus;
+        if snapshot.runtime.is_err() {
+            return self.aux.picker_local_count
+                .unwrap_or_else(|| (!snapshot.local.unavailable).then_some(snapshot.local.plugins.len()))
+                .map_or(DeckyPluginsStatus::Unavailable, |installed| DeckyPluginsStatus::InstalledLocal { installed });
+        }
         if snapshot.local.unavailable {
-            return super::perf_status::DeckyPluginsStatus::Unavailable;
+            return DeckyPluginsStatus::Unavailable;
         }
         let total = snapshot.local.plugins.len();
-        if snapshot.runtime.is_ok() {
-            let active = snapshot.local.plugins.iter().filter(|p| p.status == Status::Loaded).count();
-            super::perf_status::DeckyPluginsStatus::Verified { active, total }
-        } else {
-            super::perf_status::DeckyPluginsStatus::InstalledLocal { installed: total }
-        }
+        let active = snapshot.local.plugins.iter().filter(|p| p.status == Status::Loaded).count();
+        super::perf_status::DeckyPluginsStatus::Verified { active, total }
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -453,6 +540,9 @@ impl Panel {
         self.picker_blocked_frame = None;
         self.picker_return_focus = None;
         self.picker_wait_release = false;
+        self.picker_refresh_focus = None;
+        self.picker_probe = None;
+        self.picker_checking_same_root = false;
         self.collection_disclosure = None;
         self.tech_review = None;
         self.host = None;
@@ -461,6 +551,9 @@ impl Panel {
         self.fixture = false;
         if let Some((_, handle)) = self.pending.take() {
             handle.abort();
+            // An interrupted probe never licenses retaining the prior scope.
+            self.snapshot = None;
+            self.picker_install = None;
         }
     }
 
@@ -489,6 +582,11 @@ impl Panel {
             }
             if let Some((_, handle)) = self.pending.take() {
                 handle.abort();
+                self.snapshot = None;
+                self.picker_install = None;
+                self.picker_probe = None;
+                self.picker_checking_same_root = false;
+                self.picker_refresh_focus = None;
             }
         } else {
             self.cancel();
@@ -529,22 +627,35 @@ impl Panel {
             snapshot.runtime = Err(Failure::Interrupted);
             withdraw_loaded_state(&mut snapshot.local);
         }
+        self.aux.picker_local_count = Some(None);
         let saved_order = f.app.prefs.decky_plugin_order.clone();
         let (tx, rx) = mpsc::channel();
+        let (probe_tx, probe_rx) = mpsc::channel();
+        self.picker_probe = Some(probe_rx);
+        self.picker_checking_same_root = false;
         let isolated = isolated_probe();
         let task = f.app._rt.spawn(async move {
-            let (mut local, aux) = tokio::task::spawn_blocking(|| {
-                let inv = Inventory::scan();
+            let (mut local, mut aux) = tokio::task::spawn_blocking(|| {
+                let home = directories::BaseDirs::new();
+                let before = home.as_ref().and_then(|d| PickerInstallScope::observe(d.home_dir()));
+                let inv = home.as_ref().map(|d| Inventory::scan_at(d.home_dir()))
+                    .unwrap_or_else(|| Inventory { unavailable: true, ..Default::default() });
+                let picker_install = before.filter(|scope| {
+                    PickerInstallScope::observe(&scope.home).as_ref() == Some(scope)
+                });
                 let (perf_store, _) =
                     client::perf_profile::load_from_path(&client::perf_profile::default_profiles_path());
                 let armada_tweaks_active = client::perf_profile::read_armada_tweaks_active(None);
                 let rollback_versions = management::scan_rollback_versions();
+                let picker_local_count = Some((!inv.unavailable).then_some(inv.plugins.len()));
                 (
                     inv,
                     PanelAux {
                         perf_store,
                         armada_tweaks_active,
                         rollback_versions,
+                        picker_install,
+                        picker_local_count,
                     },
                 )
             })
@@ -558,15 +669,29 @@ impl Panel {
                     PanelAux::default(),
                 )
             });
-            let runtime = if isolated {
+            if probe_tx.send(aux.picker_install.clone()).is_ok() {
+                ctx.request_repaint();
+            }
+            let mut runtime = if isolated {
                 Err(Failure::NoLoader)
             } else {
                 loader::manage::inspect()
                     .await
                     .map(|state| management::apply_to_picker(&mut local, &state, &saved_order))
             };
-            if runtime.is_err() && !saved_order.is_empty() {
-                local.apply_order(&saved_order);
+            // Do not let a replacement during the asynchronous inspection
+            // acquire the previous root's list or the new root's permissions.
+            if let Some(scope) = aux.picker_install.take() {
+                aux.picker_install = tokio::task::spawn_blocking(move || {
+                    let after = PickerInstallScope::observe(&scope.home)?;
+                    (after == scope).then_some(after)
+                }).await.ok().flatten();
+            }
+            if aux.picker_install.is_none() {
+                aux.picker_local_count = Some(None);
+                if runtime.is_ok() && !local.unavailable {
+                    runtime = Err(Failure::Version);
+                }
             }
             if tx.send((Snapshot { local, runtime }, aux)).is_ok() {
                 ctx.request_repaint();
@@ -586,41 +711,70 @@ impl Panel {
         let Some((rx, _)) = &self.pending else {
             return false;
         };
-        let (snapshot, aux) = match rx.try_recv() {
+        if let Some(observed) = self.picker_probe.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.picker_probe = None;
+            self.picker_checking_same_root = self.picker_install.is_some()
+                && self.picker_install == observed
+                && self.picker_principal.is_some_and(PickerPrincipal::can_retain);
+        }
+        let (mut snapshot, mut aux) = match rx.try_recv() {
             Ok(pair) => pair,
             Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => {
-                let local = match self.snapshot.take() {
-                    Some(mut prev) => {
-                        withdraw_loaded_state(&mut prev.local);
-                        prev.local
-                    }
-                    None => Inventory {
-                        unavailable: true,
-                        ..Default::default()
-                    },
-                };
-                (
-                    Snapshot {
-                        local,
-                        runtime: Err(Failure::Interrupted),
-                    },
-                    PanelAux::default(),
-                )
-            }
+            // No final directory witness: a disconnected worker cannot
+            // endorse the in-flight or a previous list.
+            Err(TryRecvError::Disconnected) => (
+                Snapshot {
+                    local: Inventory { unavailable: true, ..Default::default() },
+                    runtime: Err(Failure::Interrupted),
+                },
+                PanelAux::default(),
+            ),
         };
-        match snapshot.runtime {
-            Ok(()) => self.recovery.on_connected(),
+        let changed = match snapshot.runtime {
+            Ok(()) => {
+                self.recovery.on_connected();
+                self.picker_install = if !snapshot.local.unavailable
+                    && self.picker_principal.is_some_and(PickerPrincipal::can_retain) {
+                    aux.picker_install.take()
+                } else { None };
+                self.snapshot.as_ref().is_none_or(|old| !same_picker_projection(&old.local, &snapshot.local))
+            }
             Err(failure) => {
                 let _ = self.recovery.record_failure(failure, Instant::now());
+                if retain_picker_on_failure(
+                    self.picker_principal, self.picker_install.as_ref(), aux.picker_install.as_ref(), failure,
+                ) && let Some(old) = &mut self.snapshot {
+                    // Keep exact order, hidden/disabled decisions and row IDs.
+                    // Local scan diagnostics are fresh; new rows are not.
+                    let mut local = std::mem::take(&mut old.local);
+                    local.loader_installed = snapshot.local.loader_installed;
+                    local.unreadable = snapshot.local.unreadable;
+                    local.truncated |= snapshot.local.truncated;
+                    withdraw_loaded_state(&mut local);
+                    snapshot.local = local;
+                    false
+                } else {
+                    self.picker_install = None;
+                    // The explicitly isolated synthetic probe keeps its
+                    // original separate preview entry, never a picker grant.
+                    if !(isolated_probe() && is_probe_fixture(&snapshot.local)) {
+                        snapshot.local.plugins.clear();
+                        snapshot.local.authors.clear();
+                        snapshot.local.hidden_count = 0;
+                    }
+                    self.snapshot.as_ref().is_none_or(|old| !same_picker_projection(&old.local, &snapshot.local))
+                }
             }
+        };
+        if snapshot.runtime.is_ok() {
+            update_cached_plugin_names(&snapshot.local, true);
+        } else {
+            update_cached_plugin_names(&Inventory::default(), false);
         }
-        update_cached_plugin_names(&snapshot.local, snapshot.runtime.is_ok());
         self.picker_changed();
         self.aux = aux;
-        let changed = self.snapshot.as_ref().is_none_or(|old| {
-            !same_picker_projection(&old.local, &snapshot.local)
-        });
+        self.picker_probe = None;
+        self.picker_checking_same_root = false;
         // Even an unchanged order replaces the checking header and makes
         // rows actionable again. Input aimed at the loading pass must expire.
         self.picker_input_fence = true;
@@ -647,6 +801,13 @@ impl Panel {
         // A same-ID relogin is also a new receipt scope. Retire before any
         // pending popup, status toast or picker path can paint for the next user.
         let login_epoch = (f.app.state.launch_epoch, f.app.qam_identity_epochs().0);
+        if self.sync_picker_principal(PickerPrincipal {
+            owner: current.2, logged_in: current.3, login_epoch,
+            isolated: f.app.demo || isolated_probe(),
+        }) {
+            rows.ui.ctx().request_repaint();
+            return Some(Navigation::Focus("decky-refresh"));
+        }
         if !modal_owner_current(self.bound, self.bound_login_epoch, current, login_epoch) {
             self.cancel();
             rows.ui.ctx().request_repaint();
@@ -704,15 +865,27 @@ impl Panel {
         });
         let returning = self.management.sync_picker(&mut self.snapshot, &f.app.prefs.decky_plugin_order);
         if returning {
+            // Management returns its own fresh catalog, not a directory
+            // witness for this refresh worker's previous scope.
+            self.picker_install = None;
+            self.aux.picker_local_count = Some(None);
             self.picker_changed();
-            if let Some(snapshot) = &self.snapshot {
-                update_cached_plugin_names(&snapshot.local, snapshot.runtime.is_ok());
+            if let Some(snapshot) = &self.snapshot
+                && snapshot.runtime.is_ok()
+            {
+                update_cached_plugin_names(&snapshot.local, true);
+            } else {
+                update_cached_plugin_names(&Inventory::default(), false);
             }
             rows.ui.ctx().request_repaint();
         }
+        let was_checking = self.pending.is_some();
         let projection_changed = self.collect();
-        if returning || projection_changed {
+        let refreshed = was_checking && self.pending.is_none();
+        if returning || projection_changed || refreshed {
             self.picker_input_fence = true;
+            let remembered = self.picker_refresh_focus.take();
+            let prior_plugin_focus = prior_plugin_focus.or(remembered);
             if steam_picker && self.detail.is_none()
                 && let Some(id) = rows.focus.current
                 && let Some(snapshot) = &self.snapshot
@@ -968,6 +1141,9 @@ impl Panel {
             rows.focus.retire_drawer_pointer_for_repaint();
         }
         if self.pending.is_some() || self.snapshot.is_none() {
+            if self.picker_refresh_focus.is_none() {
+                self.picker_refresh_focus = prior_plugin_focus;
+            }
             if steam_picker {
                 let actions = [SteamHeaderAction {
                     id: qa_id("decky-refresh"),
@@ -984,21 +1160,17 @@ impl Panel {
                 };
                 return with_steam_decky_header(rows, "decky-root-loading", spec, |body, _| {
                     // Cached rows remain navigable, but cannot queue a host open.
-                    let mut visible_count = 0usize;
+                    body.note(t!("Checking installed plugins and Decky Loader…"));
                     if let Some(snapshot) = self.snapshot.as_ref()
-                        && context_ready
+                        && self.picker_checking_same_root && context_ready
                         && !snapshot.local.unavailable
                     {
                         for plugin in &snapshot.local.plugins {
                             if plugin.status == Status::Disabled {
                                 continue;
                             }
-                            visible_count += 1;
                             let _ = plugin_row(body, plugin, true, self.row_cache.entry(plugin_id(plugin)).or_default());
                         }
-                    }
-                    if visible_count == 0 {
-                        body.note(t!("Checking installed plugins and Decky Loader…"));
                     }
                     None
                 });
@@ -1006,7 +1178,7 @@ impl Panel {
             rows.heading(t!("Decky"));
             rows.note(t!("Checking installed plugins and Decky Loader…"));
             if let Some(snapshot) = self.snapshot.as_ref()
-                && context_ready
+                && self.picker_checking_same_root && context_ready
                 && !snapshot.local.unavailable
             {
                 for plugin in &snapshot.local.plugins {
@@ -1049,8 +1221,8 @@ impl Panel {
             publish_pipeline_preference(rows.ui.ctx(),preference_scope,
                 options.as_deref().map(game_pipeline_intent),preference_now);
             let snap = self.snapshot.as_ref()?;
-            self.overlap_notices = if !snap.local.unavailable && !self.fixture {
-                let plugins = collect_active_plugin_names(&snap.local, snap.runtime.is_ok());
+            self.overlap_notices = if !snap.local.unavailable && snap.runtime.is_ok() && !self.fixture {
+                let plugins = collect_active_plugin_names(&snap.local, true);
                 client::perf_profile::evaluate_plugin_overlaps(&client::perf_profile::PluginOverlapInput {
                     active_plugins: &plugins, launch_options: options.as_deref(), env: None, profile: active_profile,
                     armada_tweaks_active: self.aux.armada_tweaks_active,
@@ -1062,11 +1234,17 @@ impl Panel {
         let snapshot = self.snapshot.as_ref()?;
         let installed = &snapshot.local;
         let recoverable_failure = snapshot.runtime.err().filter(|&err| is_recoverable_failure(err));
-        let can_manage = dedicated_session()
+        let can_manage = dedicated_session() && snapshot.runtime.is_ok()
             && !self.fixture
             && !self.steam_reserved()
             && !isolated_probe();
-        let status_notice = self.status_notice();
+        let status_notice = match self.loader_condition() {
+            Some(loader::standard::LoaderCondition::NotInstalled) => Some(t!("Decky Loader is not installed.")),
+            Some(loader::standard::LoaderCondition::Stopped) => Some(t!("Decky Loader is not running.")),
+            Some(loader::standard::LoaderCondition::Unreachable) => Some(t!("Could not connect to Decky Loader.")),
+            Some(loader::standard::LoaderCondition::Other(Failure::Version)) => Some(t!("The local Decky plugin folder could not be verified.")),
+            _ => self.status_notice(),
+        };
         match render_picker_body(
             rows,
             installed,
@@ -1080,6 +1258,7 @@ impl Panel {
             self.fixture,
             context_ready,
             block_picker_action,
+            self.aux.picker_local_count == Some(Some(0)),
         ) {
             PickerAction::None => None,
             PickerAction::Refresh => {
@@ -1112,10 +1291,7 @@ impl Panel {
     #[cfg(target_arch = "aarch64")]
     pub(super) fn open_demo_plugin(&mut self, section: &mut SectionState) -> bool {
         if self.detail.is_some() || self.management.is_open() || self.host.is_some()
-            || !self.snapshot.as_ref().is_some_and(|s| {
-                matches!(s.local.plugins.as_slice(), [item] if item.name == "Aurora Probe" && item.status == Status::Unknown
-                && item.version.as_deref()==Some("1.0.0") && !item.root && item.api_version==Some(1))
-            })
+            || !self.snapshot.as_ref().is_some_and(|s| is_probe_fixture(&s.local))
         {
             return false;
         }
@@ -1344,6 +1520,7 @@ impl Panel {
             Navigation::Manage | Navigation::Store => {
                 if self.host.is_none()
                     && self.pending.is_none()
+                    && self.snapshot.as_ref().is_some_and(|s| s.runtime.is_ok())
                     && !self.fixture
                     && !self.steam_reserved()
                     && dedicated_session()
@@ -1372,7 +1549,7 @@ impl Panel {
             }
             Navigation::OpenPlugin(identity) => {
                 if self.pending.is_none() && self.snapshot.as_ref().is_some_and(|s| {
-                    identity.resolve(&s.local).is_some_and(|p| p.status != Status::Disabled)
+                    s.runtime.is_ok() && identity.resolve(&s.local).is_some_and(|p| p.status != Status::Disabled)
                 }) {
                     self.enter_plugin(Some(identity), section);
                 }
@@ -1979,7 +2156,15 @@ fn render_picker_body(
     fixture: bool,
     context_ready: bool,
     returning: bool,
+    local_scan_empty: bool,
 ) -> PickerAction {
+    let projection_notice = (!runtime_ok).then(|| {
+        if !installed.plugins.is_empty() || installed.hidden_count != 0 {
+            t!("Last verified plugin list. Refresh to use plugins.")
+        } else {
+            t!("Plugin visibility could not be verified. Refresh to retry.")
+        }
+    });
     if steam_picker {
         let warning_count = if !installed.unavailable && !fixture {
             count_root_warning_notices(overlap_notices)
@@ -2025,6 +2210,7 @@ fn render_picker_body(
                 Some(2) if can_manage && !returning => PickerAction::Manage,
                 _ => PickerAction::None,
             };
+            if let Some(notice) = projection_notice { body.note(notice); }
             let mut visible_count = 0usize;
             let mut disabled_count = 0usize;
             if context_ready && !installed.unavailable {
@@ -2035,7 +2221,7 @@ fn render_picker_body(
                     }
                     visible_count += 1;
                     if plugin_row(body, plugin, true, row_cache.entry(plugin_id(plugin)).or_default())
-                        && !returning
+                        && runtime_ok && !returning
                         && action == PickerAction::None
                     {
                         action = PickerAction::Open(plugin.into());
@@ -2046,7 +2232,7 @@ fn render_picker_body(
                 body.note(t!("Loading…"));
                 return action;
             }
-            if visible_count == 0
+            if (runtime_ok || local_scan_empty) && visible_count == 0
                 && installed.hidden_count == 0
                 && disabled_count == 0
                 && !installed.unavailable
@@ -2123,6 +2309,7 @@ fn render_picker_body(
         .as_deref()
         .map(|version| t!("Decky Loader {version}", version = version));
     picker_loader_label(rows, false, loader_label.as_deref().unwrap_or("Decky Loader"));
+    if let Some(notice) = projection_notice { rows.note(notice); }
     if let Some(notice) = status_notice {
         rows.note(notice);
     }
@@ -2137,7 +2324,9 @@ fn render_picker_body(
         if runtime_ok {
             rows.note(t!("Cannot read the local Decky plugins folder."));
         }
-    } else if installed.plugins.is_empty() && installed.unreadable == 0 {
+    } else if installed.plugins.is_empty() && installed.unreadable == 0
+        && (runtime_ok || (local_scan_empty && !installed.truncated && installed.hidden_count == 0))
+    {
         rows.note(if runtime_ok {
             t!("No plugins are visible.")
         } else {
@@ -2154,18 +2343,16 @@ fn render_picker_body(
         rows.note(t!("Showing the first 256 plugins."));
     }
     let count = installed.plugins.len();
-    let value = if installed.unavailable {
+    let value = if installed.unavailable || !runtime_ok {
         t!("Unknown").to_owned()
-    } else if runtime_ok {
+    } else {
         let loaded = installed.plugins.iter().filter(|p| p.status == Status::Loaded).count();
         t!("{n} visible · {loaded} loaded", n = count, loaded = loaded)
-    } else {
-        t!("{n} installed", n = count)
     };
     if picker_refresh(rows, false, &value) && !returning {
         return PickerAction::Refresh;
     }
-    if installed.hidden_count > 0 {
+    if can_manage && installed.hidden_count > 0 {
         rows.note(t!("Show hidden plugins in Manage plugins"));
     }
     let manage_badge = if installed.hidden_count > 0 {
@@ -2184,7 +2371,7 @@ fn render_picker_body(
         return PickerAction::None;
     }
     for plugin in &installed.plugins {
-        if plugin_row(rows, plugin, false, row_cache.entry(plugin_id(plugin)).or_default()) && !returning {
+        if plugin_row(rows, plugin, false, row_cache.entry(plugin_id(plugin)).or_default()) && runtime_ok && !returning {
             return PickerAction::Open(plugin.into());
         }
     }
@@ -3334,7 +3521,7 @@ pub(super) mod native_modal {
     }
 
     #[cfg(target_os = "linux")]
-    fn object_proof(path: &Path) -> Option<decky_picker_contract::ObjectProof> {
+    pub(super) fn object_proof(path: &Path) -> Option<decky_picker_contract::ObjectProof> {
         use std::os::{fd::AsRawFd, unix::fs::{MetadataExt, OpenOptionsExt}};
         let before = std::fs::symlink_metadata(path).ok()?;
         if !(before.is_dir() || before.is_file()) || before.file_type().is_symlink() { return None; }
@@ -3355,7 +3542,7 @@ pub(super) mod native_modal {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn object_proof(_path: &Path) -> Option<decky_picker_contract::ObjectProof> {
+    pub(super) fn object_proof(_path: &Path) -> Option<decky_picker_contract::ObjectProof> {
         // Native Decky is Linux-only. Unknown identity must never authorize.
         None
     }
@@ -6545,6 +6732,141 @@ mod tests {
         }
     }
 
+    fn scoped_picker_principal() -> PickerPrincipal {
+        PickerPrincipal { owner: 7, logged_in: true, login_epoch: (3, 5), isolated: false }
+    }
+
+    fn scoped_picker_root(mount: u64, inode: u64) -> PickerInstallScope {
+        let object = |inode| super::super::decky_picker_contract::ObjectProof {
+            mount, device: 4, inode, directory: true, file_stamp: None,
+        };
+        PickerInstallScope { home: "/fake-home".into(), objects: [object(1), object(2), object(inode)] }
+    }
+
+    fn send_picker_fixture(
+        panel: &mut Panel, snapshot: Snapshot, root: Option<PickerInstallScope>,
+    ) -> bool {
+        let (tx, rx) = mpsc::channel();
+        let picker_local_count = Some((!snapshot.local.unavailable).then_some(snapshot.local.plugins.len()));
+        tx.send((snapshot, PanelAux {
+            picker_install: root, picker_local_count, ..Default::default()
+        })).ok().expect("fake picker receiver");
+        panel.pending = Some((rx, tokio::spawn(async {})));
+        panel.collect()
+    }
+
+    #[tokio::test]
+    async fn w52_picker_failure_preserves_verified_order_but_never_admits_a_row() {
+        let principal = scoped_picker_principal();
+        let root = scoped_picker_root(11, 22);
+        let mut panel = Panel::default();
+        assert!(!panel.sync_picker_principal(principal));
+        let z = loaded_plugin("Zulu");
+        let mut disabled = loaded_plugin("Disabled");
+        disabled.status = Status::Disabled;
+        let alpha = loaded_plugin("Alpha");
+        let key = PickerPluginIdentity::from(&z);
+        let first = Snapshot {
+            local: Inventory { plugins: vec![z.clone(), disabled, alpha.clone()], hidden_count: 1, ..Default::default() },
+            runtime: Ok(()),
+        };
+        assert!(send_picker_fixture(&mut panel, first, Some(root.clone())));
+        let fresh_disk_only = Snapshot {
+            local: Inventory {
+                plugins: vec![alpha.clone(), loaded_plugin("Hidden"), z.clone(), loaded_plugin("New")],
+                unreadable: 2, ..Default::default()
+            },
+            runtime: Err(Failure::Timeout),
+        };
+        assert!(!send_picker_fixture(&mut panel, fresh_disk_only, Some(root.clone())));
+        let retained = &panel.snapshot.as_ref().unwrap().local;
+        assert_eq!(retained.plugins.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Zulu", "Disabled", "Alpha"]);
+        assert_eq!(retained.hidden_count, 1);
+        assert_eq!(retained.unreadable, 2);
+        assert_eq!(retained.plugins[1].status, Status::Disabled);
+        assert!(retained.plugins.iter().all(|p| p.loaded_version.is_none() && !ready(p)));
+        assert!(matches!(panel.plugin_counts(), super::super::perf_status::DeckyPluginsStatus::InstalledLocal { installed: 4 }));
+        assert_eq!(panel.picker_return_target(&key), plugin_id(&z));
+        let mut section = SectionState::default();
+        panel.navigate(Navigation::OpenPlugin(key), &mut section);
+        assert!(panel.detail.is_none());
+        panel.navigate(Navigation::Manage, &mut section);
+        assert!(!panel.management.is_open());
+        let back = Snapshot {
+            local: Inventory { plugins: vec![alpha, z.clone()], ..Default::default() },
+            runtime: Ok(()),
+        };
+        assert!(send_picker_fixture(&mut panel, back, Some(root)));
+        panel.navigate(Navigation::OpenPlugin((&z).into()), &mut section);
+        assert!(panel.detail.is_some());
+    }
+
+    #[tokio::test]
+    async fn w52_picker_unproved_cold_replacement_and_disconnect_do_not_relabel_disk() {
+        let root = scoped_picker_root(11, 22);
+        let proofless = || Snapshot {
+            local: Inventory { plugins: vec![loaded_plugin("Unknown")], ..Default::default() },
+            runtime: Err(Failure::Timeout),
+        };
+        let mut panel = Panel::default();
+        panel.sync_picker_principal(scoped_picker_principal());
+        send_picker_fixture(&mut panel, proofless(), Some(root.clone()));
+        assert!(panel.snapshot.as_ref().unwrap().local.plugins.is_empty());
+        assert!(panel.picker_install.is_none());
+
+        let good = || Snapshot {
+            local: Inventory { plugins: vec![loaded_plugin("Verified")], hidden_count: 2, ..Default::default() },
+            runtime: Ok(()),
+        };
+        for replacement in [None, Some(scoped_picker_root(12, 22)), Some(scoped_picker_root(11, 23))] {
+            send_picker_fixture(&mut panel, good(), Some(root.clone()));
+            send_picker_fixture(&mut panel, proofless(), replacement);
+            let local = &panel.snapshot.as_ref().unwrap().local;
+            assert!(local.plugins.is_empty());
+            assert_eq!(local.hidden_count, 0);
+        }
+        send_picker_fixture(&mut panel, good(), Some(root));
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        panel.pending = Some((rx, tokio::spawn(async {})));
+        assert!(panel.collect());
+        let after = panel.snapshot.as_ref().unwrap();
+        assert_eq!(after.runtime, Err(Failure::Interrupted));
+        assert!(after.local.unavailable && after.local.plugins.is_empty());
+        assert!(panel.picker_install.is_none());
+    }
+
+    #[tokio::test]
+    async fn w52_picker_scope_is_retired_before_the_next_owner_or_login_pass() {
+        let root = scoped_picker_root(11, 22);
+        let current = scoped_picker_principal();
+        for next in [
+            PickerPrincipal { owner: 8, ..current },
+            PickerPrincipal { logged_in: false, ..current },
+            PickerPrincipal { login_epoch: (3, 6), ..current },
+            PickerPrincipal { isolated: true, ..current },
+        ] {
+            let mut panel = Panel::default();
+            panel.sync_picker_principal(current);
+            send_picker_fixture(&mut panel, Snapshot {
+                local: Inventory { plugins: vec![loaded_plugin("Old")], ..Default::default() },
+                runtime: Ok(()),
+            }, Some(root.clone()));
+            let (tx, rx) = mpsc::channel();
+            panel.pending = Some((rx, tokio::spawn(async {})));
+            panel.picker_refresh_focus = Some(qa_id("fixture-old-focus"));
+            assert!(panel.sync_picker_principal(next));
+            assert!(panel.snapshot.is_none() && panel.picker_install.is_none());
+            assert!(panel.pending.is_none() && panel.picker_refresh_focus.is_none());
+            assert!(panel.picker_activation_blocked(5, true));
+            assert!(tx.send((Snapshot { local: Inventory::default(), runtime: Ok(()) }, PanelAux::default())).is_err());
+        }
+        for f in [Failure::Auth, Failure::Steam, Failure::Session, Failure::NotDeckyService] {
+            assert!(!retain_picker_on_failure(Some(current), Some(&root), Some(&root), f));
+        }
+        assert!(!retain_picker_on_failure(None, Some(&root), Some(&root), Failure::Timeout));
+    }
+
     #[test]
     fn plugin_return_tracks_the_touched_row_or_refresh_after_removal() {
         let first = loaded_plugin("First");
@@ -7065,6 +7387,7 @@ mod tests {
                     false,
                     true,
                     false,
+                    false,
                 );
                 if let Some(first_plugin) = ctx.read_response(plugin_id(&installed.plugins[0])) {
                     header_end = first_plugin.interact_rect.top() - y0;
@@ -7225,6 +7548,7 @@ mod tests {
                         false,
                         true,
                         false,
+                        false,
                     );
                 });
                 out.textures_delta.clear();
@@ -7365,6 +7689,7 @@ mod tests {
                     assert_eq!(render_picker_body(
                         &mut rows, &inventory, runtime_ok, false, notice, &[],
                         &mut cache, true, true, false, context_ready, false,
+                        inventory.plugins.is_empty() && !inventory.unavailable && !inventory.truncated && inventory.unreadable == 0,
                     ), PickerAction::None);
                 });
                 output.textures_delta.clear();
@@ -7416,7 +7741,7 @@ mod tests {
                         };
                         action = render_picker_body(
                             &mut rows, &inventory, true, false, None, &[],
-                            &mut cache, true, true, false, true, false,
+                            &mut cache, true, true, false, true, false, false,
                         );
                         end_y = rows.y;
                     });
@@ -7536,6 +7861,7 @@ mod tests {
                             true,
                             false,
                             true,
+                            false,
                             false,
                         );
                     },
