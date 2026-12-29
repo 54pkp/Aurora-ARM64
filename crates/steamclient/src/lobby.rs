@@ -77,6 +77,21 @@ const GAME_RICH_PRESENCE_JOIN_REQUESTED: i32 = 337;
 
 use crate::protocol::SIGNAL_PREFIX;
 
+// The accepted local Hello lifetime, not a transport or peer provenance claim.
+type PollSession = (u32, u64, u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PollStamp {
+    session: PollSession,
+    lobby: (u64, u64),
+}
+
+fn poll_session(g: &state::Global) -> Option<PollSession> {
+    // This is identity equality only. Leave all existing permission and
+    // offline/compatibility decisions to their current consumers.
+    g.stats_scope()
+}
+
 #[derive(Default)]
 struct Lobbies {
     /// Connection lifetime and per-lobby barriers for replies already in flight.
@@ -84,6 +99,7 @@ struct Lobbies {
     revision: u64,
     list_request: u64,
     offline: bool,
+    poll_session: Option<PollSession>,
     joining: HashSet<u64>,
     membership_requests: HashMap<u64, std::sync::Arc<Mutex<()>>>,
     lifecycle: HashMap<u64, (u64, bool)>, // last change, explicitly left
@@ -139,8 +155,45 @@ impl Lobbies {
     fn connection(&mut self, online: bool) {
         if self.offline == online {
             let epoch = self.epoch + 1;
-            *self = Self { epoch, offline: !online, ..Self::default() };
+            *self = Self { epoch, offline: !online, poll_session: self.poll_session, ..Self::default() };
         }
+    }
+
+    fn begin_poll(&mut self, session: Option<PollSession>) -> Option<PollStamp> {
+        if self.poll_session.is_some() && self.poll_session != session {
+            // A known previous local session cannot donate its membership,
+            // unsent edits or in-flight revision to a different Hello.
+            *self = Self { epoch: self.epoch + 1, offline: self.offline, ..Self::default() };
+        }
+        self.poll_session = session;
+        Some(PollStamp { session: session?, lobby: self.stamp() })
+    }
+
+    fn matches_poll(&self, stamp: PollStamp, current: Option<PollSession>) -> bool {
+        current == Some(stamp.session) && self.poll_session == current && self.epoch == stamp.lobby.0
+    }
+
+    fn finish_poll(&mut self, before: PollStamp, current: Option<PollSession>) -> Option<PollStamp> {
+        if !self.matches_poll(before, current) {
+            return None;
+        }
+        // A successful same-session poll may itself establish reconnection.
+        // Only this known local transition can restamp the returned events.
+        self.connection(true);
+        Some(PollStamp {
+            session: before.session,
+            lobby: if self.epoch == before.lobby.0 { before.lobby } else { self.stamp() },
+        })
+    }
+
+    fn fail_poll(&mut self, before: PollStamp, current: Option<PollSession>) {
+        if self.matches_poll(before, current) {
+            self.connection(false);
+        }
+    }
+
+    fn accepts_event(&self, stamp: PollStamp, current: Option<PollSession>) -> bool {
+        !self.offline && self.matches_poll(stamp, current)
     }
 }
 
@@ -742,36 +795,59 @@ pub fn start_events() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         std::thread::spawn(|| loop {
-            let before = lobbies().stamp();
+            let before = {
+                let mut l = lobbies();
+                l.begin_poll(poll_session(&lock()))
+            };
+            let Some(before) = before else {
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            };
             match crate::ipc::request(Request::Poll) {
                 Some(Reply::Events { events }) => {
                     let stamp = {
                         let mut l = lobbies();
-                        l.connection(true);
-                        if l.epoch == before.0 { before } else { l.stamp() }
+                        l.finish_poll(before, poll_session(&lock()))
                     };
-                    for e in events { apply(e, stamp); }
+                    if let Some(stamp) = stamp {
+                        for e in events {
+                            // Recheck each event; consuming an earlier one may
+                            // overlap a subsequent local lifecycle boundary.
+                            if !poll_event_current(stamp) { break; }
+                            apply(e, stamp);
+                        }
+                    }
                 }
                 _ => {
-                    lobbies().connection(false);
-                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    let mut l = lobbies();
+                    l.fail_poll(before, poll_session(&lock()));
+                    drop(l);
+                    std::thread::sleep(Duration::from_secs(2));
                 }
             }
         });
     });
 }
 
-fn apply(e: GameEvent, stamp: (u64, u64)) {
+fn poll_event_current(stamp: PollStamp) -> bool {
+    // Existing lock order; never hold either lock across a consumer or IPC.
+    let l = lobbies();
+    l.accepts_event(stamp, poll_session(&lock()))
+}
+
+fn apply(e: GameEvent, stamp: PollStamp) {
+    if !poll_event_current(stamp) { return; }
     match e {
         GameEvent::LobbyData(new) => {
             let id = new.id;
             let mut changed_members = Vec::new();
             {
                 let mut l = lobbies();
-                if !l.accepts_push(stamp, id) { return; }
+                let mut g = lock();
+                if !l.accepts_event(stamp, poll_session(&g)) || !l.accepts_push(stamp.lobby, id) { return; }
                 let old = l.known.remove(&id);
                 let mut new = new;
-                let me = me_cached(&l);
+                let me = g.me();
                 if let Some(o) = &old {
                     // Our own changes still on their way win over older pushes.
                     if l.unsent.contains(&(id, false)) {
@@ -798,18 +874,18 @@ fn apply(e: GameEvent, stamp: (u64, u64)) {
                     }
                 }
                 l.known.insert(id, new);
-                let mut g = lock();
                 g.post(LOBBY_DATA_UPDATE, data_update(id, id, true));
                 for m in changed_members {
                     g.post(LOBBY_DATA_UPDATE, data_update(id, m, true));
                 }
             }
-            crate::p2p::lobby_changed(id);
+            if poll_event_current(stamp) { crate::p2p::lobby_changed(id); }
         }
         GameEvent::LobbyMember { lobby, user, name, joined } => {
             {
                 let mut l = lobbies();
-                if !l.accepts_push(stamp, lobby) || !l.joined.contains(&lobby) { return; }
+                let mut g = lock();
+                if !l.accepts_event(stamp, poll_session(&g)) || !l.accepts_push(stamp.lobby, lobby) || !l.joined.contains(&lobby) { return; }
                 if let Some(x) = l.known.get_mut(&lobby) {
                     x.members.retain(|m| m.steam_id != user);
                     if joined {
@@ -818,16 +894,18 @@ fn apply(e: GameEvent, stamp: (u64, u64)) {
                     x.num_members = x.members.len() as i32;
                 }
                 // EChatMemberStateChange: 1 entered, 2 left.
-                post(LOBBY_CHAT_UPDATE, chat_update(lobby, user, if joined { 1 } else { 2 }));
+                g.post(LOBBY_CHAT_UPDATE, chat_update(lobby, user, if joined { 1 } else { 2 }));
             }
-            crate::p2p::lobby_changed(lobby);
+            if poll_event_current(stamp) { crate::p2p::lobby_changed(lobby); }
         }
         GameEvent::LobbyChat { lobby, sender, data } => {
             let mut l = lobbies();
-            if !l.accepts_push(stamp, lobby) || !l.joined.contains(&lobby) { return; }
+            let mut g = lock();
+            if !l.accepts_event(stamp, poll_session(&g)) || !l.accepts_push(stamp.lobby, lobby) || !l.joined.contains(&lobby) { return; }
             if let Some(payload) = data.strip_prefix(SIGNAL_PREFIX) {
+                drop(g);
                 drop(l);
-                crate::p2p::signal(sender, payload);
+                if poll_event_current(stamp) { crate::p2p::signal(sender, payload); }
                 return;
             }
             let id = {
@@ -837,29 +915,37 @@ fn apply(e: GameEvent, stamp: (u64, u64)) {
             };
             let mut b = Bytes::new(24);
             b.u64(0, lobby).u64(8, sender).u8(16, 1).u32(20, id);
-            post(LOBBY_CHAT_MSG, b.0);
+            g.post(LOBBY_CHAT_MSG, b.0);
         }
         GameEvent::LobbyGameServer { lobby, ip, port, server } => {
             let l = lobbies();
-            if !l.accepts_push(stamp, lobby) || !l.joined.contains(&lobby) { return; }
+            let mut g = lock();
+            if !l.accepts_event(stamp, poll_session(&g)) || !l.accepts_push(stamp.lobby, lobby) || !l.joined.contains(&lobby) { return; }
             let mut b = Bytes::new(24);
             b.u64(0, lobby).u64(8, server).u32(16, ip).u32(20, port as u32);
-            post(LOBBY_GAME_CREATED, b.0);
+            g.post(LOBBY_GAME_CREATED, b.0);
         }
-        GameEvent::Signal { from, data } => crate::p2p::signal(from, &data),
-        GameEvent::Rendezvous { from, data } => crate::sns::rendezvous(from, &data),
+        GameEvent::Signal { from, data } => {
+            if poll_event_current(stamp) { crate::p2p::signal(from, &data); }
+        }
+        GameEvent::Rendezvous { from, data } => {
+            if poll_event_current(stamp) { crate::sns::rendezvous(from, &data); }
+        }
         GameEvent::JoinRequested { lobby, friend, connect } => {
             crate::log!("join requested: lobby {lobby}, connect {connect:?}");
+            let l = lobbies();
+            let mut g = lock();
+            if !l.accepts_event(stamp, poll_session(&g)) { return; }
             if lobby != 0 {
                 // GameLobbyJoinRequested_t: lobby, friend.
                 let mut b = Bytes::new(16);
                 b.u64(0, lobby).u64(8, friend);
-                lock().post(GAME_LOBBY_JOIN_REQUESTED, b.0);
+                g.post(GAME_LOBBY_JOIN_REQUESTED, b.0);
             } else {
                 // GameRichPresenceJoinRequested_t: friend, connect[256].
                 let mut b = Bytes::new(264);
                 b.u64(0, friend).str(8, 256, &connect);
-                lock().post(GAME_RICH_PRESENCE_JOIN_REQUESTED, b.0);
+                g.post(GAME_RICH_PRESENCE_JOIN_REQUESTED, b.0);
             }
         }
         GameEvent::GamepadTextInputDismissed { request_id, app_id, submitted, text } => {
@@ -874,14 +960,21 @@ fn apply(e: GameEvent, stamp: (u64, u64)) {
             let _ = crate::ifaces::finish_floating_gamepad_text_input(request_id);
         }
         GameEvent::GameOverlayActivated { active, user_initiated, app_id } => {
+            let l = lobbies();
             let mut g = lock();
-            let resolved = if app_id != 0 { app_id } else { g.app_id() };
-            g.post(
-                crate::state::cb::GAME_OVERLAY_ACTIVATED,
-                crate::state::game_overlay_activated(active, user_initiated, resolved),
-            );
+            post_overlay_activation(&l, &mut g, stamp, active, user_initiated, app_id);
         }
     }
+}
+
+fn post_overlay_activation(l: &Lobbies, g: &mut state::Global, stamp: PollStamp,
+    active: bool, user_initiated: bool, app_id: u32) {
+    if !l.accepts_event(stamp, poll_session(g)) { return; }
+    let resolved = if app_id != 0 { app_id } else { g.app_id() };
+    g.post(
+        crate::state::cb::GAME_OVERLAY_ACTIVATED,
+        crate::state::game_overlay_activated(active, user_initiated, resolved),
+    );
 }
 
 #[cfg(test)]
@@ -917,6 +1010,55 @@ mod tests {
     }
 
     #[test]
+    fn w52_poll_rejects_locally_stale_session_and_connection_without_relabeling() {
+        let a = (7, 101, 3);
+        let mut l = Lobbies::default();
+        let first = l.begin_poll(Some(a)).unwrap();
+        assert_eq!(l.finish_poll(first, Some(a)), Some(first));
+        assert!(l.accepts_event(first, Some(a)));
+
+        for changed in [Some((8, 101, 3)), Some((7, 102, 3)), Some((7, 101, 4)), None] {
+            let mut local = Lobbies::default();
+            let old = local.begin_poll(Some(a)).unwrap();
+            local.joined.insert(71);
+            assert_eq!(local.finish_poll(old, changed), None);
+            assert!(!local.accepts_event(old, changed));
+            local.fail_poll(old, changed);
+            assert!(!local.offline); // Old failure cannot mark the new session down.
+            let new = local.begin_poll(changed);
+            assert!(local.joined.is_empty());
+            if let Some(new) = new {
+                assert!(local.finish_poll(new, changed).is_some());
+                assert!(!local.accepts_event(old, changed));
+            }
+        }
+
+        l.fail_poll(first, Some(a));
+        assert!(l.offline);
+        let retry = l.begin_poll(Some(a)).unwrap();
+        assert_eq!(l.finish_poll(first, Some(a)), None);
+        let reconnected = l.finish_poll(retry, Some(a)).unwrap();
+        assert_ne!(retry.lobby.0, reconnected.lobby.0);
+        assert!(l.accepts_event(reconnected, Some(a)));
+        assert!(!l.accepts_event(first, Some(a)));
+        assert!(!l.accepts_event(reconnected, Some((7, 101, 4))));
+    }
+
+    #[test]
+    fn w52_poll_keeps_same_session_local_membership_revision() {
+        let a = (7, 101, 3);
+        let mut l = Lobbies::default();
+        let before = l.begin_poll(Some(a)).unwrap();
+        l.boundary(71, true);
+        let after = l.finish_poll(before, Some(a)).unwrap();
+        assert_eq!(after, before);
+        assert!(l.accepts_event(after, Some(a)));
+        assert!(!l.accepts_push(after.lobby, 71));
+        assert!(l.accepts_push(after.lobby, 72));
+        assert_eq!(l.begin_poll(Some(a)).unwrap().lobby, l.stamp());
+    }
+
+    #[test]
     fn callback_sizes() {
         assert_eq!(data_update(1, 2, true).len(), 24);
         assert_eq!(chat_update(1, 2, 1).len(), 32);
@@ -933,13 +1075,14 @@ mod tests {
 
     #[test]
     fn apply_posts_game_overlay_activated_callback() {
-        apply(GameEvent::GameOverlayActivated {
-            active: true,
-            user_initiated: true,
-            app_id: 553420,
-        }, (0, 0));
+        let mut g = state::Global::default();
+        g.session = Some(crate::protocol::Session { app_id: 553420, steam_id: 7, ..Default::default() });
+        g.stats.session_epoch = 11;
+        let mut l = Lobbies::default();
+        let stamp = l.begin_poll(poll_session(&g)).unwrap();
+        let stamp = l.finish_poll(stamp, poll_session(&g)).unwrap();
+        post_overlay_activation(&l, &mut g, stamp, true, true, 553420);
         let payload = {
-            let mut g = lock();
             let pos = g
                 .queue
                 .iter()
@@ -951,5 +1094,8 @@ mod tests {
         assert_eq!(payload[0], 1);
         assert_eq!(payload[1], 1);
         assert_eq!(u32::from_le_bytes(payload[4..8].try_into().unwrap()), 553420);
+        g.stats.session_epoch += 1; // same app/owner, a different accepted Hello
+        post_overlay_activation(&l, &mut g, stamp, true, true, 553420);
+        assert!(g.queue.is_empty());
     }
 }

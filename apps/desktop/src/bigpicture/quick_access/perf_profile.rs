@@ -3868,6 +3868,12 @@ impl Panel {
                 self.gpu_target_picker.retain(picker_key.as_ref());
                 if can_write && !pending_gpu {
                     let targets = targets.expect("writable requires explicit exact set");
+                    let proof = sample.zip(capability.as_ref()).map(|(sample, cap)|
+                        (sample.ticket.view, cap.generation.clone(), targets.to_vec()));
+                    super::qam_perf_gpu_proof(rows.ui.ctx(), GpuEditProof {
+                        capability: proof, configured, observed_manual: observed_gpu.filter(|(manual, _)| *manual),
+                        pending: false, armed: self.gpu_target_picker.armed(),
+                    });
                     let toggled = qa_toggle(rows, step, qa_id("perf-manual-gpu"), GPU_CLOCK_ICON,
                         t!("Manual GPU clock"), configured.is_some() || self.gpu_target_picker.armed());
                     if let Some(on) = toggled {
@@ -5171,12 +5177,30 @@ impl<K: Clone + Eq> GpuTargetPicker<K> {
     }
 }
 
+// Exact previous-paint evidence for this UI surface. This is not a hardware
+// permit: the existing live readback and backend checks remain authoritative.
+#[derive(Clone, PartialEq)]
+pub(super) struct GpuEditProof {
+    capability: Option<(ArmadaView, armada_power::GpuGeneration, Vec<u16>)>,
+    configured: Option<u16>,
+    observed_manual: Option<(bool, u16)>,
+    pending: bool,
+    armed: bool,
+}
+
+impl GpuEditProof {
+    pub(super) fn writable(&self) -> bool { self.capability.is_some() && !self.pending }
+}
+
 // These capabilities have different owners. A telemetry getter, an Odin power
 // preset, or a launch-env hint does not establish a live writable native path.
 // An unresolved Set forbids a new hardware target, not removal of a saved
 // game preference. Only the lease worker may restore its original pair after
 // observing the outstanding write; this row never issues a hardware command.
 fn release_only_gpu_rows(rows: &mut DrawerRows<'_>, step: Step, configured: &mut Option<u16>, pending: bool) {
+    super::qam_perf_gpu_proof(rows.ui.ctx(), GpuEditProof {
+        capability: None, configured: *configured, observed_manual: None, pending, armed: false,
+    });
     if configured.is_some() {
         if qa_toggle(rows, step, qa_id("perf-manual-gpu"), GPU_CLOCK_ICON,
             t!("Manual GPU clock"), true) == Some(false) {
@@ -7359,6 +7383,79 @@ mod tests {
         menu.selection = Some((owner, 2));
         menu.dismiss();
         assert_eq!(menu.take_selection(owner), None);
+    }
+
+    #[test]
+    fn w52_gpu_notch_retires_same_rail_on_provider_or_target_change() {
+        use super::super::{QamPerfEditInput, begin_qam_perf_edits, end_qam_perf_edits, qam_perf_edit_profile};
+        use super::super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 640.0));
+        let item = qa_id("perf-gpu-mhz");
+        let view = armada_fixture_view(PresetOwner {
+            user: 7, active_app: Some(42), running: Some(42), revision: 1,
+            scope: ProfileScope::PerGame(42),
+        });
+        let painted_bar = std::cell::Cell::new(None::<egui::Rect>);
+        let frame = |generation: u64, targets: &[u16], delta: i32, events: Vec<egui::Event>| {
+            let cap = armada_power::GpuCapability::fixture(targets, generation, true);
+            let theme = ui::Theme::daylight();
+            let mut focus = Focus::default();
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                focus.current = Some(item);
+                focus.begin(ui, None, false);
+                begin_qam_perf_edits(ui.ctx(), egui::Id::new("w52-gpu-same-view"), screen,
+                    QamPerfEditInput { eligible: true, focus: Some(item), touch: true, ..Default::default() });
+                qam_perf_edit_profile(ui.ctx(), ProfileScope::PerGame(42), false, false);
+                super::super::qam_perf_gpu_proof(ui.ctx(), GpuEditProof {
+                    capability: Some((view, cap.generation.clone(), targets.to_vec())),
+                    configured: Some(targets[0]), observed_manual: Some((true, targets[0])),
+                    pending: false, armed: false,
+                });
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip: screen,
+                    span: egui::Rangef::new(40.0, 560.0), y: 150.0, s: 1.5,
+                    active: true, place: Place::Page, open_style: true,
+                };
+                result = profile_notch_slider(&mut rows, Step { item: Some(item), delta },
+                    ProfileNotch::GpuClock, "GPU clock target", "501 MHz", targets.len(), 0, None);
+                painted_bar.set(ui.ctx().data(|d|
+                    d.get_temp::<super::super::QamPerfEditGate>(super::super::qam_perf_edit_key())
+                        .and_then(|gate| gate.current)
+                        .and_then(|frame| frame.gpu_rail).map(|(_, bar, _)| bar)));
+                let _ = end_qam_perf_edits(ui.ctx());
+            });
+            out.textures_delta.clear();
+            result
+        };
+        let step = |generation, targets: &[u16], delta| frame(generation, targets, delta, vec![]);
+        assert_eq!(step(1, &[501, 616], 0), None);
+        assert_eq!(step(1, &[501, 616], 1), Some(1));
+        assert_eq!(step(2, &[501, 616], 1), None, "identical target text is not the same provider generation");
+        assert_eq!(step(2, &[501, 616], 1), Some(1));
+        assert_eq!(step(2, &[501, 734], 1), None, "same slot and count, different actual target set");
+        assert_eq!(step(2, &[501, 734], 1), Some(1));
+        assert_eq!(step(1, &[501, 616], 1), None, "returning to old-looking capability is a new paint");
+        assert_eq!(step(1, &[501, 616], 1), Some(1));
+
+        // Take the actual production painter's rail point, not a guessed field.
+        let bar = painted_bar.get().expect("real GPU rail painted");
+        let point = egui::pos2(bar.right() - 1.0, bar.center().y);
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: point, button: egui::PointerButton::Primary, pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(frame(1, &[501, 616], 0, vec![egui::Event::PointerMoved(point)]), None);
+        assert_eq!(frame(1, &[501, 616], 0, vec![pointer(true)]), None);
+        assert_eq!(frame(2, &[501, 616], 0, vec![pointer(false)]), None,
+            "old held pointer cannot commit to a replacement generation");
+        assert_eq!(step(2, &[501, 616], 0), None);
+        assert_eq!(frame(2, &[501, 616], 0, vec![pointer(true)]), None);
+        assert_eq!(frame(2, &[501, 616], 0, vec![pointer(false)]), Some(1),
+            "fresh same-generation real rail release still selects the target");
     }
 
     #[test]

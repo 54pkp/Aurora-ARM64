@@ -1032,6 +1032,7 @@ pub(super) use cloud_policy::Inbox as CloudInbox;
 mod login_events;
 pub(super) mod notifications;
 mod discovery_preferences;
+mod store_preferences;
 mod cart_scope;
 pub use cart_scope::{Decision, TransactionKind};
 
@@ -2774,6 +2775,10 @@ impl Cmds {
                             reply.reject(discovery_preferences::EXPIRED);
                             continue;
                         }
+                        Command::StoreAccountPreferences { reply, .. } => {
+                            reply.reject(discovery_preferences::EXPIRED);
+                            continue;
+                        }
                         Command::PeerContentSettings(request) => {
                             request.reject(crate::peer_content::PeerContentReason::SessionChanged);
                             continue;
@@ -3980,6 +3985,10 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
                 reply.reject(discovery_preferences::EXPIRED);
                 continue;
             }
+            Command::StoreAccountPreferences { reply, .. } => {
+                reply.reject(discovery_preferences::EXPIRED);
+                continue;
+            }
             Command::PeerContentSettings(request) => {
                 request.reject(crate::peer_content::PeerContentReason::SessionChanged);
                 continue;
@@ -5027,6 +5036,9 @@ async fn guard_flow(
                     return Ok(None);
                 }
                 Some(Command::DiscoveryPreferences { reply, .. }) => {
+                    reply.reject(discovery_preferences::EXPIRED);
+                }
+                Some(Command::StoreAccountPreferences { reply, .. }) => {
                     reply.reject(discovery_preferences::EXPIRED);
                 }
                 Some(_) => {}
@@ -11505,6 +11517,19 @@ async fn online(
                     }
                     discovery_preferences::submit(st.conn.clone(), st.discovery_reads.clone(), owner,
                         kind, change, request, reply);
+                }
+                Some(Command::StoreAccountPreferences { owner, launch_epoch, request, reply }) => {
+                    let Some(reply) = reply.take() else { continue; };
+                    if !crate::discovery::scoped_queue_current(owner, launch_epoch, st.me, st.launch_epoch,
+                        st.link == Link::Online, &request) || reply.is_closed()
+                    {
+                        let _ = reply.send(Err(discovery_preferences::EXPIRED.into()));
+                        continue;
+                    }
+                    // Same current transport lease as the existing Store queue
+                    // reads, but never send a queue request or a write.
+                    store_preferences::submit(st.conn.clone(), st.discovery_reads.clone(), owner,
+                        request, reply);
                 }
                 Some(Command::LoadPointsBalance) => {
                     let conn = conn.clone();

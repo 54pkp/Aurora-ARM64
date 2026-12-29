@@ -96,20 +96,29 @@ fn fitted(view:Rect,size:egui::Vec2)->Option<Rect> {
     (factor.is_finite() && factor>0.0).then(||Rect::from_center_size(view.center(),size*factor))
 }
 
-fn back_rect(view:Rect,label_width:f32)->Rect {
-    let inset=16.0_f32.min(view.width()*0.05).min(view.height()*0.05);
+fn back_layout(p:&egui::Painter,view:Rect,scale:f32,text:String)->(Rect,std::sync::Arc<egui::Galley>) {
+    let inset=(16.0*scale).min(view.width()*0.05).min(view.height()*0.05);
     let inner=view.shrink(inset);
-    let size=egui::vec2((label_width+24.0).max(140.0).min(inner.width()),40.0_f32.min(inner.height()));
+    let padding=(12.0*scale).min(inner.width()*0.1);
+    let label=p.layout(text,egui::FontId::proportional(17.0*scale),Color32::WHITE,
+        (inner.width()-padding*2.0).max(1.0));
+    (back_rect(inner,scale,label.size(),padding),label)
+}
+
+fn back_rect(inner:Rect,scale:f32,label:egui::Vec2,padding:f32)->Rect {
+    let min_hit=super::super::paint::MIN_HIT_TARGET_PX;
+    let size=egui::vec2(
+        (label.x+padding*2.0).max(140.0*scale).max(min_hit).min(inner.width()),
+        (label.y+12.0*scale).max(min_hit*scale).max(min_hit).min(inner.height()),
+    );
     Rect::from_min_size(inner.right_bottom()-size,size)
 }
 
-pub(super) fn paint(ui:&mut Ui,screen:Rect,movie:Option<&Movie>,attempt:Option<Instant>)->bool {
+pub(super) fn paint(ui:&mut Ui,screen:Rect,scale:f32,movie:Option<&Movie>,attempt:Option<Instant>)->bool {
     let view=screen.intersect(ui.clip_rect());
     if !view.is_finite() || !view.is_positive() {return false;}
     let p=ui.painter().with_clip_rect(view);
-    let font=egui::FontId::proportional(17.0);
-    let label=p.layout_no_wrap(format!("B / Esc  {}",i18n::t!("Back")),font,Color32::WHITE);
-    let back=back_rect(view,label.size().x);
+    let (back,label)=back_layout(&p,view,scale,format!("B / Esc  {}",i18n::t!("Back")));
     if let Some(at)=attempt {
         let id=ui.id().with(("startup-movie-back",at,
             [back.min,back.max].map(|p|(p.x.to_bits(),p.y.to_bits()))));
@@ -124,9 +133,9 @@ pub(super) fn paint(ui:&mut Ui,screen:Rect,movie:Option<&Movie>,attempt:Option<I
         p.image(texture,rect,Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.0,1.0)),Color32::WHITE);
     } else {
         p.text(view.center(),Align2::CENTER_CENTER,i18n::t!("Loading…"),
-            egui::FontId::proportional(22.0),Color32::WHITE);
+            egui::FontId::proportional(22.0*scale),Color32::WHITE);
     }
-    p.rect_filled(back,4.0,Color32::from_black_alpha(180));
+    p.rect_filled(back,4.0*scale,Color32::from_black_alpha(180));
     let start=back.center()-label.size()*0.5;
     p.with_clip_rect(back).galley(start,label,Color32::WHITE);
     false
@@ -149,10 +158,49 @@ mod tests {
 
     #[test]
     fn w51_skip_stays_inside_the_visible_viewport() {
-        for (w,h) in [(1920.0,1080.0),(128.0,64.0),(96.0,36.0)] {
-            let view=Rect::from_min_size(egui::pos2(35.,56.),egui::vec2(w,h));
-            let back=back_rect(view,260.0);
-            assert!(view.contains_rect(back) && back.is_positive());
+        Context::default().run_ui(egui::RawInput::default(), |ui| {
+            for (w,h) in [(1920.0,1080.0),(128.0,64.0),(96.0,36.0),(480.0,360.0)] {
+                let view=Rect::from_min_size(egui::pos2(35.,56.),egui::vec2(w,h));
+                let back=back_rect(view.shrink(16.0_f32.min(w*0.05).min(h*0.05)),
+                    1.0,egui::vec2(260.0,17.0),12.0);
+                assert!(view.contains_rect(back) && back.is_positive());
+                for scale in [0.9,1.0,1.15,1.30,1.42,1.50] {
+                    let (back,label)=back_layout(ui.painter(),view,scale,
+                        "B / Esc  Return to startup movie settings and close the current preview".into());
+                    assert!(view.contains_rect(back) && back.is_positive());
+                    if w>=480.0 {
+                        assert!(back.height()>=44.0 && back.height()>=44.0*scale-0.01);
+                        assert!(label.size().x<=back.width() && label.size().y<=back.height());
+                        if w==480.0 && scale==1.5 { assert!(label.rows.len()>1 && !label.elided); }
+                    }
+                }
+            }
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_preview_touch_back_releases_only_this_attempt() {
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1280.,800.));
+        for scale in [0.9,1.0,1.15,1.3,1.42,1.5] {
+            let ctx=Context::default();
+            let attempt=Instant::now();
+            let mut pos=screen.center();
+            for step in 0..5 {
+                let mut input=egui::RawInput {screen_rect:Some(screen),focused:true,time:Some(1.0+step as f64*0.016),..Default::default()};
+                if step>0 {
+                    input.events.push(egui::Event::PointerMoved(pos));
+                    input.events.push(egui::Event::PointerButton {pos,
+                        button:egui::PointerButton::Primary,pressed:step%2==1,modifiers:Default::default()});
+                }
+                ctx.run_ui(input, |ui| {
+                    let view=screen.intersect(ui.clip_rect());
+                    let (back,_)=back_layout(ui.painter(),view,scale,format!("B / Esc  {}",i18n::t!("Back")));
+                    pos=back.center();
+                    // A release over the same rectangle from another attempt must not skip.
+                    let current=if step==4 { attempt+std::time::Duration::from_secs(1) } else { attempt };
+                    assert_eq!(paint(ui,screen,scale,None,Some(current)),step==2);
+                }).textures_delta.clear();
+            }
         }
     }
 

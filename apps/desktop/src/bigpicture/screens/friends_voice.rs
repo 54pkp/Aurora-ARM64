@@ -593,6 +593,12 @@ struct SettingsPress {
 }
 
 impl SettingsPress {
+    fn is_member_edit(&self) -> bool {
+        matches!(&self.edit,
+            SettingsEdit::Gain { target: GainTarget::Member(..), .. } |
+            SettingsEdit::PersonMute { .. })
+    }
+
     fn finish_rail(mut self, gain: f32) -> Option<Self> {
         let SettingsEdit::Gain { desired, .. } = &mut self.edit else { return None; };
         if desired.is_some() { return None; }
@@ -862,6 +868,7 @@ struct VoicePaintFrame {
     frame: u64,
     rows: std::collections::HashMap<Id, VoicePaintRow>,
     contact: Option<VoiceHold>,
+    member_roster: Vec<(SteamId, u64)>,
 }
 
 #[derive(Default)]
@@ -885,6 +892,7 @@ struct VoiceGate {
     first_pass: bool,
     moving: bool,
     spent: bool,
+    member_roster_changed: bool,
 }
 
 impl VoiceGate {
@@ -893,9 +901,16 @@ impl VoiceGate {
         let old = old.filter(|p| p.surface == surface
             && (p.frame == frame || p.frame.checked_add(1) == Some(frame)));
         Self {
-            old, next: VoicePaintFrame { surface, frame, rows: Default::default(), contact: None },
-            first_pass, moving, spent: false,
+            old, next: VoicePaintFrame { surface, frame, rows: Default::default(), contact: None,
+                member_roster: Vec::new() },
+            first_pass, moving, spent: false, member_roster_changed: false,
         }
+    }
+
+    fn with_member_roster(mut self, roster: Vec<(SteamId, u64)>) -> Self {
+        self.member_roster_changed = self.old.as_ref().is_some_and(|old| old.member_roster != roster);
+        self.next.member_roster = roster;
+        self
     }
 
     #[cfg(test)]
@@ -910,6 +925,13 @@ impl VoiceGate {
             return VoiceWitness::default();
         }
         self.next.rows.insert(row, VoicePaintRow { paint, settings: settings.cloned() });
+        // A disappearing or reordered member can make host focus fall back to
+        // another previously painted control at the same position. Retire
+        // all member operation witnesses on that exact roster transition,
+        // independently of unchanged row geometry. Never retire safety actions.
+        if self.member_roster_changed && settings.is_some_and(SettingsPress::is_member_edit) {
+            return VoiceWitness::default();
+        }
         let Some(old) = self.old.as_ref() else { return VoiceWitness::default(); };
         let Some(painted) = old.rows.get(&row).filter(|prior| prior.paint == paint) else {
             return VoiceWitness::default();
@@ -1111,6 +1133,70 @@ fn voice_card_reveal(prior: Option<VoicePaint>, paint: VoicePaint, follow: bool)
         && prior.is_some_and(|old| old.fully_visible() && old != paint)
 }
 
+// The member identity must remain part of the actually visible control, not
+// only a separate upstream heading that can scroll away. Keep hit regions
+// disjoint at high scale and only enable a practically reachable rail.
+struct MemberGainLayout {
+    name: VoiceGalley,
+    name_rect: Rect,
+    controls: Rect,
+    minus: Rect,
+    plus: Rect,
+    rail: Rect,
+    track: Rect,
+    compact_value: Option<Rect>,
+    usable: bool,
+}
+
+impl MemberGainLayout {
+    fn new(ui: &Ui, min: egui::Pos2, width: f32, view_height: f32, s: f32, name: &str) -> Self {
+        let inset = (14.0 * s).min(width * 0.25);
+        let h = (52.0 * s).max(paint::MIN_HIT_TARGET_PX);
+        let edge = (58.0 * s).min(width * 0.18).max(paint::MIN_HIT_TARGET_PX);
+        let gap = 8.0 * s;
+        let usable = width >= paint::MIN_HIT_TARGET_PX;
+        let rail_usable = width >= 2.0 * edge + 2.0 * gap + paint::MIN_HIT_TARGET_PX + 20.0 * s;
+        let stacked = width < 2.0 * paint::MIN_HIT_TARGET_PX + gap;
+        let value_h = 26.0 * s;
+        let control_h = if rail_usable { h } else {
+            value_h + if stacked { 2.0 * h + gap } else { h }
+        };
+        let measure = |rows| voice_wrapped_text(ui, name, w::font_medium(16.0 * s),
+            (width - 2.0 * inset).max(1.0), rows);
+        let mut rows = 8;
+        let mut name = measure(rows);
+        while rows > 1 && name.size().y + 12.0 * s + control_h > view_height {
+            rows -= 1;
+            name = measure(rows);
+        }
+        let name_rect = Rect::from_min_size(min, vec2(width, name.size().y + 12.0 * s));
+        let controls = Rect::from_min_size(pos2(min.x, name_rect.bottom()), vec2(width, control_h));
+        let (minus, plus, rail, compact_value) = if rail_usable {
+            let minus = Rect::from_min_max(controls.min, pos2(controls.left() + edge, controls.bottom()));
+            let plus = Rect::from_min_max(pos2(controls.right() - edge, controls.top()), controls.max);
+            let rail = Rect::from_min_max(pos2(minus.right() + gap, controls.top()),
+                pos2(plus.left() - gap, controls.bottom()));
+            (minus, plus, rail, None)
+        } else {
+            // At a narrow aperture a truthful percentage and full-size step
+            // buttons survive even when a drag rail would overlap them.
+            let value = Rect::from_min_size(controls.min, vec2(width, value_h));
+            let top = value.bottom();
+            let (minus, plus) = if stacked {
+                (Rect::from_min_size(pos2(min.x, top), vec2(width, h)),
+                 Rect::from_min_size(pos2(min.x, top + h + gap), vec2(width, h)))
+            } else {
+                let w = (width - gap) * 0.5;
+                (Rect::from_min_size(pos2(min.x, top), vec2(w, h)),
+                 Rect::from_min_size(pos2(min.x + w + gap, top), vec2(w, h)))
+            };
+            (minus, plus, Rect::NOTHING, Some(value))
+        };
+        let track = if rail_usable { rail.shrink2(vec2(10.0 * s, 0.0)) } else { Rect::NOTHING };
+        Self { name, name_rect, controls, minus, plus, rail, track, compact_value, usable }
+    }
+}
+
 struct Panel {
     left: f32,
     width: f32,
@@ -1137,6 +1223,10 @@ impl Panel {
             i.raw.events.iter().any(|e| matches!(e, egui::Event::Touch {
                 phase: egui::TouchPhase::Move | egui::TouchPhase::Cancel, .. })),
         ));
+        let member_roster = call_in_view(&f.app.state, controls.view)
+            .filter(|(_, scope)| target_allowed(&f.app.state, scope.target))
+            .map_or_else(Vec::new, |(call, _)| call.people.iter()
+                .map(|person| (person.steam_id, person.stream_revision)).collect());
         let gate = VoiceGate::new(ui.ctx().data(|d| d.get_temp(key)), VoiceSurface {
             view: controls.view, visit: controls.visit, session: controls.session,
             call: call_scope(&f.app.state),
@@ -1145,7 +1235,7 @@ impl Panel {
             review: controls.pending.map(|p| (p.action, p.armed_frame)),
         }, controls.frame, ui.ctx().current_pass_index() == 0,
             !controls.enabled || !ui.is_visible() || wheel || in_scroll || f.stick_scroll != 0.0
-                || bp.focus.moved || bp.focus.last_dir.is_some());
+                || bp.focus.moved || bp.focus.last_dir.is_some()).with_member_roster(member_roster);
         Self {
             left: f.view.left() + pad, width: (f.view.width() - 2.0 * pad).max(1.0),
             y: top + 12.0 * scale, scale, input_blocked: controls.block_panel,
@@ -1272,28 +1362,25 @@ impl Panel {
 
     /// Pointer uses the actual full rail; controller gets independent focusable
     /// decrement/increment targets. Paint/drag previews don't commit an edit.
-    fn gain_slider(&mut self, bp: &mut BigPicture, ui: &Ui, id: Id, original: f32,
+    fn gain_slider(&mut self, bp: &mut BigPicture, ui: &Ui, id: Id, name: &str, original: f32,
         enabled: bool, baseline: Option<SettingsBaseline>, target: GainTarget) -> Option<SettingsPress> {
         let value = sane_volume(original);
         let s = self.scale;
-        let h = (52.0 * s).max(paint::MIN_HIT_TARGET_PX);
-        let r = Rect::from_min_size(pos2(self.left, self.y), vec2(self.width, h));
-        self.y += h + 5.0 * s;
-        let edge = (58.0 * s).min(r.width() * 0.18);
-        let minus = Rect::from_min_max(r.min, pos2(r.left() + edge, r.bottom()));
-        let plus = Rect::from_min_max(pos2(r.right() - edge, r.top()), r.max);
-        let rail = Rect::from_min_max(pos2(minus.right() + 8.0 * s, r.top()),
-            pos2(plus.left() - 8.0 * s, r.bottom()));
+        let layout = MemberGainLayout::new(ui, pos2(self.left, self.y), self.width, self.clip.height(), s, name);
+        let r = layout.name_rect.union(layout.controls);
+        self.y = r.bottom() + 5.0 * s;
+        let MemberGainLayout { name, name_rect, minus, plus, rail, track, compact_value, usable, .. } = layout;
+        let review = Some(name_rect.union(compact_value.unwrap_or(name_rect)));
         let visible = self.clip.intersect(rail);
-        let track = rail.shrink2(vec2(10.0 * s, 0.0));
-        let enabled = enabled && ui.is_enabled() && !self.input_blocked && baseline.is_some();
+        let navigable = usable && ui.is_enabled() && !self.input_blocked && baseline.is_some();
+        let enabled = enabled && navigable;
         let press = |desired| baseline.map(|base| base.press(SettingsEdit::gain(target, original, desired)));
         let rail_press = press(None);
         let response = (enabled && visible.is_positive() && track.width() > 1.0)
             .then(|| ui.interact(visible, id.with("track"), egui::Sense::click_and_drag()));
         let proof = if response.is_some() {
             self.witness(ui, id.with("track"),
-                VoicePaint { rect: rail, clip: self.clip, review: None }, true, rail_press.as_ref())
+                VoicePaint { rect: rail, clip: self.clip, review }, true, rail_press.as_ref())
         } else {
             VoiceWitness::default()
         };
@@ -1302,10 +1389,12 @@ impl Panel {
         };
         let candidate = response.as_ref().and_then(|hit| hit.interact_pointer_pos())
             .filter(|p| visible.contains(*p)).map(gain_at);
-        let y = rail.center().y + 6.0 * s;
-        let p = ui.painter_at(r);
+        let p = ui.painter_at(r.intersect(self.clip));
         p.rect_filled(r, 0.0, SpPalette::GREYNEUTRAL_5);
-        if track.width() > 1.0 {
+        p.galley(pos2(name_rect.left() + (14.0 * s).min(self.width * 0.25),
+            name_rect.top() + 6.0 * s), name, SpPalette::GREYNEUTRAL_11);
+        if usable && track.width() > 1.0 {
+            let y = rail.center().y + 6.0 * s;
             let shown = response.as_ref().filter(|hit| proof.held && hit.dragged())
                 .and(candidate).unwrap_or(value);
             let x = egui::lerp(track.left()..=track.right(), shown / 4.0);
@@ -1316,10 +1405,26 @@ impl Panel {
                 &format!("{:.0}%", shown * 100.0), w::font_medium(14.0 * s),
                 SpPalette::HIGH_EMPHASIS, rail.width());
         }
-        if !enabled { return None; }
-        let down = self.action(bp, ui, id.with("down"), minus, "−", None, None, false, None,
+        if let Some(rect) = compact_value {
+            paint::line(&p, rect.center(), egui::Align2::CENTER_CENTER, &format!("{:.0}%", value * 100.0),
+                w::font_medium(14.0 * s), SpPalette::HIGH_EMPHASIS, rect.width());
+        }
+        if !usable { return None; }
+        if !enabled {
+            // Keep the same-member navigation identity during a transient
+            // unavailable stream, but never create an operation witness.
+            for (key, rect, label) in [(id.with("down"), minus, "−"), (id.with("up"), plus, "+")] {
+                if navigable {
+                    let _ = bp.focus.item(ui, key, rect, self.clip, Place::Page);
+                }
+                paint::line(&p, rect.center(), egui::Align2::CENTER_CENTER, label,
+                    w::font_medium(16.0 * s), SpPalette::GREYNEUTRAL_10, rect.width());
+            }
+            return None;
+        }
+        let down = self.action(bp, ui, id.with("down"), minus, "−", None, None, false, review,
             press(Some(step_volume(value, -1.0))).as_ref());
-        let up = self.action(bp, ui, id.with("up"), plus, "+", None, None, false, None,
+        let up = self.action(bp, ui, id.with("up"), plus, "+", None, None, false, review,
             press(Some(step_volume(value, 1.0))).as_ref());
         if let Some(activated) = down.or(up) {
             return activated.settings();
@@ -1332,6 +1437,26 @@ impl Panel {
             }
         }
         None
+    }
+
+    fn member_settings_card(&mut self, bp: &mut BigPicture, ui: &Ui, id: Id, name: &str,
+        action: &str, value: Option<&str>, enabled: bool, press: Option<SettingsPress>) -> Option<SettingsPress> {
+        let text = VoiceCardLayout::new(ui, self.width, self.clip.height(), self.scale, name, Some(action), value);
+        let rect = Rect::from_min_size(pos2(self.left, self.y), vec2(self.width, text.height));
+        self.y += text.height + 5.0 * self.scale;
+        let navigable = ui.is_enabled() && !self.input_blocked && press.is_some()
+            && rect.width() >= paint::MIN_HIT_TARGET_PX;
+        if !enabled || !navigable {
+            if navigable {
+                let _ = bp.focus.item(ui, id, rect, self.clip, Place::Page);
+            }
+            text.paint(ui, rect, self.clip, false, false, false);
+            return None;
+        }
+        let hit = sp_row_action(ui, &mut bp.focus, id, rect, self.clip, "", None, None, false, self.scale);
+        text.paint(ui, rect, self.clip, true, hit.focused, false);
+        self.guard_hit(bp, ui, id, VoicePaint { rect: action_hit_rect(rect), clip: self.clip, review: None },
+            hit, press.as_ref()).and_then(VoiceActivation::settings)
     }
 
     fn row(&mut self, bp: &mut BigPicture, ui: &Ui, id: Id, title: &str,
@@ -1952,11 +2077,10 @@ fn activity_route_current(state: &State, scope: VoiceCallScope, input: bool) -> 
 fn participant_label(state: &State, scope: VoiceCallScope, call: &Call,
     person: &model::voice::Participant) -> &'static str {
     let own = person.steam_id == state.steam_id;
-    // A remote speaker's own mute/deafen signal and the local preference
-    // are different facts; the per-person setting row continues to display
-    // local playback mute separately, never as their remote mic status.
-    if if own { call.deaf } else { person.deaf } { t!("Sound off") }
-    else if if own { call.muted } else { person.muted || person.no_mic } { t!("Muted") }
+    // Listening and emitting audio are independent. Remote playback mute
+    // is a local preference; it never becomes the remote microphone state.
+    if if own { call.muted } else { person.muted } { t!("Muted") }
+    else if !own && person.no_mic { t!("Microphone unavailable") }
     else if call.phase == CallPhase::InCall && person.talking
         && if own { call.mic_problem.is_none() && activity_route_current(state, scope, true) }
         else { person.stream_revision != 0 && !call.deaf && call.speaker_problem.is_none()
@@ -1965,6 +2089,38 @@ fn participant_label(state: &State, scope: VoiceCallScope, call: &Call,
             && sane_volume(state.voice_settings.volume_of(person.steam_id)) > 0.0
             && activity_route_current(state, scope, false) } { t!("Talking") }
     else { t!("In voice chat") }
+}
+
+fn participant_sound_status(state: &State, call: &Call,
+    person: &model::voice::Participant) -> Option<&'static str> {
+    let sound_off = if person.steam_id == state.steam_id { call.deaf } else { person.deaf };
+    sound_off.then(|| t!("Sound off"))
+}
+
+fn member_receipt_matches(change: &VoiceSettingsChange, who: SteamId, revision: u64) -> bool {
+    revision != 0 && match change {
+        VoiceSettingsChange::PersonGain { who: member, stream_revision, .. }
+        | VoiceSettingsChange::PersonMute { who: member, stream_revision, .. } =>
+            *member == who && *stream_revision == revision,
+        _ => false,
+    }
+}
+
+fn settings_outcome_label(outcome: &VoiceSettingsOutcome) -> Option<&'static str> {
+    match outcome {
+        VoiceSettingsOutcome::Unavailable => Some(t!("Device or stream unavailable. Kept the previous setting.")),
+        VoiceSettingsOutcome::Stale => Some(t!("Voice settings changed. Review and try again.")),
+        VoiceSettingsOutcome::Invalid => Some(t!("This voice setting is unavailable.")),
+        VoiceSettingsOutcome::Preference => Some(t!("Selected for the next voice connection.")),
+        VoiceSettingsOutcome::Applied => None,
+    }
+}
+
+fn member_controls_id(scope: VoiceCallScope, visit: u64, who: SteamId) -> Id {
+    // Navigation identity is the actual member within the current call visit.
+    // Stream incarnation remains part of SettingsPress and the precise roster
+    // witness, so reacquiring a stream does not acquire a stale edit.
+    voice_id((scope, visit, who, "member-controls"))
 }
 
 fn render_call_details(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel,
@@ -2010,6 +2166,12 @@ fn render_call_details(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Pane
     }
     if !matches!(call.phase, CallPhase::InCall | CallPhase::Reconnecting) { return; }
     panel.text(ui, t!("People in voice chat"), true);
+    let request = ui.ctx().data(|d| d.get_temp::<(View, u64, VoiceSettingsTicket)>(voice_id("settings-request")));
+    let member_receipt = request.filter(|(view, visit, ticket)|
+        *view == controls.view && *visit == controls.visit
+            && ticket.session == scope.session && ticket.call == Some(scope))
+        .and_then(|(_, _, ticket)| state.voice_settings.readback.receipt.as_ref()
+            .filter(|receipt| receipt.ticket == ticket));
     // Ambiguous duplicate IDs are not a member stream; avoid first-row wins.
     let mut seen = std::collections::HashSet::new();
     let mut ambiguous = std::collections::HashSet::new();
@@ -2022,15 +2184,22 @@ fn render_call_details(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Pane
         let own = id == state.steam_id;
         let name = if own { t!("You").to_string() } else { state.persona(id).display_name() };
         let status = participant_label(state, scope, call, person);
-        panel.card(bp, ui, voice_id((scope, id, "participant-readout")), &name, Some(status), None,
+        let sound = participant_sound_status(state, call, person);
+        panel.card(bp, ui, voice_id((scope, id, "participant-readout")), &name, Some(status), sound,
             false, false);
-        if own || !live { continue; }
+        if own { continue; }
         let stream_revision = person.stream_revision;
-        let ready = enabled && stream_revision != 0 && state.voice_settings.readback.session == Some(scope.session);
-        let key = voice_id((scope, controls.visit, id, stream_revision));
         let baseline = SettingsBaseline::observed(state);
+        // The roster is still the current call during reconnect. Keep its
+        // known preferences and passive focus identity, not a writable stream.
+        if baseline.is_none() {
+            panel.text(ui, t!("This voice setting is unavailable."), false);
+            continue;
+        }
+        let ready = live && enabled && stream_revision != 0;
+        let key = member_controls_id(scope, controls.visit, id);
         let target = GainTarget::Member(id, stream_revision);
-        if let Some(press) = panel.gain_slider(bp, ui, key.with("volume"), target.original(state),
+        if let Some(press) = panel.gain_slider(bp, ui, key.with("volume"), &name, target.original(state),
             ready, baseline, target) {
             controls.choose(Intent::Settings(press));
         }
@@ -2038,12 +2207,17 @@ fn render_call_details(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Pane
         let press = baseline.map(|baseline| baseline.press(SettingsEdit::PersonMute {
             who: id, stream_revision, original: muted, desired: !muted,
         }));
-        if let Some(press) = panel.settings_row(bp, ui, key.with("mute"),
+        if let Some(press) = panel.member_settings_card(bp, ui, key.with("mute"), &name,
             if muted { t!("Unmute for me") } else { t!("Mute for me") },
-            None, Some(if muted { t!("Muted") } else { t!("On") }), ready, press) {
+            muted.then(|| t!("Muted")), ready, press) {
             controls.choose(Intent::Settings(press));
         }
         if stream_revision == 0 { panel.text(ui, t!("Waiting for this participant’s audio stream."), false); }
+        if live && let Some(receipt) = member_receipt
+            && member_receipt_matches(&receipt.change, id, stream_revision)
+            && let Some(label) = settings_outcome_label(&receipt.outcome) {
+            panel.stage_text(ui, label, false);
+        }
     }
 }
 
@@ -2365,15 +2539,11 @@ fn settings(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel, controls
     if let Some((_, _, ticket)) = observed.filter(|(view, visit, ticket)|
         *view == controls.view && *visit == controls.visit && ticket.session == session && ticket.call == call_scope(state))
         && let Some(receipt) = s.readback.receipt.as_ref().filter(|r| r.ticket == ticket
-            && !matches!(&r.change, VoiceSettingsChange::Input(_) | VoiceSettingsChange::Output(_)))
+            && !matches!(&r.change, VoiceSettingsChange::Input(_) | VoiceSettingsChange::Output(_)
+                | VoiceSettingsChange::PersonGain { .. } | VoiceSettingsChange::PersonMute { .. }))
+        && let Some(label) = settings_outcome_label(&receipt.outcome)
     {
-        match receipt.outcome {
-            VoiceSettingsOutcome::Unavailable => panel.text(ui, t!("Device or stream unavailable. Kept the previous setting."), false),
-            VoiceSettingsOutcome::Stale => panel.text(ui, t!("Voice settings changed. Review and try again."), false),
-            VoiceSettingsOutcome::Invalid => panel.text(ui, t!("This voice setting is unavailable."), false),
-            VoiceSettingsOutcome::Preference => panel.text(ui, t!("Selected for the next voice connection."), false),
-            VoiceSettingsOutcome::Applied => {}
-        }
+        panel.stage_text(ui, label, false);
     }
     if panel.row(bp, ui, voice_id((session, "devices")), t!("Look for devices again"), None, None, false, enabled) {
         controls.choose(Intent::Devices);
@@ -3026,7 +3196,9 @@ mod tests {
             state.voice_settings.output_volume = 1.0;
             state.voice.call.as_mut().unwrap().deaf = true;
             assert_eq!(label(&state, next, &remote), t!("In voice chat"));
-            assert_eq!(label(&state, next, &own), t!("Sound off"));
+            assert_eq!(label(&state, next, &own), t!("Talking"));
+            assert_eq!(participant_sound_status(&state, state.voice.call.as_ref().unwrap(), &own),
+                Some(t!("Sound off")));
             state.voice.call.as_mut().unwrap().deaf = false;
             state.voice.call.as_mut().unwrap().speaker_problem = Some("fixture".into());
             assert_eq!(label(&state, next, &remote), t!("In voice chat"));
@@ -3043,6 +3215,151 @@ mod tests {
             });
             assert_eq!(label(&state, next, &remote), t!("In voice chat"));
             assert_eq!(label(&state, next, &own), t!("In voice chat"));
+        }
+    }
+
+    #[test]
+    fn w52_voice_participant_status_columns_do_not_overlap() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                for width in [254.0, 684.0] {
+                    let card = VoiceCardLayout::new(ui, width, 480.0, scale,
+                        "FixtureLongParticipantName_01234567890123456789",
+                        Some(t!("Talking")), Some(t!("Sound off")));
+                    let detail = card.detail.as_ref().unwrap();
+                    let sound = card.value.as_ref().unwrap();
+                    assert!(!detail.elided && !sound.elided);
+                    let bounds = [
+                        Rect::from_min_size(pos2(card.title_pos.x, card.title_pos.y), card.title.size()),
+                        Rect::from_min_size(pos2(card.detail_pos.x, card.detail_pos.y), detail.size()),
+                        Rect::from_min_size(pos2(card.value_pos.x, card.value_pos.y), sound.size()),
+                    ];
+                    let card_bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, card.height));
+                    assert!(bounds.iter().all(|r| card_bounds.contains_rect(*r)));
+                    for (i, field) in bounds.iter().enumerate() {
+                        assert!(bounds[i + 1..].iter().all(|other| !field.intersects(*other)));
+                    }
+                }
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_voice_member_gain_identity_and_hit_geometry_at_high_scale() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let long = "FixtureLongParticipantName_01234567890123456789_abcdef";
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                for width in [254.0, 684.0] {
+                    let layout = MemberGainLayout::new(ui, pos2(0.0, 0.0), width, 480.0, scale, long);
+                    assert!(layout.usable && layout.compact_value.is_none());
+                    let controls = layout.controls;
+                    assert!(layout.name_rect.bottom() <= controls.top());
+                    assert!(layout.name_rect.contains_rect(Rect::from_min_size(
+                        pos2((14.0 * scale).min(width * 0.25), 6.0 * scale), layout.name.size())));
+                    assert!(controls.contains_rect(layout.minus) && controls.contains_rect(layout.plus)
+                        && controls.contains_rect(layout.rail) && layout.rail.contains_rect(layout.track));
+                    assert!(layout.minus.width() >= paint::MIN_HIT_TARGET_PX
+                        && layout.plus.width() >= paint::MIN_HIT_TARGET_PX);
+                    assert!(!layout.minus.intersects(layout.rail) && !layout.plus.intersects(layout.rail));
+                    let clipped = VoicePaint { rect: action_hit_rect(layout.minus), clip: controls,
+                        review: Some(layout.name_rect) };
+                    assert!(!clipped.fully_visible(), "name cannot scroll away from member activation");
+                    assert!(VoicePaint { clip: layout.name_rect.union(controls), ..clipped }.fully_visible());
+                    let mute = VoiceCardLayout::new(ui, width, 480.0, scale, long,
+                        Some(t!("Unmute for me")), Some(t!("Muted")));
+                    assert!(!mute.detail.as_ref().unwrap().elided && !mute.value.as_ref().unwrap().elided);
+                    assert!(mute.height <= 480.0);
+                }
+                let compact = MemberGainLayout::new(ui, pos2(0.0, 0.0), 120.0, 480.0, scale, long);
+                assert!(compact.usable && compact.compact_value.is_some());
+                assert!(compact.minus.width() >= paint::MIN_HIT_TARGET_PX
+                    && compact.plus.width() >= paint::MIN_HIT_TARGET_PX);
+                let value = compact.compact_value.unwrap();
+                assert!(!value.intersects(compact.minus.shrink(0.1))
+                    && !value.intersects(compact.plus.shrink(0.1))
+                    && !compact.minus.intersects(compact.plus));
+                assert!(compact.controls.contains_rect(compact.minus) && compact.controls.contains_rect(compact.plus));
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_voice_member_roster_change_fences_fallback_focus_and_old_stream() {
+        use egui::TouchPhase::{End, Start};
+        let (state, session, call) = w17_state(CallTarget::Friend(9));
+        let baseline = SettingsBaseline::observed(&state).unwrap();
+        let surface = VoiceSurface { session: Some(session), call: Some(call), ..w26_surface() };
+        let row = member_controls_id(call, 7, 11).with("volume").with("up");
+        assert_ne!(row, member_controls_id(call, 7, 10).with("volume").with("up"));
+        assert_ne!(row, member_controls_id(call, 8, 11).with("volume").with("up"));
+        let target = GainTarget::Member(11, 5);
+        let press = baseline.press(SettingsEdit::gain(target, target.original(&state), Some(1.1)));
+        let replacement = GainTarget::Member(11, 6);
+        let new_press = baseline.press(SettingsEdit::gain(replacement, replacement.original(&state), Some(1.1)));
+        let paint = w26_paint();
+        let first_roster = vec![(10, 3), (11, 5)];
+        let mut first = VoiceGate::new(None, surface, 1, true, false).with_member_roster(first_roster.clone());
+        first.observe_operation(row, paint, &[], false, Some(&press));
+        let mut fallback = VoiceGate::new(Some(first.next), surface, 2, true, false)
+            .with_member_roster(vec![(11, 5)]);
+        let proof = fallback.observe_operation(row, paint, &[], false, Some(&press));
+        assert!(!fallback.permit(&proof, false, false), "old focused member's edge cannot fall onto unchanged neighbor");
+        let mut settled = VoiceGate::new(Some(fallback.next), surface, 3, true, false)
+            .with_member_roster(vec![(11, 5)]);
+        let down = [w26_touch(1, Start, paint.rect.center())];
+        assert!(settled.observe_operation(row, paint, &down, false, Some(&press)).held);
+        let mut replaced = VoiceGate::new(Some(settled.next), surface, 4, true, false)
+            .with_member_roster(vec![(11, 6)]);
+        let up = [w26_touch(1, End, paint.rect.center())];
+        let proof = replaced.observe_operation(row, paint, &up, false, Some(&new_press));
+        assert!(!replaced.permit(&proof, true, false));
+        let mut fresh = VoiceGate::new(Some(replaced.next), surface, 5, true, false)
+            .with_member_roster(vec![(11, 6)]);
+        let proof = fresh.observe_operation(row, paint, &[], false, Some(&new_press));
+        assert!(fresh.permit(&proof, false, false), "same member retains focus, fresh operation needs current stream");
+        assert!(member_receipt_matches(&replacement.change(1.1), 11, 6));
+        assert!(!member_receipt_matches(&target.change(1.1), 11, 6));
+        assert!(!member_receipt_matches(&replacement.change(1.1), 10, 6));
+        assert!(!member_receipt_matches(&replacement.change(1.1), 11, 0));
+        assert!(!member_receipt_matches(&VoiceSettingsChange::InputGain(1.1), 11, 6));
+    }
+
+    #[test]
+    fn w52_voice_listening_and_microphone_readouts_are_independent() {
+        for target in [CallTarget::Friend(9), w36_room()] {
+            let (mut state, session, scope) = w17_state(target);
+            let own = model::voice::Participant { steam_id: session.account, talking: true,
+                ..Default::default() };
+            let mut remote = model::voice::Participant { steam_id: 9, stream_revision: 4,
+                talking: true, deaf: true, ..Default::default() };
+            state.voice_settings.readback.capture = Some((scope, 8));
+            state.voice_settings.readback.input_device.verified_route = Some((scope, "a".into()));
+            state.voice_settings.readback.output_device.verified_route = Some((scope, "a".into()));
+            state.voice.call.as_mut().unwrap().muted = false;
+            let shown = |s: &State, p: &model::voice::Participant| {
+                let call = s.voice.call.as_ref().unwrap();
+                (participant_label(s, scope, call, p), participant_sound_status(s, call, p))
+            };
+            // The remote has turned off their own speakers; we can still hear them.
+            assert_eq!(shown(&state, &remote), (t!("Talking"), Some(t!("Sound off"))));
+            remote.muted = true;
+            assert_eq!(shown(&state, &remote), (t!("Muted"), Some(t!("Sound off"))));
+            remote.muted = false;
+            remote.no_mic = true;
+            assert_eq!(shown(&state, &remote), (t!("Microphone unavailable"), Some(t!("Sound off"))));
+            remote.no_mic = false;
+            state.voice.call.as_mut().unwrap().deaf = true;
+            assert_eq!(shown(&state, &remote), (t!("In voice chat"), Some(t!("Sound off"))));
+            assert_eq!(shown(&state, &own), (t!("Talking"), Some(t!("Sound off"))));
+            state.voice.call.as_mut().unwrap().muted = true;
+            assert_eq!(shown(&state, &own), (t!("Muted"), Some(t!("Sound off"))));
+            state.voice.call.as_mut().unwrap().muted = false;
+            state.voice_settings.readback.capture = None;
+            assert_eq!(shown(&state, &own), (t!("In voice chat"), Some(t!("Sound off"))));
         }
     }
 

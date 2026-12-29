@@ -74,7 +74,10 @@ pub struct Post {
     pub hours: String,
     pub votes_up: u32,
     pub funny: u32,
+    /// Legacy count. Zero also represents unavailable or unparseable data.
     pub comments: u32,
+    /// True when the source explicitly reported an exact count (including zero).
+    pub comments_reported: bool,
     pub views: u32,
     pub live: bool,
     /// The Workshop / screenshot id, when it's a shared file.
@@ -83,6 +86,22 @@ pub struct Post {
     /// few icons, then "+18").
     pub more: u32,
 }
+
+impl Post {
+    /// Exact comment count when available. Legacy producers with a nonzero
+    /// count remain readable; their default zero is not proof of no comments.
+    pub fn comment_count(&self) -> Option<u32> {
+        (self.comments_reported || self.comments != 0).then_some(self.comments)
+    }
+
+    fn set_comment_count(&mut self, count: Option<u32>) {
+        self.comments = count.unwrap_or_default();
+        self.comments_reported = count.is_some();
+    }
+}
+
+#[cfg(test)]
+mod tests;
 
 /// Sections of the community-wide feed, as on Steam's community home.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

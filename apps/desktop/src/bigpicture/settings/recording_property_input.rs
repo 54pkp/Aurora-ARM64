@@ -3,6 +3,26 @@
 
 use egui::Id;
 use model::AppId;
+use crate::bigpicture::system::recording::{RecordingMode, RecordingState};
+use crate::app::client_lifecycle::RecentRecordingState;
+
+/// The chord runs in the uncovered game. A terminal receipt is independent
+/// of the next shortcut, while a pending save still occupies the worker.
+pub(in crate::bigpicture) fn recording_replay_instruction(
+    target: Option<AppId>,
+    mode: RecordingMode,
+    state: Option<&RecordingState>,
+    recent: Option<&RecentRecordingState>,
+) -> Option<(&'static str, &'static str)> {
+    let game = target?;
+    (mode == RecordingMode::Background
+        && matches!(state, Some(RecordingState::Recording { app_id: Some(id), .. }) if *id == game)
+        && !matches!(recent, Some(RecentRecordingState::Saving)))
+        .then(|| (
+            i18n::t!("Save last 30 seconds"),
+            i18n::t!("Return to the game and press Guide + Select to save a clip."),
+        ))
+}
 
 /// Preferences still use their original account/visit/policy CAS. Language
 /// is presentation provenance, not permission: an old painted choice must
@@ -248,6 +268,28 @@ impl RecordingPropertyInput {
 mod tests {
     use super::{RecordingPropertyInput as Input, RecordingPropertyRow as Row, RecordingPropertyRows as Rows};
     use egui::Id;
+
+    #[test]
+    fn w52_replay_hint_survives_a_receipt_only_for_the_active_background_game() {
+        use super::{recording_replay_instruction as hint, RecentRecordingState, RecordingMode::*, RecordingState};
+        let active = RecordingState::Recording { app_id: Some(7), started_unix_secs: 1 };
+        let saved = RecentRecordingState::Saved { duration_ms: 12_345 };
+        let initial = hint(Some(7), Background, Some(&active), None);
+        assert!(initial.is_some());
+        assert_eq!(hint(Some(7), Background, Some(&active), Some(&saved)), initial);
+        let failed = RecentRecordingState::Failed {
+            reason: crate::app::client_lifecycle::RecordingSaveFailure::Writeback,
+        };
+        assert_eq!(hint(Some(7), Background, Some(&active), Some(&failed)), initial);
+        assert!(hint(Some(7), Background, Some(&active), Some(&RecentRecordingState::Saving)).is_none());
+        for mode in [Manual, Off] {
+            assert!(hint(Some(7), mode, Some(&active), Some(&saved)).is_none());
+        }
+        for target in [None, Some(8)] {
+            assert!(hint(target, Background, Some(&active), Some(&saved)).is_none());
+        }
+        assert!(hint(Some(7), Background, Some(&RecordingState::Idle), Some(&saved)).is_none());
+    }
 
     #[test]
     fn w48_recording_choice_does_not_follow_a_different_game_or_language() {

@@ -131,6 +131,18 @@ pub(super) fn load(owner: u64) -> io::Result<Record> {
     { Err(denied(io::ErrorKind::Unsupported)) }
 }
 
+/// Check a no-op Save against fresh owner-scoped state, not just the cache.
+pub(super) fn verify_unchanged(
+    before: &Record,
+    read: impl FnOnce(u64) -> io::Result<Record>,
+) -> io::Result<Record> {
+    let current = read(before.owner)?;
+    if current != *before {
+        return Err(denied(io::ErrorKind::WouldBlock));
+    }
+    Ok(current)
+}
+
 pub(super) fn commit(owner: u64, before: &Record, after: &Record, engine: &Engine, epoch: u64) -> io::Result<Record> {
     if owner == 0 || before.owner != owner || after.owner != owner {
         return Err(denied(io::ErrorKind::PermissionDenied))
@@ -375,6 +387,37 @@ mod tests {
         third.slots[2] = "\ninvalid".into();
         assert!(again.edited(&english, &third).is_err());
         assert!(again.edited(&english, &english).unwrap().is_none());
+    }
+
+    #[test]
+    fn w52_quick_chat_noop_save_verifies_current_owner_revision() {
+        let base = Record::blank(17);
+        let before = base.snapshot(3, i18n::Lang::English);
+        assert!(base.edited(&before, &before).unwrap().is_none());
+        let verified = verify_unchanged(&base, |owner| {
+            assert_eq!(owner, 17);
+            Ok(base.clone())
+        })
+        .unwrap();
+        assert!(verified == base);
+
+        // An independent writer can restore the same text at a new revision.
+        let mut custom = before.clone();
+        custom.slots[2] = "\u{5408}\u{6210}\u{5019}\u{9009} \u{1f469}\u{200d}\u{1f4bb}".into();
+        let next = base.edited(&before, &custom).unwrap().unwrap();
+        let visible = next.snapshot(3, i18n::Lang::English);
+        let mut reset = visible.clone();
+        reset.slots[2].clear();
+        let newer = next.edited(&visible, &reset).unwrap().unwrap();
+        assert_eq!(before.slots, newer.snapshot(3, i18n::Lang::English).slots);
+
+        let disagreed = match verify_unchanged(&base, |_| Ok(newer)) {
+            Err(error) => error.kind(),
+            Ok(_) => panic!("stale snapshot was accepted"),
+        };
+        assert_eq!(disagreed, io::ErrorKind::WouldBlock);
+        assert!(verify_unchanged(&base, |_| Ok(Record::blank(29))).is_err());
+        assert!(verify_unchanged(&base, |_| Err(denied(io::ErrorKind::InvalidData))).is_err());
     }
 
     #[test]

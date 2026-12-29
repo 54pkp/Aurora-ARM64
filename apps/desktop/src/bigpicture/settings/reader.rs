@@ -259,6 +259,26 @@ fn label_for_key(key:&str,cfg:&AccessibilityConfig,reduced_motion:bool,shown_tex
             format!("{} {}%",which.label(),which.get(prefs))}
     })
 }
+fn public_row_label(
+    row: &Row, cfg: &AccessibilityConfig, reduced_motion: bool, shown_text_pct: u8,
+) -> Option<(Id, String)> {
+    let key = match row {
+        Row::Toggle { key, .. } | Row::Choice { key, .. } | Row::Button { key, .. } => key.as_str(),
+        _ => return None,
+    };
+    let label = if key == "disp-acc-mono-audio" {
+        // Mono Audio is owned by the live mixer. Its painted toggle carries
+        // the routing readback. A locked row can be pending or unsupported,
+        // so only name the control there. Never copy the provider's note.
+        let Row::Toggle { on, enabled, .. } = row else { return None };
+        let name = t!("Mono Audio");
+        if *enabled { format!("{name} {}", on_off(*on)) } else { name.to_owned() }
+    } else {
+        label_for_key(key, cfg, reduced_motion, shown_text_pct)?
+    };
+    Some((Id::unique(("bp-set-row", ACCESSIBILITY, key)), label))
+}
+
 // Construction is not actual visible focus. READER-FOCUS alone can offer a
 // same-pass public entry after a genuine fully visible final focus witness.
 pub(super) fn publish_public_labels(bp:&BigPicture,ctx:&egui::Context,rows:&[Row],reduced_motion:bool,shown_text_pct:u8){
@@ -266,10 +286,7 @@ pub(super) fn publish_public_labels(bp:&BigPicture,ctx:&egui::Context,rows:&[Row
     let allowed=Scope::capture(bp,ctx).is_some_and(|scope|read_known(ctx,scope))
         &&cfg.reader_settings().enabled&&!reader::failed();
     let labels:Vec<(Id,String)>=if allowed{
-        rows.iter().filter_map(|row|{
-            let key=match row{Row::Toggle{key,..}|Row::Choice{key,..}|Row::Button{key,..}=>key.as_str(),_=>return None};
-            label_for_key(key,cfg,reduced_motion,shown_text_pct).map(|label|(Id::unique(("bp-set-row",ACCESSIBILITY,key)),label))
-        }).collect()
+        rows.iter().filter_map(|row| public_row_label(row, cfg, reduced_motion, shown_text_pct)).collect()
     }else{Vec::new()};
     publish_label_map(ctx,labels);
 }
@@ -382,6 +399,42 @@ mod tests{
         set_status(&ctx,scope,true);
         assert!(preference_read_known(&ctx));
     }
+    #[test]
+    fn w52_reader_mono_uses_only_visible_toggle_readback_and_public_name() {
+        use crate::bigpicture::focus::reader as focus_reader;
+        let cfg = AccessibilityConfig::default();
+        let key = "disp-acc-mono-audio";
+        let id = Id::unique(("bp-set-row", ACCESSIBILITY, key));
+        let scope = focus_reader::Scope { owner: 1, login: 2, visit: 3, layer: focus_reader::Layer::Page };
+        for (enabled, on, visible) in [(true, true, true), (true, false, true),
+            (false, false, true), (false, true, true), (true, true, false)]
+        {
+            let ctx = egui::Context::default();
+            let row = toggle_enabled(key, "private fixture", "untrusted note", on, enabled,
+                act(|_, _, _| panic!("focus must never change audio routing")));
+            let entry = public_row_label(&row, &cfg, false, 125).unwrap();
+            assert_eq!(entry.0, id);
+            // Exercise the retained-pass arbiter only. No backend or speech worker.
+            focus_reader::begin(&ctx, true);
+            focus_reader::begin_layer(&ctx, Some(scope));
+            publish_label_map(&ctx, vec![entry]);
+            focus_reader::offer_accessibility(&ctx, id, visible);
+            focus_reader::select(&ctx, Some((scope, id)));
+            let expected = if !visible {
+                focus_reader::Effect::None
+            } else if enabled {
+                focus_reader::Effect::Speak(format!("{} {}", t!("Mono Audio"), on_off(on)))
+            } else {
+                focus_reader::Effect::Speak(t!("Mono Audio").to_owned())
+            };
+            assert_eq!(focus_reader::end(&ctx, true), expected);
+        }
+        let wrong_kind = action_row(key, icons::REFRESH, "private fixture", act(|_, _, _| {}));
+        assert!(public_row_label(&wrong_kind, &cfg, false, 125).is_none());
+        let unknown = toggle("disp-acc-mono-audio-private", "private fixture", "", true, act(|_, _, _| {}));
+        assert!(public_row_label(&unknown, &cfg, false, 125).is_none());
+    }
+
     #[test]
     fn w50_reader_public_keys_are_explicit_and_never_accept_private_strings(){
         let cfg=AccessibilityConfig::default();

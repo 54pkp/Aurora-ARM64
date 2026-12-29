@@ -180,6 +180,25 @@ struct ListAnchor {
     neighbor: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CatalogFocus {
+    tab: WorkshopTab,
+    page: u32,
+    revision: u64,
+    index: usize,
+    anchor: ListAnchor,
+}
+
+impl CatalogFocus {
+    fn needs_reveal(self, tab: WorkshopTab, page: u32, owner: SteamId, app: AppId,
+        revision: u64, ids: &[u64], current: Option<Id>) -> bool {
+        (self.tab,self.page,self.anchor.owner,self.anchor.app)==(tab,page,owner,app)
+            && current==Some(catalog_row_id(owner,app,tab,self.anchor.item))
+            && (self.revision!=revision
+                || ids.iter().position(|id|*id==self.anchor.item)!=Some(self.index))
+    }
+}
+
 // Remember only the edge we followed. The parent's title for a dependency
 // is not an independent Workshop record or evidence of a subscription.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -356,11 +375,12 @@ pub(crate) struct History {
     blocked: ReadCache<(AppId, u64), WorkshopItemFailure, 96>,
     list_anchor: Option<ListAnchor>,
     catalog_return: Option<(WorkshopTab, u32, ListAnchor)>,
-    catalog_focus: Option<(WorkshopTab, u32, u64, ListAnchor)>,
+    catalog_focus: Option<CatalogFocus>,
     browse_revision: u64,
     sub_revision: u64,
     history_focus_index: Option<usize>,
     list_activation: ListActivation,
+    pager_activation: ListActivation,
     local_page: u32,
     dependency: Option<DependencyLink>,
     dependency_path: Vec<u64>,
@@ -903,11 +923,9 @@ impl History {
     }
 
     fn clear_catalog_pages(&mut self) {
-        self.catalog_return = None;
-        self.catalog_focus = None;
+        self.forget_list_restore();
         self.browse_revision = 0;
         self.sub_revision = 0;
-        self.list_activation = ListActivation::default();
         self.browse_page = 1;
         self.browse_total = 0;
         self.browse_items.clear();
@@ -919,17 +937,21 @@ impl History {
     }
 
     fn defer_catalog_focus(&mut self, tab: WorkshopTab, page: u32) {
-        if self.catalog_return.is_none() && let Some((saved, _, _, anchor)) = self.catalog_focus
-            && saved == tab && anchor.owner == self.owner && anchor.app == self.catalog_app
+        if self.catalog_return.is_none() && let Some(saved) = self.catalog_focus
+            && saved.tab == tab && saved.anchor.owner == self.owner && saved.anchor.app == self.catalog_app
         {
-            self.catalog_return = Some((tab, page, anchor));
+            self.catalog_return = Some((tab, page, saved.anchor));
         }
     }
 
     fn forget_list_restore(&mut self) {
         self.catalog_return = None;
         self.catalog_focus = None;
+        self.list_anchor = None;
+        self.restore_on_list = false;
+        self.history_focus_index = None;
         self.list_activation = ListActivation::default();
+        self.pager_activation = ListActivation::default();
     }
 
     /// List UI is labeled only by the term used by its scoped receipt. A
@@ -1813,12 +1835,15 @@ fn list_full_response(scope:ListRowScope, hit:&super::Hit)->bool {
         && hit.response.as_ref().is_some_and(|r|r.enabled() && r.rect==scope.bounds && r.interact_rect==scope.bounds)
 }
 fn list_gesture(bp:&mut BigPicture,ui:&Ui,scope:ListRowScope,hit:&super::Hit,controller:bool)->DependencyIntent{
+    scoped_list_gesture(&mut bp.workshop.list_activation,ui,scope,hit,controller)
+}
+fn scoped_list_gesture(activation:&mut ListActivation,ui:&Ui,scope:ListRowScope,hit:&super::Hit,controller:bool)->DependencyIntent {
     let primary=hit.response.as_ref().is_some_and(|r|r.clicked_by(egui::PointerButton::Primary));
     let full=list_full_response(scope,hit);
     ui.input(|input|{
         let pointer=input.pointer.primary_down()||input.pointer.primary_released()
             || input.events.iter().any(|e|matches!(e,egui::Event::Touch{..}));
-        bp.workshop.list_activation.observe(scope,full,hit.activated,controller&&!pointer,primary,&input.events)
+        activation.observe(scope,full,hit.activated,controller&&!pointer,primary,&input.events)
     })
 }
 fn recover_list_focus(bp:&mut BigPicture,id:Id){
@@ -2164,6 +2189,42 @@ fn draw_pill_row(
     y: &mut f32,
     items: &[(Id, Option<&str>, &str, paint::Kind, QaAction)],
 ) -> Option<usize> {
+    draw_pill_row_inner(bp,ui,f,x,rw,y,items,None)
+}
+
+// Stable control IDs support focus navigation; direction contact/A evidence
+// belongs to the exact current page/receipt/geometry, not that reusable ID.
+#[derive(Clone, Copy)]
+struct PagerView {
+    owner:SteamId, app:AppId, tab:WorkshopTab, page:u32, revision:u64,
+}
+impl PagerView {
+    fn scope(self, direction:usize, epoch:u64, page_epoch:u64, bounds:Rect, clip:Rect)->ListRowScope{
+        ListRowScope{owner:self.owner,app:self.app,tab:self.tab,page:self.page,epoch,page_epoch,
+            revision:self.revision,item:direction as u64+1,subscription:None,bounds,clip}
+    }
+    fn hit_scope(self,direction:usize,epoch:u64,page_epoch:u64,clip:Rect,hit:&super::Hit)->Option<ListRowScope>{
+        // Steam's painted face is shorter than the 72 CSS layout slot.
+        // Bind to the real response face, not its surrounding layout slot.
+        let bounds=hit.response.as_ref()?.rect;
+        Some(self.scope(direction,epoch,page_epoch,bounds,clip))
+    }
+}
+fn draw_pager_row(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,x:f32,rw:f32,y:&mut f32,
+    items:&[(Id,Option<&str>,&str,paint::Kind,QaAction)],view:PagerView,active:bool)->Option<usize>{
+    bp.workshop.pager_activation.begin(ui.ctx().cumulative_frame_nr(),active);
+    draw_pill_row_inner(bp,ui,f,x,rw,y,items,Some(view))
+}
+fn history_pager_revision(ids:&[u64])->u64 {
+    use std::hash::{Hash,Hasher};
+    let mut hash=std::collections::hash_map::DefaultHasher::new();
+    ids.hash(&mut hash);
+    hash.finish()
+}
+fn draw_pill_row_inner(
+    bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,x:f32,rw:f32,y:&mut f32,
+    items:&[(Id,Option<&str>,&str,paint::Kind,QaAction)],pager:Option<PagerView>,
+)->Option<usize>{
     let s = f.s;
     let gap = 12.0 * s;
     let pill_h = 72.0 * s;
@@ -2176,9 +2237,16 @@ fn draw_pill_row(
             cx = x;
             cy += pill_h + gap;
         }
+        let controller=bp.recording_fresh_a&&bp.focus.controller_press_on(*id)&&!bp.focus.moved;
         let (r, hit) = workshop_pill(bp, ui, &f.t, s, *id, pos2(cx, cy), rw - (cx - x), *icon, label, *kind, *action);
         let clip = f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
-        if hit.activated && full_workshop_pill(clip, &hit) {
+        if let Some(view)=pager {
+            if *kind!=paint::Kind::Muted
+                && let Some(scope)=view.hit_scope(idx,f.app.state.launch_epoch,bp.page_focus_epoch,clip,&hit)
+                && scoped_list_gesture(&mut bp.workshop.pager_activation,ui,scope,&hit,controller)==DependencyIntent::Open {
+                activated.get_or_insert(idx);
+            }
+        } else if hit.activated && full_workshop_pill(clip, &hit) {
             activated = Some(idx);
         }
         cx += r.width() + gap;
@@ -2980,11 +3048,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     (*saved_tab,*saved_page,anchor.owner,anchor.app)==(tab,page_num,owner,app)
                     && (bp.focus.current.is_none() || bp.focus.current==Some(back_id)
                         || bp.focus.current==Some(catalog_row_id(owner,app,tab,anchor.item))));
-                let refreshed=bp.workshop.catalog_focus.filter(|(saved_tab,saved_page,old_revision,anchor)|
-                    (*saved_tab,*saved_page,anchor.owner,anchor.app)==(tab,page_num,owner,app)
-                    && bp.focus.current==Some(catalog_row_id(owner,app,tab,anchor.item))
-                    && (*old_revision!=revision || !ids.contains(&anchor.item)));
-                if let Some(anchor)=returned.map(|(_,_,a)|a).or_else(||refreshed.map(|(_,_,_,a)|a)){
+                // Visibility retirement can remove a preceding row without
+                // advancing the transport receipt. Recover even then by
+                // exact current identity, never the old visual position.
+                let refreshed=bp.workshop.catalog_focus.filter(|saved|
+                    saved.needs_reveal(tab,page_num,owner,app,revision,&ids,bp.focus.current));
+                if let Some(anchor)=returned.map(|(_,_,a)|a).or_else(||refreshed.map(|a|a.anchor)){
                     reveal=catalog_return_target(anchor,&ids);
                     recover_list_focus(bp,reveal.map_or(back_id,|id|catalog_row_id(owner,app,tab,id)));
                     recovered=true;
@@ -3025,7 +3094,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             }
             {
                 let mut activated_id = None;
-                for entry in &entries {
+                for (index,entry) in entries.iter().enumerate() {
                     let clean_name = title(&entry.title);
                     let label = format_item_label(entry.id, &clean_name);
                     let size_str = format_bytes(entry.size);
@@ -3052,7 +3121,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     let controller=bp.recording_fresh_a&&bp.focus.controller_press_on(row_id)&&!bp.focus.moved;
                     let hit=workshop_item_row(bp,ui,f,row_id,bounds,&label,&hint,layout);
                     if hit.focused {
-                        focused_anchor=Some((tab,page_num,revision,ListAnchor{owner,app,item:entry.id,neighbor:adjacent_neighbor(&ids,entry.id)}));
+                        focused_anchor=Some(CatalogFocus{tab,page:page_num,revision,index,
+                            anchor:ListAnchor{owner,app,item:entry.id,neighbor:adjacent_neighbor(&ids,entry.id)}});
                     }
                     if list_active {
                         match list_gesture(bp,ui,scope,&hit,controller) {
@@ -3089,8 +3159,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                             QaAction::NextPage,
                         ),
                     ];
-                    if let Some(dir) = draw_pill_row(bp, ui, f, x, rw, &mut y, &pager) && active && !recovered
-                        && !bp.focus.moved && online && !loading && activated_id.is_none() {
+                    let pager_view=PagerView{owner,app,tab,page:page_num,revision};
+                    let pager_active=list_active&&online&&activated_id.is_none();
+                    if let Some(dir) = draw_pager_row(bp,ui,f,x,rw,&mut y,&pager,pager_view,pager_active)
+                        && pager_active && !bp.focus.moved {
                         let next_page = if dir == 0 && page_num > 1 {
                             Some(page_num - 1)
                         } else if dir == 1 && page_num < pages {
@@ -3129,7 +3201,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 caption(ui, f, &mut y, t!("Partial session history. Subscriptions and installed files have not been rechecked."));
             }
             let ids = bp.workshop.listed_ids(app);
-            let returning = bp.workshop.restore_on_list || (bp.slide < 0.0 && bp.page_since == f.now);
+            // Only a list-origin detail open owns this return. A generic
+            // backward transition must not restore an older tab's row.
+            let returning = bp.workshop.restore_on_list;
             let focus_anchor=bp.workshop.list_anchor.filter(|a|a.owner==owner&&a.app==app
                 && bp.focus.current==Some(item_row_id(owner,app,a.item)));
             let index=focus_anchor.and_then(|a|ids.iter().position(|id|*id==a.item));
@@ -3162,12 +3236,17 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     (Id::unique(("ws-local-next", owner, app)), Some(icons::CARET_RIGHT), t!("Next"),
                         if page < pages { paint::Kind::Secondary } else { paint::Kind::Muted }, QaAction::NextPage),
                 ];
-                if let Some(dir) = draw_pill_row(bp, ui, f, x, rw, &mut y, &pager) && active && !reveal_focus && !bp.focus.moved {
+                let pager_view=PagerView{owner,app,tab:WorkshopTab::History,page,revision:history_pager_revision(&ids)};
+                let pager_active=active&&!reveal_focus&&!bp.focus.moved&&!ui.ctx().will_discard()&&!bp.osk_open()
+                    && !bp.pin_modal_open()&&bp.game_gear_menu.is_none()&&bp.library_filter_drawer.is_none()
+                    && !bp.cloud_conflict.is_open()&&!bp.activate_product.is_open()&&!bp.is_lock_screen_active()
+                    && bp.manage.launch.is_none()&&bp.page()==Page::Workshop(owner,app,None);
+                if let Some(dir) = draw_pager_row(bp,ui,f,x,rw,&mut y,&pager,pager_view,pager_active)
+                    && pager_active&&!bp.focus.moved {
                     let next = match dir { 0 if page > 1 => page - 1, 1 if page < pages => page + 1, _ => page };
                     if next != page {
                         bp.workshop.local_page = next;
-                        bp.workshop.list_activation=ListActivation::default();
-                        bp.workshop.history_focus_index=None;
+                        bp.workshop.forget_list_restore();
                         ui.ctx().request_repaint();
                         return y - top + 24.0 * s;
                     }
@@ -4197,6 +4276,11 @@ mod tests {
                 assert!(full_workshop_pill(slot, &hit));
                 let partial = Rect::from_min_max(slot.min, pos2(slot.center().x, slot.bottom()));
                 assert!(!full_workshop_pill(partial, &hit));
+                let pager=PagerView{owner:41,app:11,tab:WorkshopTab::Browse,page:2,revision:51};
+                let full=pager.hit_scope(1,7,9,slot,&hit).unwrap();
+                assert_eq!(full.bounds,rect);
+                assert!(list_full_response(full,&hit));
+                assert!(!list_full_response(pager.hit_scope(1,7,9,partial,&hit).unwrap(),&hit));
                 bp.focus.end(&[id], id);
             });
             output.textures_delta.clear();
@@ -4725,7 +4809,7 @@ mod tests {
     #[test]
     fn w44_workshop_reorder_and_refresh_keep_exact_entity_before_fallback() {
         let anchor=ListAnchor{owner:41,app:11,item:74,neighbor:Some(75)};
-        let mut h=History{owner:41,catalog_app:11,catalog_focus:Some((WorkshopTab::Subscribed,3,51,anchor)),..Default::default()};
+        let mut h=History{owner:41,catalog_app:11,catalog_focus:Some(CatalogFocus{tab:WorkshopTab::Subscribed,page:3,revision:51,index:2,anchor}),..Default::default()};
         h.defer_catalog_focus(WorkshopTab::Subscribed,2);
         assert_eq!(h.catalog_return,Some((WorkshopTab::Subscribed,2,anchor)));
         assert_eq!(catalog_return_target(anchor,&[75,1,74]),Some(74));
@@ -4738,6 +4822,51 @@ mod tests {
         assert_eq!(history_page_for_index(ids.iter().position(|id|*id==74).unwrap()),1);
         h.forget_list_restore();
         assert!(h.catalog_return.is_none()&&h.catalog_focus.is_none());
+    }
+
+    #[test]
+    fn w52_workshop_same_receipt_removal_preserves_exact_selected_identity() {
+        let anchor=ListAnchor{owner:41,app:11,item:74,neighbor:Some(75)};
+        let previous=CatalogFocus{tab:WorkshopTab::Browse,page:2,revision:51,index:2,anchor};
+        let focus=Some(catalog_row_id(41,11,WorkshopTab::Browse,74));
+        assert!(!previous.needs_reveal(WorkshopTab::Browse,2,41,11,51,&[2,3,74,75],focus));
+        assert!(previous.needs_reveal(WorkshopTab::Browse,2,41,11,51,&[3,74,75],focus));
+        assert_eq!(catalog_return_target(anchor,&[3,74,75]),Some(74));
+        assert!(!previous.needs_reveal(WorkshopTab::Browse,2,41,11,51,&[3,74,75],Some(Id::unique("search"))));
+        assert!(!previous.needs_reveal(WorkshopTab::Browse,2,42,11,51,&[3,74,75],focus));
+        assert!(!previous.needs_reveal(WorkshopTab::Browse,3,41,11,51,&[3,74,75],focus));
+        let mut h=History{list_anchor:Some(anchor),restore_on_list:true,history_focus_index:Some(2),
+            catalog_focus:Some(previous),..Default::default()};
+        h.forget_list_restore();
+        assert!(h.list_anchor.is_none()&&!h.restore_on_list&&h.history_focus_index.is_none()
+            && h.catalog_focus.is_none());
+    }
+
+    #[test]
+    fn w52_workshop_pager_rejects_old_contact_after_page_or_receipt_change() {
+        let bounds=Rect::from_min_size(pos2(10.0,20.0),vec2(120.0,72.0));
+        let clip=Rect::from_min_size(pos2(0.0,0.0),vec2(800.0,600.0));
+        let old=PagerView{owner:41,app:11,tab:WorkshopTab::Browse,page:2,revision:51};
+        let next=PagerView{page:3,revision:52,..old};
+        let scope=old.scope(1,7,9,bounds,clip);
+        let changed=next.scope(1,7,9,bounds,clip);
+        let press=|pressed|egui::Event::PointerButton{pos:bounds.center(),button:egui::PointerButton::Primary,
+            pressed,modifiers:egui::Modifiers::NONE};
+        let mut activation=ListActivation::default();
+        activation.begin(1,true);
+        activation.observe(scope,true,false,false,false,&[]);
+        activation.begin(2,true);
+        activation.observe(scope,true,false,false,false,&[press(true)]);
+        activation.begin(3,true);
+        assert_eq!(activation.observe(changed,true,true,false,true,&[press(false)]),DependencyIntent::Ignore);
+        activation.begin(4,true);
+        activation.observe(changed,true,false,false,false,&[press(true)]);
+        activation.begin(5,true);
+        assert_eq!(activation.observe(changed,true,true,false,true,&[press(false)]),DependencyIntent::Open);
+        activation.begin(6,true);
+        assert_eq!(activation.observe(PagerView{revision:53,..next}.scope(1,7,9,bounds,clip),
+            true,true,true,false,&[]),DependencyIntent::Ignore);
+        assert_ne!(history_pager_revision(&[74,75]),history_pager_revision(&[75,74]));
     }
 
     #[test]

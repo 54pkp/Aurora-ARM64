@@ -280,6 +280,9 @@ pub struct Store {
     tags_asked: Option<std::time::Instant>,
     /// (country, language) the caches were loaded with.
     locale: (String, String),
+    /// Current State-authoritative account/login epoch, including anonymous
+    /// or offline preview. A reconnect must not reuse a previous consent.
+    detail_session: (model::SteamId, u64),
     /// Content descriptors per app, for the mature content filter.
     ratings: Arc<Mutex<HashMap<AppId, Vec<u32>>>>,
     ratings_pending: Vec<AppId>,
@@ -294,6 +297,7 @@ pub struct Store {
     suggest: suggest::Suggest,
     /// Active microtrailer hovering on a store card.
     micro: micro::Micro,
+    micro_preferences: micro::Preferences,
     /// Points Shop catalog state.
     points: points::Points,
     /// Discovery Queue walkthrough state.
@@ -405,6 +409,7 @@ impl Store {
             tags: None,
             tags_asked: None,
             locale: ("us".into(), "english".into()),
+            detail_session: (0, 0),
             ratings: Default::default(),
             ratings_pending: Vec::new(),
             ratings_busy: Default::default(),
@@ -413,6 +418,7 @@ impl Store {
             bar_query: String::new(),
             suggest: Default::default(),
             micro: Default::default(),
+            micro_preferences: Default::default(),
             points: Default::default(),
             discovery: None,
             discovery_skip: None,
@@ -602,11 +608,13 @@ impl Store {
         self.touch(id);
         if !self.browse.contains_key(&id) {
             let api = self.api.clone();
-            let slot = self.fetch(async move { api.browse(&[id]).await.map(|mut v| Arc::new(v.pop().unwrap_or_default())) });
+            let slot = self.fetch(async move {
+                exact_detail_browse(id, api.browse(&[id]).await?)
+            });
             self.browse.insert(id, slot);
         }
         match &*self.browse[&id].lock().unwrap() {
-            Load::Ready(b) => Some(b.clone()),
+            Load::Ready(b) if id != 0 && b.app_id == id => Some(b.clone()),
             _ => None,
         }
     }
@@ -672,9 +680,23 @@ impl Store {
         matches!(state, Some(Some(true)))
     }
 
+    /// Retire per-session details and consent on an actual current-State change.
+    fn sync_detail_session(&mut self, state: &client::State) {
+        let current = (state.steam_id, state.launch_epoch);
+        if self.detail_session != current {
+            self.detail_session = current;
+            // Use the actual applied State, not the payload of a potentially
+            // stale/foreign event. Revoke old per-session view consent and the
+            // destinations of old details/browse/ratings workers together.
+            self.allowed.clear();
+            self.reset_locale_cache();
+        }
+    }
+
     /// Follow the wallet's country (prices) and the interface language.
     /// `false` while signed in but Steam hasn't said the country yet.
     fn sync_locale(&mut self, ctx: &Ctx) -> bool {
+        self.sync_detail_session(ctx.state);
         let wallet = ctx.state.wallet.map(|w| w.1);
         let Some(country) = model::store_country(wallet, ctx.state.country.trim()) else {
             self.sync_browse_price_scope(None);
@@ -779,7 +801,8 @@ impl Store {
         self.cart_browser = None;
         self.cart_popup = None;
         self.gift = None;
-        self.micro = Default::default();
+        // Shared card previews retire in micro_end_frame, including native
+        // Store Tab draws that do not renew the desktop page lifetime.
         self.stop_trailer();
         self.discovery_skip = None;
         self.discovery_bp_pending = None;
@@ -797,6 +820,7 @@ impl Store {
         self.online = false;
         self.stop_trailer();
         self.micro = Default::default();
+        self.micro_preferences = Default::default();
         self.suggest.close(&mut self.bar_query);
         self.suggest = Default::default();
         self.discovery_skip = None;
@@ -1315,9 +1339,11 @@ impl Extension for Store {
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
         self.online = ctx.state.online();
+        self.sync_micro_scope(ctx.state);
         if matches!(event, client::Event::Link(link) if *link != client::Link::Online) {
             self.cancel_transient_on_offline();
         } else if matches!(event, client::Event::LaunchEpoch { .. }) {
+            self.sync_detail_session(ctx.state);
             self.retire_points_context(true);
             self.reset_personal_scope(None);
             self.reconcile_discovery_scope(ctx.state);
@@ -1368,6 +1394,7 @@ impl Extension for Store {
             | client::Event::ConnectionError { .. } | client::Event::LoginFailed(_)) {
             self.owned_source = None;
             self.owned.clear();
+            self.detail_session = (ctx.state.steam_id, ctx.state.launch_epoch);
             self.allowed.clear();
             // Old detail workers only hold weak slot references. Retire their
             // destinations so a previous account cannot populate the next viewer.
@@ -1470,6 +1497,7 @@ impl Extension for Store {
             self.home_platforms.attach(ids, slot);
         }
         // Registry ticks follow both desktop and Big Picture rendering.
+        self.tick_micro_preferences(ctx);
         self.micro_end_frame();
         if !std::mem::take(&mut self.trailer_drawn) {
             self.stop_trailer();
@@ -1490,6 +1518,7 @@ impl Extension for Store {
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
         self.drawn_frame = self.frames;
         self.online = ctx.state.online();
+        self.sync_micro_scope(ctx.state);
         let language = i18n::language().steam_name();
         let scope = classic_recs_scope(ctx.state, language);
         self.reset_personal_scope(scope);
@@ -1593,7 +1622,16 @@ impl Extension for Store {
         }
         let url = self.page_url(ctx.state.steam_id);
         crate::links::page_url_menu(ui, &url);
-        egui::ScrollArea::vertical().id_salt(("store", view_key(&self.view))).auto_shrink([false, false]).show(ui, |ui| {
+        let scroll = egui::ScrollArea::vertical();
+        let scroll = if let View::App(id) = &self.view {
+            // A new account/login or locale read is a different detail
+            // surface even for the same AppID. Do not reuse its old UI IDs.
+            scroll.id_salt(("store-app", id, self.detail_session,
+                self.fetch_epoch.load(Ordering::Acquire)))
+        } else {
+            scroll.id_salt(("store", view_key(&self.view)))
+        };
+        scroll.auto_shrink([false, false]).show(ui, |ui| {
             // Paint game background art from the very top of the page so the
             // Store sub-bar and Discovery Queue bar merge seamlessly into it.
             let bg_app = match &self.view {
@@ -1606,7 +1644,13 @@ impl Extension for Store {
                     Load::Ready(d) if d.app_id == id => Some(d.background.clone()),
                     _ => None,
                 });
-                if let Some(url) = bg_url {
+                // Keep the existing App age/content gate on its own art too.
+                // The gated foreground is rendered below; do not display the
+                // cached background before the current session's gate permits it.
+                if let Some(url) = bg_url
+                    && (!matches!(&self.view, View::App(_))
+                        || self.allowed.contains(&id) || !self.details_mature(id))
+                {
                     let full = ui.max_rect();
                     let bg = Rect::from_min_size(full.min, vec2(full.width(), 580.0));
                     if w::paint_cover(ui, bg, &url, CornerRadius::ZERO) {
@@ -1731,6 +1775,30 @@ fn view_key(v: &View) -> String {
         View::Wishlist => "wishlist".into(),
         View::Cart => "cart".into(),
     }
+}
+
+// The actual API returns item identities. A singleton request is not proof
+// that its last row belongs to the requested game; omit ambiguous metadata.
+fn exact_detail_browse(id: AppId, items: Vec<BrowseInfo>) -> store::Result<Arc<BrowseInfo>> {
+    let mut matches = items.into_iter().filter(|item| id != 0 && item.app_id == id);
+    let item = matches.next().ok_or(store::Error::NotFound(id))?;
+    if matches.next().is_some() {
+        return Err(store::Error::NotFound(id));
+    }
+    Ok(Arc::new(item))
+}
+
+fn detail_columns(total: f32) -> (f32, f32, bool) {
+    let total = total.max(1.0);
+    let right = (total * 0.34).clamp(300.0, 420.0);
+    let left = total - right - 24.0;
+    if left < 320.0 { (total, total, true) }
+    else { (left, right, false) }
+}
+
+fn detail_row_layout(stacked: bool) -> Layout {
+    if stacked { Layout::top_down(Align::Min) }
+    else { Layout::left_to_right(Align::Min) }
 }
 
 /// Padding that clamps i8 margins for very wide windows.
@@ -2458,11 +2526,10 @@ impl Store {
             ui.label(w::text_bold(&d.name, 34.0, Color32::WHITE));
             ui.add_space(14.0);
 
-            let total = ui.available_width();
-            let right_w = (total * 0.34).clamp(300.0, 420.0);
-            let left_w = total - right_w - 24.0;
-            ui.horizontal_top(|ui| {
+            let (left_w, right_w, stacked) = detail_columns(ui.available_width());
+            ui.with_layout(detail_row_layout(stacked), |ui| {
                 ui.spacing_mut().item_spacing.x = 24.0;
+                if stacked { ui.spacing_mut().item_spacing.y = 24.0; }
                 ui.vertical(|ui| {
                     ui.set_width(left_w);
                     let trailers = self.browse_info(id).map(|b| b.trailers.clone()).unwrap_or_default();
@@ -2547,10 +2614,15 @@ impl Store {
             let owned = ctx.state.apps.as_ref().is_some_and(|a| a.contains_key(&id)) || ctx.local.games.iter().any(|g| g.app_id == id);
             w::card(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+                let title = if d.is_free { t!("Play {name}", name = d.name) } else { t!("Buy {name}", name = d.name) };
+                let title_width = ui.painter().layout_no_wrap(title.to_string(), w::font_bold(18.0), t.text).size().x;
+                let action_stack = stacked || ui.available_width() < 680.0
+                    || title_width > ui.available_width() * 0.5;
+                let row = if action_stack { Layout::top_down(Align::Min) }
+                    else { Layout::left_to_right(Align::Center) };
+                ui.with_layout(row, |ui| {
                     ui.vertical(|ui| {
-                        let title = if d.is_free { t!("Play {name}", name = d.name) } else { t!("Buy {name}", name = d.name) };
-                        ui.label(w::text_bold(title, 18.0, t.text));
+                        ui.add(egui::Label::new(w::text_bold(title, 18.0, t.text)).wrap());
                         let (win, mac, lin) = d.platforms;
                         let mut plats = String::new();
                         for (on, i) in [(win, icons::WINDOWS), (mac, icons::APPLE), (lin, icons::LINUX)] {
@@ -2561,7 +2633,9 @@ impl Store {
                         }
                         ui.label(w::text(plats, 15.0, t.text_dim));
                     });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let actions = if action_stack { Layout::top_down(Align::Min) }
+                        else { Layout::right_to_left(Align::Center) };
+                    ui.with_layout(actions, |ui| {
                         if owned {
                             if w::button(ui, t, Some(icons::BOOKS), t!("In your library"), w::Kind::Play, w::Size::Lg).clicked() {
                                 ctx.navigate("library", Some(id.to_string()));
@@ -2621,8 +2695,9 @@ impl Store {
             self.reviews_card(ui, t, id, &d.name, owned);
             ui.add_space(28.0);
 
-            ui.horizontal_top(|ui| {
+            ui.with_layout(detail_row_layout(stacked), |ui| {
                 ui.spacing_mut().item_spacing.x = 24.0;
+                if stacked { ui.spacing_mut().item_spacing.y = 24.0; }
                 ui.vertical(|ui| {
                     ui.set_width(left_w);
                     if !d.is_free {
@@ -2860,7 +2935,7 @@ impl Store {
     {
         let (r, img) = card_with_price(ui, t, item, width, owned, price);
         if self.online {
-            self.micro(ui, item.app_id, img, CornerRadius { nw: t.radius, ne: t.radius, sw: 0, se: 0 }, r.hovered());
+            self.micro(ui, item.app_id, r.id, img, CornerRadius { nw: t.radius, ne: t.radius, sw: 0, se: 0 }, r.hovered());
         } else {
             self.micro = Default::default();
         }
@@ -3210,7 +3285,12 @@ impl Store {
             .inner_margin(Margin::symmetric(20, 16))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+                let hint = t!("See what players think of {name}.", name = name);
+                let hint_width = ui.painter().layout_no_wrap(hint.to_string(), w::font(13.0), t.text_dim).size().x;
+                let action_stack = ui.available_width() < 680.0 || hint_width > ui.available_width() * 0.5;
+                let row = if action_stack { Layout::top_down(Align::Min) }
+                    else { Layout::left_to_right(Align::Center) };
+                ui.with_layout(row, |ui| {
                     ui.label(w::text(icons::CHATS, 26.0, tint));
                     ui.add_space(6.0);
                     ui.vertical(|ui| {
@@ -3223,11 +3303,13 @@ impl Store {
                                 });
                             }
                             None => {
-                                ui.label(w::text(t!("See what players think of {name}.", name = name), 13.0, t.text_dim));
+                                ui.add(egui::Label::new(w::text(hint, 13.0, t.text_dim)).wrap());
                             }
                         }
                     });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let actions = if action_stack { Layout::top_down(Align::Min) }
+                        else { Layout::right_to_left(Align::Center) };
+                    ui.with_layout(actions, |ui| {
                         if owned && w::button(ui, t, Some(icons::NOTE), t!("Write a review"), w::Kind::Play, w::Size::Lg).clicked() {
                             self.reviews = Some(super::reviews::ReviewWindow::new(id, name, owned, true));
                         }
@@ -3874,6 +3956,104 @@ mod tests {
         assert!(run_event(&mut store, &state, &client::Event::DiscoveryQueue(Ok(vec![620]))).is_empty());
         assert!(store.discovery.is_none());
         assert!(run_event(&mut store, &state, &client::Event::FreeLicense { app_id: 570, result: Ok(()) }).is_empty());
+    }
+
+    #[test]
+    fn w52_store_browse_requires_unique_actual_app_and_current_session() {
+        let (_rt, mut store) = offline_store();
+        let row = |app_id| store::browse::BrowseInfo {
+            app_id,
+            reviews: Some(store::browse::Reviews {
+                label: format!("synthetic {app_id}"),
+                percent_positive: app_id,
+                count: u64::from(app_id),
+                score: 4,
+            }),
+            ..Default::default()
+        };
+        assert!(super::exact_detail_browse(42, vec![]).is_err());
+        assert!(super::exact_detail_browse(42, vec![row(99)]).is_err());
+        assert!(super::exact_detail_browse(0, vec![row(0)]).is_err());
+        assert!(super::exact_detail_browse(42, vec![row(42), row(42)]).is_err());
+        let current = super::exact_detail_browse(42, vec![row(42), row(99)]).unwrap();
+        assert_eq!(current.app_id, 42);
+        assert_eq!(current.reviews.as_ref().unwrap().percent_positive, 42);
+
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 11 });
+        store.sync_detail_session(&state);
+        store.open(View::App(42));
+        store.ratings.lock().unwrap().insert(42, vec![3]);
+        assert!(store.details_mature(42));
+        store.allowed.insert(42);
+        assert!(!store.details_mature(42));
+        let old = std::sync::Arc::new(std::sync::Mutex::new(super::Load::Ready(current)));
+        store.browse.insert(42, old.clone());
+        // The same AppID returning after a market change gets a fresh cache
+        // destination; its old in-flight or retained result must not revive.
+        assert_eq!(store.ratings_for(42), Some((42, 42)));
+        store.sync_locale_to("jp".into());
+        assert!(store.browse.is_empty());
+        *old.lock().unwrap() = super::Load::Ready(std::sync::Arc::new(row(42)));
+        store.sync_locale_to("us".into());
+        assert!(store.browse.is_empty());
+        assert_eq!(store.ratings_for(42), None);
+        assert!(!std::sync::Arc::ptr_eq(&store.browse[&42], &old));
+        let old = store.browse[&42].clone();
+        *old.lock().unwrap() = super::Load::Ready(std::sync::Arc::new(row(42)));
+        // Market changes alone do not grant or revoke the existing consent.
+        assert!(store.allowed.contains(&42));
+        let wrong = std::sync::Arc::new(std::sync::Mutex::new(super::Load::Ready(
+            std::sync::Arc::new(row(99)))));
+        store.browse.insert(99, wrong.clone());
+        assert_eq!(store.ratings_for(42), Some((42, 42)));
+        store.open(View::App(99));
+        // Legacy/malformed cache values are checked again at consumption.
+        *wrong.lock().unwrap() = super::Load::Ready(std::sync::Arc::new(row(42)));
+        assert_eq!(store.ratings_for(99), None);
+
+        let foreign = client::Event::LaunchEpoch { owner: 99, epoch: 12 };
+        state.apply(&foreign);
+        run_event(&mut store, &state, &foreign);
+        assert!(store.allowed.contains(&42));
+        let next = client::Event::LaunchEpoch { owner: 7, epoch: 12 };
+        state.apply(&next);
+        run_event(&mut store, &state, &next);
+        assert!(store.allowed.is_empty() && store.browse.is_empty());
+        // Simulate an old worker holding an old slot: it cannot reattach it.
+        *old.lock().unwrap() = super::Load::Ready(std::sync::Arc::new(row(42)));
+        store.open(View::App(42));
+        assert!(store.browse.is_empty());
+        assert_eq!(store.ratings_for(42), None);
+        assert!(!std::sync::Arc::ptr_eq(&store.browse[&42], &old));
+        store.allowed.insert(42);
+        let other = client::Event::LoggedIn { steam_id: 8, account: "other-fixture".into() };
+        state.apply(&other);
+        store.sync_detail_session(&state);
+        assert!(store.allowed.is_empty() && store.browse.is_empty());
+    }
+
+    #[test]
+    fn w52_store_detail_narrow_columns_never_allocate_negative_or_overlap() {
+        for width in [220.0_f32, 320.0, 500.0, 643.0, 700.0, 1000.0, 1200.0] {
+            let (left, right, stacked) = super::detail_columns(width);
+            assert!(left > 0.0 && right > 0.0);
+            if stacked { assert_eq!((left, right), (width, width)); }
+            else { assert!((left + right + 24.0 - width).abs() < 0.01 && left >= 320.0); }
+            let ctx = egui::Context::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width + 100.0, 1000.0));
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.with_layout(super::detail_row_layout(stacked), |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(24.0, 24.0);
+                    let (a, _) = ui.allocate_exact_size(egui::vec2(left, 20.0), egui::Sense::hover());
+                    let (b, _) = ui.allocate_exact_size(egui::vec2(right, 20.0), egui::Sense::hover());
+                    if stacked { assert!(b.top() >= a.bottom()); }
+                    else { assert!(b.left() >= a.right()); }
+                });
+            }).textures_delta.clear();
+        }
     }
 
     #[test]

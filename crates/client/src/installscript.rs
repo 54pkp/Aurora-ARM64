@@ -1003,23 +1003,27 @@ mod elevated {
     use std::ffi::c_void;
     use std::path::Path;
 
+    // Win32 HANDLE, HWND, HINSTANCE and HKEY all have pointer ABI.
+    // Match the kernel32 declarations in launch.rs/vpad_windows.rs.
+    type Handle = *mut c_void;
+
     #[repr(C)]
     struct ShellExecuteInfo {
         size: u32,
         mask: u32,
-        hwnd: isize,
+        hwnd: Handle,
         verb: *const u16,
         file: *const u16,
         params: *const u16,
         dir: *const u16,
         show: i32,
-        inst_app: isize,
+        inst_app: Handle,
         id_list: *mut c_void,
         class: *const u16,
-        hkey_class: isize,
+        hkey_class: Handle,
         hot_key: u32,
-        icon_or_monitor: isize,
-        process: isize,
+        icon_or_monitor: Handle,
+        process: Handle,
     }
 
     #[link(name = "shell32")]
@@ -1028,14 +1032,73 @@ mod elevated {
     }
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn WaitForSingleObject(handle: isize, ms: u32) -> u32;
-        fn GetExitCodeProcess(handle: isize, code: *mut u32) -> i32;
-        fn CloseHandle(handle: isize) -> i32;
+        fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
+        fn GetExitCodeProcess(handle: Handle, code: *mut u32) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
         fn GetLastError() -> u32;
     }
 
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_FAILED: u32 = u32::MAX;
+    const INFINITE: u32 = u32::MAX;
+
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    // Keep the result/ownership logic independent of the OS boundary so
+    // tests never run an installer or trigger an elevation prompt.
+    fn confirm_shell_process(
+        exe: &Path,
+        started: Result<Handle, u32>,
+        wait: impl FnOnce(Handle) -> Result<u32, u32>,
+        exit_code: impl FnOnce(Handle) -> Result<u32, u32>,
+        close: impl FnOnce(Handle) -> Result<(), u32>,
+    ) -> Result<(), String> {
+        // Only a successful ShellExecuteExW with SEE_MASK_NOCLOSEPROCESS
+        // grants ownership of hProcess. A failed call's output is not owned.
+        let process = started.map_err(|error| format!(
+            "couldn't start {} with admin rights (error {error})", exe.display()
+        ))?;
+        // ShellExecuteExW may succeed without a process handle. Never wait
+        // on or close NULL or INVALID_HANDLE_VALUE (the -1 pseudo-handle).
+        if process.is_null() || process as usize == usize::MAX {
+            return Err("installer process completion could not be confirmed (no valid process handle)".into());
+        }
+
+        // Capture the observed completion outcome before closing the handle.
+        // A wait failure or unexpected return is not a successful exit and
+        // must never be followed by GetExitCodeProcess as if it were.
+        let completion = match wait(process) {
+            Ok(WAIT_OBJECT_0) => match exit_code(process) {
+                Ok(code) if super::installer_exit_ok(Some(code as i32)) => Ok(()),
+                Ok(code) => Err(format!("{} exited with code {code}", exe.display())),
+                Err(error) => Err(format!(
+                    "installer process completion could not be confirmed (GetExitCodeProcess error {error})"
+                )),
+            },
+            Ok(status) => Err(format!(
+                "installer process completion could not be confirmed (unexpected wait status 0x{status:08x})"
+            )),
+            Err(error) => Err(format!(
+                "installer process completion could not be confirmed (WaitForSingleObject error {error})"
+            )),
+        };
+
+        // Exactly one close attempt for every real owned process handle,
+        // including wait/get-code failures and installer nonzero exit codes.
+        // Keep the primary error if cleanup also fails. No retry or second
+        // installer invocation; the caller's existing attempt fence stays.
+        match (completion, close(process)) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(()), Err(error)) => Err(format!(
+                "installer process handle could not be closed (CloseHandle error {error})"
+            )),
+            (Err(primary), Err(error)) => Err(format!(
+                "{primary}; process handle could not be closed (CloseHandle error {error})"
+            )),
+        }
     }
 
     pub fn run_wait(exe: &Path, args: &str, dir: &Path) -> Result<(), String> {
@@ -1046,40 +1109,160 @@ mod elevated {
         let mut info = ShellExecuteInfo {
             size: std::mem::size_of::<ShellExecuteInfo>() as u32,
             mask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
-            hwnd: 0,
+            hwnd: std::ptr::null_mut(),
             verb: verb.as_ptr(),
             file: file.as_ptr(),
             params: params.as_ptr(),
             dir: d.as_ptr(),
             show: SW_HIDE,
-            inst_app: 0,
+            inst_app: std::ptr::null_mut(),
             id_list: std::ptr::null_mut(),
             class: std::ptr::null(),
-            hkey_class: 0,
+            hkey_class: std::ptr::null_mut(),
             hot_key: 0,
-            icon_or_monitor: 0,
-            process: 0,
+            icon_or_monitor: std::ptr::null_mut(),
+            process: std::ptr::null_mut(),
         };
-        // SAFETY: the strings outlive the call; `info` is a valid SHELLEXECUTEINFOW.
-        if unsafe { ShellExecuteExW(&mut info) } == 0 {
-            // 1223: the player said no to the admin prompt.
-            return Err(format!("couldn't start {} with admin rights (error {})", exe.display(), unsafe { GetLastError() }));
+        // SAFETY: the strings outlive the call; info has SHELLEXECUTEINFOW
+        // layout. GetLastError is captured on the same thread immediately
+        // after failure (including ERROR_CANCELLED=1223), before cleanup.
+        let started = if unsafe { ShellExecuteExW(&mut info) } == 0 {
+            Err(unsafe { GetLastError() })
+        } else {
+            Ok(info.process)
+        };
+
+        confirm_shell_process(
+            exe, started,
+            |process| {
+                // SAFETY: successful shell call transferred its process
+                // handle; confirm_shell_process rejected invalid sentinels.
+                let status = unsafe { WaitForSingleObject(process, INFINITE) };
+                if status == WAIT_FAILED { Err(unsafe { GetLastError() }) } else { Ok(status) }
+            },
+            |process| {
+                let mut code = 0;
+                // SAFETY: same valid owned handle, after WAIT_OBJECT_0.
+                if unsafe { GetExitCodeProcess(process, &mut code) } == 0 {
+                    Err(unsafe { GetLastError() })
+                } else {
+                    Ok(code)
+                }
+            },
+            |process| {
+                // SAFETY: close only the valid owned hProcess, exactly once.
+                if unsafe { CloseHandle(process) } == 0 {
+                    Err(unsafe { GetLastError() })
+                } else {
+                    Ok(())
+                }
+            },
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::cell::RefCell;
+
+        #[test]
+        fn w52_setup_shell_execute_info_matches_native_pointer_abi() {
+            use std::mem::{align_of, offset_of, size_of};
+            let pointer = size_of::<Handle>();
+            let (expected_size, expected_offsets) = match pointer {
+                8 => (112, [0, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104]),
+                4 => (60, [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56]),
+                _ => panic!("unexpected Win32 pointer ABI"),
+            };
+            assert_eq!(size_of::<ShellExecuteInfo>(), expected_size);
+            assert_eq!(align_of::<ShellExecuteInfo>(), align_of::<Handle>());
+            assert_eq!([
+                offset_of!(ShellExecuteInfo, size),
+                offset_of!(ShellExecuteInfo, mask),
+                offset_of!(ShellExecuteInfo, hwnd),
+                offset_of!(ShellExecuteInfo, verb),
+                offset_of!(ShellExecuteInfo, file),
+                offset_of!(ShellExecuteInfo, params),
+                offset_of!(ShellExecuteInfo, dir),
+                offset_of!(ShellExecuteInfo, show),
+                offset_of!(ShellExecuteInfo, inst_app),
+                offset_of!(ShellExecuteInfo, id_list),
+                offset_of!(ShellExecuteInfo, class),
+                offset_of!(ShellExecuteInfo, hkey_class),
+                offset_of!(ShellExecuteInfo, hot_key),
+                offset_of!(ShellExecuteInfo, icon_or_monitor),
+                offset_of!(ShellExecuteInfo, process),
+            ], expected_offsets);
+            // Type check declarations, never invoke them.
+            let _: unsafe extern "system" fn(*mut c_void, u32) -> u32 = WaitForSingleObject;
+            let _: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 = GetExitCodeProcess;
+            let _: unsafe extern "system" fn(*mut c_void) -> i32 = CloseHandle;
         }
-        let mut exit_code: u32 = 0;
-        let mut got_code = false;
-        if info.process != 0 {
-            // SAFETY: a process handle we own (SEE_MASK_NOCLOSEPROCESS).
-            unsafe {
-                got_code = WaitForSingleObject(info.process, u32::MAX)==0
-                    && GetExitCodeProcess(info.process, &mut exit_code) != 0;
-                CloseHandle(info.process);
+
+        #[test]
+        fn w52_setup_launch_failure_or_missing_handle_never_waits_or_closes() {
+            let exe = Path::new("synthetic-fixture.exe");
+            let simulate = |started| confirm_shell_process(
+                exe, started,
+                |_| panic!("unowned process must not wait"),
+                |_| panic!("unowned process must not read exit"),
+                |_| panic!("unowned process must not close"),
+            );
+            assert!(simulate(Err(1223)).unwrap_err().contains("error 1223"));
+            assert!(simulate(Err(5)).unwrap_err().contains("error 5"));
+            for process in [std::ptr::null_mut(), usize::MAX as Handle] {
+                assert!(simulate(Ok(process)).unwrap_err().contains("no valid process handle"));
             }
         }
-        if !got_code {return Err("installer process completion could not be confirmed".into());}
-        if !super::installer_exit_ok(Some(exit_code as i32)) {
-            return Err(format!("{} exited with code {exit_code}", exe.display()));
+
+        #[test]
+        fn w52_setup_owned_process_wait_exit_and_close_observed_once() {
+            let exe = Path::new("synthetic-fixture.exe");
+            let process = 0x124usize as Handle; // only passed to synthetic callbacks
+            let simulate = |wait_result, exit_result, close_result| {
+                let calls = RefCell::new(Vec::new());
+                let result = confirm_shell_process(
+                    exe, Ok(process),
+                    |handle| { assert_eq!(handle, process); calls.borrow_mut().push("wait"); wait_result },
+                    |handle| { assert_eq!(handle, process); calls.borrow_mut().push("exit"); exit_result },
+                    |handle| { assert_eq!(handle, process); calls.borrow_mut().push("close"); close_result },
+                );
+                (result, calls.into_inner())
+            };
+            for code in [0, 3010] {
+                assert_eq!(simulate(Ok(WAIT_OBJECT_0), Ok(code), Ok(())),
+                    (Ok(()), vec!["wait", "exit", "close"]));
+            }
+            for code in [1, 259, 1641, u32::MAX] {
+                let (result, calls) = simulate(Ok(WAIT_OBJECT_0), Ok(code), Ok(()));
+                assert!(result.unwrap_err().contains(&format!("exited with code {code}")));
+                assert_eq!(calls, ["wait", "exit", "close"]);
+            }
+            for status in [0x80, 0x102] { // unexpected abandoned/timeout
+                let (result, calls) = simulate(Ok(status), Ok(0), Ok(()));
+                assert!(result.unwrap_err().contains("unexpected wait status"));
+                assert_eq!(calls, ["wait", "close"]);
+            }
+            let (result, calls) = simulate(Err(6), Ok(0), Err(5));
+            let error = result.unwrap_err();
+            assert!(error.contains("WaitForSingleObject error 6"));
+            assert!(error.contains("CloseHandle error 5"));
+            assert_eq!(calls, ["wait", "close"]);
+
+            let (result, calls) = simulate(Ok(WAIT_OBJECT_0), Err(123), Ok(()));
+            assert!(result.unwrap_err().contains("GetExitCodeProcess error 123"));
+            assert_eq!(calls, ["wait", "exit", "close"]);
+
+            let (result, calls) = simulate(Ok(WAIT_OBJECT_0), Ok(0), Err(6));
+            assert!(result.unwrap_err().contains("CloseHandle error 6"));
+            assert_eq!(calls, ["wait", "exit", "close"]);
+
+            let (result, calls) = simulate(Ok(WAIT_OBJECT_0), Err(123), Err(6));
+            let error = result.unwrap_err();
+            assert!(error.contains("GetExitCodeProcess error 123"));
+            assert!(error.contains("CloseHandle error 6"));
+            assert_eq!(calls, ["wait", "exit", "close"]);
         }
-        Ok(())
     }
 }
 

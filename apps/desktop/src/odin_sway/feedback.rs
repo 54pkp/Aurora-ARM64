@@ -411,6 +411,9 @@ impl ManagedModeHint {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DisplayTicket {
     request: u64,
+    // Not a compositor generation: this invalidates an in-flight observation
+    // even when its scope/mode hint changes away and back before completion.
+    context_revision: u64,
     scope: DisplayScope,
     mode_hint: Option<ManagedModeHint>,
     watch: Option<DisplayWatch>,
@@ -449,6 +452,7 @@ struct FeedbackCache {
     mode_hint: Option<ManagedModeHint>,
     mode_hint_at: Option<std::time::Instant>,
     seq: u64,
+    context_revision: u64,
     observed_generation: u64,
     accepted: Option<AcceptedDisplay>,
     last_target: Option<(DisplayScope, SocketInstance, DisplayTarget)>,
@@ -461,8 +465,16 @@ struct FeedbackCache {
 }
 
 impl FeedbackCache {
+    fn invalidate_context(&mut self) {
+        // Do not release the pending slot here. The old worker must drain
+        // normally (or reach its existing timeout); its receipt cannot publish.
+        // Saturation permanently fails closed instead of reusing a revision.
+        self.context_revision = self.context_revision.saturating_add(1);
+    }
+
     fn observe_scope(&mut self, scope: &DisplayScope, now: std::time::Instant) {
         if self.scope.as_ref() == Some(scope) { return; }
+        self.invalidate_context();
         self.scope = Some(scope.clone());
         self.scope_floor_ns = monotonic_ns().unwrap_or(u64::MAX);
         self.mode_hint = None;
@@ -477,6 +489,7 @@ impl FeedbackCache {
         self.observe_scope(scope, now);
         self.mode_hint_at = hint.as_ref().map(|_| now);
         if self.mode_hint == hint { return; }
+        self.invalidate_context();
         self.mode_hint = hint;
         self.scope_floor_ns = monotonic_ns().unwrap_or(u64::MAX);
         self.accepted = None;
@@ -486,6 +499,7 @@ impl FeedbackCache {
     }
 
     fn retire_output(&mut self, watch: Option<DisplayWatch>, now: std::time::Instant) {
+        self.invalidate_context();
         self.watch = watch;
         self.accepted = None;
         self.pending = None;
@@ -500,6 +514,8 @@ impl FeedbackCache {
         // External selector observations expire when that view closes; stale
         // hints cannot indefinitely prevent a fresh native readback elsewhere.
         if self.mode_hint_at.is_some_and(|at| now.saturating_duration_since(at) >= DISPLAY_TTL) {
+            self.invalidate_context();
+            self.scope_floor_ns = monotonic_ns().unwrap_or(u64::MAX);
             self.mode_hint = None;
             self.mode_hint_at = None;
             self.accepted = None;
@@ -516,11 +532,11 @@ impl FeedbackCache {
             self.failed(now);
             return None;
         }
-        if self.next_due.is_some_and(|due| now < due) { return None; }
+        if self.context_revision == u64::MAX || self.next_due.is_some_and(|due| now < due) { return None; }
         self.seq = self.seq.checked_add(1)?;
         let floor_ns = self.scope_floor_ns.max(self.watch.as_ref().map_or(0, |watch| watch.floor_ns));
-        let ticket = DisplayTicket { request: self.seq, scope: scope.clone(), mode_hint: self.mode_hint.clone(),
-            watch: self.watch.clone(), floor_ns, began: now };
+        let ticket = DisplayTicket { request: self.seq, context_revision: self.context_revision,
+            scope: scope.clone(), mode_hint: self.mode_hint.clone(), watch: self.watch.clone(), floor_ns, began: now };
         self.pending = Some(ticket.clone());
         self.accepted = None;
         Some(ticket)
@@ -537,7 +553,8 @@ impl FeedbackCache {
     fn finish(&mut self, ticket: &DisplayTicket, now: std::time::Instant, receipt: Option<ScopedDisplayReceipt>) {
         if self.pending.as_ref() != Some(ticket) { return; }
         self.pending = None;
-        if self.scope.as_ref() != Some(&ticket.scope) || self.mode_hint != ticket.mode_hint
+        if self.context_revision == u64::MAX || self.context_revision != ticket.context_revision
+            || self.scope.as_ref() != Some(&ticket.scope) || self.mode_hint != ticket.mode_hint
             || self.watch != ticket.watch { return; }
         if now.saturating_duration_since(ticket.began) >= DISPLAY_PENDING_LIMIT {
             self.failed(now);
@@ -1222,6 +1239,57 @@ mod tests {
         let ticket = cache.begin(&sc, next).unwrap();
         cache.finish(&ticket, next, Some(sdr));
         assert_eq!(cache.snapshot(&sc, next).hdr, Some(false));
+    }
+
+    #[test]
+    fn w52_feedback_scope_and_mode_round_trips_never_republish_old_output() {
+        let now = std::time::Instant::now();
+        let a = fixture_scope(7, 41);
+        let b = fixture_scope(8, 42);
+        let stale = fixture_receipt(&fixture_output("DSI-1", Some(false), 1920, 60000), 10);
+        let current = fixture_receipt(&fixture_output("DSI-1", Some(true), 1920, 60000), 10);
+        let mut cache = FeedbackCache::default();
+        let old = cache.begin(&a, now).unwrap();
+        cache.observe_scope(&b, now);
+        cache.observe_scope(&a, now);
+        assert!(cache.begin(&a, now).is_none(), "do not start a second live probe");
+        cache.finish(&old, now, Some(stale.clone()));
+        assert_eq!(cache.snapshot(&a, now), LiveDisplayFeedback { managed: true, ..Default::default() });
+        let new = cache.begin(&a, now).unwrap();
+        assert_ne!(old.context_revision, new.context_revision);
+        cache.finish(&old, now, Some(stale.clone()));
+        assert_eq!(cache.pending.as_ref(), Some(&new));
+        cache.finish(&new, now, Some(current.clone()));
+        assert_eq!(cache.snapshot(&a, now).hdr, Some(true));
+
+        let hint = ManagedModeHint { generation: 9, connector: "DSI-1".into(),
+            mode: Some((1920,1080,60000)), settled: true };
+        cache.observe_mode_hint(&a, Some(hint.clone()), now);
+        let old = cache.begin(&a, now).unwrap();
+        cache.observe_mode_hint(&a, Some(ManagedModeHint { settled: false, ..hint.clone() }), now);
+        cache.observe_mode_hint(&a, Some(hint.clone()), now);
+        assert_eq!(old.mode_hint, cache.mode_hint);
+        assert!(cache.begin(&a, now).is_none());
+        cache.finish(&old, now, Some(stale.clone()));
+        assert_eq!(cache.snapshot(&a, now).hdr, None, "same restored mode is not its old receipt");
+        let new = cache.begin(&a, now).unwrap();
+        cache.finish(&new, now, Some(current.clone()));
+        assert_eq!(cache.snapshot(&a, now).hdr, Some(true));
+
+        // Hint expiry during a single flight, then a fresh observation of the
+        // same hint, must also reject the old response.
+        let mut cache = FeedbackCache::default();
+        cache.observe_mode_hint(&a, Some(hint.clone()), now);
+        let near = now + DISPLAY_TTL - Duration::from_millis(1);
+        let pending = cache.begin(&a, near).unwrap();
+        let expiry = now + DISPLAY_TTL;
+        assert!(cache.begin(&a, expiry).is_none());
+        cache.observe_mode_hint(&a, Some(hint), expiry);
+        cache.finish(&pending, expiry, Some(stale));
+        assert_eq!(cache.snapshot(&a, expiry).hdr, None);
+        let final_ticket = cache.begin(&a, expiry).unwrap();
+        cache.finish(&final_ticket, expiry, Some(current));
+        assert_eq!(cache.snapshot(&a, expiry).hdr, Some(true));
     }
 
     #[test]

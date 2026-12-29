@@ -23,9 +23,13 @@
 //! Bounded per-SSRC jitter buffer, PLC/FEC and 20ms mono output.
 use crate::codec::{Decoder, FRAME, MAX_DECODED, MAX_PACKET_BYTES};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 const PREBUFFER: usize = 2;
 const MAX_QUEUE: usize = 15;
+// The packet count only bounds delay for continuous 20 ms traffic. A lone
+// prebuffer packet could otherwise survive an arbitrarily long speech gap.
+const MAX_PLAYOUT_AGE: Duration = Duration::from_millis(MAX_QUEUE as u64 * 20);
 const KEEP_AFTER_SKIP: usize = 4;
 const MAX_CONCEAL: u32 = 5;
 const MAX_SPEAKERS: usize = 64;
@@ -39,9 +43,15 @@ fn sane_gain(g: f32) -> f32 {
     }
 }
 
+struct QueuedPacket {
+    arrived: Instant,
+    payload: Vec<u8>,
+}
+
 struct Speaker {
     decoder: Option<Decoder>,
-    queue: BTreeMap<u64, Vec<u8>>,
+    queue: BTreeMap<u64, QueuedPacket>,
+    last_mix: Option<Instant>,
     next: Option<u64>,
     // Survives idle; reject late replay, not merely next-cursor duplicates.
     played_through: Option<u64>,
@@ -56,6 +66,7 @@ impl Speaker {
         Self {
             decoder: None,
             queue: BTreeMap::new(),
+            last_mix: None,
             next: None,
             played_through: None,
             decoded: VecDeque::new(),
@@ -70,6 +81,7 @@ impl Speaker {
         self.concealed = 0;
         self.applied_gain = 0.0;
         self.decoder = None;
+        self.last_mix = None;
     }
     fn reset_decoder(&mut self) -> bool {
         self.clear_decode_state();
@@ -107,7 +119,7 @@ impl Speaker {
         }
         self.gain = gain;
     }
-    fn push(&mut self, seq: u64, p: &[u8]) {
+    fn push(&mut self, seq: u64, p: &[u8], arrived: Instant) {
         if p.is_empty()
             || p.len() > MAX_PACKET_BYTES
             || seq == u64::MAX
@@ -117,18 +129,37 @@ impl Speaker {
         {
             return;
         }
-        self.queue.insert(seq, p.to_vec());
+        self.queue.insert(seq, QueuedPacket { arrived, payload: p.to_vec() });
         if self.queue.len() > MAX_QUEUE {
-            while self.queue.len() > KEEP_AFTER_SKIP {
-                if let Some((old, _)) = self.queue.pop_first() {
-                    self.retire_sequence(old);
-                }
-            }
-            // Do not rebuild the predictor on each overflow during a stalled
-            // output. Retire the lagged PCM now, and decode only on the next pull.
-            self.next = None;
-            self.clear_decode_state();
+            self.skip_backlog(None);
         }
+    }
+    fn expire_playout(&mut self, now: Instant) {
+        let expired = |at| now.saturating_duration_since(at) >= MAX_PLAYOUT_AGE;
+        // Arrival order may differ from sequence order. Retire through the
+        // last expired sequence so neither a late duplicate nor FEC across
+        // the cut can resurrect it. The scan is bounded by MAX_QUEUE.
+        let stale = self.queue.iter().rev().find_map(|(&seq, packet)| {
+            expired(packet.arrived).then_some(seq)
+        });
+        if stale.is_none() && !self.last_mix.is_some_and(expired) {
+            return;
+        }
+        self.skip_backlog(stale);
+    }
+    // Retire PCM and predictor immediately. Rebuild only on a real pull,
+    // never repeatedly during an ingress burst with stalled output.
+    fn skip_backlog(&mut self, stale: Option<u64>) {
+        while let Some((&seq, _)) = self.queue.first_key_value() {
+            if self.queue.len() <= KEEP_AFTER_SKIP && stale.is_none_or(|last| seq > last) {
+                break;
+            }
+            self.queue.pop_first();
+            self.retire_sequence(seq);
+        }
+        self.next = None;
+        self.talking = 0;
+        self.clear_decode_state();
     }
     fn advance(&mut self, seq: u64) {
         self.played_through = Some(seq);
@@ -174,11 +205,11 @@ impl Speaker {
         let mut pcm = [0f32; MAX_DECODED];
         let n = if let Some(packet) = self.queue.remove(&next) {
             self.concealed = 0;
-            decoder.decode(&packet, &mut pcm)
+            decoder.decode(&packet.payload, &mut pcm)
         } else {
             self.concealed += 1;
             match next.checked_add(1).and_then(|n| self.queue.get(&n)) {
-                Some(after) => decoder.recover(after, &mut pcm),
+                Some(after) => decoder.recover(&after.payload, &mut pcm),
                 None => decoder.conceal(&mut pcm),
             }
         };
@@ -266,17 +297,17 @@ impl Mixer {
         }
     }
     pub fn push(&mut self, ssrc: u32, seq: u64, payload: &[u8]) {
-        self.push_or_discard(ssrc, seq, payload, false);
+        self.push_or_discard(ssrc, seq, payload, Some(Instant::now()));
     }
 
     /// Retire a packet observed in a discontinuous receive batch without
     /// queuing or decoding it. The caller must first clear pending audio and
     /// establish the packet's exact current stream identity.
     pub(crate) fn discard_received_packet(&mut self, ssrc: u32, seq: u64, payload: &[u8]) {
-        self.push_or_discard(ssrc, seq, payload, true);
+        self.push_or_discard(ssrc, seq, payload, None);
     }
 
-    fn push_or_discard(&mut self, ssrc: u32, seq: u64, payload: &[u8], discard: bool) {
+    fn push_or_discard(&mut self, ssrc: u32, seq: u64, payload: &[u8], arrived: Option<Instant>) {
         if payload.is_empty() || payload.len() > MAX_PACKET_BYTES || seq == u64::MAX {
             return;
         }
@@ -288,14 +319,16 @@ impl Mixer {
                 .insert(ssrc, Speaker::new(self.gains.get(&ssrc).copied().unwrap_or(1.0)));
         }
         if let Some(s) = self.speakers.get_mut(&ssrc) {
-            if discard || self.deaf || self.master == 0.0 || self.muted.contains(&ssrc) || s.gain == 0.0 {
+            if let Some(at) = arrived
+                && !self.deaf && self.master > 0.0 && !self.muted.contains(&ssrc) && s.gain > 0.0
+            {
+                s.push(seq, payload, at);
+            } else {
                 // Keep only the replay watermark while inaudible. Even if
                 // output callbacks stop, no packets or predictor tail survive
                 // a later unmute. Ingress authority remains with ReceivePolicy.
                 s.retire_sequence(seq);
-                return;
             }
-            s.push(seq, payload);
         }
     }
     pub fn set_gain(&mut self, ssrc: u32, gain: f32) {
@@ -351,6 +384,9 @@ impl Mixer {
     }
     /// Exact playback frame; incompatible backend shape is silent without advancing.
     pub fn pull(&mut self, out: &mut [f32]) {
+        self.pull_at(out, Instant::now());
+    }
+    fn pull_at(&mut self, out: &mut [f32], now: Instant) {
         out.fill(0.0);
         if out.len() != FRAME {
             return;
@@ -360,7 +396,9 @@ impl Mixer {
         }
         for (id, s) in &mut self.speakers {
             if !self.muted.contains(id) && s.gain > 0.0 {
+                s.expire_playout(now);
                 s.mix_into(out);
+                s.last_mix = s.decoder.is_some().then_some(now);
             }
         }
         for (i, s) in out.iter_mut().enumerate() {
@@ -414,6 +452,103 @@ mod tests {
         m.pull(&mut out);
         out
     }
+    #[test]
+    fn w52_lone_prebuffer_expires_even_with_regular_pulls_and_duplicate_arrivals() {
+        let p = packets(3);
+        let mut m = Mixer::new(1.0);
+        let start = Instant::now();
+        let deadline = start + MAX_PLAYOUT_AGE;
+        let mut out = [1.0; FRAME];
+        m.push_or_discard(7, 10, &p[0], Some(start));
+        for i in 0..MAX_QUEUE {
+            m.pull_at(&mut out, start + Duration::from_millis(i as u64 * 20));
+            assert_eq!(out, [0.0; FRAME]);
+        }
+        let before = deadline - Duration::from_millis(1);
+        m.push_or_discard(7, 10, &p[0], Some(before));
+        m.pull_at(&mut out, before);
+        assert!(m.speakers[&7].queue.contains_key(&10));
+        m.push_or_discard(7, 11, &p[1], Some(deadline));
+        m.pull_at(&mut out, deadline);
+        assert_eq!(out, [0.0; FRAME]);
+        assert_eq!(m.speakers[&7].played_through, Some(10));
+        m.push_or_discard(7, 10, &p[0], Some(deadline));
+        m.push_or_discard(7, 12, &p[2], Some(deadline));
+        assert_eq!(m.speakers[&7].queue.len(), 2);
+        m.pull_at(&mut out, deadline);
+        assert_eq!(m.speakers[&7].played_through, Some(11));
+        assert!(rms(&out) > 0.0);
+    }
+
+    #[test]
+    fn w52_stall_retires_reordered_prefix_but_preserves_fresh_speaker_and_gain() {
+        let p = packets(5);
+        let start = Instant::now();
+        let now = start + Duration::from_secs(2);
+        let mut m = Mixer::new(1.0);
+        let mut reference = Mixer::new(1.0);
+        m.push_or_discard(7, 11, &p[1], Some(start));
+        m.push_or_discard(7, 10, &p[0], Some(now));
+        m.push_or_discard(7, 12, &p[2], Some(now));
+        for mix in [&mut m, &mut reference] {
+            mix.set_gain(8, 0.5);
+            mix.push_or_discard(8, 1, &p[3], Some(now));
+            mix.push_or_discard(8, 2, &p[4], Some(now));
+        }
+        let mut out = [0.0; FRAME];
+        let mut expected = [0.0; FRAME];
+        m.pull_at(&mut out, now);
+        reference.pull_at(&mut expected, now);
+        assert!(rms(&expected) > 0.0);
+        assert_eq!(out, expected);
+        assert_eq!(m.speakers[&7].played_through, Some(11));
+        assert!(m.speakers[&7].queue.contains_key(&12));
+    }
+
+    #[test]
+    fn w52_stalled_output_catches_up_below_queue_capacity() {
+        let p = packets(10);
+        let mut m = Mixer::new(1.0);
+        let start = Instant::now();
+        let mut out = [0.0; FRAME];
+        m.push_or_discard(7, 0, &p[0], Some(start));
+        m.push_or_discard(7, 1, &p[1], Some(start));
+        m.pull_at(&mut out, start);
+        let now = start + MAX_PLAYOUT_AGE;
+        let mut fresh = Mixer::new(1.0);
+        let first = p.len() - KEEP_AFTER_SKIP;
+        for (i, packet) in p.iter().enumerate().skip(2) {
+            m.push_or_discard(7, i as u64, packet, Some(now));
+            if i >= first {
+                fresh.push_or_discard(7, i as u64, packet, Some(now));
+            }
+        }
+        let mut reference = [0.0; FRAME];
+        m.pull_at(&mut out, now);
+        fresh.pull_at(&mut reference, now);
+        assert_eq!(m.speakers[&7].played_through, Some(first as u64));
+        assert!(rms(&reference) > 0.0);
+        assert_eq!(out, reference);
+    }
+
+    #[test]
+    fn w52_stall_without_queued_packets_retires_decoded_tail_and_predictor() {
+        let mut m = Mixer::new(1.0);
+        let next = prime_short_pcm(&mut m);
+        let now = m.speakers[&7].last_mix.unwrap() + MAX_PLAYOUT_AGE;
+        let mut out = [1.0; FRAME];
+        m.pull_at(&mut out, now);
+        let s = &m.speakers[&7];
+        assert_eq!(out, [0.0; FRAME]);
+        assert!(s.decoder.is_none() && s.decoded.is_empty() && s.next.is_none());
+        assert_eq!(s.played_through, Some(10));
+        assert!(m.talking().is_empty());
+        m.push_or_discard(7, 11, &next, Some(now));
+        m.pull_at(&mut out, now);
+        assert_eq!(out, [0.0; FRAME]);
+        assert!(m.speakers[&7].queue.contains_key(&11));
+    }
+
     #[test]
     fn v6_mix_reorder_duplicate_and_prebuffer() {
         let p = packets(20);

@@ -157,6 +157,42 @@ fn natural(mut a: &[u8], mut b: &[u8]) -> std::cmp::Ordering {
     }
     a.len().cmp(&b.len()).then(tie)
 }
+// The detail list orders groups, discs, track numbers and formats. A second
+// directory walk can return a different order or new files. The list only
+// supplies order: every playable entry still comes from the pinned scan.
+fn presented_queue(
+    tracks: Vec<Track>,
+    shown: &local::soundtrack::SoundtrackAlbum,
+    selected: &Path,
+) -> io::Result<(Vec<Track>, usize)> {
+    let mut available: std::collections::HashMap<_, _> = tracks
+        .into_iter()
+        .map(|track| (track.rel.clone(), track))
+        .collect();
+    let mut queue = Vec::with_capacity(available.len().min(shown.tracks.len()));
+    for row in &shown.tracks {
+        if available.is_empty() {
+            break;
+        }
+        let Ok(rel) = row.path.strip_prefix(&shown.root_dir) else {
+            continue;
+        };
+        if let Some(track) = available.remove(rel)
+            && track.stamp.2 == row.size_bytes
+            && local::soundtrack::AudioFormat::from_path(rel) == Some(row.format)
+        {
+            queue.push(track);
+        }
+    }
+    // A vanished selection must not silently become the next track at its
+    // old index. Previous and next skip any missing neighbours.
+    let index = queue
+        .iter()
+        .position(|track| track.rel == selected)
+        .ok_or_else(denied)?;
+    Ok((queue, index))
+}
+
 impl Album {
     fn file(&self, track: &Track) -> io::Result<File> {
         let mut dir = self.dir.try_clone()?;
@@ -382,13 +418,19 @@ struct Playing {
     since: Instant,
 }
 impl Playing {
-    fn start(s: &Shared, token: u64, g: &Grant, rel: &Path) -> io::Result<Self> {
-        let album = scan(&g.root, || current(s, token))?;
-        let idx = album
-            .tracks
-            .iter()
-            .position(|t| t.rel == rel)
-            .ok_or_else(denied)?;
+    fn start(
+        s: &Shared,
+        token: u64,
+        g: &Grant,
+        rel: &Path,
+        shown: &local::soundtrack::SoundtrackAlbum,
+    ) -> io::Result<Self> {
+        if shown.root_dir != g.root {
+            return Err(denied());
+        }
+        let Album { dir, tracks } = scan(&g.root, || current(s, token))?;
+        let (tracks, idx) = presented_queue(tracks, shown, rel)?;
+        let album = Album { dir, tracks };
         Self::select(s, token, g.app_id, album, idx)
     }
     fn select(s: &Shared, token: u64, app: u32, album: Album, idx: usize) -> io::Result<Self> {
@@ -489,9 +531,9 @@ pub(super) fn run(s: Shared, rx: Receiver<Request>) {
             rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
         match req {
-            Ok(Request::Play(t, g, rel)) if current(&s, t) => {
+            Ok(Request::Play(t, g, rel, shown)) if current(&s, t) => {
                 drop(playing.take());
-                match Playing::start(&s, t, &g, &rel) {
+                match Playing::start(&s, t, &g, &rel, &shown) {
                     Ok(p) => playing = Some(p),
                     Err(_) => retire(&s, t),
                 }
@@ -521,6 +563,34 @@ pub(super) fn run(s: Shared, rx: Receiver<Request>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w52_queue_preserves_displayed_discs_formats_and_exact_selected_file() {
+        use local::soundtrack::{AudioFormat, SoundtrackAlbum, SoundtrackTrack};
+        let root = Path::new("/fixture");
+        let paths = ["Disc 1/01.flac", "Disc 1/02.flac", "Disc 2/01.flac", "01.mp3"];
+        let mut shown = SoundtrackAlbum {
+            root_dir: root.into(),
+            tracks: paths.iter().map(|name| SoundtrackTrack {
+                path: root.join(name), relative_path: (*name).into(), title: "Fixture".into(),
+                format: AudioFormat::from_path(Path::new(name)).unwrap(),
+                disc_number: None, track_number: None, size_bytes: 42,
+            }).collect(),
+        };
+        let scan_rows = || ["01.mp3", "Disc 2/01.flac", "new.wav", "Disc 1/01.flac"]
+            .into_iter().map(|name| Track {
+                rel: name.into(), title: "Fixture".into(), format: format(Path::new(name)).unwrap(),
+                stamp: Stamp(1, 2, 42, 3, 4),
+            }).collect::<Vec<_>>();
+        let (queue, selected) = presented_queue(scan_rows(), &shown, Path::new(paths[2])).unwrap();
+        assert_eq!(selected, 1);
+        assert_eq!(queue.iter().map(|t| t.rel.as_path()).collect::<Vec<_>>(),
+            [Path::new(paths[0]), Path::new(paths[2]), Path::new(paths[3])]);
+        assert!(presented_queue(scan_rows(), &shown, Path::new(paths[1])).is_err());
+        assert!(presented_queue(scan_rows(), &shown, Path::new("new.wav")).is_err());
+        shown.tracks[2].size_bytes += 1;
+        assert!(presented_queue(scan_rows(), &shown, Path::new(paths[2])).is_err());
+    }
+
     #[test]
     fn w44_local_album_order_and_media_only_format() {
         assert_eq!(

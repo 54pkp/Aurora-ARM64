@@ -678,6 +678,10 @@ pub(super) fn selection_window(mut movie: Movie, bounds: super::SelectionBounds,
         return Err(BAD);
     }
     let Codec::H264 { nal_len, .. } = &video.codec else { return Err(CODEC); };
+    let spans = crate::local_playback::presentation_spans(video, &live).ok_or(BAD)?;
+    if !crate::local_playback::covered_selection(&spans,bounds) {
+        return Err("No complete picture coverage of authorized selection");
+    }
     let nal_width = *nal_len;
     if !(1..=4).contains(&nal_width) || !video.samples.first().is_some_and(|s| s.key) {
         return Err(BAD);
@@ -703,9 +707,15 @@ pub(super) fn selection_window(mut movie: Movie, bounds: super::SelectionBounds,
         for (i, sample) in track.samples.iter().enumerate() {
             let pts = pts_us(track, sample).ok_or(BAD)?;
             if pts < bounds.end_us { end = i + 1; }
-            if pts >= bounds.start_us && pts < bounds.end_us {
-                first_inside.get_or_insert(i);
-            }
+            let intersects = if track.is_video() {
+                // The actual preceding presentation may cover the selected
+                // start even when its source PTS precedes that instant.
+                // Keep only the predecessor seek key and the real bounded
+                // packet window; decoder independently proves each output.
+                spans.binary_search_by_key(&pts, |s| s.0).ok().is_some_and(|j|
+                    pts >= 0 && pts < bounds.end_us && spans[j].1 > bounds.start_us)
+            } else { pts >= bounds.start_us && pts < bounds.end_us };
+            if intersects { first_inside.get_or_insert(i); }
             if pts <= bounds.start_us && (track.is_audio() || sample.key) { start = Some(i); }
         }
         let start = match (track.is_video(), first_inside, start) {
@@ -1200,7 +1210,12 @@ mod tests {
         assert_eq!(video.duration, 125_000);
         assert_eq!(packets, [gray(126), gray(80)].concat());
         assert!(crate::local_playback::validate_access_units(video, &packets, || true));
-        assert!(selection_window(parse(&full, || true).unwrap(), selection(38, 111), full.len(), || true).is_err());
+        // Both endpoints lie inside the actual second picture's known
+        // duration; its preceding source PTS is NOT a disallowed frame.
+        let interior = selection_window(parse(&full, || true).unwrap(), selection(38, 111),
+            full.len(), || true).unwrap();
+        assert_eq!(interior.movie.video().unwrap().samples.iter().map(|s|s.dts).collect::<Vec<_>>(),
+            vec![0,37_000]);
         assert!(selection_window(parse(&full, || true).unwrap(), selection(112, 126), full.len(), || true).is_err());
     }
 

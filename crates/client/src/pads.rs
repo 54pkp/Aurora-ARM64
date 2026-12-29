@@ -4137,6 +4137,7 @@ mod platform {
         rumble: (u16, u16),
         rumbled: Instant,
         vpad: Option<crate::vpad::VirtualXboxPad>,
+        vpad_link: crate::vpad::LinkRecovery,
     }
 
     fn build_sdl_summary(pads: &[OpenPad], families: &FamilyToggles) -> ConnectedPadSummary {
@@ -4250,8 +4251,11 @@ mod platform {
                 let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
                 if !reader_needed() {
                     publish_summary_if_changed(&mut last_summary, ConnectedPadSummary::default());
-                    for o in pads.drain(..) {
+                    for mut o in pads.drain(..) {
                         super::cancel_pulse(&o.conn_id);
+                        if o.vpad_link.disabled() && unsafe { (sdl.connected)(o.gp) } {
+                            unsafe { (sdl.rumble)(o.gp, 0, 0, 0) };
+                        }
                         drop(o.vpad);
                         unsafe { (sdl.close)(o.gp) };
                     }
@@ -4276,8 +4280,12 @@ mod platform {
             let mut gyro_fence = force || soft || flush_neutral;
             if flush_neutral {
                 for o in &mut pads {
-                    if let Some(vp) = o.vpad.as_mut() {
-                        let _ = vp.update(crate::vpad::VirtualPadState::default());
+                    if let Some(Err(err)) = o.vpad.as_mut().map(|vp| vp.update(crate::vpad::VirtualPadState::default())) {
+                        tracing::warn!("controllers: virtual pad neutral write failed for {}: {err}", o.name);
+                        drop(o.vpad.take());
+                        if o.vpad_link.failed(Instant::now()) && unsafe { (sdl.connected)(o.gp) } {
+                            unsafe { (sdl.rumble)(o.gp, 0, 0, 0) };
+                        }
                     }
                 }
             }
@@ -4358,6 +4366,7 @@ mod platform {
                         rumble: (0, 0),
                         rumbled: Instant::now(),
                         vpad: None,
+                        vpad_link: Default::default(),
                     });
                     summary_dirty = true;
                     gyro_fence = true;
@@ -4536,6 +4545,17 @@ mod platform {
                     super::record_pulse(Some(stamp), accepted);
                 }
 
+                // A reserved OS virtual slot is not a successful assignment.
+                let vpad_slot = crate::vpad::reserve_slot(virtual_on && !game_active
+                    && cfg.families.is_enabled(o.family)
+                    && (virtual_include_xbox || o.family != ControllerFamily::Xbox || o.has_hid_path), &mut vpad_idx);
+                if vpad_slot.is_none() {
+                    drop(o.vpad.take());
+                    // Retire the old virtual motor before a newly admitted SHM route writes.
+                    if o.vpad_link.disabled() {
+                        unsafe { (sdl.rumble)(o.gp, 0, 0, 0) };
+                    }
+                }
                 // Publish enabled controllers not already backed by a native XInput slot.
                 let mut assigned_slot = None;
                 let want_shm = game_active
@@ -4565,38 +4585,50 @@ mod platform {
                 }
 
                 // Optional OS virtual Xbox 360 gamepad (ViGEmBus) for HeadlessHost launches.
-                let want_vpad = virtual_on
-                    && !game_active
-                    && vpad_idx < 4
-                    && cfg.families.is_enabled(o.family)
-                    && (virtual_include_xbox || o.family != ControllerFamily::Xbox || o.has_hid_path);
-                if want_vpad {
-                    if o.vpad.is_none() {
+                if let Some(planned_slot) = vpad_slot {
+                    if o.vpad.is_none() && !flush_neutral && o.vpad_link.may_create(Instant::now()) {
                         match crate::vpad::VirtualXboxPad::create(&o.name) {
                             Ok(vp) => {
                                 tracing::info!("controllers: created {} virtual Xbox pad for {}", crate::vpad::backend_name(), o.name);
                                 o.vpad = Some(vp);
                             }
-                            Err(e) => tracing::warn!("controllers: virtual pad for {} failed: {e}", o.name),
+                            Err(e) => {
+                                tracing::warn!("controllers: virtual pad for {} failed: {e}", o.name);
+                                if o.vpad_link.failed(Instant::now()) {
+                                    unsafe { (sdl.rumble)(o.gp, 0, 0, 0) };
+                                }
+                            }
                         }
                     }
+                    let mut link_failed = false;
                     if let Some(vp) = o.vpad.as_mut() {
-                        let _ = vp.update(vstate);
-                        if let Some((raw_low, raw_high)) = vp.poll_rumble() {
-                            let (low, high) = super::scale_rumble_motors(
-                                ergo.rumble,
-                                pad_cal.rumble_enabled,
-                                raw_low,
-                                raw_high,
-                            );
-                            let ms = if low == 0 && high == 0 { 0 } else { 30_000 };
-                            unsafe { (sdl.rumble)(o.gp, low, high, ms) };
+                        match vp.update(vstate) {
+                            Ok(()) => {
+                                o.vpad_link.healthy();
+                                if let Some((raw_low, raw_high)) = vp.poll_rumble() {
+                                    let (low, high) = super::scale_rumble_motors(
+                                        ergo.rumble, pad_cal.rumble_enabled, raw_low, raw_high,
+                                    );
+                                    let ms = if low == 0 && high == 0 { 0 } else { 30_000 };
+                                    if unsafe { (sdl.rumble)(o.gp, low, high, ms) } {
+                                        o.vpad_link.rumble(low, high);
+                                    }
+                                }
+                                assigned_slot = Some(planned_slot);
+                            }
+                            Err(err) => {
+                                tracing::warn!("controllers: virtual pad write failed for {}: {err}", o.name);
+                                link_failed = true;
+                            }
                         }
-                        assigned_slot = Some(vpad_idx);
-                        vpad_idx += 1;
                     }
-                } else if o.vpad.is_some() {
-                    o.vpad = None;
+                    if link_failed {
+                        drop(o.vpad.take());
+                        if o.vpad_link.failed(Instant::now()) {
+                            unsafe { (sdl.rumble)(o.gp, 0, 0, 0) };
+                        }
+                        o.aim.retire_live();
+                    }
                 }
                 if assigned_slot.is_none() {
                     o.r5 = Default::default();
@@ -6018,6 +6050,7 @@ mod platform {
         deck_gyro: deck_uhid_identity::DeckGyroEnable,
         deck_button_gate: super::action_layers::ExtendedButtonsGate,
         vpad: Option<crate::vpad::VirtualXboxPad>,
+        vpad_link: crate::vpad::LinkRecovery,
         aim: super::gyro::AimStream,
         gyro_endpoint: super::inspection::GyroEndpoint,
         idle: super::idle::Activity,
@@ -6196,19 +6229,20 @@ mod platform {
     fn evdev_rumble_fallback(
         identity: Option<&Path>, vendor: u16, product: u16,
         strong_magnitude: u16, weak_magnitude: u16, stamp: Option<super::PulseStamp>,
+        vpad_feedback: Option<std::sync::Weak<()>>,
     ) {
         let Some(kernel) = identity.filter(|p| advertises_ff_rumble(Some(p))) else { super::record_pulse(stamp, false); return; };
         let pads = discover_sysfs_pads(Path::new("/sys/class/input"), Path::new("/dev/input"));
         let Some(path) = exact_target(&pads, kernel, vendor, product) else { super::record_pulse(stamp, false); return; };
-        bounded_evdev_pulse(path.to_owned(), kernel.to_owned(), strong_magnitude, weak_magnitude, stamp);
+        bounded_evdev_pulse(path.to_owned(), kernel.to_owned(), strong_magnitude, weak_magnitude, stamp, vpad_feedback);
     }
 
     fn bounded_evdev_pulse(ev_path: PathBuf, kernel: PathBuf, strong_magnitude: u16, weak_magnitude: u16,
-        stamp: Option<super::PulseStamp>) {
+        stamp: Option<super::PulseStamp>, vpad_feedback: Option<std::sync::Weak<()>>) {
         if strong_magnitude == 0 && weak_magnitude == 0 { super::record_pulse(stamp, false); return; }
         static RUMBLE_BUSY: std::sync::LazyLock<Mutex<HashSet<PathBuf>>> =
             std::sync::LazyLock::new(Default::default);
-        if !super::pulse_active(stamp) { return; }
+        if !super::pulse_active(stamp) || vpad_feedback.as_ref().is_some_and(|lease|lease.strong_count()==0) { return; }
         let lease = kernel.clone();
         if !RUMBLE_BUSY.lock().unwrap_or_else(|e| e.into_inner()).insert(lease.clone()) {
             super::record_pulse(stamp, false);
@@ -6224,6 +6258,9 @@ mod platform {
                 }
             }
             let _guard = ClearGuard(kernel.clone(), stamp);
+            let current = || super::pulse_active(stamp)
+                && vpad_feedback.as_ref().is_none_or(|lease|lease.strong_count()!=0);
+            if !current() { return; }
             use std::io::Write;
             let Ok(mut f) = File::options().read(true).write(true).open(&ev_path) else {
                 tracing::debug!("controllers: evdev rumble cannot open {} rw", ev_path.display());
@@ -6231,7 +6268,7 @@ mod platform {
             };
             // Recheck after opening. If the event number changed hands,
             // never send an effect to the replacement device.
-            if evdev_identity(&ev_path).as_deref() != Some(kernel.as_path()) || !super::pulse_active(stamp) {
+            if evdev_identity(&ev_path).as_deref() != Some(kernel.as_path()) || !current() {
                 return;
             }
             // Use libc's target ABI: the rumble union is aligned after replay, not
@@ -6258,11 +6295,19 @@ mod platform {
             let bytes = unsafe {
                 std::slice::from_raw_parts((&play as *const InputEvent).cast::<u8>(), std::mem::size_of::<InputEvent>())
             };
-            if super::pulse_active(stamp) {
+            if current() {
                 let accepted = f.write_all(bytes).is_ok();
                 super::record_pulse(stamp, accepted);
                 if accepted {
-                    std::thread::sleep(Duration::from_millis(u64::from(super::haptics::RumbleConfig::TEST_PULSE_MS) + 50));
+                    let duration = Duration::from_millis(u64::from(super::haptics::RumbleConfig::TEST_PULSE_MS) + 50);
+                    if vpad_feedback.is_some() {
+                        let until = Instant::now() + duration;
+                        while current() && Instant::now() < until {
+                            std::thread::sleep(Duration::from_millis(20).min(until.saturating_duration_since(Instant::now())));
+                        }
+                    } else {
+                        std::thread::sleep(duration);
+                    }
                 }
             }
             let _ = unsafe { libc::ioctl(f.as_raw_fd(), eviocrmff, eff.id as libc::c_int) };
@@ -6488,6 +6533,9 @@ mod platform {
                         if let Some(id)=o.native_receipt_owner.take(){retired_receipts.push(id);}
                         super::cancel_pulse(&o.conn_id);
                         super::cancel_pulse(&format!("{}#ip=odin-0", o.conn_id));
+                        if o.vpad_link.disabled() && unsafe { (sdl.connected)(o.gp) } {
+                            unsafe { (sdl.rumble)(o.gp, 0, 0, 0) };
+                        }
                         if let Some(mut vp) = o.vpad { let _ = vp.flush_neutral(); }
                         unsafe { (sdl.close)(o.gp) };
                     }
@@ -6519,20 +6567,17 @@ mod platform {
                     o.gyro_route_clock = None;
                     o.gyro_scope = None;
                     super::revoke_gyro_device(o.launcher_id);
-                    let mut needs_recreate = false;
-                    if let Some(vp) = o.vpad.as_mut() {
-                        if let Err(e) = vp.flush_neutral() {
-                            tracing::warn!("controllers: neutral flush failed for {} ({e}); recreating vpad", o.name);
-                            needs_recreate = true;
-                        }
+                    if o.vpad_link.stop_rumble() && unsafe { (sdl.connected)(o.gp) } {
+                        unsafe { (sdl.rumble)(o.gp, 0, 0, 0) };
                     }
-                    if needs_recreate {
-                        o.vpad = crate::vpad::VirtualXboxPad::create(&o.name).ok();
+                    if let Some(Err(e)) = o.vpad.as_mut().map(|vp| vp.flush_neutral().and_then(|_| vp.reset_feedback())) {
+                        tracing::warn!("controllers: virtual pad neutral flush failed for {} ({e}); retiring handle", o.name);
+                        drop(o.vpad.take());
+                        o.vpad_link.failed(Instant::now());
                     }
                 }
-                for parked in &mut parked_vpads {
-                    let _ = parked.vpad.flush_neutral();
-                }
+                parked_vpads.retain_mut(|parked| parked.vpad.flush_neutral()
+                    .and_then(|_| parked.vpad.reset_feedback()).is_ok());
                 emit_launcher_frame(&mut last_launcher, LauncherPadFrame::default());
             }
             if force {
@@ -6550,6 +6595,9 @@ mod platform {
                     super::cancel_pulse(o.scoped_id(&pair).as_ref());
                     super::cancel_pulse(&o.conn_id);
                     super::cancel_pulse(&format!("{}#ip=odin-0", o.conn_id));
+                    if o.vpad_link.disabled() && unsafe { (sdl.connected)(o.gp) } {
+                        unsafe { (sdl.rumble)(o.gp, 0, 0, 0) };
+                    }
                     if let Some(mut vp) = o.vpad { let _ = vp.flush_neutral(); }
                     unsafe { (sdl.close)(o.gp) };
                 }
@@ -6695,6 +6743,7 @@ mod platform {
                         deck_gyro: Default::default(),
                         deck_button_gate: Default::default(),
                         vpad: None,
+                        vpad_link: Default::default(),
                         aim: Default::default(),
                         gyro_endpoint: Default::default(),
                         idle: Default::default(),
@@ -6776,6 +6825,20 @@ mod platform {
             } else {
                 parked_vpads.retain(|p| p.parked_at.elapsed() < VPAD_DISCONNECT_GRACE);
             }
+            // A parked handle may only return to an unambiguous live
+            // hardware identity. Duplicate serial/token reports must not let
+            // either connection claim the previous game's device/effects.
+            let may_reuse = virtual_on && (!parked_vpads.is_empty()
+                || pads.iter().any(|p| p.vpad.is_some() && !unsafe { (sdl.connected)(p.gp) }));
+            let ambiguous_hardware: Vec<u32> = if may_reuse {
+                pads.iter().filter(|p| unsafe { (sdl.connected)(p.gp) })
+                    .filter(|p| p.conn_id.split_once("#hw=").is_some_and(|(_, key)| {
+                        pads.iter().any(|other| other.launcher_id != p.launcher_id
+                            && unsafe { (sdl.connected)(other.gp) }
+                            && other.vendor == p.vendor && other.product == p.product
+                            && other.conn_id.split_once("#hw=").is_some_and(|(_, other_key)| other_key == key))
+                    })).map(|p|p.launcher_id).collect()
+            } else { Vec::new() };
             pads.retain_mut(|o| {
                 if !unsafe { (sdl.connected)(o.gp) } {
                     crate::input_config::retire_scoped_r5_device(o.launcher_id);
@@ -6786,13 +6849,14 @@ mod platform {
                     o.gyro_endpoint.revoke();
                     super::revoke_gyro_device(o.launcher_id);
                     if virtual_on && let Some(mut vp) = o.vpad.take() {
-                        let _ = vp.flush_neutral();
-                        tracing::info!(
-                            "controllers: {} disconnected; retaining virtual Xbox pad for {} ms grace",
-                            o.name,
-                            VPAD_DISCONNECT_GRACE.as_millis()
-                        );
-                        if let Some((_, identity)) = o.conn_id.split_once("#hw=") {
+                        // Never carry a dead/partially neutralized handle or old FF
+                        // commands into a new physical connection, even within grace.
+                        if vp.flush_neutral().and_then(|_| vp.reset_feedback()).is_ok()
+                            && let Some((_, identity)) = o.conn_id.split_once("#hw=") {
+                            tracing::info!(
+                                "controllers: {} disconnected; retaining neutral virtual Xbox pad for {} ms grace",
+                                o.name, VPAD_DISCONNECT_GRACE.as_millis()
+                            );
                             parked_vpads.push(ParkedVpad {
                                 hardware: identity.to_owned(), vendor: o.vendor, product: o.product,
                                 vpad: vp, parked_at: Instant::now(),
@@ -6809,6 +6873,9 @@ mod platform {
                 if pair.defer_input(o.kernel_input.as_deref()) {
                     crate::input_config::retire_scoped_r5_device(o.launcher_id);
                     o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
+                    if o.vpad_link.disabled() && unsafe { (sdl.connected)(o.gp) } {
+                        unsafe { (sdl.rumble)(o.gp, 0, 0, 0) };
+                    }
                     if let Some(mut vp) = o.vpad.take() { let _ = vp.flush_neutral(); }
                     o.r5 = Default::default();
                     o.r5_scope = None;
@@ -6871,7 +6938,7 @@ mod platform {
                 if let Some(stamp) = rumble_targets.remove(o.scoped_id(&pair).as_ref()) {
                     let (low, high) = ergo.rumble.test_motors(pad_cal.rumble_enabled);
                     if low != 0 || high != 0 {
-                        motor_requests.push((o.launcher_id, low, high, super::haptics::RumbleConfig::TEST_PULSE_MS, Some(stamp)));
+                        motor_requests.push((o.launcher_id, low, high, super::haptics::RumbleConfig::TEST_PULSE_MS, Some(stamp), None));
                     } else {
                         super::record_pulse(Some(stamp), false);
                     }
@@ -6939,11 +7006,10 @@ mod platform {
 
 
                 // Drive /dev/uinput virtual Xbox 360 gamepad when active for a game launch.
-                let want_vpad = virtual_on
-                    && vpad_idx < 4
+                let want_vpad = crate::vpad::reserve_slot(virtual_on
                     && cfg.families.is_enabled(o.family)
                     && !(pair.verified && pair.is_primary(o.kernel_input.as_deref()))
-                    && (virtual_include_xbox || o.family != ControllerFamily::Xbox);
+                    && (virtual_include_xbox || o.family != ControllerFamily::Xbox), &mut vpad_idx).is_some();
                 let bound_imu = imu_frame.as_ref().filter(|_| pair.bound_primary(o.kernel_input.as_deref()));
                 let report_now = Instant::now();
                 // A proof-required UHID handle is never permitted to fall through to another source.
@@ -7107,32 +7173,42 @@ mod platform {
                 }
                 // Do not duplicate the verified InputPlumber-owned game device.
                 if want_vpad {
-                    if o.vpad.is_none() {
+                    if o.vpad.is_none() && !flush_neutral && o.vpad_link.may_create(Instant::now()) {
                         o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
-                        let reused = o.conn_id.split_once("#hw=").and_then(|(_, key)| {
+                        let reused = (!ambiguous_hardware.contains(&o.launcher_id))
+                            .then(|| o.conn_id.split_once("#hw=")).flatten().and_then(|(_, key)| {
                             let mut matches = parked_vpads.iter().enumerate().filter(|(_, p)| {
                                 p.hardware == key && p.vendor == o.vendor && p.product == o.product
                             });
                             let (idx, _) = matches.next()?;
                             matches.next().is_none().then_some(idx)
                         }).map(|idx| parked_vpads.remove(idx).vpad);
-                        if let Some(vp) = reused {
-                            tracing::info!(
-                                "controllers: re-attached grace-window virtual Xbox pad for {}",
-                                o.name
-                            );
-                            o.vpad = Some(vp);
+                        if let Some(mut vp) = reused {
+                            match vp.reset_feedback() {
+                                Ok(()) => {
+                                    tracing::info!("controllers: re-attached grace-window virtual Xbox pad for {}", o.name);
+                                    o.vpad = Some(vp);
+                                }
+                                Err(err) => {
+                                    tracing::warn!("controllers: retiring unusable parked virtual pad for {}: {err}", o.name);
+                                    drop(vp);
+                                    o.vpad_link.failed(Instant::now());
+                                }
+                            }
                         } else {
                             match crate::vpad::VirtualXboxPad::create(&o.name) {
                                 Ok(vp) => {
                                     tracing::info!("controllers: created {} virtual Xbox pad for {}", crate::vpad::backend_name(), o.name);
                                     o.vpad = Some(vp);
                                 }
-                                Err(e) => tracing::warn!("controllers: virtual pad for {} failed: {e}", o.name),
+                                Err(e) => {
+                                    tracing::warn!("controllers: virtual pad for {} failed: {e}", o.name);
+                                    o.vpad_link.failed(Instant::now());
+                                }
                             }
                         }
                     }
-                    let mut recreate_failed = false;
+                    let mut link_failed = false;
                     if let Some(vp) = o.vpad.as_mut() {
                         let allowed=!flush_neutral && !super::inspection::active() && (!o.deck_proof_required || deck_ready);
                         // Independently produced V2 connection identity does not
@@ -7286,7 +7362,17 @@ mod platform {
                         let introduced = o.last_action_vpad_buttons
                             .filter(|_| !revoked && !flush_neutral && !super::inspection::active())
                             .is_some_and(|previous| (vstate.buttons & new_r5_buttons & !previous) != 0);
-                        let written = vp.update_written(vstate);
+                        if flush_neutral { vstate = Default::default(); }
+                        // Treat feedback transport loss as a link failure even if
+                        // this unchanged input sample was deduplicated. No stale
+                        // feedback, receipt or scope can survive that result.
+                        let (written, feedback) = match vp.update_written(vstate) {
+                            Ok(did_write) => match if flush_neutral { Ok(None) } else { vp.poll_rumble_checked() } {
+                                Ok(feedback) => (Ok(did_write), feedback),
+                                Err(err) => (Err(err), None),
+                            },
+                            Err(err) => (Err(err), None),
+                        };
                         o.last_action_vpad_buttons = written.as_ref().ok().map(|_| vstate.buttons);
                         if let Ok(did_write) = &written {
                             if target.is_some() && projected && *did_write {
@@ -7319,37 +7405,24 @@ mod platform {
                                 o.gyro_scope = None;
                             }
                         } else {
-                            scope_guard.endpoint = None;
-                            scope_guard.clear();
+                            // Failure retires only this endpoint/grant, never a
+                            // different physical pad's independently-owned state.
+                            if scope_guard.endpoint.as_ref().is_some_and(|(e, _)| e.device_generation == o.launcher_id) {
+                                scope_guard.endpoint = None;
+                            }
+                            if scope_guard.target.as_ref().is_some_and(|t| t.device == o.launcher_id) {
+                                scope_guard.clear();
+                            }
                             o.gyro_output_aim.retire_live();
                             o.gyro_scope = None;
+                            o.gyro_mode_ticket = None;
                             if let Err(err) = &written {
-                                tracing::warn!("controllers: virtual pad write failed for {} ({err}); recreating uinput device", o.name);
+                                tracing::warn!("controllers: virtual pad link failed for {} ({err}); retiring before retry", o.name);
                             }
-                            // A replacement has not earned the scoped lease.
-                            let mut replacement_base=if o.native_dpad_gate.has_boundary(){
-                                build_virtual_pad_state(buttons & !super::NATIVE_DPAD_MASK,paddles,sticks,triggers,&pad_cal,&ergo,
-                                    game_cfg.as_ref(),paddle_mapping,None)
-                            }else{untuned_physical_base};
-                            if o.native_axis_gate.lease.is_some(){replacement_base.rx=0;replacement_base.ry=0;}
-                            o.native_axis_gate=Default::default();
-                            o.native_dpad_gate.revoke();
-                            match crate::vpad::VirtualXboxPad::create(&o.name) {
-                                Ok(mut fresh) => match fresh.update(replacement_base) {
-                                    Ok(()) => *vp = fresh,
-                                    Err(err) => {
-                                        tracing::warn!("controllers: recreated virtual pad write failed for {}: {err}", o.name);
-                                        recreate_failed = true;
-                                    }
-                                },
-                                Err(err) => {
-                                    tracing::warn!("controllers: virtual pad recreate for {} failed: {err}", o.name);
-                                    recreate_failed = true;
-                                }
-                            }
+                            link_failed = true;
                         }
                         drop(scope_guard);
-                        if !r5_live || written.is_err() || recreate_failed{
+                        if !r5_live || written.is_err() || link_failed{
                             crate::input_config::retire_scoped_r5_device(o.launcher_id);
                             r5_mask=0;
                             o.r5=Default::default();
@@ -7358,11 +7431,11 @@ mod platform {
                         // C13's synchronous revocation must never run under
                         // the gyro/foreground write guard. Recheck the same
                         // route and actual output result after that guard.
-                        let route_current=!revoked && written.is_ok() && !recreate_failed
+                        let route_current=!revoked && written.is_ok() && !link_failed
                             && native_route.is_some_and(|r|r.still_current())
                             && unsafe{(sdl.connected)(o.gp)} && !super::inspection::active();
                         let receipt_route_live=o.native_receipt_owner.reconcile_after_write(&device_id,
-                            route_current,revoked,written.is_ok(),!recreate_failed,
+                            route_current,revoked,written.is_ok(),!link_failed,
                             crate::input_config::revoke_native_source_receipts);
                         if receipt_route_live {
                             if let Some(route)=native_route.as_ref() {
@@ -7379,7 +7452,7 @@ mod platform {
                             && let ScopedActionSet::Ready(_, stamp) = &scoped {
                             stamp.record_kernel_write(o.launcher_id, &device_id);
                         }
-                        if !recreate_failed && let Some((raw_low, raw_high)) = vp.poll_rumble() {
+                        if !link_failed && let Some((raw_low, raw_high)) = feedback {
                             let (low, high) = super::scale_rumble_motors(
                                 ergo.rumble,
                                 pad_cal.rumble_enabled,
@@ -7387,14 +7460,18 @@ mod platform {
                                 raw_high,
                             );
                             let ms = if low == 0 && high == 0 { 0 } else { 30_000 };
-                            motor_requests.push((o.launcher_id, low, high, ms, None));
+                            o.vpad_link.rumble(low, high);
+                            motor_requests.push((o.launcher_id, low, high, ms, None, o.vpad_link.feedback_lease()));
                         }
                     }
-                    if recreate_failed {
-                        o.vpad = None;
+                    if link_failed {
+                        drop(o.vpad.take());
+                        if o.vpad_link.failed(Instant::now()) {
+                            motor_requests.push((o.launcher_id, 0, 0, 0, None, None));
+                        }
                     }
                     if o.vpad.is_some() {
-                        vpad_idx += 1;
+                        o.vpad_link.healthy();
                         action_devices.push((o.launcher_id, device_id.clone(), None));
                     } else {
                         crate::input_config::retire_scoped_r5_device(o.launcher_id);
@@ -7418,6 +7495,9 @@ mod platform {
                     o.native_axis_gate=Default::default();
                     o.native_dpad_gate.revoke();
                     o.last_action_vpad_buttons = None;
+                    if o.vpad_link.disabled() {
+                        motor_requests.push((o.launcher_id, 0, 0, 0, None, None));
+                    }
                     if let Some(mut vp) = o.vpad.take() {
                         let _ = vp.flush_neutral();
                         super::revoke_gyro_device(o.launcher_id);
@@ -7533,7 +7613,8 @@ mod platform {
             // Dispatch after retiring disconnected handles. Never send to a same-model
             // replacement or a purported companion that wasn't verified with this composite.
             let rumble_dispatched = !motor_requests.is_empty();
-            for (id, low, high, ms, stamp) in motor_requests {
+            for (id, low, high, ms, stamp, vpad_feedback) in motor_requests {
+                if vpad_feedback.as_ref().is_some_and(|lease|lease.strong_count()==0) { continue; }
                 let Some(origin) = pads.iter().find(|p| p.launcher_id == id && unsafe { (sdl.connected)(p.gp) }) else {
                     super::record_pulse(stamp, false);
                     continue;
@@ -7550,9 +7631,9 @@ mod platform {
                     super::record_pulse(stamp, true);
                 } else if stamp.is_some() && pair.bound_primary(origin.kernel_input.as_deref())
                     && let Some((path, kernel)) = &pair.aux.motor {
-                    bounded_evdev_pulse(path.clone(), kernel.clone(), low, high, stamp);
+                    bounded_evdev_pulse(path.clone(), kernel.clone(), low, high, stamp, vpad_feedback);
                 } else {
-                    evdev_rumble_fallback(target.kernel_input.as_deref(), target.vendor, target.product, low, high, stamp);
+                    evdev_rumble_fallback(target.kernel_input.as_deref(), target.vendor, target.product, low, high, stamp, vpad_feedback);
                 }
             }
             for (_, stamp) in rumble_targets { super::record_pulse(Some(stamp), false); }
@@ -8403,11 +8484,11 @@ mod platform {
                     let pulse_stamp = Some(stamp);
                     let (low, high) = ergo.rumble.test_motors(pad_cal.rumble_enabled);
                     if pair.is_primary(pad.kernel_path.as_deref()) && let Some((path, vid, pid)) = &companion_ff {
-                        evdev_rumble_fallback(Some(path), *vid, *pid, low, high, pulse_stamp);
+                        evdev_rumble_fallback(Some(path), *vid, *pid, low, high, pulse_stamp, None);
                     } else if pair.bound_primary(pad.kernel_path.as_deref()) && let Some((path, kernel)) = &pair.aux.motor {
-                        bounded_evdev_pulse(path.clone(), kernel.clone(), low, high, pulse_stamp);
+                        bounded_evdev_pulse(path.clone(), kernel.clone(), low, high, pulse_stamp, None);
                     } else {
-                        evdev_rumble_fallback(pad.kernel_path.as_deref(), pad.vendor_id, pad.product_id, low, high, pulse_stamp);
+                        evdev_rumble_fallback(pad.kernel_path.as_deref(), pad.vendor_id, pad.product_id, low, high, pulse_stamp, None);
                     }
                 }
                 let mut paddles = super::PaddleSample::from([false; 4]);

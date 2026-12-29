@@ -49,6 +49,9 @@ const LOST_TIMEOUT: Duration = Duration::from_secs(15);
 const TALKING_LEVEL: f32 = 0.012;
 const TALKING_HOLD: u32 = 15;
 const QUEUE_FRAMES: usize = 2;
+// A bounded frame count is not a latency bound when the worker is stalled.
+// Match the native PipeWire continuity budget at this independent queue edge.
+const CAPTURE_QUEUE_MAX_AGE: Duration = Duration::from_millis(250);
 pub const ME: u32 = 0;
 
 #[derive(Debug, Clone)]
@@ -736,11 +739,28 @@ impl LiveCapture {
     }
 }
 
+struct CapturedFrame {
+    captured_at: Instant,
+    pcm: [f32; FRAME],
+}
+
+fn next_fresh_capture(frames: &Receiver<CapturedFrame>, now: Instant) -> Option<CapturedFrame> {
+    // The caller still holds the admission gate; never drain beyond capacity
+    // or catch up by transmitting multiple frames in one transport poll.
+    for _ in 0..QUEUE_FRAMES {
+        let frame = frames.try_recv().ok()?;
+        if now.saturating_duration_since(frame.captured_at) < CAPTURE_QUEUE_MAX_AGE {
+            return Some(frame);
+        }
+    }
+    None
+}
+
 struct Capture {
     permit: Permit,
     // Drop stream first; the callback's only producer disappears before the queue.
     stream: Arc<InputStream>,
-    frames: Receiver<[f32; FRAME]>,
+    frames: Receiver<CapturedFrame>,
     pinned_route: Option<DeviceRoute>,
     proof: Option<InputCaptureProof>,
 }
@@ -752,11 +772,12 @@ fn open_mic(backend: &dyn Backend, device: Option<&str>, expected: Option<&Devic
         // generation data. Wrong frame lengths / non-finite samples are dropped.
         let Ok(gate) = shared.gate.try_lock() else { return; };
         if shared.retired.load(Ordering::Acquire) || gate.current() != Some(permit) || pcm.len() != FRAME { return; }
+        let captured_at = Instant::now();
         let mut frame = [0f32; FRAME];
         for (dst, v) in frame.iter_mut().zip(pcm) {
             *dst = if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
         }
-        let _ = tx.try_send(frame);
+        let _ = tx.try_send(CapturedFrame { captured_at, pcm: frame });
     }))?;
     // A successful open or matching preference name is not a route receipt.
     // Check all three service identities on the actual running stream before
@@ -1293,9 +1314,11 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                         final_fault = Some(error);
                         return Ok(());
                     }
-                    if Some(c.permit) == permitted && let Ok(frame) = c.frames.try_recv() {
+                    if Some(c.permit) == permitted
+                        && let Some(frame) = next_fresh_capture(&c.frames, Instant::now())
+                    {
                         transport_epoch = permitted;
-                        sender.frame(&frame, transport.as_mut())?;
+                        sender.frame(&frame.pcm, transport.as_mut())?;
                     }
                 }
                 // Encoding may have raced native route retirement. The
@@ -1453,6 +1476,30 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     // No system devices, raw input, real sockets, or server credentials.
+    #[test]
+    fn w52_capture_queue_never_replays_pcm_after_worker_stall() {
+        let (tx, frames) = mpsc::sync_channel(QUEUE_FRAMES);
+        let start = Instant::now();
+        let resumed = start + CAPTURE_QUEUE_MAX_AGE + Duration::from_millis(20);
+        let enqueue = |captured_at, sample| {
+            tx.try_send(CapturedFrame { captured_at, pcm: [sample; FRAME] }).is_ok()
+        };
+
+        // A two-frame FIFO can stay full of old PCM while input keeps coming.
+        assert!(enqueue(start, 0.25));
+        assert!(enqueue(start + Duration::from_millis(20), 0.5));
+        assert!(!enqueue(resumed, 0.75));
+        assert!(next_fresh_capture(&frames, resumed).is_none());
+
+        // No synthetic silence or stale samples are sent in place of the drop.
+        // An old head does not delay an already-queued fresh frame another poll.
+        assert!(enqueue(start, 0.25));
+        assert!(enqueue(resumed, 0.75));
+        let next = next_fresh_capture(&frames, resumed).unwrap();
+        assert_eq!(next.pcm, [0.75; FRAME]);
+        assert!(next_fresh_capture(&frames, resumed).is_none());
+    }
+
     // Test seams model a queue that deliberately holds unsent encoded media.
     #[derive(Default)]
     struct FakeState {

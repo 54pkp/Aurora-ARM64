@@ -290,6 +290,18 @@ fn global_recording_mode_index(mode: crate::bigpicture::system::recording::Recor
     GLOBAL_RECORDING_MODES.iter().position(|&item| item == mode).expect("all recording modes")
 }
 
+fn commit_presented_recording_mode(
+    change: host::ChoiceChange,
+    shown: RecordingMode,
+    current: RecordingMode,
+    persist: impl FnOnce(RecordingMode) -> std::io::Result<RecordingMode>,
+) -> std::io::Result<bool> {
+    if shown != current {
+        return Err(std::io::Error::other(t!("Recording state changed")));
+    }
+    persist_recording_mode_choice(change, current, persist)
+}
+
 /// A mode choice first commits the global preference. Selecting the same
 /// value does not touch persistence, capture or the current review.
 fn persist_recording_mode_choice(
@@ -1032,6 +1044,16 @@ mod tests {
         assert!(steam_recording_parameter_visible(Manual,Some("rec-max-storage")));
         assert!(!steam_recording_parameter_visible(Manual,Some("rec-buffer-min")));
         assert!(steam_recording_parameter_visible(Manual,None));
+    }
+
+    #[test]
+    fn w52_stale_mode_card_neither_commits_nor_revokes_the_live_review() {
+        use crate::bigpicture::system::recording::RecordingMode::*;
+        for (shown, current) in [(Manual, Off), (Background, Manual), (Off, Background)] {
+            let result = commit_presented_recording_mode(host::ChoiceChange::Pick(2), shown, current,
+                |_| panic!("stale mode card must not write"));
+            assert!(finish_recording_mode_choice(result, || panic!("preserve review")).is_some());
+        }
     }
 
     #[test]
@@ -2960,13 +2982,19 @@ mod row_renderer {
                             else { matrix_complete=false; continue; };
                         let ink = steam_skin_settings::COLOR_SETTING_LABEL;
                         let note_ink = steam_skin_settings::COLOR_SETTING_SECONDARY;
-                        let label_g = layout_wrapped(&q,label,field_label_font.clone(),ink,
+                        let label_g = layout_wrapped(&q,&label,field_label_font.clone(),ink,
                             geom.label.width(),usize::MAX);
                         // Disabled cells retain their specific reason, with full text wrapping.
                         // Enabled event semantics remain available from each cell's hover help.
                         let mut reasons = Vec::new();
-                        if !popup.enabled { reasons.push(format!("{}: {}",t!("Pop-ups"),popup.note)); }
-                        if !sound.enabled && (popup.enabled || sound.note != popup.note) {
+                        if popup.mixed {
+                            reasons.push(popup.note.clone());
+                        } else if !popup.enabled {
+                            reasons.push(format!("{}: {}",t!("Pop-ups"),popup.note));
+                        }
+                        if sound.mixed {
+                            reasons.push(sound.note.clone());
+                        } else if !sound.enabled && (popup.mixed || popup.enabled || sound.note != popup.note) {
                             reasons.push(format!("{}: {}",t!("Play sound"),sound.note));
                         }
                         let note_g = (!reasons.is_empty()).then(|| layout_wrapped(&q,&reasons.join("\n"),
@@ -2993,13 +3021,29 @@ mod row_renderer {
                             }
                             let track = primitives::toggle_track_rect(rect,control_scale);
                             let track = track.translate(vec2(rect.center().x-track.center().x,0.0));
-                            let phase = crate::bigpicture::steam_ui::game_menus::mt38_direct_toggle_phase(
-                                &child,id.with("sp-switch"),track,q.clip_rect(),cell.on,reduced_motion||!cell.enabled,
-                            );
-                            if cell.enabled {
-                                primitives::sp_toggle(&q,track,cell.on,hit.focused,phase,control_scale);
+                            if cell.mixed {
+                                // An indeterminate action, never an Off switch. The
+                                // wrapped label above and the reader give both saved bits.
+                                let alpha = if !cell.enabled { 30 } else if hit.focused { 72 } else { 48 };
+                                q.rect_filled(track, paint::radius(track.height() * 0.5),
+                                    Color32::from_white_alpha(alpha));
+                                let half = (track.width() * 0.18).min(6.0 * control_scale);
+                                q.line_segment([track.center() - vec2(half,0.0), track.center() + vec2(half,0.0)],
+                                    egui::Stroke::new((2.0 * control_scale).max(1.0),
+                                        if cell.enabled { ink } else { note_ink }));
+                                if let Some(response) = &hit.response {
+                                    response.widget_info(|| egui::WidgetInfo::labeled(
+                                        egui::Role::Button, cell.enabled && child.is_enabled(), &cell.label));
+                                }
                             } else {
-                                steam_skin_settings::paint_locked_settings_toggle(&q,track,cell.on);
+                                let phase = crate::bigpicture::steam_ui::game_menus::mt38_direct_toggle_phase(
+                                    &child,id.with("sp-switch"),track,q.clip_rect(),cell.on,reduced_motion||!cell.enabled,
+                                );
+                                if cell.enabled {
+                                    primitives::sp_toggle(&q,track,cell.on,hit.focused,phase,control_scale);
+                                } else {
+                                    steam_skin_settings::paint_locked_settings_toggle(&q,track,cell.on);
+                                }
                             }
                             if !cell.note.is_empty() && let Some(response) = hit.response.as_ref() {
                                 response.clone().on_hover_text(&cell.note);
@@ -5021,7 +5065,7 @@ mod categories {
                         let result = {
                             let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
                             let mut config = manager.config().clone();
-                            super::persist_recording_mode_choice(change, config.mode, |next| {
+                            super::commit_presented_recording_mode(change, global_mode, config.mode, |next| {
                                 config.mode = next;
                                 manager.update_config(config)?;
                                 Ok(manager.config().mode)
@@ -5075,6 +5119,14 @@ mod categories {
                     RecentRecordingState::Failed { reason } => reason.message().into(),
                 };
                 rows.push(Row::Info { label: t!("Recording status").into(), value });
+            }
+            if global_mode != RecordingMode::Off
+                && let Some((label, instruction)) =
+                    crate::bigpicture::settings::recording_property_input::recording_replay_instruction(
+                        control.app_id, mode, control.state.as_ref(), control.recent.as_ref(),
+                    )
+            {
+                rows.push(Row::Info { label: label.into(), value: instruction.into() });
             }
             let lease = visit.lease;
             let discard = visit.discard_review;

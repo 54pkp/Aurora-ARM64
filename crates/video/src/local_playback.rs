@@ -56,7 +56,43 @@ pub(crate) fn validate_access_units(track: &Track, bytes: &[u8], live: impl Fn()
 
 #[cfg(test)]
 mod tests {
-    use super::complete_nals;
+    use super::{complete_nals, clipped_picture_span, covered_selection, presentation_spans};
+
+    #[test]
+    fn w52_picture_intervals_use_pts_not_decode_order_and_known_terminal_length() {
+        use crate::mp4::{Track,Codec,Sample};
+        let mut track=Track::local_index(1,1_000_000,
+            Codec::H264 { nal_len:4,sps:vec![],pps:vec![] },16,16).unwrap();
+        track.duration=125_000;
+        let s=|dts,cts,duration|Sample{offset:0,size:1,dts,cts,duration,key:true};
+        // Decode order differs from presentation order; durations are
+        // clipped against the actual next presentation, not the next DTS.
+        track.samples=vec![s(0,0,50_000),s(37_000,37_000,51_000),s(74_000,-37_000,37_000)];
+        assert_eq!(presentation_spans(&track,||true),Some(vec![(0,37_000),(37_000,74_000),(74_000,125_000)]));
+        assert!(presentation_spans(&track,||false).is_none());
+        track.samples[1].duration=0;
+        let spans=presentation_spans(&track,||true).unwrap();
+        assert_eq!(spans.last().copied(),Some((74_000,74_000))); // no invented last frame
+        assert!(!covered_selection(&spans,crate::native_file::SelectionBounds{start_us:75_000,end_us:76_000}));
+        track.samples[2].cts=0;
+        assert!(presentation_spans(&track,||true).is_none()); // ambiguous PTS
+    }
+
+    #[test]
+    fn w52_local_picture_overlap_is_exact_and_never_fills_source_gaps() {
+        use crate::native_file::SelectionBounds;
+        let b = SelectionBounds { start_us: 38_000, end_us: 111_000 };
+        assert_eq!(clipped_picture_span((37_000,125_000),38_000,Some(b)),Some((38_000,111_000)));
+        assert_eq!(clipped_picture_span((37_000,125_000),110_999,Some(b)),Some((110_999,111_000)));
+        assert!(covered_selection(&[(0,37_000),(37_000,125_000)],b));
+        assert!(!covered_selection(&[(37_000,70_000),(70_001,125_000)],b));
+        assert!(!covered_selection(&[(37_000,110_999)],b));
+        assert_eq!(clipped_picture_span((37_000,38_000),38_000,Some(b)),None);
+        assert_eq!(clipped_picture_span((111_000,125_000),38_000,Some(b)),None);
+        assert_eq!(clipped_picture_span((-1,125_000),38_000,Some(b)),None);
+        assert_eq!(clipped_picture_span((37_000,125_000),50_000,None),Some((50_000,125_000)));
+        assert_eq!(clipped_picture_span((37_000,125_000),125_000,None),None);
+    }
 
     #[test]
     fn access_units_reject_malformed_lengths_and_headers() {
@@ -82,6 +118,68 @@ fn times(sample: &mp4::Sample, delay: i64, scale: u32) -> Option<(i64, i64)> {
     let pts = sample.dts.checked_add(sample.cts)?.checked_sub(delay)?;
     let dts = sample.dts.checked_sub(delay)?;
     Some((clock_us(pts, scale)?, clock_us(dts, scale)?))
+}
+
+/// Container-backed display intervals on the identical integer-microsecond
+/// clock used to submit local codec packets. The next PTS caps overlap;
+/// a missing terminal duration cannot establish a picture's exclusive end.
+/// This adds no packet/decoded-image allocation and remains under the
+/// existing sample-table bound.
+pub(crate) fn presentation_spans(track: &Track, live: impl Fn() -> bool) -> Option<Vec<(i64,i64)>> {
+    if track.samples.is_empty() || track.samples.len() > mp4::MAX_SAMPLES { return None; }
+    let movie_end = clock_us(i64::try_from(track.duration).ok()?, track.timescale)?;
+    if movie_end <= 0 { return None; }
+    let mut spans = Vec::new();
+    spans.try_reserve_exact(track.samples.len()).ok()?;
+    for sample in &track.samples {
+        if !live() { return None; }
+        let start_ticks = sample.dts.checked_add(sample.cts)?.checked_sub(track.delay)?;
+        let pts = clock_us(start_ticks, track.timescale)?;
+        let end = if sample.duration == 0 { i64::MIN }
+            else { clock_us(start_ticks.checked_add(i64::from(sample.duration))?, track.timescale)? };
+        spans.push((pts, end));
+    }
+    spans.sort_unstable_by_key(|s| s.0);
+    for i in 0..spans.len() {
+        if !live() { return None; }
+        let (pts, declared) = spans[i];
+        let next = spans.get(i+1).map(|s| s.0);
+        if next.is_some_and(|next| next <= pts) { return None; }
+        let end = match (declared, next) {
+            (i64::MIN, Some(next)) => next,
+            (i64::MIN, None) => pts, // no proof for a terminal duration
+            (end, Some(next)) => end.min(next),
+            (end, None) => end,
+        }.min(movie_end);
+        spans[i].1 = end;
+    }
+    live().then_some(spans)
+}
+
+fn clipped_picture_span(span: (i64,i64), target: i64,
+    selection: Option<crate::native_file::SelectionBounds>) -> Option<(i64,i64)>
+{
+    let (source_pts, source_end) = span;
+    // Preserve the prior negative preroll guard. The submitted coordinate
+    // may be clipped to a real time already covered by this exact picture;
+    // it is never a changed or invented source PTS.
+    if source_pts < 0 || source_end <= source_pts { return None; }
+    let lo = source_pts.max(target).max(selection.map_or(0, |b| b.start_us));
+    let hi = source_end.min(selection.map_or(i64::MAX, |b| b.end_us));
+    (lo < hi).then_some((lo,hi))
+}
+
+pub(crate) fn covered_selection(spans: &[(i64,i64)], bounds: crate::native_file::SelectionBounds) -> bool {
+    if bounds.start_us < 0 || bounds.end_us <= bounds.start_us { return false; }
+    let mut covered = bounds.start_us;
+    for &span in spans {
+        if let Some((lo,hi)) = clipped_picture_span(span, bounds.start_us, Some(bounds)) {
+            if lo != covered { return false; }
+            covered = hi;
+            if covered == bounds.end_us { return true; }
+        }
+    }
+    false
 }
 
 fn current(sh: &Shared, epoch: u64) -> bool {
@@ -181,9 +279,9 @@ fn epoch_end(sh:&Shared,epoch:u64) {
     while st.epoch==epoch && !sh.stopped() {st=sh.wait(st,35);}
 }
 
-fn picture(sh:&Shared,epoch:u64,target:i64,frame:codec::VideoFrame)->Result<(),String> {
-    let pts=frame.pts_us.ok_or("Decoded local picture has no presentation timestamp")?;
-    if pts<target || !current(sh,epoch) {return Ok(());}
+fn picture(sh:&Shared,epoch:u64,presentation:(i64,i64),frame:codec::VideoFrame)->Result<(),String> {
+    let (pts,end)=presentation;
+    if pts < 0 || end <= pts || !current(sh,epoch) {return Ok(());}
     let [w,h]=[frame.width as usize,frame.height as usize];
     if w==0||h==0||w>mp4::MAX_DIM as usize||h>mp4::MAX_DIM as usize
         ||w.checked_mul(h).and_then(|x|x.checked_mul(4))!=Some(frame.rgba.len()){
@@ -198,41 +296,49 @@ fn picture(sh:&Shared,epoch:u64,target:i64,frame:codec::VideoFrame)->Result<(),S
     let mut st=sh.lock();
     if st.epoch!=epoch || !current(sh,epoch){return Ok(());}
     st.frames.push_back(crate::Frame{pts:pts as f64/1e6,image});
+    st.local_frame_end = Some(end as f64/1e6);
     st.has_frame=true;
     drop(st);sh.notify();sh.repaint();Ok(())
 }
 
 fn video(sh:&Shared,t:&Track,b:&[u8])->Result<(),String>{
     let mut dec=codec::Decoder::h264().map_err(|e|e.to_string())?;
+    let spans = presentation_spans(t, || !sh.stopped()).ok_or("Invalid local picture timeline")?;
+    let selection = sh.local.as_ref().and_then(|c| c.selection_bounds());
+    if selection.is_some_and(|b| !covered_selection(&spans,b)) {
+        return Err("No complete picture coverage of authorized selection".into());
+    }
     while !sh.stopped(){
         let (epoch,target)={let st=sh.lock();(st.epoch,(st.target*1e6).round() as i64)};
         dec.flush().map_err(|e|e.to_string())?;
-        // A seek between the last picture and the metadata end can have no
-        // picture at or after target. Keep one real preceding picture for
-        // that edge, never an old epoch texture or an invented timestamp.
-        let mut before: Option<codec::VideoFrame> = None;
-        let mut reached = false;
+        let mut covered = target;
+        let mut previous_pts = None;
         run_epoch(sh,epoch,t,b,target,&mut dec,|f| match f {
             codec::Frame::Video(v) => {
-                let pts = v.pts_us.ok_or("Decoded local picture has no presentation timestamp")?;
-                if pts < target {
-                    if !reached && pts >= 0 && before.as_ref()
-                        .is_none_or(|b| b.pts_us.is_none_or(|previous| pts >= previous)) {
-                        before = Some(v);
-                    }
-                    Ok(true)
-                } else {
-                    reached = true;
-                    before = None;
-                    picture(sh, epoch, target, v).map(|_| true)
+                let source_pts = v.pts_us.ok_or("Decoded local picture has no presentation timestamp")?;
+                let i = spans.binary_search_by_key(&source_pts, |s| s.0)
+                    .map_err(|_| "Decoded picture does not match the verified sample timeline")?;
+                if selection.is_some_and(|b| source_pts >= b.end_us) { return Ok(false); }
+                let Some(presentation) = clipped_picture_span(spans[i],target,selection) else { return Ok(true); };
+                if previous_pts.is_some_and(|p| p >= presentation.0) {
+                    return Err("Decoded local picture timeline is not in presentation order".into());
                 }
+                // Metadata coverage alone is insufficient: every actually
+                // decoded picture must cover the next selected instant.
+                if selection.is_some() && presentation.0 != covered {
+                    return Err("Decoded picture gap in authorized selection".into());
+                }
+                picture(sh, epoch, presentation, v)?;
+                covered = presentation.1;
+                previous_pts = Some(presentation.0);
+                Ok(!selection.is_some_and(|b| covered == b.end_us))
             }
             _=>Err("Unexpected local audio in video track".into()),
         })?;
-        if current(sh,epoch) && !reached {
-            if let Some(v) = before { picture(sh, epoch, 0, v)?; }
-        }
-        if current(sh,epoch){
+        if current(sh,epoch) {
+            if selection.is_some_and(|b| covered != b.end_us) {
+                return Err("Decoded selection ended before verified picture coverage".into());
+            }
             let mut st=sh.lock();
             if st.epoch==epoch {st.video_eos=true;}
             drop(st);sh.notify();sh.repaint();epoch_end(sh,epoch);

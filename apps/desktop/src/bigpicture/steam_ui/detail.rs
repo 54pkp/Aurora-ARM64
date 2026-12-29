@@ -352,6 +352,21 @@ impl DetailStatusDraft {
         self.reviewed = false;
         self.revision = self.revision.wrapping_add(1);
     }
+    // A disconnected composer is hidden, not discarded. A previous review
+    // cannot be used after reconnect, even if the keyboard was already closed.
+    // Pending delivery is uncertain; keep the original text and lock.
+    pub(crate) fn suspend_for_disconnect(&mut self) -> bool {
+        if self.pending.is_some() || self.feedback == StatusFeedback::Sending {
+            self.editing = false;
+            self.mark_unknown();
+            true
+        } else if self.editing || self.reviewed {
+            self.hide_keyboard();
+            true
+        } else {
+            false
+        }
+    }
     pub(crate) fn can_confirm(&self) -> bool {
         self.valid() && !self.editing && self.reviewed
             && self.pending.is_none() && self.feedback == StatusFeedback::None
@@ -6225,6 +6240,103 @@ mod tests {
         bp.detail_status=Some(new);
         assert!(bp.cancel_status_draft());
         assert!(bp.detail_status.as_ref().is_some_and(|d|d.feedback==StatusFeedback::Unknown && !d.can_confirm()));
+    }
+
+    #[test]
+    fn w52_hidden_offline_status_back_does_not_consume_or_discard_and_reconnect_needs_fresh_review() {
+        let scope=status_fixture(Some(12));
+        let mut bp=BigPicture::default();
+        bp.stack.push(Page::Game(12));
+        bp.page_focus_epoch=scope.visit;
+        bp.steam_detail_tab=DetailTab::Activity;
+        assert!(bp.open_status_draft(scope));
+        let draft=bp.detail_status.as_mut().unwrap();
+        draft.text="synthetic unsent draft".into();
+        assert!(draft.finish_edit() && draft.can_confirm());
+        let old=StatusIntent {scope,serial:draft.serial,revision:draft.revision,action:StatusAction::Confirm};
+        assert!(draft.suspend_for_disconnect());
+        let hidden_revision=draft.revision;
+        assert!(!draft.can_confirm() && !draft.matches(old));
+        for link in [client::Link::Reconnecting {attempt:1,retry_in:0},client::Link::Offline] {
+            // Even though the authenticated source and visit remain current,
+            // the actual offline painter has no action scope.
+            assert!(!bp.back_status_draft(Some(scope),link));
+            let d=bp.detail_status.as_mut().unwrap();
+            assert!(!d.suspend_for_disconnect());
+            assert_eq!(d.revision,hidden_revision);
+            assert_eq!(d.text,"synthetic unsent draft");
+            assert!(!d.can_confirm());
+            let ctx=egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen=Rect::from_min_size(Pos2::ZERO,vec2(960.0,720.0));
+            ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                bp.focus.begin(ui,None,false);
+                draw_status_composer(&mut bp,ui,Rect::from_min_size(pos2(16.0,20.0),vec2(480.0,1.0)),
+                    screen,Some(12),None,"Fixture",1.25);
+                assert!(!bp.focus.exists(Id::unique(("status-confirm",Some(12u32)))));
+                assert!(!bp.focus.exists(Id::unique(("status-discard",Some(12u32)))));
+                assert!(bp.status_intent.is_none());
+            }).textures_delta.clear();
+        }
+        // Reconnect in the same visit: text remains, and no old approval.
+        let d=bp.detail_status.as_mut().unwrap();
+        assert!(d.take_reviewed_text(old).is_none());
+        let edit=StatusIntent {scope,serial:d.serial,revision:d.revision,action:StatusAction::Edit};
+        assert!(d.start_edit(edit) && d.finish_edit() && d.can_confirm());
+        // A normal B on a visible draft closes the editor without an implicit
+        // Discard; the same-source opener may restore it with a fresh serial.
+        assert!(bp.back_status_draft(Some(scope),client::Link::Online));
+        assert!(bp.detail_status.is_none());
+        assert!(bp.open_status_draft(scope));
+        let d=bp.detail_status.as_ref().unwrap();
+        assert_eq!(d.text,"synthetic unsent draft");
+        assert!(!d.matches(old) && !d.can_confirm());
+        // Explicit Discard remains intentionally destructive to the local draft.
+        assert!(bp.cancel_status_draft());
+        assert!(bp.open_status_draft(scope));
+        assert!(bp.detail_status.as_ref().unwrap().text.is_empty());
+    }
+
+    #[test]
+    fn w52_hidden_sending_draft_back_routes_real_navigation_and_preserves_unknown_lock() {
+        use crate::bigpicture::Tab;
+        let scope=status_fixture(Some(12));
+        let mut bp=BigPicture::default();
+        bp.tab=Tab::Library;
+        bp.stack.push(Page::Game(12));
+        bp.page_focus_epoch=scope.visit;
+        bp.steam_detail_tab=DetailTab::Activity;
+        assert!(bp.open_status_draft(scope));
+        let d=bp.detail_status.as_mut().unwrap();
+        d.text="synthetic uncertain draft".into();
+        assert!(d.finish_edit());
+        d.feedback=StatusFeedback::Sending;
+        d.submitted=Some(d.text.clone());
+        assert!(d.suspend_for_disconnect());
+        assert_eq!(d.feedback,StatusFeedback::Unknown);
+        assert!(!d.can_confirm());
+        assert!(!bp.back_status_draft(Some(scope),client::Link::Offline));
+        assert!(!bp.back_status_draft(Some(StatusScope {visit:scope.visit+1,..scope}),client::Link::Online));
+        assert_eq!(bp.page(),Page::Game(12));
+        // This is the real existing page Back path, not a mock cancellation.
+        bp.back(2.0);
+        assert_eq!(bp.page(),Page::Tab(Tab::Library));
+        assert!(bp.detail_status.is_none());
+        let revisit=StatusScope {visit:bp.page_focus_epoch+1,..scope};
+        assert!(bp.open_status_draft(revisit));
+        let d=bp.detail_status.as_mut().unwrap();
+        assert_eq!(d.text,"synthetic uncertain draft");
+        assert_eq!(d.feedback,StatusFeedback::Unknown);
+        assert!(!d.start_edit(StatusIntent {scope:revisit,serial:d.serial,revision:d.revision,action:StatusAction::Edit}));
+        assert!(!d.can_confirm());
+        assert!(bp.back_status_draft(Some(revisit),client::Link::Online));
+        assert!(bp.open_status_draft(revisit));
+        assert_eq!(bp.detail_status.as_ref().unwrap().feedback,StatusFeedback::Unknown);
+        bp.retire_status_draft();
+        let other=StatusScope {owner:scope.owner+1,login:scope.login+1,..revisit};
+        assert!(bp.open_status_draft(other));
+        assert!(bp.detail_status.as_ref().unwrap().text.is_empty());
+        assert!(bp.status_parked.is_empty());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Display, resolution, and color settings.
 use super::*;
+use color_pass::DISPLAY_VIBRANCY_STEPS;
 use super::system::{report_settings_save, save_settings_json};
 use display_ergonomics::{NightControl, NightWallTime};
 
@@ -256,7 +257,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         f.actions.push(Action::Toast(message));
     }
     let color_paint = bp.settings.color_edit_witness();
-    let color_settings = color_paint.settings;
+    let color_settings = color_paint.settings.for_controls();
     let sampled_hdr = display_hdr_output_sample(ctx);
     let hdr_protected = bp.settings.display_hdr_protected();
     let hdr_notice = hdr_guard_notice(bp.settings.color_engine.hdr_guard)
@@ -267,7 +268,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         .position(|p| *p == color_settings.preset)
         .unwrap_or(0);
     let preset_label = color_preset_label(color_settings.preset);
-    let vib_idx = nearest_f32_index(&DISPLAY_VIBRANCY_STEPS, color_settings.vibrancy);
+    let vib_idx = color_settings.vibrancy_index();
     let temp_k = color_settings.temperature_k;
     let temp_idx = color_pass::DISPLAY_TEMP_STEPS_K
         .iter()
@@ -434,7 +435,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             vib_idx == 0,
             vib_idx + 1 >= DISPLAY_VIBRANCY_STEPS.len(),
             step_act(move |bp, f, ctx, delta| {
-                let next = step_f32(&DISPLAY_VIBRANCY_STEPS, color_paint.settings.vibrancy, delta);
+                let next = DISPLAY_VIBRANCY_STEPS[step_index(DISPLAY_VIBRANCY_STEPS.len(), vib_idx, delta, delta > 1)];
                 edit_color_from_settings(bp, f, ctx, color_paint, |color| color.set_vibrancy(next));
             }),
         ),
@@ -3399,11 +3400,40 @@ fn edit_accessibility_appearance(
     Ok(())
 }
 
-pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, steam_ui: bool, ctx: Option<&egui::Context>) -> Vec<Row> {
+// Both the native menus and the ROOT motion policy consume this action.
+// Do not overwrite a newer independent edit or publish a failed readback.
+fn toggle_accessibility_motion(
+    live: &mut accessibility::AccessibilityConfig,
+    instant: &mut bool,
+    shown: (bool, bool),
+    persist: impl FnOnce(&accessibility::AccessibilityConfig, &accessibility::AccessibilityConfig)
+        -> std::io::Result<accessibility::AccessibilityConfig>,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    if (*instant, live.reduced_motion) != shown {
+        return Err(Error::new(ErrorKind::WouldBlock, "motion settings changed"));
+    }
+    let expected = live.clone().sanitized();
+    let mut desired = expected.clone();
+    desired.reduced_motion = !(shown.0 || shown.1);
+    let actual = persist(&expected, &desired)?;
+    if actual.reduced_motion != desired.reduced_motion {
+        return Err(Error::new(ErrorKind::WouldBlock, "motion readback differed"));
+    }
+    *instant = actual.reduced_motion;
+    *live = actual;
+    Ok(())
+}
+
+pub(super) fn accessibility_rows(bp: &mut BigPicture, instant_menus: bool, steam_ui: bool, ctx: Option<&egui::Context>) -> Vec<Row> {
     let _ = bp.settings.ensure_accessibility_loaded();
     if steam_ui && bp.settings.section == ACCESSIBILITY && let Some(ctx) = ctx {
         reader_panel::prepare(bp,ctx);
     }
+    // Match the ROOT motion policy after any panel refresh. A restored
+    // accessibility preference can still be active with instant menus off.
+    let motion_sources = (instant_menus, bp.settings.accessibility_cfg.reduced_motion);
+    let reduced_motion = motion_sources.0 || motion_sources.1;
     let cb_mode = bp.settings.accessibility_cfg.colorblind_mode;
     let cb_idx = accessibility::ColorblindFilterMode::ALL
         .iter()
@@ -3492,14 +3522,14 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
             if steam_ui { t!("Reduces interface animations and transitions.") }
             else { t!("Accessibility") },
             reduced_motion,
-            act(|bp, f, ctx| {
-                if let Err(error) = edit_accessibility_appearance(&mut bp.settings.accessibility_cfg, |candidate| {
-                    candidate.reduced_motion = !f.app.prefs.bigpicture_instant_menus;
-                }) {
+            act(move |bp, f, ctx| {
+                if let Err(error) = toggle_accessibility_motion(
+                    &mut bp.settings.accessibility_cfg, &mut f.app.prefs.bigpicture_instant_menus,
+                    motion_sources, display_ergonomics::commit_accessibility_appearance,
+                ) {
                     display_save_error(f.actions, t!("Could not save accessibility settings."), error);
                     return;
                 }
-                f.app.prefs.bigpicture_instant_menus = bp.settings.accessibility_cfg.reduced_motion;
                 let _ = crate::bigpicture::publish_decky_live_accessibility_keys(
                     ctx,
                     &f.app.prefs,
@@ -3546,6 +3576,55 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
         }
     }
     rows
+}
+
+#[cfg(test)]
+#[test]
+fn w52_accessibility_motion_row_matches_root_after_restoring_preferences() {
+    let mut bp = BigPicture::default();
+    let mut prefs = crate::app::Prefs::default();
+    for instant in [false, true] {
+        for saved in [false, true] {
+            prefs.bigpicture_instant_menus = instant;
+            let mut cfg = accessibility::AccessibilityConfig::default();
+            cfg.reduced_motion = saved;
+            cfg.high_contrast = true;
+            cfg.ui_text_scale_pct = 125;
+            cfg.ui_view_scale = Some(ViewScalePreference::Auto { restore: 1.42 });
+            cfg.set_reader_settings(accessibility::ReaderSettings { pitch: 63, ..Default::default() });
+            bp.settings.set_accessibility_for_test(cfg.clone());
+            let (effective, _, _) = crate::bigpicture::merged_decky_live_accessibility(&prefs, &cfg);
+            let rows = accessibility_rows(&mut bp, instant, true, None);
+            let shown = rows.iter().find_map(|row| match row {
+                Row::Toggle { key, on, .. } if key == "disp-acc-reduced-motion" => Some(*on),
+                _ => None,
+            });
+            assert_eq!(shown, Some(effective), "instant={instant} saved={saved}");
+            assert_eq!(bp.settings.accessibility_cfg, cfg);
+
+            let live = &mut bp.settings.accessibility_cfg;
+            let source = (instant, saved);
+            let menu = &mut prefs.bigpicture_instant_menus;
+            assert!(toggle_accessibility_motion(live, menu, (instant, !saved),
+                |_, _| panic!("stale accessibility setting")).is_err());
+            assert!(toggle_accessibility_motion(live, menu, (!instant, saved),
+                |_, _| panic!("stale menu setting")).is_err());
+            assert!(toggle_accessibility_motion(live, menu, source,
+                |_, _| Err(std::io::Error::other("synthetic rejection"))).is_err());
+            assert!(toggle_accessibility_motion(live, menu, source, |_, desired| {
+                let mut wrong = desired.clone();
+                wrong.reduced_motion = !desired.reduced_motion;
+                Ok(wrong)
+            }).is_err());
+            assert_eq!(*menu, instant);
+            assert_eq!(*live, cfg);
+            toggle_accessibility_motion(live, menu, source, |_, desired| Ok(desired.clone())).unwrap();
+            cfg.reduced_motion = !effective;
+            assert_eq!(*live, cfg);
+            assert_eq!(*menu, !effective);
+            assert_eq!(crate::bigpicture::merged_decky_live_accessibility(&prefs, live).0, !effective);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3762,6 +3841,62 @@ fn display_color_parts_returns_io_failure_and_emits_one_toast() {
 }
 
 #[test]
+fn w52_builtin_vibrancy_notches_take_the_first_step_in_both_directions() {
+    use color_pass::{ColorPreset, DisplayColorSettings};
+    let steps = &DISPLAY_VIBRANCY_STEPS;
+    for (preset, value, left, right) in [
+        (ColorPreset::Srgb, 0.85, 0.80, 0.90),
+        (ColorPreset::Boosted, 1.15, 1.10, 1.20),
+        (ColorPreset::Native, 1.00, 0.95, 1.05),
+    ] {
+        let mut selected = DisplayColorSettings::default();
+        selected.apply_preset(preset);
+        let index = selected.vibrancy_index();
+        assert_eq!(selected.vibrancy, value);
+        assert_eq!(steps[index], value);
+        for (delta, expected) in [(-1, left), (1, right)] {
+            let next = ChoiceChange::Step(delta).index(steps.len(), index);
+            let mut edited = selected;
+            edited.set_vibrancy(steps[next]);
+            assert_eq!(edited.preset, ColorPreset::Custom);
+            assert_eq!(edited.vibrancy, expected);
+            assert_eq!(edited.vibrancy_index(), next);
+            assert_eq!(ChoiceChange::Pick(next).index(steps.len(), index), next);
+        }
+    }
+    for (index, &value) in steps.iter().enumerate() {
+        let mut custom = DisplayColorSettings::default();
+        custom.set_vibrancy(value);
+        assert_eq!(custom.vibrancy_index(), index);
+        let fraction = (value - 0.5) / 1.5;
+        assert_eq!((fraction * (steps.len() - 1) as f32).round() as usize, index);
+    }
+}
+
+#[test]
+fn w52_legacy_boosted_readout_preserves_storage_and_custom_across_drawer_reentry() {
+    use color_pass::ColorPreset;
+    COLOR_PREFERENCE_RECEIPT.set(None);
+    let mut legacy = DisplayColorPersist::default();
+    legacy.color_settings = serde_json::from_str(
+        r#"{"preset":"boosted","vibrancy":1.25,"temperature_k":6500,"custom_vibrancy":1.37,"custom_temperature_k":4150}"#,
+    ).unwrap();
+    publish_color_receipt(legacy);
+    let launcher = SettingsState::default();
+    let drawer = SettingsState::default();
+    assert_eq!(launcher.color_settings().vibrancy, 1.15);
+    let painted = drawer.color_edit_witness();
+    assert_eq!(painted.settings.for_controls(), launcher.color_settings());
+    assert_eq!(painted.settings.vibrancy, 1.25);
+    assert_eq!(launcher.committed_display_snapshot(), legacy);
+    let mut custom = painted.settings;
+    custom.apply_preset(ColorPreset::Custom);
+    assert_eq!((custom.vibrancy, custom.temperature_k), (1.37, 4150));
+    assert_eq!(drawer.committed_display_snapshot(), legacy);
+    COLOR_PREFERENCE_RECEIPT.set(None);
+}
+
+#[test]
 fn w40_two_color_surfaces_share_confirmed_result_and_refuse_old_replays() {
     use color_pass::ColorPreset;
     COLOR_PREFERENCE_RECEIPT.set(None);
@@ -3851,9 +3986,6 @@ fn w51_night_only_aba_retires_settings_and_qam_paint_on_the_same_global_revision
     COLOR_PREFERENCE_RECEIPT.set(None);
 }
 
-const DISPLAY_VIBRANCY_STEPS: [f32; 16] = [
-    0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0,
-];
 const NIGHT_MODE_TEMP_STEPS_K: [u16; 9] = [2700, 3000, 3400, 3800, 4200, 4800, 5400, 6000, 6500];
 
 
@@ -3916,14 +4048,17 @@ impl SettingsState {
     }
 
     fn committed_display_snapshot(&self) -> DisplayColorPersist {
+        // Persist against the actual confirmed fields, never a display-only
+        // projection of an older built-in preset.
+        let receipt = self.color_edit_witness();
         DisplayColorPersist {
-            color_settings: self.color_settings().sanitized(),
-            night_mode: self.night_mode_config(),
+            color_settings: receipt.settings,
+            night_mode: receipt.night_mode,
         }
     }
 
     pub(in crate::bigpicture) fn color_settings(&self) -> color_pass::DisplayColorSettings {
-        current_color_receipt().map_or(self.color_engine.settings, |p| p.settings)
+        self.color_edit_witness().settings.for_controls()
     }
 
     pub(in crate::bigpicture) fn color_edit_witness(&self) -> ColorEditWitness {
