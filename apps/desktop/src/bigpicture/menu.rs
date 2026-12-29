@@ -4196,7 +4196,8 @@ fn main_rows(rows: &mut DrawerRows<'_>, state: &client::State, epochs: (u64, u64
         .friends
         .iter()
         .filter(|(id, relation)| {
-            **relation == model::Relationship::Friend && state.personas.get(id).is_some_and(friend_is_online)
+            **relation == model::Relationship::Friend
+                && state.personas.get(id).is_some_and(|p| p.steam_id == **id && friend_is_online(state, p))
         })
         .count();
     let downloads = (downloads > 0).then(|| downloads.to_string()).unwrap_or_default();
@@ -4676,8 +4677,8 @@ pub(super) fn active_downloads(state: &client::State) -> impl Iterator<Item = &D
     state.downloads.values().filter(|d| is_active_download(d))
 }
 
-pub(super) fn friend_is_online(p: &Persona) -> bool {
-    p.in_game() || !matches!(p.state, PersonaState::Offline | PersonaState::Invisible)
+pub(super) fn friend_is_online(state: &client::State, p: &Persona) -> bool {
+    crate::shell::remote_friend_presence(state, p).online()
 }
 
 pub(super) fn friend_unread(state: &client::State, id: SteamId) -> usize {
