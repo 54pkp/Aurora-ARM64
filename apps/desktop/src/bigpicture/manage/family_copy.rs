@@ -705,36 +705,94 @@ fn copy_use_note(copy_use: CopyUse) -> &'static str {
 
 fn copy_use_detail(state: &State, book: &Catalog, owner: SteamId) -> String {
     let status = copy_use_note(book.copy_use(owner));
+    // A preferred owner and the viewer are independent facts. Identify the
+    // viewer's own row, not the preferred row, even if its use is unknown.
+    let status = if owner == book.key.0 {
+        format!("{} · {status}", t!("You"))
+    } else {
+        status.to_owned()
+    };
     if let Some(player) = book.occupancy.as_ref().and_then(|pool| pool.reported_holder(owner)) {
         let playing = t!("{member} is currently playing this game.", member = identity::label(state, player));
         format!("{status} · {playing}")
     } else {
-        status.to_owned()
+        status
     }
 }
 
 struct VisibleCopyReport {
     pool: CopyOccupancy,
     deadline: Instant,
-    wait_for_sole_borrowed_copy: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SoleCopyRole {
+    Personal,
+    Borrowed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SoleCopyReadout {
+    role: SoleCopyRole,
+    usage: CopyUse,
+}
+
+impl SoleCopyReadout {
+    fn text(self) -> String {
+        let role = match self.role {
+            SoleCopyRole::Personal => t!("You"),
+            SoleCopyRole::Borrowed => t!("Borrowed"),
+        };
+        format!("{role} · {}", copy_use_note(self.usage))
+    }
+
+    fn wait_for_availability(self) -> bool {
+        self.role == SoleCopyRole::Borrowed && self.usage == CopyUse::InUse
+    }
+}
+
+#[derive(Default)]
+struct VisibleCopies {
+    report: Option<VisibleCopyReport>,
+    sole: Option<SoleCopyReadout>,
 }
 
 // The single-copy readout is independent of the multi-copy preference editor.
-// Its deadline only retires the display; it never releases a launch fence.
-fn visible_copy_report(state: &State, key: Key) -> Option<VisibleCopyReport> {
-    if identity::viewer(state) != Some(key.0) {
-        return None;
+// Catalogue ownership and a current usage report are separate; a missing or
+// expired observation is Unknown, not free. Nothing here grants a launch.
+fn visible_copies(state: &State, key: Key) -> VisibleCopies {
+    if identity::viewer(state) != Some(key.0)
+        || !state.online()
+        || !family::family_guard_scope(state).is_some_and(|scope| scope.has_connection_identity())
+    {
+        return VisibleCopies::default();
     }
-    family::family_guard_scope(state)
-        .filter(family::FamilyGuardScope::has_connection_identity)?;
     let observed_at = Instant::now();
-    let (pool, remaining) = family::copy_occupancy_with_lifetime(state, key.1)?;
-    let deadline = observed_at.checked_add(remaining)?;
+    let report = family::copy_occupancy_with_lifetime(state, key.1)
+        .and_then(|(pool, remaining)| {
+            let deadline = observed_at.checked_add(remaining)?;
+            Some(VisibleCopyReport { pool, deadline })
+        });
     let status = family::inspect(state, key.1);
-    let wait_for_sole_borrowed_copy = matches!(status.source, family::CopySource::Sole(lender)
-        if lender != key.0 && status.is_borrowed() && pool.matches_owners(&[lender])
-            && pool.copy_use(lender) == CopyUse::InUse);
-    Some(VisibleCopyReport { pool, deadline, wait_for_sole_borrowed_copy })
+    let sole = match status.source {
+        family::CopySource::Sole(owner) => {
+            let role = if owner == key.0 && status.is_owned_by_viewer() {
+                Some(SoleCopyRole::Personal)
+            } else if owner != key.0 && status.is_borrowed() {
+                Some(SoleCopyRole::Borrowed)
+            } else {
+                None
+            };
+            role.map(|role| SoleCopyReadout {
+                role,
+                usage: report.as_ref()
+                    .filter(|report| report.pool.matches_owners(&[owner]))
+                    .map_or(CopyUse::Unknown, |report| report.pool.copy_use(owner)),
+            })
+        }
+        _ => None,
+    };
+    VisibleCopies { report, sole }
 }
 
 fn wait_for_copy_note() -> &'static str {
@@ -763,7 +821,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         && handoff::focused(ui.ctx());
 
     let scope = identity::copy_access_scope(&f.app.state, key.1);
-    let visible_report = visible_copy_report(&f.app.state, key);
+    let VisibleCopies { report: visible_report, sole } = visible_copies(&f.app.state, key);
     let display_clip = ui.clip_rect().intersect(f.view);
     let arm_display_expiry = |top, bottom| {
         let extent = Rect::from_min_max(pos2(left, top), pos2(left + width, bottom));
@@ -838,9 +896,12 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         panel.catalog = Catalog::read(&f.app.state, key);
     }
     let Some(book) = panel.catalog.take() else {
-        if visible_report.as_ref().is_some_and(|report| report.wait_for_sole_borrowed_copy) {
+        if let Some(copy) = sole {
             let top = *y;
-            note(ui, f, y, left, width, wait_for_copy_note());
+            note(ui, f, y, left, width, &copy.text());
+            if copy.wait_for_availability() {
+                note(ui, f, y, left, width, wait_for_copy_note());
+            }
             arm_display_expiry(top, *y);
         }
         return;
@@ -1728,22 +1789,65 @@ mod tests {
         let key = (7, 91);
         let (mut state, _) = w47_copy_fixture(&[8]);
         w47_copy_running(&mut state, 92, vec![]);
-        assert!(visible_copy_report(&state, key).is_none(), "no exact per-app report");
+        let unreported = visible_copies(&state, key);
+        assert!(unreported.report.is_none(), "no exact per-app report");
+        assert_eq!(unreported.sole.unwrap().usage, CopyUse::Unknown);
         w47_copy_running(&mut state, key.1, vec![model::FamilyPlayingMember { member: 9, owner: 8 }]);
-        let report = visible_copy_report(&state, key).expect("fresh connected sole-copy report");
-        assert!(report.wait_for_sole_borrowed_copy);
+        let busy = visible_copies(&state, key);
+        let report = busy.report.expect("fresh connected sole-copy report");
+        assert!(busy.sole.unwrap().wait_for_availability());
         let remaining = report.deadline.saturating_duration_since(Instant::now());
         assert!(remaining > Duration::ZERO && remaining <= Duration::from_secs(120));
-        assert!(visible_copy_report(&state, (9, key.1)).is_none());
+        let other_viewer = visible_copies(&state, (9, key.1));
+        assert!(other_viewer.report.is_none() && other_viewer.sole.is_none());
         assert!(Catalog::read(&state, key).is_none(), "readout is not a preference grant");
         assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::AllCopiesInUse));
 
         w47_copy_running(&mut state, key.1, vec![]);
-        assert!(!visible_copy_report(&state, key).unwrap().wait_for_sole_borrowed_copy);
+        let idle = visible_copies(&state, key);
+        assert!(idle.report.is_some());
+        assert!(!idle.sole.unwrap().wait_for_availability());
         assert_eq!(family_launch_block(&state, key.1), None, "a negative check is not a license");
         state.apply(&Event::Link(client::Link::Offline));
-        assert!(visible_copy_report(&state, key).is_none());
+        let offline = visible_copies(&state, key);
+        assert!(offline.report.is_none() && offline.sole.is_none());
         assert!(Catalog::read(&state, key).is_none());
+    }
+
+    #[test]
+    fn w52_sole_copy_keeps_role_usage_and_offline_separate() {
+        use crate::builtin::library::{family_launch_block, FamilyLaunchBlock};
+        let key = (7, 91);
+        let (mut state, _) = w47_copy_fixture(&[7]);
+        let missing = visible_copies(&state, key).sole.unwrap();
+        assert_eq!(missing, SoleCopyReadout {
+            role: SoleCopyRole::Personal,
+            usage: CopyUse::Unknown,
+        });
+        assert!(!missing.wait_for_availability());
+        assert!(missing.text().contains(t!("Copy use not verified")));
+
+        w47_copy_running(&mut state, key.1, vec![]);
+        let idle = visible_copies(&state, key).sole.unwrap();
+        assert_eq!(idle.role, SoleCopyRole::Personal);
+        assert_eq!(idle.usage, CopyUse::NotInUseByOther);
+        assert!(idle.text().starts_with(t!("You")));
+
+        w47_copy_running(&mut state, key.1, vec![model::FamilyPlayingMember { member: 9, owner: 7 }]);
+        let occupied = visible_copies(&state, key).sole.unwrap();
+        assert_eq!(occupied.usage, CopyUse::InUse);
+        assert!(!occupied.wait_for_availability(), "this is not a borrowed copy");
+        assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::AllCopiesInUse));
+
+        let (mut borrowed, _) = w47_copy_fixture(&[8]);
+        w47_copy_running(&mut borrowed, key.1, vec![model::FamilyPlayingMember { member: 9, owner: 8 }]);
+        let occupied = visible_copies(&borrowed, key).sole.unwrap();
+        assert_eq!(occupied.role, SoleCopyRole::Borrowed);
+        assert!(occupied.wait_for_availability());
+        assert!(occupied.text().starts_with(t!("Borrowed")));
+        borrowed.apply(&Event::Link(client::Link::Offline));
+        let offline = visible_copies(&borrowed, key);
+        assert!(offline.sole.is_none() && offline.report.is_none());
     }
 
     #[test]
@@ -1762,7 +1866,7 @@ mod tests {
         };
         apply_catalogue(&mut state, &mut manage, &group);
         w47_copy_running(&mut state, key.1, vec![model::FamilyPlayingMember { member: 9, owner: 8 }]);
-        assert!(visible_copy_report(&state, key).unwrap().wait_for_sole_borrowed_copy);
+        assert!(visible_copies(&state, key).sole.is_some_and(SoleCopyReadout::wait_for_availability));
         assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::AllCopiesInUse));
 
         manage.family_copy.begin_reload();
@@ -1772,7 +1876,7 @@ mod tests {
 
         group.shared[0].owners = vec![8, 9];
         apply_catalogue(&mut state, &mut manage, &group);
-        assert!(visible_copy_report(&state, key).is_none());
+        assert!(visible_copies(&state, key).report.is_none());
         assert!(manage.family_copy.summary(&state, key.1).contains(t!("Copy use not verified")));
         let unresolved = Catalog::read(&state, key).unwrap();
         assert_eq!(unresolved.copy_use(8), CopyUse::Unknown);
@@ -1797,7 +1901,7 @@ mod tests {
         assert!(summary.contains(t!("Copy use not verified")) && !summary.contains("#8"));
 
         w47_copy_running(&mut state, key.1, vec![model::FamilyPlayingMember { member: 8, owner: 9 }]);
-        assert!(visible_copy_report(&state, key).unwrap().wait_for_sole_borrowed_copy);
+        assert!(visible_copies(&state, key).sole.is_some_and(SoleCopyReadout::wait_for_availability));
         assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::AllCopiesInUse));
     }
 
@@ -1810,7 +1914,9 @@ mod tests {
         w47_copy_running(&mut state, key.1, use_copy(8));
         let personal = Catalog::read(&state, key).expect("current multi-copy catalogue");
         assert_eq!(personal.copy_use(7), CopyUse::NotInUseByOther);
-        assert!(!visible_copy_report(&state, key).unwrap().wait_for_sole_borrowed_copy);
+        assert!(copy_use_detail(&state, &personal, 7).starts_with(t!("You")));
+        assert!(!copy_use_detail(&state, &personal, 8).starts_with(t!("You")));
+        assert!(!visible_copies(&state, key).sole.is_some_and(SoleCopyReadout::wait_for_availability));
         assert_eq!(family_launch_block(&state, key.1), None);
         w47_copy_running(&mut state, key.1, use_copy(7));
         assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::PreferredLenderBusy),
@@ -1823,7 +1929,7 @@ mod tests {
         assert!(panel.review.is_some());
         family.members.iter_mut().find(|m| m.steam_id == 9).unwrap().joined += 1;
         w47_copy_catalogue(&mut state, &family);
-        assert!(visible_copy_report(&state, key).is_none(), "old occupancy must be retired");
+        assert!(visible_copies(&state, key).report.is_none(), "old occupancy must be retired");
         let new = Catalog::read(&state, key).expect("new roster is valid but not previously reviewed");
         assert!(panel.confirm(Some(&new), 11, None).is_none());
         assert!(panel.pending.is_none());
