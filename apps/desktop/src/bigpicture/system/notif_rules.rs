@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -665,6 +665,9 @@ struct LivePolicyCache {
     // Atomic replacement can preserve both mtime and byte length. Only the
     // exact contents of the last successfully decoded revision are a receipt.
     last_good: Option<Vec<u8>>,
+    // A combined row must not be rearmed by byte-identical policy after an
+    // intervening edit. Keep its in-process receipt distinct from disk bytes.
+    generation: Arc<()>,
     loaded_once: bool,
     read: PolicyReadState,
 }
@@ -676,6 +679,7 @@ impl Default for LivePolicyCache {
             last_check: Instant::now(),
             path: PathBuf::new(),
             last_good: None,
+            generation: Arc::new(()),
             loaded_once: false,
             read: PolicyReadState::FirstUse,
         }
@@ -692,6 +696,7 @@ static POLICY_WRITER: Mutex<()> = Mutex::new(());
 pub(crate) struct PolicyObservation {
     path: PathBuf,
     revision: Option<Vec<u8>>,
+    generation: Option<Arc<()>>,
     pub(crate) policy: NotificationPolicy,
 }
 
@@ -815,20 +820,38 @@ fn edit_latest(raw: &mut serde_json::Value, displayed: &NotificationPolicy,
     Ok(next)
 }
 
-/// One in-process writer fence; re-read exact bytes immediately before
-/// atomic publication, then verify the actual destination. External changes
-/// to other fields merge, a same-field change requires fresh review.
+/// Serialize disk edits and publication to the live dispatcher. Re-read
+/// exact bytes before replacing the file and verify the actual destination.
+/// External changes to other individual fields may still merge.
 pub(crate) fn transact_policy(
     current_path: &Path, observed: &PolicyObservation, edit: PolicyEdit,
     write: impl FnOnce(&Path, &str) -> io::Result<()>,
 ) -> Result<NotificationPolicy, PolicyWriteError> {
-    if current_path != observed.path { return Err(PolicyWriteError::ScopeChanged); }
-    let _writer = POLICY_WRITER.lock().unwrap_or_else(|e|e.into_inner());
+    let _writer = POLICY_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = LIVE_POLICY.get().map(|cache| cache.lock().unwrap_or_else(|e| e.into_inner()));
+    transact_policy_with_cache(current_path, observed, edit, write, cache.as_deref_mut())
+}
+
+fn transact_policy_with_cache(
+    current_path: &Path, observed: &PolicyObservation, edit: PolicyEdit,
+    write: impl FnOnce(&Path, &str) -> io::Result<()>,
+    cache: Option<&mut LivePolicyCache>,
+) -> Result<NotificationPolicy, PolicyWriteError> {
+    if current_path != observed.path {
+        return Err(PolicyWriteError::ScopeChanged);
+    }
+    let same_scope_cache = cache.filter(|cache| cache.path == current_path);
+    let combined = matches!(edit, PolicyEdit::ControllerConnectionCell(..));
+    if combined && let Some(generation) = &observed.generation
+        && !same_scope_cache.as_ref().is_some_and(|cache| Arc::ptr_eq(&cache.generation, generation))
+    {
+        return Err(PolicyWriteError::Conflict);
+    }
     let (_, rendered) = canonical_from_revision(observed.revision.as_deref())?;
     if rendered != observed.policy { return Err(PolicyWriteError::Invalid); }
     let latest_rev = read_optional_revision(current_path)?;
     if (latest_rev.is_none() && observed.revision.is_some())
-        || (matches!(edit, PolicyEdit::ControllerConnectionCell(..)) && latest_rev != observed.revision)
+        || (combined && latest_rev != observed.revision)
     { return Err(PolicyWriteError::Conflict); }
     let (mut raw, latest) = canonical_from_revision(latest_rev.as_deref())?;
     let next = edit_latest(&mut raw, &rendered, &latest, edit)?;
@@ -842,6 +865,11 @@ pub(crate) fn transact_policy(
     let readback = read_policy_revision(current_path).map_err(|_|PolicyWriteError::Failed)?;
     let (read_raw, read_policy) = canonical_from_revision(Some(&readback))?;
     if read_raw != raw || read_policy != next { return Err(PolicyWriteError::Conflict); }
+    if let Some(cache) = same_scope_cache {
+        // Every live reader takes the same writer fence. The very next popup
+        // or cue cannot use the old policy in the gap before UI repaint.
+        cache.publish_verified(read_policy.clone(), readback);
+    }
     Ok(read_policy)
 }
 
@@ -853,7 +881,7 @@ pub(crate) fn load_policy_from_path(path: &Path) -> NotificationPolicy {
 }
 
 /// Return the live cached `NotificationPolicy` from `$XDG_CONFIG_HOME/aurora/notif_rules.json`,
-/// refreshing within `<= 250 ms` whenever Settings persists an update.
+/// picking up verified Settings changes immediately and outside edits on poll.
 #[must_use]
 pub(crate) fn live_policy() -> NotificationPolicy {
     let _writer = POLICY_WRITER.lock().unwrap_or_else(|e|e.into_inner());
@@ -923,11 +951,13 @@ impl LivePolicyCache {
             PolicyReadState::Saved => self.last_good.clone().map(|bytes| PolicyObservation {
                 path: self.path.clone(),
                 revision: Some(bytes),
+                generation: Some(self.generation.clone()),
                 policy: self.policy.clone(),
             }),
             PolicyReadState::FirstUse => Some(PolicyObservation {
                 path: self.path.clone(),
                 revision: None,
+                generation: Some(self.generation.clone()),
                 policy: self.policy.clone(),
             }),
             PolicyReadState::Invalid | PolicyReadState::Unreadable => None,
@@ -935,6 +965,15 @@ impl LivePolicyCache {
         // Show the very same effective policy the renderer receives. Only a
         // real read grants an edit receipt, and its comparison uses stored bits.
         (self.presentation_policy(), self.read, receipt)
+    }
+
+    fn publish_verified(&mut self, policy: NotificationPolicy, revision: Vec<u8>) {
+        self.policy = policy;
+        self.last_good = Some(revision);
+        self.last_check = Instant::now();
+        self.generation = Arc::new(());
+        self.loaded_once = true;
+        self.read = PolicyReadState::Saved;
     }
 
     fn get(&mut self, path: &Path) -> NotificationPolicy {
@@ -947,7 +986,9 @@ impl LivePolicyCache {
 
     fn refresh(&mut self, path: &Path) -> NotificationPolicy {
         self.last_check = Instant::now();
-        if self.path != path {
+        let old_read = self.read;
+        let mut revision_changed = self.path != path;
+        if revision_changed {
             self.path = path.to_owned();
             self.last_good = None;
             self.loaded_once = false;
@@ -962,6 +1003,7 @@ impl LivePolicyCache {
                     if let Ok((_, policy)) = canonical_from_revision(Some(&bytes)) {
                         self.policy = policy;
                         self.last_good = Some(bytes);
+                        revision_changed = true;
                     } else {
                         self.read = PolicyReadState::Invalid;
                         if self.last_good.is_none() {
@@ -991,6 +1033,9 @@ impl LivePolicyCache {
         }
         // An unreadable/half-written update must never silently unmute the last
         // valid policy, expose previews, or change the selected corner.
+        if revision_changed || self.read != old_read {
+            self.generation = Arc::new(());
+        }
         self.loaded_once = true;
         self.policy.clone()
     }
@@ -1251,7 +1296,7 @@ mod tests {
     fn fixture_observation(path: &Path) -> PolicyObservation {
         let revision = read_optional_revision(path).unwrap();
         let (_,policy) = canonical_from_revision(revision.as_deref()).unwrap();
-        PolicyObservation { path: path.to_owned(), revision, policy }
+        PolicyObservation { path: path.to_owned(), revision, generation: None, policy }
     }
 
     #[test]
@@ -1282,6 +1327,65 @@ mod tests {
         assert_eq!(transact_policy(&path,&shown,PolicyEdit::Cell(ChatMessage,Popup,false),
             |_,_|panic!("stale target wrote")),Err(PolicyWriteError::Conflict));
         assert_eq!(std::fs::read(&path).unwrap(),bytes);
+    }
+
+    #[test]
+    fn w52_verified_edit_reaches_warm_dispatch_before_the_next_poll() {
+        use NotificationCategory::*;
+        use PresentationChannel::Sound;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.json");
+        let mut cache = LivePolicyCache::default();
+        cache.get(&path);
+        for category in [FriendOnline, FriendInGame] {
+            let shown = cache.observation().2.unwrap();
+            transact_policy_with_cache(&path, &shown, PolicyEdit::Cell(category, Sound, true),
+                |p, json| std::fs::write(p, json), Some(&mut cache)).unwrap();
+        }
+        let events = [AchievementUnlocked, DownloadComplete, FriendOnline, FriendInGame, ScreenshotSaved];
+        for edit in [PolicyEdit::ChatPreviewPrivacy(true), PolicyEdit::MasterSound(false),
+            PolicyEdit::MasterSound(true), PolicyEdit::Schedule(PopupSchedule::OutsideGames)] {
+            let shown = cache.observation().2.unwrap();
+            let saved = transact_policy_with_cache(&path, &shown, edit,
+                |p, json| std::fs::write(p, json), Some(&mut cache)).unwrap();
+            // Observation consumes the in-memory dispatcher projection, not an
+            // explicit refresh that could mask a stale cache.
+            let (live, _, receipt) = cache.observation();
+            assert_eq!(live, saved);
+            assert_eq!(receipt.unwrap().revision.unwrap(), read_policy_revision(&path).unwrap());
+            assert!(live.hide_chat_previews);
+            for playing in [false, true] {
+                for category in events {
+                    assert_eq!(live.allows_sound(category, playing),
+                        live.play_popup_sounds && !live.effective_dnd(playing));
+                    assert_eq!(live.allows_category(category, playing),
+                        category == ScreenshotSaved || !live.effective_dnd(playing));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_folded_row_cannot_overwrite_a_new_choice_after_byte_identical_round_trip() {
+        use PresentationChannel::Popup;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.json");
+        let initial = serde_json::to_value(NotificationPolicy::default()).unwrap();
+        let bytes = serde_json::to_vec_pretty(&initial).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let mut cache = LivePolicyCache::default();
+        cache.get(&path);
+        let old = cache.observation().2.unwrap();
+        for on in [false, true] {
+            let shown = cache.observation().2.unwrap();
+            let saved = transact_policy_with_cache(&path, &shown, PolicyEdit::ControllerConnectionCell(Popup, on),
+                |p, json| std::fs::write(p, json), Some(&mut cache)).unwrap();
+            assert_eq!(saved.controller_connection_cell(Popup), [on; 2]);
+        }
+        assert_eq!(read_policy_revision(&path).unwrap(), bytes);
+        assert_eq!(transact_policy_with_cache(&path, &old, PolicyEdit::ControllerConnectionCell(Popup, false),
+            |_, _| panic!("retired folded action wrote"), Some(&mut cache)), Err(PolicyWriteError::Conflict));
+        assert_eq!(cache.observation().0.controller_connection_cell(Popup), [true; 2]);
     }
 
     #[test]
