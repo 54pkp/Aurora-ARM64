@@ -2157,9 +2157,7 @@ pub(super) fn retirement(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,id:A
         let page_h=(24.0*f.s).max(16.0);
         let body=action_clip.intersect(Rect::from_min_max(pos2(left,y+page_h),pos2(left+width,footer)));
         let p=ui.painter().with_clip_rect(body);
-        let mut job=egui::text::LayoutJob::simple(text.clone(), w::font(17.0*f.s),ink,body.width().max(1.0));
-        job.wrap.break_anywhere=true;
-        let galley=p.layout_job(job);
+        let galley=p.layout_job(retirement_disclosure_job(text.clone(), w::font(17.0*f.s),ink,body.width()));
         let pages=retirement_disclosure_pages(&galley,body);
         let witness=Id::new(("retirement-disclosure",panel.owner,panel.epoch,id,panel.visit))
             .with((&panel.game.library,&panel.game.install_dir, &text,
@@ -2355,6 +2353,17 @@ fn retirement_display_path(path:&Path)->String {
         0x20..=0x7e => (*b as char).to_string(),
         _=>format!("\\x{b:02x}"),
     }).collect()
+}
+
+// Disclosure is a fixed, clipped text box, not an egui auto-sizing label.
+fn retirement_disclosure_job(text:String,font:egui::FontId,ink:egui::Color32,width:f32)->egui::text::LayoutJob {
+    let mut job=egui::text::LayoutJob::simple(text,font,ink,width.max(1.0));
+    job.wrap.break_anywhere=true;
+    // epaint normally allows +0.5 logical points in effective_wrap_width
+    // and rounds the logical row size. Neither is a valid allowance against
+    // this actual clipped body. Wrap/measure the unrounded row geometry.
+    job.round_output_to_gui=false;
+    job
 }
 
 // Page only whole measured visual rows, never credit clipped content.
@@ -2813,10 +2822,19 @@ mod tests {
             let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(960.0,540.0));
             let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
                 let body=Rect::from_min_size(pos2(0.0,0.0),vec2(220.0*scale,58.0*scale));
-                let mut job=egui::text::LayoutJob::simple(retirement_display_path(&a),
+                let job=retirement_disclosure_job(retirement_display_path(&a),
                     w::font(17.0*scale),egui::Color32::WHITE,body.width());
-                job.wrap.break_anywhere=true;
+                assert!(!job.round_output_to_gui && job.wrap.break_anywhere);
+                assert_eq!(job.effective_wrap_width(),body.width());
                 let galley=ui.painter().layout_job(job);
+                assert!(!galley.elided);
+                assert_eq!(galley.job.text,retirement_display_path(&a));
+                assert_eq!(galley.rows.iter().map(|row|row.glyphs.len()).sum::<usize>(),
+                    galley.job.text.chars().count());
+                // A genuinely too-narrow clip still rejects the same galley;
+                // no relaxation of the existing full-row bounds.
+                let narrow=Rect::from_min_size(body.min,vec2(1.0,body.height()));
+                assert!(retirement_disclosure_pages(&galley,narrow).is_empty());
                 let pages=retirement_disclosure_pages(&galley,body);
                 assert!(pages.len()>1);
                 assert_eq!(pages.first().unwrap().0,galley.rows.first().unwrap().rect().top());
@@ -3634,7 +3652,11 @@ mod tests {
             let probe: Probe = Err(error);
             let (usable, status) = preflight_target_status(false, &probe, 2 * gib);
             assert!(!usable);
-            assert_eq!(status, install_storage::message(error));
+            assert_eq!(status, match error {
+                StorageError::Unavailable => t!("Target unavailable"),
+                StorageError::ReadOnly | StorageError::PermissionDenied => install_storage::message(error),
+                _ => unreachable!("unexpected mount error fixture"),
+            });
         }
         let scan_probe: Probe = Err(StorageError::Unavailable);
         let (usable, status) = preflight_target_status(true, &scan_probe, 2 * gib);
