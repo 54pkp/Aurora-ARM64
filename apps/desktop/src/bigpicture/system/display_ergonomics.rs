@@ -2585,6 +2585,8 @@ pub(crate) mod live_output {
     pub(crate) struct Output {
         pub id: Identity,
         pub mode: Option<(u32, u32, u32)>,
+        // The same existing GET_OUTPUTS reply; never infer powered from active.
+        pub power: Option<bool>,
         pub scale: Option<f64>,
         pub scale_filter: Option<ImageFilter>,
         pub rotation: Option<&'static str>,
@@ -2670,6 +2672,7 @@ pub(crate) mod live_output {
             Some(Output {
                 id: Identity(name.into(), ["make", "model", "serial"].map(|key| o[key].as_str().unwrap_or("").to_owned())),
                 mode: number("width").zip(number("height")).zip(number("refresh")).map(|((w,h),r)| (w,h,r)),
+                power: o["power"].as_bool(),
                 scale: o["scale"].as_f64().filter(|s| s.is_finite() && *s > 0.0),
                 scale_filter: match o["scale_filter"].as_str() {
                     Some("smart") => Some(ImageFilter::Smart),
@@ -2775,6 +2778,20 @@ pub(crate) mod live_output {
             assert_eq!(rows[0].rotation,Some("90")); assert_eq!(rows[0].vrr,None);
             assert_eq!(rows[1].vrr,Some(false));
             assert!(!rows[1].vrr_capable); // disabled is not capability evidence
+        }
+        #[test]
+        fn w50_live_output_power_is_same_reply_and_unknown_is_not_true() {
+            let rows = parse(&serde_json::json!([
+                {"name":"DSI-1","active":true,"power":true},
+                {"name":"DP-1","active":true,"power":false},
+                {"name":"DP-2","active":true},
+                {"name":"DP-3","active":true,"power":"true"},
+                {"name":"DP-4","active":false,"power":true}
+            ]));
+            // Existing filtering remains exactly active supported outputs.
+            assert_eq!(rows.len(), 4);
+            assert_eq!(rows.iter().map(|row| row.power).collect::<Vec<_>>(),
+                [Some(true), Some(false), None, None]);
         }
         #[test]
         fn w08_external_image_readback_uses_live_mode_scale_and_available_filter() {

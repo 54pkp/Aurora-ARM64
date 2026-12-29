@@ -627,7 +627,15 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         let editable = steam_skin && mode_visible && !f.app.demo && !f.app.exiting && listed_dropdown_root(bp)
             && crate::bigpicture::handoff::focused(ctx) && !display_mode_preview_pending(bp);
         let saved_view = display_mode_saved_snapshot(bp,&mode);
-        out.splice(0..0, display_resolution_rows(f.app.prefs.display_resolution, &saved_view, editable));
+        // The saved external mode view can describe an older preview. The game
+        // cap catalog instead uses the current same-scope output observation.
+        let cap_context = (steam_skin && !bp.in_game()).then(|| {
+            let actual = current_launcher_game_cap_context(ctx, Some(&mode), f.app.demo);
+            if actual.scope == launcher_scope { actual }
+            else { GameCapContext { scope: LauncherOutputScope::Unknown, witness: None, ..actual } }
+        });
+        out.splice(0..0, display_resolution_rows_scoped(
+            f.app.prefs.display_resolution, &saved_view, editable, cap_context));
     }
     if steam_skin {
         if !bp.in_game() {
@@ -793,14 +801,18 @@ pub(super) fn resolution_choice(prefs: crate::app::DisplayResolutionPrefs, game:
     resolution_choice_with_output(prefs,game,None)
 }
 
-/// The current advertised, verified external output is the only native
-/// geometry available here. Neither an internal-panel assumption nor a game
-/// cap is a proof of a supported physical mode.
+/// Compatibility for the original external-mode selector/fixture. The real
+/// Steam launcher supplies its stricter, same-scope live witness below.
 fn game_cap_choices(snap:Option<&dock_profile::ModeSnapshot>) -> Vec<(crate::app::ResolutionPreset,String,String)> {
+    let pixels = snap.filter(|s|managed_mode_ready(s)).and_then(|s|s.current)
+        .map(|m| (m.width,m.height));
+    game_cap_choices_for_pixels(pixels)
+}
+
+fn game_cap_choices_for_pixels(pixels: Option<(u32,u32)>) -> Vec<(crate::app::ResolutionPreset,String,String)> {
     use crate::app::ResolutionPreset::*;
-    let physical=snap.filter(|s|managed_mode_ready(s)).and_then(|s|s.current);
-    let recommended=physical.and_then(|m|RESOLUTION_PRESETS.iter().copied()
-        .find(|p|p.dimensions()==Some((m.width,m.height))));
+    let recommended=pixels.and_then(|size|RESOLUTION_PRESETS.iter().copied()
+        .find(|p|p.dimensions()==Some(size)));
     let mut order=RESOLUTION_PRESETS.to_vec();
     if let Some(p)=recommended {
         order.retain(|x|*x!=p);
@@ -809,8 +821,10 @@ fn game_cap_choices(snap:Option<&dock_profile::ModeSnapshot>) -> Vec<(crate::app
     order.into_iter().map(|preset|{
         let extra=matches!(preset,Wxga|Qhd|Uhd)&&Some(preset)!=recommended;
         let key=format!("game-cap:{}{}",if extra{"extra:"}else{""},preset.wire().unwrap_or("default"));
-        let label=match (preset,physical) {
-            (Default,Some(m))=>format!("{} ({} × {})",t!("Native"),m.width,m.height),
+        let label=match (preset,pixels) {
+            // Default remains no global cap. Native describes observed pixels,
+            // not a command or a per-game override.
+            (Default,Some((w,h)))=>format!("{} ({} {w} × {h})",t!("Default"),t!("Native")),
             _ if Some(preset)==recommended=>format!("{} ({})",resolution_label(preset,true),t!("Recommended")),
             _=>resolution_label(preset,true).to_owned(),
         };
@@ -820,18 +834,37 @@ fn game_cap_choices(snap:Option<&dock_profile::ModeSnapshot>) -> Vec<(crate::app
 
 fn resolution_choice_with_output(prefs: crate::app::DisplayResolutionPrefs, game: bool,
     snap:Option<&dock_profile::ModeSnapshot>) -> Row {
+    resolution_choice_with_context(prefs,game,snap,None)
+}
+
+fn resolution_choice_with_context(prefs: crate::app::DisplayResolutionPrefs, game: bool,
+    snap:Option<&dock_profile::ModeSnapshot>, context: Option<GameCapContext>) -> Row {
     // Physical mode selection remains a separate exact-output enumerator.
     if !game {return choice("disp-resolution",t!("Resolution"),t!("Managed external output is unavailable or read-only."),
         t!("Unavailable").to_owned(),true,true,step_act(|_,_,_,_| {}));}
     let current=prefs.game_max;
-    let entries=game_cap_choices(snap);
+    let entries = match &context {
+        Some(context) => game_cap_choices_for_pixels(context.pixels()),
+        None => game_cap_choices(snap),
+    };
     let options:Vec<_>=entries.iter().map(|(p,_,_)|*p).collect();
     let idx=options.iter().position(|p|*p==current).unwrap_or(0);
+    let value = if context.is_some() && current != crate::app::ResolutionPreset::Default {
+        entries[idx].2.clone()
+    } else { resolution_label(current,true).to_owned() };
     choice("disp-max-game-resolution",t!("Maximum Game Resolution"),saved_game_resolution_cap_note(current),
-        resolution_label(current,true).to_owned(),idx==0,idx+1==options.len(),
+        value,idx==0,idx+1==options.len(),
         keyed_menu_step(entries.into_iter().map(|(_,key,label)|(key,label)),Some(idx),move |bp,f,ctx,change| {
             if f.app.demo || f.app.exiting || f.app.prefs.display_resolution.game_max!=current
                 || (bp.is_steam_skin() && (!listed_dropdown_root(bp)||!crate::bigpicture::handoff::focused(ctx))) {return;}
+            if let Some(expected) = &context {
+                let latest = dock_profile::mode_snapshot();
+                if &current_launcher_game_cap_context(ctx, Some(&latest), f.app.demo) != expected {
+                    // A stale output-scoped choice cannot apply after wake,
+                    // reattach, or a new physical mode/rotation observation.
+                    return;
+                }
+            }
             let next=change.item(&options,current);
             if next==current {return;} // same selection, Cancel and out-of-range never write
             let path=client::store::config_dir().join("display_max_resolution.json");
@@ -902,6 +935,11 @@ fn physical_mode_step(snap: &dock_profile::ModeSnapshot) -> StepAct {
 
 pub(super) fn display_resolution_rows(prefs: crate::app::DisplayResolutionPrefs,
     snap: &dock_profile::ModeSnapshot, editable: bool) -> [Row; 3] {
+    display_resolution_rows_scoped(prefs,snap,editable,None)
+}
+
+fn display_resolution_rows_scoped(prefs: crate::app::DisplayResolutionPrefs,
+    snap: &dock_profile::ModeSnapshot, editable: bool, cap_context: Option<GameCapContext>) -> [Row; 3] {
     let available = editable && managed_mode_ready(snap);
     let source = snap.clone();
     let note = if available { t!("Choose an advertised external mode and keep or restore it after preview.") }
@@ -928,7 +966,7 @@ pub(super) fn display_resolution_rows(prefs: crate::app::DisplayResolutionPrefs,
     let step = if available { physical_mode_step(snap) } else { step_act(|_,_,_,_| {}) };
     let mode = choice("disp-resolution", t!("Resolution"), note, physical_resolution_value(snap),
         !available, !available, step);
-    [auto, mode, resolution_choice_with_output(prefs, true, Some(snap))]
+    [auto, mode, resolution_choice_with_context(prefs, true, Some(snap), cap_context)]
 }
 
 
@@ -1032,6 +1070,89 @@ fn classify_launcher_output(cache: Option<&OutputCache>, mode: Option<&dock_prof
     }
     if native.is_some() { (LauncherOutputScope::External, true) }
     else { (LauncherOutputScope::Unknown, false) }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GameCapWitness {
+    Internal { mode: (u32,u32,u32), rotation: &'static str, pixels: (u32,u32) },
+    External { connector: String, generation: u64, mode: (u32,u32,u32),
+        rotation: &'static str, pixels: (u32,u32) },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GameCapContext {
+    scope: LauncherOutputScope,
+    wake: u64,
+    // Explicit mode/readback retirement even if returned timing is identical.
+    readback_after: Option<Instant>,
+    witness: Option<GameCapWitness>,
+}
+
+impl GameCapContext {
+    fn pixels(&self) -> Option<(u32,u32)> {
+        match &self.witness {
+            Some(GameCapWitness::Internal { pixels, .. }) | Some(GameCapWitness::External { pixels, .. }) => Some(*pixels),
+            None => None,
+        }
+    }
+}
+
+/// Consume only the existing current output observation. A pending/stale
+/// sample can still help topology presentation, but is never a recommendation.
+/// Actual supported active output topology, power bool, mode and transform are
+/// all from the same completed GET_OUTPUTS. The managed external snapshot
+/// is independently required to agree; no DSI value may leak into dock scope.
+#[cfg(any(test, target_os="linux"))]
+fn launcher_game_cap_context(cache: Option<&OutputCache>, mode: Option<&dock_profile::ModeSnapshot>,
+    now: Instant, wake: u64, after: Option<Instant>, busy: bool) -> GameCapContext {
+    let (scope, external_matches) = classify_launcher_output(cache, mode, now, wake, after);
+    let witness = (!busy).then_some(cache)
+        .flatten().filter(|cache| cache.observation(now,wake,after).is_some())
+        .and_then(|cache| match scope {
+            LauncherOutputScope::InternalOnly => {
+                if cache.outputs.len() != 1 { return None; }
+                let out = cache.outputs.first()?;
+                if out.id.0 != dock_profile::HANDHELD_CONNECTOR || out.power != Some(true) { return None; }
+                let physical = out.mode?;
+                let rotation = out.rotation?;
+                let pixels = panel_refresh::native_panel_oriented_pixels(physical,Some(rotation))?;
+                Some(GameCapWitness::Internal { mode: physical,rotation,pixels })
+            }
+            LauncherOutputScope::External if external_matches => {
+                let snap = mode.filter(|snap| managed_mode_ready(snap))?;
+                let current = snap.current?;
+                let physical = (current.width,current.height,current.mhz);
+                let mut matching = cache.outputs.iter().filter(|out| out.id.0 == snap.connector);
+                let out = matching.next()?;
+                if matching.next().is_some() || out.power != Some(true) || out.mode != Some(physical) {
+                    return None;
+                }
+                let rotation = out.rotation?;
+                let pixels = match rotation {
+                    "normal" | "180" => (current.width,current.height),
+                    "90" | "270" => (current.height,current.width),
+                    _ => return None,
+                };
+                Some(GameCapWitness::External { connector:snap.connector.clone(),
+                    generation:snap.generation,mode:physical,rotation,pixels })
+            }
+            _ => None,
+        });
+    GameCapContext { scope,wake,readback_after:after,witness }
+}
+
+fn current_launcher_game_cap_context(ctx: &egui::Context, mode: Option<&dock_profile::ModeSnapshot>,
+    demo: bool) -> GameCapContext {
+    let wake = current_wake_epoch();
+    #[cfg(target_os="linux")]
+    if !demo && dock_profile::live_dock_session() {
+        let cache = ctx.data(|data| data.get_temp::<OutputCache>(Id::unique("display-live-output-snapshot")));
+        let (request, after) = panel_change_snapshot();
+        let busy = request.is_some() || ctx.data(|d| d.get_temp::<bool>(Id::unique(IMAGE_POLICY_BUSY))) == Some(true);
+        return launcher_game_cap_context(cache.as_ref(),mode,Instant::now(),wake,after,busy);
+    }
+    let _ = (ctx,mode,demo);
+    GameCapContext { scope:LauncherOutputScope::Unknown,wake,readback_after:None,witness:None }
 }
 
 fn current_launcher_output_scope(ctx: &egui::Context, mode: Option<&dock_profile::ModeSnapshot>, demo: bool)
@@ -2490,6 +2611,97 @@ mod w43_image_scale_scope_tests {
     }
 
     #[test]
+    fn w50_game_cap_uses_only_powered_fresh_current_scope_oriented_pixels_and_preserves_default() {
+        use crate::app::ResolutionPreset::*;
+        use LauncherOutputScope::*;
+        let now = Instant::now();
+        let panel = serde_json::json!({"name":"DSI-1","active":true,"power":true,
+            "current_mode":{"width":1080,"height":1920,"refresh":60090},
+            "transform":"90","scale":1.5});
+        let ext = serde_json::json!({"name":"DP-1","active":true,"power":true,
+            "current_mode":{"width":3840,"height":2160,"refresh":60000},
+            "transform":"normal","scale":2.0});
+        let cache = |rows: serde_json::Value| OutputCache {
+            at:Some(now),began:Some(now),wake_epoch:12,
+            outputs:display_ergonomics::live_output::parse(&rows),..Default::default()
+        };
+        let internal = cache(serde_json::json!([panel.clone()]));
+        let expected = launcher_game_cap_context(Some(&internal),None,now,12,None,false);
+        assert_eq!(expected.scope,InternalOnly);
+        assert_eq!(expected.pixels(),Some((1920,1080))); // not 1080x1920 or 1280x720 from UI scale
+        let entries = game_cap_choices_for_pixels(expected.pixels());
+        assert_eq!(entries[0].0,Default);
+        assert!(entries[0].2.starts_with(t!("Default")));
+        assert!(entries[0].2.contains(t!("Native")));
+        assert_eq!(entries[1].0,FullHd);
+        assert!(entries[1].2.contains(t!("Recommended")));
+        assert_eq!(entries.len(),RESOLUTION_PRESETS.len());
+        let mut fast = panel.clone(); fast["current_mode"]["refresh"] = serde_json::json!(120088);
+        let fast = cache(serde_json::json!([fast]));
+        let fast = launcher_game_cap_context(Some(&fast),None,now,12,None,false);
+        assert_eq!(fast.pixels(),expected.pixels());
+        assert_ne!(fast,expected);
+
+        let mut portrait = panel.clone(); portrait["transform"] = serde_json::json!("normal");
+        let portrait = cache(serde_json::json!([portrait]));
+        let portrait = launcher_game_cap_context(Some(&portrait),None,now,12,None,false);
+        assert_eq!(portrait.pixels(),Some((1080,1920)));
+        assert!(!game_cap_choices_for_pixels(portrait.pixels()).iter().any(|e| e.2.contains(t!("Recommended"))));
+        for power in [serde_json::json!(false),serde_json::json!(null),serde_json::json!("true")] {
+            let mut bad = panel.clone(); bad["power"] = power;
+            let observed = cache(serde_json::json!([bad]));
+            assert_eq!(launcher_game_cap_context(Some(&observed),None,now,12,None,false).pixels(),None);
+        }
+        let mut missing = panel.clone(); missing.as_object_mut().unwrap().remove("power");
+        let missing = cache(serde_json::json!([missing]));
+        assert_eq!(launcher_game_cap_context(Some(&missing),None,now,12,None,false).pixels(),None);
+        let mut wrong = panel.clone(); wrong["transform"] = serde_json::json!("unknown");
+        let wrong = cache(serde_json::json!([wrong]));
+        assert_eq!(launcher_game_cap_context(Some(&wrong),None,now,12,None,false).pixels(),None);
+        let mut timing = panel.clone(); timing["current_mode"]["refresh"] = serde_json::json!(90000);
+        let timing = cache(serde_json::json!([timing]));
+        assert_eq!(launcher_game_cap_context(Some(&timing),None,now,12,None,false).pixels(),None);
+        let mut replaced = panel.clone(); replaced["current_mode"]["width"] = serde_json::json!(720);
+        let replaced = cache(serde_json::json!([replaced]));
+        assert_eq!(launcher_game_cap_context(Some(&replaced),None,now,12,None,false).pixels(),None);
+        let duplicate = cache(serde_json::json!([panel.clone(),panel.clone()]));
+        assert_eq!(launcher_game_cap_context(Some(&duplicate),None,now,12,None,false).pixels(),None);
+        let mut pending = internal.clone(); pending.pending=true;
+        assert_eq!(launcher_game_cap_context(Some(&pending),None,now,12,None,false).pixels(),None);
+        assert_eq!(launcher_game_cap_context(Some(&internal),None,now,13,None,false).pixels(),None);
+        assert_eq!(launcher_game_cap_context(Some(&internal),None,now+Duration::from_secs(7),12,None,false).pixels(),None);
+        assert_eq!(launcher_game_cap_context(Some(&internal),None,now,12,Some(now+Duration::from_millis(1)),false).pixels(),None);
+        assert_eq!(launcher_game_cap_context(Some(&internal),None,now,12,None,true).pixels(),None);
+        let later = now + Duration::from_millis(1);
+        let mut after = internal.clone(); after.at=Some(later); after.began=Some(later);
+        let fresh = launcher_game_cap_context(Some(&after),None,later,12,Some(later),false);
+        assert_eq!(fresh.pixels(),expected.pixels());
+        assert_ne!(fresh,expected); // same dimensions do not reuse a retired selection
+
+        let native = OutputMode{width:3840,height:2160,mhz:60000};
+        let snap = ModeSnapshot{generation:9,connector:"DP-1".into(),current:Some(native),
+            modes:vec![native],automatic:true,ticket:None,phase:ModePhase::Idle,remaining_ms:0,detail:String::new()};
+        let external = cache(serde_json::json!([panel.clone(),ext.clone()]));
+        let dock = launcher_game_cap_context(Some(&external),Some(&snap),now,12,None,false);
+        assert_eq!(dock.scope,External);
+        assert_eq!(dock.pixels(),Some((3840,2160)));
+        assert_ne!(expected,dock);
+        let choices = game_cap_choices_for_pixels(dock.pixels());
+        assert_eq!(choices[1].0,Uhd);
+        assert!(choices[1].2.contains(t!("Recommended")));
+        assert!(!choices[1].1.starts_with("game-cap:extra:"));
+        assert_eq!(launcher_game_cap_context(Some(&internal),Some(&snap),now,12,None,false).pixels(),None);
+        assert_eq!(launcher_game_cap_context(None,Some(&snap),now,12,None,false).pixels(),None);
+        let mut off=ext; off["power"]=serde_json::json!(false);
+        let off=cache(serde_json::json!([panel,off]));
+        assert_eq!(launcher_game_cap_context(Some(&off),Some(&snap),now,12,None,false).pixels(),None);
+        let mut stale = snap.clone(); stale.generation+=1;
+        assert_ne!(dock,launcher_game_cap_context(Some(&external),Some(&stale),now,12,None,false));
+        assert_eq!(saved_game_resolution_cap_note(Default), t!("No global game resolution cap. Per-game settings take priority."));
+        assert_eq!(saved_game_resolution_cap_note(FullHd), t!("Saved external-display cap. Per-game overrides and internal-display permission take priority."));
+    }
+
+    #[test]
     fn w43_image_scale_handheld_scope_has_a_truthful_external_only_reason() {
         let now = Instant::now();
         let plan = fixture_plan("DSI-1", false);
@@ -3368,7 +3580,7 @@ mod refresh_subtitle_tests {
         use display_ergonomics::live_output::{Identity,Output,Property};
         let start=Instant::now();
         let id=|serial:&str| Identity("HDMI-A-1".into(),["maker".into(),"model".into(),serial.into()]);
-        let output=|serial:&str,mode| Output{id:id(serial),mode:Some(mode),scale:Some(1.0),scale_filter:None,
+        let output=|serial:&str,mode| Output{id:id(serial),mode:Some(mode),power:Some(true),scale:Some(1.0),scale_filter:None,
             rotation:Some("normal"),vrr:Some(false),vrr_capable:true};
         let mode=(1920,1080,60000);
         let mut cache=OutputCache{pending:false,at:Some(start),began:Some(start),wake_epoch:1,
