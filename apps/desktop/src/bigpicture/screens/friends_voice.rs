@@ -2151,7 +2151,7 @@ impl Controls {
 // These two scoped safety actions remain available during connection loss,
 // roster removal, and while the ordinary group management editor is expanded.
 // They are still subject to the same full-visibility and UI input gates.
-fn render_call_safety(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel,
+fn render_call_safety(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut Panel,
     controls: &mut Controls, call: &Call, scope: VoiceCallScope) {
     let state = &f.app.state;
     panel.stage_text(ui, &target_name(state, call.target), true);
@@ -2275,7 +2275,7 @@ fn member_controls_id(scope: VoiceCallScope, visit: u64, who: SteamId) -> Id {
     voice_id((scope, visit, who, "member-controls"))
 }
 
-fn render_call_details(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel,
+fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut Panel,
     controls: &mut Controls, call: &Call, scope: VoiceCallScope) {
     let state = &f.app.state;
     // Keep the scoped leave/revoke above, but do not present old participant
@@ -2680,7 +2680,7 @@ fn draw_device_picker(bp: &mut BigPicture, ui: &Ui, frame: &Frame, controls: &mu
     }
 }
 
-fn settings(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel, controls: &mut Controls) {
+fn settings(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut Panel, controls: &mut Controls) {
     let Some(session) = controls.session else { return };
     let state = &f.app.state;
     let in_view = call_settings_in_view(state, controls.view);

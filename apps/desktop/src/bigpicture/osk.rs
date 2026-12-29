@@ -8714,7 +8714,7 @@ mod tests {
         let target = ChatTarget::Friend(2);
         let ctx = egui::Context::default();
         let mut state = OskState::default();
-        let mut text = "ab".into();
+        let mut text = String::from("ab");
         state.sync_target(Id::unique(("bp-osk-chat", target)), &text);
         state.caret = 1;
         let paste = |value| ctx.input_mut(|i| i.events.push(egui::Event::Paste(value)));

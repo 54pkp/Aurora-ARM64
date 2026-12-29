@@ -1141,7 +1141,7 @@ mod tests {
         let label = "Status: no locally available example content";
         let mut rects = Vec::new();
         let mut out = ctx.run_ui(egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0))),
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 480.0))),
             ..Default::default()
         }, |ui| {
             for (i, scale) in [1.0_f32, 1.42, 1.5].into_iter().enumerate() {
