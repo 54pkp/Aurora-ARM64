@@ -162,25 +162,44 @@ fn request(view:&mut Active,client:&client::Client,change:Option<(u8,bool)>)->bo
     }
     let lease=Arc::new(());
     let (tx,reply)=oneshot::channel();
+    let deadline=Instant::now()+MAX_REQUEST;
     client.send(client::Command::DiscoveryPreferences {
         owner,launch_epoch:view.scope.epoch,kind,change,request:Arc::downgrade(&lease),
         reply:client::DiscoveryPreferencesReply::new(tx),
     });
-    view.pending=Some(Pending{_lease:lease,reply,change,deadline:Instant::now()+MAX_REQUEST});
+    view.pending=Some(Pending{_lease:lease,reply,change,deadline});
     view.notice=Notice::Checking;
     view.revision=view.revision.saturating_add(1);
     view.ctx.request_repaint();
     true
 }
-fn poll(view:&mut Active){
+fn poll(view:&mut Active){ poll_with_clock(view,Instant::now); }
+
+#[cfg(test)]
+fn poll_at(view:&mut Active,now:Instant){ poll_with_clock(view,||now); }
+
+fn poll_with_clock(view:&mut Active,mut clock:impl FnMut()->Instant){
     let Some(pending)=view.pending.as_mut() else {return;};
-    let outcome=match pending.reply.try_recv(){
-        Ok(result)=>Some(result),
-        Err(oneshot::error::TryRecvError::Empty) if Instant::now()<pending.deadline=>None,
-        Err(_)=>Some(Err(String::new())),
+    let now=clock();
+    // A queued value is not an in-time receipt. A delayed render must not
+    // accept an already expired reply, including a seemingly successful
+    // write/readback. Retire its capability and display Unknown/Retry.
+    let outcome=if now>=pending.deadline {
+        Some(Err(String::new()))
+    } else {
+        let reply=pending.reply.try_recv();
+        // The process may be descheduled across the deadline even between
+        // the nonblocking receive and consumption of its result.
+        if clock()>=pending.deadline {Some(Err(String::new()))}
+        else {match reply {
+            Ok(result)=>Some(result),
+            Err(oneshot::error::TryRecvError::Empty)=>None,
+            Err(_)=>Some(Err(String::new())),
+        }}
     };
     let Some(outcome)=outcome else {
-        view.ctx.request_repaint_after(Duration::from_millis(120));return;
+        view.ctx.request_repaint_after(Duration::from_millis(120).min(pending.deadline.saturating_duration_since(now)));
+        return;
     };
     let change=pending.change;
     view.pending=None;
@@ -467,6 +486,46 @@ mod tests {
         });
         result.textures_delta.clear();
         retire();
+    }
+
+    #[test]
+    fn w51_expired_queue_reply_cannot_become_a_confirmed_preference() {
+        let ctx=egui::Context::default();
+        let now=Instant::now();
+        let scope=Scope{owner:Some(7),epoch:1,connection:Some(2),generation:3,
+            visit:4,since:0,online:true,demo:false};
+        for (read_at,send_reply,cross_deadline,want) in [
+            (now,true,false,Notice::Saved),
+            (now+MAX_REQUEST,true,false,Notice::Failed),
+            (now+MAX_REQUEST,false,false,Notice::Failed),
+            (now,true,true,Notice::Failed),
+        ] {
+            let (reply,receiver)=oneshot::channel();
+            let lease=Arc::new(());
+            let weak=Arc::downgrade(&lease);
+            let mut values=[None;6];values[4]=Some(true);
+            let mut view=Active{scope,pane:Pane::Discovery,serial:7,revision:4,rendered_revision:4,
+                viewport:ctx.viewport_id(),ctx:ctx.clone(),frame:0,pass:0,
+                opener:row_id(&scope.root_key(Pane::Discovery)),old_scroll:(0.0,0.0),
+                values:Some([Some(false);6]),notice:Notice::Checking,
+                pending:Some(Pending{_lease:lease,reply:receiver,change:Some((4,true)),deadline:now+MAX_REQUEST})};
+            if send_reply { assert!(reply.send(Ok(values)).is_ok()); }
+            else {
+                // The receiver and weak lease stay alive while still in time.
+                poll_at(&mut view,now);
+                assert!(view.pending.is_some() && weak.upgrade().is_some());
+            }
+            if cross_deadline {
+                let mut times=[now,now+MAX_REQUEST].into_iter();
+                poll_with_clock(&mut view,||times.next().unwrap());
+            }else{poll_at(&mut view,read_at);}
+            assert_eq!(view.notice,want);
+            assert_eq!(view.values,(want==Notice::Saved).then_some(values));
+            assert!(view.pending.is_none() && weak.upgrade().is_none());
+            assert_eq!(view.revision,5);
+            poll_at(&mut view,now+MAX_REQUEST+MAX_REQUEST);
+            assert_eq!(view.revision,5,"retired reply is terminal");
+        }
     }
 
     #[test]
