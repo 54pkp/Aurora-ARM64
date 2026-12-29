@@ -1589,6 +1589,15 @@ mod tests {
             category, label: "Long translated library category", count: Some(12345),
         });
         let ctx = egui::Context::default();
+        // Match the live/frozen headless Latin Bold family. The unbound
+        // named family instead measures synthetic tofu, wider than the
+        // final crop for this label, so full containment is impossible.
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert("rail-fixture-bold".into(), egui::FontData::from_static(
+            include_bytes!("../../../../../crates/ui/assets/fonts/Inter-Bold.ttf"),
+        ).into());
+        fonts.families.insert(FontFamily::Name("bold".into()), vec!["rail-fixture-bold".into()]);
+        ctx.set_fonts(fonts);
         let crop = Rect::from_min_max(pos2(444.0, 80.0), pos2(818.0, 138.0));
         let sample = |time, reveal, reduced, clip| {
             let mut hits = Vec::new();
@@ -1629,6 +1638,19 @@ mod tests {
         let smaller = Rect::from_min_max(pos2(460.0, 80.0), pos2(806.0, 138.0));
         let after_geometry_change = sample(2.17, 7, false, smaller);
         assert!(smaller.expand(0.01).contains_rect(after_geometry_change[7]));
+        assert!((after_geometry_change[7].right() - smaller.right()).abs() < 0.01);
+
+        // A genuinely oversized label keeps its natural hit width and its
+        // visible leading edge; the very same clip limits clicks and ink.
+        let tight = Rect::from_min_max(pos2(490.0, 80.0), pos2(750.0, 138.0));
+        let oversized = sample(2.18, 7, false, tight);
+        assert!((oversized[7].width() - first[0].width()).abs() < 0.01);
+        assert!(oversized[7].right() > tight.right());
+        let hit_clip = oversized[7].intersect(tight);
+        assert!((oversized[7].left() - tight.left()).abs() < 0.01);
+        assert!((hit_clip.width() - tight.width()).abs() < 0.01);
+        assert_eq!(sample(2.19, 7, false, tight), oversized);
+        assert_eq!(sample(2.20, 7, false, smaller), after_geometry_change);
     }
 
     #[test]
