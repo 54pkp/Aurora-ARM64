@@ -51,9 +51,36 @@ fn friends_response(r: CPlayerGetFriendsGameplayInfoResponse) -> FriendsGameplay
         played_ever:clean_friends(r.played_ever), owns:clean_friends(r.owns), in_wishlist:clean_friends(r.in_wishlist) }
 }
 
+fn gameplay_persona_candidates(info: &FriendsGameplayInfo) -> impl Iterator<Item = SteamId> + '_ {
+    // Keep the request budget in the detail surface's group order. An
+    // ownership-only row does not request a persona on this surface.
+    [
+        &info.in_game,
+        &info.played_recently,
+        &info.played_ever,
+        &info.in_wishlist,
+    ]
+    .into_iter()
+    .flatten()
+    .map(|friend| friend.steam_id)
+}
+
+fn prioritized_persona_ids(ids: impl IntoIterator<Item = SteamId>) -> Vec<SteamId> {
+    let minimum = model::account_to_steam_id(0);
+    let mut seen = std::collections::HashSet::new();
+    // Spend the capped budget on first occurrences in the caller's order,
+    // then keep the wire payload's deterministic numeric order.
+    let mut chosen: Vec<_> = ids
+        .into_iter()
+        .filter(|id| *id > minimum && seen.insert(*id))
+        .take(MAX_FRIENDS)
+        .collect();
+    chosen.sort_unstable();
+    chosen
+}
+
 fn request_personas(conn:&Connection, ids:impl IntoIterator<Item=SteamId>) {
-    let mut ids: Vec<_> = ids.into_iter().filter(|i| *i > model::account_to_steam_id(0)).collect();
-    ids.sort_unstable(); ids.dedup(); ids.truncate(MAX_FRIENDS);
+    let ids = prioritized_persona_ids(ids);
     if !ids.is_empty() { let _=conn.send(net::emsg::CLIENT_REQUEST_FRIEND_DATA,&proto::CMsgClientRequestFriendData { persona_state_requested:Some(0x1fff), friends:ids }); }
 }
 
@@ -63,7 +90,9 @@ pub(crate) async fn load_friends(conn:Connection, owner:SteamId, app_id:AppId, s
             .map(friends_response).map_err(|e| e.to_string())
     };
     if !authenticated(&conn,owner) { return; }
-    if let Ok(r)=&result { request_personas(&conn,[&r.in_game,&r.played_recently,&r.played_ever,&r.in_wishlist].into_iter().flatten().map(|f| f.steam_id)); }
+    if let Ok(r) = &result {
+        request_personas(&conn, gameplay_persona_candidates(r));
+    }
     sink(Event::DetailFriendsGameplay { owner, app_id, result });
 }
 
@@ -266,6 +295,97 @@ pub(crate) async fn post_status(conn: Connection, owner: SteamId, app_id: AppId,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn persona_fixture(steam_ids: impl IntoIterator<Item = SteamId>) -> Vec<FriendGameplay> {
+        steam_ids
+            .into_iter()
+            .map(|steam_id| FriendGameplay {
+                steam_id,
+                minutes_played: 0,
+                minutes_played_forever: 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn w52_persona_budget_keeps_playing_and_recent_before_smaller_ids() {
+        let id = model::account_to_steam_id;
+        let playing = id(10_000);
+        let recent = id(20_000);
+        let friends = FriendsGameplayInfo {
+            in_game: persona_fixture([playing]),
+            played_recently: persona_fixture([recent]),
+            played_ever: persona_fixture((1..=256).rev().map(id)),
+            ..Default::default()
+        };
+        // Sorting all 258 first discards playing and recent. The selected
+        // historical rows are the first 254 of the reversed source group.
+        let expected: Vec<_> = (3..=256).map(id).chain([playing, recent]).collect();
+        assert_eq!(expected.len(), MAX_FRIENDS);
+        assert_eq!(
+            prioritized_persona_ids(gameplay_persona_candidates(&friends)),
+            expected,
+        );
+    }
+
+    #[test]
+    fn w52_persona_budget_dedups_across_groups_before_counting() {
+        let id = model::account_to_steam_id;
+        let friends = FriendsGameplayInfo {
+            in_game: persona_fixture((1..=253).map(id)),
+            played_recently: persona_fixture([id(1), id(800)]),
+            played_ever: persona_fixture([id(800), id(2), id(700)]),
+            owns: persona_fixture([id(999)]),
+            in_wishlist: persona_fixture([id(700), id(3), id(900), id(254)]),
+        };
+        let expected: Vec<_> = (1..=253)
+            .map(id)
+            .chain([id(700), id(800), id(900)])
+            .collect();
+        assert_eq!(expected.len(), MAX_FRIENDS);
+        assert_eq!(
+            prioritized_persona_ids(gameplay_persona_candidates(&friends)),
+            expected,
+        );
+    }
+
+    #[test]
+    fn w52_persona_budget_ignores_invalid_and_ownership_only_rows() {
+        let id = model::account_to_steam_id;
+        let minimum = id(0);
+        let mut friends = FriendsGameplayInfo {
+            in_game: persona_fixture([0, minimum - 1]),
+            played_recently: persona_fixture([minimum]),
+            owns: persona_fixture([id(999)]),
+            ..Default::default()
+        };
+        assert!(prioritized_persona_ids(gameplay_persona_candidates(&friends)).is_empty());
+        assert!(prioritized_persona_ids(std::iter::empty()).is_empty());
+
+        friends.in_game.extend(persona_fixture([id(3)]));
+        friends.in_wishlist = persona_fixture([minimum, id(1), id(3)]);
+        assert_eq!(
+            prioritized_persona_ids(gameplay_persona_candidates(&friends)),
+            vec![id(1), id(3)],
+        );
+    }
+
+    #[test]
+    fn w52_persona_budget_does_not_consume_beyond_a_full_request() {
+        let ids = (1..=MAX_FRIENDS as u32)
+            .rev()
+            .map(model::account_to_steam_id);
+        let actual = prioritized_persona_ids(
+            ids.chain(std::iter::once_with(|| panic!("full persona budget must stop consuming"))),
+        );
+        assert_eq!(
+            actual,
+            (1..=MAX_FRIENDS as u32)
+                .map(model::account_to_steam_id)
+                .collect::<Vec<_>>(),
+        );
+    }
+
     #[test] fn w103_post_fallback_is_only_explicit_rejection() {
         assert!(!fallback_allowed(&net::Error::EResult(15,String::new())));
         assert!(!fallback_allowed(&net::Error::EResult(24,String::new())));
