@@ -58,6 +58,33 @@ pub(super) fn home_upgrade_cache_uri(demand: &str) -> String {
     format!("{prefix},+{w}x+{h}")
 }
 
+// The native resume monitor can publish a new generation while Home has no
+// intervening paint (suspend, resume or monitor replacement). This read-only
+// boundary is distinct from the carousel visit and does not invalidate art.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MotionBoundary {
+    wake: u64,
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    input: Option<crate::odin_resume::InputStamp>,
+}
+
+fn motion_boundary(ctx: &Context) -> (MotionBoundary, bool) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let input = ctx.data(|d| d.get_temp::<crate::odin_resume::Input>(Id::NULL));
+        let stamp = input.as_ref().map(crate::odin_resume::Input::stamp);
+        // No I/O or new wake source: honor the existing monitor's admission.
+        let blocked = input.as_ref().zip(stamp)
+            .is_some_and(|(input, stamp)| !input.accepts(stamp));
+        (MotionBoundary {
+            wake: crate::odin_resume::recovery::global_wake_epoch(),
+            input: stamp,
+        }, blocked)
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = ctx; (MotionBoundary::default(), false) }
+}
+
 #[derive(Clone, Default)]
 struct Scene {
     scope: Option<Id>,
@@ -66,6 +93,7 @@ struct Scene {
     // The last sampled motion time is held while focus is outside the carousel.
     sample_time: Option<f64>,
     raw_time: Option<f64>,
+    boundary: Option<MotionBoundary>,
     paused_at: Option<f64>,
     sampled_motion: bool,
     direction: i8,
@@ -261,6 +289,17 @@ impl Scene {
                     .and_then(|(id, _)| cards.iter().position(|card| card.app_id == id && id != 0))
             })
             .or_else(|| cards.iter().position(|card| card.app_id != 0))
+    }
+
+    fn clock_scoped(&mut self, now: f64, hold: bool, boundary: MotionBoundary) -> f64 {
+        if self.boundary.replace(boundary).is_some_and(|prior| prior != boundary) {
+            // No Home paint is guaranteed during a real sleep or a monitor
+            // transition. Never interpret that raw gap as visible motion.
+            // Reanchor only the raw observer; retain the admitted layer and
+            // its exact logical PTS/zoom/fade, including an in-flight blend.
+            self.raw_time = now.is_finite().then_some(now);
+        }
+        self.clock(now, hold)
     }
 
     fn clock(&mut self, now: f64, hold: bool) -> f64 {
@@ -618,7 +657,9 @@ pub(super) fn paint(
         };
     }
     scene.seen = Some((ctx.viewport_id(), ctx.cumulative_pass_nr()));
-    let Some(index) = scene.index(cards, focused_index) else {
+    let (boundary, boundary_blocked) = motion_boundary(ctx);
+    let focus = if boundary_blocked { None } else { focused_index };
+    let Some(index) = scene.index(cards, focus) else {
         scene.clear_held_upgrade(ctx);
         custom::clear(ctx);
         return None;
@@ -637,11 +678,12 @@ pub(super) fn paint(
     {
         scene.inactive = None;
     }
-    let hold = focused_index.is_none() || !visible || !foreground;
-    let now = scene.clock(now, hold || !animate);
+    let hold = focus.is_none() || !visible || !foreground || boundary_blocked;
+    let now = scene.clock_scoped(now, hold || !animate, boundary);
     // Decoder jobs may warm the bounded cache in the background, but a
-    // covered/offscreen owner does not spend a completion repaint.
-    custom::set_wake_allowed(ctx, visible && foreground && (!hold || scene.active.is_none()));
+    // covered/offscreen or preparing owner does not spend a completion repaint.
+    custom::set_wake_allowed(ctx, !boundary_blocked && visible && foreground
+        && (!hold || scene.active.is_none()));
     scene.select(app, index, now);
     if !visible {
         custom::retire_repaint(ctx);
@@ -669,7 +711,15 @@ pub(super) fn paint(
     // last selected app is still pending behind a resident Hero.
     let selected_resident = scene.active.as_ref().is_some_and(|a| a.app == app);
     let deferred = moving && scene.defers_retarget(now);
-    let picked = if deferred {
+    let picked = if boundary_blocked {
+        // Preserve the actual painted composition during prepare, even if
+        // the monitor changed between raw frames. Do not start another decode,
+        // held resize or speculative neighbor while this admission is blocked.
+        // Keep an existing resize ticket untouched: it may still be adopted
+        // on return if the original demand is current.
+        custom::retire_repaint(ctx);
+        scene.active.as_ref().map(|a| a.uri.clone())
+    } else if deferred {
         custom::retire_repaint(ctx);
         scene.clear_held_upgrade(ctx);
         // The selected app may be the outgoing one. A normal custom
@@ -1393,6 +1443,90 @@ mod tests {
         assert_eq!(scene.clock(100.125, false), held + 0.125);
         assert_eq!(scene.focused_at, 10.0);
         assert_eq!(scene.transition_at, 10.0);
+    }
+
+    #[test]
+    fn w51_hero_native_resume_without_hidden_frame_never_fast_forwards_fade_or_pts() {
+        use crate::odin_resume::{Action, Input};
+        let (input, transition) = Input::test_pair();
+        let mut scene = Scene::default();
+        let boundary = |wake| MotionBoundary { wake, input: Some(input.stamp()) };
+        assert_eq!(scene.clock_scoped(10.0, false, boundary(1)), 10.0);
+        scene.focused_at = 10.0;
+        scene.transition_at = 10.0;
+        scene.sampled_motion = true;
+        let before = scene.clock_scoped(10.125, false, boundary(1));
+        let fade = switch_layers(before - scene.transition_at, 1).0.alpha;
+        let zoom_before = scene.active_zoom(before);
+        let pts_before = scene.active_elapsed(before);
+
+        // The real monitor changes while this viewport never paints a hidden
+        // frame. The next visible sample must not consume the sleep interval.
+        transition(Action::PrepareForSleep);
+        transition(Action::Resume);
+        let resumed = scene.clock_scoped(3610.125, false, boundary(2));
+        assert_eq!(resumed, before);
+        assert_eq!(switch_layers(resumed - scene.transition_at, 1).0.alpha, fade);
+        assert_eq!(scene.active_zoom(resumed), zoom_before);
+        assert_eq!(scene.active_elapsed(resumed), pts_before);
+        let next = scene.clock_scoped(3610.25, false, boundary(2));
+        assert_eq!(next, resumed + 0.125);
+        assert!(switch_layers(next - scene.transition_at, 1).0.alpha > fade);
+        assert_eq!(scene.active_elapsed(next), pts_before + 0.125);
+
+        // A separate observed prepare/monitor transition and a rewind of
+        // raw time also preserve the cursor until the next same-boundary tick.
+        transition(Action::PrepareForSleep);
+        let prepare_stamp = input.stamp();
+        assert!(!input.accepts(prepare_stamp));
+        assert_eq!(scene.clock_scoped(5000.0, true, boundary(2)), next);
+        transition(Action::Resume);
+        assert_eq!(scene.clock_scoped(4.0, false, boundary(3)), next);
+        assert_eq!(scene.clock_scoped(4.125, false, boundary(3)), next + 0.125);
+        transition(Action::MonitorLost);
+        let monitor = scene.clock_scoped(100.0, false, boundary(3));
+        assert_eq!(monitor, next + 0.125);
+        // Later wake-epoch publication without another monitor edge is also
+        // a boundary; no second catch-up or duplicate elapsed interval.
+        assert_eq!(scene.clock_scoped(101.0, false, boundary(4)), monitor);
+        assert_eq!(scene.clock_scoped(101.125, false, boundary(4)), monitor + 0.125);
+        assert_eq!(scene.focused_at, 10.0);
+        assert_eq!(scene.transition_at, 10.0);
+    }
+
+    #[test]
+    fn w51_hero_intermediate_curve_and_meshes_use_the_same_css_contract_at_each_scale() {
+        // Independently evaluated RE-9 cubic-bezier(.17,.45,.14,.83)
+        // at 1/8, 1/4, 1/2, 3/4, 7/8 of its 300ms keyframe.
+        let samples = [(0.125, 0.37308225), (0.25, 0.617181),
+            (0.5, 0.8326257), (0.75, 0.9373928), (0.875, 0.9723155)];
+        let art = |app| Art {
+            app, uri: format!("fixture:{app}"),
+            texture: SizedTexture { id: egui::TextureId::User(u64::from(app)), size: vec2(640.0, 320.0) },
+            _owner: None,
+        };
+        let old = art(11);
+        let new = art(22);
+        for css in [1.0_f32, 1.42, 1.5] {
+            let rect = Rect::from_min_size(egui::pos2(13.0, 7.0), vec2(640.0, 320.0) * css);
+            for direction in [-1_i8, 1] {
+                for (fraction, expected) in samples {
+                    let (enter, exit) = switch_layers(FADE * fraction, direction);
+                    assert!((enter.alpha - expected).abs() < 0.003);
+                    assert!((exit.alpha - (1.0 - expected)).abs() < 0.003);
+                    assert_eq!(enter.dx_css, 0.0);
+                    assert!((exit.dx_css * css - (-32.0 * f32::from(direction) * expected * css)).abs() < 0.15);
+                    let outgoing = art_mesh(&old, rect, rect, zoom(8.0), css, exit).unwrap();
+                    let incoming = art_mesh(&new, rect, rect, 1.0, css, enter).unwrap();
+                    assert_eq!(outgoing.texture_id, old.texture.id);
+                    assert_eq!(incoming.texture_id, new.texture.id);
+                    assert!(outgoing.vertices.iter().all(|v| v.pos.is_finite() && v.uv.is_finite()));
+                    assert!(incoming.vertices.iter().all(|v| v.pos.is_finite() && v.uv.is_finite()));
+                    assert!(outgoing.vertices.iter().any(|v| v.color.a() > 0));
+                    assert!(incoming.vertices.iter().any(|v| v.color.a() > 0));
+                }
+            }
+        }
     }
 
     #[test]
