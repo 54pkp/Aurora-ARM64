@@ -9175,19 +9175,7 @@ impl BigPicture {
                 let mut should_close = false;
                 if let Some(drawer) = &mut self.library_filter_drawer {
                     for (p, _) in &presses {
-                        match p {
-                            Press::Move(_) => {
-                                nav_sound::play_with_policy(nav_sound::Cue::FocusMove, nav_sounds);
-                            }
-                            Press::A => {
-                                nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
-                            }
-                            cancel if drawer.cancels(*cancel) => {
-                                nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
-                            }
-                            _ => {}
-                        }
-                        if drawer.handle_press(*p, now) {
+                        if drawer.handle_press_with_feedback(*p, now, nav_sounds) {
                             should_close = true;
                             break;
                         }
