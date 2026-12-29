@@ -1122,9 +1122,31 @@ fn game_cap_menu(origin:&ListedChoiceOrigin) -> bool {
 }
 
 fn game_cap_visible_indices(origin:&ListedChoiceOrigin, expanded:bool) -> Option<Vec<usize>> {
-    game_cap_menu(origin).then(||origin.options.entries.iter().enumerate()
-        .filter(|(i,(key,_))|expanded || !key.starts_with("game-cap:extra:") || origin.options.selected==Some(*i))
-        .map(|(i,_)|i).collect())
+    game_cap_menu(origin).then(|| {
+        use std::cmp::Reverse;
+        let mut indices: Vec<_> = origin.options.entries.iter().enumerate()
+            .filter(|(_, (key,_))| key.starts_with("game-cap:extra:") == expanded)
+            .map(|(i,_)| i).collect();
+        indices.sort_by_key(|&i| {
+            let key = &origin.options.entries[i].0;
+            let wire = key.strip_prefix("game-cap:extra:").or_else(||key.strip_prefix("game-cap:"));
+            let dims = wire.and_then(crate::app::ResolutionPreset::from_wire)
+                .and_then(crate::app::ResolutionPreset::dimensions);
+            // Projection only: use existing admitted keys, not translated
+            // labels or an independent hard-coded list of writable modes.
+            // In More, 16:9 precedes 16:10; within each group largest first.
+            match dims {
+                Some((w,h)) => {
+                    let aspect_group = if !expanded || w as u64 * 9 == h as u64 * 16 { 1 }
+                        else if w as u64 * 10 == h as u64 * 16 { 2 } else { 3 };
+                    (aspect_group, Reverse(w), Reverse(h))
+                }
+                None if wire == Some("default") => (0, Reverse(0), Reverse(0)),
+                _ => (4, Reverse(0), Reverse(0)),
+            }
+        });
+        indices
+    })
 }
 
 impl ListedDropdown {
@@ -1151,8 +1173,9 @@ impl ListedDropdown {
         self.geometry = SettingsPickerGeometry::default();
         self.resolution_more_parent = None;
         self.resolution_back_frame = None;
-        self.resolution_more=game_cap_menu(&origin) && origin.options.selected.and_then(|i|origin.options.entries.get(i))
-            .is_some_and(|(key,_)|key.starts_with("game-cap:extra:"));
+        // A saved child value selects its real parent More entry, not a
+        // parentless expanded sheet or a duplicated primary option.
+        self.resolution_more = false;
         self.context = Some(ctx.clone());
         self.opened = Some((origin, frame));
         self.fresh = Some((frame, step));
@@ -1181,7 +1204,7 @@ impl ListedDropdown {
 
     // More is an explicit child opened from the compact list, not a saved
     // setting. Keep its parent's real origin and re-register the More row.
-    // A detailed list opened directly for a saved extra value has no parent.
+    // Even a saved extra value starts at the parent, so every child has an origin.
     fn back_from_resolution_more(&mut self, ctx: &egui::Context) -> bool {
         let frame = ctx.cumulative_frame_nr();
         let Some((origin, opened_frame)) = self.opened.as_mut() else { return false };
@@ -1238,9 +1261,22 @@ impl ListedDropdown {
         let pointer = picker_pointer_active(ui);
         let (reflow, retired_pointer) = self.geometry.observe_surface(ctx, screen, s, unit, pointer);
         let moved_in_batch = input.raw_move || input.dir.is_some();
+        let sheet_id = origin.row.with(("listed-options", origin.section, *opened_frame));
+        let indices = game_cap_visible_indices(origin, self.resolution_more);
+        let more_index = indices.as_ref().filter(|indices| !self.resolution_more
+            && indices.len() < origin.options.entries.len()).map(Vec::len);
+        let horizontal_safe = !input.confirm && !pointer && !reflow && !retired_pointer;
+        if horizontal_safe && input.dir == Some(Dir::Left) && self.resolution_more
+            && self.focus.current.is_some()
+        {
+            self.back_from_resolution_more(ctx);
+            return None;
+        }
+        let enter_more = horizontal_safe && input.dir == Some(Dir::Right)
+            && more_index.is_some_and(|i| self.focus.current == Some(sheet_id.with(i)));
         let dir = input.dir.filter(|dir| !pointer && !reflow && matches!(dir, Dir::Up | Dir::Down));
-        self.focus.begin_drawer(ui, dir, input.confirm && !pointer && !moved_in_batch
-            && !reflow && !retired_pointer, |_| false, false);
+        self.focus.begin_drawer(ui, dir, ((input.confirm && !moved_in_batch) || enter_more)
+            && !pointer && !reflow && !retired_pointer, |_| false, false);
         if reflow {
             // Keep the logical highlighted option; the shared renderer reveals
             // it at the new geometry before any distinct confirm is accepted.
@@ -1257,25 +1293,29 @@ impl ListedDropdown {
         }
         let names: Vec<_> = origin.options.entries.iter().map(|(_, label)| label.as_str()).collect();
         let selected = origin.options.selected.unwrap_or(names.len());
-        let sheet_id = origin.row.with(("listed-options", origin.section, *opened_frame));
         let outcome = if let Some(menu) = menu {
             let unit = unit.expect("adaptive sheet unit");
             // Only explicit picks from the fresh authoritative option snapshot may reach the backend.
-            // The final row is a dismissal, never an out-of-range display or language preference.
-            let cancel = t!("Cancel");
-            let indices=game_cap_visible_indices(origin,self.resolution_more);
-            let mut visible:Vec<_>=indices.as_ref().map_or_else(||names.clone(),|indices|
+            // Root dismisses; a nested catalogue contains only its real
+            // child values. Its scrim/Back returns to the parent launcher.
+            let mut visible: Vec<_> = indices.as_ref().map_or_else(||names.clone(),|indices|
                 indices.iter().map(|&i|names[i]).collect());
-            let actual_len=visible.len();
-            let more=indices.is_some() && actual_len<names.len();
-            let checked=indices.as_ref().map_or(origin.options.selected,|indices|
-                origin.options.selected.and_then(|selected|indices.iter().position(|i|*i==selected)));
-            if more {visible.push(t!("More options"));}
-            let cancel_index=visible.len();
-            visible.push(&cancel);
-            let shown = crate::bigpicture::steam_ui::gap5_picker::show_with_title(ui, &mut self.focus, screen, sheet_id, menu,
-                &visible, checked, unit, s, &origin.title);
-            if (blocked_choice && matches!(shown, primitives::SpDropdownOutcome::Selected(_)))
+            let checked = indices.as_ref().map_or(origin.options.selected, |indices|
+                origin.options.selected.filter(|&selected| selected < names.len()).and_then(|selected|
+                    indices.iter().position(|i| *i==selected).or(more_index)));
+            if more_index.is_some() { visible.push(t!("More options")); }
+            let cancel_index = (!self.resolution_more).then_some(visible.len());
+            if cancel_index.is_some() { visible.push(t!("Cancel")); }
+            let shown = if indices.is_some() {
+                crate::bigpicture::steam_ui::gap5_picker::show_catalog(ui, &mut self.focus, screen, sheet_id, menu,
+                    &visible, checked, unit, s, if self.resolution_more { t!("More options") } else { &origin.title },
+                    more_index, cancel_index)
+            } else {
+                crate::bigpicture::steam_ui::gap5_picker::show_with_title(ui, &mut self.focus, screen, sheet_id, menu,
+                    &visible, checked, unit, s, &origin.title)
+            };
+            let allowed_horizontal = enter_more && matches!(shown, primitives::SpDropdownOutcome::Selected(i) if Some(i)==more_index);
+            if (blocked_choice && !allowed_horizontal && matches!(shown, primitives::SpDropdownOutcome::Selected(_)))
                 || (pointer && (reflow || retired_pointer) && shown == primitives::SpDropdownOutcome::Cancelled)
             {
                 // Reject before translating the renderer's More/Cancel indices
@@ -1289,14 +1329,14 @@ impl ListedDropdown {
                 return None;
             }
             match shown {
-                primitives::SpDropdownOutcome::Selected(index) if index==cancel_index =>
+                primitives::SpDropdownOutcome::Selected(index) if Some(index)==cancel_index =>
                     primitives::SpDropdownOutcome::Cancelled,
-                primitives::SpDropdownOutcome::Selected(index) if more && index==actual_len => {
+                primitives::SpDropdownOutcome::Selected(index) if Some(index)==more_index => {
                     // More is a navigation-only action. Leave the full origin
                     // and same fresh source in place, but start a new sheet
                     // pass so the old A/tap cannot select a different cap.
                     self.resolution_more=true;
-                    self.resolution_more_parent = Some(actual_len);
+                    self.resolution_more_parent = Some(index);
                     self.focus=crate::bigpicture::focus::Focus::default();
                     if let Some((_,opened))=self.opened.as_mut(){*opened=frame;}
                     ctx.request_repaint();
@@ -1317,7 +1357,10 @@ impl ListedDropdown {
         };
         match outcome {
             primitives::SpDropdownOutcome::Open => None,
-            primitives::SpDropdownOutcome::Cancelled => self.close(ctx).map(|(section, row)| (section, row, None)),
+            primitives::SpDropdownOutcome::Cancelled => {
+                if self.back_from_resolution_more(ctx) { None }
+                else { self.close(ctx).map(|(section, row)| (section, row, None)) }
+            }
             primitives::SpDropdownOutcome::Selected(index) => {
                 if moved_in_batch || reflow || retired_pointer {
                     self.focus.current = prior_focus;
@@ -1738,6 +1781,87 @@ fn w52_game_cap_more_back_reveals_the_exact_parent_row_before_closing() {
 }
 
 #[test]
+fn w52_game_cap_saved_child_projects_exact_parent_then_only_real_extra_rows() {
+    use crate::app::{DisplayResolutionPrefs, ResolutionPreset};
+    use egui::{Event, Modifiers, PointerButton};
+    for scale in [0.85, 1.0, 1.25, 1.42, 1.5] {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(23.0, 31.0), vec2(1100.0, 650.0));
+        let source = Id::unique(("bp-set-row", DISPLAY, "disp-max-game-resolution"));
+        let mut sheet = ListedDropdown::default();
+        let mut drive = |sheet: &mut ListedDropdown, open, dir: Option<Dir>, confirm, preset, events| {
+            let mut result = None;
+            let mut output = ctx.run_ui(egui::RawInput {
+                focused:true, screen_rect:Some(screen), events, ..Default::default()
+            }, |ui| {
+                let prefs = DisplayResolutionPrefs { game_max:preset, ..Default::default() };
+                let Row::Choice { label:title, value, step, .. } = super::display::resolution_choice(prefs,true)
+                    else { panic!("actual game-cap row"); };
+                let origin = ListedChoiceOrigin { section:DISPLAY, row:source, title, value, options:step.menu.clone().unwrap() };
+                assert_eq!(game_cap_visible_indices(&origin,false),Some(vec![0,1,2,3,4,5,6]));
+                assert_eq!(game_cap_visible_indices(&origin,true),Some(vec![9,8,7]));
+                sheet.route_row(&ctx,origin,step,open);
+                let input=SettingsDropdownFrame {dir,confirm,raw_move:dir.is_some(),..Default::default()};
+                result=sheet.draw(ui,screen,scale,&input,None).map(|(section,row,selected)| {
+                    assert_eq!((section,row),(DISPLAY,source));
+                    selected.map(|(_,index)| index)
+                });
+                if sheet.resolution_more && let Some((_,opened))=sheet.opened.as_ref() {
+                    if *opened != ctx.cumulative_frame_nr() {
+                        let id=source.with(("listed-options",DISPLAY,*opened));
+                        assert!(ctx.read_response(id.with(3usize)).is_none(),"no fictitious child Cancel or primary entry");
+                    }
+                }
+            });
+            output.textures_delta.clear();
+            result
+        };
+        let id=|sheet:&ListedDropdown,i:usize| {
+            source.with(("listed-options",DISPLAY,sheet.opened.as_ref().unwrap().1)).with(i)
+        };
+        let current=ResolutionPreset::Qhd;
+        assert_eq!(drive(&mut sheet,true,None,true,current,vec![]),None);
+        assert_eq!(drive(&mut sheet,false,None,false,current,vec![]),None);
+        assert!(!sheet.resolution_more);
+        assert_eq!(sheet.focus.current,Some(id(&sheet,7))); // saved extra represented by More
+        assert_eq!(drive(&mut sheet,false,Some(Dir::Right),true,current,vec![]),None);
+        assert!(!sheet.resolution_more,"ambiguous right+A cannot navigate");
+        assert_eq!(drive(&mut sheet,false,Some(Dir::Right),false,current,vec![]),None);
+        assert!(sheet.resolution_more);
+        assert_eq!(drive(&mut sheet,false,None,false,current,vec![]),None);
+        assert_eq!(sheet.focus.current,Some(id(&sheet,1))); // genuine QHD within its child
+
+        let outside=screen.min+vec2(2.0,2.0);
+        let edge=|pressed| Event::PointerButton {pos:outside,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+        assert_eq!(drive(&mut sheet,false,None,false,current,vec![Event::PointerMoved(outside),edge(true)]),None);
+        assert_eq!(drive(&mut sheet,false,None,false,current,vec![edge(false)]),None);
+        assert!(sheet.is_open() && !sheet.resolution_more,"child scrim returns one layer only");
+        assert_eq!(drive(&mut sheet,false,None,false,current,vec![]),None);
+        assert_eq!(sheet.focus.current,Some(id(&sheet,7)));
+        assert_eq!(drive(&mut sheet,false,None,true,current,vec![]),None);
+        assert!(sheet.resolution_more);
+        assert_eq!(drive(&mut sheet,false,None,false,current,vec![]),None);
+        assert_eq!(drive(&mut sheet,false,Some(Dir::Down),false,current,vec![]),None);
+        assert_eq!(sheet.focus.current,Some(id(&sheet,2)));
+        // The real source index remains Wxga=7, not child index 2.
+        assert_eq!(drive(&mut sheet,false,None,true,current,vec![]),Some(Some(7)));
+        assert!(!sheet.is_open());
+
+        assert_eq!(drive(&mut sheet,true,None,false,current,vec![]),None);
+        assert_eq!(drive(&mut sheet,false,None,false,current,vec![]),None);
+        assert_eq!(drive(&mut sheet,false,None,true,current,vec![]),None);
+        assert!(sheet.resolution_more);
+        assert_eq!(drive(&mut sheet,false,None,false,current,vec![]),None);
+        // A changed authoritative origin invalidates rather than selecting
+        // from the former child, even with an A in the same frame.
+        assert_eq!(drive(&mut sheet,false,None,true,ResolutionPreset::Default,vec![]),Some(None));
+        assert!(!sheet.is_open());
+    }
+}
+
+#[test]
 fn w51_adaptive_more_cancel_and_outside_release_use_current_appearance() {
     use crate::app::{DisplayResolutionPrefs, ResolutionPreset};
     use egui::{Event, Modifiers, PointerButton};
@@ -1799,11 +1923,15 @@ fn w51_adaptive_more_cancel_and_outside_release_use_current_appearance() {
         assert!(sheet.resolution_more && sheet.is_open());
         assert_eq!(sheet.opened.as_ref().unwrap().0.options.selected, Some(0));
         assert_eq!(drive(&mut sheet, false, None, false, 150, true, vec![]), None);
-        for _ in 0..10 {
-            assert_eq!(drive(&mut sheet, false, Some(Dir::Down), false, 150, true, vec![]), None);
-        }
+        // The independent child now has just the three supported extras.
+        // Left hides that layer without choosing, and restores More.
+        assert_eq!(game_cap_visible_indices(&sheet.opened.as_ref().unwrap().0, true), Some(vec![9, 8, 7]));
+        assert_eq!(drive(&mut sheet, false, Some(Dir::Left), false, 150, true, vec![]), None);
+        assert!(sheet.is_open() && !sheet.resolution_more);
+        assert_eq!(drive(&mut sheet, false, None, false, 150, true, vec![]), None);
+        assert_eq!(drive(&mut sheet, false, Some(Dir::Down), false, 150, true, vec![]), None);
         let (_, opened) = sheet.opened.as_ref().unwrap();
-        let cancel_id = source.with(("listed-options", DISPLAY, *opened)).with(10usize);
+        let cancel_id = source.with(("listed-options", DISPLAY, *opened)).with(8usize);
         assert_eq!(sheet.focus.current, Some(cancel_id));
         assert_eq!(drive(&mut sheet, false, None, true, 125, false, vec![]), None);
         assert!(sheet.is_open(), "reflow A must not close through the Cancel option");
@@ -2233,7 +2361,11 @@ pub(in crate::bigpicture) fn capture_settings_dropdown(
     } else { osk_position_dropdown_root(bp) };
     if !scope_valid || !focused {
         if is_listed {
-            consume_listed_back(bp);
+            // Scope retirement is not user Back: never leave an old
+            // parent's catalogue armed when the source/handoff is gone.
+            if let Some((section, row)) = bp.settings.listed_dropdown.close(ctx) {
+                restore_listed_choice(bp, section, row);
+            }
         } else if is_theme {
             bp.settings.osk_theme_dropdown.cancel(ctx);
             restore_osk_theme_row_focus(bp);
@@ -2261,6 +2393,19 @@ pub(in crate::bigpicture) fn capture_settings_dropdown(
                 Press::Move(dir @ (Dir::Up | Dir::Down)) => frame.dir = Some(dir),
                 Press::A => frame.confirm = true,
                 _ => {}
+            }
+        }
+        // Only a single uncontested horizontal move in this exact game
+        // catalogue can navigate the submenu; all generic pickers and
+        // ambiguous Move+A or competing directions retain their old fence.
+        if is_listed && !frame.confirm && frame.dir.is_none()
+            && bp.settings.listed_dropdown.opened.as_ref().is_some_and(|(origin,_)|game_cap_menu(origin))
+        {
+            let mut moves = presses.iter().filter_map(|&(press,_)| match press {
+                Press::Move(dir) => Some(dir), _ => None,
+            });
+            if let Some(dir @ (Dir::Left | Dir::Right)) = moves.next() {
+                if moves.next().is_none() { frame.dir = Some(dir); }
             }
         }
         if is_position || is_theme || is_listed {

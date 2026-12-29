@@ -220,6 +220,18 @@ pub(crate) fn show_with_title(
     ui: &Ui, focus: &mut Focus, screen: Rect, id: Id, menu: Menu, options: &[&str],
     selected: Option<usize>, unit: f32, scale: f32, title: &str,
 ) -> SpDropdownOutcome {
+    show_catalog(ui, focus, screen, id, menu, options, selected, unit, scale, title, None, None)
+}
+
+/// The actual parent catalogue distinguishes navigation and dismissal from
+/// selectable values. Child catalogues pass neither row; generic callers keep
+/// their established appearance and semantics through show_with_title.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn show_catalog(
+    ui: &Ui, focus: &mut Focus, screen: Rect, id: Id, menu: Menu, options: &[&str],
+    selected: Option<usize>, unit: f32, scale: f32, title: &str,
+    submenu: Option<usize>, cancel: Option<usize>,
+) -> SpDropdownOutcome {
     let state_key = id.with("picker-state");
     let terminal_key = id.with("picker-terminal-frame");
     let frame = ui.ctx().cumulative_frame_nr();
@@ -309,7 +321,7 @@ pub(crate) fn show_with_title(
     let existing = focus.current.and_then(|cur| (0..n).find(|&i| row_id(i) == cur));
     let mut state: PickerState = existing.and_then(|_| ui.ctx().data(|d| d.get_temp(state_key)))
         .unwrap_or_default();
-    let option_snapshot = Id::new((options, selected));
+    let option_snapshot = Id::new((options, selected, submenu, cancel));
     let replaced = state.options.is_some_and(|old| old != option_snapshot);
     let active = existing.filter(|_| !replaced).or(selected.filter(|&i| i < n)).unwrap_or(0);
     focus.current = Some(row_id(active));
@@ -374,7 +386,9 @@ pub(crate) fn show_with_title(
             if target_fits && !scrolling { body } else { Rect::NOTHING }, Place::Page);
         if let Some(response) = &hit.response {
             response.widget_info(|| egui::WidgetInfo::selected(
-                egui::WidgetType::RadioButton, ui.is_enabled(), selected == Some(i), *label,
+                if submenu == Some(i) || cancel == Some(i) { egui::WidgetType::Button }
+                else { egui::WidgetType::RadioButton },
+                ui.is_enabled(), selected == Some(i), *label,
             ));
         }
         if hit.activated && !scrolling {
@@ -407,9 +421,24 @@ pub(crate) fn show_with_title(
         let label_painter = p.with_clip_rect(visible);
         paint::line_galley(&label_painter, pos2(rect.left() + row.left, rect.center().y), Align2::LEFT_CENTER,
             label, row.galley, ink);
-        if checked {
+        if submenu == Some(i) {
+            // Navigation-only, even when selectedWithin is true. Leave the
+            // separate real value check to the chosen child entry.
+            let center = pos2(rect.right() - pad - check_size * 0.25, rect.center().y);
+            let half = check_size * 0.22;
+            let tip = center + vec2(half, 0.0);
+            let stroke = Stroke::new((unit * 2.5).max(1.0), ink);
+            label_painter.line_segment([center + vec2(-half, -half), tip], stroke);
+            label_painter.line_segment([tip, center + vec2(-half, half)], stroke);
+        } else if checked {
             p.text(pos2(rect.right() - pad, rect.center().y), Align2::RIGHT_CENTER,
                 icons::CHECK, w::font(check_size), ink);
+        }
+        if cancel == Some(i) {
+            // The separator belongs to the root dismissal row, not an extra
+            // focusable item. Use the same clipped row bounds as its hit.
+            label_painter.hline(rect.x_range(), rect.top(),
+                Stroke::new((unit * 3.0).max(1.0), if access.contrast { colors.edge } else { Color32::BLACK }));
         }
     }
     if total > body.height() + 0.5 {
