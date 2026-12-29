@@ -837,6 +837,33 @@ fn handoff_action_galley(p: &Painter, width: f32, label: &str) -> std::sync::Arc
     review_galley(p, (width - 2.0 * pad_x).max(1.0), job)
 }
 
+struct HandoffReviewSpace {
+    body_h: f32,
+    button_h: f32,
+    footer_gap: f32,
+}
+
+fn handoff_review_space(
+    inner_h: f32,
+    item_gap: f32,
+    desired_button_h: f32,
+    review_row_h: f32,
+) -> HandoffReviewSpace {
+    const FOOTER_GAP: f32 = 20.0;
+    const MIN_BUTTON_H: f32 = 48.0;
+    // Keep the ordinary zoo spacing when it fits. On a short viewport,
+    // spend the decorative gap before clipping action labels or the first
+    // full review line. The wrapped title itself never sets the reservation.
+    let available = inner_h - 3.0 * item_gap;
+    let button_h = desired_button_h.min((available - review_row_h).max(MIN_BUTTON_H));
+    let footer_gap = (available - button_h - review_row_h).clamp(0.0, FOOTER_GAP);
+    HandoffReviewSpace {
+        body_h: available - button_h - footer_gap,
+        button_h,
+        footer_gap,
+    }
+}
+
 /// The handoff consent owner still receives the native egui modal response
 /// and the same Cancel/Confirm response order. Only the Steam skin paints it.
 pub(crate) fn draw_handoff_modal(
@@ -873,18 +900,26 @@ pub(crate) fn draw_handoff_modal(
             let confirm_text = handoff_action_galley(ui.painter(), button_w, confirm);
             let text_h = cancel_text.size().y.max(confirm_text.size().y);
             let desired_row_h = (text_h + 2.0 * zoo::BUTTON_PAD_Y_CSS).max(48.0);
-            // Spend only spare body space on the wrapped action row. A truly
-            // impossible viewport leaves Back available, not an unseen approval.
-            let overhead = 20.0 + 3.0 * ui.spacing().item_spacing.y;
-            let row_budget = (inner_height - overhead - SpTypography::FIELD_LABEL).max(48.0);
-            let button_size = vec2(button_w, desired_row_h.min(row_budget));
-            let body_h = inner_height - button_size.y - overhead;
+            let review_row_h = ui.fonts_mut(|fonts| {
+                let heading = fonts.row_height(&w::font_bold(SpTypography::PAGE_TITLE));
+                let body = fonts.row_height(&w::font(SpTypography::FIELD_LABEL));
+                let detail = if detail.is_some() {
+                    fonts.row_height(&w::font(SpTypography::ACTIVITY_META))
+                } else {
+                    0.0
+                };
+                heading.max(body).max(detail).ceil()
+            }).max(SpTypography::FIELD_LABEL);
+            let space = handoff_review_space(
+                inner_height, ui.spacing().item_spacing.y, desired_row_h, review_row_h,
+            );
+            let button_size = vec2(button_w, space.button_h);
             let label_w = (button_w - 2.0 * zoo::BUTTON_PAD_X_CSS.min(button_w * 0.25)).max(1.0);
             let labels_fit = [cancel_text.as_ref(), confirm_text.as_ref()].into_iter().all(|g| {
                 !g.elided && g.size().x <= label_w + 0.5
                     && g.size().y + 2.0 * zoo::BUTTON_PAD_Y_CSS <= button_size.y + 0.5
             });
-            crate::bigpicture::handoff::review_body(ui, body_h, input, |ui| {
+            crate::bigpicture::handoff::review_body(ui, space.body_h, input, |ui| {
                 // A long heading is part of the disclosure, not space stolen
                 // from the fixed action row on narrow/high-zoom views.
                 let width = width.min(ui.available_width()).max(1.0);
@@ -899,9 +934,9 @@ pub(crate) fn draw_handoff_modal(
                     ui.label(detail);
                 }
             });
-            ui.add_space(20.0);
+            ui.add_space(space.footer_gap);
             let can_review = ui.is_visible() && ui.opacity() >= 0.99
-                && body_h >= SpTypography::FIELD_LABEL && labels_fit;
+                && space.body_h + 0.001 >= review_row_h && labels_fit;
             let strong = contrast_buttons(ui);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
@@ -6080,6 +6115,112 @@ mod tests {
                 assert!(default_cancel_seen, "Cancel is the default action");
                 assert!(scrolled, "a wheel over the review must move the long text only");
             }
+        }
+    }
+
+    #[test]
+    fn w52_handoff_compact_gap_yields_before_review_rows_and_full_action_ink() {
+        let normal = handoff_review_space(260.0, 3.0, 88.0, 28.0);
+        assert_eq!((normal.body_h, normal.button_h, normal.footer_gap), (143.0, 88.0, 20.0));
+
+        // The old 20-point gap and nominal 16-point reservation cap the
+        // action row at 83, even though full labels and a real line fit.
+        let compact = handoff_review_space(128.0, 3.0, 88.0, 28.0);
+        assert_eq!((compact.body_h, compact.button_h, compact.footer_gap), (28.0, 88.0, 3.0));
+
+        // A truly tiny view cannot make the complete disclosure visible.
+        // Cancel retains its minimum row; don't claim that consent can arm.
+        let tiny = handoff_review_space(77.0, 3.0, 88.0, 28.0);
+        assert_eq!((tiny.button_h, tiny.footer_gap), (48.0, 0.0));
+        assert!(tiny.body_h < 28.0);
+    }
+
+    #[test]
+    fn w52_handoff_pad_reads_past_long_heading_then_a_cancels_at_narrow_scale() {
+        use crate::bigpicture::{BigPicture, Dir, Press, handoff::{Consent, Input}};
+        let title = "Synthetic long review heading ".repeat(17);
+        let heading = title.to_uppercase();
+        let message = "Review the pending work before deciding.";
+        let detail = "Synthetic disclosure end.";
+        for (native, zoom) in [(1.42, 1.0), (1.0, 1.25), (1.0, 1.5)] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            ctx.set_zoom_factor(zoom);
+            let bounds = Rect::from_min_size(Pos2::ZERO, vec2(480.0, 360.0) / (native * zoom));
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            let mut consent = Consent::default();
+            let mut fixed_actions = None;
+            let mut heading_only = false;
+            let mut body_visible = false;
+            let mut detail_visible = false;
+            let mut cancelled = false;
+            let dt = 0.033;
+            let settled = f64::from(ctx.global_style().animation_time) + 3.0 * dt;
+            for frame in 0..170 {
+                let should_cancel = detail_visible;
+                if should_cancel {
+                    bp.queued.push(Press::A);
+                } else if frame >= 8 && frame % 5 == 3 {
+                    bp.queued.push(Press::Move(Dir::Down));
+                    if frame == 8 {
+                        // A competing A in the reading batch cannot activate
+                        // either action, and cannot leak into the next frame.
+                        bp.queued.push(Press::A);
+                    }
+                }
+                let mut input = Input::take(&mut bp);
+                let mut decision = None;
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(bounds),
+                    focused: true,
+                    time: Some(if frame < 3 { frame as f64 * dt } else { settled + (frame - 3) as f64 * dt }),
+                    ..Default::default()
+                };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(native);
+                let mut out = ctx.run_ui(raw, |_| {
+                    let modal = draw_handoff_modal(
+                        &ctx, Id::unique("w52-narrow-handoff-pad"), &title, message, Some(detail),
+                        "Keep Steam open", "Checked, exit Steam", &mut input,
+                    );
+                    decision = decision.or_else(|| {
+                        consent.decide_for_request(52, std::mem::take(&mut input), &modal, SpPalette::FOCUS_BG)
+                    });
+                    if frame >= 5 {
+                        let (back, open) = (&modal.inner.0, &modal.inner.1);
+                        assert!(back.enabled() && open.enabled());
+                        assert!(back.has_focus() && !open.has_focus());
+                        assert!(ctx.content_rect().contains_rect(back.rect.union(open.rect)));
+                        assert!(back.interact_rect.contains_rect(back.rect));
+                        assert!(open.interact_rect.contains_rect(open.rect));
+                        let pair = (back.rect, open.rect);
+                        assert_eq!(*fixed_actions.get_or_insert(pair), pair);
+                    }
+                });
+                out.textures_delta.clear();
+                if should_cancel {
+                    assert_eq!(decision, Some(false), "a fresh A stays on Cancel at {native} x {zoom}");
+                    cancelled = true;
+                    break;
+                }
+                assert!(decision.is_none(), "reading must not cancel or confirm");
+                if frame >= 5 {
+                    let painted = |copy: &str, full: bool| out.shapes.iter().any(|shape| {
+                        let egui::Shape::Text(text) = &shape.shape else { return false };
+                        if text.galley.job.text.as_str() != copy { return false; }
+                        let ink = text.galley.rect.translate(text.pos.to_vec2());
+                        if full { shape.clip_rect.expand(0.5).contains_rect(ink) }
+                        else { shape.clip_rect.intersects(ink) }
+                    });
+                    if frame < 8 {
+                        heading_only |= painted(&heading, false) && !painted(message, false);
+                    }
+                    body_visible |= painted(message, true);
+                    detail_visible |= body_visible && painted(detail, true);
+                }
+            }
+            assert!(heading_only && body_visible && detail_visible && cancelled,
+                "controller must read beyond the visible title and be able to cancel at {native} x {zoom}");
         }
     }
 
