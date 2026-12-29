@@ -7392,6 +7392,89 @@ fn set_accessibility_reader(ctx: &egui::Context, settings: system::accessibility
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReaderLink {
+    Online,
+    Offline,
+    Reconnecting,
+}
+
+impl From<client::Link> for ReaderLink {
+    fn from(link: client::Link) -> Self {
+        match link {
+            client::Link::Online => Self::Online,
+            client::Link::Offline => Self::Offline,
+            // Countdown and attempt updates are not changes of authority.
+            client::Link::Reconnecting { .. } => Self::Reconnecting,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ReaderBoundary {
+    link: ReaderLink,
+    language: i18n::Lang,
+}
+
+fn accessibility_reader_boundary_key() -> Id {
+    Id::new("w52-reader-root-link-and-locale")
+}
+
+fn observe_accessibility_reader_boundary(
+    ctx: &egui::Context,
+    boundary: ReaderBoundary,
+) -> focus::reader::Effect {
+    use focus::reader::Effect;
+
+    if ctx.viewport_id() != egui::ViewportId::ROOT {
+        return Effect::None;
+    }
+    let key = accessibility_reader_boundary_key();
+    let previous = ctx.data_mut(|d| {
+        let previous = d.get_temp::<ReaderBoundary>(key);
+        if previous != Some(boundary) {
+            d.insert_temp(key, boundary);
+        }
+        previous
+    });
+    if !previous.is_some_and(|value| value != boundary) {
+        return Effect::None;
+    }
+
+    // Do not merely invalidate the worker: the arbiter's retained/dedupe
+    // witness could otherwise silence the same label in the new scope.
+    let _ = focus::reader::retire(ctx);
+    ctx.request_repaint();
+    Effect::Cancel
+}
+
+fn publish_accessibility_reader_boundary(ctx: &egui::Context, link: client::Link) {
+    dispatch_accessibility_reader(observe_accessibility_reader_boundary(
+        ctx,
+        ReaderBoundary { link: link.into(), language: i18n::language() },
+    ));
+}
+
+fn end_accessibility_reader_pass(
+    ctx: &egui::Context,
+    live_language: i18n::Lang,
+) -> focus::reader::Effect {
+    if ctx.viewport_id() != egui::ViewportId::ROOT {
+        return focus::reader::Effect::None;
+    }
+    // App actions can change i18n after BigPicture has returned, but before
+    // the retained-pass callback would submit its previously painted text.
+    if let Some(previous) = ctx.data(|d| d.get_temp::<ReaderBoundary>(accessibility_reader_boundary_key()))
+        && previous.language != live_language
+    {
+        return observe_accessibility_reader_boundary(
+            ctx,
+            ReaderBoundary { language: live_language, ..previous },
+        );
+    }
+    focus::reader::end(ctx, handoff::focused(ctx))
+}
+
 fn install_accessibility_reader_retained_pass(ctx: &egui::Context) {
     if ctx.viewport_id() != egui::ViewportId::ROOT { return; }
     let key = Id::new("w50-reader-retained-pass-installed");
@@ -7403,14 +7486,89 @@ fn install_accessibility_reader_retained_pass(ctx: &egui::Context) {
     if install {
         ctx.on_end_pass("w50-public-focus-retained", std::sync::Arc::new(|ui| {
             let ctx = ui.ctx();
-            dispatch_accessibility_reader(focus::reader::end(ctx, handoff::focused(ctx)));
+            dispatch_accessibility_reader(end_accessibility_reader_pass(ctx, i18n::language()));
         }));
+    }
+}
+
+#[cfg(test)]
+mod reader_boundary_tests {
+    use super::*;
+    use focus::reader::{self, Effect, Layer, Scope};
+
+    fn retained(
+        ctx: &egui::Context,
+        start: (client::Link, i18n::Lang),
+        drawn: (client::Link, i18n::Lang),
+        locale_at_end: i18n::Lang,
+    ) -> (Effect, Effect, Effect) {
+        let mut effects = (Effect::None, Effect::None, Effect::None);
+        let boundary = |(link, language): (client::Link, i18n::Lang)| {
+            ReaderBoundary { link: link.into(), language }
+        };
+        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            let ctx = ui.ctx();
+            effects.0 = observe_accessibility_reader_boundary(ctx, boundary(start));
+            reader::begin(ctx, true);
+            let scope = Scope { owner: 1, login: 2, visit: 3, layer: Layer::Page };
+            let row = Id::new("w52-same-public-control");
+            reader::begin_layer(ctx, Some(scope));
+            reader::offer_reader_label(ctx, row, true, "Public focus");
+            reader::select_with_scope(ctx, Some(scope), Some(row));
+            effects.1 = observe_accessibility_reader_boundary(ctx, boundary(drawn));
+            effects.2 = end_accessibility_reader_pass(ctx, locale_at_end);
+        }).textures_delta.clear();
+        effects
+    }
+
+    #[test]
+    fn w52_reader_link_boundary_retires_old_focus_but_retry_ticks_do_not() {
+        use client::Link::{Offline, Online, Reconnecting};
+        use i18n::Lang::English;
+
+        let ctx = egui::Context::default();
+        let online = (Online, English);
+        let offline = (Offline, English);
+        let fresh = || Effect::Speak("Public focus".into());
+        assert_eq!(retained(&ctx, online, online, English), (Effect::None, Effect::None, fresh()));
+        assert_eq!(retained(&ctx, online, online, English), (Effect::None, Effect::None, Effect::None));
+        // Same account, visit, and label across a real online -> offline
+        // edge. Neither the stale paint nor the old dedupe may survive.
+        assert_eq!(retained(&ctx, online, offline, English), (Effect::None, Effect::Cancel, Effect::None));
+        assert_eq!(retained(&ctx, offline, offline, English), (Effect::None, Effect::None, fresh()));
+
+        let reconnect = (Reconnecting { attempt: 1, retry_in: 3 }, English);
+        let retry_tick = (Reconnecting { attempt: 2, retry_in: 2 }, English);
+        assert_eq!(retained(&ctx, reconnect, reconnect, English), (Effect::Cancel, Effect::None, fresh()));
+        assert_eq!(retained(&ctx, reconnect, retry_tick, English), (Effect::None, Effect::None, Effect::None));
+        assert_eq!(retained(&ctx, online, online, English), (Effect::Cancel, Effect::None, fresh()));
+    }
+
+    #[test]
+    fn w52_reader_locale_changed_after_paint_requires_a_fresh_retained_offer() {
+        use client::Link::Online;
+        use i18n::Lang::{English, French, Spanish};
+
+        let ctx = egui::Context::default();
+        let en = (Online, English);
+        let fr = (Online, French);
+        let es = (Online, Spanish);
+        let fresh = || Effect::Speak("Public focus".into());
+        assert_eq!(retained(&ctx, en, en, English), (Effect::None, Effect::None, fresh()));
+        // Change after BigPicture draw but before the retained dispatch.
+        assert_eq!(retained(&ctx, en, en, French), (Effect::None, Effect::None, Effect::Cancel));
+        assert_eq!(retained(&ctx, fr, fr, French), (Effect::None, Effect::None, fresh()));
+        // Change inside the draw: the second observation discards the pass.
+        assert_eq!(retained(&ctx, fr, es, Spanish), (Effect::None, Effect::Cancel, Effect::None));
+        assert_eq!(retained(&ctx, es, es, Spanish), (Effect::None, Effect::None, fresh()));
+        assert_eq!(retained(&ctx, es, es, Spanish), (Effect::None, Effect::None, Effect::None));
     }
 }
 
 /// Draw Big Picture over the whole window.
 pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     install_accessibility_reader_retained_pass(ui.ctx());
+    publish_accessibility_reader_boundary(ui.ctx(), app.state.link);
     // App UI can drain newer actor events after App logic's ROOT poll; do not
     // authorize menu input against the earlier state in that same frame.
     if ui.ctx().viewport_id() == egui::ViewportId::ROOT {
@@ -7473,6 +7631,9 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         color_pass::retire_root_night(ui.ctx());
     }
     bp.frame(app, ui, actions);
+    // If a boundary changed while this pass was being built, discard its
+    // labels and wait for a fresh retained paint, never relabel old text.
+    publish_accessibility_reader_boundary(ui.ctx(), app.state.link);
     // Same-pass setting edits must retire an old queued utterance immediately.
     let mut speech_settings = bp.settings.ensure_accessibility_loaded().reader_settings();
     speech_settings.enabled &= bp.active && bp.is_steam_skin() && !app.demo && !app.exiting
