@@ -1799,6 +1799,27 @@ fn other_call_route(state: &State, view: View, expected: VoiceCallScope) -> Opti
     crate::bigpicture::steam_ui::voice_route_available(state, route).then_some(route)
 }
 
+// Only these exact tickets may paint a caller or enter the visual arming
+// history. The compatibility peer list is not a session receipt: the client
+// can retain it even after discarding a foreign ticket from the same event.
+fn incoming_friend_rows(state: &State, view: View)
+    -> (Vec<VoiceInviteTicket>, std::collections::HashSet<SteamId>, bool)
+{
+    let mut peers = std::collections::HashSet::new();
+    let tickets = state.voice.incoming_tickets.iter().copied().filter(|ticket|
+        view.includes(CallTarget::Friend(ticket.peer)) && current_invite(state, *ticket)
+            && peers.insert(ticket.peer)).collect();
+    let mut awaiting_ticket = false;
+    if session_scope(state).is_some() {
+        for &peer in &state.voice.incoming {
+            if view.includes(CallTarget::Friend(peer)) && is_friend(state, peer) && peers.insert(peer) {
+                awaiting_ticket = true;
+            }
+        }
+    }
+    (tickets, peers, awaiting_ticket)
+}
+
 type InvitePresentation = (View, u64, u64, Vec<VoiceInviteTicket>, Vec<VoiceInviteTicket>);
 
 fn invite_armed_tickets(view: View, visit: u64, frame: u64,
@@ -3086,9 +3107,12 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
     }
     match view {
         View::Friend(friend) => {
-            let mut incoming = std::collections::HashSet::new();
-            let live: Vec<_> = state.voice.incoming_tickets.iter().copied().filter(|ticket|
-                view.includes(CallTarget::Friend(ticket.peer)) && current_invite(state, *ticket)).collect();
+            let (live, incoming, awaiting_ticket) = incoming_friend_rows(state, view);
+            if awaiting_ticket {
+                // No caller name/action for a split or stale compatibility
+                // snapshot. The same peer still cannot receive a redial.
+                panel.text(ui, t!("Waiting for confirmation"), false);
+            }
             let presentation = voice_id("incoming-ticket-presentation");
             let previous = ui.ctx().data(|d| d.get_temp::<InvitePresentation>(presentation));
             // Newly presented rows must not eat a click/click-equivalent from
@@ -3097,7 +3121,6 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
             let armed_tickets = invite_armed_tickets(view, controls.visit, controls.frame, &live, previous.as_ref());
             for ticket in live.iter().copied() {
                 let id = ticket.peer;
-                if !incoming.insert(id) { continue; }
                 let armed = armed_tickets.contains(&ticket);
                 let answer = t!("Answer");
                 let decline = t!("Decline");
@@ -3120,22 +3143,21 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                     panel.text(ui, t!("Calling you…"), false);
                 }
                 let answer_id = voice_id((ticket, "accept"));
-                if panel.card(bp, ui, answer_id, answer, None, None, false, armed && call_slot_empty(state) && controls.requests.allows_confirm(Confirm::Accept(ticket))) {
+                let keep_waiting_focus = controls.session == Some(ticket.session)
+                    && controls.pending.is_none() && controls.device_picker.is_none();
+                // A real in-flight decision may keep the already focused
+                // row, but the readout registers no activation witness.
+                if panel.card_with_readout_focus(bp, ui, answer_id, answer, None, None, false,
+                    armed && call_slot_empty(state) && controls.requests.allows_confirm(Confirm::Accept(ticket)),
+                    keep_waiting_focus && answering.is_some()) {
                     controls.activate(bp, answer_id, Confirm::Accept(ticket));
                 }
-                if panel.card(bp, ui, voice_id((ticket, "decline")), decline,
-                    None, None, true, armed && controls.requests.allows_intent(&Intent::Decline(ticket))) {
+                if panel.card_with_readout_focus(bp, ui, voice_id((ticket, "decline")), decline,
+                    None, None, true, armed && controls.requests.allows_intent(&Intent::Decline(ticket)),
+                    keep_waiting_focus && decline_since.is_some()) {
                     controls.choose(Intent::Decline(ticket));
                 }
                 panel.scale = scale;
-            }
-            // If the compatibility list arrived without a ticket, retain the
-            // visible caller, but never authorize a bare friend-ID action.
-            for &id in &state.voice.incoming {
-                if view.includes(CallTarget::Friend(id)) && is_friend(state, id) && incoming.insert(id) {
-                    panel.stage_text(ui, &state.persona(id).display_name(), true);
-                    panel.text(ui, t!("Calling you…"), false);
-                }
             }
             if previous.as_ref().is_none_or(|(v, visit, frame, tickets, armed)|
                 *v != view || *visit != controls.visit || *frame != controls.frame || *tickets != live
@@ -5167,6 +5189,49 @@ mod tests {
         state.voice_ended = Some(CallEnd::Failed("fixture stream failure".into()));
         assert!(requests.reconcile(&state));
         assert!(requests.ordinary_ready());
+    }
+
+    #[test]
+    fn w52_chat_audio_only_arms_actually_presented_current_invitations() {
+        let (mut state, old_session, _) = w17_state(CallTarget::Friend(9));
+        state.voice.call = None;
+        state.voice_call_scope = None;
+        state.friends.insert(9, Relationship::Friend);
+        let old = VoiceInviteTicket { session: old_session, peer: 9, voice_chat: 44, generation: 1 };
+        let session = VoiceSessionScope { account: 8, epoch: old_session.epoch + 1 };
+        state.steam_id = session.account;
+        state.voice_session_scope = Some(session);
+        // The other account knew the same friend. A raw compatibility peer
+        // is not evidence of a call to this account, even if a stale ticket
+        // rode in the same snapshot.
+        state.voice.incoming = vec![9];
+        state.voice.incoming_tickets = vec![old];
+        let view = View::Friend(Some(9));
+        let (cards, peers, awaiting) = incoming_friend_rows(&state, view);
+        assert!(cards.is_empty() && awaiting && peers.contains(&9));
+        assert!(!can_start(&state, CallTarget::Friend(9)));
+        assert!(route_visible(&state, view, session, Intent::Confirmed(Confirm::Accept(old)), |_| false).is_none());
+        assert!(route_visible(&state, view, session, Intent::Decline(old), |_| false).is_none());
+
+        let ticket = VoiceInviteTicket { session, generation: 2, ..old };
+        let not_painted = VoiceInviteTicket { voice_chat: 45, generation: 3, ..ticket };
+        state.voice.incoming_tickets = vec![old, ticket, not_painted];
+        let (shown, _, awaiting) = incoming_friend_rows(&state, view);
+        assert_eq!(shown, vec![ticket]);
+        assert!(!awaiting);
+        assert!(route_visible(&state, view, session, Intent::Decline(ticket), |_| false).is_some());
+        let previous = (view, 1, 9, shown, Vec::new());
+        state.voice.incoming_tickets = vec![not_painted];
+        let (replacement, _, _) = incoming_friend_rows(&state, view);
+        assert_eq!(replacement, vec![not_painted]);
+        assert!(invite_armed_tickets(view, 1, 10, &replacement, Some(&previous)).is_empty());
+        assert!(route_visible(&state, view, session, Intent::Decline(ticket), |_| false).is_none());
+
+        state.friends.remove(&9);
+        let (revoked, peers, awaiting) = incoming_friend_rows(&state, view);
+        assert!(revoked.is_empty() && peers.is_empty() && !awaiting);
+        assert!(route_visible(&state, view, session, Intent::Confirmed(Confirm::Accept(not_painted)), |_| false).is_none());
+        assert!(route_visible(&state, view, session, Intent::Decline(not_painted), |_| false).is_none());
     }
 
     #[test]
