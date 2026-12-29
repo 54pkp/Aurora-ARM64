@@ -10,6 +10,7 @@ mod feed_thread;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) mod hub_reader;
 pub(super) mod library_search;
+mod library_sort_prefs;
 mod library_search_entry;
 mod store_editions;
 mod friends_voice;
@@ -7038,6 +7039,7 @@ fn steam_library_inputs(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) -> SteamLib
     if view.shortcut_login != f.app.state.launch_epoch {
         view.shortcut_login=f.app.state.launch_epoch;view.shortcut_view=Default::default();
     }
+    library_sort_prefs::restore(bp, ui, f, &mut view);
     let steam_filter = view.steam_filter.clone();
     let explicit_search_sort = view.retain_search_sort(library_search_sort_scope(bp, f), &bp.library_query);
     let shortcut_view=view.shortcut_view;
@@ -8325,6 +8327,7 @@ pub(crate) fn apply_library_action(
 ) {
     use super::steam_ui::library::{DeckFilter, LibraryAction, LibraryTab};
     let nonsteam=bp.steam_library_tab==super::steam_ui::library::LibraryTab::NonSteam;
+    let scoped = matches!(&action, LibraryAction::ScopedFilter{..});
     let action=match action {
         LibraryAction::ScopedFilter{scope,change}=>{
             if library_filter_scope(bp,f)!=Some(scope){return;}
@@ -8338,7 +8341,7 @@ pub(crate) fn apply_library_action(
         }
         // Whole drafts must carry their actual opener's scope, not merely
         // be sent while some other account/visit happens to have a Library.
-        LibraryAction::ApplyFilters(_) | LibraryAction::SetShortcutView{..} => return,
+        LibraryAction::ApplyFilters(_) | LibraryAction::SetShortcutView{..} | LibraryAction::SetCollectionSort(_) => return,
         other=>other,
     };
     if nonsteam && matches!(&action,LibraryAction::SetSort(_)|LibraryAction::SetSteamOsFilter(_)
@@ -8354,6 +8357,7 @@ pub(crate) fn apply_library_action(
     let owner = super::identity::viewer(&f.app.state).unwrap_or(0);
     let (view_key, mut view) = load_library_view(bp, ui, owner);
     if view.shortcut_login!=f.app.state.launch_epoch{view.shortcut_login=f.app.state.launch_epoch;view.shortcut_view=Default::default();}
+    library_sort_prefs::restore(bp, ui, f, &mut view);
     let mut dirty_view = false;
 
     match action {
@@ -8501,15 +8505,29 @@ pub(crate) fn apply_library_action(
             if !nonsteam || view.shortcut_view!=expected {return;}
             let current=cached_library_model(bp,ui,f,false);
             if current.shortcut_revision!=revision || current.shortcut_view!=expected {return;}
+            if scoped && expected.sort != next.sort {
+                library_sort_prefs::persist(bp, f, library_sort_prefs::Choice::NonSteam(next.sort));
+            }
             view.shortcut_view=next;dirty_view=true;
         }
         LibraryAction::ToggleReady=>{view.steam_filter.ready_only=!view.steam_filter.ready_only;dirty_view=true;}
         LibraryAction::SetSort(mode) => {
             let Some(scope) = library_search_sort_scope(bp, f) else { return; };
             if !bp.library_search_open && view.set_sort(mode, scope, &bp.library_query) {
+                if scoped && bp.library_query.trim().is_empty() {
+                    library_sort_prefs::persist(bp, f, library_sort_prefs::Choice::Steam(mode));
+                }
                 sync_bp_sort_from_steam(bp, mode);
                 dirty_view = true;
             }
+        }
+        LibraryAction::SetCollectionSort(sort) => {
+            if !scoped || bp.steam_library_tab != LibraryTab::Collections
+                || bp.steam_library_collection.is_some() || bp.library_search_open { return; }
+            let Some(owner) = library_sort_prefs::owner(bp, f) else { return; };
+            library_sort_prefs::persist(bp, f, library_sort_prefs::Choice::Collections(sort));
+            super::steam_ui::library::set_root_collection_sort(ui.ctx(), owner, sort);
+            dirty_view = true;
         }
         LibraryAction::SetSteamOsFilter(mode) => {
             if view.steam_filter.steamos != mode {

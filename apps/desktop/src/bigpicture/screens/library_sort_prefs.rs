@@ -1,0 +1,91 @@
+//! Owner-local Library display settings, never account metadata or capability.
+use super::{LibraryView, library_sort_name_owner, library_search_sort_scope, sync_bp_sort_from_steam};
+use crate::app::{LibrarySortReadback, Prefs};
+use crate::bigpicture::{BigPicture, Frame};
+use crate::bigpicture::screens::library_search::LibrarySortMode;
+use crate::bigpicture::steam_ui::library::{CollectionSort, ShortcutSort, set_root_collection_sort};
+
+pub(super) enum Choice { Steam(LibrarySortMode), NonSteam(ShortcutSort), Collections(CollectionSort) }
+
+fn steam_mode(value: Option<u8>) -> LibrarySortMode {
+    match value {
+        Some(0)=>LibrarySortMode::Title, Some(2)=>LibrarySortMode::Playtime,
+        Some(3)=>LibrarySortMode::Size, Some(4)=>LibrarySortMode::ReleaseDate,
+        Some(5)=>LibrarySortMode::ReviewScore, Some(6)=>LibrarySortMode::FriendsPlaying,
+        Some(7)=>LibrarySortMode::AchievementCompletion, Some(8)=>LibrarySortMode::AddedDate,
+        Some(9)=>LibrarySortMode::Metacritic, _=>LibrarySortMode::Recent,
+    }
+}
+fn steam_code(mode: LibrarySortMode) -> u8 {
+    match mode { LibrarySortMode::Title=>0, LibrarySortMode::Recent=>1,
+        LibrarySortMode::Playtime=>2, LibrarySortMode::Size=>3, LibrarySortMode::ReleaseDate=>4,
+        LibrarySortMode::ReviewScore=>5, LibrarySortMode::FriendsPlaying=>6,
+        LibrarySortMode::AchievementCompletion=>7, LibrarySortMode::AddedDate=>8, LibrarySortMode::Metacritic=>9 }
+}
+fn nonsteam_mode(value: Option<u8>) -> ShortcutSort {
+    match value { Some(1)=>ShortcutSort::Alphabetical, Some(2)=>ShortcutSort::Recent, _=>ShortcutSort::Library }
+}
+fn collection_mode(value: Option<u8>) -> CollectionSort {
+    match value { Some(1)=>CollectionSort::NameDescending, Some(2)=>CollectionSort::CountDescending,
+        Some(3)=>CollectionSort::CountAscending, _=>CollectionSort::NameAscending }
+}
+fn admit(prefs:&mut Prefs, owner:model::SteamId, choice:Choice)->bool {
+    let mut next=prefs.bp_library_sort_readback(owner).unwrap_or_default();
+    // Old/future encodings are ignored independently rather than preventing
+    // a user from choosing a valid mode for a different category.
+    next.steam=next.steam.filter(|v|*v<=9);
+    next.nonsteam=next.nonsteam.filter(|v|*v<=2);
+    next.collections=next.collections.filter(|v|*v<=3);
+    match choice {
+        Choice::Steam(mode)=>next.steam=Some(steam_code(mode)),
+        Choice::NonSteam(v)=>next.nonsteam=Some(match v { ShortcutSort::Library=>0, ShortcutSort::Alphabetical=>1, ShortcutSort::Recent=>2 }),
+        Choice::Collections(v)=>next.collections=Some(match v { CollectionSort::NameAscending=>0, CollectionSort::NameDescending=>1, CollectionSort::CountDescending=>2, CollectionSort::CountAscending=>3 }),
+    }
+    prefs.set_bp_library_sort_readback(owner,next)
+}
+pub(super) fn owner(bp:&BigPicture, f:&Frame)->Option<model::SteamId> {
+    let owner=library_sort_name_owner(&f.app.state,f.app.demo,f.app.exiting)?;
+    let scope=library_search_sort_scope(bp,f)?;
+    (scope.login!=0 && owner==scope.visit.owner).then_some(owner)
+}
+pub(super) fn restore(bp:&mut BigPicture, ui:&egui::Ui, f:&Frame, view:&mut LibraryView) {
+    let Some(who)=owner(bp,f).filter(|who|*who==view.owner) else {return};
+    let saved=f.app.prefs.bp_library_sort_readback(who).unwrap_or_default();
+    view.steam_filter.sort_mode=steam_mode(saved.steam);
+    sync_bp_sort_from_steam(bp,view.steam_filter.sort_mode);
+    view.shortcut_view.sort=nonsteam_mode(saved.nonsteam);
+    set_root_collection_sort(ui.ctx(),who,collection_mode(saved.collections));
+}
+pub(super) fn persist(bp:&BigPicture,f:&mut Frame,choice:Choice) {
+    if let Some(who)=owner(bp,f) { admit(&mut f.app.prefs,who,choice); }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn w52_library_sort_modes_roundtrip_same_owner_not_other_and_invalid_defaults() {
+        let mut prefs=Prefs::default();
+        let (owner,other)=(model::account_to_steam_id(1),model::account_to_steam_id(2));
+        assert!(!admit(&mut prefs,0,Choice::Steam(LibrarySortMode::Size)));
+        assert!(admit(&mut prefs,owner,Choice::Steam(LibrarySortMode::Size)));
+        assert!(!admit(&mut prefs,owner,Choice::Steam(LibrarySortMode::Size)));
+        assert!(admit(&mut prefs,owner,Choice::NonSteam(ShortcutSort::Recent)));
+        assert!(admit(&mut prefs,owner,Choice::Collections(CollectionSort::CountDescending)));
+        assert!(prefs.bp_library_sort_readback(other).is_none());
+        let serialized=serde_json::to_string(&prefs).unwrap();
+        let reopened:Prefs=serde_json::from_str(&serialized).unwrap();
+        let same=reopened.bp_library_sort_readback(owner).unwrap();
+        assert!(reopened.bp_library_sort_readback(other).is_none());
+        let legacy:Prefs=serde_json::from_str("{}").unwrap();
+        assert!(legacy.bp_library_sort_readback(owner).is_none());
+        assert_eq!(steam_mode(same.steam),LibrarySortMode::Size);
+        assert_eq!(nonsteam_mode(same.nonsteam),ShortcutSort::Recent);
+        assert_eq!(collection_mode(same.collections),CollectionSort::CountDescending);
+        let invalid=LibrarySortReadback {steam:Some(255),nonsteam:Some(99),collections:Some(99)};
+        assert!(!prefs.set_bp_library_sort_readback(owner,invalid));
+        assert_eq!(steam_mode(invalid.steam),LibrarySortMode::Recent);
+        assert_eq!(nonsteam_mode(invalid.nonsteam),ShortcutSort::Library);
+        assert_eq!(collection_mode(invalid.collections),CollectionSort::NameAscending);
+        for mode in LibrarySortMode::ALL { assert_eq!(steam_mode(Some(steam_code(mode))),mode); }
+    }
+}

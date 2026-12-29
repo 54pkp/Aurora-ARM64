@@ -550,7 +550,7 @@ impl LibraryModel {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum CollectionSort {
+pub(crate) enum CollectionSort {
     #[default]
     NameAscending,
     NameDescending,
@@ -577,7 +577,7 @@ fn root_collection_sort(ctx: &egui::Context, owner: model::SteamId) -> Collectio
     ctx.data(|d| d.get_temp(root_collection_sort_id(owner))).unwrap_or_default()
 }
 
-fn set_root_collection_sort(ctx: &egui::Context, owner: model::SteamId, sort: CollectionSort) {
+pub(crate) fn set_root_collection_sort(ctx: &egui::Context, owner: model::SteamId, sort: CollectionSort) {
     ctx.data_mut(|d| d.insert_temp(root_collection_sort_id(owner), sort));
 }
 
@@ -1035,6 +1035,7 @@ pub(crate) enum LibraryAction {
     CloseSearch,
     UpdateSearchQuery(String),
     SetSort(LibrarySortMode),
+    SetCollectionSort(CollectionSort),
     ToggleDeckFilter(DeckFilter),
     SetSteamOsFilter(SteamOsFilter),
     ToggleControllerFull,
@@ -7763,12 +7764,12 @@ pub(crate) fn draw_library_overlay(
             let (picked, close) = draw_sort_picker(
                 state, ui, screen, scale, current, &COLLECTION_SORT_MENU_ENTRIES, true,
             );
-            if let Some(SortMenuEntry::Collection(sort)) = picked {
-                // This preference belongs to the active account's root card
-                // shelf only; do not emit the host's game SetSort action.
-                set_root_collection_sort(ui.ctx(), root_scope.owner, sort);
-            }
-            (None, close)
+            // Only the host's live ScopedFilter receipt can change the
+            // owner-local root shelf preference. Cancel performs no write.
+            (picked.and_then(|entry| match entry {
+                SortMenuEntry::Collection(sort) => Some(LibraryAction::SetCollectionSort(sort)),
+                _ => None,
+            }), close)
         } else {
             draw_sort_menu(state, ui, screen, scale, model.current_sort(), true)
         }
@@ -15222,7 +15223,12 @@ mod tests {
         assert!(SORT_MENU_ENTRIES.iter().all(|entry| !menu.focus.exists(entry.id())));
         menu.focus.current = Some(desired.id());
         assert!(!menu.handle_press(Press::A, 0.2));
-        assert_eq!(paint(&mut menu, &root), (None, true));
+        assert_eq!(paint(&mut menu, &root), (Some(LibraryAction::ScopedFilter {
+            scope: root.filter_scope.unwrap(), change: Box::new(LibraryAction::SetCollectionSort(CollectionSort::CountDescending)),
+        }), true));
+        // The real host consumes this scoped action, never the painter.
+        assert_eq!(root_collection_sort(&ctx, 7), CollectionSort::NameAscending);
+        set_root_collection_sort(&ctx, 7, CollectionSort::CountDescending);
         assert_eq!(root_collection_sort(&ctx, 7), CollectionSort::CountDescending);
         assert_eq!(root_collection_sort(&ctx, 71), CollectionSort::NameAscending);
         assert_eq!(root.current_sort(), LibrarySortMode::Recent);
