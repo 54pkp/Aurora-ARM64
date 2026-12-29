@@ -2882,6 +2882,8 @@ struct TrimRailView {
     total: u64,
 }
 
+type TimelineTouch = (egui::TouchDeviceId, egui::TouchId);
+
 #[derive(Clone, Copy, Debug, Default)]
 struct TimelinePointerSample {
     live: bool,
@@ -2890,6 +2892,9 @@ struct TimelinePointerSample {
     captured_press: bool,
     drag_x: Option<f32>,
     released_x: Option<f32>,
+    touch: Option<TimelineTouch>,
+    touch_start: bool,
+    touch_end: bool,
 }
 
 impl TimelinePointerSample {
@@ -2901,7 +2906,11 @@ impl TimelinePointerSample {
             let mut releases = 0;
             let mut press = None;
             let mut release = None;
+            let mut touch = None;
+            let mut touch_start = false;
+            let mut touch_end = false;
             let mut live = i.raw.focused && i.viewport().focused != Some(false)
+                && i.viewport().minimized != Some(true)
                 && !i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false)));
             for event in &i.raw.events {
                 match event {
@@ -2918,8 +2927,23 @@ impl TimelinePointerSample {
                     // Touch integrations often send PointerGone AFTER a valid
                     // release. A disappearance before release is not a click.
                     egui::Event::PointerGone if release.is_none() => live = false,
-                    egui::Event::WindowFocused(false)
-                    | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. } => live = false,
+                    egui::Event::WindowFocused(false) => live = false,
+                    egui::Event::Touch { device_id, id, phase, pos, .. } => {
+                        let identity = (*device_id, *id);
+                        live &= touch.replace(identity).is_none_or(|old| old == identity);
+                        match phase {
+                            egui::TouchPhase::Start => {
+                                live &= !touch_start && !touch_end && hit.contains(*pos) && clip.contains(*pos);
+                                touch_start = true;
+                            }
+                            egui::TouchPhase::End => {
+                                live &= !touch_end && clip.contains(*pos);
+                                touch_end = true;
+                            }
+                            egui::TouchPhase::Cancel => live = false,
+                            egui::TouchPhase::Move => {}
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -2937,6 +2961,9 @@ impl TimelinePointerSample {
                     .filter(|pos| clip.contains(*pos)).map(|pos| pos.x),
                 released_x: release.filter(|pos| (clicked || stopped) && clip.contains(*pos))
                     .map(|pos| pos.x),
+                touch,
+                touch_start,
+                touch_end,
             }
         })
     }
@@ -2959,13 +2986,14 @@ struct TimelinePointer<K> {
     frame: Option<u64>,
     shown: Option<K>,
     held: Option<K>,
+    held_touch: Option<TimelineTouch>,
     draining: bool,
     blocked_this_frame: bool,
 }
 
 impl<K> Default for TimelinePointer<K> {
     fn default() -> Self {
-        Self { frame: None, shown: None, held: None, draining: false, blocked_this_frame: false }
+        Self { frame: None, shown: None, held: None, held_touch: None, draining: false, blocked_this_frame: false }
     }
 }
 
@@ -2974,6 +3002,7 @@ impl<K: Copy + Eq> TimelinePointer<K> {
     // press until neutral so the later touch release cannot commit.
     fn cancel_held(&mut self) -> bool {
         if self.held.take().is_none() && !self.draining { return false; }
+        self.held_touch=None;
         self.shown=None;
         self.draining=true;
         self.blocked_this_frame=true;
@@ -2986,16 +3015,33 @@ impl<K: Copy + Eq> TimelinePointer<K> {
                 ..Default::default() };
         }
         let was_held = self.held.take();
+        let was_touch = self.held_touch.take();
         let was_draining = self.draining;
         let consecutive = self.frame.and_then(|f| f.checked_add(1)) == Some(frame);
         let same = sample.live && consecutive && view.is_some() && view == self.shown;
         self.frame = Some(frame);
         self.shown = if sample.live { view } else { None };
         let candidate_press = sample.pressed && sample.captured_press;
-        let started = !was_draining && same && candidate_press && was_held.is_none();
-        let owns = started || (same && !sample.pressed && was_held.is_some() && was_held == view);
+        let started = !was_draining && same && candidate_press && was_held.is_none()
+            && (sample.touch.is_none() || sample.touch_start);
+        // A raw touch ID must stay bound to the emulated pointer. A quiet
+        // hold may have no touch event this frame; a release of a known touch
+        // must have that contact's End, not another finger or a mouse edge.
+        let same_contact = match was_touch {
+            Some(old) => !sample.touch_start
+                && (sample.touch == Some(old) || sample.down && sample.touch.is_none()),
+            None => sample.touch.is_none(),
+        };
+        let owns = started || (same && !sample.pressed && was_held.is_some()
+            && was_held == view && same_contact);
+        let contact = if started { sample.touch } else { was_touch };
+        let released_contact = match contact {
+            Some(old) => sample.touch == Some(old) && sample.touch_end,
+            None => sample.touch.is_none(),
+        };
         let blocking = owns || was_held.is_some() || was_draining || candidate_press;
         self.held = if owns && sample.down { view } else { None };
+        self.held_touch = if self.held.is_some() { contact } else { None };
         self.draining = blocking && self.held.is_none() && sample.down;
         self.blocked_this_frame = blocking;
         TimelinePointerUpdate {
@@ -3003,7 +3049,7 @@ impl<K: Copy + Eq> TimelinePointer<K> {
             continuous: same,
             started,
             preview_x: if owns && sample.down { sample.drag_x } else { None },
-            committed_x: if owns && !sample.down { sample.released_x } else { None },
+            committed_x: if owns && !sample.down && released_contact { sample.released_x } else { None },
         }
     }
 }
@@ -5915,12 +5961,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                     h
                 };
                 if trim_child_return { return false; }
-                if id==trim_cancel_id() { return h.activated && !bp.focus.moved; }
+                let cancel = id==trim_cancel_id();
                 let Some(trim)=bp.media.trim.as_mut() else { return false; };
                 let geometry = media_d01_identity(draft_instance,id,r,limit);
-                let semantic = Id::new((visit_identity, geometry, txt, trim.range.start_ms,
-                    trim.range.end_ms, trim.total_duration_ms, trim.cursor_ms, trim.selected_recheck));
-                let eligible = pointer_live && source_current && !bp.focus.moved && h.response.is_some();
+                // Cancel never requires a media proof; it still needs the
+                // same visible draft instance and hit geometry for a pointer.
+                let semantic = if cancel { Id::new((visit_identity, geometry, "trim-cancel")) }
+                    else { Id::new((visit_identity, geometry, txt, trim.range.start_ms,
+                        trim.range.end_ms, trim.total_duration_ms, trim.cursor_ms, trim.selected_recheck)) };
+                let eligible = pointer_live && (cancel || source_current) && !bp.focus.moved && h.response.is_some();
                 let view=eligible.then_some(semantic);
                 let clicked=h.response.as_ref().is_some_and(|r|r.clicked_by(egui::PointerButton::Primary));
                 let down_on=h.response.as_ref().is_some_and(|r|r.is_pointer_button_down_on());
@@ -5930,7 +5979,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 let continuous=gesture.continues(frame,view);
                 let pointer_ok=gesture.observe(frame,view,pressed,down_on,
                     clicked && (pressed || focus_before==Some(id))) && clicked;
-                let atomic=continuous && eligible && focused_press && h.activated
+                let atomic=(cancel || continuous) && eligible && focused_press && h.activated
                     && !pressed && !pointer_down && !released
                     && !h.response.as_ref().is_some_and(|r|r.clicked());
                 pointer_ok || atomic
@@ -10571,6 +10620,67 @@ mod tests {
         jobs.forget_unconfirmed(7, 51);
         jobs.forget_unconfirmed(7, 51);
         assert_eq!(jobs.unconfirmed.iter().map(|e| e.job.job_id).collect::<Vec<_>>(), [52]);
+    }
+
+    fn w51_touch_sample(sample: TimelinePointerSample, touch: TimelineTouch, start: bool, end: bool)
+        -> TimelinePointerSample {
+        TimelinePointerSample { touch: Some(touch), touch_start: start, touch_end: end, ..sample }
+    }
+
+    #[test]
+    fn w51_timeline_touch_receipt_cannot_be_released_by_another_contact() {
+        let a = (egui::TouchDeviceId(1),egui::TouchId(11));
+        let b = (egui::TouchDeviceId(1),egui::TouchId(12));
+        let c = (egui::TouchDeviceId(2),egui::TouchId(11));
+        let idle=TimelinePointerSample {live:true,..Default::default()};
+        let down=w51_touch_sample(w40_c51_press(20.0),a,true,false);
+        let end=|id|w51_touch_sample(w40_c51_release(80.0),id,false,true);
+        for wrong in [end(b),end(c),w40_c51_release(80.0),
+            w51_touch_sample(w40_c51_release(80.0),a,false,false)] {
+            let mut p=TimelinePointer::default();
+            p.observe(1,Some(7),idle);
+            assert!(p.observe(2,Some(7),down).started);
+            assert!(p.observe(3,Some(7),TimelinePointerSample {down:true,..idle}).blocking);
+            assert_eq!(p.observe(4,Some(7),wrong).committed_x,None);
+            assert_eq!(p.observe(5,Some(7),end(a)).committed_x,None);
+            p.observe(6,Some(7),idle);
+            assert!(p.observe(7,Some(7),down).started);
+            assert_eq!(p.observe(8,Some(7),end(a)).committed_x,Some(80.0));
+        }
+        let mut mouse=TimelinePointer::default();
+        mouse.observe(1,Some(7),idle);
+        mouse.observe(2,Some(7),w40_c51_press(20.0));
+        assert_eq!(mouse.observe(3,Some(7),end(a)).committed_x,None);
+        let mut same_batch=TimelinePointer::default();
+        same_batch.observe(1,Some(7),idle);
+        let tap=w51_touch_sample(TimelinePointerSample {down:false,released_x:Some(40.0),
+            ..w40_c51_press(40.0)},a,true,true);
+        assert_eq!(same_batch.observe(2,Some(7),tap).committed_x,Some(40.0));
+    }
+
+    #[test]
+    fn w51_timeline_raw_multi_touch_retires_the_visual_receipt() {
+        use egui::{Event, TouchPhase};
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(640.0,480.0));
+        let hit=Rect::from_min_size(pos2(20.0,30.0),vec2(250.0,44.0));
+        let a=egui::TouchId(11);
+        let b=egui::TouchId(12);
+        let device=egui::TouchDeviceId(1);
+        let touch=|id,phase| Event::Touch {device_id:device,id,phase,pos:hit.center(),force:None};
+        for (events,want) in [
+            (vec![touch(a,TouchPhase::Start)],true),
+            (vec![touch(a,TouchPhase::Start),touch(b,TouchPhase::Start)],false),
+            (vec![touch(a,TouchPhase::Cancel)],false),
+        ] {
+            let ctx=egui::Context::default();
+            let mut observed=None;
+            let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),events,focused:true,..Default::default()},
+                |ui| if observed.is_none() { observed=Some(TimelinePointerSample::read(ui,hit,screen,None)); });
+            out.textures_delta.clear();
+            let sample=observed.unwrap();
+            assert_eq!(sample.live,want);
+            if want { assert_eq!(sample.touch,Some((device,a))); assert!(sample.touch_start); }
+        }
     }
 
     fn w40_c51_press(x: f32) -> TimelinePointerSample {
