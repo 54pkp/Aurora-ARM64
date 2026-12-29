@@ -754,6 +754,7 @@ pub(super) struct Gate {
     game_processes: GameProcesses,
     track_births: TrackBirths,
     pointer_owner: bool,
+    gain_pointer_pos: Option<egui::Pos2>,
     mute_pointer_owner: bool,
     gain_visible: Option<Arc<AtomicBool>>,
     mute_visible: Option<Arc<AtomicBool>>,
@@ -792,6 +793,7 @@ impl Gate {
         }
         self.displayed = None;
         self.pointer_owner = false;
+        self.gain_pointer_pos = None;
         self.mute_pointer_owner = false;
         revoke(&mut self.gain_visible);
         revoke(&mut self.mute_visible);
@@ -834,6 +836,7 @@ impl Gate {
         };
         if let Some(gate) = gate && gate.owns_local_receipt(intent) {
             gate.pointer_owner = false;
+            gate.gain_pointer_pos = None;
             gate.mute_pointer_owner = false;
         }
     }
@@ -987,9 +990,9 @@ impl Gate {
             return None;
         }
         let result = self.draw(rows, step, scope, latest, usable, pending);
-        if pending {
-            rows.note(super::t!("Applying the confirmed change…"));
-        } else if !grouped && latest.and_then(|p| select(scope, p))
+        // The host owns actionable feedback for an exact request/track.
+        // Its global mixer budget can also be busy for an unrelated row.
+        if !grouped && latest.and_then(|p| select(scope, p))
             .is_none_or(|binding| !self.track_births.permits(&binding))
         {
             rows.note(super::t!("Unavailable"));
@@ -1015,12 +1018,8 @@ impl Gate {
             if authority.matches_scope(latest.owner) && authority.is_live()
                 && let Some(tracks) = shortcut_cohort(authority.identity, latest)
             {
-                let result = self.draw_cohort(rows, step, latest, tracks,
+                return self.draw_cohort(rows, step, latest, tracks,
                     BindingKind::Shortcut(authority.clone()), usable, pending);
-                if pending {
-                    rows.note(super::t!("Applying the confirmed change…"));
-                }
-                return result;
             }
         }
         self.clear_group();
@@ -1233,11 +1232,18 @@ impl Gate {
         };
         let leased = binding.as_ref().filter(|_| gain_visible || mute_visible);
         let pointer_frame = pressed || down || released;
+        // A held slider still paints an absolute proposal every frame. A
+        // changed backend readback is not fresh physical input; only the
+        // original press or a new position may write. Observe positions even
+        // when busy so the end of a request cannot replay a deferred move.
+        let pointer_changed = pressed || pointer.zip(self.gain_pointer_pos)
+            .is_some_and(|(now, previous)| now != previous);
         // A stable logical track can keep focus through a list reorder, but
         // a new scale or viewport must paint before it accepts a fresh step.
         let mut volume = self.reduce(frame, leased, gesture, pending,
             proposed.filter(|_| gain_visible && same_surface
-                && (!pointer_frame || (gain_same && in_gain))));
+                && (!pointer_frame || (gain_same && in_gain && pointer_changed))));
+        self.gain_pointer_pos = if self.pointer_owner && gain_visible { pointer } else { None };
         self.surface = Some(surface);
         self.gain_rect = gain_rect;
         self.mute_rect = mute_rect;
@@ -2047,6 +2053,32 @@ mod tests {
             .expect("new directed gesture on the uniquely running game");
         assert_eq!(fresh.authorize(latest), Some(("41", TrackChange::Volume(31))));
         assert!(pressed.authorize(latest).is_none(), "new visit cannot revive prior intent");
+    }
+
+    #[test]
+    fn w52_qam_game_gain_stationary_hold_and_release_do_not_replay() {
+        let stream = stream("41", "Synthetic game", Some(42), 26);
+        let original = [stream.clone()];
+        let changed = [AppAudioStream { volume_pct: 18, ..stream }];
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut gate = Gate::default();
+        let mut frame = |streams: &[AppAudioStream], events| {
+            draw(&ctx, &mut focus, &mut gate, Some(42), pulse(streams), 0, events)
+        };
+
+        assert!(frame(&original, vec![]).is_none());
+        let first = frame(&original, pointer(true)).expect("fresh press writes immediately");
+        assert_eq!(first.authorize(pulse(&original)).map(|(id, _)| id), Some("41"));
+        assert!(frame(&changed, vec![]).is_none(), "readback is not pointer motion");
+        let moved = Pos2::new(570.0, 135.0);
+        let second = frame(&changed, vec![Event::PointerMoved(moved)])
+            .expect("moving the captured pointer writes again");
+        assert_eq!(second.authorize(pulse(&changed)).map(|(id, _)| id), Some("41"));
+        assert!(frame(&changed, vec![Event::PointerButton {
+            pos: moved, button: PointerButton::Primary, pressed: false,
+            modifiers: Modifiers::NONE,
+        }]).is_none(), "release at the same position must not rewrite");
     }
 
     #[test]
