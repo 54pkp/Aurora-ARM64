@@ -47,9 +47,9 @@ pub(super) struct Slideshow {
     outgoing: Option<Art>,
     changed_at: Instant,
     switch_at: Instant,
-    probe_started: Instant,
+    probe_started: Option<Instant>,
     probe_due: Instant,
-    round_at: Instant,
+    round_at: Option<Instant>,
     attempted: usize,
     exhausted: bool,
 }
@@ -57,8 +57,8 @@ pub(super) struct Slideshow {
 impl Slideshow {
     pub fn new(sources: Vec<Candidate>, now: Instant) -> Self {
         Self { sources, cursor: 0, current: None, outgoing: None,
-            changed_at: now, switch_at: now, probe_started: now, probe_due: now,
-            round_at: now, attempted: 0, exhausted: false }
+            changed_at: now, switch_at: now, probe_started: None, probe_due: now,
+            round_at: None, attempted: 0, exhausted: false }
     }
     pub fn sources_match(&self, sources: &[Candidate]) -> bool { self.sources == sources }
     pub fn has_art(&self) -> bool { self.current.is_some() }
@@ -67,15 +67,26 @@ impl Slideshow {
     fn advance(&mut self, now: Instant) {
         if !self.sources.is_empty() { self.cursor = (self.cursor + 1) % self.sources.len(); }
         self.attempted += 1;
-        self.probe_started = now;
+        self.probe_started = None;
         self.probe_due = now + PROBE_STEP;
     }
     fn reset_round(&mut self, now: Instant) {
         self.attempted = 0;
-        self.round_at = now;
-        self.probe_started = now;
+        self.round_at = None;
+        self.probe_started = None;
         self.probe_due = now;
         self.exhausted = false;
+    }
+
+    // Repaint deadlines are not attempts. After a delayed repaint, start the
+    // budget when a round can actually probe, not at the previous hold's end.
+    fn round_has_budget(&mut self, now: Instant) -> bool {
+        self.attempted < self.sources.len()
+            && now.saturating_duration_since(*self.round_at.get_or_insert(now)) < PROBE_BUDGET
+    }
+
+    fn candidate_can_wait(&mut self, now: Instant) -> bool {
+        now.saturating_duration_since(*self.probe_started.get_or_insert(now)) < PROBE_TIMEOUT
     }
 
     pub fn tick(&mut self, ctx: &Context, now: Instant, reduced: bool) {
@@ -102,7 +113,7 @@ impl Slideshow {
             return;
         }
         if self.sources.is_empty() { self.exhausted = true; return; }
-        if self.attempted >= self.sources.len() || now.saturating_duration_since(self.round_at) >= PROBE_BUDGET {
+        if !self.round_has_budget(now) {
             self.exhausted = true;
             if self.has_art() {
                 self.switch_at = now + HOLD;
@@ -129,7 +140,7 @@ impl Slideshow {
                 self.reset_round(now + HOLD);
                 ctx.request_repaint_after(if self.outgoing.is_some() { Duration::from_millis(33) } else { HOLD });
             }
-            Ok(TexturePoll::Pending { .. }) if now.saturating_duration_since(self.probe_started) < PROBE_TIMEOUT => {
+            Ok(TexturePoll::Pending { .. }) if self.candidate_can_wait(now) => {
                 self.probe_due = now + PROBE_STEP;
                 ctx.request_repaint_after(PROBE_STEP);
             }
@@ -169,6 +180,43 @@ fn cover_uv(view: Vec2, source: Vec2) -> Option<Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w52_late_repaint_does_not_charge_unstarted_probes() {
+        let now = Instant::now();
+        let sources = [7, 8].into_iter().map(|app| Candidate {
+            app,
+            uri: String::new(), // Clock-only fixture; never passed to a loader.
+        }).collect();
+        let mut state = Slideshow::new(sources, now);
+        state.reset_round(now + HOLD);
+
+        // Resume after the scheduled hold and the entire budget would already
+        // have expired if it had been charged against an unattended deadline.
+        let resumed = now + HOLD + PROBE_BUDGET + PROBE_STEP;
+        assert!(state.round_has_budget(resumed));
+        assert!(state.candidate_can_wait(resumed));
+        assert!(state.candidate_can_wait(resumed + PROBE_TIMEOUT - Duration::from_millis(1)));
+        let timeout = resumed + PROBE_TIMEOUT;
+        assert!(!state.candidate_can_wait(timeout));
+        state.advance(timeout);
+
+        // The next candidate has not been queried yet despite its missed
+        // repaint deadline. It gets its own first Pending window.
+        let next = timeout + PROBE_TIMEOUT + PROBE_STEP;
+        assert!(state.round_has_budget(next));
+        assert!(state.candidate_can_wait(next));
+        let last_timeout = next + PROBE_TIMEOUT;
+        assert!(!state.candidate_can_wait(last_timeout));
+        state.advance(last_timeout);
+        let next_round = last_timeout + PROBE_STEP;
+        assert!(next_round < resumed + PROBE_BUDGET);
+        assert!(!state.round_has_budget(next_round)); // Attempt cap is unchanged.
+
+        state.reset_round(next_round);
+        assert!(state.round_has_budget(next_round));
+        assert!(!state.round_has_budget(next_round + PROBE_BUDGET));
+    }
+
     #[test]
     fn w49_cover_uses_real_aspect_and_only_cache_art_uris() {
         let square = egui::vec2(100.0, 100.0);

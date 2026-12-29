@@ -25,7 +25,7 @@ use crate::bigpicture::steam_ui::chrome::top_search_id;
 use crate::bigpicture::steam_ui::content_transition::{self, BodyPaint};
 use crate::bigpicture::steam_ui::primitives::{SpButtonKind, sp_button};
 use crate::bigpicture::system::family_pin::RestrictedSurface;
-use crate::builtin::store::Store;
+use crate::builtin::{library::ShortcutRow, store::Store};
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Ui, pos2, vec2};
 use i18n::t;
 use model::SteamId;
@@ -98,7 +98,8 @@ impl SearchTab {
     }
 
     fn label_for_lang(self, lang: i18n::Lang) -> String {
-        i18n::steam_loc_for_lang(lang, self.token(), self.official_fallback(lang))
+        let fallback = self.official_fallback(lang);
+        nonblank_search_label(i18n::steam_loc_for_lang(lang, self.token(), fallback), fallback)
     }
 
     fn projection_scope(self) -> Scope {
@@ -122,6 +123,12 @@ impl SearchTab {
     }
 }
 
+// An installed locale bundle may contain a present but blank value. Do not
+// allocate an untitled tab or unlabelled notice: use its same-locale fallback.
+fn nonblank_search_label(value: String, fallback: &str) -> String {
+    if value.trim().is_empty() { fallback.to_owned() } else { value }
+}
+
 fn search_locale_index(lang: i18n::Lang) -> usize {
     match lang {
         i18n::Lang::English => 0,
@@ -141,7 +148,8 @@ fn in_library_fallback(lang: i18n::Lang) -> &'static str {
 }
 
 fn in_library_badge(lang: i18n::Lang) -> String {
-    i18n::steam_loc_for_lang(lang, IN_LIBRARY_TOKEN, in_library_fallback(lang))
+    let fallback = in_library_fallback(lang);
+    nonblank_search_label(i18n::steam_loc_for_lang(lang, IN_LIBRARY_TOKEN, fallback), fallback)
 }
 
 /// The verified result owns titles/order. The separate stamp also fences
@@ -440,6 +448,7 @@ enum UnifiedCard<'a> {
         title: &'a str,
         source: Source,
     },
+    Shortcut(&'a ShortcutRow),
     Friend(&'a FriendSearchHit),
     Store(&'a store::Item),
     GoToStore(projection::StoreRetryKey),
@@ -449,6 +458,7 @@ impl UnifiedCard<'_> {
     fn retained_grid_anchor(&self, visit: &Visit) -> Option<FocusAnchor> {
         match *self {
             Self::Library { id, source, .. } => Some(FocusAnchor::Row(visit.key(source, id))),
+            Self::Shortcut(row) => visit.shortcut_key(row.key).map(FocusAnchor::Shortcut),
             Self::Store(item) => Some(FocusAnchor::Row(visit.key(Source::Store, item.app_id))),
             Self::GoToStore(key) => Some(FocusAnchor::StoreMore(key)),
             // Friends already resolve by SteamID with same-source fallback.
@@ -527,7 +537,8 @@ fn idle_store_notice(owner: &Owner) -> Option<&'static str> {
 }
 
 fn empty_store_results_label() -> String {
-    i18n::steam_loc_or("#Search_NoResults", t!("No results"))
+    let fallback = t!("No results");
+    nonblank_search_label(i18n::steam_loc_or("#Search_NoResults", fallback), fallback)
 }
 
 /// The official grid displays its shared empty state only for a non-empty
@@ -535,6 +546,20 @@ fn empty_store_results_label() -> String {
 /// typed zero-hit result; unavailable/restricted/partial notices remain.
 fn complete_search_empty_label(query_empty: bool) -> Option<String> {
     (!query_empty).then(empty_store_results_label)
+}
+
+fn store_before_poll<T>(query: &str, editor_fenced: bool) -> Projection<T> {
+    // Match the field's dispatch policy. A lone ideograph can auto-submit;
+    // a lone Latin/other non-Han character does not have a debounce deadline.
+    if !editor_fenced && !query.is_empty() && !super::store_auto_query(query) {
+        Projection::AwaitingSubmit
+    } else {
+        Projection::Loading
+    }
+}
+
+fn store_submit_notice(query: &str) -> String {
+    t!("Search the store for “{q}”", q = query).to_string()
 }
 
 fn projected_store_stage<T>(waiting_for_locale: bool, rows: &Projection<T>)
@@ -545,7 +570,8 @@ fn projected_store_stage<T>(waiting_for_locale: bool, rows: &Projection<T>)
         Projection::Loading | Projection::Partial(_, PartialStatus::Loading) => Stage::Loading,
         Projection::Ready(_) | Projection::Empty => Stage::Ready,
         Projection::Error(_) => Stage::Failed,
-        Projection::Unavailable | Projection::Partial(_, PartialStatus::Offline) => Stage::Unavailable,
+        Projection::Unavailable | Projection::AwaitingSubmit
+            | Projection::Partial(_, PartialStatus::Offline) => Stage::Unavailable,
     }
 }
 
@@ -593,6 +619,13 @@ fn restore_search_result_focus(bp: &mut BigPicture, visit: &Visit) {
     // Same-query Back may lack the ordinary stack's pointer focus. Restore
     // any exact semantic result anchor, not only Friends. The actual
     // registered current grid revalidates it and reveals its current rect.
+    // The existing Non-Steam detail opener saves the Library's raw key.
+    // Only its exact retained Search anchor may turn that key into a result.
+    if let Some(anchor @ FocusAnchor::Shortcut(shortcut)) = visit.focus_anchor()
+        && bp.focus.current == Some(shortcut.key)
+    {
+        bp.focus.current = Some(focus_id(anchor));
+    }
     if bp.focus.current.is_none()
         && let Some(anchor) = visit.focus_anchor()
     {
@@ -617,6 +650,7 @@ fn restore_search_after_keyboard(bp: &mut BigPicture, visit: &Visit, tab: Search
 fn focus_id(anchor: FocusAnchor) -> Id {
     match anchor {
         FocusAnchor::Row(key) => Id::unique(("bp-search-row", key)),
+        FocusAnchor::Shortcut(key) => Id::unique(("bp-search-shortcut-row", key)),
         FocusAnchor::Friend { key, .. } => Id::unique(("bp-search-friend-row", key)),
         FocusAnchor::Retry(key) => Id::unique(("bp-search-store-retry", key)),
         FocusAnchor::StoreMore(key) => Id::unique(("bp-search-store-more", key)),
@@ -1034,17 +1068,59 @@ fn idle_library_counts(owner: &Owner, ui: &Ui, f: &mut Frame) -> Option<IdleLibr
     Some(counts)
 }
 
-fn read_idle_counts(owner: &Owner, ui: &Ui, f: &mut Frame) -> SearchCounts {
+fn merge_library_count(steam: Option<usize>, shortcuts: Option<usize>) -> Option<usize> {
+    match (steam, shortcuts) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (Some(n), None) | (None, Some(n)) if n > 0 => Some(n),
+        _ => None,
+    }
+}
+
+fn read_idle_counts(owner: &Owner, ui: &Ui, f: &mut Frame, shortcuts: Option<usize>) -> SearchCounts {
     if owner.demo || owner.account == 0 || owner.account != f.app.state.steam_id {
         return SearchCounts::idle(None, None, None);
     }
     let library = idle_library_counts(owner, ui, f);
     // Never request a blank query or reuse matches/recommendations from another view.
     SearchCounts::idle(
-        library.map(|counts| counts.games),
+        merge_library_count(library.map(|counts| counts.games), shortcuts),
         count_idle_friends(&f.app.state),
         library.map(|counts| counts.tools),
     )
+}
+
+fn matching_shortcut_rows(mut rows: Vec<ShortcutRow>, raw: &str) -> Vec<ShortcutRow> {
+    let query = library_search::Query::new(raw);
+    let mut seen = HashSet::new();
+    let duplicates: HashSet<_> = rows.iter()
+        .filter_map(|row| (!seen.insert(row.key)).then_some(row.key))
+        .collect();
+    rows.retain(|row| !duplicates.contains(&row.key) && library_search::usable_title(&row.name)
+        && (query.is_empty() || query.matches(&row.name)));
+    rows.sort_by(|a, b| crate::bigpicture::search_rank::cmp_normalized(&a.name, &b.name)
+        .then_with(|| a.key.value().cmp(&b.key.value())));
+    rows
+}
+
+fn current_shortcut_rows(owner: &Owner, f: &mut Frame, query: &str) -> Option<Vec<ShortcutRow>> {
+    if owner.demo || f.app.exiting || owner.account == 0
+        || super::super::identity::viewer(&f.app.state) != Some(owner.account)
+    {
+        return None;
+    }
+    // Same projection and dual owner guard used by the native Library. Do
+    // not import or discover new entries, and never infer rows from AppIDs.
+    with_library(f.app, f.actions, |lib, cx| {
+        if super::super::identity::viewer(cx.state) != Some(owner.account) {
+            return None;
+        }
+        lib.bp_shortcut_count_for(owner.account)?;
+        Some(lib.shortcut_rows(cx))
+    }).flatten().map(|rows| matching_shortcut_rows(rows, query))
+}
+
+fn same_shortcut_card(painted: &ShortcutRow, live: &ShortcutRow) -> bool {
+    painted.key == live.key && painted.name == live.name && painted.custom_cover == live.custom_cover
 }
 
 /// The server total is independent of the ranked (capped) result page and of
@@ -1169,6 +1245,7 @@ fn card_contact(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SearchActionAnchor {
     Result(FocusAnchor),
+    Shortcut(projection::ShortcutKey, Id),
     Pill(SearchTab, u64),
 }
 
@@ -1180,6 +1257,7 @@ impl SearchActionAnchor {
     fn id(self) -> Id {
         match self {
             Self::Result(anchor) => focus_id(anchor),
+            Self::Shortcut(key, _) => focus_id(FocusAnchor::Shortcut(key)),
             Self::Pill(tab, _) => tab_focus_id(tab),
         }
     }
@@ -1901,9 +1979,14 @@ impl Entry {
         let store_poll_current = self.visit.store_poll(
             &owner(bp, f), search_session(f), &query, epoch, &bp.submitted, self.editor_fenced,
         ).is_some();
+        let shortcut_rows = current_shortcut_rows(&self.owner, f, &query);
+        // Demo intentionally has no private shortcuts. On a real account an
+        // unavailable owner/provider is unknown, not a confirmed zero.
+        let shortcut_count = if self.owner.demo { Some(0) }
+            else { shortcut_rows.as_ref().map(Vec::len) };
         let pill_counts = search_pill_counts(
             query_empty,
-            || read_idle_counts(&self.owner, ui, f),
+            || read_idle_counts(&self.owner, ui, f, shortcut_count),
             || self.ext.filtered_counts(&self.visit, store_poll_current),
         );
         let pill_font = w::font_bold(12.0 * s);
@@ -2060,6 +2143,7 @@ impl Entry {
                 q.partition(owned_visible && matches!(&lib_rows, Projection::Ready(_) | Projection::Empty));
             }
             let lib_partial = lib_rows.partial_status();
+            let lib_unavailable = matches!(&lib_rows, Projection::Unavailable);
             let partition_key = LibraryPartitionKey::new(
                 &self.visit, self.owner.account, f.app.state.launch_epoch,
                 f.app.apps_rev, catalog_complete,
@@ -2076,8 +2160,9 @@ impl Entry {
                 (None, None, None)
             };
             counts_changed |= self.visit.set_source_count(Source::Library, lib_count);
-            if self.ext.library_games_count != game_count || self.ext.tools_count != tool_count {
-                self.ext.library_games_count = game_count;
+            let games_with_shortcuts = merge_library_count(game_count, shortcut_count);
+            if self.ext.library_games_count != games_with_shortcuts || self.ext.tools_count != tool_count {
+                self.ext.library_games_count = games_with_shortcuts;
                 self.ext.tools_count = tool_count;
                 counts_changed = true;
             }
@@ -2115,7 +2200,7 @@ impl Entry {
                                 // can advance the Store slot. Short explicit queries
                                 // are still issued once their live submission matches.
                                 if super::store_auto_query(&query) { stage = Stage::Debounce; }
-                                return (false, Projection::Loading);
+                                return (false, store_before_poll(&query, self.editor_fenced));
                             };
                             let result = search_store(st, cx, &query, fresh);
                             let waiting_for_locale = result.is_none() && self.owner.country.is_none();
@@ -2135,12 +2220,17 @@ impl Entry {
             // Store is not requested for the idle projection. For an active
             // query a missing answer is unknown, never an empty response.
             use projection::AllSourceState as All;
-            let library_source = All::from_projection(&lib_rows);
+            let library_source = match (All::from_projection(&lib_rows), shortcut_count) {
+                (All::Empty | All::Matches, None) => All::Unknown,
+                (All::Empty, Some(n)) if n > 0 => All::Matches,
+                (state, _) => state,
+            };
             let friends_source = match friend_count {
                 None => All::Unknown,
                 Some(0) => All::Empty,
                 Some(_) => All::Matches,
             };
+            let store_awaits_submit = matches!(store_rows.as_ref(), Some(Projection::AwaitingSubmit));
             let store_source_state = if query_empty { All::Empty } else {
                 store_rows.as_ref().map_or(All::Unknown, All::from_projection)
             };
@@ -2160,6 +2250,7 @@ impl Entry {
             let mut cards: Vec<UnifiedCard<'_>> = Vec::new();
             let lib_games = lib_partition.as_deref().into_iter().flat_map(|p| p.group(&p.games));
             let lib_tools = lib_partition.as_deref().into_iter().flat_map(|p| p.group(&p.tools));
+            let shortcuts = shortcut_rows.as_deref().unwrap_or_default();
             match self.ext.tab {
                 SearchTab::All => {
                     let mut seen_apps = HashSet::with_capacity(lib_count.unwrap_or(0));
@@ -2167,6 +2258,7 @@ impl Entry {
                         seen_apps.insert(id);
                         cards.push(UnifiedCard::Library { id, title, source: Source::Library });
                     }
+                    cards.extend(shortcuts.iter().map(UnifiedCard::Shortcut));
                     for fr in &friend_hits {
                         cards.push(UnifiedCard::Friend(fr));
                     }
@@ -2187,6 +2279,7 @@ impl Entry {
                     for (id, title) in lib_games {
                         cards.push(UnifiedCard::Library { id, title, source: Source::Library });
                     }
+                    cards.extend(shortcuts.iter().map(UnifiedCard::Shortcut));
                 }
                 SearchTab::Friends => {
                     for fr in &friend_hits {
@@ -2311,6 +2404,49 @@ impl Entry {
                                 self.ext.grid_focus = Some(GridFocusStamp { tab: self.ext.tab, anchor, slot });
                                 self.visit.remember_focus(anchor);
                                 bp.open(Page::Game(id), f.now);
+                                self.save(ui);
+                                return grid.bottom - top + 24.0 * s;
+                            }
+                        }
+                        UnifiedCard::Shortcut(row) => {
+                            let Some(key) = self.visit.shortcut_key(row.key) else { continue; };
+                            let anchor = FocusAnchor::Shortcut(key);
+                            // A label/cover replacement may reuse the Library key.
+                            // Keep focus on the logical row, but retire its old press.
+                            let witness = Id::new((&row.name, &row.custom_cover));
+                            let (hit, accepted) = card_activation.focus_hit(bp, ui,
+                                SearchActionAnchor::Shortcut(key, witness), card.container, |bp| {
+                                    shelf_hit(browse, || {
+                                        bp.focus.item(ui, focus_id(anchor), card.container, clip, Place::Page)
+                                    })
+                                });
+                            if browse && bp.focus.current == Some(focus_id(anchor)) {
+                                focus_candidates[0] = Some(anchor);
+                                painted_grid_focus = Some(GridFocusStamp { tab: self.ext.tab, anchor, slot });
+                            }
+                            if hit.focused { bp.focus.hide_ring(); }
+                            if card.container.intersects(clip) {
+                                re5_paint_game_art(&p, card.art_rect, &row.name, s,
+                                    qa_covers.as_mut().map(|q| &mut q.counts), || {
+                                        row.custom_cover.as_deref().map_or(w::ImageState::Missing, |url|
+                                            w::paint_cover_state(ui, card.art_rect, url, CornerRadius::ZERO))
+                                    });
+                                re5_paint_status(&p, card, Some(SearchStatusIcon::Library),
+                                    t!("Non-Steam game"), hit.focused, s);
+                            }
+                            if accepted
+                                && matches!(self.ext.tab, SearchTab::All | SearchTab::Library)
+                                && bp.page() == Page::Search && !bp.osk_open()
+                                && self.visit.session_current(search_session(f))
+                                && self.visit.shortcut_current(key, &owner(bp, f),
+                                    bp.query.trim(), bp.query_changed.to_bits())
+                                && super::super::shortcuts::scoped_shortcut_row(f, key.owner, key.key)
+                                    .is_some_and(|live| same_shortcut_card(row, &live))
+                                && super::super::shortcuts::open_shortcut_detail(bp, ui, f, key.owner, key.key)
+                                && bp.page() != Page::Search
+                            {
+                                self.ext.grid_focus = Some(GridFocusStamp { tab: self.ext.tab, anchor, slot });
+                                self.visit.remember_focus(anchor);
                                 self.save(ui);
                                 return grid.bottom - top + 24.0 * s;
                             }
@@ -2506,6 +2642,8 @@ impl Entry {
                         }
                     }
                     SearchTab::Library => match lib_rows {
+                        status if complete_empty_category(&status) && shortcut_count.is_none() =>
+                            notice(ui, left, s, &mut y, t!("Some search results are unavailable"), false),
                         status if complete_empty_category(&status) => {
                             if let Some(text) = complete_search_empty_label(query_empty) {
                                 notice(ui, left, s, &mut y, &text, false);
@@ -2536,6 +2674,9 @@ impl Entry {
                                 Projection::Unavailable if store_offline => {
                                     notice(ui, left, s, &mut y, t!("Offline"), false);
                                 }
+                                Projection::AwaitingSubmit => {
+                                    notice(ui, left, s, &mut y, &store_submit_notice(&query), false);
+                                }
                                 other => status_notice_ref(ui, left, s, &mut y, other, true),
                             }
                         }
@@ -2558,6 +2699,9 @@ impl Entry {
                             notice(ui, left, s, &mut y, t!("The store didn't load"), true),
                         All::Unknown if all_offline =>
                             notice(ui, left, s, &mut y, t!("Offline"), false),
+                        All::Unknown if store_awaits_submit && library_source == All::Empty
+                            && friends_source == All::Empty =>
+                            notice(ui, left, s, &mut y, &store_submit_notice(&query), false),
                         All::Failed | All::Unknown | All::Matches =>
                             notice(ui, left, s, &mut y, t!("Some search results are unavailable"), false),
                     },
@@ -2565,7 +2709,8 @@ impl Entry {
             }
 
             if self.ext.tab == SearchTab::All && !cards.is_empty()
-                && [library_source, friends_source, store_source_state].contains(&All::Unknown)
+                && ([library_source, friends_source].contains(&All::Unknown)
+                    || (!store_awaits_submit && store_source_state == All::Unknown))
             {
                 // A partial Library projection already paints its own literal
                 // offline reason below. Do not duplicate the status.
@@ -2575,6 +2720,11 @@ impl Entry {
                 }
             }
 
+            if self.ext.tab == SearchTab::Library && !cards.is_empty()
+                && (shortcut_count.is_none() || lib_unavailable)
+            {
+                notice(ui, left, s, &mut y, t!("Some search results are unavailable"), false);
+            }
             if matches!(self.ext.tab, SearchTab::All | SearchTab::Library | SearchTab::Tools)
                 && let Some(status) = lib_partial
             {
@@ -3033,7 +3183,7 @@ fn status_notice_ref<T>(ui: &Ui, left: f32, s: f32, y: &mut f32, status: &Projec
             };
             notice(ui, left, s, y, &label, false);
         },
-        Projection::Ready(_) | Projection::Partial(_, _) => {}
+        Projection::Ready(_) | Projection::Partial(_, _) | Projection::AwaitingSubmit => {}
     }
 }
 
@@ -3218,6 +3368,49 @@ mod tests {
         assert_eq!(bp.focus.current, Some(other), "no stealing an already moved focus");
         assert!(!ext.observe_keyboard(true, true, false));
         assert!(!ext.observe_keyboard(false, true, true), "no old keyboard return on new owner/visit");
+    }
+
+    #[test]
+    fn w52_short_unsubmitted_store_is_not_loading_or_confirmed_empty() {
+        use projection::AllSourceState as All;
+        for query in ["v", "\u{ff56}", "\u{436}"] {
+            let waiting = store_before_poll::<Vec<u32>>(query, false);
+            assert_eq!(waiting, Projection::AwaitingSubmit);
+            assert!(!complete_empty_category(&waiting));
+            assert_eq!(projection::all_sources_state([
+                All::Empty, All::Empty, All::from_projection(&waiting),
+            ]), All::Unknown);
+        }
+        for (query, fenced) in [("英", false), ("ying", false), ("v", true)] {
+            assert_eq!(store_before_poll::<Vec<u32>>(query, fenced), Projection::Loading);
+        }
+    }
+
+    #[test]
+    fn w52_search_mixes_unique_nonsteam_keys_without_faking_empty_or_merging_titles() {
+        let row = |id, name: &str| ShortcutRow {
+            key: Id::new(id), name: name.to_owned(), running: false, custom_cover: None,
+        };
+        let rows = matching_shortcut_rows(vec![
+            row(1, "星海"), row(2, "星海"), row(3, "星海"), row(3, "Ocean"), row(4, "Other"),
+        ], "xh");
+        assert_eq!(rows.len(), 2);
+        assert_ne!(rows[0].key, rows[1].key);
+        assert!(!same_shortcut_card(&rows[0], &rows[1]));
+        assert!(!same_shortcut_card(&rows[0], &ShortcutRow {
+            key: rows[0].key, name: "Replaced".into(), running: false, custom_cover: None,
+        }));
+        assert_eq!(merge_library_count(Some(3), Some(rows.len())), Some(5));
+        assert_eq!(merge_library_count(Some(0), None), None);
+        assert_eq!(merge_library_count(None, Some(rows.len())), Some(2));
+    }
+
+    #[test]
+    fn w52_blank_bundle_value_keeps_current_locale_control_label() {
+        for value in ["", " \t", "\u{3000}\u{a0}"] {
+            assert_eq!(nonblank_search_label(value.into(), "Biblioth\u{e8}que"), "Biblioth\u{e8}que");
+        }
+        assert_eq!(nonblank_search_label("Todos".into(), "All"), "Todos");
     }
 
     #[test]

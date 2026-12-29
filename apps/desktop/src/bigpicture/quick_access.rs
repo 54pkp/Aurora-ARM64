@@ -14,7 +14,7 @@ use super::steam_ui::{primitives, qam::{self, Gap12, rail}};
 use super::steam_ui::qam::quick_settings::{self, QuickSettingsNavigation};
 use super::steam_ui::qam::performance::{DisabledSliderCaption, DisabledToggleRow, PerformanceReadout, ReadoutKind, draw_readout};
 use super::color_pass::{
-    ColorPreset, DISPLAY_TEMP_STEPS_K, VIBRANCY_MAX, VIBRANCY_MIN,
+    ColorPreset, DISPLAY_TEMP_STEPS_K, DISPLAY_VIBRANCY_STEPS,
 };
 use super::system::display_ergonomics::{NightControl, NightModeConfig};
 use super::system::recording::{RecordingMode, RecordingState};
@@ -1597,6 +1597,14 @@ fn take_steam_sticky_header(ctx: &egui::Context) -> Option<StickyDeckyHeader> {
 }
 
 impl SectionState {
+    fn finish_performance_view(&mut self, was_basic: bool, basic: bool) {
+        // The per-game switch above this button is added/removed on the next
+        // paint. A manual offset for the old face must not suppress its reveal.
+        if was_basic != basic && self.focus.current == Some(qa_id("perf-advanced-view")) {
+            self.steam_manual_row = None;
+        }
+    }
+
     fn reveal_pending_steam_row(&mut self, viewport: Rect, height: f32, scale: f32, row: Rect) -> bool {
         let view = viewport.height();
         if !viewport.is_finite() || !viewport.is_positive() || !height.is_finite()
@@ -3603,6 +3611,15 @@ fn initial_host_focus_candidates(
     initial_focus_candidates(section, help_active, playing)
 }
 
+fn steam_rail_entry_candidates(section: Section, help_active: bool, playing: Option<AppId>) -> Vec<Id> {
+    if matches!(section, Section::Performance) && !help_active && playing.is_none() {
+        // Steam omits the scope heading. Its next legacy candidate, overlay-enabled,
+        // is far below the view switch. Fall back to the first Page row if no hero.
+        return vec![qa_id("perf-battery")];
+    }
+    initial_focus_candidates(section, help_active, playing)
+}
+
 fn initial_focus_candidates(section: Section, help_active: bool, playing: Option<AppId>) -> Vec<Id> {
     let mut ids = Vec::with_capacity(7);
     if playing.is_some() && !help_active && matches!(section, Section::Performance) {
@@ -4476,6 +4493,57 @@ fn w21_qam_reveal_uses_content_coords_and_stays_clamped() {
     assert_eq!(section.scroll.target, 200.0);
 }
 
+#[cfg(test)]
+#[test]
+fn w52_performance_view_reflows_after_manual_scroll_without_losing_the_button() {
+    use super::steam_ui::qam::performance::{VIEW_MODE_ROW_HEIGHT, view_mode_button_face};
+    let id = qa_id("perf-advanced-view");
+    for s in [1.0, 1.42, 1.5] {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let view = Rect::from_min_size(pos2(40.0, 80.0), vec2(280.0 * s, 160.0 * s));
+        let mut state = SectionState::default();
+        state.focus.current = Some(id);
+        state.scroll.pos = 140.0 * s;
+        state.scroll.target = state.scroll.pos;
+        for frame in 0..5 {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let manual = frame == 0;
+                let basic = frame < 3;
+                let switched = frame == 2;
+                let page = clipped_child(ui, view, view);
+                state.focus.begin_drawer(&page, None, switched, |_| false, false);
+                let top = view.top() - state.scroll.pos;
+                // The per-game switch occupies 48 CSS px above the same face
+                // only after the accepted Basic -> Advanced action repaints.
+                let y = top + if basic { 246.0 } else { 294.0 } * s;
+                let row = Rect::from_min_size(pos2(view.left(), y), vec2(view.width(), VIEW_MODE_ROW_HEIGHT * s));
+                let face = view_mode_button_face(row, s).unwrap();
+                let hit = state.focus.item(&page, id, face, view, Place::Page);
+                assert!(hit.focused);
+                assert_eq!(hit.activated, switched);
+                state.focus.end(&[id], id);
+                let height = if basic { 360.0 } else { 720.0 } * s;
+                state.reveal_steam_row(view, height, s, manual, None);
+                state.scroll.follow_drawer(&state.focus, view, manual);
+                state.scroll.clamp(height, view.height());
+                state.scroll.step(&page);
+                state.finish_performance_view(basic, basic && !switched);
+                if basic {
+                    assert!(view.contains_rect(face));
+                    assert_eq!(state.scroll.pos, 140.0 * s, "keep the user's offset on the old layout");
+                } else if frame == 3 {
+                    assert!(face.bottom() > view.bottom());
+                } else {
+                    assert!(view.contains_rect(face));
+                    assert!(face.bottom() <= view.bottom() - STEAM_QAM_FADE * s);
+                }
+            });
+            out.textures_delta.clear();
+        }
+    }
+}
+
 pub(super) fn show(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect, launcher: LauncherQamFrame,
 ) {
@@ -4730,6 +4798,7 @@ fn show_with_geometry(
     let active_rail_tabs = drawer.steam_rail_tabs();
     let active_rail_ids = visible_rail_ids(active_rail_tabs.len());
     let active_steam_tab = drawer.active_steam_tab();
+    let was_basic = drawer.perf_profile.steam_basic_view();
     let help_active = drawer.help_active;
     let active_section = drawer.section;
     let body_input_blocked = steam_skin && drawer.body_input_gate.blocked();
@@ -4793,7 +4862,7 @@ fn show_with_geometry(
         && section.focus.current.is_some_and(|id| active_rail_ids.contains(&id))
     {
         help_focus.map_or_else(
-            || initial_focus_candidates(active_section, help_active, playing),
+            || steam_rail_entry_candidates(active_section, help_active, playing),
             |id| vec![id],
         )
     } else {
@@ -4950,8 +5019,10 @@ fn show_with_geometry(
         s,
         steam_skin,
     );
+    let launcher_performance = launcher.is_some() && playing.is_none()
+        && active_steam_tab == SteamRailTab::Performance;
     if let Some(layout) = steam_layout {
-        viewport.max.y = viewport.max.y.min(layout.viewport.bottom()).max(viewport.top());
+        viewport = steam_body_viewport(viewport, layout, launcher_performance);
     }
     let body_top = viewport.top();
     let body_clip = viewport.intersect(outer_clip);
@@ -5426,7 +5497,9 @@ fn show_with_geometry(
             }
         }
     }
-    if steam_skin {
+    // The stock Performance top view previews the next switch up to the
+    // footer edge. Keep the normal fade once the user scrolls.
+    if steam_skin && !(launcher_performance && section.scroll.pos <= 0.0) {
         paint_steam_qam_scroll_fades(
             body_ui.painter(),
             viewport,
@@ -5514,6 +5587,9 @@ fn show_with_geometry(
         body_active && !close,
         !did_reveal && !(steam_skin && sticky_header.is_some()),
     );
+    if steam_skin && active_steam_tab == SteamRailTab::Performance {
+        section.finish_performance_view(was_basic, drawer.perf_profile.steam_basic_view());
+    }
     // In Steam Game Mode, rows render white-fill/dark-ink focus directly; suppress Aurora's accent ring.
     if !steam_skin {
         section.focus.paint_ring(ui, &theme, s, 12.0 * s, body_clip);
@@ -6588,6 +6664,8 @@ struct QamPerfEditFrame {
     fps_pad_scope: Option<Id>,
     fps_pad_hold: Option<QamFpsPadHold>,
     color_revision: Option<u64>,
+    gpu_proof: Option<perf_profile::GpuEditProof>,
+    gpu_rail: Option<(Id, Rect, Rect)>,
 }
 
 #[derive(Clone, Default)]
@@ -6610,7 +6688,7 @@ fn begin_qam_perf_edits(ctx: &egui::Context, owner: Id, viewport: Rect, input: Q
         gate.current = Some(QamPerfEditFrame {
             number, owner, profile: None, viewport, input, rows: Vec::new(),
             fps: None, fps_keys_owned: false, fps_pad_scope: None, fps_pad_hold: None,
-            color_revision: None,
+            color_revision: None, gpu_proof: None, gpu_rail: None,
         });
     });
 }
@@ -6633,10 +6711,31 @@ fn qam_perf_edit_profile(
                 frame.fps_keys_owned = false;
                 frame.fps_pad_scope = None;
                 frame.fps_pad_hold = None;
+                frame.gpu_proof = None;
+                frame.gpu_rail = None;
                 frame.profile = profile;
             }
         }
     });
+}
+
+fn qam_perf_gpu_proof(ctx: &egui::Context, proof: perf_profile::GpuEditProof) {
+    ctx.data_mut(|data| {
+        let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        if let Some(frame) = &mut gate.current {
+            if frame.gpu_proof.as_ref() != Some(&proof) {
+                frame.gpu_rail = None;
+                frame.rows.retain(|(item, _)| !is_gpu_perf_edit(*item));
+            }
+            frame.gpu_proof = Some(proof);
+        }
+    });
+}
+
+fn is_gpu_perf_edit(item: Id) -> bool {
+    ["perf-manual-gpu", "perf-gpu-select-supported", "perf-gpu-mhz",
+        "perf-manual-gpu-takeover", "perf-manual-gpu-retry"]
+        .into_iter().any(|key| item == qa_id(key))
 }
 
 fn end_qam_perf_edits(ctx: &egui::Context) -> Option<(Id, Rect)> {
@@ -6672,13 +6771,17 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
         );
         let full = enabled && field.is_finite() && field.is_positive() && clip.contains_rect(field);
         let is_color = item == qa_id("display-color-preset");
+        let is_gpu = is_gpu_perf_edit(item);
         let eligible = full && frame.input.eligible && !discard
-            && (!is_color || frame.color_revision.is_some());
+            && (!is_color || frame.color_revision.is_some())
+            && (!is_gpu || frame.gpu_proof.as_ref().is_some_and(|proof|
+                item == qa_id("perf-manual-gpu") || proof.writable()));
         let stable = eligible && gate.previous.as_ref().is_some_and(|before| {
             before.number.checked_add(1) == Some(frame.number)
                 && before.owner == frame.owner && before.profile == frame.profile
                 && before.viewport == frame.viewport && before.rows.contains(&(item, field))
                 && (!is_color || before.color_revision == frame.color_revision)
+                && (!is_gpu || before.gpu_proof == frame.gpu_proof)
         });
         if eligible {
             frame.rows.push((item, field));
@@ -6842,6 +6945,9 @@ fn qam_perf_fps_edit<T>(
 
 fn qa_value_step(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hit: &Hit) -> i32 {
     qam_perf_row_edit(rows, step, item, rect, hit).unwrap_or_else(|| {
+        if is_steam_skin(rows.ui.ctx()) && is_gpu_perf_edit(item) {
+            return 0; // no current managed GPU proof, no input authority
+        }
         if rows.active && (hit.activated || rect.intersect(rows.clip).is_positive()) {
             step.for_item(item, hit.activated)
         } else {
@@ -7063,6 +7169,10 @@ pub(super) fn qa_button(
         rows.s,
         &palette,
     );
+    if is_gpu_perf_edit(id) {
+        return qam_perf_row_edit(rows, Step { item: None, delta: 0 }, id, rect, &hit)
+            .is_some_and(|direction| direction > 1);
+    }
     hit.activated
 }
 
@@ -7497,7 +7607,10 @@ fn qa_notch_slider(
     if steam_skin && let Some(revision) = color_revision {
         return qam_color_rail_edit(rows, step, item, visible, bar, hit.focused, revision, count, selected);
     }
-    let guarded_perf_track = steam_skin && matches!(key, "perf-profile-scaling" | "perf-gpu-mhz" | "perf-profile-overlay");
+    if steam_skin && key == "perf-gpu-mhz" {
+        return qam_scoped_notch_rail_edit(rows, step, item, visible, bar, hit.focused, None, count, selected);
+    }
+    let guarded_perf_track = steam_skin && matches!(key, "perf-profile-scaling" | "perf-profile-overlay");
     let pointer = if guarded_perf_track {
         steam_perf_track_pointer(rows, visible, bar, key == "perf-profile-overlay")
     } else {
@@ -7542,6 +7655,16 @@ fn qam_color_rail_edit(
     rows: &DrawerRows<'_>, step: Step, item: Id, visible: Rect, bar: Rect,
     focused: bool, revision: u64, count: usize, selected: usize,
 ) -> Option<usize> {
+    qam_scoped_notch_rail_edit(rows, step, item, visible, bar, focused, Some(revision), count, selected)
+}
+
+// Color and manual GPU keep distinct evidence. GPU uses the exact managed
+// capability and ordered target list, never a color revision or a hash of it.
+#[allow(clippy::too_many_arguments)]
+fn qam_scoped_notch_rail_edit(
+    rows: &DrawerRows<'_>, step: Step, item: Id, visible: Rect, bar: Rect,
+    focused: bool, color_revision: Option<u64>, count: usize, selected: usize,
+) -> Option<usize> {
     let ctx = rows.ui.ctx();
     let clip = rows.clip.intersect(rows.ui.clip_rect()).intersect(visible);
     let grab = bar.expand2(vec2(12.0 * rows.s, 15.0 * rows.s)).intersect(clip);
@@ -7554,20 +7677,36 @@ fn qam_color_rail_edit(
     let (number, owner, eligible, stable, touch, delta) = ctx.data_mut(|data| {
         let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
         let frame = gate.current.as_mut()?;
+        let current_proof = color_revision.map_or_else(
+            || frame.gpu_proof.as_ref().is_some_and(perf_profile::GpuEditProof::writable),
+            |revision| frame.color_revision == Some(revision),
+        );
         let eligible = rows.active && rows.ui.is_enabled() && frame.input.eligible && !discard
-            && frame.color_revision == Some(revision)
-            && grab.is_finite() && grab.is_positive() && bar.is_finite() && bar.is_positive();
+            && current_proof && grab.is_finite() && grab.is_positive()
+            && bar.is_finite() && bar.is_positive();
         let stable = eligible && gate.previous.as_ref().is_some_and(|before| {
+            let same_proof = color_revision.map_or_else(
+                || before.gpu_proof == frame.gpu_proof
+                    && before.gpu_rail == Some((item, bar, visible)),
+                |revision| before.color_revision == Some(revision),
+            );
             before.number.checked_add(1) == Some(frame.number)
                 && before.owner == frame.owner && before.profile == frame.profile
-                && before.viewport == frame.viewport && before.color_revision == Some(revision)
+                && before.viewport == frame.viewport && same_proof
                 && before.rows.contains(&(item, grab))
         });
-        if eligible { frame.rows.push((item, grab)); }
+        if eligible {
+            frame.rows.push((item, grab));
+            if color_revision.is_none() { frame.gpu_rail = Some((item, bar, visible)); }
+        }
         let delta = if focused && frame.input.focus == Some(item) {
             step.for_item(item, frame.input.a)
         } else { 0 };
-        Some((frame.number, frame.owner.with((frame.profile, item, revision)), eligible,
+        let owner = color_revision.map_or_else(
+            || frame.owner.with((frame.profile, item, "gpu-rail")),
+            |revision| frame.owner.with((frame.profile, item, revision)),
+        );
+        Some((frame.number, owner, eligible,
             stable, frame.input.touch && !frame.input.a && delta == 0, delta))
     })?;
     if eligible && !stable && (focused || over) { ctx.request_repaint(); }
@@ -8851,6 +8990,17 @@ fn qam_body_viewport(
     (viewport, pinned)
 }
 
+fn steam_body_viewport(mut body: Rect, layout: rail::QamLayout, launcher_performance: bool) -> Rect {
+    // ROOT already removed the footer from the launcher pane. Performance
+    // keeps its safe clearance in the scroll tail and focus reveal margin.
+    body.max.y = if launcher_performance {
+        layout.content_pane.bottom()
+    } else {
+        body.bottom().min(layout.viewport.bottom())
+    }.max(body.top());
+    body
+}
+
 fn qam_viewport_bottom(steam: bool, bottom: f32, banner: f32, body: f32, s: f32) -> f32 {
     if steam { (bottom - 12.0 * s).max(body) } else { bottom - default_qam_footer(bottom - banner, s) }
 }
@@ -9663,7 +9813,13 @@ fn steam_quick_settings_rows(
         free &= !controls.show_mic_mute(rows, bp, f, step, free && audio_ready);
         free &= !controls.show_mixer(rows, bp, f, step, free && audio_ready);
         rows.active = rows_were_active && !revealing;
+        let recording_page_before = bp.page_focus_epoch;
         free &= !recording.show(rows, bp, f, free, drawer_instance, drawer_visit);
+        if bp.page_focus_epoch != recording_page_before && matches!(bp.page(), Page::Media(_)) {
+            *action_admitted = true;
+            rows.active = rows_were_active;
+            return true; // successful explicit recording navigation closes the drawer
+        }
         if action.is_none() && accepts_quick_writes && !free && !revealing { *action_admitted = true; }
         draw_offline_switch(rows, bp, f, free);
         rows.active = rows_were_active;
@@ -10479,12 +10635,139 @@ fn draw_qam_covered_replay_row(
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReplayNavRowKey {
+    receipt: crate::app::ReplayFeedbackKey,
+    drawer: u64,
+    visit: u64,
+    page: u64,
+    viewport: egui::ViewportId,
+    rect: [u32; 4],
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+struct ReplayNavGesture {
+    gate: QamPresentedGate<ReplayNavRowKey>,
+    pointer: Option<ReplayNavRowKey>,
+    focused: Option<(ReplayNavRowKey, u64)>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl ReplayNavGesture {
+    fn observe(&mut self, key: Option<ReplayNavRowKey>, frame: u64) -> bool {
+        if key.is_none() || frame < self.gate.last_frame
+            || frame > self.gate.last_frame.saturating_add(1)
+            || self.pointer.is_some_and(|old| Some(old) != key)
+            || self.focused.is_some_and(|(old, _)| Some(old) != key) {
+            self.pointer = None;
+            self.focused = None;
+        }
+        self.gate.observe(key, frame)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn draw_replay_navigation_row(rows: &mut DrawerRows<'_>, gesture: &mut ReplayNavGesture,
+    mut key: ReplayNavRowKey, eligible: bool) -> bool {
+    let label = t!("Media");
+    let ctx = rows.ui.ctx().clone();
+    let frame = ctx.cumulative_frame_nr();
+    let s = rows.s;
+    let width = rows.span.span() + 2.0*steam_skin_panels::QAM_CONTENT_PAD_X*s;
+    let (pad, icon_w, galley) = manual_caption_size(rows.ui.painter(), width, s, label);
+    let rect = steam_qam_field_rect(rows, (galley.size().y + 18.0*s).max(48.0*s)/s);
+    key.rect = [rect.left(), rect.top(), rect.right(), rect.bottom()].map(f32::to_bits);
+    let full = manual_whole_row(rect, rows.clip, rows.ui.clip_rect());
+    let enabled = eligible && rows.active && rows.ui.is_enabled() && !ctx.will_discard();
+    let interactive = enabled && full.is_some() && rows.ui.is_visible();
+    let armed = gesture.observe(interactive.then_some(key), frame);
+    // Clipped rows may reveal/scroll but never activate.
+    let hit = enabled.then(|| rows.focus.item(rows.ui, qa_id("recording-media-receipt"),
+        rect, full.unwrap_or(Rect::NOTHING), rows.place));
+    let focused = hit.as_ref().is_some_and(|hit| hit.focused);
+    let prior_focus = gesture.focused.is_some_and(|(old, at)|
+        old == key && at.checked_add(1) == Some(frame));
+    if focused { rows.focus.hide_ring(); }
+    let (pressed, down, released, origin, position) = rows.ui.input(|i| {
+        let p = &i.pointer;
+        (p.primary_pressed(), p.primary_down(), p.primary_released(), p.press_origin(), p.interact_pos())
+    });
+    let pointer_busy = pressed || down || released;
+    let activated = hit.as_ref().is_some_and(|hit| hit.activated);
+    let clicked = hit.as_ref().and_then(|hit| hit.response.as_ref()).is_some_and(|r| r.clicked());
+    if pressed && interactive && armed && origin.is_some_and(|p| rect.contains(p)) {
+        gesture.pointer = Some(key);
+    }
+    // A drag off, clipping, replacement or old release cannot carry intent.
+    if !pointer_busy || down && position.is_none_or(|p| !rect.contains(p)) { gesture.pointer = None; }
+    let pointer_ok = released && clicked && interactive && armed
+        && position.is_some_and(|p| rect.contains(p)) && gesture.pointer == Some(key);
+    if released { gesture.pointer = None; }
+    let pad_ok = !pointer_busy && activated && focused && prior_focus && interactive && armed;
+    gesture.focused = (interactive && focused).then_some((key, frame));
+    let accept = pointer_ok || pad_ok;
+    if accept { gesture.gate.spend(frame); }
+    else if gesture.gate.presented(frame, interactive, !pointer_busy && !activated)
+        || interactive && !armed && (released || activated) {
+        ctx.request_repaint();
+    }
+    let visible = rect.intersect(rows.clip).intersect(rows.ui.clip_rect());
+    if visible.is_positive() {
+        let palette = SteamSkinPalette::steam_deck_dark();
+        let mut painter = rows.ui.painter().with_clip_rect(visible);
+        if !enabled { painter.set_opacity(rows.ui.opacity() * 0.55); }
+        if focused {
+            steam_skin_panels::paint_qam_focused_surface(&painter, rect,
+                paint::radius(rect.width().min(rect.height())*0.5), s);
+        } else { steam_skin_panels::paint_qam_field_surface(&painter, rect, false, s); }
+        paint::line(&painter, pos2(rect.left()+pad, rect.center().y), Align2::LEFT_CENTER,
+            icons::IMAGE, w::font(19.0*s), palette.text_primary, icon_w);
+        paint::line_galley(&painter,pos2(rect.left()+pad+icon_w,rect.center().y),
+            Align2::LEFT_CENTER,label,galley,palette.text_primary);
+    }
+    accept
+}
+
+#[test]
+fn w52_replay_media_gesture_never_rebinds_new_job_or_visit() {
+    let mut key = ReplayNavRowKey {
+        receipt: crate::app::ReplayFeedbackKey::new(11, 22, 33, 44, 55),
+        drawer: 4, visit: 5, page: 6, viewport: egui::ViewportId::ROOT, rect: [1,2,3,4],
+    };
+    let mut gesture = ReplayNavGesture::default();
+    assert!(!gesture.observe(Some(key), 10));
+    assert!(gesture.gate.presented(10, true, true));
+    assert!(gesture.observe(Some(key), 11));
+    gesture.pointer = Some(key);
+    gesture.focused = Some((key, 11));
+    key.receipt = crate::app::ReplayFeedbackKey::new(11, 22, 33, 44, 56);
+    assert!(!gesture.observe(Some(key), 12));
+    assert!(gesture.pointer.is_none() && gesture.focused.is_none());
+    assert!(gesture.gate.presented(12, true, true));
+    assert!(gesture.observe(Some(key), 13));
+    gesture.pointer = Some(key);
+    key.rect[0] = 2;
+    assert!(!gesture.observe(Some(key), 13));
+    assert!(gesture.pointer.is_none());
+    key.visit += 1;
+    assert!(!gesture.observe(Some(key), 14));
+    assert!(gesture.gate.presented(14, true, true));
+    assert!(gesture.observe(Some(key), 15));
+    gesture.pointer = Some(key);
+    assert!(!gesture.observe(Some(key), 18)); // hidden frames break the press lease
+    assert!(gesture.pointer.is_none());
+    assert!(!gesture.observe(None, 19));
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Default)]
 struct SteamQamRecording {
     toggle: QamPresentedGate<QamRecordingButtonKey>,
     cancel: QamPresentedGate<QamRecordingButtonKey>,
     confirm: QamPresentedGate<QamRecordingButtonKey>,
     replay: QamCoveredReplayGesture,
+    replay_nav: ReplayNavGesture,
     replay_notice: Option<(QamRecordingSession, std::time::Instant,
         Option<crate::app::client_lifecycle::RecentRecordingState>, &'static str)>,
     review: Option<SteamQamRecordingReview>,
@@ -10512,6 +10795,7 @@ impl SteamQamRecording {
         self.cancel = QamPresentedGate::default();
         self.confirm = QamPresentedGate::default();
         self.replay.retire_presentation();
+        self.replay_nav = ReplayNavGesture::default();
         self.replay_notice = None;
         if app.recording_ui.is_reviewing(crate::app::client_lifecycle::RecordingSurface::QuickAccess) {
             app.recording_ui.cancel_unconfirmed();
@@ -10646,6 +10930,32 @@ impl SteamQamRecording {
         // A real result is separate from the request admission. Never label
         // the accepted SaveManual call as a saved clip.
         draw_qam_recording_receipt(rows, info);
+        // HUD is passive. Only this dedicated native row can navigate, after
+        // the same original game has actually exited and this drawer owns input.
+        let nav = bp.replay_navigation_launcher(f.app, &ctx).then(||
+            f.app.replay_navigation().map(|proof| (proof.key, proof.asset.duration_ms))).flatten();
+        if let Some((receipt, duration_ms)) = nav {
+            let seconds = qam_clip_seconds(duration_ms);
+            draw_qam_recording_note(rows, &t!("Clip saved locally ({seconds}s)", seconds = seconds));
+            let key = ReplayNavRowKey { receipt, drawer, visit, page: page_epoch,
+                viewport: ctx.viewport_id(), rect: [0;4] };
+            let nav_eligible = owns_input && action_free && !control.reviewing
+                && !control.awaiting_return && !control.review_elsewhere
+                && bp.focus_arbitrator.active_layer() == super::focus_arbitrator::ForegroundLayer::RightQam;
+            if draw_replay_navigation_row(rows, &mut self.replay_nav, key, nav_eligible) {
+                // Revalidate the exact original receipt, owner and public
+                // launcher scope at the committing edge, not the label.
+                if nav_eligible && page_epoch == bp.page_focus_epoch
+                    && super::screens::media::open_replay_media(bp, f, &ctx, receipt) {
+                    rows.focus.take_press();
+                    play_sound(&ctx, bp, f, Cue::Confirm);
+                    return true;
+                }
+                rows.focus.take_press();
+                ctx.request_repaint();
+                return true;
+            }
+        } else { self.replay_nav = ReplayNavGesture::default(); }
         if control.reviewing || control.awaiting_return || control.review_elsewhere {
             if control.awaiting_return { rows.note(t!("Return to the game to start recording")); }
             if control.reviewing {
@@ -11852,10 +12162,9 @@ fn performance_rows(
     let next_preset = if color_delta == 0 { s_cfg.preset }
         else { stepped(&ColorPreset::ALL, s_cfg.preset, color_delta) };
     // Both sliders are painted from the same confirmed snapshot as the preset.
-    let vib_notches = 16usize;
-    let vib_idx = (((s_cfg.vibrancy - VIBRANCY_MIN) / (VIBRANCY_MAX - VIBRANCY_MIN)) * (vib_notches - 1) as f32)
-        .round().clamp(0.0, (vib_notches - 1) as f32) as usize;
-    let vib_text = format!("{:.2}x", s_cfg.vibrancy);
+    let vib_notches = DISPLAY_VIBRANCY_STEPS.len();
+    let vib_idx = s_cfg.vibrancy_index();
+    let vib_text = format!("{:.2}×", s_cfg.for_controls().vibrancy);
     let next_vib = qa_notch_slider(
         rows, step, "display-color-vibrancy", icons::PALETTE, t!("Color vibrancy"), &vib_text,
         vib_notches, vib_idx, None, Some(color_revision),
@@ -11876,8 +12185,7 @@ fn performance_rows(
             (Some(preset), None, None) if bp.settings.edit_confirmed_color(ctx, f.actions, painted_color,
                 |color| color.apply_preset(preset)) => play_sound(ctx, bp, f, Cue::Confirm),
             (None, Some(idx), None) if bp.settings.edit_confirmed_color(ctx, f.actions, painted_color,
-                |color| color.set_vibrancy(VIBRANCY_MIN + (VIBRANCY_MAX - VIBRANCY_MIN)
-                    * (idx as f32 / (vib_notches - 1) as f32))) => play_sound(ctx, bp, f, Cue::FocusMove),
+                |color| color.set_vibrancy(DISPLAY_VIBRANCY_STEPS[idx])) => play_sound(ctx, bp, f, Cue::FocusMove),
             (None, None, Some(idx)) if bp.settings.edit_confirmed_color(ctx, f.actions, painted_color,
                 |color| color.set_temperature_k(DISPLAY_TEMP_STEPS_K[idx])) => play_sound(ctx, bp, f, Cue::FocusMove),
             _ => {}
@@ -14176,11 +14484,64 @@ fn steam_qam_banner_top_gives_12s_clearance_below_header() {
 
 #[cfg(test)]
 #[test]
+fn w52_steam_performance_right_enters_at_battery_then_down_reaches_view_without_activation() {
+    let tab = SteamRailTab::Performance.tab_id();
+    let preferred = steam_rail_entry_candidates(Section::Performance, false, None);
+    for warm in [false, true] {
+        for preset in [false, true] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            let mut rows = vec![qa_id("perf-battery"), qa_id("perf-profile-overlay")];
+            if preset {
+                rows.push(qa_id("perf-armada-profile"));
+            }
+            rows.push(qa_id("perf-advanced-view"));
+            focus.current = Some(tab);
+            for frame in 0..=rows.len() {
+                let dir = match frame {
+                    0 => None,
+                    1 => Some(Dir::Right),
+                    _ => Some(Dir::Down),
+                };
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    let (_, step, empty) = begin_quick_access_focus(ui, &mut focus, true, rail::RailInput {
+                        visible_tabs: &[tab], preferred_entry: &preferred, active_tab: tab,
+                        decky_subpage: false, dir, pressed: dir.is_some(), active: true,
+                    });
+                    assert_eq!(step.delta, 0);
+                    assert_eq!(empty, frame == 1 && !warm);
+                    let clip = Rect::from_min_size(pos2(80.0, 20.0), vec2(320.0, 240.0));
+                    let rail = Rect::from_min_size(pos2(10.0, 20.0), vec2(48.0, 48.0));
+                    assert!(!focus.item(ui, tab, rail, rail, Place::Bar).activated);
+                    if warm || frame > 0 {
+                        for (i, &id) in rows.iter().enumerate() {
+                            let rect = Rect::from_min_size(pos2(80.0, 20.0 + i as f32 * 56.0), vec2(320.0, 48.0));
+                            assert!(!focus.item(ui, id, rect, clip, Place::Page).activated);
+                        }
+                        // Advanced mode still registers this control below the viewport.
+                        let late = Rect::from_min_size(pos2(80.0, 960.0), vec2(320.0, 48.0));
+                        assert!(!focus.item(ui, qa_id("overlay-enabled"), late, clip, Place::Page).activated);
+                    }
+                    if empty && !preferred.is_empty() {
+                        focus.end_drawer_entry(&preferred, tab);
+                    } else {
+                        focus.end(&[tab], tab);
+                    }
+                });
+                out.textures_delta.clear();
+                assert_eq!(focus.current, Some(if frame == 0 { tab } else { rows[frame - 1] }));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn w41a_performance_right_on_empty_prior_frame_uses_new_page_registration() {
     let ctx = egui::Context::default();
     let tab = SteamRailTab::Performance.tab_id();
     let game = Some(553420);
-    let preferred = initial_focus_candidates(Section::Performance, false, game);
+    let preferred = steam_rail_entry_candidates(Section::Performance, false, game);
     let view = Id::unique(("bp-qa-view", 553420_u32));
     let toggle = qa_id("perf-profile-per-game");
     for got_rows in [false, true] {
@@ -15031,6 +15392,81 @@ fn last_output_and_scheduler_controls_clear_the_steam_drawer_fade() {
             assert!((view.bottom() - (pane_bottom - 12.0 * s)).abs() < 0.001);
             assert_eq!(qam_viewport_bottom(false, pane_bottom, view.top(), view.top(), s),
                 pane_bottom - default_qam_footer(pane_bottom - view.top(), s));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_launcher_performance_previews_gpu_above_footer_and_reveals_whole_switch_on_down() {
+    use super::steam_skin_switch::ActiveSkin;
+    let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let body = Rect::from_min_max(pos2(0.0, 57.0), pos2(1920.0, 1021.0));
+    for (auto_view, pct) in [(true, 100), (false, 100), (true, 150)] {
+        let (layout, s) = rail::LauncherQamFrame { full, body, picture_scale: 1.5, auto_view }
+            .layout(1.0, pct, false, 1.0);
+        let (base, _) = qam_body_viewport(layout.content_pane, body.bottom(), layout.viewport.top(), 0.0, s, true);
+        assert_eq!(steam_body_viewport(base, layout, false), layout.viewport);
+        let view = steam_body_viewport(base, layout, true);
+        assert_eq!(view.bottom(), body.bottom());
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let theme = Theme::daylight();
+        let gpu = qa_id("perf-manual-gpu");
+        let previous = qa_id("perf-profile-tearing");
+        let mut drawer = QuickAccess::new(0.0, Section::Performance);
+        let state = &mut drawer.sections[Section::Performance.index()];
+        state.focus.current = Some(previous);
+        for frame in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                let page = clipped_child(ui, view, view);
+                state.focus.begin_drawer(&page, (frame == 1).then_some(Dir::Down), false, |_| false, false);
+                let origin = view.top() - state.scroll.pos;
+                // M3 starts the GPU field 853 physical pixels below the body origin
+                // at 1.42x. The disabled half-rate field precedes it without a stop.
+                let y = origin + 601.0 * s;
+                let prior = Rect::from_min_size(pos2(view.left(), y - 84.0 * s), vec2(view.width(), 42.0 * s));
+                state.focus.item(&page, previous, prior, view, Place::Page);
+                let pad = steam_skin_panels::QAM_CONTENT_PAD_X * s;
+                let mut rows = DrawerRows {
+                    ui: &page, theme: &theme, focus: &mut state.focus, clip: view,
+                    span: Rangef::new(view.left() + pad, view.right() - pad), y, s,
+                    active: true, place: Place::Page, open_style: true,
+                };
+                assert_eq!(qa_toggle(&mut rows, Step { item: None, delta: 0 }, gpu,
+                    icons::CLOCK, "手动 GPU 频率", false), None);
+                let height = rows.y - origin + STEAM_QAM_BOTTOM_SPACE * s;
+                if frame == 0 && auto_view && pct == 100 {
+                    let center = (y + rows.y) * 0.5;
+                    assert!(layout.viewport.bottom() < center && center < view.bottom());
+                    assert!(rows.y > view.bottom());
+                }
+                state.focus.end(&[previous], previous);
+                if frame > 0 {
+                    assert_eq!(state.focus.current, Some(gpu));
+                    state.reveal_steam_row(view, height, s, false, None);
+                    scroll_body(&page, &state.focus, &mut state.scroll, view, height, 0.0, true);
+                }
+                if frame == 2 {
+                    let row = state.focus.focused().unwrap().0;
+                    assert!(row.top() >= view.top());
+                    assert!(row.bottom() <= view.bottom() - STEAM_QAM_FADE * s);
+                }
+            });
+            out.textures_delta.clear();
+            if frame == 2 || (frame == 0 && auto_view && pct == 100) {
+                let (ink, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "手动 GPU 频率" =>
+                        Some((shape.shape.visual_bounding_rect(), shape.clip_rect)),
+                    _ => None,
+                }).expect("GPU label painted");
+                assert!(clip.bottom() <= body.bottom() && clip.contains(ink.center()));
+                if frame == 2 {
+                    assert!(view.contains_rect(ink));
+                }
+            }
         }
     }
 }

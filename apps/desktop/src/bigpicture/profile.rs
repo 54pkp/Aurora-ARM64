@@ -1082,6 +1082,61 @@ fn sync_profile_focus(hit: &super::focus::Hit, controller: bool) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ProfileHeroGeometry {
+    card: Rect,
+    avatar: Rect,
+    text_left: f32,
+    text_right: f32,
+    title_y: f32,
+    detail_y: f32,
+    title_width: f32,
+    compact_level: Option<(egui::Pos2, f32)>,
+}
+
+impl ProfileHeroGeometry {
+    fn measure(origin: egui::Pos2, width: f32, scale: f32, summary_lines: usize, level: bool) -> Self {
+        let width = width.max(0.0);
+        let badge_reserve = if level { 64.0 * scale } else { 0.0 };
+        let side_text = width - (26.0 + 156.0 + 24.0 + 28.0) * scale;
+        let (avatar, text_left, text_right, title_y, detail_y, title_width, compact_level) =
+            if side_text >= 112.0 * scale + badge_reserve {
+                let avatar = Rect::from_min_size(origin + vec2(26.0 * scale, 26.0 * scale), vec2(156.0 * scale, 156.0 * scale));
+                let text_left = avatar.right() + 24.0 * scale;
+                (avatar, text_left, origin.x + width - 28.0 * scale,
+                    origin.y + 28.0 * scale, origin.y + 74.0 * scale, side_text - badge_reserve, None)
+            } else {
+                let pad = (26.0 * scale).min(width * 0.14);
+                let text_left = origin.x + pad;
+                let text_right = origin.x + width - pad;
+                let text_width = (text_right - text_left).max(0.0);
+                let badge_scale = if level { (text_width / 80.0).min(scale) } else { 0.0 };
+                let avatar_side = (text_width - 56.0 * badge_scale).max(0.0).min(124.0 * scale);
+                let row_top = origin.y + 26.0 * scale;
+                let row_height = avatar_side.max(48.0 * badge_scale);
+                let avatar = Rect::from_min_size(pos2(text_left, row_top), vec2(avatar_side, avatar_side));
+                let compact_level = (badge_scale > 0.0)
+                    .then_some((pos2(text_right - 24.0 * badge_scale, row_top + row_height * 0.5), badge_scale));
+                let title_y = row_top + row_height + 16.0 * scale;
+                (avatar, text_left, text_right, title_y, title_y + 46.0 * scale, text_width, compact_level)
+            };
+        let h = (224.0 + summary_lines.saturating_sub(1) as f32 * 24.0) * scale
+            + (detail_y - origin.y - 74.0 * scale).max(0.0);
+        Self { card: Rect::from_min_size(origin, vec2(width, h)), avatar,
+            text_left, text_right, title_y, detail_y, title_width, compact_level }
+    }
+}
+
+/// A name-only presence is informative, not a game link. Include the actual
+/// app in focus identity so a replacement cannot inherit the old target.
+fn profile_running_game_target(subject: SteamId, persona: &model::Persona) -> Option<(AppId, Id)> {
+    if subject == 0 || persona.steam_id != subject {
+        return None;
+    }
+    let app = persona.game_app_id.filter(|app| *app != 0)?;
+    Some((app, Id::unique(("bp-prof-ingame", subject, app))))
+}
+
 pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, raw_id: SteamId) -> f32 {
     let id = if raw_id == 0 { f.app.state.steam_id } else { raw_id };
     let s = f.s;
@@ -1124,17 +1179,17 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
         .filter(|s| !s.is_empty())
         .map(|s| ((s.len() as f32 / 68.0).ceil() as usize).clamp(1, 3))
         .unwrap_or(1);
-    let hero_h = (224.0 + (summary_lines.saturating_sub(1) as f32) * 24.0) * s;
-    let hero_rect = Rect::from_min_size(pos2(left, y), vec2(width, hero_h));
-    if hero_rect.intersects(ui.clip_rect()) {
+    let hero = ProfileHeroGeometry::measure(pos2(left, y), width, s, summary_lines, level.is_some());
+    let hero_rect = hero.card;
+    if hero_rect.is_positive() && hero_rect.intersects(ui.clip_rect()) {
         let pt = skin_t.as_ref().unwrap_or(&f.t);
-        let p = ui.painter();
+        let p = ui.painter().with_clip_rect(hero_rect);
         let hero_rad = paint::radius(surface_radius(18.0, steam_skin, s));
         p.rect_filled(hero_rect, hero_rad, surface_card_fill(&f.t, steam_skin, 0.84));
         p.rect_stroke(hero_rect, hero_rad, surface_border(steam_skin, 26), egui::StrokeKind::Inside);
 
-        let av_outer = Rect::from_min_size(hero_rect.min + vec2(26.0 * s, 26.0 * s), vec2(156.0 * s, 156.0 * s));
-        let av_inner = av_outer.shrink(12.0 * s);
+        let av_outer = hero.avatar;
+        let av_inner = av_outer.shrink((12.0 * s).min(av_outer.width() * 0.12));
         let still = art::avatar_full(persona.avatar_hash.as_deref());
         let avatar_url = info.as_ref().and_then(|i| i.animated_avatar.as_deref()).unwrap_or(&still);
         let av_rad = paint::radius(surface_radius(10.0, steam_skin, s));
@@ -1153,19 +1208,19 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
             );
         }
 
-        let tx = av_outer.right() + 24.0 * s;
-        let tw = (hero_rect.right() - tx - 28.0 * s).max(120.0);
-        let p = ui.painter();
+        let tx = hero.text_left;
+        let tw = hero.text_right - tx;
+        let p = &p;
         let name_font = w::font_bold(34.0 * s);
-        let badge_reserve = if level.is_some() { 64.0 * s } else { 0.0 };
-        let nw = paint::text_width(p, &name, name_font.clone()).min((tw - badge_reserve).max(40.0 * s));
-        paint::line(p, pos2(tx, hero_rect.top() + 28.0 * s), Align2::LEFT_TOP, &name, name_font, SpPalette::HIGH_EMPHASIS, nw);
+        let name_galley = paint::layout_line(p, &name, name_font, SpPalette::HIGH_EMPHASIS, hero.title_width);
+        let nw = name_galley.size().x.min(hero.title_width);
+        paint::line_galley(p, pos2(tx, hero.title_y), Align2::LEFT_TOP, &name, name_galley, SpPalette::HIGH_EMPHASIS);
         if let Some(lvl) = level {
-            let badge_x = (tx + nw + 32.0 * s).min(hero_rect.right() - 28.0 * s);
-            paint_level_badge(p, pt, pos2(badge_x, hero_rect.top() + 47.0 * s), lvl, s, steam_skin);
+            let (center, badge_scale) = hero.compact_level.unwrap_or((pos2(tx + nw + 32.0 * s, hero_rect.top() + 47.0 * s), s));
+            paint_level_badge(p, pt, center, lvl, badge_scale, steam_skin);
         }
 
-        let mut ty = hero_rect.top() + 74.0 * s;
+        let mut ty = hero.detail_y;
         if let Some(i) = &info {
             let sub: Vec<&str> = [i.real_name.as_str(), i.location.as_str()].into_iter().filter(|x| !x.is_empty()).collect();
             if !sub.is_empty() {
@@ -1197,7 +1252,7 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
         }
         if let Some(since) = info.as_ref().and_then(|i| i.member_since) {
             paint::line(
-                ui.painter(),
+                p,
                 pos2(tx, ty.min(hero_rect.bottom() - 28.0 * s)),
                 Align2::LEFT_TOP,
                 &t!("Member since {date}", date = ui::date(since)),
@@ -1207,7 +1262,7 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
             );
         }
     }
-    y += hero_h + 18.0 * s;
+    y = hero_rect.bottom() + 18.0 * s;
 
     // ---- Action buttons row ----
     let mut bx = left;
@@ -1263,16 +1318,19 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
             .or_else(|| persona.game_app_id.and_then(|g| f.app.state.app_name(g).map(String::from)))
             .unwrap_or_default();
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, 98.0 * s));
-        let hit = bp.focus.item(ui, Id::unique(("bp-prof-ingame", id)), rect, ui.clip_rect(), Place::Page);
+        let target = profile_running_game_target(id, &persona);
+        let hit = target.map(|(_, focus_id)| bp.focus.item(ui, focus_id, rect, ui.clip_rect(), Place::Page));
         let ingame_rad = surface_radius(14.0, steam_skin, s);
         let ingame_col = if steam_skin { SpPalette::FRIEND_IN_GAME } else { f.t.in_game };
         if rect.intersects(ui.clip_rect()) {
             let pt = skin_t.as_ref().unwrap_or(&f.t);
             let p = ui.painter();
-            p.rect_filled(rect, paint::radius(ingame_rad), surface_row_fill(&f.t, steam_skin, 0.84, hit.glow));
+            let glow = hit.as_ref().map_or(0.0, |hit| hit.glow);
+            p.rect_filled(rect, paint::radius(ingame_rad), surface_row_fill(&f.t, steam_skin, 0.84, glow));
             p.rect_stroke(rect, paint::radius(ingame_rad), Stroke::new(1.5 * s, ingame_col.gamma_multiply(0.55)), egui::StrokeKind::Inside);
             let mut tx = rect.left() + 20.0 * s;
-            if let Some(app) = persona.game_app_id {
+            // Do not let an optional cover consume the title lane at high zoom.
+            if let Some((app, _)) = target && rect.width() >= 361.0 * s {
                 let img = Rect::from_center_size(pos2(rect.left() + 106.0 * s, rect.center().y), vec2(170.0 * s, 72.0 * s));
                 let img_rad = paint::radius(surface_radius(8.0, steam_skin, s));
                 if !w::paint_cover(ui, img, &art::header(app), img_rad) {
@@ -1284,11 +1342,13 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
             paint::line(p, pos2(tx, rect.top() + 22.0 * s), Align2::LEFT_TOP, &w::sentence_case(t!("CURRENTLY IN GAME")), w::font_semibold(15.5 * s), ingame_col, rect.right() - tx - 20.0 * s);
             paint::line(p, pos2(tx, rect.bottom() - 22.0 * s), Align2::LEFT_BOTTOM, &game, w::font_bold(24.0 * s), pt.text, rect.right() - tx - 20.0 * s);
         }
-        if hit.focused {
-            apply_profile_focus_ring(bp, ui, rect, ingame_rad, None, steam_skin, s);
-        }
-        if hit.activated && let Some(app) = persona.game_app_id {
-            open_game(bp, f, app);
+        if let (Some(hit), Some((app, _))) = (hit, target) {
+            if hit.focused {
+                apply_profile_focus_ring(bp, ui, rect, ingame_rad, None, steam_skin, s);
+            }
+            if hit.activated {
+                open_game(bp, f, app);
+            }
         }
         y += 116.0 * s;
     }
@@ -4282,6 +4342,57 @@ fn paint_profile_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_profile_hero_keeps_long_name_and_level_in_their_lanes() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for scale in [1.0, 1.42, 1.5] {
+                for width in [240.0, 364.0, 550.0, 940.0] {
+                    for level in [false, true] {
+                        let g = ProfileHeroGeometry::measure(pos2(20.0, 30.0), width, scale, 3, level);
+                        let text = "很长的离线昵称 · Sehr langer Name · synthetic name".repeat(5);
+                        let name = paint::layout_line(ui.painter(), &text, w::font_bold(34.0 * scale), Color32::WHITE, g.title_width);
+                        assert!(g.card.expand(0.1).contains_rect(g.avatar));
+                        assert!(g.card.left() <= g.text_left && g.text_right <= g.card.right());
+                        assert!(g.title_width > 0.0 && g.text_left + g.title_width <= g.text_right + 0.1);
+                        assert!(name.size().x <= g.title_width + 0.1);
+                        let title = Rect::from_min_size(pos2(g.text_left, g.title_y), name.size());
+                        assert!(g.card.expand(0.1).contains_rect(title));
+                        assert!(!title.intersects(g.avatar));
+                        if level {
+                            let (center, badge_scale) = g.compact_level.unwrap_or((
+                                pos2(title.right() + 32.0 * scale, g.card.top() + 47.0 * scale), scale));
+                            let badge = Rect::from_center_size(center, vec2(48.0 * badge_scale, 48.0 * badge_scale));
+                            assert!(g.card.expand(0.1).contains_rect(badge));
+                            assert!(!title.intersects(badge));
+                            assert!(!g.avatar.intersects(badge));
+                        }
+                    }
+                }
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_running_profile_focus_requires_the_current_subject_and_a_real_app() {
+        let mut persona = model::Persona { steam_id: 7, game_name: Some("Synthetic session".into()), ..Default::default() };
+        assert!(persona.in_game());
+        assert!(profile_running_game_target(7, &persona).is_none());
+        persona.game_app_id = Some(0);
+        assert!(profile_running_game_target(7, &persona).is_none());
+        persona.game_app_id = Some(42);
+        let (app, focus) = profile_running_game_target(7, &persona).unwrap();
+        assert_eq!(app, 42);
+        assert!(profile_running_game_target(9, &persona).is_none());
+        assert!(profile_running_game_target(0, &persona).is_none());
+        persona.steam_id = 9;
+        assert_ne!(profile_running_game_target(9, &persona).unwrap().1, focus);
+        persona.steam_id = 7;
+        persona.game_app_id = Some(43);
+        assert_ne!(profile_running_game_target(7, &persona).unwrap().1, focus);
+    }
 
     #[test]
     fn w43_profile_review_cards_measure_wrapping_and_keep_all_lanes_inside() {

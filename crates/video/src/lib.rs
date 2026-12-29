@@ -207,6 +207,10 @@ pub(crate) struct St {
     /// A frame was decoded since the last restart.
     pub has_frame: bool,
     pub video_eos: bool,
+    /// Exclusive end of the last actual queued local picture's proved
+    /// presentation interval. Cleared on every decode restart; metadata
+    /// duration or a drained worker alone cannot establish playback EOF.
+    pub local_frame_end: Option<f64>,
 
     pub audio: Audio,
     pub audio_eos: bool,
@@ -237,6 +241,7 @@ impl St {
         self.free_px.clear();
         self.has_frame = false;
         self.video_eos = false;
+        self.local_frame_end = None;
         self.audio_eos = false;
         self.clock = self.target;
         self.clock_at = Instant::now();
@@ -326,6 +331,24 @@ pub struct Player {
     pub(crate) ui: widget::UiState,
 }
 
+// All local terminal witnesses refer to one decode epoch. The decoder may
+// be drained while its final picture is paused or still due on screen.
+fn local_end_due(want: bool, submitted: bool, changing_picture: bool,
+    clock: f64, end: Option<f64>) -> bool {
+    want && submitted && !changing_picture && end.is_some_and(|end|
+        clock.is_finite() && end.is_finite() && clock >= end)
+}
+
+fn local_seek_target(requested: f64, duration: f64) -> Option<f64> {
+    if !requested.is_finite() { return None; }
+    // Local file PTS use microseconds. Keep a tail seek within the proved
+    // half-open container duration instead of the streaming 50ms preroll
+    // clamp (which collapses an entire short clip to zero).
+    Some(if duration.is_finite() && duration > 0.0 {
+        requested.clamp(0.0,(duration-0.000_001).max(0.0))
+    } else { requested.max(0.0) })
+}
+
 impl Player {
     fn new_shared(ctx: &egui::Context, opts: Options, local: Option<Arc<native_file::LocalControl>>) -> Arc<Shared> {
         let now = Instant::now();
@@ -345,6 +368,7 @@ impl Player {
             free_px: Vec::new(),
             has_frame: false,
             video_eos: false,
+            local_frame_end: None,
             audio: Audio::Pending,
             audio_eos: false,
             clock: 0.0,
@@ -445,6 +469,9 @@ impl Player {
         st.last_poll = now;
         st.auto_paused = false;
         let want = !st.paused;
+        let local = self.sh.local.as_ref();
+        let local_end = (local.is_some() && st.video_eos).then_some(st.local_frame_end).flatten();
+        let local_submitted = local.is_none_or(|control| control.painted(st.epoch));
 
         // The clock.
         let mut clock = st.clock;
@@ -465,7 +492,11 @@ impl Player {
                     if !want || starved {
                         st.running = false;
                     }
-                } else if want && st.ready && (st.has_frame || st.video_eos) && !st.frames.is_empty() {
+                } else if want && st.ready && local_submitted && (st.has_frame || st.video_eos)
+                    && (!st.frames.is_empty() || local_end.is_some_and(|end| clock < end)) {
+                    // A short paused selection can already have drained all
+                    // packets. Once its actual frame has been submitted, play
+                    // the remaining proved duration even without another frame.
                     st.running = true;
                     st.clock_at = now;
                 }
@@ -477,6 +508,10 @@ impl Player {
         }
         if let Some(bounds) = selection {
             clock = clock.min(bounds.end_us as f64 / 1e6);
+        }
+        if let Some(end) = local_end {
+            clock = clock.min(end);
+            if st.audio == Audio::Off { st.clock = clock; }
         }
 
         // The frame for this moment: the newest one that is due. Right after a
@@ -508,8 +543,9 @@ impl Player {
         if pick.is_some() {
             self.sh.notify();
         }
-        if selection.is_some() && fresh && pick.is_none() && st.video_eos && st.frames.is_empty() {
-            st.error = Some("No picture inside authorized selection".into());
+        if local.is_some() && fresh && pick.is_none() && st.video_eos && st.frames.is_empty() {
+            st.error = Some(if selection.is_some() { "No picture inside authorized selection".into() }
+                else { i18n::t!("No video frames could be decoded.").to_string() });
             self.status = Status::Failed;
             self.tex = None;
             self.ended_flag = false;
@@ -521,7 +557,15 @@ impl Player {
         let epoch = st.epoch;
         let next_due = st.frames.front().map(|f| f.pts - clock);
 
-        let ended = st.ready && st.audio != Audio::Pending && st.video_eos && st.frames.is_empty() && (st.audio == Audio::Off || st.audio_eos);
+        let drained = st.ready && st.audio != Audio::Pending && st.video_eos
+            && st.frames.is_empty() && (st.audio == Audio::Off || st.audio_eos);
+        let ended = drained && (local.is_none()
+            || local_end_due(want,local_submitted,fresh || pick.is_some(),clock,local_end));
+        if ended && local.is_some() {
+            st.running = false;
+            st.clock = clock;
+            st.clock_at = now;
+        }
         if ended && st.looping {
             let start = selection.map_or(0.0, |b| b.start_us as f64 / 1e6);
             st.restart(start);
@@ -533,7 +577,8 @@ impl Player {
             self.ended_flag = true;
         }
         self.pos = if ended {
-            selection.map_or(st.duration.max(clock), |b| b.end_us as f64 / 1e6)
+            if local.is_some() { local_end.unwrap_or(clock) }
+            else { selection.map_or(st.duration.max(clock), |b| b.end_us as f64 / 1e6) }
         } else { clock };
         self.status = if ended && !st.looping {
             Status::Ended
@@ -641,7 +686,8 @@ impl Player {
     pub fn play(&mut self) {
         // Local playback starts with a decoded frame from this epoch. A
         // backend's availability or a successful open alone is not playback.
-        if self.sh.local.is_some() && self.local_decoded_frame().is_none() {
+        if self.sh.local.as_ref().is_some_and(|control|
+            self.local_decoded_frame().is_none_or(|frame| !control.painted(frame.decode_epoch))) {
             return;
         }
         tracing::debug!("video: play ({:?})", self.status);
@@ -669,14 +715,18 @@ impl Player {
     }
     pub fn seek(&mut self, t: f64) {
         let selection = self.sh.local.as_ref().and_then(|c| c.selection_bounds());
+        let local = self.sh.local.is_some();
         let t = if let Some(bounds) = selection {
             let Some(target) = bounds.target_seconds(t) else { return; };
+            target
+        } else if local {
+            let Some(target) = local_seek_target(t,self.duration()) else { return; };
             target
         } else { t };
         tracing::debug!("video: seek to {t:.2}");
         let mut st = self.sh.lock();
         st.restart(t);
-        if selection.is_some() { st.target = t; st.clock = t; }
+        if local { st.target = t; st.clock = t; }
         self.sh.epoch.store(st.epoch, Ordering::Relaxed);
         drop(st);
         self.ended_flag = false;
@@ -1358,6 +1408,30 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
+    #[test]
+    fn w52_local_eos_waits_for_presented_picture_and_its_actual_end() {
+        // A single, paused frame has already drained the entire bitstream;
+        // neither that nor the decoder's upload alone implies a played end.
+        let end = Some(3.001);
+        assert!(!local_end_due(false,true,false,3.001,end));
+        assert!(!local_end_due(true,false,false,3.001,end));
+        assert!(!local_end_due(true,true,true,3.001,end));
+        assert!(!local_end_due(true,true,false,3.000_999,end));
+        assert!(local_end_due(true,true,false,3.001,end));
+        assert!(!local_end_due(true,true,false,3.001,None));
+        assert!(!local_end_due(true,true,false,f64::NAN,end));
+        assert!((local_seek_target(0.030,0.032).unwrap()-0.030).abs()<1e-12);
+        assert!((local_seek_target(0.032,0.032).unwrap()-0.031_999).abs()<1e-12);
+        assert_eq!(local_seek_target(f64::NAN,0.032),None);
+        let sh=test_shared();
+        let mut state=sh.lock();
+        state.local_frame_end=end;
+        state.video_eos=true;
+        state.restart(0.0);
+        assert_eq!(state.local_frame_end,None);
+        assert!(!state.video_eos);
+    }
+
     fn test_shared() -> Arc<Shared> {
         let now = Instant::now();
         let st = St {
@@ -1376,6 +1450,7 @@ mod tests {
             free_px: Vec::new(),
             has_frame: false,
             video_eos: false,
+            local_frame_end: None,
             audio: Audio::Pending,
             audio_eos: false,
             clock: 0.0,

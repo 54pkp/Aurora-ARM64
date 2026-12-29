@@ -2030,6 +2030,109 @@ fn w08_project_shortcuts(items: &mut Vec<LibraryShortcutItem>, scope: ShortcutSc
     ShortcutView { scope, sort }.project(items);
 }
 
+// The host owns selection, focus, and clamping. A native SelectTab edge
+// offers only its same-visit scroll position to the next active paint.
+#[derive(Clone, Copy)]
+struct LibraryTabScrollBookmark {
+    offset: f32,
+    geometry: [u32; 3],
+    sort: LibrarySortMode,
+    projection: u64,
+}
+
+impl LibraryTabScrollBookmark {
+    fn for_view(model: &LibraryModel, view: Rect, scale: f32, offset: f32) -> Option<Self> {
+        use std::hash::{Hash, Hasher};
+        if model.search_open || !model.search_query.is_empty() || model.active_filter_count != 0
+            || model.ready_only || model.drilled_collection.is_some() || model.loading_library
+            || model.offline_library_empty || !primitives::rect_is_finite(view)
+            || !view.is_positive() || !scale.is_finite() || scale <= 0.0
+        {
+            return None;
+        }
+        let mut signature = std::collections::hash_map::DefaultHasher::new();
+        match model.active_tab {
+            LibraryTab::NonSteam if !model.shortcuts.is_empty()
+                && model.shortcut_view.scope == ShortcutScope::All =>
+            {
+                model.shortcut_view.hash(&mut signature);
+                model.shortcut_revision.hash(&mut signature);
+                for row in &model.shortcuts {
+                    (row.focus_id, row.owner, row.needs_import).hash(&mut signature);
+                }
+            }
+            LibraryTab::Installed | LibraryTab::Soundtracks if !model.games.is_empty() => {
+                for card in &model.games {
+                    (card.focus_id, card.app_id, card.last_played_unix, card.never_played)
+                        .hash(&mut signature);
+                }
+            }
+            _ => return None,
+        }
+        Some(Self {
+            offset,
+            geometry: [view.width().to_bits(), view.height().to_bits(), scale.to_bits()],
+            sort: model.current_sort(),
+            projection: signature.finish(),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LibraryTabScrollMemory {
+    scope: LibraryGridFocusScope,
+    bookmarks: [Option<LibraryTabScrollBookmark>; 3],
+    pending: Option<(LibraryTab, u64)>,
+}
+
+impl LibraryTabScrollMemory {
+    fn new(scope: LibraryGridFocusScope) -> Self {
+        Self { scope, bookmarks: [None; 3], pending: None }
+    }
+
+    fn for_scope(self, scope: LibraryGridFocusScope) -> Self {
+        if self.scope == scope { self } else { Self::new(scope) }
+    }
+
+    fn slot(tab: LibraryTab) -> Option<usize> {
+        match tab {
+            LibraryTab::Installed => Some(0),
+            LibraryTab::NonSteam => Some(1),
+            LibraryTab::Soundtracks => Some(2),
+            _ => None,
+        }
+    }
+
+    fn record(&mut self, model: &LibraryModel, view: Rect, scale: f32, offset: f32,
+        next: LibraryTab, frame: u64)
+    {
+        if model.active_tab == next { return; }
+        if let Some(i) = Self::slot(model.active_tab) {
+            self.bookmarks[i] = (offset.is_finite() && offset > 0.0)
+                .then(|| LibraryTabScrollBookmark::for_view(model, view, scale, offset)).flatten();
+        }
+        self.pending = Self::slot(next).map(|_| (next, frame));
+    }
+
+    fn take(&mut self, model: &LibraryModel, view: Rect, scale: f32, frame: u64,
+        has_new_tab_focus: bool)
+        -> Option<f32>
+    {
+        let (next, source_frame) = self.pending?;
+        if frame == source_frame && model.active_tab != next {
+            return None; // repeated layout of the source tab
+        }
+        self.pending = None;
+        if next != model.active_tab || frame.wrapping_sub(source_frame) > 1 || !has_new_tab_focus {
+            return None;
+        }
+        let saved = self.bookmarks[Self::slot(next)?].take()?;
+        let current = LibraryTabScrollBookmark::for_view(model, view, scale, 0.0)?;
+        (saved.geometry == current.geometry && saved.sort == current.sort
+            && saved.projection == current.projection).then_some(saved.offset)
+    }
+}
+
 /// Authoritative SteamOS Game Mode Library renderer invoked from `screens::library_tab()`.
 /// Returns `(total_content_height, Option<LibraryAction>)`.
 pub(crate) fn draw(
@@ -2151,6 +2254,37 @@ pub(crate) fn draw(
             if f.app.demo { &[] } else { rows.as_slice() }
         },
     });
+    let scroll_slot = Id::unique("bp-library-native-tab-scroll");
+    let scroll_frame = ui.ctx().cumulative_frame_nr();
+    // In the narrow flowing-rail fallback a deep offset would hide the host's
+    // selected tab. Preserve its existing top-entry behavior rather than
+    // installing an off-screen focus target.
+    let tab_rail_pinned = strip_unit.is_some() || shelf.is_some();
+    let mut tab_scroll = live_collection_scope.filter(|_| {
+        super::super::handoff::focused(ui.ctx())
+            && !super::super::shortcuts::library_import_transition(ui.ctx())
+    })
+        .and_then(|(owner, login)| {
+            let parent = model.filter_scope.filter(|scope| scope.owner == owner)?;
+            let scope = LibraryGridFocusScope { parent, login };
+            Some(ui.data(|d| d.get_temp::<LibraryTabScrollMemory>(scroll_slot))
+                .map_or_else(|| LibraryTabScrollMemory::new(scope), |old| old.for_scope(scope)))
+        });
+    let tab_restored = tab_scroll.as_mut().and_then(|memory| memory.take(
+        model, f.view, f.s, scroll_frame, tab_rail_pinned && returned_collection.is_none()
+            && bp.focus.current == Some(model.active_tab.id())
+            && bp.scroller("page").pos == 0.0,
+    ));
+    let top = if let Some(offset) = tab_restored {
+        let scroll = bp.scroller("page");
+        scroll.cancel_drawer_gesture();
+        scroll.pos = offset;
+        scroll.target = offset;
+        bp.focus.take_press();
+        bp.focus.suppress_drawer_pointer();
+        bp.focus.moved = false;
+        f.view.top() - offset
+    } else { top };
     let options_available = !covered && !model.search_open && super::super::handoff::focused(ui.ctx());
     let keyboard_ready = options_available && ui.is_visible() && !chrome::footer_cover_owns_input(bp, ui.ctx());
     let keyboard_options = keyboard_ready && super::super::input::take_footer_key(ui.ctx(), egui::Key::F9);
@@ -2276,6 +2410,16 @@ pub(crate) fn draw(
     }
     if let Some((owner, login)) = live_collection_scope {
         record_nested_collection_action(bp, ui, model, owner, login, action.as_ref());
+    }
+    if let Some(mut memory) = tab_scroll {
+        if let Some(LibraryAction::SelectTab(next)) = action.as_ref()
+            && tab_rail_pinned && !ui.ctx().will_discard()
+        {
+            let max = (height - f.view.height()).max(0.0);
+            let offset = (f.view.top() - top).clamp(0.0, max);
+            memory.record(model, f.view, f.s, offset, *next, scroll_frame);
+        }
+        ui.data_mut(|d| d.insert_temp(scroll_slot, memory));
     }
     (height, action)
 }
@@ -10160,6 +10304,55 @@ mod tests {
         assert_eq!(frame(3.5, Some(2), true), (255, false));
         ctx.run_ui(Default::default(), |_| {}).textures_delta.clear(); // no Library paint on another page
         assert_eq!(frame(3.7, Some(2), true), (0, true));
+    }
+
+    #[test]
+    fn w52_library_return_restores_only_the_unchanged_tab_projection_once() {
+        use LibraryTab::{AllGames, Installed, NonSteam, Soundtracks};
+        for tab in [Installed, NonSteam, Soundtracks] {
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                let model = sample_model(tab);
+                let other = sample_model(AllGames);
+                let scope = LibraryGridFocusScope { parent: model.filter_scope.unwrap(), login: 6 };
+                let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+                let mut memory = LibraryTabScrollMemory::new(scope);
+                memory.record(&model, view, scale, 331.0, AllGames, 21);
+                memory.record(&other, view, scale, 73.0, tab, 22);
+                assert_eq!(memory.take(&other, view, scale, 22, true), None);
+                let returned = memory;
+                let check = |current: &LibraryModel, scale, frame, focused| {
+                    let mut attempt = returned;
+                    attempt.take(current, view, scale, frame, focused)
+                };
+                assert_eq!(memory.take(&model, view, scale, 23, true), Some(331.0));
+                assert_eq!(memory.take(&model, view, scale, 23, true), None);
+                assert_eq!(check(&model, scale, 24, true), None);
+                assert_eq!(check(&model, scale, 23, false), None);
+                assert_eq!(check(&model, scale + 0.1, 23, true), None);
+
+                let mut changed = model.clone();
+                if tab == NonSteam {
+                    changed.shortcuts[0].focus_id = Id::new("replacement");
+                } else {
+                    changed.games.rotate_left(1);
+                }
+                assert_eq!(check(&changed, scale, 23, true), None);
+                changed = model.clone();
+                changed.active_filter_count = 1;
+                assert_eq!(check(&changed, scale, 23, true), None);
+                changed.active_filter_count = 0;
+                changed.games.clear();
+                changed.shortcuts.clear();
+                assert_eq!(check(&changed, scale, 23, true), None);
+                for other_scope in [
+                    LibraryGridFocusScope { login: 7, ..scope },
+                    LibraryGridFocusScope { parent: FilterScope { owner: 8, ..scope.parent }, ..scope },
+                    LibraryGridFocusScope { parent: FilterScope { visit: 9, ..scope.parent }, ..scope },
+                ] {
+                    assert_eq!(returned.for_scope(other_scope).take(&model, view, scale, 23, true), None);
+                }
+            }
+        }
     }
 
     #[test]

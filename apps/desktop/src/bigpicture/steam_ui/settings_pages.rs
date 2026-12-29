@@ -290,6 +290,18 @@ fn global_recording_mode_index(mode: crate::bigpicture::system::recording::Recor
     GLOBAL_RECORDING_MODES.iter().position(|&item| item == mode).expect("all recording modes")
 }
 
+fn commit_presented_recording_mode(
+    change: host::ChoiceChange,
+    shown: RecordingMode,
+    current: RecordingMode,
+    persist: impl FnOnce(RecordingMode) -> std::io::Result<RecordingMode>,
+) -> std::io::Result<bool> {
+    if shown != current {
+        return Err(std::io::Error::other(t!("Recording state changed")));
+    }
+    persist_recording_mode_choice(change, current, persist)
+}
+
 /// A mode choice first commits the global preference. Selecting the same
 /// value does not touch persistence, capture or the current review.
 fn persist_recording_mode_choice(
@@ -1032,6 +1044,16 @@ mod tests {
         assert!(steam_recording_parameter_visible(Manual,Some("rec-max-storage")));
         assert!(!steam_recording_parameter_visible(Manual,Some("rec-buffer-min")));
         assert!(steam_recording_parameter_visible(Manual,None));
+    }
+
+    #[test]
+    fn w52_stale_mode_card_neither_commits_nor_revokes_the_live_review() {
+        use crate::bigpicture::system::recording::RecordingMode::*;
+        for (shown, current) in [(Manual, Off), (Background, Manual), (Off, Background)] {
+            let result = commit_presented_recording_mode(host::ChoiceChange::Pick(2), shown, current,
+                |_| panic!("stale mode card must not write"));
+            assert!(finish_recording_mode_choice(result, || panic!("preserve review")).is_some());
+        }
     }
 
     #[test]
@@ -2127,6 +2149,48 @@ mod row_renderer {
     use super::{host::*, settings_paint::{self, RowColumn}};
     use crate::bigpicture::steam_skin::SpPalette;
 
+    // Keep the normal 36 CSS px band, allowing wrapped accessibility text
+    // to extend it. Its bottom is the origin of the actual focusable row.
+    fn power_heading_band(
+        painter: &egui::Painter, origin: egui::Pos2, width: f32, scale: f32,
+        text_scale: f32, first: bool, title: &str,
+    ) -> Rect {
+        let mut band = settings_paint::section_subheader_rect(origin, width, scale, first);
+        let font = settings_paint::with_text_scale(w::font_medium(16.0 * scale), text_scale);
+        let ink = SpPalette::FIELD_LABEL;
+        let galley = layout_wrapped(painter, title, font, ink, width, usize::MAX);
+        band.max.y = band.bottom().max(band.top() + galley.size().y + 8.0 * scale);
+        let top = band.center().y - 0.5 * (galley.size().y + scale);
+        painter.with_clip_rect(band.intersect(painter.clip_rect()))
+            .galley(pos2(band.left(), top), galley, ink);
+        band
+    }
+
+    #[test]
+    fn w52_power_group_bands_scroll_with_the_first_control_at_all_text_scales() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let unit = 1.42;
+            let long = "Idle timer settings ".repeat(5);
+            for text in [1.0, 1.25, 1.5] {
+                let band = |y, first, width, title: &str| power_heading_band(
+                    ui.painter(), pos2(438.0, y), width, unit, text, first, title,
+                );
+                let first = band(144.84, true, 1430.0, "Battery");
+                assert!((first.top() - 144.84).abs() < 0.01);
+                if text == 1.0 {
+                    assert!((first.bottom() - 195.96).abs() < 0.01);
+                }
+                let idle = band(370.0, false, 220.0, &long);
+                let scrolled = band(253.0, false, 220.0, &long);
+                assert!((idle.top() - 370.0 - 18.0 * unit).abs() < 0.01);
+                assert!(idle.height() > 36.0 * unit);
+                assert!((idle.bottom() - scrolled.bottom() - 117.0).abs() < 0.01);
+            }
+        });
+    }
+
     // Isolate Bluetooth text geometry from the common row renderer. The
     // action/status and measured battery cannot be swallowed by a long
     // device name; the same semantic button still owns every action.
@@ -2960,13 +3024,19 @@ mod row_renderer {
                             else { matrix_complete=false; continue; };
                         let ink = steam_skin_settings::COLOR_SETTING_LABEL;
                         let note_ink = steam_skin_settings::COLOR_SETTING_SECONDARY;
-                        let label_g = layout_wrapped(&q,label,field_label_font.clone(),ink,
+                        let label_g = layout_wrapped(&q,&label,field_label_font.clone(),ink,
                             geom.label.width(),usize::MAX);
                         // Disabled cells retain their specific reason, with full text wrapping.
                         // Enabled event semantics remain available from each cell's hover help.
                         let mut reasons = Vec::new();
-                        if !popup.enabled { reasons.push(format!("{}: {}",t!("Pop-ups"),popup.note)); }
-                        if !sound.enabled && (popup.enabled || sound.note != popup.note) {
+                        if popup.mixed {
+                            reasons.push(popup.note.clone());
+                        } else if !popup.enabled {
+                            reasons.push(format!("{}: {}",t!("Pop-ups"),popup.note));
+                        }
+                        if sound.mixed {
+                            reasons.push(sound.note.clone());
+                        } else if !sound.enabled && (popup.mixed || popup.enabled || sound.note != popup.note) {
                             reasons.push(format!("{}: {}",t!("Play sound"),sound.note));
                         }
                         let note_g = (!reasons.is_empty()).then(|| layout_wrapped(&q,&reasons.join("\n"),
@@ -2993,13 +3063,29 @@ mod row_renderer {
                             }
                             let track = primitives::toggle_track_rect(rect,control_scale);
                             let track = track.translate(vec2(rect.center().x-track.center().x,0.0));
-                            let phase = crate::bigpicture::steam_ui::game_menus::mt38_direct_toggle_phase(
-                                &child,id.with("sp-switch"),track,q.clip_rect(),cell.on,reduced_motion||!cell.enabled,
-                            );
-                            if cell.enabled {
-                                primitives::sp_toggle(&q,track,cell.on,hit.focused,phase,control_scale);
+                            if cell.mixed {
+                                // An indeterminate action, never an Off switch. The
+                                // wrapped label above and the reader give both saved bits.
+                                let alpha = if !cell.enabled { 30 } else if hit.focused { 72 } else { 48 };
+                                q.rect_filled(track, paint::radius(track.height() * 0.5),
+                                    Color32::from_white_alpha(alpha));
+                                let half = (track.width() * 0.18).min(6.0 * control_scale);
+                                q.line_segment([track.center() - vec2(half,0.0), track.center() + vec2(half,0.0)],
+                                    egui::Stroke::new((2.0 * control_scale).max(1.0),
+                                        if cell.enabled { ink } else { note_ink }));
+                                if let Some(response) = &hit.response {
+                                    response.widget_info(|| egui::WidgetInfo::labeled(
+                                        egui::Role::Button, cell.enabled && child.is_enabled(), &cell.label));
+                                }
                             } else {
-                                steam_skin_settings::paint_locked_settings_toggle(&q,track,cell.on);
+                                let phase = crate::bigpicture::steam_ui::game_menus::mt38_direct_toggle_phase(
+                                    &child,id.with("sp-switch"),track,q.clip_rect(),cell.on,reduced_motion||!cell.enabled,
+                                );
+                                if cell.enabled {
+                                    primitives::sp_toggle(&q,track,cell.on,hit.focused,phase,control_scale);
+                                } else {
+                                    steam_skin_settings::paint_locked_settings_toggle(&q,track,cell.on);
+                                }
                             }
                             if !cell.note.is_empty() && let Some(response) = hit.response.as_ref() {
                                 response.clone().on_hover_text(&cell.note);
@@ -3093,6 +3179,14 @@ mod row_renderer {
                         row_scale,
                     );
                     y = r.bottom();
+                }
+                // Advance the same cursor that supplies scroll height and
+                // focus bounds. Do not register the heading as an input row.
+                if steam_skin && steam_launcher && section == POWER
+                    && let Some(title) = power::power_group_heading(&row)
+                {
+                    y = power_heading_band(&q, pos2(x, y), width, row_scale, text, index == 0, title)
+                        .bottom();
                 }
                 // Scope headings are paint-only. Within the launcher Display list the
                 // existing row clip and scroll extent also contain their full height.
@@ -3218,10 +3312,15 @@ mod row_renderer {
                                 card.title == label && card.row_key() == value)
                         {
                             let layout = storage_details::StorageCopyLayout::new(&q, width, control_scale,
-                                &card.title, &card.details, &card.total, field_label_font.clone(), field_note_font.clone());
+                                &card.title, &card.facts, &card.total, field_label_font.clone(), field_note_font.clone());
                             let r = column.next(&mut y, layout.height, row_gap);
                             let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows,
                                 &mut first_row, &mut reveal, &value, r, &label);
+                            if let Some(response) = &hit.response {
+                                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label,
+                                    child.is_enabled(), format!("{} {} {}", card.title,
+                                        storage_details::storage_facts_label(&card.facts), card.total)));
+                            }
                             if id == card.row_id() && shown.intersect(row_clip).is_positive() {
                                 let p = q.with_clip_rect(shown.intersect(row_clip));
                                 let art = layout.art_rect(shown);
@@ -3230,7 +3329,7 @@ mod row_renderer {
                                     let uri = model::art::header_for_locale(card.app_id, i18n::language().steam_name(), true);
                                     w::paint_cover_state(&child, art, &uri, egui::CornerRadius::ZERO);
                                 }
-                                layout.paint_text(&p, shown, hit.focused);
+                                layout.paint_text(&p, shown, hit.focused || bp.settings.ensure_accessibility_loaded().high_contrast);
                             }
                             // Focus-only observed readout. No Act, body dispatch,
                             // per-copy footer capabilities, or operation ticket.
@@ -3513,9 +3612,9 @@ mod row_renderer {
                         let title_offset = if w >= 96.0 * scale { 47.0 * scale } else { 4.0 * scale };
                         let available = (w - title_offset - 12.0 * scale).max(1.0);
                         let labels: Vec<_> = tabs.iter().map(|tab| {
-                            let title = if tab.preferred { format!("{} ★", tab.title) } else { tab.title.clone() };
-                            let title = storage_details::storage_text_galley(&q, &title,
-                                field_label_font.clone(), available);
+                            let badge = if tab.preferred { 18.0 * scale } else { 0.0 };
+                            let title = storage_details::storage_text_galley(&q, &tab.title,
+                                field_label_font.clone(), (available - badge).max(1.0));
                             let capacity = storage_details::storage_text_galley(&q, &tab.capacity,
                                 field_note_font.clone(), available);
                             (title, capacity)
@@ -3559,7 +3658,7 @@ mod row_renderer {
                                 if enabled { row_clip } else { Rect::NOTHING });
                             if let Some(response) = &hit.response {
                                 response.widget_info(|| egui::WidgetInfo::selected(
-                                    egui::WidgetType::Button, enabled, active, &tab.title));
+                                    egui::WidgetType::Button, enabled, active, tab.accessible_label()));
                             }
                             if hit.focused {
                                 bp.settings.last_row_index = Some(rendered_rows.len() - 1);
@@ -3573,14 +3672,14 @@ mod row_renderer {
                                 steam_skin_settings::COLOR_SETTING_SECONDARY
                             };
                             if w >= 96.0 * scale {
-                                q.text(pos2(r.left() + 25.0 * scale, r.center().y),
-                                    Align2::CENTER_CENTER, icons::DRIVES, w::font(17.0 * scale), ink);
+                                tab.paint_device(&q, pos2(r.left() + 25.0 * scale, r.center().y), scale, ink);
                             }
                             let (title, capacity) = &labels[i];
                             let label_x = r.left() + title_offset;
                             let gap_text = 2.0 * scale;
                             let label_y = r.center().y - (title.size().y + capacity.size().y + gap_text) / 2.0;
                             let tab_p = q.with_clip_rect(r.intersect(row_clip));
+                            tab.paint_preference(&tab_p, Rect::from_min_size(pos2(label_x, label_y), title.size()), scale);
                             tab_p.galley(pos2(label_x, label_y), title.clone(), if active { Color32::WHITE }
                                 else { steam_skin_settings::COLOR_SETTING_LABEL });
                             tab_p.galley(pos2(label_x, label_y + title.size().y + gap_text),
@@ -4575,10 +4674,15 @@ mod row_renderer {
                             && let Some(card) = storage_cards.get(&copy.row_id()).filter(|card| &card.copy == copy)
                         {
                             let layout = storage_details::StorageCopyLayout::new(&q, width, control_scale,
-                                &card.title, &card.details, &card.total, field_label_font.clone(), field_note_font.clone());
+                                &card.title, &card.facts, &card.total, field_label_font.clone(), field_note_font.clone());
                             let r = column.next(&mut y, layout.height, row_gap);
                             let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows,
                                 &mut first_row, &mut reveal, &key, r, &label);
+                            if let Some(response) = &hit.response {
+                                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button,
+                                    child.is_enabled(), format!("{} {} {}", card.title,
+                                        storage_details::storage_facts_label(&card.facts), card.total)));
+                            }
                             if shown.intersect(row_clip).is_positive() {
                                 let p = q.with_clip_rect(shown.intersect(row_clip));
                                 let art = layout.art_rect(shown);
@@ -4589,7 +4693,7 @@ mod row_renderer {
                                     let uri = model::art::header_for_locale(copy.app_id, i18n::language().steam_name(), true);
                                     w::paint_cover_state(&child, art, &uri, egui::CornerRadius::ZERO);
                                 }
-                                layout.paint_text(&p, shown, hit.focused);
+                                layout.paint_text(&p, shown, hit.focused || bp.settings.ensure_accessibility_loaded().high_contrast);
                             }
                             (r, id, hit, None)
                         } else {
@@ -5021,7 +5125,7 @@ mod categories {
                         let result = {
                             let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
                             let mut config = manager.config().clone();
-                            super::persist_recording_mode_choice(change, config.mode, |next| {
+                            super::commit_presented_recording_mode(change, global_mode, config.mode, |next| {
                                 config.mode = next;
                                 manager.update_config(config)?;
                                 Ok(manager.config().mode)
@@ -5075,6 +5179,14 @@ mod categories {
                     RecentRecordingState::Failed { reason } => reason.message().into(),
                 };
                 rows.push(Row::Info { label: t!("Recording status").into(), value });
+            }
+            if global_mode != RecordingMode::Off
+                && let Some((label, instruction)) =
+                    crate::bigpicture::settings::recording_property_input::recording_replay_instruction(
+                        control.app_id, mode, control.state.as_ref(), control.recent.as_ref(),
+                    )
+            {
+                rows.push(Row::Info { label: label.into(), value: instruction.into() });
             }
             let lease = visit.lease;
             let discard = visit.discard_review;

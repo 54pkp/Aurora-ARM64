@@ -355,7 +355,7 @@ fn active_observation(
     rate: &impl Fn(u64) -> String,
 ) -> String {
     let observed = transfer_readback(d, online, hint.native());
-    format_observation(without_residual_wire(d, observed), mode, rate)
+    format_observation(d,without_residual_wire(d, observed), mode, rate)
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -375,8 +375,23 @@ fn without_residual_wire(d: &DownloadStatus, mut observed: TransferReadback) -> 
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn unknown_amount_label(d:&DownloadStatus, observed:&TransferReadback, kind:AmountKind)->Option<String>{
+    // The exact current actor can publish real bytes before the denominator
+    // is known. A torn nonzero denominator or an unqualified planning/error
+    // tick is different: do not turn that into an observed count.
+    if matches!(observed.phase,TransferActivity::Failed|TransferActivity::Queued
+        |TransferActivity::Preparing|TransferActivity::Checking|TransferActivity::Finishing){return None;}
+    let (amount,done,total,valid,axis)=match kind {
+        AmountKind::Network=>(observed.network,d.downloaded,d.download_total,d.phase==Phase::Downloading,t!("Network")),
+        AmountKind::Disk=>(observed.disk,d.disk_done,d.disk_total,matches!(d.phase,Phase::Downloading|Phase::Verifying),t!("Disk")),
+    };
+    (valid&&total==0&&amount.total.is_none()&&amount.done>0&&amount.done==done)
+        .then(||format!("{axis} {} / {}",ui::bytes(amount.done),t!("Unknown")))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn format_observation(
-    observed: TransferReadback, mode: SnapshotMode, rate: &impl Fn(u64) -> String,
+    d:&DownloadStatus, observed: TransferReadback, mode: SnapshotMode, rate: &impl Fn(u64) -> String,
 ) -> String {
     let ready = mode == SnapshotMode::Ready;
     use TransferActivity::*;
@@ -395,9 +410,13 @@ fn format_observation(
         Waiting => t!("Waiting for content servers…").to_owned(),
     };
     let [network_amount, disk_amount] = observed_amounts(&observed);
+    let network_amount=network_amount.map(ObservedAmount::label)
+        .or_else(||unknown_amount_label(d,&observed,AmountKind::Network));
+    let disk_amount=disk_amount.map(ObservedAmount::label)
+        .or_else(||unknown_amount_label(d,&observed,AmountKind::Disk));
     let progress = match (network_amount, disk_amount) {
-        (Some(network), Some(disk)) => format!("{}\n{}", network.label(), disk.label()),
-        (Some(amount), None) | (None, Some(amount)) => amount.label(),
+        (Some(network), Some(disk)) => format!("{network}\n{disk}"),
+        (Some(amount), None) | (None, Some(amount)) => amount,
         (None, None) => t!("Unknown").to_owned(),
     };
     let network = if ready && observed.network_bps > 0 {
@@ -414,7 +433,8 @@ fn format_observation(
     // wrapped readout. Never let a long title or the first axis stand in
     // for a different metric; leave the same Unknown/ETA admission above.
     let mut value = format!("{activity}\n{progress}\n{} {network}\n{} {disk}", t!("Network"), t!("Disk"));
-    if let Some(seconds) = observed.eta_seconds.filter(|_| ready) {
+    if let Some(seconds) = observed.eta_seconds.filter(|_| ready && observed.phase==TransferActivity::Downloading
+        && observed.network_bps>0 && observed.network.remaining().is_some_and(|n|n>0)) {
         value.push_str(&format!("\n{}", t!("{time} left", time = ui::playtime(seconds.div_ceil(60)))));
     }
     value
@@ -490,7 +510,7 @@ fn project_with_receipt(
                 || pause.label().map_or_else(|| t!("Unknown").to_owned(),
                     |reason| format!("{reason} · {}", t!("Unknown"))),
                 |d| sampled.map_or_else(|| active_observation(d, state.online(), pause, mode, &rate),
-                    |sample| format_observation(without_residual_wire(d, sample), mode, &rate)))
+                    |sample| format_observation(d,without_residual_wire(d, sample), mode, &rate)))
         };
         out.push(app_readout(state, id, value));
     }
@@ -1047,6 +1067,29 @@ mod tests {
         d.phase = Phase::Verifying;
         d.error = Some("synthetic contradictory tick".into());
         assert_eq!(amounts(&d), [None, None]);
+    }
+
+    #[test]
+    fn w52_unknown_denominator_preserves_exact_bytes_but_never_torn_or_planning_counts() {
+        let mut d=DownloadStatus{phase:Phase::Downloading,downloaded:9,download_total:0,
+            disk_done:20,disk_total:100,speed:60,disk_speed:5,..Default::default()};
+        let rate=|_|"wire-live".to_owned();
+        let value=active_value(&d,true,&rate);
+        let unknown_wire=format!("{} {} / {}",t!("Network"),ui::bytes(9),t!("Unknown"));
+        assert!(value.contains(&unknown_wire));
+        assert!(value.contains("20%")&&!value.contains("100%"));
+        assert!(!value.contains(&t!("{time} left",time=ui::playtime(1))));
+        d.download_total=8; // torn measured denominator, not unknown planning size
+        assert!(!active_value(&d,true,&rate).contains(&unknown_wire));
+        d.download_total=30;d.downloaded=0;
+        assert!(active_value(&d,true,&rate).contains("0%"));
+        d.download_total=0;d.disk_total=0;d.disk_done=19;d.downloaded=0;
+        let unknown_disk=format!("{} {} / {}",t!("Disk"),ui::bytes(19),t!("Unknown"));
+        assert!(active_value(&d,true,&rate).contains(&unknown_disk));
+        d.phase=Phase::Checking;
+        assert!(!active_value(&d,true,&rate).contains(&unknown_disk));
+        d.phase=Phase::Failed;
+        assert!(!active_value(&d,true,&rate).contains(&unknown_disk));
     }
 
     #[test]

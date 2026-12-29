@@ -240,21 +240,28 @@ pub(crate) fn draw_action(
         job.wrap.overflow_character = None;
         rows.ui.painter().layout_job(job)
     };
-    // Scroll cannot reveal a button taller than the whole viewport. Fit
-    // both weights together, without using the current visible slice of the
-    // row (which would make its geometry change while scrolling).
+    // High zoom can put the preferred row height above the entire viewport.
+    // Fit the full label and both weights to the viewport, not the changing
+    // visible slice of a row. Keep the touch floor and leave room for the
+    // scroller to reveal the whole rect despite subpixel rounding.
+    let fit_height = (clip.is_finite() && clip.is_positive()
+        && clip.height() >= paint::MIN_HIT_TARGET_PX)
+        .then(|| (clip.height() - 2.0).max(paint::MIN_HIT_TARGET_PX));
+    let min_height = fit_height.map_or(style.min_height, |height| style.min_height.min(height));
     let layout = |size| {
         let normal = measure(high_contrast, normal_ink, size);
         let focused = enabled.then(|| measure(style.emphasize_focus, SpPalette::FOCUS_INK, size));
         let h = normal.size().y.max(focused.as_ref().map_or(0.0, |g| g.size().y));
-        (normal, focused, style.min_height.max(h + 2.0 * style.pad_y))
+        (normal, focused, min_height.max(h + 2.0 * style.pad_y))
     };
     let mut labels = layout(style.font);
-    if clip.is_positive() && clip.height() >= style.min_height && labels.2 > clip.height() {
+    if let Some(height) = fit_height && labels.2 > height {
         for ratio in [0.9, 0.8, 0.7, 0.6, 0.5] {
             let size = (style.font * ratio).max(14.0).min(style.font);
             labels = layout(size);
-            if labels.2 <= clip.height() || size <= 14.0 { break; }
+            if labels.2 <= height || size <= 14.0 {
+                break;
+            }
         }
     }
     let (normal_label, focused_label, height) = labels;
@@ -525,6 +532,72 @@ mod tests {
                 out.textures_delta.clear();
             }
         }
+    }
+
+    #[test]
+    fn w52_qam_help_reveals_and_activates_above_the_touch_floor() {
+        use super::super::super::super::focus::Scroller;
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 420.0));
+        let clip = Rect::from_min_size(pos2(400.0, 70.0), vec2(185.0, 72.0));
+        let id = Id::unique("short-help-action");
+        let theme = ui::Theme::daylight();
+        let title = "Consulter le site d'assistance";
+        let style = ActionStyle {
+            min_height: 90.0, gap: 20.0, font: 36.0, pad_x: 15.0,
+            pad_y: 10.0, radius: 2.0, emphasize_focus: true,
+        };
+        let mut focus = Focus::default();
+        focus.current = Some(id);
+        let mut frame = |bounds: Rect, top: f32, press: bool, events: Vec<egui::Event>| {
+            let mut activation = (false, false);
+            let mut row = Rect::NOTHING;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() },
+                |ui| {
+                    focus.begin(ui, None, press);
+                    let mut rows = super::super::DrawerRows {
+                        ui, theme: &theme, focus: &mut focus, clip: bounds,
+                        span: bounds.x_range(), y: top, s: 2.25, active: true,
+                        place: Place::Page, open_style: true,
+                    };
+                    activation = draw_action(&mut rows, id, title, true, style);
+                    row = rows.focus.focused().unwrap().0;
+                    rows.focus.end(&[id], id);
+                },
+            );
+            out.textures_delta.clear();
+            (activation, row)
+        };
+
+        let top = clip.top() + 120.0;
+        let (hidden, row) = frame(clip, top, true, Vec::new());
+        assert_eq!(hidden, (false, false));
+        assert!(row.height() >= paint::MIN_HIT_TARGET_PX && row.height() < style.min_height);
+
+        // Use the same reveal coordinates as the QAM host, then press fresh.
+        let mut scroll = Scroller::default();
+        scroll.reveal(row.top() - clip.top(), row.bottom() - clip.top(), clip.height(), 42.0);
+        let y = top - scroll.target;
+        let (pad, visible) = frame(clip, y, true, Vec::new());
+        assert_eq!(pad, (true, true));
+        assert!(clip.contains_rect(visible));
+        assert!((row.height() - visible.height()).abs() < 0.001);
+
+        let at = visible.center();
+        let edge = |pressed| egui::Event::PointerButton {
+            pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(frame(clip, y, false, vec![egui::Event::PointerMoved(at), edge(true)]).0,
+            (false, true));
+        assert_eq!(frame(clip, y, false, vec![edge(false)]).0, (true, true));
+
+        let below_floor = Rect::from_min_size(clip.min, vec2(clip.width(), 38.0));
+        let (inert, row) = frame(below_floor, below_floor.top(), true, Vec::new());
+        assert_eq!(inert, (false, false));
+        assert!(row.height() >= paint::MIN_HIT_TARGET_PX);
     }
 
     #[test]

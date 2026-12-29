@@ -325,6 +325,7 @@ fn parse_current_file(raw: &[u8], launch: Launch, since: std::time::SystemTime,
 
 impl FrameGenSnapshot {
     /// A cached sample is never carried across a revision or refreshed by repainting.
+    #[cfg(test)]
     pub(super) fn measured_for(
         &self, launch: Option<(model::AppId, u64)>, now: std::time::SystemTime,
     ) -> Option<LayerReport> {
@@ -342,6 +343,7 @@ impl FrameGenSnapshot {
 
     /// Expiration is destructive: a clock correction or return to an old
     /// scope cannot resurrect a sample that the UI already rejected.
+    #[cfg(test)]
     pub(super) fn take_current_readout(
         &mut self, launch: Option<(model::AppId, u64)>, now: std::time::SystemTime,
     ) -> Option<LayerReport> {
@@ -352,16 +354,23 @@ impl FrameGenSnapshot {
 
     // Unlike the standalone HUD fallback, the QAM must not attribute an
     // unversioned producer to a new visit or relaunch of the same AppID.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) fn take_qam_readout(
-        &mut self, launch: Launch, since: std::time::SystemTime, now: std::time::SystemTime,
+        &mut self, launch: Launch, since: std::time::SystemTime, wall: std::time::SystemTime,
     ) -> Option<(std::time::SystemTime, LayerReport)> {
-        let report = self.take_current_readout(Some(launch), now)?;
-        let (stamp, _) = self.report?;
-        if report.legacy || stamp <= since {
-            self.report = None;
-            return None;
-        }
-        Some((stamp, report))
+        self.take_qam_readout_at(launch, since, wall, std::time::Instant::now())
+    }
+
+    pub(super) fn take_qam_readout_at(
+        &mut self, launch: Launch, since: std::time::SystemTime, wall: std::time::SystemTime,
+        now: std::time::Instant,
+    ) -> Option<(std::time::SystemTime, LayerReport)> {
+        let current = self.measured_at(Some(launch), wall, now).and_then(|report| {
+            let (stamp, _) = self.report?;
+            (!report.legacy && stamp > since).then_some((stamp, report))
+        });
+        if current.is_none() { self.report = None; }
+        current
     }
 }
 
@@ -695,7 +704,7 @@ impl Observed {
 }
 
 #[derive(Default)]
-struct ReportLifetime {
+pub(super) struct ReportLifetime {
     // Keep a tombstone for the last rejected/expired mtime. A repaint or an
     // identical file at the next poll is not a new sample, even after a
     // SystemTime correction. Files with a new mtime still go through the
@@ -704,6 +713,22 @@ struct ReportLifetime {
 }
 
 impl ReportLifetime {
+    /// QAM replaces the snapshot while staying in the same visit. A worker
+    /// rereading the same producer file cannot extend the first deadline.
+    pub(super) fn read_qam(
+        &mut self, layer: Option<(std::time::SystemTime, LayerReport)>,
+        launch: Launch, now: std::time::Instant, wall: std::time::SystemTime,
+    ) -> Option<(std::time::SystemTime, LayerReport, std::time::Instant)> {
+        if let Some((stamp, _)) = layer
+            && self.last.is_some_and(|(owner, previous, _)| owner == launch && stamp < previous)
+        {
+            self.retire();
+            return None;
+        }
+        let (report, deadline) = self.read(layer, launch, now, wall, now.checked_add(HUD_MAX_AGE))?;
+        Some((layer?.0, report, deadline))
+    }
+
     fn retire(&mut self) {
         if let Some((_, _, expiry)) = self.last.as_mut() { *expiry = None; }
     }

@@ -951,6 +951,40 @@ fn r5_sub_label(quick:&ControllerQuickSummary)->&str {
     quick.r5_subcommand.as_deref().filter(|_|quick.r5_sub_proof.is_some()).unwrap_or(t!("Unavailable"))
 }
 
+/// A regular rear cell keeps its stable focus ID for directional navigation
+/// and for returning from the editor. That ID is not a receipt for a press
+/// against a different controller/action-set projection of the same cell.
+fn overview_rear_grid_proof(
+    ui: &Ui, model: &ControllerOverviewModel<'_>, quick: &ControllerQuickSummary,
+) -> Id {
+    let selected_set = quick.active_action_set
+        .and_then(|index| quick.action_sets.get(index))
+        .and_then(|pill| pill.proof);
+    let origin = quick.saved_layout.as_ref().map(|saved| {
+        let c = &saved.current;
+        ((c.owner, c.app, c.visit, c.actor_login, c.login, c.preferences, c.revision),
+            &c.root, &c.selected_copy, &c.digest)
+    });
+    // Compare actual observed identities, not count, display name, battery,
+    // transient axis samples or the provider's enumeration order. A missing
+    // observation and a verified empty roster are different projections.
+    let roster = model.observed.map(|snapshot| {
+        let mut devices: Vec<_> = snapshot.controllers.iter().map(|pad|
+            (pad.id.as_str(), pad.backend, pad.vendor_id, pad.product_id, pad.slot)).collect();
+        devices.sort_unstable();
+        (snapshot.backend, devices)
+    });
+    let proof = Id::unique(("w52-rear-grid", model.app_id, selected_set, origin,
+        quick.r5_sub_proof, &quick.rear_bindings, roster));
+    // The native wake generation is additional retirement evidence only.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let proof = ui.ctx().data(|d| d.get_temp::<crate::odin_resume::Input>(Id::NULL))
+        .map_or(proof, |input| proof.with(format!("{:?}", input.stamp())));
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let _ = ui;
+    proof
+}
+
 fn action_set_browse_needed(quick:&ControllerQuickSummary)->bool{
     !quick.action_sets.iter().any(|pill|pill.proof.is_some())
 }
@@ -1478,6 +1512,7 @@ fn draw_overview_quick(
     y += toggle.height()+gap;
 
     if quick.extended_buttons_enabled {
+        let rear_proof = overview_rear_grid_proof(ui, model, quick);
         let card_w = (width - gap * (cols - 1) as f32) / cols as f32;
         let (rear_card_h,key_h,rear_h,inline_gear)=measured_rear_grid(&p,card_w,card_h,gap,s,&quick.rear_bindings);
         let (inset,tag_size,key_l,key_r,show_tag)=rear_binding_span(card_w,s,inline_gear);
@@ -1506,13 +1541,13 @@ fn draw_overview_quick(
             // At extreme widths the badge gives way to the real binding target.
             let tooltip=format!("{label} · {}",quick.rear_bindings[slot]);
             let binding_label=if show_tag{&quick.rear_bindings[slot]}else{&tooltip};
-            if quick_control(ui, focus, clip, overview_paddle_id(model.app_id, slot, false), key,
+            if quick_control_guarded(ui, focus, clip, overview_paddle_id(model.app_id, slot, false), key,
                 binding_label, Some(label), field, false,
-                model.can_edit && key.width() >= paint::MIN_HIT_TARGET_PX, s)
+                model.can_edit && key.width() >= paint::MIN_HIT_TARGET_PX, s, Some(rear_proof))
             { intent.get_or_insert(Action::OpenPaddle(slot, PaddleSource::Binding)); }
             if gear.width() >= paint::MIN_HIT_TARGET_PX && quick_control_visual(ui, focus, clip,
                 overview_paddle_id(model.app_id, slot, true), gear,
-                t!("Edit binding"),Some(t!("Edit binding")), field, false, model.can_edit,s,None,
+                t!("Edit binding"),Some(t!("Edit binding")), field, false, model.can_edit,s,Some(rear_proof),
                 Some(overview_paint::OverviewIcon::Gear))
             { intent.get_or_insert(Action::OpenPaddle(slot, PaddleSource::Gear)); }
         }
@@ -2440,6 +2475,77 @@ mod tests {
                 assert!(ui.ctx().read_response(overview_gyro_id(42)).is_none());
             });
             out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_overview_rear_retires_old_touch_and_accepts_fresh_pad_or_touch() {
+        use ControllerOverviewAction as Action;
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 1000.0));
+        for gear in [false, true] {
+            let original_pad = pad(ControllerFamily::Xbox, "fixture");
+            let mut replacement = original_pad.clone();
+            replacement.id = "another-controller-with-the-same-name".into();
+            let before = DetectionSnapshot { backend: "fixture", controllers: vec![original_pad], note: None };
+            let after = DetectionSnapshot { backend: "fixture", controllers: vec![replacement], note: None };
+            let mut model = ControllerOverviewModel {
+                app_id: 42, game_title: "Synthetic", steam_input_preference: ControllerInputPreference::Enabled,
+                virtual_target_label: None, virtual_face_label: None, virtual_target_hint: None,
+                device_preset_label: None, observed: Some(&before), layout_name: "Fixture layout",
+                can_edit: true, can_view: true, can_open_input: false, can_open_calibration: false,
+                rumble_enabled: false, quick: Some(ControllerQuickSummary {
+                    extended_buttons_enabled: true, rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
+                    r5_subcommand: None, r5_sub_proof: None, action_set_reason: None,
+                    gyro_mode: "Off", gyro_proof: None, action_sets: test_action_sets(),
+                    active_action_set: Some(0), saved_layout: None, axes: None,
+                }),
+            };
+            // The visible rear label and hit rectangle do not change. Either a
+            // new active bank or a replaced same-name controller must retire it.
+            let id = overview_paddle_id(model.app_id, 1, gear);
+            let source = if gear { PaddleSource::Gear } else { PaddleSource::Binding };
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            let mut target = None;
+            for (frame, edge) in [None, Some(true), Some(false), None, Some(true), Some(false)]
+                .into_iter().enumerate()
+            {
+                if frame == 2 {
+                    if gear {
+                        model.observed = Some(&after);
+                    } else {
+                        model.quick.as_mut().unwrap().active_action_set = Some(1);
+                    }
+                }
+                let events = edge.map_or_else(Vec::new, |pressed| {
+                    let pos = target.expect("warm frame registered the rear cell");
+                    vec![
+                        Event::Touch { device_id: TouchDeviceId(7), id: TouchId(9),
+                            phase: if pressed { TouchPhase::Start } else { TouchPhase::End },
+                            pos, force: None },
+                        Event::PointerMoved(pos),
+                        Event::PointerButton { pos, button: PointerButton::Primary,
+                            pressed, modifiers: Modifiers::NONE },
+                    ]
+                });
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(view), time: Some(1.0 + frame as f64 * 0.1), focused: true,
+                    events, ..Default::default()
+                }, |ui| {
+                    let pad_confirm = frame == 3;
+                    if pad_confirm { focus.current = Some(id); }
+                    focus.begin(ui, None, pad_confirm);
+                    let action = draw_controller_overview(ui, &mut focus, view, 0.0, 1.0, &model).1;
+                    assert_eq!(action, if frame == 3 || frame == 5 {
+                        Some(Action::OpenPaddle(1, source))
+                    } else { None });
+                });
+                out.textures_delta.clear();
+                let point = ctx.read_response(id).expect("actual rear control remains registered").rect.center();
+                if let Some(target) = target { assert_eq!(target, point); }
+                target = Some(point);
+            }
         }
     }
 

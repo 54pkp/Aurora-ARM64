@@ -235,6 +235,24 @@ impl ReviewControl {
     }
 }
 
+type ReviewTarget = (ReviewControl, Rect);
+
+enum ReviewPresentation<'a> {
+    #[cfg(test)]
+    Logical(Option<&'a [ReviewControl]>),
+    Painted(&'a [ReviewTarget]),
+}
+
+impl ReviewPresentation<'_> {
+    fn contains(&self, control: ReviewControl) -> bool {
+        match self {
+            #[cfg(test)]
+            Self::Logical(controls) => controls.is_none_or(|controls| controls.contains(&control)),
+            Self::Painted(targets) => targets.iter().any(|&(target, _)| target == control),
+        }
+    }
+}
+
 fn is_source(action: ConflictAction) -> bool {
     matches!(action, ConflictAction::UseCloudWithBackup | ConflictAction::KeepLocalUpload)
 }
@@ -537,15 +555,27 @@ impl HeldRefresh {
         }
         false
     }
-    fn note(&self) -> &'static str {
+    fn note_at(&self, now: std::time::Instant) -> &'static str {
         if self.rejected {
-            t!("Check the connection, then recheck both saves or cancel. Rechecking does not overwrite either copy.")
-        } else if self.began.elapsed() >= std::time::Duration::from_secs(15) {
-            t!("Still waiting for confirmation. Do not submit the same choice again.")
+            recheck_unconfirmed_note()
         } else {
-            t!("Waiting for Steam Cloud to accept your choice…")
+            recheck_wait_note(now.saturating_duration_since(self.began))
         }
     }
+}
+
+// A scoped recheck reads both versions. Neither a queued request nor Steam's
+// slow reply is evidence that an earlier choice is being applied.
+fn recheck_wait_note(elapsed: std::time::Duration) -> &'static str {
+    if elapsed >= std::time::Duration::from_secs(15) {
+        t!("Waiting for Steam to report the result. Do not submit again.")
+    } else {
+        t!("Checking pending cloud saves…")
+    }
+}
+
+fn recheck_unconfirmed_note() -> &'static str {
+    t!("Check the connection, then recheck both saves or cancel. Rechecking does not overwrite either copy.")
 }
 
 /// Ticket admission, cancellation admission and completion are separate.
@@ -638,7 +668,7 @@ impl ChoiceWatch {
     }
     pub(crate) fn note(&self) -> &'static str {
         use client::CloudChoiceStatus::*;
-        if let Some(retry) = &self.held_retry { return retry.note(); }
+        if let Some(retry) = &self.held_retry { return retry.note_at(std::time::Instant::now()); }
         if self.cancel_not_sent { t!("Cancellation could not be sent. The previous operation has not been confirmed cancelled.") }
         else if let Some(at) = self.cancelling {
             if at.elapsed() >= std::time::Duration::from_secs(15) {
@@ -893,6 +923,31 @@ impl ReviewSession {
         }
     }
 
+    fn recheck_notice(&self, now: std::time::Instant) -> Option<(&'static str, bool)> {
+        if self.manual_retry_unsent {
+            Some((t!("The request could not be sent. Recheck the saves before submitting again."), true))
+        } else if let Some(retry) = self.active_held_retry() {
+            Some((retry.note_at(now), retry.rejected))
+        } else {
+            self.manual_retry.map(|(_, began)|
+                (recheck_wait_note(now.saturating_duration_since(began)), false))
+        }
+    }
+
+    fn finish_manual_recheck_unconfirmed(&mut self, frame: u64, rejected: bool) {
+        self.manual_retry = None;
+        self.manual_retry_unsent = false;
+        if let Some(resolving) = self.resolving.as_mut() {
+            let reason = if rejected {
+                recheck_unconfirmed_note()
+            } else {
+                issue_reason(client::cloud::CloudIssue::Timeout)
+            };
+            resolving.error = Some(reason.into());
+        }
+        self.reset_controls(frame);
+    }
+
     fn active_held_retry(&self) -> Option<&HeldRefresh> {
         self.watch.as_ref().and_then(|watch| watch.held_retry.as_ref()).or(self.held_retry.as_ref())
     }
@@ -1099,6 +1154,51 @@ impl ReviewSession {
         }
     }
 
+    fn move_painted_focus(&mut self, dir: Dir, targets: &[ReviewTarget]) {
+        use ConflictAction::*;
+        use ReviewControl::*;
+
+        let enabled = |target| self.control_enabled(target);
+        let current = self.focused_control();
+        let Some(&(_, rect)) = targets.iter().find(|&&(target, _)| target == current) else {
+            if current != Action(Cancel) {
+                self.reset_focus();
+            }
+            return;
+        };
+        let source = |control| matches!(control, Action(action) if is_source(action));
+        let shown = |control| enabled(control) && targets.iter().any(|&(target, _)| target == control);
+        let target = if source(current) && matches!(dir, Dir::Down) {
+            // Preserve the deliberate source-to-Continue step (or safe Cancel
+            // when not staged), even if that button wraps to a separate row.
+            Some(if self.selected_source().is_some() { Continue } else { Action(Cancel) })
+        } else {
+            // Navigate only targets painted and enabled in this pass. A
+            // wrapped footer is not a single horizontal sequence: take the
+            // nearest physical row first, then align with the current column.
+            let center = rect.center();
+            targets.iter()
+                .filter(|&&(candidate, _)| candidate != current && enabled(candidate))
+                .filter_map(|&(candidate, bounds)| {
+                    let delta = bounds.center() - center;
+                    let same_row = bounds.top() == rect.top();
+                    let score = match dir {
+                        Dir::Left if same_row && delta.x < 0.0 => (-delta.x, 0.0),
+                        Dir::Right if same_row && delta.x > 0.0 => (delta.x, 0.0),
+                        Dir::Up if !same_row && delta.y < 0.0 => (-delta.y, delta.x.abs()),
+                        Dir::Down if !same_row && delta.y > 0.0 => (delta.y, delta.x.abs()),
+                        _ => return None,
+                    };
+                    Some((candidate, score))
+                })
+                .min_by(|(_, a), (_, b)| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)))
+                .map(|(candidate, _)| candidate)
+        };
+        if let Some(target) = target.filter(|&target| shown(target)) {
+            self.set_focus(target);
+        }
+    }
+
     /// Report invalidation must retire a staged source even while confirm is
     /// latched. Otherwise a stale choice can survive repeated A, pointer
     /// activation or navigation and become armed again without a new review.
@@ -1141,9 +1241,17 @@ impl ReviewSession {
         self.activate_control(control, frame)
     }
 
+    #[cfg(test)]
     fn choose_presented_frame_press(
         &mut self, presses: &[(Press, bool)], frame: u64,
-        ready: bool, visible: Option<&[ReviewControl]>, mut focus_moved: impl FnMut(),
+        ready: bool, visible: Option<&[ReviewControl]>, focus_moved: impl FnMut(),
+    ) -> Option<ConflictAction> {
+        self.route_review_press(presses, frame, ready, ReviewPresentation::Logical(visible), focus_moved)
+    }
+
+    fn route_review_press(
+        &mut self, presses: &[(Press, bool)], frame: u64,
+        ready: bool, presentation: ReviewPresentation<'_>, mut focus_moved: impl FnMut(),
     ) -> Option<ConflictAction> {
         // Back vetoes A even when it is an inherited/repeated event. Only a
         // fresh Back on an already-owned review may cancel; an animation on
@@ -1161,11 +1269,17 @@ impl ReviewSession {
             // direction first by dropping every A in that batch; never confirm
             // the old or the not-yet-presented focus (including offline Play).
             if press == Press::A && (repeated || scrolled || moved
-                || visible.is_some_and(|controls| !controls.contains(&self.focused_control()))) {
+                || !presentation.contains(self.focused_control())) {
                 continue;
             }
             let before = self.focused_control();
-            if let Some(action) = self.handle_press(press, frame) { return Some(action); }
+            if let (Press::Move(dir), ReviewPresentation::Painted(targets)) = (press, &presentation) {
+                if !self.retire_stale_source(frame) && self.armed(frame) {
+                    self.move_painted_focus(dir, targets);
+                }
+            } else if let Some(action) = self.handle_press(press, frame) {
+                return Some(action);
+            }
             if matches!(press, Press::Move(_)) && before != self.focused_control() { focus_moved(); }
         }
         None
@@ -1675,15 +1789,13 @@ pub(crate) fn sync_state(
                     if let Some(res) = s.resolving.as_mut() { res.error = Some(issue.into()); }
                     s.reset_controls(frame);
                 }
-            } else if app.state.cloud_check_rejected(source, request)
-                || (began.elapsed() >= std::time::Duration::from_secs(10)
-                    && !app.state.cloud_syncing.contains(&s.app_id))
-            {
-                s.manual_retry = None;
-                if let Some(res) = s.resolving.as_mut() {
-                    res.error = Some(t!("The request could not be sent. Recheck the saves before submitting again.").into());
+            } else {
+                let rejected = app.state.cloud_check_rejected(source, request);
+                let expired = began.elapsed() >= std::time::Duration::from_secs(10)
+                    && !app.state.cloud_syncing.contains(&s.app_id);
+                if rejected || expired {
+                    s.finish_manual_recheck_unconfirmed(frame, rejected);
                 }
-                s.reset_controls(frame);
             }
         }
         if close_manual { bp.cloud_conflict.close(); }
@@ -1895,7 +2007,7 @@ pub(crate) fn show(
     let pointer_focus = window_focused && input_pass && armed && !hardware_activation
         && ui.input(|i| i.pointer.delta().length_sq() > 0.0);
     let mut clicked = None;
-    let mut visible_controls = Vec::new();
+    let mut visible_targets = Vec::new();
     let summary = session.summary();
     let app_id = session.app_id;
     let game_name = f
@@ -2021,13 +2133,9 @@ pub(crate) fn show(
                 t!("Cancellation has not been confirmed. The launch may still be pending.")
             } else { t!("Waiting for cancellation confirmation…") };
             (icons::REFRESH, std::borrow::Cow::Borrowed(msg), t.away)
-        } else if session.manual_retry_unsent {
-            (icons::WARNING, std::borrow::Cow::Borrowed(t!(
-                "The request could not be sent. Recheck the saves before submitting again."
-            )), t.away)
-        } else if let Some(retry) = session.active_held_retry() {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
-            (icons::REFRESH, std::borrow::Cow::Borrowed(retry.note()), if retry.rejected { t.away } else { t.accent })
+        } else if let Some((message, problem)) = session.recheck_notice(std::time::Instant::now()) {
+            (if problem { icons::WARNING } else { icons::REFRESH },
+                std::borrow::Cow::Borrowed(message), if problem { t.away } else { t.accent })
         } else if let Some(watch)=&session.watch{
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
             (icons::REFRESH,std::borrow::Cow::Borrowed(watch.note()),if watch.failed(){t.away}else{t.accent})
@@ -2238,7 +2346,7 @@ pub(crate) fn show(
             paint_meta_card(p, t, s, steam_skin, rect, icon, title, rows, accent);
         }
         let visible = can_show_choice && review_fully_visible(rect, source_clip);
-        if enabled && visible { visible_controls.push(control); }
+        if enabled && visible { visible_targets.push((control, rect)); }
         if ready && enabled && visible {
             let response = ui.interact(rect, session.pointer_control_id(control_identity, control, rect), Sense::click());
             if pointer_focus && response.hovered() {
@@ -2290,7 +2398,7 @@ pub(crate) fn show(
         let enabled = session.control_enabled(control) && (cancel || can_show_choice);
         let rect = Rect::from_min_size(pos2(inner.left(), buttons_top) + offset, vec2(bw, btn_h));
         if !review_fully_visible(rect, modal_clip) { continue; }
-        if enabled { visible_controls.push(control); }
+        if enabled { visible_targets.push((control, rect)); }
         let response = (ready && enabled).then(|| {
             ui.interact(rect, session.pointer_control_id(control_identity, control, rect), Sense::click())
         });
@@ -2344,8 +2452,8 @@ pub(crate) fn show(
     if discarded { session.reset_controls(frame); }
     let ready = ready && !discarded;
     let hardware = if input_visible && input_pass && !discarded {
-        session.choose_presented_frame_press(presses, frame, ready && page == 0,
-            Some(visible_controls.as_slice()), || {
+        session.route_review_press(presses, frame, ready && page == 0,
+            ReviewPresentation::Painted(&visible_targets), || {
                 nav_sound::play_with_policy(Cue::FocusMove, nav_sounds);
             })
     } else { None };
@@ -2728,6 +2836,45 @@ mod tests {
         assert_eq!(session.manual_retry, Some((102, now)));
         assert_eq!(session.resolving.as_ref().unwrap().action, CheckAgain);
         assert_eq!(session.actions(), [Cancel], "one read pending, no implicit choice");
+    }
+
+    #[test]
+    fn w52_cloud_scoped_read_wait_and_timeout_do_not_claim_a_new_choice() {
+        use ConflictAction::{Cancel, CheckAgain, KeepLocalUpload};
+        let now = std::time::Instant::now();
+        let mut session = ReviewSession::open(
+            7, 440, PathBuf::from("fixture/copy"), sample_report(true),
+            None, DriveLocation::Internal, 10,
+        );
+        session.begin_resolving(KeepLocalUpload);
+
+        session.record_manual_retry_enqueue(None, now, 11);
+        let unsent = t!("The request could not be sent. Recheck the saves before submitting again.");
+        assert_eq!(session.recheck_notice(now), Some((unsent, true)));
+
+        session.record_manual_retry_enqueue(Some(101), now, 12);
+        let checking = t!("Checking pending cloud saves…");
+        assert_eq!(session.recheck_notice(now), Some((checking, false)));
+        assert_eq!(session.actions(), [Cancel]);
+        assert_eq!(
+            session.recheck_notice(now + std::time::Duration::from_secs(15)),
+            Some((t!("Waiting for Steam to report the result. Do not submit again."), false)),
+        );
+
+        session.finish_manual_recheck_unconfirmed(13, false);
+        assert_eq!(session.recheck_notice(now), None);
+        assert_eq!(session.resolving.as_ref().and_then(|res| res.error.as_deref()),
+            Some(issue_reason(client::cloud::CloudIssue::Timeout)));
+        assert_eq!(session.actions(), [Cancel, CheckAgain]);
+        assert_eq!(session.click_control(ReviewControl::Action(CheckAgain), 13), None);
+        assert_eq!(session.handle_press(Press::B, 14), Some(Cancel));
+        assert!(session.selected_source().is_none());
+
+        session.record_manual_retry_enqueue(Some(102), now, 15);
+        session.finish_manual_recheck_unconfirmed(16, true);
+        assert_eq!(session.resolving.as_ref().and_then(|res| res.error.as_deref()),
+            Some(recheck_unconfirmed_note()));
+        assert_ne!(session.resolving.as_ref().and_then(|res| res.error.as_deref()), Some(unsent));
     }
 
     // ARM64 copy capture requires discovery of a real registered volume.
@@ -4991,6 +5138,75 @@ mod tests {
         assert_eq!(local_only.cloud_file_count, 0);
         assert!(!local_only.can_use_cloud);
         assert_eq!(local_only.cloud_size_label(), "\u{2014}");
+    }
+
+    #[test]
+    fn w52_cloud_wrapped_footer_follows_painted_rows_without_spending_confirm() {
+        use ConflictAction::*;
+        use ReviewControl::*;
+
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let card = |x, y, w, h| Rect::from_min_size(pos2(x * scale, y * scale), vec2(w, h) * scale);
+            let mut modal = inert_launch_review();
+            let session = modal.session.as_mut().unwrap();
+            session.login_epoch = 7;
+            session.origin = Some(client::LaunchScope {
+                owner: session.owner, login_epoch: 7, app_id: session.app_id,
+                turn: 9, phase: client::LaunchPhase::Cloud,
+            });
+            let cancel = Action(Cancel);
+            let offline = Action(PlayWithoutSyncing);
+            let cloud = Action(UseCloudWithBackup);
+            let local = Action(KeepLocalUpload);
+            assert!(session.control_enabled(offline));
+            assert_eq!(session.focused_control(), cancel);
+
+            // Long localized actions can occupy their own footer row.
+            // Continue is disabled and is not a navigation target.
+            let targets = [
+                (cloud, card(0.0, 0.0, 150.0, 140.0)),
+                (local, card(160.0, 0.0, 150.0, 140.0)),
+                (cancel, card(145.0, 176.0, 82.0, 44.0)),
+                (offline, card(0.0, 230.0, 250.0, 44.0)),
+            ];
+            let mut cue_count = 0;
+            let mut press = |s: &mut ReviewSession, frame, inputs: &[(Press, bool)]| {
+                s.route_review_press(inputs, frame, true, ReviewPresentation::Painted(&targets),
+                    || cue_count += 1)
+            };
+            assert_eq!(press(session, 11, &[(Press::Move(Dir::Right), false)]), None);
+            assert_eq!(session.focused_control(), cancel, "Right must not wrap into the next row");
+            assert_eq!(press(session, 12, &[(Press::A, false), (Press::Move(Dir::Down), false)]), None);
+            assert_eq!(session.focused_control(), offline);
+            assert_eq!(press(session, 13, &[(Press::Move(Dir::Up), false), (Press::A, false)]), None);
+            assert_eq!(session.focused_control(), cancel, "the preceding footer row is reached before source cards");
+            assert_eq!(press(session, 14, &[(Press::Move(Dir::Up), false)]), None);
+            assert_eq!(session.focused_control(), local);
+            assert_eq!(press(session, 15, &[(Press::Move(Dir::Down), false)]), None);
+            assert_eq!(session.focused_control(), cancel, "an unstaged source returns to safe Cancel");
+            let clipped = &targets[..3];
+            assert_eq!(session.route_review_press(&[(Press::Move(Dir::Down), false)], 16, true,
+                ReviewPresentation::Painted(clipped), || {}), None);
+            assert_eq!(session.focused_control(), cancel, "an unpainted action cannot hold focus");
+            assert_eq!(session.route_review_press(&[(Press::A, false), (Press::B, false)], 17, true,
+                ReviewPresentation::Painted(clipped), || {}), Some(Cancel));
+            assert_eq!(cue_count, 4);
+            assert!(session.selected_source().is_none());
+
+            session.set_focus(local);
+            assert_eq!(session.route_review_press(&[(Press::A, false)], 18, true,
+                ReviewPresentation::Painted(&targets), || {}), None);
+            assert_eq!(session.selected_source(), Some(KeepLocalUpload));
+            let mut with_continue = targets.to_vec();
+            with_continue.push((Continue, card(0.0, 176.0, 135.0, 44.0)));
+            assert_eq!(session.route_review_press(&[(Press::Move(Dir::Down), false), (Press::A, false)],
+                19, true, ReviewPresentation::Painted(&with_continue), || {}), None);
+            assert_eq!(session.focused_control(), Continue);
+            assert_eq!(session.route_review_press(&[(Press::A, true)], 20, true,
+                ReviewPresentation::Painted(&with_continue), || {}), None);
+            assert_eq!(session.route_review_press(&[(Press::A, false)], 21, true,
+                ReviewPresentation::Painted(&with_continue), || {}), Some(KeepLocalUpload));
+        }
     }
 
     #[test]

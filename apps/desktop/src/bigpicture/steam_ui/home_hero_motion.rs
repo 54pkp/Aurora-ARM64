@@ -764,6 +764,20 @@ pub(super) fn paint(
         scene.focused_at = now;
         scene.focus_away_at = None;
     }
+    // When reversing to the outgoing game, its last still can already be
+    // the right source for the new viewport. Keep it as a one-pass lookup
+    // candidate when the layer retires, not as a third visible layer. The
+    // selected poll must still validate the lease and exact source.
+    let retiring_selected_still = scene
+        .inactive
+        .as_ref()
+        .filter(|art| {
+            !hold
+                && art.app == app
+                && art._owner.is_none()
+                && (!animate || now >= scene.transition_at + FADE)
+        })
+        .cloned();
     // Pin the exact visible IDs *before* a ready decode can allocate and
     // trim this pass's cache. Reject invalidated IDs, not just changed URIs.
     scene.retain_visible_layers(ctx, app, animate, now);
@@ -804,6 +818,11 @@ pub(super) fn paint(
         scene.active.as_ref().map(|a| a.uri.clone())
     } else {
         scene.clear_held_upgrade(ctx);
+        let resident = scene.active.as_ref().filter(|art| art.app == app).or_else(|| {
+            retiring_selected_still
+                .as_ref()
+                .filter(|art| art.retain_for_pass(ctx))
+        });
         let (current, picked, pending) = poll(
             ui,
             rect,
@@ -811,7 +830,7 @@ pub(super) fn paint(
             app,
             scene.custom_paint(app, now, moving),
             scene.custom_keep(),
-            scene.active.as_ref(),
+            resident,
         );
         if !(hold && pending && current.is_none()) {
             scene.present(current, pending, now, moving);
@@ -977,6 +996,17 @@ mod tests {
     fn w28_paint_stills(
         ctx: &Context, cards: &[HomeCarouselCard], size: egui::Vec2, focus: Option<usize>, at: f64,
     ) -> (Option<String>, Vec<(egui::TextureId, u8)>) {
+        paint_stills_with_motion(ctx, cards, size, focus, at, true)
+    }
+
+    fn paint_stills_with_motion(
+        ctx: &Context,
+        cards: &[HomeCarouselCard],
+        size: egui::Vec2,
+        focus: Option<usize>,
+        at: f64,
+        animate: bool,
+    ) -> (Option<String>, Vec<(egui::TextureId, u8)>) {
         let mut result = (None, Vec::new());
         let rect = Rect::from_min_size(egui::Pos2::ZERO, size);
         let mut output = ctx.run_ui(egui::RawInput {
@@ -984,7 +1014,7 @@ mod tests {
         }, |ui| {
             ui.set_clip_rect(rect);
             let mut shapes = vec![];
-            result.0 = paint(ui, rect, cards, focus, None, at, 1.0, true, true, true, 1, &mut shapes);
+            result.0 = paint(ui, rect, cards, focus, None, at, 1.0, true, true, animate, 1, &mut shapes);
             result.1 = shapes.into_iter().filter_map(|shape| match shape {
                 egui::Shape::Mesh(mesh) => Some((mesh.texture_id,
                     mesh.vertices.iter().map(|v| v.color.a()).max().unwrap_or(0))),
@@ -1544,6 +1574,80 @@ mod tests {
         assert_eq!(draw(0, 1.60), vec![(bid, 255)]);
         assert_eq!(ids(draw(0, 1.70)), vec![bid, aid]);
         assert_eq!(draw(0, 2.00), vec![(aid, 255)]);
+    }
+
+    #[test]
+    fn w52_home_hero_reverse_reuses_exact_still_when_its_transition_retires() {
+        for animate in [true, false] {
+            let (ctx, fixture, cards, urls) = w28_still_fixture();
+            let old_size = vec2(640.0, 320.0);
+            let wide = vec2(1152.0, 300.0);
+            let density = ctx.pixels_per_point();
+            let a = home_hero_uri(&urls[0], old_size, density);
+            let b = home_hero_uri(&urls[1], old_size, density);
+            let grown = held_resize_uri(&a, wide, density).unwrap();
+            fixture.set(&a, true);
+            fixture.set(&b, true);
+            fixture.set(&home_hero_uri(&urls[0], wide, density), false);
+            fixture.set(&grown, false);
+
+            let aid = w28_paint_stills(&ctx, &cards, old_size, Some(0), 1.0).1[0].0;
+            assert_eq!(
+                w28_paint_stills(&ctx, &cards, old_size, Some(1), 1.05).1,
+                vec![(aid, 255)]
+            );
+            let blended = w28_paint_stills(&ctx, &cards, old_size, Some(1), 1.15).1;
+            assert_eq!(blended.len(), 2);
+            let bid = blended[1].0;
+            // Reversal and new screen geometry must not cut off the
+            // existing blend while B is still translucent.
+            let reverse = w28_paint_stills(&ctx, &cards, wide, Some(0), 1.20).1;
+            assert_eq!(reverse.iter().map(|pair| pair.0).collect::<Vec<_>>(), [aid, bid]);
+
+            let at = if animate { 1.40 } else { 1.21 };
+            let (uri, shown) = paint_stills_with_motion(&ctx, &cards, wide, Some(0), at, animate);
+            assert_eq!(uri.as_deref(), Some(a.as_str()), "no wait for a bigger bucket of A");
+            assert_eq!(shown, vec![(if animate { bid } else { aid }, 255)]);
+            let (uri, settled) = paint_stills_with_motion(&ctx, &cards, wide, Some(0), 1.80, animate);
+            assert_eq!(uri.as_deref(), Some(a.as_str()));
+            assert_eq!(settled, vec![(aid, 255)]);
+
+            // A ready enlargement swaps only A's resolution, leaving no B.
+            fixture.set(&grown, true);
+            let (uri, enlarged) = paint_stills_with_motion(&ctx, &cards, wide, Some(0), 1.90, animate);
+            assert_eq!(uri.as_deref(), Some(grown.as_str()));
+            assert_eq!(enlarged.len(), 1);
+            assert_eq!(enlarged[0].1, 255);
+            assert!(![aid, bid].contains(&enlarged[0].0));
+        }
+    }
+
+    #[test]
+    fn w52_home_hero_static_reverse_rejects_replaced_outgoing_texture_id() {
+        let (ctx, fixture, cards, urls) = w28_still_fixture();
+        let old_size = vec2(640.0, 320.0);
+        let wide = vec2(1152.0, 300.0);
+        let density = ctx.pixels_per_point();
+        let a = home_hero_uri(&urls[0], old_size, density);
+        let b = home_hero_uri(&urls[1], old_size, density);
+        fixture.set(&a, true);
+        fixture.set(&b, true);
+        let aid = w28_paint_stills(&ctx, &cards, old_size, Some(0), 1.0).1[0].0;
+        w28_paint_stills(&ctx, &cards, old_size, Some(1), 1.05);
+        assert_eq!(w28_paint_stills(&ctx, &cards, old_size, Some(1), 1.15).1.len(), 2);
+
+        // The old URI can have a new cache ID; missing art must not revive A's
+        // stale handle or display B under the A selection in reduced motion.
+        ctx.forget_image(&a);
+        let TexturePoll::Ready { texture } = ctx
+            .try_load_texture(&a, egui::TextureOptions::LINEAR, Default::default()).unwrap()
+        else { panic!("expected replacement fixture texture") };
+        assert_ne!(texture.id, aid);
+        let pending_a = home_hero_uri(&urls[0], wide, density);
+        fixture.set(&pending_a, false);
+        let (uri, shown) = paint_stills_with_motion(&ctx, &cards, wide, Some(0), 1.20, false);
+        assert_eq!(uri.as_deref(), Some(pending_a.as_str()));
+        assert!(shown.is_empty());
     }
 
     #[test]

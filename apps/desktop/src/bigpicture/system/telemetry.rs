@@ -334,6 +334,13 @@ impl SystemStatus {
         (powered,powered && self.health.bluetooth.connected_count()!=0)
     }
 
+    /// Distinguish an observed, plugged-in Full state from Charging without
+    /// starting another read or deriving charge state from the percentage.
+    pub(crate) fn header_battery_full(&self) -> bool {
+        matches!(self.health.battery, Battery::Present { charge: Charge::Full, .. })
+            && self.health.battery.is_plugged_charging()
+    }
+
     /// Short, non-identifying radio status for native chrome. Passive discovery
     /// and ordinary reads never imply a pending user operation; unknown query
     /// results are not proof of disconnected/disabled hardware.
@@ -1243,6 +1250,19 @@ fn update_host_load() {
     *HOST_TEMPERATURES.lock().unwrap_or_else(|error| error.into_inner()) = sample;
 }
 
+// The HUD follows the original controls::NETWORK_OBSERVATION_VALID
+// battery-ticket lifetime (15s, strict expiry), not the legacy 30s cache
+// consumer. A read never restamps or extends the original observation.
+const HUD_PACK_TICKET_AGE: Duration = Duration::from_secs(15);
+fn hud_pack_at(sample: Option<(Instant, PackReadout)>, now: Instant)
+    -> Option<(PackReadout, Duration)>
+{
+    let (started, pack) = sample?;
+    let age = now.checked_duration_since(started)?;
+    let remaining = HUD_PACK_TICKET_AGE.checked_sub(age).filter(|d| !d.is_zero())?;
+    Some((pack, remaining))
+}
+
 #[cfg(not(test))]
 static PACK_CACHE: Mutex<Option<(Instant, PackReadout)>> = Mutex::new(None);
 
@@ -1259,6 +1279,14 @@ impl SystemStatus {
         PACK_CACHE.try_lock().ok()?.as_ref().and_then(|(started, pack)| {
             sample_age(now, *started, Duration::from_secs(30)).map(|_| *pack)
         })
+    }
+
+    /// Passive HUD value and remaining original battery-ticket lifetime.
+    /// The pack is independent of percentage; no worker, filesystem,
+    /// device query, or cache mutation is performed here.
+    pub(crate) fn latest_hud_pack_readout() -> Option<(PackReadout, Duration)> {
+        let now = Instant::now();
+        hud_pack_at(*PACK_CACHE.try_lock().ok()?, now)
     }
 }
 
@@ -1821,6 +1849,35 @@ pub(crate) fn read_armada_charging_eta_async(ctx: Option<&egui::Context>) -> Opt
 #[cfg(test)]
 mod pack_power_tests {
     #[test]
+    fn w52_hud_pack_ticket_expires_without_renewal_or_requiring_a_percentage() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let battery = super::Battery::Present {
+            percent: None,
+            charge: super::Charge::Discharging,
+            details: super::Details { power_mw: Some(12_000), tenths: Some(315),
+                vpower_ac: Some(false), ..Default::default() },
+        };
+        let pack = battery.pack_readout();
+        assert_eq!(pack.system_power_watts, Some(12.0));
+        assert_eq!(pack.temp_tenths_c, Some(315));
+        let original = Some((start, pack));
+        assert_eq!(super::hud_pack_at(original, start), Some((pack, Duration::from_secs(15))));
+        assert_eq!(super::hud_pack_at(original, start + Duration::from_secs(14)),
+            Some((pack, Duration::from_secs(1))));
+        let before = start + Duration::from_secs(15) - Duration::from_nanos(1);
+        assert_eq!(super::hud_pack_at(original, before), Some((pack, Duration::from_nanos(1))));
+        for age in [15, 16, 30, 31] {
+            assert_eq!(super::hud_pack_at(original, start + Duration::from_secs(age)), None);
+        }
+        assert_eq!(super::hud_pack_at(Some((start + Duration::from_secs(1), pack)), start), None);
+        assert_eq!(super::hud_pack_at(None, before), None);
+        // Only a genuinely newer observation can re-arm this lifetime.
+        let next = start + Duration::from_secs(16);
+        assert_eq!(super::hud_pack_at(Some((next, pack)), next), Some((pack, Duration::from_secs(15))));
+    }
+
+    #[test]
     fn host_load_rejects_unbounded_or_stale_samples() {
         let ticks = super::cpu_ticks("cpu 1 2 3 4 5 6 7 8 100 200").unwrap();
         let later = [2, 2, 4, 5, 6, 6, 7, 8];
@@ -1982,6 +2039,22 @@ mod charging_eta_tests {
     }
 
     use super::*;
+
+    #[test]
+    fn w52_cached_full_is_not_inferred_from_percent_or_unplugged_state() {
+        let mut state=SystemStatus::default();
+        assert!(!state.header_battery_full());
+        for (charge,pct,ac,expected) in [
+            (Charge::Full,80,Some(true),true), (Charge::Full,100,None,true),
+            (Charge::Full,100,Some(false),false), (Charge::Charging,100,Some(true),false),
+            (Charge::Discharging,100,Some(false),false), (Charge::Unknown,100,None,false),
+        ] {
+            state.health.battery=Battery::Present {
+                charge,percent:Some(pct),details:Details{vpower_ac:ac,..Default::default()},
+            };
+            assert_eq!(state.header_battery_full(),expected);
+        }
+    }
 
     #[test]
     fn eta_probe_uses_idle_and_negative_cache_without_delaying_active_refresh() {

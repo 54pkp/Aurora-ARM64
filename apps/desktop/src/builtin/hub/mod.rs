@@ -615,6 +615,7 @@ pub struct HubView {
     scroll_to: Option<usize>,
     ach_filter: u8,
     ach_sort: u8,
+    ach_page: achievements::AchievementPage,
     show_all_notes: bool,
     /// Game, show and sort picked on someone's files page.
     user_filters: HashMap<(SteamId, FileKind), hub::UserFilter>,
@@ -647,9 +648,11 @@ impl HubView {
             self.media_receipts.clear();
             self.media_pages.clear();
             self.guide_edit = None;
+            self.ach_page = achievements::AchievementPage::default();
             self.reader_slots.clear();
         }
         if self.stack.last() != Some(&v) {
+            self.ach_page = achievements::AchievementPage::default();
             self.stack.push(v);
         }
         self.scroll_to = None;

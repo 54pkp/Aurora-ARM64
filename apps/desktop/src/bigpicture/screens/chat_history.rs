@@ -855,12 +855,18 @@ pub(super) fn header(
     if bp.drafts.observe_reader(ui.ctx(), state, login, bp.page_focus_epoch, target, online) {
         bp.osk.cancel_confirm();
     }
-    if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
-        && bp.chat_visible(target, ui.ctx())
+    if bp.chat_visible(target, ui.ctx())
         && super::super::typing_target_id(bp, &super::Page::Chat(target))
             == Some(Id::unique(("bp-osk-chat", target)))
     {
-        bp.drafts.remember_caret(target, bp.osk.caret);
+        if !opened && let Some(caret) = bp.drafts.take_sanitized_caret(
+            target, ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr(), bp.osk.caret)
+        {
+            bp.osk.caret = caret;
+        }
+        if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
+            bp.drafts.remember_caret(target, bp.osk.caret);
+        }
     }
     let delivery = bp.drafts.delivery_status(target, online);
     let restore_offer = bp.drafts.restore_offer(target);

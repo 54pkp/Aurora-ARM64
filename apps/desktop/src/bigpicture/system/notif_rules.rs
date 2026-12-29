@@ -604,6 +604,12 @@ impl NotificationPolicy {
         channel.supported(category).then(|| channel.value(self.rule_for(category)))
     }
 
+    /// Both stored values, in connect/disconnect order. Reading legacy
+    /// preferences must not pick one of two different values or reconcile them.
+    pub(crate) fn controller_connection_cell(&self, channel: PresentationChannel) -> [bool; 2] {
+        CONTROLLER_CONNECTION_CATEGORIES.map(|category| channel.value(self.rule_for(category)))
+    }
+
     pub(crate) fn toggle_cell(
         &mut self,
         category: NotificationCategory,
@@ -689,6 +695,11 @@ pub(crate) struct PolicyObservation {
     pub(crate) policy: NotificationPolicy,
 }
 
+const CONTROLLER_CONNECTION_CATEGORIES: [NotificationCategory; 2] = [
+    NotificationCategory::ControllerConnected,
+    NotificationCategory::ControllerDisconnected,
+];
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum PolicyEdit {
     Schedule(PopupSchedule),
@@ -696,6 +707,7 @@ pub(crate) enum PolicyEdit {
     ChatPreviewPrivacy(bool),
     Corner(ToastCorner),
     Cell(NotificationCategory, PresentationChannel, bool),
+    ControllerConnectionCell(PresentationChannel, bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -724,6 +736,31 @@ fn canonical_from_revision(revision: Option<&[u8]>) -> Result<(serde_json::Value
             Ok((raw, policy))
         }
     }
+}
+
+fn write_cell_to_policy(
+    root: &mut serde_json::Map<String, serde_json::Value>,
+    latest: &NotificationPolicy,
+    next: &mut NotificationPolicy,
+    category: NotificationCategory,
+    channel: PresentationChannel,
+    value: bool,
+) -> Result<(), PolicyWriteError> {
+    // Preserve unknown and unrelated fields, including other cells in
+    // the same category. A missing stored category uses real defaults.
+    let rules = root.entry("rules").or_insert(serde_json::to_value(&latest.rules).map_err(|_|PolicyWriteError::Invalid)?)
+        .as_object_mut().ok_or(PolicyWriteError::Invalid)?;
+    let key = serde_json::to_value(category).map_err(|_|PolicyWriteError::Invalid)?;
+    let key = key.as_str().ok_or(PolicyWriteError::Invalid)?;
+    let cell = rules.entry(key).or_insert(serde_json::to_value(latest.rule_for(category)).map_err(|_|PolicyWriteError::Invalid)?)
+        .as_object_mut().ok_or(PolicyWriteError::Invalid)?;
+    let field = match channel { PresentationChannel::Popup => "show_toast",
+        PresentationChannel::Sound => "play_sound", PresentationChannel::WhilePlaying => "show_in_game" };
+    cell.insert(field.into(), value.into());
+    let mut rule = latest.rule_for(category);
+    channel.set(&mut rule, value);
+    next.rules.insert(category, rule);
+    Ok(())
 }
 
 fn edit_latest(raw: &mut serde_json::Value, displayed: &NotificationPolicy,
@@ -763,20 +800,16 @@ fn edit_latest(raw: &mut serde_json::Value, displayed: &NotificationPolicy,
             if latest.cell_value(category, channel) != Some(expected)
                 || (channel == PresentationChannel::Sound && (!displayed.play_popup_sounds || !latest.play_popup_sounds))
             { return Err(PolicyWriteError::Conflict); }
-            let mut rule = latest.rule_for(category);
-            channel.set(&mut rule, value);
-            next.rules.insert(category, rule);
-            // Preserve unknown and unrelated fields, including other cells in
-            // the same category. A missing stored category uses real defaults.
-            let rules = root.entry("rules").or_insert(serde_json::to_value(&latest.rules).map_err(|_|PolicyWriteError::Invalid)?)
-                .as_object_mut().ok_or(PolicyWriteError::Invalid)?;
-            let key = serde_json::to_value(category).map_err(|_|PolicyWriteError::Invalid)?;
-            let key = key.as_str().ok_or(PolicyWriteError::Invalid)?;
-            let cell = rules.entry(key).or_insert(serde_json::to_value(latest.rule_for(category)).map_err(|_|PolicyWriteError::Invalid)?)
-                .as_object_mut().ok_or(PolicyWriteError::Invalid)?;
-            let field = match channel { PresentationChannel::Popup => "show_toast",
-                PresentationChannel::Sound => "play_sound", PresentationChannel::WhilePlaying => "show_in_game" };
-            cell.insert(field.into(), value.into());
+            write_cell_to_policy(root, latest, &mut next, category, channel, value)?;
+        }
+        ControllerConnectionCell(channel, value) => {
+            if latest.controller_connection_cell(channel) != displayed.controller_connection_cell(channel)
+                || (channel == PresentationChannel::Sound && (!displayed.play_popup_sounds || !latest.play_popup_sounds))
+            { return Err(PolicyWriteError::Conflict); }
+            // Stage both edits before the single policy publication and readback.
+            for category in CONTROLLER_CONNECTION_CATEGORIES {
+                write_cell_to_policy(root, latest, &mut next, category, channel, value)?;
+            }
         }
     }
     Ok(next)
@@ -794,7 +827,9 @@ pub(crate) fn transact_policy(
     let (_, rendered) = canonical_from_revision(observed.revision.as_deref())?;
     if rendered != observed.policy { return Err(PolicyWriteError::Invalid); }
     let latest_rev = read_optional_revision(current_path)?;
-    if latest_rev.is_none() && observed.revision.is_some() { return Err(PolicyWriteError::Conflict); }
+    if (latest_rev.is_none() && observed.revision.is_some())
+        || (matches!(edit, PolicyEdit::ControllerConnectionCell(..)) && latest_rev != observed.revision)
+    { return Err(PolicyWriteError::Conflict); }
     let (mut raw, latest) = canonical_from_revision(latest_rev.as_deref())?;
     let next = edit_latest(&mut raw, &rendered, &latest, edit)?;
     if serde_json::from_value::<NotificationPolicy>(raw.clone()).map_err(|_|PolicyWriteError::Invalid)? != next {
@@ -1247,6 +1282,77 @@ mod tests {
         assert_eq!(transact_policy(&path,&shown,PolicyEdit::Cell(ChatMessage,Popup,false),
             |_,_|panic!("stale target wrote")),Err(PolicyWriteError::Conflict));
         assert_eq!(std::fs::read(&path).unwrap(),bytes);
+    }
+
+    #[test]
+    fn w52_controller_connection_cell_publishes_one_column_once() {
+        use NotificationCategory::*;
+        use PresentationChannel::*;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.json");
+        let mut original = NotificationPolicy::default();
+        original.play_popup_sounds = true;
+        assert!(original.toggle_cell(ControllerConnected, Popup));
+        assert!(original.toggle_cell(ControllerDisconnected, Sound));
+        let mut raw = serde_json::to_value(&original).unwrap();
+        raw["rules"]["ControllerConnected"]["future"] = "preserve".into();
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let shown = fixture_observation(&path);
+        assert_eq!(shown.policy.controller_connection_cell(Popup), [false, true]);
+        assert_eq!(shown.policy.controller_connection_cell(Sound), [false, true]);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let mut calls = 0;
+        let saved = transact_policy(&path, &shown, PolicyEdit::ControllerConnectionCell(Popup, true), |p,json| {
+            calls += 1;
+            let projected: NotificationPolicy = serde_json::from_str(json).unwrap();
+            assert_eq!(projected.controller_connection_cell(Popup), [true, true]);
+            assert_eq!(projected.controller_connection_cell(Sound), [false, true]);
+            assert_eq!(projected.controller_connection_cell(WhilePlaying), original.controller_connection_cell(WhilePlaying));
+            std::fs::write(p,json)
+        }).unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(saved.rule_for(ControllerLowBattery), original.rule_for(ControllerLowBattery));
+        assert_eq!(saved.controller_connection_cell(Popup), [true, true]);
+        let after: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(after["rules"]["ControllerConnected"]["future"], "preserve");
+        let fresh = fixture_observation(&path);
+        let off = transact_policy(&path, &fresh, PolicyEdit::ControllerConnectionCell(Popup, false),
+            |p,json| std::fs::write(p,json)).unwrap();
+        assert_eq!(off.controller_connection_cell(Popup), [false, false]);
+    }
+
+    #[test]
+    fn w52_controller_connection_cell_refuses_stale_scope_and_failed_write() {
+        use NotificationCategory::*;
+        use PresentationChannel::*;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.json");
+        let other = dir.path().join("other.json");
+        let mut original = NotificationPolicy::default();
+        original.play_popup_sounds = true;
+        assert!(original.toggle_cell(ControllerConnected, Popup));
+        std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+        let shown = fixture_observation(&path);
+        let bytes = std::fs::read(&path).unwrap();
+        let edit = PolicyEdit::ControllerConnectionCell(Popup, true);
+        assert_eq!(transact_policy(&other, &shown, edit, |_,_| panic!("wrong scope wrote")),
+            Err(PolicyWriteError::ScopeChanged));
+        assert_eq!(transact_policy(&path, &shown, edit, |_,_| Err(io::ErrorKind::PermissionDenied.into())),
+            Err(PolicyWriteError::Failed));
+        assert_eq!(transact_policy(&path, &shown, edit, |_,_| Ok(())), Err(PolicyWriteError::Conflict));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        // Different bytes, including an unrelated edit, require a new observation.
+        original.corner = ToastCorner::TopLeft;
+        std::fs::write(&path, serde_json::to_vec_pretty(&original).unwrap()).unwrap();
+        assert_eq!(transact_policy(&path, &shown, edit, |_,_| panic!("stale revision wrote")),
+            Err(PolicyWriteError::Conflict));
+        assert_eq!(fixture_observation(&path).policy.controller_connection_cell(Popup), [false, true]);
+        original.play_popup_sounds = false;
+        std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+        let muted = fixture_observation(&path);
+        assert_eq!(transact_policy(&path, &muted, PolicyEdit::ControllerConnectionCell(Sound, true),
+            |_,_| panic!("blocked sound wrote")), Err(PolicyWriteError::Conflict));
     }
 
     #[test]

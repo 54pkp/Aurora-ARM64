@@ -12,6 +12,7 @@ type Key = (SteamId, AppId);
 // The desktop request counter starts at zero. Keep controller requests distinct
 // across page exits, changes of installation and reconstruction of ManageState.
 static NEXT: AtomicU64 = AtomicU64::new(1 << 63);
+const FAMILY_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Target {
@@ -28,6 +29,12 @@ struct CopyInfo {
 
 impl CopyInfo {
     const PAGE_SIZE: usize = 3;
+
+    // Keep a real, distinguishing copy owner on the actionable row even
+    // when its full display name has to wrap outside the focus rectangle.
+    fn short_owner_label(&self) -> String {
+        format!("#{}", model::account_id(self.owner))
+    }
 
     fn page_count(&self) -> usize {
         self.extras.len().div_ceil(Self::PAGE_SIZE)
@@ -291,6 +298,18 @@ impl Panel {
         identity::family_note(state, app)
     }
 
+    // A receipt or first paint at this boundary can retire the request. The
+    // paint that brings the editor rows back must not reuse the waiting-frame
+    // A/touch batch, even if the old focus ID happens to match a new row.
+    fn expire_if_due(&mut self, now: Instant) -> bool {
+        if self.waiting_since.is_some_and(|start| now.saturating_duration_since(start) >= FAMILY_REPLY_TIMEOUT) {
+            self.expire();
+            true
+        } else {
+            false
+        }
+    }
+
     fn expire(&mut self) {
         if let Some((request, target)) = self.pending.take() {
             self.superseded.insert(request, target);
@@ -429,8 +448,7 @@ impl Panel {
             return false;
         }
         // The panel may have been hidden for the whole timeout.
-        if self.waiting_since.is_some_and(|start| start.elapsed() >= Duration::from_secs(30)) {
-            self.expire();
+        if self.expire_if_due(Instant::now()) {
             return false;
         }
         self.pending = None;
@@ -647,14 +665,20 @@ fn family_row_overflow(width:f32,s:f32,label_width:f32,value_width:f32)->bool {
 #[allow(clippy::too_many_arguments)]
 fn family_action_row(bp:&mut BigPicture,ui:&Ui,f:&Frame,y:&mut f32,left:f32,width:f32,
     id:Id,icon:&str,label:&str,value:&str,short:&str,selected:bool)->super::super::focus::Hit{
-    let overflow=family_row_overflow(width,f.s,
-        paint::text_width(ui.painter(),label,w::font_semibold(21.0*f.s)),
-        paint::text_width(ui.painter(),value,w::font(16.0*f.s)));
-    let (label,value)=if overflow{
-        let full=if value.is_empty(){label.to_owned()}else{format!("{label} · {value}")};
-        note(ui,f,y,left,width,&full);
-        (short,"")
-    }else{(label,value)};
+    let label_width = |caption| paint::text_width(ui.painter(), caption, w::font_semibold(21.0 * f.s));
+    let value_font = if f.is_steam_skin() { w::font(15.0 * f.s) } else { w::font_medium(18.0 * f.s) };
+    let value_width = paint::text_width(ui.painter(), value, value_font);
+    let overflow = family_row_overflow(width, f.s, label_width(label), value_width);
+    let (label, value) = if overflow {
+        let full = if value.is_empty() { label.to_owned() } else { format!("{label} · {value}") };
+        note(ui, f, y, left, width, &full);
+        // Keep the short identity and the action together if both fit; when
+        // squeezed, prioritize the identity and leave the action in the note.
+        let action = if family_row_overflow(width, f.s, label_width(short), value_width) { "" } else { value };
+        (short, action)
+    } else {
+        (label, value)
+    };
     let height=(58.0*f.s).max(paint::MIN_HIT_TARGET_PX);
     let rect=Rect::from_min_size(pos2(left,*y),vec2(width,height));
     let mut hit=super::steam_or_aurora_row(bp,ui,f,id,rect,icon,label,value,selected,false);
@@ -767,14 +791,12 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         let live = Catalog::read(&f.app.state, key);
         panel.verify_accepted(key, live.as_ref());
     }
-    // A timeout is not a rejection. Require a fresh read, never resend a write.
+    // A timeout is not a rejection. Require a fresh read, never resend a
+    // write, and fence input on the same pass in which rows return.
+    let now = Instant::now();
+    review_retired |= panel.expire_if_due(now);
     if let Some(start) = panel.waiting_since {
-        let left = Duration::from_secs(30).saturating_sub(start.elapsed());
-        if left.is_zero() {
-            panel.expire();
-        } else {
-            ui.ctx().request_repaint_after(left);
-        }
+        ui.ctx().request_repaint_after(FAMILY_REPLY_TIMEOUT.saturating_sub(now.saturating_duration_since(start)));
     }
     // Refresh hides its row. A changed snapshot can also remove Confirm.
     // Focus::end honors this fallback only when the focused row disappeared;
@@ -935,9 +957,10 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
     for copy in &book.copies {
         let current = Some(copy.owner) == book.preferred;
         let label = identity::label(&f.app.state, copy.owner);
-        let action=if current {t!("PREFERRED COPY")}else{t!("Select")};
-        let picked=family_action_row(bp,ui,f,y,left,width,Id::unique(("family-owner",key,copy.owner)),
-            if current{icons::STAR}else{icons::USERS},&label,action,action,current).activated;
+        let action = if current { t!("PREFERRED COPY") } else { t!("Select") };
+        let short_owner = copy.short_owner_label();
+        let picked = family_action_row(bp, ui, f, y, left, width, Id::unique(("family-owner", key, copy.owner)),
+            if current { icons::STAR } else { icons::USERS }, &label, action, &short_owner, current).activated;
         let usage_top = *y;
         note(ui, f, y, left, width, &copy_use_detail(&f.app.state, &book, copy.owner));
         if book.occupancy.is_some() { arm_display_expiry(usage_top, *y); }
@@ -1349,6 +1372,27 @@ mod tests {
     }
 
     #[test]
+    fn w52_family_timeout_reports_the_first_unblocked_paint_with_one_exact_retirement() {
+        let mut panel = ready();
+        let (request, target) = panel.confirm(
+            Catalog::build(&group(), (7, 91)).as_ref(), 11, None).unwrap();
+        let start = std::time::Instant::now();
+        panel.waiting_since = Some(start);
+        assert!(!panel.expire_if_due(start + FAMILY_REPLY_TIMEOUT - Duration::from_millis(1)));
+        assert_eq!(panel.pending, Some((request, target)));
+
+        // show() uses this exact boolean to veto actions on the returning
+        // frame, not just on the following retired_input frame.
+        assert!(panel.expire_if_due(start + FAMILY_REPLY_TIMEOUT));
+        assert!(panel.pending.is_none());
+        assert_eq!(panel.superseded.get(&request), Some(&target));
+        assert!(panel.fresh((7, 92)) && panel.notice_for((7, 92)).is_none());
+        assert!(!panel.fresh(target.key));
+        assert!(!panel.expire_if_due(start + FAMILY_REPLY_TIMEOUT));
+        assert!(!panel.receipt(request, target), "an old reply cannot own a new review");
+    }
+
+    #[test]
     fn family_copy_only_current_receipt_can_resolve_a_retry() {
         let mut state = ManageState::default();
         state.family_details = Some((7, 91));
@@ -1402,6 +1446,26 @@ mod tests {
         assert!(family_row_overflow(420.0,1.5,310.0,120.0));
         assert!(family_row_overflow(420.0,1.5,40.0,180.0));
         assert!(family_row_overflow(420.0,1.5,500.0,0.0));
+    }
+
+    #[test]
+    fn w52_family_overflow_keeps_distinct_actionable_owner_labels() {
+        let first = CopyInfo { owner: 7, extras: Vec::new() };
+        let second = CopyInfo { owner: 8, extras: Vec::new() };
+        assert_eq!(first.short_owner_label(), "#7");
+        assert_eq!(second.short_owner_label(), "#8");
+        // Identical long member names may both overflow; a scrolled-in
+        // chooser still identifies the specific copy without its note.
+        for scale in [1.0, 1.25, 1.5] {
+            let width = 330.0;
+            let long_name = 300.0 * scale;
+            let select = 48.0 * scale;
+            let account = 37.0 * scale;
+            assert!(family_row_overflow(width, scale, long_name, select));
+            assert!(!family_row_overflow(width, scale, account, select));
+            assert!(family_row_overflow(width, scale, account, 180.0 * scale));
+            assert!(!family_row_overflow(width, scale, account, 0.0));
+        }
     }
 
     #[test]

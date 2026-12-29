@@ -3933,6 +3933,7 @@ pub(in crate::bigpicture) struct Gallery {
     recording_revision: u64,
     recording_history_revision: Option<u64>,
     recording_arrival: Option<RecordingArrival>,
+    explicit_replay: Option<crate::app::ReplayNavigationProof>,
     filter_dropdown_open: bool,
     pending_focus_clip: Option<PathBuf>,
     focus_after_delete: bool,
@@ -4924,6 +4925,7 @@ impl Gallery {
 
     fn cancel_recording_focus(&mut self) {
         self.recording_arrival = None;
+        self.explicit_replay = None;
         if self.pending_recording_focus {
             self.pending = None;
             self.pending_recording_focus = false;
@@ -4936,6 +4938,7 @@ impl Gallery {
         if self.recording_revision == revision { return false; }
         self.recording_revision = revision;
         self.recording_arrival = None;
+        self.explicit_replay = None;
         if self.tab != MediaTab::Screenshots {
             self.refresh = true;
             // A passive pre-publication snapshot must not become current. Keep
@@ -5086,6 +5089,7 @@ impl Gallery {
         self.recording_revision = 0;
         self.recording_history_revision = None;
         self.recording_arrival = None;
+        self.explicit_replay = None;
         self.pending = None;
         self.pending_passive_scan = false;
         self.pending_recording_focus = false;
@@ -5305,6 +5309,7 @@ impl Gallery {
             self.pending = None;
             self.pending_passive_scan = false;
             self.pending_recording_focus = false;
+            self.explicit_replay = None;
             self.pending_d01_refresh = None;
             ctx.request_repaint();
         }
@@ -5381,11 +5386,12 @@ impl Gallery {
         };
         let passive = !prepare && option_target.is_none() && returning.is_none()
             && focus_clip.is_none() && !refocus && step == 0 && page_step == 0 && select_index.is_none();
+        let explicit = self.explicit_replay.clone().filter(|_| passive && self.can_follow_recording_arrival());
         let arrival = self.recording_arrival.take().filter(|_| passive && self.can_follow_recording_arrival());
         let (tx, rx) = oneshot::channel::<Reply>();
         self.pending = Some(rx);
         self.pending_passive_scan = passive;
-        self.pending_recording_focus = arrival.is_some();
+        self.pending_recording_focus = explicit.is_some() || arrival.is_some();
         self.pending_d01_refresh = option_target.as_ref().map(|_| refresh);
         let ctx = ctx.clone();
         app._rt.spawn_blocking(move || {
@@ -5431,6 +5437,20 @@ impl Gallery {
                         let image = a.load_d01_target(target);
                         return (a, Some(image), false);
                     }
+                    if let Some(proof) = explicit.as_ref() {
+                        let asset = &proof.asset;
+                        let arrival = RecordingArrival { scope: asset.scope.clone(), job_id: asset.job_id,
+                            path: asset.path.clone(), duration_ms: asset.duration_ms };
+                        // Exact original signed publication, not merely a
+                        // matching filename or a newly replaced same-job file.
+                        if let Some(image) = arrival.load_into_verified(&mut a, Some(asset),
+                            || !tx.is_closed(), extract_or_load_clip_thumbnail) {
+                            return (a, Some(Ok(image)), true);
+                        }
+                        a.inspected = None;
+                        a.selected_id = None;
+                        return (a, Some(Err(ShotError::Missing)), false);
+                    }
                     if let Some(arrival) = arrival.as_ref()
                         && let Some(image) = arrival.load_into(&mut a, || !tx.is_closed(), extract_or_load_clip_thumbnail)
                     {
@@ -5472,6 +5492,40 @@ impl Gallery {
     }
 }
 
+// Existing QAM's explicit, presented action is the only caller. Navigate
+// without opening/playing a file; the original Gallery worker selects it
+// only when the immutable receipt and current source both agree.
+pub(in crate::bigpicture) fn open_replay_media(bp: &mut BigPicture, f: &mut Frame,
+    ctx: &egui::Context, key: crate::app::ReplayFeedbackKey) -> bool {
+    if !is_steam_skin(ctx) || !bp.replay_navigation_launcher(f.app, ctx)
+        || bp.focus_arbitrator.active_layer() != super::super::focus_arbitrator::ForegroundLayer::RightQam {
+        return false;
+    }
+    let Some(proof) = f.app.replay_navigation().filter(|proof| proof.key == key).cloned() else { return false; };
+    let owner = proof.asset.scope.account;
+    let id = proof.asset.scope.app_id;
+    if owner as u32 == 0 || id == 0 || proof.asset.duration_ms == 0 { return false; }
+    let depth = bp.stack.len();
+    let previous = bp.page_focus_epoch;
+    bp.open(Page::Media(id), f.now);
+    if bp.page() != Page::Media(id) || bp.stack.len() != depth + 1 || bp.page_focus_epoch == previous {
+        return false;
+    }
+    bp.media = Gallery {
+        scope: Some((owner, id, f.app.local.steam_root.clone())),
+        scope_login_epoch: f.app.state.launch_epoch,
+        tab: MediaTab::Clips,
+        recording_revision: f.app.recording_ui.media_revision(owner, id),
+        refresh: true,
+        explicit_replay: Some(proof),
+        ..Default::default()
+    };
+    bp.focus.take_press();
+    f.app.consume_replay_navigation(key);
+    ctx.request_repaint();
+    true
+}
+
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -> f32 {
     if bp.media.storage_visit.is_some() { return storage_media_page(bp,ui,f,id); }
     let area = f.view.shrink2(vec2(f.pad, 12.0 * f.s));
@@ -5503,6 +5557,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             || input.key_down(egui::Key::Enter) || input.key_down(egui::Key::Space));
     if bp.focus.moved { bp.media.trim_focus_job = None; }
     if handling_input { bp.media.cancel_recording_focus(); }
+
+    // A page/account/launch/private-boundary change invalidates an explicit
+    // navigation even while its original Gallery worker is in flight.
+    if bp.media.explicit_replay.as_ref().is_some_and(|proof|
+        proof.asset.scope.app_id != id || !proof.key.launcher_target(&f.app.state, false)
+        || !bp.replay_navigation_launcher(f.app, ui.ctx())) {
+        bp.media.cancel_recording_focus();
+    }
 
     // Root alone consumes terminal delivery and marks an actual publication.
     // The owner scan is still authoritative even if app/worker locks are busy.
@@ -6659,19 +6721,33 @@ impl RecordingArrival {
         &self, album: &mut Album, current: impl Fn() -> bool,
         thumbnail: impl FnMut(&Path, FileStamp) -> Option<egui::ColorImage>,
     ) -> Option<Option<egui::ColorImage>> {
-        let root = album.recordings_path.as_deref()?;
-        if self.path.parent() != Some(root) { return None; }
+        self.load_into_verified(album, None, current, thumbnail)
+    }
+
+    fn load_into_verified(
+        &self, album: &mut Album, expected: Option<&recording::RecordingAssetReceipt>,
+        current: impl Fn() -> bool,
+        thumbnail: impl FnMut(&Path, FileStamp) -> Option<egui::ColorImage>,
+    ) -> Option<Option<egui::ColorImage>> {
+        let root = album.recordings_path.clone()?;
+        if self.path.parent() != Some(root.as_path()) { return None; }
         let mut hits = album.sources.iter().enumerate().filter(|&(i, source)|
             *source == EntrySource::Recordings && album.entry_path(i).as_deref() == Some(self.path.as_path()));
         let index = hits.next()?.0;
         if hits.next().is_some() { return None; }
         let origin = MediaD01Origin::capture(album, index)?;
-        let asset = recording::checked_recording_publication(root, &self.scope,
+        let asset = recording::checked_recording_publication(&root, &self.scope,
             self.job_id, &self.path, &current)?;
-        if asset.duration_ms != self.duration_ms { return None; }
+        if asset.duration_ms != self.duration_ms || expected.is_some_and(|proof| proof != &asset) {
+            return None;
+        }
         let before = album.at;
         let image = album.load_d01_target_with(&origin, thumbnail).ok()?;
-        if current() && origin.is_prepared(album) && recording::owned_recording_stamp_current(&asset) {
+        let same_publication = expected.is_none_or(|proof|
+            recording::checked_recording_publication(&root, &self.scope,
+                self.job_id, &self.path, &current).as_ref() == Some(proof));
+        if current() && same_publication && origin.is_prepared(album)
+            && recording::owned_recording_stamp_current(&asset) {
             Some(image)
         } else {
             album.at = before; // ordinary browse selection, never substitute for the receipt
@@ -10409,6 +10485,15 @@ mod tests {
         assert!(arrival.load_into(&mut album, || true, |_, _| None).is_some_and(|image| image.is_none()));
         assert_eq!(album.current_local_path(), Some(saved.clone()));
         assert!(album.inspected.is_some());
+        let proof = assets.get(&saved).unwrap();
+        let mut wrong_proof = proof.clone();
+        wrong_proof.sha256 = "different fixture digest".into();
+        album.at = primary_at;
+        assert!(arrival.load_into_verified(&mut album, Some(&wrong_proof), || true,
+            |_, _| panic!("wrong original publication opened")).is_none());
+        assert_eq!(album.entry_path(album.at), Some(same_name.clone()));
+        assert!(arrival.load_into_verified(&mut album, Some(proof), || true, |_, _| None).is_some());
+        assert_eq!(album.current_local_path(), Some(saved.clone()));
         album.at = primary_at;
         std::fs::write(&saved, synthetic_movie(9)).unwrap();
         assert!(arrival.load_into(&mut album, || true, |_, _| panic!("replaced source opened")).is_none());

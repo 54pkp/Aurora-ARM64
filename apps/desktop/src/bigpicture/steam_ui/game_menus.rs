@@ -1396,7 +1396,8 @@ fn gear_full_rect(rect: Rect, clip: Rect) -> bool {
         && rect.is_positive() && clip.is_positive() && clip.contains_rect(rect)
 }
 fn gear_guarded_row(view: GearMenuView, row: &GearMenuRowSpec) -> bool {
-    view == GearMenuView::Manage || (view == GearMenuView::Root && matches!(row.key, "favorite" | "manage"))
+    view == GearMenuView::Manage
+        || (view == GearMenuView::Root && matches!(row.key, "favorite" | "manage" | "play_ready"))
 }
 
 // Raw touch plus Wayland's projected primary mouse event are one tap.
@@ -2438,20 +2439,6 @@ pub(crate) fn draw_gear_menu(
         let local_response = (local_pointer && visible.is_positive())
             .then(|| body_ui.interact(visible, id, egui::Sense::click()));
         let clicked = local_response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
-        if let Some(resp) = &local_response {
-            if pointer_eligible && !drag_blocked && resp.hovered() && pointer_moved
-                && !press && dir.is_none() && state.focus.current != Some(id)
-            {
-                state.focus.current = Some(id);
-                state.focus.by_pointer = true;
-            }
-            if pointer_eligible && !drag_blocked && clicked {
-                state.focus.current = Some(id);
-                state.focus.by_pointer = false;
-            }
-            resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
-        }
-        let hit = state.focus.item(&body_ui, id, rect, body_clip, Place::Page);
         let witness = observed_login.filter(|_| pointer_eligible && positioned && !ui.ctx().will_discard()
             && gear_full_rect(rect, body_clip)).map(|(owner, epoch)| GearRowWitness {
                 owner, epoch, app: model.app_id, view, visit: state.visit, id, row: row.clone(),
@@ -2473,10 +2460,30 @@ pub(crate) fn draw_gear_menu(
             state.input_guard.observed.push(w);
         }
         let local_click = clicked && pointer_eligible && !drag_blocked;
+        let row_ready = fresh_frame && !state.input_guard.consumed && continuous;
+        let confirmed_click = local_click && (!guarded
+            || (row_ready && released && !press && dir.is_none()));
+        if let Some(resp) = &local_response {
+            // A projected or retired release cannot move the focus before
+            // the same row/contact check that gates the action. Plain hover
+            // still follows the mouse when no contact is in progress.
+            if pointer_eligible && !drag_blocked && resp.hovered() && pointer_moved
+                && (!guarded || !pointer_busy)
+                && !press && dir.is_none() && state.focus.current != Some(id)
+            {
+                state.focus.current = Some(id);
+                state.focus.by_pointer = true;
+            }
+            if confirmed_click {
+                state.focus.current = Some(id);
+                state.focus.by_pointer = false;
+            }
+            resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+        let hit = state.focus.item(&body_ui, id, rect, body_clip, Place::Page);
         let pad_edge = hit.activated && press && !pointer_busy && !repeat && dir.is_none() && !state.focus.moved;
         let activated = if guarded {
-            let valid = fresh_frame && !state.input_guard.consumed && continuous
-                && (pad_edge || local_click && released && !press && dir.is_none());
+            let valid = row_ready && (pad_edge || confirmed_click);
             if !valid && (hit.activated || local_click) && hit.focused {
                 state.focus.by_pointer = false;
                 state.focus.moved = true;
@@ -12193,6 +12200,7 @@ mod tests {
         let mut model = sample_game_gear_model(false,true);
         model.gap6_keyboard_play = Some(true);
         let mut state = GameGearMenuState::new(model.app_id,0.0);
+        state.observe_login(model.steam_account, 1);
         let screen = Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1004.0));
         let play = gear_row_id(model.app_id,GearMenuView::Root,"play_ready",0);
         for step in 0..3 {
@@ -13931,6 +13939,86 @@ mod tests {
         assert!(!next.take_accepted_confirm());
         assert!(!next.handle_press(Press::A, now));
         assert!(!next.pending_press, "B consumes same-batch A");
+    }
+
+    #[test]
+    fn w52_gear_unowned_touch_release_cannot_steal_manage_focus() {
+        let model = sample_game_gear_model(false, true);
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut state = w29_gear_fixture(&model, GearMenuView::Manage, "hide");
+        let hide = state.focus.current.unwrap();
+        let private = gear_row_id(model.app_id, GearMenuView::Manage, "private", 0);
+        let mut now = 1.0;
+        let mut frame = |state: &mut GameGearMenuState, events| {
+            now += 0.1;
+            let mut result = (None, false);
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), events, ..Default::default()
+            }, |ui| {
+                result = draw_gear_menu(state, ui, screen, 1.5, now, 0.0, &model);
+            }).textures_delta.clear();
+            result
+        };
+        for _ in 0..2 {
+            assert_eq!(frame(&mut state, vec![]), (None, false));
+        }
+        let pos = state.input_guard.observed.iter().find(|w| w.id == private)
+            .expect("fully visible private row").rect.center();
+        let touch = |id, phase| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos, force: None,
+        };
+        let primary = |pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        // The projected pointer stream suggests a click, but a new touch
+        // arrived on the release frame; it cannot finish the prior mouse tap.
+        assert_eq!(frame(&mut state, vec![primary(true)]), (None, false));
+        assert_eq!(frame(&mut state, vec![touch(2, egui::TouchPhase::Start), primary(false)]), (None, false));
+        assert_eq!(state.focus.current, Some(hide));
+        assert!(!state.take_accepted_confirm());
+        assert_eq!(frame(&mut state, vec![touch(2, egui::TouchPhase::End)]), (None, false));
+        assert_eq!(frame(&mut state, vec![touch(3, egui::TouchPhase::Start), primary(true)]), (None, false));
+        assert_eq!(frame(&mut state, vec![touch(3, egui::TouchPhase::End), primary(false)]),
+            (Some(GameGearAction::TogglePrivate(model.app_id)), true));
+        assert!(!state.take_accepted_confirm(), "a valid touch is not a pad action");
+    }
+
+    #[test]
+    fn w52_gear_play_requires_the_same_settled_ready_row() {
+        let mut model = sample_game_gear_model(false, true);
+        model.gap6_keyboard_play = Some(true);
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let mut state = w29_gear_fixture(&model, GearMenuView::Root, "play_ready");
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1004.0));
+        let mut now = 1.0;
+        let mut frame = |state: &mut GameGearMenuState, model: &GameGearMenuModel, confirm| {
+            now += 0.1;
+            if confirm { assert!(!state.handle_press(Press::A, now)); }
+            let mut action = (None, false);
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), ..Default::default()
+            }, |ui| {
+                action = draw_gear_menu(state, ui, screen, 1.8, now, 0.0, model);
+            }).textures_delta.clear();
+            action
+        };
+        assert_eq!(frame(&mut state, &model, true), (None, false), "no pre-paint launch");
+        assert!(!state.take_accepted_confirm());
+        assert_eq!(frame(&mut state, &model, false), (None, false));
+        model.gap6_keyboard_play = Some(false);
+        assert_eq!(frame(&mut state, &model, true), (None, false), "readiness retired");
+        model.gap6_keyboard_play = Some(true);
+        state.focus.current = Some(gear_row_id(model.app_id, GearMenuView::Root, "play_ready", 0));
+        assert_eq!(frame(&mut state, &model, true), (None, false), "the restored row needs its own paint");
+        assert_eq!(frame(&mut state, &model, false), (None, false));
+        assert_eq!(frame(&mut state, &model, true), (Some(GameGearAction::PlayReadyCopy(model.app_id)), true));
+        assert!(state.take_accepted_confirm());
+        assert!(!state.take_accepted_confirm());
     }
 
     #[test]

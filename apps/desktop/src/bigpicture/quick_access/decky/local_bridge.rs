@@ -761,7 +761,13 @@ fn decode_utf8_chunks(pending: &mut Vec<u8>, input: &[u8], max_chunk_bytes: usiz
                         }
                         slice = &slice[valid_up_to..];
                     } else if let Some(invalid_len) = err.error_len() {
-                        emitted.push('\u{FFFD}');
+                        let replacement = char::REPLACEMENT_CHARACTER;
+                        if budget < replacement.len_utf8() {
+                            // Leave these bytes for the next piece; replacement
+                            // can be wider than the original invalid sequence.
+                            break;
+                        }
+                        emitted.push(replacement);
                         slice = &slice[invalid_len..];
                     } else if take < slice.len() {
                         // Split fell inside a multi-byte UTF-8 sequence; emit current
@@ -1331,6 +1337,20 @@ sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid 
         assert_eq!(pieces.len(), 3);
         assert!(pieces.iter().all(|p| p.len() <= MAX_HTTP_CHUNK_BYTES));
         assert_eq!(pieces.iter().map(String::len).sum::<usize>(), large.len());
+    }
+
+    #[test]
+    fn w52_lossy_utf8_stream_pieces_respect_remaining_budget() {
+        let limit = 4;
+        for prefix_len in [limit - 2, limit - 1] {
+            let mut bytes = vec![b'a'; prefix_len];
+            bytes.extend_from_slice(b"\xFF\xE4\xB8\xAD!");
+            let mut pending = Vec::new();
+            let pieces = decode_utf8_chunks(&mut pending, &bytes, limit);
+            assert!(pending.is_empty());
+            assert!(pieces.iter().all(|piece| piece.len() <= limit));
+            assert_eq!(pieces.concat(), String::from_utf8_lossy(&bytes));
+        }
     }
 
     #[tokio::test]

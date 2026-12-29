@@ -154,7 +154,8 @@ pub(in crate::bigpicture) struct ViewState {
     assets: Option<Assets>,
     closed_in_frame: Option<u64>,
     closed_context: Option<Context>,
-    return_to: Option<AppId>,
+    // Only the exact parent visit can consume a deferred focus return.
+    return_to: Option<ViewOrigin>,
 }
 
 impl ViewState {
@@ -323,15 +324,20 @@ fn begin(
 }
 
 fn close(bp: &mut BigPicture) -> bool {
+    finish_view(bp, true)
+}
+
+fn finish_view(bp: &mut BigPicture, restore_parent: bool) -> bool {
     let state = &mut bp.settings.layout_view;
     let Some(view) = state.active.take() else { return false };
     state.retire_read();
     state.generation = state.generation.wrapping_add(1);
     state.closed_in_frame = Some(view.context.cumulative_frame_nr());
     state.closed_context = Some(view.context.clone());
-    if bp.page() == Page::Controller(view.origin.visit.game) {
+    state.return_to = None;
+    if restore_parent && bp.page() == Page::Controller(view.origin.visit.game) {
         let game = view.origin.visit.game;
-        bp.settings.layout_view.return_to = Some(game);
+        bp.settings.layout_view.return_to = Some(view.origin.clone());
         let scroll = bp.scroller("page");
         scroll.pos = view.old_scroll.0;
         scroll.target = view.old_scroll.1;
@@ -344,7 +350,28 @@ fn close(bp: &mut BigPicture) -> bool {
 }
 
 pub(in crate::bigpicture) fn invalidate(bp: &mut BigPicture) {
-    close(bp);
+    // Global Link/login revocation has no evidence of the original parent
+    // being current. Retire without installing its focus or scroll.
+    finish_view(bp, false);
+    bp.settings.layout_view.return_to = None;
+    bp.settings.layout_view.retire_read();
+    bp.settings.layout_view.assets = None;
+}
+
+// A layout/preference revision can change without leaving the same parent
+// visit (the overview opener still belongs to this user and selected copy).
+// Login, wake, game, root or installation changes cannot restore old geometry.
+fn same_parent_visit(previous: &ViewOrigin, current: &ViewOrigin) -> bool {
+    previous.visit == current.visit && previous.wake == current.wake
+        && previous.actor_login == current.actor_login && previous.ui_login == current.ui_login
+        && previous.online == current.online && previous.root == current.root
+        && previous.install == current.install
+}
+
+fn invalidate_for_origin(bp: &mut BigPicture, origin: Option<&ViewOrigin>) {
+    let restore = bp.is_steam_skin() && bp.settings.layout_view.active.as_ref().zip(origin)
+        .is_some_and(|(view, current)| same_parent_visit(&view.origin, current));
+    finish_view(bp, restore);
     bp.settings.layout_view.retire_read();
     bp.settings.layout_view.assets = None;
 }
@@ -481,12 +508,16 @@ pub(in crate::bigpicture) fn capture(
     true
 }
 
-pub(super) fn apply_return(bp: &mut BigPicture, game: AppId) {
-    if bp.settings.layout_view.return_to == Some(game) {
-        bp.settings.layout_view.return_to = None;
-        bp.focus.current = Some(opener_id(game));
-        bp.focus.by_pointer = false;
-        bp.preferred = Some(opener_id(game));
+// Always consume the ticket, even when this visit cannot open the preview.
+pub(super) fn apply_return_for_origin(bp: &mut BigPicture, origin: Option<&ViewOrigin>) {
+    let returned = bp.settings.layout_view.return_to.take();
+    if let Some(current) = origin.filter(|current| returned.as_ref() == Some(*current)) {
+        let game = current.visit.game;
+        if bp.page() == Page::Controller(game) {
+            bp.focus.current = Some(opener_id(game));
+            bp.focus.by_pointer = false;
+            bp.preferred = Some(opener_id(game));
+        }
     }
 }
 
@@ -687,12 +718,17 @@ fn open_from_hit(
     saved: impl FnOnce() -> Option<(BindingChoice, String, Option<LayoutDocument>)>,
 ) -> bool {
     if !activated || bp.focus.moved || !ui.is_enabled()
-        || !handoff::focused(ui.ctx()) || !rect.intersect(ui.clip_rect()).is_positive()
-        || ui.ctx().current_pass_index() != 0
+        || !handoff::focused(ui.ctx()) || !rect.is_finite() || !rect.is_positive()
+        || !ui.clip_rect().contains_rect(rect)
+        || ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard()
         || !bp.is_steam_skin() || bp.page() != Page::Controller(origin.visit.game)
         || !owner_is_foreground(bp) || is_open(bp)
         || bp.settings.layout_view.closed_in_frame == Some(ui.ctx().cumulative_frame_nr())
+        || super::controller_templates_preview::is_open(bp)
+        || super::controller_templates_preview::transition_frame(bp, ui.ctx())
     { return false; }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if bp.settings.layout.is_open() { return false; }
     let Some((choice, name, document)) = saved() else { return false; };
     begin(bp, ui.ctx(), origin, &choice, &name, document.as_ref())
 }
@@ -708,7 +744,7 @@ fn draw_active(
     if origin != Some(&view.origin) || choice != &view.choice || !bp.is_steam_skin()
         || bp.page() != Page::Controller(view.origin.visit.game)
     {
-        invalidate(bp);
+        invalidate_for_origin(bp, origin);
         return Some(0.0); // Never expose or activate the editor on a retiring frame.
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -717,13 +753,13 @@ fn draw_active(
         // independently changing client choice and revisions at publication
         // as well as on worker entry/exit; no stale snapshot survives a race.
         if view.read.is_some() && !read_revision_current(&view.origin, &view.choice) {
-            invalidate(bp);
+            invalidate_for_origin(bp, origin);
             return Some(0.0);
         }
         update_read(bp, ui.ctx());
         if bp.settings.layout_view.active.as_ref().is_some_and(|view| view.read.is_some()
             && !read_revision_current(&view.origin, &view.choice)) {
-            invalidate(bp);
+            invalidate_for_origin(bp, origin);
             return Some(0.0);
         }
     }
@@ -1007,8 +1043,13 @@ mod tests {
                 },
             );
             results.textures_delta.clear();
-            apply_return(&mut bp, 42);
             assert_eq!(bp.focus.current, Some(opener_id(42)));
+            bp.focus.current = None;
+            bp.preferred = None;
+            apply_return_for_origin(&mut bp, Some(&origin));
+            assert_eq!(bp.focus.current, Some(opener_id(42)));
+            assert_eq!(bp.preferred, Some(opener_id(42)));
+            assert!(bp.settings.layout_view.return_to.is_none());
             assert_eq!(bp.scroller("page").pos, 28.0);
             assert_eq!(bp.scroller("page").target, 40.0);
             bp.back(3.0);
@@ -1024,6 +1065,136 @@ mod tests {
         back.textures_delta.clear();
         assert!(!is_open(&bp));
         assert_eq!(bp.page(), Page::Controller(42));
+    }
+
+    #[test]
+    fn w52_view_opener_needs_a_full_visible_retained_pass_before_resolving_choice() {
+        let ctx = Context::default();
+        ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+        let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+        let mut rejected = ctx.run_ui(fixture_input(vec![]), |ui| {
+            bp.focus.begin(ui, None, false);
+            let clip = ui.clip_rect();
+            let partial = Rect::from_min_size(
+                pos2(clip.left() + 20.0, clip.bottom() - 10.0), vec2(280.0, 48.0));
+            assert!(partial.intersect(clip).is_positive() && !clip.contains_rect(partial));
+            assert!(!open_from_hit(&mut bp, ui, origin.clone(), partial, true, || {
+                panic!("partial hit must not resolve any layout")
+            }));
+            let full = Rect::from_min_size(clip.min + vec2(20.0, 20.0), vec2(280.0, 48.0));
+            if ui.ctx().current_pass_index() == 0 { ui.ctx().request_discard("synthetic preview relayout"); }
+            assert!(!open_from_hit(&mut bp, ui, origin.clone(), full, true, || {
+                panic!("discarded or later pass must not resolve any layout")
+            }));
+        });
+        assert_eq!(rejected.platform_output.num_completed_passes, 2);
+        rejected.textures_delta.clear();
+        assert!(!is_open(&bp));
+        let mut accepted = ctx.run_ui(fixture_input(vec![]), |ui| {
+            bp.focus.begin(ui, None, false);
+            let full = Rect::from_min_size(ui.clip_rect().min + vec2(20.0, 20.0), vec2(280.0, 48.0));
+            assert!(open_from_hit(&mut bp, ui, origin.clone(), full, true,
+                || Some((BindingChoice::Auto, "Synthetic fixture".to_owned(), None))));
+        });
+        accepted.textures_delta.clear();
+        assert!(is_open(&bp));
+    }
+
+    #[test]
+    fn w52_view_return_is_once_bound_to_the_complete_parent_origin() {
+        let ctx = Context::default();
+        let new_focus = Id::unique("w52-new-parent-focus");
+        let mutate: [fn(&mut ViewOrigin); 10] = [
+            |o| o.visit.owner += 1,
+            |o| o.visit.opened += 1,
+            |o| o.online = !o.online,
+            |o| o.actor_login += 1,
+            |o| o.ui_login += 1,
+            |o| o.wake = Some(InputStamp::default()),
+            |o| o.root = PathBuf::from("different-synthetic-root"),
+            |o| o.install = Some(SelectedInstallation { path: PathBuf::from("different-copy"), version: "new".into() }),
+            |o| o.preference_revision += 1,
+            |o| o.binding_revision += 1,
+        ];
+        for change in mutate {
+            let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+            let mut opened = ctx.run_ui(fixture_input(vec![]), |ui| {
+                assert!(begin(&mut bp, ui.ctx(), origin.clone(), &BindingChoice::Auto, "Fixture", None));
+            });
+            opened.textures_delta.clear();
+            let mut back = ctx.run_ui(fixture_input(vec![]), |ui| {
+                let mut batch = vec![(Press::B, false)];
+                assert!(capture(&mut bp, ui.ctx(), &mut batch, true) && batch.is_empty());
+                assert_eq!(bp.focus.current, Some(opener_id(42)));
+            });
+            back.textures_delta.clear();
+            assert_eq!(bp.settings.layout_view.return_to.as_ref(), Some(&origin));
+            let mut next = origin.clone();
+            change(&mut next);
+            bp.focus.current = Some(new_focus);
+            bp.preferred = Some(new_focus);
+            apply_return_for_origin(&mut bp, Some(&next));
+            assert_eq!(bp.focus.current, Some(new_focus));
+            assert_eq!(bp.preferred, Some(new_focus));
+            assert!(bp.settings.layout_view.return_to.is_none());
+            // No later visit may replay a rejected ticket.
+            apply_return_for_origin(&mut bp, Some(&origin));
+            assert_eq!(bp.focus.current, Some(new_focus));
+        }
+
+        let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+        let mut opened = ctx.run_ui(fixture_input(vec![]), |ui| {
+            assert!(begin(&mut bp, ui.ctx(), origin.clone(), &BindingChoice::Auto, "Fixture", None));
+        });
+        opened.textures_delta.clear();
+        let mut back = ctx.run_ui(fixture_input(vec![]), |_| assert!(close(&mut bp)));
+        back.textures_delta.clear();
+        bp.focus.current = Some(new_focus);
+        apply_return_for_origin(&mut bp, Some(&origin));
+        assert_eq!(bp.focus.current, Some(opener_id(42)));
+        bp.focus.current = Some(new_focus);
+        apply_return_for_origin(&mut bp, Some(&origin));
+        assert_eq!(bp.focus.current, Some(new_focus));
+
+        // A transiently missing live origin must consume the ticket too.
+        bp.settings.layout_view.return_to = Some(origin.clone());
+        apply_return_for_origin(&mut bp, None);
+        assert!(bp.settings.layout_view.return_to.is_none());
+        assert_eq!(bp.focus.current, Some(new_focus));
+        apply_return_for_origin(&mut bp, Some(&origin));
+        assert!(bp.settings.layout_view.return_to.is_none());
+        assert_eq!(bp.focus.current, Some(new_focus));
+    }
+
+    #[test]
+    fn w52_view_global_revocation_never_restores_retired_parent_scroll_or_focus() {
+        let ctx = Context::default();
+        let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+        let mut opened = ctx.run_ui(fixture_input(vec![]), |ui| {
+            assert!(begin(&mut bp, ui.ctx(), origin.clone(), &BindingChoice::Auto, "Fixture", None));
+        });
+        opened.textures_delta.clear();
+        let new_focus = Id::unique("w52-current-visit-focus");
+        bp.focus.current = Some(new_focus);
+        bp.preferred = Some(new_focus);
+        {
+            let scroll = bp.scroller("page");
+            scroll.pos = 4.0;
+            scroll.target = 9.0;
+        }
+        let mut revoked = ctx.run_ui(fixture_input(vec![]), |_| invalidate(&mut bp));
+        revoked.textures_delta.clear();
+        assert!(!is_open(&bp));
+        assert!(bp.settings.layout_view.return_to.is_none());
+        assert_eq!(bp.focus.current, Some(new_focus));
+        assert_eq!(bp.preferred, Some(new_focus));
+        let scroll = bp.scroller("page");
+        assert_eq!((scroll.pos, scroll.target), (4.0, 9.0));
+
+        // Also retire a pending deferred return if the link changes after B.
+        bp.settings.layout_view.return_to = Some(origin);
+        invalidate(&mut bp);
+        assert!(bp.settings.layout_view.return_to.is_none());
     }
 
     #[test]

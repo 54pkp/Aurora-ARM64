@@ -395,24 +395,48 @@ pub(super) fn draw_cached_back(
     let width = (span.max - span.min).max(0.0);
     let pad = (14.0 * s).min(width * 0.16);
     let t_scale = settings_paint::text_scale_factor(settings_paint::settings_text_scale_pct(p.ctx()));
-    let caret = p.layout_no_wrap(
+    let back_icon = p.layout_no_wrap(
         icons::CARET_LEFT.to_owned(),
         w::font(SpTypography::ACTIVITY_META * s),
         egui::Color32::PLACEHOLDER,
     );
     let inner = (width - 2.0 * pad).max(1.0);
-    let caret = (inner >= caret.size().x + 44.0 * s).then_some(caret);
+    let caret = (inner >= back_icon.size().x + 44.0 * s).then(|| Arc::clone(&back_icon));
+    let text_font = settings_paint::with_text_scale(w::font(SpTypography::FIELD_LABEL * s), t_scale);
+    let layout = |text: &str, available: f32| {
+        let mut job = LayoutJob::simple(
+            text.to_owned(), text_font.clone(), egui::Color32::PLACEHOLDER, available.max(1.0),
+        );
+        job.wrap.break_anywhere = true;
+        p.layout_job(job)
+    };
     let available = inner - caret.as_ref().map_or(0.0, |g| g.size().x + 8.0 * s);
-    let mut title_job = LayoutJob::simple(
-        title.to_owned(),
-        settings_paint::with_text_scale(w::font(SpTypography::FIELD_LABEL * s), t_scale),
-        egui::Color32::PLACEHOLDER,
-        available.max(1.0),
-    );
-    title_job.wrap.break_anywhere = true;
-    let title = p.layout_job(title_job);
-    let text_h = caret.as_ref().map_or(title.size().y, |g| title.size().y.max(g.size().y));
-    let rect = super::settings_detail_row(span, top, 48.0_f32.max(text_h.ceil() / s + 14.0), s);
+    let expanded = layout(title, available);
+    let text_h = caret.as_ref().map_or(expanded.size().y, |g| expanded.size().y.max(g.size().y));
+    let nominal = paint::row_height(48.0_f32.max(text_h.ceil() / s + 14.0), s);
+    let view_h = clip.height();
+    let (label, caret, height) = if nominal > view_h
+        && view_h >= paint::MIN_HIT_TARGET_PX && width >= paint::MIN_HIT_TARGET_PX
+    {
+        // Derive compactness from the entire body, not the current scroll
+        // slice. A descriptive caption taller than the body could never
+        // pass the fully-revealed Back gate. The page header names the leaf;
+        // keep the full caption when it fits, otherwise label the action.
+        let unsqueezed = layout(title, inner);
+        let fits = |g: &Galley| g.size().x <= inner && g.size().y.ceil() <= view_h;
+        let (label, caret) = if fits(&unsqueezed) {
+            (Some(unsqueezed), None)
+        } else {
+            let short = layout(t!("Back"), inner);
+            if fits(&short) { (Some(short), None) } else { (None, Some(back_icon)) }
+        };
+        let shown_h = label.as_ref().or(caret.as_ref()).map_or(0.0, |g| g.size().y);
+        let height = (shown_h.ceil() + 4.0 * s).clamp(paint::MIN_HIT_TARGET_PX, view_h);
+        (label, caret, height)
+    } else {
+        (Some(expanded), caret, nominal)
+    };
+    let rect = Rect::from_min_max(pos2(span.min, top), pos2(span.max.max(span.min), top + height));
     let shown = rect.is_positive() && clip.contains_rect(rect);
     let hit = focus.item(ui, id, rect, if active && shown { clip } else { Rect::NOTHING }, place);
     if let Some(response) = hit.response {
@@ -450,7 +474,9 @@ pub(super) fn draw_cached_back(
             let point = pos2(x, rect.center().y);
             p.galley(align.anchor_size(point, g.size()).min, g, color);
         };
-        draw(title, rect.left() + pad, Align2::LEFT_CENTER);
+        if let Some(g) = label {
+            draw(g, rect.left() + pad, Align2::LEFT_CENTER);
+        }
         if let Some(g) = caret {
             draw(g, rect.right() - pad, Align2::RIGHT_CENTER);
         }
@@ -600,6 +626,9 @@ pub(super) fn draw_with_ipv6(
     }
     let hit_clip = if active { clip } else { Rect::NOTHING };
     let p = ui.painter().with_clip_rect(clip);
+    let high_contrast = ui.ctx().data(|data| {
+        data.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+    });
     let row = |y, height| super::settings_detail_row(span, y, height, s);
     let (first, back) = draw_cached_back(
         ui, focus, back_id(), clip, span, start_y, s, active, place, t!("Cached network details"),
@@ -629,15 +658,24 @@ pub(super) fn draw_with_ipv6(
         let painter = p.with_clip_rect(visible);
         if hit.focused {
             focus.hide_ring();
-            painter.rect_filled(
-                rect,
-                primitives::corner_radius(4.0 * s),
-                SpPalette::GREYNEUTRAL_8,
-            );
+            let radius = primitives::corner_radius(4.0 * s);
+            painter.rect_filled(rect, radius, SpPalette::GREYNEUTRAL_8);
+            if high_contrast {
+                painter.rect_stroke(
+                    rect,
+                    radius,
+                    egui::Stroke::new((2.0 * s).max(1.5), SpPalette::FOCUS_BG),
+                    egui::StrokeKind::Inside,
+                );
+            }
         }
         layout.paint(&painter, rect);
     }
-    reveal_reflow(ui, focus, back_id(), clip, start_y, focused_readout);
+    // A covered copy has no active focus, but it must not erase the
+    // owner's geometry observation for the next active frame.
+    if active {
+        reveal_reflow(ui, focus, back_id(), clip, start_y, focused_readout);
+    }
     BodyResult { next_y: y, action }
 }
 
@@ -671,6 +709,97 @@ pub(super) fn check_cached_back_reveal(
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_cached_back_reveals_and_activates_in_short_scaled_body() {
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(480.0, 360.0));
+    let pane = Rect::from_min_size(pos2(250.0, 170.0), egui::vec2(132.0, 54.0));
+    let caption = "Details of the most recent locally cached status publication".repeat(3);
+    let id = back_id();
+    for scale in [1.0_f32, 1.25, 1.42, 1.5] {
+        for pct in [100_u8, 125, 150] {
+            let ctx = egui::Context::default();
+            settings_paint::publish_native_text_scale(&ctx, pct);
+            let mut focus = Focus::default();
+            focus.current = Some(id);
+            // A partly shown row reveals; a passive copy and a body
+            // below the physical touch floor cannot activate the row.
+            for (clip, origin, active, press, expected) in [
+                (pane, pane.top() - 8.0, true, true, false),
+                (pane, pane.top(), false, true, false),
+                (pane, pane.top(), true, false, false),
+                (pane, pane.top(), true, true, true),
+                (pane.with_max_y(pane.top() + 43.0), pane.top(), true, true, false),
+            ] {
+                let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    focus.begin(ui, None, press);
+                    let (rect, action) = draw_cached_back(
+                        ui, &mut focus, id, clip, pane.x_range(), origin, scale, active, Place::Page, &caption,
+                    );
+                    assert!(rect.height() >= paint::MIN_HIT_TARGET_PX);
+                    assert_eq!(action, expected);
+                    assert_eq!(focus.current, Some(id));
+                    if expected {
+                        assert!(clip.contains_rect(rect), "a full row fits once revealed");
+                        assert!(!focus.moved);
+                    }
+                    if origin < clip.top() {
+                        assert!(focus.moved, "the first A must reveal, not go Back");
+                    }
+                });
+                if expected {
+                    assert!(out.shapes.iter().any(|shape| match &shape.shape {
+                        egui::Shape::Text(text) => !text.galley.elided
+                            && (text.galley.job.text == t!("Back")
+                                || text.galley.job.text == icons::CARET_LEFT),
+                        _ => false,
+                    }), "short viewport needs a legible Back affordance");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_cached_back_short_body_keeps_a_real_pointer_target() {
+    use egui::{Event, Modifiers, PointerButton};
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(480.0, 360.0));
+    let pane = Rect::from_min_size(pos2(250.0, 170.0), egui::vec2(132.0, 54.0));
+    let tiny = pane.with_max_y(pane.top() + 43.0);
+    let caption = "Long descriptive cached Bluetooth overview caption".repeat(4);
+    let ctx = egui::Context::default();
+    settings_paint::publish_native_text_scale(&ctx, 150);
+    let id = super::bluetooth_overview::back_id();
+    let mut focus = Focus::default();
+    let mut frame = |clip: Rect, events: Vec<Event>| {
+        let mut action = false;
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            action = draw_cached_back(
+                ui, &mut focus, id, clip, pane.x_range(), pane.top(), 1.5, true, Place::Page, &caption,
+            ).1;
+        }).textures_delta.clear();
+        action
+    };
+    assert!(!frame(pane, vec![]));
+    let rect = ctx.read_response(id).expect("fully visible compact target").interact_rect;
+    assert!(pane.contains_rect(rect));
+    assert!(rect.height() >= paint::MIN_HIT_TARGET_PX);
+    let point = rect.center();
+    let click = |pressed| Event::PointerButton {
+        pos: point,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    assert!(!frame(pane, vec![Event::PointerMoved(point), click(true)]));
+    assert!(frame(pane, vec![click(false)]));
+    assert!(!frame(tiny, vec![]));
+    assert!(!frame(tiny, vec![click(true)]));
+    assert!(!frame(tiny, vec![click(false)]));
 }
 
 #[cfg(test)]
@@ -942,6 +1071,81 @@ mod tests {
         assert!(reached_row(Rect::from_min_max(pos2(240.0, 85.0), pos2(500.0, 180.0)), clip));
         assert!(!reached_row(Rect::from_min_max(pos2(240.0, 138.0), pos2(500.0, 230.0)), clip));
         assert!(reached_row(Rect::from_min_max(pos2(240.0, 75.0), pos2(500.0, 335.0)), clip));
+    }
+
+    #[test]
+    fn w52_network_readout_keeps_high_contrast_focus_on_the_wrapped_row() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 780.0));
+        let pane = Rect::from_min_size(pos2(240.0, 12.0), vec2(156.0, 740.0));
+        let dns = Vec::new();
+        let mut cached = fixture(&dns);
+        let label = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW";
+        cached.observed_ssid = Some(label);
+        cached.cache_active_ssid = Some(label);
+        let target = info_id("ssid");
+        for scale in [1.0_f32, 1.25, 1.42, 1.5] {
+            for high_contrast in [false, true] {
+                let ctx = egui::Context::default();
+                settings_paint::publish_native_text_scale(&ctx, 150);
+                ctx.data_mut(|d| {
+                    d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), high_contrast);
+                });
+                let mut focus = Focus::default();
+                focus.current = Some(target);
+                let mut focused_rect = Rect::NOTHING;
+                let mut output = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| {
+                        focus.begin(ui, None, true);
+                        let result = draw(ui, &mut focus, pane, pane.x_range(), pane.top(), scale,
+                                          true, Place::Page, &cached);
+                        assert_eq!(result.action, None);
+                        assert_eq!(focus.current, Some(target));
+                        focused_rect = focus.focused().expect("registered readout").0;
+                        assert!(pane.contains_rect(focused_rect));
+                    },
+                );
+                output.textures_delta.clear();
+                assert!(output.shapes.iter().any(|entry| matches!(&entry.shape, Shape::Text(text)
+                    if text.galley.job.text == label && text.galley.rows.len() > 1)));
+                assert_eq!(output.shapes.iter().filter(|entry| matches!(&entry.shape, Shape::Rect(r)
+                    if r.rect == focused_rect && r.stroke.color == SpPalette::FOCUS_BG
+                        && r.stroke.width >= 1.5 && r.stroke_kind == egui::StrokeKind::Inside)).count(),
+                    usize::from(high_contrast));
+            }
+        }
+    }
+
+    #[test]
+    fn w52_passive_network_details_cannot_erase_active_reflow_observation() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
+        let initial = Rect::from_min_size(pos2(240.0, 20.0), vec2(460.0, 660.0));
+        let resized = Rect::from_min_size(initial.min, vec2(180.0, 100.0));
+        let dns = Vec::new();
+        let cached = fixture(&dns);
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let target = info_id("clock");
+        focus.current = Some(target);
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            for active in [true, false] {
+                let result = draw(ui, &mut focus, initial, initial.x_range(), initial.top(), 1.0,
+                                  active, Place::Page, &cached);
+                assert_eq!(result.action, None);
+                assert_eq!(focus.current, Some(target));
+                assert!(initial.contains_rect(focus.focused().unwrap().0));
+            }
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            let result = draw(ui, &mut focus, resized, resized.x_range(), resized.top(), 1.0,
+                              true, Place::Page, &cached);
+            assert_eq!(result.action, None);
+            assert_eq!(focus.current, Some(target));
+            assert!(!resized.intersects(focus.focused().unwrap().0));
+            assert!(focus.moved, "viewport reflow must reveal the same focused readout");
+        }).textures_delta.clear();
     }
 
     #[test]

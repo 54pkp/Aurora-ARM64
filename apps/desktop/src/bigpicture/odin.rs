@@ -3851,6 +3851,7 @@ impl ToastOverlay {
         let mut managed_draw=None;
         let mut out = self.ctx.run_ui(raw, |ui| {
             let critical_rect = critical.and_then(|secs| SteamApp::paint_critical_battery_banner(ui.ctx(), t, secs, false).1);
+            let occupied = hud.publish_exclusion(ui.ctx(), hud_now, !hud_active, steam);
             managed_draw = None;
             if let Some((key, level)) = managed {
                 // Mesh creation only proposes a draw. Only a matching actual
@@ -3858,16 +3859,17 @@ impl ToastOverlay {
                 // The output/generation gate above and each painter's current
                 // lease/visibility check must both succeed before this cache read.
                 let temperatures = |at, visible| crate::bigpicture::system::SystemStatus::cached_host_temperatures(at, visible);
-                let painted = match key {
-                    ManagedHudTarget::Steam(key) => app.overlay.paint_managed_game_hud_layer(
-                        key, ui.ctx(), &app._rt, battery, temperatures),
-                    ManagedHudTarget::Shortcut(key) => app.overlay.paint_managed_shortcut_hud_layer(
-                        key, ui.ctx(), battery, temperatures),
-                };
+                let painted = super::perf_hud_layout::with_native_passive_hud_paint(
+                    ui, critical_rect, occupied, || match key {
+                        ManagedHudTarget::Steam(key) => app.overlay.paint_managed_game_hud_layer(
+                            key, ui.ctx(), &app._rt, battery, temperatures),
+                        ManagedHudTarget::Shortcut(key) => app.overlay.paint_managed_shortcut_hud_layer(
+                            key, ui.ctx(), battery, temperatures),
+                    },
+                );
                 managed_draw = painted.then(|| odin_layer::ManagedHudDraw { key, level, sequence: next_managed_draw_sequence() })
                     .filter(|draw| draw.sequence != 0);
             }
-            let occupied = hud.publish_exclusion(ui.ctx(), hud_now, !hud_active, steam);
             if app.overlay.ingame.is_none() {
                 paint_ingame_toasts_scoped(ui, screen, &toasts, t, hide_chat, 0.0, corner, occupied, critical_rect, steam, reduced);
             }

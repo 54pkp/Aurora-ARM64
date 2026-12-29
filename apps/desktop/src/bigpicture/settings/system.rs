@@ -2182,8 +2182,6 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     let now = Instant::now();
     let key = AudioVisitKey::current(bp, f, ctx);
     let graph_allowed = !f.app.demo && bp.page() == Page::Settings && bp.settings.section == AUDIO;
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if graph_allowed { bp.system.request_settings_mixer(ctx); }
     let readback = &mut bp.settings.audio_readback;
     if graph_allowed {
         readback.observe_visit(key, ctx.cumulative_frame_nr(), now);
@@ -2220,6 +2218,11 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     let ready = !busy && live.is_some() && graph_allowed;
     let output = live.and_then(|s| s.current(SettingsAudioKind::Output));
     let input = live.and_then(|s| s.current(SettingsAudioKind::Input));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if graph_allowed {
+        let observed = snapshot.zip(input).filter(|_| ready).map(|(s, node)| (s.observed_at, node));
+        bp.system.request_settings_mixer(ctx, observed);
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let output_ready = ready && settings_master_volume_available(
         bp.sys_status.can_set_volume, bp.sys_status.volume_percent, output,
@@ -4384,12 +4387,29 @@ pub(crate) fn step_recording_quality(
     step_in(&RECORDING_QUALITIES, current, delta)
 }
 
+// Config accepts every integer within the range. Rounding to the nearest
+// preset before stepping skips a valid neighbour (29 minutes -> 45).
+fn recording_slider_step(steps: &[u16], current: u16, delta: i32) -> u16 {
+    let (Some(&min), Some(&max)) = (steps.first(), steps.last()) else {
+        return current;
+    };
+    let current = current.clamp(min, max);
+    if delta == 0 {
+        return current;
+    }
+    match steps.binary_search(&current) {
+        Ok(_) => step_nearest_u16(steps, current, delta),
+        Err(upper) if delta < 0 => steps[upper - 1],
+        Err(upper) => steps[upper],
+    }
+}
+
 pub(crate) fn step_recording_buffer_minutes(current: u16, delta: i32) -> u16 {
-    step_nearest_u16(&RECORDING_BUFFER_STEPS_MIN, current.clamp(5, 120), delta)
+    recording_slider_step(&RECORDING_BUFFER_STEPS_MIN, current, delta)
 }
 
 pub(crate) fn step_recording_storage_gb(current: u16, delta: i32) -> u16 {
-    step_nearest_u16(&RECORDING_STORAGE_STEPS_GB, current.clamp(1, 64), delta)
+    recording_slider_step(&RECORDING_STORAGE_STEPS_GB, current, delta)
 }
 
 fn recording_mode_feedback(
@@ -4422,6 +4442,7 @@ fn change_recording_storage_limit(
 fn recording_storage_row(saved: &recording::RecordingConfig) -> Row {
     // A saved quota is not a report of active capture or ring-buffer duration.
     let storage_gb = saved.max_storage_gb.clamp(1, 64);
+    let shown_mode = saved.mode;
     slider_choice(
         "rec-max-storage",
         &t!("Max local recording storage ({gb} GB)", gb = storage_gb),
@@ -4430,11 +4451,15 @@ fn recording_storage_row(saved: &recording::RecordingConfig) -> Row {
         storage_gb == 1,
         storage_gb == 64,
         f32::from(storage_gb - 1) / 63.0,
-        step_act(|_, f, _, delta| {
+        step_act(move |_, f, _, delta| {
             let mut mgr = recording::RecordingManager::global()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let saved = mgr.config().clone();
+            if saved.mode != shown_mode || saved.max_storage_gb != storage_gb {
+                f.actions.push(Action::Toast(t!("Recording state changed").into()));
+                return;
+            }
             change_recording_storage_limit(
                 &saved,
                 delta,
@@ -4503,6 +4528,7 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
         .position(|&q| q == cfg.quality)
         .unwrap_or(1);
     let buf_min = cfg.buffer_minutes.clamp(5, 120);
+    let shown_mode = cfg.mode;
     let buf_frac = f32::from(buf_min.saturating_sub(5)) / 115.0;
 
     let mut out = Vec::new();
@@ -4539,11 +4565,15 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
             buf_min <= 5,
             buf_min >= 120,
             buf_frac,
-            step_act(|_, f, _, delta| {
+            step_act(move |_, f, _, delta| {
                 let mut mgr = recording::RecordingManager::global()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 let saved = mgr.config().clone();
+                if saved.mode != shown_mode || saved.buffer_minutes != buf_min {
+                    f.actions.push(Action::Toast(t!("Recording state changed").into()));
+                    return;
+                }
                 if let Err(error) = change_recording_buffer_preference(&saved, delta, |next| {
                     mgr.update_config(next)
                 }) {
@@ -4558,15 +4588,26 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
             recording_quality_label(cfg.quality).to_string(),
             qual_idx == 0,
             qual_idx + 1 >= RECORDING_QUALITIES.len(),
-            menu_step(RECORDING_QUALITIES.map(recording_quality_label), Some(qual_idx), |_, f, _, change| {
+            menu_step(RECORDING_QUALITIES.map(recording_quality_label), Some(qual_idx), move |_, f, _, change| {
                 let mut mgr = recording::RecordingManager::global()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 let mut next_cfg = mgr.config().clone();
-                next_cfg.quality = match change {
-                     ChoiceChange::Step(delta) => super::step_recording_quality(next_cfg.quality, delta),
-                     ChoiceChange::Pick(i) => RECORDING_QUALITIES[i],
-                 };
+                if next_cfg.mode != shown_mode || next_cfg.quality != RECORDING_QUALITIES[qual_idx] {
+                    f.actions.push(Action::Toast(t!("Recording state changed").into()));
+                    return;
+                }
+                let quality = match change {
+                    ChoiceChange::Step(delta) => super::step_recording_quality(next_cfg.quality, delta),
+                    ChoiceChange::Pick(i) => {
+                        let Some(&choice) = RECORDING_QUALITIES.get(i) else { return };
+                        choice
+                    }
+                };
+                if quality == next_cfg.quality {
+                    return;
+                }
+                next_cfg.quality = quality;
                 if let Err(e) = mgr.update_config(next_cfg) { f.actions.push(Action::Toast(e.to_string())); }
             }),
         ),
@@ -4580,6 +4621,22 @@ mod w40_recording_retention_tests {
     use super::*;
     use recording::{RecordingCapabilityReadback, RecordingReadbackPhase, RecordingScope};
     use std::cell::Cell;
+
+    #[test]
+    fn w52_left_right_reach_the_adjacent_preset_from_every_valid_saved_value() {
+        for (steps, step) in [
+            (&RECORDING_BUFFER_STEPS_MIN, step_recording_buffer_minutes as fn(u16, i32) -> u16),
+            (&RECORDING_STORAGE_STEPS_GB, step_recording_storage_gb),
+        ] {
+            for value in steps[0]..=*steps.last().unwrap() {
+                let left = steps.iter().copied().rev().find(|&n| n < value).unwrap_or(value);
+                let right = steps.iter().copied().find(|&n| n > value).unwrap_or(value);
+                assert_eq!(step(value, -1), left);
+                assert_eq!(step(value, 0), value);
+                assert_eq!(step(value, 1), right);
+            }
+        }
+    }
 
     fn scope() -> RecordingScope {
         RecordingScope { account: 42, app_id: 7, session: 3, output: "Synthetic-1".into() }
