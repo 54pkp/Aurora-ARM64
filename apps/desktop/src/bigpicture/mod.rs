@@ -30,6 +30,7 @@ mod slot;
 pub(crate) fn needs_copy_picker(ctx: &egui::Context, app: &SteamApp, id: AppId) -> bool {
     slot::needs_picker(ctx, app, id)
 }
+mod magnifier;
 mod menu;
 pub(crate) mod nav_sound;
 pub(crate) mod remote_play;
@@ -8197,6 +8198,9 @@ impl BigPicture {
         // A sensitive owner present at the start of this paint may close on
         // this very input edge; never speak its underlying pre-reveal frame.
         let speech_sensitive_at_start = self.reader_sensitive_cover(&ctx) || app.launch_popup.is_some();
+        // A sensitive owner can close midway through a pass. Require the
+        // same public launcher page on both sides of all input handling.
+        let lens_start = if self.magnifier_active { magnifier::public_page(self, app, &ctx) } else { None };
         let t = steam_skin_switch::resolved_frame_theme(&app.prefs.theme, self.skin.active_skin());
         let screen = ui.max_rect();
         let ppi = self.system.display_ppi();
@@ -8827,6 +8831,16 @@ impl BigPicture {
             ),
         );
         let had_user_input = !presses.is_empty();
+        // Consume one chord per batch, including when the left menu owns
+        // navigation. Closing the lens never depends on a still-public page.
+        if presses.iter().any(|(key, _)| *key == Press::ToggleMagnifier) {
+            presses.retain(|(key, _)| *key != Press::ToggleMagnifier);
+            if self.magnifier_active || magnifier::public_page(self, app, &ctx).is_some() {
+                self.magnifier_active = !self.magnifier_active;
+                ctx.request_repaint();
+                nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
+            }
+        }
         let settings_dropdown_frame = settings::capture_settings_dropdown(
             self, &ctx, &mut presses,
             !drawer_open && !osk_active && !conflict_open && !activate_open && !pin_open && !self.launch_dialog,
@@ -9170,16 +9184,7 @@ impl BigPicture {
                     Press::L3 | Press::R3 | Press::Select => {}
                     // Physical levels were routed before UI input ownership was chosen.
                     Press::BrightnessStep(_) | Press::VolumeStep(_) | Press::VolumeMute => {}
-                    Press::ToggleMagnifier => {
-                        self.magnifier_active = !self.magnifier_active;
-                        let base_zoom = app.prefs.zoom.clamp(0.7, 2.0);
-                        ctx.set_zoom_factor(if self.magnifier_active {
-                            (base_zoom * 1.5).clamp(1.0, 2.5)
-                        } else {
-                            base_zoom
-                        });
-                        nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
-                    }
+                    Press::ToggleMagnifier => {} // consumed before drawer dispatch
                     Press::ForceQuitPrompt => {
                         if !from_keys && menu::open_force_quit(self, ui, app, now) {
                             // The original input batch never reaches the new
@@ -10443,6 +10448,17 @@ impl BigPicture {
                 .zip(self.focus.reader_visible_focus(&ctx))
         };
         focus::reader::select(&ctx, speech_focus);
+        if self.magnifier_active && lens_start.is_some()
+            && !speech_sensitive_at_start && !modal_covers_drawers && !osk_active
+            && !view_layout_transition && !private_beta_fenced
+            && self.page_focus_frame_current(&painted_page, painted_focus_epoch)
+            && magnifier::public_page(self, f.app, &ctx) == lens_start
+        {
+            let prefs = self.settings.ensure_accessibility_loaded();
+            let zoom = system::accessibility::effective_magnifier_zoom(prefs);
+            let focus = self.menu.as_ref().map_or(&self.focus, |menu| menu.focus());
+            magnifier::present(&ctx, screen, focus, zoom);
+        }
     }
 
     pub(crate) fn paint_backdrop(&self, ui: &mut Ui, t: &Theme, screen: Rect) {
