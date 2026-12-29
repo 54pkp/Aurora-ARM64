@@ -85,6 +85,24 @@ struct ConfirmedOutputMode {
 /// confirmed preference until the guardian's final same-ticket receipt.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct PendingModeSave { ticket: u64, previous: Option<ConfirmedOutputMode>, candidate: ConfirmedOutputMode }
+
+/// An intention, not an applied preference. Only the private guardian's
+/// finalized scale ticket in the reserved post-apply generation promotes it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct PendingScaleSave {
+    ticket:u64, generation:u64, source_generation:u64, mode:ExactOutputMode,
+    previous:ActiveOutputPlan, profile:Option<SavedDisplayProfile>, wanted:ScalingMode,
+}
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+impl PendingScaleSave {
+    fn final_receipt(&self, snap:&ModeSnapshot) -> bool {
+        self.ticket!=0 && self.source_generation!=0 && self.generation!=0 &&
+            self.generation!=self.source_generation && snap.generation==self.generation &&
+            snap.ticket==Some(self.ticket) && snap.phase==ModePhase::Idle && snap.remaining_ms==0 &&
+            self.previous.managed_image_connector()==Some(snap.connector.as_str()) &&
+            snap.current==Some(self.mode.into()) && snap.modes.contains(&self.mode.into())
+    }
+}
 impl ConfirmedOutputMode {
     fn matches_current(&self, snap: &ModeSnapshot) -> bool {
         let mode = OutputMode::from(self.mode);
@@ -267,6 +285,8 @@ pub(crate) struct DockStateMachine {
     saved_profiles: BTreeMap<String, SavedDisplayProfile>,
     confirmed_modes: BTreeMap<String, ConfirmedOutputMode>,
     pending_mode_save: Option<PendingModeSave>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pending_scale_save: Option<PendingScaleSave>,
 }
 
 impl Default for DockStateMachine {
@@ -284,6 +304,7 @@ impl DockStateMachine {
             saved_profiles: BTreeMap::new(),
             confirmed_modes: BTreeMap::new(),
             pending_mode_save: None,
+            pending_scale_save: None,
         }
     }
 
@@ -353,7 +374,7 @@ impl DockStateMachine {
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     fn stage_mode_save(&mut self, ticket: u64, candidate: ConfirmedOutputMode) -> Result<(), String> {
-        if ticket == 0 || self.pending_mode_save.is_some() { return Err("Previous mode preference recovery pending".into()); }
+        if ticket == 0 || self.pending_mode_save.is_some() || self.pending_scale_save.is_some() { return Err("Previous mode preference recovery pending".into()); }
         let previous = self.confirmed_modes.insert(candidate.connector.clone(), candidate.clone());
         self.pending_mode_save = Some(PendingModeSave { ticket, previous, candidate });
         Ok(())
@@ -387,6 +408,23 @@ impl DockStateMachine {
             }
         }
         self.confirmed_modes.insert(record.connector.clone(), record);
+    }
+
+    #[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+    fn settle_scale_save(&mut self, journal:&PendingScaleSave, snap:&ModeSnapshot) -> bool {
+        if self.pending_scale_save.as_ref()!=Some(journal) {return false;}
+        self.pending_scale_save=None;
+        if !journal.final_receipt(snap) || self.active_plan!=journal.previous ||
+            self.saved_profiles.get(&journal.previous.connector_id)!=journal.profile.as_ref() {
+            return false;
+        }
+        // A scale receipt is not authority to copy active audio, HDR or a
+        // rounded timing over separately saved profile fields.
+        if let Some(profile)=self.saved_profiles.get_mut(&journal.previous.connector_id) {
+            profile.scaling=journal.wanted;
+            self.active_plan.scaling=journal.wanted;
+        } else {self.set_active_scaling(journal.wanted);}
+        true
     }
 
     /// Atomically persist the dock profiles to [`Self::default_store_path`].
@@ -573,6 +611,19 @@ mod managed_mode_adapter {
     fn recover_disk(state: &mut Adapter, snap: &ModeSnapshot) -> Result<DockStateMachine, String> {
         let path = DockStateMachine::default_store_path().ok_or("Dock profile path unavailable")?;
         let mut disk = DockStateMachine::read_confirmable_store(&path).map_err(|e| e.to_string())?;
+        if let Some(journal)=disk.pending_scale_save.clone() {
+            if snap.generation==0 || snap.phase==ModePhase::Unavailable ||
+                (snap.generation==journal.generation && snap.ticket==Some(journal.ticket) &&
+                 (matches!(snap.phase,ModePhase::Preview|ModePhase::Applying) ||
+                  snap.phase==ModePhase::Confirmed && snap.remaining_ms>0)) {
+                state.recovery_ready=false;
+                return Ok(disk);
+            }
+            // A reconnect, failed turn or independent edit discards only our
+            // intention. No recovery path issues a display configuration.
+            disk.settle_scale_save(&journal,snap);
+            disk.save_to_path(&path).map_err(|e|e.to_string())?;
+        }
         if let Some(journal) = disk.pending_mode_save.clone() {
             // No old pending ticket is replayed. An active guardian must
             // settle first; only same-ticket FINALIZED can promote the save.
@@ -986,8 +1037,18 @@ fn output_scale(plan: &ActiveOutputPlan) -> Result<(f64, &'static str), String> 
 
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) fn managed_scale_choices(plan: &ActiveOutputPlan) -> Vec<ScalingMode> {
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    let witness={
+        let r=dock_receipt();
+        (r.requested.as_ref()==Some(plan)).then_some(r.native_policy).flatten()
+    };
     ScalingMode::ALL.into_iter().filter(|&scaling| {
-        output_scale(&ActiveOutputPlan { scaling, ..plan.clone() }).is_ok()
+        let Ok((_factor,_filter))=output_scale(&ActiveOutputPlan { scaling, ..plan.clone() }) else {return false;};
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        if let Some((prior,observed))=&witness {
+            return scaling==plan.scaling || scale_factors(*prior,_factor,Some(observed.as_str()),_filter).is_ok();
+        }
+        true
     }).collect()
 }
 
@@ -1189,6 +1250,10 @@ pub(crate) struct DockReceipt {
     pub detail: String,
     #[cfg(any(test, target_arch = "aarch64"))]
     source: Option<ModeSnapshot>,
+    #[cfg(any(test, target_arch = "aarch64"))]
+    owned_scale: Option<(ModeSnapshot,ModeSnapshot)>,
+    #[cfg(any(test,target_arch="aarch64"))]
+    native_policy: Option<(f64,String)>,
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1247,7 +1312,8 @@ impl DockReceipt {
             self.source.as_ref().zip(current.source.as_ref())
                 .is_some_and(|(old, new)| old.generation != 0
                     && is_external_connector_name(&old.connector)
-                    && same_dock_scope(old, new))
+                    && (same_dock_scope(old, new) || current.owned_scale.as_ref().is_some_and(|(from,to)|
+                        same_dock_scope(old,from) && same_dock_scope(new,to))))
         }
         #[cfg(not(any(test, target_arch = "aarch64")))]
         {
@@ -1285,6 +1351,7 @@ static EDITS: std::sync::Mutex<Vec<DockEdit>> = std::sync::Mutex::new(Vec::new()
 struct ScopedImageScale {
     source: ModeSnapshot,
     observed: super::display_ergonomics::live_output::Output,
+    previous: ActiveOutputPlan,
     scale: ScalingMode,
 }
 
@@ -1301,9 +1368,18 @@ pub(crate) fn enqueue_image_scale(
         let source = reviewed.source.as_ref()
             .filter(|_| reviewed.image_output_generation(observed).is_some())
             .ok_or("External image scale was not confirmed")?;
+        let previous=reviewed.requested.clone().ok_or("Missing reviewed dock profile")?;
+        let desired=ActiveOutputPlan{scaling:scale,..previous.clone()};
+        let (factor,wanted)=output_scale(&desired)?;
+        use super::display_ergonomics::live_output::ImageFilter;
+        let filter=observed.scale_filter.map(|f| match f {
+            ImageFilter::Smart=>"smart",ImageFilter::Nearest=>"nearest",ImageFilter::Linear=>"linear",
+        });
+        scale_factors(observed.scale.ok_or("No native scale observation")?,factor,filter,wanted)?;
         managed_mode_adapter::enqueue_scale(ScopedImageScale {
             source: source.clone(),
             observed: observed.clone(),
+            previous,
             scale,
         })
     }
@@ -1419,50 +1495,65 @@ fn scoped_image_output(
     unique_image_output(&parse(outputs), id).cloned()
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-enum ScaleApplyError {
-    NotSent(String),
-    Unverified(String),
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+fn scale_factors(previous:f64, wanted:f64, observed_filter:Option<&str>, needed:&str) -> Result<(i32,i32),String> {
+    // Wayland fixed is 24.8. The old value must be exact; quantize the new
+    // canvas policy once, exactly as encoded in the native request.
+    let before=previous*256.0;
+    let after=(wanted*256.0).round();
+    if !matches!(needed,"nearest"|"smart"|"linear") || observed_filter!=Some(needed) {
+        return Err("This filter change is not supported by the native output protocol".into());
+    }
+    if !(1.0..=65536.0).contains(&before) || before.fract()!=0.0 || !(1.0..=65536.0).contains(&after) {
+        return Err("External scale is not representable".into());
+    }
+    if before==after {return Err("No physical scale change; profile was not relabelled".into());}
+    Ok((before as i32,after as i32))
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn apply_managed_scale(
-    plan: &ActiveOutputPlan, old: &ModeSnapshot, before: &serde_json::Value,
-    reviewed: &super::display_ergonomics::live_output::Output,
-) -> Result<(), ScaleApplyError> {
+fn apply_managed_scale(plan:&ActiveOutputPlan, disk_before:&DockStateMachine,
+    old:&ModeSnapshot, before:&serde_json::Value, edit:&ScopedImageScale,
+) -> Result<(ModeSnapshot,DockStateMachine),String> {
     use crate::odin_sway::output_mode;
-    if plan.managed_image_connector() != Some(old.connector.as_str())
-        || !scoped_image_output(before, old, &reviewed.id).is_some_and(|seen| seen.same_image_as(reviewed))
-        || !same_managed_mode(old, &output_mode::snapshot()) {
-        return Err(ScaleApplyError::NotSent("External output or image scale changed before scale edit".into()));
+    let reviewed=&edit.observed;
+    if plan.managed_image_connector()!=Some(old.connector.as_str()) || disk_before.active_plan()!=&edit.previous ||
+        !same_managed_mode(&edit.source,old) || !same_managed_mode(old,&output_mode::snapshot()) ||
+        !scoped_image_output(before,old,&reviewed.id).is_some_and(|s|s.same_image_as(reviewed)) ||
+        reviewed.image_scale_for(&edit.previous).is_none() {
+        return Err("Reviewed external output or dock preference changed".into());
     }
-    let (scale, filter) = output_scale(plan).map_err(ScaleApplyError::NotSent)?;
-    // Explicit pre-existing image-scale control only. Never enable the head,
-    // write its mode, change the internal display or call old physical route.
-    sway_cmd(&["--".into(), "output".into(), plan.connector_id.clone(), "scale".into(),
-        format!("{scale:.6}"), "scale_filter".into(), filter.into()]).map_err(ScaleApplyError::Unverified)?;
-    let after = sway_outputs().map_err(ScaleApplyError::Unverified)?;
-    let current = output_mode::snapshot();
-    if !same_managed_mode(old, &current) || !scoped_image_output(&after, &current, &reviewed.id)
-        .is_some_and(|seen| seen.image_scale_for(plan).is_some()) {
-        return Err(ScaleApplyError::Unverified("External scale readback or same mode not confirmed".into()));
+    let row=exact_active_sway_output(before,old).ok_or("Missing the reviewed physical mode")?;
+    let (factor,filter)=output_scale(plan)?;
+    let (from,to)=scale_factors(reviewed.scale.ok_or("Missing exact previous scale")?,factor,
+        row["scale_filter"].as_str(),filter)?;
+    let path=DockStateMachine::default_store_path().ok_or("Dock profile path unavailable")?;
+    let mode=old.current.ok_or("Missing exact external mode")?;
+    let mut staged=None;
+    let after=output_mode::apply_scale(old,from,to,filter,|ticket,generation| {
+        let mut store=DockStateMachine::read_confirmable_store(&path).map_err(|e|e.to_string())?;
+        if &store!=disk_before || store.pending_mode_save.is_some() || store.pending_scale_save.is_some() {
+            return Err("Dock preference changed before scale save".into());
+        }
+        let journal=PendingScaleSave{ticket,generation,source_generation:old.generation,mode:mode.into(),
+            previous:edit.previous.clone(),profile:store.saved_profiles.get(&old.connector).cloned(),wanted:plan.scaling};
+        store.pending_scale_save=Some(journal.clone());
+        store.save_to_path(&path).map_err(|e|e.to_string())?;
+        staged=Some(journal);
+        Ok(())
+    })?;
+    let journal=staged.ok_or("Scale receipt has no staged preference")?;
+    let mut store=DockStateMachine::read_confirmable_store(&path).map_err(|e|e.to_string())?;
+    if store.pending_scale_save.as_ref()!=Some(&journal) {return Err("Scale journal independently changed".into());}
+    let latest=output_mode::snapshot();
+    if latest.generation==0 || latest.phase==ModePhase::Unavailable {
+        return Err("Final scale receipt observed; preference recovery pending a live review".into());
     }
-    Ok(())
-}
-
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn restore_managed_scale(
-    previous: &ActiveOutputPlan, attempted: &ActiveOutputPlan, before: &ModeSnapshot,
-    reviewed: &super::display_ergonomics::live_output::Output,
-) -> bool {
-    let current = crate::odin_sway::output_mode::snapshot();
-    if !same_managed_mode(before, &current) { return false; }
-    let Ok(observed) = sway_outputs() else { return false; };
-    let Some(actual) = scoped_image_output(&observed, &current, &reviewed.id) else { return false; };
-    // A third scale/filter or a different monitor belongs to another scope.
-    if actual.same_image_as(reviewed) { return true; }
-    if !actual.may_restore_image(reviewed, attempted) { return false; }
-    apply_managed_scale(previous, &current, &observed, &actual).is_ok()
+    let committed=if same_dock_scope(&after,&latest) {store.settle_scale_save(&journal,&latest)}
+        else {store.pending_scale_save=None;false};
+    store.save_to_path(&path).map_err(|e|e.to_string())?;
+    if !committed {return Err("Scale preference not promoted: scope or saved profile changed".into());}
+    Ok((after,store))
 }
 
 /// The saved active plan can describe a previous connection. On an
@@ -1547,6 +1638,7 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
         // An observed mode is presentation state, not a new confirmed choice.
         dock.active_plan.display_mode = mode;
         receipt.detail = snap.detail.clone();
+        receipt.native_policy=output["scale"].as_f64().zip(output["scale_filter"].as_str().map(str::to_owned));
         for (_, exact) in snap.modes.iter().copied().filter_map(|m| observed_legacy_mode(m).map(|v| (m, v))) {
             if !receipt.modes.contains(&exact) { receipt.modes.push(exact); }
         }
@@ -1555,42 +1647,26 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
             let previous = dock.clone();
             if let Some(edit) = edit {
                 dock.set_active_scaling(edit.scale);
-                let mut plan = dock.active_plan.clone();
-                plan.display_mode = mode;
-                let old_scale_verified = edit.observed.image_scale_for(previous.active_plan()).is_some();
-                let result = if !old_scale_verified {
-                    Err(ScaleApplyError::NotSent("Current external scale is not safely restorable".into()))
-                } else if let Ok(all) = &before {
-                    apply_managed_scale(&plan, &snap, all, &edit.observed)
-                } else {
-                    Err(ScaleApplyError::NotSent("No current Sway output".into()))
-                };
+                let plan=dock.active_plan.clone();
+                let result=before.as_ref().map_err(|e|e.clone()).and_then(|all|
+                    apply_managed_scale(&plan,&disk_before,&snap,all,&edit));
                 match result {
-                    Ok(()) => {
-                        // The exact confirmed mode map is unchanged. Persist
-                        // only an explicit image-scale edit after its readback.
-                        if let Err(err) = dock.save_to_disk() {
-                            receipt.detail = format!("External scale applied; profile not saved: {err}");
-                            let restored = restore_managed_scale(previous.active_plan(), &plan, &snap, &edit.observed);
-                            receipt.detail.push_str(if restored { "; previous image scale confirmed" } else { "; previous image scale not confirmed" });
-                            dock = previous;
-                        } else {
-                            receipt.requested = Some(plan.clone());
-                            receipt.detail = format!("{}: {}x{}@{}.{:03}Hz, {:?}", snap.connector, mode.width, mode.height,
-                                snap.current.unwrap().mhz/1000, snap.current.unwrap().mhz%1000, plan.scaling);
+                    Ok((post,saved))=>{
+                        dock=saved;
+                        // Only the guardian's request-owned final acknowledgement
+                        // bridges the reviewed source and its new generation.
+                        let mut next=DockReceipt::for_source(&post);
+                        next.modes=std::mem::take(&mut receipt.modes);
+                        if let (Some((_,observed)),Ok((wanted,required)))=(&receipt.native_policy,output_scale(&plan)) {
+                            if observed==required {next.native_policy=Some(((wanted*256.0).round()/256.0,observed.clone()));}
                         }
+                        next.requested=Some(plan);
+                        next.owned_scale=Some((snap.clone(),post.clone()));
+                        next.detail=format!("{}: native scale confirmed and saved (ticket {})",
+                            post.connector,post.ticket.unwrap_or_default());
+                        receipt=next;
                     }
-                    Err(ScaleApplyError::NotSent(detail)) => {
-                        // No command was sent: don't overwrite someone else's scale.
-                        receipt.detail = detail;
-                        dock = previous;
-                    }
-                    Err(ScaleApplyError::Unverified(detail)) => {
-                        receipt.detail = detail;
-                        let restored = restore_managed_scale(previous.active_plan(), &plan, &snap, &edit.observed);
-                        receipt.detail.push_str(if restored { "; previous image scale confirmed" } else { "; previous image scale not confirmed" });
-                        dock = previous;
-                    }
+                    Err(detail)=>{receipt.detail=detail;dock=previous;}
                 }
             } else if output_scale(dock.active_plan()).is_ok_and(|(scale, _)|
                 output["scale"].as_f64().is_some_and(|v| (v-scale).abs() <= 1.0/120.0)) {
@@ -1625,7 +1701,17 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
         show_observed_dock_plan(&mut dock, &probes, before.as_ref().ok());
         receipt.detail = format!("Managed external output not confirmed: {}", snap.detail);
     }
-    *RECEIPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(receipt);
+    let mut last=RECEIPT.lock().unwrap_or_else(|e|e.into_inner());
+    // Polling can republish this settled review, but cannot mint a new
+    // lineage from an equal final scale, EDID or connector label.
+    if receipt.owned_scale.is_none() && receipt.requested.is_some() {
+        if let Some((from,to))=last.as_ref().filter(|r|r.requested==receipt.requested)
+            .and_then(|r|r.owned_scale.as_ref()).filter(|(_,to)|
+                receipt.source.as_ref().is_some_and(|s|same_dock_scope(s,to))) {
+            receipt.owned_scale=Some((from.clone(),to.clone()));
+        }
+    }
+    *last=Some(receipt);
     (dock, probes)
 }
 
@@ -1910,6 +1996,62 @@ mod tests {
         outputs[0]["power"] = true.into();
         let stale = ModeSnapshot { modes: vec![], ..snap };
         assert!(exact_active_sway_output(&outputs, &stale).is_none());
+    }
+
+    #[test]
+    fn w52_native_scale_journal_needs_the_same_finalized_transition() {
+        let mode=OutputMode{width:3840,height:2160,mhz:59_940};
+        let mut disk=DockStateMachine::with_defaults();
+        disk.reconcile_hotplug(&[ExternalDisplayProbe{connector_id:"DP-1".into(),connected:true,
+            mode:Some(DisplayMode::new(3840,2160,60)),hdr_active:false}]);
+        disk.set_active_scaling(ScalingMode::Native);
+        disk.saved_profiles.get_mut("DP-1").unwrap().audio_sink="independent-saved-route".into();
+        let journal=PendingScaleSave{ticket:19,source_generation:22,generation:31,mode:mode.into(),
+            previous:disk.active_plan.clone(),profile:disk.saved_profiles.get("DP-1").cloned(),wanted:ScalingMode::Integer};
+        disk.pending_scale_save=Some(journal.clone());
+        let mut post=mode_fixture(31,Some(19),mode,ModePhase::Idle,false);
+        post.modes=vec![mode];post.remaining_ms=0;
+        let mut native=disk.clone();
+        assert!(native.settle_scale_save(&journal,&post));
+        assert_eq!(native.active_plan.scaling,ScalingMode::Integer);
+        assert_eq!(native.saved_profiles["DP-1"].scaling,ScalingMode::Integer);
+        assert_eq!(native.saved_profiles["DP-1"].audio_sink,"independent-saved-route");
+        assert!(native.pending_scale_save.is_none());
+        assert!(!native.settle_scale_save(&journal,&post)); // no replay
+        for stale in [ModeSnapshot{generation:22,..post.clone()},ModeSnapshot{generation:33,..post.clone()},
+            ModeSnapshot{ticket:Some(20),..post.clone()},ModeSnapshot{ticket:None,..post.clone()},
+            ModeSnapshot{phase:ModePhase::Confirmed,remaining_ms:100,..post.clone()},
+            ModeSnapshot{phase:ModePhase::Failed,..post.clone()}] {
+            let mut snap=disk.clone();
+            assert!(!snap.settle_scale_save(&journal,&stale));
+            assert_eq!(snap.active_plan.scaling,ScalingMode::Native);
+            assert!(snap.pending_scale_save.is_none());
+        }
+        let mut foreign=disk.clone();
+        foreign.set_active_scaling(ScalingMode::Auto);
+        assert!(!foreign.settle_scale_save(&journal,&post));
+        assert_eq!(foreign.active_plan.scaling,ScalingMode::Auto);
+        assert_eq!(foreign.saved_profiles["DP-1"].scaling,ScalingMode::Auto);
+    }
+
+    #[test]
+    fn w52_native_scale_link_rejects_unrelated_same_value_and_replug() {
+        let mode=OutputMode{width:3840,height:2160,mhz:59_940};
+        let mut old=mode_fixture(22,Some(18),mode,ModePhase::Idle,false);
+        old.modes=vec![mode];old.remaining_ms=0;
+        let post=ModeSnapshot{generation:31,ticket:Some(19),..old.clone()};
+        let original=DockReceipt::for_source(&old);
+        let mut receipt=DockReceipt::for_source(&post);
+        assert!(!original.same_image_scope(&receipt)); // values alone never carry intent
+        receipt.owned_scale=Some((old.clone(),post.clone()));
+        assert!(original.same_image_scope(&receipt));
+        for next in [ModeSnapshot{generation:32,..post.clone()},ModeSnapshot{ticket:Some(20),..post.clone()}] {
+            assert!(!original.same_image_scope(&receipt.clone().for_current(&next)));
+        }
+        assert_eq!(scale_factors(1.0,2.0,Some("nearest"),"nearest"),Ok((256,512)));
+        assert!(scale_factors(1.0,2.0,None,"nearest").is_err());
+        assert!(scale_factors(1.0,2.0,Some("nearest"),"linear").is_err());
+        assert!(scale_factors(1.0,1.0,Some("nearest"),"nearest").is_err());
     }
 
     #[test]
