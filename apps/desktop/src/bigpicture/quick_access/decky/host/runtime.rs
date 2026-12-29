@@ -1138,10 +1138,6 @@ fn read_live_theme_and_lock(ctx: &egui::Context, read_css: Option<fn(&egui::Cont
     (theme_css, lock_screen)
 }
 
-fn lookup_modal_hub(ctx: &egui::Context) -> Option<native_modal::NativeModalHub> {
-    ctx.data(|d| d.get_temp::<native_modal::NativeModalHub>(egui::Id::unique(native_modal::HUB_CTX_KEY)))
-}
-
 /// Default (non-strict) full local allow: consent-only native sheets
 /// (collection sync/remove, custom artwork, backend route) are confirmed
 /// immediately instead of being shown. Functional pickers (open_file_picker)
@@ -1153,9 +1149,7 @@ fn consent_modal(
     allow_all: bool,
 ) -> Option<tokio::sync::oneshot::Receiver<native_modal::NativeModalOutcome>> {
     if allow_all {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let _ = tx.send(native_modal::NativeModalOutcome::Confirmed);
-        return Some(rx);
+        return hub.confirm_current_view(view_token);
     }
     hub.request(view_token, kind)
 }
@@ -1565,6 +1559,7 @@ enum CallError {
 type CallFuture<'a> = Pin<Box<dyn Future<Output = (u64, Result<Value, CallError>)> + Send + 'a>>;
 
 pub(super) struct Client {
+    pub modal_hub: Option<native_modal::NativeModalHub>,
     pub view_read_only: Arc<AtomicBool>,
     pub events: mpsc::Sender<Notice>,
     pub ctx: egui::Context,
@@ -3053,10 +3048,10 @@ async fn revoke_saved(grant: &GrantState, method: &str, args: &[Value]) -> grant
 
 // Also covers parse errors and cancellation of the whole serve future; neither
 // is guaranteed to pass through the explicit teardown branches.
-struct ModalLease(egui::Context, u64);
+struct ModalLease(Option<native_modal::NativeModalHub>, u64);
 impl Drop for ModalLease {
     fn drop(&mut self) {
-        if let Some(hub) = lookup_modal_hub(&self.0) { hub.cancel_for_view(self.1); }
+        if let Some(hub) = &self.0 { hub.retire_for_view(self.1); }
     }
 }
 
@@ -3981,8 +3976,8 @@ fn teardown_view<'a>(
     let _ = fence.close();
     view_gen.advance();
     http_streams.close_all();
-    if let Some(hub) = lookup_modal_hub(&client.ctx) {
-        hub.cancel_for_view(view_token);
+    if let Some(hub) = &client.modal_hub {
+        hub.retire_for_view(view_token);
     }
     calls.clear();
     call_ids.clear();
@@ -4075,8 +4070,14 @@ async fn serve<'a>(
     let mut health_reported = false;
     let mut warnings = 0_u8;
     let mut storage_tx: Option<mpsc::Sender<Value>> = None;
-    let view_token = NEXT_VIEW_TOKEN.fetch_add(1, Ordering::Relaxed);
-    let _modal_lease = ModalLease(client.ctx.clone(), view_token);
+    let view_token = NEXT_VIEW_TOKEN.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+        |token| token.checked_add(1)).map_err(|_| Fault::Renderer)?;
+    if let Some(hub) = &client.modal_hub {
+        // The original native Host may already have been retired while
+        // startup awaited; a failed bind cannot authorize any later modal.
+        let _ = hub.bind_view(view_token);
+    }
+    let _modal_lease = ModalLease(client.modal_hub.clone(), view_token);
     let qa_focus = crate::bigpicture::qa_state::QaDeckyLease::begin(view_token,plugin_name);
     // Passive P09b.07 QA on the exact audited Vela view only. The observer is
     // installed on the same session as the native receiver, never the page.
@@ -4309,7 +4310,7 @@ async fn serve<'a>(
                                 }
                                 if npu_locked { client.view_read_only.store(true, Ordering::Relaxed); }
                                 http_streams.close_all();
-                                if let Some(hub) = lookup_modal_hub(&client.ctx) {
+                                if let Some(hub) = client.modal_hub.clone() {
                                     hub.cancel_for_view(view_token);
                                 }
                                 invalidate_grants(&mut grants, &view_gen);
@@ -4850,7 +4851,7 @@ async fn serve<'a>(
                                     continue;
                                 }
                             };
-                            let Some(hub) = lookup_modal_hub(&client.ctx) else {
+                            let Some(hub) = client.modal_hub.clone() else {
                                 reply(write, id, Err(t!("Aurora service unavailable"))).await?;
                                 continue;
                             };
@@ -5045,7 +5046,7 @@ async fn serve<'a>(
                                     continue;
                                 }
                             };
-                            let Some(hub) = lookup_modal_hub(&client.ctx) else {
+                            let Some(hub) = client.modal_hub.clone() else {
                                 reply(write, id, Err(t!("Aurora service unavailable"))).await?;
                                 continue;
                             };
@@ -5126,7 +5127,7 @@ async fn serve<'a>(
                                     continue;
                                 }
                             };
-                            let Some(hub) = lookup_modal_hub(&client.ctx) else {
+                            let Some(hub) = client.modal_hub.clone() else {
                                 reply(write, id, Err(t!("Aurora service unavailable"))).await?;
                                 continue;
                             };
@@ -5202,7 +5203,7 @@ async fn serve<'a>(
                                 reply(write, id, Err(t!("Cannot review this request"))).await?;
                                 continue;
                             };
-                            let Some(hub) = lookup_modal_hub(&client.ctx) else {
+                            let Some(hub) = client.modal_hub.clone() else {
                                 reply(write, id, Err(t!("Aurora service unavailable"))).await?;
                                 continue;
                             };
@@ -5264,7 +5265,7 @@ async fn serve<'a>(
                                     continue;
                                 }
                             };
-                            let Some(hub) = lookup_modal_hub(&client.ctx) else {
+                            let Some(hub) = client.modal_hub.clone() else {
                                 reply(write, id, Err(t!("Aurora service unavailable"))).await?;
                                 continue;
                             };
@@ -5326,7 +5327,7 @@ async fn serve<'a>(
                                     continue;
                                 }
                             };
-                            let Some(hub) = lookup_modal_hub(&client.ctx) else {
+                            let Some(hub) = client.modal_hub.clone() else {
                                 reply(write, id, Err(t!("Aurora service unavailable"))).await?;
                                 continue;
                             };
@@ -5472,7 +5473,7 @@ async fn serve<'a>(
                                 continue;
                             }
                             let args_preview = reviewable(&call_args).unwrap_or_default();
-                            let Some(hub) = lookup_modal_hub(&client.ctx) else {
+                            let Some(hub) = client.modal_hub.clone() else {
                                 reply(write, id, Err(t!("Aurora service unavailable"))).await?;
                                 continue;
                             };
@@ -6225,7 +6226,7 @@ async fn serve<'a>(
                 let lock_diff = (next_lock != last_lock_screen).then(|| {
                     if next_lock {
                         projection.cancel_native(None);
-                        if let Some(hub) = lookup_modal_hub(&client.ctx) {
+                        if let Some(hub) = client.modal_hub.clone() {
                             hub.cancel_for_view(view_token);
                         }
                     }
@@ -6304,7 +6305,7 @@ async fn serve<'a>(
                     return Ok(());
                 }
                 if let Some(s) = session {
-                    if let Some(hub) = lookup_modal_hub(&client.ctx)
+                    if let Some(hub) = client.modal_hub.clone()
                         && let Some(rx) = hub.request(
                             view_token,
                             native_modal::NativeModalKind::PluginInstallPrompt {
@@ -8342,6 +8343,7 @@ mod tests {
     fn retirement_client(capacity: usize) -> (Client, mpsc::Receiver<Notice>) {
         let (events, notices) = mpsc::channel(capacity);
         (Client {
+            modal_hub: None,
             view_read_only: Arc::default(),
             events,
             ctx: egui::Context::default(),
@@ -8512,22 +8514,35 @@ mod tests {
     fn dropped_runtime_lease_cancels_the_modal_without_explicit_teardown() {
         let ctx = egui::Context::default();
         let hub = native_modal::NativeModalHub::default();
-        ctx.data_mut(|d| d.insert_temp(egui::Id::unique(native_modal::HUB_CTX_KEY), hub.clone()));
+        let replacement = native_modal::NativeModalHub::default();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique(native_modal::HUB_CTX_KEY), replacement.clone()));
         let mut rx = hub.request(99, native_modal::NativeModalKind::CollectionSync {
             plugin_name: "Tech Collections".into(), name: "Local".into(), appid_count: 1,
         }).unwrap();
-        drop(ModalLease(ctx.clone(), 100));
+        let mut next = replacement.request(100, native_modal::NativeModalKind::CollectionSync {
+            plugin_name: "Synthetic replacement".into(), name: "Fixture".into(), appid_count: 1,
+        }).unwrap();
+        drop(ModalLease(Some(hub.clone()), 100));
         assert!(hub.has_active());
-        drop(ModalLease(ctx, 99));
+        drop(ModalLease(Some(hub.clone()), 99));
         assert_eq!(rx.try_recv().ok(), Some(native_modal::NativeModalOutcome::Cancelled));
         assert!(!hub.has_active());
+        assert!(replacement.has_active() && next.try_recv().is_err());
+        assert!(!hub.bind_view(99) && !replacement.bind_view(99));
+        assert!(hub.request(99, native_modal::NativeModalKind::CollectionSync {
+            plugin_name: "Synthetic stale".into(), name: "Fixture".into(), appid_count: 1,
+        }).is_none());
     }
 
     #[test]
     fn teardown_view_closes_http_streams_and_cancels_pending_native_modal() {
         let ctx = egui::Context::default();
         let hub = native_modal::NativeModalHub::default();
-        ctx.data_mut(|d| d.insert_temp(egui::Id::unique(native_modal::HUB_CTX_KEY), hub.clone()));
+        let replacement = native_modal::NativeModalHub::default();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique(native_modal::HUB_CTX_KEY), replacement.clone()));
+        let mut next = replacement.request(100, native_modal::NativeModalKind::CollectionSync {
+            plugin_name: "Synthetic replacement".into(), name: "Fixture".into(), appid_count: 1,
+        }).unwrap();
         let mut rx = hub
             .request(
                 99,
@@ -8543,6 +8558,7 @@ mod tests {
 
         let (events_tx, _events_rx) = mpsc::channel(8);
         let client = Client {
+            modal_hub: Some(hub.clone()),
             view_read_only: Arc::default(),
             events: events_tx,
             ctx,
@@ -8580,6 +8596,8 @@ mod tests {
         assert!(fence.closed);
         assert!(!hub.has_active());
         assert_eq!(rx.try_recv().ok(), Some(native_modal::NativeModalOutcome::Cancelled));
+        assert!(replacement.has_active() && next.try_recv().is_err());
+        assert!(hub.confirm_current_view(99).is_none());
     }
 
     fn wave50_tree(root: &std::path::Path) -> Vec<(String, Vec<u8>)> {

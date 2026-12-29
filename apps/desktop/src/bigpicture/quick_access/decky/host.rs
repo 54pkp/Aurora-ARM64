@@ -821,6 +821,7 @@ impl Host {
         info: Value,
         fixture: bool,
         disclosure: Option<(u64, &str, &str)>,
+        modal_hub: super::native_modal::NativeModalHub,
     ) -> Self {
         let logged_in = f.app.state.phase == client::state::Phase::LoggedIn;
         let isolated = fixture || f.app.demo;
@@ -892,6 +893,9 @@ impl Host {
         let launch_ctx = rows.ui.ctx().clone();
         let view_read_only = Arc::new(AtomicBool::new(read_only));
         let client = runtime::Client {
+            // Capture the original native hub synchronously with this Host.
+            // Asynchronous runtime/Drop never look up another view's hub.
+            modal_hub: Some(modal_hub),
             view_read_only: Arc::clone(&view_read_only),
             events: send,
             frames: frames.clone(),
