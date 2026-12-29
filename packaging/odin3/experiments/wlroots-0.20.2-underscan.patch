@@ -1,0 +1,566 @@
+--- a/include/wlr/types/wlr_scene.h
++++ b/include/wlr/types/wlr_scene.h
+@@ -239,6 +239,12 @@
+ 	struct {
+ 		pixman_region32_t pending_commit_damage;
+ 
++		// Last build's scene projection (not an output-present receipt).
++		struct wlr_box underscan;
++		int underscan_width, underscan_height;
++		float underscan_scale;
++		enum wl_output_transform underscan_transform;
++
+ 		uint8_t index;
+ 
+ 		/**
+@@ -595,6 +601,21 @@
+ void wlr_scene_output_set_position(struct wlr_scene_output *scene_output,
+ 	int lx, int ly);
+ 
++/**
++ * A centred, aspect-preserving integer viewport in transformed output pixels
++ * (before the existing output-to-buffer rotation). At most one pixel of
++ * aspect rounding is allowed, and points use half-open pixel coordinates.
++ * The owner must bind this geometry to its actual output/mode generation.
++ * In the options, NULL is full-size; point helpers require a supplied box
++ * and also accept a full-size identity box.
++ * On failure the point helpers leave the destination coordinates untouched.
++ */
++bool wlr_scene_underscan_validate(const struct wlr_box *inner, int width, int height);
++bool wlr_scene_underscan_forward(const struct wlr_box *inner, int width, int height,
++	double x, double y, double *out_x, double *out_y);
++bool wlr_scene_underscan_inverse(const struct wlr_box *inner, int width, int height,
++	double x, double y, double *out_x, double *out_y);
++
+ struct wlr_scene_output_state_options {
+ 	struct wlr_scene_timer *timer;
+ 
+@@ -610,6 +631,16 @@
+ 	 * wlr_output_state or output size if not specified.
+ 	 */
+ 	struct wlr_swapchain *swapchain;
++
++	/**
++	 * Optional integer underscan viewport, in transformed output pixels.
++	 * The box is borrowed only during build/commit. NULL preserves ordinary
++	 * rendering. An actual inset requires the caller's own software cursor
++	 * lock and current output geometry; invalid requests fail rather than
++	 * render an unprojected substitute. Schedule a frame on changes. This
++	 * is not a commit/present acknowledgement, nor an input/layout change.
++	 */
++	const struct wlr_box *underscan;
+ };
+ 
+ /**
+--- a/types/scene/wlr_scene.c
++++ b/types/scene/wlr_scene.c
+@@ -1,4 +1,6 @@
+ #include <assert.h>
++#include <limits.h>
++#include <math.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <wlr/backend.h>
+@@ -322,11 +324,107 @@
+ 	}
+ }
+ 
++// All arithmetic uses transformed pixels. Keep the existing single output
++// rotation as the final operation for both destinations and regions.
++bool wlr_scene_underscan_validate(const struct wlr_box *inner, int width, int height) {
++	if (inner == NULL || width <= 0 || height <= 0 ||
++			width > INT_MAX / 4 || height > INT_MAX / 4 ||
++			inner->width <= 0 || inner->height <= 0 ||
++			inner->width > width || inner->height > height ||
++			inner->x != (width - inner->width) / 2 ||
++			inner->y != (height - inner->height) / 2) {
++		return false;
++	}
++	int64_t diff = (int64_t)inner->width * height - (int64_t)inner->height * width;
++	// The longer source axis bounds integer rounding of the other axis.
++	int64_t tolerance = width > height ? width : height;
++	return diff >= -tolerance / 2 && diff <= tolerance / 2;
++}
++
++static double underscan_axis(double pixel, int source, int extent, int origin) {
++	return origin + pixel * extent / source;
++}
++
++static bool underscan_point(const struct wlr_box *inner, int width, int height,
++		double x, double y, double *out_x, double *out_y, bool inverse) {
++	if (!wlr_scene_underscan_validate(inner, width, height) ||
++			!isfinite(x) || !isfinite(y) || out_x == NULL || out_y == NULL ||
++			out_x == out_y) {
++		return false;
++	}
++	double lo_x = inverse ? inner->x : 0;
++	double lo_y = inverse ? inner->y : 0;
++	double hi_x = inverse ? inner->x + inner->width : width;
++	double hi_y = inverse ? inner->y + inner->height : height;
++	if (x < lo_x || x >= hi_x || y < lo_y || y >= hi_y) {
++		return false;
++	}
++	double px = inverse ? underscan_axis(x - inner->x, inner->width, width, 0) :
++		underscan_axis(x, width, inner->width, inner->x);
++	double py = inverse ? underscan_axis(y - inner->y, inner->height, height, 0) :
++		underscan_axis(y, height, inner->height, inner->y);
++	// A value immediately below the edge can round to the excluded endpoint.
++	// Keep that last representable in-bounds point inside the same domain.
++	double max_x = inverse ? width : inner->x + inner->width;
++	double max_y = inverse ? height : inner->y + inner->height;
++	*out_x = fmin(px, nextafter(max_x, -INFINITY));
++	*out_y = fmin(py, nextafter(max_y, -INFINITY));
++	return true;
++}
++
++bool wlr_scene_underscan_forward(const struct wlr_box *inner, int width, int height,
++		double x, double y, double *out_x, double *out_y) {
++	return underscan_point(inner, width, height, x, y, out_x, out_y, false);
++}
++
++bool wlr_scene_underscan_inverse(const struct wlr_box *inner, int width, int height,
++		double x, double y, double *out_x, double *out_y) {
++	return underscan_point(inner, width, height, x, y, out_x, out_y, true);
++}
++
++static bool underscan_equal(const struct wlr_box *a, const struct wlr_box *b) {
++	return a->x == b->x && a->y == b->y && a->width == b->width && a->height == b->height;
++}
++
++// Outward clip/damage includes a sampling pixel; inward opacity excludes
++// uncertain sampling at an edge. Clip in the transformed plane before the
++// buffer rotation. This also bounds enormous/negative scene coordinates.
++static void underscan_region(pixman_region32_t *region, const struct wlr_box *inner,
++		int width, int height, double scale, bool outward) {
++	int count;
++	const pixman_box32_t *rects = pixman_region32_rectangles(region, &count);
++	pixman_region32_t projected;
++	pixman_region32_init(&projected);
++	for (int i = 0; i < count; ++i) {
++		double sx1 = fmax(0, fmin(width, rects[i].x1 * scale));
++		double sy1 = fmax(0, fmin(height, rects[i].y1 * scale));
++		double sx2 = fmax(0, fmin(width, rects[i].x2 * scale));
++		double sy2 = fmax(0, fmin(height, rects[i].y2 * scale));
++		if (sx1 >= sx2 || sy1 >= sy2) {
++			continue;
++		}
++		double x1 = underscan_axis(sx1, width, inner->width, inner->x);
++		double y1 = underscan_axis(sy1, height, inner->height, inner->y);
++		double x2 = underscan_axis(sx2, width, inner->width, inner->x);
++		double y2 = underscan_axis(sy2, height, inner->height, inner->y);
++		int left = fmax(inner->x, outward ? floor(x1) - 1 : ceil(x1) + 1);
++		int top = fmax(inner->y, outward ? floor(y1) - 1 : ceil(y1) + 1);
++		int right = fmin(inner->x + inner->width, outward ? ceil(x2) + 1 : floor(x2) - 1);
++		int bottom = fmin(inner->y + inner->height, outward ? ceil(y2) + 1 : floor(y2) - 1);
++		if (left < right && top < bottom) {
++			pixman_region32_union_rect(&projected, &projected, left, top, right-left, bottom-top);
++		}
++	}
++	pixman_region32_copy(region, &projected);
++	pixman_region32_fini(&projected);
++}
++
+ struct render_data {
+ 	enum wl_output_transform transform;
+ 	float scale;
+ 	struct wlr_box logical;
+ 	int trans_width, trans_height;
++	const struct wlr_box *underscan;
+ 
+ 	struct wlr_scene_output *output;
+ 
+@@ -337,7 +435,12 @@
+ static void logical_to_buffer_coords(pixman_region32_t *region, const struct render_data *data,
+ 		bool round_up) {
+ 	enum wl_output_transform transform = wlr_output_transform_invert(data->transform);
+-	scale_region(region, data->scale, round_up);
++	if (data->underscan != NULL) {
++		underscan_region(region, data->underscan, data->trans_width, data->trans_height,
++			data->scale, round_up);
++	} else {
++		scale_region(region, data->scale, round_up);
++	}
+ 	wlr_region_transform(region, region, transform, data->trans_width, data->trans_height);
+ }
+ 
+@@ -360,10 +463,36 @@
+ 	box->y = round(box->y * scale);
+ }
+ 
+-static void transform_output_box(struct wlr_box *box, const struct render_data *data) {
++// Do not clip destination geometry before sampling a texture. Clip its
++// render region instead; otherwise a partially visible texture is stretched.
++static bool underscan_dst(struct wlr_box *box, double x1, double y1, double x2, double y2) {
++	const double limit = INT_MAX / 4;
++	if (!isfinite(x1) || !isfinite(y1) || !isfinite(x2) || !isfinite(y2) ||
++			x1 < -limit || y1 < -limit || x2 > limit || y2 > limit ||
++			x2 <= x1 || y2 <= y1) {
++		return false;
++	}
++	int l = round(x1), t = round(y1), r = round(x2), b = round(y2);
++	*box = (struct wlr_box){ .x = l, .y = t, .width = r-l, .height = b-t };
++	return box->width > 0 && box->height > 0;
++}
++
++static bool transform_output_box(struct wlr_box *box, const struct render_data *data) {
+ 	enum wl_output_transform transform = wlr_output_transform_invert(data->transform);
+-	scale_box(box, data->scale);
++	if (data->underscan != NULL) {
++		const struct wlr_box *in = data->underscan;
++		if (!underscan_dst(box,
++				underscan_axis(box->x * (double)data->scale, data->trans_width, in->width, in->x),
++				underscan_axis(box->y * (double)data->scale, data->trans_height, in->height, in->y),
++				underscan_axis(((double)box->x + box->width) * data->scale, data->trans_width, in->width, in->x),
++				underscan_axis(((double)box->y + box->height) * data->scale, data->trans_height, in->height, in->y))) {
++			return false;
++		}
++	} else {
++		scale_box(box, data->scale);
++	}
+ 	wlr_box_transform(box, box, transform, data->trans_width, data->trans_height);
++	return true;
+ }
+ 
+ static void scene_output_damage(struct wlr_scene_output *scene_output,
+@@ -392,6 +521,26 @@
+ 	pixman_region32_init_rect(&damage, 0, 0, output->width, output->height);
+ 	scene_output_damage(scene_output, &damage);
+ 	pixman_region32_fini(&damage);
++}
++
++static bool scene_output_project_damage(struct wlr_scene_output *scene_output,
++		pixman_region32_t *damage) {
++	if (scene_output->underscan.width == 0) {
++		return true;
++	}
++	struct wlr_output *output = scene_output->output;
++	int width, height;
++	wlr_output_transformed_resolution(output, &width, &height);
++	if (width != scene_output->underscan_width || height != scene_output->underscan_height ||
++			output->transform != scene_output->underscan_transform ||
++			output->scale != scene_output->underscan_scale) {
++		// The owner must revalidate on geometry changes. Until its next build,
++		// retain conservative physical damage, never reuse old projection.
++		scene_output_damage_whole(scene_output);
++		return false;
++	}
++	underscan_region(damage, &scene_output->underscan, width, height, 1.0, true);
++	return true;
+ }
+ 
+ static void scene_damage_outputs(struct wlr_scene *scene, const pixman_region32_t *damage) {
+@@ -407,8 +556,10 @@
+ 		pixman_region32_translate(&output_damage,
+ 			-scene_output->x, -scene_output->y);
+ 		scale_region(&output_damage, scene_output->output->scale, true);
+-		output_to_buffer_coords(&output_damage, scene_output->output);
+-		scene_output_damage(scene_output, &output_damage);
++		if (scene_output_project_damage(scene_output, &output_damage)) {
++			output_to_buffer_coords(&output_damage, scene_output->output);
++			scene_output_damage(scene_output, &output_damage);
++		}
+ 		pixman_region32_fini(&output_damage);
+ 	}
+ }
+@@ -1037,8 +1188,10 @@
+ 		pixman_region32_translate(&output_damage,
+ 			(int)round((lx - scene_output->x) * output_scale),
+ 			(int)round((ly - scene_output->y) * output_scale));
+-		output_to_buffer_coords(&output_damage, scene_output->output);
+-		scene_output_damage(scene_output, &output_damage);
++		if (scene_output_project_damage(scene_output, &output_damage)) {
++			output_to_buffer_coords(&output_damage, scene_output->output);
++			scene_output_damage(scene_output, &output_damage);
++		}
+ 		pixman_region32_fini(&output_damage);
+ 	}
+ 
+@@ -1462,6 +1615,13 @@
+ 		return;
+ 	}
+ 
++	int64_t dx = (int64_t)entry->x - data->logical.x;
++	int64_t dy = (int64_t)entry->y - data->logical.y;
++	if (data->underscan != NULL &&
++			(dx < -INT_MAX/4 || dx > INT_MAX/4 || dy < -INT_MAX/4 || dy > INT_MAX/4)) {
++		pixman_region32_fini(&render_region);
++		return;
++	}
+ 	int x = entry->x - data->logical.x;
+ 	int y = entry->y - data->logical.y;
+ 
+@@ -1470,7 +1630,14 @@
+ 		.y = y,
+ 	};
+ 	scene_node_get_size(node, &dst_box.width, &dst_box.height);
+-	transform_output_box(&dst_box, data);
++	if (data->underscan != NULL && (dst_box.width > INT_MAX/4 || dst_box.height > INT_MAX/4)) {
++		pixman_region32_fini(&render_region);
++		return;
++	}
++	if (!transform_output_box(&dst_box, data)) {
++		pixman_region32_fini(&render_region);
++		return;
++	}
+ 
+ 	pixman_region32_t opaque;
+ 	pixman_region32_init(&opaque);
+@@ -1751,6 +1918,11 @@
+ 	pixman_region32_t damage;
+ 	pixman_region32_init(&damage);
+ 	pixman_region32_copy(&damage, event->damage);
++	if (scene_output->underscan.width != 0) {
++		// Cursor coordinates in wlr_output_cursor are already physical.
++		// The scaled icon is inside its original damage plus rounding.
++		wlr_region_expand(&damage, &damage, 1);
++	}
+ 	wlr_region_transform(&damage, &damage,
+ 		wlr_output_transform_invert(output->transform), width, height);
+ 	scene_output_damage(scene_output, &damage);
+@@ -2064,7 +2236,7 @@
+ 	struct wlr_scene_output *scene_output = data->output;
+ 	struct wlr_scene_node *node = entry->node;
+ 
+-	if (!scene_output->scene->direct_scanout) {
++	if (data->underscan != NULL || !scene_output->scene->direct_scanout) {
+ 		return SCANOUT_INELIGIBLE;
+ 	}
+ 
+@@ -2251,9 +2423,32 @@
+ 		scene_output->gamma_lut_changed;
+ }
+ 
++static bool scene_underscan_request_changed(struct wlr_scene_output *scene_output,
++		const struct wlr_scene_output_state_options *options) {
++	const struct wlr_box *requested = options != NULL ? options->underscan : NULL;
++	if (requested == NULL) {
++		return scene_output->underscan.width != 0;
++	}
++	int w, h;
++	wlr_output_transformed_resolution(scene_output->output, &w, &h);
++	if (!wlr_scene_underscan_validate(requested, w, h)) {
++		return true; // Do not report successful no-op for an invalid request.
++	}
++	if (requested->width == w && requested->height == h) {
++		return scene_output->underscan.width != 0;
++	}
++	return !underscan_equal(requested, &scene_output->underscan) ||
++		w != scene_output->underscan_width || h != scene_output->underscan_height ||
++		scene_output->output->transform != scene_output->underscan_transform ||
++		scene_output->output->scale != scene_output->underscan_scale ||
++		!scene_output->output->enabled ||
++		scene_output->output->software_cursor_locks <= 0 || scene_output->output->hardware_cursor != NULL;
++}
++
+ bool wlr_scene_output_commit(struct wlr_scene_output *scene_output,
+ 		const struct wlr_scene_output_state_options *options) {
+-	if (!wlr_scene_output_needs_frame(scene_output)) {
++	if (!wlr_scene_output_needs_frame(scene_output) &&
++			!scene_underscan_request_changed(scene_output, options)) {
+ 		return true;
+ 	}
+ 
+@@ -2375,6 +2570,114 @@
+ 	return result;
+ }
+ 
++// The projection is per concrete scene output. It changes only on a valid
++// build, and the pending damage remains until the normal output commit path.
++static bool scene_underscan_prepare(struct render_data *data,
++		const struct wlr_box *requested, int resolution_width, int resolution_height) {
++	struct wlr_scene_output *scene_output = data->output;
++	struct wlr_output *output = scene_output->output;
++	struct wlr_box next = {0};
++	if (requested != NULL) {
++		if (!wlr_scene_underscan_validate(requested, data->trans_width, data->trans_height)) {
++			return false;
++		}
++		if (requested->width != data->trans_width || requested->height != data->trans_height) {
++			// This experiment does not participate in a new mode/scale/transform
++			// transaction, nor can it project an unowned hardware cursor.
++			if (resolution_width != output->width || resolution_height != output->height ||
++					data->transform != output->transform || data->scale != output->scale ||
++					!output->enabled || output->software_cursor_locks <= 0 ||
++					output->hardware_cursor != NULL ||
++					!isfinite(data->scale) || data->scale <= 0 ||
++					data->trans_width / (double)data->scale > INT_MAX/4 ||
++					data->trans_height / (double)data->scale > INT_MAX/4 ||
++					scene_output->x < -INT_MAX/4 || scene_output->x > INT_MAX/4 ||
++					scene_output->y < -INT_MAX/4 || scene_output->y > INT_MAX/4) {
++				return false;
++			}
++			next = *requested;
++		}
++	}
++	bool changed = !underscan_equal(&next, &scene_output->underscan) ||
++		(next.width != 0 && (scene_output->underscan_width != data->trans_width ||
++			scene_output->underscan_height != data->trans_height ||
++			scene_output->underscan_transform != data->transform ||
++			scene_output->underscan_scale != data->scale));
++	if (changed) {
++		if (resolution_width <= 0 || resolution_height <= 0 ||
++				resolution_width > INT_MAX/4 || resolution_height > INT_MAX/4) {
++			return false;
++		}
++		// Old letterbox and newly exposed pixels, including all cached
++		// swapchain buffers, must be repainted. Use the candidate buffer size
++		// as well as the currently committed size.
++		scene_output_damage_whole(scene_output);
++		pixman_region32_t full;
++		pixman_region32_init_rect(&full, 0, 0, resolution_width, resolution_height);
++		wlr_damage_ring_add(&scene_output->damage_ring, &full);
++		pixman_region32_union(&scene_output->pending_commit_damage,
++			&scene_output->pending_commit_damage, &full);
++		pixman_region32_fini(&full);
++	}
++	scene_output->underscan = next;
++	if (next.width != 0) {
++		scene_output->underscan_width = data->trans_width;
++		scene_output->underscan_height = data->trans_height;
++		scene_output->underscan_transform = data->transform;
++		scene_output->underscan_scale = data->scale;
++		data->underscan = &scene_output->underscan;
++	}
++	return true;
++}
++
++static void scene_underscan_render_cursors(const struct render_data *data) {
++	struct wlr_output *output = data->output->output;
++	const struct wlr_box *in = data->underscan;
++	// The cursor's physical output-local anchor is already from wlr_cursor.
++	// Inverse-projected hit testing belongs to the compositor. Project the
++	// icon and hotspot around that anchor, never its position a second time.
++	struct wlr_output_cursor *cursor;
++	wl_list_for_each(cursor, &output->cursors, link) {
++		if (!cursor->enabled || !cursor->visible || cursor->texture == NULL ||
++				output->hardware_cursor == cursor ||
++				!wlr_box_contains_point(in, cursor->x, cursor->y) ||
++				cursor->hotspot_x < 0 || cursor->hotspot_y < 0 ||
++				(uint32_t)cursor->hotspot_x > cursor->width ||
++				(uint32_t)cursor->hotspot_y > cursor->height) {
++			continue;
++		}
++		double sx = in->width / (double)data->trans_width;
++		double sy = in->height / (double)data->trans_height;
++		double left = cursor->x - cursor->hotspot_x * sx;
++		double top = cursor->y - cursor->hotspot_y * sy;
++		struct wlr_box box;
++		if (!underscan_dst(&box, left, top, left + cursor->width * sx,
++				top + cursor->height * sy)) {
++			continue;
++		}
++		struct wlr_box clip;
++		if (!wlr_box_intersection(&clip, &box, in)) {
++			continue;
++		}
++		enum wl_output_transform transform = wlr_output_transform_invert(data->transform);
++		wlr_box_transform(&box, &box, transform, data->trans_width, data->trans_height);
++		wlr_box_transform(&clip, &clip, transform, data->trans_width, data->trans_height);
++		pixman_region32_t damage;
++		pixman_region32_init_rect(&damage, clip.x, clip.y, clip.width, clip.height);
++		pixman_region32_intersect(&damage, &damage, &data->damage);
++		if (pixman_region32_not_empty(&damage)) {
++			wlr_render_pass_add_texture(data->render_pass, &(struct wlr_render_texture_options) {
++				.texture = cursor->texture,
++				.src_box = cursor->src_box,
++				.dst_box = box,
++				.clip = &damage,
++				.transform = data->transform,
++			});
++		}
++		pixman_region32_fini(&damage);
++	}
++}
++
+ bool wlr_scene_output_build_state(struct wlr_scene_output *scene_output,
+ 		struct wlr_output_state *state, const struct wlr_scene_output_state_options *options) {
+ 	struct wlr_scene_output_state_options default_options = {0};
+@@ -2390,8 +2693,8 @@
+ 	}
+ 
+ 	if ((state->committed & WLR_OUTPUT_STATE_ENABLED) && !state->enabled) {
+-		// if the state is being disabled, do nothing.
+-		return true;
++		// A disabled output cannot accept a projected frame.
++		return options->underscan == NULL;
+ 	}
+ 
+ 	struct wlr_output *output = scene_output->output;
+@@ -2440,6 +2743,11 @@
+ 	wlr_output_transform_coords(render_data.transform,
+ 		&render_data.trans_width, &render_data.trans_height);
+ 
++	if (!scene_underscan_prepare(&render_data, options->underscan,
++			resolution_width, resolution_height)) {
++		return false;
++	}
++
+ 	render_data.logical.width = render_data.trans_width / render_data.scale;
+ 	render_data.logical.height = render_data.trans_height / render_data.scale;
+ 
+@@ -2448,7 +2756,7 @@
+ 		.render_list = &scene_output->render_list,
+ 		.calculate_visibility = scene_output->scene->calculate_visibility,
+ 		.highlight_transparent_region = scene_output->scene->highlight_transparent_region,
+-		.fractional_scale = floor(render_data.scale) != render_data.scale,
++		.fractional_scale = render_data.underscan != NULL || floor(render_data.scale) != render_data.scale,
+ 	};
+ 
+ 	list_con.render_list->size = 0;
+@@ -2508,7 +2816,7 @@
+ 	// - There are no color transforms that need to be applied
+ 	// - Damage highlight debugging is not enabled
+ 	enum scene_direct_scanout_result scanout_result = SCANOUT_INELIGIBLE;
+-	if (options->color_transform == NULL && !render_gamma_lut && list_len == 1
++	if (render_data.underscan == NULL && options->color_transform == NULL && !render_gamma_lut && list_len == 1
+ 			&& debug_damage != WLR_SCENE_DEBUG_DAMAGE_HIGHLIGHT) {
+ 		scanout_result = scene_entry_try_direct_scanout(&list_data[0], state, &render_data);
+ 	}
+@@ -2627,7 +2935,7 @@
+ 			pixman_region32_fini(&opaque);
+ 		}
+ 
+-		if (floor(render_data.scale) != render_data.scale) {
++		if (render_data.underscan != NULL || floor(render_data.scale) != render_data.scale) {
+ 			wlr_region_expand(&background, &background, 1);
+ 
+ 			// reintersect with the damage because we never want to render
+@@ -2673,15 +2981,33 @@
+ 			int64_t time_diff_ms = timespec_to_msec(&time_diff);
+ 			float alpha = 1.0 - (double)time_diff_ms / HIGHLIGHT_DAMAGE_FADEOUT_TIME;
+ 
++			pixman_region32_t highlight;
++			const pixman_region32_t *highlight_clip = &damage->region;
++			if (render_data.underscan != NULL) {
++				struct wlr_box clip = *render_data.underscan;
++				wlr_box_transform(&clip, &clip, wlr_output_transform_invert(render_data.transform),
++					render_data.trans_width, render_data.trans_height);
++				pixman_region32_init(&highlight);
++				pixman_region32_intersect_rect(&highlight, &damage->region,
++					clip.x, clip.y, clip.width, clip.height);
++				highlight_clip = &highlight;
++			}
+ 			wlr_render_pass_add_rect(render_pass, &(struct wlr_render_rect_options){
+ 				.box = { .width = buffer->width, .height = buffer->height },
+ 				.color = { .r = alpha * 0.5, .g = 0, .b = 0, .a = alpha * 0.5 },
+-				.clip = &damage->region,
++				.clip = highlight_clip,
+ 			});
+-		}
+-	}
+-
+-	wlr_output_add_software_cursors_to_render_pass(output, render_pass, &render_data.damage);
++			if (render_data.underscan != NULL) {
++				pixman_region32_fini(&highlight);
++			}
++		}
++	}
++
++	if (render_data.underscan != NULL) {
++		scene_underscan_render_cursors(&render_data);
++	} else {
++		wlr_output_add_software_cursors_to_render_pass(output, render_pass, &render_data.damage);
++	}
+ 	pixman_region32_fini(&render_data.damage);
+ 
+ 	if (!wlr_render_pass_submit(render_pass)) {
