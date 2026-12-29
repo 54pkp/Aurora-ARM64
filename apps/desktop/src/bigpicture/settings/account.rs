@@ -408,6 +408,29 @@ pub(super) fn view_scale_row(bp: &BigPicture, f: &Frame, scope: Option<&egui::Co
         .and_then(|draft| draft.view()).map(|(_, candidate)| candidate).or(observed);
     let bp_scale = shown.map_or(DEFAULT_BP_SCALE, ViewScalePreference::manual_restore_value);
     let is_auto = shown.is_some_and(ViewScalePreference::is_auto);
+    if observed.is_none() || f.app.demo || f.app.exiting {
+        return Row::Info { label: t!("Interface size").into(), value: t!("Unavailable").into() };
+    }
+    let preview = scope.is_some();
+    let run = move |bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, change: ChoiceChange| {
+        let Some(expected) = observed else { return; };
+        let Some(current) = shown else { return; };
+        let manual = match change {
+            ChoiceChange::Step(delta) => step_view_scale(bp_scale, is_auto, delta),
+            ChoiceChange::Pick(i) => SIZES.get(i).copied(),
+        };
+        let Some(manual) = manual else { return; };
+        if let Some(next) = current.request_manual(manual) {
+            if preview {
+                display::stage_view_scale(bp, f, ctx, expected, next);
+            } else {
+                crate::bigpicture::quick_access::apply_view_scale_preference(bp, f, ctx, expected, next);
+            }
+        }
+    };
+    if preview && bp.settings.section == DISPLAY {
+        return display_view_slider(bp_scale, is_auto, StepAct { menu: None, run: Box::new(run) });
+    }
     let at_start = step_view_scale(bp_scale, is_auto, -1).is_none();
     let at_end = step_view_scale(bp_scale, is_auto, 1).is_none();
     let note = if is_auto {
@@ -415,33 +438,50 @@ pub(super) fn view_scale_row(bp: &BigPicture, f: &Frame, scope: Option<&egui::Co
     } else {
         t!("Scales the launcher layout without changing the accessibility text size.").to_owned()
     };
-    if observed.is_none() || f.app.demo || f.app.exiting {
-        return Row::Info { label: t!("Interface size").into(), value: t!("Unavailable").into() };
-    }
-    let preview = scope.is_some();
     choice(
         "gen-scale", t!("Interface size"), &note,
         if is_auto { t!("Automatic").into() } else { format!("{}%", (bp_scale * 100.0).round() as u32) },
         at_start, at_end,
         menu_step(SIZES.map(|size| format!("{}%", (size * 100.0).round() as u32)),
-            (!is_auto).then(|| SIZES.iter().position(|size| *size == bp_scale)).flatten(),
-            move |bp, f, ctx, change| {
-                let Some(expected) = observed else { return; };
-                let Some(current) = shown else { return; };
-                let manual = match change {
-                    ChoiceChange::Step(delta) => step_view_scale(bp_scale, is_auto, delta),
-                    ChoiceChange::Pick(i) => SIZES.get(i).copied(),
-                };
-                let Some(manual) = manual else { return; };
-                if let Some(next) = current.request_manual(manual) {
-                    if preview {
-                        display::stage_view_scale(bp, f, ctx, expected, next);
-                    } else {
-                        crate::bigpicture::quick_access::apply_view_scale_preference(bp, f, ctx, expected, next);
-                    }
-                }
-            }),
+            (!is_auto).then(|| SIZES.iter().position(|size| *size == bp_scale)).flatten(), run),
     )
+}
+
+// Preserve a legacy value between the actual neighbours of the six uneven percentages.
+fn display_view_slider(current: f32, auto: bool, step: StepAct) -> Row {
+    let last = SIZES.len() - 1;
+    let lower = SIZES.partition_point(|&size| size < current).saturating_sub(1).min(last - 1);
+    let along = (current - SIZES[lower]) / (SIZES[lower + 1] - SIZES[lower]);
+    let fraction = (lower as f32 + along) / last as f32;
+    let row = choice("gen-scale", t!("Interface size"), "", format!("{}%", (current * 100.0).round() as u32),
+        current <= SIZES[0], current >= SIZES[last], step);
+    use_wide_slider(row, WideSlider { kind: WideSliderKind::ViewScale, steps: SIZES.len(), enabled: !auto }, fraction)
+}
+
+#[test]
+fn w51_display_view_slider_round_trips_all_manual_detents_and_legacy_values() {
+    let field = egui::Rect::from_min_size(egui::pos2(10., 20.), egui::vec2(500., 28.));
+    for (i, current) in SIZES.into_iter().enumerate() {
+        let Row::Choice { wide_slider: Some(slider), step, value, at_start, at_end,
+            slider_fraction: Some(fraction), .. } = display_view_slider(current, false, step_act(|_,_,_,_| {}))
+            else { panic!("expected native display slider") };
+        assert!(step.menu.is_none() && slider.enabled);
+        assert_eq!(slider.kind, WideSliderKind::ViewScale);
+        assert_eq!(value, format!("{}%", [85,100,115,125,130,150][i]));
+        assert_eq!((at_start, at_end), (i == 0, i == 5));
+        assert!((fraction - i as f32 / 5.).abs() < 1e-5);
+        assert_eq!(step_view_scale(current, false, 1), SIZES.get(i+1).copied());
+        assert_eq!(step_view_scale(current, false, -1), i.checked_sub(1).map(|j| SIZES[j]));
+        let travel = primitives::compute_sp_slider_geometry(field, fraction, 1.).track;
+        for j in 0..6 {
+            let x = travel.left() + travel.width() * j as f32 / 5.;
+            assert_eq!(settings_wide_slider_pick(slider, Some(fraction), field, 1., x), (i != j).then_some(j));
+        }
+    }
+    let Row::Choice { slider_fraction: Some(fraction), value, .. } =
+        display_view_slider(1.23, false, step_act(|_,_,_,_| {})) else { unreachable!() };
+    assert_eq!(value, "123%");
+    assert!((0.4..0.6).contains(&fraction));
 }
 
 /// Shared host rows: no new preference names, backend or duplicated mutation.

@@ -138,6 +138,7 @@ pub(super) fn keyed_menu_step(
 pub(super) enum WideSliderKind {
     Brightness,
     TextScale,
+    ViewScale,
     ColorVibrance,
     ColorTemperature,
     NightWarmth,
@@ -304,7 +305,7 @@ fn w14_text_scale_pointer_may_select_both_neighbors_of_125() {
 pub(super) fn settings_wide_slider_height(kind: WideSliderKind, scale: f32) -> f32 {
     let logical = match kind {
         WideSliderKind::Brightness => 74.0,
-        WideSliderKind::TextScale => 92.0,
+        WideSliderKind::TextScale | WideSliderKind::ViewScale => 92.0,
         WideSliderKind::Reader => 48.0,
         WideSliderKind::ColorVibrance | WideSliderKind::ColorTemperature | WideSliderKind::NightWarmth => 64.0,
     };
@@ -313,7 +314,7 @@ pub(super) fn settings_wide_slider_height(kind: WideSliderKind, scale: f32) -> f
 
 pub(super) fn settings_wide_slider_row_height(kind: WideSliderKind, scale: f32, steam_launcher: bool) -> f32 {
     let base = settings_wide_slider_height(kind, scale);
-    if steam_launcher && kind == WideSliderKind::TextScale {
+    if steam_launcher && matches!(kind, WideSliderKind::TextScale | WideSliderKind::ViewScale) {
         base + 0.9 * primitives::sanitize_scale(scale)
     } else {
         base
@@ -373,6 +374,23 @@ pub(super) fn settings_wide_slider_track(rect: Rect, kind: WideSliderKind, scale
 pub(super) fn settings_wide_slider_can_edit(slider: WideSlider, overlay: bool, fraction: Option<f32>) -> bool {
     slider.enabled && !overlay && (slider.kind != WideSliderKind::Reader
         || fraction.is_some_and(|v| v.is_finite()))
+}
+
+fn wide_slider_pointer_id(id: Id, kind: WideSliderKind, visit: u64, fraction: Option<f32>) -> Id {
+    let range = id.with("settings-wide-range");
+    // A later Display visit or changed draft cannot complete a previous drag.
+    if kind == WideSliderKind::ViewScale {
+        range.with((visit, fraction.map(f32::to_bits)))
+    } else { range }
+}
+
+#[test]
+fn w51_view_scale_drag_requires_same_visit_and_draft() {
+    let id = Id::unique(("bp-set-row", DISPLAY, "gen-scale"));
+    let key = |visit, fraction| wide_slider_pointer_id(id, WideSliderKind::ViewScale, visit, Some(fraction));
+    assert_ne!(key(7, 0.2), key(8, 0.2));
+    assert_ne!(key(7, 0.2), key(7, 0.4));
+    assert_eq!(wide_slider_pointer_id(id, WideSliderKind::TextScale, 7, None), id.with("settings-wide-range"));
 }
 
 pub(super) fn settings_wide_slider_pick(slider: WideSlider, fraction: Option<f32>,
@@ -475,8 +493,9 @@ fn paint_settings_wide_slider_with_focus(
     } else {
         steam_skin_settings::COLOR_TEXT_SECONDARY
     };
-    let status = if !note.is_empty() { note } else if focused { value } else { "" };
-    let text_factor = if steam_launcher && slider.kind == WideSliderKind::TextScale {
+    let status = if !note.is_empty() { note }
+        else if focused || slider.kind == WideSliderKind::ViewScale { value } else { "" };
+    let text_factor = if steam_launcher && matches!(slider.kind, WideSliderKind::TextScale | WideSliderKind::ViewScale) {
         let pct = crate::bigpicture::steam_ui::settings_paint::settings_text_scale_pct(p.ctx());
         crate::bigpicture::steam_ui::settings_paint::text_scale_factor(pct)
     } else { 1.0 };
@@ -530,6 +549,17 @@ fn paint_settings_wide_slider_with_focus(
         paint::line(&p, pos2(track.right()-12.0*s, y), Align2::RIGHT_BOTTOM, high, w::font(11.0*s), label_color, track.width()*0.42);
         if slider.kind == WideSliderKind::ColorTemperature {
             paint::line(&p, pos2(track.center().x, y), Align2::CENTER_BOTTOM, value, w::font(11.0*s), label_color, track.width());
+        }
+    }
+    if slider.kind == WideSliderKind::ViewScale {
+        let y = rect.bottom() - 11.6 * s;
+        for (align, x, size) in [
+            (Align2::LEFT_BOTTOM, left, SIZES[0]),
+            (Align2::RIGHT_BOTTOM, right, SIZES[SIZES.len() - 1]),
+        ] {
+            let caption = format!("{}%", (size * 100.0).round() as u32);
+            paint::line(&p, pos2(x, y), align, &caption, w::font_semibold(10.75 * s),
+                steam_skin_settings::COLOR_TEXT_PRIMARY, inner * 0.48);
         }
     }
     if slider.kind == WideSliderKind::TextScale {
@@ -2749,7 +2779,7 @@ pub(super) fn draw_choice(
             }
             let touch = track.expand2(vec2(0.0, 10.0 * control_scale)).intersect(shown).intersect(row_clip);
             let pick = if touch.is_positive() {
-                let range = id.with("settings-wide-range");
+                let range = wide_slider_pointer_id(id, slider.kind, bp.page_focus_epoch, slider_fraction);
                 let reply = child.interact(touch, range, egui::Sense::click_and_drag());
                 let click = if body_input.native {
                     let armed = body_input.visible(r, Some(track));
