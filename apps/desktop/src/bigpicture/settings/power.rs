@@ -50,8 +50,34 @@ struct PowerPreferenceReadback {
     visit: u64,
     wake: u64,
     sampled: Instant,
+    charge_revision: u64,
+    sleep_revision: u64,
     charge: Option<armada_power::ChargeLimitPolicy>,
     sleep: Option<PowerSleepPolicy>,
+}
+
+impl PowerPreferenceReadback {
+    // Do not invalidate an open selector on an unchanged refresh, but never
+    // reuse a displayed preference generation after a known change or loss.
+    fn revise_from(&mut self, previous: Option<Self>) {
+        let same_scope = previous.filter(|old| old.visit == self.visit && old.wake == self.wake);
+        self.charge_revision = previous.map_or(1, |old| {
+            old.charge_revision.wrapping_add(u64::from(same_scope.is_none_or(|old| old.charge != self.charge)))
+        });
+        self.sleep_revision = previous.map_or(1, |old| {
+            old.sleep_revision.wrapping_add(u64::from(same_scope.is_none_or(|old| old.sleep != self.sleep)))
+        });
+    }
+
+    fn same_sleep(self, expected: Self) -> bool {
+        self.visit == expected.visit && self.wake == expected.wake
+            && self.sleep_revision == expected.sleep_revision && self.sleep == expected.sleep
+    }
+
+    fn same_charge(self, expected: Self) -> bool {
+        self.visit == expected.visit && self.wake == expected.wake
+            && self.charge_revision == expected.charge_revision && self.charge == expected.charge
+    }
 }
 
 fn preference_key() -> Id { Id::unique("w37-power-preference-readback") }
@@ -63,7 +89,9 @@ fn preference_readback(ctx: &egui::Context) -> Option<PowerPreferenceReadback> {
 fn update_preference_readback(ctx: &egui::Context, update: impl FnOnce(&mut PowerPreferenceReadback)) {
     ctx.data_mut(|d| {
         if let Some(mut observed) = d.get_temp::<PowerPreferenceReadback>(preference_key()) {
+            let previous = observed;
             update(&mut observed);
+            observed.revise_from(Some(previous));
             d.insert_temp(preference_key(), observed);
         }
     });
@@ -80,7 +108,7 @@ fn observe_power_preferences(bp: &mut BigPicture, ctx: &egui::Context, demo: boo
     let wake = super::system::current_wake_epoch();
     let now = Instant::now();
     if demo {
-        return PowerPreferenceReadback { visit, wake, sampled: now,
+        return PowerPreferenceReadback { visit, wake, sampled: now, charge_revision: 0, sleep_revision: 0,
             charge: Some(Default::default()), sleep: Some(Default::default()) };
     }
     let old = preference_readback(ctx);
@@ -88,11 +116,12 @@ fn observe_power_preferences(bp: &mut BigPicture, ctx: &egui::Context, demo: boo
         && now.saturating_duration_since(old.sampled) < PREFERENCE_READBACK_PERIOD) {
         old
     } else {
-        let observed = PowerPreferenceReadback {
-            visit, wake, sampled: now,
+        let mut observed = PowerPreferenceReadback {
+            visit, wake, sampled: now, charge_revision: 0, sleep_revision: 0,
             charge: observed_preference(read_charge_pref(&client::store::config_dir().join(CHARGE_LIMIT_FILENAME))),
             sleep: observed_preference(read_sleep_pref(&PowerSleepPolicy::default_path())),
         };
+        observed.revise_from(old);
         ctx.data_mut(|d| d.insert_temp(preference_key(), observed));
         observed
     };
@@ -111,6 +140,14 @@ fn preference_view_current(bp: &BigPicture, ctx: &egui::Context, visit: u64) -> 
     preference_readback(ctx).filter(|observed| observed.visit == visit
         && observed.wake == super::system::current_wake_epoch()
         && observed.sampled.elapsed() < PREFERENCE_READBACK_PERIOD)
+}
+
+fn power_edit_origin_current(bp: &BigPicture, f: &Frame, ctx: &egui::Context, visit: u64, wake: u64) -> bool {
+    !f.app.demo && !f.app.exiting && ctx.current_pass_index() == 0
+        && super::super::handoff::focused(ctx)
+        && bp.page_focus_epoch == visit && bp.page() == Page::Settings
+        && bp.settings.section == super::POWER
+        && super::system::current_wake_epoch() == wake
 }
 
 fn claim_power_edit_frame(ctx: &egui::Context) -> bool {
@@ -278,12 +315,20 @@ impl ChargeProbeMemo {
         }
         match self.observed {
             None => ChargeView::Waiting,
-            Some((at, value)) if !self.running && now.saturating_duration_since(at) < CHARGE_CAP_TTL => {
+            Some((at, value)) if !self.running && charge_probe_fresh(self.request, at, now) => {
                 ChargeView::Probe(value)
             }
             Some(_) => ChargeView::Stale,
         }
     }
+}
+
+// A slow probe has no newer freshness merely because its callback ran late.
+// Bound the entire request and publication; the old sample may not reopen a
+// control after its original observation window elapsed.
+fn charge_probe_fresh(request: Instant, sampled: Instant, now: Instant) -> bool {
+    sampled >= request && now >= sampled
+        && now.duration_since(request) < CHARGE_CAP_TTL
 }
 
 fn current_charge_view(ctx: &egui::Context, gate: &ChargeGate) -> ChargeView {
@@ -312,7 +357,7 @@ fn refresh_charge_probe(f: &Frame, ctx: &egui::Context, gate: &ChargeGate) -> Ch
             let due = old.as_ref().is_none_or(|m| if m.running {
                 now.saturating_duration_since(m.request) >= Duration::from_secs(30)
             } else {
-                m.observed.as_ref().is_none_or(|(at, _)| now.saturating_duration_since(*at) >= CHARGE_CAP_TTL)
+                m.observed.as_ref().is_none_or(|(at, _)| !charge_probe_fresh(m.request, *at, now))
             });
             if due {
                 d.insert_temp(cap_key(), ChargeProbeMemo {
@@ -456,15 +501,23 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             value: format!("{pct}%"),
         });
     }
-    out.push(toggle(
+    let battery_text = native_power::show_battery_percentage();
+    out.push(toggle_enabled(
         "power-show-battery-percentage",
         t!("Show battery percentage"),
         t!("Show the measured battery level in the top bar."),
-        native_power::show_battery_percentage(),
-        act(|_, _, ctx| {
+        battery_text,
+        !f.app.demo,
+        act(move |bp, f, ctx| {
+            if !power_edit_origin_current(bp, f, ctx, visit, prefs.wake)
+                || native_power::show_battery_percentage() != battery_text
+                || !claim_power_edit_frame(ctx) { return; }
             let path = client::store::config_dir().join(native_power::BATTERY_TEXT_PREFERENCE);
             let saved = native_power::edit_battery_percentage(|next| {
-                serde_json::to_string(&next).ok().is_some_and(|json| save_json_atomic(&path, &json).is_ok())
+                // The helper computes the toggle under its own lock; reject
+                // even if another writer changed it after our displayed check.
+                next != battery_text && serde_json::to_string(&next).ok()
+                    .is_some_and(|json| save_json_atomic(&path, &json).is_ok())
             });
             ctx.data_mut(|d| d.insert_temp(Id::unique(BATTERY_TEXT_SAVE_ERROR), !saved));
             ctx.request_repaint();
@@ -509,7 +562,7 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
                 POWER_SLEEP_PRESETS_MINS.map(|m| format_power_sleep_mins(m, dim)),
                 POWER_SLEEP_PRESETS_MINS.iter().position(|&m| m == mins),
                 move |bp, f, ctx, change| {
-                    if f.app.demo || !sleep_edit_current(bp, ctx, visit, sp) { return; }
+                    if !power_edit_origin_current(bp, f, ctx, visit, prefs.wake) || !sleep_edit_current(bp, ctx, prefs, sp) { return; }
                     let mut proposed = sp;
                     let current = timer.mins(source, proposed);
                     let next = match change {
@@ -554,12 +607,7 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
                     display_ergonomics::saver::PRESETS.map(format_saver_mins),
                     display_ergonomics::saver::PRESETS.iter().position(|&m| m == mins),
                     move |bp, f, ctx, change| {
-                        if f.app.demo || f.app.exiting || ctx.current_pass_index() != 0
-                            || !super::super::handoff::focused(ctx)
-                            || bp.page_focus_epoch != visit || bp.page() != Page::Settings
-                            || bp.settings.section != super::POWER
-                            || super::system::current_wake_epoch() != wake
-                        { return; }
+                        if !power_edit_origin_current(bp, f, ctx, visit, wake) { return; }
                         let Some(next) = saver_choice(mins, change) else { return; };
                         if next != mins && claim_power_edit_frame(ctx) {
                             display_ergonomics::saver::update(ctx, saver_snapshot, on_ac, next);
@@ -585,7 +633,8 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         sp.inhibit_during_activity,
         sleep_enabled,
         act(move |bp, f, ctx| {
-            if f.app.demo || !sleep_edit_current(bp, ctx, visit, sp) || !claim_power_edit_frame(ctx) { return; }
+            if !power_edit_origin_current(bp, f, ctx, visit, prefs.wake)
+                || !sleep_edit_current(bp, ctx, prefs, sp) || !claim_power_edit_frame(ctx) { return; }
             let mut proposed = sp;
             proposed.inhibit_during_activity = !proposed.inhibit_during_activity;
             publish_sleep_preference(&mut bp.settings.power_sleep_policy, proposed, ctx);
@@ -621,7 +670,7 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     out.push(toggle_enabled("power-charge-limit-enable",t!("Battery charge limit"),note,pol.enabled,enabled,
         act(move|bp,f,ctx|{
             let mut next=pol;next.enabled=!pol.enabled;
-            charge_edit(bp,f,ctx,charge_scope,toggle_cap,pol,next,true,None);
+            charge_edit(bp,f,ctx,charge_scope,prefs,toggle_cap,pol,next,true,None);
         })));
     if charge_threshold_visible(saved) {
         let step_cap = cap.clone();
@@ -637,7 +686,7 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             !enabled || pct >= armada_power::CHARGE_LIMIT_MAX_PCT, frac,
             step_act(move|bp,f,ctx,delta|{
                 let mut next=pol;next.set_threshold_pct(super::step_charge_limit_pct(pol.threshold_pct,delta));
-                charge_edit(bp,f,ctx,charge_scope,step_cap,pol,next,next.enabled,None);
+                charge_edit(bp,f,ctx,charge_scope,prefs,step_cap,pol,next,next.enabled,None);
             })));
     }
     out.push(Row::Info{label:t!("Battery charge limit").into(),value:note.into()});
@@ -681,7 +730,7 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         if let Some(retry_cap) = cap.filter(|c| enabled && retryable_charge(&j, saved, j.request.ticket, c)) {
             let retry_ticket=j.request.ticket;
             out.push(Row::Button{key:"power-charge-limit-retry".into(),icon:icons::POWER,label:t!("Retry").into(),danger:false,checked:false,
-                act:act(move|bp,f,ctx|charge_edit(bp,f,ctx,charge_scope,Some(retry_cap),pol,pol,true,Some(retry_ticket)))});
+                act:act(move|bp,f,ctx|charge_edit(bp,f,ctx,charge_scope,prefs,Some(retry_cap),pol,pol,true,Some(retry_ticket)))});
         }
     }
     if !CHARGE_PREFERENCE_SAVED.load(std::sync::atomic::Ordering::Acquire){
@@ -720,7 +769,34 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             bp.open_menu(f.now);
         }),
     });
+    // Official order: Battery controls, Battery idle (dim/saver/sleep),
+    // then AC idle, with Odin-specific readbacks/actions afterwards. Keep
+    // every original row key and action intact for native focus and B return.
+    // Stable ordering also preserves the relative order of extension rows.
+    order_power_rows(&mut out);
     out
+}
+
+fn power_primary_order(key: &str) -> usize {
+    match key {
+        "power-show-battery-percentage" => 0,
+        "power-charge-limit-enable" => 1,
+        "power-charge-limit-pct" => 2,
+        "power-battery-dim" => 3,
+        "power-battery-saver" => 4,
+        "power-battery-sleep" => 5,
+        "power-ac-dim" => 6,
+        "power-ac-saver" => 7,
+        "power-ac-sleep" => 8,
+        _ => 9,
+    }
+}
+
+fn order_power_rows(rows: &mut [Row]) {
+    rows.sort_by_key(|row| match row {
+        Row::Toggle { key, .. } | Row::Choice { key, .. } => power_primary_order(key),
+        _ => 9,
+    });
 }
 
 // The shared hardware snapshot refreshes every 15 seconds. Bound the
@@ -859,9 +935,10 @@ fn append_idle_policy_readback(out: &mut Vec<Row>, sp: Option<PowerSleepPolicy>,
     out.push(Row::Info { label: t!("Sleep inhibition").into(), value: lock.into() });
 }
 
-fn sleep_edit_current(bp: &BigPicture, ctx: &egui::Context, visit: u64, expected: PowerSleepPolicy) -> bool {
+fn sleep_edit_current(bp: &BigPicture, ctx: &egui::Context, prefs: PowerPreferenceReadback, expected: PowerSleepPolicy) -> bool {
     bp.settings.power_sleep_policy.sanitized() == expected
-        && preference_view_current(bp, ctx, visit).is_some_and(|readback| readback.sleep == Some(expected))
+        && preference_view_current(bp, ctx, prefs.visit).is_some_and(|readback|
+            readback.same_sleep(prefs) && readback.sleep == Some(expected))
 }
 
 fn read_sleep_pref(path: &std::path::Path) -> std::io::Result<Option<PowerSleepPolicy>> {
@@ -1112,15 +1189,16 @@ fn retryable_charge_receipt(request_ticket: u64, policy: armada_power::ChargeLim
         && result.is_some_and(|r| matches!(r, armada_power::ChargeResult::Stale | armada_power::ChargeResult::Unconfirmed(_)))
 }
 
-fn charge_edit(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context,scope:ChargeScope,captured:Option<armada_power::ChargeCapability>,
+fn charge_edit(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context,scope:ChargeScope,prefs:PowerPreferenceReadback,captured:Option<armada_power::ChargeCapability>,
     before:armada_power::ChargeLimitPolicy,next:armada_power::ChargeLimitPolicy,apply:bool,retry_ticket:Option<u64>){
     let Some(cap)=captured else{return;};
+    if !power_edit_origin_current(bp, f, ctx, scope.visit, scope.wake) { return; }
     // Revalidate the exact row's current observation before even saving a new
     // hardware-affecting preference. Background result/visit cannot retarget it.
     let gate = ChargeGate::capture(ctx, scope.visit);
     if gate.scope != scope || !gate.live(ctx) { return; }
     let Some(observed) = preference_view_current(bp, ctx, scope.visit) else { return; };
-    if observed.charge != Some(before)||charge_pending(ctx)||bp.settings.charge_limit_policy.sanitized()!=before
+    if !observed.same_charge(prefs)||observed.charge != Some(before)||charge_pending(ctx)||bp.settings.charge_limit_policy.sanitized()!=before
         ||current_charge_view(ctx,&gate).writable()!=Some(&cap)||f.app.demo{return;}
     let next=next.sanitized();
     if let Some(ticket) = retry_ticket {
@@ -1223,6 +1301,76 @@ mod w16_charge_pref_tests{
         let sample = Instant::now();
         assert!(battery_health_readback_current(sample, sample + Duration::from_secs(29)));
         assert!(!battery_health_readback_current(sample, sample + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn w51_power_preference_revisions_keep_unchanged_refresh_but_reject_aba_and_loss() {
+        let at = Instant::now();
+        let mut initial = PowerPreferenceReadback {
+            visit: 12, wake: 3, sampled: at, charge_revision: 0, sleep_revision: 0,
+            charge: Some(Default::default()), sleep: Some(Default::default()),
+        };
+        initial.revise_from(None);
+        let mut refreshed = PowerPreferenceReadback { sampled: at + PREFERENCE_READBACK_PERIOD, ..initial };
+        refreshed.revise_from(Some(initial));
+        assert!(refreshed.same_sleep(initial));
+        assert!(refreshed.same_charge(initial));
+        let mut changed = refreshed;
+        changed.sleep.as_mut().unwrap().ac_dim_mins = 30;
+        changed.revise_from(Some(refreshed));
+        assert!(!changed.same_sleep(initial));
+        assert!(changed.same_charge(initial));
+        let mut restored = refreshed;
+        restored.revise_from(Some(changed));
+        assert_eq!(restored.sleep, initial.sleep);
+        assert!(!restored.same_sleep(initial));
+        let mut unreadable = restored;
+        unreadable.charge = None;
+        unreadable.revise_from(Some(restored));
+        assert!(!unreadable.same_charge(initial));
+        let mut recovered = restored;
+        recovered.revise_from(Some(unreadable));
+        assert_eq!(recovered.charge, initial.charge);
+        assert!(!recovered.same_charge(initial));
+        let mut wake = PowerPreferenceReadback { wake: 4, ..recovered };
+        wake.revise_from(Some(recovered));
+        assert!(!wake.same_sleep(recovered));
+        assert!(!wake.same_charge(recovered));
+    }
+
+    #[test]
+    fn w51_power_late_probe_never_gets_a_new_ttl_from_completion() {
+        use armada_power::ChargeProbe::ReadOnly;
+        let at = Instant::now();
+        let scope = ChargeScope { visit: 7, wake: 3, input: None, power: ChargePowerStamp::default() };
+        let just_before = at + CHARGE_CAP_TTL - Duration::from_millis(1);
+        let memo = ChargeProbeMemo { scope, request: at, running: false, observed: Some((just_before, ReadOnly(80))) };
+        assert!(matches!(memo.clone().view_for(scope, just_before), ChargeView::Probe(ReadOnly(80))));
+        assert!(matches!(memo.view_for(scope, at + CHARGE_CAP_TTL), ChargeView::Stale));
+        let late = at + CHARGE_CAP_TTL + Duration::from_secs(2);
+        let memo = ChargeProbeMemo { scope, request: at, running: false, observed: Some((late, ReadOnly(80))) };
+        assert!(matches!(memo.view_for(scope, late), ChargeView::Stale));
+        assert!(!charge_probe_fresh(at, at, at - Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn w51_power_official_order_preserves_action_identity_and_optional_threshold() {
+        let keyed = |key: &str| toggle(key, key, "", false, act(|_, _, _| {}));
+        let mut rows = vec![
+            keyed("power-ac-sleep"), keyed("extra-a"), keyed("power-battery-saver"),
+            keyed("power-charge-limit-enable"), keyed("power-ac-dim"),
+            keyed("power-battery-sleep"), keyed("power-show-battery-percentage"), keyed("extra-b"),
+            keyed("power-ac-saver"), keyed("power-battery-dim"), keyed("power-charge-limit-pct"),
+        ];
+        order_power_rows(&mut rows);
+        let keys = rows.iter().map(|r| match r { Row::Toggle { key, .. } => key.as_str(), _ => unreachable!() }).collect::<Vec<_>>();
+        assert_eq!(keys, ["power-show-battery-percentage", "power-charge-limit-enable",
+            "power-charge-limit-pct", "power-battery-dim", "power-battery-saver",
+            "power-battery-sleep", "power-ac-dim", "power-ac-saver", "power-ac-sleep", "extra-a", "extra-b"]);
+        rows.retain(|r| !matches!(r, Row::Toggle { key, .. } if key == "power-charge-limit-pct"));
+        order_power_rows(&mut rows);
+        assert!(matches!(&rows[2], Row::Toggle { key, .. } if key == "power-battery-dim"));
+        assert_eq!(rows.len(), 10);
     }
 
     #[test]
