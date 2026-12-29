@@ -41,6 +41,70 @@ pub(super) struct VolumeTab {
     pub(super) kind: StorageKind,
 }
 
+// Anonymous projection over the actual StorageTabs draw. Ids are solely
+// in-memory matching evidence; no path/label/capacity/device identifier leaves.
+pub(super) struct RootVolumeQa {
+    total: usize,
+    selected: Option<(usize, bool)>,
+    focused: Option<(usize, Id)>,
+    ambiguous: bool,
+}
+impl RootVolumeQa {
+    pub(super) fn new(ids: &[Id]) -> Option<Self> {
+        if ids.is_empty() || ids.iter().enumerate().any(|(i, id)| ids[..i].contains(id)) {
+            return None;
+        }
+        Some(Self { total: ids.len(), selected: None, focused: None, ambiguous: false })
+    }
+
+    pub(super) fn observe(&mut self, index: usize, id: Id, selected: bool, focused: bool, visible: bool) {
+        if index >= self.total { self.ambiguous = true; return; }
+        if selected && self.selected.replace((index, visible)).is_some() { self.ambiguous = true; }
+        if focused && visible && self.focused.replace((index, id)).is_some() { self.ambiguous = true; }
+    }
+
+    pub(super) fn finish(self) -> Option<(Id, crate::bigpicture::qa_state::NativeVisit)> {
+        if self.ambiguous { return None; }
+        let (focused_index, id) = self.focused?;
+        let (selected, selected_visible) = self.selected?;
+        Some((id, crate::bigpicture::qa_state::NativeVisit::StorageVolumes {
+            focused_index, selected_index: selected_visible.then_some(selected), total: self.total,
+        }))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_json_visit_storage_only_current_visible_unique_ordinals() {
+    let a = Id::new("synthetic-private-volume-a");
+    let b = Id::new("synthetic-private-volume-b");
+    let c = Id::new("synthetic-private-volume-c");
+    assert!(RootVolumeQa::new(&[]).is_none());
+    assert!(RootVolumeQa::new(&[a, a]).is_none());
+    let mut visit = RootVolumeQa::new(&[a, b, c]).unwrap();
+    visit.observe(0, a, false, false, true);
+    visit.observe(1, b, true, false, true);
+    visit.observe(2, c, false, true, true);
+    let (focus, report) = visit.finish().unwrap();
+    assert_eq!(focus, c);
+    assert_eq!(serde_json::to_value(report).unwrap(), serde_json::json!({
+        "surface": "storage_volumes", "focused_index": 2, "selected_index": 1, "total": 3
+    }));
+    let mut visit = RootVolumeQa::new(&[a, b]).unwrap();
+    visit.observe(0, a, true, false, false);
+    visit.observe(1, b, false, true, true);
+    let (_, report) = visit.finish().unwrap();
+    assert_eq!(serde_json::to_value(report).unwrap()["selected_index"], serde_json::Value::Null);
+    let mut clipped = RootVolumeQa::new(&[a, b]).unwrap();
+    clipped.observe(0, a, true, false, true);
+    clipped.observe(1, b, false, true, false);
+    assert!(clipped.finish().is_none());
+    let mut duplicate = RootVolumeQa::new(&[a, b]).unwrap();
+    duplicate.observe(0, a, true, true, true);
+    duplicate.observe(1, b, true, false, true);
+    assert!(duplicate.finish().is_none());
+}
+
 impl VolumeTab {
     pub(super) fn accessible_label(&self) -> String {
         let mut label = format!("{} {}", self.title, self.capacity);

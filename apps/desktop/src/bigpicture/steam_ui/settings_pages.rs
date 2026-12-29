@@ -3918,6 +3918,9 @@ mod row_renderer {
                             bp.focus.take_press()
                         } else { false };
                         bp.settings.storage_volume_tab_ids = ids.clone();
+                        let mut qa_volumes = (enabled && section == STORAGE
+                            && crate::bigpicture::qa_state::native_visit_enabled())
+                            .then(|| storage_details::RootVolumeQa::new(&ids)).flatten();
                         for (i, tab) in tabs.into_iter().enumerate() {
                             let r = Rect::from_min_size(
                                 pos2(x + (i % per_row) as f32 * (w + gap),
@@ -3958,6 +3961,11 @@ mod row_renderer {
                             tab_p.galley(pos2(label_x, label_y + title.size().y + gap_text),
                                 capacity.clone(), if active { Color32::WHITE }
                                 else { steam_skin_settings::COLOR_SETTING_SECONDARY });
+                            if let Some(qa) = &mut qa_volumes {
+                                qa.observe(i, id, active, hit.focused, enabled && child.is_visible()
+                                    && row_clip.contains_rect(r) && child.clip_rect().contains_rect(r)
+                                    && child.is_rect_visible(r));
+                            }
                             let activation = body_input.activate(&child, id, &hit, r, None);
                             let step_visible = step == Some(i) && (!body_input.native || !mixed_confirm)
                                 && body_input.step(&child, id, &hit, r, None, Some(1)).is_some();
@@ -3965,6 +3973,10 @@ mod row_renderer {
                                 volume_pick = Some(Act::SelectStorageVolume { before: selected.clone(), after: tab.key });
                                 body_input.confirm(child.ctx(), activation);
                             }
+                        }
+                        if volume_pick.is_none()
+                            && let Some((focus, receipt)) = qa_volumes.and_then(|qa| qa.finish()) {
+                            crate::bigpicture::qa_state::record_native_visit(bp, f.app, &child, focus, None, receipt);
                         }
                         y += ids.len().div_ceil(per_row) as f32 * (h + gap) + row_gap;
                     }
