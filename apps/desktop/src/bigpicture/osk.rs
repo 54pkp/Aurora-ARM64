@@ -24,9 +24,11 @@ use steam_osk::wash::{
 use steam_osk::{
     CANDIDATE_BAR_HEIGHT_CSS, CandidateBarFocus, EMOJI_CATEGORY_BAR_HEIGHT_CSS, EMOJI_CATEGORY_COUNT,
     EmojiPanelLayout, EMOJI_PANEL_HEIGHT_CSS, STEAM_OSK_SHIFT_LABEL_ALPHA, STEAM_SYMBOL_KEYS,
-    SteamOskShiftVisual, layout_candidate_bar, layout_emoji_panel, paint_candidate_bar,
+    SteamOskShiftVisual, layout_candidate_bar_measured, layout_emoji_panel, paint_candidate_bar,
     paint_emoji_panel_chrome, steam_osk_shift_style,
 };
+#[cfg(test)]
+use steam_osk::layout_candidate_bar;
 use egui::{Align2, Color32, FontId, Id, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 
 mod trigger_click;
@@ -4425,7 +4427,8 @@ fn draw_panel(
                 preedit_label.push_str(t!("Pinyin limit reached"));
             }
             let cands: Vec<&str> = state.pinyin.candidates().iter().copied().take(5).collect();
-            let bar_layout = layout_candidate_bar(bar_face, cands.len(), g.scale);
+            let bar_layout=layout_candidate_bar_measured(panel_ui.painter(),bar_face,&cands,
+                state.pinyin.page(),state.pinyin.page_count(),g.scale);
             let expand_hit = |r: Rect| Rect::from_min_max(pos2(r.left(), y), pos2(r.right(), y + hit_h));
 
             if state.pinyin.page() > 1 && bar_layout.prev_btn.is_positive() {
@@ -5397,8 +5400,7 @@ fn draw_panel(
         (candidate_rail_id(id) && ui.ctx().read_response(id).is_some_and(|r| r.clicked()))
             .then_some(id)
     });
-    let candidate_view = Id::new((state.active_target, state.pinyin.preedit(),
-        state.pinyin.page(), state.pinyin.candidates()));
+    let candidate_view = candidate_semantic_view(state);
     let candidate_frame = panel_ui.ctx().cumulative_frame_nr();
     let retired_candidate_touch = if steam_skin {
         panel_ui.input(|i| guard_native_candidate_touch(
@@ -6260,7 +6262,7 @@ fn draw_panel(
     }
     // Space, Done and number keys can also confirm a word on release.
     let holding_word = pointer_down_cap.is_some_and(|id| caps.iter().any(|cap| cap.id == id && cap.op.confirms_word()));
-    let previous_len = state.pinyin.preedit().len();
+    let previous_revision = state.pinyin.revision();
     for (id, op) in operations {
         ui.ctx().request_repaint();
         state.key_pop = Some((id, now));
@@ -6303,7 +6305,7 @@ fn draw_panel(
     }
     // A finger may still be down over the old candidate when another
     // controller types a letter. A click is reported only on release.
-    if holding_word && state.pinyin.preedit().len() != previous_len {
+    if holding_word && state.pinyin.revision() != previous_revision {
         state.ignore_pointer_release = true;
     }
     actions
@@ -6414,11 +6416,19 @@ impl CapScope {
         let hit = self.focus(&mut state.focus, ui, id, rect);
         let clicked = hit.response.as_ref().is_some_and(|r| r.clicked());
         let fresh = ui.input(|i| i.pointer.primary_pressed() && !i.pointer.primary_released());
-        let owner_armed = (!state.ignore_pointer_release && !state.extended_release_fence) || fresh;
+        // Keep the Focus ID stable for navigation, but independently retire
+        // the existing geometry-only mouse/touch release witness when the
+        // actual composition/page/field changed, even an equal-view ABA.
+        let same_view=candidate_previous_view(ui,id,candidate_semantic_view(state),rect,self.clip,
+            self.live(rect)&&ui.is_visible()&&ui.is_enabled());
+        let owner_armed = ((!state.ignore_pointer_release && !state.extended_release_fence) || fresh)
+            && (same_view || fresh);
         let (click_ok, down) = self.pointer_gesture(ui, id, rect, &hit, owner_armed);
-        // Match the regular caps: a direction+confirm batch only moves, and
-        // a pointer release must belong to the same uninterrupted visible hit.
-        let activated = hit.activated && if clicked { click_ok } else { state.focus.last_dir.is_none() };
+        // Confirm must also follow a current painted semantic candidate;
+        // a direction+confirm batch only moves, never selects a retargeted word.
+        let activated = hit.activated && if clicked { click_ok } else {
+            same_view && state.focus.last_dir.is_none()
+        };
         (activated, down)
     }
 
@@ -6435,6 +6445,27 @@ impl CapScope {
         super::steam_ui::primitives::visible_selection_pointer(
             ui, ui.id().with(id), rect, self.clip, active, primary, down_on)
     }
+}
+
+fn candidate_semantic_view(state:&OskState)->Id {
+    Id::new((state.active_target,state.pinyin_enabled,state.pinyin.revision()))
+}
+
+// Fixed one temporary slot per existing rail ID, not an ever-growing
+// per-keystroke owner key. No spelling or candidate text is retained here.
+fn candidate_previous_view(ui:&Ui,id:Id,view:Id,rect:Rect,clip:Rect,active:bool)->bool {
+    let key=ui.id().with(("candidate-semantic-view",id));
+    let frame=ui.ctx().cumulative_frame_nr();
+    ui.ctx().data_mut(|data|{
+        let old=data.get_temp::<(Id,u64,Rect,Rect)>(key);
+        if !active {
+            data.remove::<(Id,u64,Rect,Rect)>(key);
+            return false;
+        }
+        data.insert_temp(key,(view,frame,rect,clip));
+        old.is_some_and(|(prior,seen,old_rect,old_clip)|prior==view
+            &&seen.checked_add(1)==Some(frame)&&old_rect==rect&&old_clip==clip)
+    })
 }
 
 fn candidate_rail_id(id: Id) -> bool {
@@ -12945,6 +12976,35 @@ mod tests {
         let word: Vec<_> = state.pinyin.candidates()[0].chars().map(OverlayAction::Char).collect();
         assert!(frame(&mut state, 1.26, 1.6, edge(current.center(), true)).is_empty());
         assert_eq!(frame(&mut state, 1.26, 1.7, edge(current.center(), false)), word);
+    }
+
+    #[test]
+    fn w52_candidate_same_geometry_spelling_aba_retires_old_mouse_release() {
+        let ctx=m5_steam_context();
+        let mut state=w41_steam_fixture();
+        let cap=Id::unique(("bp-osk-pinyin",2usize));
+        let frame=|state:&mut OskState,at,events|{
+            w41_steam_synthetic_frame(&ctx,state,1.25,at,events,OskInput::default()).0
+        };
+        let edge=|pos,pressed|vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{
+            pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}];
+        frame(&mut state,1.0,vec![]);
+        frame(&mut state,1.1,vec![]);
+        preedit(&mut state,"shi");
+        frame(&mut state,1.2,vec![]);
+        let old=w41_cap_rect(&state,cap);
+        let prior=state.pinyin.revision();
+        assert!(frame(&mut state,1.3,edge(old.center(),true)).is_empty());
+        assert!(state.pinyin.next_page()&&state.pinyin.prev_page());
+        assert_eq!(state.pinyin.preedit(),"shi");
+        assert_ne!(state.pinyin.revision(),prior);
+        frame(&mut state,1.4,vec![]);
+        assert_eq!(old,w41_cap_rect(&state,cap));
+        assert!(frame(&mut state,1.5,edge(old.center(),false)).is_empty());
+        assert_eq!(state.pinyin.preedit(),"shi");
+        let expected:Vec<_>=state.pinyin.candidates()[0].chars().map(OverlayAction::Char).collect();
+        assert!(frame(&mut state,1.6,edge(old.center(),true)).is_empty());
+        assert_eq!(frame(&mut state,1.7,edge(old.center(),false)),expected);
     }
 
     #[test]

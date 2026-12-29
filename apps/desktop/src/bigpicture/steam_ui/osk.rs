@@ -22,7 +22,7 @@ pub(crate) use extra_paint::{
     EMOJI_TAB_ACTIVE_BG, EMOJI_TAB_IDLE_BG, EMOJI_TAB_SEPARATOR_BG, EmojiPanelLayout,
     STEAM_EMOJI_KEYS, STEAM_OSK_SHIFT_LABEL_ALPHA, STEAM_SYMBOL_KEYS,
     SteamOskActionPlacement, SteamOskCapStyle, SteamOskShiftVisual, SteamOskUtilityIcon,
-    layout_candidate_bar, layout_emoji_panel, paint_candidate_bar, paint_emoji_panel_chrome,
+    layout_candidate_bar, layout_candidate_bar_measured, layout_emoji_panel, paint_candidate_bar, paint_emoji_panel_chrome,
     paint_steam_osk_utility_icon, steam_osk_badge_rect, steam_osk_label_anchor,
     steam_osk_shift_style,
 };
