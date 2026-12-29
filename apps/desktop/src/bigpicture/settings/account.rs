@@ -207,8 +207,23 @@ fn system_language_choice(current: usize, change: ChoiceChange) -> Option<(&'sta
     (next != current).then(|| (key, aurora_language_for_steam_key(key)))
 }
 
+fn known_system_language(raw: Option<&str>) -> Option<&'static str> {
+    let raw=raw?;
+    client::game_language::PLATFORM.iter().copied().find(|&key|key==raw)
+}
+
+fn system_language_receipt_current(
+    interface:i18n::Lang, preferred:Option<&str>, generation:u64,
+    live_interface:i18n::Lang, ipc:Option<&str>, saved:Option<&str>, live_generation:u64,
+)->bool{
+    generation!=u64::MAX && generation==live_generation && interface==live_interface
+        && preferred==known_system_language(ipc) && preferred==known_system_language(saved)
+}
+
 pub(super) fn system_language_row_for(interface: i18n::Lang, preferred: Option<&str>) -> Row {
     let keys = client::game_language::PLATFORM;
+    let preferred=known_system_language(preferred);
+    let generation=super::security::personal_action_generation();
     let current = preferred
         .and_then(|key| keys.iter().position(|&candidate| candidate == key))
         .or_else(|| keys.iter().position(|&key| key == interface.steam_name()))
@@ -223,7 +238,20 @@ pub(super) fn system_language_row_for(interface: i18n::Lang, preferred: Option<&
         keyed_menu_step(
             keys.iter().map(|&key| (key.to_owned(), steam_language_endonym(key).to_owned())),
             Some(current),
-            move |_, f, ctx, change| {
+            move |bp, f, ctx, change| {
+                // This is the machine's explicitly selected UI language, not
+                // a Steam account preference. Do not apply a stale painted
+                // action after login/link, locale or preference replacement.
+                if !bp.active || bp.page()!=Page::Settings || bp.settings.section!=SYSTEM
+                    || f.app.demo || f.app.exiting || bp.pin_modal_open()
+                    || bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
+                    || ctx.current_pass_index()!=0 || ctx.will_discard()
+                    || !crate::bigpicture::handoff::focused(ctx)
+                    || !system_language_receipt_current(interface,preferred,generation,i18n::language(),
+                        client::ipc::preferred_steam_ui_language(),f.app.prefs.steam_ui_language.as_deref(),
+                        super::security::personal_action_generation()){
+                    return;
+                }
                 let Some((key, translated)) = system_language_choice(current, change) else { return };
                 f.app.prefs.steam_ui_language = Some(key.to_owned());
                 client::ipc::set_preferred_steam_ui_language(Some(key));
@@ -252,6 +280,20 @@ pub(super) fn interface_language_row(steam_system: bool) -> Row {
             let next = langs[change.index(langs.len(), lang_idx)];
             f.actions.push(Action::SetLanguage(next.code().into()));
         }))
+}
+
+#[test]
+fn w51_system_language_rejects_stale_generation_and_different_readback_sources() {
+    let en=i18n::Lang::English;
+    let fr=i18n::Lang::French;
+    let matched=|ipc,saved,generation|system_language_receipt_current(en,Some("latam"),5,en,ipc,saved,generation);
+    assert!(matched(Some("latam"),Some("latam"),5));
+    assert!(!matched(Some("latam"),Some("latam"),6));
+    assert!(!matched(Some("english"),Some("latam"),5));
+    assert!(!matched(Some("latam"),None,5));
+    assert!(!system_language_receipt_current(en,Some("latam"),5,fr,Some("latam"),Some("latam"),5));
+    assert!(!system_language_receipt_current(en,None,u64::MAX,en,None,None,u64::MAX));
+    assert!(system_language_receipt_current(en,None,5,en,None,Some("invalid"),5));
 }
 
 #[test]
@@ -633,13 +675,22 @@ pub(super) fn store_rows(bp: &mut BigPicture, f: &mut Frame, steam_launcher: boo
                         panel.rows.push(Row::Info{label:t!("Store preferences").into(),value:t!("Unavailable").into()});
                         return panel.rows;
                     }
+                    // Official Manage opens Steam account/Community preferences.
+                    // The Store extension exposes only this installation's
+                    // own Aurora Store filters; never present those as a
+                    // server preference or claim they cover Community.
+                    let official_source=if panel.pane==Pane::Mature{
+                        format!("{} / {}",t!("Steam account"),t!("Community"))
+                    }else{t!("Steam account").into()};
+                    panel.rows.push(Row::Info{label:official_source,value:t!("Unavailable").into()});
                     let entries=crate::bigpicture::screens::with_store(f.app,f.actions,|store,_|
-                        (store.bp_descriptor_rows(),store.bp_platform_rows()));
-                    if let Some((descriptors,platforms))=entries {
+                        (store.bp_descriptor_rows(),store.bp_platform_rows(),store.bp_platform_revision()));
+                    if let Some((descriptors,platforms,revision))=entries {
+                        panel.rows.push(Row::Info{label:format!("Aurora · {}",t!("Store preferences")),value:t!("Local").into()});
                         if panel.pane==Pane::Mature {
                             panel.rows.extend(store_descriptor_rows(descriptors,Some(panel.serial)));
                         }else{
-                            panel.rows.extend(store_platform_rows_scoped(platforms,Some(panel.serial)));
+                            panel.rows.extend(store_platform_rows_scoped(platforms,Some((panel.serial,revision))));
                         }
                     }else{
                         panel.rows.push(Row::Info{label:t!("Store preferences").into(),
@@ -665,25 +716,35 @@ pub(super) fn store_rows(bp: &mut BigPicture, f: &mut Frame, steam_launcher: boo
 }
 
 fn store_descriptor_rows(descriptors:Vec<(u32,&'static str,bool)>,panel:Option<u64>)->Vec<Row>{
-    descriptors.into_iter().map(|(id,label,on)|toggle(
+    let snapshot=std::sync::Arc::new(descriptors.clone());
+    descriptors.into_iter().map(|(id,label,on)|{
+        let expected=snapshot.clone();
+        toggle(
         panel.map_or_else(||format!("store-content-{id}"),|v|format!("store-content-{v}-{id}")),
         &i18n::tr_dyn(label),t!("Allow this kind of content in the Aurora store."),on,
         act(move|bp,f,ctx|{
             if panel.is_some_and(|serial|!store_discovery::panel_current(serial,bp,f,ctx)){return;}
             if !bp.gate_pin_surface(family_pin::RestrictedSurface::Store) {
                 crate::bigpicture::screens::with_store(f.app,f.actions,|store,_|{
-                    if store.bp_descriptor_rows().iter().any(|&(live,_,shown)|live==id&&shown==on){
+                    let current=store.bp_descriptor_rows();
+                    if (panel.is_none() || current.as_slice()==expected.as_slice())
+                        && current.iter().any(|&(live,_,shown)|live==id&&shown==on){
                         store.bp_toggle_descriptor(id);ctx.request_repaint();
                     }
                 });
             }
-        }))).collect()
+        }))}).collect()
 }
 
 fn store_platform_rows(platforms: Vec<(u8, &'static str, bool)>) -> Vec<Row> {
     store_platform_rows_scoped(platforms,None)
 }
-fn store_platform_rows_scoped(platforms: Vec<(u8, &'static str, bool)>,panel:Option<u64>) -> Vec<Row> {
+fn platform_receipt_matches(revision:Option<u64>,live_revision:u64,current:&[(u8,&str,bool)],id:u8,on:bool)->bool{
+    revision.is_none_or(|expected|expected==live_revision)
+        && current.iter().any(|&(live,_,selected)|live==id&&selected==on)
+}
+
+fn store_platform_rows_scoped(platforms: Vec<(u8, &'static str, bool)>,panel:Option<(u64,u64)>) -> Vec<Row> {
     if platforms.is_empty() {
         return Vec::new();
     }
@@ -696,16 +757,16 @@ fn store_platform_rows_scoped(platforms: Vec<(u8, &'static str, bool)>,panel:Opt
         value: if selected.is_empty() { t!("All platforms").into() } else { selected },
     }];
     rows.extend(translated.into_iter().map(|(id, label, on)| toggle(
-        panel.map_or_else(||format!("store-platform-{id}"),|v|format!("store-platform-{v}-{id}")),
+        panel.map_or_else(||format!("store-platform-{id}"),|(serial,_)|format!("store-platform-{serial}-{id}")),
         &label, t!("No selection shows all platforms."), on,
         act(move |bp, f, ctx| {
-            if panel.is_some_and(|serial|!store_discovery::panel_current(serial,bp,f,ctx)){return;}
+            if panel.is_some_and(|(serial,_)|!store_discovery::panel_current(serial,bp,f,ctx)){return;}
             // Recheck both the live Store PIN gate and the rendered selection.
             // Do not invert a changed row or substitute another platform.
             if !bp.gate_pin_surface(family_pin::RestrictedSurface::Store)
                 && crate::bigpicture::screens::with_store(f.app, f.actions, |store, _| {
                     let current = store.bp_platform_rows();
-                    if !current.iter().any(|&(live, _, selected)| live == id && selected == on) {
+                    if !platform_receipt_matches(panel.map(|(_,revision)|revision),store.bp_platform_revision(),&current,id,on) {
                         return false;
                     }
                     store.bp_toggle_platform(id);
@@ -859,6 +920,11 @@ fn account_status_row(
     )
 }
 
+fn account_unknown_offline_row(offline:Option<bool>,note:&str)->Option<Row>{
+    offline.is_none().then(||Row::Info{label:t!("Offline mode").into(),
+        value:if note.is_empty(){t!("Unknown")}else{note}.into()})
+}
+
 pub(super) fn session_offline_rows(
     bp: &BigPicture, f: &mut Frame, internet: bool,
 ) -> Vec<Row> {
@@ -877,6 +943,11 @@ pub(super) fn session_offline_rows(
         transition::cancel_surface(surface);
     }
     let view = transition::view(bp, f, surface, true);
+    // An unavailable account readback has no on/off state. Do not show the
+    // previous account's switch (or manufacture Off) while reconnecting.
+    if !internet && let Some(row)=account_unknown_offline_row(view.offline,view.note) {
+        return vec![row];
+    }
     let mut rows = vec![toggle_enabled(
         origin, t!("Offline mode"),
         if view.note.is_empty() { t!("Disconnect from Steam and play installed games offline.") } else { view.note },
@@ -1234,6 +1305,28 @@ fn launcher_interface_reorders_existing_keys_without_building_a_handheld_startup
         toggle("gen-start-bp", "", "", false, act(|_, _, _| {}))
     });
     assert_eq!(keys(&desktop), ["gen-lang", "gen-start-bp", "gen-scale", "gen-instant-menus", "gen-nav-sounds", "gen-scroll", "gen-smooth-scroll"]);
+}
+
+#[cfg(test)]
+#[test]
+fn w51_store_platform_edit_rejects_replaced_selection_even_after_aba() {
+    let rows=[(0,"Windows",false),(1,"macOS",true),(2,"Linux",false)];
+    assert!(platform_receipt_matches(Some(3),3,&rows,1,true));
+    assert!(!platform_receipt_matches(Some(3),5,&rows,1,true));
+    assert!(!platform_receipt_matches(Some(3),3,&rows,1,false));
+    assert!(!platform_receipt_matches(Some(3),3,&rows,6,false));
+    assert!(platform_receipt_matches(None,5,&rows,1,true),"legacy source still checks exact row");
+}
+
+#[cfg(test)]
+#[test]
+fn w51_account_unknown_offline_is_not_an_off_switch() {
+    assert!(matches!(account_unknown_offline_row(None,t!("Reconnecting…")),
+        Some(Row::Info{value,..}) if value==t!("Reconnecting…")));
+    assert!(matches!(account_unknown_offline_row(None,""),
+        Some(Row::Info{value,..}) if value==t!("Unknown")));
+    assert!(account_unknown_offline_row(Some(false),"").is_none());
+    assert!(account_unknown_offline_row(Some(true),"").is_none());
 }
 
 #[cfg(test)]

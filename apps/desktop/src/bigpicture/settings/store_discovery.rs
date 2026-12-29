@@ -95,7 +95,7 @@ struct Pending {
     change: Option<(u8,bool)>, deadline: Instant,
 }
 struct Active {
-    scope: Scope, pane: Pane, serial: u64, revision: u64,
+    scope: Scope, pane: Pane, serial: u64, revision: u64, rendered_revision: u64,
     viewport: egui::ViewportId, ctx: egui::Context, frame: u64, pass: u64,
     opener: Id, old_scroll: (f32,f32), values: Option<Values>, pending: Option<Pending>, notice: Notice,
 }
@@ -236,7 +236,7 @@ fn open(pane:Pane,scope:Scope,bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context
     let scroll=bp.scroller("rows");
     let old_scroll=(scroll.pos,scroll.target);
     scroll.pos=0.0;scroll.target=0.0;
-    let mut view=Active{scope,pane,serial,revision:0,viewport:ctx.viewport_id(),ctx:ctx.clone(),
+    let mut view=Active{scope,pane,serial,revision:0,rendered_revision:0,viewport:ctx.viewport_id(),ctx:ctx.clone(),
         frame:ctx.cumulative_frame_nr(),pass:ctx.cumulative_pass_nr(),opener,old_scroll,
         values:None,pending:None,notice:Notice::Idle};
     // This is the only automatic read: the explicit Manage action opens its exact kind.
@@ -349,6 +349,28 @@ fn queue_rows(view:&Active)->Vec<Row>{
     rows
 }
 
+// Keep the revision-scoped action IDs (stale presses must not activate refreshed
+// values), but rebind only the exact currently focused control to its successor.
+// An unknown field or a temporarily removed refresh button returns to Back.
+fn queue_revision_focus(
+    serial:u64,from:u64,to:u64,current:Option<Id>,values:Option<Values>,retry_available:bool,
+)->Option<Id>{
+    if from==to{return None;}
+    let back=row_id(&child_key(serial,0,"back"));
+    for index in 0..6usize {
+        let control=format!("flag-{index}");
+        if current==Some(row_id(&child_key(serial,from,&control))){
+            return Some(if values.and_then(|v|v[index]).is_some(){
+                row_id(&child_key(serial,to,&control))
+            }else{back});
+        }
+    }
+    if current==Some(row_id(&child_key(serial,from,"retry"))){
+        return Some(if retry_available{row_id(&child_key(serial,to,"retry"))}else{back});
+    }
+    None
+}
+
 pub(super) struct PanelRows {pub pane:Pane,pub serial:u64,pub rows:Vec<Row>}
 fn parent_rail_return(current:Option<Id>,same_scope:bool)->bool {
     same_scope && current==Some(nav_id(STORE_SETTINGS))
@@ -376,7 +398,20 @@ pub(super) fn panel_rows(bp:&mut BigPicture,f:&Frame<'_>)->Option<PanelRows>{
         // Stable Back ID survives all async replies; control rows don't.
         let mut rows=vec![action_row(&child_key(serial,0,"back"),icons::CARET_LEFT,t!("Back"),
             act(move|bp,f,ctx|{if panel_current(serial,bp,f,ctx){consume_back(bp);}}))];
-        if active.pane.queue().is_some(){rows.extend(queue_rows(active));}
+        if active.pane.queue().is_some(){
+            if let Some(target)=queue_revision_focus(
+                serial,active.rendered_revision,active.revision,bp.focus.current,active.values,
+                active.pending.is_none()&&active.scope.remote().is_some(),
+            ){
+                bp.focus.take_press();
+                bp.focus.redirect_direction(target);
+                bp.settings.last_focus=Some(target);
+                bp.settings.last_row_index=None;
+                bp.settings.pending_step=None;
+            }
+            active.rendered_revision=active.revision;
+            rows.extend(queue_rows(active));
+        }
         else if !matches!(active.pane, Pane::Mature|Pane::Platform) {
             rows.push(info(active.pane.title(),t!("This preference is unavailable.")));
         }
@@ -410,7 +445,7 @@ mod tests {
             if pending.is_none(){return;}
             let c=ui.ctx();
             NAV.with(|slot|*slot.borrow_mut()=Some(Active{
-                scope:owner,pane:Pane::Discovery,serial:7,revision:0,viewport:c.viewport_id(),ctx:c.clone(),
+                scope:owner,pane:Pane::Discovery,serial:7,revision:0,rendered_revision:0,viewport:c.viewport_id(),ctx:c.clone(),
                 frame:c.cumulative_frame_nr(),pass:c.cumulative_pass_nr(),opener,
                 old_scroll:(32.0,49.0),values:None,pending:pending.take(),notice:Notice::Checking,
             }));
@@ -432,6 +467,21 @@ mod tests {
         });
         result.textures_delta.clear();
         retire();
+    }
+
+    #[test]
+    fn w51_store_queue_revision_rebinds_only_the_current_focus_and_known_field() {
+        let id=|rev,control|row_id(&child_key(7,rev,control));
+        let mut values=[None;6];
+        values[3]=Some(false);
+        assert_eq!(queue_revision_focus(7,8,9,Some(id(8,"flag-3")),Some(values),false),Some(id(9,"flag-3")));
+        assert_ne!(id(8,"flag-3"),id(9,"flag-3"),"retired action identity stays retired");
+        assert_eq!(queue_revision_focus(7,8,9,Some(id(8,"flag-2")),Some(values),true),Some(id(0,"back")));
+        assert_eq!(queue_revision_focus(7,8,9,Some(id(8,"retry")),Some(values),false),Some(id(0,"back")));
+        assert_eq!(queue_revision_focus(7,8,9,Some(id(8,"retry")),Some(values),true),Some(id(9,"retry")));
+        assert_eq!(queue_revision_focus(7,8,9,Some(id(0,"back")),Some(values),true),None);
+        assert_eq!(queue_revision_focus(7,8,9,Some(row_id(&child_key(6,8,"flag-3"))),Some(values),true),None);
+        assert_eq!(queue_revision_focus(7,8,8,Some(id(8,"flag-3")),Some(values),true),None);
     }
 
     #[test]
