@@ -10,6 +10,8 @@ use crate::bigpicture::steam_ui::settings_paint;
 
 #[path = "startup_movie_cards.rs"]
 mod startup_movie_cards;
+#[path = "recording_summary.rs"]
+mod recording_summary;
 #[path = "../settings/in_game.rs"]
 mod in_game;
 
@@ -2023,6 +2025,60 @@ mod tests {
         assert!(!paint(old,vec![Event::PointerMoved(at)],false));
         assert!(!paint(old,vec![click(true)],false));
         assert!(!paint(new,vec![click(false)],true),"old contact cannot activate returned row's new lease");
+    }
+
+    #[test]
+    fn w52_recording_summary_actual_manage_target_reveals_then_accepts_only_button() {
+        use host::dropdowns::{W21BodyActivation as A,W21BodyInput};
+        use egui::{pos2,vec2,Rect,Id,Event,PointerButton,Modifiers,Sense};
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(pos2(0.,0.),vec2(1000.,700.));
+        let usage=recording_summary::Usage::from_snapshot(None);
+        let mut geometry=None;
+        ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            let layout=recording_summary::Layout::measure(ui.painter(),pos2(20.,20.),680.,1.5,&usage,
+                "Manage recordings",None,egui::FontId::proportional(24.),egui::FontId::proportional(21.));
+            geometry=Some((layout.card,layout.button));
+            layout.paint_background(ui.painter());layout.paint(ui.painter(),false,false);
+        }).textures_delta.clear();
+        let (card,button)=geometry.unwrap();
+        let id=Id::unique(("bp-set-row",host::GAME_RECORDING,RecordingSettingsButton::Manage.scoped_key(33).as_str()));
+        let other=Id::unique(("bp-set-row",host::GAME_RECORDING,RecordingSettingsButton::Manage.scoped_key(34).as_str()));
+        let hit=host::Hit{focused:true,activated:true,glow:1.,response:None};
+        let body=|clip|W21BodyInput{native:true,active:true,scrolling:false,direction:None,clip,
+            reveal:std::cell::Cell::new(None)};
+        let hidden=Rect::from_min_max(screen.min,pos2(screen.right(),button.top()));
+        ctx.run_ui(egui::RawInput::default(),|ui|{
+            let input=body(hidden);
+            assert!(input.activate(ui,id,&hit,button,Some(button))==A::None);
+            assert_eq!(input.reveal.get(),Some((id,button)));
+            assert!(body(screen).activate(ui,id,&hit,button,Some(button))==A::None);
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(),|ui|{
+            assert!(body(screen).activate(ui,id,&hit,button,Some(button))==A::Confirm);
+            assert!(body(screen).activate(ui,id,&hit,button,Some(button))==A::None);
+        }).textures_delta.clear();
+
+        let click=|pos,pressed|Event::PointerButton{pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+        let paint=|id,events:Vec<Event>|{
+            let mut accepted=false;
+            ctx.run_ui(egui::RawInput{screen_rect:Some(screen),events,..Default::default()},|ui|{
+                let response=ui.interact(button,id,Sense::click());
+                accepted=body(screen).pointer(ui,id,button,Some(&response),response.clicked_by(PointerButton::Primary));
+            }).textures_delta.clear();
+            accepted
+        };
+        let info=pos2(card.left()+20.,card.top()+20.);
+        assert!(card.contains(info)&&!button.contains(info));
+        assert!(!paint(id,vec![Event::PointerMoved(info)]));
+        assert!(!paint(id,vec![click(info,true)]));
+        assert!(!paint(id,vec![click(info,false)]));
+        let point=button.center();
+        assert!(!paint(id,vec![Event::PointerMoved(point),click(point,true)]));
+        assert!(!paint(other,vec![click(point,false)]),"retired old lease must not dispatch");
+        assert!(!paint(other,vec![]));
+        assert!(!paint(other,vec![click(point,true)]));
+        assert!(paint(other,vec![click(point,false)]),"fresh exact button is usable");
     }
 
     #[test]
@@ -6398,6 +6454,36 @@ mod row_renderer {
                             let disabled = key.ends_with(".disabled");
                             let cta = kind.cta();
                             let u = control_scale;
+                            if kind==super::RecordingSettingsButton::Manage
+                                && let Some(usage)=super::recording_summary::current(child.ctx(),bp.page_focus_epoch,&key)
+                            {
+                                let layout=super::recording_summary::Layout::measure(&q,pos2(x,y),width,u,&usage,cta,
+                                    disabled.then_some(label.as_str()),field_label_font.clone(),field_note_font.clone());
+                                layout.paint_background(&q);
+                                // The same existing authenticated B return is
+                                // re-bound to the same Manage lease row,
+                                // now its actual button rather than the passive card.
+                                #[cfg(target_os="linux")]
+                                if crate::bigpicture::screens::media::take_recording_manage_return(bp,f.app,child.ctx()) && !disabled {
+                                    bp.focus.take_press(); bp.recording_fresh_a=false;
+                                    bp.focus.current=Some(Id::unique(("bp-set-row",section,key.as_str())));
+                                    bp.focus.by_pointer=false; bp.focus.moved=true;
+                                }
+                                let focused=if disabled {false} else {
+                                    let button=layout.button;
+                                    let (id,hit,_)=register_row(bp,&child,&mut rendered_rows,&mut first_row,&mut reveal,
+                                        &key,button,&label);
+                                    if let Some(response)=&hit.response {
+                                        response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,child.is_enabled(),&label));
+                                    }
+                                    dispatch_body(&child,&mut picked,f.actions,id,&hit,button,Some(button),
+                                        !skin_overlay && child.is_enabled() && !child.ctx().will_discard(),None,act);
+                                    hit.focused
+                                };
+                                layout.paint(&q,focused,disabled);
+                                y=layout.card.bottom()+row_gap;
+                                continue;
+                            }
                             let inset = 12.0*u;
                             let button_w = (160.0*u).min(width*0.42).max(1.0);
                             let label_w = (width-button_w-3.0*inset).max(1.0);
@@ -6997,7 +7083,20 @@ mod categories {
             use recording::{RecordingManager, RecordingMode};
             // Keep the Steam layout, but share the authorization-sensitive
             // mode/status/session rows with the classic settings surface.
-            let (mut base, mode) = Self::scoped_recording_rows(bp, f, ctx);
+            let (mut base, mode, no_session, retained_index) = Self::scoped_recording_rows(bp, f, ctx);
+            let (usage,manager_quiet) = {
+                let mgr = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+                (mgr.recording_usage_snapshot(),mgr.confirmed_off_quiet())
+            };
+            // The exact retained-replay row was added by this same scoped
+            // projection. Any *other* session/status/exception row blocks
+            // consolidation, even when the global preference is Off.
+            let extra_session = base.iter().enumerate().skip(1)
+                .any(|(i,row)|i!=retained_index && super::steam_recording_session_row(row));
+            let quiet = mode==RecordingMode::Off && manager_quiet && no_session && !bp.in_game()
+                && !extra_session && matches!(base.get(retained_index),Some(Row::Info{..}))
+                && base.iter().any(|r|matches!(r,Row::Choice{key,..} if key=="rec-mode"));
+            if quiet { base.remove(retained_index); }
             // Remove only the shared *status* row. Preserve the remaining
             // game/override/review and actual session result readouts.
             let status = if matches!(base.first(), Some(Row::Info { .. })) {
@@ -7006,10 +7105,6 @@ mod categories {
                     _ => unreachable!(),
                 }
             } else { t!("No authorized game recording session").into() };
-            let usage = {
-                let mut mgr = RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner());
-                mgr.recording_usage_snapshot()
-            };
             ctx.request_repaint_after(Duration::from_secs(1));
             // Status belongs below the mode cards; retain existing actual parameter effects.
             let mode_row = base.iter().position(|r| matches!(r,Row::Choice {key,..} if key=="rec-mode"));
@@ -7033,12 +7128,18 @@ mod categories {
                 Some(Err(reason)) => reason.into(),
                 None => t!("Measuring local recording usage").into(),
             };
-            out.push(info(if mode == RecordingMode::Off { t!("Background recording is off") } else { t!("Recording status") },
-                format!("{status}\n{}",t!("Existing recordings remain on this device."))));
-            out.push(info(t!("Current total usage"), usage_text));
+            if !quiet {
+                out.push(info(if mode == RecordingMode::Off && manager_quiet && no_session {
+                    t!("Background recording is off")
+                } else { t!("Recording status") },
+                    format!("{status}\n{}",t!("Existing recordings remain on this device."))));
+                out.push(info(t!("Current total usage"), usage_text));
+            }
             let visit_key = super::recording_settings_visit_id(ctx);
             let lease = ctx.data(|data| data.get_temp::<super::SettingsRecordingVisit>(visit_key))
                 .map_or_else(super::next_recording_lease, |visit| visit.lease);
+            super::recording_summary::publish(ctx,bp.page_focus_epoch,lease,
+                quiet.then(||super::recording_summary::Usage::from_snapshot(usage)));
             let button = |kind: super::RecordingSettingsButton,label:&str,reason:Option<&str>,action:Act| Row::Button {
                 key: if reason.is_some() {format!("{}.disabled", kind.scoped_key(lease))} else {kind.scoped_key(lease)},
                 icon: icons::CAMERA, label: reason.map_or_else(||label.into(), |why|format!("{label} · {why}")),
@@ -7061,19 +7162,28 @@ mod categories {
                 })));
             }
             #[cfg(not(target_os = "linux"))]
-            out.push(info(t!("Manage recordings"),t!("Unavailable").into()));
+            if quiet {
+                // Keep the informational summary shape on an unavailable
+                // platform without registering any Manage activation.
+                out.push(button(super::RecordingSettingsButton::Manage,t!("Manage recordings"),
+                    Some(t!("Unavailable")),act(|_,_,_|{})));
+            } else {
+                out.push(info(t!("Manage recordings"),t!("Unavailable").into()));
+            }
             let help_id = Id::unique("bp-rec-local-help");
             let show_help = ctx.data(|d| d.get_temp::<bool>(help_id)).unwrap_or(false);
-            out.push(button(super::RecordingSettingsButton::Help,t!("View FAQ"),None,act(move|bp,_,ctx|{
+            let help_title=t!("Learn more about game recording");
+            let help_label=if show_help {
+                format!("{help_title}\n{}",t!("Choose a mode, then authorize recording for the current game. Background recording retains only that game for replay. Open Media to review saved clips."))
+            } else {help_title.to_owned()};
+            // The FAQ remains an independent complete wrapping card with
+            // its own existing button. No fake Guide+A shortcut or external link.
+            out.push(button(super::RecordingSettingsButton::Help,&help_label,None,act(move|bp,_,ctx|{
                 if Self::recording_navigation_current(bp, ctx, lease) {
                     ctx.data_mut(|d| d.insert_temp(help_id,!show_help));
                     ctx.request_repaint();
                 }
             })));
-            if show_help {
-                out.push(info(t!("Learn more about game recording"),
-                    t!("Choose a mode, then authorize recording for the current game. Background recording retains only that game for replay. Open Media to review saved clips.").into()));
-            }
             out
         }
 
@@ -7193,7 +7303,7 @@ mod categories {
             ctx.request_repaint();
         }
 
-        fn scoped_recording_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> (Vec<Row>, recording::RecordingMode) {
+        fn scoped_recording_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> (Vec<Row>, recording::RecordingMode,bool,usize) {
             use crate::app::client_lifecycle::{RecentRecordingState, RecordingSurface};
             use crate::bigpicture::{GameRecordingPolicy, game_recording_policy,
                 recording_controls, recording_identity};
@@ -7220,12 +7330,23 @@ mod categories {
                     retained_target.as_ref(), |scope| manager.scope_capability_readback(scope),
                 ))
             };
+            let no_session = super::recording_summary::no_session(&control,&visit.authority,
+                visit.discard_review.is_some() || visit.consent_started.is_some()
+                || f.app.recording_ui.has_review() || f.app.recording_ui.awaiting_return());
             let status = if control.awaiting_return {
-                t!("Return to the game to start recording")
+                t!("Return to the game to start recording").to_owned()
             } else if control.reviewing {
-                t!("Record only this game, without audio")
+                t!("Record only this game, without audio").to_owned()
+            } else if mode == RecordingMode::Off && !bp.is_steam_skin() {
+                t!("Off").to_owned()
             } else if mode == RecordingMode::Off {
-                t!("Off")
+                // The existing manager provider supplies its real safe status
+                // and save failures. Off preference is not evidence of a
+                // completed stop; never replace a transition with quiet text.
+                match rows.first() {
+                    Some(Row::Info{value,..})=>value.clone(),
+                    _=>t!("Unknown").into(),
+                }
             } else {
                 match &control.state {
                     Some(RecordingState::Recording { .. }) => t!("Recording"),
@@ -7233,10 +7354,10 @@ mod categories {
                     Some(RecordingState::Idle) => t!("Idle"),
                     Some(RecordingState::Unavailable { reason }) => i18n::tr(*reason),
                     None => t!("Recording requires the active game and exclusive output"),
-                }
+                }.to_owned()
             };
             if let Some(row) = rows.first_mut() {
-                *row = Row::Info { label: t!("Game Recording").into(), value: status.into() };
+                *row = Row::Info { label: t!("Game Recording").into(), value: status };
             }
             let modes = super::GLOBAL_RECORDING_MODES;
             for row in &mut rows {
@@ -7295,6 +7416,7 @@ mod categories {
                 // by the existing scoped control.
                 rows.push(Row::Info { label: t!("Game").into(), value: name.into() });
             }
+            let retained_index=rows.len();
             rows.push(retained_replay);
             if let Some(recent) = &control.recent {
                 let value = match recent {
@@ -7347,7 +7469,7 @@ mod categories {
             // it is never an extra confirmation or a delayed action.
             if visit.permits(B::Stop, frame) { add(B::Stop, icons::STOP, false); }
             else if visit.permits(B::RevokeSealed, frame) { add(B::RevokeSealed, icons::STOP, false); }
-            (rows, global_mode)
+            (rows, global_mode,no_session,retained_index)
         }
 
         pub(in crate::bigpicture::settings) fn settings_rows_for_skin(bp: &BigPicture, mut rows: Vec<Row>, steam_skin: bool) -> Vec<Row> {
