@@ -1538,7 +1538,12 @@ impl Gate {
         let mute_enabled = mute_present && binding.is_some();
         let mute_geometry = control_geometry(rows, if steam_skin { 48.0 } else if rows.open_style { 56.0 } else { 50.0 });
         let mute_activated = if show_mute && mute_present {
-            super::qa_button(rows, mute_id, super::icons::SPEAKER_HIGH, mute_label, mute_value, false)
+            // The gain header can scroll completely offscreen while this
+            // independent action remains visible. Keep the mute verb and the
+            // already-numbered track name at the beginning of its label;
+            // long names may elide, but the separate state and ID do not change.
+            let named_mute = format!("{mute_label} \u{00b7} {name}");
+            super::qa_button(rows, mute_id, super::icons::SPEAKER_HIGH, &named_mute, mute_value, false)
         } else {
             if show_mute {
                 rows.note(&format!("{mute_label}: {mute_value}"));
@@ -3809,6 +3814,110 @@ mod tests {
 
     fn w33_publication(streams: &[AppAudioStream]) -> Publication<'_> {
         Publication { owner: Some(w33_owner()), backend: StreamBackend::ObservedPulseSinkInput, streams }
+    }
+
+    #[test]
+    fn w52_mixer_independent_mute_row_keeps_the_same_named_track_when_gain_is_clipped() {
+        // Identical very long names, but distinct current sink-input identities.
+        // The second stream has only a real mute readback, never a fabricated gain.
+        let name = "\u{5408}\u{6210}\u{957f}\u{5e94}\u{7528}\u{540d}".repeat(24);
+        let first = w33_track(41, Some(74), 20, Some(19), 38).replace("Twin", &name);
+        let second = w33_track(42, Some(75), 19, Some(20), 21)
+            .replace("Twin", &name).replace("21%", "unknown").replace("Mute: no", "Mute: yes");
+        let streams = w33_observed(&format!("{first}{second}"));
+        let publication = w33_publication(&streams);
+        assert_eq!(streams[0].observed_pulse_volume(), Some(38));
+        assert_eq!(streams[1].observed_pulse_volume(), None);
+        assert_eq!(streams[0].observed_pulse_mute(), Some(false));
+        assert_eq!(streams[1].observed_pulse_mute(), Some(true));
+        assert_eq!(streams[0].app_name, streams[1].app_name);
+        let bindings = [
+            select_stream(None, publication, &streams[0]).unwrap(),
+            select_stream(None, publication, &streams[1]).unwrap(),
+        ];
+        let mute_ids = bindings.each_ref().map(|binding| qa_id(&format!("{}:mute", binding.row_key())));
+        assert_ne!(mute_ids[0], mute_ids[1]);
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 1280.0));
+        let mut focus = Focus::default();
+        let mut mixer = Mixer::default();
+
+        // Inspect the genuinely painted glyphs, not just the unelided job text.
+        fn visible_text(shape: &egui::Shape, clip: Rect, result: &mut Vec<(String, String)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let bounds = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                    if bounds.is_positive() && clip.contains_rect(bounds) {
+                        let shown: String = text.galley.rows.iter()
+                            .flat_map(|row| row.row.glyphs.iter().map(|glyph| glyph.chr)).collect();
+                        result.push((text.galley.text().to_owned(), shown));
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes { visible_text(shape, clip, result); }
+                }
+                _ => {}
+            }
+        }
+        let mut frame = |clip: Rect, selected: Id, press: bool, delta: i32| {
+            let mut intent = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.set_clip_rect(clip);
+                focus.current = Some(selected);
+                focus.begin(ui, None, press);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip,
+                    span: Rangef::new(160.0, 620.0), y: 90.0, s: 1.5,
+                    active: true, place: Place::Page, open_style: true,
+                };
+                intent = mixer.draw(&mut rows, Step { item: Some(selected), delta },
+                    Some(publication), true, false);
+                rows.focus.end(&[selected], selected);
+            });
+            out.textures_delta.clear();
+            let rects = [41, 42].map(|id| {
+                let gate = &mixer.rows[&id];
+                (gate.gain_rect, gate.mute_rect)
+            });
+            let mut text = Vec::new();
+            for shape in &out.shapes {
+                visible_text(&shape.shape, clip.intersect(shape.clip_rect), &mut text);
+            }
+            (intent, rects, text)
+        };
+        let (intent, full, _) = frame(screen, mute_ids[0], false, 0);
+        assert!(intent.is_none());
+        assert!(full[0].0.is_some());
+        assert!(full[1].0.is_none(), "mute-only stream has no gain lease");
+        for (index, selected) in mute_ids.into_iter().enumerate() {
+            let mute = full[index].1.expect("complete original independent mute row");
+            let clip = Rect::from_min_max(egui::pos2(screen.left(), mute.top()),
+                egui::pos2(screen.right(), mute.bottom()));
+            assert!(!clip.intersects(full[0].0.unwrap()), "gain is actually offscreen");
+            let (intent, cropped, painted) = frame(clip, selected, false, 1);
+            assert!(intent.is_none(), "a direction on mute cannot become gain");
+            assert_eq!(cropped[index], (None, Some(mute)));
+            assert_eq!(cropped[1 - index], (None, None));
+            let prefix = format!("{} \u{00b7} {}/2 \u{00b7} ", super::super::t!("Muted"), index + 1);
+            let expected = format!("{prefix}{name}");
+            assert!(painted.iter().any(|(job, shown)| job == &expected
+                && shown.starts_with(&format!("{prefix}\u{5408}"))),
+                "the complete verb, ordinal and start of the app name must be visible on the mute row: {painted:?}");
+            let state = if index == 0 { super::super::t!("Off") } else { super::super::t!("On") };
+            assert!(painted.iter().any(|(job, shown)| job == state && shown == state),
+                "the separate actual mute readback must remain visible");
+            let (confirmed, _, _) = frame(clip, selected, true, 0);
+            let intent = confirmed.expect("fresh confirmation on the same actual visible mute row");
+            assert!(intent.active());
+            assert_eq!(intent.authorize(publication), Some((
+                if index == 0 { "41" } else { "42" },
+                TrackChange::Mute { was: index != 0, set: index == 0 },
+            )));
+            assert!(frame(clip, selected, false, 0).0.is_none(), "no replay of confirmation");
+        }
     }
 
     #[test]
