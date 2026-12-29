@@ -947,18 +947,37 @@ fn volume_caption_does_not_replace_the_persisted_library_key() {
 
 
 use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const STORAGE_SCAN: &str = "bp-storage-scan";
 const STORAGE_MOUNTS: &str = "bp-storage-mounts";
 const STORAGE_VIEW: &str = "bp-storage-volume-view";
 const MOUNT_CHECK_INTERVAL: Duration = Duration::from_millis(750);
 const SCAN_TIMEOUT: Duration = Duration::from_secs(45);
+// Renew before authority expires, but never admit a retained presentation.
+const STORAGE_REFRESH_AGE: Duration = Duration::from_secs(12);
+const PICTURE_SCAN: &str = "bp-storage-picture-scan";
+static VOLUME_SCAN_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PICTURE_SCAN_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+struct ScanLease(&'static AtomicBool);
+impl ScanLease {
+    fn acquire(active: &'static AtomicBool) -> Option<Self> {
+        active.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        Some(Self(active))
+    }
+}
+impl Drop for ScanLease {
+    fn drop(&mut self) { self.0.store(false, Ordering::Release); }
+}
 
 #[derive(Clone, Eq, PartialEq)]
 struct ScanScope {
     visit: u64,
     owner: u64,
     login: u64,
+    session_owner: Option<u64>,
+    demo: bool,
     inventory_rev: u64,
     libraries: Vec<(PathBuf, local::ContentSummary)>,
     mounts: Option<Arc<str>>,
@@ -980,10 +999,112 @@ enum ProbePhase {
     Ready { cache_size: Option<u64>, identities: VolumeIdentities, installable: InstallDriveIdentities },
 }
 
+#[derive(Clone)]
+struct RetainedVolume {
+    receipt: Instant,
+    entries: Arc<Vec<StorageEntry>>,
+    identities: VolumeIdentities,
+}
+
 struct StorageProbe {
     scope: ScanScope,
     ticket: Instant,
     phase: ProbePhase,
+    // Render-only, never published into settings.storage_cache.
+    retained: Option<RetainedVolume>,
+}
+
+fn retire_volume_authority(
+    scan: &mut StorageProbe, cache: &mut Option<(Instant, Vec<StorageEntry>, u64)>,
+    scope: ScanScope, now: Instant,
+) {
+    let same = scan.scope == scope;
+    let retained = if same {
+        match (&scan.phase, cache.take()) {
+            (ProbePhase::Ready { identities, .. }, Some((receipt, entries, _)))
+                if receipt == scan.ticket && !identities.is_empty() => Some(RetainedVolume {
+                    receipt, entries: Arc::new(entries), identities: identities.clone(),
+                }),
+            _ => None,
+        }
+    } else {
+        // Owner/session/visit/inventory/mount change is NOT an ordinary refresh.
+        *cache = None;
+        None
+    };
+    scan.retained = retained;
+    scan.scope = scope;
+    scan.ticket = now.max(scan.ticket + Duration::from_nanos(1));
+    scan.phase = ProbePhase::Idle;
+}
+
+enum PicturePhase {
+    Idle, Scanning(mpsc::Receiver<Option<u64>>), Ready(u64), Failed,
+}
+struct PictureProbe {
+    scope: (u64, u64, u64, Option<u64>),
+    ticket: Instant,
+    phase: PicturePhase,
+}
+
+fn picture_value(bp: &BigPicture, f: &Frame, ctx: &egui::Context, now: Instant) -> String {
+    let key = Id::unique(PICTURE_SCAN);
+    if bp.settings.cache_clearing || f.app.demo {
+        ctx.data_mut(|d| d.remove::<Arc<Mutex<PictureProbe>>>(key));
+        return if bp.settings.cache_clearing { t!("Clearing…").into() } else { t!("Unknown").into() };
+    }
+    let scope = (bp.page_since.to_bits(), f.app.state.steam_id,
+        f.app.state.launch_epoch, crate::offline_ui::session_owner(&f.app.state));
+    let state = ctx.data(|d| d.get_temp::<Arc<Mutex<PictureProbe>>>(key)).unwrap_or_else(|| {
+        let p = Arc::new(Mutex::new(PictureProbe { scope, ticket: now, phase: PicturePhase::Idle }));
+        ctx.data_mut(|d| d.insert_temp(key, Arc::clone(&p)));
+        p
+    });
+    let mut probe = state.lock().unwrap_or_else(|e| e.into_inner());
+    if probe.scope != scope || matches!(probe.phase, PicturePhase::Ready(_))
+        && now.saturating_duration_since(probe.ticket) >= STORAGE_DETAILS_MAX_AGE
+    {
+        probe.scope = scope;
+        probe.ticket = now;
+        probe.phase = PicturePhase::Idle;
+    }
+    if matches!(probe.phase, PicturePhase::Idle) {
+        if now.saturating_duration_since(probe.ticket) >= SCAN_TIMEOUT {
+            probe.phase = PicturePhase::Failed;
+        } else if let Some(lease) = ScanLease::acquire(&PICTURE_SCAN_ACTIVE) {
+            let (tx, rx) = mpsc::channel();
+            let wake = ctx.clone();
+            f.app._rt.spawn_blocking(move || {
+                let _lease = lease;
+                let _ = tx.send(measured_picture_cache().ok());
+                wake.request_repaint_of(egui::ViewportId::ROOT);
+            });
+            probe.phase = PicturePhase::Scanning(rx);
+        }
+    }
+    poll_picture_probe(&mut probe, now);
+    ctx.request_repaint_after(MOUNT_CHECK_INTERVAL);
+    match &probe.phase {
+        PicturePhase::Ready(bytes) => ui::bytes(*bytes),
+        PicturePhase::Failed => t!("Unknown").into(),
+        _ => t!("Scanning…").into(),
+    }
+}
+
+fn poll_picture_probe(probe: &mut PictureProbe, now: Instant) {
+    let reply = match &probe.phase {
+        PicturePhase::Scanning(_) if now.saturating_duration_since(probe.ticket) >= SCAN_TIMEOUT => Some(None),
+        PicturePhase::Scanning(rx) => match rx.try_recv() {
+            Ok(value) => Some(value),
+            Err(mpsc::TryRecvError::Disconnected) => Some(None),
+            Err(mpsc::TryRecvError::Empty) => None,
+        },
+        _ => None,
+    };
+    if let Some(reply) = reply {
+        probe.ticket = now;
+        probe.phase = reply.map_or(PicturePhase::Failed, PicturePhase::Ready);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1022,6 +1143,7 @@ fn reset_storage_probe(bp: &mut BigPicture, ctx: &egui::Context) {
     bp.settings.storage_rx = None;
     ctx.data_mut(|d| {
         d.remove::<Arc<Mutex<StorageProbe>>>(Id::unique(STORAGE_SCAN));
+        d.remove::<Arc<Mutex<PictureProbe>>>(Id::unique(PICTURE_SCAN));
         d.remove::<Arc<CandidateSnapshot>>(Id::unique(LIBRARY_CANDIDATES));
     });
     ctx.request_repaint();
@@ -1030,6 +1152,7 @@ fn reset_storage_probe(bp: &mut BigPicture, ctx: &egui::Context) {
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum RootStorageState {
     Scanning,
+    Refreshing,
     Failed,
     Empty,
     Ready,
@@ -1045,10 +1168,10 @@ fn root_storage_state(phase: &ProbePhase, available: Option<&[StorageEntry]>) ->
 }
 
 fn update_storage_probe(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, now: Instant)
-    -> (RootStorageState, Option<u64>)
+    -> RootStorageState
 {
     if bp.settings.cache_clearing {
-        return (RootStorageState::Scanning, None);
+        return RootStorageState::Scanning;
     }
     let mut libraries = storage_summaries(f);
     libraries.sort_by(|(a, _), (b, _)| a.cmp(b));
@@ -1056,6 +1179,8 @@ fn update_storage_probe(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, now
         visit: bp.page_since.to_bits(),
         owner: f.app.state.steam_id,
         login: f.app.state.launch_epoch,
+        session_owner: crate::offline_ui::session_owner(&f.app.state),
+        demo: f.app.demo,
         inventory_rev: f.app.local_rev,
         libraries,
         mounts: storage_mounts(ctx, now, false),
@@ -1065,19 +1190,20 @@ fn update_storage_probe(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, now
             scope: scope.clone(),
             ticket: now,
             phase: ProbePhase::Idle,
+            retained: None,
         }));
         ctx.data_mut(|d| d.insert_temp(Id::unique(STORAGE_SCAN), Arc::clone(&state)));
         state
     });
     let mut scan = state.lock().unwrap_or_else(|e| e.into_inner());
-    let aged = matches!(&scan.phase, ProbePhase::Ready { .. })
-        && now.saturating_duration_since(scan.ticket) > STORAGE_DETAILS_MAX_AGE;
-    if scan.scope != scope || aged || (matches!(&scan.phase, ProbePhase::Ready { .. })
-        && bp.settings.storage_cache.is_none())
+    let ready = matches!(&scan.phase, ProbePhase::Ready { .. });
+    if scan.scope != scope || (ready &&
+        (now.saturating_duration_since(scan.ticket) >= STORAGE_REFRESH_AGE
+            || bp.settings.storage_cache.is_none()))
     {
-        scan.phase = ProbePhase::Idle;
-        scan.scope = scope;
-        bp.settings.storage_cache = None;
+        retire_volume_authority(&mut scan, &mut bp.settings.storage_cache, scope, now);
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
         ctx.data_mut(|d| d.remove::<Arc<CandidateSnapshot>>(Id::unique(LIBRARY_CANDIDATES)));
     }
     if matches!(&scan.phase, ProbePhase::Idle) && scan.scope.inventory_rev == 0 {
@@ -1087,33 +1213,40 @@ fn update_storage_probe(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, now
             scan.phase = ProbePhase::Failed;
         } else {
             ctx.request_repaint_after(MOUNT_CHECK_INTERVAL);
-            return (RootStorageState::Scanning, None);
+            return RootStorageState::Scanning;
         }
     }
     if matches!(&scan.phase, ProbePhase::Idle) {
-        let ticket = now.max(scan.ticket + Duration::from_nanos(1));
-        scan.ticket = ticket;
         bp.settings.storage_cache = None;
-        scan.phase = if !f.app.demo && scan.scope.mounts.is_some()
-            && !scan.scope.libraries.windows(2).any(|pair| pair[0].0 == pair[1].0)
+        if f.app.demo || scan.scope.mounts.is_none()
+            || scan.scope.libraries.windows(2).any(|pair| pair[0].0 == pair[1].0)
+            || now.saturating_duration_since(scan.ticket) >= SCAN_TIMEOUT
         {
-            ProbePhase::Scanning(start_storage_probe(f, ctx.clone(), scan.scope.clone()))
-        } else {
-            ProbePhase::Failed
-        };
+            scan.phase = ProbePhase::Failed;
+            scan.retained = None;
+        } else if let Some(rx) = start_storage_probe(f, ctx.clone(), scan.scope.clone()) {
+            // Keep the original waiting deadline: a retired worker may still
+            // own the global lease until its actual blocking call finishes.
+            scan.phase = ProbePhase::Scanning(rx);
+        }
     }
     let result = match &scan.phase {
+        ProbePhase::Scanning(_) if now.saturating_duration_since(scan.ticket) >= SCAN_TIMEOUT => Some(Err(())),
         ProbePhase::Scanning(rx) => match rx.try_recv() {
             Ok(result) => Some(result),
             Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
-            Err(mpsc::TryRecvError::Empty) if now.saturating_duration_since(scan.ticket) > SCAN_TIMEOUT => Some(Err(())),
             Err(mpsc::TryRecvError::Empty) => None,
         },
         _ => None,
     };
     if let Some(result) = result {
+        scan.retained = None;
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
         scan.phase = match result {
             Ok((entries, cache_size, candidates, identities, installable)) => {
+                // The volume scan never supplies the independent picture-stat value.
+                debug_assert!(cache_size.is_none());
                 // The receiver belongs to this single generation and is dropped
                 // before accepting a replacement root list or mount table.
                 let receipt = Instant::now().max(scan.ticket + Duration::from_nanos(1));
@@ -1130,12 +1263,13 @@ fn update_storage_probe(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, now
     }
     ctx.request_repaint_after(MOUNT_CHECK_INTERVAL);
     let usable = usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now()).map(|(_, entries)| entries);
-    let state = root_storage_state(&scan.phase, usable);
-    let cache_size = match &scan.phase {
-        ProbePhase::Ready { cache_size, .. } if usable.is_some() => *cache_size,
-        _ => None,
-    };
-    (state, cache_size)
+    debug_assert!(!matches!(&scan.phase, ProbePhase::Ready { cache_size: Some(_), .. }),
+        "picture cache stat must not hold volume authority");
+    if scan.retained.is_some() && matches!(&scan.phase, ProbePhase::Idle | ProbePhase::Scanning(_)) {
+        RootStorageState::Refreshing
+    } else {
+        root_storage_state(&scan.phase, usable)
+    }
 }
 
 fn storage_receipt_current(
@@ -1155,6 +1289,8 @@ fn storage_receipt_current(
     libraries.sort_by(|(a, _), (b, _)| a.cmp(b));
     let current = ScanScope {
         visit: bp.page_since.to_bits(), owner: f.app.state.steam_id, login: f.app.state.launch_epoch,
+        session_owner: crate::offline_ui::session_owner(&f.app.state),
+        demo: f.app.demo,
         inventory_rev: f.app.local_rev, libraries,
         mounts: storage_mounts(ctx, now, true),
     };
@@ -1327,12 +1463,23 @@ pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         }
     }
     let now = Instant::now();
-    let (state, cache_size) = update_storage_probe(bp, f, ctx, now);
+    let state = update_storage_probe(bp, f, ctx, now);
     let mut out = Vec::new();
     let selected = match state {
         RootStorageState::Ready => {
             usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now())
-                .and_then(|(receipt, entries)| append_storage_volume(&mut out, bp, f, ctx, receipt, entries))
+                .and_then(|(receipt, entries)| append_storage_volume(&mut out, bp, f, ctx, receipt, entries, None))
+        }
+        RootStorageState::Refreshing => {
+            let retained = storage_probe_state(ctx).and_then(|state| {
+                state.lock().unwrap_or_else(|e| e.into_inner()).retained.clone()
+            });
+            if let Some(retained) = retained {
+                append_storage_volume(&mut out, bp, f, ctx, retained.receipt,
+                    &retained.entries, Some(&retained.identities));
+                out.push(Row::Info { label: t!("Library folders").into(), value: t!("Scanning…").into() });
+            }
+            None
         }
         other => {
             out.push(Row::Info {
@@ -1341,7 +1488,7 @@ pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                     RootStorageState::Scanning => t!("Scanning…"),
                     RootStorageState::Failed => t!("Could not scan storage. Try refreshing."),
                     RootStorageState::Empty => t!("None found"),
-                    RootStorageState::Ready => unreachable!(),
+                    RootStorageState::Ready | RootStorageState::Refreshing => unreachable!(),
                 }.into(),
             });
             let note = if other == RootStorageState::Scanning {
@@ -1349,27 +1496,27 @@ pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             } else {
                 default_install_drive_unavailable_note()
             };
-            let value = install_drive_value::<InstallDriveIdentity>(&[],
-                bp.settings.storage_prefs.default_library_path.as_deref(), &[]);
+            let value = if other == RootStorageState::Scanning { t!("Scanning…").into() }
+                else { install_drive_value::<InstallDriveIdentity>(&[],
+                    bp.settings.storage_prefs.default_library_path.as_deref(), &[]) };
             out.push(unavailable_install_drive(&note, value));
             None
         }
     };
-    if close_stale_install_drive_menu(bp, ctx, &out) {
+    let scanning = matches!(state, RootStorageState::Scanning | RootStorageState::Refreshing);
+    if close_stale_install_drive_menu(bp, ctx, &out) && !scanning {
         f.actions.push(Action::Toast(default_install_drive_unavailable_note()));
     }
 
     out.push(Row::Info {
         label: t!("Picture cache").into(),
-        value: if bp.settings.cache_clearing { t!("Clearing…").into() }
-            else if state == RootStorageState::Scanning { t!("Scanning…").into() }
-            else { cache_size.map(ui::bytes).unwrap_or_else(|| t!("Unknown").into()) },
+        value: picture_value(bp, f, ctx, now),
     });
     if !bp.settings.cache_clearing && !f.app.demo {
         out.push(action_row("storage-clear-cache", icons::TRASH, t!("Clear picture cache"),
             act(|bp, f, ctx| start_picture_cache_clear(bp, f, ctx))));
     }
-    if state != RootStorageState::Scanning && !f.app.demo {
+    if !scanning && !f.app.demo {
         out.push(action_row("storage-refresh", icons::REFRESH, t!("Refresh storage info"), act(|bp, f, ctx| {
             reset_storage_probe(bp, ctx);
             f.actions.push(Action::ReloadLocal);
@@ -1378,7 +1525,13 @@ pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     if matches!(state, RootStorageState::Empty | RootStorageState::Ready) {
         append_add_library_rows(&mut out, ctx, &f.app.local.libraries);
     }
-    append_storage_restore_row(&mut out, bp, f, selected);
+    if scanning {
+        out.push(Row::Info { label: t!("Restore game backup").into(),
+            value: if f.app.state.restoring.is_some() { t!("Restoring…").into() }
+                else { t!("Scanning…").into() } });
+    } else {
+        append_storage_restore_row(&mut out, bp, f, selected);
+    }
     out
 }
 
@@ -1552,7 +1705,7 @@ fn append_default_install_drive(
 
 fn append_storage_volume(
     out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, ctx: &egui::Context, receipt: Instant,
-    entries: &[StorageEntry],
+    entries: &[StorageEntry], retained: Option<&VolumeIdentities>,
 ) -> Option<(Instant, PathBuf)> {
     let locale = hardware_info::DisplayLocale::current();
     let mut options: Vec<_> = entries.iter().map(|entry| drive_option(
@@ -1564,10 +1717,14 @@ fn append_storage_volume(
     let def = bp.settings.storage_prefs.default_library_path.as_deref();
     let default = options.iter().position(|(path, _)| Some(path.as_str()) == def);
     let (index, key) = if bp.is_steam_skin() {
-        let indexed = volume_keys(ctx, receipt, entries);
+        let indexed = retained.map_or_else(|| volume_keys(ctx, receipt, entries),
+            |identities| volume_keys_from_identities(receipt, entries, identities));
         let Some(chosen) = choose_volume(&indexed, bp.settings.storage_volume_view.as_ref(), default) else {
-            out.push(Row::Info { label: t!("Storage volume").into(), value: t!("Drive unavailable").into() });
-            append_default_install_drive(out, bp, ctx, receipt, entries, &options);
+            out.push(Row::Info { label: t!("Storage volume").into(), value:
+                if retained.is_some() { t!("Scanning…").into() } else { t!("Drive unavailable").into() } });
+            if retained.is_some() {
+                out.push(unavailable_install_drive(t!("Scanning…"), t!("Scanning…").into()));
+            } else { append_default_install_drive(out, bp, ctx, receipt, entries, &options); }
             return None;
         };
         let tabs = indexed.iter().map(|(i, key)| {
@@ -1588,7 +1745,7 @@ fn append_storage_volume(
     };
     let entry = entries.get(index)?;
     let title = options[index].1.clone();
-    if !bp.is_steam_skin() && entries.len() > 1 {
+    if !bp.is_steam_skin() && entries.len() > 1 && retained.is_none() {
         let ids = paths.clone();
         let previews = options.iter().zip(entries).map(|((_, label), volume)| (
             storage_details::entry_key(&volume.path),
@@ -1619,21 +1776,34 @@ fn append_storage_volume(
     let valid = storage_details::append_observed_rows(out, ctx, &selected, snapshot,
         |copy| Act::InspectStorageCopy(copy.clone()));
     if !valid {
-        append_default_install_drive(out, bp, ctx, receipt, entries, &options);
+        if retained.is_some() { out.push(unavailable_install_drive(t!("Scanning…"), t!("Scanning…").into())); }
+        else { append_default_install_drive(out, bp, ctx, receipt, entries, &options); }
         return None;
     }
     let drive_label = entry.mount_summary.kind.label(locale);
     if bp.is_steam_skin() {
         publish_storage_copy_cards(bp, f, ctx, entry, &selected, out);
-        append_storage_media_rows(out, bp, f, ctx, &selected);
+        if retained.is_some() {
+            for action in StorageMediaAction::BROWSE {
+                out.push(Row::Info { label: action.label().into(), value: t!("Scanning…").into() });
+            }
+        } else {
+            append_storage_media_rows(out, bp, f, ctx, &selected);
+        }
     }
     out.push(storage_details_entry_row_for(selected, entry, drive_label));
-    append_default_install_drive(out, bp, ctx, receipt, entries, &options);
+    if retained.is_some() {
+        let value = default.and_then(|i| options.get(i)).map(|(_,label)| label.clone())
+            .unwrap_or_else(|| t!("Scanning…").into());
+        out.push(unavailable_install_drive(t!("Scanning…"), value));
+    } else { append_default_install_drive(out, bp, ctx, receipt, entries, &options); }
 
     if storage_job_active(ctx, EJECT_JOB) {
         out.push(Row::Info { label: t!("Eject removable drive").into(), value: t!("Ejecting…").into() });
-    } else {
+    } else if retained.is_none() {
         append_eject_row(out, receipt, entry, drive_label);
+    } else if entry.verified_removable_mount.is_some() {
+        out.push(Row::Info { label: t!("Eject removable drive").into(), value: t!("Scanning…").into() });
     }
     out.push(Row::Info { label: t!("Drive health").into(),
         value: entry.mount_summary.format_drive_health_badge(locale) });
@@ -1962,7 +2132,7 @@ fn w34_storage_media_mount_receipt_and_same_login_scope_are_not_an_ordinal() {
     let old = storage_details::ReadOnlyLibrarySelection::from_volume(&original);
     let next = storage_details::ReadOnlyLibrarySelection::from_volume(&fresh);
     assert_ne!(StorageMediaAction::Screenshots.root_id(&old), StorageMediaAction::Screenshots.root_id(&next));
-    let scope = ScanScope { visit: 1, owner: 7, login: 9, inventory_rev: 1, libraries: vec![], mounts: None };
+    let scope = ScanScope { visit: 1, owner: 7, login: 9, session_owner: Some(7), demo: false, inventory_rev: 1, libraries: vec![], mounts: None };
     assert!(!same_receipt_scope(&scope, &ScanScope { login: 10, ..scope.clone() }, now, now));
     assert!(!same_receipt_scope(&scope, &ScanScope { owner: 8, ..scope.clone() }, now, now));
 }
@@ -1974,6 +2144,14 @@ fn volume_keys(ctx: &egui::Context, receipt: Instant, entries: &[StorageEntry])
     let scan = state.lock().unwrap_or_else(|err| err.into_inner());
     if scan.ticket != receipt { return Vec::new(); }
     let ProbePhase::Ready { identities, .. } = &scan.phase else { return Vec::new() };
+    volume_keys_from_identities(receipt, entries, identities)
+}
+
+// Only the painter gets access to the retained map. volume_keys and
+// volume_key_observed continue to require the live authoritative phase.
+fn volume_keys_from_identities(receipt: Instant, entries: &[StorageEntry], identities: &VolumeIdentities)
+    -> Vec<(usize, storage_details::VolumeKey)>
+{
     entries.iter().enumerate().filter_map(|(index, entry)| {
         let mount = identities.get(&entry.path).filter(|_| storage_details::entry_is_observed(entry))?;
         Some((index, storage_details::VolumeKey {
@@ -2383,7 +2561,11 @@ fn measured_picture_cache() -> std::io::Result<u64> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error),
     };
+    let started = Instant::now();
     files.into_iter().try_fold(0u64, |total, entry| {
+        if started.elapsed() >= SCAN_TIMEOUT {
+            return Err(std::io::Error::new(ErrorKind::TimedOut, "picture cache observation expired"));
+        }
         let entry = entry?;
         if !entry.file_type()?.is_file() { return Ok(total); }
         Ok(total.saturating_add(entry.metadata()?.len()))
@@ -2424,7 +2606,8 @@ fn recheck_install_drive(root: &std::path::Path, expected: &InstallDriveIdentity
     observe_install_drive(root, None).as_ref() == Some(expected)
 }
 
-fn start_storage_probe(f: &Frame, ctx: egui::Context, scope: ScanScope) -> mpsc::Receiver<ScanOutput> {
+fn start_storage_probe(f: &Frame, ctx: egui::Context, scope: ScanScope) -> Option<mpsc::Receiver<ScanOutput>> {
+    let lease = ScanLease::acquire(&VOLUME_SCAN_ACTIVE)?;
     let (tx, rx) = mpsc::channel();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let installed = &f.app.local.installations;
@@ -2444,6 +2627,8 @@ fn start_storage_probe(f: &Frame, ctx: egui::Context, scope: ScanScope) -> mpsc:
         });
     }
     f.app._rt.spawn_blocking(move || {
+        let _lease = lease;
+        let started = Instant::now();
         let result = (|| {
             let mounts = scope.mounts.as_deref().ok_or(())?;
             if read_storage_mounts().as_deref() != Some(mounts) { return Err(()); }
@@ -2458,6 +2643,7 @@ fn start_storage_probe(f: &Frame, ctx: egui::Context, scope: ScanScope) -> mpsc:
             let mut identities = VolumeIdentities::new();
             let mut installable = InstallDriveIdentities::new();
             for (path, summary) in scope.libraries {
+                if started.elapsed() >= SCAN_TIMEOUT { return Err(()); }
                 let id = (!incomplete.contains(&path)).then(|| storage_root_identity(&path, mounts)).flatten();
                 let cached_copies = installed_by_lib.remove(&path).unwrap_or_default();
                 let apps: Vec<_> = cached_copies.iter().map(|copy| copy.app_id).collect();
@@ -2500,14 +2686,16 @@ fn start_storage_probe(f: &Frame, ctx: egui::Context, scope: ScanScope) -> mpsc:
                     orphaned: detailed.orphaned, mount_summary, verified_removable_mount,
                 });
             }
-            let cache = measured_picture_cache().ok();
-            if read_storage_mounts().as_deref() != Some(mounts) { return Err(()); }
-            Ok((entries, cache, candidates, identities, installable))
+            if started.elapsed() >= SCAN_TIMEOUT || read_storage_mounts().as_deref() != Some(mounts) {
+                return Err(());
+            }
+            // No picture-cache traversal, even if that independent worker is blocked.
+            Ok((entries, None, candidates, identities, installable))
         })();
         let _ = tx.send(result);
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     });
-    rx
+    Some(rx)
 }
 
 const LIBRARY_CANDIDATES: &str = "bp-storage-library-candidates";
@@ -4019,7 +4207,7 @@ mod volume_snapshot_tests {
         assert_eq!(covering_mount(Some(&removable), &wrong_prefix), MountCoverage::Missing);
         let layered = removable.clone() + "\n" + remounted.lines().last().unwrap();
         assert_eq!(covering_mount(Some(&layered), &card), MountCoverage::Ambiguous, "ambiguous overmount is not absence");
-        let scope = ScanScope { visit: 11, owner: 7, login: 4, inventory_rev: 1, libraries: vec![
+        let scope = ScanScope { visit: 11, owner: 7, login: 4, session_owner: Some(7), demo: false, inventory_rev: 1, libraries: vec![
             (internal, Default::default()), (card.clone(), Default::default()),
         ], mounts: Some(Arc::from(removable)) };
         let mut detached = scope.clone();
@@ -4041,7 +4229,7 @@ mod volume_snapshot_tests {
         assert!(!same_receipt_scope(&returned, &returned, old, next));
         let (stale_tx, stale_rx) = mpsc::channel::<ScanOutput>();
         let (fresh_tx, fresh_rx) = mpsc::channel::<ScanOutput>();
-        let mut probe = StorageProbe { scope, ticket: old, phase: ProbePhase::Scanning(stale_rx) };
+        let mut probe = StorageProbe { scope, ticket: old, phase: ProbePhase::Scanning(stale_rx), retained: None };
         let prior = std::mem::replace(&mut probe.phase, ProbePhase::Failed);
         let ProbePhase::Scanning(old_worker) = prior else { panic!("initial mock worker"); };
         assert!(stale_tx.send(Err(())).is_ok());
@@ -4096,6 +4284,83 @@ mod volume_snapshot_tests {
         assert!(identities.is_empty());
         state.lock().unwrap().phase = ProbePhase::Ready { cache_size: size, identities, installable };
         assert!(!volume_key_observed(&ctx, &key));
+    }
+
+    #[test]
+    fn w50_refresh_preserves_only_same_scope_paint_and_single_flight() {
+        let now = Instant::now();
+        let root = PathBuf::from("/fixture/internal");
+        let scope = ScanScope { visit: 1, owner: 7, login: 2, session_owner: Some(7), demo: false,
+            inventory_rev: 3, libraries: vec![(root.clone(), Default::default())],
+            mounts: Some(Arc::from("fixture mount")) };
+        let identity = storage_details::MountInstance {
+            canonical: root.clone(), dev: 1, inode: 4, mount: "fixture mount".into(),
+        };
+        let identities = VolumeIdentities::from([(root.clone(), identity.clone())]);
+        let mut scan = StorageProbe { scope: scope.clone(), ticket: now, retained: None,
+            phase: ProbePhase::Ready { cache_size: None, identities, installable: Default::default() } };
+        let mut observed = entry(&root);
+        observed.breakdown.library = root.clone();
+        observed.breakdown.free_space_bytes = Some(8);
+        observed.free_bytes = Some(8);
+        let mut cache = Some((now, vec![observed], 0));
+        let old = storage_details::VolumeKey { root, mount: identity, receipt: now };
+        let refresh = now + STORAGE_REFRESH_AGE;
+        retire_volume_authority(&mut scan, &mut cache, scope.clone(), refresh);
+        assert!(cache.is_none());
+        assert!(matches!(scan.phase, ProbePhase::Idle));
+        let retained = scan.retained.as_ref().expect("old presentation remains");
+        assert_eq!(retained.receipt, old.receipt);
+        assert_eq!(volume_keys_from_identities(retained.receipt, &retained.entries,
+            &retained.identities).first().map(|(_,key)| key), Some(&old));
+        let ctx = egui::Context::default();
+        let state = Arc::new(Mutex::new(scan));
+        ctx.data_mut(|d| d.insert_temp(Id::unique(STORAGE_SCAN), Arc::clone(&state)));
+        assert!(!volume_key_observed(&ctx, &old));
+        let retained_entries = Arc::clone(&state.lock().unwrap().retained.as_ref().unwrap().entries);
+        assert!(volume_keys(&ctx, old.receipt, &retained_entries).is_empty());
+        let mut scan = state.lock().unwrap();
+        retire_volume_authority(&mut scan, &mut cache, ScanScope { session_owner: None, ..scope }, refresh);
+        assert!(scan.retained.is_none());
+        assert!(cache.is_none());
+
+        static VOLUME: AtomicBool = AtomicBool::new(false);
+        static IMAGE: AtomicBool = AtomicBool::new(false);
+        let volume = ScanLease::acquire(&VOLUME).unwrap();
+        let _picture = ScanLease::acquire(&IMAGE).unwrap();
+        assert!(ScanLease::acquire(&VOLUME).is_none());
+        assert!(ScanLease::acquire(&IMAGE).is_none());
+        drop(volume);
+        assert!(ScanLease::acquire(&VOLUME).is_some());
+    }
+
+    #[test]
+    fn w50_picture_receipt_is_independent_and_late_or_missing_is_never_zero() {
+        let now = Instant::now();
+        let (tx, rx) = mpsc::channel::<Option<u64>>();
+        let mut picture = PictureProbe { scope: (1, 7, 2, Some(7)), ticket: now,
+            phase: PicturePhase::Scanning(rx) };
+        let volume_ready = ProbePhase::Ready { cache_size: None, identities: Default::default(),
+            installable: Default::default() };
+        poll_picture_probe(&mut picture, now);
+        assert!(matches!(picture.phase, PicturePhase::Scanning(_)));
+        assert_eq!(root_storage_state(&volume_ready, Some(&[])), RootStorageState::Empty);
+        tx.send(Some(0)).unwrap();
+        poll_picture_probe(&mut picture, now + Duration::from_millis(10));
+        assert!(matches!(picture.phase, PicturePhase::Ready(0)));
+
+        let (late_tx, late_rx) = mpsc::channel::<Option<u64>>();
+        picture.phase = PicturePhase::Scanning(late_rx);
+        picture.ticket = now;
+        late_tx.send(Some(7)).unwrap();
+        poll_picture_probe(&mut picture, now + SCAN_TIMEOUT);
+        assert!(matches!(picture.phase, PicturePhase::Failed));
+        let (unknown_tx, unknown_rx) = mpsc::channel::<Option<u64>>();
+        picture.phase = PicturePhase::Scanning(unknown_rx);
+        picture.ticket = now;
+        unknown_tx.send(None).unwrap();
+        poll_picture_probe(&mut picture, now);
+        assert!(matches!(picture.phase, PicturePhase::Failed));
     }
 
     #[test]
