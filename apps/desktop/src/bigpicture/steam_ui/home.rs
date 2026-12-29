@@ -510,21 +510,27 @@ fn observed_news_focus(ctx: &egui::Context, model: &HomeModel, id: Id) -> bool {
         || model.news.iter().any(|card| news_card_id(live.as_ref(), card) == id))
 }
 
+fn home_news_visible_ids_key() -> Id {
+    Id::unique("bp-home-news-visible-ids")
+}
+
 fn sync_news_focus(bp: &mut BigPicture, ctx: &egui::Context, model: &HomeModel, live: Option<&HomeNewsLive>) {
-    let key = Id::unique("bp-home-news-visible-ids");
-    let mut ids = if model.show_whats_new {
-        model.news.iter().map(|card| news_card_id(live, card)).collect::<Vec<_>>()
-    } else { Vec::new() };
-    if model.show_whats_new && let Some(v) = live.filter(|v| home_news_retry_available(v))
-    {
-        ids.push(home_news_retry_id(v));
-    }
-    let old = ctx.data_mut(|d| {
-        let old = d.get_temp::<Vec<Id>>(key).unwrap_or_default();
-        d.insert_temp(key, ids.clone());
-        old
+    let focus = bp.focus.current.filter(|_| model.active_tab == HomeTab::WhatsNew);
+    let retired = ctx.data_mut(|data| {
+        let ids = data.get_temp_mut_or_insert_with(home_news_visible_ids_key(), Vec::<Id>::new);
+        // Carry only previous membership across the refill. Derive every new
+        // ID from this pass's projected cards and live Retry, not old scope.
+        let previous_member = focus.filter(|id| ids.contains(id));
+        ids.clear();
+        if model.show_whats_new {
+            ids.extend(model.news.iter().map(|card| news_card_id(live, card)));
+            if let Some(v) = live.filter(|v| home_news_retry_available(v)) {
+                ids.push(home_news_retry_id(v));
+            }
+        }
+        previous_member.is_some_and(|id| !ids.contains(&id))
     });
-    if model.active_tab == HomeTab::WhatsNew && bp.focus.current.is_some_and(|id| old.contains(&id) && !ids.contains(&id)) {
+    if retired {
         // A press owned by a retired card/retry is not a press on the tab or
         // on a replacement from the new authenticated news observation.
         bp.focus.take_press();
@@ -7370,6 +7376,126 @@ mod tests {
         live.failed = false;
         ctx.data_mut(|d| d.insert_temp(home_news_live_id(), live));
         assert!(!observed_news_focus(&ctx, &model, current_retry));
+    }
+
+    #[test]
+    fn w52_news_scratch_reuses_capacity_through_hidden_and_loading_passes() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        let mut other = model.news[0].clone();
+        other.post_index += 1;
+        model.news.push(other);
+        let mut live = w25_news_fixture(&mut model);
+        live.failed = true;
+        live.exhausted = true;
+        let a = news_card_id(Some(&live), &model.news[0]);
+        let b = news_card_id(Some(&live), &model.news[1]);
+        let retry = home_news_retry_id(&live);
+        assert_ne!(a, b);
+
+        let snapshot = |expected: &[Id]| {
+            ctx.data_mut(|data| {
+                let ids = data.get_temp_mut_or_insert_with(
+                    home_news_visible_ids_key(), Vec::<Id>::new,
+                );
+                assert_eq!(ids.as_slice(), expected);
+                (ids.as_ptr(), ids.capacity())
+            })
+        };
+
+        sync_news_focus(&mut bp, &ctx, &model, Some(&live));
+        let storage = snapshot(&[a, b, retry]);
+        assert!(storage.1 >= 3);
+        for _ in 0..8 {
+            sync_news_focus(&mut bp, &ctx, &model, Some(&live));
+            assert_eq!(snapshot(&[a, b, retry]), storage);
+        }
+
+        let mut hidden = model.clone();
+        hidden.show_whats_new = false;
+        sync_news_focus(&mut bp, &ctx, &hidden, Some(&live));
+        assert_eq!(snapshot(&[]), storage);
+
+        let mut loading = model.clone();
+        loading.news.clear();
+        loading.news_loading = true;
+        let pending = HomeNewsLive {
+            pending: true, failed: false, exhausted: false, articles: Vec::new(), ..live.clone()
+        };
+        sync_news_focus(&mut bp, &ctx, &loading, Some(&pending));
+        assert_eq!(snapshot(&[]), storage);
+
+        sync_news_focus(&mut bp, &ctx, &model, Some(&live));
+        assert_eq!(snapshot(&[a, b, retry]), storage);
+        model.news.swap(0, 1);
+        bp.focus.current = Some(a);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            bp.focus.begin(ui, None, true);
+            assert!(bp.focus.controller_press_on(a));
+            sync_news_focus(&mut bp, &ctx, &model, Some(&live));
+            assert_eq!(snapshot(&[b, a, retry]), storage);
+            assert_eq!(bp.focus.current, Some(a), "reordering retains the same GID focus");
+            assert!(bp.focus.controller_press_on(a), "unchanged ownership retains the edge");
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_news_scratch_same_count_replacement_drops_the_stale_press() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        let live = w25_news_fixture(&mut model);
+        let old = news_card_id(Some(&live), &model.news[0]);
+        bp.focus.current = Some(old);
+        sync_news_focus(&mut bp, &ctx, &model, Some(&live));
+
+        model.news[0].gid = "new-fixture-same-ordinal".into();
+        let live = w25_news_fixture(&mut model);
+        let replacement = news_card_id(Some(&live), &model.news[0]);
+        assert_ne!(old, replacement);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            bp.focus.begin(ui, None, true);
+            assert!(bp.focus.controller_press_on(old));
+            sync_news_focus(&mut bp, &ctx, &model, Some(&live));
+            assert_eq!(bp.focus.current, Some(HomeTab::WhatsNew.id()));
+            assert!(!bp.focus.by_pointer);
+            assert!(bp.focus.moved);
+            assert!(!bp.focus.take_press(), "old edge must not confirm a replacement");
+            let ids = ctx.data(|data| data.get_temp::<Vec<Id>>(home_news_visible_ids_key()));
+            assert_eq!(ids.as_deref(), Some([replacement].as_slice()));
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_news_scratch_only_retires_owned_focus_from_the_active_news_tab() {
+        for tab in [HomeTab::WhatsNew, HomeTab::Friends] {
+            for was_member in [false, true] {
+                let ctx = egui::Context::default();
+                let mut bp = BigPicture::default();
+                let mut model = sample_home_model(HomeTab::WhatsNew);
+                let live = w25_news_fixture(&mut model);
+                let focus = if was_member {
+                    news_card_id(Some(&live), &model.news[0])
+                } else {
+                    Id::unique("unrelated-home-fixture")
+                };
+                bp.focus.current = Some(focus);
+                sync_news_focus(&mut bp, &ctx, &model, Some(&live));
+
+                model.active_tab = tab;
+                model.news.clear();
+                ctx.run_ui(egui::RawInput::default(), |ui| {
+                    bp.focus.begin(ui, None, true);
+                    assert!(bp.focus.controller_press_on(focus));
+                    sync_news_focus(&mut bp, &ctx, &model, Some(&live));
+                    let retire = tab == HomeTab::WhatsNew && was_member;
+                    let expected = if retire { HomeTab::WhatsNew.id() } else { focus };
+                    assert_eq!(bp.focus.current, Some(expected));
+                    assert_eq!(bp.focus.take_press(), !retire);
+                }).textures_delta.clear();
+            }
+        }
     }
 
     #[test]
