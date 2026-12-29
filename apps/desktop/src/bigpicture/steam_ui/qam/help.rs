@@ -506,7 +506,7 @@ mod tests {
         for title in ["Review your report before submitting", "送信する前にレポートを確認する", "提交前请先检查反馈内容"] {
             let mut first = None;
             for y in [0.0, 140.0] {
-                let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                     focus.current = Some(id);
                     focus.begin(ui, None, false);
                     let mut rows = super::super::DrawerRows {
@@ -522,6 +522,7 @@ mod tests {
                     assert!(height >= style.min_height && height <= view.height());
                     assert!((height - *first.get_or_insert(height)).abs() < 0.001);
                 });
+                out.textures_delta.clear();
             }
         }
     }

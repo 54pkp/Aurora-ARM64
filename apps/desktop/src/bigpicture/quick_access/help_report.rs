@@ -446,7 +446,7 @@ mod tests {
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(egui::pos2(31.0, 17.0), egui::vec2(640.0, 420.0));
         let text = "Step one\n設定とヘルプ\n".repeat(35);
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             for scale in [1.0, 1.42, 2.0] {
                 for top in [false, true] {
                     let height = screen.height() - 44.0;
@@ -464,6 +464,7 @@ mod tests {
                 }
             }
         });
+        out.textures_delta.clear();
         assert!(draft_band(screen, screen.height(), false, 2.0).is_none());
     }
 
