@@ -971,6 +971,12 @@ impl ActionLayerStack {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BindingOwner {
+    layer: Option<LayerId>,
+    shift: Option<usize>,
+}
+
 /// Complete Stage-2 Steam Input configurator runtime.
 ///
 /// Evaluates active [`ActionSet`] bindings, LIFO [`ActionLayer`] overrides, active
@@ -980,8 +986,11 @@ pub struct ActionLayerEngine {
     action_sets: BTreeMap<ActionSetId, ActionSet>,
     active_set: Option<ActionSetId>,
     layer_stack: ActionLayerStack,
-    runtimes: BTreeMap<InputId, (ActionBinding, ActivatorRuntime)>,
+    runtimes: BTreeMap<InputId, (BindingOwner, ActionBinding, ActivatorRuntime)>,
     last_active_actions: BTreeSet<ActionId>,
+    last_physical_inputs: BTreeSet<InputId>,
+    blocked_until_up: BTreeSet<InputId>,
+    seed_reconnect_barrier: bool,
 }
 
 impl ActionLayerEngine {
@@ -996,6 +1005,7 @@ impl ActionLayerEngine {
     pub fn register_action_set(&mut self, set: ActionSet) {
         let name = set.name.clone();
         let is_active = self.active_set.as_deref() == Some(name.as_str());
+        let changed_config = is_active && self.action_sets.get(&name).is_some_and(|old| old != &set);
         self.action_sets.insert(name.clone(), set);
         if self.active_set.is_none() {
             self.active_set = Some(name);
@@ -1005,6 +1015,9 @@ impl ActionLayerEngine {
             self.layer_stack
                 .layers
                 .retain(|layer_name| active.layers.contains_key(layer_name));
+        }
+        if changed_config {
+            self.retire_current_inputs();
         }
     }
 
@@ -1018,7 +1031,7 @@ impl ActionLayerEngine {
         }
         self.active_set = Some(set_name.to_string());
         self.layer_stack.clear();
-        self.reset_runtimes();
+        self.retire_current_inputs();
         true
     }
 
@@ -1046,18 +1059,26 @@ impl ActionLayerEngine {
     /// Roll back the active layer stack to at most `depth` layers.
     pub fn rollback_layers_to(&mut self, depth: usize) {
         self.layer_stack.truncate(depth);
+        self.retire_removed_layer_runtimes();
     }
 
     pub fn pop_layer(&mut self) -> Option<LayerId> {
-        self.layer_stack.pop()
+        let popped = self.layer_stack.pop()?;
+        self.retire_removed_layer_runtimes();
+        Some(popped)
     }
 
     pub fn remove_layer(&mut self, layer_name: &str) -> bool {
-        self.layer_stack.remove(layer_name)
+        if !self.layer_stack.remove(layer_name) {
+            return false;
+        }
+        self.retire_removed_layer_runtimes();
+        true
     }
 
     pub fn clear_layers(&mut self) {
         self.layer_stack.clear();
+        self.retire_removed_layer_runtimes();
     }
 
     pub fn layer_stack(&self) -> &ActionLayerStack {
@@ -1069,6 +1090,9 @@ impl ActionLayerEngine {
     /// Configured action sets and the selected set remain intact for reconnection.
     pub fn on_disconnect(&mut self) {
         self.reset_runtimes();
+        self.last_physical_inputs.clear();
+        self.blocked_until_up.clear();
+        self.seed_reconnect_barrier = true;
     }
 
     /// Outputs produced by the most recent [`Self::tick`] (empty after disconnect or set switch).
@@ -1090,24 +1114,34 @@ impl ActionLayerEngine {
         input: &str,
         pressed_inputs: &BTreeSet<InputId>,
     ) -> Option<&ActionBinding> {
+        self.resolve_binding_owner(input, pressed_inputs).map(|(binding, _, _)| binding)
+    }
+
+    // Equal action names and activator values do not make two physical routes
+    // the same owner of a hold or pending release.
+    fn resolve_binding_owner(
+        &self,
+        input: &str,
+        pressed_inputs: &BTreeSet<InputId>,
+    ) -> Option<(&ActionBinding, Option<&str>, Option<usize>)> {
         let set = self.active_action_set()?;
 
         for layer_name in self.layer_stack.iter_lifo() {
             let Some(layer) = set.layers.get(layer_name) else {
                 continue;
             };
-            if let Some(binding) = resolve_mode_shifts(&layer.mode_shifts, input, pressed_inputs) {
-                return Some(binding);
+            if let Some((index, binding)) = resolve_mode_shifts(&layer.mode_shifts, input, pressed_inputs) {
+                return Some((binding, Some(layer_name), Some(index)));
             }
             if let Some(binding) = layer.bindings.get(input) {
-                return Some(binding);
+                return Some((binding, Some(layer_name), None));
             }
         }
 
-        if let Some(binding) = resolve_mode_shifts(&set.mode_shifts, input, pressed_inputs) {
-            return Some(binding);
+        if let Some((index, binding)) = resolve_mode_shifts(&set.mode_shifts, input, pressed_inputs) {
+            return Some((binding, None, Some(index)));
         }
-        set.bindings.get(input)
+        set.bindings.get(input).map(|binding| (binding, None, None))
     }
 
     /// Evaluate one deterministic frame against `pressed_inputs` at timestamp `now_ms`.
@@ -1118,6 +1152,20 @@ impl ActionLayerEngine {
         pressed_inputs: &BTreeSet<InputId>,
         now_ms: u64,
     ) -> BTreeSet<ActionId> {
+        if self.seed_reconnect_barrier {
+            self.blocked_until_up.clone_from(pressed_inputs);
+            self.seed_reconnect_barrier = false;
+        } else {
+            self.blocked_until_up.retain(|input| pressed_inputs.contains(input));
+        }
+        self.last_physical_inputs.clone_from(pressed_inputs);
+        let admitted;
+        let pressed_inputs = if self.blocked_until_up.is_empty() {
+            pressed_inputs
+        } else {
+            admitted = pressed_inputs.difference(&self.blocked_until_up).cloned().collect();
+            &admitted
+        };
         let mut candidate_inputs: BTreeSet<InputId> = self.runtimes.keys().cloned().collect();
 
         if let Some(set) = self.active_action_set() {
@@ -1134,19 +1182,21 @@ impl ActionLayerEngine {
         let mut active_actions = BTreeSet::new();
 
         for input in candidate_inputs {
-            let resolved = self.resolve_binding(&input, pressed_inputs).cloned();
+            let resolved = self.resolve_binding_owner(&input, pressed_inputs).map(|(binding, layer, shift)| {
+                (BindingOwner { layer: layer.map(str::to_owned), shift }, binding.clone())
+            });
             match resolved {
-                Some(binding) => {
+                Some((owner, binding)) => {
                     let needs_reset = self
                         .runtimes
                         .get(&input)
-                        .is_none_or(|(prev_binding, _)| prev_binding != &binding);
+                        .is_none_or(|(prev_owner, prev_binding, _)| prev_owner != &owner || prev_binding != &binding);
                     if needs_reset {
                         let runtime = ActivatorRuntime::new(binding.activator);
-                        self.runtimes.insert(input.clone(), (binding.clone(), runtime));
+                        self.runtimes.insert(input.clone(), (owner, binding.clone(), runtime));
                     }
                     let is_down = pressed_inputs.contains(&input);
-                    if let Some((_, runtime)) = self.runtimes.get_mut(&input)
+                    if let Some((_, _, runtime)) = self.runtimes.get_mut(&input)
                         && runtime.tick(is_down, now_ms)
                     {
                         active_actions.insert(binding.action);
@@ -1162,10 +1212,19 @@ impl ActionLayerEngine {
         active_actions
     }
 
+    fn retire_removed_layer_runtimes(&mut self) {
+        let stack = &self.layer_stack;
+        self.runtimes.retain(|_, (owner, _, _)| {
+            owner.layer.as_deref().is_none_or(|layer| stack.contains(layer))
+        });
+    }
+
+    fn retire_current_inputs(&mut self) {
+        self.blocked_until_up.extend(self.last_physical_inputs.iter().cloned());
+        self.reset_runtimes();
+    }
+
     fn reset_runtimes(&mut self) {
-        for (_, runtime) in self.runtimes.values_mut() {
-            runtime.reset();
-        }
         self.runtimes.clear();
         self.last_active_actions.clear();
     }
@@ -1175,12 +1234,12 @@ fn resolve_mode_shifts<'a>(
     shifts: &'a [ModeShift],
     input: &str,
     pressed_inputs: &BTreeSet<InputId>,
-) -> Option<&'a ActionBinding> {
-    for shift in shifts.iter().rev() {
+) -> Option<(usize, &'a ActionBinding)> {
+    for (index, shift) in shifts.iter().enumerate().rev() {
         if pressed_inputs.contains(&shift.modifier)
             && let Some(binding) = shift.bindings.get(input)
         {
-            return Some(binding);
+            return Some((index, binding));
         }
     }
     None
@@ -1652,6 +1711,113 @@ mod tests {
 
         assert_eq!(engine.layer_stack().as_slice(), &["Keep".to_string()]);
         assert_eq!(engine.tick(&inputs(&["a"]), 0), actions(&["KeepA"]));
+    }
+
+    #[test]
+    fn equal_bindings_do_not_move_hold_or_release_across_mode_owners() {
+        let hold = ActionBinding::new("Charged", ActivatorKind::LongPress { hold_ms: 100 });
+        let release = ActionBinding::new("Release", ActivatorKind::ReleasePress);
+        let set = ActionSet::new("Play")
+            .with_binding("a", hold.clone())
+            .with_binding("b", release.clone())
+            .with_mode_shift(ModeShift::new("L", "lb")
+                .with_binding("a", hold.clone())
+                .with_binding("b", release.clone()))
+            .with_mode_shift(ModeShift::new("R", "rb")
+                .with_binding("a", hold)
+                .with_binding("b", release));
+        let mut engine = ActionLayerEngine::new();
+        engine.register_action_set(set);
+
+        assert!(engine.tick(&inputs(&["a", "b", "lb"]), 0).is_empty());
+        assert!(engine.tick(&inputs(&["a", "b", "lb", "rb"]), 90).is_empty());
+        // Both routes have equal values, but the lower shift did not own
+        // this release. Returning to it starts its own hold from 110 ms.
+        assert!(engine.tick(&inputs(&["a", "lb"]), 110).is_empty());
+        assert!(engine.tick(&inputs(&["a", "lb"]), 209).is_empty());
+        assert_eq!(engine.tick(&inputs(&["a", "lb"]), 210), actions(&["Charged"]));
+        assert!(engine.tick(&inputs(&[]), 211).is_empty());
+        assert!(engine.tick(&inputs(&["b"]), 220).is_empty());
+        assert_eq!(engine.tick(&inputs(&[]), 221), actions(&["Release"]));
+    }
+
+    #[test]
+    fn explicitly_removed_layer_cannot_reclaim_its_old_press_after_same_tick_repush() {
+        let layer = ActionLayer::new("Overlay")
+            .with_binding("b", ActionBinding::new("Fire", ActivatorKind::ReleasePress));
+        let mut engine = ActionLayerEngine::new();
+        engine.register_action_set(ActionSet::new("Play").with_layer(layer));
+        assert!(engine.push_layer("Overlay"));
+        assert!(engine.tick(&inputs(&["b"]), 0).is_empty());
+        assert_eq!(engine.pop_layer().as_deref(), Some("Overlay"));
+        assert!(engine.push_layer("Overlay"));
+        assert!(engine.tick(&inputs(&[]), 1).is_empty());
+        assert!(engine.tick(&inputs(&["b"]), 5).is_empty());
+        assert_eq!(engine.tick(&inputs(&[]), 6), actions(&["Fire"]));
+    }
+
+    #[test]
+    fn set_switch_reload_and_reconnect_wait_for_neutral_per_physical_input() {
+        let adjust = |label: &str| ActionSet::new("New")
+            .with_binding("b", ActionBinding::new(label, ActivatorKind::ReleasePress))
+            .with_binding("a", ActionBinding::regular("Jump"))
+            .with_mode_shift(ModeShift::new("Layer", "lb")
+                .with_binding("a", ActionBinding::regular("ShiftJump")));
+        let mut engine = ActionLayerEngine::new();
+        engine.register_action_set(ActionSet::new("Old"));
+        engine.register_action_set(adjust("Release"));
+        assert!(engine.tick(&inputs(&["b", "lb"]), 0).is_empty());
+        assert!(engine.switch_action_set("New"));
+        assert_eq!(engine.tick(&inputs(&["a", "b", "lb"]), 1), actions(&["Jump"]));
+        assert_eq!(engine.tick(&inputs(&["a", "lb"]), 2), actions(&["Jump"]));
+        assert!(engine.tick(&inputs(&["b"]), 3).is_empty());
+        engine.register_action_set(adjust("NewRelease"));
+        assert!(engine.active_actions().is_empty());
+        assert!(engine.tick(&inputs(&["b"]), 4).is_empty());
+        assert!(engine.tick(&inputs(&[]), 5).is_empty());
+
+        assert_eq!(engine.tick(&inputs(&["a", "b", "lb"]), 6), actions(&["ShiftJump"]));
+        engine.on_disconnect();
+        assert!(engine.active_actions().is_empty());
+        assert!(engine.tick(&inputs(&["a", "b", "lb"]), 7).is_empty());
+        assert!(engine.tick(&inputs(&["a", "lb"]), 8).is_empty());
+        assert!(engine.tick(&inputs(&[]), 9).is_empty());
+        assert_eq!(engine.tick(&inputs(&["a", "lb"]), 10), actions(&["ShiftJump"]));
+        assert_eq!(engine.tick(&inputs(&["a"]), 11), actions(&["Jump"]));
+        assert!(engine.tick(&inputs(&[]), 12).is_empty());
+        assert!(engine.tick(&inputs(&["b"]), 13).is_empty());
+        assert_eq!(engine.tick(&inputs(&[]), 14), actions(&["NewRelease"]));
+    }
+
+    #[test]
+    fn rear_bank_chord_and_long_press_release_independently_after_scope_changes() {
+        let programs = RearPrograms {
+            r4: Some(R5Program { main: R5Button::A, press: R5Press::ChordLb, ..Default::default() }),
+            r5: Some(R5Program { main: R5Button::X, press: R5Press::Long, ..Default::default() }),
+            ..Default::default()
+        };
+        let down = [true, false, true, false];
+        let up = [false; 4];
+        let lb = R5Button::LB.mask();
+        let a = R5Button::A.mask();
+        let x = R5Button::X.mask();
+        let mut bank = RearRuntime::default();
+        bank.bind("synthetic-old");
+        assert_eq!(bank.tick(42, 0, programs, up, 0, 0).mask(), 0);
+        assert_eq!(bank.tick(42, 0, programs, down, lb, 10).mask(), a);
+        assert_eq!(bank.tick(42, 0, programs, down, lb, 510).mask(), a | x);
+        assert_eq!(bank.tick(42, 0, programs, down, 0, 511).mask(), x);
+        assert_eq!(bank.tick(42, 0, programs, [true, false, false, false], 0, 512).mask(), 0);
+
+        assert_eq!(bank.tick(42, 1, programs, down, lb, 513).mask(), 0);
+        assert_eq!(bank.tick(42, 0, programs, down, lb, 850).mask(), 0);
+        bank.bind("synthetic-new");
+        assert_eq!(bank.tick(42, 0, programs, down, lb, 1000).mask(), 0);
+        assert_eq!(bank.tick(42, 0, programs, up, 0, 1001).mask(), 0);
+        assert_eq!(bank.tick(42, 0, programs, down, lb, 1010).mask(), a);
+        assert_eq!(bank.tick(42, 0, programs, down, lb, 1510).mask(), a | x);
+        assert_eq!(bank.tick(42, 0, programs, [true, false, false, false], lb, 1511).mask(), a);
+        assert_eq!(bank.tick(42, 0, programs, up, lb, 1512).mask(), 0);
     }
 
     #[test]

@@ -371,6 +371,20 @@ struct HoldState {
     long_fired: bool,
 }
 
+// A sampled release can arrive before the UI draws, even if another sample
+// (including the next press) arrives in the same input batch.
+#[derive(Clone, Copy)]
+struct PadPress<T> {
+    value: T,
+    released: bool,
+}
+
+impl<T> PadPress<T> {
+    fn held(value: T) -> Self {
+        Self { value, released: false }
+    }
+}
+
 /// Active inline `s_rgExtendedKeys` accented-character strip opened by holding `A` (`>= 420ms`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ExtendedKeysPopup {
@@ -877,9 +891,9 @@ pub struct OskState {
     pub focus: Focus,
     touchpads: [client::TouchpadFinger; 2],
     trigger_click: trigger_click::TriggerClick,
-    pad_clicks: Vec<(usize, client::TouchpadFinger)>,
+    pad_clicks: Vec<(usize, PadPress<client::TouchpadFinger>)>,
     last_hovered_key: [Option<Id>; 2],
-    pad_holds: [Option<HoldState>; 2],
+    pad_holds: [Option<PadPress<HoldState>>; 2],
     pointer_hold: Option<HoldState>,
     native_candidate_press: Option<NativeCandidatePress>,
     emoji_pointer_nav: Option<(Id, Rect)>,
@@ -1702,14 +1716,31 @@ impl OskState {
         self.trigger_click.observe(pads, accept_clicks);
         if accept_clicks {
             for (index, &finger) in pads.iter().enumerate() {
-                if finger.click && !self.touchpads[index].click {
-                    self.pad_clicks.push((index, finger));
-                    let side = if index == 0 {
-                        client::HapticSide::Left
-                    } else {
-                        client::HapticSide::Right
-                    };
-                    emit_osk_haptic(side, client::TouchpadHaptic::PressClick);
+                let valid = trigger_click::valid_contact(finger);
+                if !valid && (finger.down || finger.click) {
+                    // A claimed but invalid contact is not a clean release.
+                    // Retire only the still-held press, not already-ended taps.
+                    self.pad_clicks.retain(|(side, press)| *side != index || press.released);
+                    if self.pad_holds[index].is_some_and(|hold| !hold.released) {
+                        self.pad_holds[index] = None;
+                    }
+                    self.last_hovered_key[index] = None;
+                } else if !finger.click {
+                    if let Some((_, press)) = self.pad_clicks.iter_mut().rev().find(|(side, _)| *side == index) {
+                        press.released = true;
+                    }
+                    if let Some(hold) = self.pad_holds[index].as_mut() {
+                        hold.released = true;
+                    }
+                } else if valid && !self.touchpads[index].click {
+                    // Reacquiring coordinates while the raw switch stays
+                    // clicked is not a new physical press.
+                    self.pad_clicks.push((index, PadPress::held(finger)));
+                }
+                if (!valid || !finger.click) && self.backspace_repeat.is_some_and(
+                    |hold| hold.origin == BackspaceOrigin::Pad(index),
+                ) {
+                    self.backspace_repeat = None;
                 }
             }
         } else {
@@ -3222,6 +3253,20 @@ fn project_trackpad_pos_with_sensitivity(
     )
 }
 
+fn visible_trackpad_pos(
+    grid_rect: Rect,
+    clip: Rect,
+    pad_idx: usize,
+    finger: client::TouchpadFinger,
+    sensitivity: f32,
+) -> Option<Pos2> {
+    if !trigger_click::valid_contact(finger) || !clip.is_positive() {
+        return None;
+    }
+    let pos = project_trackpad_pos_with_sensitivity(grid_rect, pad_idx, finger.x, finger.y, sensitivity);
+    clip.contains(pos).then_some(pos)
+}
+
 /// Project normalized `(x, y)` coordinates from left (`0`) or right (`1`) controller touchpad
 /// onto the keyboard grid with a slight center overlap (`0.0..0.55` and `0.45..1.0`).
 #[cfg(test)]
@@ -4107,7 +4152,7 @@ fn launcher_dock_interacting(
         || input.x || input.y || input.lt || input.rt || input.lb || input.rb || input.l3
         || state.confirm_down || state.confirm_hold.is_some() || state.pointer_hold.is_some()
         || !state.pad_clicks.is_empty() || state.pad_holds.iter().any(Option::is_some)
-        || state.touchpads.iter().any(|finger| finger.down || finger.click)
+        || state.touchpads.iter().copied().any(trigger_click::valid_contact)
         || state.preedit_edit_frame == Some(ctx.cumulative_frame_nr())
         || ctx.input(|i| {
             // The launcher may consume physical editing events before painting
@@ -5565,7 +5610,7 @@ fn draw_panel(
         retired_hold = true;
     }
     for hold in &mut state.pad_holds {
-        if hold.is_some_and(|h| !held_live(h.id)) {
+        if hold.is_some_and(|h| !held_live(h.value.id)) {
             *hold = None;
             retired_hold = true;
         }
@@ -5582,33 +5627,29 @@ fn draw_panel(
     let tp_paint = panel_ui.painter();
     let tp_sensitivity = state.prefs.trackpad_sensitivity_factor();
     let exact_pad_hit = default_steam && (composing || extra_page == SteamExtraPage::Emoji);
-    let trigger_frame_live = panel_ui.is_enabled() && panel_ui.is_visible() && !ui.is_sizing_pass()
-        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
-        && !popup_at_start && !modifier_transition && !physical_draft;
+    let pad_frame_live = panel_ui.is_enabled() && panel_ui.is_visible() && !ui.is_sizing_pass()
+        && !popup_at_start && !modifier_transition;
+    let trigger_frame_live = pad_frame_live && ui.ctx().current_pass_index() == 0
+        && !ui.ctx().will_discard() && !physical_draft;
+    let pad_pos = |idx, finger| visible_trackpad_pos(keys_rect, live_clip, idx, finger, tp_sensitivity);
+    let pad_positions = [0, 1].map(|idx| pad_pos(idx, state.touchpads[idx]));
+    let pad_sides = [client::HapticSide::Left, client::HapticSide::Right];
     let mut trigger_targets = [None; 2];
     for idx in 0..2usize {
         let finger = state.touchpads[idx];
-        if finger.down || finger.click {
-            let pos = project_trackpad_pos_with_sensitivity(keys_rect, idx, finger.x, finger.y, tp_sensitivity);
+        if pad_frame_live && let Some(pos) = pad_positions[idx] {
             let hovered = find_key_at(caps, pos, exact_pad_hit);
             let hovered_id = hovered.map(|c| c.id);
             // Reuse the very same mapped/highlighted cap (not a second
             // focus, coordinate estimate or closest stale target).
-            if deferred_triggers[idx] && trigger_frame_live && finger.down
-                && trigger_click::valid_contact(finger) && live_clip.contains(pos)
-                && let Some(cap) = hovered
+            if deferred_triggers[idx] && trigger_frame_live && let Some(cap) = hovered
                 && state.focus.exists(cap.id)
             {
                 trigger_targets[idx] = Some((cap.id, cap.op));
             }
             if hovered_id != state.last_hovered_key[idx] {
                 if hovered_id.is_some() && state.effective_hover_haptics() {
-                    let side = if idx == 0 {
-                        client::HapticSide::Left
-                    } else {
-                        client::HapticSide::Right
-                    };
-                    emit_osk_haptic(side, client::TouchpadHaptic::KeyCross);
+                    emit_osk_haptic(pad_sides[idx], client::TouchpadHaptic::KeyCross);
                 }
                 state.last_hovered_key[idx] = hovered_id;
             }
@@ -6073,61 +6114,65 @@ fn draw_panel(
         && !is_reduced_motion(ui.ctx(), state) && ui.is_visible();
     let conflicting_pad = !state.pad_clicks.is_empty() || state.pad_holds.iter().any(Option::is_some)
         || state.touchpads.iter().any(|finger| finger.click);
-    for (index, finger) in state.pad_clicks.drain(..) {
-        let pos = project_trackpad_pos_with_sensitivity(keys_rect, index, finger.x, finger.y, tp_sensitivity);
-        if screen.contains(pos) && let Some(cap) = find_key_at(caps, pos, exact_pad_hit) {
-            state.focus.current = Some(cap.id);
-            if pad_shine && state.extended_popup.is_none() && cap.rect.intersect(ui.clip_rect()).is_positive() {
-                state.launcher_key_shine = Some((cap.id, now));
-                // The pad is resolved after the cap paint; show the first sample next frame.
-                ui.ctx().request_repaint();
-            }
-            if can_repeat_backspace && matches!(cap.op, KeyOp::Action(OverlayAction::Backspace))
-                && state.touchpads[index].click && state.touchpads[index].down
-            {
-                offer_repeat(BackspaceRepeat::new(BackspaceOrigin::Pad(index), cap, composing, now));
-            }
-            if let Some(sec) = cap.secondary_op && state.touchpads[index].click {
-                // If an earlier hold was still pending, commit its primary before starting the new hold.
-                if let Some(prev) = state.pad_holds[index].take() && !prev.long_fired {
-                    operations.push((prev.id, prev.primary));
-                }
-                state.pad_holds[index] = Some(HoldState {
-                    id: cap.id,
-                    primary: cap.op,
-                    secondary: sec,
-                    extended_base: None,
-                    started_at: now,
-                    long_fired: false,
-                });
-                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(LONG_PRESS_SECS));
-            } else {
-                operations.push((cap.id, cap.op));
-            }
+    for (index, press) in state.pad_clicks.drain(..) {
+        if !pad_frame_live || !press.value.click {
+            continue;
+        }
+        let Some(cap) = pad_pos(index, press.value).and_then(|pos| find_key_at(caps, pos, exact_pad_hit))
+        else { continue; };
+        let held = !press.released && state.touchpads[index].click && pad_positions[index].is_some();
+        if !press.released && !held {
+            continue;
+        }
+        // A valid lift belongs to its original cap, never to the latest
+        // contact in this batch. Flush it before starting the next press.
+        if state.pad_holds[index].is_some_and(|prev| prev.released)
+            && let Some(prev) = state.pad_holds[index].take()
+            && !prev.value.long_fired
+        {
+            operations.push((prev.value.id, prev.value.primary));
+        }
+        state.focus.current = Some(cap.id);
+        emit_osk_haptic(pad_sides[index], client::TouchpadHaptic::PressClick);
+        if pad_shine && state.extended_popup.is_none() && cap.rect.intersect(ui.clip_rect()).is_positive() {
+            state.launcher_key_shine = Some((cap.id, now));
+            // The pad is resolved after the cap paint; show the first sample next frame.
+            ui.ctx().request_repaint();
+        }
+        if held && can_repeat_backspace && matches!(cap.op, KeyOp::Action(OverlayAction::Backspace)) {
+            offer_repeat(BackspaceRepeat::new(BackspaceOrigin::Pad(index), cap, composing, now));
+        }
+        if held && let Some(sec) = cap.secondary_op {
+            state.pad_holds[index] = Some(PadPress::held(HoldState {
+                id: cap.id,
+                primary: cap.op,
+                secondary: sec,
+                extended_base: None,
+                started_at: now,
+                long_fired: false,
+            }));
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(LONG_PRESS_SECS));
+        } else {
+            operations.push((cap.id, cap.op));
         }
     }
     for idx in 0..2usize {
-        if let Some(mut hold) = state.pad_holds[idx] {
-            if state.touchpads[idx].click {
+        if let Some(press) = state.pad_holds[idx].take() && pad_frame_live {
+            let mut hold = press.value;
+            if press.released {
+                if !hold.long_fired {
+                    operations.push((hold.id, hold.primary));
+                }
+            } else if state.touchpads[idx].click && pad_positions[idx].is_some() {
                 let elapsed = now - hold.started_at;
                 if !hold.long_fired && elapsed >= LONG_PRESS_SECS {
                     hold.long_fired = true;
                     operations.push((hold.id, hold.secondary));
-                    let side = if idx == 0 {
-                        client::HapticSide::Left
-                    } else {
-                        client::HapticSide::Right
-                    };
-                    emit_osk_haptic(side, client::TouchpadHaptic::LongPress);
+                    emit_osk_haptic(pad_sides[idx], client::TouchpadHaptic::LongPress);
                 } else if !hold.long_fired {
                     ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((LONG_PRESS_SECS - elapsed).max(0.016)));
                 }
-                state.pad_holds[idx] = Some(hold);
-            } else {
-                state.pad_holds[idx] = None;
-                if !hold.long_fired {
-                    operations.push((hold.id, hold.primary));
-                }
+                state.pad_holds[idx] = Some(PadPress::held(hold));
             }
         }
     }
@@ -6160,11 +6205,9 @@ fn draw_panel(
                     && pointer_down_cap == Some(hold.id)
                     && pointer_pos.is_some_and(|pos| hold.rect.contains(pos)),
                 BackspaceOrigin::Pad(index) => {
-                    let finger = state.touchpads[index];
-                    can_repeat_backspace && finger.down && finger.click
+                    can_repeat_backspace && pad_frame_live && state.touchpads[index].click
                         && !pointer_editing && !confirm_editing && !pad_editing[1 - index]
-                        && hold.rect.contains(project_trackpad_pos_with_sensitivity(
-                            keys_rect, index, finger.x, finger.y, tp_sensitivity))
+                        && pad_positions[index].is_some_and(|pos| hold.rect.contains(pos))
                 }
             }
     };
@@ -6236,7 +6279,10 @@ fn draw_panel(
 
     // Paint floating secondary-symbol preview pill above any key currently being long-pressed
     // (when the extended accented-character popup is not already open for that key).
-    let active_holds = [state.pad_holds[0], state.pad_holds[1], state.pointer_hold, state.confirm_hold];
+    let active_holds = [
+        state.pad_holds[0].map(|press| press.value), state.pad_holds[1].map(|press| press.value),
+        state.pointer_hold, state.confirm_hold,
+    ];
     for hold in active_holds.into_iter().flatten() {
         if state.extended_popup.as_ref().is_some_and(|ep| ep.anchor_id == hold.id) {
             continue;
@@ -7610,8 +7656,8 @@ mod tests {
         };
         state.confirm_hold = Some(hold);
         state.pointer_hold = Some(hold);
-        state.pad_holds = [Some(hold); 2];
-        state.pad_clicks.push((0, Default::default()));
+        state.pad_holds = [Some(PadPress::held(hold)); 2];
+        state.pad_clicks.push((0, PadPress::held(Default::default())));
         state.key_pop = Some((hold.id, 1.0));
     }
 
@@ -7923,8 +7969,11 @@ mod tests {
         let release = |state: &mut OskState, keys: [(Id, KeyOp); 2], now| {
             state.pad_holds = keys.map(|(id, primary)| {
                 assert!(state.last_caps.iter().any(|(key, _)| *key == id), "release must originate on a real cap");
-                Some(HoldState {
-                    id, primary, secondary: primary, started_at: now, long_fired: false, extended_base: None,
+                Some(PadPress {
+                    value: HoldState {
+                        id, primary, secondary: primary, started_at: now, long_fired: false, extended_base: None,
+                    },
+                    released: true,
                 })
             });
             let mut output = None;
@@ -9468,6 +9517,125 @@ mod tests {
             );
             assert!(actions.is_empty());
         }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_pad_valid_contact_and_visible_clip_gate_production_overlay() {
+        let ctx = m5_steam_context();
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let mut state = OskState::default();
+        state.allow_pinyin(false);
+        state.nav_sounds = false;
+        w112_settle_overlay(&ctx, &mut state, &theme, screen, 0.72, 1.0, "Search");
+        let frame = |state: &mut OskState, now, clip| {
+            let mut actions = None;
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(clip);
+                actions.get_or_insert_with(|| {
+                    draw_overlay(state, ui, &theme, 0.72, screen, now, "Search", OskInput::default())
+                });
+            });
+            output.textures_delta.clear();
+            actions.unwrap()
+        };
+        let idle = client::TouchpadFinger::default();
+        let contact = client::TouchpadFinger { down: true, x: 0.16, y: 0.08, click: false };
+        let pressed = client::TouchpadFinger { click: true, ..contact };
+        state.update_touchpads([contact, idle], true);
+        assert!(frame(&mut state, 1.3, screen).is_empty());
+        let id = state.last_hovered_key[0].expect("positive control: a real visible cap");
+        let cap = state.last_caps.iter().find(|(cap, _)| *cap == id).unwrap().1;
+        for (i, malformed) in [
+            client::TouchpadFinger { down: false, ..pressed },
+            client::TouchpadFinger { x: -0.01, ..pressed },
+            client::TouchpadFinger { y: 1.01, ..pressed },
+            client::TouchpadFinger { x: f32::NAN, ..pressed },
+            client::TouchpadFinger { y: f32::INFINITY, ..pressed },
+        ].into_iter().enumerate() {
+            state.update_touchpads([idle; 2], true);
+            state.update_touchpads([malformed, idle], true);
+            assert!(state.pad_clicks.is_empty());
+            assert!(frame(&mut state, 1.4 + i as f64 * 0.2, screen).is_empty());
+            assert!(state.pad_holds[0].is_none() && state.last_hovered_key[0].is_none());
+            // Valid coordinates returning under the same high click do not rearm.
+            state.update_touchpads([pressed, idle], true);
+            assert!(state.pad_clicks.is_empty());
+            assert!(frame(&mut state, 1.5 + i as f64 * 0.2, screen).is_empty());
+        }
+        state.update_touchpads([contact, idle], true);
+        state.update_touchpads([pressed, idle], true);
+        state.update_touchpads([idle; 2], true);
+        let clipped = Rect::from_min_max(pos2(screen.min.x, cap.bottom() + 1.0), screen.max);
+        assert!(frame(&mut state, 2.5, clipped).is_empty());
+        assert!(!state.last_caps.is_empty() && state.last_caps.iter().all(|(key, _)| *key != id));
+        assert!(frame(&mut state, 2.6, screen).is_empty(), "clipped tap must not replay");
+        state.update_touchpads([pressed, idle], true);
+        state.update_touchpads([idle; 2], true);
+        assert!(matches!(frame(&mut state, 2.7, screen).as_slice(), [OverlayAction::Char(_)]));
+        assert!(frame(&mut state, 2.8, screen).is_empty());
+    }
+    #[test]
+    fn w52_pad_malformed_contact_retires_press_but_keeps_a_completed_fast_tap() {
+        let ctx = m5_steam_context();
+        let mut state = w112_tail_state(OskPositionMode::DockBottom, true);
+        let frame = |state: &mut OskState, now| {
+            w112_tail_frame(&ctx, state, now, OskInput::default(), vec![], true)
+        };
+        let idle = client::TouchpadFinger::default();
+        let pressed = client::TouchpadFinger { down: true, click: true, x: 0.16, y: 0.08 };
+        let stale = client::TouchpadFinger { down: false, ..pressed };
+        assert!(frame(&mut state, 1.0).is_empty());
+        assert!(frame(&mut state, 1.1).is_empty());
+        // A malformed sample cannot impersonate release or let a held
+        // secondary fire, even if coordinates come back before the next draw.
+        state.update_touchpads([pressed, idle], true);
+        assert!(frame(&mut state, 1.2).is_empty());
+        assert!(state.pad_holds[0].is_some());
+        state.update_touchpads([stale, idle], true);
+        state.update_touchpads([pressed, idle], true);
+        assert!(frame(&mut state, 1.2 + LONG_PRESS_SECS + 0.1).is_empty());
+        assert!(state.pad_holds[0].is_none());
+        // The same cancellation applies before the first draw of a press.
+        state.update_touchpads([idle; 2], true);
+        state.update_touchpads([pressed, idle], true);
+        state.update_touchpads([stale, idle], true);
+        assert!(state.pad_clicks.is_empty());
+        assert!(frame(&mut state, 2.2).is_empty());
+        // A clean tap ends while its own good contact is still the witness.
+        // A later invalid click or a fresh held press cannot turn it into a hold.
+        state.update_touchpads([idle; 2], true);
+        state.update_touchpads([pressed, idle], true);
+        state.update_touchpads([idle; 2], true);
+        state.update_touchpads([stale, idle], true);
+        state.update_touchpads([idle; 2], true);
+        state.update_touchpads([pressed, idle], true);
+        let taps = frame(&mut state, 2.3);
+        assert!(matches!(taps.as_slice(), [OverlayAction::Char(_)]));
+        assert!(state.pad_holds[0].is_some());
+        state.update_touchpads([idle; 2], true);
+        assert_eq!(frame(&mut state, 2.4), taps);
+        assert!(frame(&mut state, 2.5).is_empty());
+    }
+    #[test]
+    fn w52_pad_outside_clip_cannot_snap_to_a_visible_neighbor() {
+        let grid = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 100.0));
+        let clip = Rect::from_min_max(pos2(60.0, 0.0), grid.max);
+        let finger = client::TouchpadFinger { down: true, click: true, x: 0.5, y: 0.5 };
+        let cap = RenderedCap {
+            id: Id::unique("clip-neighbor"), rect: Rect::from_min_size(pos2(61.0, 38.0), vec2(20.0, 24.0)),
+            op: KeyOp::Action(OverlayAction::Char('a')), secondary_op: None, secondary_label: None, extended_base: None,
+        };
+        let previous = project_trackpad_pos(grid, 0, finger.x, finger.y);
+        let caps = [cap];
+        assert!(grid.contains(previous) && complete_cap(caps[0].rect, clip));
+        assert!(find_key_at(&caps, previous, false).is_some(), "old full-screen hit would snap");
+        assert_eq!(visible_trackpad_pos(grid, clip, 0, finger, 1.0), None);
+        let inside = client::TouchpadFinger { x: 0.6, ..finger };
+        let hit = visible_trackpad_pos(grid, clip, 0, inside, 1.0).unwrap();
+        assert_eq!(find_key_at(&caps, hit, false).map(|cap| cap.id), Some(caps[0].id));
     }
 
     #[test]

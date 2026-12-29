@@ -3958,6 +3958,9 @@ pub fn soft_reprobe_controllers() {
 /// Flush neutral state (all buttons released, all sticks/triggers centered) to all
 /// active virtual gamepads before entering suspend so no button or axis stays latched.
 pub fn flush_neutral_for_sleep() {
+    // Retire only pre-sleep diagnostic tickets. Their original readers/workers
+    // observe the revoked receipt and release their exact owned motor effect.
+    TEST_PULSES.lock().unwrap_or_else(|e| e.into_inner()).cancel_scoped_for_sleep();
     FLUSH_NEUTRAL.store(true, std::sync::atomic::Ordering::Release);
 }
 

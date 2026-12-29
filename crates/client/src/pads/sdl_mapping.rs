@@ -610,13 +610,105 @@ fn has_valid_button_dpad(
     true
 }
 
-fn has_valid_split_stick_axis(fields: &[(String, String)], key: &str, layout: &EvdevGamepadLayout) -> bool {
-    let pos = format!("+{key}");
-    let neg = format!("-{key}");
-    match (find_field(fields, &pos), find_field(fields, &neg)) {
-        (Some(vp), Some(vn)) => binding_valid_for_layout(vp, layout) && binding_valid_for_layout(vn, layout),
-        _ => false,
+fn axis_output_half(field: &str, key: &str) -> Option<AxisHalf> {
+    let (half, name) = if let Some(name) = field.strip_prefix('+') {
+        (AxisHalf::Positive, name)
+    } else if let Some(name) = field.strip_prefix('-') {
+        (AxisHalf::Negative, name)
+    } else {
+        (AxisHalf::Full, field)
+    };
+    name.eq_ignore_ascii_case(key).then_some(half)
+}
+
+fn physical_inputs_overlap(a: PhysicalToken, b: PhysicalToken) -> bool {
+    match (a, b) {
+        (PhysicalToken::Axis(a, a_half), PhysicalToken::Axis(b, b_half)) => {
+            a == b && (a_half == b_half || a_half == AxisHalf::Full || b_half == AxisHalf::Full)
+        }
+        _ => a == b,
     }
+}
+
+fn input_used_by_another_output(
+    fields: &[(String, String)],
+    key: &str,
+    input: PhysicalToken,
+) -> bool {
+    fields.iter().any(|(field, value)| {
+        !is_metadata_field(field)
+            && axis_output_half(field, key).is_none()
+            && parse_physical_token(value).is_some_and(|other| physical_inputs_overlap(other, input))
+    })
+}
+
+fn repair_analog_output(
+    fields: &mut Vec<(String, String)>,
+    key: &str,
+    axis: u16,
+    layout: &EvdevGamepadLayout,
+) -> bool {
+    let mut candidates: BTreeMap<AxisHalf, usize> = BTreeMap::new();
+    let mut count = 0;
+    for (index, (field, value)) in fields.iter().enumerate() {
+        let Some(output) = axis_output_half(field, key) else {
+            continue;
+        };
+        count += 1;
+        let Some(input) = parse_physical_token(value) else {
+            continue;
+        };
+        let valid = match input {
+            PhysicalToken::Axis(index, _) => index < layout.naxes,
+            _ => {
+                binding_valid_for_layout(value, layout)
+                    && (output != AxisHalf::Full
+                        || (key.ends_with("trigger")
+                            && !input_used_by_another_output(fields, key, input)))
+            }
+        };
+        if !valid {
+            continue;
+        }
+        if let Some(&previous) = candidates.get(&output) {
+            if fields[previous].1.as_str() != value.as_str() {
+                // Two plausible definitions. Do not guess which one was intended;
+                // keep the existing launch validator's duplicate rejection.
+                return false;
+            }
+        } else {
+            candidates.insert(output, index);
+        }
+    }
+
+    if candidates.contains_key(&AxisHalf::Full) && candidates.len() > 1 {
+        // Do not choose between a whole-axis mapping and explicit halves.
+        return false;
+    }
+
+    if !candidates.is_empty() {
+        if count == candidates.len() {
+            return false;
+        }
+        // Keep the exact spelling, half, inversion and ordering of each viable
+        // binding. A valid single half does not authorize an extra full axis.
+        let mut index = 0;
+        fields.retain(|(field, _)| {
+            let keep = axis_output_half(field, key)
+                .is_none_or(|half| candidates.get(&half) == Some(&index));
+            index += 1;
+            keep
+        });
+        return true;
+    }
+
+    // A canonical default is valid only if no other control owns either half.
+    if input_used_by_another_output(fields, key, PhysicalToken::Axis(axis, AxisHalf::Full)) {
+        return false;
+    }
+    fields.retain(|(field, _)| axis_output_half(field, key).is_none());
+    insert_before_platform(fields, key, format!("a{axis}"));
+    true
 }
 
 fn insert_before_platform(fields: &mut Vec<(String, String)>, key: &str, val: String) {
@@ -748,15 +840,7 @@ pub(crate) fn repair_linux_evdev_sdl_mapping(
         let Some(axis) = expected else {
             continue;
         };
-        let valid_existing = find_field(&fields, key)
-            .is_some_and(|v| parse_axis(v).is_some_and(|a| a < layout.naxes))
-            || (!key.ends_with("trigger") && has_valid_split_stick_axis(&fields, key, layout));
-        if valid_existing {
-            continue;
-        }
-        fields.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
-        insert_before_platform(&mut fields, key, format!("a{axis}"));
-        changed = true;
+        changed |= repair_analog_output(&mut fields, key, axis, layout);
     }
 
     if !changed {
@@ -789,11 +873,6 @@ pub(crate) fn repair_sdl_mapping_line(raw: &str) -> Cow<'_, str> {
         return Cow::Borrowed(raw);
     }
 
-    // Respect a complete `xpad dpad_to_buttons=1` layout (all 6 axes +
-    // `leftstick:b9,rightstick:b10` + 4 distinct D-pad buttons in `b11..=b14`).
-    let all_six_axes = ["leftx", "lefty", "rightx", "righty", "lefttrigger", "righttrigger"]
-        .into_iter()
-        .all(|k| find_field(&fields, k).and_then(parse_axis).is_some_and(|a| a < 6));
     let has_stick_clicks = find_field(&fields, "leftstick").and_then(parse_btn) == Some(9)
         && find_field(&fields, "rightstick").and_then(parse_btn) == Some(10);
     let dpad_b11_14 = {
@@ -804,11 +883,15 @@ pub(crate) fn repair_sdl_mapping_line(raw: &str) -> Cow<'_, str> {
                 .is_some_and(|b| (11..=14).contains(&b) && seen.insert(b))
         })
     };
-    if all_six_axes && has_stick_clicks && dpad_b11_14 {
-        return Cow::Borrowed(raw);
+    let mut layout = EvdevGamepadLayout::linux_xpad_360();
+    // A trusted xpad dpad_to_buttons=1 shape still owns b11..b14 even
+    // if other fields require repair or use valid non-axis triggers.
+    if has_stick_clicks && dpad_b11_14 {
+        layout.nbuttons = 15;
+        layout.dpad_buttons = Some([11, 12, 13, 14]);
     }
 
-    match repair_linux_evdev_sdl_mapping(raw, &EvdevGamepadLayout::linux_xpad_360()) {
+    match repair_linux_evdev_sdl_mapping(raw, &layout) {
         Some(repaired) => Cow::Owned(repaired),
         None => Cow::Borrowed(raw),
     }
@@ -1110,4 +1193,57 @@ mod tests {
         assert!(validate_sdl_mapping_line(half_axes).is_ok());
         assert!(validate_sdl_mapping_for_layout(half_axes, &EvdevGamepadLayout::linux_xpad_360()).is_err());
     }
+
+    #[test]
+    fn valid_manual_trigger_inputs_preserve_buttons_inversion_and_xpad_dpad_mode() {
+        let raw = "030000005e0400008e02000014010000,Synthetic Pad,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,back:b6,start:b7,guide:b8,leftstick:b9,rightstick:b10,dpup:b13,dpdown:b14,dpleft:b11,dpright:b12,leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:b0,righttrigger:-a5~,platform:Linux,";
+        assert!(validate_sdl_mapping_line(raw).is_ok());
+        assert!(matches!(repair_sdl_mapping_line(raw), Cow::Borrowed(s) if s == raw));
+
+        let incomplete = raw.replace("righty:a4,", "");
+        let repaired = repair_sdl_mapping_line(&incomplete);
+        let map = token_map(&repaired);
+        assert_eq!(map.get("lefttrigger").map(String::as_str), Some("b0"));
+        assert_eq!(map.get("righttrigger").map(String::as_str), Some("-a5~"));
+        assert_eq!(map.get("righty").map(String::as_str), Some("a4"));
+        assert_eq!(map.get("dpup").map(String::as_str), Some("b13"));
+        assert_eq!(map.get("dpright").map(String::as_str), Some("b12"));
+        assert!(!map.contains_key("a"), "default a must not acquire the trigger's b0");
+        assert!(validate_sdl_mapping_line(&repaired).is_ok());
+        assert!(matches!(repair_sdl_mapping_line(&repaired), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn repairs_only_unambiguous_axis_fields_and_keeps_a_proven_single_signed_half() {
+        let raw = "030000005e0400008e02000014010000,Synthetic Pad,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,+leftx:b200,-leftx:-a99~,lefty:a1,LEFTY:a99,LEFTY:a1,+rightx:+a3~,-rightx:-a99~,righty:a4,lefttrigger:a2,righttrigger:a5,crc:93c4,platform:Linux,";
+        let repaired = repair_sdl_mapping_line(raw);
+        let map = token_map(&repaired);
+        assert_eq!(map.get("leftx").map(String::as_str), Some("a0"));
+        assert_eq!(map.get("lefty").map(String::as_str), Some("a1"));
+        assert_eq!(map.get("+rightx").map(String::as_str), Some("+a3~"));
+        for absent in ["+leftx", "-leftx", "LEFTY", "-rightx", "rightx"] {
+            assert!(!map.contains_key(absent), "unexpected {absent}");
+        }
+        assert_eq!(map.get("crc").map(String::as_str), Some("93c4"));
+        assert!(validate_sdl_mapping_for_layout(&repaired, &EvdevGamepadLayout::linux_xpad_360()).is_ok());
+        assert!(matches!(repair_sdl_mapping_line(&repaired), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn axis_default_does_not_claim_another_controls_signed_input() {
+        let raw = "030000005e0400008e02000014010000,Synthetic Pad,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,misc1:-a0~,lefty:a1,rightx:a3,righty:a4,lefttrigger:a2,righttrigger:a5,platform:Linux,";
+        let repaired = repair_sdl_mapping_line(raw);
+        assert!(!token_map(&repaired).contains_key("leftx"));
+        assert_eq!(token_map(&repaired).get("misc1").map(String::as_str), Some("-a0~"));
+        assert!(validate_sdl_mapping_line(&repaired).is_err());
+    }
+
+    #[test]
+    fn distinct_valid_duplicates_remain_ambiguous_for_the_fail_closed_validator() {
+        let raw = "030000005e0400008e02000014010000,Synthetic Pad,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,LEFTX:a0~,lefty:a1,rightx:a3,righty:a4,lefttrigger:a2,righttrigger:a5,platform:Linux,";
+        let repaired = repair_sdl_mapping_line(raw);
+        assert!(repaired.contains("leftx:a0,LEFTX:a0~,"));
+        assert_eq!(validate_sdl_mapping_line(&repaired), Err("duplicate logical control key"));
+    }
+
 }

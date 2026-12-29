@@ -88,28 +88,57 @@ impl Lens {
         Some(Self { screen, target, transform })
     }
 
+    // Both the callback guard and replay use this very same scissor.
+    // None is unknown geometry (fail closed); Some(None) is a proved empty
+    // intersection, including original physical-pixel rounding.
+    fn replay_clip(self, clip_rect: Rect, ppp: f32) -> Option<Option<Rect>> {
+        if clip_rect.any_nan() { return None; }
+        let clip = clip_rect.intersect(self.screen);
+        if !clip.is_positive() { return Some(None); }
+        if !clip.is_finite() { return None; }
+        let snap = |v: Pos2| pos2((v.x * ppp).round() / ppp, (v.y * ppp).round() / ppp);
+        let snapped = Rect::from_min_max(snap(clip.min), snap(clip.max));
+        if !snapped.is_finite() { return None; }
+        // Physical snapping may round half a pixel outside the live
+        // root viewport after rotation or fractional UI scale.
+        let snapped = snapped.intersect(self.screen);
+        if !snapped.is_positive() { return Some(None); }
+        let mapped = self.transform * snapped;
+        if !mapped.is_finite() { return None; }
+        let inside = mapped.intersect(self.target);
+        Some(inside.is_positive().then_some(inside))
+    }
+
     fn append(self, shapes: &mut Vec<ClippedShape>, ppp: f32) {
-        fn replayable(shape: &Shape) -> bool {
+        fn replayable(shape: &Shape, transform: TSTransform, visible: bool) -> bool {
             match shape {
-                Shape::Callback(_) => false,
-                Shape::Vec(children) => children.iter().all(replayable),
+                // Never copy or invoke a backend callback. Its viewport is
+                // not a trustworthy bound for arbitrary drawing code; only
+                // the shared, known original scissor can exclude the entire
+                // clipped shape (including all nested children).
+                Shape::Callback(callback) => !visible && callback.rect.is_finite()
+                    && callback.rect.size().is_finite() && (transform * callback.rect).is_finite(),
+                Shape::Vec(children) => children.iter().all(|child| replayable(child, transform, visible)),
                 _ => true,
             }
         }
         if !ppp.is_finite() || ppp <= 0.0 || shapes.is_empty()
             || !(self.screen.min.to_vec2()*ppp).is_finite() || !(self.screen.max.to_vec2()*ppp).is_finite()
-            || shapes.iter().any(|s| {
-                let transform = s.transform_after_tessellation;
-                s.clip_rect.any_nan() || !transform.is_valid() || !transform.translation.is_finite()
-                    || !replayable(&s.shape)
-            })
         {
             return;
         }
+        // Preflight the whole frame before adding even the lens backdrop.
+        // Unknown geometry or any potentially visible callback still denies
+        // the entire offer, not just a foreground/occluding child.
+        let Some(clips) = shapes.iter().map(|s| {
+            let transform = s.transform_after_tessellation;
+            if !transform.is_valid() || !transform.translation.is_finite() { return None; }
+            let clip = self.replay_clip(s.clip_rect, ppp)?;
+            replayable(&s.shape, transform, clip.is_some()).then_some(clip)
+        }).collect::<Option<Vec<_>>>() else { return; };
         // Scissor at the original physical pixel boundaries, then apply
         // the same transform to the scissor and the already snapped geometry.
         // Never select a foreground item in isolation: keep all occluders.
-        let original = shapes.len();
         let inset = (self.target.left()-self.screen.left()).min(self.screen.right()-self.target.right())
             .min(self.target.top()-self.screen.top()).min(self.screen.bottom()-self.target.bottom());
         let edge = (self.screen.height() * 0.003).max(1.0 / ppp).min(inset*0.5);
@@ -117,17 +146,9 @@ impl Lens {
         for (pad, color) in [(2.0 * edge, Color32::BLACK), (edge, Color32::WHITE), (0.0, Color32::BLACK)] {
             shapes.push(ClippedShape::new(self.screen, Shape::rect_filled(self.target.expand(pad), 0.0, color)));
         }
-        for i in 0..original {
+        for (i, clip_rect) in clips.into_iter().enumerate() {
+            let Some(clip_rect) = clip_rect else { continue; };
             let item = &shapes[i];
-            let clip = item.clip_rect.intersect(self.screen);
-            if !clip.is_positive() { continue; }
-            let snap = |v: Pos2| pos2((v.x * ppp).round() / ppp, (v.y * ppp).round() / ppp);
-            // Physical snapping may round half a pixel outside the live
-            // root viewport after rotation or fractional UI scale.
-            let snapped = Rect::from_min_max(snap(clip.min), snap(clip.max)).intersect(self.screen);
-            if !snapped.is_positive() { continue; }
-            let clip_rect = (self.transform * snapped).intersect(self.target);
-            if !clip_rect.is_positive() { continue; }
             shapes.push(ClippedShape {
                 clip_rect,
                 shape: item.shape.clone(),
@@ -366,6 +387,61 @@ mod tests {
     }
 
     #[test]
+    fn w52_lens_nested_callback_only_outside_known_rounded_scissor_is_ignored() {
+        let screen = Rect::from_min_size(pos2(23.37, 31.63), vec2(800.0, 500.0));
+        let zoom = 2.0;
+        let base = ClippedShape::new(screen, Shape::rect_filled(screen, 0.0, Color32::RED));
+        let cover = ClippedShape::new(screen, Shape::rect_filled(screen, 0.0, Color32::BLUE));
+        for ppp in [1.25, 1.42, 1.5] {
+            // Construct a source left-edge at ~0.8 physical pixel into a
+            // cell, so a logically disjoint clip can round into the lens.
+            let half = screen.width() * 0.46 / (2.0 * zoom);
+            let cell = ((screen.center().x - half) * ppp).floor();
+            let anchor = pos2((cell + 0.8) / ppp + half, screen.center().y);
+            let lens = Lens::new(screen, anchor, zoom).unwrap();
+            let source = lens.transform.inverse() * lens.target;
+            assert!((cell + 0.6..cell + 0.95).contains(&(source.left() * ppp)));
+            let outer = Rect::from_min_max(
+                pos2(source.left() - 12.0, source.top() + 8.0),
+                pos2((cell + 0.45) / ppp, source.bottom() - 8.0),
+            );
+            let rounding_in = Rect::from_min_max(outer.min, pos2((cell + 0.7) / ppp, outer.bottom()));
+            assert!(outer.right() < source.left() && rounding_in.right() < source.left());
+            assert_eq!(lens.replay_clip(outer, ppp), Some(None));
+            assert!(lens.replay_clip(rounding_in, ppp).is_some_and(|clip| clip.is_some()));
+            let nested = |clip, rect| ClippedShape::new(clip, Shape::Vec(vec![
+                Shape::rect_filled(screen, 0.0, Color32::GREEN),
+                Shape::Vec(vec![Shape::Callback(egui::PaintCallback {
+                    rect, callback: std::sync::Arc::new(()),
+                })]),
+            ]));
+            // Outside the proven scissor: original callback stays in place;
+            // only original visible non-callback shapes may be copied.
+            let originals = vec![base.clone(), nested(outer, screen), cover.clone()];
+            let mut shapes = originals.clone();
+            lens.append(&mut shapes, ppp);
+            assert_eq!(&shapes[..originals.len()], originals.as_slice());
+            assert_eq!(shapes.len(), 7 + 1); // 3 originals + 3 borders + 2 replays
+            assert!(matches!(&shapes[6].shape, Shape::Rect(r) if r.fill == Color32::RED));
+            assert!(matches!(&shapes[7].shape, Shape::Rect(r) if r.fill == Color32::BLUE));
+
+            // A callback viewport alone cannot establish that arbitrary
+            // drawing code stays outside the lens. Any overlapping rounded
+            // clip (even subpixel overlap), or unknown viewport, denies all.
+            for callback in [
+                nested(rounding_in, screen),
+                nested(source, outer),
+                nested(outer, Rect::from_min_max(pos2(f32::NAN, 0.0), screen.max)),
+                nested(Rect::from_min_max(pos2(f32::NAN, 0.0), screen.max), screen),
+            ] {
+                let mut shapes = vec![base.clone(), callback, cover.clone()];
+                lens.append(&mut shapes, ppp);
+                assert_eq!(shapes.len(), 3);
+            }
+        }
+    }
+
+    #[test]
     fn w52_lens_private_output_retires_the_offer_and_cannot_replay_it_next_pass() {
         use egui::plugin::Plugin;
         let screen = viewport();
@@ -380,6 +456,14 @@ mod tests {
             ui.painter().rect_filled(screen,0.0,Color32::BLACK);
         });
         out.textures_delta.clear();
+        // A completely clipped callback, now permitted on public pages,
+        // must not bypass the prior private-output gate.
+        out.shapes.push(ClippedShape::new(
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(5.0, 5.0)),
+            Shape::Vec(vec![Shape::Callback(egui::PaintCallback {
+                rect: screen, callback: std::sync::Arc::new(()),
+            })]),
+        ));
         let count=out.shapes.len();
         // Preserve the valid frame/pass stamp, isolating the privacy gate.
         plugin.pending=Lens::new(screen,screen.center(),1.5).map(|lens|Offer{
