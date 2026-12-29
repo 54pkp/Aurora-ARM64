@@ -1,4 +1,9 @@
 {
+    use self::properties_rail_profile::{
+        BetaVersionStatus, beta_display_description, beta_expanded_layout, beta_has_hard_break,
+        beta_leading_target, beta_restore_focus, beta_version_status,
+    };
+
     // Included only by GamePropertiesTab::Betas. The parent keeps the existing
     // public version/installation permissions. The separate volatile private
     // editor never chooses a branch, applies an install, or persists a code.
@@ -433,8 +438,10 @@
             p.layout_job(job)
         };
         let name=layout(name,w::font_semibold(SpTypography::ACTIVITY_META*s),SpPalette::HIGH_EMPHASIS);
-        let description=(!branch.description.is_empty()).then(||layout(&branch.description,
-            w::font(SpTypography::FIELD_DESC*s),SpPalette::GREYNEUTRAL_12));
+        let description = (!branch.description.is_empty()).then(|| {
+            let display = beta_display_description(&branch.description);
+            layout(display.as_ref(), w::font(SpTypography::FIELD_DESC*s), SpPalette::GREYNEUTRAL_12)
+        });
         let status=status.map(|value|layout(value,w::font(SpTypography::FIELD_DESC*s),SpPalette::FIELD_LABEL));
         let stacked_date=date.as_deref().filter(|_|stacked).map(|value|layout(value,
             w::font(SpTypography::FIELD_DESC*s),SpPalette::GREYNEUTRAL_12));
@@ -551,9 +558,25 @@
         }
     }
 
-    fn beta_expanded_layout(reason: Option<&str>, date_stacked: bool,
-        duplicate_status: bool, name_width: f32, sub_width: f32, limit: f32) -> bool {
-        reason.is_some() || date_stacked || duplicate_status || name_width > limit || sub_width > limit
+    fn beta_status_label(status: BetaVersionStatus) -> &'static str {
+        match status {
+            BetaVersionStatus::Installed => t!("Installed"),
+            BetaVersionStatus::Selected => t!("Selected"),
+            BetaVersionStatus::CurrentInstalled => match i18n::language() {
+                i18n::Lang::English => "Current installed version",
+                i18n::Lang::SimplifiedChinese => "当前已安装",
+                i18n::Lang::Russian => "Текущая установленная версия",
+                i18n::Lang::French => "Version installée actuellement",
+                i18n::Lang::Spanish => "Versión instalada actual",
+            },
+            BetaVersionStatus::Pending => match i18n::language() {
+                i18n::Lang::English => "Awaiting switch",
+                i18n::Lang::SimplifiedChinese => "待应用",
+                i18n::Lang::Russian => "Ожидает применения",
+                i18n::Lang::French => "En attente d’application",
+                i18n::Lang::Spanish => "Pendiente de aplicar",
+            },
+        }
     }
 
     fn beta_branch_input_scope(view: Id, branch: &model::Branch) -> Id {
@@ -1151,6 +1174,9 @@
     let installed_branch =
         crate::builtin::library::display_branch("", &bp.manage.installed_build.1).to_owned();
     let chosen = crate::builtin::library::display_branch(&snap.branch, &installed_branch).to_owned();
+    let proven_installed = (installed.as_ref().is_some_and(|copy| copy.app_id == id)
+        && bp.manage.installed_build.0 != 0).then_some(installed_branch.as_str());
+    let saved_choice = (has_manage_snapshot && !snap.branch.is_empty()).then_some(snap.branch.as_str());
     let mut public_branches = owned.as_ref()
         .map(|o| beta_table_rows(&o.branches, &installed_branch, &chosen, steam_launcher))
         .unwrap_or_default();
@@ -1349,9 +1375,9 @@
         } else {
             branch.name.clone()
         };
-        let selected=chosen==branch.name;
-        let is_installed=installed.is_some() && bp.manage.installed_build.0!=0 && branch.name==installed_branch;
-        let status=if is_installed{Some(t!("Installed"))}else if selected{Some(t!("Selected"))}else{None};
+        let selected = chosen == branch.name;
+        let status = beta_version_status(&branch.name, &chosen, proven_installed, saved_choice)
+            .map(beta_status_label);
         let signature=pick_signature(branch);
         let enabled = beta_row_focusable(signature, reviewing || retire_preview);
         // The presentation reason is the actual durable branch capability,
@@ -1370,7 +1396,7 @@
             _=>None,
         };
         let branch_id=Id::unique(("bp-manage-beta",id,&branch.name));
-        if enabled{manage::apply_uninstall_focus(&mut pending_focus,branch_id,&mut bp.preferred,&mut bp.focus.current);}
+        if enabled { beta_restore_focus(&mut pending_focus, branch_id, &mut bp.preferred, &mut bp.focus); }
         let minimum=wide_fields.map_or(if odin_body{card_detail_h}else{row_h},
             |fields|fields.version_height(index,hit_floor)).max(hit_floor);
         let wide=wide_fields.is_some();
@@ -1385,17 +1411,17 @@
         let old_text_width=if wide{(width*0.71-40.0*unit).max(1.0)}else{(width*0.44).max(1.0)};
         let date_stacked=wide && branch.updated!=0 && (width<260.0*unit
             || paint::text_width(p,&ui::date(branch.updated),w::font(SpTypography::FIELD_DESC*unit))>width*0.26);
-        let overflow=beta_expanded_layout(reason,date_stacked,!wide&&selected&&is_installed,
+        let detail_required = beta_has_hard_break(name, &branch.description)
+            || (!wide && (selected && proven_installed == Some(branch.name.as_str())
+                || status.is_some_and(|label| paint::text_width(p, label,
+                    w::font(SpTypography::FIELD_DESC * unit)) > width * 0.25)));
+        let overflow=beta_expanded_layout(reason,date_stacked,detail_required,
             paint::text_width(p,if wide{name}else{&label},w::font_semibold(SpTypography::ACTIVITY_META*unit)),
             paint::text_width(p,&sub,w::font(SpTypography::FIELD_DESC*unit)),old_text_width);
         let text=overflow.then(||beta_row_text(p,branch,expanded_status.as_deref(),width,minimum,wide,unit));
         let height=text.as_ref().map_or(minimum,|t|t.height);
         let rect=Rect::from_min_size(pos2(left,y),vec2(width,height));
-        // For extremely long descriptions, retain a fully reachable radio
-        // target in the leading row; the rest of the actual text scrolls.
-        let target=if overflow{
-            Rect::from_min_size(rect.min,vec2(rect.width(),minimum.min(rect.height())))
-        }else{rect};
+        let target = if overflow { beta_leading_target(rect, minimum) } else { rect };
         let draw=|ui:&mut Ui,focus:&mut Focus|{
             if let Some(text)=text.as_ref(){
                 paint_expanded_beta_row(ui,focus,branch_id,rect,target,clip,branch,text,selected,index,enabled,wide,unit)
@@ -1438,6 +1464,11 @@
                 if committed { d.remove::<(Option<model::SteamId>, u64, (u64, u64))>(branch_failure_key); }
                 else { d.insert_temp(note_key,note_scope); d.insert_temp(branch_failure_key,note_scope); }
             });
+            if committed {
+                // Installing is a separate action. Keep focus on the option
+                // the user just picked, even if statuses rewrap the next frame.
+                pending_focus = Some(branch_id);
+            }
             bp.focus.take_press();bp.focus.moved=true;
             ui.ctx().data_mut(|d|d.insert_temp(fence_key,frame));
             ui.ctx().request_repaint();
@@ -1478,7 +1509,7 @@
             y = callout.bottom() + 10.0 * s;
 
             bp.preferred = Some(cancel_id);
-            manage::apply_uninstall_focus(&mut pending_focus, cancel_id, &mut bp.preferred, &mut bp.focus.current);
+            beta_restore_focus(&mut pending_focus, cancel_id, &mut bp.preferred, &mut bp.focus);
             let gap = 12.0 * s;
             let stacked = width < 320.0 * s;
             let btn_w = if stacked { width } else { ((width - gap) * 0.5).min(240.0 * s) };
@@ -1568,7 +1599,7 @@
             let rect = Rect::from_min_size(pos2(left, y),
                 vec2(width.min(280.0 * s), paint::row_height(48.0, s)));
             if let Some((_, scope)) = live.filter(|_|!editor_open && private.as_ref().is_none_or(|v|v.pending.is_none())) {
-                manage::apply_uninstall_focus(&mut pending_focus, switch, &mut bp.preferred, &mut bp.focus.current);
+                beta_restore_focus(&mut pending_focus, switch, &mut bp.preferred, &mut bp.focus);
                 let can_open = !no_reuse && !picked && public_switch_allowed
                     && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
                 beta_reveal_clipped_press(ui,&mut bp.focus,switch,rect,clip,can_open);
