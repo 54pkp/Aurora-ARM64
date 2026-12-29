@@ -66,6 +66,13 @@ impl Fold {
         (y + h + 19.0) * self.s
     }
 
+    /// Use only for the Launch bands and their downstream disclosure/extent.
+    /// A real retry button can consume more than the passive quota caption.
+    pub(super) fn after_quota(self, actual: Rect) -> Self {
+        let extra = (actual.bottom() - self.rect(Band::Quota).bottom()).max(0.0);
+        Self { top: self.top + extra, ..self }
+    }
+
     /// The title has already been painted. Shift the controls together only
     /// when an actual readout consumes the space above their first row.
     pub(super) fn after_transfer_readout(self, start: f32, end: f32) -> Self {
@@ -109,6 +116,43 @@ impl Fold {
             },
             r.width(),
         );
+    }
+}
+
+/// The actual measured retry band, not the passive 22u quota caption.
+pub(super) struct QuotaRetryRow {
+    pub(super) rect: Rect,
+    pub(super) info: Rect,
+    pub(super) button: Option<Rect>,
+}
+
+pub(super) fn quota_retry_row(
+    base: Rect, row_h: f32, info_width: f32, wrapped_info_h: f32, label_width: f32, s: f32,
+) -> QuotaRetryRow {
+    let button_h = row_h.max(paint::MIN_HIT_TARGET_PX).max(base.height());
+    let min = paint::MIN_HIT_TARGET_PX;
+    let gap = 6.0 * s;
+    let width = base.width();
+    let preferred = (102.0 * s).max(label_width + 28.0 * s).max(min);
+    // The button cannot register an inflated touch region outside its row.
+    // A pane narrower than even one minimum target has only passive copy.
+    if width < min {
+        let rect = Rect::from_min_size(base.min, vec2(width, wrapped_info_h.max(base.height())));
+        return QuotaRetryRow { rect, info: rect, button: None };
+    }
+    let button_w = preferred.min(width);
+    if width >= info_width + gap + button_w {
+        let rect = Rect::from_min_size(base.min, vec2(width, button_h));
+        let button = Rect::from_min_max(pos2(rect.right() - button_w, rect.top()), rect.max);
+        let info = Rect::from_min_max(rect.min, pos2(button.left() - gap, rect.bottom()));
+        QuotaRetryRow { rect, info, button: Some(button) }
+    } else {
+        // Keep the same full-size Retry/Confirm target below the text when
+        // the two localized labels cannot coexist. The pane owns scrolling.
+        let info = Rect::from_min_size(base.min, vec2(width, wrapped_info_h.max(base.height())));
+        let button = Rect::from_min_size(pos2(base.right() - button_w, info.bottom() + gap),
+            vec2(button_w, button_h));
+        QuotaRetryRow { rect: info.union(button), info, button: Some(button) }
     }
 }
 
@@ -584,6 +628,64 @@ mod tests {
             assert!(!draw(revealed, false, vec![])); // complete, neutral presentation
             assert!(draw(revealed, true, vec![]), "fresh A on the full row");
         }
+    }
+
+    #[test]
+    fn w52_quota_retry_band_preserves_passive_density_and_reflows_measured_launch() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for s in [1.0, 1.15, 1.42, 1.5] {
+                for width in [900.0, 260.0] {
+                    let form = Fold { left: 30.0, top: 0.0, width, s };
+                    let base = form.rect(Band::Quota);
+                    assert!((base.height() - 22.0 * s).abs() < 0.01);
+                    assert_eq!(form.after_quota(base).rect(Band::Launch), form.rect(Band::Launch));
+                    let info = "Использовано: 123.45 МБ / Доступно: —";
+                    let font = w::font(13.0 * s);
+                    let info_width = paint::text_width(ui.painter(), info, font.clone());
+                    let wrapped = ui.painter().layout_job(egui::text::LayoutJob::simple(
+                        info.into(), font, Color32::WHITE, width,
+                    )).size().y + 4.0 * s;
+                    let confirm = "Подтвердить";
+                    let label_width = paint::text_width(ui.painter(), confirm,
+                        w::font_bold(SpTypography::FIELD_LABEL * s));
+                    let retry = quota_retry_row(base, 46.0 * s, info_width, wrapped, label_width, s);
+                    let button = retry.button.unwrap();
+                    assert!(button.width() >= 44.0 && button.height() >= 44.0);
+                    assert!(button.width() >= (label_width + 28.0 * s).min(width) - 0.01);
+                    assert!(retry.rect.contains_rect(button) && retry.rect.contains_rect(retry.info));
+                    assert!(!button.intersects(retry.info));
+                    assert_eq!(retry.rect.top(), base.top());
+                    assert!(retry.rect.bottom() > base.bottom());
+                    if width == 900.0 {
+                        assert_eq!(retry.info.top(), button.top());
+                    } else {
+                        assert!(button.top() > retry.info.bottom(), "localized narrow row should stack");
+                        assert!(retry.info.height() >= wrapped);
+                    }
+
+                    let launch = form.after_quota(retry.rect);
+                    let extra = retry.rect.bottom() - base.bottom();
+                    assert!(extra > 0.0);
+                    for band in [Band::LaunchTitle, Band::LaunchCopy, Band::Launch] {
+                        assert!((launch.rect(band).top() - form.rect(band).top() - extra).abs() < 0.02);
+                    }
+                    assert!((launch.rect(Band::LaunchTitle).top() - retry.rect.bottom()
+                        - (form.rect(Band::LaunchTitle).top() - base.bottom())).abs() < 0.02);
+                    let total = form.height() + extra;
+                    assert!(total >= launch.rect(Band::Launch).bottom());
+                    let mut scroll = Scroller::default();
+                    let viewport_h = 320.0;
+                    let final_row = launch.rect(Band::Launch);
+                    scroll.reveal(final_row.top(), final_row.bottom(), viewport_h, 0.0);
+                    scroll.clamp(total, viewport_h);
+                    assert!(final_row.top() >= scroll.target - 0.02
+                        && final_row.bottom() <= scroll.target + viewport_h + 0.02);
+                }
+            }
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

@@ -6103,28 +6103,55 @@ fn properties_cloud_quota(state: &client::State, app: AppId) -> Option<(u64, u64
     .then_some((used, limit.saturating_sub(used)))
 }
 
-fn paint_properties_cloud_quota(ui: &Ui, rect: Rect, clip: Rect, quota: client::cloud::PropertiesQuota, s: f32) {
-    let clip = clip.intersect(rect);
-    if !clip.is_positive() {
-        return;
-    }
-    let display = |v: Option<u64>| v.map(ui::bytes).unwrap_or_else(|| "—".to_owned());
-    let used = t!("Used: {size}", size = display(quota.used));
-    let available = t!("Available: {size}", size = display(quota.available()));
+fn properties_quota_caption_job(status: client::cloud::PropertiesQuotaStatus, s: f32) -> egui::text::LayoutJob {
+    use client::cloud::PropertiesQuotaStatus::*;
     let mut job = egui::text::LayoutJob::default();
     let font = w::font(13.0 * s);
     let muted = SpPalette::GREYNEUTRAL_11;
-    job.append(&used, 0.0, egui::TextFormat::simple(font.clone(), muted));
-    job.append(" / ", 0.0, egui::TextFormat::simple(font.clone(), muted));
-    job.append(&available, 0.0, egui::TextFormat::simple(font, SpPalette::BLUE_8));
-    job.wrap.max_width = rect.width().max(1.0);
-    job.wrap.max_rows = 1;
+    match status {
+        Ready(quota) => {
+            let display = |v: Option<u64>| v.map(ui::bytes).unwrap_or_else(|| "—".to_owned());
+            let used = t!("Used: {size}", size = display(quota.used));
+            let available = t!("Available: {size}", size = display(quota.available()));
+            job.append(&used, 0.0, egui::TextFormat::simple(font.clone(), muted));
+            job.append(" / ", 0.0, egui::TextFormat::simple(font.clone(), muted));
+            job.append(&available, 0.0, egui::TextFormat::simple(font, SpPalette::BLUE_8));
+        }
+        Pending | Failed => {
+            let label = if status == Pending { t!("Loading…") } else { t!("Failed") };
+            job.append(label, 0.0, egui::TextFormat::simple(font, muted));
+        }
+    }
+    job
+}
+
+fn properties_quota_caption_galley(p: &egui::Painter, mut job: egui::text::LayoutJob,
+    width: f32, wrap: bool) -> std::sync::Arc<egui::Galley> {
+    job.wrap.max_width = width.max(1.0);
+    job.wrap.max_rows = if wrap { usize::MAX } else { 1 };
     job.wrap.break_anywhere = true;
     job.wrap.overflow_character = Some('…');
+    p.layout_job(job)
+}
+
+fn paint_properties_cloud_quota(ui: &Ui, rect: Rect, clip: Rect,
+    job: egui::text::LayoutJob, wrap: bool) {
+    let clip = clip.intersect(rect);
+    if !clip.is_positive() { return; }
     let label = job.text.clone();
     let painter = ui.painter().with_clip_rect(clip);
-    let galley = painter.layout_job(job);
-    paint::line_galley(&painter, rect.right_center(), Align2::RIGHT_CENTER, &label, galley, muted);
+    let galley = properties_quota_caption_galley(&painter, job, rect.width(), wrap);
+    paint::line_galley(&painter, rect.right_center(), Align2::RIGHT_CENTER, &label, galley, SpPalette::GREYNEUTRAL_11);
+}
+
+fn properties_quota_layout_key(key: Id, status: Option<client::cloud::PropertiesQuotaStatus>) -> Id {
+    use client::cloud::PropertiesQuotaStatus::*;
+    match status {
+        None => key.with("quota-unavailable"),
+        Some(Pending) => key.with("quota-pending"),
+        Some(Failed) => key.with("quota-failed"),
+        Some(Ready(q)) => key.with(("quota-ready", q.used, q.limit)),
+    }
 }
 
 fn paint_properties_card_info(ui: &Ui, rect: Rect, clip: Rect, label: &str, value: &str, s: f32) {
@@ -6400,6 +6427,21 @@ fn guarded_complete_property_row(ui:&mut Ui,focus:&mut Focus,row_id:Id,rect:Rect
     let activated = draw(ui, focus);
     gesture.accept(ui, row_id, activated)
 }
+// Keep the actual retry rectangle for focus, drawing and both gesture edges.
+// A clipped fragment may be revealed, but cannot paint a button or activate it.
+fn paint_properties_quota_retry(ui: &mut Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
+    scope: Id, label: &str, s: f32) -> bool {
+    guarded_complete_property_row(ui, focus, id, rect, clip, Some(scope), |ui, focus| {
+        if !complete_row_clip(rect, clip.intersect(ui.clip_rect())) {
+            let hit = focus.item(ui, id, rect, Rect::NOTHING, Place::Page);
+            if hit.focused { focus.hide_ring(); }
+            false
+        } else {
+            primitives::sp_button(ui, focus, id, rect, clip, None, label, SpButtonKind::Neutral, None, s).activated
+        }
+    })
+}
+
 #[derive(Clone, Copy)]
 enum GeneralCloudSwitchLayout { Compact, Odin, Classic }
 
@@ -8510,6 +8552,8 @@ fn draw_properties_inner(
             // Below the optional row, keep every cloud/launch child, OSK target
             // and scroll extent in the same translated coordinate space.
             let form = form_below_language;
+            let mut launch_form = form;
+            let mut quota_layout_key = properties_quota_layout_key(quota_key, None);
 
             #[cfg(target_os = "linux")]
             if !f.app.demo && id != 0 {
@@ -8817,6 +8861,16 @@ fn draw_properties_inner(
                     ui.ctx().data_mut(|d| d.remove::<bool>(quota_key));
                 }
                 let quota = f.app.state.properties_quota_status(id, quota_visit);
+                quota_layout_key = properties_quota_layout_key(quota_key, quota);
+                // A new displayed status cannot inherit a confirmation or an
+                // old pointer release, even if both states have a Retry row.
+                let shown_key = quota_key.with("quota-shown-status");
+                ui.ctx().data_mut(|d| {
+                    if d.get_temp::<Id>(shown_key) != Some(quota_layout_key) {
+                        d.remove::<bool>(quota_key);
+                        d.insert_temp(shown_key, quota_layout_key);
+                    }
+                });
                 let cloud_locked = !unchanged || checking || activity.locks_actions()
                     || !live
                     || launch_pending
@@ -8878,13 +8932,25 @@ fn draw_properties_inner(
                 if let Some(status) = quota {
                     use client::cloud::PropertiesQuotaStatus::*;
                     let retryable = matches!(status, Failed) || matches!(status, Ready(q) if q.used.is_none() || q.limit.is_none());
-                    let height = if retryable { row_h } else { 22.0 * s };
-                    let rect = if compact { form.rect(Band::Quota) } else {
-                        let r = Rect::from_min_size(pos2(left, y), vec2(width, height));
-                        y += height; r
-                    };
-                    let btn_w = (102.0 * s).min(rect.width() * 0.38);
-                    let mut info = if retryable { Rect::from_min_max(rect.min, pos2(rect.right() - btn_w - 6.0*s, rect.bottom())) } else { rect };
+                    let base = if compact { form.rect(Band::Quota) }
+                        else { Rect::from_min_size(pos2(left, y), vec2(width, 22.0 * s)) };
+                    let job = properties_quota_caption_job(status, s);
+                    let (rect, mut info, button) = if retryable {
+                        let p = ui.painter();
+                        let info_width = properties_quota_caption_galley(p, job.clone(), f32::INFINITY, false).size().x;
+                        let wrapped_h = properties_quota_caption_galley(p, job.clone(), base.width(), true).size().y + 4.0 * s;
+                        let button_width = [t!("Retry"), t!("Confirm")].into_iter().map(|label|
+                            paint::text_width(p, label, w::font_bold(SpTypography::FIELD_LABEL * s)))
+                            .fold(0.0_f32, f32::max);
+                        let row = general_fold::quota_retry_row(base, row_h, info_width, wrapped_h, button_width, s);
+                        (row.rect, row.info, row.button)
+                    } else { (base, base, None) };
+                    if compact {
+                        launch_form = form.after_quota(rect);
+                        compact_extra_h = (launch_form.top - form.top).max(0.0);
+                    } else {
+                        y += rect.height();
+                    }
                     if compact && install_absent {
                         // The noninstalled title can still have measured remote
                         // bytes. Show both facts without claiming local saves
@@ -8899,23 +8965,14 @@ fn draw_properties_inner(
                         }
                         info.min.x=(info.min.x+label_w+6.0*s).min(info.max.x);
                     }
-                    match status {
-                        Ready(data) => paint_properties_cloud_quota(ui, info, clip, data, s),
-                        Pending | Failed => {
-                            let label = if status == Pending { t!("Loading…") } else { t!("Failed") };
-                            paint::line(&ui.painter().with_clip_rect(info.intersect(clip)), info.right_center(),
-                                Align2::RIGHT_CENTER, label, w::font(13.0*s), SpPalette::GREYNEUTRAL_11, info.width());
-                            if status == Pending { ui.ctx().request_repaint_after(std::time::Duration::from_millis(300)); }
-                        }
-                    }
-                    if retryable && quota_allowed {
+                    paint_properties_cloud_quota(ui, info, clip, job, retryable);
+                    if status == Pending { ui.ctx().request_repaint_after(std::time::Duration::from_millis(300)); }
+                    if retryable && quota_allowed && let Some(button) = button {
                         let confirm = ui.ctx().data(|d| d.get_temp::<bool>(quota_key)).unwrap_or(false);
                         let action = quota_key.with("retry");
-                        let button = Rect::from_min_max(pos2(rect.right() - btn_w, rect.top()), rect.max);
                         let label = if confirm { t!("Confirm") } else { t!("Retry") };
-                        if guarded_complete_property_row(ui, &mut bp.focus, action, button, clip,
-                            Some(action.with(confirm)), |ui, focus| primitives::sp_button(ui, focus,
-                                action, button, clip, None, label, SpButtonKind::Neutral, None, s).activated) {
+                        if paint_properties_quota_retry(ui, &mut bp.focus, action, button, clip,
+                            quota_layout_key.with(confirm), label, s) {
                             ui.ctx().data_mut(|d| d.insert_temp(quota_key, !confirm));
                             if confirm && let Some(ticket) = f.app.state.begin_properties_quota(id, quota_visit, true)
                                 && !f.app.client.try_read_properties_quota(ticket.clone()) {
@@ -9345,9 +9402,9 @@ fn draw_properties_inner(
             }
             let edit_h = if !compact && odin_body { (40.0 * s).max(hit_floor) } else { row_h };
             let edit_rect = if compact {
-                form.text(ui, clip, Band::LaunchTitle, t!("Launch options"), false, false);
-                form.text(ui, clip, Band::LaunchCopy, t!("Advanced users may enter their launch options here."), true, false);
-                form.rect(Band::Launch)
+                launch_form.text(ui, clip, Band::LaunchTitle, t!("Launch options"), false, false);
+                launch_form.text(ui, clip, Band::LaunchCopy, t!("Advanced users may enter their launch options here."), true, false);
+                launch_form.rect(Band::Launch)
             } else { Rect::from_min_size(pos2(left, y), vec2(width, edit_h)) };
             let current_opts = with_library(f.app, f.actions, |lib, _| {
                 lib.game_launch_options(id).to_owned()
@@ -9361,22 +9418,25 @@ fn draw_properties_inner(
             } else {
                 Some(current_opts.as_str())
             };
-            let edit_hit = if compact {
-                general_fold::launch(ui, &mut bp.focus, edit_id, edit_rect, clip, &current_opts, editing, unit)
-            } else if odin_body {
-                general_fold::launch(ui, &mut bp.focus, edit_id, edit_rect, clip, &current_opts, editing, s)
-            } else { primitives::sp_row_action(
-                ui,
-                &mut bp.focus,
-                edit_id,
-                edit_rect,
-                clip,
-                if editing { "" } else { t!("Launch options") },
-                None,
-                val_preview,
-                false,
-                s,
-            ).activated };
+            let draw_launch = |ui: &mut Ui, focus: &mut Focus| {
+                if compact || odin_body {
+                    general_fold::launch(ui, focus, edit_id, edit_rect, clip, &current_opts, editing,
+                        if compact { unit } else { s })
+                } else {
+                    primitives::sp_row_action(ui, focus, edit_id, edit_rect, clip,
+                        if editing { "" } else { t!("Launch options") },
+                        None, val_preview, false, s).activated
+                }
+            };
+            let edit_hit = if editing {
+                draw_launch(ui, &mut bp.focus)
+            } else {
+                // Reflow can shift a stable Launch widget under a held finger
+                // in either fold. A new press must belong to the current
+                // complete geometry and quota state. The OSK draft is unchanged.
+                let scope = Some(quota_layout_key.with(("launch", compact, odin_body)));
+                guarded_complete_property_row(ui, &mut bp.focus, edit_id, edit_rect, clip, scope, draw_launch)
+            };
             if let Some(draft) = &bp.manage.launch {
                 bp.osk.field_rect = Some(edit_rect);
                 let inner = Rect::from_min_max(
@@ -9452,14 +9512,14 @@ fn draw_properties_inner(
             // control. Keep the same real expansion/close action after the
             // actual body, including its scroll extent and focus identity.
             if calibrated && bp.manage.launch.is_none() {
-                let bottom = if compact { form.rect(Band::Launch).bottom() } else { y };
+                let bottom = if compact { launch_form.rect(Band::Launch).bottom() } else { y };
                 let advanced_h = (32.0 * unit).max(paint::MIN_HIT_TARGET_PX);
                 let heading = Rect::from_min_size(pos2(left, bottom + 10.0 * unit), vec2(width, advanced_h));
                 let button = general_fold::advanced_rect(heading, unit);
                 let scope = live_properties_dropdown_scope(bp, ui, id, properties_owner, has_inline_confirm);
                 let activated = guarded_complete_property_row(
                     ui, &mut bp.focus, advanced_key, button, clip,
-                    scope.map(|_| expansion_key.with(expanded)),
+                    scope.map(|_| expansion_key.with((expanded, quota_layout_key))),
                     |ui, focus| general_fold::advanced(ui, focus, clip, button, advanced_key, expanded, unit),
                 );
                 let opened = if activated { !expanded } else { expanded };
@@ -15645,6 +15705,119 @@ mod tests {
             }
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_cloud_retry_row_gesture_tracks_state_and_visible_geometry() {
+        use client::cloud::{PropertiesQuota, PropertiesQuotaStatus::*};
+        for s in [1.0, 1.15, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 700.0));
+            let clip = Rect::from_min_max(pos2(20.0, 20.0), pos2(940.0, 600.0));
+            let id = Id::new("fixture-cloud-retry");
+            let failed = properties_quota_layout_key(id, Some(Failed)).with(false);
+            let incomplete = properties_quota_layout_key(id, Some(Ready(PropertiesQuota {
+                used: Some(0), limit: None,
+            }))).with(false);
+            let confirm = properties_quota_layout_key(id, Some(Ready(PropertiesQuota {
+                used: Some(0), limit: None,
+            }))).with(true);
+            assert_ne!(failed, incomplete);
+            assert_ne!(incomplete, confirm);
+            let label = "Подтвердить";
+            let row = Rect::from_min_size(pos2(480.0, clip.bottom() - 12.0),
+                vec2(230.0 * s, 46.0 * s));
+            let revealed = row.translate(vec2(0.0, -100.0 * s));
+            assert!(clip.contains_rect(revealed) && !clip.contains_rect(row));
+            let mut focus = Focus::default();
+            let mut draw = |rect: Rect, scope: Id, press: bool, events: Vec<egui::Event>| {
+                let mut acted = false;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), events, ..Default::default()
+                }, |ui| {
+                    focus.current = Some(id);
+                    focus.begin(ui, None, press);
+                    acted = paint_properties_quota_retry(ui, &mut focus, id, rect, clip, scope, label, s);
+                    let (focused, place) = focus.focused().expect("retry remains revealable");
+                    assert_eq!(place, Place::Page);
+                    assert!(focused.min.distance(rect.min) < 0.01 && focused.max.distance(rect.max) < 0.01);
+                    assert_eq!(ui.ctx().read_response(id).is_some(), clip.contains_rect(rect));
+                });
+                let painted = out.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(text) if text.galley.text() == label));
+                assert_eq!(painted, clip.contains_rect(rect));
+                out.textures_delta.clear();
+                acted
+            };
+            let at = pos2(row.center().x, clip.bottom() - 4.0);
+            let pointer = |pos, pressed| egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            };
+            assert!(!draw(row, failed, true, vec![]));
+            assert!(!draw(row, failed, false, vec![egui::Event::PointerMoved(at), pointer(at, true)]));
+            let center = revealed.center();
+            assert!(!draw(revealed, failed, false, vec![egui::Event::PointerMoved(center), pointer(center, false)]));
+            assert!(!draw(revealed, failed, false, vec![]));
+            assert!(draw(revealed, failed, true, vec![]), "fresh A on fully visible row");
+
+            assert!(!draw(revealed, failed, false, vec![]));
+            assert!(!draw(revealed, failed, false, vec![egui::Event::PointerMoved(center), pointer(center, true)]));
+            assert!(!draw(revealed, incomplete, false, vec![pointer(center, false)]),
+                "same-geometry Failed -> incomplete reply cannot inherit the release");
+            assert!(!draw(revealed, incomplete, false, vec![]));
+            assert!(!draw(revealed, incomplete, false, vec![pointer(center, true)]));
+            assert!(!draw(revealed, confirm, false, vec![pointer(center, false)]),
+                "Retry -> Confirm cannot inherit the release either");
+            assert!(!draw(revealed, confirm, false, vec![]));
+            assert!(draw(revealed, confirm, true, vec![]), "fresh confirm only");
+        }
+    }
+
+    #[test]
+    fn w52_cloud_retry_reflow_retires_a_held_launch_press() {
+        use client::cloud::{PropertiesQuota, PropertiesQuotaStatus::*};
+        for s in [1.0, 1.15, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 900.0));
+            let form = general_fold::Fold { left: 30.0, top: -100.0, width: 800.0, s };
+            let base = form.rect(general_fold::Band::Quota);
+            let grown = general_fold::quota_retry_row(base, 46.0 * s, 20.0 * s,
+                22.0 * s, 65.0 * s, s);
+            let launch = form.rect(general_fold::Band::Launch);
+            let shifted = form.after_quota(grown.rect).rect(general_fold::Band::Launch);
+            let overlap = launch.intersect(shifted);
+            assert!(overlap.is_positive() && screen.contains_rect(launch) && screen.contains_rect(shifted));
+            let id = Id::new("fixture-cloud-launch");
+            let passive = properties_quota_layout_key(id, Some(Ready(PropertiesQuota {
+                used: Some(0), limit: Some(0),
+            }))).with(("launch", true, true));
+            let failed = properties_quota_layout_key(id, Some(Failed)).with(("launch", true, true));
+            let mut focus = Focus::default();
+            let mut draw = |rect: Rect, scope: Id, press: bool, events: Vec<egui::Event>| {
+                let mut acted = false;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), events, ..Default::default()
+                }, |ui| {
+                    focus.current = Some(id);
+                    focus.begin(ui, None, press);
+                    acted = guarded_complete_property_row(ui, &mut focus, id, rect, screen, Some(scope),
+                        |ui, focus| general_fold::launch(ui, focus, id, rect, screen, "fixture", false, s));
+                });
+                out.textures_delta.clear();
+                acted
+            };
+            let point = overlap.center();
+            let edge = |pressed| egui::Event::PointerButton { pos: point, pressed,
+                button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+            assert!(!draw(launch, passive, false, vec![]));
+            assert!(!draw(launch, passive, false, vec![]));
+            assert!(!draw(launch, passive, false, vec![egui::Event::PointerMoved(point), edge(true)]));
+            assert!(!draw(shifted, failed, false, vec![edge(false)]),
+                "release cannot activate the newly moved Launch target even in their overlap");
+            assert!(!draw(shifted, failed, false, vec![]));
+            assert!(draw(shifted, failed, true, vec![]), "fresh A reaches reflowed Launch");
+        }
     }
 
     #[test]
