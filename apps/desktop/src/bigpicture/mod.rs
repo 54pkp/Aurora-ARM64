@@ -11690,7 +11690,7 @@ fn typing_target_id(bp: &BigPicture, page: &Page) -> Option<Id> {
         return Some(activate_product::key_field_id());
     }
     if let Some(edit)=bp.launcher_achievement_edit.as_ref().filter(|e|e.scope.page_current(bp)){
-        return Some(Id::new(("launcher-achievement-osk",edit.scope)));
+        return Some(screens::private_ui_id(("launcher-achievement-osk",edit.scope)));
     }
     if let Some(target) = bp.status_osk_target(page) {
         return Some(target);

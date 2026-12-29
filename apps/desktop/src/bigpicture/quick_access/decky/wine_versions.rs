@@ -423,6 +423,7 @@ impl Picker {
             request = Some(None);
         }
         if let Some(choice) = request {
+            let Some(target) = self.target.as_ref() else { return false; };
             let value = choice.as_deref();
             // A launch option can change while the drawer is open. Do not
             // persist a stale choice; clearing never depends on that option.
