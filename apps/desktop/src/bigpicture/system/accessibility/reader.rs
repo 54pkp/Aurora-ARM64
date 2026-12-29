@@ -16,6 +16,19 @@ const MAX_LABEL_BYTES: usize = 512;
 const FOCUS_SETTLE: Duration = Duration::from_millis(75);
 const MISSING_BACKEND_REPROBE: Duration = Duration::from_secs(1);
 
+// The existing process-wide wake epoch is a second fence independent of
+// the retained ROOT frame. No power probe, extra thread or device access.
+pub(crate) fn live_wake_epoch() -> u64 {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+    { crate::odin_resume::recovery::global_wake_epoch() }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64", not(test))))]
+    { 0 }
+}
+
+/// Input lifecycle, not a reader preference or external audio route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResumeBoundary { Suspend, Resume, Retire }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SpeechAdmission {
     Unchanged,
@@ -44,6 +57,11 @@ struct Mailbox {
     generation: u64,
     pending: Option<Utterance>,
     active: Option<u64>,
+    paused: bool,
+    wake_epoch: u64,
+    // A real inability to establish termination of our owned child is a
+    // backend failure, not a permission to play another child over it.
+    drain_uncertain: bool,
     failed: bool,
     settings_revision: u64,
     probe_pending: bool,
@@ -60,6 +78,9 @@ impl Default for Mailbox {
             generation: 0,
             pending: None,
             active: None,
+            paused: false,
+            wake_epoch: live_wake_epoch(),
+            drain_uncertain: false,
             failed: false,
             settings_revision: 0,
             probe_pending: false,
@@ -86,6 +107,24 @@ impl Mailbox {
         true
     }
 
+    fn observe_wake(&mut self, live: u64) -> bool {
+        if self.wake_epoch == live { return false; }
+        self.wake_epoch = live;
+        self.revoke_if_live()
+    }
+
+    fn resume_boundary(&mut self, boundary: ResumeBoundary) -> bool {
+        let paused = match boundary {
+            ResumeBoundary::Suspend => true,
+            ResumeBoundary::Resume => false,
+            ResumeBoundary::Retire => self.paused,
+        };
+        let changed = self.paused != paused;
+        self.paused = paused;
+        let retired = self.revoke_if_live();
+        changed || retired
+    }
+
     /// Repeated frame publication is idempotent. Changes, including locale,
     /// invalidate the old ticket; disabling also discards pending text.
     fn configure(&mut self, settings: ReaderSettings, language: i18n::Lang) -> bool {
@@ -97,12 +136,12 @@ impl Mailbox {
         self.settings = settings;
         self.language = language;
         self.settings_revision = self.settings_revision.wrapping_add(1);
-        self.probe_pending = settings.enabled;
+        self.probe_pending = settings.enabled && !self.drain_uncertain;
         self.unavailable_until = None;
         // An explicitly changed voice/setting is a fresh attempt. Do not
         // let an old voice's failure suppress the new one indefinitely.
         // Identical frame publication still preserves the failure receipt.
-        self.failed = false;
+        self.failed = self.drain_uncertain;
         // Allow one worker start for a changed configuration, even if the
         // prior spawn failed while speech remained enabled.
         self.start_attempted = false;
@@ -123,13 +162,18 @@ impl Mailbox {
         if self.settings.enabled && self.settings_revision == revision {
             self.unavailable_until = (!available).then_some(now + MISSING_BACKEND_REPROBE);
             if !available {
+                // A label admitted while availability was unknown is not
+                // a ticket to try an already disproved backend. Drop the
+                // actual queued text and require a new visible focus after a
+                // successful independent reprobe.
+                self.revoke_if_live();
                 self.failed = true;
             }
         }
     }
 
     fn reserve_worker_start(&mut self) -> bool {
-        if !self.settings.enabled || self.worker_started || self.start_attempted {
+        if !self.settings.enabled || self.drain_uncertain || self.worker_started || self.start_attempted {
             return false;
         }
         self.start_attempted = true;
@@ -152,6 +196,16 @@ impl Mailbox {
     }
 
     fn admit(&mut self, text: &str, now: Instant, live: i18n::Lang) -> SpeechAdmission {
+        let wake_retired = self.observe_wake(live_wake_epoch());
+        let result = self.admit_current(text, now, live);
+        if wake_retired && result == SpeechAdmission::Unchanged { SpeechAdmission::WakeOnly }
+        else { result }
+    }
+
+    fn admit_current(&mut self, text: &str, now: Instant, live: i18n::Lang) -> SpeechAdmission {
+        if self.paused || self.drain_uncertain {
+            return self.wake_on_revoke();
+        }
         if self.language != live {
             return self.wake_on_revoke();
         }
@@ -199,11 +253,19 @@ impl Mailbox {
         self.admit(text, now, self.language) != SpeechAdmission::Unchanged
     }
 
+    fn current_at_wake(&self, generation: u64, live_wake: u64) -> bool {
+        !self.paused && !self.drain_uncertain && self.wake_epoch == live_wake
+            && self.settings.enabled && self.settings.volume > 0 && self.generation == generation
+    }
     fn current(&self, generation: u64) -> bool {
-        self.settings.enabled && self.settings.volume > 0 && self.generation == generation
+        self.current_at_wake(generation, live_wake_epoch())
     }
 
     fn next_work(&mut self, now: Instant, live_language: i18n::Lang) -> Work {
+        self.observe_wake(live_wake_epoch());
+        if self.paused || self.drain_uncertain {
+            return Work::Idle;
+        }
         // Interface text can change before the next ROOT preference
         // publication, independently of the manually selected voice.
         if self.language != live_language {
@@ -233,8 +295,26 @@ impl Mailbox {
         self.finish(generation, accounted);
     }
 
+    fn finish_drained(&mut self, generation: u64, live_language: i18n::Lang,
+        success: Option<bool>, drained: bool)
+    {
+        if self.active != Some(generation) { return; }
+        if !drained {
+            // The worker could not establish reap of its own child. Clear
+            // both slots and fail closed for this process lifetime; changing
+            // voice/locale or sleep cannot license overlapping output.
+            self.retire();
+            self.active = None;
+            self.drain_uncertain = true;
+            self.probe_pending = false;
+            self.failed = true;
+            return;
+        }
+        self.finish_output(generation, live_language, success);
+    }
+
     fn take_speech(&mut self) -> Option<Utterance> {
-        if self.active.is_some() {
+        if self.paused || self.drain_uncertain || self.active.is_some() {
             return None;
         }
         let job = self.pending.take()?;
@@ -360,6 +440,14 @@ pub(crate) fn cancel() {
     }
 }
 
+/// Existing actual resume event owner calls this; it never launches I/O or
+/// changes the saved preference. The worker alone stops/reaps its child.
+pub(crate) fn resume_boundary(boundary: ResumeBoundary) {
+    let engine = engine();
+    let changed = engine.lock().resume_boundary(boundary);
+    if changed { engine.changed.notify_one(); }
+}
+
 /// This is an unavailable/error indication, not a claim that sound reached
 /// the speakers. Only a current utterance's successful exit clears an error.
 pub(crate) fn failed() -> bool {
@@ -441,8 +529,8 @@ mod linux {
                     engine.lock().finish_probe(revision, available);
                 }
                 Ready::Speech(job) => {
-                    let result = render(engine, &job);
-                    engine.lock().finish_output(job.generation, i18n::language(), result);
+                    let (result, drained) = render(engine, &job);
+                    engine.lock().finish_drained(job.generation, i18n::language(), result, drained);
                 }
             }
         }
@@ -459,16 +547,24 @@ mod linux {
             self.reaped = result.is_some();
             Ok(result)
         }
+
+        fn stop_and_reap(&mut self) -> bool {
+            if self.reaped { return true; }
+            // Stop only our own child. A failed kill can mean it already
+            // exited; only the real wait/reap establishes retirement.
+            let _ = self.child.kill();
+            if self.child.wait().is_ok() {
+                self.reaped = true;
+            }
+            self.reaped
+        }
     }
 
     impl Drop for OwnedChild {
         fn drop(&mut self) {
-            if !self.reaped {
-                // Stop only our own child and reap it before another can play.
-                // Never search for or signal unrelated player processes.
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-            }
+            // Last-resort cleanup of that exact child only, never a
+            // process search. A failed explicit reap is still quarantined.
+            let _ = self.stop_and_reap();
         }
     }
 
@@ -514,14 +610,20 @@ mod linux {
         Err(io::Error::from(io::ErrorKind::NotFound))
     }
 
-    fn render(engine: &Engine, job: &Utterance) -> Option<bool> {
+    fn render(engine: &Engine, job: &Utterance) -> (Option<bool>, bool) {
         if !engine.lock().can_output(job.generation, i18n::language()) {
-            return None;
+            return (None, true); // no child was launched
         }
         let mut active = match launch(job) {
             Ok(child) => child,
-            Err(_) => return Some(false),
+            Err(_) => return (Some(false), true),
         };
+        let result = render_owned(engine, job, &mut active);
+        let drained = active.stop_and_reap();
+        (result, drained)
+    }
+
+    fn render_owned(engine: &Engine, job: &Utterance, active: &mut OwnedChild) -> Option<bool> {
         let mut stdin = match active.child.stdin.take() {
             Some(pipe) => pipe,
             None => return Some(false),
@@ -552,7 +654,7 @@ mod linux {
         let deadline = Instant::now() + MAX_SPEECH;
         loop {
             if !engine.lock().can_output(job.generation, i18n::language()) {
-                return None; // OwnedChild cancels/reaps before next utterance.
+                return None; // render must prove reaped before another utterance.
             }
             match active.try_wait() {
                 Ok(Some(status)) => return Some(status.success()),
@@ -775,6 +877,93 @@ mod tests {
     fn accept_probe(state: &mut Mailbox, at: Instant, live: i18n::Lang) {
         let Work::Probe(revision) = state.next_work(at, live) else { panic!("expected probe") };
         state.finish_probe(revision, true);
+    }
+
+    #[test]
+    fn w52_access_speech_drain_suspend_resume_and_wake_never_replay_queued_public_text() {
+        let mut state = Mailbox::default();
+        let mut output = FakeOutput::default();
+        let en = i18n::Lang::English;
+        let start = Instant::now();
+        state.configure(on(), en);
+        accept_probe(&mut state, start, en);
+        state.admit("Public before sleep", start, en);
+        let prior = ready(&mut state, start, en);
+        assert!(output.handoff(&state, &prior, en));
+        state.admit("Public queued before sleep", start, en);
+        assert!(state.resume_boundary(ResumeBoundary::Suspend));
+        assert!(!state.can_output(prior.generation, en));
+        assert!(state.pending.is_none());
+        assert_eq!(state.admit("Public paint while paused", start, en), SpeechAdmission::Unchanged);
+        // Lost monitor / a mere input invalidation cannot unpause a real sleep.
+        assert!(!state.resume_boundary(ResumeBoundary::Retire));
+        assert!(state.paused);
+        state.configure(ReaderSettings { rate: 30, ..on() }, en);
+        assert!(state.paused);
+        assert!(matches!(state.next_work(start + FOCUS_SETTLE, en), Work::Idle));
+        assert!(state.resume_boundary(ResumeBoundary::Resume));
+        assert!(!state.paused);
+        assert!(matches!(state.next_work(start + FOCUS_SETTLE, en), Work::Idle),
+            "old child must still be proven reaped");
+        state.finish_drained(prior.generation, en, Some(false), true);
+        accept_probe(&mut state, start + FOCUS_SETTLE, en);
+        assert!(state.pending.is_none());
+        assert_eq!(state.admit("Public after fresh focus", start + FOCUS_SETTLE, en), SpeechAdmission::Claimed);
+        let fresh = ready(&mut state, start + FOCUS_SETTLE, en);
+        assert!(state.current_at_wake(fresh.generation, 0));
+        assert!(!state.current_at_wake(fresh.generation, 1));
+        assert!(output.handoff(&state, &fresh, en));
+        assert!(state.observe_wake(1));
+        assert!(!state.current_at_wake(fresh.generation, 1));
+        state.finish_drained(fresh.generation, en, Some(true), true);
+        assert_eq!(output.0, [("Public before sleep".to_owned(), en), ("Public after fresh focus".to_owned(), en)]);
+    }
+
+    #[test]
+    fn w52_access_speech_drain_failed_probe_retires_pending_and_requires_new_public_offer() {
+        let mut state = Mailbox::default();
+        let en = i18n::Lang::English;
+        let start = Instant::now();
+        state.configure(on(), en);
+        let probe = state.take_probe().unwrap();
+        assert_eq!(state.admit("Public queued during probe", start, en), SpeechAdmission::Claimed);
+        state.finish_probe_at(probe, false, start);
+        assert!(state.failed && state.pending.is_none());
+        assert!(matches!(state.next_work(start, en), Work::Idle));
+        let retry = start + MISSING_BACKEND_REPROBE;
+        assert_eq!(state.admit("Public reprobe request", retry, en), SpeechAdmission::WakeOnly);
+        let probe = state.take_probe().unwrap();
+        state.finish_probe_at(probe, true, retry);
+        assert!(state.pending.is_none());
+        assert!(matches!(state.next_work(retry, en), Work::Idle));
+        assert_eq!(state.admit("Public fresh after probe", retry, en), SpeechAdmission::Claimed);
+        let fresh = ready(&mut state, retry, en);
+        assert_eq!(fresh.text, "Public fresh after probe");
+    }
+
+    #[test]
+    fn w52_access_speech_drain_unverified_reap_blocks_new_children_across_settings_and_resume() {
+        let mut state = Mailbox::default();
+        let mut output = FakeOutput::default();
+        let en = i18n::Lang::English;
+        let fr = i18n::Lang::French;
+        let start = Instant::now();
+        state.configure(on(), en);
+        accept_probe(&mut state, start, en);
+        state.admit("Public old child", start, en);
+        let old = ready(&mut state, start, en);
+        assert!(output.handoff(&state, &old, en));
+        state.admit("Public replacement", start, en);
+        // Fake sink cannot certify the old child's termination.
+        state.finish_drained(old.generation, en, Some(false), false);
+        assert!(state.drain_uncertain && state.failed && state.pending.is_none());
+        state.configure(on(), fr);
+        state.resume_boundary(ResumeBoundary::Suspend);
+        state.resume_boundary(ResumeBoundary::Resume);
+        assert!(state.failed && state.drain_uncertain);
+        assert_eq!(state.admit("Public new voice", start, fr), SpeechAdmission::Unchanged);
+        assert!(matches!(state.next_work(start + FOCUS_SETTLE, fr), Work::Idle));
+        assert_eq!(output.0, [("Public old child".to_owned(), en)]);
     }
 
     #[test]
