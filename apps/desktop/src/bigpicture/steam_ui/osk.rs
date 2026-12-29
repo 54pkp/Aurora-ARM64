@@ -23,6 +23,7 @@ pub(crate) use extra_paint::{
     STEAM_EMOJI_KEYS, STEAM_OSK_SHIFT_LABEL_ALPHA, STEAM_SYMBOL_KEYS,
     SteamOskActionPlacement, SteamOskCapStyle, SteamOskShiftVisual, SteamOskUtilityIcon,
     layout_candidate_bar, layout_candidate_bar_measured, layout_emoji_panel, paint_candidate_bar, paint_emoji_panel_chrome,
+    layout_emoji_tint_popup, paint_emoji_tint_popup,
     paint_steam_osk_utility_icon, steam_osk_badge_rect, steam_osk_label_anchor,
     steam_osk_shift_style,
 };

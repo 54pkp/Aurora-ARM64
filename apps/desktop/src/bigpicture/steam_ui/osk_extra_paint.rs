@@ -35,6 +35,79 @@ pub(crate) const EMOJI_TAB_ACTIVE_BG: Color32 = Color32::from_rgb(0x3d, 0x44, 0x
 pub(crate) const EMOJI_TAB_IDLE_BG: Color32 = Color32::from_rgb(0x0e, 0x14, 0x1b);
 pub(crate) const EMOJI_TAB_SEPARATOR_BG: Color32 = Color32::BLACK;
 
+/// Separate modal geometry for a base Emoji and its five Unicode skin tones.
+pub(crate) struct EmojiTintPopupLayout {
+    pub(crate) panel: Rect,
+    pub(crate) pills: Vec<Rect>,
+    pub(crate) columns: usize,
+}
+
+pub(crate) fn layout_emoji_tint_popup(
+    anchor: Rect, clip: Rect, scale: f32,
+) -> Option<EmojiTintPopupLayout> {
+    let finite = |r: Rect| [r.left(), r.top(), r.right(), r.bottom()]
+        .iter().all(|v| v.is_finite()) && r.is_positive();
+    if !finite(anchor) || !finite(clip) || !clip.contains_rect(anchor)
+        || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let s = scale.clamp(0.5, 3.0);
+    let cell = 48.0 * s;
+    let gap = 4.0 * s;
+    let pad = 6.0 * s;
+    let columns = (1usize..=6).rev().find(|&n| {
+        let rows = 6usize.div_ceil(n);
+        n as f32 * cell + (n - 1) as f32 * gap + 2.0 * pad <= clip.width()
+            && rows as f32 * cell + (rows - 1) as f32 * gap + 2.0 * pad <= clip.height()
+    })?;
+    let rows = 6usize.div_ceil(columns);
+    let w = columns as f32 * cell + (columns - 1) as f32 * gap + 2.0 * pad;
+    let h = rows as f32 * cell + (rows - 1) as f32 * gap + 2.0 * pad;
+    let x = (anchor.center().x - w / 2.0).clamp(clip.left(), clip.right() - w);
+    let above = anchor.top() - h - gap;
+    let below = anchor.bottom() + gap;
+    let y = if above >= clip.top() { above } else if below + h <= clip.bottom() { below }
+        else { above.clamp(clip.top(), clip.bottom() - h) };
+    let panel = Rect::from_min_size(pos2(x, y), vec2(w, h));
+    let pills = (0..6).map(|i| {
+        Rect::from_min_size(panel.min + vec2(pad + (i % columns) as f32 * (cell + gap),
+            pad + (i / columns) as f32 * (cell + gap)), vec2(cell, cell))
+    }).collect::<Vec<_>>();
+    (clip.contains_rect(panel) && pills.iter().all(|r|panel.contains_rect(*r)))
+        .then_some(EmojiTintPopupLayout { panel, pills, columns })
+}
+
+pub(crate) fn paint_emoji_tint_popup(
+    p: &Painter, layout: &EmojiTintPopupLayout, selected: usize, scale: f32,
+) {
+    let radius=(6.0 * scale.clamp(0.5, 3.0)).round() as u8;
+    p.rect_filled(layout.panel, CornerRadius::same(radius), STEAM_OSK_SHELL_BG);
+    for (i, rect) in layout.pills.iter().enumerate() {
+        p.rect_filled(*rect, CornerRadius::same(radius), if i == selected {
+            Color32::WHITE
+        } else { STEAM_OSK_DARK_INK });
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_emoji_tints_wrap_inside_actual_popup_clip_without_overlapping_targets() {
+    for s in [0.85, 1.0, 1.25, 1.42, 1.5] {
+        for width in [140.0, 280.0, 700.0] {
+            let clip=Rect::from_min_size(pos2(0.0,0.0),vec2(width,520.0));
+            let anchor=Rect::from_min_size(pos2(width-30.0,430.0),vec2(28.0,28.0));
+            let layout=layout_emoji_tint_popup(anchor,clip,s).unwrap();
+            assert_eq!(layout.pills.len(),6);
+            assert!(clip.contains_rect(layout.panel));
+            for (i,pill) in layout.pills.iter().enumerate() {
+                assert!(clip.contains_rect(*pill) && pill.width()>=48.0*s-0.01);
+                assert!(layout.pills.iter().skip(i+1).all(|r| !r.intersects(*pill)));
+            }
+            assert!(layout_emoji_tint_popup(anchor.translate(vec2(width,0.0)),clip,s).is_none());
+        }
+    }
+}
+
 /// Shared SteamOS OSK keycap action alignment (`osk.default.layout.json` & `tb1d3.osk.*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SteamOskActionPlacement {
