@@ -142,6 +142,16 @@ pub enum CallEnd {
     Failed(String),
 }
 
+/// Preferred voice transmission threshold; not noise or echo cancellation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VoiceGateLevel {
+    #[default]
+    Off,
+    Low,
+    Medium,
+    High,
+}
+
 /// A single edit against the settings and call observed by this session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VoiceSettingsTicket {
@@ -156,6 +166,9 @@ pub enum VoiceSettingsChange {
     Input(Option<String>),
     Output(Option<String>),
     InputGain(f32),
+    /// The capture revision is a stale-intent fence, never permission to record.
+    NoiseGate { level: VoiceGateLevel, capture: Option<u64> },
+    AutoGain { enabled: bool, capture: Option<u64> },
     OutputGain(f32),
     PushToTalk(bool),
     PushToTalkKey(String),
@@ -196,6 +209,10 @@ pub struct VoiceSettingsReadback {
     pub session: Option<VoiceSessionScope>,
     pub revision: u64,
     pub receipt: Option<VoiceSettingsReceipt>,
+    /// Only the original actor/worker response may certify these preferences
+    /// as configured in a particular engine. This does not certify capture.
+    pub processing_applied: Option<(VoiceCallScope, u64, VoiceGateLevel, bool)>,
+    pub processing_pending: Option<VoiceSettingsTicket>,
     /// Missing while a fresh enumeration is still in flight or unavailable.
     pub inventory_revision: Option<u64>,
     pub input_device: VoiceDeviceReadback,
@@ -228,6 +245,8 @@ pub struct VoiceSettings {
     /// 1.0 is normal; up to 4.0.
     pub input_volume: f32,
     pub output_volume: f32,
+    pub noise_gate: VoiceGateLevel,
+    pub auto_gain_control: bool,
     pub push_to_talk: bool,
     /// The key's name (see `voice::ptt::KEYS`).
     pub push_to_talk_key: String,
@@ -241,7 +260,7 @@ pub struct VoiceSettings {
 
 impl Default for VoiceSettings {
     fn default() -> Self {
-        Self { input: None, output: None, input_volume: 1.0, output_volume: 1.0, push_to_talk: false, push_to_talk_key: "Mouse4".into(), people: HashMap::new(), people_muted: HashSet::new(), readback: VoiceSettingsReadback::default() }
+        Self { input: None, output: None, input_volume: 1.0, output_volume: 1.0, noise_gate: VoiceGateLevel::Off, auto_gain_control: false, push_to_talk: false, push_to_talk_key: "Mouse4".into(), people: HashMap::new(), people_muted: HashSet::new(), readback: VoiceSettingsReadback::default() }
     }
 }
 
@@ -336,6 +355,8 @@ mod tests {
         use serde::de::value::{Error, MapDeserializer};
         let old = MapDeserializer::<_, Error>::new([("push_to_talk", true)].into_iter());
         let s = VoiceSettings::deserialize(old).unwrap();
+        assert_eq!(s.noise_gate, VoiceGateLevel::Off);
+        assert!(!s.auto_gain_control);
         assert!(s.push_to_talk);
         assert_eq!(s.output_volume, 1.0);
         assert_eq!(s.push_to_talk_key, "Mouse4");

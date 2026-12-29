@@ -199,9 +199,26 @@ impl Gate {
     }
 }
 
+/// Evidence of the latest configuration installed in a particular worker.
+/// Replacing it, terminating the worker or retiring the engine invalidates it.
+pub struct InputProcessingReadback {
+    owner: std::sync::Weak<Shared>,
+    installed: std::sync::Weak<InputProcessingConfig>,
+}
+
+impl InputProcessingReadback {
+    pub fn current_for(&self, engine: &Engine) -> Option<InputProcessingConfig> {
+        if !self.owner.ptr_eq(&Arc::downgrade(&engine.shared))
+            || engine.shared.retired.load(Ordering::Acquire) { return None; }
+        self.installed.upgrade().map(|current| *current)
+    }
+}
+
+type ProcessingReply = Box<dyn FnOnce(InputProcessingReadback) + Send>;
+
 enum Control {
     InputGain(f32),
-    InputProcessing(InputProcessingConfig),
+    InputProcessing(InputProcessingConfig, Option<ProcessingReply>),
     Input { request: Option<u64>, device: Option<String> },
     Output(OutputRequest),
     Barrier(ControlSender<()>),
@@ -649,7 +666,16 @@ impl Engine {
     /// Configure the outgoing PCM path only. Does not open or authorize input,
     /// change manual volume, or perturb the receive/output policy or RTP clock.
     pub fn set_input_processing(&self, config: InputProcessingConfig) {
-        let _ = self.control.send(Control::InputProcessing(config));
+        let _ = self.control.send(Control::InputProcessing(config, None));
+    }
+
+    /// Queuing is not application. The callback must only enqueue a wake;
+    /// the actor can read the worker's proof without waiting on either thread.
+    pub fn set_input_processing_tracked(&self, config: InputProcessingConfig,
+        reply: impl FnOnce(InputProcessingReadback) + Send + 'static,
+    ) -> bool {
+        !self.shared.retired.load(Ordering::Acquire)
+            && self.control.send(Control::InputProcessing(config, Some(Box::new(reply)))).is_ok()
     }
 
     pub fn set_receive_members(&self, call: ptt::PadCall, members: Vec<ReceiveMember>) -> bool {
@@ -1202,13 +1228,14 @@ struct AudioSender {
     last_samples: Option<u64>,
     gain: f32,
     processing: InputProcessor,
+    installed_processing: Option<Arc<InputProcessingConfig>>,
     last_speech: Option<PcmTime>,
 }
 impl AudioSender {
     fn new(gain: f32, ssrc: u32) -> Self {
         Self { encoder: None, seq: (ssrc as u64 ^ std::process::id() as u64) & 0x3fff,
             origin: Instant::now(), base_time: ssrc.rotate_left(13), last_samples: None,
-            gain: finite_gain(gain), processing: InputProcessor::default(), last_speech: None }
+            gain: finite_gain(gain), processing: InputProcessor::default(), installed_processing: None, last_speech: None }
     }
     fn begin(&mut self) -> Result<(), String> {
         self.clear();
@@ -1221,7 +1248,10 @@ impl AudioSender {
         self.processing.reset();
     }
     fn set_processing(&mut self, config: InputProcessingConfig) {
+        // An equal-value replacement is still a different operation.
+        self.installed_processing = None;
         self.processing.configure(config);
+        self.installed_processing = Some(Arc::new(config));
     }
     fn talking_at(&self, now: PcmTime) -> bool {
         self.last_speech.is_some_and(|speech| !now.exceeds(speech, TALKING_HOLD))
@@ -1320,7 +1350,13 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                     }
                     sender.gain = g;
                 }
-                Control::InputProcessing(config) => sender.set_processing(config),
+                Control::InputProcessing(config, reply) => {
+                    sender.set_processing(config);
+                    if let (Some(reply), Some(installed)) = (reply, &sender.installed_processing) {
+                        reply(InputProcessingReadback { owner: Arc::downgrade(&shared),
+                            installed: Arc::downgrade(installed) });
+                    }
+                },
                 Control::Input { request, device } => {
                     let result = backend.resolve_input(device.as_deref());
                     if let Ok(route) = &result {
@@ -2240,6 +2276,31 @@ mod tests {
         wait_for(|| f.wire.load(Ordering::SeqCst) == 1);
     }
 
+
+    #[test]
+    fn w52_processing_readback_requires_exact_worker_and_latest_installed_request() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let (e, fake, _) = engine(EngineConfig { muted: true, ..Default::default() });
+        let desired = InputProcessingConfig { noise_gate: crate::NoiseGateLevel::High, auto_gain_control: true };
+        let request = |engine: &Engine, cfg| {
+            let (tx, rx) = mpsc::channel();
+            assert!(engine.set_input_processing_tracked(cfg, move |proof| { let _ = tx.send(proof); }));
+            rx.recv_timeout(Duration::from_secs(2)).expect("fake worker did not acknowledge")
+        };
+        let old = request(&e, desired);
+        assert_eq!(old.current_for(&e), Some(desired));
+        let current = request(&e, desired); // equal value, fresh request
+        assert_eq!(old.current_for(&e), None);
+        assert_eq!(current.current_for(&e), Some(desired));
+        assert_eq!(fake.opens.load(Ordering::SeqCst), 0);
+        e.retire_call();
+        assert_eq!(current.current_for(&e), None);
+        let (replacement, newer, _) = engine(EngineConfig { muted: true, ..Default::default() });
+        assert_eq!(current.current_for(&replacement), None);
+        let next = request(&replacement, InputProcessingConfig::default());
+        assert_eq!(next.current_for(&replacement), Some(InputProcessingConfig::default()));
+        assert_eq!(newer.opens.load(Ordering::SeqCst), 0);
+    }
 
     #[test]
     fn w52_voice_processing_authority_ptt_mute_zero_and_device_edges() {

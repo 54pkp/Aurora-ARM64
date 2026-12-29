@@ -36,47 +36,71 @@ pub(super) fn read(downloads: &Downloads, state: &client::State, demo: bool) -> 
         // Only ARM retires queue/history on a direct account replacement.
         // The projection receives no Ctx, actions, or command sender.
         if demo { return unavailable(); }
-        if let Err(status) = owner_ready(state) { return summary(status); }
-        let held = &state.held;
-        let warning = crate::builtin::downloads::held_ui::warning(held);
-        let mode = match snapshot_mode(state, held.catalog_ready) {
-            Ok(mode) => mode,
-            Err(status) => return disclose_warning(summary(status), warning, false, state.online()),
-        };
         let frame = downloads.native_queue_frame(state);
-        if mode == SnapshotMode::Reconnecting {
-            let rows = reconnecting_rows(state, frame.as_ref(), &|bytes| downloads.tv_rate(bytes));
-            return disclose_warning(rows, warning, false, false);
-        }
-        let held_rows = fold_holds(held.rows.iter().map(|row| {
-            (row.request.app_id, hold_tag(&row.reason))
-        }));
-        let Some(frame) = frame else {
-            return disclose_warning(summary(t!("Unknown")), warning, false, state.online());
-        };
-        let mode = if !frame.queue_published && mode == SnapshotMode::Ready && state.online() {
-            SnapshotMode::CatalogPending
-        } else { mode };
-        let sampled = current_worker_readback(&frame, state.steam_id, state.launch_epoch, mode, |job| {
-            downloads.native_throughput(state, job).and_then(|view| view.rates)
-        });
-        let worker = frame.worker.map(|(id, _)| WorkerView {
-            id,
-            sampled_this_job: sampled.is_some(),
-            pause: PauseHint::from_snapshot(held.paused_for_game(id),
-                held.paused.as_ref().is_some_and(|(app, _)| *app == id)),
-        });
+        let held = &state.held;
         let show_bits = downloads.tv_settings().show_bits;
-        let rows = project_with_receipt(state, &held_rows, worker, mode, &frame.upcoming, |id| {
-            frame.last_result.is_some_and(|r| r.app == id)
-        }, |bytes| observed_wire_rate(bytes, show_bits, |n| downloads.tv_rate(n)), sampled);
-        disclose_warning(rows, warning, mode == SnapshotMode::Ready, state.online())
+        read_snapshot(
+            state,
+            super::super::security::personal_scope(state).is_some(),
+            frame.as_ref(),
+            crate::builtin::downloads::held_ui::warning(held),
+            || fold_holds(held.rows.iter().map(|row| (row.request.app_id, hold_tag(&row.reason)))),
+            |id| PauseHint::from_snapshot(held.paused_for_game(id),
+                held.paused.as_ref().is_some_and(|(app, _)| *app == id)),
+            |bytes| observed_wire_rate(bytes, show_bits, |n| downloads.tv_rate(n)),
+            |job| downloads.native_throughput(state, job).and_then(|view| view.rates),
+        )
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     {
         let _ = (downloads, state, demo);
         unavailable()
     }
+}
+
+// Also used by synthetic tests: without the current owner/epoch publication
+// a raw State cache must not reveal held warnings, app rows, or completion.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn read_snapshot(
+    state: &client::State,
+    account_confirmed: bool,
+    frame: Option<&crate::builtin::downloads::NativeQueueFrame>,
+    warning: Option<&str>,
+    held_rows: impl FnOnce() -> BTreeMap<AppId, HoldTag>,
+    pause: impl FnOnce(AppId) -> PauseHint,
+    rate: impl Fn(u64) -> String,
+    fresh_rates: impl FnOnce(&crate::builtin::downloads::NativeTransfer) -> Option<(u64, u64)>,
+) -> Vec<Row> {
+    // A Held event carries an owner, not an authentication generation. Before
+    // the new account receipt, it could be mistaken for the old same-owner
+    // frame, even when Link has already gone Online.
+    let frame = frame.filter(|_| account_confirmed);
+    let mode = match snapshot_mode(state, frame.is_some_and(|frame| frame.catalog_ready)) {
+        Ok(mode) => mode,
+        Err(status) => return summary(status),
+    };
+    let Some(frame) = frame else {
+        if mode == SnapshotMode::Reconnecting { return summary(t!("Reconnecting…")); }
+        if state.online() { return summary(t!("Loading…")); }
+        return summary(&uncertain_status(false));
+    };
+    if mode == SnapshotMode::Reconnecting {
+        return disclose_warning(reconnecting_rows(state, Some(frame), &rate), warning, false, false);
+    }
+    let mode = if !frame.queue_published && mode == SnapshotMode::Ready && state.online() {
+        SnapshotMode::CatalogPending
+    } else { mode };
+    let sampled = current_worker_readback(frame, state.steam_id, state.launch_epoch, mode, fresh_rates);
+    let worker = frame.worker.map(|(id, _)| WorkerView {
+        id,
+        sampled_this_job: sampled.is_some(),
+        pause: pause(id),
+    });
+    let rows = project_with_receipt(state, &held_rows(), worker, mode, &frame.upcoming, |id| {
+        frame.last_result.is_some_and(|r| r.job != 0
+            && (r.owner, r.login_epoch, r.app) == (state.steam_id, state.launch_epoch, id))
+    }, rate, sampled);
+    disclose_warning(rows, warning, mode == SnapshotMode::Ready, state.online())
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -139,9 +163,9 @@ fn summary(value: &str) -> Vec<Row> {
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn owner_ready(state: &client::State) -> Result<(), &'static str> {
-    use client::state::Phase::{Connecting, Guard, LoggedIn, Qr};
-    if matches!(&state.phase, Connecting | Qr(_) | Guard(_)) {
-        return Err(t!("Loading…"));
+    use client::state::Phase::LoggedIn;
+    if super::super::account::settings_authenticating(&state.phase) {
+        return Err(t!("Signing in…"));
     }
     if state.phase != LoggedIn || state.steam_id == 0 || state.account == "demo" {
         return Err(t!("Unavailable"));
@@ -673,6 +697,8 @@ mod tests {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             use extensions::Extension;
+            // Normal Settings scope observes the same admitted synthetic event.
+            crate::bigpicture::BigPicture::default().observe_settings_family(state, &event, None);
             let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
             // No runtime, actor, network, or actual download: commands can
             // only enter this test's discarded in-memory channel.
@@ -834,7 +860,7 @@ mod tests {
         state.steam_id = 0;
         assert_eq!(snapshot_mode(&state, true), Err(t!("Unavailable")));
         state.phase = client::state::Phase::Connecting;
-        assert_eq!(snapshot_mode(&state, true), Err(t!("Loading…")));
+        assert_eq!(snapshot_mode(&state, true), Err(t!("Signing in…")));
         state = session();
         assert_eq!(snapshot_mode(&state, false), Ok(SnapshotMode::CatalogPending));
         let rows = disclose_warning(summary(t!("No active downloads")), Some("fixture warning"), true, true);
@@ -978,10 +1004,11 @@ mod tests {
         fixture_event(&mut downloads, &mut state, client::Event::Link(client::Link::Offline));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
-            // No owner-scoped held publication yet: even a logged-in offline
-            // state must not claim a queue.
+            // Genuine offline mode is known, but this login has not received
+            // its Download publication: do not claim a queue or its status.
+            let offline_unknown = uncertain_status(false);
             assert_eq!(read(&super::read(&downloads, &state, false)),
-                vec![(t!("Downloads"), t!("Unknown"))]);
+                vec![(t!("Downloads"), offline_unknown.as_str())]);
             fixture_held(&mut downloads, &mut state, false, false, false);
         }
         fixture_event(&mut downloads, &mut state, client::Event::DownloadQueue(vec![71, 72]));
@@ -1479,6 +1506,69 @@ mod tests {
         assert!(rows[2].1.contains("50%") && rows[2].1.contains(t!("Downloads paused while you play")));
     }
 
+    #[test]
+    fn w52_download_recovery_waits_for_account_and_queue_publication_not_old_completion() {
+        use crate::builtin::downloads::{NativeQueueFrame, NativeTransferOutcome, NativeTransferResult};
+        use client::{Event, Link};
+
+        let mut state = session();
+        state.launch_epoch = 7;
+        state.downloads.insert(71, DownloadStatus { app_id: 71, phase: Phase::Done, ..Default::default() });
+        let old_warning = "fixture previous-login persistence warning";
+        let no_frame = |state: &client::State| read_snapshot(
+            state, true, None, Some(old_warning), || panic!("unscoped held cache"),
+            |_| panic!("unscoped pause"), |_| panic!("unscoped rate"), |_| panic!("unscoped worker"),
+        );
+
+        state.apply(&Event::Link(Link::Offline));
+        let offline = uncertain_status(false);
+        assert_eq!(read(&no_frame(&state)), vec![(t!("Downloads"), offline.as_str())]);
+        state.apply(&Event::Link(Link::Reconnecting { attempt: 1, retry_in: 2 }));
+        assert_eq!(read(&no_frame(&state)), vec![(t!("Downloads"), t!("Reconnecting…"))]);
+
+        state.apply(&Event::Connecting);
+        assert_eq!(read(&no_frame(&state)), vec![(t!("Downloads"), t!("Signing in…"))]);
+        state.apply(&Event::LoggedIn { steam_id: 5, account: "fixture".into() });
+        state.apply(&Event::Link(Link::Online));
+        assert_eq!(read(&no_frame(&state)), vec![(t!("Downloads"), t!("Loading…"))]);
+        let mut frame = NativeQueueFrame {
+            worker: None, current: None, upcoming: Vec::new(), queue_published: true,
+            catalog_ready: true, last_result: Some(NativeTransferResult {
+                owner: 5, login_epoch: 7, app: 71, job: 8, outcome: NativeTransferOutcome::Completed,
+            }),
+        };
+        // Even a late same-owner frame cannot resurrect completion before
+        // the Settings account receipt admits the new authentication.
+        let rows = read_snapshot(&state, false, Some(&frame), Some(old_warning),
+            || panic!("unconfirmed cache"), |_| panic!("unconfirmed pause"),
+            |_| panic!("unconfirmed rate"), |_| panic!("unconfirmed worker"));
+        assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Loading…"))]);
+
+        state.apply(&Event::LaunchEpoch { owner: 5, epoch: 8 });
+        assert_eq!(state.launch_epoch, 8);
+        // Even a ready catalog/fresh-looking history cannot certify that
+        // the actual queue has been republished for the new account receipt.
+        frame.queue_published = false;
+        frame.last_result.as_mut().unwrap().login_epoch = 8;
+        state.downloads.insert(71, DownloadStatus { app_id: 71, phase: Phase::Done, ..Default::default() });
+        let rows = read_snapshot(&state, true, Some(&frame), None, BTreeMap::new,
+            |_| panic!("unpublished pause"), |_| panic!("unpublished rate"), |_| panic!("unpublished worker"));
+        assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Loading…"))]);
+
+        frame.last_result.as_mut().unwrap().login_epoch = 7;
+        frame.queue_published = true;
+        frame.upcoming = vec![72];
+        state.download_queue = vec![72];
+        let rows = read_snapshot(&state, true, Some(&frame), None, BTreeMap::new,
+            |_| panic!("queued pause"), |_| panic!("queued rate"), |_| panic!("queued worker"));
+        assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Unknown")), ("#72", t!("Queued"))]);
+        state.downloads.clear();
+        frame.last_result = None;
+        let rows = read_snapshot(&state, true, Some(&frame), None, BTreeMap::new,
+            |_| panic!("queued pause"), |_| panic!("queued rate"), |_| panic!("queued worker"));
+        assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Read-only")), ("#72", t!("Queued"))]);
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     #[test]
     fn production_catalog_refresh_reconnect_and_account_gate_are_distinct() {
@@ -1503,7 +1593,7 @@ mod tests {
         fixture_event(&mut downloads, &mut state, client::Event::Link(client::Link::Online));
         // A new login without a publication has no native frame.
         assert_eq!(read(&super::read(&downloads, &state, false)),
-            vec![(t!("Downloads"), t!("Unknown"))]);
+            vec![(t!("Downloads"), t!("Loading…"))]);
         fixture_held(&mut downloads, &mut state, false, false, false);
         let rows = super::read(&downloads, &state, false);
         assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Loading…"))]);
@@ -1511,7 +1601,7 @@ mod tests {
         fixture_event(&mut downloads, &mut state, client::Event::DownloadQueue(vec![72]));
         fixture_login(&mut downloads, &mut state, 6, 9);
         assert_eq!(read(&super::read(&downloads, &state, false)),
-            vec![(t!("Downloads"), t!("Unknown"))]);
+            vec![(t!("Downloads"), t!("Loading…"))]);
         fixture_held(&mut downloads, &mut state, true, false, false);
         assert_eq!(read(&super::read(&downloads, &state, false)),
             vec![(t!("Downloads"), t!("Loading…"))]);

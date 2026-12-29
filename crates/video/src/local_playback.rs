@@ -79,6 +79,80 @@ mod tests {
     }
 
     #[test]
+    fn w52_indexed_first_tail_seek_uses_last_pts_and_its_decode_predecessor() {
+        use crate::mp4::{Track, Codec, Sample};
+        let mut track=Track::local_index(1,1_000,
+            Codec::H264{nal_len:4,sps:vec![],pps:vec![]},16,16).unwrap();
+        track.duration=8_000; // nominal can extend beyond the video picture tail
+        track.delay=10;
+        let s=|dts,cts,duration,key| Sample{offset:0,size:1,dts,cts,duration,key};
+        track.samples=vec![
+            s(100,0,40,true),
+            s(1_000,0,81,true),
+            s(2_000,5_000,43,false), // latest presentation, before next key in decode order
+            s(3_000,0,57,true),
+        ];
+        let (spans, tail)=super::presentation_timeline(&track, || true).unwrap();
+        assert_eq!(spans[0],(90_000,130_000)); // nonzero start, edit delay, VFR
+        assert_eq!(spans.last().copied(),Some((6_990_000,7_033_000)));
+        let indexed=tail.unwrap();
+        assert_eq!(indexed.start,1);
+        assert_eq!(indexed.plan_for(7_032_999),Some(super::TailPlan{start:1,prefix_end:6_990_000}));
+        assert_eq!(super::seek_start(&track,7_032_999),3, "PTS-only key choice can omit the last picture");
+        assert!(indexed.plan_for(6_989_999).is_none());
+        assert!(indexed.plan_for(7_033_000).is_none());
+
+        let sh=crate::Player::new_shared(&egui::Context::default(),Default::default(),None);
+        let mut st=sh.lock();
+        st.duration=8.0;
+        st.local_index_tail=tail;
+        st.ready=true;
+        // The actual ordinary seek function used by Player::seek already
+        // knows the fence, both for the first right-end drag and skip-forward.
+        for target in [8.0,7.999_999,6.9+5.0,7.5] {
+            assert_eq!((st.ordinary_local_target(target).unwrap()*1e6).round() as i64,7_032_999);
+        }
+        assert_eq!(st.ordinary_local_target(3.123),Some(3.123));
+        assert_eq!(st.ordinary_local_target(f64::NAN),None);
+        assert!(!st.has_frame && !st.video_eos && st.local_frame_end.is_none() && st.local_seek_end.is_none());
+        st.restart(0.0);
+        assert_eq!(st.local_index_tail,tail);
+        assert!(!st.has_frame && !st.video_eos);
+        st.local_seek_end=Some(6.123); // actual decoder evidence wins over metadata
+        assert_eq!((st.ordinary_local_target(8.0).unwrap()*1e6).round() as i64,6_122_999);
+        drop(st);
+        let reopened=crate::Player::new_shared(&egui::Context::default(),Default::default(),None);
+        let mut state=reopened.lock();
+        state.duration=8.0; // identical duration, distinct verified source
+        assert_eq!(state.local_index_tail,None);
+        assert_eq!(state.ordinary_local_target(7.5),Some(7.5));
+    }
+
+    #[test]
+    fn w52_unproved_last_interval_never_creates_a_first_tail_fence() {
+        use crate::mp4::{Track,Codec,Sample};
+        let mut track=Track::local_index(1,1_000,
+            Codec::H264{nal_len:4,sps:vec![],pps:vec![]},16,16).unwrap();
+        track.duration=100;
+        track.samples=vec![
+            Sample{offset:0,size:1,dts:10,cts:0,duration:20,key:true},
+            Sample{offset:1,size:1,dts:70,cts:0,duration:0,key:false},
+        ];
+        let (spans, tail)=super::presentation_timeline(&track,||true).unwrap();
+        assert_eq!(spans,vec![(10_000,30_000),(70_000,70_000)]);
+        assert_eq!(tail,None,"unknown final duration cannot borrow earlier interval");
+        track.samples[1].duration=30;
+        track.duration=70;
+        assert_eq!(super::presentation_timeline(&track,||true).unwrap().1,None);
+        track.duration=0;
+        assert!(super::presentation_timeline(&track,||true).is_none());
+        track.duration=100;
+        assert!(super::presentation_timeline(&track,||false).is_none());
+        track.samples[1].dts=10;
+        assert!(super::presentation_timeline(&track,||true).is_none(),"ambiguous duplicate PTS");
+    }
+
+    #[test]
     fn w52_retired_decode_error_cannot_fail_a_successor_seek() {
         use std::sync::atomic::Ordering;
         let sh = crate::Player::new_shared(&egui::Context::default(), Default::default(), None);
@@ -315,6 +389,35 @@ mod tests {
         assert_eq!(st.local_frame_end, Some(1.48));
         assert_eq!(st.local_seek_end, Some(1.48));
         assert!(st.paused && !st.video_eos);
+        drop(st);
+
+        // Same original synthetic VFR bitstream, new Shared (first seek,
+        // never EOF-discovered). The indexed path succeeds on one decode
+        // epoch instead of first decoding an empty nominal tail gap.
+        let (spans, indexed)=super::presentation_timeline(&track,||true).unwrap();
+        let indexed=indexed.unwrap();
+        let fresh=crate::Player::new_shared(&egui::Context::default(),Default::default(),None);
+        let target={
+            let mut st=fresh.lock();
+            st.duration=2.24;
+            st.local_index_tail=Some(indexed);
+            let target=st.ordinary_local_target(requested as f64/1e6).unwrap();
+            st.target=target;
+            (target*1e6).round() as i64
+        };
+        assert_eq!(target,1_479_999);
+        let plan=indexed.plan_for(target).unwrap();
+        codec.flush().unwrap();
+        let decoded=super::decode_video_epoch(&fresh,0,&track,&data,&spans,target,
+            plan.start,None,&mut codec).unwrap();
+        assert!(decoded.presented && decoded.drained);
+        assert_eq!(decoded.tail(plan.start,Some(plan)),Some(super::PresentableTail{pts:1_440_000,end:1_480_000}));
+        let st=fresh.lock();
+        assert_eq!(st.epoch,0);
+        assert_eq!(st.frames.len(),1);
+        assert_eq!(st.frames.front().unwrap().pts,1.44);
+        assert_eq!(st.local_frame_end,Some(1.48));
+        assert!(!st.video_eos && st.local_seek_end.is_none(),"actual paint and EOF remain separate");
     }
 
     #[test]
@@ -394,15 +497,62 @@ fn times(sample: &mp4::Sample, delay: i64, scale: u32) -> Option<(i64, i64)> {
 /// This adds no packet/decoded-image allocation and remains under the
 /// existing sample-table bound.
 pub(crate) fn presentation_spans(track: &Track, live: impl Fn() -> bool) -> Option<Vec<(i64,i64)>> {
+    presentation_timeline(track, live).map(|(spans, _)| spans)
+}
+
+/// An indexed candidate is a positioning fence, not a decoded or painted
+/// picture receipt. Its decode predecessor comes from the very same verified
+/// sample table (DTS order), not the key with the latest eligible PTS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IndexedTail {
+    pts_us: i64,
+    end_us: i64,
+    start: usize,
+}
+
+impl IndexedTail {
+    fn new((pts_us, end_us): (i64,i64), start: usize) -> Option<Self> {
+        // The Player/codec exchange seconds as f64 but submit whole
+        // microseconds. Decline a tail whose final tick cannot round-trip.
+        let exact = |us: i64| ((us as f64 / 1e6) * 1e6).round() as i64 == us;
+        (pts_us >= 0 && end_us > pts_us && end_us <= (1_i64 << 53)
+            && exact(pts_us) && exact(end_us) && exact(end_us - 1))
+            .then_some(Self { pts_us, end_us, start })
+    }
+
+    pub(crate) fn bound_target(self, requested: f64) -> f64 {
+        requested.min((self.end_us - 1) as f64 / 1e6)
+    }
+
+    fn plan_for(self, target: i64) -> Option<TailPlan> {
+        (target >= self.pts_us && target < self.end_us).then_some(TailPlan {
+            start: self.start,
+            // Every earlier indexed PTS is strictly smaller; the sorted
+            // intervals are capped by their successor, so no excluded
+            // earlier interval can extend beyond this last PTS.
+            prefix_end: self.pts_us,
+        })
+    }
+}
+
+pub(crate) fn presentation_timeline(track: &Track, live: impl Fn() -> bool)
+    -> Option<(Vec<(i64,i64)>, Option<IndexedTail>)>
+{
     if track.samples.is_empty() || track.samples.len() > mp4::MAX_SAMPLES { return None; }
     let movie_end = clock_us(i64::try_from(track.duration).ok()?, track.timescale)?;
     if movie_end <= 0 { return None; }
     let mut spans = Vec::new();
     spans.try_reserve_exact(track.samples.len()).ok()?;
-    for sample in &track.samples {
+    let mut key_start = None;
+    let mut last_index = None;
+    for (index, sample) in track.samples.iter().enumerate() {
         if !live() { return None; }
+        if sample.key { key_start = Some(index); }
         let start_ticks = sample.dts.checked_add(sample.cts)?.checked_sub(track.delay)?;
         let pts = clock_us(start_ticks, track.timescale)?;
+        if last_index.is_none_or(|(last_pts, _)| pts > last_pts) {
+            last_index = Some((pts, key_start));
+        }
         let end = if sample.duration == 0 { i64::MIN }
             else { clock_us(start_ticks.checked_add(i64::from(sample.duration))?, track.timescale)? };
         spans.push((pts, end));
@@ -421,7 +571,13 @@ pub(crate) fn presentation_spans(track: &Track, live: impl Fn() -> bool) -> Opti
         }.min(movie_end);
         spans[i].1 = end;
     }
-    live().then_some(spans)
+    // Do not promote an earlier positive interval when the actual last
+    // indexed sample has unknown/zero duration or cannot be presented.
+    let tail = spans.last().copied().zip(last_index).and_then(|(span, (pts, key))| {
+        (span.0 == pts).then_some(())?;
+        IndexedTail::new(span, key?)
+    });
+    live().then_some((spans, tail))
 }
 
 fn clipped_picture_span(span: (i64,i64), target: i64,
@@ -787,7 +943,8 @@ fn decode_epoch_result<T>(sh: &Shared, epoch: u64, result: Result<T, String>) ->
     Err(error)
 }
 
-fn video(sh:&Shared,t:&Track,b:&[u8],spans:&[(i64,i64)])->Result<(),String>{
+fn video(sh:&Shared,t:&Track,b:&[u8],spans:&[(i64,i64)],
+    indexed_tail: Option<IndexedTail>)->Result<(),String>{
     let mut dec=codec::Decoder::h264().map_err(|e|e.to_string())?;
     let selection = sh.local.as_ref().and_then(|c| c.selection_bounds());
     let mut tail_plan = None;
@@ -798,21 +955,27 @@ fn video(sh:&Shared,t:&Track,b:&[u8],spans:&[(i64,i64)])->Result<(),String>{
             let st=sh.lock();
             (st.epoch,(st.target*1e6).round() as i64)
         };
-        // Publish initial playback without scanning the suffix metadata.
-        // Build it only on the first ordinary positional request.
-        if selection.is_none() && target > 0 && !planned_once {
+        // The first seek into the indexed final interval starts from its
+        // actual decode predecessor. No second table scan or speculative
+        // empty decode-and-restart is needed. This is a normal keyframe seek,
+        // not an extra predecode of the file. Keep the bounded optional suffix
+        // recovery for unproved tails/interior requests, as before.
+        let indexed_plan = indexed_tail.and_then(|tail| tail.plan_for(target));
+        if selection.is_none() && target > 0 && indexed_plan.is_none() && !planned_once {
             tail_plan = TailPlan::new(t, spans, || !sh.stopped());
             planned_once = true;
         }
+        let plan = indexed_plan.or(tail_plan);
         let retry_start = retry.take().and_then(|(generation, start)| (generation == epoch).then_some(start));
-        let planned = tail_plan.and_then(|plan| plan.start_for(target));
+        let planned = indexed_plan.map(|plan| plan.start)
+            .or_else(|| tail_plan.and_then(|plan| plan.start_for(target)));
         let start = retry_start.or(planned).unwrap_or_else(|| seek_start(t,target));
         if decode_epoch_result(sh, epoch, dec.flush().map_err(|e| e.to_string()))?.is_none() {
             continue;
         }
         let decoded = decode_video_epoch(sh,epoch,t,b,spans,target,start,selection,&mut dec);
         let Some(read) = decode_epoch_result(sh, epoch, decoded)? else { continue; };
-        if selection.is_none() && let Some(tail) = read.tail(start, tail_plan) {
+        if selection.is_none() && let Some(tail) = read.tail(start, plan) {
             let result = apply_presentable_tail(sh, epoch, target, tail,
                 !read.presented && planned.is_some() && retry_start.is_none());
             let Some(next) = decode_epoch_result(sh, epoch, result)? else { continue; };
@@ -837,15 +1000,12 @@ fn video(sh:&Shared,t:&Track,b:&[u8],spans:&[(i64,i64)])->Result<(),String>{
 
 /// Each decoder lives wholly on its own worker. Scope joins all PCM work
 /// before the reader's terminal receipt can become available.
-pub(crate) fn play_verified(sh:&Arc<Shared>,movie:&mp4::Movie,bytes:&[u8])->Result<(),String>{
+pub(crate) fn play_verified(sh:&Arc<Shared>,movie:&mp4::Movie,bytes:&[u8],
+    spans: &[(i64,i64)], indexed_tail: Option<IndexedTail>)->Result<(),String>{
     let t=movie.video().ok_or("Missing local video")?;
-    let spans = presentation_spans(t, || !sh.stopped()).ok_or("Invalid local picture timeline")?;
     let selection = sh.local.as_ref().ok_or("Missing local playback authorization")?.selection_bounds();
-    if let Some(bounds) = selection {
-        if !covered_selection(&spans,bounds) {
-            return Err("No complete picture coverage of authorized selection".into());
-        }
-    }
+    // load_file has already validated any managed selection before publishing
+    // ready; consume that same immutable timeline, do not scan it again.
     std::thread::scope(|scope|{
         let audio_track = movie.audio().filter(|_| selection.is_none()
             || sh.local.as_ref().is_some_and(|c| c.selection_audio_available()));
@@ -870,7 +1030,8 @@ pub(crate) fn play_verified(sh:&Arc<Shared>,movie:&mp4::Movie,bytes:&[u8])->Resu
                 Err(_) => return Err("Could not start local audio".into()),
             }
         }else{None};
-        let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||video(sh,t,bytes,&spans)))
+        let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||video(sh,t,bytes,spans,
+            indexed_tail.filter(|_| selection.is_none()))))
             .unwrap_or_else(|_|Err("Local picture worker stopped unexpectedly".into()));
         if let Err(e)=&result {if !sh.stopped(){sh.fail(e.as_str());}}
         if let Some(h)=aud {h.join().map_err(|_|"Could not join local audio")??;}

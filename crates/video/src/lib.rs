@@ -211,9 +211,12 @@ pub(crate) struct St {
     /// presentation interval. Cleared on every decode restart; metadata
     /// duration or a drained worker alone cannot establish playback EOF.
     pub local_frame_end: Option<f64>,
-    /// Ordinary local seek bound from this verified image's sample table.
-    /// Survives epochs within the same Shared, never witnesses decoded EOF.
+    /// Actual decoded local picture bound. Survives seeks on the same Shared,
+    /// but is not itself a painted or terminal receipt.
     local_seek_end: Option<f64>,
+    /// The verified image's indexed last interval, available before the first
+    /// ordinary seek. Never used to establish a presented frame or EOF.
+    local_index_tail: Option<local_playback::IndexedTail>,
 
     pub audio: Audio,
     pub audio_eos: bool,
@@ -234,7 +237,12 @@ pub(crate) struct St {
 
 impl St {
     fn ordinary_local_target(&self, requested: f64) -> Option<f64> {
-        local_seek_target(requested, self.local_seek_end.unwrap_or(self.duration))
+        let target = local_seek_target(requested, self.local_seek_end.unwrap_or(self.duration))?;
+        // Actual decoder proof, when available, takes precedence. A new
+        // Player/Shared has no index receipt from an older publication.
+        Some(if self.local_seek_end.is_none() {
+            self.local_index_tail.map_or(target, |tail| tail.bound_target(target))
+        } else { target })
     }
 
     /// Start over from `t`: workers drop what they have and seek.
@@ -377,6 +385,7 @@ impl Player {
             video_eos: false,
             local_frame_end: None,
             local_seek_end: None,
+            local_index_tail: None,
             audio: Audio::Pending,
             audio_eos: false,
             clock: 0.0,
@@ -726,6 +735,7 @@ impl Player {
         let local = self.sh.local.is_some();
         // Serialize the seek with publication of the verified sample table.
         let mut st = self.sh.lock();
+        if local && self.sh.stopped() { return; }
         let t = if let Some(bounds) = selection {
             let Some(target) = bounds.target_seconds(t) else { return; };
             target
@@ -1461,6 +1471,7 @@ mod tests {
             video_eos: false,
             local_frame_end: None,
             local_seek_end: None,
+            local_index_tail: None,
             audio: Audio::Pending,
             audio_eos: false,
             clock: 0.0,

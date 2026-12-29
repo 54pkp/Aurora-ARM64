@@ -6196,13 +6196,21 @@ impl Library {
         entry.shortcut.launch_options.clone()
     }
 
+    // The original saved shortcut normalization also accepted balanced single
+    // quotes. Preserve that historical projection when handing raw metadata to
+    // the existing double-quote-aware launch parser; never mutate its identity.
+    fn shortcut_property_launch_path(value: &str) -> &str {
+        let trimmed = value.trim();
+        trimmed.strip_prefix('\'').and_then(|inner| inner.strip_suffix('\'')).unwrap_or(value)
+    }
+
     fn resolve_custom_shortcut_launch(&self, game: &CustomGame) -> ResolvedShortcutLaunch {
         let steam_app_id = game.steam_app_id.filter(|&id| id != 0);
         ResolvedShortcutLaunch {
             key: game.key(),
-            exe: game.exe.clone(),
+            exe: Self::shortcut_property_launch_path(&game.exe).to_owned(),
             launch_options: game.args.clone(),
-            start_dir: game.start_dir.clone(),
+            start_dir: Self::shortcut_property_launch_path(&game.start_dir).to_owned(),
             steam_app_id,
             compat_tool: game.shortcut_compat.clone(),
             is_plugin: false,
@@ -6300,7 +6308,7 @@ impl Library {
     }
 
     fn commit_shortcut_properties_with(&mut self, expected: &ShortcutPropertyDraft,
-        mut values: ShortcutPropertyValues,
+        values: ShortcutPropertyValues,
         persist: impl FnOnce(&ShortcutPropertyBook, &ShortcutPropertyBook) -> Result<(), &'static str>,
     ) -> Result<egui::Id, &'static str> {
         if self.shortcut_property_draft(expected.owner, expected.key).as_ref() != Some(expected) {
@@ -6312,15 +6320,21 @@ impl Library {
                 return Err(t!("No matching games"));
             }
         } else {
-            let mut normalized = CustomGame { name: values.name, exe: values.exe, start_dir: values.start_dir,
-                args: values.args, ..Default::default() };
-            normalized.normalize();
-            values.name = normalized.name;
-            values.exe = normalized.exe;
-            values.start_dir = normalized.start_dir;
-            values.args = normalized.args;
-            if values.name.is_empty() || values.exe.trim().is_empty()
-                || client::LaunchArgs::validate_shortcut_properties(&values.exe, &values.start_dir, &values.args).is_err() {
+            // Persist the explicitly reviewed literal metadata, never the
+            // normalized execution/import projection. An unchanged field's
+            // quoting and whitespace must survive a different field's Save.
+            if [&values.name, &values.exe, &values.start_dir, &values.args].into_iter()
+                .zip([&expected.values.name, &expected.values.exe, &expected.values.start_dir, &expected.values.args])
+                .any(|(value, old)| value != old && value.chars().count() > 4096) {
+                return Err(t!("Character limit"));
+            }
+            // Validate through the very same historical single-quote adapter
+            // that the resolved shortcut uses; the existing parser handles
+            // double quotes, empty and malformed paths and launch options.
+            if values.name.trim().is_empty() || values.exe.trim().is_empty()
+                || client::LaunchArgs::validate_shortcut_properties(
+                    Self::shortcut_property_launch_path(&values.exe),
+                    Self::shortcut_property_launch_path(&values.start_dir), &values.args).is_err() {
                 return Err(t!("Choose a program and enter a name."));
             }
         }
@@ -6349,8 +6363,19 @@ impl Library {
             let mut next = self.custom[index].clone();
             next.apply_properties(expected.entity.clone(), revision, values.clone());
             let key = next.key();
-            if self.custom.iter().enumerate().any(|(other, game)| other != index
-                && game.owner_account_id == Some(expected.owner) && game.key() == key) {
+            // Raw metadata changed, but preserve the previous normalized
+            // duplicate check on an isolated comparison copy. Never publish
+            // or execute that copy, and never compare across account owners.
+            let mut canonical = next.clone();
+            canonical.normalize();
+            let canonical_key = canonical.key();
+            if self.custom.iter().enumerate().any(|(other, game)| {
+                if other == index || game.owner_account_id != Some(expected.owner) { return false; }
+                if game.key() == key { return true; }
+                let mut candidate = game.clone();
+                candidate.normalize();
+                candidate.key() == canonical_key
+            }) {
                 return Err(t!("Already imported"));
             }
             local_update = Some((index, next));
@@ -11948,6 +11973,51 @@ mod themed_library_tests {
         recovered.restore_shortcut_properties();
         assert_eq!(recovered.custom[0].key(), key);
         assert_eq!(recovered.custom[1].property_values(), other.property_values());
+    }
+
+    #[test]
+    fn w52_shortcut_property_save_keeps_exact_literals_and_canonical_duplicate_guard() {
+        let mut library = Library::default();
+        library.account = Some(7);
+        let row = CustomGame { name: "  Synthetic title  ".into(),
+            exe: "  \"/synthetic/one game.exe\"  ".into(), // exact reviewed literal
+            start_dir: "  \"/synthetic/working dir\"  ".into(),
+            args: "  --name \"old value\"  ".into(), owner_account_id: Some(7), ..Default::default() };
+        let mut sibling = row.clone();
+        sibling.name = "Another synthetic title".into();
+        sibling.exe = "/synthetic/another game.exe".into();
+        sibling.start_dir = "/synthetic/working dir".into();
+        sibling.args = "  --name \"changed value\"  ".into();
+        library.custom.extend([row.clone(), sibling]);
+        let original = library.shortcut_property_draft(7, row.key()).unwrap();
+        let mut changed = original.values.clone();
+        changed.args = "  --name \"changed value\"  ".into();
+        let key = library.commit_shortcut_properties_with(&original, changed.clone(), |_, after| {
+            assert_eq!(after.records.values().next().unwrap().values, changed);
+            Ok(())
+        }).unwrap();
+        let current = library.shortcut_property_draft(7, key).unwrap();
+        assert_eq!(current.values, changed);
+        assert_eq!(current.values.name.as_bytes(), row.name.as_bytes());
+        assert_eq!(current.values.exe.as_bytes(), row.exe.as_bytes());
+        assert_eq!(current.values.start_dir.as_bytes(), row.start_dir.as_bytes());
+        for value in ["  \"/synthetic/another game.exe\"  ".to_owned(), "\"unclosed".to_owned()] {
+            let mut invalid = current.values.clone(); invalid.exe = value;
+            assert!(library.commit_shortcut_properties_with(&current, invalid, |_, _| panic!("must not persist invalid or duplicate")).is_err());
+        }
+        let mut too_long = current.values.clone(); too_long.args = "x".repeat(4097);
+        assert_eq!(library.commit_shortcut_properties_with(&current, too_long, |_, _| panic!("must not persist too long")), Err(t!("Character limit")));
+        assert_eq!(library.shortcut_property_draft(7, key), Some(current.clone()));
+        let mut single = current.values.clone();
+        single.exe = "  '/synthetic/unique game.exe'  ".into();
+        single.start_dir = "  '/synthetic/working dir'  ".into();
+        let single_key = library.commit_shortcut_properties_with(&current, single.clone(), |_, _| Ok(())).unwrap();
+        assert_eq!(library.shortcut_property_draft(7, single_key).unwrap().values, single);
+        let projected = library.resolve_shortcut_launch_by_key(single_key).unwrap();
+        assert_eq!(projected.key, single_key);
+        assert_eq!(projected.exe, "/synthetic/unique game.exe");
+        assert_eq!(projected.start_dir, "/synthetic/working dir");
+        assert_eq!(projected.launch_options, single.args);
     }
 
     #[test]
