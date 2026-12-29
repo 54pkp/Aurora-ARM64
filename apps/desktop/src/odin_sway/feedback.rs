@@ -456,6 +456,7 @@ struct AcceptedDisplay {
     /// Monotonic *observed* output generation within this broker, not
     /// claimed to be a compositor-provided activation generation.
     observed_generation: u64,
+    began: std::time::Instant,
     received: std::time::Instant,
     receipt: ScopedDisplayReceipt,
 }
@@ -615,7 +616,7 @@ impl FeedbackCache {
         let next_due = receipt.direct_expires.map_or(now + DISPLAY_TTL, |expires|
             expires.min(now + DISPLAY_TTL).max(now + DISPLAY_RETRY_MIN));
         self.accepted = Some(AcceptedDisplay { scope: ticket.scope.clone(), request: ticket.request,
-            observed_generation: self.observed_generation, received: now, receipt });
+            observed_generation: self.observed_generation, began: ticket.began, received: now, receipt });
         self.failures = 0;
         self.next_due = Some(next_due);
     }
@@ -635,6 +636,40 @@ impl FeedbackCache {
             .and(accepted.receipt.observation.output_flip);
         LiveDisplayFeedback { managed: true, hdr: accepted.receipt.observation.hdr, direct_scanout, output_flip }
     }
+
+    // Nominal physical mode only. Unlike presentation/direct-scanout evidence,
+    // this does not depend on a completed flip. It DOES require the existing
+    // accepted query and its continuously verified, unretired output watch.
+    fn current_mode_with_watch<P>(&self, scope: &DisplayScope, now: std::time::Instant,
+        watch: Option<&DisplayWatch<P>>) -> Option<ObservedCurrentOutputMode> {
+        let accepted = self.accepted.as_ref()?;
+        let watch = watch?;
+        if scope.connection.is_none() || self.scope.as_ref() != Some(scope) || &accepted.scope != scope
+            || accepted.request != self.seq || accepted.observed_generation != self.observed_generation
+            || accepted.observed_generation == 0 || *watch.retired.borrow()
+            || watch.connection != accepted.receipt.connection || self.pending.is_some()
+            || now.checked_duration_since(accepted.received).is_none_or(|age| age >= DISPLAY_TTL)
+            || self.mode_hint_at.is_some_and(|at| now.checked_duration_since(at).is_none_or(|age| age >= DISPLAY_TTL))
+            || self.mode_hint.as_ref().is_some_and(|hint| !hint.agrees(&accepted.receipt.observation))
+        { return None; }
+        Some(ObservedCurrentOutputMode {
+            mode: accepted.receipt.observation.target.mode.clone(),
+            observed_generation: accepted.observed_generation,
+            began: accepted.began,
+            observed_at: accepted.received,
+        })
+    }
+}
+
+/// A read-only sample of the broker's exact unique powered output mode.
+/// Its generation is the broker's observed output identity, NOT a game render
+/// or native game-scaling ticket generation and NOT a presentation rate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ObservedCurrentOutputMode {
+    pub(crate) mode: CurrentOutputMode,
+    pub(crate) observed_generation: u64,
+    pub(crate) began: std::time::Instant,
+    pub(crate) observed_at: std::time::Instant,
 }
 
 static DISPLAY_FEEDBACK: std::sync::LazyLock<std::sync::Mutex<FeedbackCache>> =
@@ -648,6 +683,14 @@ pub(crate) fn live_display_feedback(wake: u64) -> LiveDisplayFeedback {
     DISPLAY_FEEDBACK.try_lock().ok().map_or(LiveDisplayFeedback {
         managed: true, ..Default::default()
     }, |cache| cache.snapshot(&scope, std::time::Instant::now()))
+}
+
+/// Passive same-scope read: no additional IPC, hardware or process inspection.
+/// The existing worker/watch, peer checks and output retirement own freshness.
+pub(crate) fn live_current_output_mode(wake: u64) -> Option<ObservedCurrentOutputMode> {
+    let scope = display_scope(wake)?;
+    let cache = DISPLAY_FEEDBACK.try_lock().ok()?;
+    cache.current_mode_with_watch(&scope, std::time::Instant::now(), cache.watch.as_ref())
 }
 
 // These legacy atomics are a protection latch, not UI evidence. Serialize a
@@ -1466,6 +1509,47 @@ mod tests {
         cache.finish(&ticket, changed, Some(fixture_receipt(
             &fixture_output("DSI-1", Some(true), 1920, 60000), 2)));
         assert!(cache.observed_generation > generation);
+    }
+
+    #[test]
+    fn w52_qam_current_mode_is_bound_to_the_accepted_watch_and_current_output_generation() {
+        let now = std::time::Instant::now();
+        let scope = fixture_scope(7, 41);
+        let other = fixture_scope(8, 42);
+        let internal = fixture_receipt(&fixture_output("DSI-1", Some(false), 1920, 59940), 10);
+        let external = fixture_receipt(&fixture_output("DP-1", Some(false), 1920, 59940), 11);
+        let (old_watch, _) = DisplayWatch::acknowledged(41u32, internal.connection.clone(), 10);
+        let (new_watch, _) = DisplayWatch::acknowledged(42u32, external.connection.clone(), 20);
+        let mut cache = FeedbackCache::default();
+        let old = cache.begin(&scope, now).unwrap();
+        let done = now + Duration::from_millis(20);
+        cache.finish(&old, done, Some(internal.clone()));
+        assert!(cache.current_mode_with_watch::<u32>(&scope, done, None).is_none());
+        let first = cache.current_mode_with_watch(&scope, done, Some(&old_watch)).unwrap();
+        assert_eq!(first.mode.connector, "DSI-1");
+        assert_eq!(first.mode.refresh_mhz, 59_940);
+        assert_eq!(first.began, now);
+        assert_eq!(first.observed_at, done);
+        assert!(cache.current_mode_with_watch(&other, done, Some(&old_watch)).is_none());
+        assert!(cache.current_mode_with_watch(&scope, done + DISPLAY_TTL, Some(&old_watch)).is_none());
+
+        // An event/peer loss revokes even before the replacement is read.
+        old_watch.retired.send_replace(true);
+        assert!(cache.current_mode_with_watch(&scope, done, Some(&old_watch)).is_none());
+        cache.retire_output(None, done);
+        let due = done + DISPLAY_RETRY_MIN;
+        let next = cache.begin(&scope, due).unwrap();
+        cache.finish(&old, due, Some(internal));
+        assert!(cache.current_mode_with_watch(&scope, due, Some(&new_watch)).is_none());
+        cache.finish(&next, due, Some(external));
+        let second = cache.current_mode_with_watch(&scope, due, Some(&new_watch)).unwrap();
+        assert_eq!(second.mode.connector, "DP-1");
+        assert_eq!(second.mode.refresh_mhz, first.mode.refresh_mhz);
+        assert!(second.observed_generation > first.observed_generation);
+        assert!(cache.current_mode_with_watch(&scope, due, Some(&old_watch)).is_none());
+        cache.observe_scope(&other, due);
+        assert!(cache.current_mode_with_watch(&scope, due, Some(&new_watch)).is_none());
+        assert!(cache.current_mode_with_watch(&other, due, Some(&new_watch)).is_none());
     }
 
     #[test]
