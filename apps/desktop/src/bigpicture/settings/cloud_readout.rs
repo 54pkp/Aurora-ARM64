@@ -72,6 +72,10 @@ impl CloudConnection {
     }
 }
 
+fn is_successful_readout(result: CloudRunResult) -> bool {
+    matches!(result, CloudRunResult::Checked | CloudRunResult::Transferred)
+}
+
 #[derive(Clone, Default)]
 struct Receipts {
     pending: CloudPendingReadout,
@@ -106,8 +110,25 @@ impl Receipts {
             .filter(|id| *id != 0).collect()
     }
 
+    fn retire_success_for_remote_play(&mut self, app: AppId) {
+        if self.last.is_some_and(|(id, _, result)| id == app && is_successful_readout(result)) {
+            self.last = None;
+            self.last_issue = None;
+        }
+        if self.last_transfer.is_some_and(|(id, _)| id == app) {
+            self.last_transfer = None;
+        }
+    }
+
     fn observe(&mut self, state: &State, event: &Event) {
         match event {
+            Event::OtherDevicePlaying { owner, epoch, blocked: Some(true), app_id: Some(app) }
+                if *app != 0 && state.online() && Owner::current(state) == Some(Owner { id: *owner, epoch: *epoch }) =>
+            {
+                // An authenticated playback notice can retire the historical
+                // setting's summary for this game, never another game's.
+                self.retire_success_for_remote_play(*app);
+            }
             Event::CloudSyncing { app_id } => {
                 if let Some(begun) = state.cloud_pending_readout_stamp(*app_id) {
                     self.working.insert(*app_id, begun.turn);
@@ -136,10 +157,12 @@ impl Receipts {
                 } else {
                     CloudRunResult::Checked
                 };
-                self.last = Some((id, applied.finished, result));
-                self.last_issue = stamp.issue;
-                if result == CloudRunResult::Transferred {
-                    self.last_transfer = Some((id, applied.finished));
+                if !is_successful_readout(result) || state.cloud_success_display_current(&stamp) {
+                    self.last = Some((id, applied.finished, result));
+                    self.last_issue = stamp.issue;
+                    if result == CloudRunResult::Transferred {
+                        self.last_transfer = Some((id, applied.finished));
+                    }
                 }
             }
             _ => {}
@@ -164,7 +187,7 @@ pub(super) fn observe_after_apply(state: &State, event: &Event) {
     if !matches!(event, Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
         | Event::LoginFailed(_) | Event::LoginCancelled | Event::ConnectionError { .. }
         | Event::Link(_) | Event::LaunchEpoch { .. } | Event::CloudPendingPaired(_)
-        | Event::CloudSyncing { .. } | Event::CloudReport { .. })
+        | Event::CloudSyncing { .. } | Event::CloudReport { .. } | Event::OtherDevicePlaying { .. })
     {
         return;
     }
@@ -731,6 +754,51 @@ mod tests {
         apply(&mut page, &mut state, result(41, 103, 0));
         assert_eq!(page.last, Some((41, 103, CloudRunResult::Checked)));
         assert_eq!(page.last_transfer, Some((41, 102)));
+    }
+
+    #[test]
+    fn w52_cloud_overview_retires_only_verified_remote_play_and_overlapping_reads() {
+        let mut page = Receipts::default();
+        let mut state = online_state(7, 8);
+        let begin = |app_id| Event::CloudSyncing { app_id };
+        let played = |owner, epoch, blocked, app_id| Event::OtherDevicePlaying {
+            owner, epoch, blocked: Some(blocked), app_id,
+        };
+        let finish = |id, time| Event::CloudReport {
+            report: model::CloudReport { app_id: id, finished: time, uploaded: 1, ..Default::default() },
+            held_launch: None,
+        };
+
+        apply(&mut page, &mut state, begin(41));
+        apply(&mut page, &mut state, finish(41, 100));
+        for notice in [
+            played(9, 8, true, Some(41)),
+            played(7, 6, true, Some(41)),
+            played(7, 8, true, Some(73)),
+        ] {
+            apply(&mut page, &mut state, notice);
+            assert_eq!(page.last, Some((41, 100, CloudRunResult::Transferred)));
+            assert_eq!(page.last_transfer, Some((41, 100)));
+        }
+        apply(&mut page, &mut state, begin(41));
+        apply(&mut page, &mut state, played(7, 8, true, Some(41)));
+        assert_eq!(page.last, None);
+        assert_eq!(page.last_transfer, None);
+        // A turn starting during remote play also stays fenced after release.
+        apply(&mut page, &mut state, begin(41));
+        apply(&mut page, &mut state, begin(73));
+        apply(&mut page, &mut state, finish(73, 101));
+        apply(&mut page, &mut state, played(7, 8, false, None));
+        apply(&mut page, &mut state, finish(41, 102));
+        assert_eq!(page.last, Some((73, 101, CloudRunResult::Transferred)));
+        apply(&mut page, &mut state, begin(41));
+        apply(&mut page, &mut state, finish(41, 103));
+        assert_eq!(page.last_transfer, Some((41, 103)));
+        // No app in the notice is not permission to attribute playback to
+        // the last app or to retire unrelated receipts.
+        apply(&mut page, &mut state, played(7, 8, true, None));
+        assert_eq!(page.last, Some((41, 103, CloudRunResult::Transferred)));
+        assert_eq!(page.last_transfer, Some((41, 103)));
     }
 
     #[test]
