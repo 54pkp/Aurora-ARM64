@@ -457,7 +457,7 @@ enum HandleState {
         /// rapid backend progress burst exceeds `gate`'s per-second cap.
         /// Strictly O(1) (at most one `<= MAX_PROJECTED_STATE` snapshot per
         /// handle) and flushed when the 1-second `RateGate` window rolls over.
-        pending_state: Option<String>,
+        pending_state: Option<(String, u64)>,
     },
 }
 
@@ -475,6 +475,9 @@ enum ConnCommand {
 // shown to the user. No page frame or saved K07 grant constructs a receipt.
 struct ReviewedWrite {
     handle_id: u64,
+    /// Install-only witness of the exact verified catalog delivered to the
+    /// initiating manager handle. Native/plan receipts do not override this.
+    install_catalog_epoch: Option<u64>,
     identity: BackendIdentity,
     until: Instant,
     key: (&'static str, Vec<Value>),
@@ -505,6 +508,69 @@ enum ConnEvent {
     Closed(u64),
 }
 
+/// Host-observed catalog generation, not page-provided permission. Progress
+/// snapshots with unchanged catalog and check timestamp do not invalidate
+/// valid confirmations. A check in progress, failed/coarse check receipt,
+/// changed catalog, or lost connection cannot lend an old release.
+#[derive(Default)]
+struct InstallCatalogEpoch {
+    epoch: u64,
+    ready: bool,
+    awaiting_success: bool,
+    last_completed_check: Option<u64>,
+    delivered: BTreeMap<u64,u64>,
+}
+
+impl InstallCatalogEpoch {
+    fn advance(&mut self) {
+        self.epoch = self.epoch.saturating_add(1);
+        self.delivered.clear();
+        if self.epoch == u64::MAX { self.ready = false; }
+    }
+
+    fn invalidate(&mut self) {
+        self.ready = false;
+        self.awaiting_success = true;
+        self.advance();
+    }
+
+    fn observe(&mut self, checking: bool, checked: Option<u64>, changed: bool) {
+        let old_ready = self.ready;
+        let old_wait = self.awaiting_success;
+        let old_check = self.last_completed_check;
+        let newer = checked.is_some_and(|now| old_check.is_none_or(|old| now > old));
+        let monotonic = old_check.is_none_or(|old| checked.is_some_and(|now| now >= old));
+        if checking || !monotonic {
+            self.ready = false;
+            self.awaiting_success = true;
+        } else if self.awaiting_success {
+            // An Idle snapshot with the old/absent check result does not
+            // confirm completion of the new refresh.
+            self.ready = newer;
+            if newer { self.awaiting_success = false; }
+        } else {
+            self.ready = true; // first verified Idle catalog, or unchanged live catalog
+        }
+        if self.ready && newer { self.last_completed_check = checked; }
+        if changed || old_ready != self.ready || old_wait != self.awaiting_success
+            || old_check != self.last_completed_check || self.epoch == 0 {
+            self.advance();
+        }
+        if self.epoch == u64::MAX { self.ready = false; }
+    }
+
+    fn publish(&mut self,id:u64,epoch:u64) {
+        if self.ready && self.epoch == epoch && epoch != 0 { self.delivered.insert(id,epoch); }
+    }
+
+    fn current(&self,id:u64) -> Option<u64> {
+        (self.ready && self.epoch != 0 && self.delivered.get(&id) == Some(&self.epoch))
+            .then_some(self.epoch)
+    }
+
+    fn retire_handle(&mut self,id:u64) { self.delivered.remove(&id); }
+}
+
 struct Manager {
     config: ManagerConfig,
     handles: BTreeMap<u64, Handle>,
@@ -520,6 +586,7 @@ struct Manager {
     readonly_verifier_fixture: Option<fn(Option<&BackendIdentity>) -> Result<BackendIdentity, VerifyError>>,
     health: wine_cellar::BackendHealthTracker,
     known_releases: BTreeMap<(String, String), Value>,
+    install_catalog: InstallCatalogEpoch,
     known_installed_tools: Vec<protocol::BackendToolRef>,
     pending_open: BTreeMap<u64,String>,
     view_id_high_water:u64,
@@ -552,6 +619,7 @@ pub(in super::super) fn start(
         readonly_verifier_fixture: None,
         health: wine_cellar::BackendHealthTracker::new(),
         known_releases: BTreeMap::new(),
+        install_catalog: InstallCatalogEpoch::default(),
         known_installed_tools: Vec::new(),
         pending_open:BTreeMap::new(), view_id_high_water:0,
         conn_tx,
@@ -692,6 +760,7 @@ impl Manager {
                 }
             }
             ConnEvent::Closed(id) => {
+                self.install_catalog.retire_handle(id);
                 self.by_handle.remove(&id);
                 self.senders.remove(&id);
                 if let Some(handle) = self.handles.remove(&id) {
@@ -719,6 +788,7 @@ impl Manager {
                         // cleanly instead of failing closed as BackendChanged.
                         self.last_identity = None;
                         self.known_releases.clear();
+                        self.install_catalog = InstallCatalogEpoch::default();
                         self.known_installed_tools.clear();
                     }
                     let _ = self.output.send(BridgeOutput::Page(page_close(id))).await;
@@ -755,7 +825,7 @@ impl Manager {
     }
 
     async fn flush_pending_states(&mut self, now: Instant) {
-        let mut ready: Vec<(u64, String)> = Vec::new();
+        let mut ready: Vec<(u64, String, u64)> = Vec::new();
         for (&id, handle) in &mut self.handles {
             let HandleState::Open {
                 role: Role::Manager,
@@ -766,20 +836,22 @@ impl Manager {
             else {
                 continue;
             };
-            let Some(body_len) = pending_state.as_deref().map(str::len) else {
+            let Some(body_len) = pending_state.as_ref().map(|(body,_)|body.len()) else {
                 continue;
             };
             if gate.allow(now, body_len)
-                && let Some(body) = pending_state.take()
+                && let Some((body,epoch)) = pending_state.take()
             {
-                ready.push((id, body));
+                ready.push((id, body,epoch));
             }
         }
-        for (id, body) in ready {
-            let _ = self
-                .output
-                .send(BridgeOutput::Page(page_message(id, &body)))
-                .await;
+        for (id, body,epoch) in ready {
+            // Never publish an older coalesced catalog after another handle
+            // has delivered a newer verified catalog epoch.
+            if epoch != self.install_catalog.epoch { continue; }
+            if self.output.send(BridgeOutput::Page(page_message(id, &body))).await.is_ok() {
+                self.install_catalog.publish(id,epoch);
+            }
         }
     }
 
@@ -1058,6 +1130,12 @@ impl Manager {
                     // a fresh receipt bound to this handle, the verified backend
                     // identity and the exact validated CompatWritePlan.
                     let resolved = self.resolve_default_write_task(data);
+                    if let Ok(action @ CompatWriteAction::InstallTool { .. }) = wine_cellar::parse_task(&resolved)
+                        && self.current_install_release(id,&action,&resolved).is_none()
+                    {
+                        self.reject_install_catalog(id).await;
+                        return;
+                    }
                     match self.default_write_receipt(id, &resolved).await {
                         Ok(Some(reviewed)) => self.handle_write_task(id, resolved, Some(reviewed)).await,
                         Ok(None) => {
@@ -1246,6 +1324,28 @@ impl Manager {
     /// let the host issue a fresh one-shot receipt bound to this handle, the
     /// currently verified backend identity and the validated plan's canonical
     /// key. No page-supplied permission claim is consulted.
+    /// Compare the exact canonical page-visible release against the host's
+    /// current verified catalog. The page cannot furnish an alternative
+    /// asset, stale URL/tag, or a substitute release after a refresh.
+    fn current_install_release(&self,id:u64,action:&CompatWriteAction,request:&str) -> Option<(u64,&Value)> {
+        let epoch = self.install_catalog.current(id)?;
+        let CompatWriteAction::InstallTool { flavor,tag,release_url,.. } = action else { return None; };
+        let release = self.known_releases.get(&(flavor.clone(),release_url.clone()))?;
+        if release.get("tag_name").and_then(Value::as_str) != Some(tag.as_str()) { return None; }
+        let shown = wine_cellar::extract_install_release(request)?;
+        let expected = protocol::project_release(release).ok()?;
+        (shown == expected).then_some((epoch,release))
+    }
+
+    async fn reject_install_catalog(&mut self,id:u64) {
+        // No replay/implicit retry: a new catalog delivery and explicit page
+        // selection/confirmation are required by the existing product flow.
+        self.install_catalog.retire_handle(id);
+        self.last_write_rejected = true;
+        self.send_page_notice(id,"The release list changed or is not confirmed. Refresh and review the release again.").await;
+        let _ = self.output.send(BridgeOutput::Status(BridgeStatus::MessageRejected)).await;
+    }
+
     async fn default_write_receipt(
         &mut self,
         id: u64,
@@ -1299,9 +1399,14 @@ impl Manager {
         };
         self.config.write_context = Some(ctx.clone());
         let plan = planned?;
+        let install_catalog_epoch = if matches!(&plan.action,CompatWriteAction::InstallTool { .. }) {
+            let Some((epoch,_)) = self.current_install_release(id,&plan.action,data) else { return Ok(None); };
+            Some(epoch)
+        } else { None };
         let key = wine_cellar::grant_key(declaration, &plan);
         Ok(Some(ReviewedWrite {
             handle_id: id,
+            install_catalog_epoch,
             identity,
             until: Instant::now() + REVIEW,
             key,
@@ -1396,6 +1501,13 @@ impl Manager {
             let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ReadOnlyRejected)).await;
             return;
         };
+        if matches!(&action,CompatWriteAction::InstallTool { .. })
+            && !reviewed.install_catalog_epoch.is_some_and(|epoch|
+                self.current_install_release(id,&action,&data).is_some_and(|(current,_)|current == epoch))
+        {
+            self.reject_install_catalog(id).await;
+            return;
+        }
         // This object supplies the request key only; never execute it. A
         // native review must match this request key before host validation.
         // The host's default-mode receipt is plan-bound: it is checked against
@@ -1578,31 +1690,21 @@ impl Manager {
                     }
                 }
             }
-            CompatWriteAction::InstallTool {
-                flavor,
-                tag,
-                release_url,
-                ..
-            } => {
-                let validated_release = self
-                    .known_releases
-                    .get(&(flavor.clone(), release_url.clone()))
-                    .filter(|rel| {
-                        rel.get("tag_name").and_then(Value::as_str) == Some(tag.as_str())
-                    })
-                    .cloned()
-                    .or_else(|| {
-                        wine_cellar::extract_install_release(&raw_request).filter(|rel| {
-                            rel.get("url").and_then(Value::as_str) == Some(release_url.as_str())
-                                && rel.get("tag_name").and_then(Value::as_str) == Some(tag.as_str())
-                        })
-                    });
+            CompatWriteAction::InstallTool { .. } => {
+                // Recheck the same catalog epoch and exact visible release
+                // after the existing plan/approval/backend/scope checks.
+                // A missing release never falls back to untrusted page text
+                // or to a minimal url/tag-only install task.
+                let Some(validated_release) = self.current_install_release(id,&plan.action,&raw_request)
+                    .filter(|(epoch,_)|reviewed.install_catalog_epoch == Some(*epoch))
+                    .map(|(_,release)|release.clone()) else {
+                    self.reject_install_catalog(id).await;
+                    return;
+                };
                 let Some(rebuilt) = wine_cellar::build_backend_install_task_with_release(
-                    &plan,
-                    validated_release.as_ref(),
+                    &plan, Some(&validated_release),
                 ) else {
-                    self.last_write_rejected = true;
-                    let _ = self.output.send(BridgeOutput::Status(BridgeStatus::MessageRejected)).await;
+                    self.reject_install_catalog(id).await;
                     return;
                 };
                 let Some(sender) = self.senders.get(&id).cloned() else {
@@ -1645,14 +1747,47 @@ impl Manager {
             return;
         }
         let mut page = None;
+        let mut published_epoch = None;
         let mut status = None;
         match protocol::backend_frame(&text) {
             Ok(BackendFrame::UpdateState(value)) => {
                 if role == Role::Manager {
-                    if let Some(catalog) = protocol::extract_backend_catalog(&text) {
+                    if let Some(mut catalog) = protocol::extract_backend_catalog(&text) {
+                        let state = &value["app_state"];
+                        // A duplicated page key cannot authorize either of its
+                        // potentially different host-only release records.
+                        let mut shown = BTreeMap::new();
+                        if let Some(flavors) = state["available_flavors"].as_array() {
+                            for flavor in flavors {
+                                if let (Some(name), Some(items)) =
+                                    (flavor["flavor"].as_str(), flavor["releases"].as_array())
+                                {
+                                    for release in items {
+                                        if let Some(url) = release["url"].as_str() {
+                                            shown.entry((name.to_owned(), url.to_owned()))
+                                                .and_modify(|item| *item = None)
+                                                .or_insert(Some(release));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        catalog.releases.retain(|key, host| {
+                            shown.get(key).and_then(|item| *item).is_some_and(|page| {
+                                protocol::project_release(host).as_ref().ok() == Some(page)
+                            })
+                        });
+                        let checking = state["updater_state"].as_str() == Some("Checking");
+                        let checked = state["updater_last_check"].as_u64();
+                        let changed = self.known_releases != catalog.releases;
+                        self.install_catalog.observe(checking,checked,changed);
                         self.known_releases = catalog.releases;
                         self.known_installed_tools = catalog.installed_tools;
+                    } else {
+                        self.install_catalog.invalidate();
+                        self.known_releases.clear();
                     }
+                    let epoch = self.install_catalog.epoch;
                     let body = value.to_string();
                     let body_len = body.len();
                     match self.handles.get_mut(&id).map(|handle| &mut handle.state) {
@@ -1664,11 +1799,12 @@ impl Manager {
                             if gate.allow(now, body_len) {
                                 *pending_state = None;
                                 page = Some(page_message(id, &body));
+                                published_epoch = Some(epoch);
                             } else if body_len <= gate.limit_bytes() {
                                 // Validated full-state snapshots are idempotent: coalesce
                                 // high-frequency download progress bursts instead of
                                 // closing the verified manager socket with ProtocolError.
-                                *pending_state = Some(body);
+                                *pending_state = Some((body,epoch));
                                 tracing::debug!(
                                     target: "aurora-decky-bridge",
                                     stage = "frame",
@@ -1714,9 +1850,13 @@ impl Manager {
             Err(_) => status = Some(BridgeStatus::MessageRejected),
         }
         if let Some(value) = page {
-            let _ = self.output.send(BridgeOutput::Page(value)).await;
+            if self.output.send(BridgeOutput::Page(value)).await.is_ok()
+                && let Some(epoch) = published_epoch {
+                self.install_catalog.publish(id,epoch);
+            }
         }
         if let Some(status) = status {
+            if role == Role::Manager { self.install_catalog.invalidate(); }
             tracing::warn!(
                 target: "aurora-decky-bridge",
                 stage = "frame",
@@ -1954,12 +2094,14 @@ impl Manager {
     }
 
     async fn close_handle(&mut self, id: u64, notify_page: bool) {
+        self.install_catalog.retire_handle(id);
         self.pending_open.remove(&id);
         let state = self.handles.remove(&id).map(|handle| handle.state);
         if let Some(task) = self.by_handle.remove(&id) { task.abort(); }
         if state.is_some() && self.handles.is_empty() {
             self.last_identity = None;
             self.known_releases.clear();
+            self.install_catalog = InstallCatalogEpoch::default();
             self.known_installed_tools.clear();
         }
         if let Some(tx) = self.senders.remove(&id) {
@@ -1989,6 +2131,7 @@ impl Manager {
         self.by_handle.clear();
         self.last_identity = None;
         self.known_releases.clear();
+        self.install_catalog = InstallCatalogEpoch::default();
         self.known_installed_tools.clear();
         self.finish_pending().await;
         self.config.write_context=None;
@@ -2195,7 +2338,7 @@ mod tests {
     use super::super::super::inventory::{Plugin, Status};
     use super::super::declaration::{self, Declaration, Protocol};
     use super::{
-        Auth, BridgeOutput, BridgeStatus, Gate, Handle, HandleState, Manager, ManagerConfig,
+        Auth, BridgeOutput, BridgeStatus, Gate, Handle, HandleState, InstallCatalogEpoch, Manager, ManagerConfig,
         Prepared, Role, enabled, prepare_for, protocol, request_state_payload, snapshot_tools,
         wine_cellar,
     };
@@ -2349,6 +2492,7 @@ mod tests {
             readonly_verifier_fixture: None,
             health: wine_cellar::BackendHealthTracker::new(),
         known_releases: BTreeMap::new(),
+        install_catalog: InstallCatalogEpoch::default(),
         known_installed_tools: Vec::new(),
         pending_open:BTreeMap::new(), view_id_high_water:0,
             conn_tx,
@@ -2631,6 +2775,7 @@ mod tests {
         let key = ("wine_cellar_remove_tool", vec![json!({"directory_name":"GE-A"})]);
         let receipt = super::ReviewedWrite {
             handle_id: 1,
+            install_catalog_epoch: None,
             identity: id.clone(),
             until: Instant::now() + super::REVIEW,
             key: key.clone(),
@@ -2672,6 +2817,7 @@ mod tests {
         let identity = super::BackendIdentity::fixture(3, 42);
         let receipt = super::ReviewedWrite {
             handle_id: 1,
+            install_catalog_epoch: None,
             identity,
             until: Instant::now(),
             key: ("unrelated", vec![]),
@@ -2769,7 +2915,7 @@ mod tests {
             let (peer, mut forwarded) = mpsc::channel(1);
             manager.senders.insert(1, peer);
             let receipt = super::ReviewedWrite {
-                handle_id, identity: peer_identity, until,
+                handle_id, install_catalog_epoch: None, identity: peer_identity, until,
                 key: ("unrelated", vec![]), fresh: ctx.clone(), plan_bound: false,
             };
             manager.handle_write_task(1, request.clone(), Some(receipt)).await;
@@ -3283,6 +3429,132 @@ mod tests {
         ));
         assert!(read_only_out.try_recv().is_err());
         assert!(tool_dir.is_dir());
+    }
+
+    fn synthetic_install_catalog(release: Value, checking: bool, checked: Option<u64>) -> Value {
+        json!({"type":"UpdateState","app_state":{
+            "available_flavors":[{"flavor":"Luxtorpeda","releases":[release]}],
+            "installed_compatibility_tools":[],"task_queue":[],"in_progress":null,
+            "updater_state":if checking { "Checking" } else { "Idle" },
+            "updater_last_check":checked
+        }})
+    }
+
+    fn synthetic_release(number: u64) -> Value {
+        json!({"url":format!("https://api.github.com/repos/luxtorpeda-dev/luxtorpeda/releases/{number}"),
+            "tag_name":"v73","name":"v73","body":"synthetic fixture","id":number})
+    }
+
+    fn synthetic_install_request(release: &Value) -> String {
+        json!({"type":"Task","task":{"type":"InstallCompatibilityTool",
+            "install":{"flavor":"Luxtorpeda","release":release}}}).to_string()
+    }
+
+    #[tokio::test]
+    async fn w52_catalog_refresh_failure_and_changed_origin_cannot_reuse_old_confirmed_release() {
+        let (mut manager, mut out) = test_manager(WritePolicy::PermissionGated,None);
+        manager.config.default_write_consent = true;
+        let (peer,mut forwarded) = mpsc::channel(4);
+        manager.senders.insert(1,peer);
+        let first=synthetic_release(101);
+        let replacement=synthetic_release(102); // same flavor/name/tag, different exact release origin
+        manager.event(super::ConnEvent::Frame(1,synthetic_install_catalog(first.clone(),false,Some(100)).to_string())).await;
+        let Ok(BridgeOutput::Page(page))=out.try_recv() else { panic!("verified catalog"); };
+        let page:Value=serde_json::from_str(page["data"].as_str().unwrap()).unwrap();
+        let request=synthetic_install_request(&page["app_state"]["available_flavors"][0]["releases"][0]);
+        let action=wine_cellar::parse_task(&request).unwrap();
+        let epoch=manager.current_install_release(1,&action,&request).unwrap().0;
+        assert!(manager.current_install_release(2,&action,&request).is_none());
+        // Checking retires the old evidence even though the backend still
+        // sends the same release list. An Idle echo with the old check fails.
+        manager.event(super::ConnEvent::Frame(1,synthetic_install_catalog(first.clone(),true,Some(100)).to_string())).await;
+        assert!(matches!(out.try_recv(),Ok(BridgeOutput::Page(_))));
+        assert!(manager.current_install_release(1,&action,&request).is_none());
+        manager.send(1,request.clone()).await; // rejection before any planner/real I/O
+        assert!(matches!(out.try_recv(),Ok(BridgeOutput::Page(_))));
+        assert!(matches!(out.try_recv(),Ok(BridgeOutput::Status(BridgeStatus::MessageRejected))));
+        assert!(forwarded.try_recv().is_err());
+        manager.event(super::ConnEvent::Frame(1,synthetic_install_catalog(first.clone(),false,Some(100)).to_string())).await;
+        assert!(matches!(out.try_recv(),Ok(BridgeOutput::Page(_))));
+        assert!(manager.current_install_release(1,&action,&request).is_none());
+
+        // A fresh confirmed catalog contains a same-name, different origin.
+        manager.event(super::ConnEvent::Frame(1,synthetic_install_catalog(replacement,false,Some(101)).to_string())).await;
+        let Ok(BridgeOutput::Page(page))=out.try_recv() else { panic!("fresh catalog"); };
+        let page:Value=serde_json::from_str(page["data"].as_str().unwrap()).unwrap();
+        let fresh=synthetic_install_request(&page["app_state"]["available_flavors"][0]["releases"][0]);
+        let fresh_action=wine_cellar::parse_task(&fresh).unwrap();
+        assert!(manager.current_install_release(1,&action,&request).is_none());
+        assert_ne!(manager.current_install_release(1,&fresh_action,&fresh).unwrap().0,epoch);
+        assert!(forwarded.try_recv().is_err()); // no valid install was executed
+        // Same identity/tag with contradictory page-visible content is stale too.
+        let mut contradictory=page["app_state"]["available_flavors"][0]["releases"][0].clone();
+        contradictory["body"]=json!("stale fixture metadata");
+        let old=synthetic_install_request(&contradictory);
+        assert!(manager.current_install_release(1,&fresh_action,&old).is_none());
+        let mut duplicate = synthetic_install_catalog(synthetic_release(102),false,Some(102));
+        duplicate["app_state"]["available_flavors"][0]["releases"]
+            .as_array_mut().unwrap().push(contradictory);
+        manager.event(super::ConnEvent::Frame(1,duplicate.to_string())).await;
+        assert!(matches!(out.try_recv(),Ok(BridgeOutput::Page(_))));
+        assert!(manager.current_install_release(1,&fresh_action,&fresh).is_none());
+        assert!(manager.current_install_release(1,&fresh_action,&old).is_none());
+        manager.close_handle(1,false).await;
+        assert!(manager.current_install_release(1,&fresh_action,&fresh).is_none());
+    }
+
+    #[test]
+    fn w52_install_catalog_check_epoch_retains_only_fresh_complete_receipt() {
+        let mut catalog=InstallCatalogEpoch::default();
+        catalog.observe(false,Some(100),true);
+        let first=catalog.epoch;
+        catalog.publish(1,first);
+        catalog.observe(false,Some(100),false); // unchanged progress
+        assert_eq!(catalog.current(1),Some(first));
+        catalog.observe(true,Some(100),false);
+        assert!(catalog.current(1).is_none());
+        catalog.observe(false,Some(100),false); // failed or unconfirmed refresh
+        catalog.publish(1,catalog.epoch);
+        assert!(catalog.current(1).is_none());
+        catalog.observe(false,Some(99),false); // rollback cannot resurrect
+        catalog.observe(false,Some(100),false);
+        catalog.publish(1,catalog.epoch);
+        assert!(catalog.current(1).is_none());
+        catalog.observe(false,Some(101),false);
+        catalog.publish(1,first);
+        assert!(catalog.current(1).is_none());
+        catalog.publish(1,catalog.epoch);
+        assert!(catalog.current(1).is_some());
+        catalog.retire_handle(1);
+        assert!(catalog.current(1).is_none());
+    }
+
+    #[tokio::test]
+    async fn w52_catalog_epoch_only_accepts_delivered_current_coalesced_snapshot() {
+        let t0=Instant::now();
+        let (mut manager,mut out)=test_manager(WritePolicy::ReadOnly,None);
+        manager.handles.insert(1,Handle { state:HandleState::Open {
+            role:Role::Manager,gate:protocol::RateGate::new(t0,1,1024*1024),
+            notify:protocol::RateGate::new(t0,10,16*1024),requests:protocol::RequestGate::default(),
+            invalid:0,pending_state:None,
+        }});
+        let first=synthetic_release(201);
+        let second=synthetic_release(202);
+        manager.frame_at(1,synthetic_install_catalog(first.clone(),false,Some(200)).to_string(),t0).await;
+        assert!(matches!(out.try_recv(),Ok(BridgeOutput::Page(_))));
+        let request=synthetic_install_request(&protocol::project_release(&first).unwrap());
+        let action=wine_cellar::parse_task(&request).unwrap();
+        let first_epoch=manager.current_install_release(1,&action,&request).unwrap().0;
+        manager.frame_at(1,synthetic_install_catalog(second.clone(),false,Some(201)).to_string(),t0).await;
+        let fresh=synthetic_install_request(&protocol::project_release(&second).unwrap());
+        let new_action=wine_cellar::parse_task(&fresh).unwrap();
+        assert!(out.try_recv().is_err());
+        assert!(manager.current_install_release(1,&action,&request).is_none());
+        assert!(manager.current_install_release(1,&new_action,&fresh).is_none());
+        let flush=manager.next_pending_state_deadline().unwrap();
+        manager.flush_pending_states(flush).await;
+        assert!(matches!(out.try_recv(),Ok(BridgeOutput::Page(_))));
+        assert_ne!(manager.current_install_release(1,&new_action,&fresh).unwrap().0,first_epoch);
     }
 
     #[tokio::test]
