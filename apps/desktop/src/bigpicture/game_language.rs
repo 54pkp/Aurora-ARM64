@@ -339,7 +339,7 @@ fn next_update(bp: &BigPicture, f: &Frame, id: AppId, language: &str, busy: bool
         return None;
     }
     let game = bp.installation(f.app, id)?;
-    let app = f.app.state.apps.as_ref()?.get(&id)?;
+    let app = catalog_language_title(&f.app.state, id)?;
     Update::plan(app, game, language, &bp.manage, scope)
 }
 
@@ -355,10 +355,56 @@ fn active_language_phase(scope: PreferenceScope) -> Option<ContentPhase> {
     })
 }
 
-// Native held/review/paused plans can exist without a raw queued or working
-// download. Match the General page's guard before saving or making a new plan.
-fn language_busy(state: &client::State, app: AppId, busy: bool, launch_pending: bool) -> bool {
-    busy || launch_pending || state.download_held(app)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LanguageHold {
+    Playing,
+    Downloading,
+    QueuedOrPaused,
+    Other,
+}
+
+impl LanguageHold {
+    pub(super) fn notice(self) -> &'static str {
+        match self {
+            Self::Playing => t!("Close the game first."),
+            Self::Downloading => t!("Wait for the download to finish first."),
+            Self::QueuedOrPaused => t!("Review the pending task in Downloads first."),
+            Self::Other => t!("Another operation is in progress. Please wait."),
+        }
+    }
+}
+
+// Report only this title's operation. A global launch dialog still blocks
+// writes, but it is not proof that the selected game is running.
+pub(super) fn language_hold(
+    state: &client::State, app: AppId, busy: bool, launch_pending: bool,
+) -> Option<LanguageHold> {
+    use model::DownloadPhase;
+    if state.playing == Some(app) {
+        return Some(LanguageHold::Playing);
+    }
+    if state.launching == Some(app) || launch_pending {
+        return Some(LanguageHold::Other);
+    }
+    let download = state.downloads.get(&app).filter(|d| {
+        d.app_id == app && !matches!(d.phase, DownloadPhase::Done | DownloadPhase::Failed)
+    });
+    // Native held plans may not be projected into the ordinary queue. Waiting
+    // alone does not resolve a held or paused job.
+    if state.download_held(app) || download.is_some_and(|d| d.paused || d.phase == DownloadPhase::Queued) {
+        return Some(LanguageHold::QueuedOrPaused);
+    }
+    if let Some(download) = download {
+        return Some(if download.verifying() { LanguageHold::Other } else { LanguageHold::Downloading });
+    }
+    if state.download_queue.contains(&app) {
+        return Some(LanguageHold::QueuedOrPaused);
+    }
+    busy.then_some(LanguageHold::Other)
+}
+
+fn catalog_language_title(state: &client::State, id: AppId) -> Option<&OwnedApp> {
+    state.apps.as_ref()?.get(&id).filter(|app| app.app_id == id && !app.is_dlc())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -385,7 +431,9 @@ pub(super) fn save_preference(
     f: &mut Frame<'_>, scope: PreferenceScope, displayed: &str, chosen: &str,
 ) -> bool {
     let expected = displayed.to_owned();
-    let result = if preference_scope(f, scope.app) != Some(scope) {
+    let result = if preference_scope(f, scope.app) != Some(scope)
+        || catalog_language_title(&f.app.state, scope.app).is_none()
+    {
         PropertyCommit::Stale
     } else if let Some(phase) = active_language_phase(scope) {
         // Both properties entry points use this commit path. The frozen
@@ -399,7 +447,7 @@ pub(super) fn save_preference(
         return false;
     } else {
         with_library(f.app, f.actions, |lib, cx| {
-            if language_busy(cx.state, scope.app, lib.is_app_busy(cx, scope.app), lib.launch_dialog_pending()) {
+            if language_hold(cx.state, scope.app, lib.is_app_busy(cx, scope.app), lib.launch_dialog_pending()).is_some() {
                 return PropertyCommit::Stale;
             }
             let current = lib.game_manage_snapshot(scope.app).language;
@@ -486,15 +534,17 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
 
     let s = f.s;
     let steam_skin = f.is_steam_skin();
-    let (saved, busy) = with_library(f.app, f.actions, |lib, cx| {
+    let snapshot = with_library(f.app, f.actions, |lib, cx| {
         (lib.game_manage_snapshot(id).language,
-            language_busy(cx.state, id, lib.is_app_busy(cx, id), lib.launch_dialog_pending()))
-    })
-    .unwrap_or_else(|| (String::new(), true));
+            language_hold(cx.state, id, lib.is_app_busy(cx, id), lib.launch_dialog_pending()))
+    });
+    let (saved, busy, hold) = snapshot.map_or((String::new(), true, None), |(saved, hold)| {
+        (saved, hold.is_some(), hold)
+    });
     let installed = bp.installation(f.app, id);
     bp.manage.refresh_if_needed(id, installed, &f.app.local.libraries, busy);
     bp.bg_want = Some(id);
-    let owned = f.app.state.apps.as_ref().and_then(|apps| apps.get(&id));
+    let owned = catalog_language_title(&f.app.state, id);
     let has_owned = owned.is_some();
     let options = owned.map(choices).unwrap_or_default();
     let extras = owned.map(in_game_only).unwrap_or_default();
@@ -552,6 +602,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
         width,
         t!("This preference applies to the next installation or update. It does not change the menu language."),
     );
+    if let Some(hold) = hold {
+        paragraph_at(ui, f, left, &mut y, width, hold.notice());
+    }
     if let Some(note) = job.toast {
         f.actions.push(extensions::Action::Toast(note.into()));
     }
@@ -632,7 +685,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
             label(code)
         };
         // Read the catalog for this row only; preference activation mutates the app below.
-        let owned = f.app.state.apps.as_ref().and_then(|apps| apps.get(&id));
+        let owned = catalog_language_title(&f.app.state, id);
         let status = if code.is_empty() {
             installed.as_deref().map(label).unwrap_or("")
         } else if installed.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(code)) {
@@ -721,33 +774,65 @@ fn review_action(cancel: bool, apply: bool) -> Option<ReviewAction> {
 
 // Preview consults the current catalog and the cached mount snapshot. On the
 // explicit apply action, also force a fresh mount read and target validation.
-fn current_review(bp: &mut BigPicture, f: &mut Frame, review: &Update, apply: bool) -> Option<Update> {
+#[derive(Clone, Copy)]
+enum ReviewChange {
+    Changed,
+    Waiting(LanguageHold),
+}
+
+impl ReviewChange {
+    fn hold(self) -> Option<LanguageHold> {
+        match self {
+            Self::Changed => None,
+            Self::Waiting(hold) => Some(hold),
+        }
+    }
+}
+
+fn current_review(bp: &mut BigPicture, f: &mut Frame, review: &Update, apply: bool) -> Result<Update, ReviewChange> {
+    use ReviewChange::{Changed, Waiting};
+
     let id = review.id;
-    if preference_scope(f, id) != Some(review.scope) {
-        return None;
+    if preference_scope(f, id) != Some(review.scope) || catalog_language_title(&f.app.state, id).is_none() {
+        return Err(Changed);
     }
-    let (choice, busy) = with_library(f.app, f.actions, |lib, cx| {
+    let (choice, hold) = with_library(f.app, f.actions, |lib, cx| {
         (lib.game_manage_snapshot(id).language,
-            language_busy(cx.state, id, lib.is_app_busy(cx, id), lib.launch_dialog_pending()))
-    })?;
-    if busy || client::game_language::canonical_token(&choice).as_deref() != Some(review.language.as_str()) {
-        return None;
+            language_hold(cx.state, id, lib.is_app_busy(cx, id), lib.launch_dialog_pending()))
+    }).ok_or(Changed)?;
+    if client::game_language::canonical_token(&choice).as_deref() != Some(review.language.as_str()) {
+        return Err(Changed);
     }
-    let game = bp.installation(f.app, id)?;
+    if let Some(hold) = hold {
+        return Err(Waiting(hold));
+    }
+    let game = bp.installation(f.app, id).ok_or(Changed)?;
     if apply {
-        if !game.install_dir.is_dir() { return None; }
+        if !game.install_dir.is_dir() { return Err(Changed); }
         bp.manage.app_id = None;
     }
-    bp.manage.refresh_if_needed(id, Some(game), &f.app.local.libraries, busy);
-    let plan = next_update(bp, f, id, &choice, busy)?;
+    bp.manage.refresh_if_needed(id, Some(game), &f.app.local.libraries, false);
+    let plan = next_update(bp, f, id, &choice, false).ok_or(Changed)?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let plan = {
-        let target = review.target.as_ref()?;
-        if apply { target.check(id).ok()?; }
-        if apply && client::download::capture_language_copy(&review.request(&f.app.local.steam_root)).as_ref()!=review.copy.as_ref() {return None;}
+        let target = review.target.as_ref().ok_or(Changed)?;
+        if apply { target.check(id).map_err(|_| Changed)?; }
+        if apply && client::download::capture_language_copy(&review.request(&f.app.local.steam_root)).as_ref()!=review.copy.as_ref() {
+            return Err(Changed);
+        }
         Update { target: Some(target.clone()), copy:review.copy.clone(), ..plan }
     };
-    Some(plan)
+    Ok(plan)
+}
+
+fn blocked_review_notice(online: bool, hold: Option<LanguageHold>) -> &'static str {
+    if let Some(hold) = hold {
+        hold.notice()
+    } else if !online {
+        t!("Preview only. Reconnect to download this language update.")
+    } else {
+        t!("The game or its installation has changed. Return to the game and try again.")
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -921,12 +1006,13 @@ fn language_progress(bp: &BigPicture, f: &Frame<'_>, ui: &Ui, app: AppId, select
 
 fn finish_review(bp: &mut BigPicture, f: &mut Frame, update: &Update, action: Option<ReviewAction>) {
     let Some(action) = action else { return };
-    let valid = action == ReviewAction::Apply && {
-        // Re-read the installation on confirmation, including a removed SD card
-        // or a newly busy download, rather than trusting the visible preview.
-        let current = current_review(bp, f, update, true);
-        f.app.state.has_current_catalog_license(update.id) && update.can_download(f.app.state.online(), preference_scope(f, update.id), current.as_ref())
-    };
+    // Never reread the installation on Cancel. Apply uses an exact new
+    // read, including a removed card or a newly busy game or download.
+    let current = (action == ReviewAction::Apply).then(|| current_review(bp, f, update, true));
+    let plan = current.as_ref().and_then(|read| read.as_ref().ok());
+    let online = f.app.state.online();
+    let valid = plan.is_some() && f.app.state.has_current_catalog_license(update.id)
+        && update.can_download(online, preference_scope(f, update.id), plan);
     if let Some(notice) = submit_review(action, valid, || {
         let Some(signal)=f.app.client.try_submit_language(update.request(&f.app.local.steam_root),
             update.scope.login,update.source.clone(),update.depots.clone(),update.target_build,update.target_depots.clone(),update.copy.clone()) else {return false;};
@@ -939,7 +1025,13 @@ fn finish_review(bp: &mut BigPicture, f: &mut Frame, update: &Update, action: Op
         }));
         true
     }) {
-        f.actions.push(extensions::Action::Toast(notice.text(i18n::language()).into()));
+        let hold = current.and_then(Result::err).and_then(ReviewChange::hold);
+        let text = if notice == ReviewNotice::Ineligible && hold.is_some() {
+            blocked_review_notice(online, hold)
+        } else {
+            notice.text(i18n::language())
+        };
+        f.actions.push(extensions::Action::Toast(text.into()));
     }
     bp.back(f.now);
 }
@@ -1004,11 +1096,13 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     let review = update.presentation_id(visit);
     let lifetime_key = Id::unique(("game-language-review-lifetime", ui.ctx().viewport_id()));
     let retired = ui.ctx().data_mut(|d| {
-        let next = ReviewLifetime::observe(d.get_temp(lifetime_key), review, current.as_ref() == Some(&update));
+        let next = ReviewLifetime::observe(d.get_temp(lifetime_key), review, current.as_ref().ok() == Some(&update));
         d.insert_temp(lifetime_key, next);
         next.retired
     });
-    let eligible = !retired && f.app.state.has_current_catalog_license(update.id) && update.can_download(online, scope, current.as_ref());
+    let eligible = !retired && f.app.state.has_current_catalog_license(update.id)
+        && update.can_download(online, scope, current.as_ref().ok());
+    let hold = current.err().and_then(ReviewChange::hold);
     // A catalog title refresh is visible immediately; never accept input left
     // over from the preceding title or a no-longer-applicable review.
     let rows = review.with((&title, eligible));
@@ -1057,12 +1151,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
 
         let btn_y = (card.bottom() - pad - btn_h).max(cy + 6.0 * s);
         if !eligible {
-            let reason = if !online {
-                t!("Preview only. Reconnect to download this language update.")
-            } else {
-                t!("The game or its installation has changed. Return to the game and try again.")
-            };
-            paragraph_at(ui, f, cx, &mut cy, inner_w, reason);
+            paragraph_at(ui, f, cx, &mut cy, inner_w, blocked_review_notice(online, hold));
             let cancel_r = Rect::from_min_size(pos2(cx, btn_y), vec2(inner_w, btn_h));
             let cancel_hit = zoo::zoo_focus_button(
                 ui, &mut bp.focus, cancel, cancel_r, view, Some(icons::X), t!("Cancel"),
@@ -1128,12 +1217,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         // Do not register an affirmative focus target while offline or signed out.
         if cancel_hit.activated && !bp.focus.moved && can_act { bp.back(f.now); }
         y += row_h + (10.0 * s).max(6.0);
-        let reason = if !online {
-            t!("Preview only. Reconnect to download this language update.")
-        } else {
-            t!("The game or its installation has changed. Return to the game and try again.")
-        };
-        paragraph_at(ui, f, left, &mut y, width, reason);
+        paragraph_at(ui, f, left, &mut y, width, blocked_review_notice(online, hold));
         return y - top + 22.0 * s;
     }
     let accept = Id::unique(("language-accept", id, &update.language, update.target_build));
@@ -1434,6 +1518,55 @@ mod tests {
         for phase in [Rejected, Failed, Cancelled, Unverified, Mounted] {
             assert!(!language_request_active(phase));
         }
+    }
+
+    #[test]
+    fn w52_language_wait_tracks_only_the_selected_title_and_never_replays() {
+        use model::DownloadPhase;
+        let mut state = client::State::default();
+        let review = reviewed_language_update();
+        let id = review.id;
+        let other = id + 1;
+        let visit = review.presentation_id(Id::new("deferred-language"));
+        let mut lifetime = ReviewLifetime::observe(None, visit, true);
+        state.playing = Some(other);
+        state.download_queue.push(other);
+        assert_eq!(language_hold(&state, id, false, false), None);
+
+        state.playing = Some(id);
+        for expected in [LanguageHold::Playing, LanguageHold::Downloading, LanguageHold::QueuedOrPaused] {
+            let hold = language_hold(&state, id, false, false);
+            assert_eq!(hold, Some(expected));
+            assert_eq!(blocked_review_notice(true, hold), expected.notice());
+            lifetime = ReviewLifetime::observe(Some(lifetime), visit, false);
+            assert_eq!(
+                submit_review(ReviewAction::Cancel, false, || panic!("Cancel may not enqueue content")),
+                None,
+            );
+            state.playing = None;
+            let row = state.downloads.entry(id).or_insert_with(|| model::DownloadStatus {
+                app_id: id, phase: DownloadPhase::Downloading, ..Default::default()
+            });
+            row.paused = expected != LanguageHold::Playing;
+        }
+        state.downloads.get_mut(&id).unwrap().phase = DownloadPhase::Done;
+        assert_eq!(language_hold(&state, id, false, false), None);
+        assert!(ReviewLifetime::observe(Some(lifetime), visit, true).retired);
+        let fresh = review.presentation_id(Id::new("fresh-language"));
+        assert!(!ReviewLifetime::observe(Some(lifetime), fresh, true).retired);
+    }
+
+    #[test]
+    fn w52_catalog_language_title_rejects_a_misindexed_title_or_dlc() {
+        let mut state = client::State::default();
+        let app = OwnedApp { app_id: 42, ..Default::default() };
+        let row = |app| Some(std::collections::BTreeMap::from([(42, app)]));
+        state.apps = row(OwnedApp { app_id: 43, ..app.clone() });
+        assert!(catalog_language_title(&state, 42).is_none());
+        state.apps = row(OwnedApp { kind: "dlc".into(), ..app.clone() });
+        assert!(catalog_language_title(&state, 42).is_none());
+        state.apps = row(app);
+        assert_eq!(catalog_language_title(&state, 42).unwrap().app_id, 42);
     }
 
     #[test]

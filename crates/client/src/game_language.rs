@@ -267,6 +267,25 @@ pub fn for_runtime(app: Option<&OwnedApp>, installed: Option<&str>, steam_ui: Op
 }
 
 
+/// Project a native launch's mounted language, not its stored/next-update
+/// preference. A receipt for another owner or launched copy supplies no
+/// language; the caller keeps the existing unknown-language fallback.
+pub(crate) fn runtime_mounted_language<'a>(
+    owner: model::SteamId,
+    login: u64,
+    app: model::AppId,
+    install_dir: &std::path::Path,
+    mounted: &'a crate::ipc::LanguageContent,
+) -> Option<&'a str> {
+    if owner == 0 || login == 0 || app == 0 || mounted.owner != Some(owner)
+        || mounted.app_id != app || mounted.install_dir.as_path() != install_dir
+        || mounted.build == 0 || mounted.depots.is_empty()
+    {
+        return None;
+    }
+    mounted.mounted.as_deref().filter(|language| platform_key(language))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ContentPhase { Submitted, Accepted, Rejected, Failed, Cancelled, Unverified, Mounted }
 
@@ -609,6 +628,42 @@ mod tests {
         }
         assert_eq!(resolve(Some(&app), "", None, Some("zh-CN")),
                    for_runtime(Some(&app), None, Some("zh-CN")));
+    }
+
+    #[test]
+    fn w52_native_restart_uses_the_exact_mount_not_a_deferred_choice() {
+        let app = title(&["english", "french", "schinese"]);
+        let dir = std::path::Path::new("synthetic/steamapps/common/title");
+        let manifest = |effective: &str, build: u64, depot_manifest: u64| format!(r#"
+            "AppState" {{ "appid" "42" "installdir" "title" "StateFlags" "4"
+                "buildid" "{build}" "LastOwner" "11"
+                "UserConfig" {{ "language" "french" }}
+                "MountedConfig" {{ "language" "{effective}" "AuroraPlatform" "linux" }}
+                "InstalledDepots" {{ "3" {{ "manifest" "{depot_manifest}" }} }} }}
+        "#);
+
+        // Saving or cancelling an update can leave the requested and
+        // published languages different. A relaunch keeps the old publish.
+        let current = crate::ipc::parse_language_content(42, dir, &manifest("english", 2, 30)).unwrap();
+        let mounted = runtime_mounted_language(11, 21, 42, dir, &current);
+        assert_eq!(resolve(Some(&app), "french", mounted, Some("schinese")).current, "french");
+        for login in [21, 25] {
+            let mounted = runtime_mounted_language(11, login, 42, dir, &current);
+            assert_eq!(for_runtime(Some(&app), mounted, Some("schinese")).current, "english");
+        }
+        for (owner, login, app_id) in [(12, 21, 42), (11, 0, 42), (11, 21, 43)] {
+            assert_eq!(runtime_mounted_language(owner, login, app_id, dir, &current), None);
+        }
+        let different_copy = std::path::Path::new("other/steamapps/common/title");
+        assert_eq!(runtime_mounted_language(11, 21, 42, different_copy, &current), None);
+        let unsupported = crate::ipc::parse_language_content(42, dir, &manifest("custom_pack", 2, 30)).unwrap();
+        assert_eq!(runtime_mounted_language(11, 21, 42, dir, &unsupported), None);
+
+        // Only the successful change of MountedConfig changes the launch
+        // projection. No read/write or launch actually occurs in the fixture.
+        let updated = crate::ipc::parse_language_content(42, dir, &manifest("french", 3, 31)).unwrap();
+        let mounted = runtime_mounted_language(11, 25, 42, dir, &updated);
+        assert_eq!(for_runtime(Some(&app), mounted, Some("schinese")).current, "french");
     }
 
     #[test]
