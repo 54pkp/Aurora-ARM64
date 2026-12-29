@@ -173,6 +173,12 @@ fn is_gamescope_session() -> bool {
 
 // Never infer native or generated FPS from refresh rate or from a multiplier.
 // Read game settings and measured compositor feedback independently.
+// Use the same range for observed Hz on the rail and the frame generation
+// budget. An invalid compositor sample must not override a configured target.
+fn valid_refresh_mhz(mhz: u32) -> bool {
+    (20_000..=360_000).contains(&mhz)
+}
+
 fn timing_notices(
     app: Option<AppId>, revision: u64, effect: super::framegen_status::ConfiguredPipeline,
     profile: PerformanceProfile, sample: super::framegen_status::TimingSample,
@@ -190,7 +196,8 @@ fn timing_notices(
     };
     let layer = !matches!(effect, None);
     let projected = crate::bigpicture::frame_pacer::projected_output_excess(
-        profile.fps_limit.as_u32(), multiplier, sample.refresh_mhz, profile.refresh_target.as_hz(),
+        profile.fps_limit.as_u32(), multiplier, sample.refresh_mhz.filter(|&mhz| valid_refresh_mhz(mhz)),
+        profile.refresh_target.as_hz(),
     );
     (layer && sample.direct, projected)
 }
@@ -394,7 +401,7 @@ fn observed_refresh_for_scope(
         || !sample.current(now) || floor.is_some_and(|lower| at < lower) {
         return None;
     }
-    sample.refresh_mhz.filter(|mhz| (20_000..=360_000).contains(mhz))
+    sample.refresh_mhz.filter(|&mhz| valid_refresh_mhz(mhz))
 }
 
 fn fps_and_observed_refresh(limit: FpsLimit, enabled: bool, refresh_mhz: Option<u32>) -> String {
@@ -1715,7 +1722,7 @@ fn publish_native_frame_limit_with(
             Some((feedback, at)) if feedback.ticket.output_generation == scope.output_generation
                 && feedback.ticket.context == context
                 && feedback.desired == selection.fps_limit
-                && now.saturating_duration_since(at) < NATIVE_RENDER_FRESH =>
+                && now.checked_duration_since(at).is_some_and(|age| age < NATIVE_RENDER_FRESH) =>
             {
                 let accepted = state.frame_pacing.publish_at(
                     context, selection.fps_limit, Some(feedback), Some(at),
@@ -2956,6 +2963,9 @@ impl Panel {
         if self.refresh_view != Some(view) {
             // The worker retains its captured storage scope. Only its right
             // to report into this editor is retired; A -> B -> A cannot resurrect it.
+            // A rapid reopen can beat the inactivity timeout. Do not let the
+            // previous drawer's sample or in-flight probe populate this rail.
+            self.panel_mode.begin_draw(None, Instant::now());
             self.refresh_view = Some(view);
             self.refresh_reply_view = None;
             self.refresh_error = None;
@@ -3720,7 +3730,10 @@ impl Panel {
                 self.steam_basic_view, self.diagnostics_open());
         }
         let show_advanced = !steam_skin || !self.steam_basic_view;
-        if !steam_skin || !show_advanced { self.launch_help = PerfLaunchHelp::default(); }
+        if !steam_skin || !show_advanced {
+            self.launch_help = PerfLaunchHelp::default();
+            self.panel_mode.begin_draw(None, Instant::now());
+        }
         #[cfg(target_os = "linux")]
         let mut memory_only_reset = false;
         if show_advanced {
@@ -5561,6 +5574,37 @@ mod w20_panel_mode_readback_tests {
     }
 
     #[test]
+    fn w52_fast_drawer_reopen_discards_pending_hz_and_recovers_without_changing_cap() {
+        let mut panel = Panel::default();
+        let app = Some(42);
+        panel.store.set_per_game_enabled(42, true);
+        panel.store.update_active(app, |p| p.fps_limit = FpsLimit::Fps24);
+        let profile = panel.store.active_scope(app);
+        let view = RefreshEditView { app, scope: profile, visit: Some(1) };
+        let key = Some(PanelModeScope { profile, ..scope(42, 3) });
+        panel.observe_refresh_edit_view(view);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        panel.panel_mode.begin_draw(key, start);
+        panel.panel_mode.accept(observe(start, start, Some(120_088)), start);
+        let pending = panel.panel_mode.begin_probe(at(700)).unwrap();
+        panel.observe_refresh_edit_view(RefreshEditView { visit: Some(2), ..view });
+        panel.panel_mode.begin_draw(key, at(710));
+        assert!(pending.send(observe(at(700), at(720), Some(120_088))).is_err());
+        assert_eq!(panel.panel_mode.observed_mhz(at(720)), None);
+        let first = panel.panel_mode.begin_probe(at(720)).unwrap();
+        assert!(first.send(observe(at(720), at(730), None)).is_ok());
+        panel.panel_mode.poll(|| at(730));
+        assert_eq!(panel.panel_mode.observed_mhz(at(730)), None);
+        let retry = panel.panel_mode.begin_probe(at(1430)).unwrap();
+        assert!(retry.send(observe(at(1430), at(1440), Some(59_940))).is_ok());
+        panel.panel_mode.poll(|| at(1440));
+        assert_eq!(panel.panel_mode.observed_mhz(at(1440)), Some(59_940));
+        assert_eq!(panel.store.active_profile(app).fps_limit, FpsLimit::Fps24);
+        assert_eq!(panel.store.active_profile(None).fps_limit, FpsLimit::Off);
+    }
+
+    #[test]
     fn w20_panel_mode_reopen_retires_still_fresh_sample() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
@@ -5771,6 +5815,9 @@ mod uiw07_native_performance_tests {
 
         select(FpsLimit::Fps24);
         let p24 = pacing(FpsLimit::Fps24, 1, 2, Applied { sequence: 10 });
+        // A future timestamp cannot prove a current renderer acknowledgement.
+        publish(Some((p24, now + Duration::from_secs(1))), now);
+        assert_eq!(read(FpsLimit::Fps24, now), Unavailable);
         publish(Some((p24, now)), now);
         assert_eq!(read(FpsLimit::Fps24, now), p24.phase);
         select(FpsLimit::Fps120);
@@ -9387,6 +9434,12 @@ mod w21_timing_tests {
         let fg = ConfiguredPipeline::FrameGeneration(Some(2));
         assert_eq!(timing_notices(Some(42),1,fg,profile,sample),(true,Some((60,2,60))));
         assert_eq!(timing_notices(Some(42),1,fg,profile,TimingSample {refresh_mhz:Some(120_000), ..sample}),(true,None));
+        for invalid in [1_000, 19_999, 360_001, u32::MAX] {
+            let bad = TimingSample { refresh_mhz: Some(invalid), ..sample };
+            assert_eq!(timing_notices(Some(42), 1, fg, profile, bad), (true, None));
+            let lower = PerformanceProfile { refresh_target: RefreshTarget::Hz60, ..profile };
+            assert_eq!(timing_notices(Some(42), 1, fg, lower, bad), (true, Some((60, 2, 60))));
+        }
         assert_eq!(timing_notices(Some(42),1,ConfiguredPipeline::Upscale,profile,sample),(true,None));
         for (app, rev) in [(None,2), (Some(43),1), (Some(42),3)] {
             assert_eq!(timing_notices(app,rev,fg,profile,sample),(false,None));
