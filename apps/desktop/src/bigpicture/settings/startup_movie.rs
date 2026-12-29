@@ -313,18 +313,18 @@ impl Selection {
             Change::Resume(value) if next.id != 0 || next.shuffle => next.resume = *value,
             _ => return None,
         }
+        // A temporary inventory gap invalidates playback, not the owner's
+        // stored choice. Restore that choice before judging the saved wake
+        // preference: disabling shuffle must not mistake an unavailable fixed
+        // movie for an explicit Default selection. Effective playback and the
+        // Resume action above still require a verified current playable item.
+        if self.owner == owner && !matches!(intent, Change::Choose(_)) {
+            next.id = self.id;
+        }
         if next.id == 0 && !next.shuffle {
             next.resume = false;
         } else if self.owner == owner && !matches!(intent, Change::Resume(_)) {
-            // A playable explicit choice may replace a temporary fallback:
-            // do not lose this owner's wake setting just because the old
-            // movie was not playable when the row was drawn.
             next.resume = self.resume;
-        }
-        // A temporary inventory gap invalidates playback, not the owner's
-        // stored choice. Only an explicit card selection may replace it.
-        if self.owner == owner && !matches!(intent, Change::Choose(_)) {
-            next.id = self.id;
         }
         Some(next)
     }
@@ -751,6 +751,69 @@ mod tests {
         restored.playable.as_mut().unwrap().id = 8;
         catalog.rows.insert(0, restored);
         assert_eq!(resumed.effective(11, &catalog), resumed);
+    }
+
+    #[test]
+    fn w52_movie_wake_preference_survives_shuffle_off_while_saved_movie_is_missing() {
+        let missing = synthetic_catalog(); // only movie 9 is currently playable
+        let scope = Scope { owner: 11, epoch: 1, visit: 5, since: 0 };
+        let mut restored = missing.clone();
+        let mut original = missing.rows[0].clone();
+        original.id = 8;
+        original.playable.as_mut().unwrap().id = 8;
+        original.playable.as_mut().unwrap().url = "https://fixture.invalid/remembered.mp4".into();
+        restored.rows.insert(0, original);
+        let checked = |saved: Selection, catalog: &Catalog| {
+            let mut rows = Vec::new();
+            append_movie_cards(&mut rows, scope, catalog.stamp(), saved,
+                saved.effective(scope.owner, catalog), catalog);
+            rows.into_iter().filter_map(|row| match row {
+                Row::Button { key, checked: true, .. } => Some(key),
+                Row::Button { .. } => None,
+                _ => panic!("unexpected movie row"),
+            }).collect::<Vec<_>>()
+        };
+
+        for resume in [true, false] {
+            let saved = Selection { owner: 11, id: 8, shuffle: true, resume };
+            assert_eq!(saved.effective(11, &missing), Selection {
+                owner: 11, id: 0, shuffle: true, resume
+            });
+            let fixed = saved.next(11, &missing, &Change::Shuffle(false)).unwrap();
+            assert_eq!(fixed, Selection { shuffle: false, ..saved });
+            let effective = fixed.effective(11, &missing);
+            assert_eq!(effective, Selection { owner: 11, ..Selection::default() });
+            assert_eq!(fixed.launch_mode(effective, true), LaunchMode::Fallback);
+            assert_eq!(fixed.launch_mode(fixed.effective(11, &Catalog::default()), false),
+                LaunchMode::Pending);
+            assert!(missing.needs_available_refresh(fixed, 11));
+            assert!(checked(fixed, &missing).is_empty(), "movie 9 must not become the checked fixed choice");
+            assert!(fixed.next(11, &missing, &Change::Resume(!resume)).is_none(),
+                "saved wake preference is not live playback authority");
+
+            // The very same owner's fixed item returns, not the other
+            // playable choice. Only now may the saved wake preference apply.
+            assert_eq!(fixed.effective(11, &restored), fixed);
+            assert_eq!(fixed.launch_mode(fixed.effective(11, &restored), true), LaunchMode::Fixed(8));
+            assert_eq!(checked(fixed, &restored), vec![restored.rows[0].key(scope, "select")]);
+            assert_eq!(fixed.next(11, &restored, &Change::Resume(!resume)),
+                Some(Selection { resume: !resume, ..fixed }));
+
+            assert_eq!(saved.next(11, &missing, &Change::Resume(!resume)),
+                Some(Selection { resume: !resume, ..saved }));
+            assert_eq!(fixed.next(11, &missing, &Change::Shuffle(true)), Some(saved));
+            assert_eq!(saved.next(11, &missing, &Change::Choose(None)),
+                Some(Selection { owner: 11, ..Selection::default() }));
+            assert_eq!(saved.next(12, &missing, &Change::Shuffle(false)),
+                Some(Selection { owner: 12, ..Selection::default() }));
+            assert_eq!(fixed.effective(12, &restored), Selection {
+                owner: 12, ..Selection::default()
+            });
+            assert!(saved.next(0, &missing, &Change::Shuffle(false)).is_none());
+        }
+        let shuffled_default = Selection { owner: 11, id: 0, shuffle: true, resume: true };
+        assert_eq!(shuffled_default.next(11, &missing, &Change::Shuffle(false)),
+            Some(Selection { owner: 11, ..Selection::default() }));
     }
 
     #[test]
