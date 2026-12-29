@@ -287,11 +287,13 @@ impl Panel {
         if state.online() && !self.fresh((state.steam_id, app)) {
             return identity::current(state).unwrap_or_default();
         }
-        if state.online() && family::inspect(state, app).copy_counts().is_some()
+        if matches!(family::copy_source(state, app),
+            family::CopySource::Sole(_) | family::CopySource::Multiple | family::CopySource::Preferred(_))
             && family::copy_occupancy(state, app).is_none()
         {
-            // Launch guards may still hold the last negative observation. A
-            // settings summary must not display it as current named activity.
+            // A fresh catalogue may precede its first running-app observation;
+            // an older negative observation may also outlive its display window.
+            // Neither is a current named claim, and neither changes launch admission.
             let who = identity::current(state).unwrap_or_default();
             return format!("{who}\n{}", t!("Copy use not verified"));
         }
@@ -1742,6 +1744,61 @@ mod tests {
         state.apply(&Event::Link(client::Link::Offline));
         assert!(visible_copy_report(&state, key).is_none());
         assert!(Catalog::read(&state, key).is_none());
+    }
+
+    #[test]
+    fn w52_same_game_owner_change_requires_new_activity_and_discards_warm_review() {
+        use crate::builtin::library::{family_launch_block, FamilyLaunchBlock};
+        let key = (7, 91);
+        let (mut state, mut group) = w47_copy_fixture(&[8]);
+        let mut manage = ManageState::default();
+        manage.family_details = Some(key);
+        let apply_catalogue = |state: &mut State, manage: &mut ManageState, group: &Family| {
+            let event = Event::Family { steam_id: key.0, result: Ok(model::FamilyStatus {
+                family: Some(group.clone()), role: model::FamilyRole::Adult, ..Default::default()
+            }) };
+            state.apply(&event);
+            manage.family_event(&event, key.0);
+        };
+        apply_catalogue(&mut state, &mut manage, &group);
+        w47_copy_running(&mut state, key.1, vec![model::FamilyPlayingMember { member: 9, owner: 8 }]);
+        assert!(visible_copy_report(&state, key).unwrap().wait_for_sole_borrowed_copy);
+        assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::AllCopiesInUse));
+
+        manage.family_copy.begin_reload();
+        assert_eq!(manage.family_copy.summary(&state, key.1), identity::current(&state).unwrap());
+        assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::AllCopiesInUse),
+            "a display refresh cannot clear a proven launch block");
+
+        group.shared[0].owners = vec![8, 9];
+        apply_catalogue(&mut state, &mut manage, &group);
+        assert!(visible_copy_report(&state, key).is_none());
+        assert!(manage.family_copy.summary(&state, key.1).contains(t!("Copy use not verified")));
+        let unresolved = Catalog::read(&state, key).unwrap();
+        assert_eq!(unresolved.copy_use(8), CopyUse::Unknown);
+        assert_eq!(unresolved.copy_use(9), CopyUse::Unknown);
+
+        w47_copy_running(&mut state, key.1, vec![]);
+        let idle = Catalog::read(&state, key).unwrap();
+        assert_eq!(idle.copy_use(8), CopyUse::NotInUseByOther);
+        assert_eq!(idle.copy_use(9), CopyUse::NotInUseByOther);
+        assert_eq!(family_launch_block(&state, key.1), None, "absence of a negative block is not a license");
+        manage.family_copy.catalog = Some(idle);
+        manage.family_copy.select(8, 10, None);
+        assert!(manage.family_copy.review.is_some());
+
+        group.shared[0].owners = vec![9];
+        apply_catalogue(&mut state, &mut manage, &group);
+        let new = Catalog::read(&state, key);
+        assert!(new.is_none(), "a sole copy no longer has a preferred-copy chooser");
+        assert!(manage.family_copy.return_focus.is_none() && manage.family_copy.retired_input);
+        assert!(manage.family_copy.confirm(new.as_ref(), 11, None).is_none());
+        let summary = manage.family_copy.summary(&state, key.1);
+        assert!(summary.contains(t!("Copy use not verified")) && !summary.contains("#8"));
+
+        w47_copy_running(&mut state, key.1, vec![model::FamilyPlayingMember { member: 8, owner: 9 }]);
+        assert!(visible_copy_report(&state, key).unwrap().wait_for_sole_borrowed_copy);
+        assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::AllCopiesInUse));
     }
 
     #[test]
