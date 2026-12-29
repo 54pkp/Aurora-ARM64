@@ -14,7 +14,7 @@ WORKFLOW = ROOT / ".github/workflows/linux-arm64.yml"
 
 class SuiteIsolation(unittest.TestCase):
     def test_independent_steps_keep_their_prerequisites(self):
-        text = WORKFLOW.read_text("utf-8").split("  linux-arm64-tests:\n", 1)[1]
+        text = re.split(r"(?m)^  [a-z][a-z0-9-]+:", WORKFLOW.read_text("utf-8").split("  linux-arm64-tests:\n", 1)[1], maxsplit=1)[0]
         for step, prerequisite in [
             ("Run platform-neutral tests", "deps"),
             ("Test the four pure Odin Play scope policies", "deps"),
@@ -59,6 +59,247 @@ exit "$failures"
                          "auditbad runner_rc=0 audit_rc=9", "audit:after", "after:1"):
             self.assertIn(expected, output)
 
+
+import copy
+import hashlib
+import importlib.util
+import io
+import json
+import sys
+from datetime import datetime, timedelta, timezone
+from zipfile import ZipFile
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location("ci_proof", ROOT / "tools/odin3_ci_reuse.py")
+ci = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ci)
+
+
+def zipped(name, data):
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as f:
+        f.writestr(name, data)
+    return buffer.getvalue()
+
+
+class LocalGitHub(ci.GitHub):
+    """Data only: real archive-digest code via a local, synthetic stdout pipe."""
+    def __init__(self):
+        self.now = datetime(2026, 1, 3, 12, tzinfo=timezone.utc)
+        self.c = dict(repo="org/aurora", repo_id=33, sha="c" * 40, tree="b" * 40, workflow=ci.FLOW, workflow_sha="c" * 40)
+        repo = dict(id=33, full_name=self.c["repo"])
+        actor = dict(login="maintainer", id=42)
+        self.r = dict(id=120, workflow_id=7, head_branch="int/aurora-ui-w52-candidate", path=ci.FLOW,
+                      repository=repo.copy(), head_repository=repo.copy(), actor=actor.copy(), triggering_actor=actor.copy(),
+                      head_sha=self.c["sha"], event="workflow_dispatch", status="completed", conclusion="success",
+                      run_attempt=1, created_at=(self.now - timedelta(minutes=8)).isoformat())
+        self.r["updated_at"] = (self.now - timedelta(minutes=3)).isoformat()
+        self.pushes = [dict(self.r, id=222, event="push", head_branch=ci.MAIN, status="in_progress",
+                            created_at=(self.now-timedelta(minutes=1)).isoformat())]
+        self.runs = [self.r]
+        self.perm = dict(user=actor.copy(), permission="write")
+        self.workflow = WORKFLOW.read_text("utf-8")
+        self.jobs = [dict(name=role, run_id=120, head_sha=self.c["sha"], run_attempt=1, status="completed",
+                          conclusion="success", steps=[dict(name=n, status="completed", conclusion="skipped" if n in ci.OMIT else "success")
+                                                      for n in sorted(ci.formal(self.workflow, role))]) for role in ci.CHECKS]
+        self.files = {}
+        self.archives = []
+        def add(i, n, data):
+            self.files[i] = data
+            self.archives.append(dict(name=n, id=i, digest="sha256:" + ci.digest(data), expired=False,
+                                 expires_at=(self.now + timedelta(hours=3)).isoformat(), size_in_bytes=len(data),
+                                 workflow_run=dict(id=120, repository_id=33, head_repository_id=33,
+                                                   head_branch=self.r["head_branch"], head_sha=self.c["sha"])))
+        for i, n in enumerate(ci.ARTIFACTS, 700):
+            add(i, n, zipped("original.txt", n.encode()))
+        self.e = dict(GITHUB_REF_NAME=self.r["head_branch"], GITHUB_REF="refs/heads/" + self.r["head_branch"],
+                      GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_RUN_ID="120", SOURCE_ACTOR_ID="42",
+                      SOURCE_INPUTS='{"virtual_displays":"false"}',
+                      SOURCE_RUNTIME=ci.compact({r: hashlib.sha256(r.encode()).hexdigest() for r in ci.ROLES}),
+                      SOURCE_ARTIFACTS=ci.compact({a["name"]: str(a["id"]) + ":" + a["digest"][7:] for a in self.archives}))
+        self.manifest = ci.pack(self.c, self.e)
+        add(999, ci.RECEIPT, zipped("provenance.json", ci.compact(self.manifest).encode()))
+        self.extra = 0
+
+    def read(self, path):
+        if path == "actions/workflows/linux-arm64.yml":
+            return dict(id=7, path=ci.FLOW, state="active")
+        if path == "collaborators/maintainer/permission":
+            return self.perm
+        if path == f"actions/workflows/7/runs?event=workflow_dispatch&head_sha={self.c['sha']}&per_page=100":
+            return dict(workflow_runs=self.runs, total_count=len(self.runs) + self.extra)
+        if path == f"actions/workflows/7/runs?event=push&head_sha={self.c['sha']}&per_page=100":
+            return dict(workflow_runs=self.pushes, total_count=len(self.pushes))
+        if path == "actions/runs/120/artifacts?per_page=100":
+            return dict(artifacts=self.archives, total_count=len(self.archives))
+        if path == "actions/runs/120/attempts/1/jobs?per_page=100":
+            return dict(jobs=self.jobs, total_count=len(self.jobs))
+        raise AssertionError("unexpected API path")
+
+    def argv(self, path):
+        match = re.fullmatch(r"actions/artifacts/([0-9]+)/zip", path)
+        assert match
+        data = self.files[int(match[1])]
+        return [sys.executable, "-I", "-B", "-c", "import sys;sys.stdout.buffer.write(bytes.fromhex(sys.argv[1]))", data.hex()]
+
+    def lookup(self):
+        return ci.lookup(self, self.c, self.now, self.workflow, 222)
+
+
+class Promotion(unittest.TestCase):
+    def setUp(self):
+        self.source = LocalGitHub()
+
+    def test_exact_full_first_dispatch_and_five_original_archives(self):
+        p = self.source.lookup()
+        self.assertEqual(p["run_id"], 120)
+        self.assertEqual(p["runtime"], self.source.manifest["runtime"])
+        self.assertEqual(set(p["artifacts"]), set(ci.ARTIFACTS) | {ci.RECEIPT})
+        for n in ci.ARTIFACTS:
+            self.assertEqual(p["artifacts"][n], self.source.manifest["artifacts"][n])
+
+    def test_branch_and_effective_inputs(self):
+        self.assertTrue(ci.candidate("int/aurora-cum-w101-rc"))
+        for b in ("int/aurora-x-w51-rc", "int/aurora-x-w52-", "int/aurora-ui-w52-a/child", "refs/pull/1/merge", "main"):
+            self.assertFalse(ci.candidate(b), b)
+        for raw in ('{}', '{"virtual_displays":true}', '{"virtual_displays":0}',
+                    '{"virtual_displays":false,"other":null}'):
+            with self.assertRaises(ci.Ineligible):
+                ci.pack(self.source.c, dict(self.source.e, SOURCE_INPUTS=raw))
+
+    def test_failures_reruns_cancel_wrong_identity_and_access(self):
+        for patchset in ({"head_sha":"0"*40}, {"path":".github/workflows/other.yml"}, {"workflow_id":8},
+                         {"event":"pull_request"}, {"run_attempt":2}, {"conclusion":"cancelled"},
+                         {"conclusion":"failure"}, {"status":"in_progress"},
+                         {"repository":{"id":31,"full_name":"fork/aurora"}}, {"head_repository":{"id":31,"full_name":"fork/aurora"}},
+                         {"created_at":(self.source.now-timedelta(days=1)).isoformat()}):
+            with self.subTest(patchset=patchset), patch.dict(self.source.r, patchset), self.assertRaises(ci.Ineligible):
+                self.source.lookup()
+        with patch.dict(self.source.perm, permission="read"), self.assertRaises(ci.Ineligible):
+            self.source.lookup()
+        with patch.object(self.source, "read", side_effect=PermissionError("private")), self.assertRaises(PermissionError):
+            self.source.lookup()
+
+    def test_first_failure_cannot_be_hidden_by_a_second_dispatch_or_pagination(self):
+        self.source.runs.insert(0, dict(self.source.r, id=119, conclusion="failure"))
+        with self.assertRaises(ci.Ineligible):
+            self.source.lookup()
+        self.source.runs.pop(0)
+        self.source.extra = 1
+        with self.assertRaises(ci.Ineligible):
+            self.source.lookup()
+
+    def test_previous_failed_main_push_or_concurrent_candidate_requires_full_run(self):
+        src = self.source
+        with patch.dict(src.r, updated_at=src.now.isoformat()), self.assertRaises(ci.Ineligible):
+            src.lookup()
+        src.pushes.append(dict(src.pushes[0], id=219, status="completed", conclusion="failure"))
+        with self.assertRaises(ci.Ineligible):
+            src.lookup()
+
+    def test_no_skip_for_formal_jobs_and_checks(self):
+        job = next(j for j in self.source.jobs if j["name"] == "linux-arm64-tests")
+        row = next(s for s in job["steps"] if s["name"] == "Exercise suspend and resume with a private D-Bus peer")
+        for concl in ("skipped", "failure", "cancelled"):
+            with patch.dict(row, conclusion=concl), self.assertRaises(ci.Ineligible):
+                self.source.lookup()
+        with patch.dict(job, steps=[s for s in job["steps"] if s != row]), self.assertRaises(ci.Ineligible):
+            self.source.lookup()
+        self.source.jobs = [j for j in self.source.jobs if j["name"] != "steamclient-guest"]
+        with self.assertRaises(ci.Ineligible):
+            self.source.lookup()
+
+    def test_expired_replaced_duplicate_or_wrong_run_artifacts(self):
+        a = self.source.archives[0]
+        for edit in ({"id":303}, {"expired":True}, {"digest":"unknown"},
+                     {"expires_at":(self.source.now-timedelta(seconds=1)).isoformat()},
+                     {"workflow_run":dict(a["workflow_run"], id=121)}):
+            with self.subTest(edit=edit), patch.dict(a, edit), self.assertRaises(ci.Ineligible):
+                self.source.lookup()
+        self.source.archives.append(a.copy())
+        with self.assertRaises(ci.Ineligible):
+            self.source.lookup()
+
+    def test_missing_parent_can_only_be_recovered_from_the_same_original_id(self):
+        a = self.source.archives[0]
+        detail = copy.deepcopy(a)
+        del a["workflow_run"]
+        underlying = self.source.read
+        def read(path):
+            if path == "actions/artifacts/700":
+                return detail
+            return underlying(path)
+        with patch.object(self.source, "read", side_effect=read):
+            self.assertEqual(self.source.lookup()["artifacts"][ci.ARTIFACTS[0]]["id"], 700)
+            with patch.dict(detail, id=701), self.assertRaises(ci.Ineligible):
+                self.source.lookup()
+
+    def test_workflow_revision_must_be_the_checked_out_sha(self):
+        e = dict(GITHUB_REPOSITORY="org/aurora", GITHUB_REPOSITORY_ID="33", GITHUB_REF="refs/heads/"+ci.MAIN,
+                 GITHUB_SERVER_URL="https://github.com", GITHUB_API_URL="https://api.github.com", GITHUB_RUN_ATTEMPT="1",
+                 GITHUB_WORKFLOW_REF="org/aurora/"+ci.FLOW+"@refs/heads/"+ci.MAIN, GITHUB_SHA="c"*40, GITHUB_WORKFLOW_SHA="c"*40)
+        with patch.dict(os.environ,e), patch.object(ci,"tree",return_value={"sha":"c"*40,"tree":"b"*40,"workflow":ci.FLOW}):
+            self.assertEqual(ci.local_context(), self.source.c)
+            with patch.dict(os.environ,GITHUB_WORKFLOW_SHA="a"*40), self.assertRaises(ci.Ineligible):
+                ci.local_context()
+
+    def test_tampered_original_archive_and_wrong_receipt_member(self):
+        a = self.source.archives[0]
+        data = self.source.files[a["id"]]
+        with patch.dict(self.source.files, {a["id"]: data[:-1]+bytes([data[-1]^1])}), self.assertRaises(ci.Ineligible):
+            self.source.lookup()
+        bad = zipped("../outside", ci.compact(self.source.manifest).encode())
+        a = self.source.archives[-1]
+        with patch.dict(self.source.files, {999:bad}), patch.dict(a, size_in_bytes=len(bad), digest="sha256:"+ci.digest(bad)), self.assertRaises(ci.Ineligible):
+            self.source.lookup()
+
+    def test_manifest_and_cross_platform_runtime_must_match_exactly(self):
+        src = self.source
+        archives = ci.artifacts_by_name(src.archives, src.c, src.r, src.now)
+        for edit in ({"tree":"0"*40}, {"workflow_sha":"d"*40}, {"workflow":"other"}, {"inputs":{}}, {"attempt":True}, {"runtime":{}},
+                     {"artifacts":{}}, {"run_id":321}, {"actor_id":911}):
+            with patch.dict(src.manifest, edit), self.assertRaises(ci.Ineligible):
+                ci.verify_manifest(src.manifest, src.c, src.r, archives)
+        original = src.manifest["runtime"]
+        ci.same_runtime(original, original.copy())
+        for replacement in ({}, dict(original, **{ci.ROLES[0]:"b"*64}), dict(original, unexpected="f"*64)):
+            with self.assertRaises(ci.Ineligible):
+                ci.same_runtime(original, replacement)
+
+    def test_workflow_keeps_full_fallback_and_matching_nonbuilding_probes(self):
+        t = self.source.workflow
+        self.assertIn("permissions:\n  contents: read\n  actions: read\n", t)
+        for r in ci.ROLES:
+            original = ci.section(t, r)
+            probe = ci.section(t, "promotion-probe-"+r)
+            uses = lambda s: set(re.findall(r"^\s+(?:- )?uses: ([\w./@-]+)\s*$",s,re.M))
+            self.assertEqual(uses(original),uses(probe),r)
+            self.assertNotRegex(probe, r"(?:cargo (build|test)|npm ci|node build)")
+            self.assertIn("rustup toolchain install", probe)
+        for r in ("steamclient-guest-cache","linux-arm64-tests"):
+            self.assertIn("needs.promotion-decision.outputs.reuse != 'true'",ci.section(t,r))
+
+
+    def test_mainline_receipt_links_original_ids_without_new_artifacts(self):
+        from unittest.mock import mock_open
+        src = self.source
+        proof = src.lookup()
+        class Frozen(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return src.now
+        expected_env = {"SOURCE_PROOF": ci.compact(proof), "CURRENT_RUNTIME": ci.compact(proof["runtime"]),
+                        "GITHUB_EVENT_NAME":"push", "GITHUB_REF":"refs/heads/"+ci.MAIN, "GITHUB_STEP_SUMMARY":"unused", "GITHUB_RUN_ID":"222"}
+        writer = mock_open()
+        with patch.dict(os.environ, expected_env), patch.object(ci,"local_context",return_value=src.c), \
+             patch.object(ci,"GitHub",return_value=src), patch.object(ci,"datetime",Frozen), \
+             patch.object(ci,"output") as output, patch("builtins.open",writer):
+            ci.main(["decide"])
+        output.assert_called_once_with("reuse","true")
+        summary = writer().write.call_args[0][0]
+        for n,a in proof["artifacts"].items():
+            self.assertIn("/actions/runs/120/artifacts/%d" % a["id"],summary)
+            self.assertIn(a["sha256"],summary)
 
 if __name__ == "__main__":
     unittest.main()
