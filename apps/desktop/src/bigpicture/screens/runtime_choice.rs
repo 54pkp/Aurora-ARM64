@@ -11,6 +11,8 @@ use local::compat::{self, CompatTool};
 use local::odin_storage::{self, LibraryId, StorageError};
 use std::path::{Path, PathBuf};
 
+mod catalog;
+
 const SELECTABLE_DEVICE_PRESETS: [DeviceEmulationPreset; 4] = [
     DeviceEmulationPreset::NativeOdin3,
     DeviceEmulationPreset::SteamDeckOled,
@@ -265,6 +267,11 @@ struct Check {
 
 impl Check {
     fn read(id: AppId, source: Result<Source, Issue>, choice: Option<String>) -> Self {
+        Self::read_with_global(id, source, choice, client::proton_override)
+    }
+
+    fn read_with_global(id: AppId, source: Result<Source, Issue>, choice: Option<String>,
+        global_choice: impl FnOnce() -> Option<String>) -> Self {
         let mut result = Self { choice, tool: None, runtime: None, witness:None, linux: false, issue: None, source: None };
         let source = match source {
             Ok(source) => source,
@@ -280,7 +287,7 @@ impl Check {
             Route::WrongBuild => result.issue = Some(Issue::Platform),
             Route::Default | Route::Named(_) => {
                 let root = local::find_steam_root();
-                let global = client::proton_override();
+                let global = global_choice();
                 let (name, missing) = match request {
                     Route::Named(name) => (Some(name), Issue::Missing),
                     _ if global.is_some() => (global.as_deref(), Issue::Global),
@@ -884,9 +891,40 @@ fn installation_visit(
     visit.with(copy)
 }
 
-// Probe only when opening, refreshing or explicitly selecting/applying.
-// A missing Linux build alone cannot establish that Windows files exist.
-fn source(bp: &BigPicture, f: &Frame, id: AppId, dir: &Path) -> Result<Source, Issue> {
+// Keep the exact existing selected-copy/mount authority on the UI boundary;
+// only owned metadata leaves it. The slower build/executable and catalog
+// reads can now run on the native runtime without borrowing the application.
+#[derive(Clone)]
+struct SourceSeed {
+    volume: LibraryId,
+    app: model::OwnedApp,
+    dir: PathBuf,
+}
+
+impl SourceSeed {
+    fn same(&self, other: &Self) -> bool {
+        self.volume == other.volume && self.dir == other.dir
+            && self.app.app_id == other.app.app_id && self.app.kind == other.app.kind
+            && self.app.launch.len() == other.app.launch.len()
+            && self.app.launch.iter().zip(&other.app.launch).all(|(a,b)|
+                a.executable == b.executable && a.arguments == b.arguments
+                && a.working_dir == b.working_dir && a.description == b.description
+                && a.os_list == b.os_list && a.beta_key == b.beta_key)
+    }
+
+    fn read(&self) -> Result<Source, Issue> {
+        // A missing Linux build alone cannot establish that Windows files exist.
+        let native = client::compatibility_build(&self.app, &self.dir)
+            .map_err(|_| Issue::Library)?;
+        Ok(Source { volume: self.volume.clone(), native })
+    }
+
+    fn mount_current(&self) -> bool {
+        self.volume.check_launch(&self.dir).is_ok()
+    }
+}
+
+fn source_seed(bp: &BigPicture, f: &Frame, id: AppId, dir: &Path) -> Result<SourceSeed, Issue> {
     let state = &f.app.state;
     if let Some(issue) = operation_block(state, id) {
         return Err(issue);
@@ -911,8 +949,13 @@ fn source(bp: &BigPicture, f: &Frame, id: AppId, dir: &Path) -> Result<Source, I
             volume
         }
     };
-    let native = client::compatibility_build(app, dir).map_err(|_| Issue::Library)?;
-    Ok(Source { volume, native })
+    Ok(SourceSeed { volume, app: app.clone(), dir: dir.to_owned() })
+}
+
+// Explicit row selection, Apply and stale-pin reset always perform the
+// original live source and registration checks, never trust the worker cache.
+fn source(bp: &BigPicture, f: &Frame, id: AppId, dir: &Path) -> Result<Source, Issue> {
+    source_seed(bp, f, id, dir)?.read()
 }
 
 // No mutable application preference is touched until a separate Apply.
@@ -920,6 +963,8 @@ fn source(bp: &BigPicture, f: &Frame, id: AppId, dir: &Path) -> Result<Source, I
 // any pending edit. A different tool under the old name also needs review.
 pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Path, y: &mut f32) -> bool {
     let key = Id::unique(("bp-runtime-picker", ui.ctx().viewport_id()));
+    let catalog_key = key.with("read-catalog");
+    catalog::observe_page(ui.ctx(), catalog_key);
     let frame = ui.ctx().cumulative_frame_nr();
     if id == 0 || f.app.state.steam_id == 0 || f.app.state.launch_epoch == 0
         || f.app.state.phase != client::state::Phase::LoggedIn
@@ -927,7 +972,10 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
     {
         bp.compat_cache = None;
         bp.odin_display_cache = None;
-        ui.ctx().data_mut(|d| d.remove::<Picker>(key));
+        ui.ctx().data_mut(|d| {
+            d.remove::<Picker>(key);
+            d.remove::<catalog::Job>(catalog_key);
+        });
         note(ui, f, y, t!("The saved compatibility choice is unavailable for this installation."));
         return false;
     }
@@ -935,16 +983,20 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
     if let Some(issue) = operation_block(&f.app.state, id) {
         bp.compat_cache = None;
         bp.odin_display_cache = None;
-        ui.ctx().data_mut(|d| d.remove::<Picker>(key));
+        ui.ctx().data_mut(|d| {
+            d.remove::<Picker>(key);
+            d.remove::<catalog::Job>(catalog_key);
+        });
         bp.focus.take_press();
         note(ui, f, y, issue_text(issue));
         return false;
     }
     let current = client::app_proton(id);
+    let global = client::proton_override();
     let visit = installation_visit(
         key.with((
             f.app.state.steam_id, f.app.state.launch_epoch, id, dir, bp.page_focus_epoch,
-            bp.page_since.to_bits(), has_app, client::proton_override(), current.as_deref(),
+            bp.page_since.to_bits(), has_app, global.as_deref(), current.as_deref(),
         )),
         bp.installation(f.app, id), id, dir,
     );
@@ -952,31 +1004,89 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
         .filter(|p| picker_continues(p.visit, visit, p.seen_frame, frame));
     let opener = prior.as_ref().and_then(|p| p.opener);
     let changed = prior.as_ref().is_some_and(|picker| picker.changed && picker.draft.is_none());
-    let mut picker = prior
+    let mut picker = if let Some(picker) = prior
         .filter(|p| p.saved.choice == current && bp.compat_cache.as_ref().is_some_and(|c| c.0 == id))
-        .unwrap_or_else(|| {
-            bp.odin_display_cache = None;
-            let checked = source(bp, f, id, dir);
-            let native = checked.as_ref().ok().and_then(|s| s.native);
-            let saved = Check::read(id, checked.clone(), current);
-            let default_check=native.is_some_and(|(_,win)|win).then(||
-                Check::read(id,checked.clone(),Some(client::DEFAULT_PROTON.into())))
-                .filter(|check|check.issue.is_none()&&check.tool.is_some());
-            let default=default_check.as_ref().and_then(|check|check.tool.as_ref().map(|tool|
-                catalog_label(tool,check.witness.as_ref().is_some_and(|w|w.arm64))));
-            let catalog=if let Ok(current_source)=&checked
-                && !matches!(native,Some((_,false))) && let Some(root)=local::find_steam_root() {
-                let registry = client::runtime_config::discovered_tools();
-                catalog_rows(&root, current_source, compat::compat_tools(&root), &registry)
-            } else {Vec::new()};
-            let builds=catalog.iter().filter_map(|r|r.check.choice.clone().map(|name|(name,r.label.clone()))).collect();
-            bp.compat_cache=Some((id,native,default,builds));
-            Picker {
-                visit, first_frame: frame, seen_frame: frame, review_opened: frame,
-                opener, review_scroll: 0.0, saved, catalog, default_check, draft: None, changed,
-                save_failed: false, device_error: false, aux_return: None,
+    {
+        picker
+    } else {
+        bp.compat_cache = None;
+        bp.odin_display_cache = None;
+        let may_start = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+        let previous_job = ui.ctx().data(|d| d.get_temp::<catalog::Job>(catalog_key))
+            .filter(|p| p.continues(visit, frame));
+        let mut job = match previous_job {
+            Some(job) => job,
+            None if may_start => {
+                // Snapshot the existing live copy witness once, never issue a
+                // registry/compat-tools/script scan from a UI paint.
+                let request = catalog::Request {
+                    id, current: current.clone(), global: global.clone(),
+                    seed: source_seed(bp, f, id, dir), review: None,
+                };
+                catalog::Job::new(visit, frame, opener, changed, request)
+            }
+            None => {
+                ui.ctx().data_mut(|d| d.remove::<catalog::Job>(catalog_key));
+                note(ui, f, y, t!("Loading…"));
+                ui.ctx().request_repaint();
+                return false;
+            }
+        };
+        job.seen_frame = frame;
+        let snapshot = job.poll(&f.app._rt, ui.ctx(), frame, may_start);
+        let snapshot = snapshot.and_then(|snapshot| {
+            // The receipt is only admitted on an active matching visit and
+            // the exact live owner's mount/build metadata and preference.
+            // Never substitute a current path for a replaced copy.
+            let fresh = source_seed(bp, f, id, dir);
+            let live_pin = client::app_proton(id);
+            let live_global = client::proton_override();
+            if live_pin == current && live_global == global
+                && job.request.matches(&live_pin, &live_global, &fresh) {
+                Some(snapshot)
+            } else {
+                job.fail(Issue::Storage, frame);
+                None
             }
         });
+        let Some(snapshot) = snapshot else {
+            if let Some((issue, failed_frame)) = job.failure() {
+                note(ui, f, y, issue_text(issue));
+                let refresh_id = visit.with("refresh");
+                bp.preferred = Some(refresh_id);
+                let ready = may_start && frame > failed_frame;
+                if row(bp, ui, f, y, refresh_id, icons::REFRESH, t!("Refresh"), "", ready) {
+                    // Explicit retry; a later frame owns a fresh request.
+                    ui.ctx().data_mut(|d| {
+                        d.remove::<catalog::Job>(catalog_key);
+                    });
+                    ui.ctx().request_repaint();
+                    return false;
+                }
+            } else {
+                // No applyable or stale rows while waiting. B remains owned
+                // by the enclosing Properties page, not this read worker.
+                let _ = bp.focus.take_press();
+                note(ui, f, y, t!("Loading…"));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(catalog_key, job));
+            return false;
+        };
+        ui.ctx().data_mut(|d| d.remove::<catalog::Job>(catalog_key));
+        bp.compat_cache = Some((id, snapshot.native, snapshot.default, snapshot.builds));
+        // An unavailable review recheck is read-only. Keep a byte-equivalent
+        // draft (with a fresh input fence) or retire it to the updated list;
+        // never rebind/auto-apply a replacement registration.
+        let draft = catalog::unchanged_review(job.request.review.as_ref(), snapshot.review);
+        let changed = job.changed || (job.request.review.is_some() && draft.is_none());
+        Picker {
+            visit, first_frame: frame, seen_frame: frame, review_opened: frame,
+            opener: job.opener, review_scroll: 0.0, saved: snapshot.saved,
+            catalog: snapshot.catalog, default_check: snapshot.default_check, draft,
+            changed, save_failed: false, device_error: false, aux_return: None,
+        }
+    };
 
     let mut refresh = false;
     let editing = picker.draft.is_some();
@@ -1124,6 +1234,17 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
             }
         }
         if cancel_activated {
+            refresh = true;
+        } else if secondary_activated && !can_apply {
+            // Refresh is not Apply. Read the exact old draft through the
+            // same bounded worker; the receipt may only reopen an unchanged
+            // unavailable review, never authorize a newly usable tool.
+            let request = catalog::Request {
+                id, current: current.clone(), global: global.clone(),
+                seed: source_seed(bp, f, id, dir), review: Some(draft.clone()),
+            };
+            let job = catalog::Job::new(visit, frame, picker.opener, picker.changed, request);
+            ui.ctx().data_mut(|d| d.insert_temp(catalog_key, job));
             refresh = true;
         } else if secondary_activated {
             let fresh = Check::read(id, source(bp, f, id, dir), draft.choice.clone());
