@@ -493,6 +493,9 @@ struct RunningRootOwner {
 pub(crate) struct MainMenuSelection {
     running_root_owner: Option<RunningRootOwner>,
     stamp: Option<MenuPresentation>,
+    // A logical focus witness is not an activation receipt. It survives an
+    // unsettled scroll, but only until the next active draw of this same pane.
+    recording_focus: Option<(MenuPresentation, Id)>,
     previous: Vec<PresentedRow>,
     next: Vec<PresentedRow>,
 }
@@ -500,6 +503,7 @@ pub(crate) struct MainMenuSelection {
 impl MainMenuSelection {
     pub(crate) fn clear(&mut self) {
         self.running_root_owner = None;
+        self.recording_focus = None;
         self.clear_presentation();
     }
 
@@ -524,6 +528,14 @@ impl MainMenuSelection {
             focus.by_pointer = false;
             focus.moved = true;
         }
+    }
+
+    fn recording_focus_matches(&self, now: MenuPresentation, focused: Option<Id>) -> bool {
+        self.recording_focus.is_some_and(|(before, id)| {
+            now.frame.checked_sub(before.frame) == Some(1)
+                && (MenuPresentation { frame: now.frame, ..before }) == now
+                && focused == Some(id)
+        })
     }
 
     fn observe(&mut self, now: MenuPresentation, quiet: bool) -> RowAdmission<'_> {
@@ -664,15 +676,16 @@ fn paint_menu_row(
         let picked = hit.activated && selectable && (!clicked || pointer_ok) && switch_ready;
         // egui's click can move logical focus before the owner-scoped press
         // ticket is checked. A stale release cannot refocus the replacement.
-        let rejected_root_click = clicked && !pointer_ok
-            && matches!(row.target, MainMenuTarget::OpenRunningGame(_))
+        let rejected_running_click = clicked && (!pointer_ok || !switch_ready)
+            && (matches!(pane, MenuPane::RunningControls)
+                || matches!(row.target, MainMenuTarget::OpenRunningGame(_) | MainMenuTarget::OpenRunningShortcut(_)))
             && previous_focus.0 != Some(row.id);
-        if rejected_root_click {
+        if rejected_running_click {
             focus.current = previous_focus.0;
             focus.by_pointer = previous_focus.1;
             ui.ctx().request_repaint();
         }
-        let focused = active && hit.focused && !rejected_root_click;
+        let focused = active && hit.focused && !rejected_running_click;
         if focused {
             focus.hide_ring();
         }
@@ -692,7 +705,7 @@ fn paint_menu_row(
             ui.ctx().request_repaint();
         }
         if let Some(response) = hit.response { response.on_hover_cursor(egui::CursorIcon::PointingHand); }
-        (focused, if active && !rejected_root_click { hit.glow } else { 0.0 }, picked)
+        (focused, if active && !rejected_running_click { hit.glow } else { 0.0 }, picked)
     } else {
         (false, 0.0, false)
     };
@@ -824,6 +837,7 @@ pub(crate) fn draw_with_shortcut(
     }
     if !primitives::rect_is_finite(layout.bounds) || !layout.bounds.is_positive() {
         selection.clear_presentation();
+        selection.recording_focus = None;
         return (None, false);
     }
 
@@ -985,13 +999,13 @@ pub(crate) fn draw_with_shortcut(
         right_pane: running_panel,
         in_game_drawer: is_ingame_drawer,
     };
-    // Scope continuity is sufficient for non-activating semantic focus return,
-    // even when a changed content height just clamped the old scroll. Action
-    // admission still requires the stronger quiet+identical full rectangle.
-    let restore_recording_parent=selection.stamp.is_some_and(|before|{
-        now.frame.checked_sub(before.frame)==Some(1)&&(MenuPresentation{frame:now.frame,..before})==now
-    })&&focus.current.is_some_and(|old|selection.previous.iter().any(|r|r.id==old&&matches!(r.target,
-        MainMenuTarget::SaveRecentRecording(..)|MainMenuTarget::RecordingMedia(_))));
+    // Focus is logical, including during a scroll or when a selected row is
+    // clipped. An expiring replay/media row must not fall onto a neighboring
+    // command merely because action admission retired its painted receipt.
+    // This separate witness grants no action and never crosses a pane/scope.
+    let focus_pass = active && ui.is_visible() && ui.is_enabled() && !ui.ctx().will_discard();
+    let restore_recording_parent = focus_pass && selection.recording_focus_matches(now, focus.current);
+    let mut recording_focus = None;
     let mut admission = selection.observe(now, quiet);
     let mut y = viewport.top() + top_offset + pad_y
         - if running_panel { 0.0 } else { scroll_pos };
@@ -1067,8 +1081,8 @@ pub(crate) fn draw_with_shortcut(
         let first = rows[0].0.id;
         // If a mutable replay ticket or media receipt vanished, retain the
         // parent Recording control rather than nearest unrelated/destructive
-        // action. Only a previous fully presented row from this exact menu
-        // identity can authorize this non-activating focus restoration.
+        // action. Only a previously focused, registered row from this exact
+        // active menu identity can authorize non-activating focus restoration.
         let recording=main_menu_item_id("running-recording");
         if restore_recording_parent && focus.current.is_some_and(|id|!focus.exists(id))
             && focus.exists(recording)
@@ -1080,6 +1094,12 @@ pub(crate) fn draw_with_shortcut(
             activated=None;
         }
         focus.end(&[first], first);
+        if focus_pass {
+            recording_focus = focus.current.filter(|id| rows.iter().any(|(row, _)| {
+                row.id == *id && focus.exists(*id) && matches!(row.target,
+                    MainMenuTarget::SaveRecentRecording(..) | MainMenuTarget::RecordingMedia(_))
+            })).map(|id| (now, id));
+        }
         primitives::sp_scroll_fades(
             right_ui.painter(), right, scroll_pos, height, SpPalette::GREYNEUTRAL_2, s,
         );
@@ -1112,6 +1132,11 @@ pub(crate) fn draw_with_shortcut(
     // scroller here too, including an instantaneous reduced-motion snap.
     let settled = quiet && scroll.pos == scroll_pos && scroll.target == scroll_pos
         && !dismissed && !ui.ctx().will_discard();
+    selection.recording_focus = if dismissed || ui.ctx().will_discard() {
+        None
+    } else {
+        recording_focus
+    };
     selection.publish(now, settled);
     (if settled && !ambiguous { activated } else { None }, dismissed)
 }
@@ -1214,6 +1239,112 @@ mod tests {
         assert_eq!(frame(&model,&mut focus,&mut scroll,&mut selection,compact,1.5,true),None);
         assert_eq!(focus.current,Some(recording));
         assert!(!focus.exists(replay));
+    }
+
+    #[test]
+    fn w52_replay_replacement_while_scrolling_restores_only_its_recording_parent() {
+        use std::time::{Duration, Instant};
+        for s in [1.0, 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            let mut model = sample_idle_model(MainMenuRoute::Home);
+            let launch = (101, 42, 12);
+            let ticket = Instant::now();
+            let replacement = ticket + Duration::from_millis(1);
+            model.running_game = Some(MainMenuRunningGame {
+                app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true,
+                notes_available: false, recording_available: true, can_switch_windows: false,
+                recording: Some(RunningRecording { launch, sealed_ticket: Some(ticket),
+                    savable_ms: Some(3000), recent: None }),
+            });
+            let replay = main_menu_item_id("running-save-replay").with((launch, ticket));
+            let new_replay = main_menu_item_id("running-save-replay").with((launch, replacement));
+            let recording = main_menu_item_id("running-recording");
+            let scope = MainMenuScope { owner: 101, login: 7, playing_revision: 12, page: 8 };
+            let mut focus = Focus::default();
+            focus.current = Some(replay);
+            let mut scroll = Scroller::default();
+            let mut selection = MainMenuSelection::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(580.0, 300.0));
+            let frame = |model: &MainMenuModel, focus: &mut Focus, scroll: &mut Scroller,
+                         selection: &mut MainMenuSelection, delta: f32, press: bool| {
+                let mut act = None;
+                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    focus.begin_drawer(ui, None, press, |_| false, true);
+                    act = draw(focus, scroll, selection, scope, ui, screen, s, 1.0,
+                        delta, delta != 0.0, true, true, true, model, None).0;
+                }).textures_delta.clear();
+                act
+            };
+            assert_eq!(frame(&model, &mut focus, &mut scroll, &mut selection, 20.0, false), None);
+            assert_eq!(focus.current, Some(replay));
+            assert!(selection.stamp.is_none(), "scroll has retired action receipts");
+            assert!(selection.previous.is_empty());
+            let (before, id) = selection.recording_focus.expect("logical focus remains registered");
+            let next = MenuPresentation { frame: before.frame + 1, ..before };
+            assert_eq!(id, replay);
+            assert!(selection.recording_focus_matches(next, Some(replay)));
+            for scope in [
+                MainMenuScope { owner: 102, ..scope },
+                MainMenuScope { login: 8, ..scope },
+                MainMenuScope { playing_revision: 13, ..scope },
+                MainMenuScope { page: 9, ..scope },
+            ] {
+                assert!(!selection.recording_focus_matches(MenuPresentation { scope, ..next }, Some(replay)));
+            }
+            assert!(!selection.recording_focus_matches(MenuPresentation { right_pane: false, ..next }, Some(replay)));
+            assert!(!selection.recording_focus_matches(MenuPresentation { frame: next.frame + 1, ..next }, Some(replay)));
+            assert!(!selection.recording_focus_matches(next, Some(recording)));
+            model.running_game.as_mut().unwrap().recording.as_mut().unwrap().sealed_ticket = Some(replacement);
+            assert_eq!(frame(&model, &mut focus, &mut scroll, &mut selection, 0.0, true), None,
+                "old A cannot select the replacement ticket or restored parent");
+            assert!(!focus.exists(replay));
+            assert!(focus.exists(new_replay));
+            assert_eq!(focus.current, Some(recording), "same active pane restores Recording at {s}");
+        }
+    }
+
+    #[test]
+    fn w52_stale_running_pointer_release_cannot_refocus_a_different_command() {
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
+        let model = MainMenuModel {
+            running_game: Some(MainMenuRunningGame {
+                app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true,
+                notes_available: false, recording_available: false, recording: None, can_switch_windows: false,
+            }), ..sample_idle_model(MainMenuRoute::Home)
+        };
+        let scope = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4 };
+        let changed = MainMenuScope { playing_revision: 4, ..scope };
+        let resume = main_menu_item_id("resume-game");
+        let stop = main_menu_item_id("stop");
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        let mut selection = MainMenuSelection::default();
+        let frame = |focus: &mut Focus, scroll: &mut Scroller, selection: &mut MainMenuSelection,
+                     scope: MainMenuScope, events: Vec<Event>| {
+            let mut act = None;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                focus.begin_drawer(ui, None, false, |_| false, true);
+                act = draw(focus, scroll, selection, scope, ui, screen, 1.0, 1.0,
+                    0.0, false, true, true, true, &model, None).0;
+            }).textures_delta.clear();
+            act
+        };
+        assert_eq!(frame(&mut focus, &mut scroll, &mut selection, scope, vec![]), None);
+        assert_eq!(frame(&mut focus, &mut scroll, &mut selection, scope, vec![]), None);
+        assert_eq!(focus.current, Some(resume));
+        let pos = selection.previous.iter().find(|row| row.id == stop).expect("painted Exit").rect.center();
+        let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary,
+            pressed, modifiers: Modifiers::NONE };
+        assert_eq!(frame(&mut focus, &mut scroll, &mut selection, scope,
+            vec![Event::PointerMoved(pos), button(true)]), None);
+        // An independent logical return has selected Resume while the old
+        // contact is still down. Its late release belongs to neither new row.
+        focus.current = Some(resume);
+        focus.by_pointer = false;
+        assert_eq!(frame(&mut focus, &mut scroll, &mut selection, changed, vec![button(false)]), None);
+        assert_eq!(focus.current, Some(resume));
     }
 
     #[test]
