@@ -932,27 +932,62 @@ pub(super) fn settings_compat_picker_surface(
         .then_some((viewport, adapted))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ListedPickerAppearance {
+    viewport: egui::ViewportId,
+    pixels_per_point: u32,
+    text_pct: u8,
+    contrast: bool,
+}
+
+impl ListedPickerAppearance {
+    fn current(ctx: &egui::Context) -> Self {
+        Self {
+            viewport: ctx.viewport_id(),
+            pixels_per_point: ctx.pixels_per_point().to_bits(),
+            text_pct: crate::bigpicture::steam_ui::settings_paint::native_text_scale_pct(ctx),
+            contrast: ctx.data(|d| d.get_temp(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct SettingsPickerGeometry {
-    last: Option<(Rect, f32, Option<f32>)>,
+    last: Option<(Rect, f32, Option<f32>, Option<ListedPickerAppearance>)>,
     reflow_frame: Option<u64>,
     retired_pointer: bool,
+    retired_contact_frame: Option<u64>,
 }
 
 impl SettingsPickerGeometry {
     pub(super) fn observe(
         &mut self, frame: u64, viewport: Rect, scale: f32, unit: Option<f32>, pointer: bool,
     ) -> (bool, bool) {
-        let next = (viewport, scale, unit);
+        self.observe_layout(frame, viewport, scale, unit, None, pointer)
+    }
+
+    fn observe_layout(
+        &mut self, frame: u64, viewport: Rect, scale: f32, unit: Option<f32>,
+        appearance: Option<ListedPickerAppearance>, pointer: bool,
+    ) -> (bool, bool) {
+        let next = (viewport, scale, unit, appearance);
         if self.last.is_some_and(|old| old != next) {
             self.reflow_frame = Some(frame);
         }
         self.last = Some(next);
         let reflow = self.reflow_frame == Some(frame);
-        if !pointer {
-            self.retired_pointer = false;
-        } else if reflow {
+        if pointer && reflow {
             self.retired_pointer = true;
+        }
+        if self.retired_pointer {
+            if pointer {
+                self.retired_contact_frame = Some(frame);
+            } else if self.retired_contact_frame != Some(frame) {
+                // A discarded pass can omit the original contact/release;
+                // only a distinct neutral frame retires its input fence.
+                self.retired_pointer = false;
+                self.retired_contact_frame = None;
+            }
         }
         (reflow, self.retired_pointer)
     }
@@ -1068,7 +1103,10 @@ impl ListedDropdown {
         let unit = menu.map(|_| gap4_unit.unwrap_or_else(||
             crate::bigpicture::steam_ui::gap5_picker::adaptive_unit(screen, s)));
         let pointer = picker_pointer_active(ui);
-        let (reflow, retired_pointer) = self.geometry.observe(frame, screen, s, unit, pointer);
+        let appearance = ListedPickerAppearance::current(ctx);
+        let (reflow, retired_pointer) = self.geometry.observe_layout(
+            frame, screen, s, unit, Some(appearance), pointer,
+        );
         let moved_in_batch = input.raw_move || input.dir.is_some();
         let dir = input.dir.filter(|dir| !pointer && !reflow && matches!(dir, Dir::Up | Dir::Down));
         self.focus.begin_drawer(ui, dir, input.confirm && !pointer && !moved_in_batch
@@ -1081,6 +1119,12 @@ impl ListedDropdown {
             ctx.request_repaint();
         }
         let prior_focus = self.focus.current;
+        let blocked_choice = moved_in_batch || reflow || retired_pointer;
+        if menu.is_some() && pointer && blocked_choice {
+            // Even navigation-only rows and the generic confirm cue must not
+            // receive a release that belongs to the previous sheet geometry.
+            self.focus.suppress_drawer_pointer();
+        }
         let names: Vec<_> = origin.options.entries.iter().map(|(_, label)| label.as_str()).collect();
         let selected = origin.options.selected.unwrap_or(names.len());
         let sheet_id = origin.row.with(("listed-options", origin.section, *opened_frame));
@@ -1099,8 +1143,22 @@ impl ListedDropdown {
             if more {visible.push(t!("More options"));}
             let cancel_index=visible.len();
             visible.push(&cancel);
-            match crate::bigpicture::steam_ui::gap5_picker::show_with_title(ui, &mut self.focus, screen, sheet_id, menu,
-                &visible, checked, unit, s, &origin.title) {
+            let shown = crate::bigpicture::steam_ui::gap5_picker::show_with_title(ui, &mut self.focus, screen, sheet_id, menu,
+                &visible, checked, unit, s, &origin.title);
+            if (blocked_choice && matches!(shown, primitives::SpDropdownOutcome::Selected(_)))
+                || (pointer && (reflow || retired_pointer) && shown == primitives::SpDropdownOutcome::Cancelled)
+            {
+                // Reject before translating the renderer's More/Cancel indices
+                // or accepting an outside release on a moved scrim. If the
+                // physical sheet is impossible, the next neutral paint still
+                // closes it; explicit Escape/B was handled before this path.
+                self.focus.current = prior_focus;
+                self.focus.by_pointer = false;
+                self.focus.moved = prior_focus.is_some();
+                ctx.request_repaint();
+                return None;
+            }
+            match shown {
                 primitives::SpDropdownOutcome::Selected(index) if index==cancel_index =>
                     primitives::SpDropdownOutcome::Cancelled,
                 primitives::SpDropdownOutcome::Selected(index) if more && index==actual_len => {
@@ -1272,9 +1330,30 @@ fn w37_picker_reflow_retires_pointer_until_release_and_rejects_same_frame_replay
     assert_eq!(geometry.observe(1, a, 1.0, None, true), (false, false));
     assert_eq!(geometry.observe(2, b, 1.42, None, true), (true, true));
     assert_eq!(geometry.observe(2, b, 1.42, None, true), (true, true));
+    assert_eq!(geometry.observe(2, b, 1.42, None, false), (true, true),
+        "discarded paint with missing raw contact is not a new neutral frame");
     assert_eq!(geometry.observe(3, b, 1.42, None, true), (false, true));
+    assert_eq!(geometry.observe(3, b, 1.42, None, false), (false, true),
+        "same-frame projected release cannot clear a retired contact");
     assert_eq!(geometry.observe(4, b, 1.42, None, false), (false, false));
     assert_eq!(geometry.observe(5, b, 1.42, None, true), (false, false));
+}
+
+#[test]
+fn w51_listed_picker_geometry_detects_independent_text_contrast_and_dpr() {
+    let mut geometry = SettingsPickerGeometry::default();
+    let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 530.0));
+    let base = ListedPickerAppearance { viewport: egui::ViewportId::ROOT,
+        pixels_per_point: 1.0_f32.to_bits(), text_pct: 100, contrast: false };
+    let text = ListedPickerAppearance { text_pct: 150, ..base };
+    let contrast = ListedPickerAppearance { contrast: true, ..text };
+    let auto = ListedPickerAppearance { pixels_per_point: 1.42_f32.to_bits(), ..contrast };
+    for (frame, appearance, expected) in [(1, base, false), (2, text, true),
+        (3, contrast, true), (4, auto, true), (5, auto, false)]
+    {
+        assert_eq!(geometry.observe_layout(frame, bounds, 1.0, Some(0.6), Some(appearance), false),
+            (expected, false), "appearance changed without logical viewport/scale/unit changing");
+    }
 }
 
 #[test]
@@ -1451,6 +1530,94 @@ fn w51_audio_route_selector_uses_real_width_with_separate_caret_and_focus_readou
             assert!(cols.label_right<cols.selector_left && cols.selector_right<=540.0);
         });
         out.textures_delta.clear();
+    }
+}
+
+#[test]
+fn w51_adaptive_more_cancel_and_outside_release_use_current_appearance() {
+    use crate::app::{DisplayResolutionPrefs, ResolutionPreset};
+    use egui::{Event, Modifiers, PointerButton};
+    for scale in [1.0, 1.25, 1.42, 1.5] {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 700.0));
+        let source = Id::unique(("bp-set-row", DISPLAY, "disp-max-game-resolution"));
+        let mut sheet = ListedDropdown::default();
+        let mut time = 0.0;
+        let mut drive = |sheet: &mut ListedDropdown, open: bool, dir: Option<Dir>, confirm: bool,
+            text_pct: u8, contrast: bool, events: Vec<Event>| {
+            time += 0.25;
+            let mut result = None;
+            let mut output = ctx.run_ui(egui::RawInput {
+                focused: true, screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+            }, |ui| {
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, text_pct);
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), contrast));
+                let prefs = DisplayResolutionPrefs { game_max: ResolutionPreset::Default, ..Default::default() };
+                let Row::Choice { label: title, value, step, .. } = super::display::resolution_choice(prefs, true)
+                    else { panic!("real game cap row"); };
+                let origin = ListedChoiceOrigin { section: DISPLAY, row: source, title, value, options: step.menu.clone().unwrap() };
+                sheet.route_row(&ctx, origin, step, open);
+                let input = SettingsDropdownFrame { dir, confirm, raw_move: dir.is_some(), ..Default::default() };
+                result = sheet.draw(ui, screen, scale, &input, None).map(|(section, row, pick)| {
+                    assert_eq!((section, row), (DISPLAY, source));
+                    pick.map(|(_, index)| index) // never call real setting writer
+                });
+                if confirm && text_pct == 150 && contrast && sheet.is_open() && !sheet.resolution_more {
+                    let id = sheet.focus.current.expect("same logical highlighted option");
+                    let (current, _) = sheet.focus.focused().expect("current pass focus registration");
+                    let actual = ctx.read_response(id).expect("revealed real More row").interact_rect;
+                    assert!(current.contains_rect(actual) && screen.contains_rect(actual));
+                    assert!(actual.height() + 0.01 >= paint::MIN_HIT_TARGET_PX);
+                }
+            });
+            output.textures_delta.clear();
+            result
+        };
+        let point = screen.min + vec2(2.0, 2.0); // always outside the centered sheet
+        let edge = |pressed| Event::PointerButton { pos: point, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        assert_eq!(drive(&mut sheet, true, None, true, 100, false, vec![]), None);
+        assert_eq!(drive(&mut sheet, false, None, false, 100, false, vec![]), None);
+        // Seven primary real cap choices, then the navigation-only More row.
+        for _ in 0..7 {
+            assert_eq!(drive(&mut sheet, false, Some(Dir::Down), false, 100, false, vec![]), None);
+        }
+        let (_, opened) = sheet.opened.as_ref().unwrap();
+        let more_id = source.with(("listed-options", DISPLAY, *opened)).with(7usize);
+        assert_eq!(sheet.focus.current, Some(more_id));
+        // Text and contrast are independent of the same logical viewport and
+        // requested scale. No old A can enter More on the reflow pass.
+        assert_eq!(drive(&mut sheet, false, None, true, 150, true, vec![]), None);
+        assert!(!sheet.resolution_more && sheet.is_open());
+        assert_eq!(sheet.focus.current, Some(more_id));
+        assert_eq!(drive(&mut sheet, false, None, true, 150, true, vec![]), None);
+        assert!(sheet.resolution_more && sheet.is_open());
+        assert_eq!(sheet.opened.as_ref().unwrap().0.options.selected, Some(0));
+        assert_eq!(drive(&mut sheet, false, None, false, 150, true, vec![]), None);
+        for _ in 0..10 {
+            assert_eq!(drive(&mut sheet, false, Some(Dir::Down), false, 150, true, vec![]), None);
+        }
+        let (_, opened) = sheet.opened.as_ref().unwrap();
+        let cancel_id = source.with(("listed-options", DISPLAY, *opened)).with(10usize);
+        assert_eq!(sheet.focus.current, Some(cancel_id));
+        assert_eq!(drive(&mut sheet, false, None, true, 125, false, vec![]), None);
+        assert!(sheet.is_open(), "reflow A must not close through the Cancel option");
+        assert_eq!(sheet.focus.current, Some(cancel_id));
+        assert_eq!(drive(&mut sheet, false, None, true, 125, false, vec![]), Some(None));
+        assert!(!sheet.is_open());
+
+        // An old scrim press may still get a renderer Cancelled on release
+        // after an appearance change. Only a new neutral contact can dismiss.
+        assert_eq!(drive(&mut sheet, true, None, false, 100, false, vec![]), None);
+        assert_eq!(drive(&mut sheet, false, None, false, 100, false, vec![]), None);
+        assert_eq!(drive(&mut sheet, false, None, false, 100, false, vec![Event::PointerMoved(point), edge(true)]), None);
+        assert_eq!(drive(&mut sheet, false, None, false, 100, true, vec![edge(false)]), None);
+        assert!(sheet.is_open(), "stale outside release on reflow cannot dismiss");
+        assert_eq!(drive(&mut sheet, false, None, false, 100, true, vec![]), None);
+        assert_eq!(drive(&mut sheet, false, None, false, 100, true, vec![edge(true)]), None);
+        assert_eq!(drive(&mut sheet, false, None, false, 100, true, vec![edge(false)]), Some(None));
+        assert!(!sheet.is_open());
     }
 }
 
