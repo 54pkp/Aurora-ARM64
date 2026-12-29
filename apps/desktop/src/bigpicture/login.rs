@@ -25,6 +25,60 @@ const LOGIN_FORM_CONTAINER_RADIUS_CSS: f32 = 4.0;
 const LOGIN_FORM_CONTAINER_PAD_Y_CSS: f32 = 24.0;
 const LOGIN_FORM_CONTAINER_PAD_X_CSS: f32 = 32.0;
 
+/// Login is rendered before the ordinary BigPicture frame publishes its
+/// merged accessibility preference. Use the same cached read and source
+/// merger, but only publish the motion flag consumed by drawing.
+fn publish_login_motion(
+    ctx: &egui::Context,
+    prefs: &crate::app::Prefs,
+    acc: &super::system::accessibility::AccessibilityConfig,
+) {
+    let (reduced, _, _) = super::merged_decky_live_accessibility(prefs, acc);
+    paint::set_reduced_motion_ctx(ctx, reduced);
+}
+
+/// Decorative animation has no authority over a login attempt or its
+/// deadline. A covered/background window is painted in a steady pose.
+#[derive(Clone, Copy)]
+struct LoginMotion {
+    animate: bool,
+}
+
+impl LoginMotion {
+    fn current(ui: &Ui) -> Self {
+        Self {
+            animate: !paint::is_reduced_motion_ctx(ui.ctx())
+                && super::handoff::focused(ui.ctx())
+                && ui.is_visible() && ui.is_enabled(),
+        }
+    }
+
+    fn in_rect(self, ui: &Ui, rect: Rect) -> Self {
+        Self { animate: self.animate && rect.is_positive()
+            && rect.intersect(ui.clip_rect()).is_positive() }
+    }
+
+    fn caret_time(self, now: f64) -> f64 {
+        if self.animate { now } else { 0.0 }
+    }
+
+    fn guard_caret(self, now: f64, editing: bool, selected_all: bool) -> bool {
+        editing && !selected_all && (!self.animate || (now * 2.0).fract() < 0.55)
+    }
+
+    fn typing_delay(self, typing: bool) -> Option<Duration> {
+        (self.animate && typing).then_some(Duration::from_millis(500))
+    }
+
+    fn progress(self, now: f64) -> (f32, Option<Duration>) {
+        if self.animate {
+            ((now * 0.75).fract() as f32, Some(Duration::from_millis(16)))
+        } else {
+            (0.5, None)
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct LoginInk {
     text: Color32,
@@ -450,6 +504,7 @@ fn form_qr_refresh_id() -> Id {
 }
 pub fn show(app: &mut SteamApp, ui: &mut Ui) {
     let mut bp = std::mem::take(&mut app.bigpicture);
+    publish_login_motion(ui.ctx(), &app.prefs, bp.settings.ensure_accessibility_loaded());
     show_inner(&mut bp, app, ui);
     bp.queued.append(&mut app.bigpicture.queued);
     app.bigpicture = bp;
@@ -1230,8 +1285,8 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     }
 
     // Battery-friendly repaint scheduling (never unconditional idle loop).
-    if typing && !f.app.prefs.bigpicture_instant_menus {
-        ctx.request_repaint_after(Duration::from_millis(500));
+    if let Some(delay) = LoginMotion::current(ui).typing_delay(typing) {
+        ctx.request_repaint_after(delay);
     }
     if let Some((_, _, expires)) = f.app.login.bp_forget_confirm {
         let wait = (expires - now).max(0.05);
@@ -1492,6 +1547,7 @@ fn text_box(
     let s = f.s;
     let p = ui.painter();
     let hit = bp.focus.item(ui, id, rect, f.view, Place::Page);
+    let caret_time = LoginMotion::current(ui).in_rect(ui, rect).caret_time(f.now);
     let shown_val: std::borrow::Cow<'_, str> = if masked {
         std::borrow::Cow::Owned("•".repeat(value.chars().count()))
     } else {
@@ -1508,7 +1564,7 @@ fn text_box(
         ft.text = if white_fill { zoo::TEXT_INPUT_FOCUSED_INK } else { SpPalette::FIELD_LABEL };
         ft.text_faint = if white_fill { SpPalette::GREYNEUTRAL_10 } else { zoo::TEXT_INPUT_PLACEHOLDER_INK };
         ft.accent = SpPalette::BLUE_8;
-        super::osk::paint_single_line_field(p, inner, &shown_val, placeholder, w::font_semibold(20.0 * s), &ft, f.now, active, caret, selected_all);
+        super::osk::paint_single_line_field(p, inner, &shown_val, placeholder, w::font_semibold(20.0 * s), &ft, caret_time, active, caret, selected_all);
         return (hit.activated, hit.focused);
     }
     let r = 12.0 * s;
@@ -1522,7 +1578,7 @@ fn text_box(
     p.rect_stroke(rect, paint::radius(r), Stroke::new(if active { 2.0 * s } else { 1.2 * s }, border_col), StrokeKind::Inside);
 
     let inner = rect.shrink2(vec2(18.0 * s, 10.0 * s));
-    super::osk::paint_single_line_field(p, inner, &shown_val, placeholder, w::font_semibold(21.0 * s), &f.t, f.now, active, caret, selected_all);
+    super::osk::paint_single_line_field(p, inner, &shown_val, placeholder, w::font_semibold(21.0 * s), &f.t, caret_time, active, caret, selected_all);
     if hit.focused {
         bp.focus.ring_around(rect, r);
     }
@@ -1688,6 +1744,16 @@ fn guard_actions_fit_above_keyboard_and_short_window_footer() {
     assert_eq!(guard_layout(1184.0, 648.0, 1.0, true, true, true, false), (false, 1.0));
 }
 
+fn paint_login_wait_indicator(ui: &mut Ui, p: &egui::Painter, rect: Rect, s: f32, accent: Color32) {
+    if LoginMotion::current(ui).in_rect(ui, rect).animate {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            ui.add(egui::Spinner::new().size(20.0 * s).color(accent));
+        });
+    } else {
+        p.text(rect.center(), Align2::CENTER_CENTER, icons::CLOCK, w::font(20.0 * s), accent);
+    }
+}
+
 fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard], enter: bool) -> Option<Id> {
     let p = ui.painter().clone();
     let code = guards.iter().find(|g| g.needs_code());
@@ -1733,13 +1799,7 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard],
             p.rect_stroke(card, paint::radius(14.0 * s), Stroke::new(1.0 * s, f.t.border), StrokeKind::Inside);
         }
         let spin_r = Rect::from_center_size(pos2(card.left() + 28.0 * s, card.center().y), vec2(22.0 * s, 22.0 * s));
-        if f.app.prefs.bigpicture_instant_menus {
-            p.text(spin_r.center(), Align2::CENTER_CENTER, icons::CLOCK, w::font(20.0 * s), ink.accent);
-        } else {
-            ui.scope_builder(egui::UiBuilder::new().max_rect(spin_r), |ui| {
-                ui.add(egui::Spinner::new().size(20.0 * s).color(ink.accent));
-            });
-        }
+        paint_login_wait_indicator(ui, &p, spin_r, s, ink.accent);
         let msg = match c {
             Guard::DeviceConfirmation => t!("Approve this sign-in in the Steam Mobile App."),
             _ => t!("Open the confirmation link Steam emailed you."),
@@ -1798,8 +1858,8 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard],
                 p.rect_filled(underline, paint::radius(1.0), line_ink);
             }
         }
-        let reduced_motion = f.app.prefs.bigpicture_instant_menus;
-        if editing && !bp.osk.selected_all && (reduced_motion || (f.now * 2.0).fract() < 0.55) {
+        if LoginMotion::current(ui).in_rect(ui, code_r)
+            .guard_caret(f.now, editing, bp.osk.selected_all) {
             let x = slot_start + bp.osk.caret.min(entered) as f32 * slot_w;
             p.vline(x, (code_r.top() + 12.0 * s)..=(code_r.bottom() - 12.0 * s), Stroke::new(2.0 * s, ink.accent));
         }
@@ -2370,6 +2430,32 @@ fn splash_heading(name: Option<&str>, loading_offline: bool, connecting: bool) -
     }
 }
 
+fn paint_login_progress(ui: &Ui, p: &egui::Painter, bar: Rect, s: f32,
+    t: &Theme, steam_skin: bool, now: f64,
+) {
+    let (phase, redraw) = LoginMotion::current(ui).in_rect(ui, bar).progress(now);
+    if let Some(delay) = redraw {
+        ui.ctx().request_repaint_after(delay);
+    }
+    if steam_skin {
+        zoo::paint_zoo_progress_bar(p, bar, None, phase, s);
+    } else {
+        let width = bar.width();
+        p.rect_filled(bar, paint::radius(4.0 * s), Color32::from_white_alpha(28));
+        let segment = if redraw.is_none() {
+            Rect::from_center_size(bar.center(), vec2(width * 0.5, bar.height()))
+        } else {
+            let segment_width = width * 0.36;
+            let x = bar.left() - segment_width + (width + segment_width) * phase;
+            Rect::from_min_max(pos2(x.max(bar.left()), bar.top()),
+                pos2((x + segment_width).min(bar.right()), bar.bottom()))
+        };
+        if segment.is_positive() {
+            w::gradient(&p.with_clip_rect(segment), bar, t.accent, t.accent_2, true);
+        }
+    }
+}
+
 fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, scope: RecoveryScope) -> Option<Id> {
     let who = f.app.login.signing_in.as_deref()
         .and_then(|account| crate::offline_ui::recovery_account(f.app, account));
@@ -2415,32 +2501,7 @@ fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, scope: RecoveryS
         paint::line_galley(&p, pos2(f.view.center().x, y), Align2::CENTER_TOP,
             label, galley, ink.faint);
     }
-    let bar_r = layout.bar;
-    let bar_w = bar_r.width();
-    if steam_skin {
-        let phase = if f.app.prefs.bigpicture_instant_menus {
-            0.5
-        } else {
-            ui.ctx().request_repaint_after(Duration::from_millis(16));
-            (f.now * 0.75).fract() as f32
-        };
-        zoo::paint_zoo_progress_bar(&p, bar_r, None, phase, s);
-    } else {
-        p.rect_filled(bar_r, paint::radius(4.0 * s), Color32::from_white_alpha(28));
-        if f.app.prefs.bigpicture_instant_menus {
-            let seg = Rect::from_center_size(bar_r.center(), vec2(bar_w * 0.5, bar_r.height()));
-            w::gradient(&p.with_clip_rect(seg), bar_r, f.t.accent, f.t.accent_2, true);
-        } else {
-            let k = (f.now * 0.75).fract() as f32;
-            let seg_w = bar_w * 0.36;
-            let x0 = bar_r.left() - seg_w + (bar_w + seg_w) * k;
-            let seg = Rect::from_min_max(pos2(x0.max(bar_r.left()), bar_r.top()), pos2((x0 + seg_w).min(bar_r.right()), bar_r.bottom()));
-            if seg.is_positive() {
-                w::gradient(&p.with_clip_rect(seg), bar_r, f.t.accent, f.t.accent_2, true);
-            }
-            ui.ctx().request_repaint_after(Duration::from_millis(16));
-        }
-    }
+    paint_login_progress(ui, &p, layout.bar, s, &f.t, steam_skin, f.now);
     let (offline_r, cancel_r) = (layout.offline, layout.cancel);
     let scoped_offline = splash_offline_id().with(scope);
     let scoped_cancel = splash_cancel_id().with(scope);
@@ -2463,6 +2524,80 @@ fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, scope: RecoveryS
         ui.ctx().request_repaint();
     }
     Some(preferred_splash_id(scope))
+}
+
+#[cfg(test)]
+#[test]
+fn w52_login_motion_merges_current_preferences_and_stops_only_decorative_repaints() {
+    let ctx=egui::Context::default();
+    ui::install_fonts(&ctx);
+    let theme=Theme::default();
+    let view=Rect::from_min_size(pos2(0.0,0.0),vec2(900.0,600.0));
+    let field=Rect::from_min_size(pos2(36.0,40.0),vec2(280.0,40.0));
+    let waiter=Rect::from_min_size(pos2(40.0,140.0),vec2(32.0,32.0));
+    let bar=Rect::from_min_size(pos2(40.0,200.0),vec2(320.0,12.0));
+    let fallback_bar=bar.translate(vec2(0.0,30.0));
+    let mut frame=0.0;
+    for (instant,accessibility) in [(false,false),(true,false),(false,true),(true,true),(false,false)] {
+        let mut prefs=crate::app::Prefs::default();
+        prefs.bigpicture_instant_menus=instant;
+        let mut cfg=super::system::accessibility::AccessibilityConfig::default();
+        cfg.reduced_motion=accessibility;
+
+        // Same viewport transitions from foreground to background and resumes.
+        // Use the real published merge and the real draw paths without a
+        // SteamApp, credentials, auth flow, asset request or disk access.
+        for focused in [true,false,true] {
+            let should_animate=focused && !(instant||accessibility);
+            let mut centers=Vec::new();
+            for now in [0.75,0.875] {
+                frame+=1.0;
+                let mut raw=egui::RawInput{screen_rect:Some(view),focused,time:Some(frame),..Default::default()};
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused=Some(focused);
+                let mut out=ctx.run_ui(raw,|ui| {
+                    publish_login_motion(ui.ctx(),&prefs,&cfg);
+                    assert_eq!(paint::is_reduced_motion_ctx(ui.ctx()),instant||accessibility);
+                    let motion=LoginMotion::current(ui);
+                    assert_eq!(motion.animate,should_animate);
+                    assert_eq!(motion.typing_delay(true),should_animate.then_some(Duration::from_millis(500)));
+                    assert_eq!(motion.typing_delay(false),None);
+                    assert_eq!(motion.guard_caret(0.875,true,false),!should_animate);
+                    assert!(!motion.guard_caret(now,false,false));
+                    assert!(!motion.guard_caret(now,true,true));
+                    let (phase,delay)=motion.progress(now);
+                    assert_eq!(phase,if should_animate {(now*0.75).fract() as f32}else{0.5});
+                    assert_eq!(delay,should_animate.then_some(Duration::from_millis(16)));
+                    assert!(!motion.in_rect(ui,bar.translate(vec2(0.0,2000.0))).animate);
+                    let p=ui.painter().clone();
+                    // Same shared text painter and caret time used by both login fields.
+                    osk::paint_single_line_field(&p,field,"synthetic","",w::font_semibold(20.0),
+                        &theme,motion.caret_time(now),true,3,false);
+                    paint_login_wait_indicator(ui,&p,waiter,1.0,theme.accent);
+                    paint_login_progress(ui,&p,bar,1.0,&theme,true,now);
+                    paint_login_progress(ui,&p,fallback_bar,1.0,&theme,false,now);
+                });
+                out.textures_delta.clear();
+                let caret=out.shapes.iter().find_map(|c| match &c.shape {
+                    egui::Shape::LineSegment{stroke,..} if stroke.width==2.5 => Some(stroke.color),
+                    _=>None,
+                }).expect("actual login field caret stroke");
+                // Both chosen times fall in the original dim blink half.
+                assert_eq!(caret,theme.accent.gamma_multiply(if should_animate {0.25}else{1.0}));
+                let clock=out.shapes.iter().any(|c| matches!(&c.shape,egui::Shape::Text(t)
+                    if t.galley.job.text==icons::CLOCK));
+                assert_eq!(clock,!should_animate);
+                let center=out.shapes.iter().find_map(|c| match &c.shape {
+                    egui::Shape::Rect(r) if r.fill==zoo::PROGRESS_BAR_FILL_BG && r.rect.intersects(bar)
+                        => Some(r.rect.center().x),
+                    _=>None,
+                }).expect("actual visible progress segment");
+                centers.push(center);
+                assert!(out.shapes.iter().any(|c| matches!(&c.shape,egui::Shape::Rect(r)
+                    if r.rect==fallback_bar && r.fill==Color32::from_white_alpha(28))));
+            }
+            assert_eq!(centers[0]!=centers[1],should_animate);
+        }
+    }
 }
 
 #[cfg(test)]
