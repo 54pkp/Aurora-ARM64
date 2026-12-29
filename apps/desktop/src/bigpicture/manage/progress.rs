@@ -1235,7 +1235,7 @@ fn w52_move_transfer_actions_wait_for_a_full_row_after_long_text() {
     let context = egui::Context::default();
     let path = format!("/fixture/{}/{}", "selected-volume".repeat(24), u64::MAX);
     let label = format!("Moving game…\n{path}\n{} / {}", u64::MAX - 1, u64::MAX);
-    let _ = context.run_ui(Default::default(), |ui| {
+    let mut frame = context.run_ui(Default::default(), |ui| {
         for scale in [1.0, 1.42, 1.5] {
             let width = 248.0;
             let origin = pos2(10.0, 20.0);
@@ -1251,4 +1251,5 @@ fn w52_move_transfer_actions_wait_for_a_full_row_after_long_text() {
             assert!(!transfer_row_activated(false, clip, revealed));
         }
     });
+    frame.textures_delta.clear();
 }

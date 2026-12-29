@@ -1059,11 +1059,12 @@ mod tests {
         let ctx = egui::Context::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(510.0, 850.0));
         let mut row = egui::Rect::NOTHING;
-        let frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             row = super::super::gap1a::Reference { unit: 1.5 }.readout(
                 ui.painter(), egui::pos2(10.0, 20.0), 450.0, "Member 2", value, true, false, false,
             );
         });
+        frame.textures_delta.clear();
         let painted = frame.shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::Text(text) if text.galley.job.text.as_str() == value.as_str() => Some(text),
             _ => None,
