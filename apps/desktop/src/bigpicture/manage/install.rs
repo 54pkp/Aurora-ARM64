@@ -802,7 +802,7 @@ pub(crate) fn locations(
                         picker.select(&mut choice.1, path, &Err(StorageError::ConfirmationRequired));
                     }
                     if !usable {
-                        f.actions.push(extensions::Action::Toast(status));
+                        f.actions.push(extensions::Action::Toast(status.clone()));
                     }
                     changed = true;
                 }
