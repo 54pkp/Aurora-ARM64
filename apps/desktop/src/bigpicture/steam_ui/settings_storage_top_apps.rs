@@ -120,6 +120,14 @@ pub(super) fn unambiguous_copy(entry: &StorageEntry, app_id: AppId) -> Option<&C
     })
 }
 
+pub(super) fn first_volume_games(entry: &StorageEntry) -> Vec<super::storage_details::GameLine> {
+    // Provisional inventory is only a recorded base list; do not read
+    // missing/unconfirmed auxiliary categories or guess a completed total.
+    distinct_copies(entry).into_iter().map(|copy| super::storage_details::GameLine {
+        app_id: copy.app_id, name: copy.name.clone(), bytes: u128::from(copy.base_bytes),
+    }).collect()
+}
+
 pub(super) fn detail_games(entry: &StorageEntry) -> (Vec<super::storage_details::GameLine>, usize) {
     let copies = distinct_copies(entry);
     let omitted = entry.cached_copies.len().saturating_sub(copies.len());
