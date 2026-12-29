@@ -25,6 +25,7 @@ use egui::{
     Align2, Color32, CornerRadius, Id, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 use crate::app::SteamApp;
+use crate::builtin::achievement_summary::completion_stats;
 use crate::builtin::store::{StoreShot, StoreShotFeed};
 use i18n::t;
 use model::{AppId, LibraryLogoAnchor, SteamId, art};
@@ -620,13 +621,18 @@ fn draw_status_composer_scoped(
 }
 
 fn local_activity_time(unix:u64)->u64 {
+    // Retain the existing activity renderer's UTC fallback.
+    local_activity_time_checked(unix).unwrap_or(unix)
+}
+
+fn local_activity_time_checked(unix:u64)->Option<u64> {
     #[cfg(target_os="linux")]
     {
-        let Ok(clock)=libc::time_t::try_from(unix) else{return unix;};
+        let clock=libc::time_t::try_from(unix).ok()?;
         let mut tm=std::mem::MaybeUninit::<libc::tm>::uninit();
         // SAFETY: localtime_r writes only the caller-owned initialized result on success.
-        let offset=unsafe{if libc::localtime_r(&clock,tm.as_mut_ptr()).is_null(){0}else{tm.assume_init().tm_gmtoff as i64}};
-        return unix.checked_add_signed(offset).unwrap_or(unix);
+        let offset=unsafe{if libc::localtime_r(&clock,tm.as_mut_ptr()).is_null(){return None;}else{tm.assume_init().tm_gmtoff as i64}};
+        return unix.checked_add_signed(offset);
     }
     #[cfg(windows)]
     {
@@ -638,22 +644,22 @@ fn local_activity_time(unix:u64)->u64 {
             fn SystemTimeToTzSpecificLocalTimeEx(zone:*const std::ffi::c_void, utc:*const SYSTEMTIME, local:*mut SYSTEMTIME)->i32;
         }
         let (year,month,day)=ui::calendar_date(unix);
-        let Ok(year)=u16::try_from(year) else{return unix;};
+        let year=u16::try_from(year).ok()?;
         let wall=unix%86400;
         let utc=SYSTEMTIME{wYear:year,wMonth:month as u16,wDay:day as u16,wDayOfWeek:0,wHour:(wall/3600) as u16,wMinute:(wall/60%60) as u16,wSecond:(wall%60) as u16,wMilliseconds:0};
         let mut local=std::mem::MaybeUninit::<SYSTEMTIME>::uninit();
         // SAFETY: utc is initialized, and the OS writes local on a nonzero return.
-        let result=unsafe{if SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(),&utc,local.as_mut_ptr())==0{return unix;}local.assume_init()};
+        let result=unsafe{if SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(),&utc,local.as_mut_ptr())==0{return None;}local.assume_init()};
         for delta in [-1_i64,0,1] {
             let Some(daytime)=(unix/86400*86400).checked_add_signed(delta*86400) else{continue;};
             if ui::calendar_date(daytime)==(i64::from(result.wYear),u32::from(result.wMonth),u32::from(result.wDay)) {
-                return daytime+u64::from(result.wHour)*3600+u64::from(result.wMinute)*60+u64::from(result.wSecond);
+                return daytime.checked_add(u64::from(result.wHour)*3600+u64::from(result.wMinute)*60+u64::from(result.wSecond));
             }
         }
-        unix
+        None
     }
     #[cfg(not(any(target_os="linux",windows)))]
-    { unix }
+    { let _=unix; None }
 }
 
 // Use the same local-calendar conversion for both the event and the current
@@ -1105,7 +1111,7 @@ struct DetailPaintModel {
 }
 
 fn detail_paint_version(model: &GameDetailModel, view: Rect, style: DetailPaintStyle,
-    steam: bool, ppp: f32, focus: Option<Id>, gear_owns_input: bool, now: Option<u64>) -> Id {
+    steam: bool, ppp: f32, focus: Option<Id>, gear_owns_input: bool, date: DetailDateContext) -> Id {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (1u8, model.app_id, &model.name, model.is_soundtrack, model.active_tab, model.favorite,
@@ -1122,9 +1128,10 @@ fn detail_paint_version(model: &GameDetailModel, view: Rect, style: DetailPaintS
     (&model.cloud_status, &model.last_played, model.last_played_unix, &model.play_time,
         &model.developer_publisher, model.achievements_unlocked, model.achievements_total,
         model.friends_playing.len(), model.activities.is_empty()).hash(&mut h);
-    // Date changes at the year boundary, or when a future timestamp becomes valid.
-    (now.map(|t| t / 86400), model.last_played_unix.zip(now).is_some_and(|(t,n)| t <= n),
-        i18n::language() as u8, focus, gear_owns_input, steam).hash(&mut h);
+    // The same converted snapshot is used for the label and the cache. Local
+    // day/year and both event/current offsets matter (DST and timezone changes).
+    // A future raw timestamp becoming eligible also changes this snapshot.
+    (date, i18n::language() as u8, focus, gear_owns_input, steam).hash(&mut h);
     (view.width().to_bits(), view.height().to_bits(), style.scale.to_bits(), ppp.to_bits(),
         style.native_rail, style.native_ambient, style.high_contrast).hash(&mut h);
     // Scroll translation is deliberately absent: it moves geometry but does not change labels.
@@ -1133,7 +1140,14 @@ fn detail_paint_version(model: &GameDetailModel, view: Rect, style: DetailPaintS
 
 fn detail_paint_model(ui: &Ui, model: &GameDetailModel, view: Rect, style: DetailPaintStyle,
     steam: bool, focus: Option<Id>, gear: bool, now: Option<u64>) -> std::sync::Arc<DetailPaintModel> {
-    let version = detail_paint_version(model, view, style, steam, ui.ctx().pixels_per_point(), focus, gear, now);
+    let date = DetailDateContext::from_times(model.last_played_unix, style.native_rail, now,
+        local_activity_time_checked);
+    detail_paint_model_with_date(ui, model, view, style, steam, focus, gear, date)
+}
+
+fn detail_paint_model_with_date(ui: &Ui, model: &GameDetailModel, view: Rect, style: DetailPaintStyle,
+    steam: bool, focus: Option<Id>, gear: bool, date: DetailDateContext) -> std::sync::Arc<DetailPaintModel> {
+    let version = detail_paint_version(model, view, style, steam, ui.ctx().pixels_per_point(), focus, gear, date);
     let slot = Id::unique("sp-detail-draw-model-v1");
     type Cached = (Id, std::sync::Arc<DetailPaintModel>);
     if let Some((_, hit)) = ui.ctx().data(|d| d.get_temp::<Cached>(slot)).filter(|(v, _)| *v == version) {
@@ -1141,7 +1155,7 @@ fn detail_paint_model(ui: &Ui, model: &GameDetailModel, view: Rect, style: Detai
     }
     let built = std::sync::Arc::new(DetailPaintModel {
         title: model.name.clone(), cta: resolve_primary_cta(model),
-        facts: detail_metadata_entries(model, style.native_rail, now),
+        facts: detail_metadata_entries_with_date(model, style.native_rail, date),
         tabs: detail_tab_items(model, style.native_rail),
     });
     ui.ctx().data_mut(|d| d.insert_temp(slot, (version, built.clone())));
@@ -4359,18 +4373,53 @@ pub(crate) fn detail_cloud_needs_attention(syncing: bool, conflict: bool, online
 }
 
 
-/// Native rail formats last-played dates via the shared five-language calendar
-/// formatter, omitting the year when it matches the current calendar year.
-fn detail_last_played_date(
-    unix: u64, native: bool, now: Option<u64>,
-) -> Option<String> {
-    let now = now.filter(|&now| native && unix > 0 && unix <= now)?;
-    let date = ui::calendar_date(unix);
-    let today = ui::calendar_date(now);
-    if date == today {
-        return Some(i18n::steam_loc_or("#Time_Today", t!("Today")));
+type DetailCalendarDay = (i64, u32, u32);
+
+// Offsets for the two instants are independent: a player may have last played
+// under a different DST rule. Keep the offsets in the cache identity even if
+// the day labels happen to remain identical after a timezone change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct DetailDateContext {
+    today: Option<(DetailCalendarDay, i64)>,
+    played: Option<(DetailCalendarDay, i64)>,
+    absolute: Option<DetailCalendarDay>,
+}
+
+impl DetailDateContext {
+    fn from_times(played: Option<u64>, native: bool, now: Option<u64>,
+        local: impl Fn(u64) -> Option<u64>) -> Self {
+        let Some(now) = now.filter(|_| native) else { return Self::default(); };
+        let context = |t: u64| {
+            let shifted = local(t)?;
+            let offset = i64::try_from(i128::from(shifted) - i128::from(t)).ok()?;
+            Some((ui::calendar_date(shifted), offset))
+        };
+        let today = context(now);
+        // Validate chronological order before applying a timezone/DST offset.
+        // Keep the local day cache stamp even with missing/ineligible history.
+        let Some(played) = played.filter(|&t| t > 0 && t <= now) else {
+            return Self { today, ..Self::default() };
+        };
+        Self { today, played: context(played), absolute: Some(ui::calendar_date(played)) }
     }
-    Some(super::library::format_recent_calendar_date(date.0, date.1, date.2, date.0 != today.0))
+
+    /// Local "Today" and current-year compact dates require two successful
+    /// local conversions. Otherwise show an absolute date (never a false
+    /// relative label based on UTC), while invalid/missing history remains
+    /// owned by the existing model fallback.
+    fn last_played_date(self) -> Option<String> {
+        let absolute = self.absolute?;
+        if let (Some((date,_)), Some((today,_))) = (self.played, self.today) {
+            if date == today {
+                return Some(i18n::steam_loc_or("#Time_Today", t!("Today")));
+            }
+            return Some(super::library::format_recent_calendar_date(date.0, date.1, date.2, date.0 != today.0));
+        }
+        // If only the current-time conversion failed, still retain the
+        // successfully converted event date; year is no longer relative.
+        let date = self.played.map(|(day,_)| day).unwrap_or(absolute);
+        Some(super::library::format_recent_calendar_date(date.0, date.1, date.2, true))
+    }
 }
 
 fn detail_last_played_label(native: bool) -> String {
@@ -4381,8 +4430,17 @@ fn detail_last_played_label(native: bool) -> String {
     }
 }
 
+#[cfg(test)]
 fn detail_metadata_entries(
     model: &GameDetailModel, native_rail: bool, now_unix: Option<u64>,
+) -> Vec<FactPaint> {
+    let date = DetailDateContext::from_times(model.last_played_unix, native_rail, now_unix,
+        local_activity_time_checked);
+    detail_metadata_entries_with_date(model, native_rail, date)
+}
+
+fn detail_metadata_entries_with_date(
+    model: &GameDetailModel, native_rail: bool, date: DetailDateContext,
 ) -> Vec<FactPaint> {
     let mut entries = Vec::with_capacity(4);
     if model.is_soundtrack {
@@ -4418,8 +4476,7 @@ fn detail_metadata_entries(
                 cloud: true,
             });
         }
-        let date = model.last_played_unix.and_then(|ts| detail_last_played_date(ts, native_rail, now_unix));
-        if let Some(last) = date.or_else(|| (!model.last_played.is_empty()).then(|| model.last_played.clone())) {
+        if let Some(last) = date.last_played_date().or_else(|| (!model.last_played.is_empty()).then(|| model.last_played.clone())) {
             entries.push(FactPaint::new(detail_last_played_label(native_rail).to_uppercase(), last, None));
         }
         if !model.play_time.is_empty() {
@@ -4543,7 +4600,7 @@ fn paint_detail_facts(p: &Painter, stats_rect: Rect, entries: &[FactPaint], styl
             let round = primitives::corner_radius(h * 0.5);
             clipped.rect_filled(track, round, SpPalette::GREYNEUTRAL_8);
             if frac > 0.0 {
-                let fill = Rect::from_min_size(track.min, vec2(track.width() * frac, h));
+                let fill = Rect::from_min_size(track.min, vec2(achievement_fill_width(track.width(), frac, 0.0), h));
                 let color = if frac >= 1.0 { SpPalette::PLAY_GREEN } else { SpPalette::BLUE_8 };
                 clipped.rect_filled(fill, primitives::corner_radius(h.min(fill.width()) * 0.5), color);
             }
@@ -4615,8 +4672,21 @@ fn inline_achievement_progress(unlocked: usize, total: usize) -> Option<(usize, 
     if total == 0 {
         return None;
     }
-    let unlocked = unlocked.min(total);
-    Some((unlocked, unlocked as f32 / total as f32))
+    let (unlocked, _, _, ratio) = completion_stats(unlocked, total);
+    Some((unlocked, ratio))
+}
+
+/// Keep a visible unfilled end for genuinely incomplete progress even when
+/// the true deficit is smaller than a display point. Never change the count.
+fn achievement_fill_width(width: f32, fraction: f32, minimum_fill: f32) -> f32 {
+    if !fraction.is_finite() || !width.is_finite() || fraction <= 0.0 || width <= 0.0 {
+        return 0.0;
+    }
+    if fraction >= 1.0 {
+        return width;
+    }
+    let max_partial = width - 1.0_f32.min(width * 0.5);
+    (width * fraction).max(minimum_fill).min(max_partial)
 }
 
 /// Keep the count readable first. If the current column can't fit both,
@@ -5957,6 +6027,14 @@ fn achievement_summary_galleys(p: &Painter, width: f32, s: f32, title: &str, sum
     (wrapped(title), wrapped(summary), true)
 }
 
+fn detail_achievement_card_progress(unlocked: usize, total: usize) -> Option<(String, f32)> {
+    if total == 0 {
+        return None;
+    }
+    let (done, total, pct, ratio) = completion_stats(unlocked, total);
+    Some((format!("{done} / {total} ({pct}%)"), ratio))
+}
+
 fn draw_your_stuff_tab(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -5992,15 +6070,15 @@ fn draw_your_stuff_tab(
     );
     y += header_h + header_gap;
 
-    if achievement.is_none_or(|view| view.keep_summary) && model.achievements_total > 0 {
+    if achievement.is_none_or(|view| view.keep_summary)
+        && let Some((summary_txt, frac)) = detail_achievement_card_progress(
+            model.achievements_unlocked, model.achievements_total,
+        )
+    {
         // Official tb1d1.detail.achievements.layout.json Nodes 17-20:
         // 70 CSS px translucent rgba(103,112,123,0.20) card, 12px bold #dcdedf summary,
         // and 8px pill track in rgb(61,68,80) (#3d4450) with #1a9fff / #59bf40 fill.
-        let unlocked = model.achievements_unlocked.min(model.achievements_total);
-        let frac = (unlocked as f32 / model.achievements_total as f32).clamp(0.0, 1.0);
-        let pct = (frac * 100.0).round() as u32;
         let title_txt = format!("{}  {}", icons::TROPHY, t!("Achievements"));
-        let summary_txt = format!("{unlocked} / {} ({pct}%)", model.achievements_total);
         let (title_galley, summary_galley, stacked) =
             achievement_summary_galleys(ui.painter(), width, s, &title_txt, &summary_txt);
         let bar_y = if stacked {
@@ -6031,7 +6109,7 @@ fn draw_your_stuff_tab(
         let bar_cr = primitives::corner_radius(bar_h * 0.5);
         p.rect_filled(bar_rect, bar_cr, SpPalette::GREYNEUTRAL_8);
         if frac > 0.0 {
-            let fill_w = (bar_rect.width() * frac).max(bar_h.min(bar_rect.width()));
+            let fill_w = achievement_fill_width(bar_rect.width(), frac, bar_h);
             let fill_col = if frac >= 1.0 {
                 SpPalette::PLAY_GREEN
             } else {
@@ -8573,11 +8651,102 @@ mod tests {
 
 
     #[test]
+    fn w52_detail_last_played_uses_each_local_day_and_rejects_future_utc() {
+        let jan1 = 1_767_225_600u64; // 2026-01-01 00:00 UTC
+        let today = || i18n::steam_loc_or("#Time_Today", t!("Today"));
+        let calendar = super::super::library::format_recent_calendar_date;
+        for offset in [8*3600i64, -8*3600] {
+            let midnight = jan1.checked_add_signed(-offset).unwrap();
+            let played = midnight - 300;
+            let before = midnight - 60;
+            let after = midnight + 300;
+            let read = |now| DetailDateContext::from_times(Some(played), true, Some(now),
+                |t| t.checked_add_signed(offset));
+            assert_eq!(before/86400, after/86400, "local rollover is not UTC rollover");
+            assert_eq!(read(before).last_played_date(), Some(today()));
+            assert_eq!(read(after).last_played_date(), Some(calendar(2025,12,31,true)));
+            assert_ne!(read(before), read(after));
+        }
+        // Before the spring change, 04:30 UTC was still the preceding
+        // local day; applying the later -4h offset would falsely say Today.
+        let spring = jan1 + 66*86400;
+        let played = spring + 4*3600 + 1800;
+        let now = spring + 7*3600 + 1800;
+        let from_spring = |t: u64| t.checked_add_signed(if t < spring + 7*3600 { -5*3600 } else { -4*3600 });
+        let state = DetailDateContext::from_times(Some(played), true, Some(now), from_spring);
+        assert_eq!(state.played, Some(((2026,3,7),-5*3600)));
+        assert_eq!(state.today, Some(((2026,3,8),-4*3600)));
+        assert_eq!(state.last_played_date(), Some(calendar(2026,3,7,false)));
+        // Fall-back can have the inverse error: 04:30 under -4h and the
+        // later 06:30 under -5h both belong to November 1 locally.
+        let fall = jan1 + 304*86400;
+        let played = fall + 4*3600 + 1800;
+        let now = fall + 6*3600 + 1800;
+        let state = DetailDateContext::from_times(Some(played), true, Some(now),
+            |t| t.checked_add_signed(if t < fall + 6*3600 { -4*3600 } else { -5*3600 }));
+        assert_eq!(state.played, Some(((2026,11,1),-4*3600)));
+        assert_eq!(state.today, Some(((2026,11,1),-5*3600)));
+        assert_eq!(state.last_played_date(), Some(today()));
+        for (played, native, now) in [(Some(now+1),true,Some(now)), (Some(0),true,Some(now)),
+            (Some(played),false,Some(now)), (Some(played),true,None), (None,true,Some(now))] {
+            assert!(DetailDateContext::from_times(played,native,now,Some).last_played_date().is_none());
+        }
+        let unavailable = DetailDateContext::from_times(Some(played),true,Some(now), |_| None);
+        assert_eq!(unavailable.last_played_date(), Some(calendar(2026,11,1,true)));
+        let event = jan1-300;
+        let partial = DetailDateContext::from_times(Some(event),true,Some(jan1+300),
+            |t| (t==event).then(|| t+8*3600));
+        assert_eq!(partial.last_played_date(), Some(calendar(2026,1,1,true)));
+    }
+
+    #[test]
+    fn w52_detail_paint_cache_retires_local_midnight_offsets_and_future_eligibility() {
+        let ctx = egui::Context::default();
+        let midnight = 1_767_225_600u64 - 8*3600;
+        let played = midnight-300;
+        let mut model = sample_game_model(DetailTab::Activity);
+        model.last_played_unix = Some(played);
+        model.last_played.clear();
+        let date = |now,offset| DetailDateContext::from_times(Some(played),true,Some(now),
+            |t| t.checked_add_signed(offset));
+        let mut results = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let view = Rect::from_min_size(Pos2::ZERO,vec2(1000.,800.));
+            let style = DetailPaintStyle { native_rail: true, ..DetailPaintStyle::for_frame(ui,1.0,None) };
+            let read = |date| detail_paint_model_with_date(ui,&model,view,style,true,None,false,date);
+            let future = read(date(played-1,8*3600));
+            let a = read(date(midnight-60,8*3600));
+            let hit = read(date(midnight-30,8*3600));
+            let b = read(date(midnight+300,8*3600));
+            let changed_offset = read(date(midnight+300,8*3600+60));
+            let shifted = read(date(midnight+300,-8*3600));
+            results = Some((future,a,hit,b,changed_offset,shifted));
+        });
+        out.textures_delta.clear();
+        let (future,a,hit,b,changed_offset,shifted) = results.unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&future,&a));
+        assert!(std::sync::Arc::ptr_eq(&a,&hit));
+        assert!(!std::sync::Arc::ptr_eq(&a,&b));
+        assert!(!std::sync::Arc::ptr_eq(&b,&changed_offset));
+        assert!(!std::sync::Arc::ptr_eq(&changed_offset,&shifted));
+        let label = detail_last_played_label(true).to_uppercase();
+        let history = |model: &DetailPaintModel| model.facts.iter().find(|f|f.label==label).map(|f|f.value.clone());
+        let today = i18n::steam_loc_or("#Time_Today",t!("Today"));
+        assert!(history(&future).is_none());
+        assert_eq!(history(&a),Some(today.clone()));
+        assert_eq!(history(&b),Some(super::super::library::format_recent_calendar_date(2025,12,31,true)));
+        assert_eq!(history(&b),history(&changed_offset), "offset invalidates even with the same calendar text");
+        assert_eq!(history(&shifted),Some(today));
+    }
+
+    #[test]
     fn w27_odin_detail_history_compacts_only_current_year_cn() {
         let last = 1_797_465_600; // 2026-12-17 00:00 UTC
         let now = last + 3 * 86_400;
         let previous = 1_767_225_599; // 2025-12-31 23:59 UTC
         assert_eq!(ui::calendar_date(last), (2026, 12, 17));
+        let detail_last_played_date = |unix, native, now|
+            DetailDateContext::from_times(Some(unix), native, now, Some).last_played_date();
         crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
             assert_eq!(detail_last_played_date(last, true, Some(now)).as_deref(), Some("12月17日"));
             assert_eq!(detail_last_played_label(true), "最后运行日期");
@@ -9061,7 +9230,8 @@ mod tests {
         let now_unix = 1_797_465_600 + 3600;
         model.last_played_unix = Some(1_797_465_600);
         assert_eq!(
-            detail_last_played_date(1_797_465_600, true, Some(now_unix)).as_deref(),
+            DetailDateContext::from_times(Some(1_797_465_600), true, Some(now_unix), Some)
+                .last_played_date().as_deref(),
             Some(i18n::steam_loc_or("#Time_Today", t!("Today")).as_str()),
         );
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -9305,7 +9475,9 @@ mod tests {
             }, |ui| {
                 let style = DetailPaintStyle::for_frame(ui, 1.8, Some(false))
                     .with_odin_rail(native, false, view, Some(false));
-                paint_inline_metadata(ui.painter(), stats, model, style, Some(now));
+                let date = DetailDateContext::from_times(model.last_played_unix, style.native_rail, Some(now), Some);
+                let facts = detail_metadata_entries_with_date(model, style.native_rail, date);
+                paint_detail_facts(ui.painter(), stats, &facts, style, None);
             });
             frame.textures_delta.clear();
             flatten_clipped_shapes(&frame.shapes).into_iter().filter_map(|s| match s {
@@ -11543,6 +11715,34 @@ mod tests {
         assert_eq!(inline_achievement_progress(0, 2), Some((0, 0.0)));
         assert_eq!(inline_achievement_progress(1, 2), Some((1, 0.5)));
         assert_eq!(inline_achievement_progress(10, 2), Some((2, 1.0)));
+        assert_eq!(inline_achievement_progress(199, 200), Some((199, 0.995)));
+        let (done, ratio) = inline_achievement_progress(usize::MAX - 1, usize::MAX).unwrap();
+        assert_eq!(done, usize::MAX - 1);
+        assert!(ratio < 1.0);
+    }
+
+    #[test]
+    fn w52_achievement_card_counts_never_round_incomplete_to_full() {
+        assert_eq!(detail_achievement_card_progress(17, 0), None);
+        assert_eq!(detail_achievement_card_progress(0, 200), Some(("0 / 200 (0%)".into(), 0.0)));
+        assert_eq!(detail_achievement_card_progress(199, 200), Some(("199 / 200 (99%)".into(), 0.995)));
+        assert_eq!(detail_achievement_card_progress(200, 200), Some(("200 / 200 (100%)".into(), 1.0)));
+        assert_eq!(detail_achievement_card_progress(201, 200), Some(("200 / 200 (100%)".into(), 1.0)));
+        assert_eq!(detail_achievement_card_progress(1, 10_000).unwrap().0, "1 / 10000 (0%)");
+        let (label, ratio) = detail_achievement_card_progress(usize::MAX - 1, usize::MAX).unwrap();
+        assert_eq!(label, format!("{} / {} (99%)", usize::MAX - 1, usize::MAX));
+        assert!(ratio < 1.0);
+        for scale in [0.85, 1.0, 1.42, 1.5] {
+            let width = 64.0 * scale;
+            for minimum in [0.0, 8.0 * scale] {
+                assert_eq!(achievement_fill_width(width, 1.0, minimum), width);
+                assert_eq!(achievement_fill_width(width, 0.0, minimum), 0.0);
+                assert!(achievement_fill_width(width, 0.0001, minimum) > 0.0);
+                assert!(achievement_fill_width(width, 0.995, minimum) <= width - 1.0);
+                assert!(achievement_fill_width(width, ratio, minimum) <= width - 1.0);
+            }
+        }
+        assert_eq!(achievement_fill_width(1.0, 0.995, 8.0), 0.5);
     }
 
     #[test]
@@ -11565,6 +11765,8 @@ mod tests {
             (1, 2, 120.0, false, Some(0.5)),
             (0, 2, 120.0, false, Some(0.0)),
             (8, 2, 120.0, false, Some(1.0)),
+            (199, 200, 180.0, false, Some(0.995)),
+            (200, 200, 180.0, false, Some(1.0)),
             (150, 200, 60.0, false, None),
             (5, 0, 120.0, false, None),
             (1, 2, 120.0, true, None),
@@ -11602,7 +11804,13 @@ mod tests {
                 assert_eq!(fills.len(), (frac > 0.0) as usize);
                 if let [fill] = fills.as_slice() {
                     assert_eq!(fill.min, track.min);
-                    assert!((fill.width() - track.width() * frac).abs() < 0.001);
+                    if unlocked == 199 && total == 200 {
+                        assert!(green.is_empty());
+                        assert!(fill.width() <= track.width() - 0.99);
+                        assert!((fill.width() - (track.width() * frac).min(track.width() - 1.0)).abs() < 0.001);
+                    } else {
+                        assert!((fill.width() - track.width() * frac).abs() < 0.001);
+                    }
                 }
             } else {
                 assert!(blue.is_empty() && green.is_empty());
@@ -11721,17 +11929,20 @@ mod tests {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
         let title = "Достижения и полная коллекция";
-        let summary = "100000 / 999999 (10%)";
+        let near = detail_achievement_card_progress(999998, 999999).unwrap().0;
+        assert_eq!(near, "999998 / 999999 (99%)");
         let mut out = ctx.run_ui(Default::default(), |ui| {
-            for s in [1.0, 1.42, 1.5] {
-                let (a,b,stacked) = achievement_summary_galleys(ui.painter(), 180.0, s, title, summary);
-                assert!(stacked && !a.elided && !b.elided);
-                assert_eq!(a.text(), title);
-                assert_eq!(b.text(), summary);
-                assert!(a.size().x <= 180.0 - 28.0*s + 0.1);
-                assert!(b.size().x <= 180.0 - 28.0*s + 0.1);
-                let (_,_,stacked) = achievement_summary_galleys(ui.painter(), 1000.0, s, title, summary);
-                assert!(!stacked);
+            for summary in ["100000 / 999999 (10%)", near.as_str()] {
+                for s in [1.0, 1.42, 1.5] {
+                    let (a,b,stacked) = achievement_summary_galleys(ui.painter(), 180.0, s, title, summary);
+                    assert!(stacked && !a.elided && !b.elided);
+                    assert_eq!(a.text(), title);
+                    assert_eq!(b.text(), summary);
+                    assert!(a.size().x <= 180.0 - 28.0*s + 0.1);
+                    assert!(b.size().x <= 180.0 - 28.0*s + 0.1);
+                    let (_,_,stacked) = achievement_summary_galleys(ui.painter(), 1000.0, s, title, summary);
+                    assert!(!stacked);
+                }
             }
         });
         out.textures_delta.clear();
