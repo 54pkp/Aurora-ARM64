@@ -24,13 +24,13 @@ use super::super::ui_motion::{css_tab_transition, lerp};
 /// route. A window can resume with no intervening paint and a still-valid
 /// page id; old translated ink and pointer fences must not cross that edge.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct TabMotionBoundary {
+pub(in crate::bigpicture) struct TabMotionBoundary {
     wake: u64,
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     input: Option<crate::odin_resume::InputStamp>,
 }
 
-fn tab_motion_boundary(ctx: &egui::Context) -> (TabMotionBoundary, bool) {
+pub(in crate::bigpicture) fn tab_motion_boundary(ctx: &egui::Context) -> (TabMotionBoundary, bool) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let wake = crate::odin_resume::recovery::global_wake_epoch();
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
