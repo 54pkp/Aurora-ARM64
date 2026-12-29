@@ -1,4 +1,4 @@
-//! Current detail compatibility feedback. The client owns the RPC, scoped
+//! Detail and Properties compatibility feedback. The client owns the RPC, scoped
 //! receipt and one-use review proof. No cached eligibility or inferred vote.
 use client::compatibility_feedback::{Choice, Error, Event, Opinion, Reason, Reasons, Review, State, View};
 use egui::{pos2, vec2, Color32, Id, Rect, Ui};
@@ -7,6 +7,7 @@ use i18n::t;
 use super::super::{BigPicture, Frame, Page, focus::Place};
 use super::super::steam_skin::SpPalette;
 use super::detail::DetailTab;
+use super::game_menus::GamePropertiesTab;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Scope {
@@ -32,6 +33,29 @@ impl Scope {
                 visit: bp.page_focus_epoch, viewport: ctx.viewport_id() })
     }
 }
+impl Scope {
+    fn properties(bp: &BigPicture, app: &crate::app::SteamApp, ctx: &egui::Context, id: AppId) -> Option<Self> {
+        let state = &app.state;
+        let owner = crate::offline_ui::session_owner(state)?;
+        let login = app.qam_identity_epochs().0;
+        let game = state.apps.as_ref().and_then(|apps| apps.get(&id));
+        (id != 0 && !model::is_shortcut_app_id(id) && owner != 0 && login != 0
+            && state.launch_epoch != 0 && !app.demo && !app.exiting && bp.active
+            && bp.is_steam_skin() && !bp.in_game() && bp.page() == Page::GameManage(id)
+            && game.is_some_and(|game| game.app_id == id && game.kind.eq_ignore_ascii_case("game")))
+            .then_some(Self { owner, login, launch: state.launch_epoch, app: id,
+                visit: bp.page_focus_epoch, viewport: ctx.viewport_id() })
+    }
+}
+fn properties_uncovered(bp: &BigPicture) -> bool {
+    uncovered(bp) && bp.manage.launch.is_none() && !bp.manage.confirm_uninstall
+        && bp.manage.cleanup_plan.is_none() && bp.manage.beta_preview.is_none() && bp.manage.dlc_plan.is_none()
+}
+fn properties_live(bp: &BigPicture, app: &crate::app::SteamApp, ctx: &egui::Context, scope: Scope) -> bool {
+    Scope::properties(bp, app, ctx, scope.app) == Some(scope) && app.state.online()
+        && properties_uncovered(bp) && !app.overlay.is_visible() && app.launch_popup.is_none()
+        && super::super::handoff::focused(ctx)
+}
 fn uncovered(bp: &BigPicture) -> bool {
     bp.menu.is_none() && bp.quick_access.is_none() && bp.game_gear_menu.is_none()
         && bp.library_filter_drawer.is_none() && bp.shortcut_picker.is_none()
@@ -44,6 +68,19 @@ fn uncovered(bp: &BigPicture) -> bool {
 /// differently: eligibility is not the request-to-prompt or the recorded vote.
 pub(super) fn detail_offer(seen: State) -> bool {
     seen.prompt == Some(true) && seen.eligible == Some(true)
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Host { Detail, Properties }
+impl Host {
+    fn accepts(self, state: State) -> bool {
+        match self {
+            Self::Detail => detail_offer(state),
+            Self::Properties => state.eligible == Some(true),
+        }
+    }
+    fn page(self, app: AppId) -> Page {
+        match self { Self::Detail => Page::Game(app), Self::Properties => Page::GameManage(app) }
+    }
 }
 fn opinion_label(opinion: Opinion) -> &'static str {
     match opinion {
@@ -99,6 +136,7 @@ fn continuing(previous: Option<&Presented>, frame: u64, rows: &[RowProof]) -> bo
 /// One non-cloneable visit, held by the actual BigPicture owner. A retired
 /// visit remains marked until navigation; reconnect or redraw cannot retry it.
 pub(crate) struct DetailVisit {
+    host: Host,
     scope: Scope,
     view: Option<View>,
     review: Option<Review>,
@@ -115,7 +153,10 @@ pub(crate) struct DetailVisit {
 }
 impl DetailVisit {
     fn new(scope: Scope, view: View) -> Self {
-        Self { scope, view: Some(view), review: None, event: Event::Loading,
+        Self::for_host(scope, view, Host::Detail)
+    }
+    fn for_host(scope: Scope, view: View, host: Host) -> Self {
+        Self { host, scope, view: Some(view), review: None, event: Event::Loading,
             offered: false, stage: Stage::Hidden, revision: 0, presented: None,
             intent: None, opener: None, current_rows: Vec::new(), owned_ids: Vec::new(), visible: false }
     }
@@ -142,11 +183,14 @@ impl DetailVisit {
         let Some(view) = self.view.as_mut() else { return; };
         self.event = view.poll(state, self.scope.app);
         match self.event {
-            Event::Ready(seen) if !self.offered && detail_offer(seen) => {
+            Event::Ready(seen) if !self.offered && self.host.accepts(seen) => {
                 self.offered = true;
                 self.set_stage(Stage::Offer);
             }
-            Event::Ready(seen) if !detail_offer(seen) => self.withdraw(),
+            Event::Ready(seen) if !self.host.accepts(seen) => {
+                self.withdraw();
+                if self.host == Host::Properties { self.event = Event::Failed(Error::NotEligible); }
+            }
             Event::Loading | Event::Submitting => {
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
                 if self.event == Event::Submitting { self.set_stage(Stage::Result); }
@@ -154,12 +198,20 @@ impl DetailVisit {
             Event::ConfirmedOpinion(_) | Event::AlreadyRecordedOpinion(_) | Event::Failed(_) if self.offered => {
                 self.review = None; self.set_stage(Stage::Result);
             }
+            Event::Failed(error) if self.host == Host::Properties => {
+                self.withdraw();
+                self.event = Event::Failed(error);
+            }
             Event::Cancelled | Event::Failed(_) => self.withdraw(),
             _ => {}
         }
     }
     fn row_id(&self, index: usize) -> Id {
-        Id::new(("detail-compat-feedback", self.scope.visit, self.revision, index))
+        let tag = match self.host { Host::Detail => "detail-compat-feedback", Host::Properties => "properties-compat-feedback" };
+        Id::new((tag, self.scope.visit, self.revision, index))
+    }
+    fn stage_owns_focus(&self, id: Id) -> bool {
+        (0..self.controls().len()).any(|index| self.row_id(index) == id)
     }
     fn begin_review(&mut self, state: &client::State, choice: Choice) {
         if let Some(review) = self.view.as_mut().and_then(|v| v.review(state, self.scope.app, choice)) {
@@ -170,7 +222,7 @@ impl DetailVisit {
     fn apply(&mut self, state: &client::State, intent: Intent) -> Option<client::Command> {
         // The real service projection remains current independently of the
         // local choice. There is no write on selection or reason toggling.
-        if !observed(self.event).is_some_and(detail_offer) { return None; }
+        if !observed(self.event).is_some_and(|seen| self.host.accepts(seen)) { return None; }
         match (self.stage, intent) {
             (Stage::Offer, Intent::Agree) => self.begin_review(state, Choice::Agree),
             (Stage::Offer, Intent::Ignore) => self.begin_review(state, Choice::Ignore),
@@ -191,8 +243,11 @@ impl DetailVisit {
     }
     fn controls(&self) -> Vec<(&'static str, Option<bool>, Intent)> {
         let mut rows = match self.stage {
-            Stage::Offer => vec![(t!("Agree"), None, Intent::Agree), (t!("Disagree"), None, Intent::Disagree),
-                (t!("Ignore"), None, Intent::Ignore)],
+            Stage::Offer => {
+                let mut choices = vec![(t!("Agree"), None, Intent::Agree), (t!("Disagree"), None, Intent::Disagree)];
+                if self.host == Host::Detail { choices.push((t!("Ignore"), None, Intent::Ignore)); }
+                choices
+            }
             Stage::Reasons(bits) => {
                 let mut rows: Vec<_> = REASONS.into_iter().enumerate().map(|(i, reason)|
                     (reason_label(reason), Some(bits & (1 << i) != 0), Intent::Toggle(i))).collect();
@@ -233,7 +288,7 @@ impl DetailVisit {
     /// detail scroller rather than a fixed-height modal that can crop actions.
     pub(super) fn paint(&mut self, bp: &mut BigPicture, ui: &Ui, app: AppId, area: Rect, clip: Rect, s: f32, active: bool) -> f32 {
         if self.stage == Stage::Hidden || self.scope.app != app || self.scope.visit != bp.page_focus_epoch
-            || bp.page() != Page::Game(app) || self.scope.viewport != ui.ctx().viewport_id() {
+            || bp.page() != self.host.page(app) || self.scope.viewport != ui.ctx().viewport_id() {
             self.visible = false; return 0.0;
         }
         let frame = ui.ctx().cumulative_frame_nr();
@@ -267,6 +322,7 @@ impl DetailVisit {
         self.current_rows.clear();
         self.owned_ids.clear();
         let mut activated = None;
+        let mut ambiguous = false;
         for (index, (label, selected, intent)) in self.controls().into_iter().enumerate() {
             let text = match selected { Some(true) => format!("✓  {label}"), Some(false) => format!("□  {label}"), None => label.to_owned() };
             let galley = wrapped(&p, &text, ui::widgets::font_semibold(19.0 * s), width - 2.0 * pad, SpPalette::HIGH_EMPHASIS);
@@ -285,6 +341,7 @@ impl DetailVisit {
                 if first && active && hit.as_ref().is_some_and(|h| h.activated && (controller
                     || h.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary))))
                 {
+                    ambiguous |= activated.is_some_and(|old| old != intent);
                     activated = Some(intent);
                 }
             }
@@ -297,7 +354,9 @@ impl DetailVisit {
         if active && first && self.visible && (stable || neutral) {
             self.presented = Some(Presented { frame, rows: self.current_rows.clone() });
         }
-        if stable && active && first { self.intent = activated; }
+        if stable && active && first && !(self.host == Host::Properties && ambiguous) {
+            self.intent = activated;
+        }
         (y - area.top() + pad).max(0.0)
     }
 }
@@ -324,6 +383,7 @@ fn close(bp: &mut BigPicture, visit: &mut DetailVisit) {
     restore(bp, visit);
 }
 pub(in crate::bigpicture) fn consume_back(bp: &mut BigPicture) -> bool {
+    if matches!(bp.page(), Page::GameManage(_)) { return consume_properties_back(bp); }
     let Some(mut visit) = bp.detail_compat_feedback.take() else { return false; };
     let owns = uncovered(bp) && bp.page() == Page::Game(visit.scope.app)
         && bp.page_focus_epoch == visit.scope.visit && visit.visible && visit.stage != Stage::Hidden;
@@ -333,8 +393,10 @@ pub(in crate::bigpicture) fn consume_back(bp: &mut BigPicture) -> bool {
 }
 pub(in crate::bigpicture) fn retire(bp: &mut BigPicture) {
     if let Some(mut visit) = bp.detail_compat_feedback.take() { visit.withdraw(); }
+    if let Some(mut visit) = bp.properties_compat_feedback.take() { visit.withdraw(); }
 }
 pub(in crate::bigpicture) fn reconcile(bp: &mut BigPicture, app: &crate::app::SteamApp, ctx: &egui::Context) {
+    reconcile_properties(bp, app, ctx);
     let Some(mut visit) = bp.detail_compat_feedback.take() else { return; };
     if Scope::current(bp, app, ctx, visit.scope.app) != Some(visit.scope) {
         let focused = visit.owns_focus(bp.focus.current);
@@ -387,25 +449,322 @@ pub(super) fn finish(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, allow: boo
         visit.poll(&f.app.state, ui.ctx());
         if visit.revision == revision {
             if intent == Intent::Close { close(bp, &mut visit); }
-            else {
-                if let Some(command) = visit.apply(&f.app.state, intent) { f.app.client.send(command); }
-                if visit.revision != revision && visit.stage != Stage::Hidden {
-                    let next = visit.row_id(match intent { Intent::Toggle(index) => index, _ => 0 });
-                    bp.focus.take_press();
-                    bp.focus.retire_drawer_pointer_for_repaint();
-                    bp.focus.redirect_direction(next);
-                    bp.preferred = Some(next);
-                }
-            }
+            else { apply_current_intent(bp, f, &mut visit, intent, revision); }
         }
         ui.ctx().request_repaint();
     }
     bp.detail_compat_feedback = Some(visit);
 }
 
+fn apply_current_intent(bp: &mut BigPicture, f: &mut Frame<'_>, visit: &mut DetailVisit, intent: Intent, revision: u64) {
+    if let Some(command) = visit.apply(&f.app.state, intent) { f.app.client.send(command); }
+    if visit.revision != revision && visit.stage != Stage::Hidden {
+        let next = visit.row_id(match intent { Intent::Toggle(index) => index, _ => 0 });
+        retire_feedback_press(bp, Some(next));
+    }
+}
+fn retire_feedback_press(bp: &mut BigPicture, target: Option<Id>) {
+    bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
+    if let Some(target) = target { bp.focus.redirect_direction(target); }
+    else { bp.focus.current = None; }
+    bp.preferred = target;
+}
+
+/// Properties asks the service once on actual page entry. The reply is only a
+/// rail capability, not permission to submit. A leave/return obtains a fresh
+/// inbox, never reusing a previously selected option or confirmation.
+pub(crate) struct PropertiesVisit {
+    flow: DetailVisit,
+    eligible: bool,
+    selected: bool,
+    blocked: bool,
+    unverified: bool,
+}
+impl PropertiesVisit {
+    fn withdraw(&mut self) {
+        self.flow.withdraw();
+        self.unverified |= self.flow.event == Event::Failed(Error::Unverified);
+    }
+    fn block(&mut self, bp: &mut BigPicture) {
+        if self.blocked { return; }
+        let focus = self.flow.owns_focus(bp.focus.current);
+        self.withdraw();
+        self.blocked = true;
+        if focus || self.selected { retire_feedback_press(bp, None); }
+    }
+    fn offered(&self, active: bool) -> bool {
+        // An already displayed tab can show an honest terminal or offline
+        // readout. Do not advertise a lost capability on the other tabs.
+        (self.eligible && !self.blocked) || (active && self.selected)
+    }
+    fn poll(&mut self, state: &client::State, ctx: &egui::Context) {
+        let before = self.flow.event;
+        self.flow.poll(state, ctx);
+        if let Some(seen) = observed(self.flow.event) {
+            self.eligible = Host::Properties.accepts(seen);
+        } else if self.flow.event == Event::Failed(Error::NotEligible) {
+            self.eligible = false;
+        }
+        self.unverified |= self.flow.event == Event::Failed(Error::Unverified)
+            || (before == Event::Submitting && matches!(self.flow.event,
+                Event::Failed(Error::Expired) | Event::Cancelled));
+    }
+}
+fn reconcile_properties(bp: &mut BigPicture, app: &crate::app::SteamApp, ctx: &egui::Context) {
+    let Some(mut visit) = bp.properties_compat_feedback.take() else { return; };
+    if !properties_live(bp, app, ctx, visit.flow.scope) { visit.block(bp); }
+    bp.properties_compat_feedback = Some(visit);
+}
+pub(super) fn pause_properties(bp: &mut BigPicture) {
+    if let Some(mut visit) = bp.properties_compat_feedback.take() {
+        visit.block(bp);
+        bp.properties_compat_feedback = Some(visit);
+    }
+}
+fn feedback_ui_clear(ui: &Ui) -> bool {
+    ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+}
+pub(super) fn prepare_properties(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, app: AppId, allowed: bool) -> bool {
+    reconcile_properties(bp, f.app, ui.ctx());
+    if !allowed || !ui.is_enabled() || !ui.is_visible() || ui.opacity() < 0.99 { pause_properties(bp); }
+    if allowed && feedback_ui_clear(ui) && bp.properties_compat_feedback.is_none()
+        && let Some(scope) = Scope::properties(bp, f.app, ui.ctx(), app)
+        && properties_live(bp, f.app, ui.ctx(), scope)
+        && let Some((view, command)) = f.app.state.open_compatibility_feedback(app)
+    {
+        bp.properties_compat_feedback = Some(PropertiesVisit {
+            flow: DetailVisit::for_host(scope, view, Host::Properties),
+            eligible: false, selected: false, blocked: false, unverified: false,
+        });
+        f.app.client.send(command); // read-only discovery, no choice or write
+    }
+    let active = bp.manage.property_tab == GamePropertiesTab::Feedback;
+    let scope = Scope::properties(bp, f.app, ui.ctx(), app);
+    let Some(mut visit) = bp.properties_compat_feedback.take() else { return false; };
+    let eligible = visit.eligible;
+    if scope == Some(visit.flow.scope) && !visit.blocked && feedback_ui_clear(ui) {
+        visit.poll(&f.app.state, ui.ctx());
+    }
+    if eligible != visit.eligible {
+        // Tab count can change rail pitch. Never carry a held input across it.
+        let focus = bp.focus.current;
+        retire_feedback_press(bp, focus);
+    }
+    let offered = scope == Some(visit.flow.scope) && (visit.offered(active)
+        || (visit.eligible && properties_live(bp, f.app, ui.ctx(), visit.flow.scope)));
+    bp.properties_compat_feedback = Some(visit);
+    offered
+}
+pub(super) fn properties_tab(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, active: bool, reopen: bool) {
+    let Some(mut visit) = bp.properties_compat_feedback.take() else { return; };
+    let scope = visit.flow.scope;
+    if !active && visit.selected {
+        visit.withdraw();
+        let rail = bp.manage.property_tab.id();
+        retire_feedback_press(bp, Some(rail));
+    } else if active && (!visit.selected || reopen) && !visit.unverified
+        && (visit.blocked || visit.flow.view.is_none() || matches!(visit.flow.event, Event::Failed(_) | Event::Cancelled))
+        && feedback_ui_clear(ui) && properties_live(bp, f.app, ui.ctx(), scope)
+        && let Some((view, command)) = f.app.state.open_compatibility_feedback(scope.app)
+    {
+        let revision = visit.flow.revision.wrapping_add(1);
+        visit.withdraw();
+        // The old lease may have crossed the write boundary. In that case
+        // retaining the truthful terminal notice beats opening a new editor.
+        if !visit.unverified {
+            visit.flow = DetailVisit::for_host(scope, view, Host::Properties);
+            visit.flow.revision = revision;
+            visit.blocked = false;
+            f.app.client.send(command); // explicit return to the tab, fresh read only
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    } else if active && visit.selected
+        && matches!(visit.flow.stage, Stage::Reasons(_) | Stage::Confirm(_))
+        && bp.focus.current.is_some_and(|id| !visit.flow.stage_owns_focus(id))
+    {
+        // Retreat to the rail/header also invalidates the reviewed choice.
+        visit.withdraw();
+        let focus = bp.focus.current;
+        retire_feedback_press(bp, focus);
+    }
+    visit.selected = active;
+    bp.properties_compat_feedback = Some(visit);
+}
+fn properties_status(online: bool, unverified: bool, event: Event) -> Vec<&'static str> {
+    if !online {
+        let mut lines = vec![t!("Offline")];
+        if unverified { lines.extend(result_label(Event::Failed(Error::Unverified))); }
+        lines
+    } else if unverified {
+        result_label(Event::Failed(Error::Unverified)).into_iter().collect()
+    } else {
+        vec![match event {
+            Event::Loading => t!("Loading…"),
+            _ => result_label(event).unwrap_or(t!("Feedback unavailable.")),
+        }]
+    }
+}
+pub(super) fn paint_properties(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, app: AppId, area: Rect, clip: Rect, s: f32) -> f32 {
+    let Some(mut visit) = bp.properties_compat_feedback.take() else { return 0.0; };
+    let scope_ok = Scope::properties(bp, f.app, ui.ctx(), app) == Some(visit.flow.scope);
+    let active = scope_ok && !visit.blocked && !visit.unverified && visit.selected && feedback_ui_clear(ui)
+        && properties_live(bp, f.app, ui.ctx(), visit.flow.scope);
+    let height = if scope_ok && !visit.blocked && !visit.unverified && visit.flow.stage != Stage::Hidden {
+        visit.flow.paint(bp, ui, app, area, clip, s, active)
+    } else {
+        let painter = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
+        let mut y = area.top();
+        for message in properties_status(f.app.state.online(), scope_ok && visit.unverified,
+            if scope_ok && !visit.blocked { visit.flow.event } else { Event::Cancelled }) {
+            let ink = wrapped(&painter, message, ui::widgets::font(18.0 * s), area.width(), SpPalette::HIGH_EMPHASIS);
+            painter.galley(pos2(area.left(), y), ink.clone(), SpPalette::HIGH_EMPHASIS);
+            y += ink.size().y + 8.0 * s;
+        }
+        y - area.top()
+    };
+    bp.properties_compat_feedback = Some(visit);
+    height
+}
+pub(super) fn finish_properties(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>) {
+    let Some(mut visit) = bp.properties_compat_feedback.take() else { return; };
+    let intent = visit.flow.intent.take();
+    if !properties_live(bp, f.app, ui.ctx(), visit.flow.scope) { visit.block(bp); }
+    if visit.selected && !visit.blocked && !visit.unverified && feedback_ui_clear(ui)
+        && bp.manage.property_tab == GamePropertiesTab::Feedback && let Some(intent) = intent
+    {
+        let revision = visit.flow.revision;
+        visit.poll(&f.app.state, ui.ctx());
+        if visit.flow.revision == revision && !visit.unverified {
+            if intent == Intent::Close {
+                visit.withdraw();
+                retire_feedback_press(bp, Some(GamePropertiesTab::Feedback.id()));
+            } else { apply_current_intent(bp, f, &mut visit.flow, intent, revision); }
+        }
+        ui.ctx().request_repaint();
+    }
+    bp.properties_compat_feedback = Some(visit);
+}
+fn consume_properties_back(bp: &mut BigPicture) -> bool {
+    let Some(mut visit) = bp.properties_compat_feedback.take() else { return false; };
+    let owns = properties_uncovered(bp) && visit.selected && !visit.blocked
+        && bp.page() == Page::GameManage(visit.flow.scope.app) && bp.page_focus_epoch == visit.flow.scope.visit
+        && bp.manage.property_tab == GamePropertiesTab::Feedback && visit.flow.visible
+        && matches!(visit.flow.stage, Stage::Reasons(_) | Stage::Confirm(_) | Stage::Result);
+    if owns {
+        visit.withdraw();
+        retire_feedback_press(bp, Some(GamePropertiesTab::Feedback.id()));
+    }
+    bp.properties_compat_feedback = Some(visit);
+    owns
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn property_fixture() -> (BigPicture, client::State, PropertiesVisit) {
+        let mut state = client::State::default();
+        state.steam_id = 1;
+        state.launch_epoch = 7;
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        let mut bp = BigPicture::default();
+        bp.stack.push(Page::GameManage(42));
+        bp.page_focus_epoch = 11;
+        bp.manage.property_tab = GamePropertiesTab::Feedback;
+        let scope = Scope { owner: 1, launch: 7, login: 10, app: 42, visit: 11,
+            viewport: egui::ViewportId::ROOT };
+        let (view, opening) = state.open_compatibility_feedback(42).unwrap();
+        drop(opening); // All tests discard the real read command; no network.
+        let flow = DetailVisit::for_host(scope, view, Host::Properties);
+        (bp, state, PropertiesVisit { flow, eligible: true, selected: true, blocked: false, unverified: false })
+    }
+
+    #[test]
+    fn w52_store_feedback_properties_eligibility_does_not_inherit_prompt_or_opinion() {
+        for eligible in [None, Some(false), Some(true)] {
+            for prompt in [None, Some(false), Some(true)] {
+                for existing in [None, Some(Opinion::Unset), Some(Opinion::Agree)] {
+                    let seen = State { prompt, eligible, existing };
+                    assert_eq!(Host::Properties.accepts(seen), eligible == Some(true));
+                    assert_eq!(Host::Detail.accepts(seen), eligible == Some(true) && prompt == Some(true));
+                    assert_eq!(observed(Event::Ready(seen)).unwrap().existing, existing);
+                }
+            }
+        }
+        let recorded = State { prompt: Some(false), eligible: Some(true), existing: Some(Opinion::Agree) };
+        let prior = properties_status(true, false, Event::AlreadyRecordedOpinion(recorded));
+        let confirmed = properties_status(true, false, Event::ConfirmedOpinion(recorded));
+        let offline = properties_status(false, false, Event::Ready(recorded));
+        let unknown = properties_status(true, true, Event::Cancelled);
+        assert_ne!(prior, confirmed);
+        assert_ne!(offline, unknown);
+        assert_eq!(properties_status(false, true, Event::Cancelled), [offline[0], unknown[0]]);
+        assert_ne!(unknown, properties_status(true, false, Event::Failed(Error::NotEligible)));
+    }
+
+    #[test]
+    fn w52_store_feedback_properties_back_cover_and_lost_scope_cannot_reuse_approval() {
+        let (mut bp, state, mut visit) = property_fixture();
+        let seen = State { prompt: Some(false), eligible: Some(true), existing: None };
+        visit.flow.event = Event::Ready(seen);
+        visit.flow.set_stage(Stage::Offer);
+        assert_eq!(visit.flow.controls().len(), 3); // two explicit choices plus Close
+        assert!(visit.flow.apply(&state, Intent::Agree).is_none());
+        assert!(visit.flow.review.is_none(), "a synthetic row cannot mint the real Review");
+        visit.flow.set_stage(Stage::Confirm(Choice::Agree));
+        visit.flow.visible = true;
+        assert!(visit.flow.apply(&state, Intent::Confirm).is_none());
+        bp.properties_compat_feedback = Some(visit);
+        bp.page_focus_epoch += 1;
+        assert!(!consume_back(&mut bp), "the prior visit cannot handle current B");
+        bp.page_focus_epoch -= 1;
+        assert!(consume_back(&mut bp));
+        let mut closed = bp.properties_compat_feedback.take().unwrap();
+        assert!(closed.flow.view.is_none() && closed.flow.review.is_none());
+        assert!(closed.flow.apply(&state, Intent::Confirm).is_none());
+        assert!(!closed.flow.visible);
+        closed.block(&mut bp);
+        assert!(!closed.offered(false) && closed.offered(true));
+        bp.properties_compat_feedback = Some(closed);
+        assert!(!consume_back(&mut bp)); // no hidden/past inner catcher
+        retire(&mut bp);
+        assert!(bp.properties_compat_feedback.is_none() && bp.detail_compat_feedback.is_none());
+    }
+
+    #[test]
+    fn w52_store_feedback_properties_measured_rows_scale_and_reject_old_geometry() {
+        let (mut bp, _, mut visit) = property_fixture();
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let viewport = Rect::from_min_size(pos2(0.0,0.0),vec2(960.0,540.0));
+        let area = Rect::from_min_size(pos2(360.0,60.0),vec2(240.0,1.0));
+        visit.flow.event = Event::Ready(State { prompt: Some(false), eligible: Some(true), existing: Some(Opinion::Agree) });
+        visit.flow.set_stage(Stage::Reasons(1));
+        let mut prior: Option<Vec<RowProof>> = None;
+        for scale in [1.0, 1.25, 1.5] {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, false);
+                let height = visit.flow.paint(&mut bp, ui, 42, area, viewport, scale, true);
+                assert!(height >= 7.0 * 48.0 * scale);
+                assert!(!visit.flow.current_rows.is_empty());
+                assert!(visit.flow.current_rows.iter().all(|row| row.rect.height() + 0.01 >= 48.0*scale && viewport.contains_rect(row.rect)));
+                assert!(visit.flow.intent.is_none());
+            }).textures_delta.clear();
+            if let Some(old) = prior.as_ref() {
+                assert!(old.as_slice() != visit.flow.current_rows.as_slice(), "measured targets change at a new scale");
+            }
+            prior = Some(visit.flow.current_rows.clone());
+        }
+        let old = visit.flow.row_id(0);
+        visit.flow.set_stage(Stage::Confirm(Choice::Agree));
+        assert_ne!(old, visit.flow.row_id(0));
+        assert!(visit.flow.presented.is_none());
+        let detail_id = Id::new(("detail-compat-feedback", visit.flow.scope.visit, visit.flow.revision, 0_usize));
+        assert_ne!(detail_id, visit.flow.row_id(0));
+    }
+
     #[test]
     fn w52_store_feedback_detail_prompt_eligibility_and_recorded_opinion_are_independent() {
         for prompt in [None, Some(false), Some(true)] {
