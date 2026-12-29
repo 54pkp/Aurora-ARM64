@@ -3,13 +3,15 @@
         // changed volume, or verify transition. Focus only a live root action.
         fn installed_return_target(opener:Option<Id>,move_id:Id,verify_id:Id,manage_id:Id,
             move_ready:bool,verify_ready:bool,manage_ready:bool,rescan:Option<Id>)->Id{
-            if opener==Some(move_id)&&move_ready{move_id}
+            if let Some(rescan)=rescan && opener==Some(rescan){rescan}
+            else if opener==Some(move_id)&&move_ready{move_id}
             else if opener==Some(move_id)&&let Some(rescan)=rescan{rescan}
             else if opener==Some(manage_id)&&manage_ready{manage_id}
             else if opener==Some(verify_id)&&verify_ready{verify_id}
             else if move_ready{move_id}
             else if verify_ready{verify_id}
             else if manage_ready{manage_id}
+            else if let Some(rescan)=rescan{rescan}
             else{GamePropertiesTab::InstalledFiles.id()}
         }
         fn restore_installed_root(bp:&mut BigPicture,pending:&mut Option<Id>,target:Id){
@@ -27,6 +29,70 @@
         fn installed_move_list_changed(previous: Option<&[std::path::PathBuf]>,
             current: &[std::path::PathBuf]) -> bool {
             previous.is_some_and(|paths| paths != current)
+        }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum InstalledDiskState {
+            Ready, Missing, ReadOnly, Incomplete, Unknown,
+        }
+        impl InstalledDiskState {
+            fn reason(self) -> Option<&'static str> {
+                match self {
+                    Self::Ready => None,
+                    Self::Missing => Some(t!("Drive unavailable")),
+                    Self::ReadOnly => Some(t!("Read-only")),
+                    Self::Incomplete => Some(t!("Scan incomplete")),
+                    Self::Unknown => Some(t!("Unknown")),
+                }
+            }
+        }
+        fn installed_disk_state(root_present: bool, exact_copy: bool, incomplete: bool,
+            receipt: InstalledDiskState) -> InstalledDiskState {
+            if !root_present { return InstalledDiskState::Missing; }
+            if receipt != InstalledDiskState::Ready { return receipt; }
+            if incomplete { return InstalledDiskState::Incomplete; }
+            if !exact_copy { return InstalledDiskState::Unknown; }
+            InstalledDiskState::Ready
+        }
+        // The manifest conversion maps missing/zero SizeOnDisk and an empty
+        // depot sum to zero. The public field cannot prove an actual 0 B.
+        fn installed_known_bytes(state: InstalledDiskState, bytes: u64) -> Option<u64> {
+            (state == InstalledDiskState::Ready && bytes > 0).then_some(bytes)
+        }
+        fn absence_confirmed(received: bool, incomplete: bool, another_copy: bool) -> bool {
+            received && !incomplete && !another_copy
+        }
+        /// Discovery publishes cached identities separately from the consumed
+        /// inventory. If a previously displayed mount changes first, do not
+        /// attach its new identity to the old inventory revision.
+        fn paired_inventory(prior: Option<(u64, bool, bool)>, revision: u64) -> bool {
+            prior.is_none_or(|(old_revision, same_volume, was_paired)|
+                old_revision != revision || (same_volume && was_paired))
+        }
+
+        #[derive(Clone, Copy)]
+        struct InstalledScanRequest { scope: Id, revision: u64, requested_at: f64 }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        enum InstalledScanState { Idle, Requested, Unconfirmed }
+        fn installed_scan_state(request: Option<InstalledScanRequest>, scope: Id,
+            revision: u64, now: f64) -> InstalledScanState {
+            let Some(request) = request.filter(|r| r.scope == scope && r.revision == revision)
+                else { return InstalledScanState::Idle; };
+            // A request is not completion. A newer inventory is evaluated from
+            // scratch; a timeout only says no newer inventory arrived.
+            if now.is_finite() && now >= request.requested_at && now < request.requested_at + 15.0 {
+                InstalledScanState::Requested
+            } else { InstalledScanState::Unconfirmed }
+        }
+        fn queue_installed_scan(ctx: &egui::Context, actions: &mut Vec<extensions::Action>,
+            key: Id, scope: Id, revision: u64, now: f64, state: InstalledScanState) -> bool {
+            if state == InstalledScanState::Requested || !now.is_finite()
+                || actions.iter().any(|a| matches!(a, extensions::Action::ReloadLocal)) {
+                return false;
+            }
+            actions.push(extensions::Action::ReloadLocal);
+            ctx.data_mut(|d| d.insert_temp(key, InstalledScanRequest { scope, revision, requested_at: now }));
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            true
         }
         fn installed_panel_available(base_enabled: bool, copy_live: bool, busy: bool) -> bool {
             base_enabled && copy_live && !busy
@@ -152,6 +218,48 @@
             assert!(!installed_root_retired(move_id, after));
             assert!(!installed_root_retired(Id::new("unrelated"), after));
             assert_eq!(installed_return_target(Some(scan),move_id,verify_id,manage_id,true,true,true,None),move_id);
+            assert_eq!(installed_return_target(Some(scan),move_id,verify_id,manage_id,true,true,true,Some(scan)),scan);
+            assert_eq!(installed_return_target(None,move_id,verify_id,manage_id,false,false,false,Some(scan)),scan);
+            use InstalledDiskState::*;
+            assert_eq!(installed_disk_state(true, true, false, Ready), Ready);
+            assert_eq!(installed_disk_state(false, true, false, Ready), Missing);
+            assert_eq!(installed_disk_state(true, true, false, ReadOnly), ReadOnly);
+            assert_eq!(installed_disk_state(true, true, true, Ready), Incomplete);
+            assert_eq!(installed_disk_state(true, false, false, Ready), Unknown);
+            assert_eq!(installed_disk_state(true, true, false, Unknown), Unknown);
+            assert_eq!(installed_known_bytes(Ready,1024),Some(1024));
+            assert_eq!(installed_known_bytes(Ready,0),None);
+            assert_eq!(installed_known_bytes(Missing,1024),None);
+            assert_eq!(installed_known_bytes(Incomplete,1024),None);
+            assert!(!absence_confirmed(false, false, false));
+            assert!(!absence_confirmed(true, true, false));
+            assert!(!absence_confirmed(true, false, true));
+            assert!(absence_confirmed(true, false, false));
+            assert!(paired_inventory(None,4));
+            assert!(paired_inventory(Some((4,true,true)),4));
+            assert!(!paired_inventory(Some((4,false,true)),4));
+            assert!(!paired_inventory(Some((4,true,false)),4));
+            assert!(paired_inventory(Some((4,false,false)),5));
+            let scope=Id::new(("synthetic-installed-scan",1u64,2u64,3u32));
+            let request=Some(InstalledScanRequest{scope,revision:5,requested_at:10.0});
+            assert_eq!(installed_scan_state(request,scope,5,10.2),InstalledScanState::Requested);
+            assert_eq!(installed_scan_state(request,scope,5,25.0),InstalledScanState::Unconfirmed);
+            assert_eq!(installed_scan_state(request,scope,6,10.2),InstalledScanState::Idle);
+            assert_eq!(installed_scan_state(request,scope.with("relogin"),5,10.2),InstalledScanState::Idle);
+            let isolated = egui::Context::default();
+            let key = scope.with("request-test");
+            let mut queued = Vec::new();
+            assert!(queue_installed_scan(&isolated,&mut queued,key,scope,5,10.0,InstalledScanState::Idle));
+            assert_eq!(queued.len(),1);
+            assert!(matches!(queued[0],extensions::Action::ReloadLocal));
+            let stamp=isolated.data(|d|d.get_temp::<InstalledScanRequest>(key));
+            let mut next_pass = Vec::new();
+            assert!(!queue_installed_scan(&isolated,&mut next_pass,key,scope,5,10.2,
+                installed_scan_state(stamp,scope,5,10.2)));
+            assert!(next_pass.is_empty());
+            assert!(queue_installed_scan(&isolated,&mut next_pass,key,scope,5,25.1,
+                installed_scan_state(stamp,scope,5,25.1)));
+            assert_eq!(next_pass.len(),1);
             // Use actual measured galleys, not guessed character counts.
             static REVIEW_FIXTURES: std::sync::Once = std::sync::Once::new();
             REVIEW_FIXTURES.call_once(|| {
@@ -179,6 +287,18 @@
         let clip = clip.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
         let back_key = installed_back_key(ui.ctx());
         let panel_key = Id::unique(("bp-installed-files-panel",ui.ctx().viewport_id()));
+        let scan_key = panel_key.with("inventory-request");
+        let scan_scope = Id::new((f.app.state.steam_id,f.app.state.launch_epoch,id,
+            bp.page_focus_epoch,bp.page_since.to_bits()));
+        let scan_revision = f.app.local_rev;
+        let prior_scan = ui.ctx().data(|d|d.get_temp::<InstalledScanRequest>(scan_key));
+        let scan_state = installed_scan_state(prior_scan, scan_scope, scan_revision, f.now);
+        if prior_scan.is_some() && scan_state == InstalledScanState::Idle {
+            ui.ctx().data_mut(|d|d.remove::<InstalledScanRequest>(scan_key));
+        }
+        let scan_pending = scan_state == InstalledScanState::Requested;
+        if scan_pending { ui.ctx().request_repaint_after(std::time::Duration::from_millis(250)); }
+        let scan_caption = if scan_pending { t!("Scan requested") } else { t!("Rescan") };
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let qa_legacy = installed.as_ref().is_some_and(|g|
                 qa_tool_properties::enabled(id) && properties_owner.is_some() && has_manage_snapshot
@@ -272,6 +392,8 @@
             bytes: u64,
             updated: Option<u64>,
             state: model::InstallState,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            volume: Option<local::odin_storage::LibraryId>,
         }
         #[derive(Clone)]
         enum FilePanel {
@@ -292,6 +414,8 @@
             presentation: Id,
         }
         if let Some(g) = installed.as_ref() {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let volume_receipt = local::odin_storage::scanned_library(&g.library);
             let copy = InstalledCopy {
                 account: f.app.state.steam_id,
                 login_epoch: f.app.state.launch_epoch,
@@ -302,6 +426,8 @@
                 bytes: g.size_on_disk,
                 updated: g.last_updated,
                 state: g.state,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                volume: volume_receipt.as_ref().ok().cloned(),
             };
             let frame = ui.ctx().cumulative_frame_nr();
             let base_enabled = property_view_clear(bp, ui, id, false)
@@ -311,13 +437,50 @@
             let current_copies = &f.app.local.installations;
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let current_copies = &f.app.local.games;
-            let copy_live = f.app.local.libraries.contains(&g.library)
-                && current_copies.iter().any(|found| {
-                    found.app_id == id
-                        && found.library == g.library && found.install_dir == g.install_dir
-                        && found.size_on_disk == g.size_on_disk && found.last_updated == g.last_updated
-                        && found.state == g.state
-                });
+            let mut matches = current_copies.iter().filter(|found| {
+                found.app_id == id && found.library == g.library && found.install_dir == g.install_dir
+            });
+            let exact = matches.next().is_some_and(|found| {
+                found.size_on_disk == g.size_on_disk && found.last_updated == g.last_updated
+                    && found.state == g.state
+            }) && matches.next().is_none();
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let receipt_state = match &volume_receipt {
+                Ok(_) => InstalledDiskState::Ready,
+                Err(local::odin_storage::StorageError::ReadOnly) => InstalledDiskState::ReadOnly,
+                Err(local::odin_storage::StorageError::Unavailable | local::odin_storage::StorageError::LibraryChanged)
+                    => InstalledDiskState::Missing,
+                Err(_) => InstalledDiskState::Unknown,
+            };
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let receipt_state = InstalledDiskState::Ready;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let incomplete = f.app.local.incomplete_scans.contains(&g.library);
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let incomplete = false;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let (receipt_state, mount_paired) = {
+                let key = panel_key.with("inventory-volume-pair");
+                let previous = ui.ctx().data(|d|d.get_temp::<(InstalledCopy,u64,bool)>(key));
+                let previous = previous.as_ref().filter(|(old,_,_)|
+                    old.account == copy.account && old.login_epoch == copy.login_epoch
+                        && old.app == copy.app && old.visit == copy.visit
+                        && old.library == copy.library && old.folder == copy.folder);
+                let paired = paired_inventory(previous.map(|(old,rev,paired)|
+                    (*rev,old.volume==copy.volume,*paired)),scan_revision);
+                if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
+                    ui.ctx().data_mut(|d|d.insert_temp(key,(copy.clone(),scan_revision,paired)));
+                }
+                (if receipt_state == InstalledDiskState::Ready && !paired {
+                    InstalledDiskState::Unknown
+                } else { receipt_state },paired)
+            };
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let mount_paired = true;
+            let disk_state = installed_disk_state(f.app.local.libraries.contains(&g.library),
+                exact, incomplete, receipt_state);
+            let copy_live = disk_state == InstalledDiskState::Ready;
+            let disk_reason = disk_state.reason();
             // The same actual worker state used by Verify/Retry must also
             // retire Move/Manage. Keep browsing while a game merely runs
             // distinct from a conflicting file operation.
@@ -326,13 +489,14 @@
                 || f.app.state.restoring.as_ref().is_some_and(|job| job.app_id == id);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let conflicting_work = conflicting_work || scoped_blocking;
-            let busy = !language_write_ready || conflicting_work;
+            let busy = !language_write_ready || conflicting_work || scan_pending;
             let move_libraries: Vec<_> = f.app.local.libraries.iter()
                 .filter(|path| *path != &g.library).cloned().collect();
             let old = ui.ctx().data(|d| d.get_temp::<PanelVisit>(panel_key));
             let locale = i18n::language().code();
             let copy_key = Id::new((copy.account, copy.login_epoch, copy.app, copy.visit,
-                &copy.library, &copy.folder, copy.bytes, copy.updated, std::mem::discriminant(&copy.state)));
+                &copy.library, &copy.folder, copy.bytes, copy.updated, std::mem::discriminant(&copy.state)))
+                .with((scan_revision, scan_state, mount_paired));
             let panel_presentation = installed_move_input(copy_key, true, locale, &snap.language);
             let panel_scope_changed = old.as_ref().is_some_and(|v| v.copy != copy
                 || (odin_body && matches!(&v.panel, FilePanel::Move) && v.presentation != panel_presentation)
@@ -365,7 +529,7 @@
             let retired_receipt = take_installed_back_receipt(ui.ctx(), back_key.with("retired"))
                 .filter(|receipt| installed_back_current(*receipt,copy.account,copy.app,copy.visit,frame));
             let retired=retired_receipt.is_some();
-            let allow_scoped_panel = installed_panel_available(base_enabled, copy_live, conflicting_work);
+            let allow_scoped_panel = installed_panel_available(base_enabled, copy_live, conflicting_work || scan_pending);
             let visible = old.as_ref().filter(|v| {
                 allow_scoped_panel && !retired && !panel_scope_changed && v.copy == copy
                     && ((v.frame..=v.frame.saturating_add(1)).contains(&frame)
@@ -388,18 +552,18 @@
 
             let volume = manage::move_drive_labels(std::iter::once(g.library.as_path()))
                 .into_iter().next().filter(|v| !v.trim().is_empty());
-            let size = if copy_live {
-                ui::bytes(g.size_on_disk)
-            } else {
-                t!("Unknown").to_owned()
-            };
+            let size = installed_known_bytes(disk_state,g.size_on_disk)
+                .map(ui::bytes).unwrap_or_else(||t!("Unknown").to_owned());
             let storage = if copy_live {
                 match volume {
                     Some(volume) => t!("{size} on {drive}", size = size, drive = volume),
                     None => size,
                 }
             } else {
-                t!("Drive unavailable").to_owned()
+                match disk_reason {
+                    Some(reason) if reason != t!("Unknown") => format!("{} - {reason}",size),
+                    _ => size,
+                }
             };
             if odin_body {
                 let p = ui.painter().with_clip_rect(clip);
@@ -456,7 +620,8 @@
                     copy_key, row == move_back, locale, &snap.language,
                 ))
             };
-            let is_scoped_move_action = |row| odin_body && (row == move_id || row == move_back || row == scan_id);
+            let is_scoped_move_action = |row| odin_body && (row == move_id || row == move_back
+                || row == scan_id || row == manage_id || row == manage_back);
             let draw_action = |ui: &Ui, focus: &mut Focus, y: &mut f32, row: Id,
                                title: &str, caption: &str, disabled: Option<&str>| {
                 let base_h = if odin_body { card_detail_h } else { row_h };
@@ -594,7 +759,9 @@
 
             let live_target = !move_libraries.is_empty();
             let move_block = if !copy_live {
-                Some(t!("Drive unavailable"))
+                disk_reason
+            } else if scan_pending {
+                Some(t!("Scan requested"))
             } else if running {
                 Some(t!("Available when no game is running"))
             } else if busy {
@@ -621,7 +788,10 @@
             };
             #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
             let verify_ready=legacy_verify_ready;
-            let can_rescan = (!live_target || !copy_live) && !busy && base_enabled && copy.account != 0;
+            let show_rescan = !live_target || !copy_live || scan_state != InstalledScanState::Idle;
+            let can_rescan = show_rescan && !conflicting_work && language_write_ready
+                && base_enabled && copy.account != 0
+                && f.app.state.phase == client::state::Phase::LoggedIn;
             let return_to=|opener:Option<Id>|installed_return_target(opener,move_id,verify_id,manage_id,
                 move_block.is_none(),verify_ready,manage_ready,can_rescan.then_some(scan_id));
             let stale_root=if panel.is_none(){
@@ -701,7 +871,8 @@
                 let caption = if cancelling { t!("Cancel verification") } else { t!("Verify integrity of game files") };
                 let controller_before = bp.focus.controller_press_on(verify_id);
                 let reason = intent.is_none().then(|| {
-                    if !copy_live { t!("Drive unavailable") }
+                    if !copy_live { disk_reason.unwrap_or_else(||t!("Unknown")) }
+                    else if scan_pending { t!("Scan requested") }
                     else if running { t!("Available when no game is running") }
                     else if scoped_blocking || op_busy { t!("Busy") }
                     else if copy.account == 0 { t!("Sign in") }
@@ -728,7 +899,8 @@
                 let tool_ink = qa_tool_properties::Cursor::start(ui, id, bp.focus.current == Some(verify_id));
                 let verify_locked = !has_manage_snapshot || busy || running || !copy_live || !base_enabled;
                 let reason = verify_locked.then(|| {
-                    if !copy_live { t!("Drive unavailable") }
+                    if !copy_live { disk_reason.unwrap_or_else(||t!("Unknown")) }
+                    else if scan_pending { t!("Scan requested") }
                     else if running { t!("Available when no game is running") }
                     else if busy { t!("Busy") }
                     else if copy.account == 0 { t!("Sign in") }
@@ -805,7 +977,8 @@
                 }
                 if action(ui, &mut bp.focus, &mut y, manage_id, t!("Manage installed files"),
                           t!("Manage"), (!manage_ready).then(|| if conflicting_work { t!("Busy") }
-                              else if !copy_live { t!("Drive unavailable") } else { t!("Unavailable") }))
+                              else if scan_pending { t!("Scan requested") }
+                              else if !copy_live { disk_reason.unwrap_or_else(||t!("Unknown")) } else { t!("Unavailable") }))
                     && fresh
                 {
                     next_panel = Some(FilePanel::Manage);
@@ -816,15 +989,19 @@
                 }
             }
 
-            if panel.is_none() && !switching && (!live_target || !copy_live) && !busy {
+            if panel.is_none() && !switching && show_rescan {
                 if can_rescan {
                     manage::apply_uninstall_focus(&mut pending_focus, scan_id,
                         &mut bp.preferred, &mut bp.focus.current);
                 }
-                if action(ui, &mut bp.focus, &mut y, scan_id, t!("Rescan libraries"),
-                          t!("Rescan"), (!can_rescan).then(|| t!("Unavailable"))) && fresh
+                let scan_title = if scan_state == InstalledScanState::Unconfirmed {
+                    t!("Not confirmed")
+                } else { t!("Rescan libraries") };
+                if action(ui, &mut bp.focus, &mut y, scan_id, scan_title,
+                          scan_caption, (!can_rescan).then(|| t!("Unavailable"))) && fresh
+                    && queue_installed_scan(ui.ctx(), f.actions, scan_key, scan_scope,
+                        scan_revision, f.now, scan_state)
                 {
-                    f.actions.push(extensions::Action::ReloadLocal);
                     bp.focus.pause_frame();
                     ui.ctx().request_repaint();
                 }
@@ -1249,10 +1426,21 @@
                     restore_installed_root(bp,&mut pending_focus,GamePropertiesTab::InstalledFiles.id());
                     ui.ctx().request_repaint();
                 }
+                let received = scan_revision != 0 || qa_legacy || f.app.demo;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let (incomplete, another_copy) = (!f.app.local.incomplete_scans.is_empty(),
+                    f.app.local.installations.iter().any(|g|g.app_id==id));
+                #[cfg(not(all(target_os = "linux",target_arch = "aarch64")))]
+                let (incomplete, another_copy) = (false, f.app.local.games.iter().any(|g|g.app_id==id));
+                let absent = absence_confirmed(received,incomplete,another_copy) && !scan_pending;
+                let status = if scan_pending { t!("Scan requested") }
+                    else if absent { t!("Not installed") }
+                    else if incomplete { t!("Scan incomplete") }
+                    else { t!("Unknown") };
                 if odin_body {
                     paint_properties_card_info(
                         ui, Rect::from_min_size(pos2(left, y), vec2(width, card_single_h)),
-                        clip, t!("Installed Files"), t!("Not installed"), s,
+                        clip, t!("Installed Files"), status, s,
                     );
                     y += card_single_h + 8.0 * s;
                 } else {
@@ -1260,13 +1448,50 @@
                         ui.painter(),
                         Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
                         t!("Installed Files"),
-                        t!("Not installed"),
+                        status,
                         s,
                     );
                     y += row_h + 8.0 * s;
                 }
+                if !absent {
+                    let row = Id::unique(("bp-installed-move-picker",id)).with("rescan");
+                    let allowed = property_view_clear(bp,ui,id,false) && !f.app.demo && !f.app.exiting
+                        && f.app.state.steam_id != 0 && f.app.state.phase == client::state::Phase::LoggedIn
+                        && !op_busy && !launch_pending && !running && !retired && !old;
+                    if allowed && pending_focus.is_none() { bp.preferred = Some(row); }
+                    let rect = Rect::from_min_size(pos2(left,y),vec2(width,if odin_body{card_detail_h}else{row_h}));
+                    let target = if odin_body { rect } else {
+                        Rect::from_center_size(rect.center(),vec2(rect.width().max(paint::MIN_HIT_TARGET_PX),
+                            rect.height().max(paint::MIN_HIT_TARGET_PX)))
+                    };
+                    let scope = allowed.then(||scan_scope.with((scan_revision,scan_state)));
+                    let witness = begin_complete_property_row(ui,&mut bp.focus,row,target,clip,scope);
+                    let scan_title = if scan_state == InstalledScanState::Unconfirmed {
+                        t!("Not confirmed")
+                    } else { t!("Rescan libraries") };
+                    let activated = if !allowed {
+                        paint_locked_property_button(ui,&mut bp.focus,row,rect,clip,scan_title,
+                            scan_caption,t!("Unavailable"),odin_body,s);
+                        false
+                    } else if odin_body {
+                        paint_properties_card_action(ui,&mut bp.focus,row,rect,clip,scan_title,
+                            None,Some(scan_caption),false,s)
+                    } else {
+                        primitives::sp_row_action(ui,&mut bp.focus,row,rect,clip,scan_title,
+                            None,Some(scan_caption),false,s).activated
+                    };
+                    if witness.accept(ui,row,activated)
+                        && queue_installed_scan(ui.ctx(),f.actions,scan_key,scan_scope,scan_revision,f.now,scan_state)
+                    {
+                        bp.focus.pause_frame();
+                        ui.ctx().request_repaint();
+                    }
+                    y += rect.height()+if odin_body{card_gap}else{0.0};
+                } else if [bp.focus.current,pending_focus].contains(&Some(Id::unique(("bp-installed-move-picker",id)).with("rescan"))) {
+                    restore_installed_root(bp,&mut pending_focus,GamePropertiesTab::InstalledFiles.id());
+                }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if !op_busy && !launch_pending && manage::install_entry(bp, ui, f, id, &mut y, width) {
+                if absent && !op_busy && !launch_pending && manage::install_entry(bp, ui, f, id, &mut y, width) {
                     f.view = orig_view;
                     f.pad = orig_pad;
                     f.s = orig_s;
