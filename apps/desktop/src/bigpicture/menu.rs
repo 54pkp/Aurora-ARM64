@@ -1089,6 +1089,9 @@ pub struct Menu {
     power_focus_touched: bool,
     power_opener: Option<Id>,
     main_power_opener: Option<Id>,
+    // Actual idle Steam Guide visit that opened Power; the generic row id
+    // alone cannot establish that the account/page/game owner is unchanged.
+    guide_power_scope: Option<steam_ui::main_menu::MainMenuScope>,
     cancelled: bool,
     running_back_wait_for_draw: bool,
     parent_focus: Option<Id>,
@@ -1161,6 +1164,7 @@ impl Menu {
             power_focus_touched: false,
             power_opener: None,
             main_power_opener: None,
+            guide_power_scope: None,
             cancelled: false,
             running_back_wait_for_draw: false,
             parent_focus: None,
@@ -1297,6 +1301,7 @@ impl Menu {
         self.power_opener = None;
         if !view.is_in_power_tree() {
             self.main_power_opener = None;
+            self.guide_power_scope = None;
         }
         self.focus = Focus::default();
         self.focus.current = Some(view.default_item());
@@ -1665,6 +1670,50 @@ impl Menu {
             }
         }
         self.press |= accept;
+    }
+
+    fn retire_stale_guide_power_scope(&mut self, live: Option<steam_ui::main_menu::MainMenuScope>) -> bool {
+        if self.guide_power_scope.is_none() || self.guide_power_scope == live {
+            return false;
+        }
+        self.guide_power_scope = None;
+        self.main_power_opener = None;
+        self.cancel_native_pad();
+        let _ = self.scroll.cancel_drawer_gesture();
+        self.key_down = None;
+        self.key_requested = false;
+        self.dir = None;
+        self.stick = 0.0;
+        self.wait_pointer_up = true;
+        self.cancelled = true;
+        true
+    }
+
+    // An admitted Cancel row is navigation, never a system/client intent.
+    // Only the actual current Guide opener reduces the layer; direct and
+    // in-game Power popups retain their previous dismissal behavior.
+    fn explicit_steam_power_cancel(
+        &mut self, live: Option<steam_ui::main_menu::MainMenuScope>, admitted: bool, now: f64,
+    ) -> bool {
+        if !admitted || self.view != View::Power || self.cancelled || self.closing.is_some() {
+            return false;
+        }
+        if self.retire_stale_guide_power_scope(live) {
+            return false;
+        }
+        if self.guide_power_scope.is_some() && self.guide_power_scope == live
+            && self.settings_power_origin.is_none()
+            && self.main_power_opener == Some(menu_id("power"))
+        {
+            self.cancel_native_pad();
+            if self.leave_to_parent() {
+                // Use the existing post-Back frame fence: an old touch-up,
+                // A or another Back edge cannot activate the restored Guide.
+                self.fence_after_back(true);
+                return true;
+            }
+        }
+        self.dismiss_outside(now)
     }
 
     // A Back event may have already changed the view in this draw.
@@ -2818,6 +2867,9 @@ pub(super) fn show_with_picture_scale(
     }
     menu.capture_parent_focus(bp.focus.current);
     let steam_skin = is_steam_skin(ui.ctx());
+    if menu.retire_stale_guide_power_scope(guide_power_scope(bp, f, steam_skin)) {
+        ui.ctx().request_repaint();
+    }
     // Expiry is checked before painting every child, including a running
     // Stop review. The independent detail/force-quit reviews keep their gates.
     if menu.retire_stale_running_card(&f.app.state, steam_skin) {
@@ -2909,6 +2961,11 @@ pub(super) fn show_with_picture_scale(
     });
     if !focused {
         menu.blur();
+        if menu.view == View::Power && menu.guide_power_scope.is_some() {
+            // A held pointer from the unfocused visit cannot cancel the
+            // fresh presentation when the window becomes focused again.
+            menu.wait_pointer_up = true;
+        }
     }
 
     // Capability queries only run when this page is reachable; a snapshot is
@@ -3367,7 +3424,13 @@ pub(super) fn show_with_picture_scale(
                 }
                 _ => None,
             };
+            let guide_power = if menu.view == View::Main && view == View::Power {
+                guide_power_scope(bp, f, steam_skin)
+            } else { None };
             menu.open_action_view(view, steam_skin);
+            if guide_power.is_some() {
+                menu.guide_power_scope = guide_power;
+            }
             if let View::RunningGame(id) = view {
                 menu.running_origin = RunningCardScope::current(&f.app.state, id);
             }
@@ -4715,6 +4778,15 @@ fn steam_power_row_permitted(item: steam_ui::modals::PowerModalItemAction, in_ga
     }
 }
 
+/// Same scope the native Guide uses to admit a Main row selection.
+fn guide_power_scope(bp: &BigPicture, f: &Frame<'_>, steam_skin: bool) -> Option<steam_ui::main_menu::MainMenuScope> {
+    (steam_skin && bp.surface == super::PictureSurface::Launcher && !bp.in_game())
+        .then(|| steam_ui::main_menu::MainMenuScope {
+            owner: f.app.state.steam_id, login: f.app.state.launch_epoch,
+            page: bp.page_focus_epoch, playing_revision: f.app.state.playing_revision,
+        })
+}
+
 /// SteamGameMode modal wiring (M4-W6): painting lives in
 /// `steam_ui::modals`; this caller keeps the safety state machine
 /// (`Review`/`ready`, `capture_pad`, `gate_desktop_switch`, PowerMonitor)
@@ -4778,6 +4850,17 @@ fn show_steam_modal(
                 &model,
                 client_ready,
             );
+            if item == Some(PowerModalItemAction::Back) {
+                let live = guide_power_scope(bp, f, true);
+                // The row is a distinct event, not a scrim or power request.
+                // New Guide navigation requires a complete retained paint.
+                let admitted = active && focused && (menu.guide_power_scope.is_none()
+                    || (e >= 1.0 && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()));
+                if menu.explicit_steam_power_cancel(live, admitted, now) {
+                    ui.ctx().request_repaint();
+                }
+                return None;
+            }
             // The enabled row is registered by the real modal renderer;
             // do not speak a newly assigned fallback before its next paint.
             if !dismissed && item.is_none() && prior_focus == menu.focus.current
@@ -6997,6 +7080,139 @@ mod power_tests {
         assert!(menu.closing.is_none());
         assert!(menu.input(&[(Press::B, false)], 3.0) == Outcome::None);
         assert!(menu.closing.is_some());
+    }
+
+    #[test]
+    fn w52_guide_power_cancel_real_painter_returns_one_layer_for_a_and_touch() {
+        use steam_ui::main_menu::MainMenuScope;
+        use steam_ui::modals::{PowerModalItemAction, PowerModalModel};
+        let scope = MainMenuScope { owner: 12, login: 3, page: 9, playing_revision: 4 };
+        let model = PowerModalModel {
+            in_game: false, power_supported: true, sleep_available: true,
+            shutdown_available: true, restart_available: true, show_exit_big_picture: false,
+            show_unavailable_client_lifecycle: false, desktop_switch_available: true, status_notes: Vec::new(),
+        };
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        for scale in [1.0, 1.42, 1.5] {
+            for pointer in [false, true] {
+                let ctx = egui::Context::default();
+                let mut menu = Menu::new(0.0);
+                menu.nav_sounds = false;
+                menu.open_action_view(View::Power, true);
+                menu.guide_power_scope = Some(scope);
+                menu.focus.current = Some(menu_id("power-cancel"));
+                let frame = |menu: &mut Menu, active, press, events| {
+                    let mut result = ((None, false), None);
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), events, focused: true, ..Default::default()
+                    }, |ui| {
+                        menu.focus.begin_drawer(ui, None, press, |_| false, false);
+                        let outcome = steam_ui::modals::draw_power_modal(ui, &mut menu.focus,
+                            &mut menu.scroll, screen, scale, scale, 1.0, 0.0, active, &model);
+                        let hit = ui.ctx().read_response(menu_id("power-cancel"))
+                            .filter(|r| screen.contains_rect(r.rect) && r.interact_rect.contains_rect(r.rect))
+                            .map(|r| r.rect.center());
+                        result = (outcome, hit);
+                    });
+                    out.textures_delta.clear();
+                    result
+                };
+                let (idle, target) = frame(&mut menu, true, false, vec![]);
+                assert_eq!(idle, (None, false));
+                let target = target.expect("complete actual Cancel row");
+                if pointer {
+                    let btn = |pressed| egui::Event::PointerButton {
+                        pos: target, button: egui::PointerButton::Primary, pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    };
+                    assert_eq!(frame(&mut menu, true, false, vec![egui::Event::PointerMoved(target), btn(true)]).0,
+                        (None, false));
+                    assert_eq!(frame(&mut menu, true, false, vec![btn(false)]).0,
+                        (Some(PowerModalItemAction::Back), false));
+                } else {
+                    assert_eq!(frame(&mut menu, true, true, vec![]).0,
+                        (Some(PowerModalItemAction::Back), false));
+                }
+                // The actual caller consumes exactly this event with the
+                // same helper; the item never enters the host-action map.
+                assert!(menu.explicit_steam_power_cancel(Some(scope), true, 1.0));
+                assert_eq!(menu.view, View::Main);
+                assert_eq!(menu.focus.current, Some(menu_id("power")));
+                assert!(menu.closing.is_none() && menu.cancelled && menu.wait_pointer_up);
+                assert_eq!(menu.main_power_opener, None);
+                assert_eq!(menu.guide_power_scope, None);
+                assert!(menu.input(&[(Press::B, false), (Press::A, false)], 1.1) == Outcome::None);
+                assert!(menu.closing.is_none() && !menu.press, "old edges must not escape restored layer");
+                assert!(menu.take_frame_cancellation());
+                assert!(menu.pointer_quarantined(false, true));
+                assert!(!menu.pointer_quarantined(false, false));
+                menu.input_steam_launcher(&[(Press::B, false)], 2.0);
+                assert!(menu.closing.is_some(), "only a fresh second Back closes Guide");
+            }
+        }
+        let mut back = Menu::new(0.0);
+        back.nav_sounds = false;
+        back.open_action_view(View::Power, true);
+        back.guide_power_scope = Some(scope);
+        back.input_steam_launcher(&[(Press::B, false)], 1.0);
+        assert_eq!((back.view, back.focus.current), (View::Main, Some(menu_id("power"))));
+        assert!(back.closing.is_none());
+    }
+
+    #[test]
+    fn w52_guide_power_cancel_rejects_stale_or_unpresented_opener_and_keeps_scrim_distinct() {
+        use steam_ui::main_menu::MainMenuScope;
+        let old = MainMenuScope { owner: 12, login: 3, page: 9, playing_revision: 4 };
+        let guide = || {
+            let mut m = Menu::new(0.0);
+            m.nav_sounds = false;
+            m.open_action_view(View::Power, true);
+            m.guide_power_scope = Some(old);
+            m
+        };
+        for changed in [
+            None,
+            Some(MainMenuScope { owner: 13, ..old }),
+            Some(MainMenuScope { login: 4, ..old }),
+            Some(MainMenuScope { page: 10, ..old }),
+            Some(MainMenuScope { playing_revision: 5, ..old }),
+        ] {
+            let mut m = guide();
+            m.press = true;
+            assert!(!m.explicit_steam_power_cancel(changed, true, 1.0));
+            assert_eq!(m.view, View::Power);
+            assert!(m.closing.is_none() && m.cancelled && m.wait_pointer_up && !m.press);
+            assert!(m.guide_power_scope.is_none() && m.main_power_opener.is_none());
+            assert!(!m.explicit_steam_power_cancel(Some(old), true, 1.1), "stale release has no opener");
+        }
+        let mut blocked = guide();
+        assert!(!blocked.explicit_steam_power_cancel(Some(old), false, 1.0));
+        assert_eq!(blocked.view, View::Power);
+        assert!(blocked.closing.is_none());
+        let mut scrim = guide();
+        assert!(scrim.dismiss_outside(1.0));
+        assert_eq!(scrim.view, View::Power);
+        assert_eq!(scrim.closing, Some(1.0));
+        let mut direct = Menu::new(1.0);
+        direct.set_view(View::Power);
+        assert!(direct.explicit_steam_power_cancel(None, true, 2.0));
+        assert_eq!(direct.view, View::Power);
+        assert_eq!(direct.closing, Some(2.0));
+        let mut settings = Menu::new(1.0);
+        let source = menu_id("settings-source-test");
+        assert!(settings.admit_settings_power((9, 7, Some(source), 12, 1.0f64.to_bits()),9,12,3,7,true));
+        assert!(settings.take_frame_cancellation());
+        assert!(!settings.pointer_quarantined(false, false));
+        assert!(settings.explicit_steam_power_cancel(None, true, 2.0));
+        assert_eq!(settings.view, View::Power);
+        let mut focus = None;
+        settings.restore_parent_focus(&mut focus);
+        assert_eq!(focus, Some(source));
+        let mut review = guide();
+        review.open_action_view(View::ConfirmSystem(PowerAction::Sleep), true);
+        assert!(!review.explicit_steam_power_cancel(Some(old), true, 1.0), "not a Power row");
+        assert_eq!(review.view, View::ConfirmSystem(PowerAction::Sleep));
+        assert!(review.closing.is_none());
     }
 
     #[test]
