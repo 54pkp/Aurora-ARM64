@@ -652,7 +652,11 @@ pub(crate) fn layout_candidate_bar(
         };
     }
     let gap = (3.0 * s).min(bar_rect.width() * 0.02);
-    let h = bar_rect.height();
+    // Every rail child owns the exact vertical endpoints of the measured
+    // bar. In particular, do not subtract and re-add a width at the right
+    // edge: fractional origins can reconstruct an endpoint one ULP outside.
+    let rail_cell = |left: f32, right: f32| Rect::from_min_max(
+        pos2(left, bar_rect.top()), pos2(right, bar_rect.bottom()));
     // The spelling cell's CSS minimum must not consume the entire rail at
     // high zoom / small viewports. Keep the normal reference proportions and
     // reserve width for every real candidate, arrow and current-page cell.
@@ -663,21 +667,16 @@ pub(crate) fn layout_candidate_bar(
     let page_w = (56.0 * s).min(bar_rect.width() * 0.10);
 
     let mut x = bar_rect.left();
-    let preedit_rect = Rect::from_min_size(pos2(x, bar_rect.top()), vec2(preedit_w, h));
+    let preedit_rect = rail_cell(x, (x + preedit_w).min(bar_rect.right()));
     x = (preedit_rect.right() + gap).min(bar_rect.right());
 
-    let prev_btn = Rect::from_min_size(pos2(x, bar_rect.top()), vec2(nav_w.min((bar_rect.right() - x).max(0.0)), h));
+    let prev_btn = rail_cell(x, (x + nav_w).min(bar_rect.right()));
     x = (prev_btn.right() + gap).min(bar_rect.right());
 
-    let page_rect = Rect::from_min_size(
-        pos2((bar_rect.right() - page_w).max(x), bar_rect.top()),
-        vec2(page_w.min((bar_rect.right() - x).max(0.0)), h),
-    );
+    let page_left = (bar_rect.right() - page_w).max(x);
+    let page_rect = rail_cell(page_left, bar_rect.right());
     let next_left = (page_rect.left() - gap - nav_w).max(x);
-    let next_btn = Rect::from_min_size(
-        pos2(next_left, bar_rect.top()),
-        vec2((page_rect.left() - gap - next_left).max(0.0), h),
-    );
+    let next_btn = rail_cell(next_left, (page_rect.left() - gap).max(next_left));
 
     let slots_right = (next_btn.left() - gap).max(x);
     let slots_w = (slots_right - x).max(0.0);
@@ -689,10 +688,7 @@ pub(crate) fn layout_candidate_bar(
         for i in 0..count {
             let left = x + i as f32 * (slot_w + slot_gap);
             let right = if i + 1 == count { slots_right } else { (left + slot_w).min(slots_right) };
-            candidate_rects.push(Rect::from_min_max(
-                pos2(left, bar_rect.top()),
-                pos2(right, bar_rect.bottom()),
-            ));
+            candidate_rects.push(rail_cell(left, right));
         }
     }
 
@@ -1062,14 +1058,20 @@ pub(crate) fn layout_emoji_panel(panel_rect: Rect, cols: usize, scale: f32) -> E
         let pad_y = ((row_pitch - cell_h) * 0.5).max(0.0);
         for r in 0..EMOJI_GRID_ROWS {
             for c in 0..cols {
-                let cx = grid_rect.left() + pad_x + c as f32 * col_pitch;
-                let cy = grid_rect.top() + pad_y + r as f32 * row_pitch;
-                grid_cells.push(Rect::from_min_size(pos2(cx, cy), vec2(cell_w, cell_h)));
                 let edge = |col: usize, row: usize| pos2(
                     grid_rect.left() + col as f32 * col_pitch,
                     grid_rect.top() + row as f32 * row_pitch,
                 );
-                grid_slots.push(Rect::from_min_max(edge(c, r), edge(c + 1, r + 1)).intersect(grid_rect));
+                let slot = Rect::from_min_max(edge(c, r), edge(c + 1, r + 1)).intersect(grid_rect);
+                // Derive ink from the exact shared slot and clip only inward.
+                // Equal-width cells can otherwise re-add width one ULP beyond
+                // the registered slot at a non-integral origin.
+                let ink = Rect::from_min_size(
+                    pos2(slot.left() + pad_x, slot.top() + pad_y),
+                    vec2(cell_w, cell_h),
+                ).intersect(slot);
+                grid_cells.push(ink);
+                grid_slots.push(slot);
             }
         }
     }
@@ -1210,8 +1212,25 @@ fn centered_ink(rect: Rect, galley: Arc<Galley>) -> Option<(Pos2, Arc<Galley>)> 
     let pos = Align2::CENTER_CENTER
         .anchor_size(rect.center(), galley.size())
         .min;
-    let ink = galley.mesh_bounds.translate(pos.to_vec2());
-    (ink.is_finite() && ink.is_positive() && rect.contains_rect(ink)).then_some((pos, galley))
+    let mesh = galley.mesh_bounds;
+    let fits = |at: Pos2| {
+        let ink = mesh.translate(at.to_vec2());
+        ink.is_finite() && ink.is_positive() && rect.contains_rect(ink)
+    };
+    if fits(pos) {
+        return Some((pos, galley));
+    }
+    // Keep the ordinary line-box alignment when it is valid. A narrow
+    // symbol or emoji key can contain the true glyph mesh even when that
+    // alignment overhangs a side or the descender edge. Recenter only that
+    // measured ink, and still demand exact containment in the same cap.
+    if !mesh.is_finite() || !mesh.is_positive()
+        || mesh.width() > rect.width() || mesh.height() > rect.height()
+    {
+        return None;
+    }
+    let at = rect.center() - mesh.center().to_vec2();
+    fits(at).then_some((at, galley))
 }
 
 // A missing named family can panic on a font lookup. Review the real family
@@ -1633,6 +1652,68 @@ mod tests {
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.candidate_rects[0] && r.fill == STEAM_OSK_ACCENT_BLUE && r.corner_radius == CornerRadius::ZERO)));
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.candidate_rects[2] && r.fill == Color32::WHITE && r.corner_radius == CornerRadius::ZERO)));
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "2/4")));
+    }
+
+    #[test]
+    fn w51_fractional_ime_rail_and_emoji_ink_share_exact_parent_edges() {
+        // Reproduces old f32 right edge 652.630615 vs parent 652.630554
+        // when the page cell reconstructed its width at a fractional dock.
+        let bar = Rect::from_min_max(pos2(83.32665, 11.081254), pos2(652.63055, 37.153175));
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let ime = layout_candidate_bar(bar, 5, scale);
+            assert_eq!(ime.page_rect.right(), bar.right());
+            let mut cells = vec![ime.preedit_rect, ime.prev_btn];
+            cells.extend(ime.candidate_rects.iter().copied());
+            cells.extend([ime.next_btn, ime.page_rect]);
+            for (i, rect) in cells.iter().enumerate() {
+                assert!(rect.is_positive() && bar.contains_rect(*rect));
+                assert_eq!(rect.top(), bar.top());
+                assert_eq!(rect.bottom(), bar.bottom());
+                assert!(cells[i+1..].iter().all(|other| !rect.intersect(*other).is_positive()));
+            }
+            // Old ink.right at r0/c2 = 52.567501, exact slot.right = 52.567497.
+            let panel = Rect::from_min_size(pos2(17.03, 361.37), vec2(96.1, 130.17));
+            let emoji = layout_emoji_panel(panel, 8, scale);
+            assert_eq!(emoji.grid_slots.len(), 24);
+            for (slot, ink) in emoji.grid_slots.iter().zip(&emoji.grid_cells) {
+                assert!(slot.is_positive() && ink.is_positive());
+                assert!(emoji.grid_rect.contains_rect(*slot) && slot.contains_rect(*ink));
+            }
+        }
+    }
+
+    #[test]
+    fn w51_extra_key_recovers_real_ink_at_fractional_origin_without_expanding_clip() {
+        let ctx = text_only();
+        let mut expected = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let p = ui.painter();
+            for (i, scale) in [1.0_f32, 1.25, 1.42, 1.5].into_iter().enumerate() {
+                let size = (16.0 * scale).clamp(12.0, 24.0);
+                let (glyph, rect, galley) = ["j", "g", ".", "|", "W", "?"].into_iter().find_map(|glyph| {
+                    let galley = p.layout_no_wrap(glyph.to_owned(), FontId::proportional(size), Color32::WHITE);
+                    let mesh = galley.mesh_bounds;
+                    if !mesh.is_positive() { return None; }
+                    let rect = Rect::from_min_size(pos2(23.37 + 50.0 * i as f32, 11.81),
+                        mesh.size() + vec2(0.25, 0.25));
+                    let old_pos = Align2::CENTER_CENTER.anchor_size(rect.center(), galley.size()).min;
+                    (!rect.contains_rect(mesh.translate(old_pos.to_vec2()))).then_some((glyph, rect, galley))
+                }).expect("a real asymmetric glyph fits but not at the line-box center");
+                let (pos, chosen) = centered_ink(rect, galley).expect("measured ink fits inside its own key");
+                assert_eq!(chosen.job.text, glyph);
+                assert!(rect.contains_rect(chosen.mesh_bounds.translate(pos.to_vec2())));
+                paint_label(p, rect, glyph, None, scale, Color32::WHITE, FontFamily::Proportional);
+                expected.push((glyph.to_owned(), rect));
+            }
+        });
+        out.textures_delta.clear();
+        for (glyph, cap) in expected {
+            assert!(out.shapes.iter().any(|s| {
+                let egui::Shape::Text(t) = &s.shape else { return false };
+                t.galley.job.text == glyph && s.clip_rect == cap
+                    && cap.contains_rect(t.galley.mesh_bounds.translate(t.pos.to_vec2()))
+            }), "original glyph must paint with the unchanged exact cap clip");
+        }
     }
 
     #[test]
