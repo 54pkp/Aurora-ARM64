@@ -7122,3 +7122,8 @@
 "Return to the game to save a replay" = "Vuelve al juego para guardar una repetición"
 "Visit Help Site" = "Visitar el sitio de ayuda"
 "With background recording authorized and the game fully unobscured, press Guide + Select to save a clip." = "Con la grabación en segundo plano autorizada y el juego totalmente visible, pulsa Guide + Select para guardar un clip."
+"For the next authorization, retain up to {min} minutes for replay." = "La próxima vez que autorices la grabación, se conservarán hasta {min} minutos para la repetición."
+"Records only the game you authorize, not the desktop." = "Solo graba el juego que autorices, no el escritorio."
+"Save up to 30 seconds of available footage" = "Guardar hasta 30 segundos de la grabación disponible"
+"Start and stop recording the authorized game yourself. Saved clips stay on this device." = "Inicia y detén manualmente la grabación del juego autorizado. Los clips guardados se quedan en este dispositivo."
+"This game will not be recorded." = "No se grabará este juego."

@@ -7116,3 +7116,8 @@
 "Return to the game to save a replay" = "返回游戏保存回放"
 "Visit Help Site" = "访问客服站点"
 "With background recording authorized and the game fully unobscured, press Guide + Select to save a clip." = "后台录制已授权且游戏画面完全无遮挡时，按 Guide + Select 保存片段。"
+"For the next authorization, retain up to {min} minutes for replay." = "下次授权录制时，最多保留 {min} 分钟的录制内容供回放。"
+"Records only the game you authorize, not the desktop." = "仅录制获你授权的游戏，不录制桌面。"
+"Save up to 30 seconds of available footage" = "保存最多 30 秒的已有录制片段"
+"Start and stop recording the authorized game yourself. Saved clips stay on this device." = "自行开始和停止获授权游戏的录制。保存的片段仅留在本机。"
+"This game will not be recorded." = "不会录制此游戏。"
