@@ -501,6 +501,22 @@ use super::super::audio_mixer::{HeadphoneUnplugGuard, HotplugWork};
 struct OutputWrites { last_mute: Option<(Target, std::sync::Weak<()>)> }
 static OUTPUT_WRITES: std::sync::Mutex<OutputWrites> = std::sync::Mutex::new(OutputWrites { last_mute: None });
 static OUTPUT_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn settings_output_epoch() -> u64 {
+    OUTPUT_EPOCH.load(Ordering::Acquire)
+}
+
+/// Existing local native Pulse socket, not an inherited remote server alias.
+fn settings_output_peer() -> Option<(String,u64,u64)> {
+    use std::os::unix::fs::{FileTypeExt,MetadataExt};
+    let runtime=std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+    if !runtime.is_absolute(){return None;}
+    let root=std::fs::symlink_metadata(&runtime).ok()?;
+    let socket=runtime.join("pulse").join("native");
+    let meta=std::fs::symlink_metadata(&socket).ok()?;
+    if !root.is_dir() || !meta.file_type().is_socket() || meta.uid()!=root.uid(){return None;}
+    Some((format!("unix:{}",socket.to_str()?),meta.dev(),meta.ino()))
+}
 struct RouteSample {
     active: AudioOutputDevice,
     epoch: u64,
@@ -1248,6 +1264,42 @@ impl<E: Executor> Host<E> {
             return None;
         }
         Some(Audio { current, outputs, volume, muted })
+    }
+
+    /// Only Settings' slow, read-only request uses the pinned local peer
+    /// and exact JSON row for both managed Audio and its stronger evidence.
+    /// Never equate a Wire numeric node id with a Pulse index.
+    fn pinned_settings_output(&mut self) -> Option<(Audio,super::SettingsOutputWitness)> {
+        use super::super::audio_mixer::{self,SettingsAudioKind,SettingsAudioServer};
+        let epoch=settings_output_epoch();
+        let (peer,dev,ino)=settings_output_peer()?;
+        let first=self.exec.command("pactl",&["--server",&peer,"info"])?;
+        let info=audio_mixer::settings_audio_server_info(&first)?;
+        let default=info.1.filter(|name|sane_name(name))?;
+        let raw=self.exec.command("pactl",&["--server",&peer,"--format=json","list","sinks"])?;
+        let second=self.exec.command("pactl",&["--server",&peer,"info"])?;
+        if audio_mixer::settings_audio_server_info(&second)!=Some(info)
+            || settings_output_peer().as_ref()!=Some(&(peer,dev,ino))
+            || settings_output_epoch()!=epoch {return None;}
+        let server=SettingsAudioServer{cookie:info.0,socket_device:dev,socket_inode:ino};
+        let rows=audio_mixer::settings_audio_nodes(&raw,SettingsAudioKind::Output,server,Some(default))?;
+        let mut defaults=rows.iter().filter(|node|node.is_default);
+        let node=defaults.next()?;
+        if defaults.next().is_some(){return None;}
+        let port=super::Controls::settings_output_port(&raw,&node.target)?;
+        let audio=pulse_snapshot(default,&raw)?;
+        let same=match (&audio.current.target,&port) {
+            (Target::Pulse{name,index},None)=>name==&node.target.name && *index==node.target.index,
+            (Target::PulsePort{name,index,port:active},Some(port))=>
+                name==&node.target.name && *index==node.target.index && active==port,
+            _=>false,
+        };
+        if !same || node.volume.map(u16::from)!=Some(audio.volume) || node.mute!=Some(audio.muted)
+            || settings_output_epoch()!=epoch {return None;}
+        let observed_at=Instant::now();
+        let proof=super::SettingsOutputWitness{target:node.target.clone(),port,
+            managed:audio.current.target.clone(),host_epoch:epoch,observed_at};
+        Some((audio,proof))
     }
 
     fn pulse(&mut self) -> Option<Audio> {
@@ -2656,6 +2708,20 @@ impl<E: Executor> Backend for Host<E> {
         }
         audio
     }
+    fn settings_audio_read(&mut self) -> (Option<Audio>,Option<super::SettingsOutputWitness>) {
+        if self.exec.track_output_policy() && let Some((audio,proof))=self.pinned_settings_output()
+            && settings_output_epoch()==proof.host_epoch
+        {
+            OUTPUT_SAMPLE.with(|sample|*sample.borrow_mut()=Some(RouteSample{
+                active:super::output_to_mixer_device(&audio.current,audio.volume,audio.muted),
+                target:audio.current.target.clone(),inventory:audio.outputs.clone(),epoch:proof.host_epoch}));
+            return (Some(audio),Some(proof));
+        }
+        // Preserve the existing ordinary read/fallback for other controls.
+        // An unsupported or unproved namespace carries no Settings authority.
+        (self.audio(),None)
+    }
+
     fn set_volume(&mut self, target: &Target, value: u8) -> bool {
         if !self.exec.track_output_policy() { return self.write(target, "set-sink-volume", &format!("{value}%")); }
         let mut writes = OUTPUT_WRITES.lock().unwrap_or_else(|e| e.into_inner());

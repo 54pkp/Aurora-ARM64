@@ -551,6 +551,11 @@ pub struct SettingsState {
 
 
 impl SettingsState {
+    /// Synchronous visit retirement, not a menu dismiss or a device change.
+    pub(super) fn retire_audio_visit(&mut self) {
+        self.audio_readback.retire();
+    }
+
     /// Current logical section, independent of transient rail focus.
     pub(super) fn is_section(&self, section: usize) -> bool {
         self.section == section
@@ -1027,7 +1032,7 @@ fn w48_account_matrix_traversal_stays_same_axis_and_checks_scope() {
 }
 
 pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
-    if bp.settings.section != AUDIO || f.app.demo { bp.settings.audio_readback.retire(); }
+    if bp.settings.section != AUDIO || f.app.demo { bp.settings.retire_audio_visit(); }
     // The same ROOT counters can recur in another egui context. The proof
     // must be present in this context's own memory as well as this visit.
     let account_key=account_matrix_receipt_key(ui.ctx().viewport_id());
@@ -1084,7 +1089,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
         .is_some_and(|receipt|Some(receipt.scope)==scope && receipt.frame==frame);
     if !painted {ui.ctx().data_mut(|d|d.remove::<AccountMatrixReceipt>(account_key));}
     if bp.page() != Page::Settings || bp.settings.section != AUDIO || f.app.demo {
-        bp.settings.audio_readback.retire();
+        bp.settings.retire_audio_visit();
     }
     height
 }

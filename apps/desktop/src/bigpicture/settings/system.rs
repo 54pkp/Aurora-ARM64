@@ -32,6 +32,8 @@ struct AudioTicket {
     visit: u64,
     request: u64,
     started_at: Instant,
+    // Observation generation at graph issuance, not a new lease at repaint.
+    output_generation: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,7 +47,67 @@ struct AudioRouteIdentity {
 struct AudioGraph {
     verified: SettingsAudioSnapshot,
     routes: AudioRouteIdentity,
+    // Strict same-response output port identities, not inferred from names
+    // or reused Pulse indices. Absence means the port is unproved.
+    output_ports: Vec<(SettingsAudioTarget,Option<String>)>,
+    output_epoch: Option<u64>,
     bt_cards: Vec<audio_mixer::BluetoothAudioCardInfo>,
+}
+
+impl AudioGraph {
+    fn output_port(&self, target:&SettingsAudioTarget)->Option<&Option<String>> {
+        let mut matches=self.output_ports.iter().filter(|(id,_)|id==target);
+        let (_,port)=matches.next()?;
+        matches.next().is_none().then_some(port)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SettingsOutputWriteGuard {
+    epoch:u64,
+    lease:std::sync::Arc<std::sync::atomic::AtomicBool>,
+    current:SettingsAudioTarget,
+    current_port:Option<String>,
+    requested:SettingsAudioTarget,
+    requested_port:Option<String>,
+}
+
+impl SettingsOutputWriteGuard {
+    fn epoch_current(&self)->bool {
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        {self.lease.load(std::sync::atomic::Ordering::Acquire)
+            && super::super::system::Controls::settings_output_epoch()==self.epoch}
+        #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+        {false}
+    }
+
+    fn matches_graph(&self, graph:&AudioGraph) -> bool {
+        self.epoch_current() && graph.output_epoch==Some(self.epoch)
+            && graph.verified.current(SettingsAudioKind::Output)
+                .is_some_and(|node|node.target==self.current)
+            && graph.output_port(&self.current)==Some(&self.current_port)
+            && graph.output_port(&self.requested)==Some(&self.requested_port)
+    }
+
+    fn matches_requested(&self, graph:&AudioGraph)->bool {
+        // After issuing the one write, a normal route change may have
+        // retired the old managed lease. Verify exact readback instead of
+        // undoing or misreporting a command already sent.
+        graph.output_port(&self.requested)==Some(&self.requested_port)
+    }
+
+    #[cfg(target_os="linux")]
+    fn matches_raw(&self, raw:&str)->bool {
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        {
+            use super::super::system::Controls;
+            self.epoch_current()
+                && Controls::settings_output_port(raw,&self.current)==Some(self.current_port.clone())
+                && Controls::settings_output_port(raw,&self.requested)==Some(self.requested_port.clone())
+        }
+        #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+        {let _=raw;false}
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -275,6 +337,7 @@ pub(super) struct SettingsAudioReadback {
     rx: Option<std::sync::mpsc::Receiver<AudioProbeSnapshot>>,
     snapshot: Option<AudioProbeSnapshot>,
     attempted_at: Option<Instant>,
+    output_recheck_at: Option<Instant>,
 }
 
 impl SettingsAudioReadback {
@@ -284,6 +347,7 @@ impl SettingsAudioReadback {
         self.rx = None;
         self.snapshot = None;
         self.attempted_at = None;
+        self.output_recheck_at = None;
     }
 
     fn advance(&mut self) -> Option<u64> {
@@ -309,8 +373,12 @@ impl SettingsAudioReadback {
     }
 
     fn issue(&mut self, now: Instant) -> Option<AudioTicket> {
+        self.issue_with_output_generation(now,None)
+    }
+
+    fn issue_with_output_generation(&mut self, now:Instant, output_generation:Option<u64>)->Option<AudioTicket> {
         let visit = self.visit.as_ref()?.id;
-        let ticket = AudioTicket { visit, request: self.advance()?, started_at: now };
+        let ticket = AudioTicket { visit, request: self.advance()?, started_at: now,output_generation };
         self.expected = Some(ticket);
         self.rx = None;
         Some(ticket)
@@ -377,6 +445,19 @@ impl SettingsAudioReadback {
     fn fresh(&self, now: Instant) -> Option<&AudioProbeSnapshot> {
         self.snapshot.as_ref().filter(|p| now.checked_duration_since(p.observed_at)
             .is_some_and(|age| age < AUDIO_EXPIRES))
+    }
+
+    /// Mismatched independently sampled routes trigger a fresh read, at
+    /// most once per two seconds. Never re-authorize the old graph ticket or
+    /// cancel an already-issued edit in order to schedule a probe.
+    fn recheck_output(&mut self, now:Instant) {
+        if self.visit.is_some() && self.rx.is_none()
+            && self.output_recheck_at.is_none_or(|at|now.checked_duration_since(at)
+                .is_some_and(|age|age>=AUDIO_REFRESH))
+        {
+            self.output_recheck_at=Some(now);
+            self.attempted_at=None;
+        }
     }
 
     fn needs_probe(&mut self, now: Instant) -> bool {
@@ -2256,10 +2337,30 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     }
     let pending = AUDIO_SETTINGS_PENDING.load(std::sync::atomic::Ordering::Acquire);
     let busy = pending || settings_managed_audio_busy(bp);
-    let readback = &mut bp.settings.audio_readback;
     let now = Instant::now();
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    let managed_generation=Some(bp.sys_status.controls.settings_output_generation());
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    let managed_generation=None;
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    let output_join=bp.settings.audio_readback.fresh(now)
+        .and_then(|snapshot|snapshot.graph.as_ref().map(|graph|(snapshot,graph)))
+        .is_some_and(|(snapshot,graph)|graph.verified.current(SettingsAudioKind::Output)
+            .is_some_and(|node|bp.sys_status.controls.settings_output_matches(node,
+                graph.output_port(&node.target),graph.output_epoch,snapshot.ticket.output_generation,now)));
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    let output_join=true;
+    if graph_allowed && !busy {
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        bp.system.request_settings_output(ctx,!output_join);
+        if !output_join && bp.settings.audio_readback.fresh(now).is_some() {
+            bp.settings.audio_readback.recheck_output(now);
+        }
+    }
+    let readback = &mut bp.settings.audio_readback;
     let needs_probe = readback.needs_probe(now);
-    if !busy && graph_allowed && needs_probe && let Some(ticket) = readback.issue(now) {
+    if !busy && graph_allowed && needs_probe && let Some(ticket) =
+        readback.issue_with_output_generation(now,managed_generation) {
         readback.rx = Some(start_audio_probe(f, ctx.clone(), ticket));
     }
     if graph_allowed { ctx.request_repaint_after(readback.repaint_in(now)); }
@@ -2280,7 +2381,7 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         bp.system.request_settings_mixer(ctx, observed);
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let output_ready = ready && settings_master_volume_available(
+    let output_ready = ready && output_join && settings_master_volume_available(
         bp.sys_status.can_set_volume, bp.sys_status.volume_percent, output,
     );
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -2289,8 +2390,8 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     // are unchanged; explain each independent managed readback separately.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let output_mixer = SettingsMixerReadback {
-        can_adjust: bp.sys_status.can_set_volume, target_known: true,
-        level_known: bp.sys_status.volume_percent.is_some(), mute_known: true,
+        can_adjust: bp.sys_status.can_set_volume, target_known: output_join,
+        level_known: bp.sys_status.volume_percent.is_some(), mute_known: output_join,
     };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let input_mixer = SettingsMixerReadback {
@@ -2303,7 +2404,9 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let (output_mixer, input_mixer) = (SettingsMixerReadback::GRAPH_ONLY, SettingsMixerReadback::GRAPH_ONLY);
     let input_ready = ready && input_mixer.managed_ready();
-    let output_reason = output_mixer.unavailable_reason(output);
+    let output_reason = if !output_join && readback.rx.is_some() {
+        t!("Checking audio devices…")
+    } else {output_mixer.unavailable_reason(output)};
     let input_reason = input_mixer.unavailable_reason(input);
     let gain_reason = |mixer_reason: &'static str| {
         if busy_or_unavailable.is_empty() { mixer_reason } else { busy_or_unavailable }
@@ -2344,7 +2447,7 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         // The Odin control worker gives an internal-speaker fallback its
         // own target-bound safety sequence; a generic Route does not do that.
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if let Some(current) = bp.sys_status.controls.current.as_ref()
+        if output_ready && let Some(current) = bp.sys_status.controls.current.as_ref()
             && bp.sys_status.controls.outputs.iter().any(|sink| sink.target != current.target)
             && let Some(output) = output {
             let native_target = current.target.clone();
@@ -2353,7 +2456,7 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
                 label: t!("Switch to fallback audio output").into(), danger: false, checked: false,
                 act: act(move |bp, f, ctx| {
                     if f.app.demo || bp.page() != Page::Settings || bp.settings.section != AUDIO
-                        || !ready || verified_target.serial == 0 || settings_managed_audio_busy(bp)
+                        || !output_ready || verified_target.serial == 0 || settings_managed_audio_busy(bp)
                         || AUDIO_SETTINGS_PENDING.load(std::sync::atomic::Ordering::Acquire)
                         || !bp.sys_status.can_set_volume
                         || !bp.sys_status.controls.current.as_ref().is_some_and(|current| current.target == native_target) {
@@ -2366,7 +2469,10 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
                     let Some(graph) = readback.fresh(now).filter(|snapshot| Some(snapshot.ticket) == ticket)
                         .and_then(|snapshot| snapshot.graph.as_ref())
                         .filter(|graph| graph.verified.current(SettingsAudioKind::Output)
-                            .is_some_and(|current| current.target == verified_target)) else { return; };
+                            .is_some_and(|current| current.target == verified_target
+                                && bp.sys_status.controls.settings_output_matches(current,
+                                    graph.output_port(&current.target),graph.output_epoch,
+                                    ticket.and_then(|ticket|ticket.output_generation),now))) else { return; };
                     let server = graph.routes.server;
                     if settings_audio_peer().is_none_or(|(_, dev, ino)|
                         (dev, ino) != (server.socket_device, server.socket_inode)) {
@@ -5878,6 +5984,8 @@ async fn settings_wire_observe(server: SettingsAudioServer)
 async fn settings_audio_sample() -> Result<SampledAudio, AudioSampleError> {
     use AudioSampleError::{ScopeChanged, Unavailable};
     use SettingsAudioKind::*;
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    let output_epoch=super::super::system::Controls::settings_output_epoch();
     let (peer, dev, ino) = settings_audio_peer().ok_or(ScopeChanged)?;
     let first = settings_audio_pactl(&peer, &["info"]).await.ok_or(Unavailable)?;
     let info = audio_mixer::settings_audio_server_info(&first).ok_or(Unavailable)?;
@@ -5926,7 +6034,23 @@ async fn settings_audio_sample() -> Result<SampledAudio, AudioSampleError> {
         server, names: [info.1.map(str::to_owned), info.2.map(str::to_owned)],
         defaults: [Output, Input].map(|kind| verified.current(kind).map(|row| row.target.clone())),
     };
-    Ok(SampledAudio { observed_at, graph: AudioGraph { verified, routes, bt_cards } })
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    let (output_ports,output_epoch)={
+        use super::super::system::Controls;
+        let stable=(Controls::settings_output_epoch()==output_epoch).then_some(output_epoch);
+        let ports=if stable.is_some() {
+            let raw=outputs.as_deref().ok_or(Unavailable)?;
+            verified.nodes.iter().filter(|node|node.target.kind==Output)
+                .filter_map(|node|Controls::settings_output_port(raw,&node.target)
+                    .map(|port|(node.target.clone(),port))).collect()
+        }else{Vec::new()};
+        (ports,stable)
+    };
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    let (output_ports,output_epoch)=(Vec::new(),None);
+    Ok(SampledAudio { observed_at, graph: AudioGraph {
+        verified, routes, output_ports, output_epoch, bt_cards
+    } })
 }
 
 impl AudioRouteIdentity {
@@ -5967,12 +6091,13 @@ impl AudioRouteIdentity {
 #[cfg(target_os = "linux")]
 async fn settings_audio_execute(
     request: &SettingsAudioRequest, expected: &AudioRouteIdentity, visit_live: &std::sync::atomic::AtomicBool,
+    output_guard:Option<&SettingsOutputWriteGuard>,
 ) -> Result<SampledAudio, ()> {
     use std::sync::atomic::Ordering;
     let _writer = AUDIO_JOB.try_lock().map_err(|_| ())?;
     if !visit_live.load(Ordering::Acquire) { return Err(()); }
     let before = settings_audio_sample().await.map_err(|_| ())?;
-    if before.graph.routes != *expected { return Err(()); }
+    if before.graph.routes != *expected || output_guard.is_some_and(|guard|!guard.matches_graph(&before.graph)) { return Err(()); }
     let clear = matches!(&request.edit, SettingsAudioEdit::FollowDefault { .. });
     let clear_args = if clear { Some(request.clear_default_if_fresh(&before.graph.verified).ok_or(())?) } else { None };
     let args = if clear { None } else { Some(request.command_if_fresh(&before.graph.verified).ok_or(())?) };
@@ -6005,16 +6130,29 @@ async fn settings_audio_execute(
         // before the one directional command, under the existing visit and job lock.
         let final_before = settings_audio_sample().await.map_err(|_| ())?;
         if final_before.graph.routes != *expected
+            || output_guard.is_some_and(|guard|!guard.matches_graph(&final_before.graph))
             || request.clear_default_if_fresh(&final_before.graph.verified) != Some(clear_args)
             || settings_wire_peer(expected.server) != Some((runtime.clone(),socket))
             || settings_wpctl_stamp() != policy.clear_binary()
             || request.target.kind == SettingsAudioKind::Output
                 && audio_mixer::AudioUiPrefs::load_from_disk().max_safe_volume_pct < *ceiling
+            || output_guard.is_some_and(|guard|!guard.epoch_current())
             || !visit_live.load(Ordering::Acquire) { return Err(()); }
         settings_wire_snapshot_tool(&runtime,"/usr/bin/wpctl",&clear_args,64*1024).await.ok_or(())?;
         if settings_wire_peer(expected.server) != Some((runtime,socket))
             || settings_wpctl_stamp() != policy.clear_binary() { return Err(()); }
     } else {
+        // One bounded last pure native read, no fallback target. The
+        // existing separate-CLI non-atomic limitation still applies.
+        if let Some(guard)=output_guard {
+            let raw=settings_audio_pactl(&peer,&["--format=json","list","sinks"]).await.ok_or(())?;
+            let info=settings_audio_pactl(&peer,&["info"]).await.ok_or(())?;
+            let (cookie,sink,source)=audio_mixer::settings_audio_server_info(&info).ok_or(())?;
+            if cookie!=expected.server.cookie
+                || [sink,source]!=[expected.names[0].as_deref(),expected.names[1].as_deref()]
+                || settings_audio_peer().as_ref()!=Some(&(peer.clone(),dev,ino))
+                || !guard.matches_raw(&raw) || !visit_live.load(Ordering::Acquire) {return Err(());}
+        }
         let args = args.ok_or(())?;
         let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
         settings_audio_pactl(&peer, &refs).await.ok_or(())?;
@@ -6023,7 +6161,8 @@ async fn settings_audio_execute(
         if !visit_live.load(Ordering::Acquire) { return Err(()); }
         let after = settings_audio_sample().await.map_err(|_| ())?;
         if after.graph.routes.server != expected.server || !visit_live.load(Ordering::Acquire) { return Err(()); }
-        if request.confirmed(&after.graph.verified) && expected.confirms(&after.graph.routes, request) {
+        if request.confirmed(&after.graph.verified) && expected.confirms(&after.graph.routes, request)
+            && output_guard.is_none_or(|guard|guard.matches_requested(&after.graph)) {
             return Ok(after);
         }
         if attempt != 4 { tokio::time::sleep(Duration::from_millis(120)).await; }
@@ -6043,17 +6182,36 @@ fn submit_settings_audio(
         use std::sync::atomic::Ordering;
         let key = AudioVisitKey::current(bp, f, ctx);
         let now = Instant::now();
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        let managed_generation=Some(bp.sys_status.controls.settings_output_generation());
+        #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+        let managed_generation=None;
         let readback = &mut bp.settings.audio_readback;
         readback.observe_visit(key, ctx.cumulative_frame_nr(), now);
         let Some(current) = readback.fresh(now).filter(|snapshot| Some(snapshot.ticket) == drawn) else { return; };
-        let Some(expected) = current.graph.as_ref().map(|graph| graph.routes.clone()) else { return; };
+        let Some(graph)=current.graph.as_ref() else{return;};
+        let expected=graph.routes.clone();
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        let output_guard=if request.target.kind==SettingsAudioKind::Output {
+            let Some(default)=graph.verified.current(SettingsAudioKind::Output) else{return;};
+            let Some(epoch)=graph.output_epoch else{return;};
+            let Some(current_port)=graph.output_port(&default.target) else{return;};
+            let Some(requested_port)=graph.output_port(&request.target) else{return;};
+            if !bp.sys_status.can_set_volume || !bp.sys_status.controls.settings_output_matches(default,
+                Some(current_port),Some(epoch),current.ticket.output_generation,now){return;}
+            let Some(lease)=bp.sys_status.controls.settings_output_lease() else{return;};
+            Some(SettingsOutputWriteGuard {epoch,lease,current:default.target.clone(),current_port:current_port.clone(),
+                requested:request.target.clone(),requested_port:requested_port.clone()})
+        }else{None};
+        #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+        let output_guard:Option<SettingsOutputWriteGuard>=None;
         let Some(visit_live) = readback.visit.as_ref().map(|visit| visit.live.clone()) else { return; };
         if AUDIO_SETTINGS_PENDING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return;
         }
         let pending = AudioSettingsPending;
         // Starting a write fences an older probe without optimistic UI mutation.
-        let Some(ticket) = readback.issue(now) else { return; };
+        let Some(ticket) = readback.issue_with_output_generation(now,managed_generation) else { return; };
         let dock = if request.target.kind == SettingsAudioKind::Output
             && matches!(request.edit, SettingsAudioEdit::Route { .. } | SettingsAudioEdit::Pin { .. }) {
             capture_audio_dock(bp.settings.dock_revision)
@@ -6063,7 +6221,7 @@ fn submit_settings_audio(
         ctx.request_repaint();
         let ctx = ctx.clone();
         f.app._rt.spawn(async move {
-            let sample = settings_audio_execute(&request, &expected, &visit_live).await.map_err(|_| AudioSampleError::Unavailable);
+            let sample = settings_audio_execute(&request, &expected, &visit_live,output_guard.as_ref()).await.map_err(|_| AudioSampleError::Unavailable);
             let edit = if sample.is_ok() {
                 let preferred_sink = (request.target.kind == SettingsAudioKind::Output
                     && matches!(request.edit, SettingsAudioEdit::Route { .. } | SettingsAudioEdit::Pin { .. })).then_some(request.target.name);
@@ -6163,6 +6321,81 @@ mod w19_audio_freshness_tests {
     }
 
     #[test]
+    fn w52_settings_audio_departure_retires_before_next_paint_and_inner_visit_survives() {
+        use std::sync::atomic::Ordering;
+        let mut bp=BigPicture::default();
+        bp.open(Page::Settings,1.0);
+        assert_eq!(bp.page(),Page::Settings);
+        bp.settings.section=AUDIO;
+        let t=Instant::now();
+        let key=visit(bp.page_focus_epoch);
+        bp.settings.audio_readback.observe_visit(key,10,t);
+        let ticket=bp.settings.audio_readback.issue_with_output_generation(t,Some(7)).unwrap();
+        let live=bp.settings.audio_readback.visit.as_ref().unwrap().live.clone();
+        // Returning from an internal device picker stays in this exact page.
+        bp.settings.audio_readback.observe_visit(key,11,t+Duration::from_millis(30));
+        assert!(live.load(Ordering::Acquire));
+        assert_eq!(bp.settings.audio_readback.expected,Some(ticket));
+        // Real page transition executes arrive synchronously, without
+        // drawing any subsequent Settings frame.
+        bp.open(Page::Tab(crate::bigpicture::Tab::Home),2.0);
+        assert_ne!(bp.page(),Page::Settings);
+        assert!(!live.load(Ordering::Acquire));
+        assert!(bp.settings.audio_readback.expected.is_none());
+        let mut late=packet(ticket,t+Duration::from_millis(40),server(5),false);
+        late.edit=Some(AudioEditOutcome::Confirmed{preferred_sink:None,dock:None});
+        assert!(bp.settings.audio_readback.accept(t+Duration::from_millis(41),late).is_none());
+        assert!(bp.settings.audio_readback.fresh(t+Duration::from_millis(41)).is_none());
+    }
+
+    #[test]
+    fn w52_settings_output_mismatch_recheck_is_bounded_and_never_replays_old_ticket() {
+        let mut r=SettingsAudioReadback::default();
+        let now=Instant::now();
+        r.observe_visit(visit(1),1,now);
+        let ticket=r.issue_with_output_generation(now,Some(7)).unwrap();
+        r.accept(now,packet(ticket,now,server(5),false));
+        r.recheck_output(now);
+        assert!(r.needs_probe(now));
+        let next=r.issue_with_output_generation(now,Some(8)).unwrap();
+        let later=now+Duration::from_millis(20);
+        r.accept(later,packet(next,later,server(5),false));
+        r.recheck_output(later);
+        assert!(!r.needs_probe(later),"same mismatch cannot repaint-loop");
+        assert_eq!(r.fresh(later).unwrap().ticket,next);
+        assert!(r.accept(later,packet(ticket,later,server(5),false)).is_none());
+        assert_eq!(r.fresh(later).unwrap().ticket.output_generation,Some(8));
+        r.recheck_output(now+AUDIO_REFRESH);
+        assert!(r.needs_probe(now+AUDIO_REFRESH));
+    }
+
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    #[test]
+    fn w52_settings_output_prewrite_lease_checks_exact_port_without_undoing_issued_receipt() {
+        use std::sync::atomic::{AtomicBool,Ordering};
+        let server=server(5);
+        let target=target(server,SettingsAudioKind::Output,5,"fixture");
+        let epoch=super::super::super::system::Controls::settings_output_epoch();
+        let lease=std::sync::Arc::new(AtomicBool::new(true));
+        let guard=SettingsOutputWriteGuard{epoch,lease:lease.clone(),current:target.clone(),
+            current_port:Some("speaker".into()),requested:target.clone(),requested_port:Some("speaker".into())};
+        let mut graph=AudioGraph{verified:SettingsAudioSnapshot{server,nodes:vec![SettingsAudioNode{
+            target:target.clone(),label:"Fixture".into(),volume:Some(41),mute:Some(false),is_default:true,
+            active_profile:None,profiles:vec![]}],captures_idle:None,policy:None},
+            routes:AudioRouteIdentity{server,names:[Some(target.name.clone()),None],defaults:[Some(target.clone()),None]},
+            output_ports:vec![(target.clone(),Some("speaker".into()))],output_epoch:Some(epoch),bt_cards:vec![]};
+        let raw=r#"[{"index":11,"name":"fixture","properties":{"object.serial":"5"},"active_port":"speaker"}]"#;
+        assert!(guard.matches_graph(&graph) && guard.matches_raw(raw));
+        graph.output_ports[0].1=Some("headphones".into());
+        assert!(!guard.matches_graph(&graph));
+        assert!(!guard.matches_raw(&raw.replace("speaker","headphones")));
+        graph.output_ports[0].1=Some("speaker".into());
+        lease.store(false,Ordering::Release);
+        assert!(!guard.matches_graph(&graph) && !guard.matches_raw(raw),"old lease cannot start command");
+        assert!(guard.matches_requested(&graph),"already issued receipt still uses actual exact readback");
+    }
+
+    #[test]
     fn w28_audio_same_numeric_account_relogin_retires_old_completion() {
         let t = Instant::now();
         let mut readback = SettingsAudioReadback::default();
@@ -6196,6 +6429,7 @@ mod w19_audio_freshness_tests {
             ticket, observed_at, edit: None, invalidates: false,
             graph: Some(AudioGraph {
                 routes: AudioRouteIdentity { server: svc, names: [None, None], defaults: [None, None] },
+                output_ports:Vec::new(),output_epoch:None,
                 verified: SettingsAudioSnapshot { server: svc, nodes: vec![], captures_idle: None, policy: None },
                 bt_cards,
             }),

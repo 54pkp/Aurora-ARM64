@@ -107,6 +107,109 @@ struct Audio {
     muted: bool,
 }
 
+/// Settings-only authority from the actual managed, pinned local Pulse
+/// observation. The ordinary QAM target/level readback is not this witness.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SettingsOutputWitness {
+    target: audio_mixer::SettingsAudioTarget,
+    port: Option<String>,
+    managed: Target,
+    host_epoch: u64,
+    observed_at: Instant,
+}
+
+#[derive(Clone,Debug)]
+struct SettingsOutputLease(Arc<std::sync::atomic::AtomicBool>);
+
+impl SettingsOutputLease {
+    fn new()->Self {Self(Arc::new(std::sync::atomic::AtomicBool::new(true)))}
+    fn live(&self)->bool {self.0.load(Ordering::Acquire)}
+    fn retire(&self){self.0.store(false,Ordering::Release);}
+}
+impl PartialEq for SettingsOutputLease {
+    fn eq(&self,other:&Self)->bool{Arc::ptr_eq(&self.0,&other.0)}
+}
+
+#[test]
+fn w52_settings_output_join_requires_exact_peer_namespace_serial_port_generation_and_levels() {
+    use audio_mixer::{SettingsAudioServer,SettingsAudioKind,SettingsAudioTarget,SettingsAudioNode};
+    let server=SettingsAudioServer{cookie:9,socket_device:7,socket_inode:8};
+    let target=SettingsAudioTarget{server,kind:SettingsAudioKind::Output,index:4,serial:50,name:"same".into()};
+    let raw=r#"[{"name":"same","index":4,"properties":{"object.serial":"50"},"active_port":{"name":"speaker"}}]"#;
+    let port=Controls::settings_output_port(raw,&target);
+    assert_eq!(port,Some(Some("speaker".into())));
+    assert_eq!(Controls::settings_output_port(&raw.replace("speaker","headphones"),&target),Some(Some("headphones".into())));
+    assert_eq!(Controls::settings_output_port(&raw.replace("\"50\"","\"51\""),&target),None);
+    let duplicate=r#"[{"name":"same","index":4,"properties":{"object.serial":"50"},"active_port":"speaker"},{"name":"other","index":8,"properties":{"object.serial":"50"},"active_port":"other"}]"#;
+    assert!(Controls::settings_output_port(duplicate,&target).is_none());
+    let unknown=r#"[{"name":"same","index":4,"properties":{"object.serial":"50"}}]"#;
+    assert!(Controls::settings_output_port(unknown,&target).is_none());
+    let portless=r#"[{"name":"same","index":4,"properties":{"object.serial":"50"},"active_port":null,"ports":[]}]"#;
+    assert_eq!(Controls::settings_output_port(portless,&target),Some(None));
+    let now=Instant::now();
+    let epoch=Controls::settings_output_epoch();
+    let managed=Target::PulsePort{name:"same".into(),index:4,port:"speaker".into()};
+    let mut controls=Controls::default();
+    controls.current=Some(Output{target:managed.clone(),label:"fixture".into()});
+    controls.raw_volume=Some(0);
+    controls.qam_observed_output_muted=Some(false);
+    controls.settings_output_generation=7;
+    controls.settings_output_lease=Some(SettingsOutputLease::new());
+    controls.settings_output=Some(SettingsOutputWitness{target:target.clone(),port:Some("speaker".into()),
+        managed:managed.clone(),host_epoch:epoch,observed_at:now});
+    let node=SettingsAudioNode{target:target.clone(),label:"fixture".into(),volume:Some(0),
+        mute:Some(false),is_default:true,active_profile:None,profiles:vec![]};
+    assert!(controls.settings_output_matches(&node,port.as_ref(),Some(epoch),Some(7),now));
+    assert!(!controls.settings_output_matches(&node,port.as_ref(),Some(epoch.wrapping_add(1)),Some(7),now));
+    assert!(!controls.settings_output_matches(&node,port.as_ref(),Some(epoch),Some(6),now));
+    assert!(!controls.settings_output_matches(&node,None,Some(epoch),Some(7),now));
+    assert!(!controls.settings_output_matches(&node,port.as_ref(),Some(epoch),Some(7),now+Duration::from_secs(6)));
+    let mut foreign=node.clone();foreign.target.server.cookie=10;
+    assert!(!controls.settings_output_matches(&foreign,port.as_ref(),Some(epoch),Some(7),now));
+    foreign=node.clone();foreign.target.serial=51;
+    assert!(!controls.settings_output_matches(&foreign,port.as_ref(),Some(epoch),Some(7),now));
+    foreign=node.clone();foreign.volume=None;
+    assert!(!controls.settings_output_matches(&foreign,port.as_ref(),Some(epoch),Some(7),now));
+    controls.current.as_mut().unwrap().target=Target::Wire{id:4,serial:50,name:"same".into()};
+    assert!(!controls.settings_output_matches(&node,port.as_ref(),Some(epoch),Some(7),now));
+    controls.current.as_mut().unwrap().target=managed;
+    controls.settings_output_generation=8; // observed A -> B -> A, same labels
+    assert!(!controls.settings_output_matches(&node,port.as_ref(),Some(epoch),Some(7),now));
+    assert!(controls.settings_output_matches(&node,port.as_ref(),Some(epoch),Some(8),now));
+    controls.settings_output_lease.as_ref().unwrap().retire();
+    assert!(!controls.settings_output_matches(&node,port.as_ref(),Some(epoch),Some(8),now));
+}
+
+#[test]
+fn w52_settings_output_observed_same_index_replacement_retires_only_its_lease() {
+    use audio_mixer::{SettingsAudioTarget,SettingsAudioKind,SettingsAudioServer};
+    let epoch=Controls::settings_output_epoch();
+    let target=Target::Pulse{name:"same".into(),index:4};
+    let audio=Audio{current:Output{target:target.clone(),label:"fixture".into()},outputs:vec![
+        Output{target:target.clone(),label:"fixture".into()}],volume:41,muted:false};
+    let proof=|serial|SettingsOutputWitness{target:SettingsAudioTarget{
+        server:SettingsAudioServer{cookie:1,socket_device:2,socket_inode:3},
+        kind:SettingsAudioKind::Output,index:4,serial,name:"same".into()},
+        port:None,managed:target.clone(),host_epoch:epoch,observed_at:Instant::now()};
+    let mut s=State::default();
+    let mut publish=|state:&mut State,serial| {
+        state.active=Job{read_audio:true,read_settings_output:true,..Default::default()};
+        state.complete(Report{audio:Some(audio.clone()),settings_output:Some(proof(serial)),..Default::default()});
+    };
+    publish(&mut s,50);
+    let a=s.settings_output_lease.as_ref().unwrap().clone();
+    let prior_generation=s.settings_output_generation;
+    let qam=s.qam_route_generation;
+    publish(&mut s,51);
+    assert!(!a.live());
+    assert_ne!(s.settings_output_generation,prior_generation);
+    assert_eq!(s.qam_route_generation,qam,"do not change QAM's existing route ownership");
+    let b=s.settings_output_lease.as_ref().unwrap().clone();
+    publish(&mut s,50);
+    assert!(!a.live() && !b.live(),"ABA cannot revive either old ticket");
+    assert!(s.settings_output_lease.as_ref().unwrap().live());
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Backlight {
     path: PathBuf,
@@ -449,6 +552,9 @@ pub struct Controls {
     pub(crate) light_route_revision: u64,
     pub raw_volume: Option<u16>,
     qam_observed_output_muted: Option<bool>,
+    settings_output: Option<SettingsOutputWitness>,
+    settings_output_generation: u64,
+    settings_output_lease: Option<SettingsOutputLease>,
     pub pending_audio: bool,
     pub pending_light: bool,
     pub switching: bool,
@@ -530,6 +636,74 @@ impl Controls {
 
     pub(in crate::bigpicture) fn qam_output_levels(&self) -> Option<(u16, bool)> {
         self.raw_volume.zip(self.qam_observed_output_muted)
+    }
+
+    /// Parse the native active-port observation from the exact same sink
+    /// inventory as the graph. Missing identity, a colliding index/name/serial
+    /// or a named-port inventory without a valid active port is not proof.
+    pub(in crate::bigpicture) fn settings_output_port(raw: &str,
+        target: &audio_mixer::SettingsAudioTarget) -> Option<Option<String>>
+    {
+        use serde_json::Value;
+        if raw.len()>4*1024*1024 || target.kind!=audio_mixer::SettingsAudioKind::Output
+            || target.serial==0 || target.index==u32::MAX || target.name.is_empty() {return None;}
+        let rows:Vec<Value>=serde_json::from_str(raw).ok()?;
+        let serial=|v:&Value|v.get("properties")?.get("object.serial").and_then(|s|
+            s.as_u64().or_else(||s.as_str().filter(|s| !s.is_empty() && s.bytes().all(|b|b.is_ascii_digit()))
+                .and_then(|s|s.parse().ok())));
+        let mut matching=rows.iter().filter(|row|
+            row.get("name").and_then(Value::as_str)==Some(target.name.as_str())
+                || row.get("index").and_then(Value::as_u64)==Some(u64::from(target.index))
+                || serial(row)==Some(target.serial));
+        let row=matching.next()?;
+        if matching.next().is_some() || row.get("name").and_then(Value::as_str)!=Some(target.name.as_str())
+            || row.get("index").and_then(Value::as_u64)!=Some(u64::from(target.index))
+            || serial(row)!=Some(target.serial) {return None;}
+        let no_ports=match row.get("ports") {
+            Some(Value::Null)=>true,
+            Some(Value::Array(p))=>p.is_empty(),
+            Some(Value::Object(p))=>p.is_empty(),
+            None=>matches!(row.get("active_port"),Some(Value::Null)),
+            _=>false,
+        };
+        let port=match row.get("active_port") {
+            None|Some(Value::Null) if no_ports=>return Some(None),
+            Some(v)=>v.as_str().or_else(||v.get("name")?.as_str())?,
+            _=>return None,
+        };
+        if port.is_empty() && no_ports {return Some(None);}
+        (!port.trim().is_empty() && port.len()<=255 && !port.starts_with('-')
+            && !port.chars().any(char::is_control)).then(||Some(port.to_owned()))
+    }
+
+    pub(in crate::bigpicture) fn settings_output_epoch() -> u64 {
+        host::settings_output_epoch()
+    }
+
+    pub(in crate::bigpicture) fn settings_output_matches(&self,
+        output:&audio_mixer::SettingsAudioNode, port:Option<&Option<String>>,
+        epoch:Option<u64>, generation:Option<u64>, now:Instant) -> bool
+    {
+        let Some(witness)=self.settings_output.as_ref() else{return false;};
+        !self.unavailable && !self.loading && !self.switching && !self.pending_audio
+            && self.settings_output_lease.as_ref().is_some_and(SettingsOutputLease::live)
+            && output.is_default && output.target.kind==audio_mixer::SettingsAudioKind::Output
+            && port==Some(&witness.port) && epoch==Some(witness.host_epoch)
+            && witness.host_epoch==Self::settings_output_epoch()
+            && generation==Some(self.settings_output_generation)
+            && now.checked_duration_since(witness.observed_at).is_some_and(|age|age<Duration::from_secs(6))
+            && self.current.as_ref().is_some_and(|current|current.target==witness.managed)
+            && witness.target==output.target
+            && output.volume.map(u16::from)==self.raw_volume && output.volume.is_some()
+            && output.mute==self.qam_observed_output_muted && output.mute.is_some()
+    }
+
+    pub(in crate::bigpicture) fn settings_output_generation(&self)->u64 {
+        self.settings_output_generation
+    }
+
+    pub(in crate::bigpicture) fn settings_output_lease(&self)->Option<Arc<std::sync::atomic::AtomicBool>> {
+        self.settings_output_lease.as_ref().filter(|lease|lease.live()).map(|lease|lease.0.clone())
     }
 
     pub(in crate::bigpicture) fn qam_output_generation(&self) -> u64 {
@@ -984,6 +1158,7 @@ struct Job {
     wifi_join_ticket: Option<u64>,
     read_levels: bool,
     read_audio: bool,
+    read_settings_output: bool,
     read_radios: bool,
     read_mixer: bool,
     read_wifi: bool,
@@ -1015,6 +1190,7 @@ impl Job {
         !self.read_clock
             && !self.read_levels
             && !self.read_audio
+            && !self.read_settings_output
             && !self.read_sysfs
             && !self.read_radios
             && !self.read_mixer
@@ -1044,6 +1220,9 @@ impl Job {
 trait Backend {
     fn begin(&mut self, _deadline: Instant) {}
     fn audio(&mut self) -> Option<Audio>;
+    fn settings_audio_read(&mut self) -> (Option<Audio>,Option<SettingsOutputWitness>) {
+        (self.audio(),None)
+    }
     fn set_volume(&mut self, target: &Target, value: u8) -> bool;
     fn set_mute(&mut self, target: &Target, value: bool) -> bool;
     fn select(&mut self, target: &Target) -> bool;
@@ -1137,6 +1316,7 @@ trait Backend {
 #[derive(Default)]
 struct Report {
     audio: Option<Audio>,
+    settings_output: Option<SettingsOutputWitness>,
     light: Option<Light>,
     radios: Option<Radios>,
     mixer: Option<MixerSnapshot>,
@@ -2039,6 +2219,8 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
         let (audio, ok) = apply_audio(backend, req, job.require_muted, &audio_fresh);
         report.audio = audio;
         report.audio_error = !ok;
+    } else if job.read_settings_output && job.read_audio && !job.read_levels {
+        (report.audio,report.settings_output)=backend.settings_audio_read();
     } else if job.read_audio || job.read_levels {
         report.audio = backend.audio();
     }
@@ -2237,6 +2419,9 @@ struct State {
     wifi_disconnect_lease: Option<WifiDisconnectLease>,
     report: Report,
     audio_at: Option<Instant>,
+    settings_output_attempt_at: Option<Instant>,
+    settings_output_generation: u64,
+    settings_output_lease: Option<SettingsOutputLease>,
     audio_retry: Option<Instant>,
     light_retry: Option<Instant>,
     eager_light_at: Option<Instant>,
@@ -2819,6 +3004,7 @@ impl State {
             wifi: self.queued.wifi.take(),
             wifi_join_ticket: self.queued.wifi_join_ticket.take(),
             read_audio: std::mem::take(&mut self.queued.read_audio),
+            read_settings_output: std::mem::take(&mut self.queued.read_settings_output),
             read_radios: std::mem::take(&mut self.queued.read_radios),
             read_mixer: std::mem::take(&mut self.queued.read_mixer),
             read_wifi: std::mem::take(&mut self.queued.read_wifi),
@@ -3093,9 +3279,18 @@ impl State {
             } else {
                 None
             };
+            let changed_settings_identity = self.report.settings_output.as_ref()
+                .zip(report.settings_output.as_ref()).is_some_and(|(old,new)|
+                    old.target!=new.target || old.port!=new.port);
             let same_route = self.report.audio.as_ref().zip(actual.as_ref())
                 .is_some_and(|(old, new)| old.current == new.current && old.outputs == new.outputs)
                 || (self.report.audio.is_none() && actual.is_none());
+            // Separate from QAM route ownership: an observed port/serial/server
+            // replacement retires the old Settings graph even if its legacy
+            // Pulse target happens to reuse an index.
+            if !same_route || changed_settings_identity {
+                self.settings_output_generation=self.settings_output_generation.wrapping_add(1);
+            }
             if !same_route {
                 self.qam_route_generation = self.qam_route_generation.wrapping_add(1);
                 for pending in [&self.queued, &self.active, &self.active_fast] {
@@ -3116,6 +3311,16 @@ impl State {
                 });
             }
             self.report.audio = actual;
+            // This proof belongs to the accepted read only. A newer fast or
+            // ordinary observation without serial/port cannot inherit it.
+            self.report.settings_output = report.settings_output.take().filter(|proof|
+                self.report.audio.as_ref().is_some_and(|audio|audio.current.target==proof.managed));
+            if !same_route || changed_settings_identity || self.report.settings_output.is_none() {
+                if let Some(old)=self.settings_output_lease.take(){old.retire();}
+            }
+            if self.report.settings_output.is_some() && self.settings_output_lease.is_none(){
+                self.settings_output_lease=Some(SettingsOutputLease::new());
+            }
             let inconsistent_audio = raw_audio_present && self.report.audio.is_none();
             // A disappearing route must revoke queued writes now. A later
             // preflight can see the same sink again after a hotplug cycle.
@@ -3569,6 +3774,7 @@ impl State {
         state.light_route_revision = self.light_route_revision;
         state.switching = self.switching();
         state.qam_route_generation = self.qam_route_generation;
+        state.settings_output_generation=self.settings_output_generation;
         state.qam_output_receipt = self.qam_output_receipt.clone();
         state.radios = radios;
         for request in [self.active.radio, self.queued.radio].into_iter().flatten() {
@@ -3596,6 +3802,8 @@ impl State {
             state.outputs = a.outputs.clone();
             state.raw_volume = Some(a.volume);
             state.qam_observed_output_muted = Some(a.muted);
+            state.settings_output = self.report.settings_output.clone();
+            state.settings_output_lease=self.settings_output_lease.clone();
             status.volume_percent = Some(a.volume.min(100) as u8);
             status.volume_muted = a.muted;
             status.can_set_volume = !state.switching && !self.unavailable;
@@ -4285,12 +4493,15 @@ impl SystemMonitor {
         state.active_fast = Job::default();
         state.queued = Job::default();
         state.audio_gen = state.audio_gen.wrapping_add(1);
+        state.settings_output_generation=state.settings_output_generation.wrapping_add(1);
+        if let Some(old)=state.settings_output_lease.take(){old.retire();}
         state.light_gen = state.light_gen.wrapping_add(1);
         state.light_observation_revision = state.light_observation_revision.wrapping_add(1);
         state.light_route_revision = state.light_route_revision.wrapping_add(1);
         state.ambient.invalidate();
         state.wifi_scan_epoch = state.wifi_scan_epoch.wrapping_add(1);
         state.audio_at = None;
+        state.settings_output_attempt_at = None;
         state.audio_retry = None;
         state.light_retry = None;
         state.eager_light_at = None;
@@ -4322,6 +4533,27 @@ impl SystemMonitor {
         if let Some((input, stamp)) = &mut state.resume {
             *stamp = input.stamp();
         }
+    }
+
+    /// A narrow, read-only Settings default-output witness. Coalesce with the
+    /// slow lane, never extend the lifetime of a previous proof, and do not
+    /// touch the fast QAM or existing audio command paths.
+    pub(in crate::bigpicture) fn request_settings_output(&mut self, ctx:&egui::Context, mismatch:bool) {
+        let now=Instant::now();
+        let cadence=if mismatch {Duration::from_secs(2)} else {Duration::from_secs(4)};
+        self.update(Some(ctx),|s| {
+            if !s.active.read_settings_output && !s.queued.read_settings_output
+                && s.active.audio.is_none() && s.active_fast.audio.is_none()
+                && s.queued.audio.is_none()
+                && s.settings_output_attempt_at.is_none_or(|at|
+                    now.checked_duration_since(at).is_some_and(|age|age>=cadence))
+            {
+                s.settings_output_attempt_at=Some(now);
+                s.queued.read_settings_output=true;
+                s.queued.read_audio=true;
+            }
+        });
+        ctx.request_repaint_after(cadence);
     }
 
     pub(in crate::bigpicture) fn request_settings_mixer(
