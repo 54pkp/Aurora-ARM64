@@ -5,7 +5,7 @@ use super::{HubView, Io, View};
 use crate::bigpicture::{self as bp,RunningAchievementControl as AchControl,LauncherAchievementControl as PadControl};
 use crate::builtin::achievement_summary::{achievement_rarity_number, completion_stats, model_global_percent};
 use client::Command;
-use client::hub::Request;
+use client::hub::{GlobalAchievement, GlobalAchievementsScope, GlobalAchievementsTicket, Request};
 use egui::{Align, Align2, CornerRadius, Layout, Rect, Sense, Ui, vec2};
 use i18n::t;
 use model::{Achievement, AppId, SteamId, art};
@@ -20,6 +20,7 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
     let ordinary = running.is_none() && !io.overlay;
     let detail_page = ordinary
         && crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ui.ctx());
+    let native_global = detail_page && io.state.account != "demo";
     if !detail_page { hv.ach_page = AchievementPage::default(); }
     let launcher=detail_page.then(||bp::launcher_achievement_input(ui,io.state,app,friend)).flatten();
     if let Some(input)=running{
@@ -80,18 +81,6 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
     let refresh = refresh || (detail_page
         && hv.ach_page.scope.as_ref().is_some_and(|old| old.language != lang));
     let have = io.state.achievement_list.contains_key(&app);
-    // On an exact visit change, give an existing same-owner record a fresh
-    // read when online, while keeping it visible. An old request key cannot
-    // throttle a new account, launch epoch, game, or language.
-    if online && hv.should_request(scope.request_key(owner, &lang, None), have && !refresh) {
-        io.send(Command::LoadAchievements { app_id: app, language: lang.clone() });
-    }
-    if let Some(f) = friend.filter(|f| *f != 0 && *f != owner) {
-        let have = io.state.hub.achievements.contains_key(&(f, app));
-        if online {
-            hv.ask(io, scope.request_key(owner, &lang, Some(f)), have && !refresh && !comparison_changed, || Request::Achievements { steam_id: f, app_id: app, language: lang.clone() });
-        }
-    }
     let friend = friend.filter(|f| *f != 0 && *f != owner);
     let detail_scope = DetailScope { owner, epoch: scope.epoch, app, friend };
     let name = io.state.app_name(app).unwrap_or_default().to_string();
@@ -139,6 +128,33 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
     });
     }
     ui.add_space(12.0);
+    let detail_anchor = detail_page.then(|| Rect::from_min_size(ui.cursor().min, vec2(1.0, 1.0)));
+    let previous_projection = detail_page.then(|| (
+        hv.ach_page.global, hv.ach_page.query.clone(), hv.ach_filter, hv.ach_sort,
+    ));
+    // Tabs belong to the ordinary page, not to the result of the private
+    // read. A failed or unfinished My tab must still offer the Global tab.
+    if detail_page {
+        draw_achievement_tabs(ui, &mut hv.ach_page, launcher, selection_id, native_global);
+    }
+    if native_global && hv.ach_page.global {
+        ui.ctx().data_mut(|d| { d.remove::<AchievementSelection>(selection_id); });
+        show_global_achievements(ui, t, io, &mut hv.ach_page, scope, &lang, launcher, detail_anchor);
+        return;
+    }
+    hv.ach_page.global_read.close();
+    // On an exact visit change, give an existing same-owner record a fresh
+    // read when online, while keeping it visible. An old request key cannot
+    // throttle a new account, launch epoch, game, or language.
+    if online && hv.should_request(scope.request_key(owner, &lang, None), have && !refresh) {
+        io.send(Command::LoadAchievements { app_id: app, language: lang.clone() });
+    }
+    if let Some(f) = friend.filter(|f| *f != 0 && *f != owner) {
+        let have = io.state.hub.achievements.contains_key(&(f, app));
+        if online {
+            hv.ask(io, scope.request_key(owner, &lang, Some(f)), have && !refresh && !comparison_changed, || Request::Achievements { steam_id: f, app_id: app, language: lang.clone() });
+        }
+    }
     if !online && matches!(io.state.achievement_list.get(&app), Some(Ok(_))) {
         caption_cached(ui, t);
     }
@@ -271,30 +287,7 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
     ui.add_space(10.0);
     }
 
-    let detail_anchor = detail_page.then(|| Rect::from_min_size(ui.cursor().min, vec2(1.0, 1.0)));
-    let previous_projection = detail_page.then(|| (
-        hv.ach_page.global, hv.ach_page.query.clone(), hv.ach_filter, hv.ach_sort,
-    ));
     if detail_page {
-        ui.vertical_centered(|ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (global, token, fallback) in [
-                    (false, "#Achievements_Tab_MyAchievements", "My Achievements"),
-                    (true, "#Achievements_Tab_GlobalAchievements", "Global Achievements"),
-                ] {
-                    let label = i18n::steam_loc_or(token, fallback);
-                    let response=ui.selectable_label(hv.ach_page.global == global,label);
-                    let hit=if launcher.is_some(){bp::launcher_achievement_control(ui,&response,PadControl::Tab(global))}
-                        else{response.clicked()};
-                    if hit && !hv.ach_page.editing && !ui.ctx().will_discard() {
-                        if hv.ach_page.global != global {
-                            hv.ach_page.global = global;
-                            ui.ctx().data_mut(|d| { d.remove::<AchievementSelection>(selection_id); });
-                        }
-                    }
-                }
-            });
-        });
         let previous_query = hv.ach_page.query.clone();
         if launcher.is_some(){
             if let Some(text)=bp::launcher_achievement_take_search(ui){
@@ -566,12 +559,20 @@ pub(super) struct AchievementPage {
     draft: String,
     editing: bool,
     composing: bool,
+    global_read: GlobalAchievementVisit,
 }
 
 impl AchievementPage {
     fn bind(&mut self, scope: AchievementPageScope) -> bool {
         if self.scope.as_ref() != Some(&scope) {
-            *self = Self { scope: Some(scope), ..Default::default() };
+            // Link loss retires the old visit/read, but keep the selected
+            // Global tab visible with its honest offline state. Other scope
+            // changes start on My, just as before.
+            let global = self.global && self.scope.as_ref().is_some_and(|old| {
+                old.owner == scope.owner && old.epoch == scope.epoch && old.app == scope.app
+                    && old.language == scope.language && old.friend == scope.friend
+            });
+            *self = Self { scope: Some(scope), global, ..Default::default() };
             true
         } else { false }
     }
@@ -595,6 +596,230 @@ impl AchievementPage {
         self.editing = false;
         self.composing = false;
     }
+}
+
+#[derive(Default)]
+struct GlobalAchievementVisit {
+    id: u64,
+    frame: Option<u64>,
+    error_frame: Option<u64>,
+    ticket: Option<GlobalAchievementsTicket>,
+}
+
+impl GlobalAchievementVisit {
+    fn observe(&mut self, frame: u64) -> u64 {
+        // Evaluate this path only for the actually drawn Global tab.
+        // A gap (a covered or closed view) cannot adopt an old reply.
+        if self.frame.is_some_and(|last| frame != last && frame != last.saturating_add(1)) {
+            self.close();
+        }
+        if self.id == 0 {
+            self.id = super::READER_ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.frame = Some(frame);
+        self.id
+    }
+
+    fn retire_attempt(&mut self) {
+        if let Some(ticket) = self.ticket.take() {
+            ticket.retire();
+        }
+    }
+
+    fn close(&mut self) {
+        self.retire_attempt();
+        self.id = 0;
+        self.frame = None;
+        self.error_frame = None;
+    }
+}
+
+impl Drop for GlobalAchievementVisit {
+    fn drop(&mut self) {
+        self.retire_attempt();
+    }
+}
+
+fn draw_achievement_tabs(
+    ui: &mut Ui, page: &mut AchievementPage, launcher: Option<bp::LauncherAchievementInput>,
+    selection: egui::Id, native_global: bool,
+) {
+    ui.vertical_centered(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (global, token, fallback) in [
+                (false, "#Achievements_Tab_MyAchievements", "My Achievements"),
+                (true, "#Achievements_Tab_GlobalAchievements", "Global Achievements"),
+            ] {
+                let label = i18n::steam_loc_or(token, fallback);
+                let response = ui.selectable_label(page.global == global, label);
+                let hit = if launcher.is_some() {
+                    bp::launcher_achievement_control(ui, &response, PadControl::Tab(global))
+                } else {
+                    response.clicked() && ui.ctx().current_pass_index() == 0
+                };
+                if hit && !page.editing && !ui.ctx().will_discard() && page.global != global {
+                    page.global = global;
+                    if native_global {
+                        page.clear_search();
+                        page.global_read.close();
+                        if launcher.is_some() {
+                            bp::launcher_achievement_compare(ui, false);
+                        }
+                    }
+                    ui.ctx().data_mut(|d| { d.remove::<AchievementSelection>(selection); });
+                }
+            }
+        });
+    });
+}
+
+fn show_global_achievements(
+    ui: &mut Ui, t: &Theme, io: &mut Io, page: &mut AchievementPage, view: AchievementScope,
+    language: &str, launcher: Option<bp::LauncherAchievementInput>, anchor: Option<Rect>,
+) {
+    ui.add_space(8.0);
+    if !view.online {
+        page.global_read.close();
+        global_search_unavailable(ui, page, launcher);
+        return w::empty(ui, t, icons::TROPHY, t!("You're offline"), t!("Achievement list has not been synced."));
+    }
+    let Some((owner, login)) = super::native_reader_owner(io.state)
+        .filter(|(owner, _)| Some(*owner) == view.owner
+            && view.app != 0 && view.epoch != 0 && io.native_app.is_none_or(|app| app == view.app))
+    else {
+        page.global_read.close();
+        global_search_unavailable(ui, page, launcher);
+        return w::empty(ui, t, icons::TROPHY, t!("Achievements"), t!("Unavailable"));
+    };
+    let visit = page.global_read.observe(ui.ctx().cumulative_frame_nr());
+    let scope = GlobalAchievementsScope {
+        owner, epoch: view.epoch, login, app: view.app, language: language.to_owned(), visit,
+    };
+    if page.global_read.ticket.as_ref().is_some_and(|ticket| !ticket.current(&scope)) {
+        page.global_read.retire_attempt();
+    }
+
+    let may_act = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && ui.is_enabled() && ui.is_visible() && launcher.is_none_or(|input| input.allowed);
+    if may_act && page.global_read.ticket.is_none()
+        && let Some(ticket) = io.state.hub.begin_global_achievements(scope.clone())
+    {
+        page.global_read.ticket = Some(ticket.clone());
+        io.send(Command::Hub(Request::GlobalAchievements(ticket)));
+    }
+    let outcome = page.global_read.ticket.as_ref().and_then(|ticket| ticket.read(&scope));
+    let remaining = page.global_read.ticket.as_ref().and_then(|ticket| ticket.remaining());
+    let rows = match (outcome, remaining) {
+        (Some(Ok(rows)), _) => { page.global_read.error_frame = None; rows },
+        (None, Some(time)) => {
+            page.global_read.error_frame = None;
+            ui.ctx().request_repaint_after(time);
+            global_search_unavailable(ui, page, launcher);
+            return w::loading(ui, t, &t!("Loading achievements…"));
+        }
+        (None, None) | (Some(Err(_)), _) => {
+            global_search_unavailable(ui, page, launcher);
+            let message = t!("Couldn't load achievements: {error}", error = t!("Unavailable"));
+            w::empty(ui, t, icons::TROPHY, t!("Achievements"), &message);
+            if may_act && page.global_read.ticket.is_some() {
+                let frame = ui.ctx().cumulative_frame_nr();
+                let was_visible = page.global_read.error_frame.replace(frame)
+                    .is_some_and(|last| last.checked_add(1) == Some(frame));
+                ui.vertical_centered(|ui| {
+                    let response = w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Sm);
+                    let accepted = if launcher.is_some() {
+                        bp::launcher_achievement_control(ui, &response, PadControl::RetryError)
+                    } else {
+                        response.clicked()
+                    };
+                    if accepted && was_visible {
+                        // No press left over from My or an earlier attempt.
+                        page.global_read.error_frame = None;
+                        page.global_read.retire_attempt();
+                        ui.ctx().request_repaint();
+                    }
+                });
+            }
+            return;
+        }
+    };
+
+    if rows.is_empty() {
+        global_search_unavailable(ui, page, launcher);
+        // No visible rows. Never mark the whole game empty based on the
+        // number of rows removed by a privacy rule.
+        return w::empty(ui, t, icons::TROPHY, t!("No achievements"), "");
+    }
+    let old_query = page.query.clone();
+    if launcher.is_some() && let Some(text) = bp::launcher_achievement_take_search(ui) {
+        page.draft = text;
+        page.submit_search();
+    }
+    ui.add_enabled_ui(launcher.is_none_or(|input| input.allowed),
+        |ui| detail_search(ui, t, page, launcher));
+    if old_query != page.query {
+        scroll_to_filters(ui, anchor);
+    }
+    let filtered = global_achievement_rows(&rows, &page.query);
+    if filtered.is_empty() {
+        w::empty(ui, t, icons::TROPHY, t!("Nothing to show with this filter."), "");
+        let response = w::button(ui, t, None, t!("All"), w::Kind::Secondary, w::Size::Sm);
+        if may_act && (if launcher.is_some() {
+            bp::launcher_achievement_control(ui, &response, PadControl::Clear)
+        } else {
+            response.clicked()
+        }) {
+            page.clear_search();
+            scroll_to_filters(ui, anchor);
+        }
+    }
+    for row in filtered {
+        w::card(t).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if let Some(icon) = &row.icon {
+                    let side = (ui.available_width() * 0.16).clamp(1.0, 52.0);
+                    let (rect, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+                    w::image_or_skeleton(ui, t, rect, icon, CornerRadius::same(4));
+                }
+                ui.vertical(|ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(w::text_semibold(&row.name, 16.0, t.text)).wrap());
+                    if !row.description.is_empty() {
+                        ui.add(egui::Label::new(w::text(&row.description, 12.0, t.text_dim)).wrap());
+                    }
+                    let percent = row.percent;
+                    let label = percent.map_or_else(|| t!("Global unlock rate unavailable").to_owned(), rarity_label);
+                    ui.add(egui::Label::new(w::text(label, 11.5, t.text_dim)).wrap());
+                    if let Some(percent) = percent {
+                        achievement_progress(ui, t, percent / 100.0);
+                    }
+                });
+            });
+        });
+        ui.add_space(5.0);
+    }
+}
+
+fn global_search_unavailable(ui: &Ui, page: &mut AchievementPage, launcher: Option<bp::LauncherAchievementInput>) {
+    page.cancel_search();
+    if launcher.is_some() {
+        bp::launcher_achievement_editing(ui, false);
+    }
+}
+
+fn global_achievement_rows<'a>(rows: &'a [GlobalAchievement], query: &str) -> Vec<&'a GlobalAchievement> {
+    let query = query.to_lowercase();
+    let mut rows: Vec<_> = rows.iter().filter(|row| query.is_empty()
+        || row.name.to_lowercase().contains(&query) || row.description.to_lowercase().contains(&query))
+        .collect();
+    rows.sort_by(|a, b| match (a.percent, b.percent) {
+        (Some(a), Some(b)) => b.total_cmp(&a),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        _ => std::cmp::Ordering::Equal,
+    });
+    rows
 }
 
 fn detail_search(ui: &mut Ui, t: &Theme, page: &mut AchievementPage, launcher:Option<bp::LauncherAchievementInput>) {
@@ -627,7 +852,7 @@ fn detail_search(ui: &mut Ui, t: &Theme, page: &mut AchievementPage, launcher:Op
     let mut submit = false;
     let mut cancel = launcher.is_some_and(|input|input.cancel_search);
     ui.horizontal_wrapped(|ui| {
-        let field_scope = egui::Id::new(AchievementRowSalt(("achievement-detail-search", &page.scope)));
+        let field_scope = egui::Id::new(AchievementRowSalt(("achievement-detail-search", &page.scope, page.global)));
         ui.push_id(field_scope, |ui| {
             let width = ui.available_width().min(300.0).max(1.0);
             let field = if width >= 72.0 {
@@ -1321,6 +1546,37 @@ mod tests {
     }
 
     #[test]
+    fn w52_public_global_tab_visit_retires_on_gap_and_back() {
+        let mut visit = GlobalAchievementVisit::default();
+        let first = visit.observe(100);
+        assert_ne!(first, 0);
+        assert_eq!(visit.observe(100), first);
+        assert_eq!(visit.observe(101), first);
+        let after_gap = visit.observe(103);
+        assert_ne!(after_gap, first);
+        visit.close();
+        assert_ne!(visit.observe(104), after_gap);
+    }
+
+    #[test]
+    fn w52_global_rows_use_public_text_and_rank_known_zero_before_unknown() {
+        let row = |name: &str, description: &str, percent| GlobalAchievement {
+            name: name.into(), description: description.into(), icon: None, percent,
+        };
+        let supplied = [
+            row("Read public", "description", None),
+            row("Confirmed zero", "description", Some(0.0)),
+            row("High rate", "Public achievement", Some(89.0)),
+            row("Middle rate", "Public achievement", Some(3.0)),
+        ];
+        let labels: Vec<_> = global_achievement_rows(&supplied, "")
+            .into_iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(labels, ["High rate", "Middle rate", "Confirmed zero", "Read public"]);
+        assert_eq!(global_achievement_rows(&supplied, "PUBLIC ACHIEVEMENT").len(), 2);
+        assert!(global_achievement_rows(&supplied, "private unlock").is_empty());
+    }
+
+    #[test]
     fn w52_detail_query_cancel_scope_and_masked_global_order() {
         let mut page = AchievementPage::default();
         let scope = AchievementPageScope {
@@ -1353,7 +1609,10 @@ mod tests {
         apply_detail_projection(&mut list,&matched,&page,0,true);
         assert!(list.is_empty());
         page.bind(AchievementPageScope { online:false, ..scope });
-        assert!(!page.global && !page.editing && page.query.is_empty() && page.draft.is_empty());
+        assert!(page.global && !page.editing && page.query.is_empty() && page.draft.is_empty());
+        let other = AchievementPageScope { app: 10, ..page.scope.clone().unwrap() };
+        page.bind(other);
+        assert!(!page.global);
     }
 
     #[test]
