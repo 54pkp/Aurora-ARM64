@@ -7181,3 +7181,5 @@
 "No gyro bias is applied to this game." = "Для этой игры не применяется компенсация смещения гироскопа."
 "Return to the game and keep the controller still. Calibration has 15 seconds from Start." = "Вернитесь в игру и держите контроллер неподвижно. На калибровку даётся 15 секунд с момента запуска."
 "The active account changed. Open this profile again." = "Активный аккаунт изменился. Откройте этот профиль заново."
+"Image scale change was not confirmed. Check the current display." = "Изменение масштаба изображения не подтверждено. Проверьте текущий дисплей."
+"Saved per external display for the current verified mode." = "Настройка сохраняется отдельно для каждого внешнего дисплея в текущем подтверждённом режиме."

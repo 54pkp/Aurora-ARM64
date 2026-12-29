@@ -7058,3 +7058,5 @@
 "No gyro bias is applied to this game." = "此游戏未应用陀螺仪零偏补偿。"
 "Return to the game and keep the controller still. Calibration has 15 seconds from Start." = "请返回游戏并保持控制器静止。校准从启动起有 15 秒。"
 "The active account changed. Open this profile again." = "当前账户已切换。请重新打开此个人资料。"
+"Image scale change was not confirmed. Check the current display." = "图像缩放更改尚未得到确认。请检查当前显示器。"
+"Saved per external display for the current verified mode." = "按外接显示器分别保存，仅适用于当前已验证的模式。"
