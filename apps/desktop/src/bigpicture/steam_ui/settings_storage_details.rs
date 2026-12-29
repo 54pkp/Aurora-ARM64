@@ -1062,6 +1062,80 @@ fn root_legend_positions(sizes: &[egui::Vec2], width: f32, gap: f32, line_gap: f
     (positions, top + line_height)
 }
 
+struct RootLegendItem {
+    title: Arc<Galley>,
+    amount: Arc<Galley>,
+    amount_offset: egui::Vec2,
+    size: egui::Vec2,
+}
+
+// The value columns are a property of the viewport and font, not the free
+// space on whichever drive happens to be selected. Reserve the full B..TB
+// display range and the unknown state; the samples are never drawn.
+fn root_legend_items(
+    p: &Painter, labels: [String; 6], values: [Option<u64>; 6],
+    font: FontId, inner: f32, prefix: f32, dot: f32, scale: f32,
+) -> [RootLegendItem; 6] {
+    use egui::vec2;
+    let text_width = (inner - prefix).max(1.0);
+    let unknown = t!("Unknown");
+    let measure = |value: &str| p.layout_no_wrap(
+        value.to_owned(), font.clone(), Color32::PLACEHOLDER,
+    );
+    // Use the widest digit in this font so a change from 1 to 8 cannot
+    // move the next category even with proportional numerals.
+    let digit = ('0'..='9')
+        .map(|c| (c, measure(&c.to_string()).size().x))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or('8', |(c, _)| c)
+        .to_string();
+    let fraction = digit.repeat(2);
+    let pad_value = |digits: usize, unit: &str|
+        format!("{}.{fraction} {unit}", digit.repeat(digits));
+    let probes = [
+        format!("{} {}", digit.repeat(4), t!("B")),
+        pad_value(4, t!("KB")),
+        pad_value(4, t!("MB")),
+        pad_value(4, t!("GB")),
+        pad_value(8, t!("TB")), // u64::MAX rounds to 16777216.00 TB.
+        unknown.to_owned(),
+    ];
+    let amount_width = probes.iter().map(|s| measure(s).size().x)
+        .fold(0.0_f32, f32::max).ceil();
+    let amount_height = probes.iter().map(|s|
+        storage_text_galley(p, s, font.clone(), text_width).size().y
+    ).fold(0.0_f32, f32::max);
+    let inline_gap = (4.0 * scale).min(text_width * 0.12);
+    let stack_gap = 2.0 * scale;
+
+    std::array::from_fn(|i| {
+        let value = values[i].map(usage_bytes).unwrap_or_else(|| unknown.to_owned());
+        let title = measure(&labels[i]);
+        let amount = measure(&value);
+        let reserved = amount_width.max(amount.size().x.ceil());
+        let natural = title.size().x.ceil() + inline_gap + reserved;
+        if natural <= text_width {
+            let height = title.size().y.max(amount.size().y).max(dot);
+            RootLegendItem {
+                amount_offset: vec2(title.size().x.ceil() + inline_gap, 0.0),
+                size: vec2(prefix + natural, height),
+                title, amount,
+            }
+        } else {
+            let title = if title.size().x <= text_width { title }
+                else { storage_text_galley(p, &labels[i], font.clone(), text_width) };
+            let amount = if amount.size().x <= text_width { amount }
+                else { storage_text_galley(p, &value, font.clone(), text_width) };
+            let offset = title.size().y.max(dot) + stack_gap;
+            RootLegendItem {
+                amount_offset: vec2(0.0, offset),
+                size: vec2(inner, offset + amount_height.max(amount.size().y)),
+                title, amount,
+            }
+        }
+    })
+}
+
 pub(super) fn paint_root_capacity(
     p: &Painter, origin: Pos2, width: f32, scale: f32, text_scale: f32,
     label: &str, model: &RootCapacity,
@@ -1113,28 +1187,25 @@ pub(super) fn paint_root_capacity(
     let font = settings_paint::with_text_scale(w::font_semibold(10.0 * s), text_scale);
     let dot = (8.0 * s).min(inner * 0.18);
     let before_text = dot + (4.0 * s).min(inner * 0.12);
-    let galleys: Vec<_> = usage_labels().into_iter().zip(model.values)
-        .map(|(title, measured)| {
-            let size = measured.map(usage_bytes)
-                .unwrap_or_else(|| t!("Unknown").to_owned());
-            storage_text_galley(p, &format!("{title} {size}"), font.clone(), inner - before_text)
-        }).collect();
-    let sizes: Vec<_> = galleys.iter().map(|g|
-        vec2((before_text + g.size().x).min(inner), g.size().y.max(dot))).collect();
+    let items = root_legend_items(p, usage_labels(), model.values, font.clone(),
+        inner, before_text, dot, s);
+    let sizes = items.each_ref().map(|item| item.size);
     let (positions, height) = root_legend_positions(&sizes, inner, 10.0 * s, 4.0 * s);
     let legend = pos2(left, bar.bottom() + 8.0 * s);
     let clip = Rect::from_min_size(legend, vec2(inner, height)).intersect(p.clip_rect());
     let p = p.with_clip_rect(clip);
-    for (i, (g, pos)) in galleys.into_iter().zip(positions).enumerate() {
+    for (i, (item, pos)) in items.into_iter().zip(positions).enumerate() {
         let top = legend + pos.to_vec2();
-        let center = top + vec2(dot / 2.0, (g.size().y.min(font.size * 1.2)).max(dot) / 2.0);
+        let center = top + vec2(dot / 2.0, (item.title.size().y.min(font.size * 1.2)).max(dot) / 2.0);
         if model.values[i].is_some() {
             p.circle_filled(center, dot / 2.0, USAGE_COLORS[i]);
         } else {
             p.circle_stroke(center, (dot / 2.0 - 0.5).max(0.0),
                 Stroke::new(1.0, SpPalette::GREYNEUTRAL_11));
         }
-        p.galley(top + vec2(before_text, 0.0), g, SpPalette::GREYNEUTRAL_12);
+        let text = top + vec2(before_text, 0.0);
+        p.galley(text, item.title, SpPalette::GREYNEUTRAL_12);
+        p.galley(text + item.amount_offset, item.amount, SpPalette::GREYNEUTRAL_11);
     }
     legend.y + height + 14.0 * s
 }
@@ -2647,6 +2718,72 @@ mod tests {
                     assert!(boxes[..i].iter().all(|old| !old.intersects(*chip)));
                 }
                 if width == 180.0 { assert!(height > sizes[0].y); }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_storage_capacity_legend_keeps_six_category_anchors_across_volumes() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let small = [Some(1), Some(2), Some(3), None, Some(4), Some(0)];
+        let huge = [Some(1 << 50), Some(1 << 43), Some(1 << 34),
+            Some(1 << 25), None, Some(1 << 54)];
+        let titles = usage_labels();
+        let path = "/fixture/DistinctVolumeWithUnbrokenName/SteamLibrary";
+        for text_scale in [1.0, 1.42, 1.5] {
+            for width in [98.0, 280.0, 984.0] {
+                let origin = pos2(20.0, 20.0);
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let p = ui.painter();
+                    let scale: f32 = 1.0;
+                    let inner = width - 2.0 * (8.0 * scale).min(width * 0.12);
+                    let dot = (8.0 * scale).min(inner * 0.18);
+                    let prefix = dot + (4.0 * scale).min(inner * 0.12);
+                    let font = settings_paint::with_text_scale(w::font_semibold(10.0), text_scale);
+                    let make = |values| root_legend_items(p, titles.clone(), values, font.clone(),
+                        inner, prefix, dot, scale);
+                    let tiny = make(small);
+                    let large = make(huge);
+                    let sizes = tiny.each_ref().map(|item| item.size);
+                    let (positions, height) = root_legend_positions(&sizes, inner, 10.0, 4.0);
+                    let sizes_large = large.each_ref().map(|item| item.size);
+                    assert_eq!(root_legend_positions(&sizes_large, inner, 10.0, 4.0),
+                        (positions.clone(), height));
+                    for (i, chip) in large.iter().enumerate() {
+                        let position = positions[i];
+                        let text_origin = position + egui::vec2(prefix, 0.0);
+                        let title = Rect::from_min_size(text_origin, chip.title.size());
+                        let amount = Rect::from_min_size(text_origin + chip.amount_offset, chip.amount.size());
+                        let cell = Rect::from_min_size(position, chip.size);
+                        assert!(cell.contains_rect(title) && cell.contains_rect(amount));
+                        assert!(!title.intersect(amount).is_positive());
+                        assert!(!chip.title.elided && !chip.amount.elided);
+                        assert_eq!(chip.title.job.text, titles[i]);
+                        assert_eq!(chip.amount.job.text, huge[i].map(usage_bytes)
+                            .unwrap_or_else(|| t!("Unknown").to_owned()));
+                    }
+                    // Same position/reserved height for the next scroll row;
+                    // independent data, not cached labels from the old volume.
+                    let capacity = |path, inode, values, total| RootCapacity {
+                        volume: root_focus_volume(path, inode, Instant::now()),
+                        frame: 0, pass: 0, values, total: Some(total),
+                    };
+                    let small_model = capacity("/fixture/small", 1, small, 16);
+                    let huge_model = capacity("/fixture/large", 2, huge, 1 << 55);
+                    assert_eq!(
+                        paint_root_capacity(p, origin, width, scale, text_scale, path, &small_model),
+                        paint_root_capacity(p, origin, width, scale, text_scale, path, &huge_model),
+                    );
+                });
+                out.textures_delta.clear();
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(text) if text.galley.job.text == path)));
+                for i in [1, 3] {
+                    let amount = usage_bytes(huge[i].unwrap());
+                    assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                        egui::Shape::Text(text) if text.galley.job.text == amount)));
+                }
             }
         }
     }
