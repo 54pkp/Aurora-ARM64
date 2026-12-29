@@ -11,6 +11,10 @@ impl Activity {
     pub fn observe(&mut self, now: Instant, active: bool) {
         if active {
             self.last_input = Some(now);
+        } else if self.last_input.is_some_and(|last| now < last) {
+            // Retire the previous clock's activity; a later quiet sample must
+            // not reheat this reader just by catching up with the old clock.
+            self.reset();
         }
     }
 
@@ -23,7 +27,9 @@ impl Activity {
     }
 
     pub fn is_recent(&self, now: Instant, duration: Duration) -> bool {
-        self.last_input.is_some_and(|last| now.saturating_duration_since(last) < duration)
+        self.last_input
+            .and_then(|last| now.checked_duration_since(last))
+            .is_some_and(|age| age < duration)
     }
 }
 
@@ -41,6 +47,23 @@ mod tests {
         removed.reset();
         assert_eq!(removed.last_input(), None);
         assert_eq!(unaffected.last_input(), Some(now));
+    }
+
+    #[test]
+    fn w52_idle_clock_rollback_requires_fresh_input_to_resume_hot_polling() {
+        let earlier = Instant::now();
+        let t = earlier + Duration::from_millis(1);
+        let window = Duration::from_millis(250);
+        let mut activity = Activity::default();
+        activity.observe(t, true);
+        assert!(!activity.is_recent(earlier, window));
+        activity.observe(earlier, false);
+        activity.observe(t, false);
+        assert_eq!(activity.last_input(), None);
+        assert!(!activity.is_recent(t, window));
+        activity.observe(t, true);
+        assert!(activity.is_recent(t + window - Duration::from_millis(1), window));
+        assert!(!activity.is_recent(t + window, window));
     }
 
     #[test]

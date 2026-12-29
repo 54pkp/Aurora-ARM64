@@ -6,7 +6,7 @@
 //! data model and never performs automatic sysfs writes.
 
 use serde::{Deserialize, Serialize};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Minimum allowed soft-pull threshold for dual-stage triggers.
 pub const SOFT_PULL_MIN: f32 = 0.05;
@@ -187,6 +187,9 @@ impl MotorWrite {
     pub(super) fn accepted(self) -> bool { matches!(self, Self::Accepted(_)) }
 }
 
+const SDL_STOP_ATTEMPTS: u8 = 3;
+const SDL_STOP_RETRY: Duration = Duration::from_millis(16);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MotorLease {
     serial: u64,
@@ -194,6 +197,8 @@ struct MotorLease {
     transport: MotorTransport,
     deadline: Instant,
     revoked: bool,
+    sdl_stop_attempts: u8,
+    sdl_last_stop: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -223,7 +228,8 @@ impl AcceptedMotor {
         self.serial = serial;
         self.lease = if ms != 0 && motors != (0, 0) {
             Some(MotorLease { serial, source, transport, revoked: false,
-                deadline: accepted_at + std::time::Duration::from_millis(u64::from(ms)) })
+                deadline: accepted_at + Duration::from_millis(u64::from(ms)),
+                sdl_stop_attempts: 0, sdl_last_stop: None })
         } else { None };
         MotorWrite::Accepted(self.lease.map(|lease| lease.serial))
     }
@@ -232,11 +238,27 @@ impl AcceptedMotor {
         stop_exact: impl FnOnce() -> bool,
     ) {
         self.expire(now);
-        if let Some(MotorLease { source: MotorSource::Diagnostic(stamp), transport: MotorTransport::Sdl, .. }) = self.lease
-            && !keep(stamp) && stop_exact()
+        if self.retired { return; }
+        let Some(lease) = self.lease.as_mut() else { return; };
+        let MotorSource::Diagnostic(stamp) = lease.source else { return; };
+        if lease.transport != MotorTransport::Sdl { return; }
+
+        // Losing the exact route is irreversible for this accepted effect,
+        // even if the same logical endpoint is advertised in a later sample.
+        if !lease.revoked && keep(stamp) { return; }
+        lease.revoked = true;
+        if lease.sdl_stop_attempts >= SDL_STOP_ATTEMPTS
+            || lease.sdl_last_stop.is_some_and(|last| {
+                now.checked_duration_since(last).is_none_or(|age| age < SDL_STOP_RETRY)
+            })
         {
-            self.lease = None;
+            return;
         }
+        // The reader can visit here twice per frame. Bound rejected zeroes
+        // without scheduling a new wake or releasing another owner's motor.
+        lease.sdl_stop_attempts += 1;
+        lease.sdl_last_stop = Some(now);
+        if stop_exact() { self.lease = None; }
     }
 
     pub(super) fn retire(&mut self) { self.retired = true; }
@@ -248,18 +270,23 @@ impl AcceptedMotor {
     }
 
     // Rebinding a composite target fences queued fallback work and retires
-    // only its test effect. The exact worker erases that effect, not another
-    // accepted driver's output. Preserve any real non-test owner.
+    // its diagnostic effect, regardless of which transport accepted it.
+    // SDL stops only on the original reader; Evdev erases the original FD's
+    // exact effect. Neither path takes ownership from a non-test writer.
     pub(super) fn invalidate_route(&mut self) {
         if let Some(next) = self.route_generation.checked_add(1) { self.route_generation = next; }
         else { self.retire(); }
-        self.revoke_evdev(|_| false);
+        if let Some(lease) = self.lease.as_mut()
+            && matches!(lease.source, MotorSource::Diagnostic(_))
+        {
+            lease.revoked = true;
+        }
     }
 
     pub(super) fn revoke_evdev(&mut self, keep: impl FnOnce(PulseStamp) -> bool) {
         if let Some(lease) = self.lease.as_mut()
             && let MotorSource::Diagnostic(stamp) = lease.source
-            && lease.transport == MotorTransport::Evdev && !keep(stamp)
+            && lease.transport == MotorTransport::Evdev && !lease.revoked && !keep(stamp)
         {
             lease.revoked = true;
         }
@@ -396,9 +423,9 @@ impl DiagnosticPulseTicket {
     pub fn feedback(&self, now: Instant) -> Option<PulseFeedback> {
         let pulses = super::TEST_PULSES.lock().unwrap_or_else(|e| e.into_inner());
         let entry = pulses.ticket_entry(self)?;
-        entry.scope.as_ref()?.is_current(&self.id).then(|| {
-            entry.state.observed(now.saturating_duration_since(entry.created))
-        }).flatten()
+        let age = entry.age(now)?;
+        if !entry.scope.as_ref()?.is_current(&self.id) { return None; }
+        entry.state.observed(age)
     }
 
     /// Revoke this ticket only. The actual motor-owning reader/worker
@@ -423,9 +450,15 @@ struct PulseEntry {
 }
 
 impl PulseEntry {
+    fn age(&self, now: Instant) -> Option<Duration> {
+        // Saturating a backwards sample to zero would make an old request
+        // look freshly queued (or an old acknowledgement look current).
+        now.checked_duration_since(self.created)
+    }
+
     fn pending(&self, now: Instant) -> bool {
         self.state == PulseFeedback::Requested
-            && now.saturating_duration_since(self.created).as_secs() < 2
+            && self.age(now).is_some_and(|age| age.as_secs() < 2)
     }
 
     fn can_dispatch(&self, id: &str, now: Instant) -> bool {
@@ -439,11 +472,10 @@ impl InstancePulses {
     }
 
     fn request_inner(&mut self, id: &str, now: Instant, scope: Option<DiagnosticPulseScope>) -> Option<PulseStamp> {
-        self.entries.retain(|_, entry| now.saturating_duration_since(entry.created).as_secs() < 8);
+        self.entries.retain(|_, entry| entry.age(now).is_some_and(|age| age.as_secs() < 8));
         if self.entries.get(id).is_some_and(|entry| {
-            let elapsed = now.saturating_duration_since(entry.created);
-            elapsed.as_millis() < 350
-                || (elapsed.as_secs() < 2 && entry.state == PulseFeedback::Requested)
+            entry.age(now).is_some_and(|elapsed| elapsed.as_millis() < 350)
+                || entry.pending(now)
         }) || (self.entries.len() >= 32 && !self.entries.contains_key(id)) {
             return None;
         }
@@ -458,8 +490,10 @@ impl InstancePulses {
     pub fn take(&mut self, now: std::time::Instant) -> std::collections::BTreeMap<String, PulseStamp> {
         self.entries.iter_mut().filter_map(|(id, entry)| {
             if !std::mem::take(&mut entry.queued) { return None; }
-            if now.saturating_duration_since(entry.created).as_secs() >= 2 {
-                entry.state = PulseFeedback::NotDelivered;
+            if !entry.pending(now) {
+                if entry.state == PulseFeedback::Requested {
+                    entry.state = PulseFeedback::NotDelivered;
+                }
                 return None;
             }
             Some((id.clone(), entry.stamp))
@@ -511,7 +545,7 @@ impl InstancePulses {
     fn accepted_entry(&self, stamp: PulseStamp, now: Instant) -> Option<(&str, &DiagnosticPulseScope)> {
         let (id, entry) = self.entries.iter().find(|(_, entry)| entry.stamp == stamp
             && entry.state == PulseFeedback::DriverAccepted
-            && now.saturating_duration_since(entry.created).as_secs() < 8)?;
+            && entry.age(now).is_some_and(|age| age.as_secs() < 8))?;
         Some((id.as_str(), entry.scope.as_ref()?))
     }
 
@@ -532,7 +566,7 @@ impl InstancePulses {
 
     pub fn feedback(&self, id: &str, now: std::time::Instant) -> Option<PulseFeedback> {
         let entry = self.entries.get(id)?;
-        entry.state.observed(now.saturating_duration_since(entry.created))
+        entry.state.observed(entry.age(now)?)
     }
 }
 
@@ -559,6 +593,57 @@ fn w52_accepted_motor_stops_only_exact_test_after_rejection_or_revocation() {
     assert!(motor.write(test, MotorTransport::Sdl, (1, 2), 150, now, || Some(now)).accepted());
     motor.release_sdl(now + Duration::from_millis(150), |_| false, stop);
     assert_eq!(stops.get(), 1, "natural expiry never issues a zero");
+}
+
+#[cfg(test)]
+#[test]
+fn w52_rebinding_latches_sdl_test_revoke_and_bounds_rejected_stops() {
+    use std::cell::Cell;
+    let t = Instant::now();
+    let mut motor = AcceptedMotor::default();
+    let stops = Cell::new(0);
+    let stale = MotorSource::Diagnostic(21);
+    assert!(motor.write(stale, MotorTransport::Sdl, (1, 2), 120, t, || Some(t)).accepted());
+    motor.invalidate_route();
+    // The route can compare equal again after a composite rebind. This old
+    // accepted effect is still revoked and can never become current again.
+    for ms in 0..120 {
+        for _ in 0..2 {
+            motor.release_sdl(t + Duration::from_millis(ms), |_| true, || {
+                stops.set(stops.get() + 1);
+                false
+            });
+        }
+    }
+    assert_eq!(stops.get(), 3);
+    let soon = t + Duration::from_millis(119);
+    assert_eq!(motor.write(MotorSource::Diagnostic(22), MotorTransport::Sdl, (1, 2), 120, soon,
+        || panic!("rejected stops are not permission to replace the old lease")), MotorWrite::Blocked);
+    let expired = t + Duration::from_millis(120);
+    motor.release_sdl(expired, |_| false, || panic!("natural expiry must not send an extra zero"));
+    assert!(motor.write(MotorSource::Diagnostic(22), MotorTransport::Sdl, (1, 2), 120,
+        expired, || Some(expired)).accepted());
+}
+
+#[cfg(test)]
+#[test]
+fn w52_revoked_sdl_never_stops_an_accepted_successor_or_retries_a_done_stop() {
+    let t = Instant::now();
+    let mut motor = AcceptedMotor::default();
+    assert!(motor.write(MotorSource::Diagnostic(30), MotorTransport::Sdl, (1, 2), 120, t, || Some(t)).accepted());
+    motor.release_sdl(t, |_| false, || false);
+    let before_retry = t + Duration::from_millis(15);
+    motor.release_sdl(before_retry, |_| false, || panic!("too early to retry"));
+    let retry = t + Duration::from_millis(16);
+    motor.release_sdl(retry, |_| panic!("revocation must not be revalidated"), || true);
+    motor.release_sdl(retry, |_| false, || panic!("one successful stop clears ownership"));
+
+    assert!(motor.write(MotorSource::Diagnostic(31), MotorTransport::Sdl, (1, 2), 120, retry, || Some(retry)).accepted());
+    motor.invalidate_route();
+    assert!(motor.write(MotorSource::Other, MotorTransport::Sdl, (3, 4), 120, retry, || Some(retry)).accepted());
+    motor.release_sdl(retry + Duration::from_millis(16), |_| false, || panic!("old retry stopped the successor"));
+    assert_eq!(motor.write(MotorSource::Diagnostic(32), MotorTransport::Sdl, (1, 2), 120, retry,
+        || panic!("successor must retain its lease")), MotorWrite::Blocked);
 }
 
 #[cfg(test)]
@@ -732,6 +817,32 @@ fn w08_k6_identify_routes_by_connection_and_ignores_cancelled_late_receipt() {
     assert_eq!(queue.feedback("sdl-dual-2", now), Some(DriverAccepted));
     assert!(queue.request("sdl-dual-3", now)); // same model, new instance
     assert_eq!(queue.feedback("sdl-dual-3", now), Some(Requested));
+}
+
+#[cfg(test)]
+#[test]
+fn w52_backwards_reader_time_never_admits_or_restamps_old_pulses() {
+    use PulseFeedback::{DriverAccepted, NotDelivered, Requested};
+    let earlier = Instant::now();
+    let t = earlier + Duration::from_millis(5);
+    let mut queue = InstancePulses::default();
+    let stamp = queue.request_inner("reused-id", t, None).unwrap();
+    assert!(!queue.active_for("reused-id", stamp, earlier));
+    assert!(queue.source(stamp, earlier).is_none());
+    queue.record(stamp, true, earlier);
+    assert_eq!(queue.feedback("reused-id", earlier), None);
+    assert!(queue.take(earlier).is_empty());
+    assert_eq!(queue.feedback("reused-id", t), Some(NotDelivered));
+    assert!(queue.take(t).is_empty());
+
+    let new = queue.request_inner("reused-id", earlier, None).unwrap();
+    assert_ne!(stamp, new);
+    assert_eq!(queue.take(earlier)["reused-id"], new);
+    queue.record(stamp, true, t);
+    assert_eq!(queue.feedback("reused-id", t), Some(Requested));
+    queue.record(new, true, t);
+    assert_eq!(queue.feedback("reused-id", t), Some(DriverAccepted));
+    assert_eq!(queue.feedback("reused-id", earlier + Duration::from_secs(8)), None);
 }
 
 // ------------------------------------------------------------------ Thumbstick LED Preset
