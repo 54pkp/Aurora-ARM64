@@ -1950,6 +1950,21 @@ fn steam_muted_footer_row(
     activated
 }
 
+// Passive readback, laid out in the same clipped scroll body as the plugin cards.
+fn steam_inventory_note(rows: &mut DrawerRows<'_>, text: &str) {
+    let s = rows.s;
+    let rect = paint::wrapped(
+        rows.ui.painter(),
+        egui::pos2(rows.span.min + 12.0 * s, rows.y + 4.0 * s),
+        text,
+        w::font(13.0 * s),
+        STEAM_MUTED_FOOTER_COLOR,
+        (rows.span.span() - 24.0 * s).max(1.0),
+        usize::MAX,
+    );
+    rows.y = rect.bottom() + 8.0 * s;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_picker_body(
     rows: &mut DrawerRows<'_>,
@@ -2031,18 +2046,18 @@ fn render_picker_body(
                 body.note(t!("Loading…"));
                 return action;
             }
-            if visible_count == 0 && installed.hidden_count == 0 && disabled_count == 0 {
-                if installed.unavailable {
-                    if runtime_ok {
-                        body.note(t!("Cannot read the local Decky plugins folder."));
-                    }
-                } else if installed.unreadable == 0 {
-                    body.note(if runtime_ok {
-                        t!("No plugins are visible.")
-                    } else {
-                        t!("No Decky plugins are installed.")
-                    });
-                }
+            if visible_count == 0
+                && installed.hidden_count == 0
+                && disabled_count == 0
+                && !installed.unavailable
+                && !installed.truncated
+                && installed.unreadable == 0
+            {
+                body.note(if runtime_ok {
+                    t!("No plugins are visible.")
+                } else {
+                    t!("No Decky plugins are installed.")
+                });
             }
             if installed.hidden_count > 0 || disabled_count > 0 {
                 body.y += 6.0 * body.s;
@@ -2084,6 +2099,20 @@ fn render_picker_body(
                     4,
                 );
                 body.y = rect.bottom() + 8.0 * s;
+            }
+            // Only a complete directory read can be empty. In particular,
+            // a discovery-limit abort is unavailable *and* truncated and
+            // has no prefix of plugins to claim as displayed.
+            if installed.unavailable {
+                steam_inventory_note(body, t!("Cannot read the local Decky plugins folder."));
+            } else if installed.unreadable > 0 {
+                steam_inventory_note(body, &t!(
+                    "Skipped unavailable or duplicate plugin entries: {n}",
+                    n = installed.unreadable
+                ));
+            }
+            if installed.truncated {
+                steam_inventory_note(body, t!("Scan incomplete"));
             }
             action
         });
@@ -7220,6 +7249,10 @@ mod tests {
             }).collect();
             assert!(texts.iter().any(|t| t == "1 个插件已隐藏"), "missing zh-CN hidden footer: {texts:?}");
             assert!(texts.iter().any(|t| t == "1 个插件已禁用"), "missing zh-CN disabled footer: {texts:?}");
+            assert!(
+                texts.iter().any(|text| text == &t!("Skipped unavailable or duplicate plugin entries: {n}", n = 2)),
+                "skipped entries must have a separate passive tail note: {texts:?}"
+            );
             let hidden_rect = ctx.read_response(qa_id("decky-hidden-footer")).expect("hidden footer").interact_rect;
             let disabled_rect = ctx.read_response(qa_id("decky-disabled-footer")).expect("disabled footer").interact_rect;
             assert!(hidden_rect.top() >= eighth.bottom(), "hidden footer must sit below all visible plugins");
@@ -7275,6 +7308,153 @@ mod tests {
             let sticky_store = ctx.read_response(qa_id("decky-store")).expect("sticky store").interact_rect;
             assert!((sticky_gear.top() - viewport.top()).abs() < 0.5, "header must stay sticky at viewport.top()");
             assert!((sticky_store.top() - viewport.top()).abs() < 0.5, "store button must stay sticky at viewport.top()");
+        });
+    }
+
+    #[test]
+    fn w52_decky_root_scan_readout_distinguishes_empty_stopped_and_partial() {
+        use super::super::super::focus::{Focus, Place};
+
+        crate::builtin::with_language(i18n::Lang::English, || {
+            let empty = t!("No plugins are visible.");
+            let not_installed = t!("No Decky plugins are installed.");
+            let cannot_read = t!("Cannot read the local Decky plugins folder.");
+            let incomplete = t!("Scan incomplete");
+            let skipped = t!("Skipped unavailable or duplicate plugin entries: {n}", n = 2);
+            let loading = t!("Loading…");
+            let loader = error_text(Failure::NoLoader);
+            let denied = || Inventory { unavailable: true, ..Default::default() };
+            let aborted = || Inventory {
+                unavailable: true,
+                truncated: true,
+                unreadable: 2,
+                ..Default::default()
+            };
+            let skipped_all = || Inventory { unreadable: 2, ..Default::default() };
+            let cases = [
+                (Inventory::default(), true, true, None, vec![empty]),
+                (Inventory::default(), false, true, None, vec![not_installed]),
+                (denied(), true, true, None, vec![cannot_read]),
+                (denied(), false, true, Some(loader), vec![loader, cannot_read]),
+                (aborted(), true, true, None, vec![cannot_read, incomplete]),
+                (skipped_all(), true, true, None, vec![skipped.as_str()]),
+                (
+                    Inventory { plugins: vec![loaded_plugin("Retained plugin")], unreadable: 2, ..Default::default() },
+                    true, true, None, vec![skipped.as_str()]
+                ),
+                (
+                    Inventory { plugins: vec![loaded_plugin("Retained plugin")], truncated: true, ..Default::default() },
+                    true, true, None, vec![incomplete]
+                ),
+                (aborted(), true, false, None, vec![loading]),
+            ];
+            let messages = [empty, not_installed, cannot_read, incomplete, skipped.as_str(), loading, loader];
+            let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 640.0));
+            let theme = ui::Theme::default();
+            for (inventory, runtime_ok, context_ready, notice, expected) in cases {
+                let ctx = wave10_test_context();
+                let mut focus = Focus::default();
+                let mut cache = std::collections::HashMap::new();
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                    focus.begin_drawer(ui, None, false, |_| false, false);
+                    let mut rows = DrawerRows {
+                        ui, theme: &theme, focus: &mut focus,
+                        clip: viewport, span: viewport.x_range().shrink(16.0),
+                        y: 0.0, s: 1.0, active: true, place: Place::Page, open_style: true,
+                    };
+                    assert_eq!(render_picker_body(
+                        &mut rows, &inventory, runtime_ok, false, notice, &[],
+                        &mut cache, true, true, false, context_ready, false,
+                    ), PickerAction::None);
+                });
+                output.textures_delta.clear();
+                let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text()),
+                    _ => None,
+                }).collect();
+                for text in messages {
+                    assert_eq!(texts.iter().filter(|&&actual| actual == text).count(), usize::from(expected.contains(&text)),
+                        "unexpected root text {text:?} for expected {expected:?}, got {texts:?}");
+                }
+                assert!(!texts.contains(&t!("Showing the first 256 plugins.")));
+                if let Some(plugin) = inventory.plugins.first() {
+                    assert!(ctx.read_response(plugin_id(plugin)).is_some());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn w52_decky_root_scan_readout_scrolls_after_hidden_and_disabled_rows() {
+        use super::super::super::focus::{Dir, Focus, Place};
+
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            let skipped = t!("Skipped unavailable or duplicate plugin entries: {n}", n = 2);
+            let incomplete = t!("Scan incomplete");
+            let mut inventory = Inventory {
+                plugins: (1..=18).map(|n| loaded_plugin(&format!("Fixture {n}"))).collect(),
+                hidden_count: 1, unreadable: 2, truncated: true, ..Default::default()
+            };
+            let mut disabled = loaded_plugin("Disabled fixture");
+            disabled.status = Status::Disabled;
+            inventory.plugins.push(disabled);
+            let theme = ui::Theme::default();
+            for (width, scale) in [(420.0, 1.0), (360.0, 1.42), (320.0, 1.5)] {
+                let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 640.0));
+                let ctx = wave10_test_context();
+                let mut focus = Focus::default();
+                let mut cache = std::collections::HashMap::new();
+                let mut draw = |y: f32, focus: &mut Focus, direction: Option<Dir>, confirm: bool| {
+                    let mut end_y = 0.0;
+                    let mut action = PickerAction::None;
+                    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                        focus.begin_drawer(ui, direction, confirm, |_| false, false);
+                        let mut rows = DrawerRows {
+                            ui, theme: &theme, focus,
+                            clip: viewport, span: viewport.x_range().shrink(16.0),
+                            y, s: scale, active: true, place: Place::Page, open_style: true,
+                        };
+                        action = render_picker_body(
+                            &mut rows, &inventory, true, false, None, &[],
+                            &mut cache, true, true, false, true, false,
+                        );
+                        end_y = rows.y;
+                    });
+                    output.textures_delta.clear();
+                    (end_y, action, output.shapes)
+                };
+                let (end, _, _) = draw(0.0, &mut focus, None, false);
+                assert!(end > viewport.bottom(), "long fixture must scroll at {scale}");
+                let scroll_y = viewport.bottom() - end - 4.0 * scale;
+                let (_, _, shapes) = draw(scroll_y, &mut focus, None, false);
+                let hidden = ctx.read_response(qa_id("decky-hidden-footer")).expect("hidden footer").interact_rect;
+                let disabled = ctx.read_response(qa_id("decky-disabled-footer")).expect("disabled footer").interact_rect;
+                let text_rect = |label: &str| {
+                    shapes.iter().find_map(|shape| {
+                        let egui::Shape::Text(text) = &shape.shape else { return None };
+                        (text.galley.text() == label)
+                            .then(|| (egui::Rect::from_min_size(text.pos, text.galley.size()), shape.clip_rect))
+                    }).expect("visible scan label")
+                };
+                let (skip, skip_clip) = text_rect(&skipped);
+                let (tail, tail_clip) = text_rect(incomplete);
+                assert!(hidden.bottom() <= disabled.top());
+                assert!(disabled.bottom() <= skip.top() && skip.bottom() <= tail.top());
+                assert!(skip_clip.contains_rect(skip) && tail_clip.contains_rect(tail));
+                let refresh = qa_id("decky-refresh");
+                let gear = qa_id("decky-manage");
+                assert!((ctx.read_response(refresh).expect("sticky Refresh").interact_rect.top() - viewport.top()).abs() < 0.5);
+
+                // The extra text adds body height, not actionable targets.
+                focus.current = Some(refresh);
+                assert_eq!(draw(scroll_y, &mut focus, None, true).1, PickerAction::Refresh);
+                focus.current = Some(gear);
+                assert_eq!(draw(scroll_y, &mut focus, None, true).1, PickerAction::Manage);
+                focus.current = Some(qa_id("decky-hidden-footer"));
+                let _ = draw(scroll_y, &mut focus, None, false);
+                assert_eq!(draw(scroll_y, &mut focus, Some(Dir::Down), false).1, PickerAction::None);
+                assert_eq!(focus.current, Some(qa_id("decky-disabled-footer")));
+            }
         });
     }
 
