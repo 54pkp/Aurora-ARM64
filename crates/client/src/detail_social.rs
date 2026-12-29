@@ -13,6 +13,12 @@ const NEWS_COUNT: u32 = 20;
 // SteamUI UserNews.GetUserNews#1, official filter bit flags (not wire eventtype IDs).
 const NEWS_FILTER_FLAGS: u32 = 2 | 4 | 128 | 256 | 512 | 1024 | 4096 | 131072;
 const MAX_STATUS_CHARS: usize = 1000;
+// Bound the hydration tail independently of the initial (already timed) CM
+// news call. A stuck status cannot spend the entire tail or multiply the
+// usual 30s request timeout by every row in the first packet.
+const NEWS_HYDRATION_BUDGET: std::time::Duration = std::time::Duration::from_secs(12);
+const NEWS_STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+const NEWS_HYDRATION_FAILED: &str = "Could not load activity.";
 
 pub(crate) fn active_language() -> String {
     crate::ipc::preferred_steam_ui_language().unwrap_or_else(|| i18n::language().steam_name()).to_owned()
@@ -133,26 +139,123 @@ fn user_news_request(app_id:AppId, language:&str) -> GetUserNewsRequest {
     GetUserNewsRequest { count:Some(NEWS_COUNT), starttime:Some(0), endtime:Some(0), language:Some(language.to_owned()), filterflags:Some(NEWS_FILTER_FLAGS), filterappid:Some(app_id) }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum StatusHydration {
+    Visible(String),
+    NotVisible,
+    Unresolved,
+}
+
+fn status_hydration(
+    result: Result<CPlayerGetPostedStatusResponse, net::Error>,
+    app_id: AppId,
+    actor: SteamId,
+    post: u64,
+) -> StatusHydration {
+    match result {
+        Ok(reply) => status_receipt(reply, app_id, actor, post)
+            .map_or(StatusHydration::NotVisible, StatusHydration::Visible),
+        // Explicit inaccessible / missing post (EResult AccessDenied,
+        // FileNotFound=9, NoMatch=42) is not evidence of a visible row.
+        // Generic server failures, timeouts, and malformed transport replies
+        // cannot establish an empty feed. Never echo the server's detail.
+        Err(net::Error::EResult(net::eresult::ACCESS_DENIED | 9 | 42, _)) => {
+            StatusHydration::NotVisible
+        }
+        Err(_) => StatusHydration::Unresolved,
+    }
+}
+
+fn status_deadline(
+    now: tokio::time::Instant,
+    total_deadline: tokio::time::Instant,
+) -> Option<tokio::time::Instant> {
+    (now < total_deadline).then(|| (now + NEWS_STATUS_WAIT).min(total_deadline))
+}
+
+async fn hydrate_news<A, F, R>(
+    events: impl IntoIterator<Item = UserNewsEvent>,
+    names: &std::collections::HashMap<String, String>,
+    app_id: AppId,
+    authority: A,
+    mut fetch: F,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<AppUserNewsEvent>, String>
+where
+    A: Fn() -> bool,
+    F: FnMut(SteamId, u64) -> R,
+    R: std::future::Future<Output = Result<CPlayerGetPostedStatusResponse, net::Error>>,
+{
+    let mut news = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut unresolved = false;
+    for event in events.into_iter().take(NEWS_COUNT as usize) {
+        if !authority() {
+            return Err("Detail session unavailable".into());
+        }
+        let Some((actor, time)) = event_identity(&event, app_id) else { continue; };
+        // Deduplicate the identity before any secondary RPC, including a row
+        // whose first hydration failed. No accidental retry of that same post.
+        if !seen.insert((actor, time, event.eventtype)) {
+            continue;
+        }
+        let kind = if event.eventtype == Some(16) {
+            // SteamUI sp.js uses eventtime as GetPostedStatus postid.
+            let receipt = match status_deadline(tokio::time::Instant::now(), deadline) {
+                Some(until) => tokio::time::timeout_at(until, fetch(actor, time))
+                    .await
+                    .unwrap_or(Err(net::Error::Timeout)),
+                None => Err(net::Error::Timeout),
+            };
+            if !authority() {
+                return Err("Detail session unavailable".into());
+            }
+            match status_hydration(receipt, app_id, actor, time) {
+                StatusHydration::Visible(text) => Some(AppUserNewsKind::UserStatus(text)),
+                StatusHydration::NotVisible => None,
+                StatusHydration::Unresolved => {
+                    unresolved = true;
+                    None
+                }
+            }
+        } else {
+            // Preserve ordinary rows even after the status budget expires.
+            basic_kind(&event, names)
+        };
+        if let Some(kind) = kind {
+            news.push(AppUserNewsEvent { app_id, actor, time, kind });
+        }
+    }
+    if !authority() {
+        return Err("Detail session unavailable".into());
+    }
+    // Empty is authoritative only when every eligible row was resolved or
+    // ruled invisible. A genuine mixed feed must not lose its valid rows.
+    if news.is_empty() && unresolved {
+        return Err(NEWS_HYDRATION_FAILED.into());
+    }
+    news.sort_by_key(|r| std::cmp::Reverse(r.time));
+    Ok(news)
+}
+
 async fn user_news(conn:&Connection, owner:SteamId, app_id:AppId, language:&str) -> Result<Vec<AppUserNewsEvent>,String> {
     if app_id == 0 || !authenticated(conn,owner) { return Err("Detail session unavailable".into()); }
     let req=user_news_request(app_id,language);
     let response=conn.call::<_,GetUserNewsResponse>("UserNews.GetUserNews#1", &req).await.map_err(|e|e.to_string())?;
     let names:std::collections::HashMap<_,_> = response.achievement_display_data.into_iter().filter(|r|r.appid==Some(app_id)).flat_map(|r|r.achievements).take(512).filter_map(|r|Some((r.name?,r.display_name?.chars().take(160).collect()))).collect();
-    let mut news=Vec::new();
-    let mut seen=std::collections::HashSet::new();
-    for event in response.news.into_iter().take(NEWS_COUNT as usize) {
-        if !authenticated(conn,owner) { return Err("Detail session unavailable".into()); }
-        let Some((actor, time)) = event_identity(&event, app_id) else { continue; };
-        let kind = if event.eventtype==Some(16) {
-            // SteamUI sp.js uses eventtime as GetPostedStatus postid.
-            let r=conn.call::<_,CPlayerGetPostedStatusResponse>("Player.GetPostedStatus#1", &CPlayerGetPostedStatusRequest { steamid:Some(actor), postid:Some(time) }).await;
-            r.ok().and_then(|r|status_receipt(r,app_id,actor,time)).map(AppUserNewsKind::UserStatus)
-        } else { basic_kind(&event,&names) };
-        let Some(kind)=kind else {continue;};
-        if seen.insert((actor,time,event.eventtype)) { news.push(AppUserNewsEvent {app_id, actor, time, kind}); }
-    }
-    news.sort_by_key(|r|std::cmp::Reverse(r.time));
-    Ok(news)
+    hydrate_news(
+        response.news,
+        &names,
+        app_id,
+        || authenticated(conn, owner),
+        |actor, time| async move {
+            conn.call::<_, CPlayerGetPostedStatusResponse>(
+                "Player.GetPostedStatus#1",
+                &CPlayerGetPostedStatusRequest { steamid: Some(actor), postid: Some(time) },
+            ).await
+        },
+        tokio::time::Instant::now() + NEWS_HYDRATION_BUDGET,
+    ).await
 }
 
 pub(crate) async fn load_news(conn:Connection, owner:SteamId, app_id:AppId, requested:String, sink:Sink) {
@@ -513,6 +616,188 @@ mod tests {
         // A stale owner's receipt must not complete the new key.
         state.apply(&Event::DetailUserNews { owner: 101, app_id: 42, language: "french".into(), result: Ok(vec![]) });
         assert!(matches!(state.app_user_news.get(&(42, "french".into())), Some(None)));
+    }
+
+    fn activity_fixture(kind: u32, app: AppId, actor: SteamId, time: u32) -> UserNewsEvent {
+        UserNewsEvent {
+            eventtype: Some(kind),
+            gameid: Some(u64::from(app)),
+            steamid_actor: Some(actor),
+            eventtime: Some(time),
+            ..Default::default()
+        }
+    }
+
+    fn status_fixture(app: AppId, actor: SteamId, post: u64, text: &str) -> CPlayerGetPostedStatusResponse {
+        CPlayerGetPostedStatusResponse {
+            appid: Some(app),
+            accountid: Some(model::steam_id_to_account(actor)),
+            postid: Some(post),
+            status_text: Some(text.into()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn w52_activity_retry_empty_transient_dedup_and_scoped_failure_receipt() {
+        use crate::{Command, State};
+        use std::{cell::Cell, future::ready};
+        let actor = model::account_to_steam_id(1);
+        let event = activity_fixture(16, 42, actor, 10);
+        for error in [
+            net::Error::Timeout,
+            net::Error::Disconnected,
+            net::Error::EResult(net::eresult::SERVICE_UNAVAILABLE, "synthetic opaque detail".into()),
+            net::Error::EResult(net::eresult::FAIL, "synthetic opaque detail".into()),
+        ] {
+            let calls = Cell::new(0);
+            let mut failure = Some(error);
+            let result = hydrate_news(
+                [event.clone(), event.clone()],
+                &Default::default(), 42, || true,
+                |who, post| {
+                    assert_eq!((who, post), (actor, 10));
+                    calls.set(calls.get() + 1);
+                    ready(Err(failure.take().expect("only one request for duplicate")))
+                },
+                tokio::time::Instant::now() + NEWS_HYDRATION_BUDGET,
+            ).await;
+            assert_eq!(calls.get(), 1);
+            assert_eq!(result, Err(NEWS_HYDRATION_FAILED.into()));
+
+            let mut state = State::default();
+            state.apply(&Event::LoggedIn { steam_id: 100, account: "fixture-owner".into() });
+            assert!(state.request_detail_social(42, "english").iter().any(|command|
+                matches!(command, Command::LoadAppUserNews { app_id: 42, language } if language == "english")));
+            state.apply(&Event::DetailUserNews {
+                owner: 101, app_id: 42, language: "english".into(), result: result.clone(),
+            });
+            assert!(matches!(state.app_user_news.get(&(42, "english".into())), Some(None)));
+            state.apply(&Event::DetailUserNews { owner: 100, app_id: 42, language: "english".into(), result });
+            assert!(matches!(state.app_user_news.get(&(42, "english".into())), Some(Some(Err(msg))) if msg == NEWS_HYDRATION_FAILED));
+            assert!(state.app_user_news.get(&(42, "french".into())).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn w52_activity_retry_empty_explicit_invisible_is_not_a_transient_error() {
+        use std::{cell::Cell, future::ready};
+        let actor = model::account_to_steam_id(1);
+        let mut deleted = status_fixture(42, actor, 10, "synthetic deleted");
+        deleted.deleted = Some(true);
+        let cases = [
+            Ok(deleted),
+            Ok(status_fixture(99, actor, 10, "synthetic other game")),
+            Ok(status_fixture(42, model::account_to_steam_id(2), 10, "synthetic other actor")),
+            Ok(status_fixture(42, actor, 11, "synthetic other post")),
+            Ok(status_fixture(42, actor, 10, "   ")),
+            Ok(CPlayerGetPostedStatusResponse::default()),
+            Err(net::Error::EResult(net::eresult::ACCESS_DENIED, "synthetic private".into())),
+            Err(net::Error::EResult(9, "synthetic missing".into())),
+            Err(net::Error::EResult(42, "synthetic no match".into())),
+        ];
+        for case in cases {
+            let mut receipt = Some(case);
+            let calls = Cell::new(0);
+            let result = hydrate_news(
+                [activity_fixture(16, 99, actor, 10), activity_fixture(16, 42, 0, 10),
+                 activity_fixture(16, 42, actor, 0), activity_fixture(16, 42, actor, 10)],
+                &Default::default(), 42, || true,
+                |who, post| {
+                    assert_eq!((who, post), (actor, 10));
+                    calls.set(calls.get() + 1);
+                    ready(receipt.take().expect("only the eligible row may hydrate"))
+                },
+                tokio::time::Instant::now() + NEWS_HYDRATION_BUDGET,
+            ).await;
+            assert_eq!(calls.get(), 1);
+            assert_eq!(result, Ok(vec![]));
+        }
+    }
+
+    #[tokio::test]
+    async fn w52_activity_retry_empty_mixed_keeps_only_proven_rows_and_order() {
+        use std::{cell::RefCell, future::ready};
+        let actor = model::account_to_steam_id(1);
+        let events = [
+            activity_fixture(16, 42, actor, 50),
+            activity_fixture(16, 42, actor, 40),
+            activity_fixture(16, 42, actor, 50), // failed duplicate
+            activity_fixture(16, 42, actor, 30), // deleted
+            activity_fixture(16, 42, actor, 40), // successful duplicate
+            activity_fixture(30, 42, actor, 60), // ordinary valid row
+            activity_fixture(16, 99, actor, 100), // wrong app, never fetched
+        ];
+        let calls = RefCell::new(vec![]);
+        let rows = hydrate_news(events, &Default::default(), 42, || true,
+            |who, post| {
+                calls.borrow_mut().push((who, post));
+                ready(match post {
+                    50 => Err(net::Error::Timeout),
+                    40 => Ok(status_fixture(42, actor, 40, "  visible fixture  ")),
+                    30 => {
+                        let mut row = status_fixture(42, actor, 30, "synthetic hidden");
+                        row.deleted = Some(true);
+                        Ok(row)
+                    }
+                    _ => panic!("unscoped or duplicate hydration"),
+                })
+            },
+            tokio::time::Instant::now() + NEWS_HYDRATION_BUDGET,
+        ).await.unwrap();
+        assert_eq!(calls.into_inner(), vec![(actor, 50), (actor, 40), (actor, 30)]);
+        assert_eq!(rows, vec![
+            AppUserNewsEvent { app_id: 42, actor, time: 60, kind: AppUserNewsKind::PlayedGameFirstTime },
+            AppUserNewsEvent { app_id: 42, actor, time: 40, kind: AppUserNewsKind::UserStatus("visible fixture".into()) },
+        ]);
+    }
+
+    #[tokio::test]
+    async fn w52_activity_retry_empty_expired_budget_and_authority_fail_closed() {
+        use std::{cell::Cell, future::{pending, ready}, time::Duration};
+        use tokio::time::Instant;
+        let actor = model::account_to_steam_id(1);
+        let event = activity_fixture(16, 42, actor, 10);
+        let ordinary = activity_fixture(30, 42, actor, 20);
+        let t = Instant::now();
+        let limit = t + NEWS_HYDRATION_BUDGET;
+        assert_eq!(status_deadline(t, limit), Some(t + NEWS_STATUS_WAIT));
+        let near = limit - Duration::from_millis(1);
+        assert_eq!(status_deadline(near, limit), Some(limit));
+        assert_eq!(status_deadline(limit, limit), None);
+
+        let never_fetch = |_, _| -> std::future::Ready<Result<CPlayerGetPostedStatusResponse, net::Error>> {
+            panic!("exhausted global deadline must not dispatch")
+        };
+        assert_eq!(hydrate_news([event.clone()], &Default::default(), 42, || true, never_fetch, t).await,
+            Err(NEWS_HYDRATION_FAILED.into()));
+        let rows = hydrate_news([event.clone(), ordinary.clone()], &Default::default(), 42, || true, never_fetch, t).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, AppUserNewsKind::PlayedGameFirstTime);
+
+        let calls = Cell::new(0);
+        let result = hydrate_news([event.clone(), activity_fixture(16, 42, actor, 11), ordinary],
+            &Default::default(), 42, || true,
+            |_, _| {
+                calls.set(calls.get() + 1);
+                pending::<Result<CPlayerGetPostedStatusResponse, net::Error>>()
+            },
+            Instant::now() + Duration::from_millis(10),
+        ).await.unwrap();
+        assert!(calls.get() <= 1, "a stuck RPC cannot restart the total clock");
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].kind, AppUserNewsKind::PlayedGameFirstTime);
+
+        let live = Cell::new(true);
+        let result = hydrate_news([event, activity_fixture(16, 42, actor, 11)], &Default::default(), 42,
+            || live.get(),
+            |who, post| {
+                live.set(false);
+                ready(Ok(status_fixture(42, who, post, "synthetic stale result")))
+            },
+            Instant::now() + NEWS_HYDRATION_BUDGET,
+        ).await;
+        assert_eq!(result, Err("Detail session unavailable".into()));
     }
 
     #[test] fn w105_detail_social_news_request_has_complete_official_filter() {
