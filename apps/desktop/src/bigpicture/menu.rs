@@ -1064,7 +1064,322 @@ struct RunningPaneScroll {
     target:f32,
 }
 
+/// A row that displayed an ordinary restricted entry. Never represents a
+/// navigation/confirmation ticket and cannot contain a PIN or an action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuidePinRow {
+    Settings,
+    Store,
+    Controller(RunningCardScope),
+    SwitchDesktop { managed: bool },
+    ExitBigPicture,
+}
+
+impl GuidePinRow {
+    fn view(self) -> View {
+        match self {
+            Self::Settings | Self::Store => View::Main,
+            Self::Controller(scope) => View::RunningGame(scope.app),
+            Self::SwitchDesktop { .. } | Self::ExitBigPicture => View::Power,
+        }
+    }
+
+    fn id(self) -> Id {
+        match self {
+            Self::Settings => steam_ui::main_menu::main_menu_item_id("settings"),
+            Self::Store => steam_ui::main_menu::main_menu_item_id("store"),
+            Self::Controller(_) => steam_ui::main_menu::main_menu_item_id("controller"),
+            Self::SwitchDesktop { .. } => menu_id("leave"),
+            Self::ExitBigPicture => menu_id("exit-big-picture"),
+        }
+    }
+
+    fn live(self, bp: &BigPicture, state: &client::State) -> bool {
+        match self {
+            Self::Controller(scope) => RunningCardScope::current(state, scope.app) == Some(scope)
+                && state.launching.is_none(),
+            Self::SwitchDesktop { .. } | Self::ExitBigPicture => !bp.in_game(),
+            Self::Settings | Self::Store => true,
+        }
+    }
+
+    fn desktop_opener(menu: &Menu, next: View) -> Option<Self> {
+        if menu.view != View::Power {
+            return None;
+        }
+        match (next, menu.focus.current) {
+            (View::ConfirmDesktop, Some(id)) if id == menu_id("leave") =>
+                Some(Self::SwitchDesktop { managed: true }),
+            (View::ConfirmLeave { from_power: true }, Some(id)) if id == menu_id("leave") =>
+                Some(Self::SwitchDesktop { managed: false }),
+            (View::ConfirmLeave { from_power: true }, Some(id)) if id == menu_id("exit-big-picture") =>
+                Some(Self::ExitBigPicture),
+            _ => None,
+        }
+    }
+
+    fn matches_desktop_row(self, intent: Option<MenuAction>) -> bool {
+        match self {
+            Self::SwitchDesktop { managed: true } => matches!(intent, Some(MenuAction::View(View::ConfirmDesktop))),
+            Self::SwitchDesktop { managed: false } => matches!(intent, Some(MenuAction::View(View::ConfirmLeave { from_power: true }))),
+            _ => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GuidePinScope {
+    owner: SteamId,
+    login: u64,
+    ui_epochs: (u64, u64),
+    playing: Option<AppId>,
+    playing_revision: u64,
+    visit: u64,
+    tab: Tab,
+    depth: usize,
+    surface: super::PictureSurface,
+    viewport: egui::ViewportId,
+    screen: Rect,
+    scale: u32,
+    dpr: u32,
+    windowed: bool,
+}
+
+impl GuidePinScope {
+    fn current(bp: &BigPicture, ui: &Ui, f: &Frame, foreground: super::focus_arbitrator::ForegroundLayer) -> Option<Self> {
+        use super::focus_arbitrator::InputRoutingTarget;
+        let ctx = ui.ctx();
+        let st = &f.app.state;
+        let owner = crate::offline_ui::session_owner(st)?;
+        (bp.active && bp.is_steam_skin() && !f.app.exiting
+            && ctx.viewport_id() == egui::ViewportId::ROOT && super::handoff::focused(ctx)
+            && !bp.chat_input_blocked && !bp.osk_open() && !bp.cloud_conflict.is_open()
+            && !bp.activate_product.is_open() && !bp.launch_dialog && !bp.guide_chord_sheet
+            && bp.quick_access.is_none() && bp.shortcut_picker.is_none()
+            && bp.game_gear_menu.is_none() && bp.library_filter_drawer.is_none()
+            && bp.focus_arbitrator.active_layer() == foreground
+            && bp.focus_arbitrator.routing_target() == InputRoutingTarget::AuroraUi)
+            .then(|| Self {
+                owner, login: st.launch_epoch, ui_epochs: f.app.qam_identity_epochs(),
+                playing: st.playing, playing_revision: st.playing_revision,
+                visit: bp.page_focus_epoch, tab: bp.tab, depth: bp.stack.len(), surface: bp.surface,
+                viewport: ctx.viewport_id(), screen: ctx.content_rect(), scale: f.s.to_bits(),
+                dpr: ctx.pixels_per_point().to_bits(), windowed: bp.is_windowed(),
+            })
+    }
+}
+
+pub(super) struct GuidePinOpener {
+    scope: GuidePinScope,
+    row: GuidePinRow,
+    parent_focus: Option<Id>,
+    scroll: f32,
+}
+
+impl GuidePinOpener {
+    fn capture(menu: &Menu, bp: &BigPicture, ui: &Ui, f: &Frame, active: bool, row: GuidePinRow) -> Option<Self> {
+        use super::focus_arbitrator::ForegroundLayer;
+        let scope = GuidePinScope::current(bp, ui, f, ForegroundLayer::LeftSteamMenu)?;
+        (active && ui.is_enabled() && ui.is_visible() && ui.ctx().current_pass_index() == 0
+            && !ui.ctx().will_discard() && !bp.pin_modal_open()
+            && menu.view == row.view() && menu.focus.exists(row.id()) && row.live(bp, &f.app.state)
+            && menu.closing.is_none() && !menu.navigated && menu.settings_power_origin.is_none()
+            && menu.scroll.pos.is_finite() && menu.scroll.pos >= 0.0)
+            .then_some(Self { scope, row, parent_focus: menu.parent_focus, scroll: menu.scroll.pos })
+    }
+
+    pub(super) fn still_covered(&self, bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
+        use super::focus_arbitrator::ForegroundLayer;
+        bp.menu.is_none() && ui.is_enabled() && ui.is_visible()
+            && self.row.live(bp, &f.app.state)
+            && GuidePinScope::current(bp, ui, f, ForegroundLayer::ModalDialog) == Some(self.scope)
+    }
+
+    /// Consume the bookmark to install a new, inert presentation, not the
+    /// previous Menu, target action, or either layer's input/review state.
+    pub(super) fn restore(self, bp: &mut BigPicture, ui: &Ui, f: &Frame) {
+        if !self.still_covered(bp, ui, f) || ui.ctx().will_discard() {
+            return;
+        }
+        let menu = self.into_fenced_menu(f.now);
+        bp.menu = Some(menu);
+        bp.apply_focus_event(super::focus_arbitrator::FocusEvent::OpenLeftMenu);
+        ui.ctx().request_repaint();
+    }
+
+    fn into_fenced_menu(self, now: f64) -> Menu {
+        let mut menu = Menu::new(now);
+        menu.set_view(self.row.view());
+        if let GuidePinRow::Controller(scope) = self.row {
+            menu.running_origin = Some(scope);
+        }
+        if self.row.view() == View::Power {
+            menu.main_power_opener = Some(steam_ui::main_menu::main_menu_item_id("power"));
+            menu.power_focus_touched = true;
+        }
+        menu.parent_focus = self.parent_focus;
+        menu.focus.current = Some(self.row.id());
+        menu.scroll.pos = self.scroll;
+        menu.scroll.target = self.scroll;
+        menu.wait_pointer_up = true;
+        menu.guide_pin_fence = Some(GuidePinFence { opener: self, saw_pad: false, confirm_down: false });
+        menu
+    }
+}
+
+struct GuidePinFence {
+    opener: GuidePinOpener,
+    saw_pad: bool,
+    confirm_down: bool,
+}
+
+impl GuidePinFence {
+    fn observe_confirm(&mut self, down: bool) {
+        self.saw_pad = true;
+        self.confirm_down = down;
+    }
+
+    fn ready(&mut self, painted: bool, controls_neutral: bool) -> bool {
+        let saw_pad = std::mem::take(&mut self.saw_pad);
+        painted && controls_neutral && !saw_pad && !self.confirm_down
+    }
+}
+
+fn remember_guide_pin(bp: &mut BigPicture, opener: Option<GuidePinOpener>) {
+    if let (Some(modal), Some(opener)) = (bp.pin_modal.as_mut(), opener) {
+        modal.remember_guide_opener(opener);
+    }
+}
+
+/// The release itself is not a quiet display pass. A stale touch, wheel or
+/// keyboard edge must not arm the freshly rebuilt menu, even with no keys down.
+fn guide_pin_controls_neutral(i: &egui::InputState) -> bool {
+    i.keys_down.is_empty() && !i.pointer.any_down() && !i.pointer.any_released()
+        && !i.events.iter().any(|event| matches!(event, egui::Event::Key { .. }
+            | egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. }
+            | egui::Event::Touch { .. } | egui::Event::PointerGone | egui::Event::MouseWheel { .. }))
+}
+
+#[cfg(test)]
+impl GuidePinOpener {
+    pub(super) fn synthetic_for_test() -> Self {
+        Self {
+            row: GuidePinRow::Settings,
+            parent_focus: Some(Id::new("synthetic-guide-parent")),
+            scroll: 18.0,
+            scope: GuidePinScope {
+                owner: 101, login: 3, ui_epochs: (5, 7), playing: Some(42), playing_revision: 2,
+                visit: 8, tab: Tab::Home, depth: 0, surface: super::PictureSurface::Launcher,
+                viewport: egui::ViewportId::ROOT,
+                screen: Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0)),
+                scale: 1.0_f32.to_bits(), dpr: 1.0_f32.to_bits(), windowed: false,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod w52_guide_pin_return_tests {
+    use super::*;
+
+    #[test]
+    fn rebuilt_native_rows_have_focus_but_no_old_action_or_review() {
+        let scope = RunningCardScope { owner: 101, login: 3, app: 42, revision: 2 };
+        for row in [GuidePinRow::Settings, GuidePinRow::Store, GuidePinRow::Controller(scope),
+            GuidePinRow::SwitchDesktop { managed: true }, GuidePinRow::ExitBigPicture]
+        {
+            let mut opener = GuidePinOpener::synthetic_for_test();
+            opener.row = row;
+            let mut menu = opener.into_fenced_menu(2.0);
+            assert_eq!(menu.focus.current, Some(row.id()));
+            assert!(menu.view == row.view() && menu.view.confirm_id().is_none());
+            assert!(menu.stop_review.is_none() && menu.desktop_switch.is_none()
+                && menu.reviewed.is_none() && menu.pad_target.is_none() && menu.key_down.is_none());
+            assert!(menu.input(&[(Press::A, false), (Press::B, false)], 2.1) == Outcome::None);
+            assert!(menu.closing.is_none() && menu.dir.is_none() && !menu.press);
+            assert!(menu.capture_pad(Press::A));
+            assert!(!menu.guide_pin_fence.as_mut().unwrap().ready(true, true));
+            assert!(!menu.guide_pin_fence.as_mut().unwrap().ready(true, true)); // still held
+            assert!(!menu.release_pad(Some(std::time::Duration::from_millis(50))));
+            assert!(!menu.guide_pin_fence.as_mut().unwrap().ready(true, true)); // the old release
+            assert!(!menu.guide_pin_fence.as_mut().unwrap().ready(false, true)); // a clipped paint
+            assert!(menu.guide_pin_fence.as_mut().unwrap().ready(true, true)); // independent neutral paint
+        }
+    }
+
+    #[test]
+    fn native_guide_requires_the_neutral_active_paint_for_visibility() {
+        use steam_ui::main_menu::{MainMenuModel, MainMenuRoute, MainMenuScope};
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 1000.0));
+        let model = MainMenuModel {
+            active_route: MainMenuRoute::Home, running_game: None, settings_update_pending: false,
+        };
+        let scope = MainMenuScope { owner: 101, login: 3, playing_revision: 2, page: 8 };
+        let mut opener = GuidePinOpener::synthetic_for_test();
+        opener.row = GuidePinRow::Store;
+        opener.scroll = 0.0;
+        let mut menu = opener.into_fenced_menu(2.0);
+        for active in [false, true] {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let area = ui.max_rect().shrink(20.0);
+                let action = menu.draw_steam_main(
+                    ui, area, 1.0, 1.0, 3.0, active, false, &model, None, None, None, scope, false,
+                );
+                assert!(action.is_none());
+                assert_eq!(menu.focus.current, Some(GuidePinRow::Store.id()));
+                assert_eq!(menu.focus.reader_visible_focus(ui.ctx()), active.then_some(GuidePinRow::Store.id()));
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn stale_touch_cannot_arm_on_its_own_release() {
+        let ctx = egui::Context::default();
+        let click = |pressed| egui::Event::PointerButton {
+            pos: pos2(28.0, 31.0), button: egui::PointerButton::Primary, pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut menu = GuidePinOpener::synthetic_for_test().into_fenced_menu(2.0);
+        for (events, expected) in [(vec![click(true)], false), (vec![], false),
+            (vec![click(false)], false), (vec![], true)]
+        {
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                let quiet = ui.input(guide_pin_controls_neutral);
+                assert_eq!(menu.guide_pin_fence.as_mut().unwrap().ready(true, quiet), expected);
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn same_row_is_not_the_same_owner_visit_layout_or_target() {
+        let scope = GuidePinOpener::synthetic_for_test().scope;
+        for changed in [
+            GuidePinScope { owner: 102, ..scope },
+            GuidePinScope { login: 4, ..scope },
+            GuidePinScope { ui_epochs: (5, 8), ..scope },
+            GuidePinScope { visit: 9, ..scope },
+            GuidePinScope { viewport: egui::ViewportId::from_hash_of("another-root"), ..scope },
+            GuidePinScope { scale: 1.25_f32.to_bits(), ..scope },
+            GuidePinScope { playing_revision: 3, ..scope },
+        ] {
+            assert_ne!(Some(scope), Some(changed));
+        }
+        let managed = GuidePinRow::SwitchDesktop { managed: true };
+        assert!(!managed.matches_desktop_row(None));
+        assert!(!managed.matches_desktop_row(Some(MenuAction::View(View::ConfirmLeave { from_power: true }))));
+        assert!(managed.matches_desktop_row(Some(MenuAction::View(View::ConfirmDesktop))));
+        let mut review = Menu::new(2.0);
+        review.set_view(View::ConfirmDesktop);
+        assert!(GuidePinRow::desktop_opener(&review, View::ConfirmDesktop).is_none());
+    }
+}
+
 pub struct Menu {
+    guide_pin_fence: Option<GuidePinFence>,
     force_quit_pad_confirm: bool,
     native_pad_hold: Option<NativePadHold>,
     native_pad_poisoned: bool,
@@ -1129,6 +1444,7 @@ impl Menu {
         focus.current = Some(View::Main.default_item());
         Self {
             view: View::Main,
+            guide_pin_fence: None,
             stop_review: None,
             stop_from_running_menu: false,
             running_notes: None,
@@ -1534,7 +1850,7 @@ impl Menu {
     pub(super) fn native_pad_blocks_press(&self) -> bool {
         // Even an unreviewed/redrawn confirmation row is dangerous. Its raw
         // A press must never be treated as ordinary navigation.
-        self.on_confirm() || (matches!(self.view, View::RunningRecording(_))
+        self.guide_pin_fence.is_some() || self.on_confirm() || (matches!(self.view, View::RunningRecording(_))
             && self.running_recorder.review.is_some() && self.running_recorder.button == 1)
             || self.native_pad_hold.is_some() || self.native_pad_poisoned
     }
@@ -1552,6 +1868,10 @@ impl Menu {
         &mut self, down: bool, producer_start: Option<std::time::Instant>, received_at: std::time::Instant,
         drawer_instance: u64, owner: u64, app_id: u32, playing_revision: u64,
     ) -> bool {
+        if let Some(fence) = &mut self.guide_pin_fence {
+            fence.observe_confirm(down);
+            return false;
+        }
         // The native drawer receives physical edges outside the paint pass.
         // A down before disclosure, or across a lost and repainted disclosure,
         // must never become a fresh confirmation on release.
@@ -1602,6 +1922,10 @@ impl Menu {
     // The launcher receives a second, owner-checked release from ConfirmHold.
     // Never turn the initial down edge into a destructive action.
     pub(super) fn capture_pad(&mut self, press: Press) -> bool {
+        if press == Press::A && let Some(fence) = &mut self.guide_pin_fence {
+            fence.observe_confirm(true);
+            return true;
+        }
         self.pad_target = None;
         if press != Press::A || !self.on_confirm() {
             return false;
@@ -1615,6 +1939,10 @@ impl Menu {
     }
 
     pub(super) fn release_pad(&mut self, elapsed: Option<std::time::Duration>) -> bool {
+        if let Some(fence) = &mut self.guide_pin_fence {
+            fence.observe_confirm(false);
+            return false;
+        }
         let accepted = self.pad_target.take().is_some_and(|id| Some(id) == self.focus.current)
             && self.on_confirm()
             && !self.force_quit_waits_for_presentation()
@@ -1641,6 +1969,9 @@ impl Menu {
     }
 
     fn keyboard(&mut self, now: f64, events: &[egui::Event]) {
+        if self.guide_pin_fence.is_some() {
+            return;
+        }
         let requested = std::mem::take(&mut self.key_requested);
         if !self.on_confirm() || self.dir.is_some() || self.cancelled || self.force_quit_waits_for_presentation() {
             self.key_down = None;
@@ -1939,6 +2270,10 @@ impl Menu {
         &mut self, presses: &[(Press, bool)], now: f64, guide_exit: bool,
         policy: super::nav_sound::PlaybackPolicy,
     ) -> Outcome {
+        if let Some(fence) = &mut self.guide_pin_fence {
+            fence.saw_pad |= !presses.is_empty();
+            return Outcome::None;
+        }
         let policy = policy.with_local_enabled(self.nav_sounds);
         // The native drawer can deliver Guide (mapped to Back), B and other
         // edges as separate calls before the same paint. The restored parent
@@ -2795,6 +3130,21 @@ pub(super) fn show_with_picture_scale(
     let Some(mut menu) = bp.menu.take() else {
         return;
     };
+    if let Some(fence) = &menu.guide_pin_fence {
+        use super::focus_arbitrator::ForegroundLayer;
+        let live = GuidePinScope::current(bp, ui, f, ForegroundLayer::LeftSteamMenu);
+        if live != Some(fence.opener.scope) || !fence.opener.row.live(bp, &f.app.state)
+            || bp.pin_modal_open() || menu.view != fence.opener.row.view()
+        {
+            // Another input owner or visit is now authoritative: no focus
+            // from the prior owner, and no competing layer is popped.
+            if bp.focus_arbitrator.active_layer() == ForegroundLayer::LeftSteamMenu {
+                bp.apply_focus_event(super::focus_arbitrator::FocusEvent::CloseTopOverlay);
+            }
+            ui.ctx().request_repaint();
+            return;
+        }
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if crate::odin_session::is_drm_session() {
         let id = egui::Id::new("managed-controller-entry-sampled");
@@ -2960,6 +3310,13 @@ pub(super) fn show_with_picture_scale(
     let desktop_target = (matches!(menu.view, View::Power | View::ConfirmDesktop)
         && !bp.in_game() && f.app.state.playing.is_none())
         .then(managed_desktop_switch_target).flatten();
+    if menu.guide_pin_fence.as_ref().is_some_and(|fence| !fence.opener.row.matches_desktop_row(
+        desktop_switch_intent(managed_desktop_session(), desktop_target.is_some()),
+    )) {
+        bp.apply_focus_event(super::focus_arbitrator::FocusEvent::CloseTopOverlay);
+        ui.ctx().request_repaint();
+        return;
+    }
     if let View::ConfirmStop(id) = menu.view && menu.closing.is_none() {
         let live = StopScope::current(bp, f, id);
         if !menu.stop_review.is_some_and(|r| live == Some(r.scope) && r.source_current(bp)
@@ -2992,7 +3349,18 @@ pub(super) fn show_with_picture_scale(
         (i.pointer.primary_down(), i.pointer.button_released(egui::PointerButton::Primary)));
     let pointer_blocked = menu.pointer_quarantined(down, released);
     if cancelled || (pointer_blocked && released) { ui.ctx().request_repaint(); }
-    let active = !cancelled && !pointer_blocked && focused && menu.closing.is_none();
+    let guide_reentry = menu.guide_pin_fence.is_some();
+    let guide_stick_neutral = menu.stick == 0.0 && !menu.main_menu_stick_input;
+    let guide_quiet_paint = menu.guide_pin_fence.as_mut().is_some_and(|fence| {
+        let settled = !animating && ui.is_enabled() && ui.is_visible()
+            && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+        fence.ready(settled, guide_stick_neutral && ui.input(guide_pin_controls_neutral))
+    });
+    // Native drawing registers an exact visible clip only on an active
+    // paint. Offer it solely on a settled, input-free frame; the fence below
+    // still prevents dispatch on that frame.
+    let active = (!guide_reentry || guide_quiet_paint)
+        && !cancelled && !pointer_blocked && focused && menu.closing.is_none();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let active = active && !switched_window && !switch_failed && menu.game_windows.switching.is_none();
 
@@ -3211,6 +3579,27 @@ pub(super) fn show_with_picture_scale(
         action
     };
 
+    if let Some(fence) = &menu.guide_pin_fence {
+        let row = fence.opener.row.id();
+        if menu.focus.exists(row) {
+            menu.focus.current = Some(row);
+            menu.focus.by_pointer = false;
+        }
+        if guide_quiet_paint && active {
+            // Check the real renderer's enabled and fully visible row on
+            // this paint, never the selector's fallback (or a stale clip).
+            if menu.focus.reader_visible_focus(ui.ctx()) != Some(row) {
+                bp.apply_focus_event(super::focus_arbitrator::FocusEvent::CloseTopOverlay);
+                ui.ctx().request_repaint();
+                return;
+            }
+            menu.guide_pin_fence = None;
+        }
+        bp.menu = Some(menu);
+        ui.ctx().request_repaint();
+        return; // no dispatch, even on the neutral arming paint
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if f.app.resume.as_ref().is_some_and(|m| m.preparing() || m.has_pending()) {
         // A sleep event can arrive between frame input and dispatch.
@@ -3310,9 +3699,12 @@ pub(super) fn show_with_picture_scale(
         }
         Some(MenuAction::RunningController(id)) => {
             if let Some(origin)=RunningControllerOrigin::from_row(&menu,bp,ui,f,id,active) {
+                let opener = RunningCardScope::current(&f.app.state, id)
+                    .and_then(|scope| GuidePinOpener::capture(&menu, bp, ui, f, active, GuidePinRow::Controller(scope)));
                 if bp.gate_pin_surface(super::system::family_pin::RestrictedSurface::Settings) {
+                    remember_guide_pin(bp, opener);
                     ui.ctx().request_repaint();
-                    return; // A denied route cannot leave a return ticket.
+                    return; // A denied route cannot leave an actionable return ticket.
                 }
                 bp.running_controller_return=None;
                 bp.running_controller_pending=None;
@@ -3332,11 +3724,14 @@ pub(super) fn show_with_picture_scale(
             }
         }
         Some(MenuAction::View(view)) => {
-            if matches!(view, View::ConfirmLeave { .. } | View::ConfirmDesktop)
-                && gate_desktop_switch(bp, f.actions, super::pin_modal::current_unix_secs())
-            {
-                ui.ctx().request_repaint();
-                return;
+            if matches!(view, View::ConfirmLeave { .. } | View::ConfirmDesktop) {
+                let opener = GuidePinRow::desktop_opener(&menu, view)
+                    .and_then(|row| GuidePinOpener::capture(&menu, bp, ui, f, active, row));
+                if gate_desktop_switch(bp, f.actions, super::pin_modal::current_unix_secs()) {
+                    remember_guide_pin(bp, opener);
+                    ui.ctx().request_repaint();
+                    return;
+                }
             }
             // Both skins refresh on entry, even if a pre-sleep capability
             // snapshot exists. A probe never acknowledges an uncertain action.
@@ -3428,7 +3823,9 @@ pub(super) fn show_with_picture_scale(
             if tab == Tab::Store
                 && bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Store)
             {
+                let opener = GuidePinOpener::capture(&menu, bp, ui, f, active, GuidePinRow::Store);
                 bp.switch_tab(tab, now, true);
+                remember_guide_pin(bp, opener);
                 ui.ctx().request_repaint();
                 return;
             }
@@ -3447,7 +3844,11 @@ pub(super) fn show_with_picture_scale(
                 _ => false,
             };
             if restricted {
+                let opener = (page == Page::Settings).then(|| {
+                    GuidePinOpener::capture(&menu, bp, ui, f, active, GuidePinRow::Settings)
+                }).flatten();
                 bp.open(page, now);
+                remember_guide_pin(bp, opener);
                 ui.ctx().request_repaint();
                 return;
             }

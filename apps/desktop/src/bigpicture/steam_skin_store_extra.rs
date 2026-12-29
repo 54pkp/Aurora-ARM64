@@ -763,6 +763,213 @@ pub(crate) struct MarketListingRowSpec<'a> {
     pub focused: bool,
 }
 
+/// The display status is not a grant. Only the existing actor ticket permits
+/// an edit; the last applied same-owner rows may still be read during refresh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WishlistMembership {
+    Unavailable,
+    Loading,
+    Offline,
+    Reconnecting,
+    Saving,
+    Failed,
+    Unconfirmed,
+    Ready,
+}
+
+impl WishlistMembership {
+    pub(super) fn message(self) -> &'static str {
+        match self {
+            Self::Unavailable => i18n::t!("Unavailable"),
+            Self::Loading => i18n::t!("Loading…"),
+            Self::Offline => i18n::t!("Steam is offline"),
+            Self::Reconnecting => i18n::t!("Reconnecting…"),
+            Self::Saving => i18n::t!("Saving…"),
+            Self::Failed => i18n::t!("Couldn't load your wishlist."),
+            Self::Unconfirmed => i18n::t!("Your wishlist change hasn't been confirmed. Reload to check it."),
+            Self::Ready => "",
+        }
+    }
+}
+
+pub(super) fn wishlist_members(
+    state: &client::State,
+    demo: bool,
+) -> (WishlistMembership, &[(model::AppId, u64)]) {
+    use WishlistMembership as Seen;
+
+    let snapshot = state.wishlist.as_deref();
+    if demo {
+        return match (state.account.as_str(), snapshot) {
+            ("demo", Some(entries)) => (Seen::Ready, entries),
+            _ => (Seen::Unavailable, &[]),
+        };
+    }
+    if crate::offline_ui::session_owner(state).is_none() {
+        return (Seen::Unavailable, &[]);
+    }
+
+    let status = match state.link {
+        client::Link::Offline => Seen::Offline,
+        client::Link::Reconnecting { .. } => Seen::Reconnecting,
+        client::Link::Online => match &state.wishlist_status {
+            client::WishlistStatus::Unavailable => Seen::Unavailable,
+            client::WishlistStatus::Initial(_) | client::WishlistStatus::Loading => Seen::Loading,
+            client::WishlistStatus::Saving => Seen::Saving,
+            client::WishlistStatus::Failed(_) => Seen::Failed,
+            client::WishlistStatus::Unconfirmed(_) => Seen::Unconfirmed,
+            client::WishlistStatus::Ready(_) if snapshot.is_some() => Seen::Ready,
+            client::WishlistStatus::Ready(_) => Seen::Unavailable,
+        },
+    };
+    (status, snapshot.unwrap_or_default())
+}
+
+/// Match the store provider's locale resolver. The caller still invokes its
+/// ordinary entry point, which retires old scope before returning without a fetch.
+pub(super) fn offline_store_locale_missing(state: &client::State, demo: bool) -> bool {
+    !demo
+        && crate::offline_ui::session_owner(state).is_some()
+        && state.link == client::Link::Offline
+        && model::store_country(state.wallet.map(|w| w.1), state.country.trim()).is_none()
+}
+
+/// A returned product isn't by itself an offer. The provider supplies the
+/// advertised price/discount; never turn an absent amount into a zero quote.
+pub(super) fn wishlist_offer_discount(
+    is_free: bool,
+    formatted_price: Option<&str>,
+    final_price: Option<u64>,
+    currency: &str,
+    discount: u8,
+) -> Option<u8> {
+    if is_free {
+        return (discount == 0 && final_price.is_none_or(|cents| cents == 0)).then_some(0);
+    }
+    // QueryItem may carry bare cents but no currency. Price::format would
+    // interpret "" as USD; only accept numeric prices with the source's ISO.
+    let numeric = final_price.is_some_and(|cents| i64::try_from(cents).is_ok())
+        && currency.len() == 3 && currency.bytes().all(|byte| byte.is_ascii_uppercase());
+    (discount <= 100
+        && (formatted_price.is_some_and(|text| !text.trim().is_empty()) || numeric))
+        .then_some(discount)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WishlistOffers {
+    pub(super) known: usize,
+    pub(super) discounted: usize,
+    pub(super) missing: usize,
+    pub(super) pending: bool,
+    pub(super) failed: bool,
+}
+
+impl WishlistOffers {
+    pub(super) fn observe(
+        rows: impl Iterator<Item = Option<u8>>,
+        done: bool,
+        failed: bool,
+    ) -> Self {
+        let mut state = Self {
+            known: 0,
+            discounted: 0,
+            missing: 0,
+            pending: !done && !failed,
+            failed,
+        };
+        for discount in rows {
+            if let Some(discount) = discount {
+                state.known += 1;
+                state.discounted += usize::from(discount > 0);
+            } else {
+                state.missing += 1;
+            }
+        }
+        state
+    }
+
+    pub(super) fn exact(self) -> bool {
+        !self.pending && !self.failed && self.missing == 0
+    }
+
+    pub(super) fn message(self) -> String {
+        if self.failed {
+            i18n::t!("Couldn't load the games on your wishlist.").to_string()
+        } else if self.pending {
+            i18n::t!("Loading…").to_string()
+        } else if self.missing > 0 {
+            i18n::t!("Store details unavailable for {n} wishlist entries.", n = self.missing)
+        } else {
+            String::new()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WishlistEmpty {
+    MembersPending,
+    EmptyWishlist,
+    OffersPending,
+    NoMatchingGames,
+}
+
+pub(super) fn wishlist_empty(
+    members: WishlistMembership,
+    member_count: usize,
+    offers: WishlistOffers,
+) -> WishlistEmpty {
+    if members != WishlistMembership::Ready {
+        WishlistEmpty::MembersPending
+    } else if member_count == 0 {
+        WishlistEmpty::EmptyWishlist
+    } else if offers.exact() {
+        WishlistEmpty::NoMatchingGames
+    } else {
+        WishlistEmpty::OffersPending
+    }
+}
+
+pub(super) fn paint_wishlist_summary(
+    painter: &Painter,
+    at: Pos2,
+    summary: &str,
+    ink: Color32,
+    width: f32,
+    scale: f32,
+) -> Rect {
+    paint::wrapped(painter, at, summary, w::font_medium(19.0 * scale), ink, width, 3)
+}
+
+/// Paint a wrapped, inert Store status in the regular empty-state region.
+pub(super) fn paint_store_status(
+    painter: &Painter,
+    area: Rect,
+    (icon, title, body): (&str, &str, &str),
+    [icon_ink, title_ink, body_ink]: [Color32; 3],
+    scale: f32,
+) -> Rect {
+    let center = area.center().x;
+    let width = (area.width() - 16.0 * scale).max(1.0);
+    let icon_rect = painter.text(
+        pos2(center, area.top() + 150.0 * scale),
+        Align2::CENTER_CENTER,
+        icon,
+        w::font(64.0 * scale),
+        icon_ink,
+    );
+    let line = |text, y, font: egui::FontId, ink| {
+        let line_width = (paint::text_width(painter, text, font.clone()) + 1.0).clamp(1.0, width);
+        paint::wrapped(painter, pos2(center - line_width * 0.5, y), text, font, ink, line_width, 3)
+    };
+    let title_rect = line(title, area.top() + 220.0 * scale, w::font_bold(26.0 * scale), title_ink);
+    let ink = icon_rect.union(title_rect);
+    if body.is_empty() {
+        ink
+    } else {
+        ink.union(line(body, title_rect.bottom() + 12.0 * scale, w::font(18.0 * scale), body_ink))
+    }
+}
+
 // A paging destination is registered on the *next* UI pass; feeding it to
 // Focus::end while the previous page is registered would select the All chip.
 // Keep this ticket in view-local egui temp state and consume it after the new
@@ -1461,6 +1668,170 @@ pub(crate) fn paint_market_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn store_fixture(owner: model::SteamId, epoch: u64) -> client::State {
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: owner, account: format!("fixture-{owner}") });
+        state.apply(&client::Event::LaunchEpoch { owner, epoch });
+        state
+    }
+
+    #[test]
+    fn w52_wishlist_members_require_current_ready_even_when_cache_was_empty() {
+        use WishlistMembership::*;
+        use client::{Event, Link, WishlistStatus};
+        use std::sync::Arc;
+
+        let mut state = store_fixture(77, 101);
+        let offers = WishlistOffers::observe(std::iter::empty(), false, false);
+        let status = |s: &client::State| wishlist_members(s, false).0;
+        assert_eq!(status(&state), Unavailable);
+        assert_eq!(wishlist_empty(status(&state), 0, offers), WishlistEmpty::MembersPending);
+        state.apply(&Event::WishlistStatus(WishlistStatus::Initial(Arc::new(()))));
+        assert_eq!(status(&state), Loading);
+        assert!(matches!(state.wishlist_load(false), Some(client::Command::LoadWishlist { .. })));
+        state.apply(&Event::WishlistStatus(WishlistStatus::Loading));
+        assert_eq!(status(&state), Loading);
+        assert!(state.wishlist_ticket().is_none());
+
+        state.apply(&Event::WishlistStatus(WishlistStatus::Failed(Arc::new(()))));
+        assert_eq!(status(&state), Failed);
+        assert_eq!(wishlist_empty(status(&state), 0, offers), WishlistEmpty::MembersPending);
+        assert!(matches!(state.wishlist_load(true), Some(client::Command::LoadWishlist { .. })));
+        state.apply(&Event::Wishlist(Vec::new()));
+        assert_eq!(status(&state), Unavailable, "a separate ready receipt is needed");
+        state.apply(&Event::WishlistStatus(WishlistStatus::Ready(Arc::new(()))));
+        assert_eq!(wishlist_empty(status(&state), 0, offers), WishlistEmpty::EmptyWishlist);
+
+        state.apply(&Event::WishlistStatus(WishlistStatus::Saving));
+        assert_eq!(status(&state), Saving);
+        assert_eq!(wishlist_empty(status(&state), 0, offers), WishlistEmpty::MembersPending);
+        state.apply(&Event::WishlistStatus(WishlistStatus::Unconfirmed(Arc::new(()))));
+        assert_eq!(status(&state), Unconfirmed);
+        state.apply(&Event::Link(Link::Offline));
+        assert_eq!(status(&state), Offline);
+        assert_eq!(wishlist_empty(status(&state), 0, offers), WishlistEmpty::MembersPending);
+        assert!(state.wishlist_load(true).is_none());
+    }
+
+    #[test]
+    fn w52_wishlist_late_rows_reconnect_and_account_replace_keep_owner_and_read_gate() {
+        use WishlistMembership::*;
+        use client::{Event, Link, WishlistStatus};
+        use std::sync::Arc;
+
+        let mut state = store_fixture(7, 17);
+        state.apply(&Event::WishlistStatus(WishlistStatus::Loading));
+        state.apply(&Event::Wishlist(vec![(100, 1)]));
+        assert_eq!(wishlist_members(&state, false), (Unavailable, &[(100, 1)][..]));
+        assert!(state.wishlist_ticket().is_none());
+        let old_ticket = Arc::new(());
+        state.apply(&Event::WishlistStatus(WishlistStatus::Ready(old_ticket.clone())));
+        assert_eq!(wishlist_members(&state, false), (Ready, &[(100, 1)][..]));
+        state.apply(&Event::Link(Link::Reconnecting { attempt: 1, retry_in: 2 }));
+        assert_eq!(wishlist_members(&state, false), (Reconnecting, &[(100, 1)][..]));
+        assert!(state.wishlist_ticket().is_none());
+        state.apply(&Event::Link(Link::Online));
+        assert_eq!(wishlist_members(&state, false).0, Unavailable, "Online alone must not restore Ready");
+        state.apply(&Event::LoggedIn { steam_id: 8, account: "fixture-8".into() });
+        state.apply(&Event::LaunchEpoch { owner: 8, epoch: 18 });
+        assert_eq!(wishlist_members(&state, false), (Unavailable, &[][..]));
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture-7".into() });
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 19 });
+        assert_eq!(wishlist_members(&state, false), (Unavailable, &[][..]));
+        assert!(state.wishlist_ticket().is_none());
+        assert_eq!(wishlist_members(&state, true), (Unavailable, &[][..]));
+    }
+
+    #[test]
+    fn w52_wishlist_price_partial_missing_and_failure_do_not_claim_exact_no_match() {
+        assert_eq!(wishlist_offer_discount(false, None, None, "", 0), None);
+        assert_eq!(wishlist_offer_discount(false, Some("  "), None, "", 70), None);
+        assert_eq!(wishlist_offer_discount(false, Some("$5"), None, "", 25), Some(25));
+        assert_eq!(wishlist_offer_discount(false, None, Some(0), "EUR", 0), Some(0));
+        assert_eq!(wishlist_offer_discount(false, None, Some(499), "", 25), None);
+        assert_eq!(wishlist_offer_discount(false, None, Some(u64::MAX), "EUR", 25), None);
+        assert_eq!(wishlist_offer_discount(true, None, None, "", 0), Some(0));
+        assert_eq!(wishlist_offer_discount(true, None, Some(499), "EUR", 0), None);
+
+        let mut rows = vec![None; 61];
+        rows[0] = Some(0);
+        rows[30] = Some(25);
+        rows[60] = Some(50);
+        let part = WishlistOffers::observe(rows.iter().copied(), false, false);
+        assert_eq!((part.known, part.discounted, part.missing), (3, 2, 58));
+        assert!(part.pending);
+        assert!(!part.exact());
+        let missing = WishlistOffers::observe(rows.iter().copied(), true, false);
+        assert!(!missing.exact());
+        let failed = WishlistOffers::observe(rows.iter().copied(), true, true);
+        assert!(failed.failed);
+        assert!(!failed.exact());
+        for unfinished in [part, missing, failed] {
+            assert_eq!(wishlist_empty(WishlistMembership::Ready, rows.len(), unfinished), WishlistEmpty::OffersPending);
+        }
+        rows.fill(Some(0));
+        let final_batch = WishlistOffers::observe(rows.iter().copied(), true, false);
+        assert!(final_batch.exact());
+        assert_eq!(final_batch.discounted, 0);
+        assert_eq!(wishlist_empty(WishlistMembership::Ready, rows.len(), final_batch), WishlistEmpty::NoMatchingGames);
+        assert!(!WishlistOffers::observe(rows.into_iter(), true, true).exact());
+    }
+
+    #[test]
+    fn w52_offline_store_short_reason_requires_current_cached_login_and_missing_region() {
+        use client::{Event, Link};
+        let mut state = store_fixture(7, 17);
+        assert!(!offline_store_locale_missing(&state, false));
+        state.apply(&Event::Link(Link::Reconnecting { attempt: 1, retry_in: 0 }));
+        assert!(!offline_store_locale_missing(&state, false));
+        state.country = " ".into();
+        state.apply(&Event::Link(Link::Offline));
+        assert!(offline_store_locale_missing(&state, false));
+        assert!(!offline_store_locale_missing(&state, true));
+        state.wallet = Some((100, 1));
+        assert!(!offline_store_locale_missing(&state, false));
+        state.wallet = None;
+        state.country = "ca".into();
+        assert!(!offline_store_locale_missing(&state, false));
+        state.apply(&Event::LoggedIn { steam_id: 8, account: "fixture-8".into() });
+        assert!(offline_store_locale_missing(&state, false), "old country's proof is not transferable");
+        state.country = "fr".into();
+        assert!(!offline_store_locale_missing(&state, false), "same current account's country restores normal provider");
+        state.phase = client::state::Phase::Connecting;
+        state.country.clear();
+        assert!(!offline_store_locale_missing(&state, false));
+    }
+
+    #[test]
+    fn w52_store_status_and_wishlist_summary_wrap_inside_scaled_bounds() {
+        let title = i18n::t!("Steam is offline");
+        let body = i18n::t!("Connect to Steam to view this page.");
+        let summary = format!("61 items · {}: ≥2 · (30 / 61) · {}", i18n::t!("Specials"), i18n::t!("Loading…"));
+        for scale in [0.85, 1.0, 1.25, 1.42, 1.5] {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(980.0, 720.0));
+            let area = Rect::from_min_size(pos2(24.0, 10.0), vec2(380.0, 380.0 * scale));
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    let readout = paint_store_status(ui.painter(), area, ("•", title, body), [Color32::WHITE; 3], scale);
+                    assert!(area.contains_rect(readout), "{scale}: {readout:?}");
+                    let line = paint_wishlist_summary(
+                        ui.painter(), area.left_top(), &summary, Color32::WHITE, area.width(), scale,
+                    );
+                    assert!(area.contains_rect(line), "{scale}: {line:?}");
+                },
+            );
+            output.textures_delta.clear();
+            for line in [title, body, summary.as_str()] {
+                assert!(output.shapes.iter().any(|s| matches!(
+                    &s.shape, egui::Shape::Text(text) if text.galley.text() == line
+                )), "{scale}: missing {line}");
+            }
+        }
+    }
 
     fn assert_non_negative_and_inside(label: &str, r: Rect, container: Rect) {
         assert!(r.min.x.is_finite() && r.min.y.is_finite(), "{label} min not finite: {r:?}");

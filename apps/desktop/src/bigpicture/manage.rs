@@ -964,6 +964,10 @@ pub struct ManageState {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     retire: Option<install::RetirePanel>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    retire_visible: Option<(AppId,(u64,u64))>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    retire_hide: Option<(AppId,(u64,u64))>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     next_focus: Option<Id>,
     pub(crate) launch: Option<LaunchEdit>,
     pub app_id: Option<AppId>,
@@ -1217,9 +1221,16 @@ impl ManageState {
         }
         self.account_privacy.retire();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if self.retire.as_ref().is_some_and(install::RetirePanel::committed) { return true; }
+        let retirement_hidden=self.retire_visible.take();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let retirement_hidden: Option<(AppId,(u64,u64))> = None;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        { self.retire = None; }
+        {
+            if retirement_hidden.is_some() {
+                self.retire_hide=retirement_hidden;
+            }
+            self.retire=None;
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some(panel) = self.repair.take() {
             focus.current = Some(Id::unique(("bp-repair-audit", panel.app())));
@@ -1240,12 +1251,24 @@ impl ManageState {
             self.revoke_uninstall_grant();
             self.confirm_uninstall = false;
             self.native_review = None;
-            self.gear_back = self.gear_origin.take();
+            self.gear_back = if retirement_hidden.is_some() {
+                self.gear_origin=None;
+                None
+            } else { self.gear_origin.take() };
             self.property_tab = GamePropertiesTab::InstalledFiles;
-            if let Some(id) = self.app_id {
-                let target = Id::unique(("bp-manage-uninst", id));
-                self.cancel_to(target);
-                self.uninstall_focus = Some(target);
+            if let Some(id) = retirement_hidden.map(|(app,_)| app).or(self.app_id) {
+                let target = if retirement_hidden.is_some() {
+                    self.review_origin=None;
+                    self.review_return=None;
+                    let target=GamePropertiesTab::InstalledFiles.id();
+                    self.restore_focus=Some(target);
+                    target
+                } else {
+                    let target=Id::unique(("bp-manage-uninst",id));
+                    self.cancel_to(target);
+                    self.uninstall_focus=Some(target);
+                    target
+                };
                 focus.current = Some(target);
                 focus.by_pointer = false;
                 focus.moved = true;
@@ -1664,6 +1687,8 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
         f.view.top() - scroll.pos
     } else { top };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let _=install::resume_retirement(bp,ui,f,id);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if bp.manage.confirm_uninstall || bp.manage.retire.is_some() {
         return install::retirement(bp,ui,f,top,id);
     }
@@ -1696,13 +1721,19 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
             });
             bp.manage.bind_disclosed_uninstall(f,game);
         }
-        bp.manage.retire=install::RetirePanel::open(bp,f,id,opened_copy,ui.ctx());
+        let pending_receipt=install::resume_retirement(bp,ui,f,id);
+        if bp.manage.retire.is_none() && !pending_receipt {
+            bp.manage.retire=install::RetirePanel::open(bp,f,id,opened_copy,ui.ctx());
+        }
         // Retain/unregister has its own read-only preview and separate grant.
         // It must not inherit a destructive worker grant.
         bp.manage.revoke_uninstall_grant();
         if bp.manage.retire.is_none() {
             bp.manage.cancel_inline_confirm(&mut bp.focus);
             f.actions.push(extensions::Action::Toast(t!("The original game library is unavailable. Reconnect its drive or mount the microSD card, then rescan libraries.").into()));
+        }
+        if bp.manage.retire.as_ref().is_some_and(install::RetirePanel::committed) {
+            install::preserve_retirement_view(bp,ui.ctx());
         }
         ui.ctx().request_repaint();
     }

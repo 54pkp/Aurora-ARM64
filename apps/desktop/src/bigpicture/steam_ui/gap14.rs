@@ -8,7 +8,7 @@ use model::{AppId, art};
 use ui::{icons, widgets as w};
 
 use super::{
-    library::{LibraryAction, LibraryCardActivation, LibraryModel},
+    library::{LibraryAction, LibraryCardActivation, RootCollectionView},
     primitives,
 };
 use crate::bigpicture::{BigPicture, focus::Place, paint, steam_skin::SpPalette};
@@ -149,7 +149,7 @@ pub(super) fn collections(
     view: Rect,
     top: f32,
     clip: Rect,
-    model: &LibraryModel,
+    cards: RootCollectionView<'_>,
     activation: &mut LibraryCardActivation,
     u: f32,
     s: f32,
@@ -157,10 +157,10 @@ pub(super) fn collections(
     let layout = CollectionLayout::new(view, top, s);
     let origin = layout.origin;
     let mut action = None;
-    if let Some(card) = model.collections.first() {
+    if let Some(card) = cards.get(0) {
         bp.preferred = Some(super::library::collection_card_id(&card.key));
     }
-    for (idx, card) in model.collections.iter().enumerate() {
+    for (idx, card) in cards.iter().enumerate() {
         let rect = layout.cell(idx);
         let u = layout.side / 351.0;
         let id = super::library::collection_card_id(&card.key);
@@ -227,14 +227,14 @@ pub(super) fn collections(
             );
         }
     }
-    let rows = model.collections.len().div_ceil(layout.columns);
+    let rows = cards.len().div_ceil(layout.columns);
     let mut bottom = if rows == 0 {
         top
     } else {
         layout.cell((rows - 1) * layout.columns).bottom()
     };
     // Keep the live local-management action in the focus order, after the real collection grid.
-    if model.can_manage_local_collections {
+    if cards.can_manage_local_collections() {
         let r = Rect::from_min_size(
             pos2(origin.x, bottom + 24.0 * u),
             vec2(260.0 * s, paint::row_height(44.0, s)),

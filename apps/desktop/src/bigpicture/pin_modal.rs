@@ -508,6 +508,8 @@ pub(crate) struct PinLockModal {
     mandatory_release_frame: Option<u64>,
     // IDs only: never keep entered symbols, credentials or paths in the bookmark.
     opener: Option<(usize, Id, Id)>,
+    guide_opener: Option<super::menu::GuidePinOpener>,
+    guide_cancel_requested: bool,
     return_origin: Option<PinReturnOrigin>,
     draft_scope: Option<PinDraftScope>,
     last_visible_frame: Option<u64>,
@@ -536,6 +538,26 @@ impl Drop for PinLockModal {
 }
 
 impl PinLockModal {
+    pub(super) fn remember_guide_opener(&mut self, opener: super::menu::GuidePinOpener) {
+        // Only attach to the just-opened ordinary Unlock prompt, never to
+        // settings configuration, a replacement challenge or stale UI.
+        if self.purpose == PinModalPurpose::Unlock && self.mandatory.is_none()
+            && self.opened_frame.is_none() && self.opener.is_none() && self.guide_opener.is_none()
+        {
+            self.guide_opener = Some(opener);
+        }
+    }
+
+    fn take_cancelled_guide(&mut self, outcome: PinModalOutcome) -> Option<super::menu::GuidePinOpener> {
+        if outcome == PinModalOutcome::Pending {
+            return None;
+        }
+        let opener = self.guide_opener.take();
+        let explicit_cancel = std::mem::take(&mut self.guide_cancel_requested);
+        (outcome == PinModalOutcome::Cancelled && explicit_cancel && self.mandatory.is_none())
+            .then_some(opener).flatten()
+    }
+
     /// Open a fresh Family View PIN modal for `purpose` at `now_secs`.
     pub(crate) fn open(purpose: PinModalPurpose, now_secs: u64) -> Self {
         let initial_focus = match purpose {
@@ -563,6 +585,8 @@ impl PinLockModal {
             persist_path: None,
             status_notice: None,
             opener: None,
+            guide_opener: None,
+            guide_cancel_requested: false,
             return_origin: None,
             draft_scope: None,
             last_visible_frame: None,
@@ -601,6 +625,8 @@ impl PinLockModal {
         self.held_confirm = PinHeldConfirm::default();
         self.reset_entry_focus();
         self.return_origin = None;
+        self.guide_opener = None;
+        self.guide_cancel_requested = false;
         // Retirement is a fresh-input boundary for ordinary modals too.
         self.mandatory_input_fenced = true;
         self.mandatory_release_frame = None;
@@ -901,6 +927,7 @@ impl PinLockModal {
         self.wipe_draft();
         self.clear_entry_error();
         self.pending_presses.clear();
+        self.guide_cancel_requested = self.mandatory.is_none() && self.guide_opener.is_some();
         if self.mandatory.is_some() { PinModalOutcome::Pending } else { PinModalOutcome::Cancelled }
     }
 
@@ -1456,6 +1483,9 @@ impl PinLockModal {
     ) -> PinModalOutcome {
         let owner = crate::offline_ui::session_owner(&f.app.state);
         if ctrl.mandatory_required() {
+            self.guide_opener = None;
+            self.guide_cancel_requested = false;
+
             let required = ctrl.mandatory_challenge();
             if let Some(challenge) = required && self.mandatory != Some(challenge) {
                 *self = Self::open_mandatory(challenge, now_secs);
@@ -1503,6 +1533,9 @@ impl PinLockModal {
             // Mandatory local policy remains covered: the same authorized
             // challenge requires a fresh entry rather than being dismissed.
         }
+        if self.guide_opener.as_ref().is_some_and(|opener| !opener.still_covered(bp, ui, f)) {
+            self.guide_opener = None;
+        }
         let covered = PinReturnOrigin {
             session: PinSessionScope::new(owner, f.app.state.launch_epoch),
             // Roster identity may invalidate input/return focus, never grant
@@ -1531,6 +1564,9 @@ impl PinLockModal {
             focus: bp.focus.current,
             ..covered
         };
+        let guide = self.take_cancelled_guide(outcome).filter(|_| {
+            !ctrl.mandatory_required() && self.return_origin.is_some_and(|origin| origin.same_visit(current))
+        });
         if let Some((section, row)) = self.return_row(outcome)
             && self.return_origin.is_some_and(|origin| origin.same_visit(current))
             && bp.page() == super::Page::Settings && bp.settings.restore_pin_row(section, row) {
@@ -1542,6 +1578,9 @@ impl PinLockModal {
                 bp.focus.current = None;
             }
             bp.focus.by_pointer = false;
+        }
+        if let Some(opener) = guide {
+            opener.restore(bp, ui, f);
         }
         outcome
     }
@@ -2535,6 +2574,55 @@ pub(crate) fn current_unix_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    fn synthetic_guide_opener() -> super::super::menu::GuidePinOpener {
+        super::super::menu::GuidePinOpener::synthetic_for_test()
+    }
+
+    #[test]
+    fn w52_guide_bookmark_is_consumed_only_by_one_explicit_ordinary_back() {
+        let mut modal = PinLockModal::open(PinModalPurpose::Unlock, 1);
+        modal.remember_guide_opener(synthetic_guide_opener());
+        assert!(modal.take_cancelled_guide(PinModalOutcome::Pending).is_none());
+        assert!(modal.guide_opener.is_some());
+        assert_eq!(modal.back_batch(2, false), PinModalOutcome::Cancelled);
+        assert!(modal.take_cancelled_guide(PinModalOutcome::Cancelled).is_some());
+        assert!(modal.take_cancelled_guide(PinModalOutcome::Cancelled).is_none());
+
+        for outcome in [PinModalOutcome::Cancelled, PinModalOutcome::Unlocked] {
+            let mut replacement = PinLockModal::open(PinModalPurpose::Unlock, 1);
+            replacement.remember_guide_opener(synthetic_guide_opener());
+            // An implicit cancellation or success may close PIN, but is not Back.
+            assert!(replacement.take_cancelled_guide(outcome).is_none());
+            assert!(replacement.guide_opener.is_none());
+        }
+    }
+
+    #[test]
+    fn w52_rebuilt_pin_or_mandatory_challenge_cannot_return_to_old_guide() {
+        use super::super::system::family_pin::MandatoryPinTrigger;
+        let mut ordinary = PinLockModal::open(PinModalPurpose::Unlock, 1);
+        ordinary.remember_guide_opener(synthetic_guide_opener());
+        assert!(!ordinary.observe_entry_visibility(1, true));
+        assert!(ordinary.observe_entry_visibility(2, false));
+        assert_eq!(ordinary.handle_back(), PinModalOutcome::Cancelled);
+        assert!(ordinary.take_cancelled_guide(PinModalOutcome::Cancelled).is_none());
+
+        let mut ctrl = configured_controller("7391"); // synthetic local fixture only
+        let scope = PinSessionScope::new(Some(101), 3).unwrap();
+        assert!(ctrl.engage_mandatory(MandatoryPinTrigger::Wake, Some(scope)));
+        let mut forced = PinLockModal::open_mandatory(ctrl.mandatory_challenge().unwrap(), 2);
+        forced.remember_guide_opener(synthetic_guide_opener());
+        assert!(forced.guide_opener.is_none());
+        assert_eq!(forced.handle_back(), PinModalOutcome::Pending);
+        assert!(forced.take_cancelled_guide(PinModalOutcome::Cancelled).is_none());
+        assert!(ctrl.mandatory_required());
+
+        let mut existing = PinLockModal::open(PinModalPurpose::Unlock, 1);
+        existing.feed_presses(&[], 1);
+        existing.remember_guide_opener(synthetic_guide_opener());
+        assert!(existing.guide_opener.is_none(), "never attach to an existing modal");
+    }
+
     use super::*;
     use crate::bigpicture::system::family_pin::{LockScreenPolicy, PinLockRecord, PinLockState};
 
