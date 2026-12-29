@@ -3045,6 +3045,19 @@ mod row_renderer {
             bp.settings.choice_can_step_left.clear();
             bp.settings.storage_volume_tab_ids.clear();
 
+            // The Storage body uses an 8-point scaled scroll inset. Fit
+            // against its actual clip as well as that reveal extent.
+            let storage_action_height = row_clip.height().min(area.height() - 8.0 * s);
+            let paint_storage_readout = |y: &mut f32, readout: Option<storage_details::StorageCopyLayout>| {
+                if let Some(readout) = readout {
+                    let rect = column.next(y, readout.height, row_gap);
+                    let clip = rect.intersect(row_clip);
+                    if clip.is_positive() {
+                        readout.paint_text(&q.with_clip_rect(clip), rect, false);
+                    }
+                }
+            };
+
             let surface_col = f.t.surface;
             let surface_hover_col = f.t.surface_hover;
             let register_row = |bp: &mut BigPicture,
@@ -3584,8 +3597,9 @@ mod row_renderer {
                             && let Some(card) = storage_first_cards.get(&value).filter(|card|
                                 card.title == label && card.row_key() == value)
                         {
-                            let layout = storage_details::StorageCopyLayout::new(&q, width, control_scale,
-                                &card.title, &card.facts, &card.total, field_label_font.clone(), field_note_font.clone());
+                            let (layout, readout) = storage_details::StorageCopyLayout::for_viewport(
+                                &q, width, control_scale, &card.title, &card.facts, &card.total,
+                                field_label_font.clone(), field_note_font.clone(), storage_action_height);
                             let r = column.next(&mut y, layout.height, row_gap);
                             let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows,
                                 &mut first_row, &mut reveal, &value, r, &label);
@@ -3604,6 +3618,7 @@ mod row_renderer {
                                 }
                                 layout.paint_text(&p, shown, hit.focused || bp.settings.ensure_accessibility_loaded().high_contrast);
                             }
+                            paint_storage_readout(&mut y, readout);
                             // Focus-only observed readout. No Act, body dispatch,
                             // per-copy footer capabilities, or operation ticket.
                             continue;
@@ -5044,8 +5059,9 @@ mod row_renderer {
                             && let Act::InspectStorageCopy(copy) = &act
                             && let Some(card) = storage_cards.get(&copy.row_id()).filter(|card| &card.copy == copy)
                         {
-                            let layout = storage_details::StorageCopyLayout::new(&q, width, control_scale,
-                                &card.title, &card.facts, &card.total, field_label_font.clone(), field_note_font.clone());
+                            let (layout, readout) = storage_details::StorageCopyLayout::for_viewport(
+                                &q, width, control_scale, &card.title, &card.facts, &card.total,
+                                field_label_font.clone(), field_note_font.clone(), storage_action_height);
                             let r = column.next(&mut y, layout.height, row_gap);
                             let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows,
                                 &mut first_row, &mut reveal, &key, r, &label);
@@ -5066,6 +5082,7 @@ mod row_renderer {
                                 }
                                 layout.paint_text(&p, shown, hit.focused || bp.settings.ensure_accessibility_loaded().high_contrast);
                             }
+                            paint_storage_readout(&mut y, readout);
                             (r, id, hit, None)
                         } else {
                         let btn_s = row_scale;

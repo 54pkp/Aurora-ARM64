@@ -695,14 +695,64 @@ impl StorageCopyLayout {
     pub(super) fn new(p: &Painter, width: f32, scale: f32, title: &str,
         facts: &[StorageFact], total: &str, label_font: FontId, value_font: FontId) -> Self
     {
+        Self::measure(p, width, scale, title, facts, total, label_font, value_font, true)
+    }
+
+    pub(super) fn for_viewport(p: &Painter, width: f32, scale: f32, title: &str,
+        facts: &[StorageFact], total: &str, label_font: FontId, value_font: FontId,
+        viewport_height: f32,
+    ) -> (Self, Option<Self>) {
+        let full = Self::new(p, width, scale, title, facts, total, label_font.clone(), value_font.clone());
+        let budget = viewport_height.floor();
+        if !budget.is_finite() || full.height <= budget {
+            return (full, None);
+        }
+
+        // The action still requires its whole hit rectangle. The complete,
+        // passive text is underneath in the same scroll surface and never
+        // registers a control or supplies a copy receipt.
+        let budget = budget.max(paint::MIN_HIT_TARGET_PX);
+        let reader = Self::measure(p, width, scale, title, facts, total,
+            label_font.clone(), value_font, false);
+        let mut card = full;
+        card.details = None;
+        let mut job = card.title.job.as_ref().clone();
+        job.wrap.overflow_character = Some('…');
+        for rows in [2, 1] {
+            job.wrap.max_rows = rows;
+            card.title = p.layout_job(job.clone());
+            if card.text_height() + 6.0 * scale <= budget {
+                break;
+            }
+        }
+        if card.text_height() + 6.0 * scale > budget {
+            // The reader still has the amount when it cannot fit alongside
+            // the one operable line in an exceptionally short pane.
+            card.total = p.layout_no_wrap(String::new(), label_font, Color32::PLACEHOLDER);
+            card.inline = true;
+            job.wrap.max_width = (width - card.text_x - card.pad).max(1.0);
+            card.title = p.layout_job(job);
+        }
+        let art_limit = (budget - 6.0 * scale).max(0.0);
+        if card.art_size.y > art_limit {
+            card.art_size *= art_limit / card.art_size.y;
+        }
+        card.height = card.row_height(scale).min(budget);
+        (card, Some(reader))
+    }
+
+    fn measure(p: &Painter, width: f32, scale: f32, title: &str,
+        facts: &[StorageFact], total: &str, label_font: FontId, value_font: FontId,
+        artwork: bool,
+    ) -> Self {
         // settings.storage.default #122-132: artwork starts 8 CSS px
         // inside the row, but the right-aligned amount ends 16 px in.
         let art_pad = (8.0 * scale).min(width * 0.06);
         let pad = (16.0 * scale).min(width * 0.06);
         let inner = (width - art_pad - pad).max(1.0);
-        let art_w = (98.0 * scale).min(inner * 0.28);
+        let art_w = if artwork { (98.0 * scale).min(inner * 0.28) } else { 0.0 };
         let art_size = egui::vec2(art_w, art_w * 46.0/98.0);
-        let gap = (16.0 * scale).min(inner * 0.06);
+        let gap = if artwork { (16.0 * scale).min(inner * 0.06) } else { 0.0 };
         let text_x = art_pad + art_w + gap;
         let available = (width - text_x - pad).max(1.0);
         // Keep the supplied text scale and fall back to the caller's font
@@ -717,7 +767,9 @@ impl StorageCopyLayout {
              family(w::font_bold(value_font.size), value_font))
         });
         let natural_total = p.layout_no_wrap(total.to_owned(), value_font.clone(), Color32::PLACEHOLDER);
-        let inline = natural_total.size().x + gap + 80.0 * scale <= available;
+        // Passive reading has a linear order: the exact amount comes
+        // after the whole title and its metadata, not beside its midpoint.
+        let inline = artwork && natural_total.size().x + gap + 80.0 * scale <= available;
         let title_width = if inline { (available-natural_total.size().x-gap).max(1.0) } else { available };
         // A localized title or install path can have no ordinary word
         // boundary. Use the same measured full-wrap primitive as the
@@ -728,12 +780,22 @@ impl StorageCopyLayout {
             storage_text_galley(p, total, value_font, available)
         };
         let line_gap = 4.0 * scale;
-        let detail_h = details.as_ref().map_or(0.0, |g| g.size().y + line_gap);
-        let text_h = title.size().y + detail_h;
-        let height = if inline { text_h.max(total.size().y) } else { text_h + line_gap + total.size().y };
-        let height = (height + 6.0*scale).max(art_size.y + 6.0*scale)
-            .max(52.0*scale).max(paint::MIN_HIT_TARGET_PX);
-        Self { height, art_size, art_pad, text_x, pad, title, details, total, inline, gap: line_gap }
+        let mut layout = Self { height: 0.0, art_size, art_pad, text_x, pad, title, details, total,
+            inline, gap: line_gap };
+        layout.height = layout.row_height(scale);
+        layout
+    }
+
+    fn text_height(&self) -> f32 {
+        let detail_h = self.details.as_ref().map_or(0.0, |g| g.size().y + self.gap);
+        let title_block = self.title.size().y + detail_h;
+        if self.inline { title_block.max(self.total.size().y) }
+        else { title_block + self.gap + self.total.size().y }
+    }
+
+    fn row_height(&self, scale: f32) -> f32 {
+        (self.text_height().max(self.art_size.y) + 6.0 * scale)
+            .max(52.0 * scale).max(paint::MIN_HIT_TARGET_PX)
     }
 
     pub(super) fn art_rect(&self, row: Rect) -> Rect {
@@ -3476,6 +3538,80 @@ mod tests {
             }
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_storage_oversize_title_keeps_a_whole_action_and_scrollable_exact_readout() {
+        use crate::bigpicture::focus::Scroller;
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let name = "Localized synthetic title 長標題 UnbrokenFixtureWord123 ".repeat(100);
+        let facts = [StorageFact::Shader("510.09 MB".into()), StorageFact::Workshop("41.6 GB".into())];
+        let amount = "184.39 GB";
+        for (scale, width, view) in [(1.0, 340.0, 300.0), (1.42, 290.0, 210.0), (1.5, 240.0, 115.0)] {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let p = ui.painter();
+                let label = FontId::proportional(16.0 * scale);
+                let value = FontId::proportional(12.0 * scale);
+                let unbounded = StorageCopyLayout::new(p, width, scale, &name, &facts, amount,
+                    label.clone(), value.clone());
+                assert!(unbounded.height > view * 2.0, "fixture must reproduce an impossible whole row");
+                let (card, readout) = StorageCopyLayout::for_viewport(p, width, scale, &name, &facts, amount,
+                    label.clone(), value.clone(), view);
+                let readout = readout.expect("oversize rows supply the complete passive text");
+                assert!(card.height >= paint::MIN_HIT_TARGET_PX && card.height <= view);
+                assert!(card.title.elided && card.title.rows.len() <= 2);
+                assert_eq!(readout.title.job.text, name);
+                assert!(!readout.title.elided);
+                assert_eq!(readout.total.job.text, amount);
+                assert_eq!(readout.details.as_ref().unwrap().items.len(), facts.len());
+                assert_eq!(readout.art_size, egui::Vec2::ZERO);
+
+                let gap = 6.0 * scale;
+                let top = 1600.0;
+                let bottom = top + card.height;
+                let reader_start = bottom + gap;
+                let end = reader_start + readout.height;
+                let mut scroll = Scroller::default();
+                let origin = pos2(23.0, 45.0);
+                let clip = Rect::from_min_size(origin, egui::vec2(width, view));
+                scroll.reveal(top, bottom, view, 20.0 * scale);
+                scroll.clamp(end, view);
+                let action = Rect::from_min_size(origin + egui::vec2(0.0, top - scroll.target),
+                    egui::vec2(width, card.height));
+                assert!(clip.contains_rect(action));
+                let (preview, _, total) = card.text_rects(action);
+                assert!(action.contains_rect(preview) && action.contains_rect(total));
+
+                // Reaching the end includes all of the stand-alone storage
+                // metadata; the reader cannot stand in for the action row.
+                scroll.target = end;
+                scroll.clamp(end, view);
+                let reader = Rect::from_min_size(origin + egui::vec2(0.0, reader_start - scroll.target),
+                    egui::vec2(width, readout.height));
+                let (full_title, full_facts, full_amount) = readout.text_rects(reader);
+                assert!(full_title.top() < clip.top() && clip.contains_rect(full_facts.unwrap()));
+                // Continuous scrolling can also expose the last line of the
+                // full title, independently of the page's last metadata.
+                let last_title = Rect::from_min_size(pos2(full_title.left(),
+                    full_title.bottom() - label.size), egui::vec2(full_title.width(), label.size));
+                assert!(reader.contains_rect(last_title));
+                let last_start = last_title.top() - origin.y + scroll.target;
+                let mut read_scroll = Scroller::default();
+                read_scroll.reveal(last_start, last_start + last_title.height(), view, 8.0);
+                read_scroll.clamp(end, view);
+                let last_visible = last_title.translate(egui::vec2(0.0, scroll.target - read_scroll.target));
+                assert!(clip.contains_rect(last_visible));
+                let (_, adjacent) = StorageCopyLayout::for_viewport(p, width, scale, "Ordinary title",
+                    &[], amount, label.clone(), value, view);
+                assert!(adjacent.is_none(), "ordinary rows retain their existing layout");
+                assert!(clip.contains_rect(full_amount));
+                readout.paint_text(&p.with_clip_rect(clip), reader, false);
+            });
+            out.textures_delta.clear();
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.job.text == name && !text.galley.elided)));
+        }
     }
 
     #[test]
