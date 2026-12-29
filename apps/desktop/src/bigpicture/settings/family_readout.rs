@@ -137,6 +137,10 @@ impl FamilyReadout {
             && wait_left(at, now, interval).is_some()) {
             return false;
         }
+        // While LoadFamily is in flight, the prior roster and its named or
+        // counted copy activity are not the result of this refresh. This
+        // retires only the settings readout, not the client's launch evidence.
+        self.receipt = None;
         self.last_refresh = Some((owner, state.launch_epoch, now));
         true
     }
@@ -184,6 +188,10 @@ impl FamilyReadout {
             // fall back to a previously valid receipt or disk cache.
             self.receipt = received
                 .filter(|stamp| remaining(*stamp, now).is_some())
+                // An already queued reply predating the refresh cannot restore
+                // the previous roster while we wait for an updated snapshot.
+                .filter(|stamp| !self.last_refresh.is_some_and(|(owner, epoch, requested)|
+                    owner == *steam_id && epoch == state.launch_epoch && stamp.monotonic < requested.monotonic))
                 .and_then(|received| {
                     let snapshot = Snapshot::verified(*steam_id, result.as_ref().ok()?)?;
                     let occupancy_scope = family_guard_scope(state)
@@ -222,7 +230,12 @@ impl FamilyReadout {
             let live = state.family.as_ref()?.as_ref().ok()?;
             (active_account(state) == Some(r.owner)
                 && r.epoch == state.launch_epoch
-                && status_matches_viewer(r.owner, live)
+                // A late roster from a LoadFamily already in flight can
+                // arrive after the viewer has left or deleted the family.
+                // Cold receipts are allowed before the connection identity,
+                // but cannot override the reducer's revoked family scope.
+                && if live.family.is_some() { family_guard_scope(state).is_some() }
+                    else { status_matches_viewer(r.owner, live) }
                 && r.snapshot.matches_roster(r.owner, live)
                 && match r.authority.as_ref(){
                     Some(authority)=>authority.get(state).is_some(),
@@ -751,6 +764,85 @@ mod tests {
         apply(&mut p, &mut state, Event::FamilyAction(Ok(model::FamilyActionDone::Left)), None, now);
         assert!(p.current(&state, now).is_none());
     }
+
+    #[test]
+    fn w52_family_refresh_hides_previous_activity_until_an_exact_current_snapshot() {
+        let ctx = egui::Context::default();
+        let at = FamilyReceiptStamp::now();
+        let requested = advance(at, Duration::from_secs(10));
+        let after = advance(requested, Duration::from_secs(1));
+        let mut state = State::default();
+        let mut page = FamilyReadout::default();
+        let original = || Event::Family { steam_id: 7, result: Ok(fixture("Shared fixture", 7)) };
+        let report = |playing_members| Event::FamilyRunningApps {
+            steam_id: 7, family_id: 41, apps: vec![model::FamilyRunningApp { app_id: 71, playing_members }],
+        };
+        apply(&mut page, &mut state, login(7), None, at);
+        apply(&mut page, &mut state, Event::Link(Link::Online), None, at);
+        apply(&mut page, &mut state, Event::InventoryAccess {
+            owner: 7, key: std::sync::Arc::new(()),
+        }, None, at);
+        apply(&mut page, &mut state, original(), Some(at), at);
+        apply(&mut page, &mut state, report(vec![model::FamilyPlayingMember { member: 9, owner: 9 }]), None, at);
+        let occupied = ("Shared fixture".into(), "2 copies · 1 in use by other family members".into());
+        assert!(english(|| page.rows(&ctx, &state, at)).contains(&occupied));
+
+        assert!(page.begin_refresh(&state, requested, true));
+        let fallback = vec![("Family data".to_owned(), "Not verified for this session".to_owned())];
+        assert_eq!(english(|| page.rows(&ctx, &state, requested)), fallback);
+        assert!(copy_occupancy_with_lifetime(&state, 71).is_some(),
+            "only settings presentation retires, not the client's current launch evidence");
+        // An overlapping read was already queued when this refresh began.
+        apply(&mut page, &mut state, original(), Some(at), requested);
+        assert_eq!(english(|| page.rows(&ctx, &state, requested)), fallback);
+
+        let mut changed = fixture("Shared fixture", 7);
+        changed.family.as_mut().unwrap().shared[0].owners = vec![9];
+        apply(&mut page, &mut state, Event::Family { steam_id: 7, result: Ok(changed) }, Some(after), after);
+        assert!(english(|| page.rows(&ctx, &state, after))
+            .contains(&("Shared fixture".into(), "1 copy · Copy use not verified".into())));
+        apply(&mut page, &mut state, report(vec![]), None, after);
+        assert!(english(|| page.rows(&ctx, &state, after))
+            .contains(&("Shared fixture".into(), "1 copy · 0 in use by other family members".into())));
+    }
+
+    #[test]
+    fn w52_family_old_roster_cannot_reappear_after_viewer_leaves_or_deletes() {
+        let ctx = egui::Context::default();
+        let at = FamilyReceiptStamp::now();
+        let left = advance(at, Duration::from_secs(1));
+        let late = advance(left, Duration::from_secs(1));
+        for (action, connected) in [
+            (model::FamilyActionDone::Left, false),
+            (model::FamilyActionDone::Deleted, true),
+        ] {
+            let mut state = State::default();
+            let mut page = FamilyReadout::default();
+            let original = || Event::Family { steam_id: 7, result: Ok(fixture("Original", 7)) };
+            apply(&mut page, &mut state, login(7), None, at);
+            apply(&mut page, &mut state, Event::Link(Link::Online), None, at);
+            if connected {
+                apply(&mut page, &mut state, Event::InventoryAccess {
+                    owner: 7, key: std::sync::Arc::new(()),
+                }, None, at);
+            }
+            apply(&mut page, &mut state, original(), Some(at), at);
+            assert!(english(|| page.rows(&ctx, &state, at)).iter().any(|(l, _)| l == "Original"));
+            apply(&mut page, &mut state, Event::FamilyAction(Ok(action)), None, left);
+            // This pre-mutation request finishes later, so even its enqueue
+            // stamp is fresh. The client already revoked the family scope.
+            apply(&mut page, &mut state, original(), Some(late), late);
+            assert_eq!(client::family::copy_source(&state, 71), client::family::CopySource::NoFamily);
+            assert_eq!(english(|| page.rows(&ctx, &state, late)),
+                vec![("Family data".to_owned(), "Not verified for this session".to_owned())]);
+            apply(&mut page, &mut state, Event::Family {
+                steam_id: 7, result: Ok(FamilyStatus::default()),
+            }, Some(late), late);
+            assert!(english(|| page.rows(&ctx, &state, late))
+                .contains(&("Steam Family".into(), "Not a member".into())));
+        }
+    }
+
 
     #[test]
     fn w2b_family_refresh_is_online_owner_scoped_and_rate_limited() {
