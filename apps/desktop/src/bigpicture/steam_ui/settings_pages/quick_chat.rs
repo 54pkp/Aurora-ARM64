@@ -11,6 +11,7 @@ struct RootFence {
     confirm_down: bool,
     neutral_required: bool,
     draining: bool,
+    preedit_back_wait: bool,
     blocked_frame: Option<u64>,
     nav: Option<(u64, u64, osk::OskInput)>,
 }
@@ -19,9 +20,11 @@ impl RootFence {
         if owned && !self.owned {
             self.neutral_required = true;
             self.draining = false;
+            self.preedit_back_wait = false;
             self.nav = None;
         } else if !owned && self.owned {
             self.neutral_required = false;
+            self.preedit_back_wait = false;
             self.draining = true;
             self.nav = None;
         }
@@ -31,12 +34,19 @@ impl RootFence {
     fn blocked(self, frame: u64) -> bool {
         self.owned || self.draining || self.blocked_frame == Some(frame)
     }
+    fn observe_preedit_back(&mut self, frame: u64) {
+        self.neutral_required = true;
+        self.preedit_back_wait = true;
+        self.blocked_frame = Some(frame);
+        self.nav = None;
+    }
     fn accept_local(&mut self, frame: u64, neutral: bool) -> bool {
         if self.draining || self.neutral_required {
             self.blocked_frame = Some(frame);
             if neutral {
                 self.draining = false;
                 self.neutral_required = false;
+                self.preedit_back_wait = false;
             }
             self.nav = None;
             return false;
@@ -95,13 +105,15 @@ fn sync_fence(bp:&mut BigPicture,ctx:&egui::Context) -> bool {
     let mut guard=fence(ctx);
     let retired=guard.owned && !owned;
     guard.observe(frame,owned);
+    let preedit_back = owned && quick_chat::preedit_back_this_frame(bp,ctx);
+    if preedit_back { guard.observe_preedit_back(frame); }
     put_fence(ctx,guard);
     bp.settings.quick_chat_owned=owned;
     // Ownership may open/retire during drawing, after ROOT's last scope
     // observation. Synchronously revoke an in-flight screenshot ticket and
     // keep the native worker's final write gate false.
     if guard.blocked(frame) { crate::overlay::revoke_pending_screenshot(); }
-    if retired { discard_private_events(ctx); }
+    if retired || preedit_back { discard_private_events(ctx); }
     owned
 }
 
@@ -112,13 +124,17 @@ pub(in crate::bigpicture) fn prepare_root(bp:&mut BigPicture,state:&client::Stat
 {
     quick_chat::prepare_state(bp,state,demo,exiting,ctx);
     if std::mem::take(&mut bp.settings.quick_chat_back_pending)
-        && quick_chat::is_editing(bp,ctx) {
+        && quick_chat::is_editing(bp,ctx) && !fence(ctx).preedit_back_wait {
         quick_chat::consume_back(bp,ctx);
     }
     sync_fence(bp,ctx)
 }
 
 pub(in crate::bigpicture) fn consume_exit(bp:&mut BigPicture,ctx:&egui::Context) -> bool {
+    if fence(ctx).preedit_back_wait {
+        bp.focus.pause_frame();
+        return true;
+    }
     if quick_chat::consume_back(bp,ctx) {
         sync_fence(bp,ctx);
         bp.focus.pause_frame();
@@ -153,10 +169,21 @@ pub(in crate::bigpicture) fn route_root(bp:&mut BigPicture,ctx:&egui::Context,
     let mut guard=fence(ctx);
     if !guard.blocked(frame) { return; }
     let escape=ctx.input(|i| i.key_pressed(egui::Key::Escape));
-    if guard.owned && (escape || presses.iter().any(|(key,_)|matches!(key,
-        Press::B | Press::Start | Press::Guide | Press::QuickAccess)))
+    let back = escape || presses.iter().any(|(key,_)|matches!(key,Press::B));
+    let forced = presses.iter().any(|(key,_)|matches!(key,Press::Start | Press::Guide | Press::QuickAccess));
+    if guard.owned && (back || forced)
     {
-        quick_chat::consume_back(bp,ctx);
+        if forced { quick_chat::cancel_editor(bp,ctx); }
+        else if !guard.preedit_back_wait { quick_chat::consume_back(bp,ctx); }
+        // The same raw Escape must not close the retained draft from its
+        // paint path or leak into the rail. No text from this canceled turn.
+        if escape {
+            ctx.input_mut(|i| {
+                i.events.retain(|e| !matches!(e,egui::Event::Key {key:egui::Key::Escape,..}));
+                i.raw.events.retain(|e| !matches!(e,egui::Event::Key {key:egui::Key::Escape,..}));
+            });
+        }
+        discard_private_events(ctx);
         sync_fence(bp,ctx);
     } else if ctx.current_pass_index()==0 && !ctx.will_discard()
         && guard.accept_local(frame,!guard.confirm_down && neutral(ctx,presses))
@@ -172,7 +199,7 @@ pub(in crate::bigpicture) fn route_root(bp:&mut BigPicture,ctx:&egui::Context,
         put_fence(ctx,guard);
     } else {
         put_fence(ctx,guard);
-        if !guard.owned { discard_private_events(ctx); }
+        if !guard.owned || guard.preedit_back_wait { discard_private_events(ctx); }
     }
     presses.clear();
     bp.focus.pause_frame();
@@ -195,7 +222,8 @@ pub(super) fn take_keyboard(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context)->Opt
     Some(nav.unwrap_or_default())
 }
 pub(super) fn finish_editor(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,nav:osk::OskInput) {
-    quick_chat::draw_editor(bp,ui,f,nav);
+    let preedit_back_draining=fence(ui.ctx()).preedit_back_wait;
+    quick_chat::draw_editor(bp,ui,f,nav,preedit_back_draining);
     sync_fence(bp,ui.ctx());
     bp.focus.pause_frame();
     bp.pointer_hint=None;
@@ -267,6 +295,54 @@ mod tests {
         let g=field_geometry(narrow,2.13).unwrap();
         assert!(g.label.is_positive()&&g.field.is_positive()&&narrow.contains_rect(g.field));
     }
+    #[test]
+    fn w51_quick_chat_long_closed_fields_elide_without_mutating_option_identity() {
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(960.0,540.0));
+        for factor in [1.0,1.25,1.5] {
+            let s=1.42*factor;
+            let row=Rect::from_min_size(pos2(20.0,30.0),vec2(540.0,row_height(s,24.0*s)));
+            let g=field_geometry(row,s).unwrap();
+            for text in ["合成中文测试".repeat(30), "Synthetic English phrase ".repeat(8)] {
+                let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                    paint_field(ui.painter(),g,screen,"Option 8",Some(&text),true,s,FontId::proportional(16.0*s));
+                });
+                let real=output.shapes.iter().find_map(|item|match &item.shape {
+                    egui::Shape::Text(t) if t.galley.job.text==text => Some((item.clip_rect,t)),
+                    _=>None,
+                }).expect("the original synthetic phrase belongs only to the clipped field paint");
+                assert!(g.field.contains_rect(real.0));
+                assert!(real.1.galley.elided && real.1.galley.rows.len()==1);
+                output.textures_delta.clear();
+            }
+            let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                paint_field(ui.painter(),g,screen,"Option 1",Some(""),true,s,FontId::proportional(16.0*s));
+            });
+            assert!(!output.shapes.iter().any(|item|matches!(&item.shape,
+                egui::Shape::Text(t) if t.galley.job.text==t!("Unavailable"))));
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w51_quick_chat_preedit_back_fences_old_confirm_until_neutral() {
+        let mut fence=RootFence::default();
+        fence.observe(2,true);
+        assert!(!fence.accept_local(2,true));
+        assert!(fence.accept_local(3,false));
+        fence.nav=Some((3,4,osk::OskInput{confirm:true,..Default::default()}));
+        fence.observe_preedit_back(3);
+        assert!(fence.owned && fence.preedit_back_wait && fence.nav.is_none());
+        assert!(!fence.accept_local(4,false));
+        assert!(fence.preedit_back_wait);
+        assert!(!fence.accept_local(5,true));
+        assert!(!fence.preedit_back_wait && fence.blocked(5));
+        assert!(fence.accept_local(6,false));
+        fence.observe(6,false);
+        assert!(fence.draining && !fence.accept_local(6,false));
+    }
+
     #[test]
     fn w50_quick_chat_root_open_and_close_require_neutral_before_new_edges() {
         let mut fence=RootFence::default();
