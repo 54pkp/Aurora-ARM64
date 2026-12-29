@@ -26,6 +26,8 @@ mod failure;
 pub(crate) use failure::Failure;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) mod schedule;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub use schedule::{AutomaticUpdateBook, AutomaticUpdateIntent};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct InstallRequest {

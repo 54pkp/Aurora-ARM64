@@ -3184,7 +3184,7 @@ pub struct Library {
     auto_update_schedule: AutoUpdateSchedule,
     /// Updates already queued automatically this session.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    auto_queued: BTreeMap<AppId, Option<client::download::auto_guard::Release>>,
+    auto_queued: client::download::AutomaticUpdateBook,
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     auto_queued: BTreeSet<AppId>,
     /// Games whose cloud usage was looked up this session.
@@ -3568,10 +3568,17 @@ impl Extension for Library {
                 }
                 self.retire_family_requests();
             }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            client::Event::LaunchEpoch { owner, epoch } => {
+                self.auto_queued.retain_pending(|o, e, _| (o, e) == (*owner, *epoch));
+            }
             client::Event::Link(client::Link::Offline | client::Link::Reconnecting { .. })
             | client::Event::ConnectionError { .. } | client::Event::LoginFailed(_) => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                { self.auto_update_schedule = AutoUpdateSchedule::default(); }
+                {
+                    self.auto_queued.retain_pending(|_, _, _| false);
+                    self.auto_update_schedule = AutoUpdateSchedule::default();
+                }
                 self.retire_family_requests();
             }
             client::Event::Family { steam_id, .. } if ctx.state.steam_id == *steam_id => {
@@ -3596,9 +3603,7 @@ impl Extension for Library {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             client::Event::HeldDownloads { owner, state } if *owner == ctx.state.steam_id => {
                 for item in state.skipped() {
-                    if self.auto_queued.get(&item.app_id).is_some_and(|next| item.blocks(next.as_ref())) {
-                        self.auto_queued.remove(&item.app_id);
-                    }
+                    self.auto_queued.forget_blocked(item.app_id, |release| item.blocks(release));
                 }
             }
             client::Event::GameStopped { .. } => self.auto_update(ctx),
@@ -4862,6 +4867,11 @@ impl Library {
     pub(crate) fn compare_global_update_default(&mut self, expected: super::settings::UpdateDefaultReview, desired: bool) -> bool {
         if self.global_update_default_review() != expected { return false; }
         if desired != self.default_auto_updates {
+            // Publish revocations before confirming the edit. Only pending
+            // selections are visited, and an explicit allow survives default-off.
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            self.auto_queued.retain_pending(|_, _, app|
+                Self::automatic_update_intent(self.games.get(&app).map_or(0, |s| s.auto_update), desired));
             self.default_auto_updates = desired;
             self.default_update_revision = self.default_update_revision.wrapping_add(1);
         }
@@ -4870,13 +4880,14 @@ impl Library {
 
     fn restore_update_preferences(&mut self, saved: &Saved, legacy_gate: bool) {
         let desired = super::settings::inherited_update_default(legacy_gate, saved.default_auto_updates);
-        let expected = self.global_update_default_review();
-        self.compare_global_update_default(expected, desired);
-        // A settings reread retires the UI review even if the value returns
-        // unchanged; the scan rule compares value, not this review serial.
-        if self.default_update_revision == expected.revision {
-            self.default_update_revision = self.default_update_revision.wrapping_add(1);
-        }
+        // Evaluate the complete replaced pair, not a momentary combination
+        // of the old per-game map and the new inherited default.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.auto_queued.retain_pending(|_, _, app|
+            Self::automatic_update_intent(saved.games.get(&app).map_or(0, |s| s.auto_update), desired));
+        self.default_auto_updates = desired;
+        // A reread retires the review even when settings are unchanged.
+        self.default_update_revision = self.default_update_revision.wrapping_add(1);
         if self.games.iter().any(|(id, value)| value.auto_update != saved.games.get(id).map_or(0, |s| s.auto_update))
             || saved.games.iter().any(|(id, value)| value.auto_update != self.games.get(id).map_or(0, |s| s.auto_update))
         {
@@ -8257,13 +8268,12 @@ impl Library {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if automatic {
             let next = owned.and_then(|app| client::download::auto_guard::Release::lookup(&branch, &app.branches));
-            if ctx.state.held.skip_auto(id, next.as_ref()) || self.auto_queued.get(&id) == Some(&next) { return false; }
+            if ctx.state.held.skip_auto(id, next.as_ref()) || self.auto_queued.seen(id, &next) { return false; }
             if s.branch.is_empty() && ctx.state.held.has_skip(id) {
                 let Some(game) = installed else { return false };
                 let (build, installed_branch) = local::manage::installed_build(game);
                 if build == 0 || branch != installed_branch { return false; }
             }
-            self.auto_queued.insert(id, next);
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let (library, target) = {
@@ -8291,7 +8301,6 @@ impl Library {
             match attempt() {
                 Ok(value) => value,
                 Err(reason) => {
-                    self.auto_queued.remove(&id);
                     ctx.toast(reason);
                     return false;
                 }
@@ -8318,7 +8327,14 @@ impl Library {
         };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if automatic {
-            ctx.send(Command::AutoInstall(request));
+            // The UI-owned policy is the last to publish before the command.
+            // The actor holds this exact grant again through its first pin.
+            let Some(flags) = self.flags.as_ref().and_then(|f| f.lock().ok().map(|f| *f)) else { return false; };
+            let Some(rules) = self.auto_update_rules(ctx.state, flags) else { return false; };
+            if !Self::automatic_update_admitted(rules.gate, s.auto_update, rules.inherited) { return false; }
+            let release = owned.and_then(|app| client::download::auto_guard::Release::lookup(&request.branch, &app.branches));
+            let Some(intent) = self.auto_queued.publish(rules.owner, rules.epoch, id, release) else { return false; };
+            ctx.send(Command::AutoInstall(request, intent));
             return true;
         }
         ctx.send(Command::Install(request));
@@ -13857,13 +13873,50 @@ mod themed_library_tests {
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     #[test]
+    fn w52_update_rule_owners_revoke_only_unadmitted_inherited_or_explicit_offers() {
+        use client::download::auto_guard::Release;
+        let mut lib = Library::default();
+        let release = Some(Release { branch: "public".into(), build_id: 42 });
+        let review = lib.global_update_default_review();
+        assert!(lib.compare_global_update_default(review, true));
+        lib.set_game_auto_update(2, 2); // explicit allow despite default-off
+        lib.set_game_auto_update(3, 3);
+        let inherited = lib.auto_queued.publish(17, 10, 1, release.clone()).unwrap();
+        let explicit = lib.auto_queued.publish(17, 10, 2, release.clone()).unwrap();
+        let other = lib.auto_queued.publish(17, 10, 3, release.clone()).unwrap();
+        let review = lib.global_update_default_review();
+        assert!(lib.compare_global_update_default(review, false));
+        assert!(!lib.auto_queued.seen(1, &release));
+        assert!(lib.auto_queued.seen(2, &release));
+        assert!(lib.auto_queued.seen(3, &release));
+        lib.set_game_auto_update(2, 0); // now inherits the launch-only default
+        assert!(!lib.auto_queued.seen(2, &release));
+        lib.set_game_auto_update(3, 1); // direct launch-only
+        assert!(!lib.auto_queued.seen(3, &release));
+        assert!(lib.compare_global_update_default(lib.global_update_default_review(), true));
+        assert!(!lib.auto_queued.seen(1, &release)); // no resurrection
+        let fresh = lib.auto_queued.publish(17, 10, 1, release.clone()).unwrap();
+        drop((inherited, explicit, other));
+        assert!(lib.auto_queued.seen(1, &release));
+        let mut saved = Saved { default_auto_updates: Some(false), ..Default::default() };
+        saved.games.entry(1).or_default().auto_update = 3;
+        lib.restore_update_preferences(&saved, false); // new pair remains allowed
+        assert!(lib.auto_queued.seen(1, &release));
+        saved.games.get_mut(&1).unwrap().auto_update = 255; // unreadable cannot grant
+        lib.restore_update_preferences(&saved, true);
+        assert!(!lib.auto_queued.seen(1, &release));
+        drop(fresh);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
     fn w52_download_rule_changes_do_not_clear_release_suppression_or_cancel_guard() {
         use client::download::auto_guard::{Release, blocked};
         use std::time::SystemTime;
         let mut lib = Library::default();
         let old = Release { branch: "public".into(), build_id: 41 };
         let new = Release { branch: "public".into(), build_id: 42 };
-        lib.auto_queued.insert(17, Some(old.clone()));
+        let _offer = lib.auto_queued.publish(17, 10, 17, Some(old.clone())).unwrap();
         let rule = fixture_update_rules();
         assert!(!lib.auto_update_schedule.should_scan(Some(rule), SystemTime::UNIX_EPOCH, false));
         assert!(lib.auto_update_schedule.should_scan(Some(rule), SystemTime::UNIX_EPOCH, false));
@@ -13872,7 +13925,7 @@ mod themed_library_tests {
         let changed = AutoUpdateRules { inherited: false, per_game_revision: lib.auto_update_revision, ..rule };
         assert!(!lib.auto_update_schedule.should_scan(Some(changed), SystemTime::UNIX_EPOCH, false));
         assert!(lib.auto_update_schedule.should_scan(Some(changed), SystemTime::UNIX_EPOCH, false));
-        assert_eq!(lib.auto_queued.get(&17), Some(&Some(old.clone())));
+        assert!(lib.auto_queued.seen(17, &Some(old.clone())));
         assert!(blocked(Some(&old), Some(&old)));
         assert!(blocked(Some(&old), None));
         assert!(!blocked(Some(&old), Some(&new)));
@@ -14528,6 +14581,10 @@ impl Library {
 
     pub(crate) fn set_game_auto_update(&mut self, id: AppId, mode: u8) {
         if id != 0 && mode <= 3 && self.games.get(&id).map_or(0, |s| s.auto_update) != mode {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !Self::automatic_update_intent(mode, self.default_auto_updates) {
+                self.auto_queued.revoke(id);
+            }
             self.games.entry(id).or_default().auto_update = mode;
             self.auto_update_revision = self.auto_update_revision.wrapping_add(1);
         }

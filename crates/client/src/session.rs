@@ -2150,7 +2150,7 @@ mod w44_held_entry_tests {
 // by the preceding session must not operate on the new user's queue.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn download_action(command: &Command) -> bool {
-    matches!(command, Command::Install(_) | Command::AutoInstall(_)
+    matches!(command, Command::Install(_) | Command::AutoInstall(..)
         | Command::SubmitLanguage(_) | Command::SubmitFrozenDlc(_) | Command::CancelFrozenDlc { .. }
         | Command::PauseDownload { .. } | Command::ResumeDownload { .. } | Command::ManualDownloadScoped(_)
         | Command::CancelDownload { .. } | Command::CancelReviewedDownload { .. } | Command::ReorderDownloads(_)
@@ -12417,8 +12417,8 @@ async fn online(
                 }
                 Some(Command::ActivateKey { key }) => st.activate_key(key, sink),
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                Some(Command::AutoInstall(req)) => {
-                    st.offer_automatic(req, storage, sink, &dl_tx);
+                Some(Command::AutoInstall(req, intent)) => {
+                    st.offer_automatic(req, intent, storage, sink, &dl_tx);
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Some(Command::RetryQueueSave) => st.save_downloads(sink),
@@ -15159,22 +15159,25 @@ impl Online {
     // candidate remains unpinned in the caller, outside the durable queue.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn enqueue_automatic_now(&mut self, request: &mut Option<crate::download::InstallRequest>,
-        storage: &SharedStorageJobs) -> bool {
-        crate::download::with_automatic_admission(|| {
+        intent: &crate::download::AutomaticUpdateIntent, storage: &SharedStorageJobs) -> bool {
+        let Some(req) = request.as_ref() else { return false; };
+        let id = req.app_id;
+        let release = self.held.release(req, self.apps.get(&id));
+        intent.admit(self.automatic_scope(), id, release.as_ref(), || crate::download::with_automatic_admission(|| {
             if !self.automatic_owner_live() || !allow_new_automatic_work(self.auto_downloads, store::qa_transfers_active()) {
                 return false;
             }
-            let Some(id) = request.as_ref().map(|r| r.app_id) else { return false; };
             if storage_busy(storage, id) || self.automatic_in_queue(id) { return false; }
             let Some(mut req) = request.take() else { return false; };
             self.held.pin(&mut req, self.apps.get(&id));
             self.queue.push_back(req);
             true
-        }).unwrap_or(false)
+        }).unwrap_or(false))
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    fn offer_automatic(&mut self, req: crate::download::InstallRequest, storage: &SharedStorageJobs,
+    fn offer_automatic(&mut self, req: crate::download::InstallRequest,
+        intent: crate::download::AutomaticUpdateIntent, storage: &SharedStorageJobs,
         sink: &Sink, done: &mpsc::UnboundedSender<DownloadTerminal>) {
         use crate::download::schedule::DeferredAutomatic;
         let id = req.app_id;
@@ -15185,15 +15188,16 @@ impl Online {
         if req.target.as_ref().and_then(|t| t.release.as_ref())
             .is_some_and(|old| Some(old) != latest.as_ref()) { return; }
         let scope = self.automatic_scope();
+        if !intent.current(scope, id, latest.as_ref()) { return; }
         if self.deferred_automatic.iter().any(|entry| entry.request.app_id == id
-            && entry.release_current(scope, latest.as_ref())) {
+            && entry.intent.same(&intent) && entry.release_current(scope, latest.as_ref())) {
             // A same-release duplicate cannot replace the outstanding
             // selection; try the original, exact candidate instead.
             self.retry_deferred_automatic(storage, sink, done);
             return;
         }
         let mut request = Some(req);
-        if self.enqueue_automatic_now(&mut request, storage) {
+        if self.enqueue_automatic_now(&mut request, &intent, storage) {
             self.deferred_automatic.retain(|entry| entry.request.app_id != id);
             self.pump(sink, done);
             self.save_downloads(sink);
@@ -15203,13 +15207,14 @@ impl Online {
             if !request.target.as_ref().is_some_and(|t| t.release.as_ref().is_none_or(|old| old == &release)) {
                 return;
             }
-            let candidate = DeferredAutomatic { scope, request, release };
+            if !intent.current(scope, id, Some(&release)) { return; }
+            let candidate = DeferredAutomatic { scope, intent, request, release };
             // Keep original discovery order; a newly discovered release may
             // supersede the same App's old candidate, but duplicates cannot
             // replace the originally retained selection.
             if let Some(index) = self.deferred_automatic.iter().position(|entry| entry.request.app_id == id) {
                 let old = &self.deferred_automatic[index];
-                if old.scope != scope || old.release != candidate.release {
+                if old.scope != scope || old.release != candidate.release || !old.intent.same(&candidate.intent) {
                     self.deferred_automatic[index] = candidate;
                 }
             } else {
@@ -15229,7 +15234,8 @@ impl Online {
         let mut admitted = false;
         for mut entry in pending {
             let id = entry.request.app_id;
-            if entry.scope != scope || scope.owner == 0 || self.automatic_in_queue(id) { continue; }
+            if entry.scope != scope || scope.owner == 0 || self.automatic_in_queue(id)
+                || !entry.intent.current(scope, id, Some(&entry.release)) { continue; }
             if !self.automatic_owner_live() || !self.apps_fresh || !self.held.catalog_ready {
                 self.deferred_automatic.push_back(entry);
                 continue;
@@ -15245,7 +15251,7 @@ impl Online {
             // The owned selection is unchanged and the current catalog
             // still confirms the exact release. Do not repin a new release.
             let mut request = Some(entry.request);
-            if self.enqueue_automatic_now(&mut request, storage) {
+            if self.enqueue_automatic_now(&mut request, &entry.intent, storage) {
                 admitted = true;
             } else if let Some(request) = request {
                 entry.request = request;

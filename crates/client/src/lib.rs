@@ -1533,7 +1533,7 @@ pub enum Command {
     /// Revoke an unadmitted frozen review, never another worker by AppID.
     CancelFrozenDlc { owner: SteamId, login_epoch: u64, app_id: AppId, ticket: u64 },
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    AutoInstall(download::InstallRequest),
+    AutoInstall(download::InstallRequest, download::AutomaticUpdateIntent),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     HeldDownload { ticket: u64, visit: u64, action: download::held::Action },
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2006,7 +2006,7 @@ impl std::fmt::Debug for Command {
             Command::SubmitFrozenDlc(plan) => f.debug_tuple("SubmitFrozenDlc").field(plan).finish(),
             Command::CancelFrozenDlc { app_id, ticket, .. } => f.debug_tuple("CancelFrozenDlc").field(app_id).field(ticket).finish(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            Command::AutoInstall(req) => f.debug_tuple("AutoInstall").field(&req.app_id).finish(),
+            Command::AutoInstall(req, _) => f.debug_tuple("AutoInstall").field(&req.app_id).finish(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Command::HeldDownload { ticket, action, .. } => f.debug_tuple("HeldDownload").field(ticket).field(action).finish(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
