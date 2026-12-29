@@ -310,13 +310,35 @@ pub(super) fn preview_text(raw: &str, hide_chat_previews: bool) -> String {
     }
     // This budget belongs only to a preview, never the opened message or Copy.
     let clean = sanitize_display_text(raw);
-    let mut out = String::new();
-    let mut chars = clean.split_whitespace().flat_map(|word| {
-        std::iter::once(' ').chain(word.chars())
-    }).skip(1);
-    for ch in chars.by_ref().take(MAX_PREVIEW_CHARS) { out.push(ch); }
-    if chars.next().is_some() { out.pop(); out.push('…'); }
-    out
+    let mut compact = String::new();
+    for word in clean.split_whitespace() {
+        if !compact.is_empty() {
+            compact.push(' ');
+        }
+        compact.push_str(word);
+    }
+    if compact.chars().take(MAX_PREVIEW_CHARS + 1).count() <= MAX_PREVIEW_CHARS {
+        return compact;
+    }
+
+    // Reserve the ellipsis before cutting so a Steam emoticon or multi-scalar
+    // emoji does not turn into a partial badge, dangling joiner or stray glyph.
+    let mut remaining = MAX_PREVIEW_CHARS - 1;
+    let mut end = 0;
+    while let Some(ch) = compact[end..].chars().next() {
+        let tail = &compact[end..];
+        let token_bytes = crate::builtin::chat_render::chat_token_len(tail).unwrap_or(ch.len_utf8());
+        let token_chars = tail[..token_bytes].chars().count();
+        if token_chars > remaining {
+            break;
+        }
+        end += token_bytes;
+        remaining -= token_chars;
+    }
+
+    compact.truncate(compact[..end].trim_end().len());
+    compact.push('…');
+    compact
 }
 
 /// Scene 8 QoL: default Friends focus lands on the first non-collapsed
@@ -2084,6 +2106,23 @@ mod tests {
         assert_eq!(preview_text(&raw, false).chars().count(), MAX_PREVIEW_CHARS);
         assert!(preview_text(&raw, false).ends_with('…'));
         assert!(preview_text("\u{2067}\u{200E}\t ", true).is_empty());
+    }
+
+    #[test]
+    fn w52_chat_quote_preview_preserves_whole_emoticons_without_touching_copy() {
+        let prefix = "a".repeat(MAX_PREVIEW_CHARS - 3);
+        for token in ["👩‍💻", "👍🏽", "ːfixtureː", ":fixture:"] {
+            let message = format!("{prefix} {token} suffix");
+            assert_eq!(preview_text(&message, false), format!("{prefix}…"));
+            assert_eq!(crate::builtin::chat_render::copy_text(&message, &[]), message);
+            assert_eq!(preview_text(&message, true), i18n::t!("Message preview hidden"));
+        }
+
+        let fits = format!("{} 👩‍💻", "a".repeat(MAX_PREVIEW_CHARS - 4));
+        assert_eq!(fits.chars().count(), MAX_PREVIEW_CHARS);
+        assert_eq!(preview_text(&fits, false), fits);
+        assert_eq!(preview_text("/quote is literal here", false), "/quote is literal here");
+        assert_eq!(preview_text("[quote]literal[/quote]", false), "[quote]literal[/quote]");
     }
 
     #[test]
