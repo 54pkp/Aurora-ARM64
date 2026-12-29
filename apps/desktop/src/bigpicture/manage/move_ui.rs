@@ -809,6 +809,7 @@ pub(super) struct StartMoveReview {
     shader_cache: ShaderProbe,
     confirming: Option<ReviewedSpace>,
     presented_space_action: Option<PresentedSpaceAction>,
+    presented_layout: Option<MoveReviewLayout>,
 }
 
 impl StartMoveReview {
@@ -1753,6 +1754,7 @@ struct ReadyTarget<T> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TargetListStamp {
     inventory: u64,
+    scale_bits: u32,
     displayed: Vec<PathBuf>,
     scanned: Vec<PathBuf>,
 }
@@ -1783,10 +1785,34 @@ fn move_row_galley(p: &egui::Painter, text: &str, font: egui::FontId,
     job.wrap.break_anywhere = true;
     p.layout_job(job)
 }
+fn move_target_height_limit(clip: Rect, min_h: f32, s: f32) -> f32 {
+    if !clip.is_finite() || !clip.is_positive() {
+        return 0.0;
+    }
+    let visible = clip.height();
+    // Leave a little reveal margin, but do not take it out of the normal row.
+    (visible - (4.0 * s).min(visible * 0.04)).max(min_h.min(visible))
+}
+
+fn compact_move_target_caption(ordinal: usize, label: &str) -> String {
+    // The distinctive list position survives elision of even identical prefixes.
+    format!("#{ordinal} · {label}")
+}
+
+fn compact_move_target_galley(p: &egui::Painter, text: &str, font: egui::FontId,
+    width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font,
+        egui::Color32::PLACEHOLDER, width.max(1.0));
+    job.wrap.break_anywhere = true;
+    job.wrap.max_rows = 1;
+    job.wrap.overflow_character = Some('…');
+    p.layout_job(job)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_move_target_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id,
-    left: f32, y: f32, width: f32, min_h: f32, label: &str, status: &str)
-    -> (super::super::focus::Hit, Rect)
+    left: f32, y: f32, width: f32, min_h: f32, clip: Rect, ordinal: usize, label: &str, status: &str)
+    -> (super::super::focus::Hit, Rect, bool)
 {
     use super::super::steam_skin::SpPalette;
     use super::super::steam_ui::modals::zoo;
@@ -1798,19 +1824,37 @@ fn draw_move_target_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id,
         egui::Color32::PLACEHOLDER).size().x;
     let status_width = painter.layout_no_wrap(status.to_owned(), status_font.clone(),
         egui::Color32::PLACEHOLDER).size().x;
-    if !f.is_steam_skin() || !move_row_needs_stack(width, s, label_width, status_width) {
-        let rect = Rect::from_min_size(pos2(left,y),vec2(width,min_h));
+    if !f.is_steam_skin() {
+        let rect = Rect::from_min_size(pos2(left, y), vec2(width, min_h));
         return (super::steam_or_aurora_row(bp, ui, f, id, rect, icons::DRIVES,
-            label, status, false, false), rect);
+            label, status, false, false), rect, false);
+    }
+    let limit = move_target_height_limit(clip, min_h, s);
+    let base_h = if limit > 0.0 { min_h.min(limit) } else { min_h };
+    if !move_row_needs_stack(width, s, label_width, status_width) {
+        let rect = Rect::from_min_size(pos2(left, y), vec2(width, base_h));
+        return (super::steam_or_aurora_row(bp, ui, f, id, rect, icons::DRIVES,
+            label, status, false, false), rect, false);
     }
     let text_left = zoo::CONTEXT_MENU_PAD_CSS*s + 28.0*s;
     let text_width = (width - text_left - zoo::CONTEXT_MENU_PAD_CSS*s).max(1.0);
-    let title = move_row_galley(painter, label, label_font, text_width);
-    let reason = move_row_galley(painter, status, status_font, text_width);
+    let mut title = move_row_galley(painter, label, label_font.clone(), text_width);
+    let mut reason = move_row_galley(painter, status, status_font.clone(), text_width);
     let pad_y = 8.0*s;
     let gap = 4.0*s;
     let content_h = title.size().y + gap + reason.size().y;
-    let rect = Rect::from_min_size(pos2(left,y),vec2(width,min_h.max(content_h+2.0*pad_y)));
+    let natural_h = min_h.max(content_h + 2.0 * pad_y);
+    let compact = natural_h > limit;
+    let compact_label;
+    let label: &str = if compact {
+        compact_label = compact_move_target_caption(ordinal, label);
+        title = compact_move_target_galley(painter, &compact_label, label_font, text_width);
+        reason = compact_move_target_galley(painter, status, status_font, text_width);
+        &compact_label
+    } else { label };
+    let rect = Rect::from_min_size(pos2(left, y), vec2(width, if compact { base_h } else { natural_h }));
+    let show_reason = !status.is_empty() && title.size().y + gap + reason.size().y <= rect.height();
+    let content_h = title.size().y + if show_reason { gap + reason.size().y } else { 0.0 };
     // Same stable ID, original Steam card/icon/focus inversion, one hit
     // covers the *whole* measured row, never a second overlapping control.
     let hit = super::steam_or_aurora_row(bp, ui, f, id, rect, icons::DRIVES,
@@ -1821,8 +1865,10 @@ fn draw_move_target_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id,
     let top = rect.top() + (rect.height() - content_h)*0.5;
     let reason_y = top + title.size().y + gap;
     paint::line_galley(&p,pos2(rect.left()+text_left,top),egui::Align2::LEFT_TOP,label,title,ink);
-    paint::line_galley(&p,pos2(rect.left()+text_left,reason_y),egui::Align2::LEFT_TOP,status,reason,sub);
-    (hit, rect)
+    if show_reason {
+        paint::line_galley(&p,pos2(rect.left()+text_left,reason_y),egui::Align2::LEFT_TOP,status,reason,sub);
+    }
+    (hit, rect, compact)
 }
 
 fn ready_key(ctx: &egui::Context) -> Id {
@@ -2119,6 +2165,12 @@ fn paint_move_save_protection(ui: &Ui, left: f32, y: f32, width: f32, scale: f32
 }
 
 fn move_confirm_modal_layout(view: Rect, s: f32, wanted: [f32; 2], text_h: f32) -> (Rect, Rect, [Rect; 2]) {
+    move_confirm_modal_layout_prioritized(view, s, wanted, text_h, 0.0)
+}
+
+fn move_confirm_modal_layout_prioritized(
+    view: Rect, s: f32, wanted: [f32; 2], text_h: f32, priority_h: f32,
+) -> (Rect, Rect, [Rect; 2]) {
     use super::super::steam_ui::modals::{confirm_card_width, zoo};
 
     let inset = (18.0 * s).min(view.width().min(view.height()) * 0.04);
@@ -2134,7 +2186,7 @@ fn move_confirm_modal_layout(view: Rect, s: f32, wanted: [f32; 2], text_h: f32) 
     let rows = if stack { 2.0 } else { 1.0 };
     let between = if stack { gap } else { 0.0 };
     let room_h = (room.height() - 2.0 * pad).max(0.0);
-    let body_min = text_h.min(24.0 * s);
+    let body_min = text_h.min((24.0 * s).max(priority_h));
     let max_btn_h = (room_h - body_min - gap - between) / rows;
     let pair = inner_w >= min && max_btn_h >= min;
     let wrap_h = if stack && wanted.iter().any(|width| *width > inner_w) { 52.0 } else { zoo::BUTTON_HEIGHT_CSS };
@@ -2261,6 +2313,73 @@ fn paint_move_review_body(
     scrolling
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct MoveReviewLayout {
+    view: [u32; 4],
+    scale: u32,
+}
+
+impl MoveReviewLayout {
+    fn new(view: Rect, scale: f32) -> Self {
+        Self { view: [view.left().to_bits(), view.top().to_bits(),
+            view.right().to_bits(), view.bottom().to_bits()], scale: scale.to_bits() }
+    }
+}
+
+type MoveReviewRow = (std::sync::Arc<egui::Galley>, egui::Color32);
+
+fn move_review_rows_height(rows: &[MoveReviewRow], gap: f32) -> f32 {
+    rows.iter().map(|(galley, _)| galley.size().y).sum::<f32>()
+        + gap * rows.len().saturating_sub(1) as f32
+}
+
+fn move_review_row(ui: &Ui, width: f32, text: String, font: egui::FontId, ink: egui::Color32) -> MoveReviewRow {
+    let mut job = egui::text::LayoutJob::simple(text, font, ink, width.max(1.0));
+    job.wrap.break_anywhere = true;
+    (ui.painter().layout_job(job), ink)
+}
+
+fn paint_move_review_priority(ui: &Ui, area: Rect, rows: &[MoveReviewRow], gap: f32) -> bool {
+    let clip = area.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+    if !clip.is_finite() || !clip.is_positive() || !ui.is_visible() || rows.is_empty() {
+        return false;
+    }
+    let painter = ui.painter().with_clip_rect(clip);
+    let mut y = area.top();
+    let mut displayed = true;
+    for (galley, ink) in rows {
+        // Normalize the actual laid-out bounds, not the nominal row rectangle.
+        let at = pos2(area.left(), y) - galley.rect.min.to_vec2();
+        let bounds = galley.rect.translate(at.to_vec2());
+        displayed &= bounds.is_finite() && bounds.is_positive() && !galley.elided
+            && clip.contains_rect(bounds);
+        painter.galley(at, galley.clone(), *ink);
+        y += galley.size().y + gap;
+    }
+    displayed
+}
+
+fn move_review_required_line(game_bytes: u64, same_mount: bool) -> Option<String> {
+    format_preflight_space_line(game_bytes, same_mount).or_else(|| {
+        // A zero discovery size is unknown, not a zero-sized copy. The
+        // existing verifier still checks a minimum budget; show that lower
+        // bound without presenting it as the complete measured requirement.
+        if game_bytes != 0 || same_mount { return None; }
+        let budget = move_required_bytes(0, false).ok()?;
+        let minimum = super::install::capacity_bound(budget, false);
+        let detail = format!("{} (≥ {minimum})", t!("Unknown"));
+        Some(t!("Space required: {size}", size = detail))
+    })
+}
+
+fn move_space_action_readable(probe: Option<&SpaceResult>, pair_painted: bool) -> bool {
+    match probe {
+        Some(Ok(_)) => pair_painted,
+        Some(Err(_)) => true, // The existing retry is not consent to a move.
+        None => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_d01_move_modal(
     bp: &mut BigPicture,
@@ -2276,10 +2395,22 @@ fn render_d01_move_modal(
     use super::super::steam_ui::modals::zoo;
 
     let s = f.s;
-    let view = f.view.intersect(ui.clip_rect());
-    if !view.is_positive() {
+    let current = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+    let view = f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+    if !view.is_finite() || !view.is_positive() {
+        if current {
+            r.presented_layout = None;
+            r.presented_space_action = None;
+            r.confirming = None;
+        }
         bp.manage.review = Some(Review::Start(r));
         return;
+    }
+    let layout = MoveReviewLayout::new(view, s);
+    if current && r.presented_layout != Some(layout) {
+        r.presented_layout = Some(layout);
+        r.presented_space_action = None;
+        r.confirming = None;
     }
     let Some(folder) = g.install_dir.file_name() else {
         return;
@@ -2292,7 +2423,7 @@ fn render_d01_move_modal(
     let expired = r.space.expired();
     let cancel_id = r.button("cancel");
     let confirm_action = r.space.confirmation_action(r.confirming);
-    let confirm_id = r.confirm_button(confirm_action);
+    let confirm_id = r.confirm_button(confirm_action).with(layout);
     let fresh = next == Some(cancel_id);
     let escaped = !matches!(bp.focus.current, Some(row) if row == cancel_id || row == confirm_id);
     if fresh || escaped {
@@ -2317,34 +2448,31 @@ fn render_d01_move_modal(
         Some(Ok(_)) => SpPalette::BLUE_8,
         Some(Err(_)) => SpPalette::AMBER,
     };
-    let mut lines: Vec<(String, egui::FontId, egui::Color32)> = vec![
-        (t!("Review move").to_owned(), w::font_bold(24.0 * s), SpPalette::HIGH_EMPHASIS),
-        (t!("Move from {path}", path = g.install_dir.display()), w::font(17.5 * s), SpPalette::FIELD_LABEL),
-        (t!("Move to {path}", path = target.display()), w::font(17.5 * s), SpPalette::HIGH_EMPHASIS),
-        (move_save_protection_note().to_owned(), w::font(16.5 * s), SpPalette::GREYNEUTRAL_12),
+    let row = |text, font, ink| move_review_row(ui, measure.width(), text, font, ink);
+    let heading = row(t!("Review move").to_owned(), w::font_bold(24.0 * s), SpPalette::HIGH_EMPHASIS);
+    let mut rows = vec![
+        row(t!("Move from {path}", path = g.install_dir.display()), w::font(17.5 * s), SpPalette::FIELD_LABEL),
+        row(t!("Move to {path}", path = target.display()), w::font(17.5 * s), SpPalette::HIGH_EMPHASIS),
+        row(move_save_protection_note().to_owned(), w::font(16.5 * s), SpPalette::GREYNEUTRAL_12),
     ];
-    if let Some(req) = format_preflight_space_line(g.size_on_disk, r.same_mount) {
-        lines.push((req, w::font(17.0 * s), SpPalette::GREYNEUTRAL_12));
-    }
-    lines.push((status, w::font_semibold(17.5 * s), status_ink));
+    let required = move_review_required_line(g.size_on_disk, r.same_mount);
+    let have_required = required.is_some();
+    let mut space_rows: Vec<_> = required.into_iter()
+        .map(|req| row(req, w::font(17.0 * s), SpPalette::GREYNEUTRAL_12)).collect();
+    space_rows.push(row(status, w::font_semibold(17.5 * s), status_ink));
 
-    let mut rows: Vec<_> = lines
-        .into_iter()
-        .map(|(text, font, ink)| {
-            let mut job = egui::text::LayoutJob::simple(text, font, ink, measure.width().max(1.0));
-            job.wrap.break_anywhere = true;
-            (ui.painter().layout_job(job), ink)
-        })
-        .collect();
     let gap = 8.0 * s;
-    let required_h = rows.iter().map(|(galley, _)| galley.size().y).sum::<f32>()
-        + gap * rows.len().saturating_sub(1) as f32;
+    let space_h = move_review_rows_height(&space_rows, gap);
+    let capacity_ready = matches!(probe, Some(Ok(_)));
+    // Preserve retry geometry on errors; only a real capacity pair can
+    // reserve confirm space. Rounding slack is part of the layout, not proof.
+    let priority_h = if capacity_ready && have_required { space_h + 1.0 } else { 0.0 };
+    let required_h = move_review_rows_height(&rows, gap) + heading.0.size().y + 2.0 * gap + space_h;
     let shader_font = w::font(16.5 * s);
     let shader_ink = SpPalette::GREYNEUTRAL_12;
     let shader_width = measure.width().max(1.0);
     let reserved = shader_cache_reserved_height(ui.painter(), shader_font.clone(), shader_ink, shader_width);
-    // The late result can only change the scrollable text, never the
-    // modal shell, action rectangles or original capacity sample.
+    // As before, a late optional shader result changes only scrollable text.
     let shader_galley = shader.map(|text|
         shader_cache_galley(ui.painter(), shader_font, shader_ink, shader_width, text));
     let (layout_h, total_h) = shader_review_heights(required_h, gap, reserved,
@@ -2353,23 +2481,52 @@ fn render_d01_move_modal(
         rows.push((galley, shader_ink));
     }
     let (card, body, [cancel_rect, confirm_rect]) =
-        move_confirm_modal_layout(view, s, wanted, layout_h);
-
-    let current = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
-    let confirm_visible = move_footer_label_visible(ui, confirm_rect, card, icons::DRIVES, confirm_label, s);
+        move_confirm_modal_layout_prioritized(view, s, wanted, layout_h, priority_h);
+    let footer_clip = card.intersect(view);
+    let confirm_visible = move_footer_label_visible(ui, confirm_rect, footer_clip, icons::DRIVES, confirm_label, s);
     if current && !confirm_visible && bp.focus.current == Some(confirm_id) {
         super::enter_move_cancel(bp, cancel_id);
     }
     let chrome = zoo::paint_d01_modal_shell(ui, view, card, 1.0, s, !fresh && current);
+    let mut details = body;
+    let mut details_h = total_h;
+    let mut pair_painted = false;
+    if body.height() >= space_h {
+        let heading_h = heading.0.size().y + gap;
+        let mut at = body.top();
+        if body.height() >= space_h + heading_h + gap + 24.0 * s {
+            let header = Rect::from_min_max(body.min, pos2(body.right(), at + heading_h));
+            // The heading has no role in establishing capacity visibility.
+            paint_move_review_priority(ui, header, std::slice::from_ref(&heading), gap);
+            at += heading_h;
+        } else {
+            rows.insert(0, heading);
+        }
+        let area = Rect::from_min_max(
+            pos2(body.left(), at), pos2(body.right(), (at + space_h + 1.0).min(body.bottom())),
+        );
+        let painted = paint_move_review_priority(ui, area, &space_rows, gap);
+        pair_painted = capacity_ready && have_required && painted;
+        let used = at - body.top() + space_h + gap;
+        details.min.y = (body.top() + used).min(body.bottom());
+        details_h -= used;
+    } else {
+        // Very small view: let the user read the capacities first via scroll,
+        // but don't count a clipped pair as consent.
+        space_rows.push(heading);
+        space_rows.append(&mut rows);
+        rows = space_rows;
+    }
+    let readable = move_space_action_readable(probe, pair_painted);
     let scrolling = paint_move_review_body(
-        ui, body, cancel_id.with("body"), rows, total_h, gap, f.stick_scroll,
+        ui, details, cancel_id.with("body"), rows, details_h, gap, f.stick_scroll,
         !fresh && current, fresh, &mut bp.manage.review_text_offset,
     );
 
-    let mut buttons_ui = ui.new_child(egui::UiBuilder::new().max_rect(card));
-    if fresh || !current || scrolling { buttons_ui.disable(); }
-    let cancel_hit = move_footer_target_visible(cancel_rect, card).then(|| zoo::zoo_focus_button(
-        &buttons_ui,
+    let mut cancel_ui = ui.new_child(egui::UiBuilder::new().max_rect(card));
+    if fresh || !current { cancel_ui.disable(); }
+    let cancel_hit = move_footer_target_visible(cancel_rect, footer_clip).then(|| zoo::zoo_focus_button(
+        &cancel_ui,
         &mut bp.focus,
         cancel_id,
         cancel_rect,
@@ -2381,14 +2538,16 @@ fn render_d01_move_modal(
         true,
         s,
     ));
-    let confirm_enabled = probe.is_some();
+    let mut confirm_ui = ui.new_child(egui::UiBuilder::new().max_rect(card));
+    if fresh || !current || scrolling { confirm_ui.disable(); }
+    let confirm_enabled = readable;
     let confirm_idle = if matches!(probe, Some(Ok(_))) {
         zoo::ZooButtonState::PrimaryBlue
     } else {
         zoo::ZooButtonState::Idle
     };
     let confirm_hit = confirm_visible.then(|| zoo::zoo_focus_button(
-        &buttons_ui,
+        &confirm_ui,
         &mut bp.focus,
         confirm_id,
         confirm_rect,
@@ -2404,7 +2563,7 @@ fn render_d01_move_modal(
         bp.manage.review = Some(Review::Start(r));
         return;
     }
-    let actionable_footer = !fresh && !scrolling && probe.is_some()
+    let actionable_footer = !fresh && !scrolling && readable
         && confirm_hit.as_ref().and_then(|hit| hit.response.as_ref()).is_some_and(|resp| resp.enabled());
     // A release or A arriving with the first ready paint has not reviewed
     // these bytes. Require a previous real paint of this action.
@@ -2414,9 +2573,13 @@ fn render_d01_move_modal(
     if scrolling || !confirm_hit.as_ref().is_some_and(|hit| hit.focused && hit.response.is_some()) {
         r.confirming = None;
     }
-    let cancel = !fresh && !scrolling && (chrome.dismissed_outside
-        || (!escaped && cancel_hit.is_some_and(|hit| hit.activated)));
-    let step = review_step(cancel, r.confirming.map(|capacity| capacity.bytes), probe);
+    let cancel = !fresh && ((!scrolling && chrome.dismissed_outside)
+        || cancel_hit.is_some_and(|hit| hit.activated));
+    let mut step = review_step(cancel, r.confirming.map(|capacity| capacity.bytes), probe);
+    if step == ReviewStep::Dispatch && !pair_painted {
+        r.confirming = None;
+        step = ReviewStep::Wait;
+    }
     let rejected = review_step_refusal(step);
     if step == ReviewStep::Cancel {
         bp.manage.review = Some(Review::Start(r));
@@ -2829,13 +2992,14 @@ pub(super) fn show(
         }
     }
     let mut focused_note: Option<String> = None;
+    let mut focused_target_path = None;
     let scope = TargetScope::new(bp, f, id, &g.library);
     let inventory = f.app.local_rev;
     let scan_key = rescan_key(ui.ctx());
     let last_rescan = ui.ctx().data(|d| d.get_temp::<RescanVisit>(scan_key));
     let scan = picker_scan(last_rescan.as_ref(), &scope, inventory, f.now);
     let targets = move_targets(ui.ctx(), &scope, f, None);
-    let current_list = TargetListStamp { inventory, displayed: targets.clone(),
+    let current_list = TargetListStamp { inventory, scale_bits: s.to_bits(), displayed: targets.clone(),
         scanned: f.app.local.libraries.iter().cloned().collect() };
     let ready_id = ready_key(ui.ctx());
     let previous_ready = ui.ctx().data(|d| d.get_temp::<std::sync::Arc<TargetReadiness>>(ready_id));
@@ -2863,7 +3027,8 @@ pub(super) fn show(
     }
     let labels = move_drive_labels(targets.iter().map(PathBuf::as_path));
     let (move_h, move_gap) = move_row_metrics(f.is_steam_skin(), s);
-    for (dest, caption) in targets.into_iter().zip(labels) {
+    let row_clip = ui.clip_rect().intersect(f.view).intersect(ui.ctx().content_rect());
+    for (index, (dest, caption)) in targets.into_iter().zip(labels).enumerate() {
         let dest_present = f.app.local.libraries.contains(&dest);
         let dest_lib = dest_present
             .then(|| local::odin_storage::scanned_library(&dest).ok())
@@ -2932,9 +3097,14 @@ pub(super) fn show(
             bp.focus.pause_frame();
             returned_to_drive = true;
         }
-        let (hit, row_rect) = draw_move_target_row(bp, ui, f, action_row,
-            left, *y, width, move_h, &t!("Move to {path}", path = caption), &status);
+        let (mut hit, row_rect, compact) = draw_move_target_row(bp, ui, f, action_row,
+            left, *y, width, move_h, row_clip, index + 1, &t!("Move to {path}", path = caption), &status);
         *y = row_rect.bottom() + move_gap;
+        if compact {
+            let full = format!("{}\n{status}", t!("Move to {path}", path = dest.display()));
+            hit.response = hit.response.take().map(|response| response.on_hover_text(full.clone()));
+            if hit.focused { focused_target_path = Some(full); }
+        }
         if hit.focused {
             focused_note = library_content_note(&f.app.state, &f.app.local.installations, &dest, root);
         }
@@ -2957,9 +3127,8 @@ pub(super) fn show(
         }
         // A clipped row can hold controller focus for scroll reveal. It can't
         // open a review until this exact copy/mount has been fully shown.
-        let row_clip = ui.clip_rect().intersect(f.view).intersect(ui.ctx().content_rect());
-        let visible = row_rect.is_finite() && row_rect.is_positive() && row_clip.is_finite()
-            && row_clip.contains_rect(row_rect) && hit.response.as_ref().is_some_and(|r|
+        let visible = row_rect.is_finite() && row_clip.is_finite() && row_clip.is_positive()
+            && move_footer_target_visible(row_rect, row_clip) && hit.response.as_ref().is_some_and(|r|
                 r.enabled() && r.rect == row_rect && r.interact_rect == row_rect);
         let input_allowed = !list_changed && !had_review && next.is_none() && bp.manage.review.is_none()
             && scan == PickerScan::Idle && interactable && !ui.ctx().will_discard() && authenticated_move(f);
@@ -2999,6 +3168,7 @@ pub(super) fn show(
                 shader_cache,
                 confirming: None,
                 presented_space_action: None,
+                presented_layout: None,
                 visit,
                 inventory,
                 opened_frame: visit.frame,
@@ -3052,6 +3222,12 @@ pub(super) fn show(
     }
     let inhibit_rescan = next.is_some() || had_review || bp.manage.review.is_some();
     draw_move_rescan(bp, ui, f, &scope, busy, inhibit_rescan, y, left, width);
+    if let Some(path) = focused_target_path {
+        let c_dim = crate::bigpicture::steam_skin::SpPalette::GREYNEUTRAL_12;
+        let galley = move_row_galley(ui.painter(), &path, w::font(17.0 * s), width);
+        *y = paint::line_galley(ui.painter(), pos2(left, *y), Align2::LEFT_TOP,
+            &path, galley, c_dim).bottom() + 10.0 * s;
+    }
     if let Some(note) = focused_note {
         let c_dim = if f.is_steam_skin() {
             crate::bigpicture::steam_skin::SpPalette::GREYNEUTRAL_12
@@ -3184,7 +3360,7 @@ fn w47_move_return_refuses_same_path_on_a_replacement_mount() {
     let review = StartMoveReview { visit, inventory: 27, opened_frame: visit.frame,
         copy: ReviewedCopy::new(&game), destination: path.to_owned(), selection: select(20),
         same_mount: false, space: SpaceProbe::Ready(Ok(capacity)),
-        shader_cache: ShaderProbe::default(), confirming: Some(capacity), presented_space_action: None };
+        shader_cache: ShaderProbe::default(), confirming: Some(capacity), presented_space_action: None, presented_layout: None };
     let painted = Visit { frame: visit.frame + 1, ..visit };
     assert!(review.consent_current(now));
     assert!(review.follows_inventory(painted, &game, 27));
@@ -3254,6 +3430,105 @@ fn w44_move_long_destination_and_reason_measure_without_second_hit() {
 }
 #[cfg(test)]
 #[test]
+fn w52_move_target_150_percent_long_duplicate_caption_can_reveal_one_row() {
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let scale = 1.5;
+        let clip = Rect::from_min_size(pos2(15.0, 30.0), vec2(180.0, 128.0));
+        let min_h = move_row_metrics(true, scale).0;
+        let limit = move_target_height_limit(clip, min_h, scale);
+        let full = format!("Common volume prefix {}", "nested-library-directory".repeat(20));
+        let font = egui::FontId::proportional(24.0);
+        let natural = move_row_galley(ui.painter(), &full, font.clone(), 115.0);
+        assert!(natural.size().y > clip.height());
+        assert!(min_h <= limit && limit < clip.height());
+        for n in [1, 2] {
+            let caption = compact_move_target_caption(n, &full);
+            assert!(caption.starts_with(&format!("#{n} · ")));
+            assert!(caption.ends_with(&full));
+            let compact = compact_move_target_galley(ui.painter(), &caption, font.clone(), 115.0);
+            assert_eq!(compact.rows.len(), 1);
+            assert!(compact.elided && compact.size().y < min_h);
+        }
+        let visible = Rect::from_min_size(clip.min, vec2(clip.width(), min_h));
+        assert!(move_footer_target_visible(visible, clip));
+        assert!(!move_footer_target_visible(visible.translate(vec2(0.0, 80.0)), clip));
+        assert_eq!(move_target_height_limit(Rect::NOTHING, min_h, scale), 0.0);
+    });
+    out.textures_delta.clear();
+}
+
+#[cfg(test)]
+#[test]
+fn w52_move_capacity_pair_is_pinned_at_150_percent_and_needs_actual_paint() {
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let scale = 1.5;
+        let view = Rect::from_min_size(ui.clip_rect().min + vec2(10.0, 10.0), vec2(322.0, 310.0));
+        let wanted = [126.0, 185.0];
+        let (_, measure, _) = move_confirm_modal_layout(view, scale, wanted, 420.0);
+        let rows = [
+            move_review_row(ui, measure.width(), "Space required: 16.2 GiB".into(),
+                egui::FontId::proportional(26.0), egui::Color32::WHITE),
+            move_review_row(ui, measure.width(), "58.9 GiB free".into(),
+                egui::FontId::proportional(26.0), egui::Color32::WHITE),
+        ];
+        let gap = 8.0 * scale;
+        let h = move_review_rows_height(&rows, gap);
+        let (card, body, [cancel, confirm]) =
+            move_confirm_modal_layout_prioritized(view, scale, wanted, 420.0, h + 1.0);
+        assert!(move_footer_target_visible(cancel, card));
+        assert!(move_footer_target_visible(confirm, card));
+        assert!(body.height() >= h);
+        assert!(paint_move_review_priority(ui, body, &rows, gap));
+        let truncated = Rect::from_min_size(body.min, vec2(body.width(), h - 2.0));
+        assert!(!paint_move_review_priority(ui, truncated, &rows, gap));
+        assert!(!paint_move_review_priority(ui, Rect::NOTHING, &rows, gap));
+        let short = Rect::from_min_size(view.min, vec2(view.width(), 126.0));
+        let (card, _, [cancel, confirm]) =
+            move_confirm_modal_layout_prioritized(short, scale, wanted, 420.0, h + 1.0);
+        assert!(move_footer_target_visible(cancel, card));
+        assert!(!move_footer_target_visible(confirm, card));
+    });
+    out.textures_delta.clear();
+}
+
+#[cfg(test)]
+#[test]
+fn w52_move_capacity_swap_scroll_and_resize_retire_consent_but_not_recheck_or_cancel() {
+    let now = std::time::Instant::now();
+    let first = SpaceAction::Confirm(ReviewedSpace { bytes: 8192, valid_until: now });
+    let new = SpaceAction::Confirm(ReviewedSpace { bytes: 9216, valid_until: now });
+    let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(322.0, 310.0));
+    let rect = Rect::from_min_size(pos2(10.0, 230.0), vec2(136.0, 56.0));
+    let id = Id::new("w52 review");
+    assert_ne!(id.with(MoveReviewLayout::new(view, 1.0)), id.with(MoveReviewLayout::new(view, 1.5)));
+    assert_ne!(MoveReviewLayout::new(view, 1.5), MoveReviewLayout::new(view.translate(vec2(1.0, 0.0)), 1.5));
+    let ok = Ok(9216);
+    let err = Err(StorageError::SpaceUnknown);
+    assert!(format_preflight_space_line(0, false).is_none());
+    let budget = move_review_required_line(0, false).expect("the existing minimum still has a visible readout");
+    assert!(budget.contains('≥') && budget.contains(t!("Unknown")));
+    assert!(move_review_required_line(u64::MAX, false).is_none());
+    assert!(!move_space_action_readable(Some(&ok), false));
+    assert!(move_space_action_readable(Some(&ok), true));
+    assert!(move_space_action_readable(Some(&err), false));
+    assert!(!move_space_action_readable(None, true));
+    let mut seen = None;
+    assert!(!observe_presented_space_action(&mut seen, first, 10, rect, true));
+    assert!(!observe_presented_space_action(&mut seen, new, 11, rect, true));
+    assert!(observe_presented_space_action(&mut seen, new, 12, rect, true));
+    assert!(fresh_confirmation(true, false, 12, 11)); // continued view, a new A press
+    assert!(!observe_presented_space_action(&mut seen, new, 13, rect, false)); // scroll
+    assert!(!observe_presented_space_action(&mut seen, new, 14, rect, true));
+    assert!(observe_presented_space_action(&mut seen, new, 15, rect, true));
+    assert_eq!(review_step(false, Some(9216), Some(&ok)), ReviewStep::Dispatch);
+    assert_eq!(review_step(true, Some(9216), Some(&ok)), ReviewStep::Cancel);
+    assert_eq!(review_step(false, Some(8192), Some(&ok)), ReviewStep::CapacityChanged);
+}
+
+#[cfg(test)]
+#[test]
 fn ui_w09_move_reconnected_target_requires_current_readiness_and_new_press() {
     let card = Path::new("card");
     let copy = w39_example_copy();
@@ -3266,7 +3541,7 @@ fn ui_w09_move_reconnected_target_requires_current_readiness_and_new_press() {
     };
     let (down, _) = super::super::recording_contact_edges(&[pointer(true)], rect, None, true);
     assert!(down.is_some());
-    let list = TargetListStamp { inventory: 5, displayed: vec![card.to_owned()], scanned: vec![card.to_owned()] };
+    let list = TargetListStamp { inventory: 5, scale_bits: 1.0f32.to_bits(), displayed: vec![card.to_owned()], scanned: vec![card.to_owned()] };
     let old = TargetReadiness { copy: copy.clone(), visit: before, list: list.clone(), ready: vec![
         ReadyTarget { destination: card.to_owned(), selection: 41u8, rect, fully_visible: true, contact: down },
     ] };
@@ -3285,6 +3560,9 @@ fn ui_w09_move_reconnected_target_requires_current_readiness_and_new_press() {
         &[pointer(false)], rect, prior.and_then(|target| target.contact), prior.is_some()
     ).1;
     assert!(release(same));
+    let scaled = TargetListStamp { scale_bits: 1.5f32.to_bits(), ..list.clone() };
+    assert!(!release(continuous_target(readiness_for_list(Some(&old), &scaled),
+        &copy, after, card, &41)));
     let republished = TargetListStamp { inventory: 6, ..list };
     assert!(!release(continuous_target(readiness_for_list(Some(&old), &republished),
         &copy, after, card, &41)));
