@@ -805,7 +805,7 @@ impl SettingsBaseline {
     }
 
     fn press(self, edit: SettingsEdit) -> SettingsPress {
-        SettingsPress { baseline: self, edit }
+        SettingsPress { baseline: self, edit, member_route: None }
     }
 }
 
@@ -855,9 +855,28 @@ impl SettingsEdit {
 struct SettingsPress {
     baseline: SettingsBaseline,
     edit: SettingsEdit,
+    // The graph-confirmed output route may change without a settings
+    // revision. Bind a member operation to the route actually painted.
+    member_route: Option<String>,
 }
 
 impl SettingsPress {
+    fn with_member_route(mut self, route: Option<&str>) -> Self {
+        self.member_route = route.map(str::to_owned);
+        self
+    }
+
+    fn member_route_current(&self, state: &State) -> bool {
+        let (who, revision) = match &self.edit {
+            SettingsEdit::Gain { target: GainTarget::Member(who, revision), .. } => (*who, *revision),
+            SettingsEdit::PersonMute { who, stream_revision, .. } => (*who, *stream_revision),
+            _ => return true,
+        };
+        self.baseline.call.is_some_and(|scope|
+            member_edit_route(state, scope, who, revision).is_ok_and(|route|
+                self.member_route.as_deref() == Some(route)))
+    }
+
     fn is_member_edit(&self) -> bool {
         matches!(&self.edit,
             SettingsEdit::Gain { target: GainTarget::Member(..), .. } |
@@ -957,6 +976,7 @@ fn route(state: &State, expected: VoiceSessionScope, intent: Intent,
             Command::VoiceScoped(scope, op)
         }
         Intent::Settings(press) => {
+            if !press.member_route_current(state) { return None; }
             return settings_request(state, press.baseline, press.change(state)?);
         }
         Intent::Devices => Command::VoiceSessionScoped(session, VoiceOp::ListDevices),
@@ -1007,13 +1027,8 @@ fn settings_allowed(state: &State, change: &VoiceSettingsChange) -> bool {
     if old.readback.session != Some(session) || (!call_slot_empty(state) && call_scope(state).is_none()) {
         return false;
     }
-    let member = |id: SteamId, revision: u64| id != 0 && id != state.steam_id && revision != 0
-        && call.is_some_and(|c| {
-            let mut people = c.people.iter().filter(|p| p.steam_id == id);
-            c.phase == CallPhase::InCall
-                && people.next().is_some_and(|p| p.stream_revision == revision)
-                && people.next().is_none()
-        });
+    let member = |id: SteamId, revision: u64| call_scope(state).is_some_and(|scope|
+        member_edit_route(state, scope, id, revision).is_ok());
     let gain_valid = |gain: f32| gain.is_finite() && (0.0..=4.0).contains(&gain);
     match change {
         Input(selected) | Output(selected) => {
@@ -1968,7 +1983,8 @@ impl Panel {
     /// Pointer uses the actual full rail; controller gets independent focusable
     /// decrement/increment targets. Paint/drag previews don't commit an edit.
     fn gain_slider(&mut self, bp: &mut BigPicture, ui: &Ui, id: Id, name: &str, original: f32,
-        enabled: bool, baseline: Option<SettingsBaseline>, target: GainTarget) -> Option<SettingsPress> {
+        enabled: bool, baseline: Option<SettingsBaseline>, target: GainTarget,
+        member_route: Option<&str>) -> Option<SettingsPress> {
         let value = sane_volume(original);
         let s = self.scale;
         let layout = MemberGainLayout::new(ui, pos2(self.left, self.y), self.width, self.clip.height(), s, name);
@@ -1979,7 +1995,8 @@ impl Panel {
         let visible = self.clip.intersect(rail);
         let navigable = usable && ui.is_enabled() && !self.input_blocked && baseline.is_some();
         let enabled = enabled && navigable;
-        let press = |desired| baseline.map(|base| base.press(SettingsEdit::gain(target, original, desired)));
+        let press = |desired| baseline.map(|base| base.press(SettingsEdit::gain(target, original, desired))
+            .with_member_route(member_route));
         let rail_press = press(None);
         let response = (enabled && visible.is_positive() && track.width() > 1.0)
             .then(|| ui.interact(visible, id.with("track"), egui::Sense::click_and_drag()));
@@ -2004,8 +2021,10 @@ impl Panel {
                 .and(candidate).unwrap_or(value);
             let x = egui::lerp(track.left()..=track.right(), shown / 4.0);
             p.line_segment([pos2(track.left(), y), pos2(track.right(), y)], egui::Stroke::new(4.0 * s, SpPalette::GREYNEUTRAL_10));
-            p.line_segment([pos2(track.left(), y), pos2(x, y)], egui::Stroke::new(4.0 * s, SpPalette::BLUE_8));
-            p.circle_filled(pos2(x, y), 5.0 * s, SpPalette::HIGH_EMPHASIS);
+            p.line_segment([pos2(track.left(), y), pos2(x, y)], egui::Stroke::new(4.0 * s,
+                if enabled { SpPalette::BLUE_8 } else { SpPalette::GREYNEUTRAL_11 }));
+            p.circle_filled(pos2(x, y), 5.0 * s,
+                if enabled { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_10 });
             paint::line(&p, pos2(rail.left(), rail.top() + 6.0 * s), egui::Align2::LEFT_TOP,
                 &format!("{:.0}%", shown * 100.0), w::font_medium(14.0 * s),
                 SpPalette::HIGH_EMPHASIS, rail.width());
@@ -2904,6 +2923,46 @@ pub(super) fn call_playback_readout(state: &State, scope: VoiceCallScope) -> Opt
         else { Unverified })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemberEditUnavailable {
+    Stream, Playback(CallPlaybackReadout), Unverified,
+}
+
+impl MemberEditUnavailable {
+    fn label(self) -> String {
+        match self {
+            Self::Stream => t!("Waiting for this participant’s audio stream.").into(),
+            Self::Playback(playback) => playback.label(),
+            Self::Unverified => t!("This voice setting is unavailable.").into(),
+        }
+    }
+}
+
+// Shared paint/dispatch eligibility. The actor still owns the member's exact
+// stream, engine and one in-flight edit; UI can only require its current
+// published output proof, never grant authority or infer it from a device list.
+fn member_edit_route(state: &State, scope: VoiceCallScope, who: SteamId,
+    revision: u64) -> Result<&str, MemberEditUnavailable> {
+    use MemberEditUnavailable::*;
+    let playback = call_playback_readout(state, scope).ok_or(Unverified)?;
+    if who == 0 || who == scope.session.account || revision == 0 {
+        return Err(Stream);
+    }
+    let call = state.voice.call.as_ref().ok_or(Unverified)?;
+    let mut people = call.people.iter().filter(|p| p.steam_id == who);
+    if !people.next().is_some_and(|p| p.stream_revision == revision) || people.next().is_some() {
+        return Err(Stream);
+    }
+    if playback != CallPlaybackReadout::Ready {
+        return Err(Playback(playback));
+    }
+    // Ready already proves same-call graph readback, no pending output
+    // edit, positive master gain, and no speaker fault or deafen.
+    state.voice_settings.readback.output_device.verified_route.as_ref()
+        .filter(|(owner, id)| *owner == scope && !id.is_empty())
+        .map(|(_, id)| id.as_str()).ok_or(Unverified)
+}
+
 fn audible_gain(gain: f32) -> bool { gain.is_finite() && gain > 0.0 }
 
 fn voice_reader_label(state: &State, view: View, expected: VoiceCallScope,
@@ -3092,23 +3151,27 @@ fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut 
             panel.text(ui, t!("This voice setting is unavailable."), false);
             continue;
         }
-        let ready = live && enabled && stream_revision != 0;
+        let availability = member_edit_route(state, scope, id, stream_revision);
+        let member_route = availability.as_ref().ok().copied();
+        let ready = live && enabled && member_route.is_some();
         let key = member_controls_id(scope, controls.visit, id);
         let target = GainTarget::Member(id, stream_revision);
         if let Some(press) = panel.gain_slider(bp, ui, key.with("volume"), &name, target.original(state),
-            ready, baseline, target) {
+            ready, baseline, target, member_route) {
             controls.choose(Intent::Settings(press));
         }
         let muted = state.voice_settings.muted_for_me(id);
         let press = baseline.map(|baseline| baseline.press(SettingsEdit::PersonMute {
             who: id, stream_revision, original: muted, desired: !muted,
-        }));
+        }).with_member_route(member_route));
         if let Some(press) = panel.member_settings_card(bp, ui, key.with("mute"), &name,
             if muted { t!("Unmute for me") } else { t!("Mute for me") },
             muted.then(|| t!("Muted")), ready, press) {
             controls.choose(Intent::Settings(press));
         }
-        if stream_revision == 0 { panel.text(ui, t!("Waiting for this participant’s audio stream."), false); }
+        if let Err(reason) = availability {
+            panel.stage_text(ui, &reason.label(), false);
+        }
         if live && let Some(receipt) = member_receipt
             && member_receipt_matches(&receipt.change, id, stream_revision)
             && let Some(label) = settings_outcome_label(&receipt.outcome) {
@@ -7301,16 +7364,196 @@ mod tests {
         }
     }
 
+    fn w52_member_direction_fixture(target: CallTarget) -> (State, VoiceSessionScope, VoiceCallScope, View) {
+        let (mut state, session, scope, view) = w40_mic_state(target);
+        state.phase = client::state::Phase::LoggedIn;
+        state.account = "fixture".into();
+        state.voice_settings.output_volume = 1.0;
+        state.voice_settings.readback.output_device.verified_route = Some((scope, "a".into()));
+        state.voice.call.as_mut().unwrap().people = vec![model::voice::Participant {
+            steam_id: 9, stream_revision: 4, ..Default::default()
+        }];
+        (state, session, scope, view)
+    }
+
+    fn w52_member_direction_presses(state: &State, scope: VoiceCallScope) -> [SettingsPress; 2] {
+        let base = SettingsBaseline::observed(state).unwrap();
+        let route = member_edit_route(state, scope, 9, 4).ok();
+        let gain = GainTarget::Member(9, 4);
+        let original = state.voice_settings.muted_for_me(9);
+        [
+            base.press(SettingsEdit::gain(gain, gain.original(state), Some(0.5))).with_member_route(route),
+            base.press(SettingsEdit::PersonMute { who: 9, stream_revision: 4,
+                original, desired: !original }).with_member_route(route),
+        ]
+    }
+
+    fn w52_member_direction_assert(state: &State, session: VoiceSessionScope, scope: VoiceCallScope,
+        view: View, expected: Result<&str, MemberEditUnavailable>) {
+        assert_eq!(member_edit_route(state, scope, 9, 4), expected);
+        for press in w52_member_direction_presses(state, scope) {
+            let change = press.clone().change(state).unwrap();
+            assert_eq!(settings_allowed(state, &change), expected.is_ok());
+            let command = route_visible(state, view, session, Intent::Settings(press), |_| false);
+            if expected.is_ok() {
+                assert!(matches!(command, Some(Command::VoiceSessionScoped(owner,
+                    VoiceOp::ChangeSettings { ticket, .. })) if owner == session
+                    && ticket.session == session && ticket.call == Some(scope)));
+            } else {
+                assert!(command.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn w52_voice_member_direction_deafen_zero_gain_and_recovery_do_not_disable_master() {
+        use MemberEditUnavailable::Playback;
+        use CallPlaybackReadout::{Off, ZeroGain};
+        for target in [CallTarget::Friend(9), w36_room()] {
+            let (mut state, session, scope, view) = w52_member_direction_fixture(target);
+            let saved_gain = state.voice_settings.volume_of(9);
+            let saved_mute = state.voice_settings.muted_for_me(9);
+            w52_member_direction_assert(&state, session, scope, view, Ok("a"));
+            state.voice.call.as_mut().unwrap().deaf = true;
+            w52_member_direction_assert(&state, session, scope, view, Err(Playback(Off)));
+            assert!(settings_allowed(&state, &VoiceSettingsChange::OutputGain(0.5)));
+            assert!(route_visible(&state, view, session, Intent::Scoped(scope, VoiceOp::SetDeaf(false)),
+                |_| false).is_some());
+            state.voice.call.as_mut().unwrap().deaf = false;
+            state.voice_settings.output_volume = 0.0;
+            w52_member_direction_assert(&state, session, scope, view, Err(Playback(ZeroGain)));
+            let base = SettingsBaseline::observed(&state).unwrap();
+            assert!(route_visible(&state, view, session, Intent::Settings(base.press(
+                SettingsEdit::gain(GainTarget::Output, 0.0, Some(1.0)))), |_| false).is_some());
+            state.voice_settings.output_volume = 1.0;
+            w52_member_direction_assert(&state, session, scope, view, Ok("a"));
+            assert_eq!(state.voice_settings.volume_of(9), saved_gain);
+            assert_eq!(state.voice_settings.muted_for_me(9), saved_mute);
+        }
+    }
+
+    #[test]
+    fn w52_voice_member_direction_pending_failed_and_unverified_output_only() {
+        use MemberEditUnavailable::Playback;
+        use CallPlaybackReadout::{Pending, Unavailable, Unverified};
+        for target in [CallTarget::Friend(9), w36_room()] {
+            let (mut state, session, scope, view) = w52_member_direction_fixture(target);
+            let ticket = VoiceSettingsTicket { session, call: Some(scope), revision: 5, request: 2 };
+            state.voice_settings.readback.input_device.pending = Some((ticket, None));
+            state.voice.call.as_mut().unwrap().mic_problem = Some("fixture input fault".into());
+            w52_member_direction_assert(&state, session, scope, view, Ok("a"));
+            state.voice_settings.readback.output_device.pending = Some((ticket, Some("a".into())));
+            w52_member_direction_assert(&state, session, scope, view, Err(Playback(Pending)));
+            assert!(settings_allowed(&state, &VoiceSettingsChange::OutputGain(0.5)));
+            state.voice_settings.readback.output_device.pending = None;
+            state.voice.call.as_mut().unwrap().speaker_problem = Some("fixture output fault".into());
+            w52_member_direction_assert(&state, session, scope, view, Err(Playback(Unavailable)));
+            state.voice.call.as_mut().unwrap().speaker_problem = None;
+            state.voice_settings.readback.output_device.verified_route = None;
+            w52_member_direction_assert(&state, session, scope, view, Err(Playback(Unverified)));
+            state.voice_settings.readback.output_device.verified_route =
+                Some((VoiceCallScope { generation: scope.generation + 1, ..scope }, "a".into()));
+            w52_member_direction_assert(&state, session, scope, view, Err(Playback(Unverified)));
+            state.voice_settings.readback.output_device.verified_route = Some((scope, "b".into()));
+            w52_member_direction_assert(&state, session, scope, view, Err(Playback(Unverified)));
+            state.voice_settings.readback.output_device.verified_route = Some((scope, "a".into()));
+            w52_member_direction_assert(&state, session, scope, view, Ok("a"));
+        }
+    }
+
+    #[test]
+    fn w52_voice_member_direction_requires_real_current_owner_and_unique_stream() {
+        use MemberEditUnavailable::{Stream, Unverified};
+        for target in [CallTarget::Friend(9), w36_room()] {
+            let (mut state, session, scope, view) = w52_member_direction_fixture(target);
+            let old = w52_member_direction_presses(&state, scope);
+            assert_eq!(member_edit_route(&state, scope, 9, 0), Err(Stream));
+            assert_eq!(member_edit_route(&state, scope, session.account, 4), Err(Stream));
+            state.voice.call.as_mut().unwrap().people[0].stream_revision = 5;
+            w52_member_direction_assert(&state, session, scope, view, Err(Stream));
+            state.voice.call.as_mut().unwrap().people[0].stream_revision = 4;
+            let duplicate = state.voice.call.as_ref().unwrap().people[0].clone();
+            state.voice.call.as_mut().unwrap().people.push(duplicate);
+            w52_member_direction_assert(&state, session, scope, view, Err(Stream));
+            state.voice.call.as_mut().unwrap().people.pop();
+            state.voice.call.as_mut().unwrap().phase = CallPhase::Reconnecting;
+            w52_member_direction_assert(&state, session, scope, view, Err(Unverified));
+            state.voice.call.as_mut().unwrap().phase = CallPhase::InCall;
+            let next = VoiceCallScope { generation: scope.generation + 1, ..scope };
+            state.voice_call_scope = Some(next);
+            state.voice_settings.readback.output_device.verified_route = Some((next, "a".into()));
+            for press in old {
+                assert!(route_visible(&state, view, session, Intent::Settings(press), |_| false).is_none());
+            }
+            w52_member_direction_assert(&state, session, next, view, Ok("a"));
+            state.voice_session_scope = Some(VoiceSessionScope { epoch: session.epoch + 1, ..session });
+            assert_eq!(member_edit_route(&state, next, 9, 4), Err(Unverified));
+        }
+    }
+
+    #[test]
+    fn w52_voice_member_direction_old_contact_or_changed_route_requires_fresh_paint() {
+        use egui::TouchPhase::{End, Start};
+        let (mut state, session, scope, view) = w52_member_direction_fixture(CallTarget::Friend(9));
+        let base = SettingsBaseline::observed(&state).unwrap();
+        // Default endpoint may change while settings revision remains exact.
+        state.voice_settings.output = None;
+        let old = w52_member_direction_presses(&state, scope);
+        state.voice_settings.readback.output_device.verified_route = Some((scope, "b".into()));
+        assert!(SettingsBaseline::observed(&state) == Some(base));
+        for press in old {
+            assert!(route_visible(&state, view, session, Intent::Settings(press), |_| false).is_none());
+        }
+        w52_member_direction_assert(&state, session, scope, view, Ok("b"));
+        let paint = w26_paint();
+        let surface = VoiceSurface { session: Some(session), call: Some(scope), ..w26_surface() };
+        let row = member_controls_id(scope, surface.visit, 9).with("mute");
+        let [_, press] = w52_member_direction_presses(&state, scope);
+        let mut first = VoiceGate::new(None, surface, 1, true, false);
+        first.observe_operation(row, paint, &[], false, Some(&press));
+        let mut held = VoiceGate::new(Some(first.next), surface, 2, true, false);
+        let down = [w26_touch(1, Start, paint.rect.center())];
+        assert!(held.observe_operation(row, paint, &down, false, Some(&press)).held);
+        state.voice_settings.output_volume = 0.0;
+        assert!(!press.member_route_current(&state));
+        let disabled = VoiceGate::new(Some(held.next), surface, 3, true, false);
+        // Disabled paint retains focus, but gain_slider/member_settings_card do
+        // not record an operation row or contact in the next frame.
+        assert!(!disabled.next.rows.contains_key(&row) && disabled.next.contact.is_none());
+        state.voice_settings.output_volume = 1.0;
+        let [_, fresh] = w52_member_direction_presses(&state, scope);
+        assert!(fresh.member_route_current(&state));
+        let mut restored = VoiceGate::new(Some(disabled.next), surface, 4, true, false);
+        let up = [w26_touch(1, End, paint.rect.center())];
+        let proof = restored.observe_operation(row, paint, &up, false, Some(&fresh));
+        assert!(!restored.permit(&proof, true, false));
+        assert!(!restored.permit(&proof, false, false));
+        let mut armed = VoiceGate::new(Some(restored.next), surface, 5, true, false);
+        let down = [w26_touch(2, Start, paint.rect.center())];
+        assert!(armed.observe_operation(row, paint, &down, false, Some(&fresh)).held);
+        let mut release = VoiceGate::new(Some(armed.next), surface, 6, true, false);
+        let up = [w26_touch(2, End, paint.rect.center())];
+        let proof = release.observe_operation(row, paint, &up, false, Some(&fresh));
+        assert!(release.permit(&proof, true, false));
+        assert!(route_visible(&state, view, session,
+            Intent::Settings(proof.released_settings.unwrap()), |_| false).is_some());
+        assert!(!release.permit(&VoiceWitness::default(), true, false));
+    }
+
     #[test]
     fn w42_voice_member_requires_one_identity_and_the_exact_stream_incarnation() {
-        let (mut state, session, _) = w17_state(w36_room());
+        let (mut state, session, call) = w17_state(w36_room());
         w52_current_rooms(&mut state);
+        state.phase = client::state::Phase::LoggedIn;
+        state.account = "fixture".into();
+        state.voice_settings.output_volume = 1.0;
+        state.voice_settings.readback.output_device.verified_route = Some((call, "a".into()));
         let member = model::voice::Participant { steam_id: 9, stream_revision: 4, ..Default::default() };
         state.voice.call.as_mut().unwrap().people = vec![member.clone()];
         let mute = |state: &State| {
             let baseline = SettingsBaseline::observed(state).unwrap();
             let press = baseline.press(SettingsEdit::PersonMute { who: 9, stream_revision: 4,
-                original: false, desired: true });
+                original: false, desired: true }).with_member_route(member_edit_route(state, call, 9, 4).ok());
             route_visible(state, View::Group(22), session, Intent::Settings(press), |_| false)
         };
         assert!(mute(&state).is_some());
