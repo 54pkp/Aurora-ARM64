@@ -236,12 +236,41 @@ pub(crate) fn view_mode_button_clip(ui: &Ui, clip: Rect) -> Rect {
     }
 }
 
+// The action can flip immediately after painting. Preserve only the public
+// action actually presented, never a caller-supplied string or next state.
+#[derive(Clone, Copy)]
+struct ViewModeFace {
+    pass: u64,
+    face: Rect,
+    label: &'static str,
+}
+
+fn view_mode_key(ui: &Ui) -> egui::Id {
+    egui::Id::unique(("qam-view-mode-face", ui.ctx().viewport_id(), ui.layer_id(), ui.id()))
+}
+
+pub(crate) fn take_view_mode_label(ui: &Ui, face: Rect, active: bool) -> Option<&'static str> {
+    let key = view_mode_key(ui);
+    let shown = ui.ctx().data_mut(|d| {
+        let shown = d.get_temp::<ViewModeFace>(key);
+        d.remove::<ViewModeFace>(key);
+        shown
+    })?;
+    if !active || !ui.is_visible() || !ui.is_enabled() || ui.ctx().will_discard()
+        || shown.pass != ui.ctx().cumulative_pass_nr() || shown.face != face
+    { return None; }
+    paint::qa_record_control(ui.painter(), face, shown.label);
+    Some(shown.label)
+}
+
 /// The mode switch owns no state; the host retains the stable focus item.
 /// The caller passes the actual face, not the allocated layout rectangle.
 pub(crate) fn draw_view_mode_button(
     ui: &Ui, row: Rect, face: Rect, clip: Rect, scale: f32, focused: bool,
     label: &str, advanced_body: bool,
 ) {
+    let key = view_mode_key(ui);
+    ui.ctx().data_mut(|d| d.remove::<ViewModeFace>(key));
     let ancestor = view_mode_button_clip(ui, clip);
     if !primitives::rect_is_finite(row) || !row.is_positive()
         || !primitives::rect_is_finite(face) || !face.is_positive() || !row.contains_rect(face)
@@ -262,8 +291,18 @@ pub(crate) fn draw_view_mode_button(
     let palette = SteamSkinPalette::steam_deck_dark();
     p.rect_filled(face, paint::radius(2.0 * s), if focused { palette.focus_fill } else { palette.value_pill_bg });
     let ink = if focused { egui::Color32::from_rgb(23, 27, 32) } else { SpPalette::HIGH_EMPHASIS };
-    paint::line(&p, face.center(), Align2::CENTER_CENTER, label,
-        w::font_medium(SpTypography::FIELD_LABEL * s), ink, (face.width() - 12.0 * s).max(1.0));
+    let galley = paint::layout_line(&p, label, w::font_medium(SpTypography::FIELD_LABEL * s),
+        ink, (face.width() - 12.0 * s).max(1.0));
+    let text = Align2::CENTER_CENTER.anchor_size(face.center(), galley.size());
+    let origin = text.min - galley.rect.min.to_vec2();
+    let public = if advanced_body { t!("Basic View") } else { t!("Advanced View") };
+    if focused && label == public && ancestor.contains_rect(face) && !galley.elided
+        && face.contains_rect(text) && ui.is_visible() && ui.is_enabled() && !ui.ctx().will_discard()
+    {
+        let pass = ui.ctx().cumulative_pass_nr();
+        ui.ctx().data_mut(|d| d.insert_temp(key, ViewModeFace { pass, face, label: public }));
+    }
+    p.galley(origin, galley, ink);
 }
 
 /// A disabled Performance field measured before the live drawer allocates its
@@ -1556,6 +1595,39 @@ mod tests {
             assert!(!visible.contains(pos2(face.center().x, face.bottom() - s)));
         }
         assert!(view_mode_button_face(Rect::NOTHING, 1.0).is_none());
+    }
+
+    #[test]
+    fn w52_view_action_requires_current_visible_focused_static_face() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+        let row = Rect::from_min_size(pos2(30.0, 80.0), vec2(400.0, VIEW_MODE_ROW_HEIGHT));
+        let face = view_mode_button_face(row, 1.0).unwrap();
+        let cut = Rect::from_min_max(screen.min, pos2(screen.right(), face.bottom() - 1.0));
+        for (label, advanced) in [(t!("Basic View"), true), (t!("Advanced View"), false)] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                for (clip, focused, active, caption, expected) in [
+                    (screen, true, true, label, Some(label)),
+                    (screen, false, true, label, None),
+                    (cut, true, true, label, None),
+                    (screen, true, false, label, None),
+                    (screen, true, true, "synthetic-private-note", None),
+                ] {
+                    paint::qa_begin_frame(true);
+                    draw_view_mode_button(ui, row, face, clip, 1.0, focused, caption, advanced);
+                    assert_eq!(take_view_mode_label(ui, face, active), expected);
+                    assert_eq!(paint::qa_lookup_label(face).as_deref(), expected);
+                    assert_eq!(take_view_mode_label(ui, face, active), None);
+                    paint::qa_begin_frame(false);
+                }
+                draw_view_mode_button(ui, row, face, screen, 1.0, true, label, advanced);
+            });
+            out.textures_delta.clear();
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                assert_eq!(take_view_mode_label(ui, face, true), None);
+            });
+        }
     }
 
     #[test]

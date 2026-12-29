@@ -5274,10 +5274,16 @@ fn show_with_geometry(
                 } else {
                     performance_rows(&mut rows, bp, f, step, steam_skin, &palette)
                 };
-                if steam_skin && let Some(id) = rows.focus.current
-                    && let Some(label) = reader_perf_static_label(id)
-                {
-                    offer_qam_reader(&rows, id, label);
+                if steam_skin && let Some(id) = rows.focus.current {
+                    let label = if id == qa_id("perf-advanced-view")
+                        && rows.focus.reader_visible_focus(rows.ui.ctx()) == Some(id)
+                        && let Some((face, Place::Page)) = rows.focus.focused()
+                    {
+                        super::steam_ui::qam::performance::take_view_mode_label(rows.ui, face, rows.active)
+                    } else {
+                        reader_perf_static_label(id)
+                    };
+                    if let Some(label) = label { offer_qam_reader(&rows, id, label); }
                 }
                 if steam_skin
                     && let Some((id, rect)) = end_qam_perf_edits(rows.ui.ctx())
