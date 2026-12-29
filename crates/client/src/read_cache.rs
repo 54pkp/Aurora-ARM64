@@ -1,4 +1,5 @@
 //! Bounded session data which can be fetched again from Steam.
+//! Recency here is only an eviction order, not authority, TTL or freshness.
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
@@ -9,21 +10,43 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 pub struct ReadCache<K, V, const LIMIT: usize> {
     entries: HashMap<K, (V, AtomicU64)>,
     clock: AtomicU64,
+    // get_or_default returns a mutable reference even for a disabled cache.
+    // Keep at most one temporary, unkeyed value rather than admitting entries.
+    disabled_default: Option<Box<V>>,
+}
+
+fn remember_touch(touched: &AtomicU64, tick: u64) {
+    // A reader can acquire its tick before another reader and publish it
+    // afterwards. Never let that delayed touch make the entry older again.
+    touched.fetch_max(tick, Relaxed);
 }
 
 impl<K, V, const LIMIT: usize> Default for ReadCache<K, V, LIMIT> {
     fn default() -> Self {
-        Self { entries: HashMap::new(), clock: AtomicU64::new(0) }
+        Self {
+            entries: HashMap::new(),
+            clock: AtomicU64::new(0),
+            disabled_default: None,
+        }
     }
 }
 
 impl<K: Clone + Eq + Hash, V: Clone, const LIMIT: usize> Clone for ReadCache<K, V, LIMIT> {
     fn clone(&self) -> Self {
+        let mut next = 0_u64;
+        let entries = self.entries.iter()
+            .map(|(key, (value, touched))| {
+                let tick = touched.load(Relaxed);
+                next = next.max(tick.saturating_add(1));
+                (key.clone(), (value.clone(), AtomicU64::new(tick)))
+            })
+            .collect();
         Self {
-            entries: self.entries.iter()
-                .map(|(key, (value, touched))| (key.clone(), (value.clone(), AtomicU64::new(touched.load(Relaxed)))))
-                .collect(),
-            clock: AtomicU64::new(self.clock.load(Relaxed)),
+            entries,
+            // Relaxed observations of the counters need not form one
+            // snapshot. The clone must still issue ticks above copied ones.
+            clock: AtomicU64::new(next.max(self.clock.load(Relaxed))),
+            disabled_default: None,
         }
     }
 }
@@ -32,7 +55,7 @@ impl<K: Clone + Eq + Hash, V, const LIMIT: usize> ReadCache<K, V, LIMIT> {
     pub fn get<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> Option<&V>
     where K: Borrow<Q> {
         let (value, touched) = self.entries.get(key)?;
-        touched.store(self.clock.fetch_add(1, Relaxed), Relaxed);
+        remember_touch(touched, self.clock.fetch_add(1, Relaxed));
         Some(value)
     }
 
@@ -55,31 +78,32 @@ impl<K: Clone + Eq + Hash, V, const LIMIT: usize> ReadCache<K, V, LIMIT> {
         Some(value)
     }
 
+    // Only a new key at capacity can evict. Below capacity the insertion
+    // or entry lookup below is the only hash-table probe.
+    fn make_room(&mut self, key: &K) {
+        if self.entries.len() >= LIMIT && !self.entries.contains_key(key)
+            && let Some(oldest) = self.entries.iter()
+                .min_by_key(|(_, (_, touched))| touched.load(Relaxed))
+                .map(|(key, _)| key.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+    }
+
     pub fn insert(&mut self, key: K, value: V) {
         if LIMIT == 0 {
             return;
         }
-        if !self.entries.contains_key(&key) && self.entries.len() >= LIMIT {
-            if let Some(oldest) = self.entries.iter()
-                .min_by_key(|(_, (_, touched))| touched.load(Relaxed))
-                .map(|(key, _)| key.clone())
-            {
-                self.entries.remove(&oldest);
-            }
-        }
+        self.make_room(&key);
         self.entries.insert(key, (value, AtomicU64::new(self.clock.fetch_add(1, Relaxed))));
     }
 
     pub fn get_or_default(&mut self, key: K) -> &mut V
     where V: Default {
-        if !self.entries.contains_key(&key) && self.entries.len() >= LIMIT && LIMIT > 0 {
-            if let Some(oldest) = self.entries.iter()
-                .min_by_key(|(_, (_, touched))| touched.load(Relaxed))
-                .map(|(k, _)| k.clone())
-            {
-                self.entries.remove(&oldest);
-            }
+        if LIMIT == 0 {
+            return self.disabled_default.insert(Box::new(V::default())).as_mut();
         }
+        self.make_room(&key);
         let tick = self.clock.fetch_add(1, Relaxed);
         let (value, touched) = self.entries
             .entry(key)
@@ -99,6 +123,8 @@ impl<K: Clone + Eq + Hash, V, const LIMIT: usize> ReadCache<K, V, LIMIT> {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.disabled_default = None;
+        *self.clock.get_mut() = 0;
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
@@ -154,6 +180,61 @@ mod tests {
         cache.insert(1, "dropped");
         assert!(cache.is_empty());
         assert_eq!(cache.get(&1), None);
+    }
+
+    #[test]
+    fn default_access_still_respects_a_zero_limit_under_bulk_load() {
+        let mut cache = ReadCache::<u32, Vec<u32>, 0>::default();
+        for key in 0..4096 {
+            let value = cache.get_or_default(key);
+            assert!(value.is_empty());
+            value.push(key);
+            assert!(!cache.contains_key(&key));
+            assert!(cache.get(&key).is_none());
+        }
+        assert!(cache.get_or_default(4095).is_empty());
+        assert!(cache.is_empty());
+        assert_eq!(cache.iter().count(), 0);
+        assert!(cache.clone().disabled_default.is_none());
+        cache.clear();
+        assert!(cache.disabled_default.is_none());
+    }
+
+    #[test]
+    fn a_delayed_reader_cannot_make_a_recent_entry_the_eviction_victim() {
+        let mut cache = ReadCache::<u32, &str, 2>::default();
+        cache.insert(1, "one");
+        cache.insert(2, "two");
+
+        let delayed = cache.clock.fetch_add(1, Relaxed);
+        assert_eq!(cache.get(&2), Some(&"two"));
+        assert_eq!(cache.get(&1), Some(&"one"));
+        // Finish an older read of 1 after both newer touches.
+        remember_touch(&cache.entries[&1].1, delayed);
+
+        cache.insert(3, "three");
+        assert!(cache.contains_key(&1));
+        assert!(!cache.contains_key(&2));
+    }
+
+    #[test]
+    fn cloned_clock_starts_after_every_observed_touch_and_clear_is_isolated() {
+        let mut original = ReadCache::<u32, &str, 2>::default();
+        original.insert(1, "old");
+        original.insert(2, "kept");
+        // Model a copy that observes a stamp ahead of its relaxed clock load.
+        original.entries[&1].1.store(100, Relaxed);
+        let mut snapshot = original.clone();
+        assert_eq!(snapshot.clock.load(Relaxed), 101);
+        assert_eq!(snapshot.get(&2), Some(&"kept"));
+        snapshot.insert(3, "new");
+        assert!(!snapshot.contains_key(&1));
+
+        original.clear();
+        assert_eq!(original.clock.load(Relaxed), 0);
+        original.insert(2, "different session");
+        assert_eq!(original.get(&2), Some(&"different session"));
+        assert_eq!(snapshot.get(&2), Some(&"kept"));
     }
 
     #[test]

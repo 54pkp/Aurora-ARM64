@@ -86,17 +86,57 @@ fn w43_discovery_followed_receipt_is_current_and_legacy_stays_compatible() {
 /// Your discovery queue (Steam keeps it until you've been through it; with
 /// `rebuild` you get a fresh one).
 pub async fn queue(conn: &Connection, country: &str, rebuild: bool) -> Result<Vec<AppId>, String> {
+    let owner = conn.steam_id();
+    require_queue_owner(conn, owner)?;
     if rebuild {
-        // Like going through the queue on Steam: the games in it count as
-        // seen, so the new set doesn't hand the same ones back.
-        for app_id in fetch(conn, country, false).await? {
-            skip(conn, app_id).await?;
+        // Only an explicit rebuild marks the previous confirmed rows seen.
+        // This source list contains unique valid IDs and a failed response
+        // or skip stops immediately; no automatic retry or extra queue.
+        for app_id in fetch(conn, owner, country, false).await? {
+            skip_for_owner(conn, owner, app_id).await?;
         }
     }
-    fetch(conn, country, rebuild).await
+    fetch(conn, owner, country, rebuild).await
 }
 
-async fn fetch(conn: &Connection, country: &str, rebuild: bool) -> Result<Vec<AppId>, String> {
+/// Retain source rank, never synthesize another app or count a duplicate
+/// response as an additional queue step. Shared with recommendation reads;
+/// each source keeps its own rank and independent empty/failure semantics.
+pub(crate) fn unique_app_ids(ids: Vec<AppId>) -> Vec<AppId> {
+    let mut seen = std::collections::HashSet::new();
+    ids.into_iter().filter(|id| *id != 0 && seen.insert(*id)).collect()
+}
+fn queue_owner_current(expected: SteamId, current: SteamId, logged_on: bool) -> bool {
+    logged_on && expected != 0 && expected == current
+}
+fn require_queue_owner(conn: &Connection, owner: SteamId) -> Result<(), String> {
+    queue_owner_current(owner, conn.steam_id(), conn.is_logged_on())
+        .then_some(()).ok_or_else(|| "Discovery queue session changed. Try again.".to_owned())
+}
+fn decode_queue(country: &str, response: proto::CStoreGetDiscoveryQueueResponse) -> Result<Vec<AppId>, String> {
+    // Legacy wire may omit country, but a positively reported different
+    // region must never be presented or used to mark items seen.
+    if !country.is_empty() && response.country_code.as_deref()
+        .is_some_and(|reported| !reported.eq_ignore_ascii_case(country)) {
+        return Err("Discovery queue region changed. Try again.".into());
+    }
+    let raw_nonempty = !response.appids.is_empty();
+    let ids = unique_app_ids(response.appids);
+    if ids.is_empty() {
+        if raw_nonempty {
+            return Err("Discovery queue returned no valid game identifiers. Try again.".into());
+        }
+        // Empty is a successful terminal queue only with explicit evidence;
+        // no synthetic end or extra fetch when this bit is omitted/false.
+        if response.exhausted != Some(true) {
+            return Err("Discovery queue completion was not confirmed. Try again.".into());
+        }
+    }
+    Ok(ids)
+}
+
+async fn fetch(conn: &Connection, owner: SteamId, country: &str, rebuild: bool) -> Result<Vec<AppId>, String> {
+    require_queue_owner(conn, owner)?;
     let req = proto::CStoreGetDiscoveryQueueRequest {
         queue_type: Some(proto::EStoreDiscoveryQueueType::KEStoreDiscoveryQueueTypeNew as i32),
         country_code: (!country.is_empty()).then(|| country.to_string()),
@@ -105,22 +145,54 @@ async fn fetch(conn: &Connection, country: &str, rebuild: bool) -> Result<Vec<Ap
         ..Default::default()
     };
     let r: proto::CStoreGetDiscoveryQueueResponse = conn.call("Store.GetDiscoveryQueue#1", &req).await.map_err(|e| e.to_string())?;
-    Ok(r.appids)
+    require_queue_owner(conn, owner)?;
+    decode_queue(country, r)
 }
 
 /// Mark a game in the queue as seen (Steam's "Next in queue").
 pub async fn skip(conn: &Connection, app_id: AppId) -> Result<(), String> {
+    skip_for_owner(conn, conn.steam_id(), app_id).await
+}
+
+async fn skip_for_owner(conn: &Connection, owner: SteamId, app_id: AppId) -> Result<(), String> {
+    require_queue_owner(conn, owner)?;
+    if app_id == 0 { return Err("Invalid discovery queue item.".into()); }
     let req = proto::CStoreSkipDiscoveryQueueItemRequest {
         queue_type: Some(proto::EStoreDiscoveryQueueType::KEStoreDiscoveryQueueTypeNew as i32),
         appid: Some(app_id),
         ..Default::default()
     };
-    match conn.call::<_, proto::CStoreSkipDiscoveryQueueItemResponse>("Store.SkipDiscoveryQueueItem#1", &req).await {
+    let response = conn.call::<_, proto::CStoreSkipDiscoveryQueueItemResponse>("Store.SkipDiscoveryQueueItem#1", &req).await;
+    require_queue_owner(conn, owner)?;
+    match response {
         Ok(_) => Ok(()),
         // EResult::DuplicateRequest (29) means this queue item was already marked skipped (e.g. Previous -> Next).
         Err(net::Error::EResult(29, _)) => Ok(()),
         Err(e) => Err(e.to_string()),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_discovery_wire_dedup_region_and_real_exhaustion() {
+    let response = |ids, country: Option<&str>, exhausted| proto::CStoreGetDiscoveryQueueResponse {
+        appids: ids, country_code: country.map(str::to_owned), exhausted, ..Default::default()
+    };
+    let ids = vec![12, 0, 42, 12, 8, 42];
+    assert_eq!(decode_queue("us", response(ids.clone(), Some("US"), Some(false))).unwrap(), [12,42,8]);
+    assert_eq!(decode_queue("us", response(ids.clone(), None, None)).unwrap(), [12,42,8]);
+    assert_eq!(decode_queue("us", response(ids.clone(), Some("us"), Some(true))).unwrap(), [12,42,8],
+        "a terminal flag does not erase real remaining items");
+    assert!(decode_queue("us", response(ids, Some("jp"), Some(false))).is_err());
+    assert!(decode_queue("us", response(vec![0,0], Some("us"), Some(true))).is_err());
+    assert!(decode_queue("us", response(vec![], Some("us"), Some(false))).is_err());
+    assert!(decode_queue("us", response(vec![], None, None)).is_err());
+    assert!(decode_queue("us", response(vec![], Some("US"), Some(true))).unwrap().is_empty());
+    assert!(decode_queue("us", response(vec![], Some("cn"), Some(true))).is_err());
+    assert!(queue_owner_current(41,41,true));
+    assert!(!queue_owner_current(41,42,true));
+    assert!(!queue_owner_current(41,41,false));
+    assert!(!queue_owner_current(0,0,true));
 }
 
 /// Build the form parameters for Steam's "Not interested" endpoint.

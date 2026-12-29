@@ -6,7 +6,8 @@ use std::sync::{Arc, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 const FRESH: Duration = Duration::from_secs(10);
-type Builds = Vec<(Instant, (u64, String))>;
+const VISIBLE_FOR: Duration = Duration::from_secs(12);
+type BuildSample = (Instant, (u64, String));
 type Volume = Result<local::odin_storage::LibraryId, local::odin_storage::StorageError>;
 
 fn public_beta_release<'a>(app: &'a model::OwnedApp, id: AppId, name: &str) -> Option<&'a model::Branch> {
@@ -66,29 +67,45 @@ pub(super) struct Probe {
     epoch: u64,
     input: Arc<Vec<InstalledGame>>,
     volumes: Vec<(PathBuf, Volume)>,
-    ready: Option<(Instant, Builds)>,
-    flight: Option<mpsc::Receiver<(Instant, Builds)>>,
+    ready: Vec<Option<BuildSample>>,
+    flight: Option<Flight>,
     retry: Option<Instant>,
+}
+
+struct Publication {
+    index: usize,
+    sample: BuildSample,
+}
+
+struct Flight {
+    receive: mpsc::Receiver<Publication>,
+    accepted: usize,
 }
 
 struct Request {
     input: Weak<Vec<InstalledGame>>,
-    send: mpsc::Sender<(Instant, Builds)>,
+    send: mpsc::Sender<Publication>,
 }
 
 impl Request {
-    fn run(self, read: impl Fn(&InstalledGame) -> (u64, String)) {
+    fn run(
+        self,
+        mut read: impl FnMut(&InstalledGame) -> (u64, String),
+        mut now: impl FnMut() -> Instant,
+        mut published: impl FnMut(),
+    ) {
         let Some(games) = self.input.upgrade() else { return };
-        let mut values = Vec::with_capacity(games.len());
-        for game in games.iter() {
+        for (index, game) in games.iter().enumerate() {
             if Arc::strong_count(&games) == 1 {
                 return;
             }
-            // Stalling on one card must not renew the ages of earlier reads.
-            let at = Instant::now();
-            values.push((at, read(game)));
+            // A slow card cannot renew earlier evidence or delay its delivery.
+            let sample = (now(), read(game));
+            if Arc::strong_count(&games) == 1 || self.send.send(Publication { index, sample }).is_err() {
+                return;
+            }
+            published();
         }
-        let _ = self.send.send((Instant::now(), values));
     }
 }
 
@@ -100,7 +117,7 @@ impl Probe {
         self.epoch = 0;
         self.input = Arc::default();
         self.volumes.clear();
-        self.ready = None;
+        self.ready.clear();
         self.retry = None;
     }
 
@@ -114,26 +131,36 @@ impl Probe {
         {
             self.invalidate();
         }
-        if let Some(rx) = &self.flight {
-            match rx.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => return,
-                Ok(result) if self.owner.is_some() => {
-                    self.ready = Some(result);
-                    self.retry = None;
+        if let Some(flight) = &mut self.flight {
+            loop {
+                match flight.receive.try_recv() {
+                    Ok(item) => {
+                        // Check the current snapshot above before merging any item.
+                        // After invalidation, drain without letting the old lane
+                        // repopulate a replacement, even if the paths match.
+                        if self.owner.is_some() && item.index == flight.accepted {
+                            if let Some(row) = self.ready.get_mut(item.index) {
+                                *row = Some(item.sample);
+                                flight.accepted += 1;
+                            }
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => return,
+                    Err(mpsc::TryRecvError::Disconnected) => break,
                 }
-                Err(_) if self.owner.is_some() => self.retry = Some(now + FRESH),
-                _ => {}
             }
+            if self.owner.is_some() {
+                self.retry = (flight.accepted != self.input.len()).then(|| now + FRESH);
+            }
+            // A partial publication does not end the flight or queue more work.
             self.flight = None;
         }
         if owner == 0 || epoch == 0
             || rows.is_empty()
             || self.retry.is_some_and(|t| now < t)
-            || self.ready.as_ref().is_some_and(|(t, values)| {
-                // Request::run reads sequentially. Its first item is the oldest.
-                let oldest = values.first().map_or(*t, |(at, _)| *at);
-                now.saturating_duration_since(oldest) < FRESH
-            })
+            || (self.ready.len() == rows.len() && self.ready.iter().all(|row| {
+                row.as_ref().is_some_and(|(at, _)| now.saturating_duration_since(*at) < FRESH)
+            }))
         {
             return;
         }
@@ -141,6 +168,7 @@ impl Probe {
             self.owner = Some(owner);
             self.epoch = epoch;
             self.input = Arc::new(rows.iter().map(|g| (*g).clone()).collect());
+            self.ready = vec![None; rows.len()];
             for game in rows {
                 if !self.volumes.iter().any(|(root, _)| *root == game.library) {
                     self.volumes.push((game.library.clone(), local::odin_storage::scanned_library(&game.library)));
@@ -148,7 +176,7 @@ impl Probe {
             }
         }
         let (send, recv) = mpsc::channel();
-        self.flight = Some(recv);
+        self.flight = Some(Flight { receive: recv, accepted: 0 });
         submit(Request {
             input: Arc::downgrade(&self.input),
             send,
@@ -159,9 +187,15 @@ impl Probe {
         if owner == 0 || epoch == 0 || self.owner != Some(owner) || self.epoch != epoch || !same_copy(self.input.get(index)?, game) {
             return None;
         }
-        let (_, rows) = self.ready.as_ref()?;
-        let (at, value) = rows.get(index)?;
-        (now.saturating_duration_since(*at) < FRESH + Duration::from_secs(2)).then_some(value)
+        let (at, value) = self.ready.get(index)?.as_ref()?;
+        (now.saturating_duration_since(*at) < VISIBLE_FOR).then_some(value)
+    }
+
+    fn expiry_repaint_after(&self, now: Instant) -> Option<Duration> {
+        self.ready.iter().flatten().filter_map(|(at, _)| {
+            VISIBLE_FOR.checked_sub(now.saturating_duration_since(*at))
+                .filter(|delay| !delay.is_zero())
+        }).min()
     }
 }
 
@@ -366,12 +400,23 @@ impl super::Library {
         self.download_builds.poll(probe_owner, probe_epoch, &rows, now, |request| {
             let repaint = egui.cloned();
             let _ = std::thread::Builder::new().name("download-builds".into()).spawn(move || {
-                request.run(local::manage::installed_build);
+                request.run(local::manage::installed_build, Instant::now, || {
+                    if let Some(ctx) = &repaint {
+                        ctx.request_repaint();
+                    }
+                });
+                // Wake once more after the sender closes so the UI can retire it.
                 if let Some(ctx) = repaint {
                     ctx.request_repaint();
                 }
             });
         });
+        if let Some(ctx) = egui {
+            if let Some(delay) = self.download_builds.expiry_repaint_after(now) {
+                // Withdraw stale evidence even if its successor is still blocked.
+                ctx.request_repaint_after(delay);
+            }
+        }
         for (index, game) in rows.iter().enumerate() {
             let observed = self.download_builds.get(probe_owner, probe_epoch, index, game, now);
             let app = state.apps.as_ref().and_then(|apps| apps.get(&game.app_id));
@@ -490,8 +535,8 @@ mod tests {
         let mut old = None;
         p.poll(7, 10, &[&g], now, |job| old = Some(job));
         p.poll(7, 11, &[&g], now, |_| panic!("old worker still owns lane"));
-        old.unwrap().run(|_| panic!("retired generation cannot read"));
-        p.poll(7, 11, &[&g], now, |job| job.run(|_| (20, "public".into())));
+        old.unwrap().run(|_| panic!("retired generation cannot read"), || now, || {});
+        p.poll(7, 11, &[&g], now, |job| job.run(|_| (20, "public".into()), || now, || {}));
         p.poll(7, 11, &[&g], now, |_| panic!("already observed"));
         assert!(p.get(7, 10, 0, &g, now).is_none());
         assert_eq!(p.get(7, 11, 0, &g, now).unwrap().0, 20);
@@ -508,8 +553,8 @@ mod tests {
             p.poll(7, 1, &[&g], now, |_| panic!("duplicate job"));
         }
         p.poll(8, 1, &[&g], now, |_| panic!("concurrent job"));
-        held.unwrap().run(|_| panic!("obsolete work"));
-        p.poll(8, 1, &[&g], now, |job| job.run(|_| (12, "beta".into())));
+        held.unwrap().run(|_| panic!("obsolete work"), || now, || {});
+        p.poll(8, 1, &[&g], now, |job| job.run(|_| (12, "beta".into()), || now, || {}));
         assert!(p.get(8, 1, 0, &g, now).is_none());
         p.poll(8, 1, &[&g], now, |_| panic!("unexpected retry"));
         assert_eq!(p.get(8, 1, 0, &g, now).unwrap().0, 12);
@@ -531,7 +576,7 @@ mod tests {
             owner: Some(7),
             epoch: 1,
             input: Arc::new(vec![first.clone(), card.clone()]),
-            ready: Some((later, vec![(at, (101, "public".into())), (later, (202, "beta".into()))])),
+            ready: vec![Some((at, (101, "public".into()))), Some((later, (202, "beta".into())))],
             ..Default::default()
         };
         assert!(p.get(7, 1, 0, &first, later).is_none());
@@ -546,8 +591,8 @@ mod tests {
     fn slow_refresh_expires_and_disconnected_reader_backs_off() {
         let mut p = Probe::default();
         let g = game(1);
-        p.poll(7, 1, &[&g], Instant::now(), |job| job.run(|_| (1, "public".into())));
         let at = Instant::now();
+        p.poll(7, 1, &[&g], at, |job| job.run(|_| (1, "public".into()), || at, || {}));
         p.poll(7, 1, &[&g], at, |_| panic!("still fresh"));
         let mut slow = None;
         p.poll(7, 1, &[&g], at + FRESH, |job| slow = Some(job));
@@ -620,6 +665,81 @@ mod tests {
     }
 
     #[test]
+    fn build_publication_is_visible_and_expires_while_the_tail_is_blocked() {
+        let first = game(42);
+        let mut card = first.clone();
+        card.library = "fixture-card".into();
+        card.install_dir = "fixture-card/game".into();
+        let at = Instant::now();
+        let second = Duration::from_secs(1);
+        let mut probe = Probe::default();
+        let mut request = None;
+        let notify = std::cell::Cell::new(0);
+        let reads = std::cell::Cell::new(0);
+        probe.poll(7, 1, &[&first, &card], at, |job| request = Some(job));
+        request.unwrap().run(
+            |game| {
+                reads.set(reads.get() + 1);
+                if same_copy(game, &first) {
+                    return (101, "public".into());
+                }
+                // Exercise the production sender with no sleeping, device or file
+                // calls. The tail's read cannot return until these assertions run.
+                assert_eq!(notify.get(), 1);
+                let near = at + VISIBLE_FOR - second;
+                probe.poll(7, 1, &[&first, &card], near, |_| panic!("second flight"));
+                assert_eq!(probe.get(7, 1, 0, &first, near).unwrap().0, 101);
+                assert!(probe.get(7, 1, 1, &card, near).is_none());
+                assert!(probe.get(7, 1, 0, &card, near).is_none());
+                assert_eq!(probe.expiry_repaint_after(near), Some(second));
+                let expired = at + VISIBLE_FOR;
+                probe.poll(7, 1, &[&first, &card], expired, |_| panic!("second flight"));
+                assert!(probe.get(7, 1, 0, &first, expired).is_none());
+                assert_eq!(probe.expiry_repaint_after(expired), None);
+                (202, "beta".into())
+            },
+            || at + second * reads.get(),
+            || notify.set(notify.get() + 1),
+        );
+        assert_eq!(notify.get(), 2);
+        let expired = at + VISIBLE_FOR + second;
+        probe.poll(7, 1, &[&first, &card], expired, drop);
+        assert!(probe.get(7, 1, 0, &first, expired).is_none());
+        assert!(probe.get(7, 1, 1, &card, expired).is_none());
+    }
+
+    #[test]
+    fn queued_partial_read_cannot_cross_a_same_owner_relogin() {
+        let first = game(1);
+        let second = game(2);
+        let at = Instant::now();
+        let mut probe = Probe::default();
+        let mut request = None;
+        let notify = std::cell::Cell::new(0);
+        probe.poll(7, 1, &[&first, &second], at, |job| request = Some(job));
+        request.unwrap().run(
+            |game| {
+                if game.app_id == second.app_id {
+                    assert_eq!(notify.get(), 1);
+                    probe.poll(7, 2, &[&first, &second], at, |_| panic!("retired lane still occupied"));
+                    assert!(probe.get(7, 1, 0, &first, at).is_none());
+                    assert!(probe.get(7, 2, 0, &first, at).is_none());
+                }
+                (99, "old".into())
+            },
+            || at,
+            || notify.set(notify.get() + 1),
+        );
+        assert_eq!(notify.get(), 1); // The invalidated tail cannot publish.
+        probe.poll(7, 2, &[&first, &second], at,
+            |job| job.run(|g| (200 + u64::from(g.app_id), "new".into()), || at, || {}));
+        probe.poll(7, 2, &[&first, &second], at, |_| panic!("new evidence is fresh"));
+        assert!(probe.get(7, 1, 0, &first, at).is_none());
+        assert_eq!(probe.get(7, 2, 0, &first, at).unwrap().0, 201);
+        assert_eq!(probe.get(7, 2, 1, &second, at).unwrap().0, 202);
+    }
+
+    #[test]
     fn slow_card_does_not_delay_refresh_for_older_items_and_zero_owner_skips_probe() {
         let first = game(42);
         let mut card = first.clone();
@@ -635,13 +755,13 @@ mod tests {
                 (first.library.clone(), local::odin_storage::scanned_library(&first.library)),
                 (card.library.clone(), local::odin_storage::scanned_library(&card.library)),
             ],
-            ready: Some((later, vec![(at, (101, "public".into())), (later, (202, "beta".into()))])),
+            ready: vec![Some((at, (101, "public".into()))), Some((later, (202, "beta".into())))],
             ..Default::default()
         };
         let mut refreshed = false;
         p.poll(7, 1, &[&first, &card], later, |request| {
             refreshed = true;
-            request.run(|_| (303, "late".into()));
+            request.run(|_| (303, "late".into()), || later, || {});
         });
         assert!(refreshed);
         assert!(p.get(7, 1, 0, &first, later).is_none());
@@ -650,7 +770,7 @@ mod tests {
         p.poll(0, 0, &[&first], later, |_| panic!("signed-out probe"));
         assert!(p.get(7, 1, 1, &card, later).is_none());
         p.poll(0, 0, &[&first], later, |_| panic!("signed-out probe"));
-        p.poll(8, 1, &[&first], later, |request| request.run(|_| (404, "new".into())));
+        p.poll(8, 1, &[&first], later, |request| request.run(|_| (404, "new".into()), || later, || {}));
         assert!(p.get(8, 1, 0, &first, later).is_none());
     }
 }

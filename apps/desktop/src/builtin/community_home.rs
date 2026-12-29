@@ -1530,6 +1530,7 @@ impl CommunityHome {
         let lang = i18n::language().steam_name().to_string();
         let state = ctx.state;
         let mut posts: Vec<&Post> = Vec::new();
+        let mut seen = HashSet::new();
         let mut loading = false;
         let mut failed = None;
         let mut last_full = false;
@@ -1547,9 +1548,11 @@ impl CommunityHome {
                 }
                 Some(Ok(feed)) => {
                     last_full = !feed.posts.is_empty();
-                    // The same post can come back on the next page.
+                    // A pinned post can return on multiple pages. Only a
+                    // proven resource, not blank/equal URL and guessed file ID,
+                    // witnesses the same post. Keep every unknown occurrence.
                     for p in &feed.posts {
-                        if !posts.iter().any(|x| x.url == p.url && x.file_id == p.file_id) {
+                        if keep_feed_resource(&mut seen, p) {
                             posts.push(p);
                         }
                     }
@@ -1566,6 +1569,15 @@ impl CommunityHome {
             }
             return;
         }
+        // The outer ScrollArea paints absolute screen coordinates. When
+        // the feed origin is clipped, keep already-read current rows in
+        // their order and append new members; at the top restore source order.
+        // This memory is presentation-only, scoped to a continuous visit;
+        // unknown occurrences stay separate, and no cached Post can revive.
+        let scope = egui::Id::unique(("explore-news-order", state.steam_id, state.launch_epoch,
+            lang.as_str(), self.explore_section, self.explore_recent));
+        let order = progressive_feed_order(ui, scope, &posts, posts.len());
+        let posts: Vec<_> = order.into_iter().map(|i| posts[i]).collect();
         if !posts.is_empty() && let Some(c) = post::masonry(ui, t, state, &posts, "explore", true) {
             self.open(ui, ctx, c);
         }
@@ -1601,6 +1613,8 @@ impl CommunityHome {
             self.send(ctx, "player-games".into(), || Command::LoadPlayerGames { steam_id: me, language: lang });
         }
         let mut news: Vec<Post> = Vec::new();
+        let mut seen_resources = HashSet::new();
+        let mut seen_news_gids = HashSet::new();
         let mut loading = false;
         let mut failed_news = false;
         let mut retries = Vec::new();
@@ -1617,7 +1631,18 @@ impl CommunityHome {
                         loading |= read.wait.is_some() || self.request_game_news(ctx, app, NEWS_SUMMARY, false);
                         if !state.online() && !demo { failed_news = true; }
                     }
-                    Some(Ok(list)) => news.extend(list.iter().take(NEWS_SUMMARY as usize).map(|n| news_post(app, &name, n))),
+                    Some(Ok(list)) => {
+                        for n in list.iter().take(NEWS_SUMMARY as usize) {
+                            // This API has an explicit GID even when the
+                            // linked resource is external/unknown. Keep its
+                            // per-app namespace distinct from other sources.
+                            if developer_news_gid(app, n).is_some_and(|key| !seen_news_gids.insert(key)) { continue; }
+                            let p = news_post(app, &name, n);
+                            if keep_feed_resource(&mut seen_resources, &p) {
+                                news.push(p);
+                            }
+                        }
+                    }
                     Some(Err(_)) => {
                         failed_news = true;
                         if read.can_retry() && state.online() && !demo { retries.push(app); }
@@ -1634,18 +1659,48 @@ impl CommunityHome {
                     loading = true;
                 }
                 Some(Ok(_)) => {
-                    for feed in state.hub.activity.values().flatten() {
-                        for p in feed.posts.iter().filter(|p| p.kind == PostKind::Announcement) {
-                            if !news.iter().any(|n| n.url == p.url) {
-                                news.push(p.clone());
+                    // Iterate the current reachable cursor chain, newest
+                    // response first, rather than arbitrary cache-map order.
+                    // The scoped publisher result above wins a duplicate
+                    // resource; an unscoped activity row cannot replace
+                    // its current-language title/body.
+                    let mut cursor = 0;
+                    for _ in 0..64 {
+                        match state.hub.activity.get(&cursor) {
+                            Some(Ok(feed)) => {
+                                for p in feed.posts.iter().filter(|p| p.kind == PostKind::Announcement) {
+                                    if keep_feed_resource(&mut seen_resources, p) {
+                                        news.push(p.clone());
+                                    }
+                                }
+                                if feed.next == 0 || (cursor != 0 && feed.next >= cursor) { break; }
+                                cursor = feed.next;
                             }
+                            Some(Err(_)) => { failed_news = true; break; }
+                            None => break,
                         }
                     }
                 }
-                Some(Err(_)) => {}
+                Some(Err(_)) => { failed_news = true; }
             }
         }
+        // Do not rank/display out-of-range Steam date values as a future
+        // article. Keep the body and the existing unknown-time sentinel.
+        for p in &mut news {
+            if u32::try_from(p.time).is_err() { p.time = 0; }
+        }
         news.sort_by_key(|p| std::cmp::Reverse(p.time));
+        // A newly completing game-news source must not insert above the
+        // current viewport and push all the articles a reader was looking at.
+        // Preserve the prior visible order while below the feed origin;
+        // only currently present rows qualify, and new rows join the tail.
+        // Returning to the top (or starting a new scope/visit) restores
+        // normal chronology. The cache contains opaque presentation IDs only.
+        let scope = egui::Id::unique(("developers-news-order", state.steam_id, state.launch_epoch,
+            i18n::language().steam_name(), self.dev_filter as u8));
+        let order = progressive_feed_order(ui, scope, &news.iter().collect::<Vec<_>>(), 40);
+        let mut slots: Vec<_> = news.into_iter().map(Some).collect();
+        let news: Vec<_> = order.into_iter().filter_map(|i| slots[i].take()).collect();
         if failed_news {
             if !retries.is_empty() {
                 if error(ui, t, t!("Couldn't load news")) {
@@ -1752,6 +1807,111 @@ fn forum_tile(ui: &mut Ui, t: &Theme, state: &State, app: AppId, name: &str, wid
     ui.painter().galley(pos2(text_rect.left(), rect.center().y - g.size().y / 2.0), g, t.text);
     ui.painter().text(pos2(rect.right() - 22.0, rect.center().y), Align2::CENTER_CENTER, icons::CARET_RIGHT, w::font(16.0), t.text_dim);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn keep_feed_resource(seen: &mut HashSet<client::feed::RecordIdentity>, post: &Post) -> bool {
+    post.community_record_identity().is_none_or(|identity| seen.insert(identity))
+}
+
+fn developer_news_gid(app: AppId, news: &News) -> Option<(AppId, u64)> {
+    (app != 0 && news.id.bytes().all(|b| b.is_ascii_digit())).then_some(())?;
+    news.id.parse::<u64>().ok().filter(|&id| id != 0).map(|id| (app, id))
+}
+
+// Opaque IDs govern presentation order only, never click/record authority.
+// A proven resource has a stable key; unknown rows each keep their own
+// occurrence (not an equality-based dedup). No Post or body is cached.
+fn feed_order_keys(posts: &[&Post]) -> Vec<egui::Id> {
+    posts.iter().zip(post::post_ids("progressive-feed-order", posts)).map(|(p, occurrence)| {
+        p.community_record_identity().map(|key| egui::Id::unique(("community-record", key)))
+            .unwrap_or(occurrence)
+    }).collect()
+}
+
+#[derive(Clone, Default)]
+struct FeedOrderMemory {
+    scope: Option<egui::Id>,
+    frame: u64,
+    visible: Vec<egui::Id>,
+}
+
+impl FeedOrderMemory {
+    fn project(&mut self, scope: egui::Id, frame: u64, below_origin: bool,
+        keys: &[egui::Id], cap: usize) -> Vec<usize> {
+        let continuous = self.scope == Some(scope) && matches!(frame.checked_sub(self.frame), Some(0 | 1));
+        let mut order: Vec<_> = (0..keys.len()).collect();
+        if below_origin && continuous {
+            let ranks: std::collections::HashMap<_, _> = self.visible.iter().copied().enumerate()
+                .map(|(rank, key)| (key, rank)).collect();
+            // Stable sort: surviving current rows keep their preceding
+            // order; new members append in freshly supplied source order.
+            order.sort_by_key(|&i| ranks.get(&keys[i]).copied().unwrap_or(usize::MAX));
+        }
+        self.scope = Some(scope);
+        self.frame = frame;
+        self.visible = order.iter().take(cap).map(|&i| keys[i]).collect();
+        order
+    }
+}
+
+fn progressive_feed_order(ui: &Ui, scope: egui::Id, posts: &[&Post], cap: usize) -> Vec<usize> {
+    let below_origin = ui.cursor().top() + 1.0 < ui.clip_rect().top();
+    let frame = ui.ctx().cumulative_frame_nr();
+    let keys = feed_order_keys(posts);
+    ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<FeedOrderMemory>(
+        egui::Id::unique("community-progressive-feed-order"))
+        .project(scope, frame, below_origin, &keys, cap))
+}
+
+#[cfg(test)]
+#[test]
+fn w52_news_multi_source_resource_dedup_keeps_unknown_occurrences_and_proven_gids() {
+    let mut seen = HashSet::new();
+    let first = Post { kind: PostKind::Announcement, app_id: 42, title: "Same title".into(),
+        url: "https://store.steampowered.com/news/app/42/view/101".into(), ..Default::default() };
+    let mut repeat = first.clone();
+    repeat.title = "Older locale".into();
+    repeat.app_id = 0;
+    repeat.url = "https://store.steampowered.com/news/app/00042/view/000101/?l=english".into();
+    let mut different = first.clone();
+    different.url = "https://store.steampowered.com/news/app/42/view/102".into();
+    assert!(keep_feed_resource(&mut seen, &first));
+    assert!(!keep_feed_resource(&mut seen, &repeat));
+    assert!(keep_feed_resource(&mut seen, &different));
+    assert_eq!(feed_order_keys(&[&first]), feed_order_keys(&[&repeat]));
+    let unknown = Post { title: first.title.clone(), ..Default::default() };
+    assert!(keep_feed_resource(&mut seen, &unknown));
+    assert!(keep_feed_resource(&mut seen, &unknown));
+    let keys = feed_order_keys(&[&unknown, &unknown]);
+    assert_ne!(keys[0], keys[1]);
+    let news = News { id: "00101".into(), ..Default::default() };
+    assert_eq!(developer_news_gid(42, &news), Some((42, 101)));
+    assert_ne!(developer_news_gid(43, &news), developer_news_gid(42, &news));
+    assert!(developer_news_gid(42, &News { id: "invalid".into(), ..Default::default() }).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn w52_news_progressive_order_preserves_visible_visit_without_retaining_withdrawals() {
+    let make = |id| Post { kind: PostKind::Announcement, app_id: 42, title: "Same title".into(),
+        url: format!("https://store.steampowered.com/news/app/42/view/{id}"), ..Default::default() };
+    let (a, b, added) = (make(101), make(102), make(103));
+    let (en, fr) = (egui::Id::new("en"), egui::Id::new("fr"));
+    let mut order = FeedOrderMemory::default();
+    assert_eq!(order.project(en, 1, false, &feed_order_keys(&[&a, &b]), 40), vec![0, 1]);
+    assert_eq!(order.project(en, 2, true, &feed_order_keys(&[&added, &a, &b]), 40), vec![1, 2, 0]);
+    assert_eq!(order.project(en, 3, true, &feed_order_keys(&[&added, &b]), 40), vec![1, 0]);
+    assert_eq!(order.project(en, 4, false, &feed_order_keys(&[&added, &b]), 40), vec![0, 1]);
+    assert_eq!(order.project(fr, 4, true, &feed_order_keys(&[&b, &added]), 40), vec![0, 1]);
+    assert_eq!(order.project(en, 4, true, &feed_order_keys(&[&added, &b]), 40), vec![0, 1]);
+    assert_eq!(order.project(en, 7, true, &feed_order_keys(&[&b, &added]), 40), vec![0, 1]);
+    // At the display cap, existing rows remain on screen until the user
+    // returns to the top. No unseen/refreshed row can evict them by rank.
+    let mut capped = FeedOrderMemory::default();
+    assert_eq!(capped.project(en, 1, false, &feed_order_keys(&[&a, &b]), 1), vec![0, 1]);
+    let next = capped.project(en, 2, true, &feed_order_keys(&[&added, &a, &b]), 1);
+    assert_eq!(next, vec![1, 0, 2]);
+    assert_eq!(capped.visible, feed_order_keys(&[&a]));
 }
 
 /// A game's news post as a feed post. Opens in the game's hub.
