@@ -372,11 +372,57 @@ pub(crate) fn paint_launcher_side_drawer_blur(
     blur_css_px: f32,
     scale: f32,
     extent: f32,
+) -> bool {
+    paint_launcher_side_glass_marker(p, exposed, blur_css_px, scale, extent, false)
+}
+
+/// If this pass already emitted a body marker, a later footer must use its
+/// exact adjacent pre-glass source. An intervening paint, changed clip or
+/// scale cannot make the already-filtered body a new Gaussian source.
+/// With no body marker the footer may capture independently. The caller
+/// still paints its existing once-only dim, even when no blur is submitted.
+pub(crate) fn paint_launcher_side_drawer_footer_blur(
+    p: &Painter,
+    footer: Rect,
+    blur_css_px: f32,
+    scale: f32,
+    extent: f32,
+    body_marker: bool,
 ) {
+    paint_launcher_side_glass_marker(p, footer, blur_css_px, scale, extent, body_marker);
+}
+
+fn paint_launcher_side_glass_marker(
+    p: &Painter,
+    exposed: Rect,
+    blur_css_px: f32,
+    scale: f32,
+    extent: f32,
+    require_paired_source: bool,
+) -> bool {
+    let mut submitted = false;
     shared::paint_background_glass_blur(p, exposed, blur_css_px, scale, extent, |blur| {
         let role = side_capture_role(p, exposed.intersect(p.clip_rect()), blur.sigma_points());
-        same_frame_callback(p, Surface::BackgroundGlass, blur, extent >= 0.999, role)
+        if require_paired_source && !matches!(&role, SideCapture::Footer(_)) {
+            // side_capture_role may have provisionally registered a new
+            // First marker. It is not a real callback; retire precisely it,
+            // so no later call can pair against a phantom paint entry.
+            if let SideCapture::First(pair) = role {
+                let ctx = p.ctx();
+                let key = Id::unique(("steam-side-glass-last-marker", p.layer_id(), ctx.viewport_id()));
+                ctx.data_mut(|d| {
+                    if d.get_temp::<SideMarker>(key).is_some_and(|m| Arc::ptr_eq(&m.pair, &pair)) {
+                        d.remove::<SideMarker>(key);
+                    }
+                });
+            }
+            return None;
+        }
+        let marker = same_frame_callback(p, Surface::BackgroundGlass, blur, extent >= 0.999, role);
+        submitted = marker.is_some();
+        marker
     });
+    submitted
 }
 
 // The left menu's body and footer blur markers are consecutive on one
@@ -1416,7 +1462,8 @@ mod tests {
         for intervening in [false, true] {
             let mut out = ctx.run_ui(RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
                 let p = ui.painter().with_clip_rect(full);
-                paint_launcher_side_drawer_blur(&p, body, 8.0, 1.0, 1.0);
+                let body_marker=paint_launcher_side_drawer_blur(&p, body, 8.0, 1.0, 1.0);
+                assert!(body_marker);
                 let key = Id::unique(("steam-side-glass-last-marker", p.layer_id(), ctx.viewport_id()));
                 let previous = ctx.data(|d| d.get_temp::<SideMarker>(key)).unwrap();
                 assert!(!previous.pair.load(Ordering::Acquire));
@@ -1427,11 +1474,13 @@ mod tests {
                     ..wrong_frame.clone() };
                 assert!(!is_adjacent_footer(&previous, &wrong_pass, full.bottom()));
                 if intervening { p.rect_filled(body, 0.0, egui::Color32::BLUE); }
-                paint_launcher_side_drawer_blur(&p, footer, 8.0, 1.0, 1.0);
+                paint_launcher_side_drawer_footer_blur(&p, footer, 8.0, 1.0, 1.0, body_marker);
                 assert_eq!(previous.pair.load(Ordering::Acquire), !intervening);
+                assert!(ctx.data(|d| d.get_temp::<SideMarker>(key)).is_none());
             });
             out.textures_delta.clear();
-            assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Callback(_))).count(), 2);
+            assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Callback(_))).count(),
+                if intervening {1}else{2});
         }
     }
 
@@ -1447,21 +1496,66 @@ mod tests {
         for pass in 0..3 {
             let mut out = ctx.run_ui(RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
                 let p = ui.painter().with_clip_rect(full);
-                paint_launcher_side_drawer_blur(&p, body, 8.0, 1.25, 1.0);
+                let body_marker=paint_launcher_side_drawer_blur(&p, body, 8.0, 1.25, 1.0);
+                assert!(body_marker);
                 let key = Id::unique(("steam-side-glass-last-marker", p.layer_id(), ctx.viewport_id()));
                 let prior = ctx.data(|d| d.get_temp::<SideMarker>(key)).unwrap();
                 assert!(!prior.pair.load(Ordering::Acquire));
                 if pass == 1 {
                     p.rect_filled(body, 0.0, egui::Color32::BLUE);
                 }
-                paint_launcher_side_drawer_blur(&p, footer, 8.0, 1.25, 1.0);
+                paint_launcher_side_drawer_footer_blur(&p, footer, 8.0, 1.25, 1.0, body_marker);
                 assert_eq!(prior.pair.load(Ordering::Acquire), pass != 1);
-                if pass != 1 {
-                    assert!(ctx.data(|d| d.get_temp::<SideMarker>(key)).is_none());
-                }
+                assert!(ctx.data(|d| d.get_temp::<SideMarker>(key)).is_none());
             });
             out.textures_delta.clear();
-            assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Callback(_))).count(), 2);
+            assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Callback(_))).count(),
+                if pass==1 {1}else{2});
+        }
+    }
+
+    #[test]
+    fn w50_left_footer_rejects_unpaired_clip_and_scale_without_accumulating_on_return() {
+        use egui::{Color32, RawInput, Shape, pos2};
+        let full=Rect::from_min_max(pos2(0.0,0.0),pos2(240.0,180.0));
+        let body=Rect::from_min_max(pos2(72.0,25.0),pos2(240.0,160.0));
+        let footer=Rect::from_min_max(pos2(0.0,160.0),full.max);
+        let body_clip=Rect::from_min_max(full.min,pos2(full.right(),159.0));
+        let dim=Color32::from_black_alpha(179);
+        for has_glow in [true,false] {
+            let ctx=Context::default();
+            let _owner=PowerBackdrop::new(&ctx,has_glow);
+            // Settle, clipped body, changed sigma, no body (e.g. retired
+            // panel), new same-pass settle. An actual marker, not call order
+            // alone, determines whether independent footer capture is safe.
+            for case in [0,1,2,3,0] {
+                let mut out=ctx.run_ui(RawInput{screen_rect:Some(full),..Default::default()},|ui|{
+                    let p=ui.painter().with_clip_rect(full);
+                    let bp=if case==1 {p.with_clip_rect(body_clip)}else{p.clone()};
+                    p.rect_filled(full,0.0,Color32::GREEN);
+                    let marked=case!=3&&paint_launcher_side_drawer_blur(&bp,body,8.0,1.42,1.0);
+                    assert_eq!(marked,has_glow&&case!=3);
+                    paint_launcher_side_drawer_footer_blur(&p.with_clip_rect(footer),
+                        footer,8.0,if case==2{1.25}else{1.42},1.0,marked);
+                    // Real caller retains its single dim on disjoint surfaces,
+                    // even when the footer callback was rejected.
+                    shared::paint_background_glass_footer_dim(&p,footer,shared::BACKGROUND_GLASS_DIM,1.0);
+                    if case!=3{p.rect_filled(body,0.0,dim);}
+                });
+                let callbacks=out.shapes.iter().filter_map(|entry| match &entry.shape {
+                    Shape::Callback(mark)=>Some(mark.rect),_=>None,
+                }).collect::<Vec<_>>();
+                let expected=if !has_glow{vec![]}else{match case{
+                    0=>vec![body,footer],1=>vec![body.intersect(body_clip)],
+                    2=>vec![body],3=>vec![footer],_=>unreachable!(),
+                }};
+                assert_eq!(callbacks,expected,"has_glow={has_glow} case={case}");
+                assert_eq!(out.shapes.iter().filter(|entry|matches!(&entry.shape,
+                    Shape::Rect(r) if r.rect==footer&&r.fill==dim)).count(),1);
+                assert_eq!(out.shapes.iter().filter(|entry|matches!(&entry.shape,
+                    Shape::Rect(r) if r.rect==body&&r.fill==dim)).count(),usize::from(case!=3));
+                out.textures_delta.clear();
+            }
         }
     }
 
