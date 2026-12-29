@@ -188,8 +188,14 @@ impl BackdropGesture {
                 egui::Event::PointerMoved(pos) if self.origin.is_some() && strip_at(*pos) != self.origin => {
                     self.origin = None;
                 }
-                egui::Event::PointerGone | egui::Event::WindowFocused(false) |
-                egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. } => {
+                egui::Event::PointerGone => {
+                    // Native touch-up sends release, then PointerGone to
+                    // clear hover. Only retire a still-held origin here; a
+                    // loss before release cannot authorize a later click.
+                    self.origin = None;
+                }
+                egui::Event::WindowFocused(false)
+                | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. } => {
                     self.origin = None;
                     release = None;
                 }
@@ -527,6 +533,48 @@ mod tests {
     }
 
     #[test]
+    fn w51_gap10_backdrop_native_touch_end_preserves_only_the_owned_release() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let sheet = Sheet::fit(screen, screen, 1.0).unwrap();
+        let geometry = [sheet.parent, sheet.choices, screen];
+        let mut strips = [Rect::NOTHING; 6];
+        strips[0] = Rect::from_min_max(
+            pos2(screen.left(), sheet.parent.top()), sheet.parent.left_bottom(),
+        );
+        let at = strips[0].center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at, button: egui::PointerButton::Primary, pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let touch = |phase| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos: at, force: None,
+        };
+        let down = [touch(egui::TouchPhase::Start), egui::Event::PointerMoved(at), button(true)];
+        let up = [touch(egui::TouchPhase::End), button(false), egui::Event::PointerGone];
+        let mut witness = BackdropGesture::default();
+        assert_eq!(witness.observe(1, geometry, &strips, true, &[], false), None);
+        assert_eq!(witness.observe(2, geometry, &strips, true, &down, true), None);
+        for frame in 3..12 {
+            assert_eq!(witness.observe(frame, geometry, &strips, true, &[], true), None);
+        }
+        assert_eq!(witness.observe(12, geometry, &strips, true, &up, false), Some(0));
+        assert_eq!(witness.observe(12, geometry, &strips, true, &up, false), None);
+        assert_eq!(witness.observe(13, geometry, &strips, true, &up, false), None);
+
+        for (index, invalid) in [
+            vec![egui::Event::PointerGone, button(false)],
+            vec![egui::Event::PointerGone, button(false), egui::Event::PointerGone],
+            vec![button(false), egui::Event::WindowFocused(false)],
+            vec![button(false), touch(egui::TouchPhase::Cancel), egui::Event::PointerGone],
+            vec![button(false), button(false), egui::Event::PointerGone],
+        ].iter().enumerate() {
+            let frame = 14 + 2 * index as u64;
+            assert_eq!(witness.observe(frame, geometry, &strips, true, &down, true), None);
+            assert_eq!(witness.observe(frame + 1, geometry, &strips, true, invalid, false), None);
+        }
+    }
+
+    #[test]
     fn w38_gap10_backdrop_release_only_cancels_its_own_gesture() {
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
@@ -574,7 +622,10 @@ mod tests {
             None
         );
         assert_eq!(frame(vec![button(outside, true)]), None);
-        assert_eq!(frame(vec![button(outside, false)]), Some(Intent::Back));
+        assert_eq!(
+            frame(vec![button(outside, false), egui::Event::PointerGone]),
+            Some(Intent::Back)
+        );
     }
 
     #[test]
