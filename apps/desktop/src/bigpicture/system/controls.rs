@@ -1977,10 +1977,18 @@ impl State {
                 || job.wifi.as_ref().is_some_and(WifiRequest::changes_association))
     }
 
+    fn wifi_live_wakeup(&self, now: Instant) -> Option<Duration> {
+        (self.wifi_live_enabled && !self.wifi_live_queued && self.wifi_live_active.is_none()
+            && !self.wifi_mutating()).then(|| {
+            // A due boundary crossed between scheduling and publication is
+            // an immediate scheduling opportunity, not a discarded timer.
+            self.wifi_attempt_at.map_or(Duration::ZERO,
+                |at| (at + WIFI_LINK_RECHECK).saturating_duration_since(now))
+        })
+    }
+
     fn wifi_live_due(&self, now: Instant) -> bool {
-        self.wifi_live_enabled && !self.wifi_live_queued && self.wifi_live_active.is_none()
-            && !self.wifi_mutating()
-            && self.wifi_attempt_at.is_none_or(|at| now.saturating_duration_since(at) >= WIFI_LINK_RECHECK)
+        self.wifi_live_wakeup(now) == Some(Duration::ZERO)
     }
 
     fn queue_wifi_live(&mut self, now: Instant) {
@@ -3505,9 +3513,9 @@ impl SystemMonitor {
     }
 
     pub fn snapshot(&mut self, want_audio: bool, ctx: Option<&egui::Context>) -> SystemStatus {
-        let now = Instant::now();
         let wall = minute();
         self.update(ctx, |s| {
+            let now = Instant::now();
             if !s.active.read_clock
                 && !s.active_fast.read_clock
                 && wall.is_some_and(|(m, _)| s.report.clock.as_ref().is_none_or(|c| m != c.0))
@@ -3542,6 +3550,10 @@ impl SystemMonitor {
             if !state.current() {
                 return SystemStatus { clock: "--:--".into(), secs_until_next_minute: 60, ..Default::default() };
             }
+            // The independent worker can publish after scheduling releases
+            // the lock. Read the clock under the publication lock: an actual
+            // newer sample must not look future-dated against a pre-poll time.
+            let now = Instant::now();
             let mut status = state.cached_at(now);
             status.clock = state.report.clock.as_ref()
                 .filter(|(epoch, _)| wall.is_some_and(|(m, _)| m == *epoch))
@@ -3569,11 +3581,10 @@ impl SystemMonitor {
                 state.radio_observation.map(|seen| seen.at + NETWORK_OBSERVATION_VALID),
                 state.wifi_observation.map(|seen| seen.at + WIFI_LINK_VALID),
                 state.radio_observation.map(|seen| seen.at + WIFI_LINK_VALID),
-                (state.wifi_live_enabled && state.wifi_live_active.is_none() && !state.wifi_live_queued
-                    && !state.wifi_mutating()).then(|| state.wifi_attempt_at.map(|at| at + WIFI_LINK_RECHECK)).flatten(),
                 state.network_recheck_at,
             ].into_iter().flatten().filter_map(|at| at.checked_duration_since(now).filter(|left| !left.is_zero())).min();
-            let retry = [state.refresh.retry_after(now), audio_wait, light_wait, mixer_expiry, network_expiry]
+            let retry = [state.refresh.retry_after(now), audio_wait, light_wait, mixer_expiry,
+                network_expiry, state.wifi_live_wakeup(now)]
                 .into_iter()
                 .flatten()
                 .min();
@@ -5884,6 +5895,42 @@ mod w32_radio_observation_tests {
         assert_eq!(state.cached_at(retry).header_wifi_readback(), (Some(70), false));
         assert_eq!(state.cached_at(start + WIFI_LINK_VALID).header_wifi_readback(), (None, false));
         assert_eq!(state.cached_at(retry).header_bluetooth_readback(), (true, true));
+    }
+
+    #[test]
+    fn w50_wifi_publication_clock_and_crossed_retry_boundary_remain_live() {
+        let scheduled = Instant::now();
+        let sample = scheduled + Duration::from_millis(5);
+        let mut state = State { wifi_live_enabled: true, ..Default::default() };
+        assert_eq!(state.wifi_live_wakeup(scheduled), Some(Duration::ZERO));
+        state.queue_wifi_live(scheduled);
+        assert_eq!(state.wifi_live_wakeup(scheduled), None);
+        let ticket = state.next_wifi_live(sample);
+        assert_eq!(state.wifi_live_wakeup(sample), None);
+        state.complete_wifi_live(ticket, Wifi::Connected, linked(64).wifi_details, sample);
+        // A worker that completed after the initial queue pass has real
+        // evidence only against the later publication clock.
+        assert_eq!(state.cached_at(scheduled).header_wifi_readback(), (None, false));
+        assert_eq!(state.cached_at(sample).header_wifi_readback(), (Some(64), false));
+        let due = sample + WIFI_LINK_RECHECK;
+        let before = due - Duration::from_millis(1);
+        assert_eq!(state.wifi_live_wakeup(before), Some(Duration::from_millis(1)));
+        state.queue_wifi_live(before);
+        assert!(!state.wifi_live_queued);
+        // The second lock can be acquired after that deadline. Return an
+        // immediate repaint, not None or a far-away battery/clock deadline.
+        assert_eq!(state.wifi_live_wakeup(due), Some(Duration::ZERO));
+        assert_eq!(state.wifi_live_wakeup(due + Duration::from_millis(1)), Some(Duration::ZERO));
+        state.queue_wifi_live(due);
+        assert!(state.wifi_live_queued);
+        assert_eq!(state.wifi_live_wakeup(due), None);
+        let next = state.next_wifi_live(due);
+        assert_eq!(state.wifi_live_wakeup(due), None);
+        // A failed refresh cannot renew the earlier lease or invent signal.
+        state.complete_wifi_live(next, Wifi::Unknown, Default::default(), due);
+        assert_eq!(state.cached_at(sample + WIFI_LINK_VALID).header_wifi_readback(), (None, false));
+        state.queued.radio = Some(RadioRequest::Wifi(false));
+        assert_eq!(state.wifi_live_wakeup(due + WIFI_LINK_RECHECK), None);
     }
 
     #[test]
