@@ -17304,8 +17304,28 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
 
 // ---------- Downloads ----------
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[path = "download_rate.rs"]
+mod download_rate;
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) mod download_queue;
+
+/// Keep the hero's admitted counters and phase when its rate window is unknown.
+/// Only an actual matching qualified pair feeds rate labels, ETA and QA's
+/// drawn-rate receipt; missing is not zero.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn qualify_top_rates(
+    sample: client::download::TransferReadback,
+    fresh_rates: Option<(u64, u64)>,
+) -> (client::download::TransferReadback, Option<(u64, u64)>) {
+    let qualified = download_rate::qualify_transfer_rates(sample, fresh_rates);
+    let drawn = fresh_rates.filter(|&rates| {
+        rates == (sample.network_bps, sample.disk_bps)
+            && rates == (qualified.network_bps, qualified.disk_bps)
+    });
+    (qualified, drawn)
+}
 
 fn cancel_transfer(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, verifying: bool) {
     if verifying {
@@ -19483,7 +19503,7 @@ fn steam_downloads(
         // speed must not claim active disk work or animate the bar.
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let current_metrics = native_current.map(|job| {
-            let (sample, drawn) = download_queue::qualify_top_rates(job.metrics, hist.rates);
+            let (sample, drawn) = qualify_top_rates(job.metrics, hist.rates);
             hist.rates = drawn;
             sample
         });
@@ -20639,7 +20659,7 @@ mod re5_download_tests {
             network_bps: 0, disk_bps: 5, reused_bytes: 0, eta_seconds: None,
         };
         let render = |sample, rates| {
-            let (qualified, drawn) = download_queue::qualify_top_rates(sample, rates);
+            let (qualified, drawn) = qualify_top_rates(sample, rates);
             let d = project_native_transfer(31, qualified).expect("same admitted worker");
             let bars = re5_download_observed_bars(&d, Some(qualified.phase));
             (qualified, drawn, bars)
@@ -26840,11 +26860,20 @@ mod steam_skin_screens_tests {
         let at = |ms| start + std::time::Duration::from_millis(ms);
         history.record(at(0), (20, 10), false);
         history.record(at(1000), (8, 8), false);
+        let first_in_second = history.view(at(1000), false);
+        assert_eq!(first_in_second.net, [20.0, 8.0]);
+        assert_eq!(first_in_second.disk.values.as_slice(), &[10.0, 8.0]);
         history.record(at(1100), (0, 5), false);
-        let history = history.view(at(1100), false);
-        assert_eq!(history.net, [20.0, 0.0]);
-        assert_eq!(history.disk, [10.0, 5.0]);
-        assert_eq!(history.peak, Some(20));
+        let view = history.view(at(1100), false);
+        // A fresh receipt in the same second replaces the bucket; network and
+        // disk samples are bytes/sec, and no Link boundary was observed.
+        assert_eq!(view.net, [20.0, 0.0]);
+        assert_eq!(view.disk.values.as_slice(), &[10.0, 5.0]);
+        assert_eq!(view.disk.breaks.as_slice(), &[false, false]);
+        assert_eq!(view.rates, Some((0, 5)));
+        assert_eq!(view.peak, Some(20));
+        assert_eq!(history.view(at(3100), false).rates, Some((0, 5)));
+        assert_eq!(history.view(at(3101), false).rates, None);
     }
 
     #[test]
@@ -26906,19 +26935,40 @@ mod steam_skin_screens_tests {
         let at = |ms| start + std::time::Duration::from_millis(ms);
         hist.record(at(0), (0, 0), false);
         let view = hist.view(at(0), false);
-        let zero = super::super::steam_skin_views::normalize_throughput(&view.net, &view.disk);
+        let zero = super::super::steam_skin_views::normalize_throughput(
+            &view.net, &view.disk.values,
+        );
         assert_eq!(zero.scale_max_bps, 0.0);
+        assert_eq!(zero.sample_count, 1);
         assert_eq!(zero.net_norm, vec![0.0_f32]);
+        assert_eq!(zero.disk_norm, vec![0.0_f32]);
 
         hist.record(at(1000), (50_000_000, 25_000_000), false);
-        // No fabricated third rate: the missing slot remains NaN until a
-        // real receipt, and a malformed normalization input stays safe too.
-        let mut view = hist.view(at(2000), false);
-        assert!(view.net[2].is_nan() && view.disk[2].is_nan());
-        view.disk[2] = -10.0;
-        let burst = super::super::steam_skin_views::normalize_throughput(&view.net, &view.disk);
+        // No fabricated third rate: the unwitnessed second is missing (NaN),
+        // distinct from the real zero receipt at t=0.
+        let view = hist.view(at(2000), false);
+        assert_eq!(&view.net[..2], &[0.0, 50_000_000.0]);
+        assert_eq!(&view.disk.values[..2], &[0.0, 25_000_000.0]);
+        assert_eq!(view.net.len(), 3);
+        assert_eq!(view.disk.values.len(), 3);
+        assert_eq!(view.disk.breaks.as_slice(), &[false, false, false]);
+        assert!(view.net[2].is_nan() && view.disk.values[2].is_nan());
+        assert_eq!(view.rates, Some((50_000_000, 25_000_000)));
+
+        // Negative bytes/sec are malformed plot inputs, not writable history.
+        let mut malformed_disk_bps = view.disk.values.clone();
+        malformed_disk_bps[2] = -10.0;
+        let burst = super::super::steam_skin_views::normalize_throughput(
+            &view.net, &malformed_disk_bps,
+        );
+        assert!(view.disk.values[2].is_nan());
         assert_eq!(burst.sample_count, 3);
         assert!(burst.scale_max_bps > 50_000_000.0);
+        assert!((burst.scale_max_bps - 55_000_000.0).abs() < 1.0);
+        assert_eq!(burst.net_norm.len(), 3);
+        assert_eq!(burst.disk_norm.len(), 3);
+        assert_eq!((burst.net_norm[2], burst.disk_norm[2]), (0.0, 0.0));
+        assert!(burst.net_norm[1] > burst.disk_norm[1] && burst.disk_norm[1] > 0.0);
         assert!(burst.net_norm.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
         assert!(burst.disk_norm.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
     }

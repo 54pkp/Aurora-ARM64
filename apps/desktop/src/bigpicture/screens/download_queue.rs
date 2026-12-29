@@ -10,10 +10,9 @@ use client::download::held::{CancelTarget as Target, Queue as HeldQueue};
 use client::download::{TransferActivity, TransferPause, TransferReadback};
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-#[path = "../download_rate.rs"]
-mod download_rate;
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-pub(crate) use self::download_rate::{observed_wire_rate, qualify_transfer_rates};
+pub(crate) use super::download_rate::{observed_wire_rate, qualify_transfer_rates};
+#[cfg(test)]
+use super::qualify_top_rates;
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use crate::builtin::downloads::{DownloadSettings, NativeTransfer, PreferenceRequest};
@@ -534,19 +533,6 @@ fn transfer_metrics(status: &DownloadStatus, online: bool, state: QueueVisualSta
     let eta = (net > 0 && status.download_total > status.downloaded)
         .then(|| (status.download_total - status.downloaded).div_ceil(net));
     render_transfer_metrics(done, total, net, disk, eta, state)
-}
-
-/// The hero can retain the provider's counters/phase while its instantaneous
-/// window is unknown. Only an actual matching qualified rate pair may feed
-/// the rate labels, ETA or QA's drawn-rate receipt; missing is not zero.
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-pub(super) fn qualify_top_rates(
-    sample: TransferReadback, fresh_rates: Option<(u64, u64)>,
-) -> (TransferReadback, Option<(u64, u64)>) {
-    let qualified = qualify_transfer_rates(sample, fresh_rates);
-    let drawn = fresh_rates.filter(|&rates| rates == (sample.network_bps, sample.disk_bps)
-        && rates == (qualified.network_bps, qualified.disk_bps));
-    (qualified, drawn)
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
