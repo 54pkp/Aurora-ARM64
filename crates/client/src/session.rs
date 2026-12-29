@@ -1109,8 +1109,14 @@ impl StopReviewRegistry {
             run: std::sync::Arc::downgrade(run), started: false });
         retired
     }
+    #[cfg(test)]
     fn ready(&mut self, owner: SteamId, epoch: u64, app: AppId,
         run: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>) -> Option<crate::StopReviewTicket> {
+        self.observe_start(owner, epoch, app, run, true).flatten()
+    }
+    fn observe_start(&mut self, owner: SteamId, epoch: u64, app: AppId,
+        run: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>, eligible: bool)
+        -> Option<Option<crate::StopReviewTicket>> {
         let binding = self.routes.get_mut(&app)?;
         let run = run?;
         if owner == 0 || epoch == 0 || app == 0 || binding.route_nonce == 0 || binding.worker_nonce == 0
@@ -1121,8 +1127,10 @@ impl StopReviewRegistry {
             route_nonce: binding.route_nonce, worker_nonce: binding.worker_nonce };
         binding.started = true;
         self.last_started_nonce = binding.route_nonce;
-        self.ready = Some(ticket);
-        Some(ticket)
+        // Keep the one-time observation even if the real gate has no target.
+        // It may start play but cannot mint a normal-exit ticket.
+        self.ready = eligible.then_some(ticket);
+        Some(self.ready)
     }
     fn claim(&mut self, ticket: crate::StopReviewTicket, owner: SteamId, epoch: u64, issued: u64,
         run: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>) -> bool {
@@ -1190,6 +1198,17 @@ mod w32_stop_review_registry_tests {
         assert!(r.ready(7, 9, 42, Some(&a)).is_none());
         b.store(true, Ordering::Release);
         assert!(!r.claim(new_title, 7, 9, odin_stop::order(), Some(&b)));
+    }
+    #[test]
+    fn w50_unverified_start_is_observed_but_never_grants_review() {
+        let mut registry = StopReviewRegistry::default();
+        let worker = Arc::new(AtomicBool::new(false));
+        registry.install(42, &worker);
+        assert_eq!(registry.observe_start(7, 9, 42, Some(&worker), false), Some(None));
+        assert!(registry.ready(7, 9, 42, Some(&worker)).is_none());
+        assert!(registry.rebind(7, 10, &HashMap::from([(42, worker.clone())])).is_none());
+        registry.install(42, &worker);
+        assert!(registry.observe_start(7, 10, 42, Some(&worker), true).flatten().is_some());
     }
     #[test]
     fn w32_stop_review_epoch_rebind_requires_same_live_worker() {
@@ -3206,11 +3225,12 @@ type DownloadTerminal = (AppId, Option<std::sync::Arc<depot::Progress>>, Result<
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn send_verified_stop(app_id: AppId, job: odin_stop::Request<StopScope>,
-    flag: std::sync::Arc<std::sync::atomic::AtomicBool>, tx: LaunchTx) {
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>, tx: LaunchTx, report_no_action: bool) {
     tokio::task::spawn_blocking(move || {
         let serial = job.serial;
         match job.send() {
             Ok(true) => flag.store(true, std::sync::atomic::Ordering::Release),
+            Ok(false) if report_no_action => { let _ = tx.send((app_id, LaunchUpdate::StopFailed(serial))); }
             Ok(false) => {}
             Err(()) => { let _ = tx.send((app_id, LaunchUpdate::StopFailed(serial))); }
         }
@@ -8698,6 +8718,8 @@ async fn online(
     // do not alter the old abort-only `stopping` notification path.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut native_stop_intents = HashMap::<AppId, std::sync::Weak<std::sync::atomic::AtomicBool>>::new();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut normal_stop_receipts = HashMap::<AppId, (u64, crate::StopReviewTicket)>::new();
     // Installers, Workshop and shaders keep independent worker identities.
     let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<StepMessage<()>>();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -10439,23 +10461,35 @@ async fn online(
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     {
                         let app_id = ticket.app_id;
-                        if !st.running.contains_key(&app_id) || !st.stop_routes.contains_key(&app_id)
-                            || !st.stop_reviews.claim(ticket, st.me, st.launch_epoch, issued, st.stop_flags.get(&app_id)) {
+                        if !st.stop_reviews.claim(ticket, st.me, st.launch_epoch, issued, st.stop_flags.get(&app_id)) {
+                            // A duplicate or retired ticket must not overwrite the existing receipt.
+                            // Only the exact still-published ticket may be withdrawn on refusal.
+                            if st.stop_reviews.ready == Some(ticket)
+                                && ticket.matches(st.me, st.launch_epoch, app_id) {
+                                st.stop_reviews.revoke(app_id);
+                                sink(Event::StopReviewOutcome { ticket, status: crate::GameExitStatus::Rejected });
+                                sink(Event::StopReviewRevoked { ticket });
+                            }
                             continue;
                         }
-                        sink(Event::StopReviewRevoked { ticket });
-                        let Some(route) = st.stop_routes.get_mut(&app_id) else { continue; };
-                        match route.request(app_id, st.playing, issued) {
-                            odin_stop::Action::Legacy => st.stop_legacy_game(app_id),
-                            odin_stop::Action::Ignore => {},
-                            odin_stop::Action::Unverified => sink(Event::Error(odin_stop::UNVERIFIED.into())),
-                            odin_stop::Action::Run(job) => {
-                                let Some(flag) = st.stop_flags.get(&app_id).cloned() else { continue };
+                        let flag = st.stop_flags.get(&app_id).cloned();
+                        let eligible = st.running.contains_key(&app_id) && flag.is_some()
+                            && st.stop_routes.get(&app_id).is_some_and(|gate| gate.normal_exit_ready(app_id, st.playing));
+                        let action = if eligible {
+                            st.stop_routes.get_mut(&app_id).map(|gate| gate.request(app_id, st.playing, issued))
+                        } else { None };
+                        match (action, flag) {
+                            (Some(odin_stop::Action::Run(job)), Some(flag)) => {
+                                normal_stop_receipts.insert(app_id, (job.serial, ticket));
                                 native_stop_intents.insert(app_id, std::sync::Arc::downgrade(&flag));
                                 st.native_hdr = None;
-                                send_verified_stop(app_id, job, flag, exit_tx.clone());
+                                sink(Event::StopReviewOutcome { ticket, status: crate::GameExitStatus::Closing });
+                                send_verified_stop(app_id, job, flag, exit_tx.clone(), true);
                             }
+                            // Never fall back to process-name/legacy termination from a native review.
+                            _ => sink(Event::StopReviewOutcome { ticket, status: crate::GameExitStatus::Rejected }),
                         }
+                        sink(Event::StopReviewRevoked { ticket });
                     }
                     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                     let _ = ticket; // No reviewed Odin ticket is issued here.
@@ -12189,11 +12223,13 @@ async fn online(
                     LaunchUpdate::Observed(receipt) => {
                         if let Some(event) = receipt.take_for(st.stop_flags.get(&app_id)) {
                             if matches!(&event, Event::GameStarted { app_id: id } if *id == app_id) {
-                                let Some(ticket) = st.stop_reviews.ready(st.me, st.launch_epoch, app_id,
-                                    st.stop_flags.get(&app_id)) else { continue; };
+                                let eligible = st.stop_routes.get(&app_id)
+                                    .is_some_and(|gate| gate.normal_exit_ready(app_id, st.playing));
+                                let Some(ticket) = st.stop_reviews.observe_start(st.me, st.launch_epoch, app_id,
+                                    st.stop_flags.get(&app_id), eligible) else { continue; };
                                 if st.download_games.insert(app_id) { st.refresh_active_throttle(sink); }
                                 sink(event);
-                                sink(Event::StopReviewReady { ticket });
+                                if let Some(ticket) = ticket { sink(Event::StopReviewReady { ticket }); }
                             } else {
                                 sink(event);
                             }
@@ -12213,6 +12249,10 @@ async fn online(
                     LaunchUpdate::StopFailed(serial) => {
                         if st.playing == Some(app_id) && st.stop_routes.get(&app_id).is_some_and(|gate| gate.current(serial)) {
                             stopping.remove(&app_id);
+                            if let Some((_, ticket)) = normal_stop_receipts.remove(&app_id)
+                                .filter(|(original, _)| *original == serial) {
+                                sink(Event::StopReviewOutcome { ticket, status: crate::GameExitStatus::Failed });
+                            }
                             sink(Event::Error(odin_stop::FAILED.into()));
                         }
                         continue;
@@ -12250,7 +12290,7 @@ async fn online(
                                         sink(Event::StopReviewRevoked { ticket });
                                     }
                                     native_stop_intents.insert(app_id, std::sync::Arc::downgrade(flag));
-                                    send_verified_stop(app_id, job, flag.clone(), exit_tx.clone());
+                                    send_verified_stop(app_id, job, flag.clone(), exit_tx.clone(), false);
                                 } else {
                                     sink(Event::LaunchAbortStatus { app_id, status: crate::LaunchAbortStatus::Unavailable });
                                 }
@@ -12323,6 +12363,7 @@ async fn online(
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
+                    normal_stop_receipts.remove(&app_id);
                     st.stop_routes.remove(&app_id);
                     if let Some(ticket) = st.stop_reviews.retire(app_id) {
                         sink(Event::StopReviewRevoked { ticket });
@@ -15400,8 +15441,13 @@ impl Online {
         }
         sink(Event::GameStarted { app_id });
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if let Some(ticket) = self.stop_reviews.ready(self.me, self.launch_epoch, app_id, self.stop_flags.get(&app_id)) {
-            sink(Event::StopReviewReady { ticket });
+        {
+            let eligible = self.stop_routes.get(&app_id)
+                .is_some_and(|gate| gate.normal_exit_ready(app_id, self.playing));
+            if let Some(Some(ticket)) = self.stop_reviews.observe_start(self.me, self.launch_epoch, app_id,
+                self.stop_flags.get(&app_id), eligible) {
+                sink(Event::StopReviewReady { ticket });
+            }
         }
     }
 
@@ -16591,7 +16637,12 @@ impl Online {
         sink(Event::LaunchEpoch { owner: self.me, epoch: self.launch_epoch });
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some(ticket) = self.stop_reviews.rebind(self.me, self.launch_epoch, &self.stop_flags) {
-            sink(Event::StopReviewReady { ticket });
+            if self.stop_routes.get(&ticket.app_id)
+                .is_some_and(|gate| gate.normal_exit_ready(ticket.app_id, self.playing)) {
+                sink(Event::StopReviewReady { ticket });
+            } else {
+                self.stop_reviews.revoke(ticket.app_id);
+            }
         }
         self.connected(sink);
         self.refresh_active_throttle(sink);

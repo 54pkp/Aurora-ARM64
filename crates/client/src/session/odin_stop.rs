@@ -213,6 +213,14 @@ impl<T> Gate<T> {
         gate
     }
 
+    /// Read-only projection of the actor's real one-shot scoped gate.
+    /// Neither a legacy route nor a scope-less observer admits ordinary Exit.
+    pub(super) fn normal_exit_ready(&self, app: u32, current: Option<u32>) -> bool
+    where T: Owned {
+        self.since != 0 && !self.sent && current == Some(app) && self.current(self.since)
+            && matches!(&self.route, Route::Scoped(Some(scope)) if scope.app() == app)
+    }
+
     pub(super) fn scoped(&self) -> bool {
         matches!(self.route, Route::Scoped(_))
     }
@@ -841,6 +849,25 @@ mod tests {
         assert_eq!(worker(&mut gate).send(), Err(()));
         assert_eq!(f.0.borrow().sent, [(31, 480)]);
         assert!(matches!(gate.request(11, Some(11), order()), Action::Ignore));
+    }
+
+    #[test]
+    fn w50_normal_exit_ready_requires_same_live_unconsumed_scoped_target() {
+        let legacy = Gate::<Fake>::legacy();
+        assert!(!legacy.normal_exit_ready(11, Some(11)));
+        let unknown = Gate::<Fake>::game(None);
+        assert!(!unknown.normal_exit_ready(11, Some(11)));
+        let f = Fake::new(Fault::None);
+        let mut gate = f.start();
+        assert!(gate.normal_exit_ready(11, Some(11)));
+        assert!(!gate.normal_exit_ready(11, None));
+        assert!(!gate.normal_exit_ready(42, Some(42)));
+        assert!(matches!(gate.request(11, Some(11), order()), Action::Run(_)));
+        assert!(!gate.normal_exit_ready(11, Some(11)));
+        let revoked = f.start();
+        revoked.revoke();
+        assert!(!revoked.normal_exit_ready(11, Some(11)));
+        assert!(f.0.borrow().sent.is_empty());
     }
 
     #[test]

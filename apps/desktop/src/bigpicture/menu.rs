@@ -927,7 +927,7 @@ pub(super) fn open_detail_stop(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppI
         return false;
     }
     let Some(scope) = StopScope::current(bp, f, id) else { return false; };
-    let Some(route) = GameStopReview::capture(&f.app.state, id) else { return false; };
+    let Some(route) = GameStopReview::capture_with_info(&f.app.state, id) else { return false; };
     let origin = bp.focus.current;
     bp.open_menu(f.now);
     if let Some(menu) = &mut bp.menu {
@@ -956,7 +956,7 @@ pub(super) fn open_force_quit(bp: &mut BigPicture, ui: &Ui, app: &super::SteamAp
     {
         return false;
     }
-    let Some(route) = GameStopReview::capture(&app.state, id) else { return false; };
+    let Some(route) = GameStopReview::capture_with_info(&app.state, id) else { return false; };
     let origin = bp.focus.current;
     bp.open_menu(now);
     admission.opened = true;
@@ -1633,7 +1633,8 @@ impl Menu {
     }
 
     /// Called only after the shared confirmation/review gates accepted Stop.
-    /// Retire the matching drawer at dispatch, not on game/process exit.
+    /// Native dispatch leaves an authority-free readback on screen until
+    /// actor admission/refusal or the genuine game lifecycle ends.
     fn confirmed_stop(&mut self, id: AppId, state: &client::State, now: f64, ready: bool) -> Option<Command> {
         if !ready || self.closing.is_some() || self.view != View::ConfirmStop(id)
             || state.playing != Some(id)
@@ -1643,9 +1644,16 @@ impl Menu {
             return None;
         }
         let command = self.stop_review?.route.command(state, id)?;
-        self.closing = Some(now);
-        self.stop_review = None;
-        self.reviewed = None;
+        if matches!(&command, Command::StopGameReviewed { .. }) {
+            if let Some(review) = &mut self.stop_review {
+                review.route = GameStopReview::Informational { submitted: true };
+                review.presented = None;
+            }
+        } else {
+            self.closing = Some(now);
+            self.stop_review = None;
+            self.reviewed = None;
+        }
         self.pad_target = None;
         self.key_down = None;
         self.key_requested = false;
@@ -2972,6 +2980,7 @@ pub(super) fn show_with_picture_scale(
                 &mut rows,
                 f,
                 view,
+                menu.stop_review.and_then(|r| r.route.information()),
                 download,
                 ready && dir.is_none(),
                 press.then_some(previous).flatten(),
@@ -3180,7 +3189,7 @@ pub(super) fn show_with_picture_scale(
             let stop_target = match view {
                 View::ConfirmStop(id) => {
                     let Some(target) = StopScope::current(bp, f, id)
-                        .and_then(|scope| GameStopReview::capture(&f.app.state, id).map(|route| (scope, route))) else {
+                        .and_then(|scope| GameStopReview::capture_with_info(&f.app.state, id).map(|route| (scope, route))) else {
                         f.actions.push(Action::Toast(t!("Unavailable").into()));
                         bp.menu = Some(menu);
                         ui.ctx().request_repaint();
@@ -3531,7 +3540,11 @@ fn main_rows(rows: &mut DrawerRows<'_>, state: &client::State) -> Option<MenuAct
         if rows.menu_button(menu_id("game"), icons::PLAY, t!("Game details"), "", false) {
             action = Some(MenuAction::Page(Page::Game(id)));
         }
-        if rows.menu_button(menu_id("stop"), icons::STOP, t!("Stop game"), "", true) {
+        let label = if GameStopReview::native_ticket_required(state, id) {
+            if state.game_exit_status(id) == client::GameExitStatus::Available { t!("Stop game") }
+            else { GameStopReview::status_text(state, id, false) }
+        } else { t!("Stop game") };
+        if rows.menu_button(menu_id("stop"), icons::STOP, label, "", true) {
             action = Some(MenuAction::View(View::ConfirmStop(id)));
         }
         rows.separator();
@@ -3865,7 +3878,8 @@ fn system_power_rows(rows: &mut DrawerRows<'_>, power: &PowerStatus) -> Option<M
 }
 
 fn confirm_rows(
-    rows: &mut DrawerRows<'_>, f: &Frame<'_>, view: View, download: Option<AppId>, ready: bool, pressed: Option<Id>,
+    rows: &mut DrawerRows<'_>, f: &Frame<'_>, view: View, stop_information: Option<bool>,
+    download: Option<AppId>, ready: bool, pressed: Option<Id>,
     power: &PowerStatus,
 ) -> Option<MenuAction> {
     let (title, label, icon, action) = match view {
@@ -3894,7 +3908,12 @@ fn confirm_rows(
                 game = game
             ));
         }
-        (View::ConfirmStop(id), _) => rows.note(&game_name(&f.app.state, id)),
+        (View::ConfirmStop(id), _) => {
+            rows.note(&game_name(&f.app.state, id));
+            if GameStopReview::native_ticket_required(&f.app.state, id) {
+                rows.note(GameStopReview::status_text(&f.app.state, id, stop_information.unwrap_or(false)));
+            }
+        },
         (View::ConfirmSignOut, _) => {
             if !f.app.demo
                 && let Some(who) = super::identity::current(&f.app.state)
@@ -3928,6 +3947,9 @@ fn confirm_rows(
         rows.note(t!("Quitting Aurora may also end this game mode session."));
     }
     let cancel = rows.menu_button(menu_id("cancel"), icons::BACK, t!("Cancel"), "", false);
+    if matches!(view, View::ConfirmStop(_)) && stop_information.is_some() {
+        return cancel.then_some(MenuAction::Cancel);
+    }
     let id = view.confirm_id()?;
     let rect = rows.next_rect(50.0);
     let hit = rows.tile(id, rect);
@@ -4709,7 +4731,13 @@ fn show_steam_modal(
                         game = game
                     ));
                 }
-                (View::ConfirmStop(id), _) => body_lines.push(game_name(&f.app.state, id)),
+                (View::ConfirmStop(id), _) => {
+                    body_lines.push(game_name(&f.app.state, id));
+                    if GameStopReview::native_ticket_required(&f.app.state, id) {
+                        body_lines.push(GameStopReview::status_text(&f.app.state, id,
+                            menu.stop_review.and_then(|r| r.route.information()).unwrap_or(false)).to_owned());
+                    }
+                },
                 (View::ConfirmSignOut, _) => {
                     if !f.app.demo
                         && let Some(who) = super::identity::current(&f.app.state)
@@ -4753,6 +4781,8 @@ fn show_steam_modal(
             let Some(confirm_id) = view.confirm_id() else {
                 return None;
             };
+            let read_only_stop = matches!(view, View::ConfirmStop(_))
+                && menu.stop_review.is_some_and(|r| r.route.information().is_some());
             let spec = SpConfirmModalSpec {
                 title: title.to_owned(),
                 body_lines,
@@ -4760,9 +4790,9 @@ fn show_steam_modal(
                 cancel_id: menu_id("cancel"),
                 cancel_label: t!("Cancel").to_owned(),
                 confirm_id,
-                confirm_icon: Some(icon),
-                confirm_label: label.to_owned(),
-                destructive: true,
+                confirm_icon: (!read_only_stop).then_some(icon),
+                confirm_label: if read_only_stop { t!("Back").to_owned() } else { label.to_owned() },
+                destructive: !read_only_stop,
             };
             let outcome = steam_ui::modals::draw_confirm_modal(
                 ui,
@@ -4796,7 +4826,12 @@ fn show_steam_modal(
                         w::font(20.0 * s), Color32::WHITE, w);
                     let title = ui.painter().layout(t!("Stop game").to_owned(),
                         w::font(24.0 * s), Color32::WHITE, w);
-                    screen.height() >= text.size().y + title.size().y + 200.0 * s
+                    let disclosure = if GameStopReview::native_ticket_required(&f.app.state, id) {
+                        ui.painter().layout(GameStopReview::status_text(&f.app.state, id,
+                            menu.stop_review.and_then(|r| r.route.information()).unwrap_or(false)).to_owned(),
+                            w::font(20.0 * s), Color32::WHITE, w).size().y
+                    } else { 0.0 };
+                    screen.height() >= text.size().y + title.size().y + disclosure + 200.0 * s
                         && menu.scroll.pos.abs() < 0.01 && menu.scroll.target.abs() < 0.01
                 });
                 let neutral = !press && dir.is_none() && menu.key_down.is_none()
@@ -4819,7 +4854,8 @@ fn show_steam_modal(
                 if !reviewed_ready { ui.ctx().request_repaint(); }
             }
             let action = steam_confirm_intent(
-                outcome, active, reviewed_ready, pressed == Some(confirm_id), confirm_action,
+                outcome, active, reviewed_ready, pressed == Some(confirm_id),
+                if read_only_stop { MenuAction::Cancel } else { confirm_action },
             );
             (action, outcome.dismissed_outside)
         }
