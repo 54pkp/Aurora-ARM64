@@ -2380,14 +2380,18 @@ impl FamilyLaunchBlock {
     /// The final launch gate retains a negative fact even when the shorter
     /// display lifetime expires. Attribute a copy only from fresh, verified
     /// same-viewer occupancy; do not change the gate or cloud continuation.
-    fn final_launch_notice(self, state: &client::State, id: AppId) -> String {
+    pub(crate) fn final_launch_reason(self, state: &client::State, id: AppId) -> &'static str {
         use client::family;
         let viewer = family::family_guard_scope(state)
             .filter(family::FamilyGuardScope::has_connection_identity)
             .and_then(|_| family::viewer(state));
         let status = family::inspect(state, id);
         let occupancy = viewer.and_then(|_| family::copy_occupancy(state,id));
-        let title = final_launch_copy_title(self, viewer, &status, occupancy.as_ref());
+        final_launch_copy_title(self, viewer, &status, occupancy.as_ref())
+    }
+
+    fn final_launch_notice(self, state: &client::State, id: AppId) -> String {
+        let title = self.final_launch_reason(state, id);
         if title == t!("All family copies in use") {
             // Keep the verified full-pool warning unchanged.
             return title.into();
@@ -15253,6 +15257,7 @@ fn w52_final_family_copy_notice_uses_actual_required_copy_and_fresh_report() {
     assert!(matches!(&status.ownership,Ownership::Owned{preferred_lender:Some(8),..}));
     let occupancy=family::copy_occupancy(&state,202).expect("fresh test report");
     assert_eq!(final_launch_copy_title(block,Some(7),&status,Some(&occupancy)),t!("Your copy is in use"));
+    assert_eq!(block.final_launch_reason(&state,202),t!("Your copy is in use"));
     let own=block.final_launch_notice(&state,202);
     assert!(own.starts_with(t!("Your copy is in use")));
     assert!(!own.contains(t!("Preferred copy in use")));
@@ -15271,6 +15276,7 @@ fn w52_final_family_copy_notice_uses_actual_required_copy_and_fresh_report() {
     assert_eq!(block,PreferredLenderBusy);
     let status=family::inspect(&state,201);
     let occupancy=family::copy_occupancy(&state,201).expect("fresh borrowed report");
+    assert_eq!(block.final_launch_reason(&state,201),t!("Preferred copy in use"));
     let borrowed=block.final_launch_notice(&state,201);
     assert!(borrowed.starts_with(t!("Preferred copy in use")));
     assert!(borrowed.contains(t!("Game details")));
@@ -15283,9 +15289,12 @@ fn w52_final_family_copy_notice_uses_actual_required_copy_and_fresh_report() {
     assert_eq!(final_launch_copy_title(block,Some(7),&unconfirmed,Some(&occupancy)),t!("Copy availability unknown"));
     w24_family_report(&mut state,201,&[(10,8),(9,9)]);
     assert_eq!(family_launch_block(&state,201),Some(AllCopiesInUse));
+    assert_eq!(AllCopiesInUse.final_launch_reason(&state,201),t!("All family copies in use"));
     assert_eq!(AllCopiesInUse.final_launch_notice(&state,201),AllCopiesInUse.notice());
     w24_family_report(&mut state,201,&[(9,9)]);
     assert_eq!(family_launch_block(&state,201),None);
+    // A stale saved block does not confer a current copy attribution.
+    assert_eq!(AllCopiesInUse.final_launch_reason(&state,201),t!("Copy availability unknown"));
 }
 
 #[cfg(all(test, not(all(target_os = "linux", target_arch = "aarch64"))))]

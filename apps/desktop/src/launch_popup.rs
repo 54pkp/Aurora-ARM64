@@ -669,6 +669,19 @@ impl LaunchProgress {
         }
         match outcome {
             client::LaunchOutcome::Failed(_) | client::LaunchOutcome::CloudFailed(_) => {
+                #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+                if matches!(outcome, client::LaunchOutcome::Failed(reason)
+                    if reason.as_str() == SCOPED_OTHER_DEVICE_PLAYING_REASON)
+                {
+                    // The already-applied exact turn and popup binding above
+                    // authenticate this worker denial, including after Accepted.
+                    // Keep the negative witness beyond the live report's TTL;
+                    // only a later same-epoch explicit clear can rearm Retry.
+                    p.device_busy_denial = Some(DeviceBusyDenial {
+                        owner: scope.owner, epoch: scope.login_epoch,
+                        at: std::time::Instant::now(),
+                    });
+                }
                 let text = scoped_popup_failure_copy(
                     scope, outcome, cfg!(all(target_os = "linux", target_arch = "aarch64")),
                     i18n::language() == i18n::Lang::SimplifiedChinese,
@@ -676,7 +689,12 @@ impl LaunchProgress {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let text = if client::session::prefix_cleanup_unverified(scope) {
                     p.prefix_cleanup_scope = Some(*scope);
-                    i18n::tr(client::session::prefix_cleanup_block_reason()).to_owned()
+                    // Keep the actual device denial headline. The existing
+                    // failure-card prefix guard adds its own guidance and
+                    // remains independently blocking Retry.
+                    if matches!(outcome, client::LaunchOutcome::Failed(reason)
+                        if reason.as_str() == SCOPED_OTHER_DEVICE_PLAYING_REASON) { text }
+                    else { i18n::tr(client::session::prefix_cleanup_block_reason()).to_owned() }
                 } else { text };
                 p.cancel_request = CancelRequest::Idle;
                 let message = if matches!(outcome, client::LaunchOutcome::CloudFailed(_)) {
@@ -993,7 +1011,7 @@ fn scoped_failure_copy_for_target(
                     t!("Proton preparation stopped before the game started."),
                 "Proton preparation stopped, but cleanup could not be verified. Check for remaining setup processes before retrying." =>
                     t!("Proton preparation stopped. Cleanup is unconfirmed; check before retrying."),
-                "This Steam account is playing on another device." =>
+                SCOPED_OTHER_DEVICE_PLAYING_REASON =>
                     t!("This Steam account is playing on another device."),
                 "Offline" => t!("The game could not start offline."),
                 NATIVE_GAME_FILE if native => t!("The game executable is missing. Verify the game files."),
@@ -2378,6 +2396,10 @@ enum DeviceRetryGate {
     AwaitingClear,
 }
 
+// Exact fixed raw LaunchOutcome::Failed reason from client::session's
+// private OTHER_DEVICE_PLAYING_REASON; never compare translated card text.
+const SCOPED_OTHER_DEVICE_PLAYING_REASON: &str = "This Steam account is playing on another device.";
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Copy, Debug)]
 struct DeviceBusyDenial {
@@ -2705,15 +2727,31 @@ fn retry_library_launch(app: &mut SteamApp, app_id: AppId, activate: bool, actio
 // from the stored failure headline; neither an absent report nor a false
 // enqueue is evidence that any family member occupies a copy.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn family_retry_copy(block: Option<crate::builtin::library::FamilyLaunchBlock>) -> Option<String> {
-    use crate::builtin::library::FamilyLaunchBlock;
-    let reason = match block? {
-        FamilyLaunchBlock::AllCopiesInUse => t!("All family copies in use"),
-        FamilyLaunchBlock::PreferredLenderBusy => t!("Preferred copy in use"),
-    };
+fn family_retry_copy(reason: Option<&str>) -> Option<String> {
+    let reason = reason?;
     // The real View copies action belongs to the focused Detail route,
-    // which verifies its current read-only scope. Never bypass that guard.
-    Some(format!("{reason}\n{} → {}", t!("Game details"), t!("View copies")))
+    // which verifies its current read-only scope. A stale report cannot
+    // promise a particular copy or a currently available review action.
+    let guidance = if reason == t!("Copy availability unknown") {
+        t!("Game details").to_owned()
+    } else {
+        format!("{} → {}", t!("Game details"), t!("View copies"))
+    };
+    Some(format!("{reason}\n{guidance}"))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+const FAMILY_RECHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FamilyRequestedProgress { AwaitingReport, Observed, TimedOut }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn family_requested_progress(elapsed: std::time::Duration, observed_again: bool) -> FamilyRequestedProgress {
+    if observed_again { FamilyRequestedProgress::Observed }
+    else if elapsed >= FAMILY_RECHECK_DEADLINE { FamilyRequestedProgress::TimedOut }
+    else { FamilyRequestedProgress::AwaitingReport }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2721,6 +2759,7 @@ enum FamilyRecheckPhase {
     Waiting { _lease: client::family::FamilyRecheckLease,
         receipt: tokio::sync::oneshot::Receiver<client::family::FamilyRecheckResult> },
     Requested,
+    Observed,
     Failed,
 }
 
@@ -2733,28 +2772,43 @@ struct FamilyRecheckUi {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl FamilyRecheckUi {
-    fn pending(&self) -> bool { matches!(self.phase, FamilyRecheckPhase::Waiting { .. }) }
-    fn poll(&mut self, ctx: &egui::Context) {
+    fn pending(&self) -> bool {
+        matches!(self.phase, FamilyRecheckPhase::Waiting { .. } | FamilyRecheckPhase::Requested)
+    }
+    fn poll(&mut self, ctx: &egui::Context, state: &client::State) {
         use client::family::FamilyRecheckResult;
+        let elapsed = self.since.elapsed();
         if let FamilyRecheckPhase::Waiting { receipt, .. } = &mut self.phase {
             let result = match receipt.try_recv() {
                 Ok(FamilyRecheckResult::Requested) => Some(FamilyRecheckPhase::Requested),
                 Ok(FamilyRecheckResult::Failed) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) =>
                     Some(FamilyRecheckPhase::Failed),
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) if self.since.elapsed()
-                    >= std::time::Duration::from_secs(15) => Some(FamilyRecheckPhase::Failed),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) if elapsed
+                    >= FAMILY_RECHECK_DEADLINE => Some(FamilyRecheckPhase::Failed),
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
             };
             if let Some(result) = result { self.phase = result; }
-            else { ctx.request_repaint_after(std::time::Duration::from_millis(200)); }
+        }
+        if matches!(self.phase, FamilyRecheckPhase::Requested) {
+            // The acknowledgement is not a running-apps report. Even after
+            // it arrived, stop waiting at the original bounded deadline.
+            self.phase = match family_requested_progress(elapsed, self.offer.observed_again(state)) {
+                FamilyRequestedProgress::AwaitingReport => FamilyRecheckPhase::Requested,
+                FamilyRequestedProgress::Observed => FamilyRecheckPhase::Observed,
+                FamilyRequestedProgress::TimedOut => FamilyRecheckPhase::Failed,
+            };
+        }
+        if self.pending() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200)
+                .min(FAMILY_RECHECK_DEADLINE.saturating_sub(elapsed)));
         }
     }
-    fn feedback(&self, state: &client::State) -> &'static str {
+    fn feedback(&self) -> &'static str {
         match self.phase {
             FamilyRecheckPhase::Waiting { .. } => t!("Checking family copy availability…"),
-            FamilyRecheckPhase::Requested if self.offer.observed_again(state) =>
-                t!("Live family copy report received (not tied to this request)"),
             FamilyRecheckPhase::Requested => t!("Family copy check requested; awaiting live report"),
+            FamilyRecheckPhase::Observed =>
+                t!("Live family copy report received (not tied to this request)"),
             FamilyRecheckPhase::Failed => t!("Family copy check could not be confirmed"),
         }
     }
@@ -2894,7 +2948,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     let retryable = !waiting && !prefix_blocked && !device_blocked && family_block.is_none()
         && exact_retry(app, app_id, &mut Vec::new()).is_some();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let guidance = match (guidance, family_retry_copy(family_block)) {
+    let guidance = match (guidance, family_retry_copy(family_block.map(|b| b.final_launch_reason(&app.state, app_id)))) {
         (Some(previous), Some(current)) => Some(format!("{previous}\n{current}")),
         (previous, current) => previous.or(current),
     };
@@ -2956,9 +3010,15 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
             popup.family_recheck = None;
             popup.failure_focus = FailureFocus::default();
         }
-        if let Some(check) = popup.family_recheck.as_mut() { check.poll(ctx); }
+        let was_pending = popup.family_recheck.as_ref().is_some_and(FamilyRecheckUi::pending);
+        if let Some(check) = popup.family_recheck.as_mut() { check.poll(ctx, &app.state); }
         let pending = popup.family_recheck.as_ref().is_some_and(FamilyRecheckUi::pending);
-        let feedback = popup.family_recheck.as_ref().map(|check| check.feedback(&app.state));
+        if was_pending && !pending {
+            // A re-enabled manual Recheck requires a new input/geometry witness.
+            popup.recheck_generation = popup.recheck_generation.saturating_add(1);
+            popup.failure_focus = FailureFocus::default();
+        }
+        let feedback = popup.family_recheck.as_ref().map(FamilyRecheckUi::feedback);
         (popup.recheck_offer.is_some() && !pending && popup.recheck_generation != u64::MAX,
             popup.recheck_generation, feedback)
     };
@@ -3228,6 +3288,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                 let popup = app.launch_popup.as_mut().expect("checked failure popup");
                 popup.family_recheck = Some(FamilyRecheckUi { offer, since: std::time::Instant::now(), phase });
                 popup.failure_focus = FailureFocus::default();
+                ctx.request_repaint();
                 // This is strictly a read request. No launch, Retry, preference
                 // mutation or synthetic running-app report may follow it.
             }
@@ -5230,15 +5291,33 @@ mod tests {
 
     #[test]
     fn w24_current_family_block_is_separate_from_generic_retry_failure() {
-        use crate::builtin::library::FamilyLaunchBlock::*;
         assert_eq!(family_retry_copy(None), None);
-        let all = family_retry_copy(Some(AllCopiesInUse)).unwrap();
+        let all = family_retry_copy(Some(t!("All family copies in use"))).unwrap();
         assert!(all.contains(t!("All family copies in use")));
         assert!(all.contains(t!("Game details")) && all.contains(t!("View copies")));
-        let preferred = family_retry_copy(Some(PreferredLenderBusy)).unwrap();
+        let preferred = family_retry_copy(Some(t!("Preferred copy in use"))).unwrap();
         assert!(preferred.contains(t!("Preferred copy in use")));
         assert!(preferred.contains(t!("View copies")));
         assert_ne!(all, preferred);
+        let own = family_retry_copy(Some(t!("Your copy is in use"))).unwrap();
+        assert!(own.contains(t!("Your copy is in use")) && !own.contains(t!("Preferred copy in use")));
+        let unknown = family_retry_copy(Some(t!("Copy availability unknown"))).unwrap();
+        assert!(unknown.contains(t!("Copy availability unknown")) && unknown.contains(t!("Game details")));
+        assert!(!unknown.contains(t!("Preferred copy in use")) && !unknown.contains(t!("View copies")));
+    }
+
+    #[test]
+    fn w52_family_requested_acknowledgement_has_a_bounded_report_wait() {
+        use FamilyRequestedProgress::*;
+        use std::time::Duration;
+        assert_eq!(family_requested_progress(Duration::ZERO, false), AwaitingReport);
+        assert_eq!(family_requested_progress(FAMILY_RECHECK_DEADLINE - Duration::from_millis(1), false), AwaitingReport);
+        assert_eq!(family_requested_progress(FAMILY_RECHECK_DEADLINE, false), TimedOut);
+        assert_eq!(family_requested_progress(FAMILY_RECHECK_DEADLINE + Duration::from_secs(60), false), TimedOut);
+        // A real independent newer row is not a synthetic RPC receipt; it
+        // remains truthful even if the next paint happens at the deadline.
+        assert_eq!(family_requested_progress(Duration::from_secs(3), true), Observed);
+        assert_eq!(family_requested_progress(FAMILY_RECHECK_DEADLINE, true), Observed);
     }
 
     #[test]
@@ -5560,6 +5639,55 @@ mod tests {
         }
         let spawn = begin_scoped_window(&mut progress, &mut state, &mut popup, mode, 2, 3);
         (progress, state, popup, spawn)
+    }
+
+    #[test]
+    fn w52_scoped_worker_busy_denial_survives_expiry_and_requires_later_same_epoch_clear() {
+        use client::{Event, LaunchMode, LaunchOutcome as O};
+        use DeviceRetryGate::*;
+        use std::time::{Duration, Instant};
+        let (mut progress, mut state, mut popup, old) = scoped_pending_window(LaunchMode::Aurora);
+        popup = Some(LaunchPopup::new(42, "Same game fixture".into(), 2.0));
+        let current = begin_scoped_window(&mut progress, &mut state, &mut popup,
+            LaunchMode::Aurora, old.login_epoch, old.turn + 1);
+        let busy = O::Failed(SCOPED_OTHER_DEVICE_PLAYING_REASON.into());
+        assert_eq!(scoped_step(&mut progress, &mut state, &mut popup, old, busy.clone()), None);
+        assert!(popup.as_ref().unwrap().device_busy_denial.is_none());
+        state.other_device_playing = Some((false, None, Instant::now() - Duration::from_secs(1)));
+        assert_eq!(scoped_step(&mut progress, &mut state, &mut popup, current, busy), Some(false));
+        let witness = popup.as_ref().unwrap().device_busy_denial.expect("exact scoped rejection");
+        assert_eq!((witness.owner, witness.epoch), (current.owner, current.login_epoch));
+        assert_eq!(device_retry_gate(Some(witness), &state), AwaitingClear);
+        state.other_device_playing = Some((true, Some(99), Instant::now() - Duration::from_secs(61)));
+        assert_eq!(device_retry_gate(Some(witness), &state), AwaitingClear);
+        state.other_device_playing = Some((false, None, Instant::now() - Duration::from_secs(61)));
+        assert_eq!(device_retry_gate(Some(witness), &state), AwaitingClear);
+        for (owner, epoch) in [(current.owner + 1, current.login_epoch),
+            (current.owner, current.login_epoch - 1)] {
+            state.apply(&Event::OtherDevicePlaying { owner, epoch, blocked: Some(false), app_id: None });
+            assert_eq!(device_retry_gate(Some(witness), &state), AwaitingClear);
+        }
+        // A later real same-epoch clear opens only the existing manual gate.
+        state.apply(&Event::OtherDevicePlaying { owner: current.owner, epoch: current.login_epoch, blocked: Some(false), app_id: None });
+        let at = state.other_device_playing.unwrap().2;
+        assert!(at >= witness.at);
+        // Equal monotonic ticks cannot manufacture a later receipt.
+        if at == witness.at {
+            assert_eq!(device_retry_gate(Some(witness), &state), AwaitingClear);
+        } else {
+            assert_eq!(device_retry_gate(Some(witness), &state), Open);
+        }
+        // Deterministic elapsed-time replay of the exact same witness,
+        // independent of the host's monotonic clock resolution.
+        let elapsed_witness = DeviceBusyDenial { at: at - Duration::from_secs(1), ..witness };
+        assert_eq!(device_retry_gate(Some(elapsed_witness), &state), Open);
+        assert!(matches!(popup.as_ref().unwrap().stage, Stage::Failed { .. }));
+        assert!(state.playing.is_none() && state.launching.is_none());
+
+        let (mut progress, mut state, mut popup, scope) = scoped_pending_window(LaunchMode::Aurora);
+        let unrelated = O::Failed(format!("{} (untrusted detail)", SCOPED_OTHER_DEVICE_PLAYING_REASON));
+        assert_eq!(scoped_step(&mut progress, &mut state, &mut popup, scope, unrelated), Some(false));
+        assert!(popup.as_ref().unwrap().device_busy_denial.is_none());
     }
 
     #[test]
