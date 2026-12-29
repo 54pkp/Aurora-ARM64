@@ -32,7 +32,7 @@ jobs:
           test "$(uname -m)" = aarch64
           unset WLR_ODIN_DSI_HDR ARMADA_HDR_NITS WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK DISPLAY AURORA_ODIN_SWAY_TITLELESS_STACKS WLR_ODIN_DSI_NATIVE_HDR
           dnf -y --setopt=install_weak_deps=False install \
-            gcc diffutils meson ninja-build pkgconf-pkg-config binutils tar gzip patch \
+            gcc diffutils meson ninja-build pkgconf-pkg-config binutils tar gzip patch sed \
             findutils python3 rust \
             wayland-devel wayland-protocols-devel libxkbcommon-devel \
             json-c-devel pcre2-devel cairo-devel pango-devel pixman-devel libevdev-devel \
@@ -359,6 +359,13 @@ jobs:
                       self.assertIn(item, self.workflow)
                   self.assertNotRegex(self.workflow, r"(?m)^\s*(?:export\s+)?(?:ARMADA_HDR_NITS|WLR_ODIN_DSI_HDR|WLR_ODIN_DSI_NATIVE_HDR)=")
 
+              def test_history_header_is_test_only(self):
+                  self.assertIn('-UNDEBUG -I"$patches" -I"$history/include/sway"', self.workflow)
+                  self.assertIn('./presentation-history-test', self.workflow)
+                  self.assertIn('test ! -e "$sway/include/sway/odin-live-output.h"', self.workflow)
+                  self.assertNotIn('$history', self.workflow.split('./presentation-history-test', 1)[1])
+                  self.assertNotIn('strict_patch "$sway" "$live_patch"', self.workflow)
+
               def test_g22_paired_abi(self):
                   sway = (PATCH.parent / "sway-1.12-odin-native-color.patch").read_text()
                   owner = (ROOT / "apps/desktop/src/odin_sway/ipc.rs").read_text().split("fn w52_g22_")[0]
@@ -508,7 +515,20 @@ jobs:
           cp "$patches/odin-present.h" "$sway/include/sway/"
           strict_patch "$sway" "$patches/sway-1.12-presentation.patch" --forward --dry-run
           strict_patch "$sway" "$patches/sway-1.12-presentation.patch" --forward
-          cc -std=c11 -Wall -Wextra -Werror -I"$patches" \
+          # The shared history test also exercises the live feedback helper.
+          # Materialize its exact add-file hunk only in the test include path.
+          # Never apply the SDR output hooks to the native-color source tree.
+          history="$scratch/history-only"
+          mkdir -p "$history/include/sway"
+          live_patch="$patches/sway-1.12-live-output.patch"
+          echo "524db3e9ba46bd71f24b9aac07974880ec8cf0dc39ce45342f8b8d47bba442d9  $live_patch" | sha256sum -c -
+          sed -n '/^diff --git a\/include\/sway\/odin-live-output\.h b\/include\/sway\/odin-live-output\.h$/,$p' \
+            "$live_patch" > "$history/helper.patch"
+          echo "eb8813f399b89edc2f01634219ea5194d2234411aebba1863adbb46f4958c4c7  $history/helper.patch" | sha256sum -c -
+          strict_patch "$history" "$history/helper.patch" --forward --dry-run
+          strict_patch "$history" "$history/helper.patch" --forward
+          echo "4647dbc38c7bb05872a1f032c77c912fde225be3ef5543d257136dfe8eb7dcc7  $history/include/sway/odin-live-output.h" | sha256sum -c -
+          cc -std=c11 -Wall -Wextra -Werror -UNDEBUG -I"$patches" -I"$history/include/sway" \
             "$repo/tools/test-odin3-present-history.c" -o presentation-history-test
           ./presentation-history-test
           stack_patch="$patches/sway-1.12-titleless-stack.patch"
@@ -555,6 +575,8 @@ jobs:
           strict_patch "$sway" "$native_patch" --forward
           tree_manifest "$sway" > sway-reapplied-native.manifest
           cmp sway-native.manifest sway-reapplied-native.manifest
+          test ! -e "$sway/include/sway/odin-live-output.h"
+          test ! -L "$sway/include/sway/odin-live-output.h"
           meson setup sway-build "$sway" --buildtype=release --wrap-mode=nofallback \
             --prefix="$prefix" --libdir=lib64 -Dman-pages=disabled -Ddefault-wallpaper=false
           meson compile -C sway-build
