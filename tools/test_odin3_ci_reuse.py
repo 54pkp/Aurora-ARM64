@@ -176,7 +176,8 @@ class LocalGitHub(ci.GitHub):
 
 
 class ArmRegressionPreview(unittest.TestCase):
-    PREFILTER = "github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/qa/aurora-arm-tests-')"
+    GUARD = "Classify ARM regression preview"
+    GUARD_ROLES = ("steamclient-guest-cache", "linux-arm64-tests")
     PREVIEW_GATE = "steps.arm_regression_preview.outputs.enabled != 'true'"
 
     @staticmethod
@@ -189,15 +190,15 @@ class ArmRegressionPreview(unittest.TestCase):
         bash = self.bash()
         self.assertTrue(bash and Path(bash).is_file(), "Bash is required for the offline test")
         scripts = []
-        for role in ("steamclient-guest-cache", "linux-arm64-tests"):
+        for role in self.GUARD_ROLES:
             body = ci.section(workflow, role)
-            match = re.search(
-                r"(?m)^      - id: arm_regression_preview\n"
-                r"        if: (.*)\n        shell: bash\n        run: \|\n((?:          .*\n)+)", body
+            matches = re.findall(
+                rf"(?m)^      - name: {re.escape(self.GUARD)}\n"
+                r"        id: arm_regression_preview\n        shell: bash\n"
+                r"        run: \|\n((?:          .*\n)+)(?=^      - |\Z)", body
             )
-            self.assertIsNotNone(match, role)
-            self.assertEqual(match[1], self.PREFILTER, role)
-            scripts.append(textwrap.dedent(match[2]))
+            self.assertEqual(len(matches), 1, role)
+            scripts.append(textwrap.dedent(matches[0]))
         self.assertEqual(scripts[0], scripts[1])
         # On Windows Git Bash there is no /dev/stdout file. Only redirect the
         # real GITHUB_OUTPUT append to inherited stdout to avoid scratch files.
@@ -221,6 +222,7 @@ class ArmRegressionPreview(unittest.TestCase):
             ("workflow_dispatch", "refs/tags/qa/aurora-arm-tests-w52", False),
             ("workflow_dispatch", "refs/pull/52/merge", False),
             ("push", "refs/heads/qa/aurora-arm-tests-w52", False),
+            ("push", "refs/heads/codex/linux-arm64", False),
             ("pull_request", "refs/heads/qa/aurora-arm-tests-w52", False),
         ):
             with self.subTest(event=event, ref=ref):
@@ -228,7 +230,7 @@ class ArmRegressionPreview(unittest.TestCase):
                 result = subprocess.run([str(bash), "-s"], input=script, env=env, capture_output=True,
                                         text=True, timeout=10)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.splitlines(), ["enabled=true"] if expected else [])
+                self.assertEqual(result.stdout.splitlines(), ["enabled=true" if expected else "enabled=false"])
 
     def test_preview_guards_only_cache_packaging_and_nonformal_path(self):
         workflow = WORKFLOW.read_text("utf-8")
@@ -253,6 +255,35 @@ class ArmRegressionPreview(unittest.TestCase):
         self.assertIn("needs.steamclient-guest-cache.outputs.candidate == 'true'", ci.section(workflow, "promotion-record"))
         self.assertIn("github.event_name == 'push' && github.ref == 'refs/heads/codex/linux-arm64'",
                       ci.section(workflow, "promotion-source"))
+
+    def test_formal_promotion_requires_one_named_success_per_preview_guard(self):
+        source = LocalGitHub()
+        self.assertEqual(source.lookup()["run_id"], source.r["id"])
+        historical_title = (
+            'Run if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch '
+            '&& "$GITHUB_REF" == refs/heads/qa/aurora-arm-tests-* ]]; then'
+        )
+        for role in self.GUARD_ROLES:
+            self.assertIn(self.GUARD, ci.formal(source.workflow, role))
+            self.assertNotIn(self.GUARD, ci.OMIT)
+            job = next(j for j in source.jobs if j["name"] == role)
+            rows = job["steps"]
+            guard, = (s for s in rows if s["name"] == self.GUARD)
+            remaining = [s for s in rows if s is not guard]
+            missing = "missing, failed or skipped formal step: " + self.GUARD
+            skipped = "unapproved skipped formal step"
+            for case, changed, reason in (
+                ("old unnamed skip", remaining + [dict(guard, name=historical_title, conclusion="skipped")], skipped),
+                ("named skip", remaining + [dict(guard, conclusion="skipped")], skipped),
+                ("failed guard", remaining + [dict(guard, conclusion="failure")], "unsuccessful step"),
+                ("missing guard", remaining, missing),
+                ("duplicate guard", rows + [guard.copy()], missing),
+                ("similar name", remaining + [dict(guard, name=self.GUARD + " (other)")], missing),
+                ("unexpected skipped step", rows + [dict(guard, name="Unexpected formal check", conclusion="skipped")], skipped),
+            ):
+                with self.subTest(role=role, case=case), patch.dict(job, steps=changed):
+                    with self.assertRaisesRegex(ci.Ineligible, re.escape(reason)):
+                        source.lookup()
 
     def test_same_sha_preview_cannot_supply_or_displace_formal_evidence(self):
         source = LocalGitHub()
