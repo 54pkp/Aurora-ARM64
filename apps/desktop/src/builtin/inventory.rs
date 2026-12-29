@@ -278,6 +278,14 @@ fn inventory_price(state: &client::State, app: AppId, item: &InventoryItem, curr
     quote.lowest_sell.or_else(|| quote.lowest.as_deref().and_then(model::parse_money))
 }
 
+/// A cache hit is not usable if its payload does not describe the exact tab.
+fn scoped_inventory(
+    state: &client::State, owner: SteamId, app: AppId, cx: u64,
+) -> Option<&model::Inventory> {
+    state.inventories.get(&(owner, app, cx))
+        .filter(|i| (i.steam_id, i.app_id, i.context_id) == (owner, app, cx))
+}
+
 /// A read-only navigation intent is never proof that an item still exists,
 /// belongs to the owner, or is the currently visible app/context.
 fn linked_inventory_item(
@@ -401,8 +409,7 @@ impl Extension for Inventory {
         // Await the directory before speculative probing; already-loaded sections
         // remain usable immediately, even while the directory itself is pending.
         if listed.is_none() && !tabs.iter().any(|(a, c, _, _)| {
-            ctx.state.inventories.get(&(owner, *a, *c)).is_some_and(|i|
-                i.error.is_none() && !i.items.is_empty() && (i.steam_id, i.app_id, i.context_id) == (owner, *a, *c))
+            scoped_inventory(ctx.state, owner, *a, *c).is_some_and(|i| i.error.is_none() && !i.items.is_empty())
         }) {
             self.select_item(None);
             egui::Frame::new().inner_margin(Margin::symmetric(28, 22)).show(ui, |ui| {
@@ -426,7 +433,7 @@ impl Extension for Inventory {
         }
         if matches!(listed, Some(Err(_))) {
             for (app, cx, _, _) in &tabs {
-                if !ctx.state.inventories.contains_key(&(owner, *app, *cx)) && self.requested.insert((owner, *app, *cx)) {
+                if scoped_inventory(ctx.state, owner, *app, *cx).is_none() && self.requested.insert((owner, *app, *cx)) {
                     ctx.send(Command::LoadInventory { steam_id: owner, app_id: *app, context_id: *cx, language: lang.clone() });
                 }
             }
@@ -443,11 +450,10 @@ impl Extension for Inventory {
             if !fallback {
                 self.app = tabs.first().map(|x| (x.0, x.1));
             } else if let Some((a, c, _, _)) = tabs.first().filter(|(a, c, _, _)| {
-                ctx.state.inventories.get(&(owner, *a, *c)).is_some_and(|i| i.error.is_none() &&
-                    !i.items.is_empty() && (i.steam_id, i.app_id, i.context_id) == (owner, *a, *c))
+                scoped_inventory(ctx.state, owner, *a, *c).is_some_and(|i| i.error.is_none() && !i.items.is_empty())
             }) {
                 self.app = Some((*a, *c));
-            } else if tabs.iter().all(|(a, c, _, _)| ctx.state.inventories.contains_key(&(owner, *a, *c))) {
+            } else if tabs.iter().all(|(a, c, _, _)| scoped_inventory(ctx.state, owner, *a, *c).is_some()) {
                 self.app = Some((753, 6));
             }
         }
@@ -479,9 +485,10 @@ impl Extension for Inventory {
             return;
         }
         let (app, cx) = self.app.unwrap_or((753, 6));
-        if ctx.state.inventories.get(&(owner, app, cx)).is_some_and(|i| i.error.is_none()) {
+        let inventory = scoped_inventory(ctx.state, owner, app, cx);
+        if inventory.is_some_and(|i| i.error.is_none()) {
             self.requested.remove(&(owner, app, cx));
-        } else if !ctx.state.inventories.contains_key(&(owner, app, cx)) && self.requested.insert((owner, app, cx)) {
+        } else if inventory.is_none() && self.requested.insert((owner, app, cx)) {
             ctx.send(Command::LoadInventory { steam_id: owner, app_id: app, context_id: cx, language: lang.clone() });
         }
 
@@ -491,7 +498,7 @@ impl Extension for Inventory {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                 for (a, c, title, listed) in &tabs {
-                    let inv = ctx.state.inventories.get(&(owner, *a, *c));
+                    let inv = scoped_inventory(ctx.state, owner, *a, *c);
                     let count = match (listed, inv) {
                         (Some(n), _) => n.to_string(),
                         (None, Some(i)) if i.error.is_some() => "—".to_string(),
@@ -521,10 +528,16 @@ impl Extension for Inventory {
                 self.listings_page(ui, &t, ctx);
                 return;
             }
+            // Tab chips run before the old snapshot is painted. If a chip
+            // switched tabs, defer that body entirely, including its selection
+            // and actions, rather than stamp an old asset into the new tab.
+            if !self.items_pass_is_current(ctx.state.steam_id, owner, app, cx) {
+                ui.ctx().request_repaint();
+                return;
+            }
             ui.add_space(18.0);
 
-            let Some(inv) = ctx.state.inventories.get(&(owner, app, cx))
-                .filter(|i| (i.steam_id, i.app_id, i.context_id) == (owner, app, cx)).cloned() else {
+            let Some(inv) = scoped_inventory(ctx.state, owner, app, cx).cloned() else {
                 self.select_item(None);
                 skeleton_grid(ui, &t);
                 return;
@@ -659,7 +672,7 @@ impl Extension for Inventory {
                     let cols = if grid_w >= 900.0 { 6 } else if grid_w >= 520.0 { 5 } else { 3 };
                     let tile = ((grid_w - gap * (cols - 1) as f32) / cols as f32).floor();
                     let rows = items.len().div_ceil(cols);
-                    egui::ScrollArea::vertical().id_salt(("inv", owner, app, cx)).auto_shrink([false, false]).show_rows(ui, tile + gap, rows, |ui, range| {
+                    egui::ScrollArea::vertical().id_salt(("inv", state.steam_id, owner, app, cx)).auto_shrink([false, false]).show_rows(ui, tile + gap, rows, |ui, range| {
                         for row in range {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = gap;
@@ -685,7 +698,8 @@ impl Extension for Inventory {
                     };
                     if let Some((item, count)) = detail {
                         let item = item.clone();
-                        egui::ScrollArea::vertical().id_salt("inv-detail").auto_shrink([false, false]).show(ui, |ui| self.detail(ui, &t, ctx, &item, count, app, mine));
+                        egui::ScrollArea::vertical().id_salt(("inv-detail", ctx.state.steam_id, owner, app, cx, item.asset_id))
+                            .auto_shrink([false, false]).show(ui, |ui| self.detail(ui, &t, ctx, &item, count, app, mine));
                     }
                 });
             });
@@ -779,6 +793,11 @@ impl Inventory {
         }
     }
 
+    fn items_pass_is_current(&self, viewer: SteamId, owner: SteamId, app: AppId, cx: u64) -> bool {
+        self.active_account == viewer && self.rendered_owner == owner && self.resolved_owner(viewer) == owner
+            && self.view == View::Items && self.app.unwrap_or((753, 6)) == (app, cx)
+    }
+
     fn item_visible(&self, i: &InventoryItem, cx: u64, q: &str) -> bool {
         i.asset_id != 0 && i.context_id == cx && (!self.tradable_only || i.tradable)
             && (!self.marketable_only || i.marketable)
@@ -791,7 +810,14 @@ impl Inventory {
     fn visible_tiles<'a>(&self, inv: &'a model::Inventory, cx: u64,
         price_of: impl Fn(&InventoryItem) -> Option<u64>) -> Vec<(&'a InventoryItem, u64)> {
         let q = self.search.trim().to_lowercase();
-        let filtered: Vec<_> = inv.items.iter().filter(|i| self.item_visible(i, cx, &q)).collect();
+        // Keep the first row for each exact asset, before any viewer filter.
+        // A repeated page must not double the amount or replace a hidden row;
+        // identical names for two different asset IDs remain distinct here.
+        let mut assets = HashSet::new();
+        let filtered: Vec<_> = inv.items.iter().filter(|i| {
+            i.context_id == cx && i.asset_id != 0 && assets.insert(i.asset_id)
+                && self.item_visible(i, cx, &q)
+        }).collect();
         // Optionally stack identical items (preserving market identity, tradability, and marketability) into one tile with a count.
         let linked_visible = self.want_asset.is_some_and(|asset| filtered.iter().any(|i| i.asset_id == asset));
         let mut items: Vec<(&InventoryItem, u64)> = Vec::new();
@@ -832,8 +858,7 @@ impl Inventory {
 
     pub(crate) fn strip_tiles<'a>(&self, state: &'a client::State, owner: SteamId,
         app: AppId, cx: u64) -> Vec<(&'a InventoryItem, u64)> {
-        let Some(inv) = state.inventories.get(&(owner, app, cx)).filter(|i| i.error.is_none()
-            && (i.steam_id, i.app_id, i.context_id) == (owner, app, cx)) else { return Vec::new(); };
+        let Some(inv) = scoped_inventory(state, owner, app, cx).filter(|i| i.error.is_none()) else { return Vec::new(); };
         let currency = state.market_currency();
         self.visible_tiles(inv, cx, |item| inventory_price(state, app, item, currency))
     }
@@ -1477,6 +1502,70 @@ mod inventory_write_tests {
             marketable: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn tab_chip_transition_rejects_the_previous_items_pass() {
+        let mut page = Inventory {
+            active_account: 90, rendered_owner: 91, owner: Some(91), app: Some((730, 2)),
+            selected: Some(17), ..Default::default()
+        };
+        assert!(page.items_pass_is_current(90, 91, 730, 2));
+        page.select_tab(730, 6);
+        assert!(!page.items_pass_is_current(90, 91, 730, 2));
+        assert_eq!(page.strip_selection(90, 91), Some(((730, 6), None)));
+        assert!(page.items_pass_is_current(90, 91, 730, 6));
+        page.select_tab(440, 6);
+        assert!(!page.items_pass_is_current(90, 91, 730, 6));
+        assert!(page.items_pass_is_current(90, 91, 440, 6));
+        assert!(!page.items_pass_is_current(92, 91, 440, 6));
+        assert!(!page.items_pass_is_current(90, 92, 440, 6));
+        page.select_listings();
+        assert!(!page.items_pass_is_current(90, 91, 440, 6));
+    }
+
+    #[test]
+    fn inventory_duplicate_assets_do_not_multiply_stacks_or_replace_first_rows() {
+        let mut page = Inventory::default();
+        let mut wrong_context = sample_item(41);
+        wrong_context.context_id = 9;
+        let mut repeated = sample_item(41);
+        repeated.amount = 100;
+        repeated.kind = "other".into();
+        let snapshot = model::Inventory {
+            steam_id: 90, app_id: 730, context_id: 2,
+            items: vec![wrong_context, sample_item(41), repeated, sample_item(42)],
+            ..Default::default()
+        };
+        let read = |ui: &Inventory| ui.visible_tiles(&snapshot, 2, |_| None).into_iter()
+            .map(|(i, n)| (i.asset_id, n)).collect::<Vec<_>>();
+        assert_eq!(read(&page), vec![(41, 2), (42, 2)]);
+        page.search = "other".into();
+        assert!(read(&page).is_empty());
+        page.search.clear();
+        page.group = true;
+        assert_eq!(read(&page), vec![(41, 4)]);
+        page.want_asset = Some(42);
+        assert_eq!(read(&page), vec![(42, 4)]);
+    }
+
+    #[test]
+    fn inventory_cache_lookup_needs_matching_payload_identity_even_for_empty_pages() {
+        let mut state = client::State::default();
+        state.inventories.insert((90, 730, 2), model::Inventory {
+            steam_id: 91, app_id: 730, context_id: 2, ..Default::default()
+        });
+        assert!(scoped_inventory(&state, 90, 730, 2).is_none());
+        let row = state.inventories.get_mut(&(90, 730, 2)).unwrap();
+        row.steam_id = 90;
+        row.app_id = 440;
+        assert!(scoped_inventory(&state, 90, 730, 2).is_none());
+        let row = state.inventories.get_mut(&(90, 730, 2)).unwrap();
+        row.app_id = 730;
+        row.context_id = 6;
+        assert!(scoped_inventory(&state, 90, 730, 2).is_none());
+        state.inventories.get_mut(&(90, 730, 2)).unwrap().context_id = 2;
+        assert!(scoped_inventory(&state, 90, 730, 2).is_some_and(|snapshot| snapshot.items.is_empty()));
     }
 
     fn sample_rules() -> model::fees::Rules {
