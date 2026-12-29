@@ -2532,21 +2532,85 @@ fn w30_host_native_receipts_scoped_rebind_and_deferred_old_generation_are_exact(
     assert!(new.reconcile_after_write(reconnect_id,true,false,true,true,|_|panic!("new generation retained")));
 }
 
-/// One native menu session per actual pad. The trigger selects the page; the
-/// first valid position latches exactly one target until release. Never reuse
-/// a held input across publication, device generation, or a conflicting page.
+type NativeMenuLease = ((u64, u64, u64, u64), u32);
+
+/// One native menu session per actual pad. Ownership of a physical input
+/// group and permission to emit a menu target are separate: an ambiguous or
+/// retired menu still must not turn a held gesture into ordinary game input.
 #[derive(Default)]
 struct NativeMenuGate {
-    lease:Option<((u64,u64,u64,u64),u32)>,
-    blocked:u32,
-    page:Option<NativeSource>,
-    selected:Option<NativeTarget>,
+    lease: Option<NativeMenuLease>,
+    claimed: u32,
+    blocked: u32,
+    page: Option<NativeSource>,
+    selected: Option<NativeTarget>,
 }
+
 #[derive(Default)]
 struct MenuProjection {
-    reserved:u32, consumed:u16, stick:Option<usize>, input:NativeProjection,
+    reserved: u32,
+    consumed: u16,
+    sticks: u8,
+    input: NativeProjection,
+}
+
+impl MenuProjection {
+    fn reserve(&mut self, source: NativeSource, held: bool) {
+        use NativeSource as S;
+        self.reserved |= source.bit();
+        match source {
+            S::LeftStickClick => {
+                self.consumed |= 0x0040;
+                if held {
+                    self.sticks |= 0b01;
+                }
+            }
+            S::RightStickClick => {
+                self.consumed |= 0x0080;
+                if held {
+                    self.sticks |= 0b10;
+                }
+            }
+            S::LeftPadTouch if held => self.reserved |= 0x3f << (S::LeftPadClick as u8),
+            S::RightPadTouch if held => self.reserved |= 0x3f << (S::RightPadClick as u8),
+            _ => {}
+        }
+    }
+
+    fn neutralize_sticks(&self, base: &mut crate::vpad::VirtualPadState) {
+        if self.sticks & 0b01 != 0 {
+            base.lx = 0;
+            base.ly = 0;
+        }
+        if self.sticks & 0b10 != 0 {
+            base.rx = 0;
+            base.ry = 0;
+        }
+    }
 }
 impl NativeMenuGate {
+    const TRIGGERS: [NativeSource; 4] = [
+        NativeSource::LeftStickClick,
+        NativeSource::RightStickClick,
+        NativeSource::LeftPadTouch,
+        NativeSource::RightPadTouch,
+    ];
+
+    /// Use the same physically paired pads before axis tuning can zero an
+    /// effective sample. A pad gesture has not ended until contact AND click
+    /// are released, even when the hardware reports them on different frames.
+    fn physical_held(buttons: u16, pads: [TouchpadFinger; 2]) -> u32 {
+        let held = [
+            buttons & 0x0040 != 0,
+            buttons & 0x0080 != 0,
+            pads[0].down || pads[0].click,
+            pads[1].down || pads[1].click,
+        ];
+        Self::TRIGGERS
+            .into_iter()
+            .zip(held)
+            .fold(0, |mask, (source, down)| mask | if down { source.bit() } else { 0 })
+    }
     fn slot(page:NativeMenuPage,source:NativeSource,count:usize,sticks:[i16;4],pads:[TouchpadFinger;2])->Option<usize>{
         if !(4..=8).contains(&count){return None;}
         let (x,y)=match source {
@@ -2569,39 +2633,87 @@ impl NativeMenuGate {
         let sector=std::f32::consts::TAU/count as f32;
         Some(((x.atan2(-y)/sector).round() as i32).rem_euclid(count as i32) as usize)
     }
-    fn project(&mut self,route:Option<(((u64,u64,u64,u64),u32),&crate::input_config::NativeMenus)>,
-        raw:u32,sticks:[i16;4],pads:[TouchpadFinger;2])->MenuProjection{
-        let Some((lease,menus))=route else{*self=Self::default();return Default::default();};
-        let mut out=MenuProjection::default();let mut pressed=0;
-        for source in menus.values().filter_map(|m|m.source) {
-            out.reserved|=source.bit();
-            out.consumed|=match source{NativeSource::LeftStickClick=>0x0040,NativeSource::RightStickClick=>0x0080,_=>0};
-            pressed|=raw & source.bit();
+    fn project(
+        &mut self,
+        route: Option<(NativeMenuLease, &crate::input_config::NativeMenus)>,
+        raw: u32,
+        physical_held: u32,
+        sticks: [i16; 4],
+        pads: [TouchpadFinger; 2],
+    ) -> MenuProjection {
+        let Some((lease, menus)) = route else {
+            *self = Self::default();
+            return MenuProjection::default();
+        };
+        let configured = menus
+            .values()
+            .filter_map(|menu| menu.source)
+            .fold(0, |mask, source| mask | source.bit());
+        let held = configured & physical_held;
+        let pressed = held & raw;
+        if self.lease != Some(lease) {
+            let ((epoch, launch, _, _), device) = lease;
+            // The proof/readback revision no longer authorizes targets.
+            // Only the neutral reservation can survive within this exact
+            // launch and physical endpoint, and only until physical release.
+            let claimed = self.lease
+                .filter(|&((e, l, _, _), d)| (e, l, d) == (epoch, launch, device))
+                .map_or(0, |_| self.claimed & physical_held);
+            *self = Self {
+                lease: Some(lease),
+                claimed,
+                blocked: held,
+                ..Self::default()
+            };
         }
-        if self.lease!=Some(lease){
-            *self=Self{lease:Some(lease),blocked:pressed,..Default::default()};
+        self.claimed = (self.claimed & physical_held) | held;
+        self.blocked &= held;
+        let mut out = MenuProjection::default();
+        for source in Self::TRIGGERS {
+            let bit = source.bit();
+            if (configured | self.claimed) & bit != 0 {
+                out.reserve(source, self.claimed & bit != 0);
+            }
         }
-        self.blocked&=pressed;
-        if pressed==0{self.page=None;self.selected=None;return out;}
-        if pressed.count_ones()!=1 || self.blocked!=0 || self.page.is_some_and(|s|s.bit()!=pressed){
-            self.blocked|=pressed;self.page=None;self.selected=None;return out;
+
+        let previous_page = self.page;
+        if let Some(source) = previous_page
+            && pressed & source.bit() == 0
+        {
+            // Stop the target on loss of its effective trigger now, but do
+            // not permit a new target on a resumed sample of the same hold.
+            self.blocked |= held & source.bit();
+            self.page = None;
+            self.selected = None;
         }
-        let Some((&page,menu,source))=menus.iter().find_map(|(p,m)|{
-            m.source.filter(|s|s.bit()==pressed).map(|s|(p,m,s))
-        })else{return out;};
-        self.page=Some(source);
-        // Do not also project the same pad gesture through saved cardinal/click mappings.
-        match source{
-            NativeSource::LeftStickClick=>out.stick=Some(0),
-            NativeSource::RightStickClick=>out.stick=Some(1),
-            NativeSource::LeftPadTouch=>out.reserved|=0x3f << (NativeSource::LeftPadClick as u8),
-            NativeSource::RightPadTouch=>out.reserved|=0x3f << (NativeSource::RightPadClick as u8),
-            _=>{}
+        if pressed == 0 {
+            return out;
         }
-        if self.selected.is_none(){self.selected=Self::slot(page,source,menu.targets.len(),sticks,pads).and_then(|i|menu.targets.get(i)).copied();}
+        if pressed.count_ones() != 1
+            || self.blocked != 0
+            || previous_page.is_some_and(|source| source.bit() != pressed)
+        {
+            self.blocked |= held;
+            self.page = None;
+            self.selected = None;
+            return out;
+        }
+        let Some((&page, menu, source)) = menus.iter().find_map(|(page, menu)| {
+            menu.source.filter(|source| source.bit() == pressed).map(|source| (page, menu, source))
+        }) else {
+            return out;
+        };
+        self.page = Some(source);
+        if self.selected.is_none() {
+            self.selected = Self::slot(page, source, menu.targets.len(), sticks, pads)
+                .and_then(|index| menu.targets.get(index))
+                .copied();
+        }
         match self.selected {
-            Some(NativeTarget::Lt)=>out.input.full_lt=true,Some(NativeTarget::Rt)=>out.input.full_rt=true,
-            Some(t)=>out.input.buttons=t.mask(),None=>{}
+            Some(NativeTarget::Lt) => out.input.full_lt = true,
+            Some(NativeTarget::Rt) => out.input.full_rt = true,
+            Some(target) => out.input.buttons = target.mask(),
+            None => {}
         }
         out
     }
@@ -7600,15 +7712,18 @@ mod platform {
                             build_virtual_pad_state(physical_buttons,paddles,sticks,triggers,&pad_cal,&ergo,
                                 game_cfg.as_ref(),paddle_mapping,None)
                         };
+                        let menu_held=super::NativeMenuGate::physical_held(physical_buttons,native_pads);
                         o.native_axis_gate.project(tune_route.and_then(|r|r.tuning.map(|t|(r.generation,t))),
                             &mut physical_base,&mut native_pads);
                         // SDL3 standard controls carry no independent stick-capacitive channels.
                         let raw=native_route.as_ref().map_or(0,|_|super::native_source_sample(physical_buttons,triggers,
                             [ergo.left_trigger.clamped(),ergo.right_trigger.clamped()].map(|t|(t.soft_pull_threshold,t.full_pull_threshold)),
                             pad_cal.trigger_threshold,native_pads,[None,None]));
-                        let menu_route=native_route.and_then(|r|native_endpoint.filter(|_|!r.menus.is_empty())
-                            .map(|e|((r.generation,e.generation()),&r.menus)));
-                        let menu=o.native_source_gate.menu.project(menu_route,raw,sticks,native_pads);
+                        // A legacy-only route cannot retain a V2 menu reservation.
+                        let menu_route=native_route.filter(|r|v2.is_some()
+                            && (!r.menus.is_empty() || o.native_source_gate.menu.claimed!=0))
+                            .and_then(|r|native_endpoint.map(|e|((r.generation,e.generation()),&r.menus)));
+                        let menu=o.native_source_gate.menu.project(menu_route,raw,menu_held,sticks,native_pads);
                         let raw=raw & !menu.reserved;
                         let mut native=o.native_source_gate.project(native_route.as_ref().map(|r|(r.generation,&r.entries)),raw);
                         native.consumed_buttons|=menu.consumed;
@@ -7617,7 +7732,7 @@ mod platform {
                                 game_cfg.as_ref(),paddle_mapping,None)
                         }else{physical_base};
                         base.rx=physical_base.rx;base.ry=physical_base.ry;
-                        match menu.stick {Some(0)=>{base.lx=0;base.ly=0;},Some(1)=>{base.rx=0;base.ry=0;},_=>{}}
+                        menu.neutralize_sticks(&mut base);
                         native.apply(&mut base);
                         menu.input.apply(&mut base);
                         let mut scope_guard = super::gyro_output_state()
@@ -9135,7 +9250,8 @@ mod w25_native_sample_tests {
         let l=((1u64,2u64,3u64,4u64),7u32);let d=((1,2,3,4),8);let game=((2,5,6,7),8);
         let mut sample=|lease:Option<((u64,u64,u64,u64),u32)>,raw:u32,pos:[i16;4],x:f32,y:f32|{
             let p=[TouchpadFinger::default(),TouchpadFinger{down:raw&b!=0,click:false,x,y}];
-            let m=g.project(lease.map(|l|(l,&menus)),raw,pos,p);
+            let buttons=if raw&a!=0{0x0040}else{0};
+            let m=g.project(lease.map(|l|(l,&menus)),raw,NativeMenuGate::physical_held(buttons,p),pos,p);
             let mut state=crate::vpad::VirtualPadState::default();m.input.apply(&mut state);(state.buttons,state.rt)
         };
         let n=[0,-30000,0,0];let east=[30000,0,0,0];let zero=(0,0);
@@ -9162,6 +9278,144 @@ mod w25_native_sample_tests {
         assert_eq!(sample(Some(game),b,n,0.0,0.1),(T::B.mask(),0));
         assert_eq!(sample(Some(game),0,n,0.0,0.0),zero);
     }
+
+    #[test]
+    fn w52_menu_conflict_neutralizes_both_groups_without_losing_other_sources() {
+        use crate::input_config::{NativeMenuBinding, NativeMenuPage as P, NativeMenus, NativeSource as S, NativeTarget as T};
+        use crate::vpad::VirtualPadState;
+        let menus = NativeMenus::from([
+            (P::Radial, NativeMenuBinding {
+                source: Some(S::LeftStickClick),
+                targets: vec![T::A; 4],
+            }),
+            (P::Touch, NativeMenuBinding {
+                source: Some(S::RightPadTouch),
+                targets: vec![T::B; 4],
+            }),
+        ]);
+        let entries = std::collections::BTreeMap::from([
+            (S::RightPadClick, T::X),
+            (S::RightPadRight, T::Lt),
+            (S::LeftPadClick, T::Rt),
+        ]);
+        let mut gate = NativeSourceGate::default();
+        let lease = (1, 2, 3, 4);
+        let sticks = [25000, 10, 5100, -6100];
+        let y = T::Y.mask();
+        let mut sample = |l3: bool, right_down: bool, right_click: bool, left_click: bool| {
+            let buttons = y | if l3 { 0x0040 } else { 0 };
+            let pads = [
+                TouchpadFinger { click: left_click, ..Default::default() },
+                TouchpadFinger { down: right_down, click: right_click, x: 0.94, y: 0.45 },
+            ];
+            let raw = native_source_sample(buttons, [0, 0], [(0.25, 0.75); 2], 0.1, pads, [None, None]);
+            let menu = gate.menu.project(
+                Some(((lease, 7), &menus)), raw, NativeMenuGate::physical_held(buttons, pads), sticks, pads,
+            );
+            let ordinary = gate.project(Some((lease, &entries)), raw & !menu.reserved);
+            let mut out = VirtualPadState {
+                buttons: buttons & !(menu.consumed | ordinary.consumed_buttons),
+                lx: sticks[0], ly: sticks[1], rx: sticks[2], ry: sticks[3],
+                ..Default::default()
+            };
+            menu.neutralize_sticks(&mut out);
+            ordinary.apply(&mut out);
+            menu.input.apply(&mut out);
+            out
+        };
+        assert_eq!(sample(false, false, false, false).lx, sticks[0]);
+        let touch = sample(false, true, false, true);
+        assert_eq!((touch.buttons, touch.lx, touch.lt, touch.rt), (y | T::B.mask(), sticks[0], 0, 255));
+        let conflict = sample(true, true, true, true);
+        assert_eq!((conflict.buttons, conflict.lx, conflict.ly, conflict.rx, conflict.ry, conflict.lt, conflict.rt),
+            (y, 0, 0, sticks[2], sticks[3], 0, 255));
+        let delayed_click = sample(false, false, true, true);
+        assert_eq!((delayed_click.buttons, delayed_click.lx, delayed_click.lt, delayed_click.rt),
+            (y, sticks[0], 0, 255));
+        let contact_returns_before_release = sample(false, true, true, true);
+        assert_eq!((contact_returns_before_release.buttons, contact_returns_before_release.lt), (y, 0));
+        assert_eq!(sample(false, false, false, false).buttons, y);
+        let fresh = sample(true, false, false, false);
+        assert_eq!((fresh.buttons, fresh.lx, fresh.ly, fresh.rx, fresh.ry), (y | T::A.mask(), 0, 0, sticks[2], sticks[3]));
+        assert_eq!(sample(false, true, false, false).buttons, y); // no same-sample page replacement
+        assert_eq!(sample(false, true, true, false).buttons, y);
+        sample(false, false, false, false);
+        assert_eq!(sample(false, true, false, false).buttons, y | T::B.mask());
+    }
+
+    #[test]
+    fn w52_menu_click_and_contact_are_physical_until_both_release() {
+        use crate::input_config::{NativeMenuBinding, NativeMenuPage as P, NativeMenus, NativeSource as S, NativeTarget as T};
+        let menus = NativeMenus::from([(P::Touch, NativeMenuBinding {
+            source: Some(S::RightPadTouch), targets: vec![T::B; 4],
+        })]);
+        let lease = ((1, 2, 3, 4), 7);
+        let group = S::RightPadClick.bit() | S::RightPadUp.bit() | S::RightPadRight.bit();
+        for click_first in [false, true] {
+            let mut gate = NativeMenuGate::default();
+            let mut sample = |current_lease, down, click, visible| {
+                let physical = [TouchpadFinger::default(), TouchpadFinger { down, click, x: 0.1, y: 0.1 }];
+                let pads = if visible { physical } else { [TouchpadFinger::default(); 2] };
+                let raw = native_source_sample(0, [0, 0], [(0.25, 0.75); 2], 0.1, pads, [None, None]);
+                gate.project(Some((current_lease, &menus)), raw, NativeMenuGate::physical_held(0, physical), [0; 4], pads)
+            };
+            sample(lease, false, false, true);
+            let first = sample(lease, !click_first, click_first, true);
+            assert_eq!(first.reserved & group, group);
+            assert_eq!(first.input.buttons, if click_first { 0 } else { T::B.mask() });
+            assert_eq!(sample(lease, true, true, true).input.buttons, T::B.mask());
+            let masked_by_axis_gate = sample(lease, true, true, false);
+            assert_eq!(masked_by_axis_gate.input, NativeProjection::default());
+            assert_eq!(masked_by_axis_gate.reserved & group, group);
+            let change = ((1, 2, 3, 5), 7);
+            let contact_finishes_first = sample(change, false, true, true);
+            assert_eq!(contact_finishes_first.reserved & group, group);
+            assert_eq!(sample(change, true, true, true).input, NativeProjection::default());
+            assert_eq!(sample(change, false, false, true).reserved & group, 0);
+            assert_eq!(sample(change, true, false, true).input.buttons, T::B.mask());
+        }
+    }
+
+    #[test]
+    fn w52_menu_changed_configuration_keeps_only_same_scope_physical_hold() {
+        use crate::input_config::{NativeMenuBinding, NativeMenuPage as P, NativeMenus, NativeSource as S, NativeTarget as T};
+        let old = NativeMenus::from([(P::Radial, NativeMenuBinding {
+            source: Some(S::LeftStickClick), targets: vec![T::A; 4],
+        })]);
+        let new = NativeMenus::from([(P::Radial, NativeMenuBinding {
+            source: Some(S::RightStickClick), targets: vec![T::B; 4],
+        })]);
+        let left = S::LeftStickClick.bit();
+        let right = S::RightStickClick.bit();
+        let sticks = [25000, 0, 25000, 0];
+        let mut gate = NativeMenuGate::default();
+        let l = ((1, 2, 3, 4), 7);
+        gate.project(Some((l, &old)), 0, 0, sticks, [Default::default(); 2]);
+        assert_eq!(gate.project(Some((l, &old)), left, left, sticks, [Default::default(); 2]).input.buttons, T::A.mask());
+        let rev = ((1, 2, 5, 6), 7);
+        let stale = gate.project(Some((rev, &new)), left, left, sticks, [Default::default(); 2]);
+        assert_eq!((stale.reserved, stale.sticks, stale.input.buttons), (left | right, 0b01, 0));
+        let other_group = gate.project(Some((rev, &new)), left | right, left | right, sticks, [Default::default(); 2]);
+        assert_eq!((other_group.sticks, other_group.input.buttons), (0b11, T::B.mask()));
+        let left_released = gate.project(Some((rev, &new)), right, right, sticks, [Default::default(); 2]);
+        assert_eq!((left_released.reserved, left_released.sticks), (right, 0b10));
+
+        for reacquired in [((1, 2, 5, 7), 8), ((2, 3, 7, 8), 7)] {
+            let mut gate = NativeMenuGate::default();
+            gate.project(Some((l, &old)), 0, 0, sticks, [Default::default(); 2]);
+            gate.project(Some((l, &old)), left, left, sticks, [Default::default(); 2]);
+            let different = gate.project(Some((reacquired, &new)), left, left, sticks, [Default::default(); 2]);
+            assert_eq!((different.reserved, different.sticks, different.input.buttons), (right, 0, 0));
+        }
+        let absent = gate.project(None, right, right, sticks, [Default::default(); 2]);
+        assert_eq!((absent.reserved, absent.consumed, absent.sticks, absent.input.buttons), (0, 0, 0, 0));
+        let returned_while_held = gate.project(Some((rev, &new)), right, right, sticks, [Default::default(); 2]);
+        assert_eq!((returned_while_held.sticks, returned_while_held.input.buttons), (0b10, 0));
+        let neutral = gate.project(Some((rev, &new)), 0, 0, sticks, [Default::default(); 2]);
+        assert_eq!(neutral.sticks, 0);
+        assert_eq!(gate.project(Some((rev, &new)), right, right, sticks, [Default::default(); 2]).input.buttons, T::B.mask());
+    }
+
     #[test]
     fn simulated_virtual_pad_releases_on_loss_rearms_on_generation_and_preserves_other_sources(){
         use NativeSource as S;use NativeTarget as T;
