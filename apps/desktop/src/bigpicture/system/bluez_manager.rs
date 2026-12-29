@@ -1371,6 +1371,33 @@ impl BtPairSession {
     pub(crate) fn cancel(&self) { self.locked().cancel(); }
 }
 
+/// Cancellation belongs to this outstanding Pair, not just to its Device1 path.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+struct PairDispatch {
+    outstanding: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl PairDispatch {
+    fn begin(&mut self) {
+        self.outstanding = true;
+    }
+
+    fn reply(&mut self) {
+        self.outstanding = false;
+    }
+
+    fn claim_cancel(
+        &mut self,
+        expected: &BtDeviceWitness,
+        current: Option<&BtDeviceWitness>,
+    ) -> bool {
+        std::mem::take(&mut self.outstanding)
+            && current.is_some_and(|now| !now.paired && expected.same_object(now))
+    }
+}
+
 /// Fixed when the dedicated, non-default agent is registered for a selected device.
 #[cfg(any(target_os = "linux", test))]
 struct PairBinding { owner: String, device: String }
@@ -2030,11 +2057,16 @@ pub(crate) mod native {
         if !session.active() { return Err("Pairing canceled".into()); }
         bus.call_method(Some(owner.as_str()), "/org/bluez", Some(MGR), "RegisterAgent",
             &(&path, "KeyboardDisplay")).await.map_err(|e| e.to_string())?;
+        let mut dispatch = PairDispatch::default();
         let pair = async {
             require_device(&bus, name, expected, true).await?;
             if !session.active() { return Err("Pairing canceled".to_owned()); }
-            bus.call_method(Some(owner.as_str()), device.as_str(), Some(DEVICE), "Pair", &()).await
-                .map_err(|_| "Bluetooth pairing did not complete".to_owned())?;
+            dispatch.begin();
+            let reply = bus.call_method(Some(owner.as_str()), device.as_str(), Some(DEVICE), "Pair", &()).await;
+            // A completed call, including BlueZ declining to start it, is not
+            // authority to cancel whatever may now be running on that path.
+            dispatch.reply();
+            reply.map_err(|_| "Bluetooth pairing did not complete".to_owned())?;
             if !session.finish_pair() { return Err("Pairing canceled".to_owned()); }
             Ok(())
         };
@@ -2061,8 +2093,14 @@ pub(crate) mod native {
         };
         if result.is_err() {
             session.cancel();
-            let _ = tokio::time::timeout(Duration::from_secs(1), bus.call_method(Some(owner.as_str()), device.as_str(),
-                Some(DEVICE), "CancelPairing", &())).await;
+            if dispatch.outstanding {
+                let current = tokio::time::timeout(Duration::from_secs(1),
+                    require_device(&bus, name, expected, false)).await.ok().and_then(Result::ok);
+                if dispatch.claim_cancel(expected, current.as_ref()) {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), bus.call_method(Some(owner.as_str()),
+                        device.as_str(), Some(DEVICE), "CancelPairing", &())).await;
+                }
+            }
         }
         unregistering.store(true, AtomicOrdering::Release);
         let unregister = tokio::time::timeout(Duration::from_secs(1), bus.call_method(Some(owner.as_str()), "/org/bluez",
@@ -2811,6 +2849,43 @@ mod wave8_pair_tests {
         assert_eq!(rx.try_recv(), Ok(BtPairDecision::Confirm));
         assert!(!session.answer(prompt.id, BtPairDecision::Confirm));
         assert!(session.visible_prompt().is_none());
+    }
+
+    #[test]
+    fn w52_pair_cancel_requires_our_outstanding_dispatch_and_same_unpaired_device() {
+        let expected = BtDeviceWitness {
+            owner: ":1.42".into(),
+            adapter: "hci0".into(),
+            adapter_address: "02:00:00:00:00:01".into(),
+            path: "/org/bluez/hci0/dev_02_00_00_00_00_02".into(),
+            mac: "02:00:00:00:00:02".into(),
+            address_type: "public".into(),
+            paired: false,
+            connected: false,
+        };
+        let mut dispatch = PairDispatch::default();
+        assert!(!dispatch.claim_cancel(&expected, Some(&expected)));
+        dispatch.begin();
+        dispatch.reply();
+        assert!(!dispatch.claim_cancel(&expected, Some(&expected)));
+
+        let mut foreign = expected.clone();
+        foreign.owner = ":1.43".into();
+        let mut other = expected.clone();
+        other.path.push_str("_DIFFERENT");
+        let mut paired = expected.clone();
+        paired.paired = true;
+        for current in [None, Some(&foreign), Some(&other), Some(&paired)] {
+            dispatch.begin();
+            assert!(!dispatch.claim_cancel(&expected, current));
+            assert!(!dispatch.claim_cancel(&expected, Some(&expected)));
+        }
+
+        let mut current = expected.clone();
+        current.connected = true;
+        dispatch.begin();
+        assert!(dispatch.claim_cancel(&expected, Some(&current)));
+        assert!(!dispatch.claim_cancel(&expected, Some(&current)));
     }
 
     #[test]
