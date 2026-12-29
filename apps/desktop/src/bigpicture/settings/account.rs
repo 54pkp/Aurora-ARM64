@@ -892,19 +892,42 @@ impl AccountSession {
 struct AccountOrigin { session: AccountSession, visit: u64, in_game: bool }
 impl AccountOrigin {
     fn capture(bp:&BigPicture,state:&client::State)->Option<Self> {
-        Some(Self{session:AccountSession::capture(state)?,visit:bp.page_focus_epoch,in_game:bp.in_game()})
+        let session = AccountSession::capture(state)?;
+        let receipt = super::security::personal_scope(state)?;
+        (receipt.owner == session.owner && receipt.session == session.epoch)
+            .then_some(Self{session,visit:bp.page_focus_epoch,in_game:bp.in_game()})
     }
     fn current(self,bp:&BigPicture,f:&Frame,ctx:&egui::Context)->bool {
         account_surface_current(bp,f,ctx) && !f.app.demo
             && self.visit==bp.page_focus_epoch && self.in_game==bp.in_game()
-            && self.session.matches(&f.app.state)
+            && Self::capture(bp, &f.app.state) == Some(self)
     }
 }
 
 fn account_surface_current(bp:&BigPicture,f:&Frame,ctx:&egui::Context)->bool {
-    bp.active && bp.page()==Page::Settings && bp.settings.section==ACCOUNT && !f.app.exiting
-        && !bp.pin_modal_open() && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
-        && ctx.current_pass_index()==0 && !ctx.will_discard() && crate::bigpicture::handoff::focused(ctx)
+    super::security::personal_settings_front(bp, f, ctx, ACCOUNT)
+        && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
+}
+
+fn local_account_flag(
+    bp: &BigPicture, f: &Frame, expected: bool, get: fn(&mut AppFlags) -> &mut bool,
+) -> Act {
+    let visit = bp.page_focus_epoch;
+    let entered = bp.entered_at.to_bits();
+    let generation = super::security::personal_action_generation();
+    let painted = f.now.to_bits();
+    act(move |bp, f, ctx| {
+        if !account_surface_current(bp, f, ctx) || generation == u64::MAX
+            || generation != super::security::personal_action_generation()
+            || visit != bp.page_focus_epoch || entered != bp.entered_at.to_bits()
+            || painted != f.now.to_bits() {
+            return;
+        }
+        let flags = f.app.shared_flags();
+        let mut flags = flags.lock().unwrap_or_else(|e| e.into_inner());
+        let value = get(&mut flags);
+        if *value == expected { *value = !expected; }
+    })
 }
 
 fn account_edit_matches(
@@ -962,6 +985,8 @@ fn account_status_row(
         status_idx + 1 >= STATUSES.len(),
         menu_step(STATUSES.iter().map(|state| i18n::tr_dyn(state.label())), index, move |bp, f, ctx, change| {
             if origin.is_some_and(|origin|origin.current(bp,f,ctx))
+                && f.app.state.online()
+                && super::security::personal_persona_current(&f.app.state)
                 && account_edit_matches(&f.app.state, origin.map(|o|o.session), steam_launcher, link)
                 && account_persona(&f.app.state,owner).is_some_and(|p|p.state==me) {
                 f.app.client.send(Command::SetPersonaState(change.item(&STATUSES, me)));
@@ -992,6 +1017,33 @@ fn session_offline_mode_row(key: &str, view: transition::View, action: Act) -> R
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OfflineRowOrigin {
+    page: usize,
+    visit: u64,
+    entered: u64,
+    session: Option<AccountSession>,
+    painted: u64,
+}
+
+impl OfflineRowOrigin {
+    fn capture(bp: &BigPicture, f: &Frame, page: usize) -> Self {
+        Self { page, visit: bp.page_focus_epoch, entered: bp.entered_at.to_bits(),
+            session: AccountSession::capture(&f.app.state), painted: f.now.to_bits() }
+    }
+
+    fn matches(self, current: Self) -> bool {
+        self == current && self.session.is_some()
+    }
+
+    fn current(self, bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool {
+        self.matches(Self::capture(bp, f, self.page))
+            && super::security::personal_settings_front(bp, f, ctx, self.page)
+            && !f.app.demo && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
+            && (self.page != ACCOUNT || AccountOrigin::capture(bp, &f.app.state).is_some())
+    }
+}
+
 pub(super) fn session_offline_rows(
     bp: &BigPicture, f: &mut Frame, internet: bool,
 ) -> Vec<Row> {
@@ -1008,11 +1060,17 @@ pub(super) fn session_offline_rows(
     if !matches!(bp.focus.current, Some(id) if id == cancel_id || id == confirm_id) {
         transition::cancel_surface(surface);
     }
-    let view = transition::view(bp, f, surface, true);
+    let confirmed_scope = internet || AccountOrigin::capture(bp, &f.app.state).is_some();
+    let view = transition::view(bp, f, surface, confirmed_scope);
+    if !confirmed_scope {
+        return vec![Row::Info { label: t!("Offline mode").into(),
+            value: if view.note.is_empty() { t!("Unavailable") } else { view.note }.into() }];
+    }
+    let painted = OfflineRowOrigin::capture(bp, f, page);
     let mut rows = vec![session_offline_mode_row(
         origin, view,
         act(move |bp, f, ctx| {
-            if transition::begin(bp, f, ctx, surface, view.offline) {
+            if painted.current(bp, f, ctx) && transition::begin(bp, f, ctx, surface, view.offline) {
                 bp.focus.redirect_direction(cancel_id);
                 bp.settings.last_focus=Some(cancel_id);
             }
@@ -1026,18 +1084,23 @@ pub(super) fn session_offline_rows(
             Row::Button {
                 key: cancel.into(), icon: icons::X, label: t!("Cancel").into(), danger: false, checked: false,
                 act: act(move |bp, f, ctx| {
-                    transition::finish(bp, f, ctx, surface, false);
-                    bp.focus.redirect_direction(origin_id);
-                    bp.settings.last_focus=Some(origin_id);
+                    // Cancellation never submits an operation. Restore focus
+                    // only if this live painted review actually belonged to us.
+                    if painted.current(bp, f, ctx) && transition::cancel_surface(surface) {
+                        bp.focus.redirect_direction(origin_id);
+                        bp.settings.last_focus=Some(origin_id);
+                        ctx.request_repaint();
+                    }
                 }),
             },
             Row::Button {
                 key: confirm.into(), icon: icons::CHECK, label: transition::direction(offline).into(),
                 danger: false, checked: false,
                 act: act(move |bp, f, ctx| {
-                    transition::finish(bp, f, ctx, surface, true);
-                    bp.focus.redirect_direction(origin_id);
-                    bp.settings.last_focus=Some(origin_id);
+                    if painted.current(bp, f, ctx) && transition::finish(bp, f, ctx, surface, true) {
+                        bp.focus.redirect_direction(origin_id);
+                        bp.settings.last_focus=Some(origin_id);
+                    }
                 }),
             },
         ]);
@@ -1048,14 +1111,22 @@ pub(super) fn session_offline_rows(
 pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, steam_launcher: bool) -> Vec<Row> {
     super::security::retire_personal_focus_on_render(bp);
     let demo = f.app.demo;
-    let owner = crate::offline_ui::session_owner(&f.app.state);
-    let origin=AccountOrigin::capture(bp,&f.app.state);
-    let persona = account_persona(&f.app.state, owner);
+    let origin = AccountOrigin::capture(bp, &f.app.state).filter(|_| !demo
+        && !f.app.login.cancelling && f.app.login.signing_in.is_none());
+    let owner = origin.map(|origin| origin.session.owner);
     let link = f.app.state.link;
-    // Prefer the owner-tagged persona, falling back only to the authenticated
-    // account name from LoggedIn (never an untagged prior display name).
+    let visible_owner = owner.filter(|_| !matches!(link, client::Link::Reconnecting { .. }));
+    let persona = visible_owner.filter(|_| super::security::personal_persona_current(&f.app.state))
+        .and_then(|id| account_persona(&f.app.state, Some(id)));
+    let online = origin.is_some() && link == client::Link::Online;
+    let signout_available = origin.is_some() && !matches!(link, client::Link::Reconnecting { .. });
+    // A retained persona from a previous same-account login cannot display
+    // until its new scope receives an owner-specific admitted readback.
+    // Steam never substitutes the credential/login alias. Preserve only the
+    // existing legacy presentation for a confirmed current owner.
     let name = persona.map(|m| m.name.as_str()).filter(|s| !s.is_empty())
-        .or_else(|| owner.map(|_| f.app.state.account.as_str())).unwrap_or_default().to_owned();
+        .or_else(|| (!steam_launcher && visible_owner.is_some()).then_some(f.app.state.account.as_str()))
+        .unwrap_or_default().to_owned();
     let signout_ctx = ConfirmContext {
         account: f.app.state.steam_id,
         active_download: active_download_id(&f.app.state),
@@ -1063,7 +1134,9 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, 
         power_availability: None,
     };
     let signout_row_id = Id::unique(("bp-set-row", ACCOUNT, "acct-signout"));
-    let armed = if (origin.is_some() || demo) && f.now < bp.settings.confirm_until && bp.focus.current == Some(signout_row_id) {
+    let armed = if (signout_available || demo) && f.now < bp.settings.confirm_until
+        && bp.focus.current == Some(signout_row_id) && bp.menu.is_none()
+        && bp.quick_access.is_none() && !bp.osk_open() && !bp.pin_modal_open() {
         bp.settings.signout_guard.as_mut().is_some_and(|guard| {
             let _ = guard.review(signout_ctx);
             !guard.is_invalidated()
@@ -1078,12 +1151,13 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, 
     // market_currency is retired on each login until this session receives
     // a new wallet snapshot. A leftover balance alone proves no ownership.
     let balance = f.app.state.wallet
-        .filter(|(_, c)| owner.is_some() && f.app.state.market_currency() == Some(*c))
+        .filter(|(_, c)| online && super::security::personal_wallet_current(&f.app.state)
+            && f.app.state.market_currency() == Some(*c))
         .map(|(b, c)| model::format_money(b, c))
         .unwrap_or_else(|| "—".into());
-    let friend_code = owner.map(|id| (id & 0xFFFF_FFFF).to_string()).unwrap_or_else(|| "—".into());
+    let friend_code = visible_owner.map(|id| (id & 0xFFFF_FFFF).to_string()).unwrap_or_else(|| "—".into());
     let mut out = vec![
-        account_profile_row(name, owner, &f.app.state.account, steam_launcher),
+        account_profile_row(name, visible_owner, &f.app.state.account, steam_launcher),
         Row::Info { label: t!("Wallet balance").to_string(), value: balance },
         Row::Info { label: t!("Your friend code").to_string(), value: friend_code },
         account_status_row(steam_launcher, owner, link, persona.map(|m| m.state), origin),
@@ -1093,7 +1167,7 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, 
         // is inferred from an offline cache without a current authenticated owner.
         out.insert(0, account_connection_row(owner, link));
     }
-    if !f.app.demo && let Some(expected_origin) = origin {
+    if online && let Some(expected_origin) = origin {
         out.push(Row::Button {
             key: "acct-support".into(),
             icon: icons::SHIELD,
@@ -1101,21 +1175,23 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, 
             danger: false,
             checked: false,
             act: act(move |bp, f, ctx| {
-                if !expected_origin.current(bp,f,ctx) { return; }
+                if !expected_origin.current(bp,f,ctx) || !f.app.state.online() { return; }
                 bp.settings.confirm_until = 0.0;
                 bp.settings.signout_guard = None;
                 bp.open(Page::Support(f.app.state.steam_id, None), f.now);
             }),
         });
+    } else if !demo {
+        out.push(Row::Info { label: t!("Privacy and security").into(), value: t!("Unavailable").into() });
     }
-    if origin.is_some() { out.push(Row::Button {
+    if online { out.push(Row::Button {
         key: "acct-activate".into(),
         icon: icons::KEY,
         label: t!("Activate a product…").into(),
         danger: false,
         checked: false,
         act: act(move |bp, f, ctx| {
-            if !origin.is_some_and(|origin|origin.current(bp,f,ctx)) { return; }
+            if !origin.is_some_and(|origin|origin.current(bp,f,ctx)) || !f.app.state.online() { return; }
             bp.settings.confirm_until = 0.0;
             bp.settings.signout_guard = None;
             bp.open_activate_product(f.app.state.steam_id, ctx.cumulative_frame_nr());
@@ -1132,19 +1208,19 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, 
             t!("Ask which account to use"),
             t!("Show the account picker at startup instead of signing in automatically."),
             flags.ask_account,
-            flag(|x| &mut x.ask_account),
+            local_account_flag(bp, f, flags.ask_account, |x| &mut x.ask_account),
         ),
         toggle(
             "acct-tray",
             t!("Close to tray"),
             t!("Keep Aurora running in the system tray when you close the window."),
             flags.close_to_tray,
-            flag(|x| &mut x.close_to_tray),
+            local_account_flag(bp, f, flags.close_to_tray, |x| &mut x.close_to_tray),
         ),
     ]);
     // Stage 2: Family View / Lock Screen PIN settings (family_pin.rs + Contract E).
     out.extend(family_pin_rows(bp, "acct-pin"));
-    if origin.is_some() || demo { out.push(Row::Button {
+    if signout_available || demo { out.push(Row::Button {
         key: "acct-signout".into(),
         icon: icons::SIGN_OUT,
         label: if armed {
@@ -1156,7 +1232,8 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, 
         checked: false,
         act: act(move |bp, f, ctx| {
             if !account_surface_current(bp,f,ctx)
-                || (!(demo && f.app.demo) && !origin.is_some_and(|origin|origin.current(bp,f,ctx))) { return; }
+                || (!(demo && f.app.demo) && (!origin.is_some_and(|origin|origin.current(bp,f,ctx))
+                    || matches!(f.app.state.link, client::Link::Reconnecting { .. }))) { return; }
             let key=Id::new(("account-signout-review",ctx.viewport_id()));
             let frame=ctx.cumulative_frame_nr();
             let live_ctx = ConfirmContext {
@@ -1319,6 +1396,30 @@ fn w45_signout_review_is_exact_session_visit_and_fresh_frame() {
     changed=origin.unwrap();changed.session.generation+=1;
     assert!(!review.current(Some(changed),12,viewport,21,false));
     assert!(!review.current(None,12,viewport,21,false));
+}
+
+#[cfg(test)]
+#[test]
+fn w52_account_offline_row_requires_exact_painted_visit_session_and_action_frame() {
+    let fixture = OfflineRowOrigin {
+        page: ACCOUNT, visit: 12, entered: 1.0_f64.to_bits(), painted: 3.0_f64.to_bits(),
+        session: Some(AccountSession { owner: 7, epoch: 4, generation: 2 }),
+    };
+    assert!(fixture.matches(fixture));
+    assert!(!fixture.matches(OfflineRowOrigin { page: INTERNET, ..fixture }));
+    assert!(!fixture.matches(OfflineRowOrigin { visit: 13, ..fixture }));
+    assert!(!fixture.matches(OfflineRowOrigin { entered: 2.0_f64.to_bits(), ..fixture }));
+    assert!(!fixture.matches(OfflineRowOrigin { painted: 3.1_f64.to_bits(), ..fixture }));
+    for session in [
+        None,
+        Some(AccountSession { owner: 8, epoch: 4, generation: 2 }),
+        Some(AccountSession { owner: 7, epoch: 5, generation: 2 }),
+        Some(AccountSession { owner: 7, epoch: 4, generation: 3 }),
+    ] {
+        assert!(!fixture.matches(OfflineRowOrigin { session, ..fixture }));
+    }
+    let missing = OfflineRowOrigin { session: None, ..fixture };
+    assert!(!missing.matches(missing));
 }
 
 #[cfg(test)]
