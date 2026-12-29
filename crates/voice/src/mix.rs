@@ -26,6 +26,9 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 const PREBUFFER: usize = 2;
+// decode_next is called with less than one tick buffered, and can append at
+// most one maximum-duration Opus packet. Reserve once on playable ingress.
+const DECODE_CAPACITY: usize = FRAME - 1 + MAX_DECODED;
 const MAX_QUEUE: usize = 15;
 // The packet count only bounds delay for continuous 20 ms traffic. A lone
 // prebuffer packet could otherwise survive an arbitrarily long speech gap.
@@ -52,6 +55,9 @@ struct Speaker {
     decoder: Option<Decoder>,
     queue: BTreeMap<u64, QueuedPacket>,
     last_mix: Option<Instant>,
+    // Arrival of the real packet backing the current tail/predictor. Pulling
+    // another 20 ms (or generating PLC) must not extend that packet's life.
+    source_arrived: Option<Instant>,
     // Playout estimate. On an empty queue PLC can run ahead of the sender.
     next: Option<u64>,
     // Only observed packets and gaps confirmed by a later packet are final.
@@ -69,6 +75,7 @@ impl Speaker {
             decoder: None,
             queue: BTreeMap::new(),
             last_mix: None,
+            source_arrived: None,
             next: None,
             played_through: None,
             decoded: VecDeque::new(),
@@ -84,6 +91,7 @@ impl Speaker {
         self.applied_gain = 0.0;
         self.decoder = None;
         self.last_mix = None;
+        self.source_arrived = None;
     }
     fn reset_decoder(&mut self) -> bool {
         self.clear_decode_state();
@@ -131,6 +139,11 @@ impl Speaker {
             return;
         }
         self.queue.insert(seq, QueuedPacket { arrived, payload: p.to_vec() });
+        if self.queue.len() >= PREBUFFER && self.decoded.capacity() < DECODE_CAPACITY {
+            // No PCM storage for discarded speakers or a lone prebuffer
+            // packet. Reuse this buffer across short packets and policy cuts.
+            self.decoded.reserve_exact(DECODE_CAPACITY - self.decoded.len());
+        }
         if self.queue.len() > MAX_QUEUE {
             self.skip_backlog(None);
         }
@@ -143,10 +156,15 @@ impl Speaker {
         let stale = self.queue.iter().rev().find_map(|(&seq, packet)| {
             expired(packet.arrived).then_some(seq)
         });
-        if stale.is_none() && !self.last_mix.is_some_and(expired) {
-            return;
+        if stale.is_some() || self.last_mix.is_some_and(expired) {
+            self.skip_backlog(stale);
+        } else if self.source_arrived.is_some_and(expired) {
+            // Regular pulls, but this long packet/PLC has reached its original
+            // cutoff. Clear its tail/predictor without pruning fresh arrivals.
+            self.clear_decode_state();
+            self.next = None;
+            self.talking = 0;
         }
-        self.skip_backlog(stale);
     }
     // Retire PCM and predictor immediately. Rebuild only on a real pull,
     // never repeatedly during an ingress burst with stalled output.
@@ -214,14 +232,14 @@ impl Speaker {
         };
         let mut pcm = [0f32; MAX_DECODED];
         let confirmed = !self.queue.is_empty();
-        let n = if let Some(packet) = self.queue.remove(&next) {
+        let (n, arrived) = if let Some(packet) = self.queue.remove(&next) {
             self.concealed = 0;
-            decoder.decode(&packet.payload, &mut pcm)
+            (decoder.decode(&packet.payload, &mut pcm), Some(packet.arrived))
         } else {
             self.concealed += 1;
             match next.checked_add(1).and_then(|n| self.queue.get(&n)) {
-                Some(after) => decoder.recover(&after.payload, &mut pcm),
-                None => decoder.conceal(&mut pcm),
+                Some(after) => (decoder.recover(&after.payload, &mut pcm), Some(after.arrived)),
+                None => (decoder.conceal(&mut pcm), None),
             }
         };
         if confirmed {
@@ -233,6 +251,9 @@ impl Speaker {
         }
         match n {
             Ok(n) if n > 0 && n <= MAX_DECODED => {
+                if let Some(at) = arrived {
+                    self.source_arrived = Some(at);
+                }
                 self.decoded.extend(&pcm[..n]);
                 true
             }
@@ -641,6 +662,54 @@ mod tests {
     }
 
     #[test]
+    fn w52_playout_stereo_regular_pulls_do_not_renew_long_packet_or_plc() {
+        let start = Instant::now();
+        let deadline = start + MAX_PLAYOUT_AGE;
+        let tick = Duration::from_millis(20);
+        let mut out = [0.0; FRAME];
+        let mut expected = [0.0; FRAME];
+        // Case 1 has only the predictor left; case 2 has another 40 ms of
+        // decoded PCM. Neither may play once its real packet has expired.
+        for length in [FRAME, FRAME * 3] {
+            let [first, last, fresh] = fixture_opus_sequence([FRAME, length, FRAME]);
+            let mut m = Mixer::new(1.0);
+            m.set_gain(7, 0.5);
+            m.push_or_discard(7, 9, &first, Some(start));
+            assert_eq!(m.speakers[&7].decoded.capacity(), 0);
+            m.push_or_discard(7, 10, &last, Some(start));
+            let capacity = m.speakers[&7].decoded.capacity();
+            assert!(capacity >= DECODE_CAPACITY);
+            m.pull_at(&mut out, deadline - tick * 2);
+            m.pull_at(&mut out, deadline - tick);
+            assert!(rms(&out) > 0.0);
+            assert_eq!(m.speakers[&7].decoded.len(), length - FRAME);
+            let mut reference = Mixer::new(1.0);
+            for mix in [&mut m, &mut reference] {
+                mix.set_gain(8, 0.375);
+                mix.push_or_discard(8, 1, &first, Some(deadline));
+                mix.push_or_discard(8, 2, &fresh, Some(deadline));
+            }
+            m.pull_at(&mut out, deadline);
+            reference.pull_at(&mut expected, deadline);
+            assert!(rms(&expected) > 0.0);
+            assert_eq!(out, expected, "a stale speaker must not alter its fresh peer");
+            let s = &m.speakers[&7];
+            assert_eq!(s.played_through, Some(10));
+            assert!(s.decoded.is_empty() && s.decoder.is_none());
+            assert_eq!(s.decoded.capacity(), capacity);
+            assert_eq!(s.gain, 0.5);
+            m.push_or_discard(7, 10, &last, Some(deadline));
+            assert!(m.speakers[&7].queue.is_empty());
+            m.set_muted(7, true);
+            m.push_or_discard(7, 11, &fresh, Some(deadline));
+            m.set_muted(7, false);
+            assert!(m.speakers[&7].queue.is_empty());
+            assert_eq!(m.speakers[&7].played_through, Some(11));
+            assert_eq!(m.speakers[&7].decoded.capacity(), capacity);
+        }
+    }
+
+    #[test]
     fn w52_stall_without_queued_packets_retires_decoded_tail_and_predictor() {
         let mut m = Mixer::new(1.0);
         let next = prime_short_pcm(&mut m);
@@ -846,6 +915,9 @@ mod tests {
     /// packet may legitimately be 10 ms. Keep this fixture's raw codec local
     /// to the test, with finite generated samples and an owned encoder.
     fn short_opus_sequence() -> [Vec<u8>; 3] {
+        fixture_opus_sequence([FRAME, FRAME / 2, FRAME])
+    }
+    fn fixture_opus_sequence<const N: usize>(lengths: [usize; N]) -> [Vec<u8>; N] {
         use opusic_sys as sys;
         struct FixtureEncoder(*mut sys::OpusEncoder);
         impl Drop for FixtureEncoder {
@@ -862,13 +934,14 @@ mod tests {
         assert!(!raw.is_null());
         let e = FixtureEncoder(raw);
         assert_eq!(error, sys::OPUS_OK);
-        let mut pcm = [0.0f32; FRAME];
+        let mut pcm = [0.0f32; FRAME * 3];
         for (i,sample) in pcm.iter_mut().enumerate() {
             *sample = if (i / 16) % 2 == 0 { 0.15 } else { -0.15 };
         }
-        [FRAME, FRAME / 2, FRAME].map(|len| {
-            let mut packet = [0u8; 500];
-            // SAFETY: valid Opus 10/20 ms length, finite mono buffer,
+        lengths.map(|len| {
+            assert!([FRAME / 2, FRAME, FRAME * 3].contains(&len));
+            let mut packet = [0u8; 1275];
+            // SAFETY: valid Opus 10/20/60 ms length, finite mono buffer,
             // uniquely owned encoder and correctly sized writable payload.
             let count = unsafe {
                 sys::opus_encode_float(e.0, pcm.as_ptr(), len as i32, packet.as_mut_ptr(), packet.len() as i32)
