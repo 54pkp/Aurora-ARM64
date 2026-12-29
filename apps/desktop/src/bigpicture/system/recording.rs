@@ -5352,9 +5352,201 @@ fn trim_frames_equal(a:&str,b:&str,count:usize)->bool {
     matches!((trim_frame_hashes(a),trim_frame_hashes(b)),(Some(x),Some(y)) if x.1.len()==count && x==y)
 }
 
+// The recording producer and the native gallery player share one 48kHz stereo AAC format.
+// A positive layout is not yet proof of audible coverage. Measure decoded sample counts
+// on the same container-relative clock as the video; never infer audio from video length.
+#[cfg(any(target_os="linux",test))]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum TrimAudioPlan {
+    Silent,
+    Samples { first:i64, end:i64, selection_start:i64 },
+}
+#[cfg(any(target_os="linux",test))]
+impl TrimAudioPlan {
+    fn selected(source:(i64,i64), track:Option<(i64,i64)>, range:ClipTrimRangeMs)->Option<Self>{
+        if !range.valid(){return None;}
+        let start=i64::try_from(range.start_ms).ok()?.checked_mul(48)?;
+        let stop=i64::try_from(range.end_ms).ok()?.checked_mul(48)?;
+        let (mut first,mut end)=source;
+        if let Some((lo,hi))=track {
+            // Decoders may emit the remainder of a *final coded AAC unit* beyond
+            // the MP4 edit/sample end. Never export those padding samples. Conversely,
+            // a truncated decode cannot turn a longer declared track into a valid cut.
+            if hi<=lo || hi>end || lo<first.saturating_sub(1) {return None;}
+            first=first.max(lo);end=end.min(hi);
+        }
+        let first=first.max(start);let end=end.min(stop);
+        (end>first).then_some(Self::Samples { first,end,selection_start:start })
+    }
+    fn filter(self)->Option<String>{
+        let Self::Samples{first,end,selection_start}=self else{return None;};
+        // N is the number of previously consumed samples (not a video-frame ordinal).
+        // Only normalize the sample grid AFTER proving the source clock continuity.
+        // Subtract the selection start, not the audio's first PTS: retain a delayed track.
+        Some(format!("asettb=1/48000,asetpts=STARTPTS+N,atrim=start_pts={first}:end_pts={end},asetpts=PTS-{selection_start}"))
+    }
+}
+#[cfg(any(target_os="linux",test))]
+fn trim_clock_ratio(stream:&serde_json::Value)->Option<(i128,i128)>{
+    let (n,d)=stream.get("time_base")?.as_str()?.split_once('/')?;
+    let n=i128::from(n.parse::<u32>().ok()?);
+    let d=i128::from(d.parse::<u32>().ok()?);
+    (n>0 && d>0).then_some((n,d))
+}
+#[cfg(any(target_os="linux",test))]
+fn trim_exact_samples(ticks:i64,(n,d):(i128,i128))->Option<i64>{
+    let value=i128::from(ticks).checked_mul(n)?.checked_mul(48_000)?;
+    (value%d==0).then(||i64::try_from(value/d).ok()).flatten()
+}
+#[cfg(any(target_os="linux",test))]
+fn trim_origin_samples(report:&serde_json::Value)->Option<i64>{
+    let us=replay_timestamp_us(report.get("format")?.get("start_time")?.as_str()?)?;
+    // The demuxer's common start_time is reported at AV_TIME_BASE precision.
+    let t=i128::from(us)*48_000;
+    i64::try_from((t+if t<0{-500_000}else{500_000})/1_000_000).ok()
+}
+#[cfg(any(target_os="linux",test))]
+fn trim_decoded_pcm(text:&str,tick_samples:u64)->Option<(i64,i64)>{
+    if !(1..=48).contains(&tick_samples){return None;}
+    let mut first=None::<i64>; let mut end=None::<i64>;
+    let mut tb=false; let mut pcm=false; let mut rate=false;
+    for line in text.lines().map(str::trim){
+        if line.starts_with('#') {
+            if let Some(v)=line.strip_prefix("#tb 0:"){if tb||v.trim()!="1/48000"{return None;}tb=true;}
+            if let Some(v)=line.strip_prefix("#codec_id 0:"){if pcm||v.trim()!="pcm_s16le"{return None;}pcm=true;}
+            if let Some(v)=line.strip_prefix("#sample_rate 0:"){if rate||v.trim()!="48000"{return None;}rate=true;}
+            continue;
+        }
+        if line.is_empty(){continue;}
+        let mut col=line.split(',').map(str::trim);
+        if col.next()? != "0"{return None;}
+        let dts=col.next()?.parse::<i64>().ok()?; let pts=col.next()?.parse::<i64>().ok()?;
+        let n=col.next()?.parse::<i64>().ok()?; let bytes=col.next()?.parse::<i64>().ok()?;
+        if pts!=dts||n<=0||bytes!=n.checked_mul(4)?{return None;}
+        let cursor=end.unwrap_or(pts);
+        // Matroska can round each 1024-sample AAC timestamp to its ms tick.
+        // Bound each observation against a *single* sample-count origin. Never
+        // compound per-packet tolerances or conceal actual gaps/overlaps.
+        if pts.abs_diff(cursor)>tick_samples.saturating_sub(1){return None;}
+        first.get_or_insert(pts); end=Some(cursor.checked_add(n)?);
+    }
+    if !tb||!pcm||!rate{return None;}
+    Some((first?,end?))
+}
+#[cfg(target_os="linux")]
+fn trim_source_audio(ffmpeg:&Path,probe:&Path,input:&fs::File,range:ClipTrimRangeMs,current:&impl Fn()->bool)->Option<TrimAudioPlan>{
+    let layout=bounded_media_output_with_input(media_command(probe).args(["-v","error","-protocol_whitelist","file",
+        "-format_whitelist",TRIM_FORMATS,"-select_streams","a","-show_entries",
+        "stream=index,codec_name,sample_rate,channels,time_base,start_pts,duration_ts:format=start_time",
+        "-of","json","-i","/proc/self/fd/0"]),Duration::from_secs(15),current,input.try_clone().ok()?.into(),64*1024)?;
+    if !game_audio_layout(&layout)? {return Some(TrimAudioPlan::Silent);}
+    let r:serde_json::Value=serde_json::from_str(&layout).ok()?; let s=r.get("streams")?.get(0)?;
+    let ratio=trim_clock_ratio(s)?;
+    let tick=u64::try_from((ratio.0*48_000+ratio.1-1)/ratio.1).ok()?;
+    let track=match s.get("duration_ts"){
+        None=>None, // Finalized Matroska often has no per-track duration; use the actual decoder EOF.
+        Some(d)=>{
+            let d=d.as_i64()?; if d<=0{return None;}
+            let lo=s.get("start_pts")?.as_i64()?;let hi=lo.checked_add(d)?;
+            let origin=trim_origin_samples(&r)?;
+            Some((trim_exact_samples(lo,ratio)?.checked_sub(origin)?,trim_exact_samples(hi,ratio)?.checked_sub(origin)?))
+        }
+    };
+    let pcm=bounded_media_output_with_input(media_command(ffmpeg).args(["-nostdin","-v","error","-xerror",
+        "-copyts","-start_at_zero","-protocol_whitelist","file","-format_whitelist",TRIM_FORMATS,
+        "-i","/proc/self/fd/0","-map","0:a:0","-vn","-sn","-dn","-af","asettb=1/48000",
+        "-c:a","pcm_s16le","-enc_time_base:a","1:48000","-avoid_negative_ts","disabled","-f","framecrc","pipe:1"]),
+        Duration::from_secs(90),current,input.try_clone().ok()?.into(),16*1024*1024)?;
+    TrimAudioPlan::selected(trim_decoded_pcm(&pcm,tick)?,track,range)
+}
+// FFprobe demuxed presentation packets, not the AAC codec's nominal 1024 samples.
+// An MP4 last packet may carry a shorter declared duration. Discarded priming
+// and explicit end padding are never accepted as content or timing tolerance.
+#[cfg(any(target_os="linux",test))]
+fn trim_audio_matches(plan:TrimAudioPlan,text:&str)->Option<()>{
+    let has=game_audio_layout(text)?;
+    let r:serde_json::Value=serde_json::from_str(text).ok()?;
+    let packets=r.get("packets")?.as_array()?;
+    let TrimAudioPlan::Samples{first,end,selection_start}=plan else{return (!has && packets.is_empty()).then_some(());};
+    if !has{return None;}
+    let s=r.get("streams")?.get(0)?;let stream=s.get("index")?.as_u64()?;
+    let ratio=trim_clock_ratio(s)?;let origin=trim_origin_samples(&r)?;
+    let mut raw_end=None; let mut audible_first=None;let mut audible_end=None;
+    for (i,p) in packets.iter().enumerate(){
+        if p.get("stream_index")?.as_u64()?!=stream{return None;}
+        let flags=p.get("flags")?.as_str()?; if flags.contains('C'){return None;}
+        let at=trim_exact_samples(p.get("pts")?.as_i64()?,ratio)?.checked_sub(origin)?;
+        let len=trim_exact_samples(p.get("duration")?.as_i64()?,ratio)?;
+        if !(1..=1024).contains(&len)||raw_end.is_some_and(|prior|prior!=at){return None;}
+        let next=at.checked_add(len)?;raw_end=Some(next);
+        let (mut skip,mut discard)=(0i64,0i64);
+        if let Some(data)=p.get("side_data_list"){
+            match data.as_array()?.as_slice(){
+                []=>{},
+                [d] if d.get("side_data_type")?.as_str()==Some("Skip Samples")=>{
+                    skip=i64::try_from(d.get("skip_samples")?.as_u64()?).ok()?;
+                    discard=i64::try_from(d.get("discard_padding")?.as_u64()?).ok()?;
+                }
+                _=>return None,
+            }
+        }
+        if skip.checked_add(discard)?>len||(skip>0&&i!=0)||(discard>0&&i+1!=packets.len()){return None;}
+        let lo=at.checked_add(skip)?;let hi=next.checked_sub(discard)?;
+        if lo==hi{continue;} if flags.contains('D')||audible_end.is_some_and(|old|old!=lo){return None;}
+        audible_first.get_or_insert(lo);audible_end=Some(hi);
+    }
+    (audible_first?==first.checked_sub(selection_start)? && audible_end?==end.checked_sub(selection_start)?).then_some(())
+}
+#[cfg(target_os="linux")]
+const TRIM_AAC_ARGS:[&str;10]=["-c:a","aac","-ar:a","48000","-b:a","128k","-threads:a","1","-flags:a","+global_header"];
+
+// AAC is lossy: a decoded source PCM hash cannot equal the decoded result.
+// Obtain the AAC access-unit hashes from a separate audio-only encoding of
+// the pinned, sample-exact original selection. Compare to actual muxed bytes,
+// not to another stream label or to the encoder's exit status.
+#[cfg(target_os="linux")]
+fn trim_audio_reference(ffmpeg:&Path,source:&fs::File,plan:TrimAudioPlan,range:ClipTrimRangeMs,current:&impl Fn()->bool)->Option<String>{
+    let filter=plan.filter()?;let dur=trim_seconds_text(range.duration_ms());
+    let mut cmd=media_command(ffmpeg);
+    cmd.args(["-nostdin","-v","error","-xerror","-copyts","-start_at_zero","-protocol_whitelist","file",
+        "-format_whitelist",TRIM_FORMATS,"-i","/proc/self/fd/0","-map","0:a:0","-vn","-sn","-dn","-af",&filter])
+        .args(TRIM_AAC_ARGS).args(["-t",&dur,"-avoid_negative_ts","disabled","-f","framehash","-hash","sha256","pipe:1"]);
+    bounded_media_output_with_input(&mut cmd,Duration::from_secs(90),current,source.try_clone().ok()?.into(),16*1024*1024)
+}
+#[cfg(any(target_os="linux",test))]
+fn trim_audio_payload_matches(reference:&str,stage:&str)->Option<()>{
+    let data:serde_json::Value=serde_json::from_str(stage).ok()?;
+    let packets=data.get("packets")?.as_array()?; if packets.is_empty(){return None;}
+    let mut rows=reference.lines().map(str::trim).filter(|s|!s.is_empty()&&!s.starts_with('#'));
+    if !reference.lines().any(|s|s.trim()=="#hash: SHA256") || !reference.lines().any(|s|s.trim()=="#codec_id 0: aac"){return None;}
+    for packet in packets {
+        let mut cols=rows.next()?.split(',').map(str::trim);
+        if cols.next()? != "0" {return None;}
+        let len=cols.nth(3)?.parse::<usize>().ok()?; let hash=cols.next()?;
+        let (kind,actual)=packet.get("data_hash")?.as_str()?.split_once(':')?;
+        if len==0||cols.next().is_some()||hash.len()!=64||!hash.bytes().all(|b|b.is_ascii_hexdigit())
+            ||!kind.eq_ignore_ascii_case("sha256")||!hash.eq_ignore_ascii_case(actual){return None;}
+    }
+    rows.next().is_none().then_some(())
+}
+
+#[cfg(target_os="linux")]
+fn trim_output_audio(probe:&Path,stage:&fs::File,plan:TrimAudioPlan,reference:Option<&str>,current:&impl Fn()->bool)->Option<()>{
+    let out=bounded_media_output_with_input(media_command(probe).args(["-v","error","-protocol_whitelist","file",
+        "-format_whitelist",TRIM_FORMATS,"-select_streams","a","-show_packets","-show_streams","-show_data_hash","sha256","-show_entries",
+        "packet=stream_index,pts,duration,flags,data_hash:packet_side_data=side_data_type,skip_samples,discard_padding:stream=index,codec_name,sample_rate,channels,time_base:format=start_time",
+        "-of","json","-i","/proc/self/fd/0"]),Duration::from_secs(75),current,stage.try_clone().ok()?.into(),16*1024*1024)?;
+    trim_audio_matches(plan,&out)?;
+    match (plan,reference) {
+        (TrimAudioPlan::Silent,None)=>Some(()),
+        (TrimAudioPlan::Samples{..},Some(reference))=>trim_audio_payload_matches(reference,&out),
+        _=>None,
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn trim_mux_attempt(ffmpeg: &Path, input: &fs::File, output: &mut fs::File, range: ClipTrimRangeMs,
-    plan: &TrimFramesPlan, copy: bool, current: &impl Fn()->bool, size_ok:&impl Fn(u64)->bool) -> Option<()> {
+    plan: &TrimFramesPlan, audio_plan: TrimAudioPlan, copy: bool, current: &impl Fn()->bool, size_ok:&impl Fn(u64)->bool) -> Option<()> {
     use std::io::{Seek, SeekFrom};
     use std::process::Stdio;
     // Only discard this job's private candidate between attempts, never a source or published name.
@@ -5366,7 +5558,8 @@ fn trim_mux_attempt(ffmpeg: &Path, input: &fs::File, output: &mut fs::File, rang
     let seek = trim_seconds_text(range.start_ms);
     if copy { cmd.args(["-ss",&seek]); }
     else { cmd.args(["-copyts","-start_at_zero"]); }
-    cmd.args(["-i","/proc/self/fd/0","-map","0:v:0","-map","0:a:0?","-sn","-dn"]);
+    cmd.args(["-i","/proc/self/fd/0","-map","0:v:0","-sn","-dn"]);
+    if audio_plan==TrimAudioPlan::Silent {cmd.arg("-an");} else {cmd.args(["-map","0:a:0"]);}
     if copy {
         cmd.args(["-c","copy"]);
     } else {
@@ -5376,16 +5569,17 @@ fn trim_mux_attempt(ffmpeg: &Path, input: &fs::File, output: &mut fs::File, rang
         let last_duration = plan.spans.last()?.1 - plan.spans.last()?.0;
         let video = format!("trim=start_frame={}:end_frame={},settb=1/1000000,setpts=max(0\\,PTS-{})",
             plan.first, plan.last.checked_add(1)?, start);
-        let audio = format!("atrim=start={seek}:end={},asetpts=PTS-{seek}/TB", trim_seconds_text(range.end_ms));
+        if let Some(filter)=audio_plan.filter(){cmd.args(["-af",&filter]).args(TRIM_AAC_ARGS);}
         let last_packet = plan.spans.len().checked_sub(1)?;
         let bsf = format!("setts=duration=if(eq(N\\,{last_packet})\\,{last_duration}\\,DURATION)");
         // Never silently convert a lossy substitute into an exact match: raw decoded
         // frame fingerprints below must still agree. An unavailable encoder is failure.
-        cmd.args(["-vf",&video,"-af",&audio,"-c:v","libx264","-preset","ultrafast","-qp","0","-bf","0",
+        cmd.args(["-vf",&video,"-c:v","libx264","-preset","ultrafast","-qp","0","-bf","0",
             "-threads:v","2","-fps_mode","passthrough","-enc_time_base:v","1:1000000",
-            "-bsf:v",&bsf,"-c:a","aac"]);
+            "-bsf:v",&bsf]);
     }
     let duration = trim_seconds_text(range.duration_ms());
+    if audio_plan!=TrimAudioPlan::Silent {cmd.args(["-movie_timescale","6000000"]);} // exact 48k sample and microsecond video edit units
     cmd.args(["-t",&duration,"-video_track_timescale","1000000","-avoid_negative_ts","disabled",
         "-f","mp4","/proc/self/fd/1"]);
     let mut child=cmd.stdin(Stdio::from(input.try_clone().ok()?)).stdout(Stdio::from(output.try_clone().ok()?))
@@ -5410,25 +5604,117 @@ fn render_proved_trim(ffmpeg:&Path,probe:&Path,input:&fs::File,output:&mut fs::F
     const UNPROVED:&str="Could not verify the selected video frames; original recording kept";
     let source=trim_probe_frames(probe,input,current).ok_or(UNPROVED)?;
     let plan=trim_frame_plan(&source,range).ok_or(UNPROVED)?;
+    const AUDIO_UNPROVED:&str="Could not verify the selected audio samples; original recording kept";
+    let audio=trim_source_audio(ffmpeg,probe,input,range,current).ok_or(AUDIO_UNPROVED)?;
+    let audio_reference=if audio==TrimAudioPlan::Silent{None}else{
+        Some(trim_audio_reference(ffmpeg,input,audio,range,current).ok_or(AUDIO_UNPROVED)?)
+    };
+    let mut audio_rejected=false;
     let reference=trim_picture_witness(ffmpeg,input,Some(&plan),current).ok_or(UNPROVED)?;
     if !trim_frame_hashes(&reference).is_some_and(|(_,v)|v.len()==plan.spans.len()){return Err(UNPROVED);}
     for copy in [true,false] {
         if !current(){return Err("Recording source authorization changed");}
-        if copy && !plan.copy_aligned {continue;}
-        if trim_mux_attempt(ffmpeg,input,output,range,&plan,copy,current,size_ok).is_none() {continue;}
+        // A video keyframe says nothing about the boundary of an audible AAC unit.
+        if copy && (!plan.copy_aligned || audio!=TrimAudioPlan::Silent) {continue;}
+        if trim_mux_attempt(ffmpeg,input,output,range,&plan,audio,copy,current,size_ok).is_none() {continue;}
         let m=output.metadata().map_err(|_|UNPROVED)?;
         let stamp=TrimSourceStamp{len:m.len(),modified:m.modified().map_err(|_|UNPROVED)?,
             unix:(m.dev(),m.ino(),m.ctime(),m.ctime_nsec())};
         if !trim_asset_metadata_matches(output,stamp){return Err(UNPROVED);}
         let Some(measured_ms) = trim_probe_frames(probe,output,current)
             .and_then(|f|trim_output_duration_ms(&plan,&f,range)) else {continue;};
+        if trim_output_audio(probe,output,audio,audio_reference.as_deref(),current).is_none(){audio_rejected=true;continue;}
         if !trim_picture_witness(ffmpeg,output,None,current)
             .is_some_and(|hashes|trim_frames_equal(&reference,&hashes,plan.spans.len())) {continue;}
         if !current(){return Err("Recording source authorization changed");}
         if !trim_asset_metadata_matches(output,stamp){return Err(UNPROVED);}
         return Ok((stamp,measured_ms));
     }
-    Err(UNPROVED)
+    Err(if audio_rejected {AUDIO_UNPROVED} else {UNPROVED})
+}
+
+#[cfg(test)]
+mod w52_selected_audio {
+    use super::*;
+    use serde_json::{Value,json};
+
+    fn crc(frames:&[(i64,i64)])->String{
+        let mut s=String::from("#tb 0: 1/48000\n#codec_id 0: pcm_s16le\n#sample_rate 0: 48000\n");
+        for &(pts,n) in frames {s.push_str(&format!("0, {pts}, {pts}, {n}, {}, 0x00000000\n",n*4));}s
+    }
+    fn stream()->Value{json!({"index":1,"codec_name":"aac","channels":2,"sample_rate":"48000","time_base":"1/48000"})}
+    fn packet(at:i64,len:i64)->Value{json!({"stream_index":1,"pts":at,"duration":len,"flags":"K_"})}
+    fn trimmed(at:i64,len:i64,skip:i64,tail:i64)->Value{
+        let mut p=packet(at,len);
+        p["side_data_list"]=json!([{"side_data_type":"Skip Samples","skip_samples":skip,"discard_padding":tail}]);p
+    }
+    fn report(packets:Vec<Value>)->String{json!({"format":{"start_time":"0.000000"},"streams":[stream()],"packets":packets}).to_string()}
+
+    #[test]
+    fn nonkey_vfr_short_tail_slices_samples_without_moving_the_video_pts(){
+        let range=ClipTrimRangeMs{start_ms:38,end_ms:111};
+        let video=[
+            TrimFrame{pts:0,duration:Some(37_000),key:true},
+            TrimFrame{pts:37_000,duration:Some(61_000),key:false},
+            TrimFrame{pts:98_000,duration:Some(13_000),key:false},
+        ];
+        let v=trim_frame_plan(&video,range).unwrap();
+        assert!(!v.copy_aligned);assert_eq!(v.first_pts,37_000);
+        assert_eq!(v.spans,vec![(0,60_000),(60_000,73_000)]);
+        // Decoder returned full last AAC unit. The MP4 presentation ends at sample
+        // 5000 (shorter than video); frame 37ms straddles the requested 38ms cut.
+        let a=TrimAudioPlan::selected((0,5120),Some((0,5000)),range).unwrap();
+        assert_eq!(a.filter().unwrap(),"asettb=1/48000,asetpts=STARTPTS+N,atrim=start_pts=1824:end_pts=5000,asetpts=PTS-1824");
+        let good=vec![trimmed(-1024,1024,1024,0),packet(0,1024),packet(1024,1024),packet(2048,1024),trimmed(3072,1024,0,920)];
+        assert_eq!(trim_audio_matches(a,&report(good.clone())),Some(()));
+        let mut bad=good.clone();bad.pop();assert_eq!(trim_audio_matches(a,&report(bad)),None);
+        let mut bad=good.clone();bad[4]=trimmed(3072,1024,0,919);assert_eq!(trim_audio_matches(a,&report(bad)),None);
+        let mut bad=good.clone();bad[2]["pts"]=json!(1025);assert_eq!(trim_audio_matches(a,&report(bad)),None);
+        let mut bad=good;bad[0]=trimmed(-1024,1024,1023,0);assert_eq!(trim_audio_matches(a,&report(bad)),None);
+    }
+    #[test]
+    fn source_timestamps_allow_clock_quantization_not_drift_or_false_eof(){
+        // Equivalent of real millisecond ticks 0,21,43,64,85; actual decoded samples stay exact.
+        assert_eq!(trim_decoded_pcm(&crc(&[(0,1024),(1008,1024),(2064,1024),(3072,1024),(4080,1024)]),48),Some((0,5120)));
+        assert_eq!(trim_decoded_pcm(&crc(&[(0,1024),(1025,1024)]),1),None);
+        assert_eq!(trim_decoded_pcm(&crc(&[(0,1024),(1056,1024),(2112,1024)]),48),None);
+        assert_eq!(trim_decoded_pcm(&crc(&[]),48),None);
+        let range=ClipTrimRangeMs{start_ms:20,end_ms:80};
+        assert!(TrimAudioPlan::selected((0,3000),Some((0,3100)),range).is_none());
+        assert!(TrimAudioPlan::selected((4000,6000),None,range).is_none());
+        assert!(TrimAudioPlan::selected((0,3000),None,ClipTrimRangeMs{start_ms:20,end_ms:20}).is_none());
+    }
+    #[test]
+    fn equal_audio_span_with_different_or_missing_encoded_access_units_is_not_success(){
+        let a="0".repeat(64);let b="1".repeat(64);
+        let reference=format!("#hash: SHA256\n#codec_id 0: aac\n0,-1024,-1024,1024,17,{a}\n0,0,0,600,11,{b}\n");
+        let row=|hash:&str|json!({"data_hash":format!("SHA256:{hash}")});
+        let report=|p:Vec<Value>|json!({"packets":p}).to_string();
+        assert_eq!(trim_audio_payload_matches(&reference,&report(vec![row(&a),row(&b)])),Some(()));
+        assert_eq!(trim_audio_payload_matches(&reference,&report(vec![row(&a),row(&a)])),None);
+        assert_eq!(trim_audio_payload_matches(&reference,&report(vec![row(&a)])),None);
+        assert_eq!(trim_audio_payload_matches(&reference,&report(vec![row(&a),row(&b),row(&b)])),None);
+    }
+    #[test]
+    fn explicit_silence_and_delayed_audio_do_not_alias_or_shift_to_zero(){
+        let silent=r#"{"streams":[],"packets":[],"format":{"start_time":"0.000000"}}"#;
+        assert_eq!(trim_audio_matches(TrimAudioPlan::Silent,silent),Some(()));
+        assert!(trim_audio_matches(TrimAudioPlan::Silent,r#"{"packets":[]}"#).is_none());
+        let range=ClipTrimRangeMs{start_ms:20,end_ms:80};
+        let a=TrimAudioPlan::selected((1200,1800),None,range).unwrap();
+        assert_eq!(trim_audio_matches(a,silent),None);
+        let delayed=report(vec![trimmed(-784,1024,1024,0),packet(240,600)]);
+        assert_eq!(trim_audio_matches(a,&delayed),Some(()));
+        assert_eq!(trim_audio_matches(TrimAudioPlan::Silent,&delayed),None);
+        assert_eq!(trim_audio_matches(a,&report(vec![packet(0,600)])),None);
+        assert_eq!(trim_audio_matches(a,&report(vec![trimmed(240,600,600,0)])),None);
+        assert_eq!(trim_audio_matches(a,&report(vec![trimmed(240,600,601,0)])),None);
+        let mut shifted:Value=serde_json::from_str(&delayed).unwrap();
+        shifted["format"]["start_time"]=json!("1.000000");
+        assert_eq!(trim_audio_matches(a,&shifted.to_string()),None);
+        for p in shifted["packets"].as_array_mut().unwrap(){p["pts"]=json!(p["pts"].as_i64().unwrap()+48_000);}
+        assert_eq!(trim_audio_matches(a,&shifted.to_string()),Some(()));
+    }
 }
 
 #[cfg(test)]
