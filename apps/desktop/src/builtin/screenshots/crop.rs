@@ -281,11 +281,7 @@ impl Screenshots {
         -> Result<CropReview, CropError>
     {
         if !self.crop_binding_current(ctx, &draft.binding) { return Err(CropError::Stale); }
-        let pixels = crop_pixels(&draft.pixels, rect)?;
-        Ok(CropReview {
-            binding: draft.binding, directory: draft.directory, source_hash: draft.source_hash,
-            rect, pixels, reviewed_frame: self.ctx.cumulative_frame_nr(),
-        })
+        freeze_crop(draft, rect, self.ctx.cumulative_frame_nr())
     }
 
     /// Consume a single review, even on error/cancel. No mutation is possible
@@ -305,10 +301,188 @@ impl Screenshots {
         if !current || !fresh_affirmative(confirmed, review.reviewed_frame, self.ctx.cumulative_frame_nr(),
             self.ctx.current_pass_index() as usize, self.ctx.will_discard(), focused) { return Err(CropError::Stale); }
         #[cfg(target_os = "linux")]
-        { native::publish_copy(review) }
+        { native::publish_copy(review, || true) }
         #[cfg(not(target_os = "linux"))]
         { let _ = review; Err(CropError::Unavailable) }
     }
+}
+
+
+fn freeze_crop(draft: CropDraft, rect: CropRect, reviewed_frame: u64) -> Result<CropReview, CropError> {
+    let pixels = crop_pixels(&draft.pixels, rect)?;
+    Ok(CropReview {
+        binding: draft.binding, directory: draft.directory, source_hash: draft.source_hash,
+        rect, pixels, reviewed_frame,
+    })
+}
+
+/// SteamGameMode Gallery owns a different decoded view from the Screenshots
+/// extension. Carry its actual displayed version and already-open album
+/// directory to the worker; neither a row ordinal nor a pathname is a lease.
+#[cfg(target_os = "linux")]
+pub(crate) struct GalleryCropSource {
+    pub(crate) owner: model::SteamId,
+    pub(crate) root: PathBuf,
+    pub(crate) app: AppId,
+    pub(crate) path: PathBuf,
+    pub(crate) directory: std::sync::Arc<std::fs::File>,
+    pub(crate) version: (u64, u64, u64, i64, i64, (i64, i64)),
+    pub(crate) login: u64,
+    pub(crate) visit: u64,
+    pub(crate) instance: u64,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct GalleryCropPermit {
+    clock: std::time::Instant,
+    pulse: std::sync::atomic::AtomicU64,
+    state: std::sync::atomic::AtomicU8,
+}
+
+#[cfg(target_os = "linux")]
+impl GalleryCropPermit {
+    const OPEN: u8 = 0;
+    const ARMED: u8 = 1;
+    const CLAIMED: u8 = 2;
+    const RETIRED: u8 = 3;
+    // Bound liveness if a gallery is replaced without another render. A
+    // current publication worker requests a new owner frame while waiting.
+    const PULSE_MAX_MS: u64 = 750;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            clock: std::time::Instant::now(),
+            pulse: std::sync::atomic::AtomicU64::new(0),
+            state: std::sync::atomic::AtomicU8::new(Self::OPEN),
+        }
+    }
+
+    fn tick(&self) -> u64 {
+        u64::try_from(self.clock.elapsed().as_millis()).unwrap_or(u64::MAX - 1).saturating_add(1)
+    }
+
+    pub(crate) fn pulse_current_owner(&self) {
+        self.pulse.store(self.tick(), std::sync::atomic::Ordering::Release);
+    }
+
+    fn is_recent_at(now: u64, pulse: u64) -> bool {
+        pulse != 0 && now.checked_sub(pulse).is_some_and(|age| age <= Self::PULSE_MAX_MS)
+    }
+
+    fn recent(&self) -> bool {
+        let pulse = self.pulse.load(std::sync::atomic::Ordering::Acquire);
+        Self::is_recent_at(self.tick(), pulse)
+    }
+
+    fn may_prepare(&self) -> bool { self.recent() && self.is_open() }
+
+    fn is_open(&self) -> bool {
+        self.state.load(std::sync::atomic::Ordering::Acquire) == Self::OPEN
+    }
+
+    /// Call only on a fresh affirmative event in the reviewed owner's frame.
+    pub(crate) fn arm(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.recent() && self.state.compare_exchange(Self::OPEN, Self::ARMED,
+            Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    pub(crate) fn revoke(&self) {
+        use std::sync::atomic::Ordering;
+        let _ = self.state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |s|
+            matches!(s, Self::OPEN | Self::ARMED).then_some(Self::RETIRED));
+    }
+
+    fn armed(&self) -> bool {
+        self.recent() && self.state.load(std::sync::atomic::Ordering::Acquire) == Self::ARMED
+    }
+
+    fn claim_link(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        // Cancel wins until this point; after this point only the real
+        // verified publication receipt can describe the outcome.
+        self.recent() && self.state.compare_exchange(Self::ARMED, Self::CLAIMED,
+            Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct GalleryCropDraft {
+    draft: CropDraft,
+    permit: std::sync::Arc<GalleryCropPermit>,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct GalleryCropReview {
+    review: CropReview,
+    permit: std::sync::Arc<GalleryCropPermit>,
+}
+
+#[cfg(target_os = "linux")]
+impl GalleryCropSource {
+    /// Worker-only: open and verify the exact displayed source with the signed
+    /// native decoder. Only the bounded preview is handed to the renderer.
+    pub(crate) fn read(self, permit: std::sync::Arc<GalleryCropPermit>)
+        -> Result<(GalleryCropDraft, RgbaImage), CropError>
+    {
+        if !permit.may_prepare() { return Err(CropError::Cancelled); }
+        let draft = native::read_gallery(self)?;
+        if !permit.may_prepare() { return Err(CropError::Cancelled); }
+        let preview = small_preview(&draft.pixels);
+        Ok((GalleryCropDraft { draft, permit }, preview))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl GalleryCropDraft {
+    pub(crate) fn dimensions(&self) -> (u32, u32) { self.draft.dimensions() }
+
+    /// Worker-only: freeze the exact pixels; preview and save use this one
+    /// review value. Freezing and drawing do not arm the permit.
+    pub(crate) fn review(self, rect: CropRect) -> Result<(GalleryCropReview, RgbaImage), CropError> {
+        if !self.permit.may_prepare() { return Err(CropError::Cancelled); }
+        let review = freeze_crop(self.draft, rect, 0)?;
+        let preview = review.preview();
+        if !self.permit.may_prepare() { return Err(CropError::Cancelled); }
+        Ok((GalleryCropReview { review, permit: self.permit }, preview))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl GalleryCropReview {
+    pub(crate) fn dimensions(&self) -> (u32, u32) { self.review.dimensions() }
+
+    /// Worker-only; final source reopen, hash and a live one-shot permit are
+    /// required before the anonymous staged file is made visible.
+    pub(crate) fn publish(self) -> Result<CropCopy, CropError> {
+        let Self { review, permit } = self;
+        if !permit.armed() { return Err(CropError::Cancelled); }
+        native::publish_copy(review, || permit.claim_link())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn w52_gallery_crop_permit_revocation_and_freshness() {
+    assert!(!GalleryCropPermit::is_recent_at(1, 0));
+    assert!(!GalleryCropPermit::is_recent_at(19, 20));
+    assert!(GalleryCropPermit::is_recent_at(751, 1));
+    assert!(!GalleryCropPermit::is_recent_at(752, 1));
+    let permit = GalleryCropPermit::new();
+    assert!(!permit.claim_link());
+    permit.pulse_current_owner();
+    assert!(permit.arm());
+    assert!(!permit.arm());
+    permit.revoke();
+    permit.pulse_current_owner();
+    assert!(!permit.claim_link());
+    assert!(!permit.arm());
+    let permit = GalleryCropPermit::new();
+    permit.pulse_current_owner();
+    assert!(permit.arm());
+    assert!(permit.claim_link());
+    permit.revoke();
+    assert!(!permit.claim_link());
 }
 
 #[cfg(target_os = "linux")]
@@ -406,8 +580,41 @@ mod native {
         Ok(bytes)
     }
 
+    pub(super) fn read_gallery(source: GalleryCropSource) -> Result<CropDraft, CropError> {
+        if source.login == 0 || source.visit == 0 || source.instance == 0 {
+            return Err(CropError::Stale);
+        }
+        let scope = Scope { owner: Some(source.owner), root: source.root, shared: false };
+        owned_path(&scope, source.app, &source.path).ok_or(CropError::Stale)?;
+        let album_dir = directory_id(&source.directory).map_err(|_| CropError::Stale)?;
+        let file = open_at(&source.directory, source.path.file_name().ok_or(CropError::Stale)?,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .map_err(|e| os_error(e, CropError::Stale))?;
+        let observed = file.metadata().map_err(|_| CropError::Stale)?;
+        let version = (observed.dev(), observed.ino(), observed.len(),
+            observed.mtime(), observed.mtime_nsec(), (observed.ctime(), observed.ctime_nsec()));
+        if version != source.version { return Err(CropError::Stale); }
+        let stamp = shot_stamp(&observed).ok_or(CropError::Stale)?;
+        let binding = Binding {
+            scope, lease: ShotDecodeLease {
+                source: super::super::ShotSource { path: source.path, stamp },
+                generation: source.visit, request: source.instance,
+            },
+            app_id: source.app, filter_app: Some(source.app), filter_kind: Some(MediaKind::Screenshot),
+            view_epoch: source.login, ticket: source.instance,
+        };
+        read_draft_bound(binding, Some(album_dir))
+    }
+
     pub(super) fn read_draft(binding: Binding) -> Result<CropDraft, CropError> {
+        read_draft_bound(binding, None)
+    }
+
+    fn read_draft_bound(binding: Binding, parent: Option<(u64, u64)>) -> Result<CropDraft, CropError> {
         let source = open_source(&binding)?;
+        if parent.is_some_and(|expected| expected != source.directory.parent) {
+            return Err(CropError::Stale);
+        }
         let bytes = exact_bytes(&source.file, binding.lease.source.stamp)?;
         let source_hash = Sha256::digest(&bytes).into();
         let pixels = decode_pixels(&bytes)?;
@@ -511,7 +718,7 @@ mod native {
         assert_eq!(os_error(io::Error::from_raw_os_error(libc::EIO), CropError::WriteFailed), CropError::WriteFailed);
     }
 
-    pub(super) fn publish_copy(review: CropReview) -> Result<CropCopy, CropError> {
+    pub(super) fn publish_copy(review: CropReview, allow_link: impl FnOnce() -> bool) -> Result<CropCopy, CropError> {
         // Verify the original permissions/identity before creating anything;
         // actual encoded data is always the exact immutable reviewed pixels.
         let first = verify_source(&review)?;
@@ -529,6 +736,7 @@ mod native {
         // Final reopen rechecks the exact directory, original stamp and
         // contents; link to that directory handle (not a re-resolved path).
         let live = verify_source(&review)?;
+        if !allow_link() { return Err(CropError::Cancelled); }
         let name = link_unique(&stage, &live.parent)?;
         // After link the file may exist even if the next check fails. Never
         // clean up by deleting or retrying: truthful unconfirmed outcome.

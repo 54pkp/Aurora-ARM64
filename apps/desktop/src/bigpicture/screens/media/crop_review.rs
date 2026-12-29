@@ -1,0 +1,812 @@
+//! Input and presentation for the owned screenshot crop review.
+//!
+//! Source rectangles use raw decoded pixels, never the gallery thumbnail
+//! dimensions. This module does not acquire source or publication authority.
+use crate::builtin::screenshots::crop::CropRect;
+use egui::{Pos2, Rect, pos2, vec2};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Edge {
+    Left,
+    Top,
+    Right,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Selection {
+    size: (u32, u32),
+    rect: CropRect,
+}
+
+impl Selection {
+    fn whole(size: (u32, u32)) -> Option<Self> {
+        let (width, height) = size;
+        (width > 0 && height > 0).then_some(Self {
+            size,
+            rect: CropRect { x: 0, y: 0, width, height },
+        })
+    }
+
+    fn axis_points(a: f32, b: f32, min: f32, extent: f32, count: u32) -> (u32, u32) {
+        let to_pixel = |p: f32| {
+            let p = ((f64::from(p) - f64::from(min)) / f64::from(extent)).clamp(0.0, 1.0)
+                * f64::from(count);
+            let exact = p.round();
+            if (p - exact).abs() < 1e-9 { exact } else { p }
+        };
+        let first = to_pixel(a.min(b)).floor() as u32;
+        let last = to_pixel(a.max(b)).ceil() as u32;
+        let first = first.min(count - 1);
+        (first, last.clamp(first + 1, count))
+    }
+
+    fn from_drag(self, canvas: Rect, start: Pos2, end: Pos2) -> Option<CropRect> {
+        if !canvas.is_finite() || !canvas.is_positive()
+            || !start.x.is_finite() || !start.y.is_finite()
+            || !end.x.is_finite() || !end.y.is_finite() || !canvas.contains(start)
+        {
+            return None;
+        }
+        let (x, right) = Self::axis_points(start.x, end.x, canvas.left(), canvas.width(), self.size.0);
+        let (y, bottom) = Self::axis_points(start.y, end.y, canvas.top(), canvas.height(), self.size.1);
+        Some(CropRect { x, y, width: right - x, height: bottom - y })
+    }
+
+    fn nudge(&mut self, edge: Edge, step: i32) {
+        let CropRect { x, y, width, height } = self.rect;
+        let (mut l, mut t, mut r, mut b) = (x, y, x + width, y + height);
+        match edge {
+            Edge::Left => l = l.saturating_add_signed(step).min(r - 1),
+            Edge::Top => t = t.saturating_add_signed(step).min(b - 1),
+            Edge::Right => r = r.saturating_add_signed(step).clamp(l + 1, self.size.0),
+            Edge::Bottom => b = b.saturating_add_signed(step).clamp(t + 1, self.size.1),
+        }
+        self.rect = CropRect { x: l, y: t, width: r - l, height: b - t };
+    }
+
+    fn screen_rect(self, canvas: Rect) -> Rect {
+        let x = |p: u32| canvas.left() + canvas.width() * p as f32 / self.size.0 as f32;
+        let y = |p: u32| canvas.top() + canvas.height() * p as f32 / self.size.1 as f32;
+        let r = self.rect;
+        Rect::from_min_max(pos2(x(r.x), y(r.y)), pos2(x(r.x + r.width), y(r.y + r.height)))
+    }
+}
+
+fn fit_pixels(area: Rect, (w, h): (u32, u32)) -> Option<Rect> {
+    if !area.is_finite() || !area.is_positive() || w == 0 || h == 0 {
+        return None;
+    }
+    let size = vec2(w as f32, h as f32);
+    let scale = (area.width() / size.x).min(area.height() / size.y);
+    Some(Rect::from_center_size(area.center(), size * scale))
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    canvas: Rect,
+    start: Pos2,
+    before: CropRect,
+}
+
+#[derive(Default)]
+struct EditPointer {
+    drag: Option<Drag>,
+    // A resize, pointer loss or Cancel while held cannot yield a new action
+    // when the release from that same interaction reaches the next frame.
+    drained: bool,
+}
+
+impl EditPointer {
+    fn start(&mut self, selection: Selection, canvas: Rect, at: Pos2) -> bool {
+        if self.drained || self.drag.is_some() || selection.from_drag(canvas, at, at).is_none() {
+            return false;
+        }
+        self.drag = Some(Drag { canvas, start: at, before: selection.rect });
+        true
+    }
+
+    fn update(&mut self, selection: &mut Selection, canvas: Rect, at: Pos2) {
+        if let Some(drag) = self.drag {
+            if drag.canvas != canvas {
+                self.cancel(selection);
+            } else if let Some(rect) = selection.from_drag(canvas, drag.start, at) {
+                selection.rect = rect;
+            } else {
+                self.cancel(selection);
+            }
+        }
+    }
+
+    fn cancel(&mut self, selection: &mut Selection) {
+        if let Some(drag) = self.drag.take() {
+            selection.rect = drag.before;
+            self.drained = true;
+        }
+    }
+
+    fn release(&mut self) -> bool {
+        let ended = self.drag.take().is_some();
+        let drained = std::mem::take(&mut self.drained);
+        ended || drained
+    }
+
+    fn blocked(&self) -> bool {
+        self.drag.is_some() || self.drained
+    }
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+
+    #[test]
+    fn w52_gallery_crop_letterboxed_drag_uses_raw_pixels_at_all_scales() {
+        for scale in [1.0, 1.25, 1.42, 1.50] {
+            let stage = Rect::from_min_size(pos2(20.0, 40.0), vec2(320.0, 240.0) * scale);
+            let canvas = fit_pixels(stage, (3840, 1920)).unwrap();
+            let s = Selection::whole((3840, 1920)).unwrap();
+            assert!(canvas.top() > stage.top());
+            assert!(s.from_drag(canvas, stage.left_top(), canvas.center()).is_none());
+            let at = |x, y| canvas.min + vec2(canvas.width() * x, canvas.height() * y);
+            let a = at(0.25, 0.25);
+            let b = at(0.75, 0.75);
+            let forward = s.from_drag(canvas, a, b).unwrap();
+            assert_eq!(Some(forward), s.from_drag(canvas, b, a));
+            // Fraction-to-pixel roundoff cannot lose a boundary pixel.
+            assert!(forward.x.abs_diff(960) <= 1 && forward.y.abs_diff(480) <= 1);
+            assert!(forward.width.abs_diff(1920) <= 2 && forward.height.abs_diff(960) <= 2);
+            let cut = Selection { rect: forward, ..s }.screen_rect(canvas);
+            assert!(canvas.contains_rect(cut));
+            assert_eq!(s.from_drag(canvas, canvas.max, canvas.max),
+                Some(CropRect { x: 3839, y: 1919, width: 1, height: 1 }));
+        }
+    }
+
+    #[test]
+    fn w52_gallery_crop_edges_never_cross_or_escape_the_source() {
+        let mut s = Selection::whole((5, 3)).unwrap();
+        s.nudge(Edge::Left, 100);
+        s.nudge(Edge::Top, 100);
+        s.nudge(Edge::Right, -100);
+        s.nudge(Edge::Bottom, -100);
+        assert_eq!(s.rect, CropRect { x: 4, y: 2, width: 1, height: 1 });
+        s.nudge(Edge::Left, -100);
+        s.nudge(Edge::Top, -100);
+        s.nudge(Edge::Right, 100);
+        s.nudge(Edge::Bottom, 100);
+        assert_eq!(s, Selection::whole((5, 3)).unwrap());
+    }
+
+    #[test]
+    fn w52_gallery_crop_touch_resize_or_cancel_retires_the_old_release() {
+        let canvas = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 100.0));
+        let mut s = Selection::whole((200, 100)).unwrap();
+        let mut p = EditPointer::default();
+        assert!(p.start(s, canvas, pos2(11.0, 12.0)));
+        p.update(&mut s, canvas, pos2(50.0, 30.0));
+        assert_ne!(s, Selection::whole((200, 100)).unwrap());
+        p.update(&mut s, canvas.translate(vec2(1.0, 0.0)), pos2(80.0, 70.0));
+        assert_eq!(s, Selection::whole((200, 100)).unwrap());
+        assert!(p.blocked());
+        assert!(!p.start(s, canvas, pos2(11.0, 12.0)));
+        assert!(p.release());
+        assert!(!p.blocked());
+        assert!(p.start(s, canvas, pos2(11.0, 12.0)));
+        p.update(&mut s, canvas, pos2(90.0, 75.0));
+        assert!(p.release());
+        assert_eq!(s.rect, CropRect { x: 11, y: 12, width: 79, height: 63 });
+    }
+}
+
+use super::*;
+use crate::builtin::screenshots::crop::{
+    CropCopy, CropError, GalleryCropDraft, GalleryCropPermit, GalleryCropReview, GalleryCropSource,
+};
+use crate::bigpicture::steam_skin::SpPalette;
+use crate::bigpicture::steam_ui::primitives::{SpButtonKind, sp_button};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CurrentShot {
+    owner: u64,
+    login: u64,
+    visit: u64,
+    page: AppId,
+    app: AppId,
+    root: PathBuf,
+    path: PathBuf,
+    stamp: FileStamp,
+    tab: MediaTab,
+}
+
+impl CurrentShot {
+    /// Admission is a projection of actual Gallery state. Do not read a
+    /// source, match by name, select a replacement, or use a grid thumbnail.
+    fn inspect(
+        g: &Gallery, app: &SteamApp, page: AppId, visit: u64,
+    ) -> Option<(Self, Arc<File>)> {
+        if !g.same_scope(app, page) || g.shared || !g.tab.kind_filter().is_none_or(|kind| kind == MediaKind::Screenshot)
+            || g.pending.is_some() || g.texture.is_none() || g.fullscreen
+            || g.cloud_fullscreen.is_some() || app.state.account == "demo"
+            || client::store::preview_root().is_some() || visit == 0 || app.state.launch_epoch == 0
+        {
+            return None;
+        }
+        let a = g.album.as_ref()?;
+        let source = a.sources.get(a.at)?;
+        if matches!(source, EntrySource::Recordings) || a.current_kind() != Some(MediaKind::Screenshot) {
+            return None;
+        }
+        let stamp = a.inspected?;
+        if stamp.1 == 0 || stamp.2 == 0 || stamp.2 > (40 << 20)
+            || a.selected_id != Some(FileIdentity(stamp.0, stamp.1))
+            || a.thumb_stamps.get(a.at).copied().flatten() != Some(stamp)
+        {
+            return None;
+        }
+        let (directory, parent) = a.entry_dir_handle(a.at)?;
+        let owner = app.state.steam_id;
+        let account = model::account_id(owner);
+        if owner == 0 || account == 0 || !app.local.steam_root.is_absolute() { return None; }
+        let root = app.local.steam_root.clone();
+        let remote = root.join("userdata").join(account.to_string()).join("760").join("remote");
+        let game = parent.parent()?.file_name()?.to_str()?.parse::<AppId>().ok()?;
+        if game == 0 || (page != 0 && game != page)
+            || parent != remote.join(game.to_string()).join("screenshots").as_path()
+        {
+            return None;
+        }
+        let path = a.entry_path(a.at)?;
+        let name = path.file_name()?;
+        if name.as_encoded_bytes().starts_with(b".")
+            || !path.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|ext|
+                ["png", "jpg", "jpeg"].iter().any(|format| ext.eq_ignore_ascii_case(format)))
+        {
+            return None;
+        }
+        Some((Self {
+            owner, login: app.state.launch_epoch, visit, page, app: game, root, path,
+            stamp, tab: g.tab,
+        }, Arc::clone(directory)))
+    }
+
+    fn into_worker(self, directory: Arc<File>, instance: u64) -> GalleryCropSource {
+        let FileStamp(dev, ino, len, secs, nanos, changed) = self.stamp;
+        GalleryCropSource {
+            owner: self.owner, root: self.root, app: self.app, path: self.path, directory,
+            version: (dev, ino, len, secs, nanos, changed),
+            login: self.login, visit: self.visit, instance,
+        }
+    }
+}
+
+pub(super) fn offer(g: &Gallery, app: &SteamApp, page: AppId, visit: u64) -> bool {
+    CurrentShot::inspect(g, app, page, visit).is_some()
+}
+
+type Job<T> = oneshot::Receiver<Result<T, CropError>>;
+type Decoded = (GalleryCropDraft, image::RgbaImage);
+type Reviewed = (GalleryCropReview, image::RgbaImage);
+
+// At most one crop worker across cancelled/reopened galleries. The slot is
+// held until actual decoding/freezing/encoding exits, not until a UI is closed.
+struct WorkerSlot;
+static CROP_WORKER: AtomicBool = AtomicBool::new(false);
+
+impl WorkerSlot {
+    fn take() -> Option<Self> {
+        CROP_WORKER.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        Some(Self)
+    }
+}
+
+impl Drop for WorkerSlot {
+    fn drop(&mut self) { CROP_WORKER.store(false, Ordering::Release); }
+}
+
+fn work<T: Send + 'static>(
+    app: &SteamApp, ctx: &egui::Context,
+    task: impl FnOnce() -> Result<T, CropError> + Send + 'static,
+) -> Result<Job<T>, CropError> {
+    let slot = WorkerSlot::take().ok_or(CropError::Unavailable)?;
+    let (tx, rx) = oneshot::channel();
+    let wake = ctx.clone();
+    app._rt.spawn_blocking(move || {
+        let result = task();
+        drop(slot);
+        if tx.send(result).is_ok() { wake.request_repaint(); }
+    });
+    Ok(rx)
+}
+
+fn result<T>(job: &mut Job<T>) -> Option<Result<T, CropError>> {
+    match job.try_recv() {
+        Ok(result) => Some(result),
+        Err(oneshot::error::TryRecvError::Empty) => None,
+        Err(oneshot::error::TryRecvError::Closed) => Some(Err(CropError::ReadFailed)),
+    }
+}
+
+enum Stage {
+    Reading(Job<Decoded>),
+    Edit {
+        draft: GalleryCropDraft,
+        image: egui::TextureHandle,
+        selection: Selection,
+        pointer: EditPointer,
+    },
+    Previewing(Job<Reviewed>),
+    Review { review: GalleryCropReview, image: egui::TextureHandle },
+    Saving { job: Job<CropCopy>, expected: (u32, u32) },
+    Error(CropError),
+}
+
+impl Stage {
+    fn card_key(&self) -> u8 {
+        match self {
+            Self::Reading(_) => 1,
+            Self::Edit { .. } => 2,
+            Self::Previewing(_) => 3,
+            Self::Review { .. } => 4,
+            Self::Saving { .. } => 5,
+            Self::Error(_) => 6,
+        }
+    }
+}
+
+pub(super) struct Modal {
+    key: CurrentShot,
+    instance: u64,
+    pub(super) return_focus: Id,
+    stage: Stage,
+    permit: Arc<GalleryCropPermit>,
+    fence: MediaD01KeyFence,
+    shown_as: Option<Id>,
+    seen_review: Option<u64>,
+}
+
+impl Drop for Modal {
+    fn drop(&mut self) { self.permit.revoke(); }
+}
+
+impl Modal {
+    fn current(&self, g: &Gallery, app: &SteamApp, page: AppId, visit: u64) -> bool {
+        CurrentShot::inspect(g, app, page, visit).is_some_and(|(key, _)| key == self.key)
+    }
+
+    fn action(&self, name: &'static str) -> Id {
+        button_id(self.instance, self.stage.card_key(), name)
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) -> Option<bool> {
+        let stage = match &mut self.stage {
+            Stage::Reading(job) => result(job).map(|found| found.and_then(|(draft, image)| {
+                let selection = Selection::whole(draft.dimensions()).ok_or(CropError::InvalidSelection)?;
+                let image = texture(ctx, self.instance, "source", image);
+                Ok(Stage::Edit { draft, image, selection, pointer: EditPointer::default() })
+            })),
+            Stage::Previewing(job) => result(job).map(|found| found.map(|(review, image)| {
+                let image = texture(ctx, self.instance, "preview", image);
+                Stage::Review { review, image }
+            })),
+            Stage::Saving { job, expected } => {
+                let found = result(job)?;
+                match found {
+                    Ok(receipt) if receipt.dimensions == *expected && receipt.bytes > 0
+                        && receipt.path.parent() == self.key.path.parent()
+                        && receipt.path != self.key.path
+                        && receipt.path.file_name().and_then(std::ffi::OsStr::to_str)
+                            .is_some_and(|name| name.starts_with("aurora-crop-") && name.ends_with(".png")) => {
+                        return Some(true);
+                    }
+                    Ok(_) => Some(Err(CropError::PublicationUnconfirmed)),
+                    Err(error) => Some(Err(error)),
+                }
+            }
+            _ => None,
+        };
+        if let Some(stage) = stage {
+            self.stage = stage.unwrap_or_else(Stage::Error);
+            self.seen_review = None;
+            return Some(false);
+        }
+        None
+    }
+}
+
+fn texture(
+    ctx: &egui::Context, instance: u64, stage: &str, rgba: image::RgbaImage,
+) -> egui::TextureHandle {
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    ctx.load_texture(format!("gallery-crop-{stage}-{instance}"), image, egui::TextureOptions::LINEAR)
+}
+
+fn button_id(instance: u64, phase: u8, name: &'static str) -> Id {
+    Id::new(("gallery-crop", instance, phase, name))
+}
+
+pub(super) fn begin(
+    bp: &mut BigPicture, ui: &Ui, f: &mut Frame, page: AppId, origin: Id,
+) -> bool {
+    if !window_live(ui) { return false; }
+    let Some((key, dir)) = CurrentShot::inspect(&bp.media, f.app, page, bp.page_focus_epoch) else {
+        return false;
+    };
+    let instance = next_media_d01_instance();
+    if instance == 0 { return false; }
+    let source = key.clone().into_worker(dir, instance);
+    let permit = Arc::new(GalleryCropPermit::new());
+    permit.pulse_current_owner();
+    let worker_permit = Arc::clone(&permit);
+    let stage = work(f.app, ui.ctx(), move || source.read(worker_permit))
+        .map_or_else(Stage::Error, Stage::Reading);
+    let state = Modal {
+        key, instance, return_focus: origin, stage, permit,
+        fence: MediaD01KeyFence::default(), shown_as: None, seen_review: None,
+    };
+    restore_focus(&mut bp.focus, state.action("cancel"));
+    bp.focus.take_press();
+    bp.media.pending_focus = None;
+    bp.media.crop = Some(state);
+    ui.ctx().request_repaint();
+    true
+}
+
+fn copy_error(error: CropError) -> &'static str {
+    match error {
+        CropError::Unavailable => t!("Crop copy is temporarily unavailable."),
+        CropError::Stale => t!("The selected screenshot changed. Reopen it to crop."),
+        CropError::InvalidSelection => t!("Select at least one pixel."),
+        CropError::TooLarge => t!("This screenshot is too large to crop."),
+        CropError::Cancelled => t!("Crop copy cancelled."),
+        CropError::ReadFailed | CropError::DecodeFailed => t!("This screenshot file is missing or unreadable."),
+        CropError::PermissionDenied => t!("Permission denied"),
+        CropError::StorageFull => t!("Not enough disk space"),
+        CropError::EncodeFailed | CropError::WriteFailed | CropError::NameCollision =>
+            t!("Couldn't save a cropped copy."),
+        CropError::PublicationUnconfirmed =>
+            t!("A copy may exist. Check the gallery before trying again."),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Geometry {
+    clip: Rect,
+    image: Rect,
+    status_y: f32,
+    controls: Rect,
+    cancel: Rect,
+    yes: Rect,
+}
+
+fn geometry(card: Rect, clip: Rect, scale: f32, edit: bool) -> Geometry {
+    let inset = card.shrink2(vec2(22.0 * scale, 14.0 * scale));
+    let footer_h = 42.0 * scale;
+    let controls_h = if edit { 63.0 * scale } else { 0.0 };
+    let footer_top = inset.bottom() - footer_h;
+    let mid = inset.center().x;
+    let gap = 8.0 * scale;
+    let cancel = Rect::from_min_max(pos2(inset.left(), footer_top), pos2(mid-gap, inset.bottom()));
+    let yes = Rect::from_min_max(pos2(mid+gap, footer_top), inset.right_bottom());
+    let controls = Rect::from_min_max(
+        pos2(inset.left(), footer_top - controls_h - 9.0 * scale),
+        pos2(inset.right(), footer_top - 9.0 * scale),
+    );
+    let status_y = controls.top() - 20.0 * scale;
+    let image = Rect::from_min_max(pos2(inset.left(), inset.top() + 42.0 * scale),
+        pos2(inset.right(), status_y - 11.0 * scale));
+    Geometry { clip: clip.intersect(card), image, status_y, controls, cancel, yes }
+}
+
+fn visible_image(p: &egui::Painter, clip: Rect, texture: &egui::TextureHandle, canvas: Rect) -> bool {
+    if !canvas.is_positive() || !clip.contains_rect(canvas) { return false; }
+    p.with_clip_rect(clip).image(texture.id(), canvas,
+        Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+    true
+}
+
+fn pulse_input(ui: &Ui, edit: &mut EditPointer, s: &mut Selection, canvas: Rect, ready: bool) -> bool {
+    if !ready || edit.drag.is_some_and(|d| d.canvas != canvas) {
+        edit.cancel(s);
+    }
+    let mut consumed = edit.blocked();
+    ui.input(|i| {
+        for event in &i.events {
+            match *event {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. }
+                    if ready => { consumed |= edit.start(*s, canvas, pos); }
+                egui::Event::PointerMoved(pos) if ready => edit.update(s, canvas, pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => {
+                    if ready { edit.update(s, canvas, pos); }
+                    consumed |= edit.release();
+                }
+                egui::Event::PointerGone | egui::Event::WindowFocused(false)
+                    | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. } => {
+                    consumed |= edit.blocked();
+                    edit.cancel(s);
+                }
+                _ => {}
+            }
+        }
+        // A platform cancellation need not carry a corresponding pointer-up.
+        // Still drain this frame; the next genuinely fresh gesture may start.
+        if !i.pointer.primary_down() && edit.blocked() {
+            edit.cancel(s);
+            consumed |= edit.release();
+        }
+    });
+    consumed
+}
+
+fn window_live(ui: &Ui) -> bool {
+    ui.is_enabled() && ui.is_visible() && ui.input(|i| i.raw.focused
+        && i.viewport().focused != Some(false) && i.viewport().minimized != Some(true)
+        && !i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))))
+}
+
+fn fresh_preview(prior: Option<u64>, frame: u64, pass: usize, discard: bool, visible: bool) -> bool {
+    visible && pass == 0 && !discard && prior.is_some_and(|seen| seen < frame)
+}
+
+fn close(bp: &mut BigPicture, ui: &Ui, target: Id) {
+    bp.media.trim_child_return_edge = true;
+    bp.media.pending_focus = Some(target);
+    restore_focus(&mut bp.focus, target);
+    bp.focus.take_press();
+    ui.ctx().request_repaint();
+}
+
+pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: AppId, area: Rect) -> bool {
+    let Some(mut modal) = bp.media.crop.take() else { return false; };
+    // No positive action, repaint liveness or feedback for a vanished owner,
+    // changed root/tab/source, another visit, or a non-input-owned frame.
+    if !modal.current(&bp.media, f.app, page, bp.page_focus_epoch) || !window_live(ui) {
+        close(bp, ui, shot_focus_id());
+        return true;
+    }
+    if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
+        modal.permit.pulse_current_owner();
+    }
+    bp.media.step = 0;
+    bp.media.page_step = 0;
+    bp.media.select_index = None;
+    match modal.poll(ui.ctx()) {
+        Some(true) => {
+            bp.media.refresh = true;
+            f.app.toast(f.now, t!("Cropped copy saved"), "");
+            close(bp, ui, modal.return_focus);
+            return true;
+        }
+        Some(false) => {
+            restore_focus(&mut bp.focus, modal.action("cancel"));
+            bp.focus.take_press();
+            ui.ctx().request_repaint();
+        }
+        None => {}
+    }
+
+    let scale = super::super::steam_views_scale(bp, ui, f)
+        .min(area.width() / 765.0).min(area.height() / 470.0);
+    if !area.is_positive() || !scale.is_finite() || scale <= 0.0 {
+        close(bp, ui, modal.return_focus);
+        return true;
+    }
+    let target = Rect::from_center_size(area.center(), vec2(745.0, 450.0) * scale);
+    let shown_as = media_d01_identity(modal.instance, Id::new(modal.stage.card_key()), target,
+        area.intersect(ui.clip_rect()));
+    if modal.shown_as != Some(shown_as) {
+        modal.seen_review = None;
+        modal.shown_as = Some(shown_as);
+    }
+    let cancel_id = modal.action("cancel");
+    let yes_id = modal.action("positive");
+    let phase = modal.stage.card_key();
+    let edit = matches!(&modal.stage, Stage::Edit { .. });
+    let (card, chrome, entrance) = zoo::paint_d01_entrance_gated(
+        ui, area, target, scale, ui.is_enabled(), shown_as, true, 1.0,
+    );
+    let g = geometry(card, area.intersect(ui.clip_rect()), scale, edit);
+    let ready = modal.fence.ready(ui, shown_as, entrance.confirmation_allowed());
+    let p = ui.painter().with_clip_rect(g.clip);
+    paint::line(&p, pos2(card.center().x, card.top() + 27.0 * scale), Align2::CENTER_CENTER,
+        t!("Crop screenshot"), w::font_bold(23.0 * scale), SpPalette::HIGH_EMPHASIS, card.width() - 32.0 * scale);
+
+    let mut selected_dims = None;
+    let mut more = None;
+    let mut full_preview = false;
+    let mut full_editor = false;
+    let mut consumed_pointer = false;
+    match &mut modal.stage {
+        Stage::Reading(_) | Stage::Previewing(_) => {
+            more = Some(t!("Loading…"));
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+        Stage::Saving { .. } => {
+            more = Some(t!("Saving"));
+            // Refresh the just-in-time owner witness only while this actual
+            // modal is current; cancellation/back revokes it synchronously.
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
+        Stage::Error(error) => more = Some(copy_error(*error)),
+        Stage::Edit { image, selection, pointer, .. } => {
+            let canvas = fit_pixels(g.image, selection.size);
+            if let Some(canvas) = canvas.filter(|at| visible_image(&p, g.clip, image, *at)) {
+                full_editor = true;
+                consumed_pointer = pulse_input(ui, pointer, selection, canvas, ready);
+                let inside = selection.screen_rect(canvas);
+                let shade = Color32::from_black_alpha(154);
+                for outside in [
+                    Rect::from_min_max(canvas.min, pos2(canvas.right(), inside.top())),
+                    Rect::from_min_max(pos2(canvas.left(), inside.bottom()), canvas.max),
+                    Rect::from_min_max(pos2(canvas.left(), inside.top()), pos2(inside.left(), inside.bottom())),
+                    Rect::from_min_max(pos2(inside.right(), inside.top()), pos2(canvas.right(), inside.bottom())),
+                ] {
+                    if outside.is_positive() { p.rect_filled(outside, egui::CornerRadius::ZERO, shade); }
+                }
+                p.rect_stroke(inside, egui::CornerRadius::ZERO,
+                    egui::Stroke::new(2.0 * scale, SpPalette::HIGH_EMPHASIS), egui::StrokeKind::Inside);
+            } else {
+                pointer.cancel(selection);
+            }
+            selected_dims = Some((selection.rect.width, selection.rect.height));
+            let gap = 7.0 * scale;
+            let width = (g.controls.width() - gap * 3.0) / 4.0;
+            let coarse = f.lt || f.rt;
+            for (i, (edge, label, ids)) in [
+                (Edge::Left, t!("Left"), ["left-", "left+"]),
+                (Edge::Top, t!("Top"), ["top-", "top+"]),
+                (Edge::Right, t!("Right"), ["right-", "right+"]),
+                (Edge::Bottom, t!("Bottom"), ["bottom-", "bottom+"]),
+            ].into_iter().enumerate() {
+                let x = g.controls.left() + i as f32 * (width + gap);
+                paint::line(&p, pos2(x + width * 0.5, g.controls.top() + 8.0 * scale),
+                    Align2::CENTER_CENTER, label, w::font(15.0 * scale),
+                    steam_skin_views::STEAM_TEXT_SECONDARY, width);
+                let top = g.controls.top() + 22.0 * scale;
+                let part = (width - gap) * 0.5;
+                let magnitude = if coarse {
+                    let axis = if matches!(edge, Edge::Left | Edge::Right) { selection.size.0 } else { selection.size.1 };
+                    (axis / 80).max(1) as i32
+                } else { 1 };
+                for (j, name) in ids.into_iter().enumerate() {
+                    let rect = Rect::from_min_size(pos2(x + j as f32 * (part + gap), top),
+                        vec2(part, g.controls.bottom() - top));
+                    let help = if j == 0 { "−" } else { "+" };
+                    let hit = sp_button(ui, &mut bp.focus, button_id(modal.instance, phase, name),
+                        rect, g.clip, None, help, SpButtonKind::Neutral, None, scale);
+                    if full_editor && !consumed_pointer && !pointer.blocked()
+                        && media_d01_affirmative(ui, ready, rect, g.clip, hit.activated, bp.focus.moved) {
+                        selection.nudge(edge, if j == 0 { -magnitude } else { magnitude });
+                        // Geometry changes from this input batch need a new
+                        // explicit Preview action, not a carried A/release.
+                        consumed_pointer = true;
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
+        }
+        Stage::Review { review, image } => {
+            let size = review.dimensions();
+            selected_dims = Some(size);
+            full_preview = fit_pixels(g.image, size)
+                .is_some_and(|canvas| visible_image(&p, g.clip, image, canvas));
+        }
+    }
+    if let Some((w, h)) = selected_dims {
+        let dims = format!("{w} × {h} px");
+        paint::line(&p, pos2(card.center().x, g.status_y), Align2::CENTER_CENTER, &dims,
+            w::font(16.0 * scale), steam_skin_views::STEAM_TEXT_SECONDARY, g.image.width());
+    }
+    if let Some(status) = more {
+        if g.image.is_positive() {
+            paint::wrapped(&p, pos2(g.image.left(), g.image.center().y - 24.0 * scale), status,
+                w::font(18.0 * scale), steam_skin_views::STEAM_TEXT_SECONDARY, g.image.width(), 4);
+        }
+    }
+    bp.preferred = Some(cancel_id);
+    let cancel_text = if matches!(&modal.stage, Stage::Saving { .. }) { t!("Close") } else { t!("Cancel") };
+    let c = sp_button(ui, &mut bp.focus, cancel_id, g.cancel, g.clip, None,
+        cancel_text, SpButtonKind::Neutral, None, scale);
+    let pass = ui.ctx().current_pass_index() as usize;
+    let frame = ui.ctx().cumulative_frame_nr();
+    let discard = ui.ctx().will_discard();
+    let reviewed = ready && full_preview && media_d01_visible(ui, g.yes, g.clip);
+    let can_save = fresh_preview(modal.seen_review, frame, pass, discard, reviewed);
+    if reviewed && pass == 0 && !discard {
+        if modal.seen_review.is_none() { modal.seen_review = Some(frame); ui.ctx().request_repaint(); }
+    } else if !reviewed {
+        modal.seen_review = None;
+    }
+    let positive_label = match &modal.stage {
+        Stage::Edit { .. } => Some(t!("Preview")),
+        Stage::Review { .. } => Some(t!("Save cropped copy")),
+        _ => None,
+    };
+    let mut positive = false;
+    if let Some(label) = positive_label {
+        let hit = sp_button(ui, &mut bp.focus, yes_id, g.yes, g.clip, None,
+            label, SpButtonKind::InstallBlue, None, scale);
+        let may = if edit {
+            ready && full_editor && pass == 0 && !discard && !consumed_pointer
+                && matches!(&modal.stage, Stage::Edit { pointer, .. } if !pointer.blocked())
+        } else { can_save };
+        positive = media_d01_affirmative(ui, may, g.yes, g.clip, hit.activated, bp.focus.moved);
+    }
+    drop(entrance);
+    let back = ui.input_mut(|i| {
+        let escape = i.events.iter().any(|e| matches!(e, egui::Event::Key {
+            key: egui::Key::B | egui::Key::Escape, pressed: true, repeat: false, modifiers, ..
+        } if *modifiers == egui::Modifiers::NONE));
+        let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::B);
+        let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+        escape
+    });
+    if back || chrome.dismissed_outside || (!consumed_pointer && c.activated && !bp.focus.moved) {
+        close(bp, ui, modal.return_focus);
+        return true;
+    }
+    if positive {
+        bp.focus.take_press();
+        if !modal.current(&bp.media, f.app, page, bp.page_focus_epoch) {
+            close(bp, ui, shot_focus_id());
+            return true;
+        }
+        let old = std::mem::replace(&mut modal.stage, Stage::Error(CropError::Cancelled));
+        modal.stage = match old {
+            Stage::Edit { draft, selection, .. } => {
+                let rect = selection.rect;
+                work(f.app, ui.ctx(), move || draft.review(rect))
+                    .map_or_else(Stage::Error, Stage::Previewing)
+            }
+            Stage::Review { review, .. } if can_save && modal.permit.arm() => {
+                let expected = review.dimensions();
+                match work(f.app, ui.ctx(), move || review.publish()) {
+                    Ok(job) => Stage::Saving { job, expected },
+                    Err(error) => { modal.permit.revoke(); Stage::Error(error) }
+                }
+            }
+            other => other,
+        };
+        modal.seen_review = None;
+        restore_focus(&mut bp.focus, modal.action("cancel"));
+        ui.ctx().request_repaint();
+    } else if !ready {
+        bp.focus.take_press();
+    }
+    bp.media.crop = Some(modal);
+    true
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[test]
+    fn w52_gallery_crop_save_requires_visible_prior_frame_and_accepted_first_pass() {
+        assert!(!fresh_preview(None, 2, 0, false, true));
+        assert!(!fresh_preview(Some(2), 2, 0, false, true));
+        assert!(!fresh_preview(Some(2), 3, 0, false, false));
+        assert!(!fresh_preview(Some(2), 3, 0, true, true));
+        assert!(!fresh_preview(Some(2), 3, 1, false, true));
+        assert!(fresh_preview(Some(2), 3, 0, false, true));
+    }
+
+    #[test]
+    fn w52_gallery_crop_preview_and_confirmation_are_disjoint_and_clipped() {
+        assert_ne!(button_id(7, 2, "positive"), button_id(7, 4, "positive"));
+        assert_ne!(button_id(7, 4, "positive"), button_id(8, 4, "positive"));
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let card = Rect::from_center_size(pos2(800.0, 540.0), vec2(745.0, 450.0) * scale);
+            for edit in [false, true] {
+                let g = geometry(card, card, scale, edit);
+                let img = fit_pixels(g.image, (1, 4)).unwrap();
+                assert!(g.clip.contains_rect(img));
+                assert!(g.clip.contains_rect(g.cancel) && g.clip.contains_rect(g.yes));
+                assert!(!g.cancel.intersects(g.yes));
+                assert!(!img.intersects(g.cancel) && !img.intersects(g.yes));
+                if edit { assert!(g.controls.is_positive() && g.controls.bottom() < g.cancel.top()); }
+            }
+        }
+    }
+}
