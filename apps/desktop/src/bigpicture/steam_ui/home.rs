@@ -5749,6 +5749,7 @@ mod tests {
         use egui::{Event, Modifiers, PointerButton};
 
         let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(Id::unique("home-long-recents-hit-probe"), true));
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
@@ -5792,9 +5793,28 @@ mod tests {
         let click = |pos, pressed| Event::PointerButton {
             pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
         };
+        // Context::read_response may read the preceding widget pass. Observe
+        // the Hit returned by this draw's real registration, not that cache.
+        let current_hit_rect = |now, focus| {
+            let (observed_at, observed_focus, rects) = ctx
+                .data(|d| d.get_temp::<LongRecentsHitProbe>(Id::unique("home-long-recents-hit-result")))
+                .expect("recent card registered in this pass");
+            assert_eq!((observed_at, observed_focus), (now, focus), "stale card Hit");
+            let (rect, interact_rect) = rects.expect("visible recent card has a pointer response");
+            assert!(view.contains_rect(rect));
+            assert_eq!(interact_rect, rect, "recent card is not clipped");
+            rect
+        };
+        let layout_rect = |bp: &mut BigPicture, count, index: usize| {
+            let top = view.top() - bp.scroller("page").pos;
+            let rail_pos = bp.scroller("steam-home-carousel").pos;
+            compute_home_carousel_layout_calibrated(screen, view, top, count, rail_pos, css)
+                .cards[index].rect
+        };
+        let featured = layout_rect(&mut bp, model.carousel.len(), 0);
         assert_eq!(draw(&mut bp, &model, 1.0, false, false, vec![]), None);
-        let rect = ctx.read_response(id).expect("registered original recent").rect;
-        assert!(view.contains_rect(rect));
+        let rect = current_hit_rect(1.0, id);
+        assert_eq!(rect, featured);
         assert_eq!(draw(&mut bp, &model, 1.1, false, false,
             vec![Event::PointerMoved(rect.center()), click(rect.center(), true)]), None);
 
@@ -5836,12 +5856,22 @@ mod tests {
         let moved = model.carousel[1].focus_id;
         let moved_app = model.carousel[1].app_id;
         bp.focus.redirect_direction(moved);
+        let before_layout = layout_rect(&mut bp, model.carousel.len(), 1);
         assert_eq!(draw(&mut bp, &model, 2.05, false, false, vec![]), None);
-        let before = ctx.read_response(moved).expect("original portrait").rect;
+        let before = current_hit_rect(2.05, moved);
+        assert_eq!(before, before_layout);
+        let displaced = model.carousel[2].app_id;
+        assert_ne!(displaced, moved_app, "the two portraits must be distinct");
         model.carousel.swap(1, 2);
+        assert_eq!(model.carousel[1].app_id, displaced);
+        assert_eq!((model.carousel[2].app_id, model.carousel[2].focus_id), (moved_app, moved));
+        let after_layout = layout_rect(&mut bp, model.carousel.len(), 2);
         assert_eq!(draw(&mut bp, &model, 2.1, true, true, vec![]), None);
         assert_eq!(bp.focus.current, Some(moved));
-        assert_ne!(ctx.read_response(moved).unwrap().rect, before);
+        let after = current_hit_rect(2.1, moved);
+        assert_eq!(after, after_layout);
+        assert_ne!(after, before, "the same portrait must really move on the rejected A pass");
+        assert_eq!(bp.focus.focused(), Some((after, Place::Page)));
         assert_eq!(draw(&mut bp, &model, 2.15, false, false, vec![]), None);
         assert_eq!(draw(&mut bp, &model, 2.2, true, true, vec![]),
             Some(HomeAction::OpenGame(moved_app)));
@@ -5851,9 +5881,15 @@ mod tests {
         bp.scroller("steam-home-carousel").target = 25.0;
         assert_eq!(draw(&mut bp, &model, 2.3, true, true, vec![]), None);
         assert_eq!(bp.scroller("steam-home-carousel").pos, 25.0, "rail reached its real target");
+        let revealed_layout = layout_rect(&mut bp, model.carousel.len(), 2);
         assert_eq!(draw(&mut bp, &model, 2.4, false, false, vec![]), None);
+        let revealed = current_hit_rect(2.4, moved);
+        assert_eq!(revealed, revealed_layout);
+        assert!(revealed.left() < after.left(), "the neutral successor observes the scrolled rail");
         assert_eq!(draw(&mut bp, &model, 2.5, true, true, vec![]),
             Some(HomeAction::OpenGame(moved_app)));
+        assert_eq!(draw(&mut bp, &model, 2.6, true, false, vec![]), None,
+            "holding the new A must not open the scrolled card again");
     }
 
     #[test]
