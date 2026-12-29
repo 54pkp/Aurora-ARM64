@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <protocol name="aurora_game_scaling_v1">
   <copyright>Copyright (c) 2026 Aurora contributors; SPDX-License-Identifier: MIT</copyright>
-  <interface name="aurora_game_scaling_v1" version="2">
+  <interface name="aurora_game_scaling_v1" version="3">
     <description summary="independent managed native game content scaling">
       Only the compositor-authenticated Aurora launcher may bind. Observe
       pins the real owner and game processes, sole native fullscreen root
@@ -27,8 +27,25 @@
       output_generation; subsequent apply may use the next shared seq.
       A rejected limit_result has zero dimensions and commit, and a pending
       or established size lease is restored when its scope is revoked.
+      Version 3 adds a per-game texture filter request in the same sequence
+      and pending slot as apply and set_limit. Filter 0 uses the native
+      scene choice, 1 linear, 2 nearest. Legacy apply and an accepted
+      set_limit retire the filter lease. Only the exact authorized root
+      is overridden for its own output scene build, then its previous
+      native value is restored if still held. Scope loss, timeout and
+      external output filter changes revoke the lease.
+      filtered_result reports the requested filter, the configured
+      texture filter at the accepted commit, and the proven sampled
+      texture filter separately. A configured filter does not imply
+      it was sampled: direct scanout, 1:1, and unproven sampling use
+      sampled_filter 0. Nonzero sampled_filter means the Vulkan scene
+      texture sampler selection was evidenced during a scaled render
+      included in that output commit, not physical presentation,
+      pixel quality, or independent chroma filtering. Rejection has
+      configured_filter, sampled_filter, rectangles and commit zero.
     </description>
     <enum name="mode"><entry name="auto" value="0"/><entry name="integer" value="1"/><entry name="fit" value="2"/><entry name="stretch" value="3"/><entry name="fill" value="4"/></enum>
+    <enum name="filter"><entry name="native" value="0"/><entry name="linear" value="1"/><entry name="nearest" value="2"/></enum>
     <enum name="status"><entry name="applied" value="0"/><entry name="rejected" value="1"/></enum>
     <enum name="reason"><entry name="unavailable" value="1"/><entry name="stale" value="2"/><entry name="geometry" value="3"/><entry name="unsupported" value="4"/><entry name="busy" value="5"/><entry name="scope_lost" value="6"/></enum>
     <request name="destroy" type="destructor"/>
@@ -57,6 +74,15 @@
     <event name="limit_result" since="2">
       <arg name="epoch" type="uint"/><arg name="output_generation" type="uint"/><arg name="seq" type="uint"/><arg name="status" type="uint"/>
       <arg name="width" type="uint"/><arg name="height" type="uint"/><arg name="commit" type="uint"/>
+    </event>
+    <request name="apply_filtered" since="3">
+      <arg name="epoch" type="uint"/><arg name="output_generation" type="uint"/><arg name="seq" type="uint"/><arg name="mode" type="uint"/><arg name="filter" type="uint"/>
+    </request>
+    <event name="filtered_result" since="3">
+      <arg name="epoch" type="uint"/><arg name="output_generation" type="uint"/><arg name="seq" type="uint"/><arg name="mode" type="uint"/><arg name="filter" type="uint"/><arg name="status" type="uint"/>
+      <arg name="configured_filter" type="uint"/><arg name="sampled_filter" type="uint"/>
+      <arg name="src_x" type="int"/><arg name="src_y" type="int"/><arg name="src_width" type="uint"/><arg name="src_height" type="uint"/>
+      <arg name="dst_x" type="int"/><arg name="dst_y" type="int"/><arg name="dst_width" type="uint"/><arg name="dst_height" type="uint"/><arg name="commit" type="uint"/>
     </event>
   </interface>
 </protocol>
