@@ -718,12 +718,42 @@ pub(super) fn friends_chat_rows(prefs: &crate::app::Prefs, flags: AppFlags) -> V
     rows
 }
 
+/// The row key contains an opaque hash of its authenticated settings visit,
+/// not a displayed account identifier. Stale releases cannot be retargeted.
+pub(super) fn friend_category_preference_rows(prefs:&crate::app::Prefs, scope:Option<(u64,u64,u64)>) -> Vec<Row> {
+    let before = prefs.friend_category_prefs(scope.map(|(owner,_,_)|owner));
+    let suffix = egui::Id::new(("friend-category-settings",scope)).value();
+    [
+        ("friends-category-offline", t!("Hide offline friends in custom categories"), true, before.hide_offline_in_categories),
+        ("friends-category-main", t!("Hide categorized friends in the main list"), false, before.hide_categorized_in_main),
+    ].into_iter().map(|(key,label,offline,on)| {
+        toggle_enabled(format!("{key}-{suffix:016x}"),label,
+            if scope.is_some() { "" } else { t!("Login required") },on,scope.is_some(),
+            act(move |bp,f,ctx| {
+                let Some((owner,login,visit))=scope else { return; };
+                if matches!(bp.page(),Page::Settings) && bp.settings.section==FRIENDS_CHAT
+                    && bp.page_focus_epoch==visit && !f.app.demo && !f.app.exiting
+                    && !ctx.will_discard() && ctx.current_pass_index()==0
+                    && crate::offline_ui::session_owner(&f.app.state)==Some(owner)
+                    && f.app.state.launch_epoch==login
+                    && f.app.prefs.set_friend_category_pref(owner,offline,on,!on)
+                { ctx.request_repaint(); }
+            }))
+    }).collect()
+}
+
 pub(super) fn native_friends_chat_rows(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,
     flags:AppFlags,steam_launcher:bool)->Vec<Row>
 {
     if steam_launcher {
         if let Some(review)=chat_filter::rows(bp,f,ctx){return review;}
         let mut rows=friends_chat_rows(&f.app.prefs,flags);
+        let scope=(!f.app.demo && !f.app.exiting && f.app.state.launch_epoch!=0)
+            .then(||crate::offline_ui::session_owner(&f.app.state)).flatten()
+            .filter(|owner|*owner!=0).map(|owner|(owner,f.app.state.launch_epoch,bp.page_focus_epoch));
+        let category_index=rows.iter().position(|row| matches!(row,Row::Toggle{key,..} if key=="friends-compact"))
+            .unwrap_or(rows.len());
+        rows.splice(category_index..category_index,friend_category_preference_rows(&f.app.prefs,scope));
         let (on, pending, failed) = f.app.prefs.friend_avatar_motion();
         // The existing native autosave supplies the verified readback; while
         // this visible row is awaiting it, avoid leaving stale pending chrome

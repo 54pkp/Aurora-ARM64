@@ -1,0 +1,268 @@
+//! Read-only friend category projection. The wire snapshot is validated by the
+//! client State; this module cannot create a snapshot, issue RPCs or infer a
+//! group from names or favorites.
+use std::collections::{BTreeMap,BTreeSet,HashMap};
+use egui::{Id,Pos2,Rect,Ui};
+use crate::app::FriendCategoryPrefs;
+
+pub(super) type Revision = (u64,u64,u64,u64);
+
+#[derive(Clone,PartialEq,Eq)]
+pub(super) struct Group {
+    pub id:i32,
+    pub name:String,
+    pub members:Vec<u64>,
+}
+
+#[derive(Clone,Copy)]
+pub(super) struct Member {
+    pub sid:u64,
+    /// Only a real current persona can prove Offline/Invisible.
+    pub offline:Option<bool>,
+    /// Current actual named game group bypasses the ordinary-list exclusion.
+    pub game_block:bool,
+}
+
+#[derive(Clone,Default)]
+pub(super) struct Projection {
+    pub groups:Vec<Group>,
+    pub ordinary:BTreeSet<u64>,
+}
+
+pub(super) fn project(
+    revision:Option<Revision>, groups:&[Group], members:&[Member],
+    prefs:FriendCategoryPrefs, sort_status:bool, searching:bool,
+)->Projection {
+    let roster:BTreeMap<_,_>=members.iter().filter(|m|m.sid!=0).map(|m|(m.sid,*m)).collect();
+    let fallback=||Projection {groups:Vec::new(),ordinary:roster.keys().copied().collect()};
+    if searching || revision.is_none_or(|(o,l,c,r)|o==0||l==0||c==0||r==0) {return fallback();}
+    let mut group_ids=BTreeSet::new();
+    if groups.iter().any(|group|!group_ids.insert(group.id)) {return fallback();}
+    let mut classified=BTreeSet::new();
+    let mut visible=Vec::new();
+    for group in groups {
+        let found:BTreeSet<_>=group.members.iter().copied().filter(|id|roster.contains_key(id)).collect();
+        classified.extend(found.iter().copied());
+        let mut ids:Vec<_>=found.into_iter().filter(|id|
+            !(prefs.hide_offline_in_categories&&roster[id].offline==Some(true))).collect();
+        if !ids.is_empty(){visible.push(Group{id:group.id,name:group.name.clone(),members:std::mem::take(&mut ids)});}
+    }
+    let ordinary=roster.values().filter(|member|{
+        if !classified.contains(&member.sid)||member.offline.is_none()||!sort_status||member.game_block
+            ||!prefs.hide_categorized_in_main {return true;}
+        prefs.hide_offline_in_categories && member.offline==Some(true)
+    }).map(|m|m.sid).collect();
+    Projection{groups:visible,ordinary}
+}
+
+#[derive(Clone,Copy,Debug,Hash,PartialEq,Eq)]
+pub(super) enum Partition { Ordinary(Option<u8>), Category(i32) }
+
+pub(super) fn row_id(revision:Revision,partition:Partition,sid:u64)->Id {
+    Id::unique(("native-friend-categorized-row",revision,partition,sid))
+}
+pub(super) fn header_id(revision:Revision,id:i32)->Id {
+    Id::unique(("native-friend-category-header",revision,id))
+}
+pub(super) fn same_session(a:Revision,b:Revision)->bool {
+    (a.0,a.1,a.2)==(b.0,b.1,b.2)
+}
+
+#[derive(Clone,Default)]
+pub(super) struct Collapse {
+    pub scope:Option<Revision>,
+    pub ids:BTreeSet<i32>,
+}
+impl Collapse {
+    pub(super) fn observe(&mut self,revision:Option<Revision>,groups:&[Group]) {
+        if !self.scope.zip(revision).is_some_and(|(a,b)|same_session(a,b)) {
+            self.ids.clear();
+        }
+        if revision!=self.scope {
+            let ids:BTreeSet<_>=groups.iter().map(|g|g.id).collect();
+            self.ids.retain(|id|ids.contains(id));
+        }
+        self.scope=revision;
+    }
+    pub(super) fn toggle(&mut self,id:i32)->bool {
+        if self.ids.remove(&id){false}else{self.ids.insert(id);true}
+    }
+}
+
+// Two real presented frames and exact identity/geometry for a controller A,
+// or a primary press/release on the same real rectangle for touch. A scope
+// or revision change, incomplete clip or moving row cannot reuse old input.
+#[derive(Clone,Default)]
+pub(super) struct Presented {
+    scope:Option<Id>,
+    frame:u64,
+    rows:HashMap<Id,Rect>,
+    pointer:Option<(Id,Rect)>,
+    consumed:Option<u64>,
+}
+pub(super) struct InputGate {
+    key:Id,
+    previous:Presented,
+    current:Presented,
+    press:Option<Pos2>,
+    release:Option<Pos2>,
+    busy:bool,
+    presentable:bool,
+    active:bool,
+}
+impl InputGate {
+    pub(super) fn begin(ui:&Ui,scope:Id,presentable:bool,allow_actions:bool)->Self {
+        let key=Id::unique(("native-friend-category-presented",ui.ctx().viewport_id()));
+        let frame=ui.ctx().cumulative_frame_nr();
+        let mut previous=ui.data(|d|d.get_temp::<Presented>(key)).unwrap_or_default();
+        let active=presentable&&allow_actions&&ui.ctx().current_pass_index()==0
+            && !(previous.scope==Some(scope)&&previous.frame==frame);
+        if previous.scope!=Some(scope)||(previous.frame.checked_add(1)!=Some(frame)&&previous.frame!=frame)||!presentable{
+            previous=Presented::default();
+        }
+        let (press,release,busy,ambiguous)=ui.input(|i|{
+            let(mut p,mut r)=(None,None);let mut ambiguous=false;
+            for event in &i.raw.events {
+                if let egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,..}=event {
+                    if *pressed{ambiguous|=p.replace(*pos).is_some()||r.is_some();}
+                    else{ambiguous|=r.replace(*pos).is_some();}
+                }
+            }
+            (p,r,i.pointer.primary_down()||i.pointer.primary_pressed()||i.pointer.primary_released()||p.is_some()||r.is_some(),ambiguous)
+        });
+        if ambiguous||!presentable||(active&&press.is_some()){previous.pointer=None;}
+        let current=Presented{scope:Some(scope),frame,rows:HashMap::new(),pointer:previous.pointer,consumed:None};
+        Self{key,previous,current,press:if ambiguous{None}else{press},release:if ambiguous{None}else{release},
+            busy,presentable,active:active&&!ambiguous}
+    }
+
+    pub(super) fn allow(&mut self,id:Id,rect:Rect,clip:Rect,hit:&super::Hit)->bool {
+        let presented=self.presentable&&rect.is_positive()&&clip.contains_rect(rect);
+        if presented {self.current.rows.insert(id,rect);}
+        let ready=self.active&&presented&&self.previous.rows.get(&id)==Some(&rect);
+        let enabled=hit.response.as_ref().is_some_and(|r|r.enabled());
+        if ready&&enabled&&self.press.is_some_and(|p|rect.contains(p)){self.current.pointer=Some((id,rect));}
+        if !ready||!hit.activated||self.current.consumed==Some(self.current.frame){return false;}
+        let clicked=hit.response.as_ref().is_some_and(|r|r.clicked());
+        let touch=self.current.pointer==Some((id,rect))&&self.release.is_some_and(|p|rect.contains(p))
+            &&hit.response.as_ref().is_some_and(|r|r.clicked_by(egui::PointerButton::Primary));
+        let controller=!clicked&&!self.busy&&hit.focused;
+        if touch||controller{
+            self.current.pointer=None;self.current.consumed=Some(self.current.frame);true
+        }else{false}
+    }
+    pub(super) fn finish(mut self,ui:&Ui){
+        if self.release.is_some()||!self.presentable{self.current.pointer=None;}
+        if self.current.pointer.is_some_and(|(id,r)|self.current.rows.get(&id)!=Some(&r)){
+            self.current.pointer=None;
+        }
+        ui.data_mut(|d|d.insert_temp(self.key,self.current));
+    }
+}
+
+/// Count is separately reserved, so a long group name cannot obscure it.
+pub(super) fn header_text_rects(rect:Rect,scale:f32,count_width:f32)->(Rect,Rect) {
+    let inset=(10.0*scale).min(rect.width()*0.1);
+    let start=(rect.left()+30.0*scale).min(rect.right()-inset);
+    let end=(rect.right()-inset).max(start);
+    let count_left=(end-count_width.max(1.0)).max(start);
+    let label_end=(count_left-6.0*scale).max(start);
+    (Rect::from_min_max(egui::pos2(start,rect.top()),egui::pos2(label_end,rect.bottom())),
+     Rect::from_min_max(egui::pos2(count_left,rect.top()),egui::pos2(end,rect.bottom())))
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn w52_friend_categories_four_truth_combinations_and_unique_members(){
+        let members=[Member{sid:1,offline:Some(false),game_block:false},Member{sid:2,offline:Some(true),game_block:false},
+            Member{sid:3,offline:None,game_block:false},Member{sid:4,offline:Some(false),game_block:true},
+            Member{sid:5,offline:Some(true),game_block:false}];
+        let groups=[Group{id:258,name:"Same".into(),members:vec![1,1,2,3,4,99]},
+            Group{id:2,name:"Same".into(),members:vec![1,2]}];
+        for (a,b,main) in [(false,false,vec![1,2,3,4,5]),(false,true,vec![3,4,5]),
+            (true,false,vec![1,2,3,4,5]),(true,true,vec![2,3,4,5])] {
+            let prefs=FriendCategoryPrefs{hide_offline_in_categories:a,hide_categorized_in_main:b};
+            let p=project(Some((7,8,9,10)),&groups,&members,prefs,true,false);
+            assert_eq!(p.ordinary.into_iter().collect::<Vec<_>>(),main);
+            assert_eq!(p.groups.len(),2);
+            assert_eq!(p.groups[0].members,if a{vec![1,3,4]}else{vec![1,2,3,4]});
+            assert_eq!(p.groups[1].members,if a{vec![1]}else{vec![1,2]});
+            for snapshot in [None,Some((7,8,9,0))] {
+                let unknown=project(snapshot,&groups,&members,prefs,true,false);
+                assert!(unknown.groups.is_empty());assert_eq!(unknown.ordinary.len(),5);
+            }
+            let search=project(Some((7,8,9,10)),&groups,&members,prefs,true,true);
+            assert!(search.groups.is_empty());assert_eq!(search.ordinary.len(),5);
+            let flat=project(Some((7,8,9,10)),&groups,&members,prefs,false,false);
+            assert_eq!(flat.ordinary.len(),5);
+        }
+    }
+    #[test]
+    fn w52_friend_category_real_frames_retire_stale_a_and_touch_geometry(){
+        use crate::bigpicture::focus::{Focus,Place};
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(960.0,720.0));
+        let rect=Rect::from_min_size(egui::pos2(40.0,100.0),egui::vec2(320.0,70.0));
+        let mut focus=Focus::default();
+        let id=row_id((7,8,9,10),Partition::Category(258),17);
+        let new_id=row_id((7,8,9,11),Partition::Category(258),17);
+        let first_scope=Id::new("scope-10");
+        let new_scope=Id::new("scope-11");
+        let mut step=|scope,id,pos,a,events:Vec<egui::Event>,expected|{
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),events,..Default::default()},|ui|{
+                focus.current=Some(id);
+                focus.begin(ui,None,a);
+                let mut gate=InputGate::begin(ui,scope,true,true);
+                let hit=focus.item(ui,id,pos,screen,Place::Page);
+                assert_eq!(gate.allow(id,pos,screen,&hit),expected);
+                gate.finish(ui);
+                focus.end(&[id],Id::NULL);
+            });
+            out.textures_delta.clear();
+        };
+        step(first_scope,id,rect,false,vec![],false);
+        step(first_scope,id,rect,true,vec![],true);
+        let pointer=rect.center();
+        let event=|pressed|egui::Event::PointerButton{
+            pos:pointer,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE
+        };
+        step(first_scope,id,rect,false,vec![egui::Event::PointerMoved(pointer),event(true)],false);
+        // Old release must not activate replacement category revision.
+        step(new_scope,new_id,rect,false,vec![event(false)],false);
+        step(new_scope,new_id,rect,true,vec![],true);
+        let moved=rect.translate(egui::vec2(0.0,85.0));
+        step(new_scope,new_id,moved,true,vec![],false);
+        step(new_scope,new_id,moved,true,vec![],true);
+        let pointer=moved.center();
+        let fresh=|pressed|egui::Event::PointerButton {
+            pos:pointer,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE
+        };
+        step(new_scope,new_id,moved,false,vec![egui::Event::PointerMoved(pointer),fresh(true)],false);
+        step(new_scope,new_id,moved,false,vec![fresh(false)],true);
+        for scale in [1.0,1.42,1.5]{
+            let (label,count)=header_text_rects(rect,scale,60.0*scale);
+            assert!(rect.contains_rect(label)&&rect.contains_rect(count));
+            assert!(label.right()<count.left()&&count.width()>0.0);
+        }
+    }
+
+    #[test]
+    fn w52_friend_categories_same_name_full_id_revision_and_collapse_are_distinct(){
+        let scope=(7,8,9,10);
+        let group=Group{id:258,name:"Same".into(),members:vec![7]};
+        let other=Group{id:2,name:"Same".into(),members:vec![7]};
+        assert_ne!(row_id(scope,Partition::Category(258),7),row_id(scope,Partition::Category(2),7));
+        assert_ne!(row_id(scope,Partition::Category(258),7),row_id(scope,Partition::Ordinary(Some(1)),7));
+        assert_ne!(row_id(scope,Partition::Category(258),7),row_id((7,8,9,11),Partition::Category(258),7));
+        assert_ne!(header_id(scope,258),header_id(scope,2));
+        let mut collapse=Collapse::default();
+        collapse.observe(Some(scope),&[group.clone(),other.clone()]);assert!(collapse.toggle(258));
+        collapse.observe(Some((7,8,9,11)),&[group.clone(),other.clone()]);
+        assert!(collapse.ids.contains(&258));
+        collapse.observe(Some((7,8,9,12)),&[other.clone()]);assert!(!collapse.ids.contains(&258));
+        collapse.toggle(2);collapse.observe(Some((7,8,10,1)),&[other]);assert!(collapse.ids.is_empty());
+        collapse.toggle(258);collapse.observe(None,&[]);assert!(collapse.ids.is_empty());
+    }
+}
