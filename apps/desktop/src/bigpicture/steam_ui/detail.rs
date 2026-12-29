@@ -243,6 +243,7 @@ struct Re5Activity {
 
 #[derive(Default)]
 struct Re5Social {
+    friends_read: Option<ActivityReadView>,
     in_game: Vec<DetailFriendPlaying>,
     recent: Vec<Re5Friend>,
     previous: Vec<Re5Friend>,
@@ -768,6 +769,10 @@ fn re5_social(state: &client::State, app_id: AppId) -> Re5Social {
     use model::detail_social::FriendGameplay;
     let mut result = Re5Social::default();
     if app_id == 0 || !state.online() || crate::offline_ui::session_owner(state).is_none() { return result; }
+    result.friends_read = Some(ActivityReadView {
+        read: friends_gameplay_read_state(state, app_id),
+        retry: None,
+    });
     let visible_friend=|id|id!=0 && state.friends.get(&id)==Some(&model::Relationship::Friend);
     let friend_row=|row:&FriendGameplay| {
         if !visible_friend(row.steam_id){return None;}
@@ -1201,7 +1206,16 @@ pub(crate) fn draw(
         activity_read_state(&f.app.state, model.app_id, detail_language())
     });
     let social = (personal && steam_launcher && model.active_tab == DetailTab::Activity)
-        .then(|| re5_social(&f.app.state,model.app_id));
+        .then(|| {
+            let mut social = re5_social(&f.app.state, model.app_id);
+            if let Some(read) = &mut social.friends_read {
+                if friend_gameplay_retry_surface(bp, ui, f) {
+                    read.retry = detail_friends_retry_binding(bp, &f.app.state, model,
+                        f.app.demo, f.app.qam_identity_epochs().0);
+                }
+            }
+            social
+        });
     if activity_read == Some(DetailRead::Ready) && social.as_ref().is_some_and(|social| social.activity.is_empty()) {
         activity_read = Some(DetailRead::Empty);
     }
@@ -1434,6 +1448,22 @@ pub(crate) fn draw(
                     }
                 }
             }
+            Some(DetailAuxiliary::RetryFriendsGameplay(observed)) => {
+                if row_surface_current && personal && activity_enabled
+                    && friend_gameplay_retry_surface(bp, ui, f)
+                {
+                    // Recompute from the current owner, login, detail visit and
+                    // failed receipt, before making just this game read pending.
+                    let identity_epoch = f.app.qam_identity_epochs().0;
+                    let demo = f.app.demo;
+                    if let Some(command) = retry_detail_friends_gameplay(bp, &mut f.app.state,
+                        model, demo, identity_epoch, observed)
+                    {
+                        f.app.client.send(command);
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
             Some(DetailAuxiliary::RetryActivity(observed)) => {
                 let language = detail_language();
                 // As with achievement retries, revalidate immediately before
@@ -1461,6 +1491,7 @@ pub(crate) fn draw(
 enum DetailAuxiliary {
     ReviewFamilyCopies,
     RetryActivity(Id),
+    RetryFriendsGameplay(Id),
     RetryAchievements(Id),
     Navigate(DetailNavIntent),
 }
@@ -1813,10 +1844,101 @@ fn activity_read_state(state: &client::State, app_id: AppId, language: &str) -> 
     }
 }
 
+fn friends_gameplay_read_state(state: &client::State, app_id: AppId) -> DetailRead {
+    match state.friends_gameplay.get(&app_id) {
+        None => DetailRead::NotRequested,
+        Some(None) => DetailRead::InFlight,
+        Some(Some(Err(_))) => DetailRead::Failed,
+        Some(Some(Ok(groups))) if groups.in_game.is_empty() && groups.played_recently.is_empty()
+            && groups.played_ever.is_empty() && groups.owns.is_empty()
+            && groups.in_wishlist.is_empty() => DetailRead::Empty,
+        Some(Some(Ok(_))) => DetailRead::Ready,
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ActivityReadView {
     read: DetailRead,
     retry: Option<Id>,
+}
+
+// Gameplay information is its own read, not a language-specific news feed.
+fn detail_friends_retry_binding(bp: &BigPicture, state: &client::State,
+    model: &GameDetailModel, demo: bool, identity_epoch: u64) -> Option<Id> {
+    let owner = crate::offline_ui::session_owner(state)?;
+    if !bp.is_steam_skin() || bp.in_game() || demo || model.is_soundtrack
+        || model.app_id == 0 || !state.online() || state.launch_epoch == 0
+        || bp.page() != Page::Game(model.app_id) || bp.steam_detail_tab != DetailTab::Activity
+        || model.active_tab != DetailTab::Activity
+        || friends_gameplay_read_state(state, model.app_id) != DetailRead::Failed
+    {
+        return None;
+    }
+    Some(private_ui_id(("detail-friends-gameplay-retry", owner, state.launch_epoch, identity_epoch,
+        model.app_id, bp.page_focus_epoch, bp.page_since.to_bits(), detail_language())))
+}
+
+fn friend_gameplay_retry_surface(bp: &BigPicture, ui: &Ui, f: &Frame<'_>) -> bool {
+    detail_retry_input(bp, ui, f) && bp.menu.is_none() && bp.quick_access.is_none()
+        && !bp.launch_modal_owns_input() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+        && !bp.cloud_conflict.is_open() && !f.app.overlay.is_visible()
+        && super::super::handoff::focused(ui.ctx())
+        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+}
+
+fn retry_detail_friends_gameplay(bp: &BigPicture, state: &mut client::State,
+    model: &GameDetailModel, demo: bool, identity_epoch: u64, observed: Id)
+    -> Option<client::Command> {
+    if detail_friends_retry_binding(bp, state, model, demo, identity_epoch) != Some(observed) {
+        return None;
+    }
+    // Set pending before dispatch; another activation cannot retry the same
+    // failed read, and neither news nor any other game's cache is touched.
+    state.friends_gameplay.insert(model.app_id, None);
+    Some(client::Command::LoadFriendsGameplayInfo { app_id: model.app_id })
+}
+
+fn detail_friends_retry_id(app_id: AppId) -> Id {
+    Id::unique(("bp-detail-retry-friends-gameplay", app_id))
+}
+
+fn draw_detail_friends_receipt(bp: &mut BigPicture, ui: &Ui, area: Rect, clip: Rect,
+    app_id: AppId, state: Option<ActivityReadView>, s: f32, interactive: bool)
+    -> (f32, Option<Id>) {
+    let Some(state) = state else { return (0.0, None); };
+    let label = match state.read {
+        DetailRead::InFlight => t!("Loading friends…").to_owned(),
+        DetailRead::Failed => format!("{} · {}", t!("Friends"), t!("Failed")),
+        // Preserve the ordinary successful/empty stock friend layout.
+        _ => return (0.0, None),
+    };
+    let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s).max(paint::MIN_HIT_TARGET_PX);
+    let rect = Rect::from_min_size(area.min, vec2(area.width(), row_h));
+    let retry = if let Some(binding) = state.retry.filter(|_| state.read == DetailRead::Failed) {
+        let id = detail_friends_retry_id(app_id);
+        let controller = detail_secondary_controller(bp, id);
+        let clean_projection = ui.input(|i| {
+            let projection = super::super::input::primary_projection(&i.raw.events, i.pointer.primary_down());
+            projection.retired.is_none() && !(projection.down_edge && projection.up_edge)
+                && i.raw.focused && i.viewport().focused != Some(false)
+                && i.viewport().minimized != Some(true)
+                && !i.raw.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false)))
+        });
+        let hit_clip = if interactive && clean_projection { detail_action_slot_clip(ui, rect, clip) }
+            else { Rect::NOTHING };
+        let hit = primitives::sp_row_action(ui, &mut bp.focus, id, rect, hit_clip, &label,
+            None, Some(t!("Retry")), false, s);
+        let accepted = observe_detail_gesture(ui, ("detail-friends-gameplay-retry", id),
+            Some(binding), rect, clip, &hit, interactive && clean_projection && hit_clip.is_positive(), controller);
+        if accepted { bp.focus.take_press(); }
+        accepted.then_some(binding)
+    } else {
+        let p = ui.painter().with_clip_rect(clip.intersect(rect));
+        paint::line(&p, rect.left_center(), Align2::LEFT_CENTER, &label,
+            w::font(SpTypography::FIELD_DESC * s), SpPalette::GREYNEUTRAL_11, rect.width());
+        None
+    };
+    (row_h + 8.0 * s, retry)
 }
 
 fn detail_activity_retry_binding(
@@ -5389,7 +5511,24 @@ fn draw_activity_tab_observed(
         if open { action = Some(GameDetailAction::OpenFullGameStore); }
     }
 
-    // The stock social block paints only proven rows; no section when unknown or empty.
+    // A failed gameplay read is not a successful empty friend list. It owns
+    // a separate row and command, even when the news feed is also failed.
+    let (friend_read_h, friend_retry) = draw_detail_friends_receipt(bp, ui,
+        Rect::from_min_size(pos2(left, y), vec2(width, 1.0)), clip, model.app_id,
+        social.and_then(|social| social.friends_read), s,
+        navigation.interactive && action.is_none() && auxiliary.is_none());
+    y += friend_read_h;
+    if let Some(binding) = friend_retry {
+        *auxiliary = Some(DetailAuxiliary::RetryFriendsGameplay(binding));
+    }
+    // The accepted gesture cannot also open a news item or another friend
+    // disclosure farther down this same layout pass.
+    let navigation = DetailNavView {
+        interactive: navigation.interactive && friend_retry.is_none(), ..navigation
+    };
+
+    // The stock social block paints only proven rows; no section for a
+    // successful empty result. Keep the established M15A disclosure intact.
     if stock_friends_heading {
         let native_friends=social.map_or(model.friends_playing.as_slice(),|data|data.in_game.as_slice());
         let playing_label=if social.is_some() {
@@ -6731,6 +6870,161 @@ mod tests {
             assert_eq!(frame(failed, Some(b), shown, true, false, vec![button(false)]), None);
             assert_eq!(frame(failed, Some(b), shown, true, false, vec![button(true)]), None);
             assert_eq!(frame(failed, Some(b), shown, true, false, vec![button(false)]), Some(b));
+        }
+    }
+
+    #[test]
+    fn w52_friends_gameplay_retry_only_rearms_current_failed_app() {
+        use client::{Command, Event, Link};
+        use model::detail_social::{FriendGameplay, FriendsGameplayInfo};
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = Link::Online;
+        state.steam_id = 101;
+        state.account = "synthetic-viewer".into();
+        state.launch_epoch = 7;
+        let mut model = sample_game_model(DetailTab::Activity);
+        let app = model.app_id;
+        let other = app + 1;
+        let news = (app, detail_language().to_owned());
+        let mut bp = BigPicture::default();
+        bp.tab = crate::bigpicture::Tab::Library;
+        bp.open(Page::Game(app), 1.0);
+        bp.steam_detail_tab = DetailTab::Activity;
+        let epoch = 3;
+
+        assert_eq!(re5_social(&state, app).friends_read.unwrap().read, DetailRead::NotRequested);
+        state.friends_gameplay.insert(app, None);
+        assert_eq!(re5_social(&state, app).friends_read.unwrap().read, DetailRead::InFlight);
+        state.friends_gameplay.insert(app, Some(Ok(FriendsGameplayInfo::default())));
+        assert_eq!(re5_social(&state, app).friends_read.unwrap().read, DetailRead::Empty);
+        state.apply(&Event::DetailFriendsGameplay { owner: 101, app_id: app,
+            result: Err("synthetic gameplay error".into()) });
+        state.friends_gameplay.insert(other, Some(Err("independent game".into())));
+        state.app_user_news.insert(news.clone(), Some(Err("independent news".into())));
+        assert_eq!(re5_social(&state, app).friends_read.unwrap().read, DetailRead::Failed);
+        let bound = detail_friends_retry_binding(&bp, &state, &model, false, epoch).unwrap();
+        assert_ne!(detail_friends_retry_id(app), detail_activity_retry_id(app));
+        assert!(retry_detail_friends_gameplay(&bp, &mut state, &model, /* demo */ true, epoch, bound).is_none());
+        assert!(retry_detail_friends_gameplay(&bp, &mut state, &model, false, epoch + 1, bound).is_none());
+        state.launch_epoch = 8;
+        assert!(retry_detail_friends_gameplay(&bp, &mut state, &model, false, epoch, bound).is_none());
+        state.launch_epoch = 7;
+        bp.steam_detail_tab = DetailTab::YourStuff;
+        assert!(retry_detail_friends_gameplay(&bp, &mut state, &model, false, epoch, bound).is_none());
+        bp.steam_detail_tab = DetailTab::Activity;
+        model.app_id = other;
+        assert!(retry_detail_friends_gameplay(&bp, &mut state, &model, false, epoch, bound).is_none());
+        model.app_id = app;
+        let old_visit = bp.page_focus_epoch;
+        bp.page_focus_epoch = old_visit + 1;
+        assert!(retry_detail_friends_gameplay(&bp, &mut state, &model, false, epoch, bound).is_none());
+        bp.page_focus_epoch = old_visit;
+        assert!(matches!(retry_detail_friends_gameplay(&bp, &mut state, &model, false, epoch, bound),
+            Some(Command::LoadFriendsGameplayInfo { app_id }) if app_id == app));
+        assert_eq!(friends_gameplay_read_state(&state, app), DetailRead::InFlight);
+        assert_eq!(friends_gameplay_read_state(&state, other), DetailRead::Failed);
+        assert_eq!(activity_read_state(&state, app, detail_language()), DetailRead::Failed);
+        assert!(retry_detail_friends_gameplay(&bp, &mut state, &model, false, epoch, bound).is_none());
+        assert!(state.request_detail_social(app, detail_language()).is_empty());
+
+        state.friends.insert(201, model::Relationship::Friend);
+        state.personas.insert(201, model::Persona { steam_id: 201, name: "Synthetic friend".into(), ..Default::default() });
+        state.apply(&Event::DetailFriendsGameplay { owner: 101, app_id: app, result: Ok(FriendsGameplayInfo {
+            played_ever: vec![FriendGameplay { steam_id: 201, minutes_played: 0, minutes_played_forever: 120 }],
+            ..Default::default()
+        }) });
+        let social = re5_social(&state, app);
+        assert_eq!(social.friends_read.unwrap().read, DetailRead::Ready);
+        assert_eq!(social.previous.len(), 1); // real M15A gameplay group resumes
+        assert_eq!(social.previous[0].steam_id, 201);
+        assert!(retry_detail_friends_gameplay(&bp, &mut state, &model, false, epoch, bound).is_none());
+
+        state.apply(&Event::Link(Link::Offline));
+        assert!(re5_social(&state, app).friends_read.is_none());
+        assert!(retry_detail_friends_gameplay(&bp, &mut state, &model, false, epoch, bound).is_none());
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::LoggedIn { steam_id: 102, account: "other-synthetic-viewer".into() });
+        state.launch_epoch = 8;
+        state.apply(&Event::DetailFriendsGameplay { owner: 101, app_id: app,
+            result: Err("late previous owner".into()) });
+        assert_eq!(friends_gameplay_read_state(&state, app), DetailRead::NotRequested);
+        state.apply(&Event::DetailFriendsGameplay { owner: 102, app_id: app,
+            result: Err("new owner failure".into()) });
+        let next = detail_friends_retry_binding(&bp, &state, &model, false, epoch + 1).unwrap();
+        assert_ne!(next, bound);
+        assert!(retry_detail_friends_gameplay(&bp, &mut state, &model, false, epoch + 1, bound).is_none());
+        assert_eq!(friends_gameplay_read_state(&state, app), DetailRead::Failed);
+        assert!(matches!(retry_detail_friends_gameplay(&bp, &mut state, &model, false, epoch + 1, next),
+            Some(Command::LoadFriendsGameplayInfo { app_id }) if app_id == app));
+    }
+
+    #[test]
+    fn w52_friends_gameplay_retry_visible_gesture_and_dynamic_read_are_independent() {
+        let mut model = sample_game_model(DetailTab::Activity);
+        model.friends_playing.clear();
+        model.activities.clear();
+        model.full_game = None;
+        model.has_community_news_page = false;
+        let app = model.app_id;
+        let row = detail_friends_retry_id(app);
+        let old = Id::new(("fixture-friends-retry", 1));
+        let next = Id::new(("fixture-friends-retry", 2));
+        for scale in [1.0_f32, 1.5] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            ui::install_fonts(&ctx);
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+            let area = Rect::from_min_size(pos2(30.0, 100.0), vec2(900.0, 1.0));
+            let shown = Rect::from_min_max(pos2(0.0, 90.0), screen.max);
+            let clipped = Rect::from_min_max(pos2(0.0, 107.0), screen.max);
+            let hidden = Rect::from_min_max(pos2(0.0, 300.0), screen.max);
+            let mut bp = BigPicture::default();
+            let mut frame = |read, retry, clip, interactive, press, events| {
+                let mut aux = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, events, ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(clip);
+                    bp.focus.current = Some(row);
+                    bp.focus.by_pointer = false;
+                    bp.recording_fresh_a = press;
+                    bp.focus.begin(ui, None, press);
+                    let social = Re5Social { friends_read: Some(ActivityReadView { read, retry }),
+                        ..Default::default() };
+                    let (_, action) = draw_activity_tab_observed(&mut bp, ui, area, clip, &model,
+                        scale, false, true, Some(&social), None, false,
+                        DetailNavView { interactive, ..Default::default() }, &mut aux);
+                    assert!(action.is_none());
+                    assert_eq!(bp.focus.exists(row), read == DetailRead::Failed && retry.is_some());
+                    assert!(!bp.focus.exists(detail_activity_retry_id(app)));
+                });
+                out.textures_delta.clear();
+                aux
+            };
+            let failed = DetailRead::Failed;
+            let intent = |id| Some(DetailAuxiliary::RetryFriendsGameplay(id));
+            assert_eq!(frame(failed, Some(old), shown, true, false, vec![]), None);
+            assert_eq!(frame(failed, Some(old), clipped, true, true, vec![]), None);
+            assert_eq!(frame(failed, Some(old), hidden, true, true, vec![]), None);
+            assert_eq!(frame(failed, Some(old), shown, true, true, vec![]), None);
+            assert_eq!(frame(failed, Some(old), shown, true, false, vec![]), None);
+            assert_eq!(frame(failed, Some(old), shown, true, true, vec![]), intent(old));
+            assert_eq!(frame(DetailRead::InFlight, None, shown, true, true, vec![]), None);
+            assert_eq!(frame(DetailRead::Ready, None, shown, true, true, vec![]), None);
+            assert_eq!(frame(DetailRead::Empty, None, shown, true, true, vec![]), None);
+            assert_eq!(frame(failed, Some(old), shown, false, true, vec![]), None);
+            assert_eq!(frame(failed, Some(old), shown, true, false, vec![]), None);
+            let at = pos2(100.0, 111.0);
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            assert_eq!(frame(failed, Some(old), shown, true, false,
+                vec![egui::Event::PointerMoved(at), button(true)]), None);
+            assert_eq!(frame(failed, Some(next), shown, true, false, vec![button(false)]), None);
+            assert_eq!(frame(failed, Some(next), shown, true, false, vec![button(true)]), None);
+            assert_eq!(frame(failed, Some(next), shown, true, false, vec![button(false)]), intent(next));
         }
     }
 
