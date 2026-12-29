@@ -2245,10 +2245,16 @@ pub struct NativeMenuBinding {
 }
 pub type NativeMenus=BTreeMap<NativeMenuPage,NativeMenuBinding>;
 
+mod native_commands;
+pub use native_commands::{NativeActivator, NativeCommand, NativeCommandBank, NativeCommandEdit,
+    NativeCommandProgram, MAX_NATIVE_COMMANDS, MAX_NATIVE_SUBCOMMANDS};
+
 #[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
 pub struct NativeBindingGroup {
     pub scope:serde_json::Value,
     pub entries:BTreeMap<NativeSource,NativeTarget>,
+    #[serde(default, skip_serializing_if="BTreeMap::is_empty", deserialize_with="native_commands::deserialize_bank")]
+    pub commands: NativeCommandBank,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
     pub menus:NativeMenus,
 }
@@ -2256,10 +2262,13 @@ impl NativeBindingGroup {
     pub fn validate(app: AppId, groups:&[Self])->bool {
         app != 0 && groups.len()<=128 && groups.iter().enumerate().all(|(i,g)| {
             let s=&g.scope;
-            (!g.entries.is_empty() || !g.menus.is_empty()) && g.entries.len()<=20
+            !g.is_empty() && g.entries.len() + g.commands.len() <= NativeSource::ROWS.len()
+                && (g.commands.is_empty() || (scoped_native_v2(app,s)
+                    && s.get("device").is_some_and(|d|d.get("gyro_source").is_none())))
+                && g.commands.iter().all(|(source, program)| !g.entries.contains_key(source) && program.valid())
                 && (g.menus.is_empty() || (scoped_native_v2(app,s) && s.get("device").is_some_and(|d|d.get("gyro_source").is_none())))
                 && g.menus.iter().all(|(&page,menu)| (4..=8).contains(&menu.targets.len()) && menu.source.is_none_or(|src|
-                    page.sources().contains(&src) && !g.entries.contains_key(&src)
+                    page.sources().contains(&src) && !g.entries.contains_key(&src) && !g.commands.contains_key(&src)
                     && !g.menus.iter().any(|(&p,m)|p!=page && m.source==Some(src)))) && !groups[..i].iter().any(|p|p.scope==*s)
                 && s.get("game").and_then(|v|v.as_u64())==Some(u64::from(app))
                 && s.get("account").and_then(|v|v.as_u64()).is_some_and(|a|a>0 && a<=u64::from(u32::MAX))
@@ -2272,15 +2281,53 @@ impl NativeBindingGroup {
                     name.as_str().is_some_and(|s|!s.is_empty()) && index.as_u64().is_some(), _=>false }
         })
     }
+    pub fn is_empty(&self) -> bool { self.entries.is_empty() && self.commands.is_empty() && self.menus.is_empty() }
+    pub fn has_ordinary_bindings(&self) -> bool { !self.entries.is_empty() || !self.commands.is_empty() }
+
     pub fn set(app:AppId,groups:&mut Vec<Self>,scope:&serde_json::Value,source:NativeSource,target:Option<NativeTarget>)->bool {
         let mut next=groups.clone();
         if let Some(pos)=next.iter().position(|group|&group.scope==scope) {
+            // A simple old binding picker must not silently erase a program.
+            if next[pos].commands.contains_key(&source) { return false; }
             if let Some(t)=target {next[pos].entries.insert(source,t);} else {next[pos].entries.remove(&source);}
-            if next[pos].entries.is_empty() && next[pos].menus.is_empty(){next.remove(pos);}
-        } else if let Some(t)=target {next.push(Self{scope:scope.clone(),entries:BTreeMap::from([(source,t)]),menus:NativeMenus::new()});}
+            if next[pos].is_empty(){next.remove(pos);}
+        } else if let Some(t)=target {next.push(Self{scope:scope.clone(),entries:BTreeMap::from([(source,t)]),commands:NativeCommandBank::new(),menus:NativeMenus::new()});}
         if !Self::validate(app,&next){return false;}
         *groups=next; true
     }
+    /// Explicit scoped program-editor commit. Inherit removes only this source;
+    /// Unbound retains an explicit V2 shadow, never falls through to legacy.
+    pub fn set_commands(app: AppId, groups: &mut Vec<Self>, scope: &serde_json::Value,
+        source: NativeSource, edit: NativeCommandEdit) -> bool
+    {
+        if !Self::validate(app, groups) || !scoped_native_v2(app,scope)
+            || scope.get("device").is_none_or(|d| d.get("gyro_source").is_some())
+        { return false; }
+        let mut next = groups.clone();
+        let pos = if let Some(pos) = next.iter().position(|g| &g.scope == scope) { pos }
+            else {
+                if edit == NativeCommandEdit::Inherit { return true; }
+                next.push(Self { scope: scope.clone(), entries: BTreeMap::new(),
+                    commands: NativeCommandBank::new(), menus: NativeMenus::new() });
+                next.len() - 1
+            };
+        let group = &mut next[pos];
+        group.entries.remove(&source);
+        group.commands.remove(&source);
+        match edit {
+            NativeCommandEdit::Inherit => {}
+            NativeCommandEdit::Unbound => { group.entries.insert(source, NativeTarget::Unbound); }
+            NativeCommandEdit::Program(program) => {
+                if !program.valid() { return false; }
+                group.commands.insert(source, program);
+            }
+        }
+        next.retain(|g| !g.is_empty());
+        if !Self::validate(app, &next) { return false; }
+        *groups = next;
+        true
+    }
+
     /// Mutate a copy: unsupported/duplicate triggers, invalid target lists or an
     /// unverified legacy identity must never erase a previously valid record.
     pub fn set_menu(app:AppId,groups:&mut Vec<Self>,scope:&serde_json::Value,page:NativeMenuPage,menu:Option<NativeMenuBinding>)->bool {
@@ -2288,9 +2335,9 @@ impl NativeBindingGroup {
         let mut next=groups.clone();
         if let Some(g)=next.iter_mut().find(|g|&g.scope==scope) {
             match menu {Some(m)=>{g.menus.insert(page,m);},None=>{g.menus.remove(&page);} }
-            next.retain(|g|!g.entries.is_empty() || !g.menus.is_empty());
+            next.retain(|g|!g.is_empty());
         }else if let Some(m)=menu{
-            next.push(Self{scope:scope.clone(),entries:BTreeMap::new(),menus:BTreeMap::from([(page,m)])});
+            next.push(Self{scope:scope.clone(),entries:BTreeMap::new(),commands:NativeCommandBank::new(),menus:BTreeMap::from([(page,m)])});
         }
         if !Self::validate(app,&next){return false;}
         *groups=next;true
@@ -3143,6 +3190,7 @@ pub(crate) struct NativeRoute {
     device_generation:Option<u32>,
     pub generation:(u64,u64,u64,u64),
     pub entries:BTreeMap<NativeSource,NativeTarget>,
+    pub commands: NativeCommandBank,
     pub tuning:Option<ScopedAxisTuning>,
     pub menus:NativeMenus,
 }
@@ -3163,14 +3211,14 @@ impl NativeRoute {
     fn new(current:CurrentAction,scope:serde_json::Value,readback:u64,
         entries:BTreeMap<NativeSource,NativeTarget>,tuning:Option<ScopedAxisTuning>,device_generation:Option<u32>)->Self {
         let generation=(current.active_epoch,current.launch.key.instance,current.proof.revision,readback);
-        Self {current,scope,legacy_scope:None,legacy_sources:0,device_generation,generation,entries,tuning,menus:NativeMenus::new()}
+        Self {current,scope,legacy_scope:None,legacy_sources:0,device_generation,generation,entries,commands:NativeCommandBank::new(),tuning,menus:NativeMenus::new()}
     }
     pub(crate) fn gyro_scope_identity(&self)->&serde_json::Value { &self.scope }
     fn device_id(&self)->Option<&str> {
         self.scope.get("device")?.get("id")?.as_str()
     }
     fn origin(&self,source:NativeSource)->Option<&serde_json::Value>{
-        self.entries.get(&source)?;
+        if !self.entries.contains_key(&source) && !self.commands.contains_key(&source) { return None; }
         if (self.legacy_sources & source.bit())!=0 {self.legacy_scope.as_ref()}else{Some(&self.scope)}
     }
     fn same_foreground(&self,runtime:&ActionRuntime)->bool {
@@ -3182,7 +3230,7 @@ impl NativeRoute {
         // Button/axis routes must bind to this live physical vpad generation.
         match self.device_generation{
             Some(generation) if generation!=0=>self.device_id().and_then(crate::pads::action_input_device_generation)==Some(generation),
-            _=>self.entries.is_empty() && self.device_generation.is_none(),
+            _=>self.entries.is_empty() && self.commands.is_empty() && self.device_generation.is_none(),
         }
     }
     pub(crate) fn still_current(&self)->bool {
@@ -3194,12 +3242,25 @@ impl NativeRoute {
         let Some(id)=self.device_id() else{return;};
         let Some(device_generation)=self.device_generation else{return;};
         runtime.native_write.retain(|(device,source),w|fresh(w.at,now,SDL_READY_MAX_AGE) &&
-            (device!=id || (self.entries.get(source)==Some(&w.target) &&
+            (device!=id || (self.has_target(*source,w.target) &&
                 w.target!=NativeTarget::Unbound && self.origin(*source).is_some_and(|scope|
                     w.matches(&self.current,scope,self.generation.3,device_generation,now)))));
     }
-    pub(crate) fn receipt(&self,sources:u32) {
-        if sources==0 || !self.device_current(){return;}
+    fn has_target(&self, source: NativeSource, target: NativeTarget) -> bool {
+        self.entries.get(&source) == Some(&target)
+            || self.commands.get(&source).is_some_and(|program| program.has_target(target))
+    }
+
+    pub(crate) fn command_device_generation(&self) -> Option<u32> { self.device_generation }
+    pub(crate) fn command_scopes(&self) -> (&serde_json::Value,Option<&serde_json::Value>) {
+        (&self.scope,self.legacy_scope.as_ref())
+    }
+
+    /// The caller supplies actual uniquely attributed target edges only after
+    /// a successful kernel write. Never infer a command from its selection.
+    pub(crate) fn receipt(&self, witnesses: impl IntoIterator<Item=(NativeSource,NativeTarget)>) {
+        let mut witnesses = witnesses.into_iter().peekable();
+        if witnesses.peek().is_none() || !self.device_current(){return;}
         // Bind write acknowledgement to the same checked config read and
         // foreground proof; unknown/contended state is not a receipt.
         let Ok(mut runtime)=action_runtime().try_lock() else{return;};
@@ -3210,8 +3271,8 @@ impl NativeRoute {
         let Some(device_generation)=self.device_generation else{return;};
         let now=Instant::now();
         self.retain_receipts(&mut runtime,now);
-        for (&source,&target) in &self.entries {
-            if (sources & source.bit())==0 || target==NativeTarget::Unbound{continue;}
+        for (source,target) in witnesses {
+            if target==NativeTarget::Unbound || !self.has_target(source,target){continue;}
             let Some(scope)=self.origin(source) else{continue;};
             runtime.native_write.insert((id.to_owned(),source),NativeWriteReceipt {
                 scope:scope.clone(),target,generation:self.generation,device_generation,
@@ -3251,6 +3312,7 @@ fn merge_native_sources_exact(v2:&NativeRoute,legacy:&NativeRoute)->NativeRoute 
     // A present V2 entry, including explicit Unbound, shadows legacy only
     // for that source. No invented receipt or group-wide overwrite.
     for (&source,&target) in &legacy.entries {
+        if combined.commands.contains_key(&source) { continue; }
         if let std::collections::btree_map::Entry::Vacant(entry)=combined.entries.entry(source){
             entry.insert(target);combined.legacy_sources|=source.bit();
         }
@@ -3280,7 +3342,7 @@ fn merge_native_sources_admitted(v2:Option<&NativeRoute>,legacy:Option<&NativeRo
             None=>new.clone(),
         }),
         None=>legacy.filter(|_|legacy_live).cloned(),
-    }.filter(|route|!route.entries.is_empty() || !route.menus.is_empty())
+    }.filter(|route|!route.entries.is_empty() || !route.commands.is_empty() || !route.menus.is_empty())
 }
 pub(crate) fn merge_native_sources(v2:Option<&NativeRoute>,legacy:Option<&NativeRoute>)->Option<NativeRoute>{
     let combined=merge_native_sources_admitted(v2,legacy,
@@ -3367,11 +3429,13 @@ pub(crate) fn scoped_native_route(app:AppId,device:&serde_json::Value)->Option<N
     let group=guard.native_groups.get(&app).and_then(|groups|groups.iter().find(|g|g.scope==scope));
     let entries=group.map(|g|g.entries.clone()).unwrap_or_default();
     let menus=group.map(|g|g.menus.clone()).unwrap_or_default();
+    let commands=group.map(|g|g.commands.clone()).unwrap_or_default();
     let tuning=guard.native_axes.get(&app).and_then(|groups|groups.iter().find(|g|g.scope==scope)).map(|g|g.tuning);
-    if entries.is_empty() && tuning.is_none() && menus.is_empty(){return None;}
+    if entries.is_empty() && commands.is_empty() && tuning.is_none() && menus.is_empty(){return None;}
     let device_generation=u32::try_from(device.get("generation")?.as_u64()?).ok()?;
     let mut route=NativeRoute::new(current,scope,guard.readback_generation,entries,tuning,Some(device_generation));
     route.menus=menus;
+    route.commands=commands;
     Some(route)
 }
 // Denial only. The producer can add/remove an Odin companion or Deck UHID
@@ -4264,6 +4328,55 @@ mod tests {
         NativeWriteReceipt{scope:route.origin(source).unwrap().clone(),target:route.entries[&source],
             generation:route.generation,device_generation:route.device_generation.unwrap(),
             launch:Arc::downgrade(&route.current.launch),proof:Arc::downgrade(&route.current.proof),at:now}
+    }
+
+    #[test]
+    fn w52_native_command_bank_is_v2_scoped_and_shadows_only_its_own_legacy_source() {
+        use NativeSource as S;use NativeTarget as T;
+        let (mut v2,legacy)=w30_merge_fixture_routes(w30_merge_fixture_current("fixture-volume-a",1),"one",7);
+        let program=NativeCommandProgram{commands:vec![NativeCommand{id:1,target:T::A,
+            activator:NativeActivator::LongPress{hold_ms:300},subcommands:vec![T::Y]}]};
+        let mut groups=vec![];
+        assert!(NativeBindingGroup::set(42,&mut groups,&v2.scope,S::RightPadUp,Some(T::X)));
+        let old_json=serde_json::to_value(&groups).unwrap();
+        assert!(old_json[0].get("commands").is_none());
+        let old:Vec<NativeBindingGroup>=serde_json::from_value(old_json).unwrap();
+        assert_eq!(old,groups);
+        assert!(NativeBindingGroup::set_commands(42,&mut groups,&v2.scope,S::RightPadUp,
+            NativeCommandEdit::Program(program.clone())));
+        assert!(groups[0].entries.get(&S::RightPadUp).is_none());
+        assert_eq!(groups[0].commands.get(&S::RightPadUp),Some(&program));
+        let saved=groups.clone();
+        assert!(!NativeBindingGroup::set(42,&mut groups,&v2.scope,S::RightPadUp,Some(T::B)));
+        assert!(!NativeBindingGroup::set_commands(42,&mut groups,&legacy.scope,S::LeftPadUp,
+            NativeCommandEdit::Program(program.clone())));
+        assert_eq!(groups,saved);
+        let raw=serde_json::to_value(&groups).unwrap();
+        assert_eq!(serde_json::from_value::<Vec<NativeBindingGroup>>(raw).unwrap(),groups);
+        v2.entries.remove(&S::RightPadUp);
+        v2.commands=groups[0].commands.clone();
+        let merged=merge_native_sources_exact(&v2,&legacy);
+        assert!(!merged.entries.contains_key(&S::RightPadUp));
+        assert!(merged.has_target(S::RightPadUp,T::Y));
+        assert!(!merged.has_target(S::RightPadUp,T::X));
+        assert_eq!(merged.origin(S::RightPadUp),Some(&v2.scope));
+        assert_eq!(merged.entries.get(&S::LeftPadUp),Some(&T::A));
+        let now=Instant::now();
+        let receipt=|target|NativeWriteReceipt{scope:v2.scope.clone(),target,generation:v2.generation,
+            device_generation:v2.device_generation.unwrap(),launch:Arc::downgrade(&v2.current.launch),
+            proof:Arc::downgrade(&v2.current.proof),at:now};
+        let mut runtime=ActionRuntime::default();
+        runtime.native_write.insert(("one".into(),S::RightPadUp),receipt(T::Y));
+        merged.retain_receipts(&mut runtime,now);
+        assert!(runtime.native_write.contains_key(&("one".into(),S::RightPadUp)));
+        runtime.native_write.insert(("one".into(),S::RightPadUp),receipt(T::X));
+        merged.retain_receipts(&mut runtime,now);
+        assert!(!runtime.native_write.contains_key(&("one".into(),S::RightPadUp)));
+        assert!(NativeBindingGroup::set_commands(42,&mut groups,&v2.scope,S::RightPadUp,NativeCommandEdit::Unbound));
+        assert_eq!(groups[0].entries.get(&S::RightPadUp),Some(&T::Unbound));
+        assert!(groups[0].commands.is_empty());
+        assert!(NativeBindingGroup::set_commands(42,&mut groups,&v2.scope,S::RightPadUp,NativeCommandEdit::Inherit));
+        assert!(groups.is_empty());
     }
 
     #[test]
