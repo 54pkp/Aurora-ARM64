@@ -1,5 +1,9 @@
 //! Read-only global Store account preferences, independent of queue settings.
 //! Exact Store.GetStorePreferences contract; no mutating method or fallback.
+// Independent per-app RPCs; the global reader below remains read-only.
+#[path = "compat_feedback.rs"]
+pub(super) mod compat_feedback;
+
 use super::discovery_preferences::{AuthenticatedStore, EXPIRED};
 use crate::{StoreAccountPreferences, discovery::QueueReadLane};
 use model::SteamId;
