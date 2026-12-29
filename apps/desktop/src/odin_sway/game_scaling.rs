@@ -30,6 +30,8 @@ const ROOT_TTL: Duration = crate::overlay::MANAGED_RENDER_ROOT_TTL;
 const REQUEST_TTL: Duration = Duration::from_millis(500);
 const SETUP_TTL: Duration = Duration::from_secs(1);
 const RETRY: Duration = Duration::from_secs(1);
+// Existing Sway game_scaling.c LIMIT for ready/resize logical extents.
+const MAX_LOGICAL_EXTENT: u32 = 32_768;
 
 fn invalid() -> io::Error { io::Error::other("managed game scaling lease unavailable") }
 
@@ -204,8 +206,9 @@ impl NativeForegroundProof {
 
 impl Target {
     fn valid(self) -> bool {
-        self.epoch != 0 && self.output != 0 && self.source.0 != 0 && self.source.1 != 0
-            && self.destination.0 != 0 && self.destination.1 != 0
+        self.epoch != 0 && self.output != 0
+            && [self.source.0, self.source.1, self.destination.0, self.destination.1]
+                .into_iter().all(|d| (1..=MAX_LOGICAL_EXTENT).contains(&d))
     }
 }
 
@@ -391,8 +394,8 @@ fn matches_geometry(target: Target, receipt: Receipt) -> bool {
 
     let (sw, sh) = target.source;
     let (tw, th) = target.destination;
-    // Match the compositor's admitted logical extent, not physical pixel ratio.
-    if [sw, sh, tw, th].into_iter().any(|d| d > 32_768) { return false; }
+    // Target::valid already enforces the compositor's admitted logical
+    // extent for every mode, including native Auto and initial ready proof.
     let ratio = |a: u32, b: u32, c: u32| ((u64::from(a) * u64::from(b)) / u64::from(c)) as u32;
     let width_limited = u64::from(tw) * u64::from(sh) <= u64::from(th) * u64::from(sw);
     let (source, destination) = match receipt.mode {
@@ -1221,6 +1224,40 @@ mod tests {
         replacement.expose_readback(scope, 6);
         assert!(!render_owner_is_live(2, intent, now));
         assert!(render_owner_is_live(2, snapshot(6, t), now));
+    }
+
+    #[test]
+    fn w52_scale_ready_and_auto_reject_out_of_provider_logical_bounds() {
+        let now = Instant::now();
+        let scope = Scope::new(1, 2, 3, 4).unwrap();
+        let original = target();
+        let mut gate = Gate::default();
+        assert!(gate.ready(original));
+        let q = gate.begin(5, Mode::Auto, now).unwrap();
+        let good = receipt(q, 1);
+        assert!(matches_geometry(original, good));
+        for bad in [
+            Target { source: (MAX_LOGICAL_EXTENT + 1, original.source.1), ..original },
+            Target { source: (original.source.0, u32::MAX), ..original },
+            Target { destination: (MAX_LOGICAL_EXTENT + 1, original.destination.1), ..original },
+            Target { destination: (original.destination.0, u32::MAX), ..original },
+        ] {
+            assert!(!bad.valid());
+            assert!(!Gate::default().ready(bad));
+            assert!(NativeForegroundProof::new(scope, 5, bad, 71, 123).is_none());
+            assert!(!matches_geometry(bad, good));
+        }
+        assert!(Target { source: (MAX_LOGICAL_EXTENT, 1),
+            destination: (1, MAX_LOGICAL_EXTENT), ..original }.valid());
+        let mut gate = Gate::default();
+        assert!(gate.ready(original));
+        let cap = ManagedResolutionLimit { width: 640, height: 360, allow_internal: false };
+        let limit = gate.begin_limit(5, cap, now).unwrap();
+        let result = LimitResult { ticket: limit.ticket, status: 0, width: 640, height: 360, commit: 2 };
+        let malformed = Target { source: (MAX_LOGICAL_EXTENT + 1, 360), ..original };
+        assert!(!gate.confirm_limit(result, Some(malformed), now));
+        assert_eq!(gate.target, Some(original));
+        assert!(gate.confirm_limit(result, Some(Target { source: (640, 360), ..original }), now));
     }
 
     #[test]
