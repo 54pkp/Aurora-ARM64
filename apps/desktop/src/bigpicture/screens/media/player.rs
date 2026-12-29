@@ -365,11 +365,15 @@ impl RailRange {
         Some(Self { position: position.clamp(0.0, duration), duration })
     }
 
-    fn from_presented(pts: f64, duration: f64, ended: bool) -> Option<Self> {
-        if !pts.is_finite() { return None; }
-        // Only a real terminal decoder status reaches the exclusive end.
-        // The final decoded frame itself usually starts before that endpoint.
-        Self::from_readback(if ended { duration } else { pts }, duration)
+    fn from_presented(pts: f64, duration: f64, terminal: Option<f64>) -> Option<Self> {
+        if !pts.is_finite() || pts < 0.0 || !duration.is_finite() || duration <= 0.0
+            || pts > duration { return None; }
+        // The actual local terminal clock is independent of the container's
+        // nominal duration; a short final picture/audio tail must not be
+        // promoted to a fabricated full-duration timestamp.
+        let position = terminal.unwrap_or(pts);
+        if !position.is_finite() || position < pts || position > duration { return None; }
+        Self::from_readback(position, duration)
     }
 
     fn pointer_target(self, axis: Rect, x: f32) -> Option<f64> {
@@ -593,6 +597,10 @@ pub(super) struct Session {
     verified: Option<Version>,
     recheck: Option<Recheck>,
     play_on_frame: bool,
+    // The last rendered presentation or explicit authorized seek target.
+    // The interpolated audio clock is not a resumable picture witness.
+    resume_anchor: f64,
+    selection_played: bool,
     closing: Option<Instant>,
     notice: Option<PlaybackNotice>,
     seek_draft: Option<RailDraft>,
@@ -748,7 +756,9 @@ impl Session {
             player, lease, origin, scope, view_epoch, uid,
             login: Login::capture(&app.state), stamp, identity: identity_expected,
             publication, cancelled, initial: Some(InitialCheck { deadline, receipt }), verified: None,
-            recheck: None, play_on_frame: selection.is_none(), closing: None, notice: None,
+            recheck: None, play_on_frame: selection.is_none(),
+            resume_anchor: selection.as_ref().map_or(0.0,|p| p.key.range.start_ms as f64/1000.0),
+            selection_played: false, closing: None, notice: None,
             seek_draft: None, volume_draft: None,
             seek_pointer: Default::default(), volume_pointer: Default::default(),
             back_pointer: Default::default(), button_gestures: Default::default(),
@@ -827,7 +837,8 @@ impl Session {
             // A pause alone can keep buffered audio from the retired proof.
             // Advance the decode epoch on active playback so no old PCM plays.
             if !self.player.is_paused() && self.player.status() != video::Status::Ended {
-                let pos = self.player.position();
+                let pos = self.resume_anchor;
+                if !pos.is_finite() || pos < 0.0 { return Revoked(SourceChanged); }
                 if self.selection.as_ref().is_some_and(|p| !p.bounds_ok(pos)) {
                     return Revoked(SourceChanged);
                 }
@@ -888,19 +899,25 @@ impl Session {
         match action {
             PlaybackAction::Button(intent) if self.button_intent(intent.slot()) == Some(intent) => {
                 match intent {
-                    ButtonIntent::Play | ButtonIntent::Replay => self.player.play(),
+                    ButtonIntent::Play => self.player.play(),
+                    ButtonIntent::Replay => {
+                        self.resume_anchor = 0.0;
+                        self.player.play();
+                    }
                     ButtonIntent::Pause => {
                         if let Some(timeline) = timeline {
                             // Freeze the submitted picture, not the interpolated
                             // audio clock. A seek still retires old buffered PCM.
                             self.player.pause();
-                            self.player.seek(timeline.position);
+                            self.resume_anchor = timeline.position;
+                            self.player.seek(self.resume_anchor);
                         }
                     }
                     ButtonIntent::SkipBack | ButtonIntent::SkipForward => {
                         if let Some(timeline) = timeline {
                             let delta = if intent == ButtonIntent::SkipBack { -5.0 } else { 5.0 };
-                            self.player.seek(timeline.shifted(timeline.position, delta));
+                            self.resume_anchor = timeline.shifted(timeline.position, delta);
+                            self.player.seek(self.resume_anchor);
                         }
                     }
                     ButtonIntent::Mute { was_muted } => self.player.set_muted(!was_muted),
@@ -909,7 +926,8 @@ impl Session {
             }
             PlaybackAction::Seek(position) => {
                 if let Some(timeline) = timeline.filter(|_| position.is_finite()) {
-                    self.player.seek(position.clamp(0.0, timeline.duration));
+                    self.resume_anchor = position.clamp(0.0, timeline.duration);
+                    self.player.seek(self.resume_anchor);
                 }
             }
             PlaybackAction::Volume(volume) if self.player.has_audio() => {
@@ -917,6 +935,19 @@ impl Session {
             }
             PlaybackAction::Back => self.close(),
             _ => {}
+        }
+    }
+
+    fn selection_rewind(&mut self) {
+        if let Some(preview) = &self.selection {
+            self.player.pause();
+            self.player.set_muted(true);
+            self.player.set_volume(0.0);
+            self.resume_anchor = preview.key.range.start_ms as f64/1000.0;
+            self.player.seek(self.resume_anchor); // fresh epoch; no audio permit
+            self.play_on_frame = false;
+            self.selection_played = false;
+            self.button_gestures = Default::default();
         }
     }
 
@@ -1151,19 +1182,37 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             Authorization::Pending => {}
         }
     }
-    // Check actual decoded PTS, not a requested seek target or playback clock.
-    // In particular the native decoder may supply a preceding EOF picture:
-    // that legitimate ordinary-playback fallback is forbidden for a selection.
-    let frame = authorized.then(|| s.player.local_decoded_frame()).flatten();
+    // Check the actual decoded presentation coordinate, not a requested
+    // seek target or playback clock. The native worker can clip a proved
+    // source picture spanning the selection start; no outside picture may
+    // be presented merely because that packet was a decode predecessor.
+    let mut frame = authorized.then(|| s.player.local_decoded_frame()).flatten();
     if let Some(preview) = &s.selection && s.closing.is_none() {
         if !s.selected(&bp.media, f.app, bp.page_focus_epoch, ui.ctx()) {
             s.stop(Some(PlaybackNotice::SourceChanged));
-        } else if selection_must_stop(preview.key.range, s.lease.ticket(), s.player.position(),
-            s.player.status() == video::Status::Ended,
-            frame.as_ref().map(|f| (f.ticket, f.pts_seconds)), authorized)
-        {
-            s.close();
-        } else if !s.player.local_selection_audio_active() {
+        } else {
+            let range = preview.key.range;
+            let clock = s.player.position();
+            let ended = s.player.status() == video::Status::Ended;
+            let in_range_picture = frame.as_ref().is_some_and(|f|
+                selection_frame_allowed(range,s.lease.ticket(),f.ticket,authorized,f.pts_seconds));
+            let at_end = clock == (range.end_ms * 1_000) as f64/1e6;
+            if at_end && ended && in_range_picture && s.selection_played {
+                // The last in-bounds picture was actually submitted before
+                // native EOF. Rewind paused and silent, no automatic new play.
+                s.selection_rewind();
+                frame = None;
+            } else if selection_must_stop(range, s.lease.ticket(), clock, ended,
+                frame.as_ref().map(|f| (f.ticket, f.pts_seconds)), authorized)
+                && !(at_end && !ended && in_range_picture && s.selection_played)
+            {
+                // The exact exclusive end can be reached during the poll
+                // uploading the final legal picture. That picture must still
+                // be submitted before native EOF; no outside PTS is allowed.
+                s.close();
+            }
+        }
+        if s.closing.is_none() && !s.player.local_selection_audio_active() {
             // Revoked/failed/normal-seek epochs have no sound permit. Mirror
             // native silent fallback; don't infer authorization from a mixer.
             s.player.set_muted(true);
@@ -1230,21 +1279,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         return true;
     };
     let scale = layout.scale;
-    let preview = s.selection.as_ref();
     let header = layout.header;
     let stage = layout.stage;
     let clip = ui.clip_rect().intersect(area);
     let painter = ui.painter().with_clip_rect(clip);
     painter.rect_filled(area, 0.0, Color32::BLACK);
-    if let Some(preview) = preview {
-        let range = preview.key.range;
-        let mode = if s.player.local_selection_audio_active() { t!("Preview selection (with sound)") }
-            else { t!("Preview selection (muted)") };
-        let text = format!("{} · {} – {}", mode,
-            format_trim_ms(range.start_ms), format_trim_ms(range.end_ms));
-        paint::line(&painter, pos2(area.center().x, area.top() + header * 0.5),
-            Align2::CENTER_CENTER, &text, w::font_bold(16.0 * scale), f.t.text, area.width());
-    }
     let mut proof = None;
     let mut presented_pts = None;
     if let Some(frame) = frame.filter(|frame| frame.ticket == s.lease.ticket()
@@ -1260,6 +1299,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             if s.lease.mark_view_frame(&frame) {
                 proof = Some(FrameProof::from_frame(&frame, verified));
                 presented_pts = Some(frame.pts_seconds);
+                s.resume_anchor = frame.pts_seconds;
                 if s.play_on_frame {
                     s.play_on_frame = false;
                     if s.player.status() != video::Status::Ended { s.player.play(); }
@@ -1279,6 +1319,23 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     }
 
     if s.selection.is_some() {
+        let paint_header = |s: &Session, presented_pts: Option<f64>| {
+            let range = s.selection.as_ref().expect("selection header").key.range;
+            let mode = if s.player.local_selection_audio_active() { t!("Preview selection (with sound)") }
+                else { t!("Preview selection (muted)") };
+            let current = presented_pts.filter(|pts|selection_contains(range,*pts))
+                .map(|pts| playback_readback_ms(pts,s.player.duration())).unwrap_or_else(|| "–:–".into());
+            let times = format!("{} · {} – {}", current,
+                format_trim_ms(range.start_ms),format_trim_ms(range.end_ms));
+            let font = w::font_bold(16.0*scale);
+            let full = format!("{mode} · {times}");
+            let label = if paint::text_width(&painter,&full,font.clone()) <= area.width() { &full } else { &times };
+            painter.rect_filled(Rect::from_min_max(area.min,pos2(area.right(),area.top()+header)),
+                0.0,Color32::BLACK);
+            paint::line(&painter,pos2(area.center().x,area.top()+header*0.5),Align2::CENTER_CENTER,
+                label,font,f.t.text,area.width());
+        };
+        paint_header(&s,presented_pts);
         // Deliberate, separate local playback choices: default entry is
         // muted and paused on the verified first picture. A sound action
         // restarts the same bounded selection, never the entire movie.
@@ -1294,8 +1351,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         let sound_label = if sound { t!("Preview selection (with sound)") }
             else if current_picture && !sound_available { t!("Selection audio unavailable") }
             else { t!("Play selection with sound") };
+        let paused = s.player.is_paused();
         let controls = [
-            (9, t!("Play selection (muted)"), current_picture && s.player.is_paused() && !sound, Some(ButtonIntent::SelectionMuted)),
+            (9, if paused { t!("Play selection (muted)") } else { t!("Pause") },
+                current_picture && (!paused || !sound),
+                Some(if paused { ButtonIntent::SelectionMuted } else { ButtonIntent::Pause })),
             (10, sound_label, current_picture && sound_available && !sound, Some(ButtonIntent::SelectionSound)),
             (3, t!("Back to trim"), true, None),
         ];
@@ -1328,55 +1388,71 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                 let pointer_action = s.button_gestures[i].observe(frame_nr, view, sample, observed, focus_before, bp.focus.current);
                 let atomic_confirm = continuous && eligible && focused_press && hit.activated && !pointer_busy
                     && !hit.response.as_ref().is_some_and(|r| r.clicked());
-                if chosen.is_none() && (pointer_action == Some(intent) || atomic_confirm) { chosen=Some(slot); }
+                if chosen.is_none() && (pointer_action == Some(intent) || atomic_confirm) { chosen=Some((slot,Some(intent))); }
             } else {
                 let eligible = active && !bp.focus.moved && pointer_context_live;
                 let controller = focused_press && hit.activated && !pointer_busy
                     && !hit.response.as_ref().is_some_and(|r| r.clicked());
                 if player_back_action(&mut s.back_pointer,ui,rect,clip,scale,s.lease.ticket(),
-                    true,eligible,controller,hit.response.as_ref()) { chosen=Some(slot); }
+                    true,eligible,controller,hit.response.as_ref()) { chosen=Some((slot,None)); }
             }
             if rect.is_positive() {
                 paint::pill(ui,&f.t,rect,None,label,if active {Kind::Secondary} else {Kind::Muted},&hit,scale,None);
             }
         }
         // System B follows Gallery::cancel_playback, exactly like Back.
-        if chosen == Some(3) {
+        let mut retired_picture = false;
+        if chosen == Some((3,None)) {
             s.close();
-            painter.rect_filled(stage, 0.0, Color32::BLACK);
-        } else if let Some(slot @ (9 | 10)) = chosen {
+            retired_picture = true;
+        } else if let Some((slot @ (9 | 10),Some(intent))) = chosen {
             if !s.selected(&bp.media, f.app, bp.page_focus_epoch, ui.ctx()) {
                 s.close();
-                painter.rect_filled(stage, 0.0, Color32::BLACK);
+                retired_picture = true;
             } else {
                 match s.check_publication(ui.ctx(),Instant::now()) {
                     Authorization::Ready => {
                         if let Some((frame,version))=s.player.local_decoded_frame().zip(s.verified)
                             && proof==Some(FrameProof::from_frame(&frame,version))
                         {
-                            if slot==10 {
+                            if slot==10 && intent==ButtonIntent::SelectionSound {
                                 // Native validates exact lease + submitted
                                 // frame again and grants a NEW decode epoch.
                                 if s.player.enable_local_selection_audio(&s.lease,&frame) {
+                                    s.resume_anchor=s.selection.as_ref().unwrap().key.range.start_ms as f64/1000.0;
+                                    s.selection_played=true;
                                     s.play_on_frame=true;
-                                    painter.rect_filled(stage,0.0,Color32::BLACK);
+                                    retired_picture=true;
                                 }
-                            } else if !s.player.local_selection_audio_active() {
+                            } else if intent==ButtonIntent::Pause && !s.player.is_paused() {
+                                // Freeze actual submitted picture. A new epoch
+                                // retires any audio grant; resuming is silent
+                                // unless the separate sound action is chosen.
+                                s.player.pause();
                                 s.player.set_muted(true);
                                 s.player.set_volume(0.0);
+                                s.resume_anchor=frame.pts_seconds;
+                                s.player.seek(s.resume_anchor);
+                                s.play_on_frame=false;
+                                retired_picture=true;
+                            } else if intent==ButtonIntent::SelectionMuted && s.player.is_paused()
+                                && !s.player.local_selection_audio_active() {
+                                s.player.set_muted(true);
+                                s.player.set_volume(0.0);
+                                s.selection_played=true;
                                 s.player.play();
                             }
                         }
                     }
-                    Authorization::Pending => {
-                        painter.rect_filled(stage,0.0,Color32::BLACK);
-                    }
-                    Authorization::Revoked(reason) => {
-                        s.stop(Some(reason));
-                        painter.rect_filled(stage,0.0,Color32::BLACK);
-                    }
+                    Authorization::Pending => { retired_picture=true; }
+                    Authorization::Revoked(reason) => { s.stop(Some(reason)); retired_picture=true; }
                 }
             }
+        }
+        if retired_picture {
+            painter.rect_filled(stage,0.0,Color32::BLACK);
+            paint_header(&s,None);
+            s.button_gestures=Default::default();
         }
         bp.media.local_player = Some(s);
         ui.ctx().request_repaint_after(SETTLE);
@@ -1386,7 +1462,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     // Until a frame is genuinely submitted, a requested seek target or
     // interpolated clock is not display evidence. EOF is the one exact end.
     let timeline = presented_pts.and_then(|pts| RailRange::from_presented(
-        pts, s.player.duration(), s.player.status() == video::Status::Ended,
+        pts, s.player.duration(), (s.player.status() == video::Status::Ended).then(||s.player.position()),
     ));
     let audio = proof.is_some() && s.player.has_audio();
     let center_y = layout.ordinary_buttons_top();
@@ -1510,6 +1586,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         }
     }
 
+    let mut retired_picture=false;
     match action {
         Some(PlaybackAction::Back) => s.close(),
         Some(action) => {
@@ -1534,7 +1611,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                         if after != proof || !same_duration {
                             // Both a committed seek/restart and an independently
                             // retired receipt invalidate the old presentation.
-                            painter.rect_filled(stage, 0.0, Color32::BLACK);
+                            retired_picture=true;
                             s.seek_draft = None;
                             s.volume_draft = None;
                             s.seek_pointer = Default::default();
@@ -1543,13 +1620,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                         }
                     }
                     Authorization::Pending => {
-                        painter.rect_filled(stage, 0.0, Color32::BLACK);
+                        retired_picture=true;
                         s.seek_draft = None; s.volume_draft = None;
                         s.seek_pointer = Default::default(); s.volume_pointer = Default::default();
                         s.button_gestures = Default::default();
                     }
                     Authorization::Revoked(reason) => {
-                        painter.rect_filled(stage, 0.0, Color32::BLACK);
+                        retired_picture=true;
                         s.stop(Some(reason));
                     }
                 }
@@ -1562,7 +1639,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     // selected-scope retirement must erase it in that *same* pass, just as
     // selection preview does. Never leave it on the 120ms live cadence.
     let closing = s.closing.is_some();
-    if closing { painter.rect_filled(stage, 0.0, Color32::BLACK); }
+    if closing || retired_picture {
+        painter.rect_filled(stage, 0.0, Color32::BLACK);
+        // The same submitted-pass retirement also retires its visible time
+        // and slider readback, not just the old texture above them.
+        painter.rect_filled(rails,0.0,Color32::BLACK);
+        draw_rail(&painter,seek_rail,scale,"–:– / –:–",None,None,false,f.t.text);
+        draw_rail(&painter,volume_rail,scale,t!("Volume"),None,None,false,f.t.text);
+    }
     // Renew even while paused, with no unbounded queue or hidden audio.
     bp.media.local_player = Some(s);
     ui.ctx().request_repaint_after(if authorized && !closing { Duration::from_millis(120) } else { SETTLE });
@@ -1859,12 +1943,16 @@ mod tests{
     fn w40_c51_scrub_clock_is_the_read_back_frame_until_real_eof() {
         let duration = 18_123.432_001;
         let pts = 18_123.400_002;
-        let actual = RailRange::from_presented(pts, duration, false).unwrap();
+        let actual = RailRange::from_presented(pts, duration, None).unwrap();
         assert_eq!(actual.position, pts);
         assert_eq!(actual.shifted(actual.position, -5.0), pts - 5.0);
-        assert_eq!(RailRange::from_presented(pts, duration, true).unwrap().position, duration);
-        assert!(RailRange::from_presented(f64::NAN, duration, true).is_none());
-        assert!(RailRange::from_presented(pts, 0.0, false).is_none());
+        assert_eq!(RailRange::from_presented(pts,duration,Some(duration)).unwrap().position,duration);
+        let real_end=pts+(duration-pts)*0.5;
+        assert_eq!(RailRange::from_presented(pts,duration,Some(real_end)).unwrap().position,real_end);
+        assert!(RailRange::from_presented(f64::NAN,duration,Some(duration)).is_none());
+        assert!(RailRange::from_presented(-0.001,duration,None).is_none());
+        assert!(RailRange::from_presented(pts,0.0,None).is_none());
+        assert!(RailRange::from_presented(pts,duration,Some(pts-0.001)).is_none());
         let axis = Rect::from_min_max(pos2(8.0, 4.0), pos2(1032.0, 44.0));
         assert_eq!(actual.pointer_target(axis, axis.left()), Some(0.0));
         assert_eq!(actual.pointer_target(axis, axis.center().x), Some(duration * 0.5));

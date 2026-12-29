@@ -5156,6 +5156,14 @@ fn trim_probe_frames(probe: &Path, input: &fs::File, current: &impl Fn() -> bool
     trim_frame_table(&text)
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn trim_endpoint_receipt(plan: &TrimFramesPlan, current: &impl Fn()->bool) -> Option<[(usize,i64);2]> {
+    // The endpoint pair belongs to the exact source review after the bounded
+    // probe AND its potentially expensive frame-plan construction. Preserve
+    // original PTS on a straddling frame rather than rounding to the draft.
+    current().then_some([(plan.first,plan.first_pts),(plan.last,plan.last_pts)])
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn trim_preview_endpoints(input: &fs::File, range: impl Into<ClipTrimRangeMs>, current: &impl Fn()->bool)
     -> Option<[(usize, i64); 2]>
@@ -5164,7 +5172,24 @@ pub(crate) fn trim_preview_endpoints(input: &fs::File, range: impl Into<ClipTrim
     if !range.valid() || !current() { return None; }
     let frames = trim_probe_frames(&find_executable_in_path("ffprobe")?, input, current)?;
     let plan = trim_frame_plan(&frames, range)?;
-    Some([(plan.first,plan.first_pts), (plan.last,plan.last_pts)])
+    trim_endpoint_receipt(&plan,current)
+}
+
+#[cfg(test)]
+#[test]
+fn w52_trim_review_same_picture_straddles_both_endpoints_but_revocation_retires_pair() {
+    // A real VFR picture covers the entire sub-frame selection even though
+    // its original start precedes both requested endpoints.
+    let src = [
+        TrimFrame { pts:0,duration:Some(37_000),key:true },
+        TrimFrame { pts:37_000,duration:Some(88_000),key:false },
+    ];
+    let range=ClipTrimRangeMs { start_ms:38,end_ms:111 };
+    let plan=trim_frame_plan(&src,range).unwrap();
+    assert_eq!(plan.spans,vec![(0,73_000)]);
+    assert_eq!(trim_endpoint_receipt(&plan,&||true),Some([(1,37_000),(1,37_000)]));
+    assert_eq!(trim_endpoint_receipt(&plan,&||false),None);
+    assert!(trim_frame_plan(&src,ClipTrimRangeMs { start_ms:38,end_ms:126 }).is_none());
 }
 
 #[cfg(any(target_os = "linux", test))]
