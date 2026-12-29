@@ -2337,6 +2337,25 @@ fn rate_receipt_context(
     context.filter(|scope| current_view && live_scope && Some(scope.app) == active_app)
 }
 
+/// The disabled runtime row remains read-only. This separate one-way action
+/// reuses the existing half-rate row identity and settled QAM gesture fence
+/// with a *different*, preference-only proof; neither old live toggles nor
+/// directional/held edits are accepted.
+fn half_rate_clear_action(rows: &mut DrawerRows<'_>, proof: egui::Id) -> bool {
+    let item = qa_id("perf-profile-half-rate-shading");
+    super::qam_perf_half_rate_proof(rows.ui.ctx(), Some(proof));
+    let rect = super::steam_qam_field_rect(rows, 48.0);
+    let clip = if rows.active { rows.clip } else { egui::Rect::NOTHING };
+    let hit = rows.focus.item(rows.ui, item, rect, clip, rows.place);
+    let label = t!("Turn off saved half-rate shading");
+    super::steam_skin_panels::paint_qam_action_row(rows.ui.painter(), rect,
+        HALF_RATE_ICON, label, "", hit.focused, false, rows.s,
+        &super::steam_skin_panels::SteamSkinPalette::steam_deck_dark());
+    if hit.focused { super::offer_qam_reader(rows, item, label); }
+    super::qam_perf_row_edit(rows, Step { item: None, delta: 0 }, item, rect, &hit)
+        .is_some_and(|direction| direction > 1)
+}
+
 fn tearing_control_caption(
     edited: bool, future_only: bool, selected: bool, launch_opt_in: Option<bool>,
     observation: Option<crate::overlay::TearingView>,
@@ -2669,6 +2688,7 @@ impl PresetDropdown {
 }
 
 const PANEL_MODE_REOPEN: Duration = Duration::from_millis(1200);
+#[cfg(test)]
 const PANEL_MODE_REFRESH: Duration = Duration::from_millis(700);
 const PANEL_MODE_VALID: Duration = Duration::from_secs(2);
 
@@ -2692,6 +2712,9 @@ struct PanelModeReadback {
     scope: Option<PanelModeScope>,
     last_draw: Option<Instant>,
     refresh_observation_floor: Option<Instant>,
+    // The production read is now the single watched compositor broker. Keep
+    // the old receiver lifetime regressions available as synthetic fixtures.
+    #[cfg(test)]
     pending: Option<oneshot::Receiver<PanelModeObservation>>,
     sample: Option<PanelModeObservation>,
 }
@@ -2699,7 +2722,8 @@ struct PanelModeReadback {
 impl PanelModeReadback {
     fn invalidate(&mut self, now: Instant) {
         self.refresh_observation_floor = Some(now);
-        self.pending = None;
+        #[cfg(test)]
+        { self.pending = None; }
         self.sample = None;
     }
 
@@ -2714,6 +2738,7 @@ impl PanelModeReadback {
         self.last_draw = Some(now);
     }
 
+    #[cfg(test)]
     fn poll(&mut self, clock: impl FnOnce() -> Instant) -> Instant {
         let reply = self.pending.as_mut().map(|rx| rx.try_recv());
         // Polling and the producer can race. Read the clock after try_recv so
@@ -2745,6 +2770,7 @@ impl PanelModeReadback {
         }
     }
 
+    #[cfg(test)]
     fn begin_probe(&mut self, now: Instant) -> Option<oneshot::Sender<PanelModeObservation>> {
         if self.scope.is_none() || self.pending.is_some() || self.sample.is_some_and(|sample|
             now.saturating_duration_since(sample.observed_at) < PANEL_MODE_REFRESH)
@@ -2762,6 +2788,7 @@ impl PanelModeReadback {
             .and_then(|sample| sample.mhz)
     }
 
+    #[cfg(test)]
     fn repaint_after(&self, now: Instant) -> Duration {
         let interval = Duration::from_millis(if self.pending.is_some() { 100 } else { 650 });
         // Wake at expiry even if the next worker is still running. While idle,
@@ -2772,6 +2799,23 @@ impl PanelModeReadback {
             (!remaining.is_zero()).then_some(remaining)
         }).map_or(interval, |remaining| interval.min(remaining))
     }
+}
+
+/// Only the current unique physical display, never a game's rendered frame
+/// rate or the game-scaling protocol's differently scoped output generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QamNominalOutputMode {
+    connector: String,
+    mhz: u32,
+    observed_generation: u64,
+}
+
+fn nominal_output_caption(mode: Option<&QamNominalOutputMode>) -> String {
+    let label = t!("Display refresh rate");
+    mode.filter(|m| m.observed_generation != 0 && valid_refresh_mhz(m.mhz))
+        .and_then(|m| super::perf_status::format_refresh_hz(m.mhz)
+            .map(|hz| format!("{label} · {}: {hz}", m.connector)))
+        .unwrap_or_else(|| format!("{label}: {}", t!("Unknown")))
 }
 
 // The completion time is a validity check, not the sample's age. The first
@@ -3615,6 +3659,40 @@ impl Panel {
         })
     }
 
+    fn saved_half_rate_clear_proof(&self, active_app: Option<AppId>, scope: ProfileScope,
+        session: ProfileSaveSession, context: Option<NativePerfContext>, native: NativePerfUi,
+        wake: u64, current_view: bool, now: Instant) -> Option<egui::Id> {
+        let context = context?;
+        let app = active_app?;
+        if !current_view || !session.allows_retry() || self.save_session != Some(session)
+            || !self.store_ready() || self.corrupt_fallback || context.app != app
+            || context.owner != session.owner || context.playing_revision == 0
+            || self.live_context != Some(LiveProfileContext::new(session.owner, session.transport,
+                Some(app), context.playing_revision))
+            || self.store.active_scope(Some(app)) != scope
+            || !self.store.scope_applies_live(scope, Some(app))
+            || self.persistence.status(&self.store, Some(app)) != ProfilePersistenceStatus::Verified
+            || !self.store.active_profile(Some(app)).half_rate_shading
+            || native.context != Some(context) || native.login != Some(session.transport)
+            || native.half_rate_wake_epoch != Some(wake)
+            || native.selected.is_none_or(|p| !p.half_rate_shading)
+            || native.half_rate_view_at(true, now) != (None, NativePerfPhase::Unavailable)
+        { return None; }
+        Some(egui::Id::new(("half-rate-clear-saved-only", session, app, fps_scope_key(scope),
+            context.playing_revision, native.drawer_visit, wake, native.half_rate_epoch,
+            self.persistence.verified_revision(), self.saver.next_gen)))
+    }
+
+    fn clear_saved_half_rate(&mut self, active_app: Option<AppId>, scope: ProfileScope,
+        session: ProfileSaveSession, context: Option<NativePerfContext>, native: NativePerfUi,
+        wake: u64, current_view: bool, now: Instant, proof: egui::Id) -> bool {
+        if self.saved_half_rate_clear_proof(active_app, scope, session, context, native,
+            wake, current_view, now) != Some(proof) { return false; }
+        // No native live receipt, device write or render authorization here.
+        // The existing persistence and managed launch policy paths own those.
+        self.store.update_active(active_app, |profile| profile.half_rate_shading = false)
+    }
+
     #[cfg(test)]
     fn reset_active_extra(&mut self, active_app: Option<AppId>) {
         self.store.update_active(active_app, |p| {
@@ -4223,7 +4301,7 @@ impl Panel {
     }
 
     fn current_panel_mode(&mut self, isolated: bool, scope: ProfileScope, active: Option<AppId>,
-        frame: &Frame<'_>, ctx: egui::Context) -> Option<u32> {
+        frame: &Frame<'_>, ctx: egui::Context) -> Option<QamNominalOutputMode> {
         let now = Instant::now();
         let live = !isolated && self.refresh_apply_pending.is_none() && self.store.scope_applies_live(scope, active);
         let observation_scope = live.then_some(PanelModeScope {
@@ -4233,27 +4311,42 @@ impl Panel {
             profile: scope,
         });
         self.panel_mode.begin_draw(observation_scope, now);
+        // Never display a local cached DSI frequency after the shared broker
+        // has withdrawn its watched physical-output proof.
+        self.panel_mode.sample = None;
         if !live {
             return None;
         }
-        let now = self.panel_mode.poll(Instant::now);
-        if let Some(tx) = self.panel_mode.begin_probe(now) {
-            let wake = ctx.clone();
-            frame.app._rt.spawn_blocking(move || {
-                if tx.is_closed() { return; }
-                let began = Instant::now();
-                #[cfg(target_os = "linux")]
-                let mhz = panel_refresh::probe_native_panel_mhz();
-                #[cfg(not(target_os = "linux"))]
-                let mhz = None;
-                let observed_at = Instant::now();
-                if tx.send(PanelModeObservation { began, observed_at, mhz }).is_ok() {
-                    wake.request_repaint();
-                }
-            });
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let wake = super::current_wake_epoch();
+            // Reuse the existing bounded, authenticated output worker and
+            // event watch; do not start a parallel DSI-only GET_OUTPUTS.
+            crate::odin_sway::feedback::schedule_display_feedback(&ctx, wake);
+            // The shared query may be scheduled two seconds apart. Maintain
+            // the existing shorter QAM repaint cadence so a continuously open
+            // drawer is not mistaken for a reopened view between samples.
+            ctx.request_repaint_after(Duration::from_millis(650));
+            let current = crate::odin_sway::feedback::live_current_output_mode(wake)?;
+            if wake != super::current_wake_epoch() || current.observed_generation == 0 {
+                return None;
+            }
+            let now = Instant::now();
+            // Preserve both exact broker query start and completion stamps,
+            // never this paint/receive time. Keep the original view/floor gate.
+            self.panel_mode.accept(PanelModeObservation {
+                began: current.began, observed_at: current.observed_at,
+                mhz: Some(current.mode.refresh_mhz),
+            }, now);
+            let mhz = self.observed_panel_refresh(scope, LiveProfileContext::from_state(&frame.app.state), now)?;
+            Some(QamNominalOutputMode { connector: current.mode.connector, mhz,
+                observed_generation: current.observed_generation })
         }
-        ctx.request_repaint_after(self.panel_mode.repaint_after(now));
-        self.observed_panel_refresh(scope, LiveProfileContext::from_state(&frame.app.state), now)
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            let _ = ctx;
+            None
+        }
     }
 
     // Keep W11's independent scope / launch epoch / validity / floor check
@@ -4688,6 +4781,7 @@ impl Panel {
         if show_advanced {
             let scope = self.store.active_scope(active_app);
             let mut fps_receipt = None;
+            let mut output_mode_note = None;
             let mut half_rate_receipt = None;
             let running = f.app.state.playing.filter(|&id| id != 0);
             let live_scope = running.is_some() && self.store.scope_applies_live(scope, running);
@@ -4705,9 +4799,18 @@ impl Panel {
                 if self.launch_help.open {
                     performance_launch_help_body(rows, live_scope);
                 }
-                let refresh = self.current_panel_mode(
+                let output_mode = self.current_panel_mode(
                     isolated || !rows.active || pending_refresh_sync.is_some(), scope, running, f, rows.ui.ctx().clone(),
                 );
+                // The native game-scaling output generation has no connector
+                // or common identity with the watched display broker. Even
+                // equal Hz or numeric generations do not prove game pairing.
+                // Idle may pair the sole physical display with the saved cap.
+                // Running: explicitly report nominal display Hz separately.
+                let refresh = if running.is_none() {
+                    output_mode.as_ref().map(|mode| mode.mhz)
+                } else { None };
+                output_mode_note = Some(nominal_output_caption(output_mode.as_ref()));
                 let limits = finite_fps_limits();
                 let current = profile.fps_limit.as_u32().map(|_| profile.fps_limit);
                 let scope_key = fps_scope_key(scope);
@@ -4816,6 +4919,32 @@ impl Panel {
                 // This is the saved choice, not a claim of active shading.
                 disabled_native_toggle(rows, HALF_RATE_ICON, t!("Half-rate shading"),
                     Some(extra.half_rate_shading), reason);
+                // No capability/Ready receipt is granted by this action.
+                // Only a verified saved On for the exact currently edited
+                // live profile can be explicitly turned off while unavailable.
+                let clear = self.saved_half_rate_clear_proof(active_app, scope, save_session,
+                    rate_context, native, half_wake, rows.active && rows.ui.is_enabled()
+                        && !rows.ui.ctx().will_discard(), Instant::now());
+                if let Some(proof) = clear
+                    && half_rate_clear_action(rows, proof)
+                {
+                    let latest_session = ProfileSaveSession::current(f, isolated);
+                    let latest_wake = super::current_wake_epoch();
+                    let latest = native_perf_state(rows.ui.ctx());
+                    let edited = self.clear_saved_half_rate(active_app, scope, latest_session,
+                        rate_context, latest, latest_wake,
+                        authenticated && rows.active && rows.ui.is_enabled()
+                            && !rows.ui.ctx().will_discard() && f.app.state.launching.is_none(),
+                        Instant::now(), proof);
+                    if edited {
+                        changed = true;
+                        // Saving Off cannot establish that already-issued
+                        // renderer work was undone; retain an unknown effect.
+                        half_rate_receipt = Some(t!("Not confirmed"));
+                        super::qam_perf_half_rate_proof(rows.ui.ctx(), None);
+                        rows.ui.ctx().request_repaint();
+                    }
+                }
             } else {
                 rows.note(t!("Half-rate shading and scaling mode are unavailable in this session."));
             }
@@ -5041,6 +5170,7 @@ impl Panel {
                 // Retain the actual feedback and Odin extension, but do not
                 // interleave their extra height before the four stock controls.
                 if let Some(receipt) = fps_receipt { compact_perf_note(rows, &receipt); }
+                if let Some(note) = output_mode_note { compact_perf_note(rows, &note); }
                 if let Some((selected, receipt)) = tearing_receipt {
                     // The checkbox is the preference, not the current observation.
                     let setting = if selected { t!("On") } else { t!("Off") };
@@ -10114,6 +10244,147 @@ mod tests {
         assert_eq!(view.publish_half_rate(new_scope, true, Some((awake_ready, resumed)), resumed), Some(true));
         assert_ne!(view.half_rate_view_at(true, resumed).0, Some(before_sleep));
         assert!(view.half_rate_view_at(true, resumed).0.is_some(), "actual post-wake Ready remains operable");
+    }
+
+    #[test]
+    fn w52_qam_nominal_output_caption_is_not_a_game_limit_or_present_rate() {
+        let a = QamNominalOutputMode { connector: "DSI-1".into(), mhz: 120_000, observed_generation: 3 };
+        let b = QamNominalOutputMode { connector: "DP-1".into(), mhz: 59_940, observed_generation: 4 };
+        let same = QamNominalOutputMode { connector: "HDMI-A-1".into(), observed_generation: 5, ..b.clone() };
+        let idle = fps_and_observed_refresh(FpsLimit::Fps120, true, Some(a.mhz));
+        assert_eq!(idle, "120 FPS (120 Hz)");
+        let running = fps_and_observed_refresh(FpsLimit::Fps120, true, None);
+        assert_eq!(running, format!("120 FPS ({} Hz)", t!("Unknown")));
+        assert_eq!(nominal_output_caption(Some(&a)), format!("{} · DSI-1: 120 Hz", t!("Display refresh rate")));
+        assert_eq!(nominal_output_caption(Some(&b)), format!("{} · DP-1: 59.94 Hz", t!("Display refresh rate")));
+        assert_ne!(nominal_output_caption(Some(&b)), nominal_output_caption(Some(&same)));
+        assert_eq!(nominal_output_caption(None), format!("{}: {}", t!("Display refresh rate"), t!("Unknown")));
+        assert_eq!(nominal_output_caption(Some(&QamNominalOutputMode { observed_generation: 0, ..b.clone() })),
+            nominal_output_caption(None));
+        assert_eq!(nominal_output_caption(Some(&QamNominalOutputMode { mhz: 0, ..b })),
+            nominal_output_caption(None));
+        // No matching game connector/authority: keep even a lower display
+        // nominal readout distinct from the configured 120 FPS request.
+        assert!(!running.contains("59.94 Hz") && !running.contains('≤'));
+    }
+
+    #[test]
+    fn w52_half_rate_saved_on_can_only_clear_verified_exact_scope_and_visit() {
+        let now = Instant::now();
+        let app = Some(42);
+        let other = Some(43);
+        let context = NativePerfContext { owner: 17, app: 42, playing_revision: 5 };
+        let session = ProfileSaveSession { owner: 17, login: 31, transport: 32,
+            authenticated: true, isolated: false };
+        for per_game in [false, true] {
+            let mut panel = Panel::default();
+            panel.loaded = true;
+            panel.save_session = Some(session);
+            panel.live_context = Some(LiveProfileContext::new(17, 32, app, 5));
+            panel.store.set_per_game_enabled(42, per_game);
+            panel.store.update_active(app, |p| {
+                p.half_rate_shading = true;
+                p.allow_tearing = true;
+                p.fps_limit = FpsLimit::Fps60;
+            });
+            panel.store.set_per_game_enabled(43, true);
+            let scope = panel.store.active_scope(app);
+            let before = panel.store.active_profile(app);
+            let before_global = panel.store.active_profile(None);
+            let before_other = panel.store.active_profile(other);
+            panel.persistence.load(&panel.store, LoadStatus::Loaded, 0);
+            let native = NativePerfUi {
+                context: Some(context), login: Some(32), drawer_visit: Some(10), selected: Some(before),
+                half_rate_wake_epoch: Some(9), ..Default::default()
+            };
+            let proof = panel.saved_half_rate_clear_proof(app, scope, session, Some(context), native, 9, true, now)
+                .expect("verified saved On with current unavailable renderer");
+            assert!(panel.saved_half_rate_clear_proof(other, scope, session, Some(context), native, 9, true, now).is_none());
+            assert!(panel.saved_half_rate_clear_proof(app, scope, session, Some(context), native, 9, false, now).is_none());
+            assert!(panel.saved_half_rate_clear_proof(app, scope,
+                ProfileSaveSession { login: 99, ..session }, Some(context), native, 9, true, now).is_none());
+            assert!(panel.saved_half_rate_clear_proof(app, scope, session, Some(context), native, 10, true, now).is_none());
+            panel.persistence.load(&panel.store, LoadStatus::Missing, 0);
+            assert!(panel.saved_half_rate_clear_proof(app, scope, session, Some(context), native, 9, true, now).is_none());
+            panel.persistence.load(&panel.store, LoadStatus::Loaded, 0);
+
+            let visit = NativePerfUi { drawer_visit: Some(11), ..native };
+            assert_ne!(panel.saved_half_rate_clear_proof(app, scope, session, Some(context), visit, 9, true, now), Some(proof));
+            assert!(!panel.clear_saved_half_rate(app, scope, session, Some(context), visit, 9, true, now, proof));
+            assert!(panel.store.active_profile(app).half_rate_shading);
+            let scope_other = if per_game { ProfileScope::Global } else { ProfileScope::PerGame(42) };
+            assert!(panel.saved_half_rate_clear_proof(app, scope_other, session, Some(context), native, 9, true, now).is_none());
+
+            let mut admitted = native;
+            let ready = NativePerfFeedback { ticket: super::w18_ticket(context, 7, 1),
+                desired: true, phase: NativePerfPhase::Ready };
+            assert!(admitted.publish_half_rate(context, true, Some((ready, now)), now).is_some());
+            assert_ne!(admitted.half_rate_view_at(true, now), (None, NativePerfPhase::Unavailable));
+            assert!(panel.saved_half_rate_clear_proof(app, scope, session, Some(context), admitted, 9, true, now).is_none());
+
+            let proof = panel.saved_half_rate_clear_proof(app, scope, session, Some(context), visit, 9, true, now).unwrap();
+            assert!(panel.clear_saved_half_rate(app, scope, session, Some(context), visit, 9, true, now, proof));
+            assert_eq!(panel.store.active_profile(app), PerformanceProfile { half_rate_shading: false, ..before });
+            assert_eq!(panel.store.active_profile(other), before_other);
+            assert_eq!(panel.store.active_profile(None), if per_game { before_global }
+                else { PerformanceProfile { half_rate_shading: false, ..before_global } });
+            assert_ne!(panel.persistence.status(&panel.store, app), ProfilePersistenceStatus::Verified,
+                "clearing the selection is not a persisted or restored hardware receipt");
+            assert!(!panel.clear_saved_half_rate(app, scope, session, Some(context), visit, 9, true, now, proof));
+        }
+    }
+
+    #[test]
+    fn w52_half_rate_clear_action_requires_new_same_visit_and_proof_input() {
+        use crate::bigpicture::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let bounds = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 250.0));
+        let item = qa_id("perf-profile-half-rate-shading");
+        let old = egui::Id::new("fixture-live-not-clear");
+        let clear = egui::Id::new("fixture-saved-clear");
+        let replacement = egui::Id::new("fixture-next-verified-clear");
+        let frame = |visit, proof, live, a, events: Vec<Event>| {
+            let theme = ui::Theme::daylight();
+            let mut focus = Focus::default();
+            let mut result = false;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ui| {
+                focus.current = Some(item);
+                focus.begin(ui, None, a);
+                super::super::begin_qam_perf_edits(ui.ctx(), egui::Id::new(("fixture-clear-visit", visit)), bounds,
+                    super::super::QamPerfEditInput { eligible: true, focus: Some(item), a, touch: true, ..Default::default() });
+                super::super::qam_perf_edit_profile(ui.ctx(), ProfileScope::Global, false, false);
+                let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: bounds,
+                    span: egui::Rangef::new(40.0, 300.0), y: 50.0, s: 1.5,
+                    active: true, place: Place::Page, open_style: true };
+                if live {
+                    super::super::qam_perf_half_rate_proof(rows.ui.ctx(), Some(proof));
+                    result = qa_toggle(&mut rows, Step { item: Some(item), delta: 0 },
+                        item, HALF_RATE_ICON, "Half-rate shading", true).is_some();
+                } else {
+                    result = half_rate_clear_action(&mut rows, proof);
+                }
+                let _ = super::super::end_qam_perf_edits(ui.ctx());
+            });
+            out.textures_delta.clear();
+            result
+        };
+        assert!(!frame(1, old, true, false, vec![]));
+        assert!(!frame(1, clear, false, true, vec![]), "no A from old live row");
+        assert!(!frame(1, clear, false, false, vec![]));
+        assert!(frame(1, clear, false, true, vec![]), "fresh current clear confirmation");
+        assert!(!frame(2, clear, false, true, vec![]), "different actual QAM visit");
+        assert!(!frame(2, clear, false, false, vec![]));
+        let pointer = pos2(110.0, 80.0);
+        let button = |pressed| Event::PointerButton { pos: pointer, button: PointerButton::Primary,
+            pressed, modifiers: Modifiers::NONE };
+        assert!(!frame(2, clear, false, false, vec![Event::PointerMoved(pointer), button(true)]));
+        assert!(!frame(2, replacement, false, false, vec![button(false)]), "not an old release");
+        assert!(!frame(2, replacement, false, false, vec![]));
+        assert!(!frame(2, replacement, false, false, vec![Event::PointerMoved(pointer), button(true)]));
+        assert!(frame(2, replacement, false, false, vec![button(false)]), "fresh same-proof contact");
     }
 
     #[test]
