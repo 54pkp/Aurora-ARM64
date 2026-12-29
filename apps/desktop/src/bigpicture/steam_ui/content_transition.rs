@@ -130,13 +130,16 @@ impl Timeline {
 
     fn sample(self, now: f64) -> Phase {
         let elapsed = now - self.start;
+        let exit_end = self.start + self.exit_secs;
         if !elapsed.is_finite() || elapsed < 0.0 || now >= self.start + (self.exit_secs + self.enter_secs) {
             Phase::Done
-        } else if now < self.start + self.exit_secs {
+        } else if now < exit_end {
             let k = css_tab_transition((elapsed / self.exit_secs) as f32, false);
             Phase::Exit(lerp(self.exit_from.0, self.exit_to, k), lerp(self.exit_from.1, 0.0, k))
         } else {
-            let k = css_tab_transition(((elapsed - self.exit_secs) / self.enter_secs) as f32, true);
+            // Use the same absolute boundary that admitted this segment;
+            // subtracting the durations in reverse can miss the exact zero.
+            let k = css_tab_transition(((now - exit_end) / self.enter_secs) as f32, true);
             Phase::Enter(lerp(self.enter_from.0, 0.0, k), lerp(self.enter_from.1, 1.0, k))
         }
     }
@@ -198,6 +201,9 @@ struct PaintDomain {
     view: Rect,
     body: Rect,
     ppp: f32,
+    // Accessibility text scaling can change without changing pane geometry
+    // or the native pixel ratio. Do not retain glyphs across that boundary.
+    text_pct: u8,
     viewport: egui::ViewportId,
     layer: LayerId,
     boundary: TabMotionBoundary,
@@ -293,6 +299,7 @@ impl BodyPaint {
                 && view.is_positive() && body.is_positive() && ppp.is_finite() && ppp > 0.0
         }).map(|scope| PaintDomain {
             scope, hidden: hidden.cloned(), view, body, ppp,
+            text_pct: super::settings_paint::native_text_scale_pct(ctx),
             viewport: ctx.viewport_id(), layer, boundary,
         });
         let old = old.filter(|p| {
@@ -398,13 +405,21 @@ impl BodyPaint {
     ) {
         // A native monitor update during the existing widget paint retires
         // the source before any old shapes or altered geometry can be used.
-        if interrupted || boundary_blocked || boundary != self.pending.domain.boundary {
+        let ctx = ui.ctx();
+        if interrupted || boundary_blocked || boundary != self.pending.domain.boundary
+            || super::settings_paint::native_text_scale_pct(ctx) != self.pending.domain.text_pct
+        {
             return;
         }
-        let ctx = ui.ctx();
         let end = ctx.graphics(|g| g.get(self.layer).map_or(self.first, |l| l.next_idx()));
         if self.capture {
-            if self.retain_snapshot {
+            let outgoing = self.pending.timeline.sample(self.now);
+            // A redirect can land exactly on the clear boundary of the
+            // previous entrance. There is then no visible ink to exit again.
+            // Keep the switch pass faithful, but do not spend the next 80 ms
+            // hiding live content behind a retained, fully transparent body.
+            let visible_source = !matches!(outgoing, Phase::Exit(_, alpha) if alpha <= 0.0);
+            if self.retain_snapshot && visible_source {
                 let snapshot = ctx.graphics(|g| {
                     let list = g.get(self.layer)?;
                     let n = end.0.checked_sub(self.first.0)?;
@@ -440,7 +455,7 @@ impl BodyPaint {
             // Retargeting from an in-progress entrance must preserve the
             // current visible offset and alpha on this very switch frame.
             // Home transforms the existing paint without retaining it.
-            if let Phase::Exit(off, alpha) = self.pending.timeline.sample(self.now) {
+            if let Phase::Exit(off, alpha) = outgoing {
                 if off != 0.0 || alpha != 1.0 {
                     ctx.graphics_mut(|g| {
                         let list = g.entry(self.layer);
@@ -673,6 +688,65 @@ mod tests {
         assert!(!final_frame.0 && !final_frame.1);
         assert_sampled_ink(final_frame.2, 0.0, 1.0, green);
         assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
+    }
+
+    #[test]
+    fn w52_tab_redirect_on_clear_boundary_has_no_second_invisible_exit() {
+        let ctx = Context::default();
+        let key = Id::new("w52-clear-redirect");
+        let scope = Some(Id::new("owner-visit"));
+        let red = egui::Color32::RED;
+        let green = egui::Color32::GREEN;
+        let blue = egui::Color32::BLUE;
+        let start = 1.0;
+        let clear = start + EXIT;
+        motion_frame(&ctx, key, scope, start, 0, Some((1, 1.0)), red, vec![]);
+
+        let switched = motion_frame(&ctx, key, scope, clear, 1, Some((2, -1.0)), green, vec![]);
+        assert!(switched.0 && switched.2.is_none(), "do not flash the invisible predecessor");
+        let pending = ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().unwrap());
+        assert_eq!((pending.from, pending.to), (1, 2));
+        assert!(pending.old.is_empty());
+        assert_eq!(pending.timeline.sample(clear), Phase::Enter(-0.1, 1.0));
+
+        let tick = clear + 1.0 / 120.0;
+        let Phase::Enter(off, alpha) = pending.timeline.sample(tick) else { panic!() };
+        assert!(off > -0.1 && off < 0.0 && alpha == 1.0);
+        let incoming = motion_frame(&ctx, key, scope, tick, 2, None, blue, vec![]);
+        assert_sampled_ink(incoming.2, off, 1.0, blue);
+
+        let settled_at = clear + ENTER + 0.001;
+        assert!(pending.timeline.next_delay(settled_at).is_none());
+        let settled = motion_frame(&ctx, key, scope, settled_at, 2, None, blue, vec![]);
+        assert!(!settled.0 && !settled.1);
+        assert_sampled_ink(settled.2, 0.0, 1.0, blue);
+        assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
+    }
+
+    #[test]
+    fn w52_tab_text_scale_change_retires_old_ink_without_native_pixel_resize() {
+        let ctx = Context::default();
+        let key = Id::new("w52-text-reflow");
+        let scope = Some(Id::new("owner-visit"));
+        let red = egui::Color32::RED;
+        let green = egui::Color32::GREEN;
+        for (i, (before, after)) in [(100, 125), (125, 150), (150, 100)].into_iter().enumerate() {
+            let t = i as f64 + 1.0;
+            super::super::settings_paint::publish_native_text_scale(&ctx, before);
+            assert!(motion_frame(&ctx, key, scope, t, 0, Some((1, 1.0)), red, vec![]).0);
+            let ppp = ctx.pixels_per_point();
+            let Phase::Exit(off, alpha) = Timeline::new(t, 1.0, (0.0, 1.0)).sample(t + 0.02)
+                else { panic!() };
+            let same = motion_frame(&ctx, key, scope, t + 0.02, 1, None, green, vec![]);
+            assert_sampled_ink(same.2, off, alpha, red);
+
+            super::super::settings_paint::publish_native_text_scale(&ctx, after);
+            assert_eq!(ctx.pixels_per_point(), ppp);
+            let reflow = motion_frame(&ctx, key, scope, t + 0.04, 1, None, green, vec![]);
+            assert!(!reflow.0 && !reflow.1);
+            assert_sampled_ink(reflow.2, 0.0, 1.0, green);
+            assert!(ctx.data(|d| d.get_temp::<Option<Pending>>(key).flatten().is_none()));
+        }
     }
 
     #[test]
