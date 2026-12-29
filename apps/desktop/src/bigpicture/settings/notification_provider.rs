@@ -108,7 +108,14 @@ pub(super) fn matrix_labels(row: usize) -> Option<(&'static str, &'static str)> 
 pub(in crate::bigpicture::settings) fn matrix_scope(bp: &BigPicture, f: &Frame, ctx: &egui::Context)
     -> Option<(SteamId, u64, u64, egui::ViewportId)>
 {
-    let scope = current_lease(bp, f, ctx)?.scope;
+    let Some(lease) = current_lease(bp, f, ctx) else {
+        // Being offline/unready while this page is still showing is not a
+        // regular B/revisit. Even a retained clone of its old matrix receipt
+        // must become invalid if the same login/visit comes back.
+        if showing_notification_page(bp) { suspend_matrix_authority(ctx); }
+        return None;
+    };
+    let scope = lease.scope;
     // Called before the parent consumes the previous matrix receipt for
     // navigation, not only at paint. Family/owner changes must revoke that
     // receipt before it can route an old key into a newly laid out row.
@@ -176,7 +183,28 @@ impl Scope {
 }
 
 #[derive(Clone, Copy)]
-struct MatrixAuthority { scope: Scope, generation: u64 }
+struct MatrixAuthority { scope: Option<Scope>, generation: u64 }
+
+/// Invalidate presentation authority without reusing its generation. Leaving
+/// the page is different: a same-authority bookmark may restore after B.
+/// A disconnected page must not retain its previous row witness when the
+/// same login and viewport return.
+fn suspend_matrix_authority(ctx: &egui::Context) {
+    let viewport = ctx.viewport_id();
+    let key = egui::Id::new(("w50-account-notification-authority", viewport));
+    let receipt = account_matrix_receipt_key(viewport);
+    let bookmark = account_matrix_bookmark_key(viewport);
+    let restore = account_matrix_restore_key(viewport);
+    ctx.data_mut(|d| {
+        if let Some(prior) = d.get_temp::<MatrixAuthority>(key) {
+            d.insert_temp(key, MatrixAuthority { scope: None, ..prior });
+        }
+        d.remove::<AccountMatrixReceipt>(receipt);
+        d.remove::<AccountNoticeBookmark>(bookmark);
+        d.remove::<AccountNoticeRestore>(restore);
+    });
+    retire(ctx);
+}
 
 fn sync_matrix_authority(ctx: &egui::Context, scope: Scope) -> Option<u64> {
     let viewport = ctx.viewport_id();
@@ -186,10 +214,10 @@ fn sync_matrix_authority(ctx: &egui::Context, scope: Scope) -> Option<u64> {
     let restore = account_matrix_restore_key(viewport);
     let (generation, changed) = ctx.data_mut(|d| {
         let prior = d.get_temp::<MatrixAuthority>(key);
-        if let Some(old) = prior.filter(|old| old.scope == scope) {
+        if let Some(old) = prior.filter(|old| old.scope == Some(scope)) {
             return ((old.generation != 0).then_some(old.generation), old.generation == 0);
         }
-        let changed = prior.is_none_or(|old| !old.scope.same_authority(scope));
+        let changed = prior.and_then(|old| old.scope).is_none_or(|old| !old.same_authority(scope));
         let generation = match prior {
             None => Some(1),
             Some(old) if old.generation != 0 => old.generation.checked_add(1),
@@ -202,7 +230,7 @@ fn sync_matrix_authority(ctx: &egui::Context, scope: Scope) -> Option<u64> {
         }
         // Zero is a permanent exhausted sentinel, not a presentation
         // generation. Even returning to the previous authority cannot revive it.
-        d.insert_temp(key, MatrixAuthority { scope, generation: generation.unwrap_or(0) });
+        d.insert_temp(key, MatrixAuthority { scope: Some(scope), generation: generation.unwrap_or(0) });
         (generation, changed || generation.is_none())
     });
     // Dropping the old watch and the old pending receiver prevents an
@@ -227,10 +255,13 @@ impl Lease {
     }
 }
 
+fn showing_notification_page(bp: &BigPicture) -> bool {
+    bp.active && bp.page() == Page::Settings && bp.settings.section == NOTIFICATIONS
+}
+
 fn current_lease(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<Lease> {
     let s = &f.app.state;
-    (bp.active && bp.is_steam_skin() && bp.page() == Page::Settings
-        && bp.settings.section == NOTIFICATIONS && !f.app.demo && !f.app.exiting
+    (showing_notification_page(bp) && bp.is_steam_skin() && !f.app.demo && !f.app.exiting
         && s.phase == client::state::Phase::LoggedIn && s.online() && s.account != "demo"
         && s.steam_id != 0 && s.launch_epoch != 0)
         .then_some(Lease {
@@ -436,12 +467,12 @@ fn mask_row(
 pub(super) fn append(rows: &mut Vec<Row>, bp: &BigPicture, f: &mut Frame, ctx: &egui::Context) {
     let title = t!("Account notification preferences");
     if !bp.is_steam_skin() {
-        retire(ctx);
+        suspend_matrix_authority(ctx);
         rows.push(info(title, t!("Email, mobile and push notification preferences cannot be edited here.")));
         return;
     }
     let Some(lease) = current_lease(bp, f, ctx) else {
-        retire(ctx);
+        if showing_notification_page(bp) { suspend_matrix_authority(ctx); } else { retire(ctx); }
         rows.push(info(title, t!("Sign in online to view account notification preferences.")));
         return;
     };
@@ -606,8 +637,57 @@ mod tests {
         assert!(ctx.data(|d| d.get_temp::<AccountNoticeBookmark>(bookmark_key)).is_some(),
             "ordinary same-authority revisit preserves the legitimate cell bookmark");
         let key = egui::Id::new(("w50-account-notification-authority", viewport));
-        ctx.data_mut(|d| d.insert_temp(key, MatrixAuthority { scope, generation: u64::MAX }));
+        ctx.data_mut(|d| d.insert_temp(key, MatrixAuthority { scope: Some(scope), generation: u64::MAX }));
         assert_eq!(sync_matrix_authority(&ctx, child), None);
+        assert_eq!(sync_matrix_authority(&ctx, scope), None);
+    }
+
+    #[test]
+    fn w51_disconnect_revokes_matrix_receipt_even_if_the_same_login_returns() {
+        let ctx = egui::Context::default();
+        let viewport = ctx.viewport_id();
+        let scope = Scope { owner: 7, epoch: 4, visit: 19, viewport, family: None };
+        let generation = sync_matrix_authority(&ctx, scope).unwrap();
+        let tuple = (scope.owner, scope.epoch, generation, viewport);
+        let cell = account_matrix_cell(0, 0).unwrap();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(44.0, 55.0));
+        let witness = (cell, rect, true, true);
+        let prior = AccountMatrixReceipt { scope: tuple, frame: 8, rows: vec![cell], visible: vec![witness] };
+        assert!(prior.presented(tuple, 9, witness));
+        let (tx, rx) = watch::channel(PrefState::Loading);
+        let handle = Arc::new(Mutex::new(Some(View {
+            lease: Lease { scope, frame: 8, pass: 8 }, receiver: Some(rx), pending: None, notice: None,
+        })));
+        let handle_key = id(&ctx);
+        let receipt_key = account_matrix_receipt_key(viewport);
+        let bookmark_key = account_matrix_bookmark_key(viewport);
+        let restore_key = account_matrix_restore_key(viewport);
+        ctx.data_mut(|d| {
+            d.insert_temp(handle_key, handle.clone());
+            d.insert_temp(receipt_key, prior.clone());
+            d.insert_temp(bookmark_key, AccountNoticeBookmark { owner: scope.owner, login: scope.epoch, viewport, cell });
+            d.insert_temp(restore_key, AccountNoticeRestore { scope: tuple, cell, waiting_at: cell });
+        });
+        suspend_matrix_authority(&ctx);
+        suspend_matrix_authority(&ctx);
+        assert!(tx.is_closed());
+        assert!(handle.lock().unwrap().is_none());
+        assert!(ctx.data(|d| d.get_temp::<AccountMatrixReceipt>(receipt_key)).is_none());
+        assert!(ctx.data(|d| d.get_temp::<AccountNoticeBookmark>(bookmark_key)).is_none());
+        assert!(ctx.data(|d| d.get_temp::<AccountNoticeRestore>(restore_key)).is_none());
+        let resumed = sync_matrix_authority(&ctx, scope).unwrap();
+        let resumed_tuple = (scope.owner, scope.epoch, resumed, viewport);
+        assert_ne!(generation, resumed);
+        assert!(!prior.presented(resumed_tuple, 9, witness));
+        assert!(!prior.precedes(resumed_tuple, 9));
+        assert_eq!(sync_matrix_authority(&ctx, scope), Some(resumed));
+
+        // Exhausted authority must stay closed on disconnect/reconnect.
+        let key = egui::Id::new(("w50-account-notification-authority", viewport));
+        ctx.data_mut(|d| d.insert_temp(key, MatrixAuthority { scope: Some(scope), generation: u64::MAX }));
+        suspend_matrix_authority(&ctx);
+        assert_eq!(sync_matrix_authority(&ctx, scope), None);
+        suspend_matrix_authority(&ctx);
         assert_eq!(sync_matrix_authority(&ctx, scope), None);
     }
 
