@@ -24,6 +24,13 @@
 pub(super) mod gap15;
 #[path = "gap16_filter.rs"]
 mod gap16_filter;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[path = "library/mixed_collection.rs"]
+mod mixed_collection;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) use mixed_collection::{
+    Candidate as MixedCollectionCandidate, MixedMembers, Rank as MixedCollectionRank, Source as MixedCollectionSource,
+};
 
 use egui::epaint::Shadow;
 use egui::text::{LayoutJob, TextFormat};
@@ -565,7 +572,7 @@ pub(crate) struct LibraryModel {
     /// Active drilled-in collection name when browsing inside a specific collection.
     pub drilled_collection: Option<(CollectionKey, String)>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    pub typed_members: std::collections::HashMap<Id, client::collections::local::Member>,
+    pub typed_members: MixedMembers,
     pub games: Vec<LibraryCapsuleItem>,
     pub collections: Vec<LibraryCollectionCard>,
     pub shortcuts: Vec<LibraryShortcutItem>,
@@ -1996,6 +2003,10 @@ impl<'a> LibraryDrawInput<'a> {
 /// cards have their own focus IDs and must not open a different game's menu.
 fn options_card(model: &LibraryModel, focused: Option<Id>) -> Option<AppId> {
     let focused = focused?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if is_typed_collection(model) {
+        return model.typed_members.steam_target(focused, &model.games);
+    }
     model.games.iter().find(|item| item.focus_id == focused).map(|item| item.app_id)
 }
 
@@ -3105,17 +3116,27 @@ fn draw_inner(
                     clip,
                     crumb,
                     col_name,
-                    model.games.len() + if is_typed_collection(model) { model.shortcuts.len() } else { 0 },
+                    {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        { if is_typed_collection(model) { model.typed_members.len() } else { model.games.len() } }
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        { model.games.len() }
+                    },
                     s,
                 );
-                let (bottom, grid_action) = draw_capsule_grid(
-                    bp, ui, cover_left, grid_top, cover_width, clip, &input, &metrics, model, s,
-                );
-                if is_typed_collection(model) && !model.shortcuts.is_empty() {
-                    let (end, shortcut_action) = draw_typed_collection_shortcuts(bp, ui, cover_left, bottom, cover_width,
-                        clip, &input, model, s);
-                    (end, crumb_action.or(grid_action).or(shortcut_action))
-                } else { (bottom, crumb_action.or(grid_action)) }
+                let (bottom, grid_action) = {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        if is_typed_collection(model) {
+                            mixed_collection::draw(bp, ui, cover_left, grid_top, cover_width, clip, &input, &metrics, model, s)
+                        } else {
+                            draw_capsule_grid(bp, ui, cover_left, grid_top, cover_width, clip, &input, &metrics, model, s)
+                        }
+                    }
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    { draw_capsule_grid(bp, ui, cover_left, grid_top, cover_width, clip, &input, &metrics, model, s) }
+                };
+                (bottom, crumb_action.or(grid_action))
 
             } else {
                 let cards = root_collections.expect("collection root has a projection");
@@ -5205,13 +5226,13 @@ fn soundtrack_fallback_urls(app_id: AppId, px: egui::Vec2) -> [String; 2] {
     })
 }
 
-fn missing_title_job(p: &Painter, title: &str, s: f32, width: f32, ink: Color32, soundtrack: bool) -> LayoutJob {
+fn missing_title_job(_p: &Painter, title: &str, s: f32, width: f32, ink: Color32, soundtrack: bool) -> LayoutJob {
     let font = w::font_bold(18.0 * s);
-    let oversize_word = title.split_whitespace()
-        .any(|word| paint::text_width(p, word, font.clone()) > width);
     let mut job = LayoutJob::simple(title.to_owned(), font, ink, width);
     job.wrap.max_rows = if soundtrack { 3 } else { 2 };
-    job.wrap.break_anywhere = !soundtrack || oversize_word;
+    // The layout engine already falls back to a character boundary for a
+    // truly overwide word. Do not globally split its ordinary neighbours.
+    job.wrap.break_anywhere = !soundtrack;
     job.wrap.overflow_character = Some('\u{2026}');
     job.halign = egui::Align::Center;
     job
@@ -5681,43 +5702,6 @@ fn collection_member_action(model: &LibraryModel, id: Id, fallback: LibraryActio
     let _ = (model,id);
     Some(fallback)
 }
-
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn draw_typed_collection_shortcuts(bp: &mut BigPicture, ui: &Ui, left:f32, mut y:f32, width:f32,
-    clip:Rect, input:&LibraryDrawInput<'_>, model:&LibraryModel, s:f32) -> (f32,Option<LibraryAction>) {
-    let mut activation=LibraryCardActivation::begin(bp,ui,input,model,"typed-collection-shortcuts",false);
-    let mut action=None;
-    let body_clip=clip.intersect(input.view);
-    let row_h=(74.0*s).max(paint::MIN_HIT_TARGET_PX);
-    for sc in &model.shortcuts {
-        let Some(member)=model.typed_members.get(&sc.focus_id) else {continue;};
-        let rect=Rect::from_min_size(pos2(left,y),vec2(width,row_h));
-        let hit=bp.focus.item(ui,sc.focus_id,rect,body_clip,Place::Page);
-        if activation.allow(bp,ui,sc.focus_id.with(member),rect,body_clip,&hit) && action.is_none() {
-            action=collection_member_action(model,sc.focus_id,LibraryAction::OpenShortcut {owner:sc.owner,key:sc.focus_id});
-        }
-        if rect.intersects(body_clip) {
-            let p=ui.painter_at(body_clip.intersect(rect));
-            p.rect_filled(rect,CornerRadius::ZERO,if hit.focused{SpPalette::FOCUS_BG}else{SpPalette::GREYNEUTRAL_6});
-            let cover=Rect::from_min_size(rect.min+vec2(10.0*s,8.0*s),vec2(43.0*s,(row_h-16.0*s).max(1.0)));
-            if !resolve_shortcut_cover_url(sc.cover_path.as_deref()).is_some_and(|url|
-                w::paint_cover_first(ui,cover,&[url.as_str()],CornerRadius::ZERO)) {
-                p.rect_filled(cover,CornerRadius::ZERO,SpPalette::GREYNEUTRAL_3);
-            }
-            let color=if hit.focused{SpPalette::FOCUS_INK}else{SpPalette::HIGH_EMPHASIS};
-            paint::line(&p,pos2(cover.right()+12.0*s,rect.center().y),Align2::LEFT_CENTER,&sc.name,w::font(18.0*s),color,
-                (rect.right()-cover.right()-24.0*s).max(1.0));
-            if hit.focused {bp.focus.hide_ring();}
-        }
-        y+=row_h+8.0*s;
-    }
-    activation.finish(ui);
-    (y,action)
-}
-
-#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-fn draw_typed_collection_shortcuts(_bp: &mut BigPicture, _ui: &Ui, _left:f32, y:f32, _width:f32,
-    _clip:Rect, _input:&LibraryDrawInput<'_>, _model:&LibraryModel, _s:f32) -> (f32,Option<LibraryAction>) { (y,None) }
 
 fn resolve_shortcut_cover_url(raw: Option<&str>) -> Option<String> {
     let path = raw?.trim();
@@ -12238,6 +12222,25 @@ mod tests {
                 let lines: Vec<_> = layout.rows.iter().map(|r| r.text().trim().to_owned()).collect();
                 assert_eq!(lines, vec![a.to_owned(),b.to_owned()]);
             }
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn mixed_album_title_keeps_normal_word_boundaries_with_one_overwide_word() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let p = ui.painter();
+            let width = p.layout_no_wrap("WWWWWW".to_owned(), w::font_bold(18.0), Color32::WHITE).size().x.ceil() + 1.0;
+            let title = "One WWWWWWWW Go";
+            let job = missing_title_job(p, title, 1.0, width, Color32::WHITE, true);
+            assert!(!job.wrap.break_anywhere);
+            let layout = p.layout_job(job);
+            let lines: Vec<_> = layout.rows.iter().map(|r| r.text().trim().to_owned()).collect();
+            assert_eq!(lines.first().map(String::as_str), Some("One"));
+            assert!(lines.get(1).is_some_and(|r| !r.is_empty() && r.chars().all(|c| c == 'W')));
+            assert!(lines.last().is_some_and(|r| r.ends_with("Go")));
+            assert!(lines.len() <= 3);
         });
         out.textures_delta.clear();
     }
