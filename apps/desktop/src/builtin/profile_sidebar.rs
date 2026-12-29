@@ -9,6 +9,121 @@ use extensions::Ctx;
 use i18n::t;
 use model::{PageFriend, Persona, PersonaState, ProfilePage, RecentGame, SteamId};
 use ui::{Theme, icons, widgets as w};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+const PROFILE_READ_WINDOW: Duration = Duration::from_secs(20);
+const PROFILE_READ_LIMIT: usize = 64;
+const PROFILE_READ_OUTSTANDING_LIMIT: u8 = 2;
+
+fn page_scope(state: &client::State) -> Option<(SteamId, u64)> {
+    (super::profile_session_live(state) && state.launch_epoch != 0)
+        .then_some((state.steam_id, state.launch_epoch))
+}
+
+struct PageRead {
+    // This is the actually issued language, not a guess from the returned
+    // HTML/current locale. Existing single producer sends ProfilePage by id.
+    language: &'static str,
+    outstanding: u8,
+    deadline: Instant,
+    received: bool,
+}
+
+#[derive(Default)]
+pub(super) struct ProfilePageReads {
+    scope: Option<(SteamId, u64)>,
+    reads: HashMap<SteamId, PageRead>,
+}
+
+impl ProfilePageReads {
+    pub(super) fn retire(&mut self) {
+        self.scope = None;
+        self.reads.clear();
+    }
+
+    pub(super) fn bind(&mut self, state: &client::State) -> bool {
+        let scope = page_scope(state);
+        if self.scope != scope {
+            self.retire();
+            self.scope = scope;
+        }
+        scope.is_some()
+    }
+
+    // The client currently does not return message admission or a language
+    // tag. Count every attempted send as potentially in flight: if language
+    // changes, do not issue another language for this subject until every
+    // ambiguous attempt completed or the real transport retires.
+    fn begin(&mut self, id: SteamId, lang: &'static str, cache_present: bool,
+        retry: bool, now: Instant) -> bool
+    {
+        if self.scope.is_none() || id == 0 { return false; }
+        if let Some(read) = self.reads.get_mut(&id) {
+            if read.language != lang {
+                if read.outstanding != 0 { return false; }
+            } else {
+                if !retry && (read.outstanding != 0 || read.received && cache_present) {
+                    return false;
+                }
+                if retry && (read.outstanding >= PROFILE_READ_OUTSTANDING_LIMIT
+                    || read.outstanding != 0 && now < read.deadline) {
+                    return false;
+                }
+                read.outstanding += 1;
+                read.deadline = now + PROFILE_READ_WINDOW;
+                read.received = false;
+                return true;
+            }
+        } else if self.reads.len() >= PROFILE_READ_LIMIT {
+            // Never evict an outstanding ambiguous read: it could authorize
+            // an old response under a new language. A settled entry is safe.
+            let Some(retired) = self.reads.iter().find_map(|(&id, r)| (r.outstanding == 0).then_some(id)) else {
+                return false;
+            };
+            self.reads.remove(&retired);
+        }
+        self.reads.insert(id, PageRead {
+            language: lang, outstanding: 1, deadline: now + PROFILE_READ_WINDOW, received: false,
+        });
+        true
+    }
+
+    pub(super) fn received(&mut self, id: SteamId) {
+        if let Some(read) = self.reads.get_mut(&id) {
+            if read.outstanding == 0 {
+                // Unsolicited/duplicate/unbound results have no language proof.
+                read.received = false;
+                return;
+            }
+            read.outstanding -= 1;
+            read.received = true;
+        }
+    }
+
+    fn owns_cache(&self, state: &client::State, id: SteamId, lang: &str) -> bool {
+        self.scope.is_some() && self.scope == page_scope(state)
+            && self.reads.get(&id).is_some_and(|r| r.received && r.language == lang)
+    }
+
+    fn waiting(&self, id: SteamId, lang: &str, now: Instant) -> bool {
+        self.reads.get(&id).is_some_and(|r| r.language == lang && r.outstanding != 0 && now < r.deadline)
+    }
+
+    fn can_retry(&self, id: SteamId, lang: &str, now: Instant) -> bool {
+        self.scope.is_some() && id != 0 && self.reads.get(&id).is_some_and(|r|
+            r.language == lang && r.outstanding < PROFILE_READ_OUTSTANDING_LIMIT
+                && (r.outstanding == 0 || now >= r.deadline))
+    }
+}
+
+pub(super) enum ProfilePageReadout {
+    Ready(ProfilePage),
+    Waiting,
+    Offline,
+    Unconfirmed,
+    Failed(String),
+}
 
 /// Steam's status colors by persona class.
 fn status_color(t: &Theme, status: &str) -> Color32 {
@@ -104,12 +219,71 @@ impl Profile {
         }
     }
 
-    /// Ask once for Steam's profile page data; `None` until it arrives.
-    pub(super) fn page_data(&mut self, ctx: &mut Ctx, id: SteamId) -> Option<Result<ProfilePage, String>> {
-        if !ctx.state.profile_pages.contains_key(&id) && self.page_requested.insert(id) {
-            ctx.send(Command::LoadProfilePage { steam_id: id, language: i18n::language().steam_name().into() });
+    /// Only a result tied to an unambiguous issued subject/language on the
+    /// current authenticated transport may populate the rich page. Do not
+    /// assign the current UI language to an unattributed cache entry.
+    pub(super) fn cached_profile_page<'a>(&self, state: &'a client::State, id: SteamId)
+        -> Option<&'a Result<ProfilePage, String>>
+    {
+        self.page_reads.owns_cache(state, id, i18n::language().steam_name())
+            .then(|| state.profile_pages.get(&id)).flatten()
+    }
+
+    pub(super) fn page_data(&mut self, ctx: &mut Ctx, id: SteamId) -> ProfilePageReadout {
+        if !self.page_reads.bind(ctx.state) || id == 0 {
+            return ProfilePageReadout::Offline;
         }
-        ctx.state.profile_pages.get(&id).cloned()
+        let language = i18n::language().steam_name();
+        let now = Instant::now();
+        if self.page_reads.begin(id, language, ctx.state.profile_pages.contains_key(&id), false, now) {
+            ctx.send(Command::LoadProfilePage { steam_id: id, language: language.into() });
+        }
+        match self.cached_profile_page(ctx.state, id) {
+            Some(Ok(page)) => ProfilePageReadout::Ready(page.clone()),
+            Some(Err(error)) => ProfilePageReadout::Failed(error.clone()),
+            None if self.page_reads.waiting(id, language, now) => ProfilePageReadout::Waiting,
+            None => ProfilePageReadout::Unconfirmed,
+        }
+    }
+
+    pub(super) fn page_read_waiting(&self, state: &client::State, id: SteamId) -> bool {
+        self.page_reads.scope.is_some() && self.page_reads.scope == page_scope(state)
+            && self.page_reads.waiting(id, i18n::language().steam_name(), Instant::now())
+    }
+
+    pub(super) fn page_read_notice(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx,
+        id: SteamId, readout: &ProfilePageReadout)
+    {
+        match readout {
+            ProfilePageReadout::Ready(_) => return,
+            ProfilePageReadout::Waiting => {
+                ui.add(egui::Spinner::new().size(18.0).color(t.accent));
+                ui.ctx().request_repaint_after(Duration::from_millis(500));
+                return;
+            }
+            ProfilePageReadout::Offline => {
+                ui.label(w::text(t!("This page needs a connection to Steam."), 12.5, t.text_dim));
+                return;
+            }
+            ProfilePageReadout::Failed(error) => {
+                ui.label(w::text(i18n::tr_dyn(error), 12.5, t.text_dim));
+            }
+            ProfilePageReadout::Unconfirmed => {
+                ui.label(w::text(t!("Couldn't open this profile"), 12.5, t.text_dim));
+                if !self.page_reads.can_retry(id, i18n::language().steam_name(), Instant::now()) {
+                    ui.label(w::text(t!("Reconnect to review"), 12.5, t.text_faint));
+                }
+            }
+        }
+        let lang = i18n::language().steam_name();
+        let now = Instant::now();
+        if self.page_reads.scope == page_scope(ctx.state)
+            && self.page_reads.can_retry(id, lang, now)
+            && w::button(ui, t, Some(icons::REFRESH), t!("Retry"), w::Kind::Secondary, w::Size::Sm).clicked()
+            && self.page_reads.begin(id, lang, ctx.state.profile_pages.contains_key(&id), true, now)
+        {
+            ctx.send(Command::LoadProfilePage { steam_id: id, language: lang.into() });
+        }
     }
 
     /// The header's right side, as on Steam: Level, the featured badge, the
@@ -119,7 +293,7 @@ impl Profile {
     pub(super) fn header_side(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, mine: bool, member_since: Option<u64>) {
         ui.spacing_mut().item_spacing.y = 6.0;
         let page = match self.page_data(ctx, id) {
-            Some(Ok(p)) => Some(p),
+            ProfilePageReadout::Ready(p) => Some(p),
             _ => None,
         };
         // Level.
@@ -190,18 +364,17 @@ impl Profile {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn right_column(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, mine: bool, open: bool, persona: &Persona) {
         let page = match self.page_data(ctx, id) {
-            Some(Ok(p)) => p,
-            Some(Err(_)) => {
-                self.sidebar(ui, t, ctx, id, mine, open);
-                return;
-            }
-            None => {
+            ProfilePageReadout::Ready(p) => p,
+            readout => {
                 panel(ui, t, |ui| {
-                    for h in [40.0, 70.0, 220.0] {
-                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-                        w::skeleton(ui, t, r.shrink2(vec2(0.0, 4.0)), t.corner_small());
+                    status_block(ui, t, ctx, None, persona);
+                    // Disconnected status already explains why remote data
+                    // is unavailable. Do not duplicate that message.
+                    if !matches!(readout, ProfilePageReadout::Offline) || super::profile_session_live(ctx.state) {
+                        self.page_read_notice(ui, t, ctx, id, &readout);
                     }
                 });
+                self.sidebar(ui, t, ctx, id, mine, open);
                 return;
             }
         };
@@ -209,7 +382,7 @@ impl Profile {
             ui.spacing_mut().item_spacing.y = 6.0;
             // Level, featured badge and Edit Profile sit in the header, like
             // Steam; the column starts with the status.
-            status_block(ui, t, ctx, &page, persona);
+            status_block(ui, t, ctx, Some(&page), persona);
             if !open {
                 return;
             }
@@ -330,9 +503,9 @@ impl Profile {
     /// achievement progress and screenshots, then the quick links.
     pub(super) fn recent_activity(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId) {
         let page = match self.page_data(ctx, id) {
-            Some(Ok(p)) => p,
-            Some(Err(_)) => return self.recent_games(ui, t, ctx, id),
-            None => return,
+            ProfilePageReadout::Ready(p) => p,
+            readout => return self.recent_games_readout(ui, t, ctx, id,
+                matches!(readout, ProfilePageReadout::Waiting)),
         };
         if page.recent.is_empty() {
             return;
@@ -424,7 +597,7 @@ fn can_clear_profile_aliases(state: &client::State, id: SteamId) -> bool {
     id != 0 && id == state.steam_id && super::profile_session_live(state)
 }
 
-fn status_block(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, page: &ProfilePage, persona: &Persona) {
+fn status_block(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, page: Option<&ProfilePage>, persona: &Persona) {
     use ProfileStatusSource::*;
     let source = profile_status_source(ctx.state, persona);
     let (class, header, detail) = match source {
@@ -439,7 +612,10 @@ fn status_block(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, page: &ProfilePage, perso
             ("offline", t!("Currently Offline").to_string(), when)
         }
         Invisible => ("offline", i18n::tr_dyn(PersonaState::Invisible.label()).to_string(), String::new()),
-        WebPage => (page.status.as_str(), page.status_header.clone(), page.status_detail.clone()),
+        WebPage => {
+            let Some(page) = page else { return; };
+            (page.status.as_str(), page.status_header.clone(), page.status_detail.clone())
+        }
     };
     if header.is_empty() {
         return;
@@ -448,15 +624,16 @@ fn status_block(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, page: &ProfilePage, perso
     ui.label(w::text(header, 20.0, color));
     if !detail.is_empty() {
         let r = ui.add(egui::Label::new(w::text(&detail, 15.0, color)).sense(Sense::click()));
-        if let Some(game) = persona.game_app_id.filter(|&game| game != 0 && source == InGame) {
+        if let Some(game) = persona.game_app_id.filter(|&game| game != 0 && source == InGame && page.is_some()) {
             if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 ctx.act(crate::shell::game_page(ctx.state, game));
             }
         }
     }
     // Steam's green "Join Game", when the game can be joined.
-    if source == InGame {
-        let join = join_from_link(&page.join_link, persona.game_app_id).or_else(|| Some((persona.game_app_id?, persona.join_args()?)));
+    if source == InGame && page.is_some() {
+        let join = page.and_then(|p| join_from_link(&p.join_link, persona.game_app_id))
+            .or_else(|| Some((persona.game_app_id?, persona.join_args()?)));
         if let Some((app_id, connect)) = join
             && can_join_profile_game(ctx.state, persona, app_id, &connect)
         {
@@ -825,6 +1002,94 @@ fn more_box(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, g: &RecentGame) {
 #[cfg(test)]
 mod tests {
     use super::join_from_link;
+
+    fn profile_fixture(owner: model::SteamId, epoch: u64) -> client::State {
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner, epoch });
+        state.apply(&client::Event::Link(client::Link::Online));
+        state
+    }
+
+    #[test]
+    fn w52_profile_read_does_not_guess_unattributed_or_cross_language_cache() {
+        use super::{ProfilePageReads, PROFILE_READ_WINDOW};
+        use std::time::Instant;
+        let mut state = profile_fixture(11, 7);
+        let now = Instant::now();
+        let mut reads = ProfilePageReads::default();
+        assert!(reads.bind(&state));
+        assert!(!reads.owns_cache(&state, 22, "english"));
+        reads.received(22); // preexisting unbound raw cache/late event
+        assert!(!reads.owns_cache(&state, 22, "english"));
+        assert!(reads.begin(22, "english", true, false, now)); // unproven cache cannot suppress a read
+        assert!(!reads.begin(22, "english", false, false, now));
+        assert!(reads.waiting(22, "english", now));
+        assert!(!reads.begin(22, "schinese", true, false, now));
+        assert!(!reads.can_retry(22, "schinese", now + PROFILE_READ_WINDOW));
+        assert!(!reads.owns_cache(&state, 22, "schinese"));
+        reads.received(22);
+        assert!(reads.owns_cache(&state, 22, "english"));
+        assert!(!reads.owns_cache(&state, 22, "schinese"));
+        assert!(!reads.owns_cache(&state, 23, "english"));
+        assert!(reads.begin(22, "schinese", true, false, now));
+        assert!(!reads.owns_cache(&state, 22, "english")); // raw old language still cached
+        assert!(!reads.owns_cache(&state, 22, "schinese"));
+        reads.received(22);
+        assert!(reads.owns_cache(&state, 22, "schinese"));
+        assert!(!reads.begin(22, "schinese", true, false, now));
+        assert!(reads.begin(22, "schinese", false, false, now)); // actual cache eviction
+        assert!(!reads.owns_cache(&state, 22, "schinese"));
+        state.apply(&client::Event::Link(client::Link::Reconnecting { attempt: 1, retry_in: 0 }));
+        assert!(!reads.bind(&state));
+        assert!(!reads.begin(22, "schinese", false, false, now));
+        state.apply(&client::Event::Link(client::Link::Online));
+        assert!(reads.bind(&state));
+        assert!(!reads.owns_cache(&state, 22, "schinese"));
+        // Reconnect legitimately re-arms the same person once.
+        assert!(reads.begin(22, "schinese", true, false, now));
+        let replacement = profile_fixture(33, 8);
+        assert!(reads.bind(&replacement));
+        assert!(!reads.owns_cache(&replacement, 22, "schinese"));
+        reads.received(22);
+        assert!(!reads.owns_cache(&replacement, 22, "schinese"));
+    }
+
+    #[test]
+    fn w52_profile_read_timeout_retries_once_without_spamming_or_crossing_language() {
+        use super::{ProfilePageReads, PROFILE_READ_WINDOW};
+        use std::time::Instant;
+        let state = profile_fixture(11, 7);
+        let now = Instant::now();
+        let mut reads = ProfilePageReads::default();
+        assert!(reads.bind(&state));
+        assert!(reads.begin(22, "english", false, false, now));
+        for i in 0..50 {
+            assert!(!reads.begin(22, "english", false, false, now + std::time::Duration::from_secs(i)));
+        }
+        let timeout = now + PROFILE_READ_WINDOW;
+        assert!(!reads.waiting(22, "english", timeout));
+        assert!(reads.can_retry(22, "english", timeout));
+        assert!(reads.begin(22, "english", false, true, timeout));
+        let later = timeout + PROFILE_READ_WINDOW;
+        assert!(!reads.can_retry(22, "english", later)); // void send: two unresolved attempts
+        assert!(!reads.begin(22, "english", false, true, later));
+        assert!(!reads.begin(22, "schinese", false, false, later));
+        reads.received(22); // either of two same-language replies
+        assert!(reads.owns_cache(&state, 22, "english"));
+        assert!(!reads.begin(22, "schinese", true, false, later));
+        reads.received(22); // now both actually settled, different-language request is safe
+        assert!(reads.begin(22, "schinese", true, false, later));
+        assert!(!reads.owns_cache(&state, 22, "schinese"));
+        reads.received(22);
+        assert!(reads.owns_cache(&state, 22, "schinese"));
+        reads.received(22); // unexpected extra event cannot bless a cache
+        assert!(!reads.owns_cache(&state, 22, "schinese"));
+        let new_epoch = profile_fixture(11, 8);
+        assert!(reads.bind(&new_epoch));
+        assert!(!reads.owns_cache(&new_epoch, 22, "schinese"));
+        assert!(reads.begin(22, "english", true, false, later));
+    }
 
     #[test]
     fn connect_links_reject_invalid_server_addresses() {
