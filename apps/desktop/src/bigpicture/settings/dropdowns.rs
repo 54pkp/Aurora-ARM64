@@ -3135,6 +3135,29 @@ pub(super) fn draw_choice(
                 lp.galley(pos2(x, label_y + label_h + note_gap), note, note_col);
             }
         }
+        if steam_launcher && section == DISPLAY && key == display::NIGHT_KELVIN
+            && !bp.settings.display_hdr_protected()
+        {
+            // Synthetic grayscale ramp at the configured target, independent
+            // of the schedule. Never register a second global color preview.
+            let band = Rect::from_min_size(pos2(r.left(), y), vec2(r.width(), 44.0 * control_scale));
+            steam_skin_settings::paint_settings_field_card(q, band, false, control_scale);
+            let strip = band.shrink(10.0 * control_scale);
+            if strip.is_positive() && strip.intersects(q.clip_rect()) {
+                let params = color_pass::DisplayColorParams {
+                    temperature_k: u32::from(bp.settings.night_mode_config().clamped_kelvin()),
+                    ..Default::default()
+                };
+                let matrix = color_pass::compute_ctm_3x3(&params);
+                for i in 0..16 {
+                    let [red, green, blue] = color_pass::apply_ctm_to_srgb(&matrix, [i * 17; 3]);
+                    let x = strip.left() + strip.width() * f32::from(i) / 16.0;
+                    q.rect_filled(Rect::from_min_size(pos2(x, strip.top()), vec2(strip.width()/16.0, strip.height())),
+                        0, Color32::from_rgb(red, green, blue));
+                }
+            }
+            y = band.bottom() + row_gap;
+        }
         let visible = r.intersect(row_clip).is_positive();
         let activation = body_input.activate(child, id, &hit, r, Some(selector));
         let activated = activation != Activation::None;
