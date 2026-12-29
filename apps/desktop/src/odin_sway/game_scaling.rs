@@ -25,6 +25,37 @@ mod protocol {
 }
 use protocol::aurora_game_scaling_v1::{AuroraGameScalingV1 as Scale, Event, Request as WireRequest};
 use client::{ManagedResolutionLimit, ManagedResolutionObserver};
+use client::perf_profile::NativeTextureFilter as Filter;
+
+/// Geometry-only on v1/v2. A v3 reply echoes all three distinct values.
+/// None sampled means the compositor could not prove scaled GPU sampling
+/// (including direct scanout/1:1). It does not mean linear.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FilterReceipt {
+    pub(crate) requested: Filter,
+    pub(crate) configured: Option<Filter>,
+    pub(crate) sampled: Option<Filter>,
+}
+
+impl FilterReceipt {
+    fn decode(requested: u32, configured: u32, sampled: u32) -> Option<Self> {
+        let value = |raw| Filter::from_wire(raw).map(|v| (v != Filter::Native).then_some(v));
+        Some(Self { requested: Filter::from_wire(requested)?, configured: value(configured)?, sampled: value(sampled)? })
+    }
+
+    fn valid(self, wanted: Filter, rejected: bool) -> bool {
+        self.requested == wanted && if rejected {
+            self.configured.is_none() && self.sampled.is_none()
+        } else {
+            self.configured.is_some()
+                && (wanted == Filter::Native || self.configured == Some(wanted))
+                && self.sampled.is_none_or(|sample| self.configured == Some(sample))
+        }
+    }
+}
+
+fn binding_version(offered: u32) -> Option<u32> { (offered > 0).then(|| offered.min(3)) }
+
 
 const ROOT_TTL: Duration = crate::overlay::MANAGED_RENDER_ROOT_TTL;
 const REQUEST_TTL: Duration = Duration::from_millis(500);
@@ -89,6 +120,7 @@ pub(crate) struct Ticket {
 pub(crate) struct Receipt {
     pub(crate) ticket: Ticket,
     pub(crate) mode: Mode,
+    pub(crate) filter: Option<FilterReceipt>,
     pub(crate) source: Rect,
     pub(crate) destination: Rect,
     pub(crate) commit: u32,
@@ -219,7 +251,7 @@ impl Target {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Command { ticket:Ticket, mode:Mode, deadline:Instant }
+struct Command { ticket:Ticket, mode:Mode, filter:Option<Filter>, deadline:Instant }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct LimitCommand { ticket: Ticket, limit: ManagedResolutionLimit, deadline: Instant }
@@ -245,6 +277,7 @@ fn valid_limit_result(request: LimitCommand, original: Target, refresh: Option<T
 
 #[derive(Default)]
 struct Gate {
+    version: u32,
     target: Option<Target>,
     root: Option<NativeForegroundProof>,
     pending: Option<Command>,
@@ -318,13 +351,18 @@ impl Gate {
         true
     }
 
+    #[cfg(test)]
     fn begin(&mut self, generation:u64, mode:Mode, now:Instant) -> Result<Command, Blocked> {
+        self.begin_scale(generation, mode, None, now)
+    }
+
+    fn begin_scale(&mut self, generation:u64, mode:Mode, filter:Option<Filter>, now:Instant) -> Result<Command, Blocked> {
         let target = self.target.ok_or(Blocked::NoCurrentProof)?;
         if self.pending.is_some() || self.limit_pending.is_some() { return Err(Blocked::Busy); }
         self.seq = self.seq.checked_add(1).ok_or(Blocked::TransportFailed)?;
         let ticket = Ticket { connection_generation:generation, output_generation:target.output,
             resource_generation:target.epoch, seq:self.seq };
-        let command = Command { ticket, mode, deadline:now.checked_add(REQUEST_TTL).ok_or(Blocked::TransportFailed)? };
+        let command = Command { ticket, mode, filter:filter.filter(|_| self.version >= 3), deadline:now.checked_add(REQUEST_TTL).ok_or(Blocked::TransportFailed)? };
         self.pending = Some(command);
         self.failure = None;
         Ok(command)
@@ -378,7 +416,7 @@ impl Gate {
 
 fn valid_rejection(request: Command, receipt: Receipt, status: u32, now: Instant) -> bool {
     let empty = Rect { x: 0, y: 0, width: 0, height: 0 };
-    status == 1 && receipt.ticket == request.ticket && receipt.mode == request.mode
+    status == 1 && valid_filter(request, receipt, true) && receipt.ticket == request.ticket && receipt.mode == request.mode
         && now < request.deadline && receipt.commit == 0
         && receipt.source == empty && receipt.destination == empty
 }
@@ -426,8 +464,16 @@ fn matches_geometry(target: Target, receipt: Receipt) -> bool {
 
 // The same gate validates early wire dispatch, then publication after the
 // entire batch (including any revoke or geometry change).
+fn valid_filter(request: Command, receipt: Receipt, rejected: bool) -> bool {
+    match (request.filter, receipt.filter) {
+        (None, None) => true,
+        (Some(wanted), Some(result)) => result.valid(wanted, rejected),
+        _ => false, // a legacy result cannot settle a filtered request and vice versa
+    }
+}
+
 fn valid_receipt(request:Command, target:Target, last_commit:u32, receipt:Receipt, now:Instant) -> bool {
-    receipt.ticket == request.ticket && receipt.mode == request.mode && now < request.deadline
+    valid_filter(request, receipt, false) && receipt.ticket == request.ticket && receipt.mode == request.mode && now < request.deadline
         && request.ticket.seq != 0 && request.ticket.resource_generation == target.epoch
         && request.ticket.output_generation == target.output
         && receipt.commit > last_commit && matches_geometry(target, receipt)
@@ -519,6 +565,31 @@ impl Shared {
 // temporarily moved out of BigPicture. Expose the same exact-scope status as
 // the controller: a weak live worker, or only historical failure while idle.
 // No retained worker, cached application receipt, or renderer authority.
+fn texture_support(shared: &Shared, scope:Scope, generation:u64) -> (u32, Option<bool>) {
+    let read = || {
+        if !shared.available() { return None; }
+        let g = shared.gate.lock().ok()?;
+        Some((g.version, g.native_root(scope, generation, Instant::now())?))
+    };
+    let Some((version, root)) = read() else { return (0,None); };
+    if version < 3 { return (version,None); }
+    let permitted = client::perf_profile::managed_texture_permission(scope.owner, scope.login, scope.app,
+        scope.launch, root.peer_pid, root.peer_start_ticks);
+    if read() == Some((version,root)) { (version,permitted) } else { (0,None) }
+}
+
+pub(crate) fn filter_readback(scope:Scope) -> ((u32, Option<bool>), Status) {
+    SCALE_READBACK.with(|slot| {
+        let source = slot.borrow();
+        let view = source.as_ref().filter(|view| view.scope == scope)?;
+        let _owner = view.owner.upgrade()?;
+        let ScaleReadbackSource::Active { generation, shared } = &view.source else { return None; };
+        let shared = shared.upgrade()?;
+        let support = texture_support(&shared, scope, *generation);
+        Some((support,shared.scale_status(*generation,Instant::now())))
+    }).unwrap_or(((0,None),Status::NoManagedForeground))
+}
+
 enum ScaleReadbackSource {
     Active { generation: u64, shared: Weak<Shared> },
     Idle { failure: Option<Failure> },
@@ -709,24 +780,36 @@ impl Controller {
         (self.native_foreground(scope) == Some(root)).then_some(intent)
     }
 
-    pub(crate) fn request(&mut self, scope:Scope, mode:Mode) -> Result<Submission, Blocked> {
-        self.request_at(scope, mode, Instant::now())
+    pub(crate) fn texture_support(&self, scope: Scope) -> (u32, Option<bool>) {
+        if self.scope != Some(scope) { return (0,None); }
+        let Some(w) = self.worker.as_ref() else { return (0,None); };
+        texture_support(&w.shared, scope, self.generation)
     }
 
+    pub(crate) fn request_filtered(&mut self, scope:Scope, mode:Mode, filter: Option<Filter>, fresh: bool) -> Result<Submission, Blocked> {
+        self.request_selection(scope, mode, filter, fresh, Instant::now())
+    }
+
+    #[cfg(test)]
     fn request_at(&mut self, scope: Scope, mode: Mode, now: Instant) -> Result<Submission, Blocked> {
+        self.request_selection(scope, mode, None, false, now)
+    }
+
+    fn request_selection(&mut self, scope: Scope, mode: Mode, filter: Option<Filter>, fresh: bool, now: Instant) -> Result<Submission, Blocked> {
         if self.scope != Some(scope) { return Err(Blocked::NotCurrent); }
         let w = self.worker.as_ref().filter(|w| w.shared.available_at(now)).ok_or(Blocked::NoCurrentProof)?;
         let mut gate = w.shared.gate.try_lock().map_err(|_| Blocked::Busy)?;
         if gate.pending.is_some() || gate.limit_pending.is_some() { return Err(Blocked::Busy); }
         let ready = gate.ready_ticket(self.generation).ok_or(Blocked::NoCurrentProof)?;
         if !w.shared.available_at(now) { return Err(Blocked::NoCurrentProof); }
-        if gate.failure.is_none()
-            && let Some(a) = gate.applied_for(ready).filter(|a| a.mode == mode)
+        let filter = filter.filter(|_| gate.version >= 3);
+        if !fresh && gate.failure.is_none()
+            && let Some(a) = gate.applied_for(ready).filter(|a| a.mode == mode && a.filter.map(|f| f.requested) == filter)
         {
             return if w.shared.available_at(now) { Ok(Submission::AlreadyApplied(a)) }
                 else { Err(Blocked::NoCurrentProof) };
         }
-        let request = gate.begin(self.generation, mode, now)?;
+        let request = gate.begin_scale(self.generation, mode, filter, now)?;
         if w.send.try_send(request).is_err() {
             let _ = gate.failed(request, FailureKind::Unconfirmed);
             w.shared.retire();
@@ -754,9 +837,11 @@ impl Dispatch<wl_registry::WlRegistry,()> for Wire {
              _: &(), _: &Connection, q:&QueueHandle<Self>) {
         match event {
             wl_registry::Event::Global { name, interface, version } if interface=="aurora_game_scaling_v1" => {
-                if version < 1 || s.global.is_some() { s.shared.retire(); return; }
+                let Some(version) = binding_version(version).filter(|_| s.global.is_none()) else {
+                    s.shared.retire(); return;
+                };
                 s.global = Some(name);
-                s.proxy = Some(registry.bind(name,version.min(2),q,()));
+                s.proxy = Some(registry.bind(name,version,q,()));
             }
             wl_registry::Event::GlobalRemove { name } if s.global == Some(name) => s.retire_wire(),
             _ => {}
@@ -797,32 +882,21 @@ impl Dispatch<Scale,()> for Wire {
             }
             Event::Result { epoch, output_generation, seq, mode, status, src_x, src_y, src_width, src_height,
                 dst_x, dst_y, dst_width, dst_height, commit } => {
-                let ticket = Ticket { connection_generation:s.generation, output_generation,
-                    resource_generation:epoch, seq };
-                let Some(request) = s.pending.filter(|q| q.ticket == ticket) else { return; };
-                let (Some(target), Some(mode)) = (s.target, Mode::from_wire(mode)) else {
+                s.scale_result(epoch, output_generation, seq, mode, status, None,
+                    Rect { x:src_x, y:src_y, width:src_width, height:src_height },
+                    Rect { x:dst_x, y:dst_y, width:dst_width, height:dst_height }, commit);
+            }
+            Event::FilteredResult { epoch, output_generation, seq, mode, filter, status, configured_filter, sampled_filter,
+                src_x, src_y, src_width, src_height, dst_x, dst_y, dst_width, dst_height, commit } => {
+                // A stale response must not even parse into the new request.
+                if !s.pending.is_some_and(|q| q.ticket.seq == seq && q.ticket.resource_generation == epoch
+                    && q.ticket.output_generation == output_generation) { return; }
+                let Some(f) = FilterReceipt::decode(filter, configured_filter, sampled_filter) else {
                     s.retire_wire(); return;
                 };
-                let r = Receipt { ticket, mode, commit,
-                    source:Rect { x:src_x, y:src_y, width:src_width, height:src_height },
-                    destination:Rect { x:dst_x, y:dst_y, width:dst_width, height:dst_height } };
-                let now = Instant::now();
-                if now >= request.deadline {
-                    // The actual sent request has expired; settle it once,
-                    // regardless of a late positive or negative reply.
-                    return;
-                }
-                if valid_rejection(request, r, status, now) {
-                    s.pending = None;
-                    s.rejected = Some(request);
-                } else if status == 0 && valid_receipt(request, target, s.last_commit, r, now) {
-                    s.pending = None;
-                    s.last_commit = commit;
-                    s.applied = Some(r);
-                } else {
-                    // Malformed/unknown response: do not invent its reason.
-                    s.retire_wire();
-                }
+                s.scale_result(epoch, output_generation, seq, mode, status, Some(f),
+                    Rect { x:src_x, y:src_y, width:src_width, height:src_height },
+                    Rect { x:dst_x, y:dst_y, width:dst_width, height:dst_height }, commit);
             }
             Event::LimitResult { epoch, output_generation, seq, status, width, height, commit } => {
                 let ticket = Ticket { connection_generation: s.generation, output_generation,
@@ -850,6 +924,34 @@ impl Dispatch<Scale,()> for Wire {
 }
 
 impl Wire {
+    fn scale_result(&mut self, epoch:u32, output_generation:u32, seq:u32, mode:u32, status:u32,
+        filter:Option<FilterReceipt>, source:Rect, destination:Rect, commit:u32) {
+        let ticket = Ticket { connection_generation:self.generation, output_generation,
+            resource_generation:epoch, seq };
+        let Some(request) = self.pending.filter(|q| q.ticket == ticket) else { return; };
+        let (Some(target), Some(mode)) = (self.target, Mode::from_wire(mode)) else {
+            self.retire_wire(); return;
+        };
+        let r = Receipt { ticket, mode, commit, filter, source, destination };
+        let now = Instant::now();
+        if now >= request.deadline {
+            // The actual sent request has expired; settle it once,
+            // regardless of a late positive or negative reply.
+            return;
+        }
+        if valid_rejection(request, r, status, now) {
+            self.pending = None;
+            self.rejected = Some(request);
+        } else if status == 0 && valid_receipt(request, target, self.last_commit, r, now) {
+            self.pending = None;
+            self.last_commit = commit;
+            self.applied = Some(r);
+        } else {
+            // Malformed/unknown response: do not invent its reason.
+            self.retire_wire();
+        }
+    }
+
     fn settle_rejection(&mut self) -> io::Result<()> {
         if let Some(q) = self.rejected.take() {
             let mut gate = self.shared.gate.lock().map_err(|_| invalid())?;
@@ -916,6 +1018,7 @@ impl Wire {
                     if !self.shared.available() { return Err(invalid()); }
                     let root = NativeForegroundProof::new(self.scope, self.generation, target, self.pid, self.birth)
                         .ok_or_else(invalid)?;
+                    gate.version = proxy.version();
                     if !gate.seal_ready(root, target) { return Err(invalid()); }
                     observer.as_ref().map(|w| gate.begin_limit(self.generation, w.limit(), now))
                         .transpose().map_err(|_| invalid())?
@@ -964,9 +1067,18 @@ impl Wire {
             q.ticket.resource_generation != t.epoch || q.ticket.seq == 0 {
             return Err(invalid());
         }
-        self.proxy.as_ref().ok_or_else(invalid)?.send_request(WireRequest::Apply {
-            epoch:t.epoch, output_generation:t.output, seq:q.ticket.seq, mode:q.mode as u32,
-        }).map_err(|_| invalid())?;
+        let proxy = self.proxy.as_ref().ok_or_else(invalid)?;
+        match q.filter {
+            Some(filter) if proxy.version() >= 3 && (filter == Filter::Native ||
+                client::perf_profile::managed_texture_permission(self.scope.owner,self.scope.login,self.scope.app,
+                    self.scope.launch,self.pid,self.birth) == Some(true)) => proxy.send_request(WireRequest::ApplyFiltered {
+                epoch:t.epoch, output_generation:t.output, seq:q.ticket.seq, mode:q.mode as u32, filter:filter as u32,
+            }),
+            None => proxy.send_request(WireRequest::Apply {
+                epoch:t.epoch, output_generation:t.output, seq:q.ticket.seq, mode:q.mode as u32,
+            }),
+            _ => return Err(invalid()),
+        }.map_err(|_| invalid())?;
         self.pending = Some(q);
         self.pending_flushed = false;
         Ok(())
@@ -1054,7 +1166,7 @@ mod tests {
             Mode::Fill => (Rect { y: 60, height: 360, ..full },
                 Rect { x: 0, y: 0, width: 1280, height: 720 }),
         };
-        Receipt { ticket: q.ticket, mode: q.mode, commit, source, destination }
+        Receipt { ticket: q.ticket, mode: q.mode, filter:None, commit, source, destination }
     }
 
     #[test]
@@ -1134,6 +1246,44 @@ mod tests {
     }
 
     #[test]
+    fn w52_filter_negotiation_echo_and_sample_need_the_exact_ticket() {
+        for (offered, bound) in [(0,None),(1,Some(1)),(2,Some(2)),(3,Some(3)),(12,Some(3))] {
+            assert_eq!(binding_version(offered),bound);
+            let Some(version) = bound else { continue };
+            let mut g = Gate { version, ..Default::default() };
+            let now = Instant::now(); assert!(g.ready(target()));
+            let q = g.begin_scale(5,Mode::Fit,Some(Filter::Nearest),now).unwrap();
+            assert_eq!(q.filter,(version >= 3).then_some(Filter::Nearest));
+            let plain = receipt(q,1);
+            if version < 3 { assert!(g.confirm(plain,now)); continue; }
+            assert!(!g.confirm(plain,now));
+            assert_eq!(FilterReceipt::decode(2,9,0),None);
+            assert!(!g.confirm(Receipt { filter: FilterReceipt::decode(1,1,1), ..plain },now));
+            assert!(!g.confirm(Receipt { filter: FilterReceipt::decode(2,2,1), ..plain },now));
+            let configured = Receipt { filter: FilterReceipt::decode(2,2,0), ..plain };
+            assert!(g.confirm(configured,now));
+            assert_eq!(g.applied.unwrap().filter.unwrap().sampled,None);
+            let linear = g.begin_scale(5,Mode::Fit,Some(Filter::Linear),now).unwrap();
+            assert_eq!(linear.ticket.seq,q.ticket.seq+1);
+            assert!(g.begin_scale(5,Mode::Fit,None,now).is_err());
+            let proof = Receipt { filter:FilterReceipt::decode(1,1,1), ..receipt(linear,2) };
+            assert!(!g.confirm(configured,now));
+            assert!(!g.confirm(Receipt {ticket:Ticket {output_generation:8,..linear.ticket},..proof},now));
+            assert!(!g.confirm(Receipt {ticket:Ticket {resource_generation:24,..linear.ticket},..proof},now));
+            assert!(!g.confirm(proof,linear.deadline));
+            assert!(g.confirm(proof,now));
+            let again = g.begin_scale(5,Mode::Fit,Some(Filter::Nearest),now).unwrap();
+            assert!(again.ticket.seq > linear.ticket.seq);
+            let r = rejection(again);
+            assert!(!valid_rejection(again,r,1,now));
+            assert!(!valid_rejection(again,Receipt {filter:FilterReceipt::decode(2,2,0),..r},1,now));
+            assert!(valid_rejection(again,Receipt {filter:FilterReceipt::decode(2,0,0),..r},1,now));
+            assert!(g.failed(again,FailureKind::Rejected));
+            assert!(!g.confirm(Receipt {filter:FilterReceipt::decode(2,2,2),..receipt(again,3)},now));
+        }
+    }
+
+    #[test]
     fn all_five_modes_require_fresh_committed_geometry_without_vk() {
         let mut gate = Gate::default();
         let now = Instant::now();
@@ -1188,7 +1338,7 @@ mod tests {
 
     fn rejection(q: Command) -> Receipt {
         let empty = Rect { x: 0, y: 0, width: 0, height: 0 };
-        Receipt { ticket: q.ticket, mode: q.mode, source: empty, destination: empty, commit: 0 }
+        Receipt { ticket: q.ticket, mode: q.mode, filter:None, source: empty, destination: empty, commit: 0 }
     }
 
     #[test]

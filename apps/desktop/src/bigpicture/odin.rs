@@ -9,7 +9,7 @@ use extensions::Action;
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}, mpsc};
 use std::time::{Duration, Instant};
 use crate::odin_sway::game_scaling;
-use client::perf_profile::{NativePerfContext, NativePerfFeedback, NativePerfPhase, NativePerfTicket, ScalingMode};
+use client::perf_profile::{NativePerfContext, NativePerfFeedback, NativePerfPhase, NativePerfTicket, ScalingMode, ScalingFilter, NativeTextureFilter};
 mod bridge;
 use bridge::{Bridge, CaptureEpoch};
 use quick_access::chord_bridge::{ChordDebouncer, ChordTrigger};
@@ -590,10 +590,12 @@ pub(super) struct GameMenu {
     game_scaling: game_scaling::Controller,
     native_scaling_context: Option<(u64, u64, u32, u64)>,
     native_scaling_drawer: Option<(u64, Context)>,
-    native_scaling_intent: Option<ScalingMode>,
-    native_scaling_root_selection: Option<ScalingMode>,
-    native_scaling_panel_selection: Option<ScalingMode>,
+    native_scaling_intent: Option<(ScalingMode, ScalingFilter)>,
+    native_scaling_root_selection: Option<(ScalingMode, ScalingFilter)>,
+    native_scaling_panel_selection: Option<(ScalingMode, ScalingFilter)>,
     native_scaling_sent: bool,
+    native_scaling_fresh: bool,
+    native_scaling_wire_filter: Option<(u64, Option<NativeTextureFilter>)>,
     native_scaling_attempt: Option<game_scaling::Ticket>,
     native_scaling_success: Option<ScalingMode>,
     native_scaling_profile_started: bool,
@@ -691,9 +693,17 @@ mod w20_render_intent_selection_tests {
     }
 }
 
-fn native_scaling_delta(previous: Option<ScalingMode>, current: Option<ScalingMode>, reattached: bool) -> Option<ScalingMode> {
+fn native_scaling_delta<T: Copy + Eq>(previous: Option<T>, current: Option<T>, reattached: bool) -> Option<T> {
     (!reattached).then_some(current).flatten()
         .filter(|mode| previous.is_some_and(|old| old != *mode))
+}
+
+fn choose_scale_lane<T: Copy + Eq>(prior_panel:Option<T>, panel:Option<T>, departing:Option<T>,
+    reattached:bool, prior_root:Option<T>, root:Option<T>, selected:Option<T>) -> Option<T> {
+    native_scaling_delta(prior_panel,panel,reattached)
+        .or_else(|| native_scaling_delta(prior_panel,departing,false))
+        .or_else(|| native_scaling_delta(prior_root,root,false))
+        .or(selected).or(panel).or(root)
 }
 
 fn scale_retry_ready(status: game_scaling::Status, desired: game_scaling::Mode) -> Option<game_scaling::Ticket> {
@@ -736,6 +746,10 @@ fn w29_native_scaling_one_shot_requires_current_ready_and_explicit_retry() {
     assert!(!should_issue_scale(Status::ProviderUnavailable, Mode::Fit, true, true));
     assert_eq!(native_scaling_delta(Some(ScalingMode::Fit), Some(ScalingMode::Fill), true), None);
     assert_eq!(native_scaling_delta(None, Some(ScalingMode::Fit), false), None);
+    assert_eq!(choose_scale_lane(Some(ScalingFilter::Linear), Some(ScalingFilter::Nearest), None, false,
+        Some(ScalingFilter::Linear), Some(ScalingFilter::Linear), Some(ScalingFilter::Linear)),Some(ScalingFilter::Nearest));
+    assert_eq!(choose_scale_lane(Some(ScalingMode::Auto), Some(ScalingMode::Auto), None, false,
+        Some(ScalingMode::Fit), Some(ScalingMode::Fit), Some(ScalingMode::Fit)),Some(ScalingMode::Fit));
     assert_eq!(native_scaling_delta(Some(ScalingMode::Fit), Some(ScalingMode::Fill), false), Some(ScalingMode::Fill));
     assert_eq!(native_scaling_delta(Some(ScalingMode::Fill), Some(ScalingMode::Fit), false), Some(ScalingMode::Fit));
 }
@@ -860,6 +874,8 @@ impl GameMenu {
             }
         }
         self.native_scaling_intent = None;
+        self.native_scaling_fresh = false;
+        self.native_scaling_wire_filter = None;
         self.native_scaling_root_selection = None;
         self.native_scaling_panel_selection = None;
         self.native_scaling_sent = false;
@@ -921,23 +937,21 @@ impl GameMenu {
             native_perf_selection_for_login(panel, context, Some(login), Some(*visit))
         });
         let root_profile = native_perf_selection_for_login(ctx, context, Some(login), None);
-        let from_panel = panel_profile.as_ref().map(|p| p.scaling_mode);
-        let from_launcher = root_profile.as_ref().map(|p| p.scaling_mode);
-        // The initial selected value of a newly mapped drawer is just a
-        // snapshot, not an edit or authorization to resend on reattachment.
-        let previous_panel = self.native_scaling_panel_selection;
-        let departing_edit = native_scaling_delta(previous_panel,
-            departing_intent.as_ref().map(|p| p.scaling_mode), false);
-        let panel_edit = native_scaling_delta(previous_panel, from_panel, changed_panel);
-        if changed_panel || from_panel.is_some() { self.native_scaling_panel_selection = from_panel; }
-        let new_root = native_scaling_delta(self.native_scaling_root_selection, from_launcher, false);
-        if from_launcher.is_some() { self.native_scaling_root_selection = from_launcher; }
-        let chosen = panel_edit
-            .or(departing_edit)
-            .or(new_root)
-            .or(self.native_scaling_intent)
-            .or(from_panel)
-            .or(from_launcher);
+        let pair = |p: &NativeRenderProfile| (p.scaling_mode,p.scaling_filter);
+        let panel_now = panel_profile.as_ref().map(pair);
+        let root_now = root_profile.as_ref().map(pair);
+        let departed = departing_intent.as_ref().map(pair);
+        // Merge just the lane actually edited. A stale drawer snapshot that
+        // changes only Pixel must not revert ROOT's independently chosen Fit.
+        let pp = self.native_scaling_panel_selection;
+        let pr = self.native_scaling_root_selection;
+        let selected = self.native_scaling_intent;
+        let chosen = choose_scale_lane(pp.map(|v| v.0),panel_now.map(|v| v.0),departed.map(|v| v.0),
+            changed_panel,pr.map(|v| v.0),root_now.map(|v| v.0),selected.map(|v| v.0))
+            .zip(choose_scale_lane(pp.map(|v| v.1),panel_now.map(|v| v.1),departed.map(|v| v.1),
+                changed_panel,pr.map(|v| v.1),root_now.map(|v| v.1),selected.map(|v| v.1)));
+        if changed_panel || panel_now.is_some() { self.native_scaling_panel_selection = panel_now; }
+        if root_now.is_some() { self.native_scaling_root_selection = root_now; }
         let previous_root = self.native_render_root_selection;
         if let Some(root) = root_profile.as_ref() {
             self.native_render_root_selection = Some((root.half_rate_shading, root.fps_limit, root.allow_tearing));
@@ -994,9 +1008,9 @@ impl GameMenu {
         let selected = chosen.or(self
             .native_scaling_canonical
             .as_ref()
-            .map(|p| p.scaling_mode));
+            .map(pair));
         let scale_change =
-            selected.is_some_and(|mode| self.native_scaling_intent.is_some_and(|old| old != mode));
+            selected.is_some_and(|v| self.native_scaling_intent.is_some_and(|old| old.0 != v.0));
         let intent = if scale_change {
             // Existing scaling lifecycle retires its exclusive compositor
             // object on a new selection. Withdraw until new Ready is sealed.
@@ -1016,11 +1030,20 @@ impl GameMenu {
                 retire_native_perf_drawer(panel, context, *visit);
             }
         }
-        let Some(selected) = selected else { return; };
-        if self.native_scaling_intent.replace(selected).is_some_and(|old| old != selected) {
+        let Some(selection @ (selected, selected_filter)) = selected else { return; };
+        let old = self.native_scaling_intent.replace(selection);
+        let (wire_version, permission) = self.game_scaling.texture_support(scope);
+        let wire_filter = (wire_version >= 3 && permission == Some(true))
+            .then(|| NativeTextureFilter::for_selection(selected_filter)).flatten();
+        let filter_edit = old.is_some_and(|v| v.1 != selected_filter);
+        // A filter-only edit uses a new shared sequence on the same lease.
+        // A v1/v2 peer can change geometry only; do not replay a legacy
+        // Apply (or recreate the render/tearing/limit owners) for a Pixel edit.
+        if scale_change || (filter_edit && wire_version >= 3) {
             // Do not reuse a reply from A when selection changes A->B->A
             // before the outstanding request has actually received a result.
-            self.game_scaling.revoke();
+            if scale_change { self.game_scaling.revoke(); self.native_scaling_wire_filter = None; }
+            self.native_scaling_fresh = true;
             self.native_scaling_last = None;
             self.native_scaling_sent = false;
             self.native_scaling_attempt = None;
@@ -1047,8 +1070,25 @@ impl GameMenu {
         // Preserve a queued one-shot click through a transient gate lock. The
         // first actual next status rechecks the exact offer before consumption.
         if before == game_scaling::Status::Checking { return; }
+        // A withdrawn final-child policy cannot leave an override presented
+        // as live. Never auto-replay an old failed intent on a replacement.
+        let generation = match before {
+            game_scaling::Status::Ready(t) | game_scaling::Status::Pending { ticket:t, .. } => Some(t.connection_generation),
+            game_scaling::Status::Applied(r) => Some(r.ticket.connection_generation),
+            game_scaling::Status::Failed { retry_ready:Some(t), .. } => Some(t.connection_generation),
+            _ => None,
+        };
+        if let Some(generation) = generation.filter(|_| wire_version != 0) {
+            if self.native_scaling_wire_filter.replace((generation,wire_filter))
+                .is_some_and(|(g,f)| g == generation && f != wire_filter) {
+                self.native_scaling_fresh = true;
+                self.native_scaling_sent = false;
+                self.native_scaling_attempt = None;
+            }
+        }
         if let game_scaling::Status::Failed { failure, .. } = before
-            && failure.mode == desired {
+            && failure.mode == desired && !self.native_scaling_fresh
+            && self.native_scaling_attempt.is_none_or(|t| t == failure.ticket) {
             self.native_scaling_attempt = Some(failure.ticket);
             self.native_scaling_sent = true;
         }
@@ -1063,18 +1103,24 @@ impl GameMenu {
         let root_retry = take_native_scaling_retry(ctx, context, login, None, offer);
         let panel_retry = self.native_scaling_drawer.as_ref().is_some_and(|(visit, panel)|
             take_native_scaling_retry(panel, context, login, Some(*visit), offer));
-        if should_issue_scale(before, desired, self.native_scaling_sent, root_retry || panel_retry) {
-            match self.game_scaling.request(scope, desired) {
+        let fresh_ready = self.native_scaling_fresh && !self.native_scaling_sent
+            && matches!(before, game_scaling::Status::Applied(_) | game_scaling::Status::Ready(_)
+                | game_scaling::Status::Failed { retry_ready: Some(_), .. });
+        if fresh_ready || should_issue_scale(before, desired, self.native_scaling_sent, root_retry || panel_retry) {
+            match self.game_scaling.request_filtered(scope, desired, wire_filter, self.native_scaling_fresh) {
                 Ok(game_scaling::Submission::Sent(ticket)) => {
                     self.native_scaling_sent = true;
                     self.native_scaling_attempt = Some(ticket);
+                    self.native_scaling_fresh = false;
                 }
                 Ok(game_scaling::Submission::AlreadyApplied(r)) => {
                     self.native_scaling_sent = true;
                     self.native_scaling_attempt = Some(r.ticket);
+                    self.native_scaling_fresh = false;
                 }
                 Err(game_scaling::Blocked::TransportFailed) => {
                     // A send failure may follow admission; don't replay it.
+                    self.native_scaling_fresh = false;
                     self.native_scaling_sent = true;
                 }
                 Err(_) => {}
@@ -1084,13 +1130,13 @@ impl GameMenu {
         let mut unconfirmed = false;
         let receipt = match status {
             game_scaling::Status::Ready(ticket) => Some((ticket, NativePerfPhase::Ready)),
-            game_scaling::Status::Pending { ticket, mode } if mode == desired =>
+            game_scaling::Status::Pending { ticket, mode } if mode == desired && self.native_scaling_attempt == Some(ticket) =>
                 Some((ticket, NativePerfPhase::Pending)),
-            game_scaling::Status::Applied(r) if r.mode == desired && r.commit != 0 => {
+            game_scaling::Status::Applied(r) if r.mode == desired && r.commit != 0 && self.native_scaling_attempt == Some(r.ticket) => {
                 self.native_scaling_success = Some(selected);
                 Some((r.ticket, NativePerfPhase::Applied { sequence: u64::from(r.commit) }))
             }
-            game_scaling::Status::Failed { failure, .. } if failure.mode == desired => {
+            game_scaling::Status::Failed { failure, .. } if failure.mode == desired && !self.native_scaling_fresh && self.native_scaling_attempt == Some(failure.ticket) => {
                 self.native_scaling_attempt = Some(failure.ticket);
                 self.native_scaling_sent = true;
                 let phase = match failure.kind {
