@@ -524,24 +524,79 @@ fn read_verified_managed(mut file: File, len: u64, seal: FileSeal, bounds: Selec
     Ok(verified)
 }
 
+// Decode timestamps use the AAC track clock and its edit/codec delay.
+// Intersect each verified packet separately instead of treating a track's
+// extent (or the video's duration) as continuous sound.
+fn selection_audio_overlaps(
+    movie: &mp4::Movie,
+    bytes_len: usize,
+    bounds: SelectionBounds,
+    matroska: bool,
+    live: impl Fn() -> bool,
+) -> bool {
+    let mut audio = movie.tracks.iter().filter(|t| t.is_audio());
+    let Some(track) = audio.next() else { return false };
+    let mp4::Codec::Aac { rate, .. } = &track.codec else { return false };
+    if audio.next().is_some() || track.samples.is_empty() || track.timescale == 0
+        || track.duration == 0 || bounds.start_us < 0 || bounds.start_us >= bounds.end_us
+        || (matroska && *rate == 0)
+    {
+        return false;
+    }
+
+    const US: i128 = 1_000_000;
+    let scale = i128::from(track.timescale);
+    let from = i128::from(bounds.start_us) * scale;
+    let until = i128::from(bounds.end_us) * scale;
+    let mut overlaps = false;
+    for (i, sample) in track.samples.iter().enumerate() {
+        if (i % 1024 == 0 && !live()) || sample.duration == 0 || sample.size == 0
+            || sample.size > crate::local_codec::MAX_ACCESS_UNIT
+            || sample.offset.checked_add(sample.size).is_none_or(|end| end > bytes_len)
+        {
+            return false;
+        }
+        let Some(dts) = sample.dts.checked_sub(track.delay) else { return false };
+        let Some(pts) = sample.dts.checked_add(sample.cts).and_then(|pts| pts.checked_sub(track.delay))
+        else { return false };
+        let Some(end) = pts.checked_add(i64::from(sample.duration)) else { return false };
+        let (dts, pts, end) = (i128::from(dts) * US, i128::from(pts) * US, i128::from(end) * US);
+        if [dts, pts, end].into_iter().any(|time| i64::try_from(time / scale).is_err()) {
+            return false;
+        }
+        // The Matroska parser admits one 1024-sample AAC-LC access unit per
+        // block; a duration inferred from the next block may include silence.
+        // Cap that span without rounding. MP4 retains its per-sample table.
+        let reaches_start = !matroska || pts >= from
+            || (from - pts).checked_mul(i128::from(*rate))
+                .is_some_and(|elapsed| elapsed < 1024 * US * scale);
+        overlaps |= pts < until && from < end && reaches_start;
+        // Do not short circuit on an overlap: malformed later metadata keeps
+        // the optional sound unavailable, without invalidating the picture.
+    }
+    overlaps && live()
+}
+
 fn load_file(sh: &Arc<Shared>, source: LocalFile) -> Result<(), String> {
     let control = sh.local.as_ref().ok_or("Missing local playback authorization")?;
     if source.ticket != control.ticket() { return Err("Wrong local playback authorization".into()); }
     let LocalFile { file, len, verify, selection, .. } = source;
-    let (movie, bytes) = match verify {
+    let (movie, bytes, is_matroska) = match verify {
         Verification::Image(verify) => {
             let bytes = read_verified(file, len, verify, || !sh.stopped())?;
-            let movie = if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+            let is_matroska = bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]);
+            let movie = if is_matroska {
                 matroska::parse(&bytes, || !sh.stopped())?
             } else {
                 mp4::parse_movie(&bytes).map_err(|_| "Unsupported local clip format")?
             };
-            (movie, bytes)
+            (movie, bytes, is_matroska)
         }
         Verification::Managed { seal, verify } => {
             let bounds = selection.ok_or("Managed recording requires an exact selection")?;
             if control.selection_bounds() != Some(bounds) { return Err("Wrong local selection".into()); }
-            read_verified_managed(file, len, seal, bounds, verify, || !sh.stopped())?
+            let (movie, bytes) = read_verified_managed(file, len, seal, bounds, verify, || !sh.stopped())?;
+            (movie, bytes, true)
         }
     };
     let track = movie.video().filter(|t|
@@ -566,10 +621,8 @@ fn load_file(sh: &Arc<Shared>, source: LocalFile) -> Result<(), String> {
     }
     // A missing or invalid optional audio timeline is a silent selection,
     // not permission to guess a clock from packet order.
-    let usable_selection_audio = audio_tracks == 1 && movie.audio().is_some_and(|t|
-        !malformed(t) && matches!(&t.codec, mp4::Codec::Aac { .. }))
-        && selection.is_none_or(|b| i128::from(b.end_us)*i128::from(track.timescale)
-            <= i128::from(track.duration)*1_000_000);
+    let usable_selection_audio = selection.is_some_and(|bounds|
+        selection_audio_overlaps(&movie, bytes.len(), bounds, is_matroska, || !sh.stopped()));
     if !crate::local_playback::validate_access_units(track, &bytes, || !sh.stopped()) {
         return Err("Malformed or revoked H.264 access units".into());
     }
@@ -615,6 +668,68 @@ fn load_file(sh: &Arc<Shared>, source: LocalFile) -> Result<(), String> {
 #[cfg(test)]
 mod selection_contract {
     use super::*;
+
+    fn synthetic_aac_movie(scale: u32, delay: i64, packets: &[(i64, i64, u32)]) -> mp4::Movie {
+        let mut video = mp4::Track::local_index(1, 1_000,
+            mp4::Codec::H264 { nal_len: 4, sps: vec![], pps: vec![] }, 16, 16).unwrap();
+        video.duration = 10_000;
+        let mut audio = mp4::Track::local_index(2, scale,
+            mp4::Codec::Aac { config: vec![0x11, 0x90], channels: 2, rate: 48_000 }, 0, 0).unwrap();
+        audio.delay = delay;
+        audio.duration = u64::from(scale) * 2;
+        audio.samples.extend(packets.iter().enumerate().map(|(offset, &(dts, cts, duration))|
+            mp4::Sample { offset, size: 1, dts, cts, duration, key: true }));
+        mp4::Movie { tracks: vec![video, audio] }
+    }
+
+    #[test]
+    fn trim_sound_follows_aac_not_the_longer_video() {
+        let movie = synthetic_aac_movie(1_000, 0, &[(0, 0, 2_000)]);
+        let available = |start, end| selection_audio_overlaps(
+            &movie, 1, SelectionBounds::new_ms(start, end).unwrap(), false, || true);
+        assert!(!available(4_000, 5_000)); // inside 10s video, after 2s audio
+        assert!(available(1_500, 2_500)); // overlap suffices; no equal duration requirement
+        assert!(!available(2_000, 3_000)); // exclusive packet end
+    }
+
+    #[test]
+    fn trim_sound_respects_delay_composition_and_exact_gap_edges() {
+        let movie = synthetic_aac_movie(1_000, 50, &[(0, 0, 100), (2_100, -50, 100)]);
+        let available = |start, end| selection_audio_overlaps(
+            &movie, 2, SelectionBounds::new_ms(start, end).unwrap(), false, || true);
+        assert!(available(0, 100)); // primed packet spans the origin
+        assert!(!available(50, 2_000)); // neither packet includes its touching edge
+        assert!(available(2_050, 2_200)); // composed/edited PTS, not unshifted DTS
+        assert!(!available(2_100, 2_200));
+
+        let movie = synthetic_aac_movie(48_000, 0, &[(47, 0, 1)]);
+        let bounds = SelectionBounds::new_ms(1, 2).unwrap();
+        assert!(!selection_audio_overlaps(&movie, 1, bounds, false, || true));
+    }
+
+    #[test]
+    fn matroska_trim_sound_does_not_fill_a_packet_gap_with_inferred_duration() {
+        let movie = synthetic_aac_movie(1_000_000, 0, &[(0, 0, 2_000_000), (2_000_000, 0, 21_333)]);
+        let available = |start, end| selection_audio_overlaps(
+            &movie, 2, SelectionBounds::new_ms(start, end).unwrap(), true, || true);
+        assert!(available(20, 30)); // straddling real AAC frame
+        assert!(!available(30, 40)); // next-block PTS must not inflate the first frame
+        assert!(available(2_000, 2_010)); // later packet is still usable
+    }
+
+    #[test]
+    fn malformed_or_revoked_aac_is_unavailable_even_after_an_overlap() {
+        let bounds = SelectionBounds::new_ms(0, 1_000).unwrap();
+        let movie = synthetic_aac_movie(1_000, 0, &[(0, 0, 100), (500, 0, 0)]);
+        assert!(!selection_audio_overlaps(&movie, 2, bounds, false, || true));
+        let movie = synthetic_aac_movie(1_000, 0, &[(0, 0, 100), (i64::MAX, 0, 1)]);
+        assert!(!selection_audio_overlaps(&movie, 2, bounds, false, || true));
+        let mut movie = synthetic_aac_movie(1_000, 0, &[(0, 0, 100)]);
+        assert!(!selection_audio_overlaps(&movie, 0, bounds, false, || true));
+        assert!(!selection_audio_overlaps(&movie, 1, bounds, false, || false));
+        movie.tracks.push(movie.tracks[1].clone());
+        assert!(!selection_audio_overlaps(&movie, 1, bounds, false, || true));
+    }
 
     #[test]
     fn w41_local_selection_milliseconds_are_exact_and_half_open() {
