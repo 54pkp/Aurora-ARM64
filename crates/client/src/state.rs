@@ -2807,6 +2807,24 @@ impl State {
             && self.apps.as_ref().and_then(|apps| apps.get(&app)).is_some_and(|row| row.app_id == app)
     }
 
+    pub(crate) fn private_app_selection(&self, app: AppId) -> Option<crate::profile_edit::private_apps::PrivateAppSelection> {
+        let p = self.current_catalog_license.as_ref()?;
+        if !self.online() || self.catalog_license_epoch == 0
+            || self.catalog_license_epoch != self.launch_epoch || p.epoch != self.launch_epoch
+            || p.turn == 0 || self.catalog_license_retired_turn == p.turn
+            || crate::family::viewer(self) != Some(p.owner) { return None; }
+        let catalog = self.apps.as_ref()?;
+        crate::profile_edit::private_apps::PrivateAppSelection::from_catalog(
+            p.owner, p.epoch, p.turn, app, p.apps.as_deref()?, |id| catalog.get(&id),
+        )
+    }
+
+    /// A detached readback is not current merely because its numeric app ID
+    /// matches. Recheck the live personal owner, login and exact DLC selection.
+    pub fn private_app_readback_current(&self, readback: &crate::PrivateAppReadback) -> bool {
+        self.private_app_selection(readback.app_id()).is_some_and(|selection| readback.matches_selection(&selection))
+    }
+
     /// Connected to Steam (not offline mode, not reconnecting).
     pub fn online(&self) -> bool {
         self.link == crate::Link::Online
@@ -4418,6 +4436,45 @@ mod group_tests {
         assert!(state.achievement_refresh_failed.is_empty());
         assert!(!state.achievement_list.contains_key(&7));
         assert!(state.achievements.is_empty());
+    }
+
+    #[test]
+    fn private_app_public_selection_needs_same_personal_catalogue_generation() {
+        let mut s = State::default();
+        let login = Event::LoggedIn { steam_id: 7, account: "fixture".into() };
+        let row = |app_id, kind: &str, parent| model::OwnedApp {
+            app_id, kind: kind.into(), parent, ..Default::default()
+        };
+        s.apply(&login);
+        s.apply(&Event::Link(crate::Link::Online));
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch: 1 });
+        s.apply(&Event::Apps(vec![row(42, "game", None), row(100, "dlc", Some(42)),
+            row(101, "dlc", Some(42)), row(90, "game", None)]));
+        let receipt = |owner, epoch, turn, apps: Option<&[AppId]>| Event::CurrentCatalogLicense(
+            crate::CurrentCatalogLicense { owner, epoch, turn,
+                apps: apps.map(|ids| std::sync::Arc::new(ids.iter().copied().collect())) });
+        assert!(s.private_app_selection(42).is_none());
+        s.apply(&receipt(7, 1, 1, None));
+        s.apply(&receipt(8, 1, 1, Some(&[42, 100])));
+        assert!(s.private_app_selection(42).is_none());
+        s.apply(&receipt(7, 1, 1, Some(&[42, 100])));
+        let old = s.private_app_selection(42).unwrap();
+        let scope = old.scope(1).unwrap();
+        assert_eq!(scope.app_ids(), &[42, 100]);
+        assert!(s.private_app_selection(90).is_none()); // borrowed/catalog-only
+        s.apply(&receipt(7, 1, 2, None));
+        assert!(s.private_app_selection(42).is_none());
+        s.apply(&receipt(7, 1, 1, Some(&[42, 101])));
+        assert!(s.private_app_selection(42).is_none());
+        s.apply(&receipt(7, 1, 2, Some(&[42, 101])));
+        let fresh = s.private_app_selection(42).unwrap();
+        assert_eq!(fresh.scope(1).unwrap().app_ids(), &[42, 101]);
+        assert!(!fresh.matches(&scope));
+        s.apply(&Event::Link(crate::Link::Offline));
+        assert!(s.private_app_selection(42).is_none());
+        s.apply(&login);
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch: 2 });
+        assert!(s.private_app_selection(42).is_none());
     }
 
     #[test]

@@ -137,6 +137,12 @@ pub use session::notifications::{
     NotificationDelivery, NotificationPreference, NotificationPreferenceResult,
     NotificationPreferencesError, NotificationPreferencesSnapshot, NotificationPreferencesState,
 };
+#[doc(hidden)]
+pub use session::private_apps::PrivateAppRequest;
+pub use session::private_apps::{
+    ConfirmedPrivateAppIntent, PrivateAppActorError, PrivateAppChangeResult,
+    PrivateAppReadback, PrivateAppViewState, PrivateAppWatch,
+};
 pub use store::SavedAccount;
 
 use model::{
@@ -1437,6 +1443,8 @@ pub enum Command {
     LoadNotifications,
     #[doc(hidden)]
     NotificationPreferences(NotificationPreferencesRequest),
+    #[doc(hidden)]
+    PrivateApps(PrivateAppRequest),
     /// Mark notifications as read (empty = all).
     MarkNotificationsRead { ticket: std::sync::Weak<()>, ids: Vec<u64>, read: NotificationReadRequest },
     /// Your Steam Support requests.
@@ -1916,6 +1924,7 @@ impl std::fmt::Debug for Command {
             Command::LoadCardSet { steam_id, app_id, foil } => f.debug_struct("LoadCardSet").field("steam_id", steam_id).field("app_id", app_id).field("foil", foil).finish(),
             Command::LoadNotifications => f.write_str("LoadNotifications"),
             Command::NotificationPreferences(_) => f.write_str("NotificationPreferences"),
+            Command::PrivateApps(_) => f.write_str("PrivateApps(<redacted>)"),
             Command::MarkNotificationsRead { ids, .. } => f.debug_struct("MarkNotificationsRead").field("count", &ids.len()).finish(),
             Command::LoadSupportTickets => f.write_str("LoadSupportTickets"),
             Command::LoadSupportTicket { id, url } => f.debug_struct("LoadSupportTicket").field("id", id).field("url", url).finish(),
@@ -3539,6 +3548,31 @@ impl Client {
         Some(rx)
     }
 
+    /// Explicitly inspect the current personally owned game and its proved DLC.
+    /// Keep the handle only while this exact properties view is open. The
+    /// readback is unknown until the native actor returns a matching Get.
+    pub fn try_watch_private_app(&self, state: &State, app_id: AppId) -> Option<PrivateAppWatch> {
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return None };
+        let selection = state.private_app_selection(app_id)?;
+        let (request, view) = PrivateAppRequest::watch(selection);
+        tx.send(session::Queued::new(Command::PrivateApps(request), inbox)).ok()?;
+        Some(view)
+    }
+
+    /// Submit an explicit desired change confirmed against one live readback.
+    /// Admission does not indicate success; await the independent native Get
+    /// after Toggle. Dropping the view or reply retires the request, not an
+    /// already issued server operation. Never auto-retry an uncertain write.
+    pub fn try_set_private_app_confirmed(
+        &self, state: &State, confirmed: ConfirmedPrivateAppIntent,
+    ) -> Option<tokio::sync::oneshot::Receiver<PrivateAppChangeResult>> {
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return None };
+        if !state.private_app_readback_current(confirmed.readback()) { return None; }
+        let (request, reply) = PrivateAppRequest::set(confirmed);
+        tx.send(session::Queued::new(Command::PrivateApps(request), inbox)).ok()?;
+        Some(reply)
+    }
+
     /// Queue an explicitly selected notification read without changing the badge.
     pub fn request_notification_read(&self, state: &mut State, id: Option<u64>) -> bool {
         let Some(cmd) = state.notification_read(id) else { return false; };
@@ -3606,7 +3640,7 @@ impl Client {
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if matches!(&cmd, Command::ManualDownloadScoped(_)) { return; } // engine-owned manual API
-        if matches!(&cmd, Command::CheckAppBeta(_) | Command::PeerContentSettings(_) | Command::NotificationPreferences(_)) { return; } // use deliberate scoped APIs above
+        if matches!(&cmd, Command::CheckAppBeta(_) | Command::PeerContentSettings(_) | Command::NotificationPreferences(_) | Command::PrivateApps(_)) { return; } // use deliberate scoped APIs above
         if matches!(&cmd, Command::LogOut | Command::CancelLogin | Command::LoginQr | Command::LoginSaved { .. }
             | Command::LoginPassword { .. } | Command::StartOffline { .. })
             || !cfg!(all(target_os = "linux", target_arch = "aarch64")) && matches!(&cmd, Command::GoOffline)
