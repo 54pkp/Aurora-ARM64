@@ -499,8 +499,11 @@ fn select_probe_codec(available: impl IntoIterator<Item = VideoEncoder>, gate: &
 }
 
 fn target_roundtrip(path: &Path, spec: Spec, quality: RecordingQuality, dir: &Path,
-    grant: &CaptureGrant, stop: &AtomicBool, until: Instant) -> Result<VerifiedCodec> {
-    let allowed = || grant.valid();
+    grant: &CaptureGrant, stop: &AtomicBool, until: Instant, game: &GameStream, wake: WakeFence) -> Result<VerifiedCodec> {
+    // The synthetic probe owns no game pixels, but its candidate and deadline
+    // still belong to the same live source. Do not spin through fallback
+    // codecs after that source (or its wake generation) is already gone.
+    let allowed = || grant.valid() && wake.epoch_current() && game.is_live();
     let gate = ProbeGate { stop, allowed: &allowed, until };
     gate.check()?;
     let mut inventory = media_command(path);
@@ -1110,52 +1113,84 @@ fn check_pcm_packet(packet: &recording_audio::TimestampedPcm, epoch: u64, previo
     Ok(())
 }
 
+// A failed packet proof cannot be converted to an ordinary stop by a later
+// grant revocation. Record it when observed, before leaving the PCM loop.
+fn pcm_proof<T>(result: Result<T>, fault: &mut bool) -> Result<T> {
+    result.inspect_err(|_| *fault = true)
+}
+
+fn pcm_write_wake_current(current: bool) -> Result<()> {
+    if current { Ok(()) } else {
+        Err(io::Error::new(io::ErrorKind::PermissionDenied,
+            "recording source crossed wake during PCM write"))
+    }
+}
+
+fn pcm_feed_failed(partial: bool, proof_fault: bool, source_expected: bool) -> bool {
+    partial || proof_fault || source_expected
+}
+
 struct PcmFeed { stop:Arc<AtomicBool>, state:Arc<AtomicU8>, worker:Option<JoinHandle<()>> }
 impl PcmFeed {
-    fn start(mut source:GameAudio,mut pipe:File,grant:CaptureGrant,game:GameStream,epoch:u64,clock:Arc<PcmVideoClock>)->Result<Self>{
+    fn start(mut source:GameAudio,mut pipe:File,grant:CaptureGrant,game:GameStream,epoch:u64,
+        clock:Arc<PcmVideoClock>,wake:WakeFence)->Result<Self>{
         let stop=Arc::new(AtomicBool::new(false));let flag=stop.clone();
         let state=Arc::new(AtomicU8::new(0));let status=state.clone();
         let worker=thread::Builder::new().name("aurora-rec-game-pcm".into()).spawn(move||{
-            let current=|source:&GameAudio|!flag.load(Ordering::Acquire)&&grant.valid()&&game.is_live()&&source.is_current(epoch);
+            let expected=||!flag.load(Ordering::Acquire)&&grant.valid()&&game.is_live();
+            let current=|source:&GameAudio|expected()&&source.is_current(epoch);
             let mut previous=0;let mut previous_ms=None;let mut sent_header=false;
             let mut last_accepted=Instant::now();
             let mut partial=false;
+            let mut proof_fault=false;
             let result=(||->Result<()>{
                 while current(&source){
                     if clock.origin()!=0 && last_accepted.elapsed()>=TIMEOUT {
-                        return Err(io::ErrorKind::TimedOut.into());
+                        return pcm_proof(Err(io::ErrorKind::TimedOut.into()),&mut proof_fault);
                     }
-                    let Some(packet)=source.next_pcm(Instant::now()+TICK)? else {continue;};
+                    // Receipt revocation itself can stop the private receiver
+                    // during an ordinary cover. Do not classify that stop as a
+                    // broken source, but latch an error observed while live.
+                    let Some(packet)=source.next_pcm(Instant::now()+TICK).inspect_err(|_| {
+                        proof_fault |= expected();
+                    })? else {continue;};
                     if !current(&source){return Err(cancelled());}
-                    check_pcm_packet(&packet,epoch,previous)?;
-                    if !now_monotonic_ns()?.checked_sub(packet.pts_ns).is_some_and(|age|age<=FRESH_NS){
-                        return Err(io::Error::other("stale game PCM source"));
+                    pcm_proof(wake.ensure_current(),&mut proof_fault)?;
+                    pcm_proof(check_pcm_packet(&packet,epoch,previous),&mut proof_fault)?;
+                    if !pcm_proof(now_monotonic_ns(),&mut proof_fault)?
+                        .checked_sub(packet.pts_ns).is_some_and(|age|age<=FRESH_NS){
+                        return pcm_proof(Err(io::Error::other("stale game PCM source")),&mut proof_fault);
                     }
                     previous=packet.pts_ns;
-                    let end=packet.end_ns().ok_or_else(||io::Error::other("invalid PCM end timestamp"))?;
+                    let end=pcm_proof(packet.end_ns().ok_or_else(||io::Error::other("invalid PCM end timestamp")),&mut proof_fault)?;
                     let placement=loop {
                         if !current(&source){ return Err(cancelled()); }
                         // Never wait on a stale or revoked audio packet, and
                         // never compress a short video gap into repeated audio.
-                        if !now_monotonic_ns()?.checked_sub(packet.pts_ns).is_some_and(|age|age<=FRESH_NS){
-                            return Err(io::Error::other("stale game PCM while awaiting video"));
+                        if !pcm_proof(now_monotonic_ns(),&mut proof_fault)?
+                            .checked_sub(packet.pts_ns).is_some_and(|age|age<=FRESH_NS){
+                            return pcm_proof(Err(io::Error::other("stale game PCM while awaiting video")),&mut proof_fault);
                         }
-                        match clock.pcm_placement(packet.pts_ns,end,previous_ms,!sent_header)? {
+                        match pcm_proof(clock.pcm_placement(packet.pts_ns,end,previous_ms,!sent_header),&mut proof_fault)? {
                             PcmPlacement::WaitForVideo=>thread::sleep(Duration::from_millis(2)),
                             position=>break position,
                         }
                     };
                     let PcmPlacement::Packet(ms)=placement else {continue;};
-                    clock.validate_pcm_interval(packet.pts_ns,end)?;
+                    pcm_proof(clock.validate_pcm_interval(packet.pts_ns,end),&mut proof_fault)?;
                     let prefix=packet_prefix(ms,packet.pcm.len());
-                    let header=if sent_header{Vec::new()}else{packet_header(None)?};
+                    let header=if sent_header{Vec::new()}else{pcm_proof(packet_header(None),&mut proof_fault)?};
                     let until=Instant::now()+Duration::from_nanos(FRESH_NS);
                     let mut accepted=false;
                     // All packet bytes are private already. Only finish this
                     // SAME admitted packet on a trusted ordinary menu cover.
                     for mut bytes in [header.as_slice(),prefix.as_slice(),packet.pcm.as_slice()] {
                         while !bytes.is_empty(){
-                            if Instant::now()>=until{return Err(io::ErrorKind::TimedOut.into());}
+                            if Instant::now()>=until{return pcm_proof(Err(io::ErrorKind::TimedOut.into()),&mut proof_fault);}
+                            // Exactly like video, the bounded ordinary cover
+                            // drain is not a wake exception, even for bytes
+                            // already admitted to this private packet.
+                            pcm_proof(pcm_write_wake_current(wake.epoch_current()),&mut proof_fault)?;
                             let drain=accepted&&grant.ordinary_cover.load(Ordering::Acquire);
                             let result=if drain {pipe.write(bytes)} else {
                                 grant.submit_if_current(||{
@@ -1164,22 +1199,30 @@ impl PcmFeed {
                                 })
                             };
                             match result {
-                                Ok(0)=>return Err(io::ErrorKind::WriteZero.into()),
+                                Ok(0)=>return pcm_proof(Err(io::ErrorKind::WriteZero.into()),&mut proof_fault),
                                 Ok(n)=>{accepted=true;partial=true;bytes=&bytes[n..];},
-                                Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{poll(pipe.as_raw_fd(),libc::POLLOUT)?;},
+                                Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{
+                                    poll(pipe.as_raw_fd(),libc::POLLOUT).inspect_err(|_| { proof_fault |= expected(); })?;
+                                },
                                 Err(e) if e.kind()==io::ErrorKind::Interrupted && accepted &&
                                     grant.ordinary_cover.load(Ordering::Acquire)=>continue,
-                                Err(e)=>return Err(e),
+                                Err(e)=>{
+                                    proof_fault |= expected();
+                                    return Err(e);
+                                },
                             }
                         }
                     }
+                    // Do not credit a successfully transferred packet if the
+                    // wake/timebase proof failed just after the last write.
+                    pcm_proof(wake.ensure_current(),&mut proof_fault)?;
+                    pcm_proof(clock.note_pcm(packet.pts_ns,end),&mut proof_fault)?;
                     partial=false;sent_header=true;previous_ms=Some(ms);last_accepted=Instant::now();
-                    clock.note_pcm(packet.pts_ns,end)?;
                     status.store(1,Ordering::Release);
                 }
                 Ok(())
             })();
-            if partial||(!flag.load(Ordering::Acquire)&&grant.valid()&&game.is_live()){status.store(2,Ordering::Release);}
+            if pcm_feed_failed(partial,proof_fault,expected()){status.store(2,Ordering::Release);}
             source.revoke();
             if let Err(e)=result && e.kind()!=io::ErrorKind::Interrupted {
                 tracing::warn!(kind=?e.kind(),"scoped game PCM stopped");
@@ -1276,7 +1319,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
                 drop(frame);
                 admitted=Some(spec);
                 let dir=target.directory().ok_or_else(||io::Error::other("invalid recording directory"))?;
-                codec=Some(target_roundtrip(path,spec,quality,dir,grant,&stop,startup)?);
+                codec=Some(target_roundtrip(path,spec,quality,dir,grant,&stop,startup,&game,wake)?);
                 continue;
             }
             if encoder.is_none(){
@@ -1298,7 +1341,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
                 if stop.load(Ordering::Acquire)||!grant.valid()||!game.is_live(){return Err(cancelled());}
                 if let Some(source)=audio_src {
                     let fd=pcm.ok_or_else(||io::Error::other("PCM transport unavailable"))?;
-                    audio=Some(PcmFeed::start(source,fd,grant.clone(),game.clone(),epoch,clock.clone())?);
+                    audio=Some(PcmFeed::start(source,fd,grant.clone(),game.clone(),epoch,clock.clone(),wake)?);
                 }
             }
             pixels.resize(size,0);
@@ -1579,6 +1622,39 @@ mod tests{
         late.complete(origin+100_000_000);
         assert!(late.validate_pcm_interval(origin+PCM_EDGE_NS+1,origin+PCM_EDGE_NS+1+PCM_PRIME_NS).is_err());
         assert!(!late.audio_tail_proven());
+    }
+
+    #[test]
+    fn w51_pcm_failed_proof_remains_failed_after_ordinary_cover_with_good_prior_tail() {
+        let origin=9_000_000_000;
+        let clock=PcmVideoClock::default();
+        clock.publish(origin,origin,||{});
+        clock.complete(origin+40_000_000);
+        clock.note_pcm(origin,origin+20_000_000).unwrap();
+        assert!(clock.audio_tail_proven());
+        let mut fault=false;
+        // A later bad interval is a true source proof failure, even though
+        // the old complete PCM tail is still acceptable and stop occurred.
+        assert!(pcm_proof(clock.validate_pcm_interval(origin+21_000_000,origin+40_000_000),&mut fault).is_err());
+        assert!(clock.audio_tail_proven());
+        assert!(pcm_feed_failed(false,fault,false));
+        assert!(!pcm_feed_failed(false,false,false)); // clean ordinary stop
+        assert!(pcm_feed_failed(true,false,false)); // incomplete packet
+        assert!(pcm_feed_failed(false,false,true)); // unexpected live source exit
+    }
+
+    #[test]
+    fn w51_pcm_wake_fault_cannot_admit_or_credit_an_ordinary_cover_packet() {
+        let mut fault=false;
+        assert!(pcm_proof(pcm_write_wake_current(true),&mut fault).is_ok());
+        assert!(!fault);
+        assert_eq!(pcm_proof(pcm_write_wake_current(false),&mut fault).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied);
+        // No bytes or watermark are credited after the fence. A later stop
+        // or successful proof must not erase the already observed fault.
+        assert!(pcm_proof(pcm_write_wake_current(true),&mut fault).is_ok());
+        assert!(pcm_feed_failed(false,fault,false));
+        assert!(pcm_feed_failed(true,fault,false));
     }
 
     #[test]
