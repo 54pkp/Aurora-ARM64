@@ -1,0 +1,293 @@
+//! Live capture-only duplex controls. No device opening, persisted preference,
+//! PCM, new audio route, or permission mutation.
+use super::*;
+use model::voice::{VoiceDuplexReadback, VoiceDuplexScope};
+use voice::engine::{DuplexConfig, DuplexReadback};
+
+const POLL: Duration = Duration::from_millis(50);
+type OutputOrigin = (Option<u64>, u64, u64);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Origin {
+    input: InputCaptureProof,
+    output: Option<OutputOrigin>,
+}
+
+#[derive(Default)]
+pub(super) struct Tracker {
+    origin: Option<Origin>,
+    scope: Option<VoiceDuplexScope>,
+    serial: u64,
+    due: Option<tokio::time::Instant>,
+}
+
+impl Tracker {
+    pub(super) fn due(&self) -> Option<tokio::time::Instant> { self.due }
+    pub(super) fn retire(&mut self) {
+        self.origin = None;
+        self.scope = None;
+        self.due = None;
+    }
+
+    fn observe(&mut self, call: VoiceCallScope, origin: Origin, now: tokio::time::Instant) -> Option<VoiceDuplexScope> {
+        self.due = Some(now + POLL);
+        if self.origin.as_ref() != Some(&origin) || self.scope.is_none_or(|s| s.call != call) {
+            self.scope = None;
+            self.origin = None;
+            self.serial = self.serial.checked_add(1)?;
+            self.scope = Some(VoiceDuplexScope {
+                call, capture: origin.input.context.capture_revision, stream: self.serial,
+            });
+            self.origin = Some(origin);
+        }
+        self.scope
+    }
+}
+
+fn output_origin(engine: &Engine) -> Option<OutputOrigin> {
+    engine.with_active_output(|request, route| (request, route.serial, route.instance))
+}
+
+fn selection(change: &VoiceSettingsChange) -> Option<(VoiceDuplexScope, bool, bool)> {
+    match change {
+        VoiceSettingsChange::NoiseSuppression { enabled, scope } => Some((*scope, false, *enabled)),
+        VoiceSettingsChange::EchoCancellation { enabled, scope } => Some((*scope, true, *enabled)),
+        _ => None,
+    }
+}
+
+fn next_selection(before: DuplexConfig, echo: bool, enabled: bool) -> Option<DuplexConfig> {
+    let mut next = before;
+    if echo { next.echo_cancellation = enabled; } else { next.noise_suppression = enabled; }
+    (next != before).then_some(next)
+}
+
+fn configured(expected: DuplexConfig, actual: Option<DuplexReadback>) -> bool {
+    actual.is_some_and(|read| read.selected == expected)
+}
+
+fn project(scope: VoiceDuplexScope, read: DuplexReadback,
+    now: std::time::Instant, wall: std::time::SystemTime) -> VoiceDuplexReadback {
+    VoiceDuplexReadback {
+        scope, noise_selected: read.selected.noise_suppression,
+        echo_selected: read.selected.echo_cancellation,
+        // The engine only reports applied on a fresh actual captured frame;
+        // a selected AEC with no presented reference stays waiting.
+        noise_applied: read.selected.noise_suppression && read.noise_applied,
+        echo_applied: read.selected.echo_cancellation && read.echo_applied,
+        sampled_at: now, sampled_wall: wall,
+    }
+}
+
+impl Runner {
+    // Same room lease -> synchronous capture registry order as existing
+    // with_live_input_capture. The engine methods themselves take the gate and
+    // key permit; never call them from within with_current_input_capture,
+    // whose callback is already inside those locks.
+    fn with_duplex_engine<R>(&self, machine: &Machine, call: VoiceCallScope,
+        proof: &InputCaptureProof, use_engine: impl FnOnce(&Engine) -> R) -> Option<R> {
+        if !self.input_capture_origin_current(machine, call, proof)
+            || !self.conn.as_ref().is_some_and(|conn| voice_transport_live(conn, call.session))
+        { return None; }
+        let apply = || {
+            let slot = self.capture.current.lock().unwrap();
+            let (live, engine) = self.engine.as_ref()?;
+            if *live != call || self.engine_setup != proof.context.setup
+                || self.epoch.load(Ordering::Acquire) != call.session.epoch
+                || self.capture.ticket() != proof.context.capture_revision
+                || !slot.as_ref().is_some_and(|(registered, weak)|
+                    *registered == call && weak.ptr_eq(&Arc::downgrade(engine)))
+                || !self.conn.as_ref().is_some_and(|conn| voice_transport_live(conn, call.session))
+            { return None; }
+            Some(use_engine(engine))
+        };
+        if let CallTarget::Room { group, room } = call.target {
+            let mut result = None;
+            if self.room_lease.is_some_and(|(g,r,lease)| g == group && r == room
+                && self.groups.as_ref().is_some_and(|registry|
+                    registry.with_voice_lease(g, r, lease, || { result = apply(); })))
+            { result } else { None }
+        } else { apply() }
+    }
+
+    pub(super) fn retire_duplex(&mut self, machine: &mut Machine) -> bool {
+        self.duplex.retire();
+        let rb = &mut machine.settings.readback;
+        let mut changed = rb.duplex.take().is_some() || rb.duplex_stream != self.duplex.serial;
+        rb.duplex_stream = self.duplex.serial;
+        if let Some(receipt) = rb.receipt.as_mut()
+            && selection(&receipt.change).is_some()
+            && receipt.outcome == VoiceSettingsOutcome::SelectedForCapture
+        {
+            receipt.outcome = VoiceSettingsOutcome::Stale;
+            changed = true;
+        }
+        changed
+    }
+
+    pub(super) fn refresh_duplex(&mut self, machine: &mut Machine, force: bool) -> bool {
+        let Some(proof) = self.capture_proof.clone() else { return self.retire_duplex(machine); };
+        let Some(call) = machine.call_scope() else { return self.retire_duplex(machine); };
+        let now = tokio::time::Instant::now();
+        if !force && self.duplex.due().is_some_and(|due| now < due) { return false; }
+        let sample = self.with_duplex_engine(machine, call, &proof, |engine| {
+            let before = output_origin(engine);
+            let read = engine.duplex_readback(&proof)?;
+            let after = output_origin(engine);
+            (before == after).then_some((before, read))
+        }).flatten();
+        let Some((output, read)) = sample else {
+            let changed = self.retire_duplex(machine);
+            // A surviving exact capture may still have a temporary output
+            // transition. Retry only the in-memory observation, not an edit.
+            self.duplex.due = Some(now + POLL);
+            return changed;
+        };
+        let Some(scope) = self.duplex.observe(call, Origin { input: proof, output }, now)
+            else { return self.retire_duplex(machine); };
+        let observed = project(scope, read, std::time::Instant::now(), std::time::SystemTime::now());
+        let rb = &mut machine.settings.readback;
+        let changed = rb.duplex != Some(observed) || rb.duplex_stream != scope.stream;
+        rb.duplex_stream = scope.stream;
+        rb.duplex = Some(observed);
+        if let Some(receipt) = rb.receipt.as_mut()
+            && selection(&receipt.change).is_some_and(|(old,_,_)| old != scope)
+            && receipt.outcome == VoiceSettingsOutcome::SelectedForCapture
+        {
+            receipt.outcome = VoiceSettingsOutcome::Stale;
+            return true;
+        }
+        changed
+    }
+
+    pub(super) fn edit_duplex(&mut self, machine: &mut Machine, ticket: VoiceSettingsTicket,
+        change: VoiceSettingsChange) {
+        let Some((scope, echo, enabled)) = selection(&change) else { return; };
+        // A fresh observation is required even if the old UI generation looked
+        // valid. Never re-target the user's old intention onto a new stream.
+        self.refresh_duplex(machine, true);
+        let Some(observed) = machine.settings.readback.duplex.filter(|r|
+            r.scope == scope && ticket.call == Some(scope.call) && ticket.session == scope.call.session)
+        else {
+            self.settings_receipt(machine, ticket, change, VoiceSettingsOutcome::Stale);
+            return;
+        };
+        let Some(origin) = self.duplex.origin.clone() else {
+            self.settings_receipt(machine, ticket, change, VoiceSettingsOutcome::Stale);
+            return;
+        };
+        let actual = self.with_duplex_engine(machine, scope.call, &origin.input, |engine| {
+            if output_origin(engine) != origin.output { return Err(VoiceSettingsOutcome::Stale); }
+            let Some(before) = engine.duplex_readback(&origin.input) else {
+                return Err(VoiceSettingsOutcome::Stale);
+            };
+            if before.selected.noise_suppression != observed.noise_selected
+                || before.selected.echo_cancellation != observed.echo_selected
+            { return Err(VoiceSettingsOutcome::Stale); }
+            let Some(expected) = next_selection(before.selected, echo, enabled) else {
+                return Err(VoiceSettingsOutcome::Stale);
+            };
+            if !engine.set_duplex_processing(&origin.input, expected) {
+                return Err(VoiceSettingsOutcome::Unavailable);
+            }
+            // No effect/persistence claim from a setter boolean alone.
+            if output_origin(engine) != origin.output
+                || !configured(expected, engine.duplex_readback(&origin.input))
+            { return Err(VoiceSettingsOutcome::Stale); }
+            Ok(expected)
+        });
+        let outcome = match actual {
+            Some(Ok(expected)) => {
+                self.refresh_duplex(machine, true);
+                if machine.settings.readback.duplex.is_some_and(|r| r.scope == scope
+                    && r.noise_selected == expected.noise_suppression
+                    && r.echo_selected == expected.echo_cancellation)
+                {
+                    // No SaveSettings, no preference for a subsequent call.
+                    machine.settings.readback.revision += 1;
+                    self.edits.fields.insert(SettingsField::Duplex, machine.settings.readback.revision);
+                    VoiceSettingsOutcome::SelectedForCapture
+                } else { VoiceSettingsOutcome::Stale }
+            }
+            Some(Err(outcome)) => {
+                self.refresh_duplex(machine, true);
+                outcome
+            }
+            None => {
+                self.retire_duplex(machine);
+                VoiceSettingsOutcome::Stale
+            }
+        };
+        self.settings_receipt(machine, ticket, change, outcome);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture_call() -> VoiceCallScope {
+        VoiceCallScope { session: VoiceSessionScope { account: 1, epoch: 2 },
+            generation: 3, target: CallTarget::Friend(4) }
+    }
+    fn fixture_origin(call: VoiceCallScope) -> Origin {
+        Origin {
+            input: InputCaptureProof {
+                context: InputCaptureContext { call: Runner::pad_call(call), setup: 5,
+                    settings_revision: 6, capture_revision: 7 },
+                permission_generation: 8, key_epoch: 9,
+                route: voice::audio::DeviceRoute { id: "fixture".into(), serial: 10, instance: 11 },
+            },
+            output: Some((None, 12, 13)),
+        }
+    }
+
+    #[test]
+    fn w52_duplex_controls_actual_scope_retires_old_capture_output_and_login() {
+        let call = fixture_call();
+        let start = fixture_origin(call);
+        let now = tokio::time::Instant::now();
+        let mut tracker = Tracker::default();
+        let first = tracker.observe(call, start.clone(), now).unwrap();
+        assert_eq!(tracker.observe(call, start.clone(), now), Some(first));
+        for changed in [
+            Origin { input: InputCaptureProof { key_epoch: 10, ..start.input.clone() }, ..start.clone() },
+            Origin { input: InputCaptureProof { permission_generation: 10, ..start.input.clone() }, ..start.clone() },
+            Origin { input: InputCaptureProof { route: voice::audio::DeviceRoute {
+                instance: 14, ..start.input.route.clone() }, ..start.input.clone() }, ..start.clone() },
+            Origin { output: Some((None,12,14)), ..start.clone() },
+            Origin { output: None, ..start.clone() },
+        ] {
+            let previous = tracker.scope.unwrap();
+            let next = tracker.observe(call, changed, now).unwrap();
+            assert_ne!(previous, next);
+            assert_eq!(next.capture, first.capture);
+        }
+        tracker.retire();
+        assert!(tracker.scope.is_none() && tracker.due().is_none());
+        assert_ne!(tracker.observe(call, start, now), Some(first));
+        let login = VoiceCallScope { session: VoiceSessionScope { epoch: 99, ..call.session }, ..call };
+        assert_ne!(tracker.observe(login, fixture_origin(login), now), Some(first));
+    }
+
+    #[test]
+    fn w52_duplex_controls_selection_and_real_signal_are_independent() {
+        let off = DuplexConfig::default();
+        let noise = next_selection(off, false, true).unwrap();
+        let both = next_selection(noise, true, true).unwrap();
+        assert!(both.noise_suppression && both.echo_cancellation);
+        assert_eq!(next_selection(both, true, false), Some(noise));
+        assert!(next_selection(noise, false, true).is_none());
+        let read = DuplexReadback { selected: both, noise_applied: true, echo_applied: false };
+        assert!(configured(both, Some(read)) && !configured(noise, Some(read)) && !configured(both, None));
+        let scope = VoiceDuplexScope { call: fixture_call(), capture: 7, stream: 8 };
+        let now = std::time::Instant::now();
+        let wall = std::time::SystemTime::now();
+        let observed = project(scope, read, now, wall);
+        assert!(observed.echo_selected && !observed.echo_applied && observed.noise_applied);
+        assert!(observed.fresh_at(now, wall));
+        assert!(!observed.fresh_at(now + Duration::from_millis(121), wall + Duration::from_millis(121)));
+        assert!(!observed.fresh_at(now, wall + Duration::from_secs(60)));
+        let none = project(scope, DuplexReadback { selected: off, noise_applied: true, echo_applied: true }, now, wall);
+        assert!(!none.noise_applied && !none.echo_applied);
+    }
+}

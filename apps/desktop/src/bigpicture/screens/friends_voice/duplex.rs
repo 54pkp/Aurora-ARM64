@@ -1,0 +1,223 @@
+//! Shared friend/group live-capture duplex controls. No device operation is
+//! issued by observing, painting or expiring a readback.
+use super::*;
+use model::voice::{VoiceDuplexReadback, VoiceDuplexScope};
+use std::time::{Duration, Instant, SystemTime};
+
+fn observed_at(state: &State, now: Instant, wall: SystemTime) -> Option<VoiceDuplexReadback> {
+    let rb = &state.voice_settings.readback;
+    let read = rb.duplex?;
+    let call = call_scope(state)?;
+    if read.scope.call != call || read.scope.stream == 0 || read.scope.stream != rb.duplex_stream
+        || rb.capture != Some((call, read.scope.capture))
+        || rb.session != Some(call.session)
+        || !microphone_permission_current(state, call)
+        || rb.input_device.verified_route.as_ref().is_none_or(|(owner,id)| *owner != call || id.is_empty())
+        || call_device_change_pending(state, call, false)
+        || !read.fresh_at(now, wall)
+    { return None; }
+    Some(read)
+}
+
+fn observed(state: &State) -> Option<VoiceDuplexReadback> {
+    observed_at(state, Instant::now(), SystemTime::now())
+}
+
+fn selected(read: VoiceDuplexReadback, echo: bool) -> bool {
+    if echo { read.echo_selected } else { read.noise_selected }
+}
+
+fn applied(read: VoiceDuplexReadback, echo: bool) -> bool {
+    selected(read, echo) && if echo { read.echo_applied } else { read.noise_applied }
+}
+
+fn change_allowed_at(state: &State, echo: bool, enabled: bool, scope: VoiceDuplexScope,
+    now: Instant, wall: SystemTime) -> bool {
+    observed_at(state, now, wall).is_some_and(|r| r.scope == scope && selected(r, echo) != enabled)
+}
+
+pub(super) fn change_allowed(state: &State, echo: bool, enabled: bool, scope: VoiceDuplexScope) -> bool {
+    change_allowed_at(state, echo, enabled, scope, Instant::now(), SystemTime::now())
+}
+
+pub(super) fn change(state: &State, echo: bool, original: bool, scope: VoiceDuplexScope) -> Option<VoiceSettingsChange> {
+    if !change_allowed(state, echo, !original, scope) { return None; }
+    Some(if echo {
+        VoiceSettingsChange::EchoCancellation { enabled: !original, scope }
+    } else {
+        VoiceSettingsChange::NoiseSuppression { enabled: !original, scope }
+    })
+}
+
+pub(super) fn is_change(change: &VoiceSettingsChange) -> bool {
+    matches!(change, VoiceSettingsChange::NoiseSuppression { .. } | VoiceSettingsChange::EchoCancellation { .. })
+}
+
+pub(super) fn outcome_label(outcome: &VoiceSettingsOutcome) -> Option<&'static str> {
+    match outcome {
+        VoiceSettingsOutcome::Unavailable => Some(t!("Voice processing unavailable.")),
+        VoiceSettingsOutcome::SelectedForCapture => None, // row is the actual readback
+        _ => settings_outcome_label(outcome),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PendingEdit {
+    view: View,
+    visit: u64,
+    ticket: VoiceSettingsTicket,
+    scope: VoiceDuplexScope,
+    since: f64,
+}
+
+pub(super) fn note_request(ctx: &egui::Context, view: View, visit: u64, ticket: VoiceSettingsTicket,
+    change: &VoiceSettingsChange, now: f64) {
+    let scope = match change {
+        VoiceSettingsChange::NoiseSuppression { scope, .. } |
+        VoiceSettingsChange::EchoCancellation { scope, .. } => *scope,
+        _ => return,
+    };
+    ctx.data_mut(|d| d.insert_temp(voice_id("duplex-request"),
+        PendingEdit { view, visit, ticket, scope, since: now }));
+}
+
+fn pending_feedback(ui: &Ui, controls: &Controls, state: &State, read: Option<VoiceDuplexReadback>,
+    now: f64) -> (Option<&'static str>, bool) {
+    let key = voice_id("duplex-request");
+    let Some(p) = ui.ctx().data(|d| d.get_temp::<PendingEdit>(key))
+        else { return (None, false); };
+    if p.view != controls.view || p.visit != controls.visit || session_scope(state) != Some(p.ticket.session)
+        || call_scope(state) != p.ticket.call
+        || state.voice_settings.readback.receipt.as_ref().is_some_and(|r| r.ticket == p.ticket)
+    {
+        ui.ctx().data_mut(|d| d.remove::<PendingEdit>(key));
+        return (None, false);
+    }
+    if read.is_none_or(|r| r.scope != p.scope) {
+        // Retire the old gesture instead of re-sending it on a new capture.
+        ui.ctx().data_mut(|d| d.remove::<PendingEdit>(key));
+        return (Some(t!("Voice settings changed. Review and try again.")), false);
+    }
+    let label = request_label(now, p.since);
+    let waiting = label != t!("Not confirmed");
+    if waiting { ui.ctx().request_repaint_after(Duration::from_millis(100)); }
+    (Some(label), waiting)
+}
+
+fn detail(read: VoiceDuplexReadback, echo: bool) -> Option<&'static str> {
+    if !selected(read, echo) { return None; }
+    if applied(read, echo) { return Some(t!("Active")); }
+    Some(if echo { t!("Waiting for echo processing") } else { t!("Waiting for noise processing") })
+}
+
+pub(super) fn rows(bp: &mut BigPicture, ui: &mut Ui, panel: &mut Panel,
+    controls: &mut Controls, state: &State, base: Option<SettingsBaseline>, enabled: bool, now: f64) {
+    let read = observed(state);
+    let (feedback, waiting) = pending_feedback(ui, controls, state, read, now);
+    if let Some(message) = feedback { panel.text(ui, message, false); }
+    if read.is_some() {
+        // Bound the visible lifetime even if the actor stalls, suspends or
+        // never publishes another settings event. This only repaints the pane.
+        ui.ctx().request_repaint_after(Duration::from_millis(60));
+    }
+    let input_ready = enabled && !waiting && !controls.ptt_transition && controls.requests.device_ready(true)
+        && controls.requests.device_ready(false) && !controls.block_panel && !panel.input_blocked
+        && ui.is_enabled();
+    for (echo, title) in [(false, t!("Noise suppression")), (true, t!("Echo cancellation"))] {
+        let id = voice_id((controls.session, "duplex", echo));
+        let Some(read) = read else {
+            // No recent proof: don't paint an invented Off or an enabled
+            // switch that could open the microphone just to configure it.
+            panel.row(bp, ui, id, title, Some(t!("Requires active microphone")), Some(t!("Unavailable")), false, false);
+            continue;
+        };
+        // Stable height independent of sampled Active/Waiting/Off, so
+        // volatile audio flags cannot move the pointer's activation target.
+        let rect = Rect::from_min_size(pos2(panel.left, panel.y), vec2(panel.width,
+            (74.0 * panel.scale).max(paint::MIN_HIT_TARGET_PX)));
+        panel.y += rect.height() + 5.0 * panel.scale;
+        let value = selected(read, echo);
+        let press = base.filter(|b| b.call == Some(read.scope.call))
+            .map(|b| b.press(SettingsEdit::Duplex { echo, original: value, scope: read.scope }));
+        let usable = input_ready && press.is_some();
+        let subtitle = detail(read, echo);
+        if usable {
+            let hit = sp_row_toggle(ui, &mut bp.focus, id, rect, panel.clip, title, subtitle, value, panel.scale);
+            if let Some(press) = panel.guard_hit(bp, ui, id, VoicePaint {
+                rect: action_hit_rect(rect), clip: panel.clip, review: None,
+            }, hit, press.as_ref()).and_then(VoiceActivation::settings) {
+                controls.choose(Intent::Settings(press));
+            }
+        } else {
+            let mut disabled = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            disabled.disable();
+            let mut inert = Focus::default();
+            let _ = sp_row_toggle(&disabled, &mut inert, id, rect, panel.clip, title, subtitle, value, panel.scale);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn sample() -> VoiceDuplexReadback {
+        VoiceDuplexReadback {
+            scope: VoiceDuplexScope { call: VoiceCallScope {
+                session: VoiceSessionScope { account: 1, epoch: 2 }, target: CallTarget::Friend(3),
+                generation: 4,
+            }, capture: 5, stream: 6 },
+            noise_selected: true, echo_selected: true, noise_applied: true, echo_applied: false,
+            sampled_at: Instant::now(), sampled_wall: SystemTime::now(),
+        }
+    }
+
+    #[test]
+    fn w52_duplex_ui_press_uses_only_same_current_capture_and_route() {
+        let r = sample();
+        let call = r.scope.call;
+        let mut s = State::default();
+        s.phase = client::state::Phase::LoggedIn;
+        s.steam_id = call.session.account;
+        s.account = "fixture".into();
+        s.voice_session_scope = Some(call.session);
+        s.voice_call_scope = Some(call);
+        s.friends.insert(3, Relationship::Friend);
+        s.voice.call = Some(Call { target: call.target, phase: CallPhase::InCall, muted: false, deaf: false,
+            people: vec![], mic_problem: None, speaker_problem: None });
+        s.voice_settings.readback.session = Some(call.session);
+        s.voice_settings.readback.capture = Some((call,r.scope.capture));
+        s.voice_settings.readback.duplex_stream = r.scope.stream;
+        s.voice_settings.readback.duplex = Some(r);
+        s.voice_settings.readback.input_device.verified_route = Some((call,"fixture-mic".into()));
+        let allowed = |s: &State, scope| change_allowed_at(s, true, false, scope, r.sampled_at, r.sampled_wall);
+        assert!(allowed(&s, r.scope));
+        assert!(!change_allowed_at(&s, true, true, r.scope, r.sampled_at, r.sampled_wall));
+        assert!(!allowed(&s, VoiceDuplexScope { stream: r.scope.stream + 1, ..r.scope }));
+        s.voice_settings.readback.input_device.verified_route = None;
+        assert!(!allowed(&s, r.scope));
+        s.voice_settings.readback.input_device.verified_route = Some((call,"fixture-mic".into()));
+        s.voice.call.as_mut().unwrap().muted = true;
+        assert!(!allowed(&s, r.scope));
+        s.voice.call.as_mut().unwrap().muted = false;
+        let newer = VoiceDuplexScope { stream: r.scope.stream + 1, ..r.scope };
+        s.voice_settings.readback.duplex_stream = newer.stream;
+        s.voice_settings.readback.duplex = Some(VoiceDuplexReadback { scope: newer, ..r });
+        assert!(!allowed(&s, r.scope) && allowed(&s, newer));
+        s.voice_session_scope = Some(VoiceSessionScope { epoch: 99, ..call.session });
+        assert!(!allowed(&s, newer));
+    }
+
+    #[test]
+    fn w52_duplex_rows_do_not_describe_selected_echo_as_applied_without_reference() {
+        let r = sample();
+        assert!(selected(r, true) && !applied(r, true));
+        assert!(applied(r, false));
+        assert_eq!(detail(r, true), Some(t!("Waiting for echo processing")));
+        assert_eq!(detail(r, false), Some(t!("Active")));
+        let off = VoiceDuplexReadback { noise_selected: false, echo_selected: false, ..r };
+        assert!(!applied(off, true) && !applied(off, false));
+        assert!(detail(off, true).is_none() && detail(off, false).is_none());
+        assert!(!r.fresh_at(r.sampled_at + Duration::from_millis(121), r.sampled_wall + Duration::from_millis(121)));
+        assert!(change(&State::default(), true, true, r.scope).is_none());
+    }
+}

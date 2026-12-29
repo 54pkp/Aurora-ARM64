@@ -23,6 +23,8 @@ use client::voice::{LeaveReceipt, LeaveStatus, RoomJoinReceipt, RoomJoinStatus};
 use ui::widgets as w;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod duplex;
+
 static NEXT_SETTINGS_REQUEST: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -840,6 +842,7 @@ enum SettingsEdit {
     Gain { target: GainTarget, original: u32, desired: Option<u32> },
     NoiseGate { original: VoiceGateLevel, desired: VoiceGateLevel, capture: Option<u64> },
     AutoGain { original: bool, capture: Option<u64> },
+    Duplex { echo: bool, original: bool, scope: model::voice::VoiceDuplexScope },
     PushToTalk { original: bool, key: String, desired: bool },
     PushToTalkKey { original: String, ptt: bool, desired: String },
     PersonMute { who: SteamId, stream_revision: u64, original: bool, desired: bool },
@@ -903,6 +906,8 @@ impl SettingsPress {
             SettingsEdit::AutoGain { original, capture }
                 if old.auto_gain_control == original && processing_capture(state) == Some(capture) =>
                 Some(VoiceSettingsChange::AutoGain { enabled: !original, capture }),
+            SettingsEdit::Duplex { echo, original, scope } =>
+                duplex::change(state, echo, original, scope),
             SettingsEdit::PushToTalk { original, key, desired }
                 if old.push_to_talk == original && old.push_to_talk_key == key =>
                 Some(VoiceSettingsChange::PushToTalk(desired)),
@@ -1047,6 +1052,8 @@ fn settings_allowed(state: &State, change: &VoiceSettingsChange) -> bool {
         }
         NoiseGate { level, capture } => *level != old.noise_gate && processing_capture(state) == Some(*capture),
         AutoGain { enabled, capture } => *enabled != old.auto_gain_control && processing_capture(state) == Some(*capture),
+        NoiseSuppression { enabled, scope } => duplex::change_allowed(state, false, *enabled, *scope),
+        EchoCancellation { enabled, scope } => duplex::change_allowed(state, true, *enabled, *scope),
         InputGain(gain) => gain_valid(*gain) && old.input_volume != *gain,
         OutputGain(gain) => gain_valid(*gain) && old.output_volume != *gain,
         PushToTalk(on) => *on != old.push_to_talk && client::voice::ptt_edit_valid(old, change),
@@ -2764,9 +2771,10 @@ impl Controls {
                             });
                         }
                         other => {
-                            if let Command::VoiceSessionScoped(_, VoiceOp::ChangeSettings { ticket, .. }) = &other {
+                            if let Command::VoiceSessionScoped(_, VoiceOp::ChangeSettings { ticket, change }) = &other {
                                 ui.ctx().data_mut(|d| d.insert_temp(voice_id("settings-request"),
                                     (self.view, self.visit, *ticket)));
+                                duplex::note_request(ui.ctx(), self.view, self.visit, *ticket, change, f.now);
                             }
                             requests.note_other(&other, place, &f.app.state, f.now);
                             f.app.client.send(other);
@@ -3053,6 +3061,7 @@ fn settings_outcome_label(outcome: &VoiceSettingsOutcome) -> Option<&'static str
         VoiceSettingsOutcome::Stale => Some(t!("Voice settings changed. Review and try again.")),
         VoiceSettingsOutcome::Invalid => Some(t!("This voice setting is unavailable.")),
         VoiceSettingsOutcome::Preference => Some(t!("Selected for the next voice connection.")),
+        VoiceSettingsOutcome::SelectedForCapture => None,
         VoiceSettingsOutcome::Applied => None,
     }
 }
@@ -3340,7 +3349,7 @@ fn device_row(bp: &mut BigPicture, ui: &mut Ui, panel: &mut Panel, controls: &mu
         Some(VoiceSettingsOutcome::Invalid) => Some(t!("This voice setting is unavailable.")),
         // A Preference receipt remains a selection, not a promise about the
         // next call. A later exact stream proof supersedes that old wording.
-        Some(VoiceSettingsOutcome::Preference | VoiceSettingsOutcome::Applied) | None => None,
+        Some(VoiceSettingsOutcome::Preference | VoiceSettingsOutcome::Applied | VoiceSettingsOutcome::SelectedForCapture) | None => None,
     };
     if let Some(label) = label { panel.text(ui, label, false); }
 }
@@ -3708,7 +3717,9 @@ fn settings(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut Panel, cont
         && let Some(receipt) = s.readback.receipt.as_ref().filter(|r| r.ticket == ticket
             && !matches!(&r.change, VoiceSettingsChange::Input(_) | VoiceSettingsChange::Output(_)
                 | VoiceSettingsChange::PersonGain { .. } | VoiceSettingsChange::PersonMute { .. }))
-        && let Some(label) = settings_outcome_label(&receipt.outcome)
+        && let Some(label) = if duplex::is_change(&receipt.change) {
+            duplex::outcome_label(&receipt.outcome)
+        } else { settings_outcome_label(&receipt.outcome) }
     {
         panel.stage_text(ui, label, false);
     }
@@ -3753,6 +3764,7 @@ fn settings(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut Panel, cont
         }
     }
     processing_rows(bp, ui, panel, controls, state, baseline, enabled && scope_ready);
+    duplex::rows(bp, ui, panel, controls, state, baseline, enabled && scope_ready, f.now);
     let key_ok = client::voice::native_ptt_key_assignable(&s.push_to_talk_key);
     let ptt_enabled = enabled && scope_ready;
     let ptt_awaiting = controls.requests.ptt.is_some() || controls.ptt_transition;

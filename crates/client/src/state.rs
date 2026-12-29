@@ -64,6 +64,9 @@ pub struct State {
     /// Voice chat snapshot; never restored from an old authenticated transport.
     pub voice: model::voice::VoiceState,
     pub voice_settings: model::voice::VoiceSettings,
+    /// Current voice session's highest observed duplex stream/tombstone.
+    #[doc(hidden)]
+    pub voice_duplex_floor: u64,
     pub voice_devices: Option<(Vec<model::voice::AudioDevice>, Vec<model::voice::AudioDevice>)>,
     /// The exact current call published by the actor, not an inferred target or epoch.
     pub voice_call_scope: Option<model::voice::VoiceCallScope>,
@@ -426,6 +429,7 @@ impl State {
     fn retire_voice(&mut self) {
         self.voice = Default::default();
         self.voice_settings = Default::default();
+        self.voice_duplex_floor = 0;
         self.voice_devices = None;
         self.voice_call_scope = None;
         self.voice_session_scope = None;
@@ -2375,6 +2379,11 @@ impl State {
                             self.voice_ended = None;
                         }
                         self.voice = state.clone();
+                        if self.voice.call.as_ref().is_none_or(|c| c.muted || c.phase != model::voice::CallPhase::InCall)
+                            || self.voice_settings.readback.duplex.is_some_and(|d| Some(d.scope.call) != self.voice_call_scope)
+                        {
+                            self.voice_settings.readback.duplex = None;
+                        }
                         let session = self.voice_session_scope.unwrap();
                         self.voice.incoming_tickets.retain(|ticket|
                             ticket.identifies(session) && self.friends.get(&ticket.peer) == Some(&Relationship::Friend));
@@ -2382,7 +2391,33 @@ impl State {
                     }
                     VoiceEvent::State(_) => {}
                     VoiceEvent::Settings(settings) if self.online() && self.voice_session_scope.is_some() => {
+                        let prior = self.voice_settings.readback.duplex;
                         self.voice_settings = settings.clone();
+                        let rb = &mut self.voice_settings.readback;
+                        // Only the independent duplex projection gets this
+                        // stream floor; older Settings fields retain their
+                        // existing behavior. None at a stream is a tombstone.
+                        if rb.session != self.voice_session_scope {
+                            rb.duplex = None;
+                            rb.duplex_stream = self.voice_duplex_floor;
+                        } else if rb.duplex_stream < self.voice_duplex_floor {
+                            rb.duplex = prior;
+                            rb.duplex_stream = self.voice_duplex_floor;
+                        } else if rb.duplex_stream == self.voice_duplex_floor {
+                            if let Some(incoming) = rb.duplex {
+                                rb.duplex = prior.filter(|p| p.scope == incoming.scope)
+                                    .map(|p| if p.sampled_at >= incoming.sampled_at { p } else { incoming });
+                            }
+                        } else {
+                            self.voice_duplex_floor = rb.duplex_stream;
+                        }
+                        if rb.duplex.is_some_and(|d| d.scope.stream == 0 || d.scope.stream != rb.duplex_stream
+                            || Some(d.scope.call) != self.voice_call_scope
+                            || rb.capture != Some((d.scope.call, d.scope.capture))
+                            || self.voice.call.as_ref().is_none_or(|c| c.muted || c.phase != model::voice::CallPhase::InCall))
+                        {
+                            rb.duplex = None;
+                        }
                         self.voice_problem = None;
                     }
                     VoiceEvent::Settings(_) => {}
@@ -2390,6 +2425,7 @@ impl State {
                     // Feedback is separate from generic download/launch errors.
                     VoiceEvent::Ended(reason) if self.online() && self.voice_session_scope.is_some() => {
                         self.voice_call_scope = None;
+                        self.voice_settings.readback.duplex = None;
                         self.voice_ended = Some(reason.clone());
                     }
                     VoiceEvent::Ended(_) => {}
@@ -2419,6 +2455,9 @@ impl State {
                 });
                 if scope.is_none() || next.is_some() {
                     self.voice_call_scope = next;
+                    if self.voice_settings.readback.duplex.is_some_and(|d| Some(d.scope.call) != next) {
+                        self.voice_settings.readback.duplex = None;
+                    }
                 }
             }
             Event::Unhandled { .. } => {}
@@ -5485,6 +5524,57 @@ mod ui_w08_j1_voice_state_tests {
     fn fixture_call(target: CallTarget) -> VoiceState {
         VoiceState { call: Some(Call { target, phase: CallPhase::InCall, people: vec![], muted: true,
             deaf: false, mic_problem: None, speaker_problem: None }), incoming: vec![], incoming_tickets: vec![] }
+    }
+
+    #[test]
+    fn w52_duplex_projection_rejects_retired_stream_and_late_same_stream_samples() {
+        use model::voice::{VoiceDuplexReadback, VoiceDuplexScope, VoiceSettings};
+        use std::time::{Duration, Instant, SystemTime};
+        let mut st = State::default();
+        let session = VoiceSessionScope { account: 7, epoch: 19 };
+        let call = VoiceCallScope { session, generation: 5, target: CallTarget::Friend(8) };
+        let mut vs = fixture_call(call.target);
+        vs.call.as_mut().unwrap().muted = false;
+        st.apply(&login(7));
+        st.apply(&Event::VoiceSessionScope(Some(session)));
+        st.apply(&Event::Voice(VoiceEvent::State(vs.clone())));
+        st.apply(&Event::VoiceScope(Some(call)));
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let snapshot = |stream, stamp, applied| VoiceDuplexReadback {
+            scope: VoiceDuplexScope { call, capture: 11, stream },
+            noise_selected: true, echo_selected: true, noise_applied: true, echo_applied: applied,
+            sampled_at: now + Duration::from_millis(stamp), sampled_wall: wall + Duration::from_millis(stamp),
+        };
+        let settings = |stream, sample| {
+            let mut s = VoiceSettings::default();
+            s.readback.session = Some(session);
+            s.readback.capture = Some((call, 11));
+            s.readback.duplex_stream = stream;
+            s.readback.duplex = sample;
+            Event::Voice(VoiceEvent::Settings(s))
+        };
+        let old = settings(1, Some(snapshot(1, 0, true)));
+        let new = snapshot(2, 3, false);
+        st.apply(&old);
+        st.apply(&settings(2, Some(new)));
+        st.apply(&old);
+        st.apply(&settings(2, Some(snapshot(2, 1, true))));
+        assert_eq!(st.voice_settings.readback.duplex, Some(new));
+        st.apply(&settings(2, None));
+        st.apply(&settings(2, Some(new)));
+        st.apply(&old);
+        assert!(st.voice_settings.readback.duplex.is_none());
+        let current = snapshot(3, 4, false);
+        st.apply(&settings(3, Some(current)));
+        assert_eq!(st.voice_settings.readback.duplex, Some(current));
+        vs.call.as_mut().unwrap().muted = true;
+        st.apply(&Event::Voice(VoiceEvent::State(vs)));
+        st.apply(&settings(3, Some(current)));
+        assert!(st.voice_settings.readback.duplex.is_none());
+        st.apply(&Event::VoiceScope(None));
+        st.apply(&Event::VoiceSessionScope(None));
+        assert_eq!(st.voice_duplex_floor, 0);
     }
 
     #[test]
