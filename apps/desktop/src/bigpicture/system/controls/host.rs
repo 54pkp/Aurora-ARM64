@@ -200,6 +200,109 @@ fn resolve_tool_path(tool: &str) -> &str {
     }
 }
 
+#[derive(Debug, PartialEq)]
+struct KernelDefaultRoute {
+    device: String,
+    // A change of gateway, metrics, or selected route facts is a torn read,
+    // even when the interface name happens to stay the same.
+    fingerprint: serde_json::Value,
+}
+
+fn builtin_route_table(value: &serde_json::Value, name: &str, id: u64) -> bool {
+    value.as_u64() == Some(id)
+        || value.as_str().is_some_and(|s| s == name || s.parse::<u64>().ok() == Some(id))
+}
+
+/// Only the ordinary local -> main -> default routing policy is representable
+/// as a single system-default interface per IP family. A VPN/policy rule with
+/// selectors is not equivalent to a selected Internet settings row.
+fn simple_default_policy(raw: &str, ipv6: bool) -> bool {
+    use serde_json::Value;
+    let Ok(rules) = serde_json::from_str::<Vec<Value>>(raw) else { return false };
+    let ordinary = [(0, "local", 255), (32766, "main", 254), (32767, "default", 253)];
+    // Linux normally omits the empty 'default' rule in the IPv6 family.
+    (rules.len() == 3 || (ipv6 && rules.len() == 2))
+        && rules.iter().zip(ordinary).all(|(rule, (priority, name, table))| {
+            rule.as_object().is_some_and(|fields| fields.keys().all(|key| matches!(
+                key.as_str(), "priority" | "src" | "dst" | "table" | "protocol"
+            )))
+                && rule["priority"].as_u64() == Some(priority)
+                && rule["src"].as_str() == Some("all")
+                && rule.get("dst").is_none_or(|dst| dst.as_str() == Some("all"))
+                && rule.get("protocol").is_none_or(|p| p.as_str() == Some("kernel"))
+                && builtin_route_table(&rule["table"], name, table)
+        })
+}
+
+fn kernel_default_route(raw: &str, ipv6: bool) -> Option<KernelDefaultRoute> {
+    use serde_json::Value;
+    let routes = serde_json::from_str::<Vec<Value>>(raw).ok()?;
+    let mut best = None::<(u32, &Value, &str)>;
+    let mut tied = false;
+    for route in &routes {
+        let fields = route.as_object()?;
+        let table = route.get("table");
+        // A fallback/local default would require modelling another table;
+        // never endorse a main-table route on incomplete policy evidence.
+        if table.is_some_and(|t| builtin_route_table(t, "local", 255)
+            || builtin_route_table(t, "default", 253))
+        {
+            return None;
+        }
+        if table.is_some_and(|t| !builtin_route_table(t, "main", 254)) {
+            // Tables with no lookup rule are not candidates. Require an
+            // actual table label to distinguish them from the main table.
+            let table = table?;
+            if !table.is_u64() && !table.as_str().is_some_and(|s| !s.is_empty()) {
+                return None;
+            }
+            continue;
+        }
+        let prefix = if ipv6 { "::/0" } else { "0.0.0.0/0" };
+        if !matches!(route["dst"].as_str(), Some("default"))
+            && route["dst"].as_str() != Some(prefix)
+        {
+            return None;
+        }
+        // Fail closed for on-link ambiguity, source/TOS rules, multipath,
+        // nexthop IDs and policy-specific route fields. The normal FIB metric
+        // is actual routing evidence, unrelated to a link's negotiated speed.
+        if fields.keys().any(|key| !matches!(
+            key.as_str(), "type" | "dst" | "table" | "gateway" | "dev" | "protocol"
+                | "prefsrc" | "metric" | "flags" | "pref" | "scope" | "expires" | "mtu"
+                | "advmss" | "hoplimit"
+        ))
+            || !route.get("type").is_none_or(|kind| kind.as_str() == Some("unicast"))
+            || !route.get("flags").is_none_or(|flags| flags.as_array().is_some_and(Vec::is_empty))
+        {
+            return None;
+        }
+        let device = route["dev"].as_str().filter(|d| net_diag::is_valid_net_device(d))?;
+        let metric = match route.get("metric") {
+            None => 0, // ip omits an unset RTA_PRIORITY
+            Some(value) => u32::try_from(value.as_u64()?).ok()?,
+        };
+        match best {
+            None => best = Some((metric, route, device)),
+            Some((previous, ..)) if metric < previous => {
+                best = Some((metric, route, device));
+                tied = false;
+            }
+            Some((previous, ..)) if metric == previous => tied = true,
+            _ => {}
+        }
+    }
+    let (_, route, device) = best?;
+    if tied {
+        return None;
+    }
+    let mut fingerprint = route.as_object()?.clone();
+    // IPv6 router advertisements count down this lifetime between two
+    // otherwise identical FIB replies. The outer worker owns the short TTL.
+    fingerprint.remove("expires");
+    Some(KernelDefaultRoute { device: device.to_owned(), fingerprint: Value::Object(fingerprint) })
+}
+
 pub(super) trait Executor {
     fn begin(&mut self, _deadline: Instant) {}
     fn command(&mut self, tool: &str, args: &[&str]) -> Option<String>;
@@ -1571,6 +1674,44 @@ impl<E: Executor> Host<E> {
         Some(net_diag::EthernetWitness { carrier, ip4, ip6, default4, default6, connectivity })
     }
 
+    fn ip_route_observation(&mut self, args: &[&str]) -> Option<String> {
+        // Only fixed, read-only iproute2 queries to the local kernel. No
+        // simulated destination probe, service activation or PATH lookup.
+        self.exec.command("/usr/sbin/ip", args)
+            .or_else(|| self.exec.command("/usr/bin/ip", args))
+    }
+
+    fn read_kernel_default(&mut self, ipv6: bool, closing: bool) -> Option<KernelDefaultRoute> {
+        let family = if ipv6 { "-6" } else { "-4" };
+        let prefix = if ipv6 { "::/0" } else { "0.0.0.0/0" };
+        let rule = ["-j", family, "rule", "show"];
+        let route = ["-j", family, "route", "show", "table", "all", "exact", prefix];
+        if closing {
+            let raw = self.ip_route_observation(&route)?;
+            let policy = self.ip_route_observation(&rule)?;
+            return simple_default_policy(&policy, ipv6)
+                .then(|| kernel_default_route(&raw, ipv6)).flatten();
+        }
+        let policy = self.ip_route_observation(&rule)?;
+        if !simple_default_policy(&policy, ipv6) {
+            return None;
+        }
+        kernel_default_route(&self.ip_route_observation(&route)?, ipv6)
+    }
+
+    fn read_bound_default_interfaces(&mut self) -> [Option<String>; 2] {
+        let v4 = self.read_kernel_default(false, false);
+        let v6 = self.read_kernel_default(true, false);
+        // Bracket the two families in one bounded read. Each family must have
+        // its own repeatable witness; split defaults are not collapsed.
+        let v6_after = self.read_kernel_default(true, true);
+        let v4_after = self.read_kernel_default(false, true);
+        let keep = |before: Option<KernelDefaultRoute>, after: Option<KernelDefaultRoute>| {
+            before.filter(|candidate| after.as_ref() == Some(candidate)).map(|r| r.device)
+        };
+        [keep(v4, v4_after), keep(v6, v6_after)]
+    }
+
     fn read_bound_ethernet(&mut self) -> Option<net_diag::EthernetReadback> {
         // Use the same bounded, locale-stable device-show executor as Wi-Fi,
         // without scan/connect, profile names, route probes or global status.
@@ -2286,6 +2427,9 @@ impl<E: Executor> Backend for Host<E> {
     fn ethernet_readback(&mut self) -> Option<net_diag::EthernetReadback> {
         self.read_bound_ethernet()
     }
+    fn default_route_interfaces(&mut self) -> [Option<String>; 2] {
+        self.read_bound_default_interfaces()
+    }
     fn wifi_snapshot(&mut self, rescan: bool) -> WifiSnapshot {
         self.read_wifi_snapshot(rescan)
     }
@@ -2630,5 +2774,75 @@ mod w41_bound_wifi_tests {
             assert!(scoped.is_none());
             assert!(host.exec.0.is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod w52_cold_route_tests {
+    use super::*;
+
+    const RULE4: &str = r#"[{"priority":0,"src":"all","table":"local"},
+        {"priority":32766,"src":"all","table":"main"},{"priority":32767,"src":"all","table":"default"}]"#;
+    const RULE6: &str = r#"[{"priority":0,"src":"all","table":"local"},
+        {"priority":32766,"src":"all","table":"main"}]"#;
+    const MIX: &str = r#"[{"dst":"default","dev":"a-one","metric":600,"flags":[]},
+        {"dst":"default","dev":"b-two","metric":100,"flags":[]}]"#;
+    const V6: &str = r#"[{"dst":"default","dev":"a-one","metric":100,"expires":89,"flags":[]}]"#;
+
+    #[test]
+    fn w52_cold_route_requires_unambiguous_kernel_policy_and_metric() {
+        assert!(simple_default_policy(RULE4, false));
+        assert!(simple_default_policy(RULE6, true));
+        assert!(!simple_default_policy(RULE6, false));
+        assert!(!simple_default_policy(&RULE4.replace(r#""src":"all","table":"main""#,
+            r#""src":"all","fwmark":"0x1","table":"main""#), false));
+        assert_eq!(kernel_default_route(MIX, false).map(|r| r.device).as_deref(), Some("b-two"));
+        assert!(kernel_default_route(&MIX.replace("600", "100"), false).is_none());
+        assert!(kernel_default_route(&MIX.replace(r#""flags":[]"#, r#""flags":["linkdown"]"#), false).is_none());
+        assert!(kernel_default_route(&MIX.replace(r#""flags":[]"#, r#""nhid":10,"flags":[]"#), false).is_none());
+        assert!(kernel_default_route("[]", false).is_none());
+    }
+
+    #[derive(Default)]
+    struct Fixture {
+        replies: std::collections::VecDeque<(&'static str, &'static str, Option<String>)>,
+    }
+
+    impl Executor for Fixture {
+        fn command(&mut self, tool: &str, args: &[&str]) -> Option<String> {
+            assert_eq!(tool, "/usr/sbin/ip", "only the fixed, local read path");
+            let (family, what, raw) = self.replies.pop_front().expect("no unplanned command");
+            match (family, what) {
+                (family, "rule") => assert_eq!(args, ["-j", family, "rule", "show"]),
+                ("-4", "route") => assert_eq!(args, ["-j", "-4", "route", "show", "table", "all", "exact", "0.0.0.0/0"]),
+                ("-6", "route") => assert_eq!(args, ["-j", "-6", "route", "show", "table", "all", "exact", "::/0"]),
+                _ => unreachable!(),
+            }
+            raw
+        }
+    }
+
+    fn observed(after4: &str, after6: &str) -> [Option<String>; 2] {
+        let mut exec = Fixture::default();
+        for (family, what, raw) in [
+            ("-4", "rule", RULE4), ("-4", "route", MIX),
+            ("-6", "rule", RULE6), ("-6", "route", V6),
+            ("-6", "route", after6), ("-6", "rule", RULE6),
+            ("-4", "route", after4), ("-4", "rule", RULE4),
+        ] {
+            exec.replies.push_back((family, what, Some(raw.into())));
+        }
+        let mut host = Host { exec };
+        let routes = host.read_bound_default_interfaces();
+        assert!(host.exec.replies.is_empty());
+        routes
+    }
+
+    #[test]
+    fn w52_cold_route_split_remains_independent_and_switch_retires_pre_cutover_result() {
+        assert_eq!(observed(MIX, &V6.replace("89", "88")),
+            [Some("b-two".into()), Some("a-one".into())]);
+        assert_eq!(observed(&MIX.replace("600", "50"), V6), [None, Some("a-one".into())]);
+        assert_eq!(observed(MIX, "[]"), [Some("b-two".into()), None]);
     }
 }

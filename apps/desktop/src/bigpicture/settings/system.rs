@@ -7289,7 +7289,7 @@ fn draw_cached_network_details_with_ipv6(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
     snapshot: &network_details::CachedNetwork<'_>, ipv6: Option<network_details::CachedIpv6>,
     ethernet: Option<&crate::bigpicture::system::net_diag::EthernetReadback>,
-    wifi_rate_kbps: Option<u64>,
+    route_readouts: Option<(Option<u64>, [Option<String>; 2])>,
 ) {
     let s = primitives::sanitize_scale(scale);
     let clip = view.intersect(ui.clip_rect());
@@ -7311,8 +7311,13 @@ fn draw_cached_network_details_with_ipv6(
     bp.preferred = Some(network_details::back_id());
     let pos = bp.scroller("network-details").pos;
     let origin = body.top() - pos;
-    let body_result = network_details::draw_with_ipv6(ui, &mut bp.focus, body,
-        egui::Rangef::new(body.left(), body.right()), origin, s, ui.is_enabled(), Place::Page, snapshot, ipv6, ethernet, wifi_rate_kbps);
+    // Global route evidence is independent of the selected Wi-Fi readout.
+    let wifi_rate_kbps = route_readouts.as_ref().and_then(|(rate, _)| *rate);
+    let default_interfaces = route_readouts.as_ref()
+        .map(|(_, interfaces)| interfaces.each_ref().map(Option::as_deref));
+    let body_result = network_details::draw_with_default_route_interfaces(ui, &mut bp.focus, body,
+        egui::Rangef::new(body.left(), body.right()), origin, s, ui.is_enabled(), Place::Page,
+        snapshot, ipv6, ethernet, wifi_rate_kbps, default_interfaces);
     if body_result.action == Some(network_details::DetailsAction::Back) {
         if close_network_details(bp) {
             ui.ctx().request_repaint();
@@ -7342,6 +7347,7 @@ pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame)
         if ui.is_enabled() && !f.app.demo && !f.app.exiting {
             bp.system.refresh_network_details(ui.ctx());
             bp.system.refresh_ethernet_details(ui.ctx());
+            bp.system.refresh_default_route_details(ui.ctx());
         }
         let control = &bp.sys_status.controls;
         let health = &bp.sys_status.health;
@@ -7398,8 +7404,12 @@ pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame)
             None
         };
         let wifi_rate_kbps = readback.and_then(|group| group.link_rate_kbps);
+        let route_readouts = (!f.app.demo && !f.app.exiting).then(|| (
+            wifi_rate_kbps,
+            control.default_route_interfaces().map(|iface| iface.map(str::to_owned)),
+        ));
         draw_cached_network_details_with_ipv6(bp, ui, f.view, f.pad, f.s, &snapshot,
-            Some(ipv6), ethernet.as_ref(), wifi_rate_kbps);
+            Some(ipv6), ethernet.as_ref(), route_readouts);
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     draw_cached_network_details(bp, ui, f.view, f.pad, f.s, &network_details::CachedNetwork {
