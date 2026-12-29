@@ -1894,6 +1894,7 @@ fn append_first_storage_volume(out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, c
         };
     if bp.is_steam_skin() {
         let tabs = keys.iter().map(|(i, key)| storage_details::VolumeTab {
+            kind: entries[*i].mount_summary.kind,
             key: key.clone(), title: options[*i].1.clone(), preferred: default == Some(*i),
             capacity: storage_details::volume_capacity_caption(&entries[*i])
                 .unwrap_or_else(|| t!("Unknown").to_owned()),
@@ -1936,6 +1937,7 @@ fn append_storage_volume(
             let capacity = storage_details::volume_capacity_caption(entry)
                 .unwrap_or_else(|| t!("Unknown").to_owned());
             storage_details::VolumeTab {
+                kind: entry.mount_summary.kind,
                 key: key.clone(), title: options[*i].1.clone(), capacity,
                 preferred: default == Some(*i),
             }
