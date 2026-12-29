@@ -510,6 +510,12 @@ impl InstallConnection {
     }
 }
 
+// Local storage recovery only reads the device. A usable local read is
+// never consent to install, including while reconnect is waiting to rescan.
+fn install_location_actions(safe_view: bool, online: bool, pending: bool) -> (bool, bool) {
+    (safe_view, safe_view && online && !pending)
+}
+
 fn withdraw_unavailable_approval(
     picker: &mut Picker, choice: &mut PathBuf, probe: Option<&Probe>, usable: bool,
 ) {
@@ -682,7 +688,8 @@ pub(crate) fn locations(
     let refresh = Id::unique(("bp-install-refresh", id));
     let owner = f.app.state.steam_id;
     let owner_view = owner != 0 && !f.app.demo && !f.app.exiting && bp.page() == Page::Install(id);
-    let online = f.app.state.phase == client::state::Phase::LoggedIn && f.app.state.online();
+    let signed_in = f.app.state.phase == client::state::Phase::LoggedIn;
+    let online = signed_in && f.app.state.online();
     let first_pass = ui.ctx().current_pass_index() == 0;
     let connection_key = Id::unique(("bp-install-connection", ui.ctx().viewport_id()));
     let visit = (owner, f.app.state.launch_epoch, bp.page_focus_epoch, id);
@@ -710,8 +717,10 @@ pub(crate) fn locations(
         *y = paint::wrapped(ui.painter(), pos2(left, *y), t!("Go online to install this game."),
             w::font(18.0 * s), c_away, width, usize::MAX).bottom() + 8.0 * s;
     }
-    let active = owner_view && online && !connection_pending && accepts(bp, ui);
+    let (local_recovery, active) =
+        install_location_actions(owner_view && signed_in && accepts(bp, ui), online, connection_pending);
     let input_active = active && first_pass;
+    let recovery_input = local_recovery && first_pass && !ui.ctx().will_discard();
     let platform = bp
         .install
         .as_ref()
@@ -749,7 +758,7 @@ pub(crate) fn locations(
     let frame = ui.ctx().cumulative_frame_nr();
     let seen_key = Id::unique(("bp-install-shown", ui.ctx().viewport_id()));
     let (first, previously_presented) = ui.ctx().data_mut(|data| {
-        if ready.is_none() || !active {
+        if ready.is_none() || !local_recovery {
             data.remove::<Seen>(seen_key);
             return (frame, None);
         }
@@ -757,6 +766,11 @@ pub(crate) fn locations(
             batch: Arc::downgrade(&rows), presented: None };
         if let Some(old) = data.get_temp::<Seen>(seen_key) {
             now.follow(&old);
+        }
+        if !active {
+            // Keep the witness for a non-mutating local Recheck, not an
+            // offline Install footer or a pre-disconnect destination.
+            now.presented = None;
         }
         let result = (now.first, now.presented);
         data.insert_temp(seen_key, now);
@@ -983,7 +997,7 @@ pub(crate) fn locations(
                         status, galley, super::super::steam_skin::SpPalette::AMBER).bottom() + row_gap;
                 }
             }
-            if steam_skin && recovery_needed && input_active && shown && !changed {
+            if steam_skin && recovery_needed && recovery_input && shown && !changed {
                 let compact_s = if outer_scroll { s.min(f.view.height() / 58.0) } else { s };
                 let rect = Rect::from_min_size(pos2(left, *y), vec2(row_width, (58.0 * compact_s).max(44.0)));
                 let key = Id::unique(("install-recovery-storage", owner, id, review.0, review.1));
@@ -1041,7 +1055,7 @@ pub(crate) fn locations(
                 *y += 8.0 * s;
             }
         }
-        if !steam_skin && targets.usable.is_none() && input_active && shown && !changed
+        if !steam_skin && targets.usable.is_none() && recovery_input && shown && !changed
             && super::progress::install_storage_row(bp, ui, f, id, y, width)
         {
             bp.install_plan_cache = None;
@@ -1151,7 +1165,7 @@ pub(crate) fn locations(
         let hit = zoo::zoo_focus_button(
             ui, &mut bp.focus, refresh, btn_rect, clip,
             Some(icons::DRIVES), t!("Recheck storage"),
-            zoo::ZooButtonState::Idle, false, true, ms,
+            zoo::ZooButtonState::Idle, false, local_recovery && ready.is_some(), ms,
         );
         *y = summary_rect.bottom() + steam_row_gap;
         (hit, install_row_fully_visible(btn_rect, clip))
@@ -1161,7 +1175,7 @@ pub(crate) fn locations(
         *y += 84.0 * s;
         (hit, true)
     };
-    if input_active && shown && recheck.1 && !changed && !bp.focus.moved && recheck.0.activated
+    if recovery_input && shown && recheck.1 && !changed && !bp.focus.moved && recheck.0.activated
         && let Some(choice) = bp.install.as_mut().filter(|choice| choice.0 == id)
     {
         picker.refresh(ui, owner, &f.app.local.steam_root, &f.app.local.libraries, &mut choice.1, true);
@@ -1905,6 +1919,25 @@ mod tests {
         assert!(picker.marks_selected(&choice, sd, &card));
         withdraw_unavailable_approval(&mut picker, &mut choice, Some(&card), false);
         assert!(!picker.marks_selected(&choice, sd, &card));
+    }
+
+    #[test]
+    fn w52_move_queue_offline_recheck_does_not_arm_install() {
+        let selected = Some(Id::new("fixture-exact-volume"));
+        for (safe, online, pending, expect_install) in [
+            (true, false, true, false),
+            (true, true, true, false),
+            (false, true, false, false),
+            (true, true, false, true),
+        ] {
+            let (recheck, install) = install_location_actions(safe, online, pending);
+            assert_eq!(recheck, safe);
+            assert_eq!(install, expect_install);
+            assert_eq!(
+                matches!(confirmation(selected, install, false, "windows"), Location::Stable(_)),
+                expect_install
+            );
+        }
     }
 
     #[test]
