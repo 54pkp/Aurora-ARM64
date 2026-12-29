@@ -1137,6 +1137,12 @@ pub(crate) fn draw(
         && !bp.cloud_conflict.is_open() && !f.app.overlay.is_visible()
         && super::super::handoff::focused(ui.ctx()))
         .then(|| detail_secondary_scope_key(primary_scope.key, bp, f, model));
+    let family_review_witness = family.as_ref()
+        .filter(|detail| detail.remedy == Some(FamilyRemedy::ReviewCopies) && detail.review_available)
+        .and_then(|_| super::super::identity::copy_review_witness(&f.app.state, model.app_id));
+    let family_review_binding = observe_family_review_binding(
+        ui, secondary_scope, family_review_witness.clone(),
+    );
     let achievement = detail_achievement_view(bp, ui, f, model, primary_scope.key);
     let note_scope = (steam_launcher && !model.is_soundtrack && model.active_tab == DetailTab::YourStuff
         && !(f.lb ^ f.rb)).then(|| game_notes::game_notes_scope(bp, f.app, model.app_id, true)).flatten();
@@ -1144,6 +1150,7 @@ pub(crate) fn draw(
     game_notes::begin_game_note_back_paint(ui.ctx());
     let notes_interact = detail_retry_input(bp, ui, f);
     let navigation = DetailNavView {
+        family_review_binding,
         scope: detail_nav_scope(bp, f, model),
         interactive: notes_interact,
         cards: detail_has_cards(f, model, steam_launcher),
@@ -1238,12 +1245,15 @@ pub(crate) fn draw(
                     && row_surface_current
                     && family.as_ref().is_some_and(|detail| {
                         detail.remedy == Some(FamilyRemedy::ReviewCopies) && detail.review_available
-                    }) && super::super::identity::copy_access_scope(&f.app.state, model.app_id).is_some() =>
+                    }) && family_review_binding.is_some()
+                    && family_review_witness.as_ref().is_some_and(|witness|
+                        witness.get(&f.app.state) == Some(&model.app_id)
+                        && super::super::identity::copy_review_witness(&f.app.state, model.app_id).as_ref() == Some(witness)) =>
             {
-                // Recheck the current account/connection and copy catalog as
-                // well as this painted intent. The native helper then binds
-                // the short-lived owner/app/visit read-only review; neither
-                // open nor dismiss changes a preference or starts a title.
+                // Remember the real opener for both touch and pad. Existing
+                // GameManage saves/restores the parent focus and never grants
+                // a copy or performs a network operation here.
+                bp.focus.current = Some(detail_play_id(model.app_id));
                 super::game_menus::open_family_copy_review(bp, ui, &f.app.state, model.app_id, f.now);
             }
             Some(DetailAuxiliary::RetryAchievements(key)) => {
@@ -1349,6 +1359,7 @@ struct DetailNavView {
     dlc: bool,
     soundtrack: Option<SoundtrackDetailNotice>,
     family_display_deadline: Option<Instant>,
+    family_review_binding: Option<Id>,
 }
 
 fn detail_nav_scope(bp: &BigPicture, f: &Frame<'_>, model: &GameDetailModel) -> Option<DetailNavScope> {
@@ -1789,6 +1800,39 @@ fn family_primary_remedy(cta: &PrimaryCtaKind, family: Option<&FamilyDetail>) ->
     }
 }
 
+/// Keep the gesture key stable only while the actual review scope is
+/// unchanged. The opaque ScopedValue compares the existing connection,
+/// family incarnation/role/mutation/catalogue revision and exact app; none
+/// of that private identity is serialized or added to the public label.
+#[derive(Clone, Default)]
+struct FamilyReviewPaintBinding {
+    current: Option<(Id, client::family::ScopedValue<AppId>)>,
+    turn: u64,
+}
+
+impl FamilyReviewPaintBinding {
+    fn observe(&mut self, view: Option<Id>, witness: Option<client::family::ScopedValue<AppId>>) -> Option<Id> {
+        let next = view.zip(witness);
+        if self.current != next {
+            self.current = next;
+            self.turn = self.turn.wrapping_add(1).max(1);
+        }
+        self.current.as_ref().map(|(view, _)| private_ui_id(("detail-family-review-turn", *view, self.turn)))
+    }
+}
+
+fn observe_family_review_binding(
+    ui: &Ui, view: Option<Id>, witness: Option<client::family::ScopedValue<AppId>>,
+) -> Option<Id> {
+    let key = Id::unique(("detail-family-review-presentation", ui.ctx().viewport_id()));
+    ui.ctx().data_mut(|d| {
+        let mut state = d.get_temp::<FamilyReviewPaintBinding>(key).unwrap_or_default();
+        let binding = state.observe(view, witness);
+        d.insert_temp(key, state);
+        binding
+    })
+}
+
 #[derive(Clone, Copy, Default)]
 struct DetailPrimaryGesture {
     frame: u64,
@@ -2045,6 +2089,91 @@ fn detail_family_note_rect(view: Rect, play_btn: Rect, s: f32) -> Rect {
     )
 }
 
+// A blocked family action is a readable status face, never a button.
+// Measure the complete localized reason against the real slot. When it
+// cannot fit at this scale, show the shorter existing "Unavailable" label
+// and put the complete reason in the note, not an ellipsized duplicate.
+struct FamilyStatusText<'a> {
+    text: &'a str,
+    galley: std::sync::Arc<egui::Galley>,
+}
+
+fn family_status_text<'a>(
+    p: &Painter, text: &'a str, font: egui::FontId, ink: Color32, width: f32,
+) -> FamilyStatusText<'a> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, ink, width.max(1.0));
+    job.wrap.break_anywhere = true;
+    FamilyStatusText { text, galley: p.layout_job(job) }
+}
+
+fn blocked_family_face<'a>(
+    p: &Painter, rect: Rect, reason: &'a str, s: f32,
+) -> (Option<FamilyStatusText<'a>>, bool) {
+    if !primitives::rect_is_finite(rect) || !rect.is_positive() || !s.is_finite() || s <= 0.0 {
+        return (None, false);
+    }
+    let size = vec2((rect.width() - 16.0*s).max(1.0), (rect.height() - 8.0*s).max(1.0));
+    let layout = |text: &'a str| family_status_text(p, text, w::font_medium(15.0*s), SpPalette::HIGH_EMPHASIS, size.x);
+    let fits = |g: &FamilyStatusText<'_>| !g.text.is_empty()
+        && g.galley.size().x <= size.x + 0.01 && g.galley.size().y <= size.y + 0.01;
+    let full = layout(reason);
+    if fits(&full) { return (Some(full), true); }
+    let short = layout(t!("Unavailable"));
+    (fits(&short).then_some(short), false)
+}
+
+fn paint_blocked_family_face(
+    p: &Painter, rect: Rect, clip: Rect, text: Option<FamilyStatusText<'_>>, style: DetailPaintStyle,
+) {
+    if !primitives::rect_is_finite(rect) || !rect.is_positive() || !rect.intersect(clip).is_positive() { return; }
+    let p = p.with_clip_rect(rect.intersect(clip));
+    // No enabled/hover/focus treatment; no second disabled-Ui opacity pass.
+    // An opaque dark status surface with bright ink remains legible over art.
+    p.rect_filled(rect, 2.0*style.scale,
+        if style.high_contrast { SpPalette::GREYNEUTRAL_6 } else { Color32::from_rgb(0x32, 0x37, 0x3d) });
+    if let Some(text) = text {
+        paint::line_galley(&p, rect.center(), Align2::CENTER_CENTER,
+            text.text, text.galley, SpPalette::HIGH_EMPHASIS);
+    }
+}
+
+struct BlockedFamilyNote<'a> {
+    source: FamilyStatusText<'a>,
+    reason: Option<FamilyStatusText<'a>>,
+}
+
+impl BlockedFamilyNote<'_> {
+    fn height(&self, s: f32) -> f32 {
+        self.source.galley.size().y + self.reason.as_ref().map_or(0.0, |r| 4.0*s + r.galley.size().y) + 8.0*s
+    }
+    fn paint(self, p: &Painter, row: Rect, s: f32, manage_focused: bool) {
+        let clipped = row.intersect(p.clip_rect());
+        if !clipped.is_positive() { return; }
+        let p = p.with_clip_rect(clipped);
+        let height = self.height(s);
+        let top = row.center().y - height*0.5 + 4.0*s;
+        let next = top + self.source.galley.size().y + 4.0*s;
+        // The existing footer exposes the actual Select / Options / Back
+        // keys. When its real Gear target owns focus, clarify that target
+        // with the existing Manage caption (no new button or shortcut).
+        if manage_focused && self.reason.is_none() {
+            let label = t!("Manage");
+            let font = w::font_medium(15.0*s);
+            let width = paint::text_width(&p, label, font.clone());
+            if self.source.galley.size().x + width + 16.0*s <= row.width() {
+                paint::line(&p, row.right_center(), Align2::RIGHT_CENTER,
+                    label, font, SpPalette::HIGH_EMPHASIS, width + 1.0);
+            }
+        }
+        paint::line_galley(&p, pos2(row.left(), top), Align2::LEFT_TOP,
+            self.source.text, self.source.galley, Color32::from_rgb(137, 149, 154));
+        if let Some(reason) = self.reason {
+            paint::line_galley(&p, pos2(row.left(), next), Align2::LEFT_TOP,
+                reason.text, reason.galley, SpPalette::HIGH_EMPHASIS);
+        }
+    }
+}
+
 fn detail_calibrated_activity_area(view: Rect, flow_strip: Rect, s: f32) -> Rect {
     let area = detail_activity_body_area(flow_strip, s);
     // BasicUI Activity uses full viewport width minus 38 CSS px on each
@@ -2293,7 +2422,31 @@ fn draw_inner_observed(
     let (content_left, content_w) = super::tab_band_paint::detail_tab_content_span(view, s);
     let mut strip_top = layout.action_row_rect.bottom() + 4.0 * s;
     let family_anchor = if style.native_rail { layout.play_btn_rect } else { layout.action_row_rect };
-    let family_rect = detail_family_note_rect(view, family_anchor, s);
+    let remedy = family_primary_remedy(&model.primary_cta, input.family);
+    let scope = input.primary_scope;
+    // Unscoped fixtures test only geometry/intents and never reach dispatch.
+    let fixture = cfg!(test) && scope.is_none();
+    let family_available = match remedy {
+        Some(FamilyRemedy::ReviewCopies) => input.family.is_some_and(|detail| detail.review_available)
+            && (fixture || navigation.family_review_binding.is_some()),
+        Some(FamilyRemedy::NoAction) => false,
+        _ => true,
+    };
+    let mut family_rect = detail_family_note_rect(view, family_anchor, s);
+    let blocked_reason = (!family_available)
+        .then(|| input.family.map_or(t!("Unavailable"), |detail| detail.occupancy.as_str()));
+    let (blocked_face, reason_in_face) = blocked_reason.map_or((None, false), |reason|
+        blocked_family_face(ui.painter(), layout.play_btn_rect, reason, s));
+    let blocked_note = blocked_reason.and_then(|reason| input.family.map(|detail| {
+        let font = w::font(16.0*s);
+        let source = family_status_text(ui.painter(), &detail.source, font.clone(),
+            Color32::from_rgb(137, 149, 154), family_rect.width());
+        let reason = (!reason_in_face).then(|| family_status_text(ui.painter(), reason, font,
+            SpPalette::HIGH_EMPHASIS, family_rect.width()));
+        let note = BlockedFamilyNote { source, reason };
+        family_rect.max.y = family_rect.min.y + family_rect.height().max(note.height(s));
+        note
+    }));
     let family_note = input.family.map(|_| family_rect);
     // The same view's evidence and CTA must age without another navigation
     // event. Clipped pages don't initiate any new expiry wake.
@@ -2338,15 +2491,6 @@ fn draw_inner_observed(
 
     // 3. One action row: primary CTA, optional Stop, metadata and two icon squares.
     let play_id = detail_play_id(model.app_id);
-    let remedy = family_primary_remedy(&model.primary_cta, input.family);
-    let scope = input.primary_scope;
-    // Unscoped fixtures test only geometry/intents and never reach dispatch.
-    let fixture = cfg!(test) && scope.is_none();
-    let family_available = match remedy {
-        Some(FamilyRemedy::ReviewCopies) => input.family.is_some_and(|detail| detail.review_available),
-        Some(FamilyRemedy::NoAction) => false,
-        _ => true,
-    };
     let enabled = family_available && match remedy {
         Some(_) => scope.is_some() || fixture,
         None => scope.is_some_and(|scope| scope.actionable) || fixture,
@@ -2357,7 +2501,7 @@ fn draw_inner_observed(
             Some(FamilyRemedy::ViewStore) => 2,
             Some(FamilyRemedy::NoAction) => 3,
             None => 0,
-        })));
+        }, if remedy == Some(FamilyRemedy::ReviewCopies) { navigation.family_review_binding } else { None })));
     let primary_controller = detail_secondary_controller(bp, play_id);
     let primary_navigation = input.start || input.lb || input.rb
         || bp.focus.last_dir.is_some() || bp.focus.moved;
@@ -2373,17 +2517,13 @@ fn draw_inner_observed(
     }
     let mut inert_focus = super::super::focus::Focus::default();
     let focus = if enabled { &mut bp.focus } else { &mut inert_focus };
-    let hit = ui.add_enabled_ui(enabled, |ui| {
-        if !family_available {
-            // Missing/offline/foreign scope has no actionable primary. Paint
-            // its actual reason without registering any hit or focus target.
-            let rect = layout.play_btn_rect;
-            let p = ui.painter().with_clip_rect(rect.intersect(clip));
-            let reason = input.family.map_or(t!("Unavailable"), |detail| detail.occupancy.as_str());
-            paint::line(&p, rect.center(), Align2::CENTER_CENTER, reason,
-                w::font_medium(15.0 * s), SpPalette::GREYNEUTRAL_11, (rect.width() - 8.0 * s).max(1.0));
-            super::super::focus::Hit { focused: false, activated: false, glow: 0.0, response: None }
-        } else if let Some(remedy) = remedy {
+    let hit = if !family_available {
+        // The cause is painted as an inert status, not inside an artificially
+        // disabled control. Existing Gear focus recovery consumes the old A.
+        paint_blocked_family_face(ui.painter(), layout.play_btn_rect, clip, blocked_face, style);
+        super::super::focus::Hit { focused: false, activated: false, glow: 0.0, response: None }
+    } else { ui.add_enabled_ui(enabled, |ui| {
+        if let Some(remedy) = remedy {
             let label = match remedy {
                 FamilyRemedy::ReviewCopies => t!("View copies"),
                 FamilyRemedy::ViewStore => t!("Store Page"),
@@ -2394,7 +2534,7 @@ fn draw_inner_observed(
         } else {
             paint_model_cta(ui, focus, play_id, layout.play_btn_rect, primary_clip, model, style, &prepared.cta)
         }
-    }).inner;
+    }).inner };
     let _ = take_primary_release(ui);
     let accepted = if fixture {
         enabled && hit.activated
@@ -2514,8 +2654,18 @@ fn draw_inner_observed(
 
     // 4. Lower 4 Official Tabs (`Activity`, `Your stuff`, `Community`, `Game Info`) flanked by `[LB]`/`[RB]`.
     if let (Some(row), Some(evidence)) = (family_note.filter(|r| r.intersects(clip)), input.family) {
-        super::detail_body_paint::paint_detail_family_evidence(ui.painter(), row,
-            &evidence.source, &evidence.occupancy, s);
+        if let Some(note) = blocked_note {
+            // The full reason appears in exactly one role. The source row
+            // remains separate; an overlong reason gets the full note width.
+            let manage_focused = secondary_eligible && ui.is_enabled()
+                && bp.focus.current == Some(detail_gear_id(model.app_id))
+                && layout.icon_btn_rects[1].is_some_and(|rect|
+                    detail_action_slot_clip(ui, rect, secondary_clip).is_positive());
+            note.paint(ui.painter(), row, s, manage_focused);
+        } else {
+            super::detail_body_paint::paint_detail_family_evidence(ui.painter(), row,
+                &evidence.source, &evidence.occupancy, s);
+        }
     }
     if let Some(caption) = caption.filter(|caption| caption.intersect(clip).is_positive()) {
         paint::wrapped(ui.painter(), caption.min, &prepared.title, w::font_bold(20.0 * s),
@@ -8834,6 +8984,122 @@ mod tests {
         out.textures_delta.clear();
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
             if r.fill == Color32::GREEN && s.clip_rect.top() == 0.0 && s.clip_rect.left() == 20.0)));
+    }
+
+    #[test]
+    fn w50_detail_copy_blocked_face_long_text_once_no_focus_and_safe_layout() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        for scale in [1.0, 1.42, 1.8] {
+            for reason in ["Copy availability unknown".to_string(),
+                "The selected family copy has not been verified for this connection. ".repeat(8)] {
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0*scale, 650.0*scale));
+                let face = Rect::from_min_size(pos2(30.0*scale, 20.0*scale), vec2(218.0*scale, 48.0*scale));
+                let row_start = pos2(face.left(), face.bottom() + 8.0*scale);
+                let mut reason_in_face = false;
+                let mut row = Rect::NOTHING;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    let (text, inside) = blocked_family_face(ui.painter(), face, &reason, scale);
+                    reason_in_face = inside;
+                    if let Some(text) = &text {
+                        assert!(!text.galley.elided);
+                        assert!(text.galley.size().x <= face.width() - 16.0*scale + 0.02);
+                        assert!(text.galley.size().y <= face.height() - 8.0*scale + 0.02);
+                    }
+                    if reason.len() > 200 { assert!(!inside); }
+                    paint_blocked_family_face(ui.painter(), face, screen, text,
+                        DetailPaintStyle::for_frame(ui, scale, Some(false)));
+                    let source = family_status_text(ui.painter(), "Steam Family", w::font(16.0*scale),
+                        Color32::from_rgb(137,149,154), 600.0*scale);
+                    let note_reason = (!inside).then(|| family_status_text(ui.painter(), &reason,
+                        w::font(16.0*scale), SpPalette::HIGH_EMPHASIS, 600.0*scale));
+                    let note = BlockedFamilyNote { source, reason: note_reason };
+                    row = Rect::from_min_size(row_start, vec2(600.0*scale, note.height(scale).max(48.0*scale)));
+                    assert!(screen.contains_rect(row));
+                    note.paint(ui.painter(), row, scale, false);
+                    assert!(ui.ctx().read_response(detail_play_id(42)).is_none());
+                });
+                out.textures_delta.clear();
+                let mut observed = 0;
+                for item in &out.shapes {
+                    if let egui::Shape::Text(text) = &item.shape
+                        && text.galley.text() == reason.as_str() {
+                        observed += 1;
+                        assert!(!text.galley.elided);
+                        let box_rect = text.galley.rect.translate(text.pos.to_vec2());
+                        let intended = if reason_in_face { face } else { row };
+                        assert!(intended.expand(0.1).contains_rect(box_rect));
+                        assert!(intended.expand(0.1).contains_rect(item.clip_rect));
+                    }
+                }
+                assert_eq!(observed, 1, "the complete reason is painted exactly once");
+            }
+        }
+    }
+
+    #[test]
+    fn w50_detail_copy_review_binding_revokes_old_press_and_back_keeps_opener() {
+        use client::{Event, Link};
+        use model::{Family, FamilyMember, FamilyRole, FamilyStatus, SharedApp};
+        let review = FamilyDetail { source: "Steam Family".into(), occupancy: "Copy availability unknown".into(),
+            remedy: Some(FamilyRemedy::ReviewCopies), needs_family: true, review_available: true };
+        for cta in [
+            PrimaryCtaKind::Status { label: "Syncing fixture".into(), icon: icons::REFRESH },
+            PrimaryCtaKind::Launching { label: "Preparing fixture".into(), cancelable: true },
+            PrimaryCtaKind::Downloading { progress: 0.5, label: "Transfer fixture".into() },
+            PrimaryCtaKind::Queued,
+            PrimaryCtaKind::Running { can_resume: true },
+            PrimaryCtaKind::CurrentGameMenu,
+        ] {
+            assert_eq!(family_primary_remedy(&cta, Some(&review)), None);
+        }
+        let app = 42;
+        let mut state = client::State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 11 });
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
+        let mut status = FamilyStatus { role: FamilyRole::Adult, family: Some(Family {
+            id: 1, shared_available: true, members: [7, 8, 9].map(|steam_id|
+                FamilyMember { steam_id, role: FamilyRole::Adult, ..Default::default() }).to_vec(),
+            shared: vec![SharedApp { app_id: app, owners: vec![8, 9], ..Default::default() }],
+            ..Default::default()
+        }), ..Default::default() };
+        state.apply(&Event::Family { steam_id: 7, result: Ok(status.clone()) });
+        let old = super::super::super::identity::copy_review_witness(&state, app).unwrap();
+        let view = Id::new(("synthetic-family-view", app));
+        let mut binding = FamilyReviewPaintBinding::default();
+        let first = binding.observe(Some(view), Some(old.clone()));
+        assert!(first.is_some());
+        assert_eq!(first, binding.observe(Some(view), Some(old.clone())));
+        let mut gesture = DetailPrimaryGesture::default();
+        assert!(!gesture.observe_presented(1, first, false, false, false, false, false, false, false));
+        assert!(!gesture.observe_presented(2, first, true, true, true, false, false, false, false));
+        status.family.as_mut().unwrap().preferred.push((app, 8));
+        state.apply(&Event::Family { steam_id: 7, result: Ok(status) });
+        assert!(old.get(&state).is_none());
+        let current = super::super::super::identity::copy_review_witness(&state, app).unwrap();
+        let second = binding.observe(Some(view), Some(current.clone()));
+        assert_ne!(first, second);
+        assert!(!gesture.observe_presented(3, second, false, true, false, true, true, true, false));
+        assert_eq!(binding.observe(Some(view), None), None);
+        assert_ne!(binding.observe(Some(view), Some(current)), second);
+        let mut bp = BigPicture::default();
+        bp.open(Page::Game(app), 1.0);
+        let play = detail_play_id(app);
+        bp.focus.current = Some(play);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            super::super::game_menus::open_family_copy_review(&mut bp, ui, &state, app, 2.0);
+            assert_eq!(bp.page(), Page::GameManage(app));
+        });
+        output.textures_delta.clear();
+        bp.back(3.0);
+        assert_eq!(bp.page(), Page::Game(app));
+        assert_eq!(bp.focus.current, Some(play));
     }
 
     #[test]

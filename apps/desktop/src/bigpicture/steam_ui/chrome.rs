@@ -100,10 +100,25 @@ impl HeaderRecording {
         }
     }
 
+    fn from_capability(
+        readback: super::super::system::recording::RecordingCapabilityReadback,
+    ) -> Self {
+        use super::super::system::recording::RecordingReadbackPhase as Phase;
+        match (readback.phase, readback.sealed_replay_ms) {
+            (Phase::Healthy { .. }, None) => Self::Recording,
+            (Phase::Healthy { .. }, Some(ms)) if ms > 0 => Self::BackgroundReplay,
+            // A healthy ring with no sealed interval cannot save a replay
+            // yet; neither that nor startup is a manual capture claim.
+            (Phase::Healthy { .. }, Some(0)) | (Phase::Starting, _) => Self::Checking,
+            _ => Self::Stopped,
+        }
+    }
+
     fn scoped_readback<T>(
         expected: Option<&super::super::system::recording::RecordingScope>,
         manager: Option<&std::sync::Mutex<T>>,
-        read: impl FnOnce(&T, &super::super::system::recording::RecordingScope) -> Option<bool>,
+        read: impl FnOnce(&T, &super::super::system::recording::RecordingScope)
+            -> Option<super::super::system::recording::RecordingCapabilityReadback>,
     ) -> Self {
         let Some(expected) = expected.filter(|scope| Self::valid_scope(scope)) else {
             return Self::Stopped;
@@ -113,11 +128,7 @@ impl HeaderRecording {
         // lock, but an absent/retired ticket never reserves a badge.
         let Some(manager) = manager else { return Self::Checking; };
         let Ok(locked) = manager.try_lock() else { return Self::Checking; };
-        match read(&locked, expected) {
-            Some(true) => Self::Recording,
-            Some(false) => Self::Stopped,
-            None => Self::Checking,
-        }
+        read(&locked, expected).map_or(Self::Checking, Self::from_capability)
     }
 }
 
@@ -1909,7 +1920,9 @@ fn draw_home_status_links(
 
 /// Both the native drawer and launcher header use the same read-only projection.
 fn current_header_recording(bp: &BigPicture, app: &super::super::SteamApp) -> HeaderRecording {
-    use super::super::{Playback, recording_identity, system::recording::RecordingManager};
+    use super::super::{Playback, recording_identity, system::recording::{
+        RecordingManager, RecordingCapabilityReadback, RecordingReadbackPhase,
+    }};
 
     let launch = recording_identity(app);
     let Some((owner, app_id, _)) = launch else {
@@ -1928,15 +1941,53 @@ fn current_header_recording(bp: &BigPicture, app: &super::super::SteamApp) -> He
     // confirmed removal; a matching valid ticket with unavailable readback
     // is a neutral check, never a red recording claim.
     HeaderRecording::scoped_readback(Some(expected), RecordingManager::try_global(), |manager, scope| {
-        if manager.running_scope().as_ref() != Some(scope) { return Some(false); }
-        manager.healthy_scope_readback(scope)
+        if manager.running_scope().as_ref() != Some(scope) {
+            return Some(RecordingCapabilityReadback { phase:RecordingReadbackPhase::Idle,
+                sealed_replay_ms:None });
+        }
+        manager.scope_capability_readback(scope)
     })
 }
 
+impl HeaderCloud {
+    fn from_current(value: Option<client::state::CurrentCloudPresentation>) -> Self {
+        use client::state::CurrentCloudPresentation as Current;
+        match value {
+            Some(Current::Syncing) => Self::Syncing,
+            Some(Current::Conflict) => Self::Conflict,
+            Some(Current::Failed) => Self::Failed,
+            // The aggregate never advertises universal success. No badge for
+            // a synchronized game, stale report or absent paired evidence.
+            Some(Current::Synchronized) | None => Self::Hidden,
+        }
+    }
+
+    fn label(self) -> Option<String> {
+        match self {
+            Self::Hidden => None,
+            Self::Syncing => Some(t!("Syncing Steam Cloud…").into()),
+            Self::Conflict => Some(t!("Steam Cloud conflict").into()),
+            Self::Failed => Some(t!("Steam Cloud: {error}", error = t!("Check or sync failed"))),
+        }
+    }
+}
+
+fn current_header_cloud(state: &client::State) -> HeaderCloud {
+    HeaderCloud::from_current(state.header_cloud_presentation())
+}
+
+#[cfg(test)]
 fn current_header_cloud_sync(state: &client::State) -> bool {
-    // Pending paired receipt, not an old completed report or a guessed upload.
-    state.launch_epoch != 0 && state.cloud_syncing.iter()
-        .any(|&app| state.cloud_pending_readout_stamp(app).is_some())
+    current_header_cloud(state) == HeaderCloud::Syncing
+}
+
+fn recording_header_label(recording: HeaderRecording) -> Option<&'static str> {
+    match recording {
+        HeaderRecording::Stopped => None,
+        HeaderRecording::Recording => Some(t!("Manual recording")),
+        HeaderRecording::BackgroundReplay => Some(t!("Background recording")),
+        HeaderRecording::Checking => Some(t!("Checking recording availability…")),
+    }
 }
 
 fn header_recording_save_for(
@@ -1967,6 +2018,46 @@ fn w44_header_cloud_sync_requires_current_paired_receipt() {
     assert!(current_header_cloud_sync(&state));
     state.apply(&client::Event::Link(client::Link::Offline));
     assert!(!current_header_cloud_sync(&state));
+}
+
+#[cfg(test)]
+#[test]
+fn w50_header_cloud_projection_does_not_advertise_success_from_aggregate() {
+    use client::state::CurrentCloudPresentation as Current;
+    for (value, expected) in [
+        (None, HeaderCloud::Hidden),
+        (Some(Current::Synchronized), HeaderCloud::Hidden),
+        (Some(Current::Syncing), HeaderCloud::Syncing),
+        (Some(Current::Conflict), HeaderCloud::Conflict),
+        (Some(Current::Failed), HeaderCloud::Failed),
+    ] {
+        let header = HeaderCloud::from_current(value);
+        assert_eq!(header, expected);
+        assert_eq!(header.label().is_some(), expected.is_visible());
+    }
+    assert_ne!(HeaderCloud::Conflict.label(), HeaderCloud::Failed.label());
+}
+
+#[cfg(test)]
+#[test]
+fn w50_header_recording_requires_actual_healthy_mode_and_closed_replay() {
+    use super::super::system::recording::{RecordingCapabilityReadback as Readback,
+        RecordingReadbackPhase as Phase};
+    let healthy = Phase::Healthy { started_unix_secs: 7 };
+    for (phase, sealed, expected) in [
+        (healthy, None, HeaderRecording::Recording),
+        (healthy, Some(29_900), HeaderRecording::BackgroundReplay),
+        (healthy, Some(0), HeaderRecording::Checking),
+        (Phase::Starting, Some(0), HeaderRecording::Checking),
+        (Phase::Idle, Some(10_000), HeaderRecording::Stopped),
+        (Phase::Stopping, Some(10_000), HeaderRecording::Stopped),
+        (Phase::Failed {reason:"fixture"}, Some(10_000), HeaderRecording::Stopped),
+    ] {
+        assert_eq!(HeaderRecording::from_capability(Readback {phase,sealed_replay_ms:sealed}),expected);
+    }
+    assert_ne!(recording_header_label(HeaderRecording::Recording),
+        recording_header_label(HeaderRecording::BackgroundReplay));
+    assert!(recording_header_label(HeaderRecording::Stopped).is_none());
 }
 
 #[cfg(test)]
@@ -2021,7 +2112,8 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let signed_in = f.app.state.steam_id != 0 && matches!(&f.app.state.phase,client::state::Phase::LoggedIn);
     let dl_summary = (!f.app.demo).then(|| header_download(f)).flatten();
     let recording = current_header_recording(bp, f.app);
-    let cloud_sync = !f.app.demo && current_header_cloud_sync(&f.app.state);
+    let cloud = if f.app.demo { HeaderCloud::Hidden } else { current_header_cloud(&f.app.state) };
+    let cloud_sync = cloud.is_visible();
     let recording_save = !f.app.demo && header_recording_save_for(bp.playback,
         super::super::recording_identity(f.app), f.app.state.launch_epoch, &f.app.recording_ui);
     if recording == HeaderRecording::Checking {
@@ -2550,17 +2642,30 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         publish_launcher_toast_header(ui.ctx(), header.intersect(ui.clip_rect()));
     }
     let animate_activity = !reduced_motion && !high_contrast && !suppressed && ui.is_visible() && ui.is_enabled();
-    if paint_header_activity_badges(&p, &paint_layout, f.now, animate_activity) && animate_activity {
+    if paint_header_activity_badges(&p, &paint_layout, cloud, recording_save,
+        f.now, animate_activity, high_contrast) && animate_activity {
         // Only the visible real pending badges request a bounded animation wake.
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
     }
     if !suppressed && ui.is_enabled() && let Some(cells) = paint_layout.live {
+        let cloud_label = cloud.label();
+        let download_label = dl_summary.filter(|d| d.focus_target().is_none())
+            .map(|d| capsule_status(d.phase));
         for (cell, key, label) in [
-            (cells.cloud_sync, "bp-header-cloud-sync", t!("Syncing Steam Cloud…")),
-            (cells.recording_save, "bp-header-recording-save", t!("Saving recording clip…")),
+            (cells.cloud_sync, "bp-header-cloud-sync", cloud_label.as_deref()),
+            (cells.recording_save, "bp-header-recording-save", recording_save.then(|| t!("Saving recording clip…"))),
+            (paint_layout.recording_rect, "bp-header-recording-state", recording_header_label(recording)),
+            (paint_layout.download_rect, "bp-header-download-state", download_label),
         ] {
-            if let Some(rect) = cell.and_then(|r| header_clipped_cell(r, ui.clip_rect())).filter(|r| r.is_positive()) {
-                ui.interact(rect, Id::unique(key), Sense::hover()).on_hover_text(label);
+            if let Some((rect, label)) = cell.and_then(|r| header_clipped_cell(r, ui.clip_rect()))
+                .filter(|r| r.is_positive()).zip(label)
+            {
+                // Static status label only; no new button, focus item, speech
+                // priority or action. The existing live download link remains
+                // the sole actionable download cell.
+                let response = ui.interact(rect, Id::unique(key), Sense::hover());
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
+                response.on_hover_text(label);
             }
         }
     }
@@ -3298,7 +3403,7 @@ mod tests {
 
     #[test]
     fn w32_recording_check_is_neutral_on_real_lock_contention_but_clears_on_scope_revoke() {
-        use super::super::super::system::recording::RecordingScope;
+        use super::super::super::system::recording::{RecordingScope, RecordingCapabilityReadback, RecordingReadbackPhase};
         let scope = RecordingScope { account: 7, app_id: 42, session: 3, output: "internal".into() };
         let mgr = std::sync::Mutex::new(());
         let lock = mgr.lock().unwrap();
@@ -3311,9 +3416,11 @@ mod tests {
         assert_eq!(HeaderRecording::scoped_readback(Some(&invalid), Some(&mgr), |_, _| panic!("invalid")),
             HeaderRecording::Stopped);
         drop(lock);
-        assert_eq!(HeaderRecording::scoped_readback(Some(&scope), Some(&mgr), |_, _| Some(true)), HeaderRecording::Recording);
+        assert_eq!(HeaderRecording::scoped_readback(Some(&scope), Some(&mgr), |_, _| Some(RecordingCapabilityReadback {
+            phase:RecordingReadbackPhase::Healthy {started_unix_secs:1}, sealed_replay_ms:None })), HeaderRecording::Recording);
         assert_eq!(HeaderRecording::scoped_readback(Some(&scope), Some(&mgr), |_, _| None), HeaderRecording::Checking);
-        assert_eq!(HeaderRecording::scoped_readback(Some(&scope), Some(&mgr), |_, _| Some(false)), HeaderRecording::Stopped);
+        assert_eq!(HeaderRecording::scoped_readback(Some(&scope), Some(&mgr), |_, _| Some(RecordingCapabilityReadback {
+            phase:RecordingReadbackPhase::Idle, sealed_replay_ms:None })), HeaderRecording::Stopped);
         assert_eq!(HeaderRecording::scoped_readback::<()>(Some(&scope), None, |_, _| unreachable!()), HeaderRecording::Checking);
     }
 

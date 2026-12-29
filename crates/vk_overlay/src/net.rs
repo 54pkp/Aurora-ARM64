@@ -419,6 +419,291 @@ pub struct Frame {
     pub meshes: Vec<Mesh>,
 }
 
+// Public capture is an independent, bounded single-ticket lane. The local
+// socket generation is never substituted for the authenticated host connection.
+const PUBLIC_READY_TTL: Duration = Duration::from_millis(1500);
+const PUBLIC_READY_INTERVAL: Duration = Duration::from_millis(500);
+const PUBLIC_REQUEST_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PublicScope {
+    local: u64,
+    host: u64,
+    chain: u64,
+    epoch: u64,
+    size: (u32, u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PublicShotTicket {
+    scope: PublicScope,
+    request: u64,
+}
+
+impl PublicShotTicket {
+    fn matches_wire(self, connection: u64, chain: u64, request: u64) -> bool {
+        (self.scope.host, self.scope.chain, self.request) == (connection, chain, request)
+    }
+}
+
+type PublicResult = Result<(u32, u32, Vec<u8>), ()>;
+
+enum PublicPhase {
+    Pending(Arc<Frame>, Vec<TexOp>),
+    Capturing,
+    Queued(PublicResult),
+    Writing,
+}
+
+struct PublicJob {
+    ticket: PublicShotTicket,
+    deadline: Instant,
+    phase: PublicPhase,
+}
+
+pub(crate) struct PublicShot {
+    pub(crate) ticket: PublicShotTicket,
+    pub(crate) frame: Arc<Frame>,
+    pub(crate) tex_ops: Vec<TexOp>,
+}
+
+#[derive(Default)]
+struct PublicShotLane {
+    present: Option<(PublicScope, Instant)>,
+    grant: Option<Instant>, // compatible Config extension, not a screenshot request
+    ready: Option<Instant>, // writer has begun sending Ready on this live socket
+    ready_queued: Option<PublicScope>,
+    reply_marker: Option<PublicShotTicket>,
+    writer_active: Option<PublicShotTicket>,
+    high: Option<(u64, u64, u64, u64)>, // local, host, chain, request high water
+    job: Option<PublicJob>,
+}
+
+fn public_fresh(at: Instant, now: Instant) -> bool {
+    now.checked_duration_since(at).is_some_and(|age| age < PUBLIC_READY_TTL)
+}
+
+fn public_dimensions(size: (u32, u32)) -> bool {
+    let (w, h) = size;
+    w != 0 && h != 0 && w <= 3840 && h <= 2160
+}
+
+impl PublicShotLane {
+    fn revoke(&mut self) {
+        self.grant = None;
+        self.ready = None;
+        // Small writer markers and an actual in-flight writer survive revocation
+        // as ownership fences until drained; otherwise
+        // repeated cancellation could accumulate stale markers in the old
+        // ordinary unbounded channel while a socket write is blocked.
+        self.job = None;
+    }
+
+    fn invalidate(&mut self) {
+        self.present = None;
+        self.revoke();
+        // Keep high water on the same authenticated connection and chain.
+        // An old request cannot acquire a new epoch after resize or cancellation.
+    }
+
+    fn expire(&mut self, epoch: u64, now: Instant) {
+        if !self.present.is_some_and(|(s, at)| s.epoch == epoch && public_fresh(at, now)) {
+            self.invalidate();
+        } else if !self.grant.is_some_and(|at| public_fresh(at, now)) {
+            self.revoke();
+        } else if self.ready.is_some_and(|at| !public_fresh(at, now)) {
+            self.ready = None;
+            self.job = None;
+        }
+        if self.job.as_ref().is_some_and(|job| now >= job.deadline) {
+            self.job = None;
+        }
+    }
+
+    fn observe(&mut self, scope: PublicScope, now: Instant) {
+        if scope.local == 0 || scope.host == 0 || scope.chain == 0 || scope.epoch == 0
+            || scope.epoch == u64::MAX || !public_dimensions(scope.size)
+            || self.high.is_some_and(|(local, host, chain, _)|
+                (local, host) == (scope.local, scope.host) && scope.chain < chain)
+        {
+            self.invalidate();
+            return;
+        }
+        // Do not revive an old grant after a gap, even for the same ID/size.
+        self.expire(scope.epoch, now);
+        if self.present.is_some_and(|(previous, _)| previous != scope) {
+            self.invalidate();
+        }
+        self.present = Some((scope, now));
+    }
+
+    fn scope(&self) -> Option<PublicScope> {
+        self.present.map(|(scope, _)| scope)
+    }
+
+    fn confirm(&mut self, local: u64, host: u64, chain: u64, now: Instant) -> bool {
+        if !self.scope().is_some_and(|s| (s.local, s.host, s.chain) == (local, host, chain)) {
+            return false;
+        }
+        self.grant = Some(now);
+        true
+    }
+
+    fn cancel(&mut self, local: u64, connection: u64, chain: u64, request: u64) {
+        if request == 0 { return; }
+        if self.scope().is_some_and(|s| (s.local, s.host, s.chain) == (local, connection, chain))
+            || self.high.is_some_and(|(l,h,c,_)|(l,h,c)==(local,connection,chain))
+        {
+            // A cancel may overtake a queued frame. Reserve its request id,
+            // without granting any capability or retiring a different ticket.
+            let key = (local, connection, chain);
+            let high = self.high.filter(|&(l,h,c,_)| (l,h,c) == key).map_or(0, |v| v.3);
+            self.high = Some((local, connection, chain, high.max(request)));
+            if self.job.as_ref().is_some_and(|job| job.ticket.matches_wire(connection, chain, request)) {
+                self.job = None;
+            }
+        }
+    }
+
+    fn ready_due(&self, now: Instant) -> bool {
+        self.scope().is_some() && self.grant.is_some_and(|at| public_fresh(at, now))
+            && self.ready_queued.is_none() && self.ready.is_none_or(|at|
+                now.checked_duration_since(at).is_some_and(|age| age >= PUBLIC_READY_INTERVAL))
+    }
+
+    fn begin_ready(&mut self, local: u64, host: u64, chain: u64, managed:bool, now: Instant) -> bool {
+        let Some(queued)=self.ready_queued.filter(|s|
+            (s.local,s.host,s.chain)==(local,host,chain)) else {return false;};
+        self.ready_queued=None;
+        if !managed || self.scope()!=Some(queued)
+            || !self.grant.is_some_and(|at|public_fresh(at,now)) {return false;}
+        self.ready=Some(now);
+        true
+    }
+
+    fn live(&self, scope: PublicScope, now: Instant) -> bool {
+        self.scope() == Some(scope) && self.grant.is_some_and(|at| public_fresh(at, now))
+            && self.ready.is_some_and(|at| public_fresh(at, now))
+    }
+
+    fn request(
+        &mut self, local: u64, connection: u64, chain: u64, request: u64, now: Instant,
+        frame: Arc<Frame>, tex_ops: Vec<TexOp>,
+    ) -> bool {
+        let Some(scope) = self.scope() else { return false; };
+        if (scope.local,scope.host,scope.chain)!=(local,connection,chain)
+            || !self.live(scope, now) || request == 0
+        { return false; }
+        let previous = self.high.filter(|&(l,h,c,_)|
+            (l,h,c)==(local,connection,chain)).map_or(0, |v|v.3);
+        if request <= previous { return false; }
+        // Consume a newer addressed request even when busy. Replaying it later
+        // cannot grant a different frame, while the prior job keeps ownership.
+        self.high = Some((local, connection, chain, request));
+        if self.job.is_some() || self.writer_active.is_some() { return false; }
+        self.job = Some(PublicJob {
+            ticket: PublicShotTicket { scope, request }, deadline: now + PUBLIC_REQUEST_TTL,
+            phase: PublicPhase::Pending(frame, tex_ops),
+        });
+        true
+    }
+
+    fn take(&mut self, local: u64, chain: u64, size: (u32,u32), now: Instant) -> Option<PublicShot> {
+        let scope = self.scope()?;
+        if (scope.local,scope.chain,scope.size)!=(local,chain,size) || !self.live(scope,now) {
+            return None;
+        }
+        let job = self.job.as_mut()?;
+        if job.ticket.scope != scope || now >= job.deadline || !matches!(&job.phase,PublicPhase::Pending(..)) {
+            return None;
+        }
+        let PublicPhase::Pending(frame,tex_ops)=std::mem::replace(&mut job.phase,PublicPhase::Capturing)
+            else { unreachable!() };
+        Some(PublicShot {ticket:job.ticket,frame,tex_ops})
+    }
+
+    fn owns(&self, ticket: PublicShotTicket, now: Instant) -> bool {
+        self.live(ticket.scope, now)
+            && self.job.as_ref().is_some_and(|job| job.ticket == ticket && now < job.deadline)
+    }
+
+    fn retire_ticket(&mut self, ticket: PublicShotTicket) {
+        if self.job.as_ref().is_some_and(|job| job.ticket==ticket) { self.job=None; }
+    }
+
+    fn finish(&mut self, ticket: PublicShotTicket, result: PublicResult, now: Instant) -> Option<FromGame> {
+        if !self.owns(ticket, now) { return None; }
+        if self.reply_marker.is_some() {
+            self.retire_ticket(ticket);
+            return None;
+        }
+        let job=self.job.as_mut()?;
+        if !matches!(&job.phase,PublicPhase::Capturing) { return None; }
+        let result=result.and_then(|(w,h,rgb)| {
+            let size=(w,h);
+            let len=(w as usize).checked_mul(h as usize).and_then(|n|n.checked_mul(3));
+            if size!=ticket.scope.size || !public_dimensions(size) || len!=Some(rgb.len())
+                || rgb.len()>crate::wire::PUBLIC_SHOT_MAX_RGB { Err(()) }
+            else { Ok((w,h,rgb)) }
+        });
+        let connection=ticket.scope.host;
+        let chain=ticket.scope.chain;
+        let request=ticket.request;
+        let trigger=match &result {
+            Ok((width,height,_))=>FromGame::PublicShotStart {connection,chain,request,width:*width,height:*height},
+            Err(())=>FromGame::PublicShotEnd {connection,chain,request,ok:false},
+        };
+        job.phase=PublicPhase::Queued(result);
+        self.reply_marker=Some(ticket);
+        Some(trigger)
+    }
+
+    fn begin_reply(&mut self, local:u64, connection:u64, chain:u64, request:u64,
+        now:Instant) -> Option<(PublicShotTicket,PublicResult)>
+    {
+        let ticket=self.reply_marker.filter(|t|
+            t.scope.local==local && t.matches_wire(connection,chain,request))?;
+        self.reply_marker=None;
+        if !self.owns(ticket,now) {return None;}
+        let job=self.job.as_mut()?;
+        if !matches!(&job.phase,PublicPhase::Queued(..)) { return None; }
+        let PublicPhase::Queued(result)=std::mem::replace(&mut job.phase,PublicPhase::Writing)
+            else {unreachable!()};
+        self.writer_active=Some(ticket);
+        Some((ticket,result))
+    }
+
+    fn finish_writer(&mut self,ticket:PublicShotTicket) {
+        if self.writer_active==Some(ticket) {self.writer_active=None;}
+        self.retire_ticket(ticket);
+    }
+}
+
+// This is the existing serial socket writer's actual packet order, factored
+// so synthetic tests can prove bounds and cancellation without opening sockets.
+// None is a revoked ticket, Some(false) a transport failure.
+fn emit_public_reply(ticket:PublicShotTicket,result:PublicResult,
+    mut emit:impl FnMut(FromGame)->Option<bool>)->Option<bool>
+{
+    let connection=ticket.scope.host;
+    let chain=ticket.scope.chain;
+    let request=ticket.request;
+    match result {
+        Ok((width,height,rgb))=>{
+            if !emit(FromGame::PublicShotStart{connection,chain,request,width,height})? {return Some(false);}
+            let mut offset=0u32;
+            for chunk in rgb.chunks(crate::wire::PUBLIC_SHOT_MAX_CHUNK_BYTES) {
+                if !emit(FromGame::PublicShotChunk{connection,chain,request,offset,bytes:chunk.to_vec()})? {
+                    return Some(false);
+                }
+                offset=offset.checked_add(chunk.len() as u32)?;
+            }
+            emit(FromGame::PublicShotEnd{connection,chain,request,ok:true})
+        }
+        Err(())=>emit(FromGame::PublicShotEnd{connection,chain,request,ok:false}),
+    }
+}
+
 /// Shared state between the TCP threads, the X11 input thread, and `vkQueuePresentKHR`.
 pub struct Shared {
     pub open: AtomicBool,
@@ -437,6 +722,8 @@ pub struct Shared {
     probe_enqueued: AtomicU64,
     present_window: Mutex<PresentWindow>,
     control: Mutex<NativeControl>,
+    public_epoch: AtomicU64,
+    public_shot: Mutex<PublicShotLane>,
     started: AtomicBool,
     shutdown: AtomicBool,
 }
@@ -466,6 +753,8 @@ impl Shared {
             probe_enqueued: AtomicU64::new(0),
             present_window: Mutex::new(PresentWindow::default()),
             control: Mutex::new(NativeControl::default()),
+            public_epoch: AtomicU64::new(1),
+            public_shot: Mutex::new(PublicShotLane::default()),
             started: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
         }
@@ -482,6 +771,7 @@ impl Shared {
     pub fn set_open_local(&self, open: bool) {
         let prev = self.open.swap(open, Ordering::SeqCst);
         if prev != open {
+            self.invalidate_public_shot();
             if let Ok(mut g) = self.open_cv.0.lock() {
                 *g = open;
                 self.open_cv.1.notify_all();
@@ -534,6 +824,217 @@ impl Shared {
         if self.present_connected.load(Ordering::Acquire) {
             self.connection_generation.load(Ordering::Acquire)
         } else { 0 }
+    }
+
+    /// Bump before a chain becomes ambiguous or a source is retired. Any
+    /// concurrent in-flight readback has the old epoch and cannot be sent.
+    pub(crate) fn invalidate_public_shot(&self) {
+        let _=self.public_epoch.fetch_update(Ordering::AcqRel,Ordering::Acquire,
+            |value| value.checked_add(1));
+        if let Ok(mut lane)=self.public_shot.try_lock() { lane.invalidate(); }
+    }
+
+    fn public_allowed(&self) -> bool {
+        !self.is_open() && !self.is_shutdown()
+            && self.shot_vk.load(Ordering::Acquire)!=u32::MAX
+    }
+
+    // Existing RenderWelcome is authenticated by the already deployed
+    // managed host. No new auth path: the config extension is only a version
+    // and permission lease hint, and the exact typed request is still needed.
+    fn public_managed(&self, local:u64, chain:u64, now:Instant) -> Option<u64> {
+        if local==0 || chain==0 || local!=self.connection_generation() || !self.public_allowed() {
+            return None;
+        }
+        let c=self.control.try_lock().ok()?;
+        if c.local!=local || c.host==0 || c.chain!=chain
+            || !c.last_offer.is_some_and(|at|public_fresh(at,now)) {return None;}
+        (self.present_window.try_lock().ok()?.stable_chain(local,now)==Some(chain)).then_some(c.host)
+    }
+
+    pub(crate) fn observe_public_present(&self, local:u64, chain:u64, size:(u32,u32), epoch:u64) {
+        let now=Instant::now();
+        if local==0 || local!=self.connection_generation() || !self.public_allowed()
+            || epoch!=self.public_epoch.load(Ordering::Acquire) {return;}
+        let Ok(c)=self.control.try_lock() else {return;};
+        if c.local!=local || c.host==0 {return;}
+        let host=c.host;
+        drop(c);
+        if self.present_window.try_lock().ok().and_then(|w|w.stable_chain(local,now))!=Some(chain) {
+            return;
+        }
+        if let Ok(mut lane)=self.public_shot.try_lock()
+            && epoch==self.public_epoch.load(Ordering::Acquire)
+        {
+            lane.observe(PublicScope{local,host,chain,epoch,size},Instant::now());
+        }
+    }
+
+    pub(crate) fn public_present_epoch(&self) -> u64 {
+        self.public_epoch.load(Ordering::Acquire)
+    }
+
+    fn public_config(&self, body:&[u8]) {
+        let Some((connection,chain,cancel))=crate::wire::public_shot_config(body) else {
+            // Plain old Config retains all hotkeys but advertises no new
+            // capability. Do not keep a previous permission lease alive.
+            self.invalidate_public_shot();
+            return;
+        };
+        let local=self.connection_generation();
+        if !self.public_allowed() {
+            self.invalidate_public_shot();
+            return;
+        }
+        // Cancellation is not a new grant. Match at least the existing
+        // managed connection; it may arrive while the source is retiring.
+        if cancel!=0 {
+            let current=self.control.lock().ok().filter(|c|local!=0 && c.local==local
+                && c.host==connection).map(|c|c.chain);
+            if let Some(current)=current && let Ok(mut lane)=self.public_shot.lock() {
+                if current==chain && lane.scope().is_none()
+                    && lane.high.is_none_or(|(l,h,c,_)|(l,h)!=(local,connection)||chain>=c)
+                {
+                    // The exact current chain's cancel may arrive before a
+                    // newly painted source is observed. Preserve its floor.
+                    let prior=lane.high.filter(|&(l,h,c,_)|(l,h,c)==(local,connection,chain))
+                        .map_or(0,|v|v.3);
+                    lane.high=Some((local,connection,chain,prior.max(cancel)));
+                }
+                lane.cancel(local,connection,chain,cancel);
+            }
+            return;
+        }
+        if self.public_writer_managed(local,chain)!=Some(connection) {return;}
+        if let Ok(mut lane)=self.public_shot.lock() {
+            let now=Instant::now();
+            lane.expire(self.public_present_epoch(),now);
+            lane.confirm(local,connection,chain,now);
+        }
+    }
+
+    // Called by the existing control worker after publishing RenderOffer.
+    // Queue at most one Ready; the writer revalidates its scope.
+    fn queue_public_ready(&self,c:&NativeControl,now:Instant) {
+        let Ok(mut lane)=self.public_shot.try_lock() else {return;};
+        let now=now.max(Instant::now());
+        lane.expire(self.public_present_epoch(),now);
+        if !self.public_allowed() || self.connection_generation()!=c.local
+            || c.chain==0 || c.host==0 || !c.last_offer.is_some_and(|at|public_fresh(at,now))
+            || !lane.scope().is_some_and(|s|(s.local,s.host,s.chain)==(c.local,c.host,c.chain))
+        { return; }
+        if lane.ready_due(now) && let Ok(g)=self.out_tx.try_lock() && let Some(tx)=g.as_ref() {
+            if tx.send(FromGame::PublicShotReady{connection:c.host,chain:c.chain}).is_ok() {
+                lane.ready_queued=lane.scope();
+            }
+        }
+    }
+
+    fn begin_public_ready(&self,local:u64,connection:u64,chain:u64)->bool {
+        let managed=self.public_writer_managed(local,chain)==Some(connection);
+        let Ok(mut lane)=self.public_shot.lock() else {return false;};
+        let now=Instant::now();
+        lane.expire(self.public_present_epoch(),now);
+        lane.begin_ready(local,connection,chain,managed,now)
+    }
+
+    fn queue_public_frame(&self,connection:u64,chain:u64,request:u64,
+        pixels_per_point:f32,set:Vec<TexSet>,free:Vec<u64>,meshes:Vec<Mesh>)
+    {
+        let local=self.connection_generation();
+        if self.public_writer_managed(local,chain)!=Some(connection) {return;}
+        // Only this strictly decoded PublicShotFrame can populate this isolated
+        // namespace. The signed renderer separately proves actual visible draw.
+        let frame=Arc::new(Frame{pixels_per_point,meshes});
+        let mut ops=Vec::with_capacity(set.len()+free.len());
+        ops.extend(set.into_iter().map(TexOp::Set));
+        ops.extend(free.into_iter().map(TexOp::Free));
+        if let Ok(mut lane)=self.public_shot.lock() {
+            let now=Instant::now();
+            lane.expire(self.public_present_epoch(),now);
+            lane.request(local,connection,chain,request,now,frame,ops);
+        }
+    }
+
+    pub(crate) fn take_public_shot(&self,local:u64,chain:u64,size:(u32,u32))->Option<PublicShot> {
+        let now=Instant::now();
+        let host=self.public_managed(local,chain,now)?;
+        let mut lane=self.public_shot.try_lock().ok()?;
+        let now=Instant::now();
+        lane.expire(self.public_present_epoch(),now);
+        if !lane.scope().is_some_and(|s|s.host==host) {return None;}
+        lane.take(local,chain,size,now)
+    }
+
+    pub(crate) fn public_shot_current(&self,ticket:PublicShotTicket)->bool {
+        let now=Instant::now();
+        self.public_managed(ticket.scope.local,ticket.scope.chain,now)==Some(ticket.scope.host)
+            && ticket.scope.epoch==self.public_present_epoch()
+            && self.public_shot.try_lock().is_ok_and(|lane|
+                ticket.scope.epoch==self.public_present_epoch() && lane.owns(ticket,Instant::now()))
+    }
+
+    // Off the present/driver path: briefly wait for the control worker rather
+    // than dropping a valid 25MB stream on ordinary try_lock contention.
+    fn public_writer_managed(&self,local:u64,chain:u64)->Option<u64>{
+        if local==0 || chain==0 || local!=self.connection_generation() || !self.public_allowed(){return None;}
+        let c=self.control.lock().ok()?;
+        let window=self.present_window.lock().ok()?;
+        let now=Instant::now(); // after obtaining both current snapshots
+        if c.local!=local || c.host==0 || c.chain!=chain
+            || !c.last_offer.is_some_and(|at|public_fresh(at,now)) {return None;}
+        (window.stable_chain(local,now)==Some(chain)
+            && local==self.connection_generation() && self.public_allowed()).then_some(c.host)
+    }
+
+    fn public_writer_current(&self,ticket:PublicShotTicket)->bool{
+        self.public_writer_managed(ticket.scope.local,ticket.scope.chain)==Some(ticket.scope.host)
+            && self.public_shot.lock().is_ok_and(|mut lane|{
+                let now=Instant::now();
+                lane.expire(self.public_present_epoch(),now);
+                ticket.scope.epoch==self.public_present_epoch() && lane.owns(ticket,now)
+            })
+    }
+
+    pub(crate) fn retire_public_ticket(&self,ticket:PublicShotTicket) {
+        if let Ok(mut lane)=self.public_shot.lock() {lane.retire_ticket(ticket);}
+    }
+
+    /// Called only outside queue/entry/registry locks and after the *matching*
+    /// native Present returned accepted. A failure has no RGB body.
+    pub(crate) fn finish_public_shot(&self,ticket:PublicShotTicket,result:PublicResult) {
+        if !self.public_writer_current(ticket) {self.retire_public_ticket(ticket);return;}
+        let Ok(mut lane)=self.public_shot.lock() else {return;};
+        let now=Instant::now();
+        lane.expire(self.public_present_epoch(),now);
+        let Some(trigger)=lane.finish(ticket,result,now) else {return;};
+        // One small marker wakes the existing serial writer; the single bounded
+        // RGB result stays in the lane rather than enqueueing many large chunks.
+        if !self.out_tx.lock().is_ok_and(|g|g.as_ref().is_some_and(|tx|tx.send(trigger).is_ok())) {
+            lane.retire_ticket(ticket);
+            if lane.reply_marker==Some(ticket) {lane.reply_marker=None;}
+        }
+    }
+
+    fn write_public_reply(&self,writer:&mut TcpStream,local:u64,connection:u64,chain:u64,request:u64)->bool {
+        let managed=self.public_writer_managed(local,chain)==Some(connection);
+        let Some((ticket,result))=self.public_shot.lock().ok().and_then(|mut lane|{
+            let now=Instant::now();
+            lane.expire(self.public_present_epoch(),now);
+            lane.begin_reply(local,connection,chain,request,now)
+        }) else {return true;};
+        if !managed {
+            if let Ok(mut lane)=self.public_shot.lock() {lane.finish_writer(ticket);}
+            return true;
+        }
+        let ok=emit_public_reply(ticket,result,|msg|{
+            if !self.public_writer_current(ticket) {return None;}
+            let body=msg.encode();
+            if body.is_empty() || body.len().checked_add(4).is_none_or(|n|n>=64*1024) {return Some(false);}
+            Some(crate::wire::write_message(writer,&body).is_ok())
+        }).unwrap_or(true); // a revoked ticket is discarded, not a socket error
+        if let Ok(mut lane)=self.public_shot.lock() {lane.finish_writer(ticket);}
+        ok
     }
 
     // Never block a game draw on the control poll or reuse its cached active
@@ -806,6 +1307,7 @@ impl Shared {
             });
             s.last_offer = Some(now);
         }
+        self.queue_public_ready(&s,now);
         // Bound wire traffic: publish only the newest validated receipt per
         // feature per poll. Distinct real sequence numbers survive coalescing.
         if let Some(v) = s.slots[0] {
@@ -885,6 +1387,7 @@ impl Shared {
                 false
             }
         };
+        if changed { self.invalidate_public_shot(); }
         if !self.is_shutdown() && !self.started.swap(true, Ordering::SeqCst) {
             start_client();
         } else if changed {
@@ -1022,6 +1525,8 @@ impl Shared {
     /// or half-uploaded texture atlases.
     pub(crate) fn reset_connection_state(&self) {
         self.present_connected.store(false, Ordering::Release);
+        self.invalidate_public_shot();
+        if let Ok(mut lane)=self.public_shot.lock() { *lane=PublicShotLane::default(); }
         self.retire_control();
         self.connection_generation.fetch_add(1, Ordering::AcqRel);
         self.probe_enqueued.store(0, Ordering::Release);
@@ -1046,6 +1551,8 @@ impl Shared {
     pub fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.present_connected.store(false, Ordering::Release);
+        self.invalidate_public_shot();
+        if let Ok(mut lane)=self.public_shot.lock() { *lane=PublicShotLane::default(); }
         self.retire_control();
         self.connection_generation.fetch_add(1, Ordering::AcqRel);
         *self.present_window.lock().unwrap_or_else(|e| e.into_inner()) = PresentWindow::default();
@@ -1159,6 +1666,20 @@ fn start_client() {
                     // change or revoke. Do not publish that retired receipt.
                     if let FromGame::RenderReply(t, Reply::Shaded { .. }) = &msg
                         && !shared().half_receipt_current(*t, writer_generation, crate::half_rate::permit_live) { continue; }
+                    match &msg {
+                        FromGame::PublicShotReady{connection,chain} => {
+                            if !shared().begin_public_ready(writer_generation,*connection,*chain) {continue;}
+                        }
+                        FromGame::PublicShotStart{connection,chain,request,..}
+                        | FromGame::PublicShotEnd{connection,chain,request,ok:false} => {
+                            if !shared().write_public_reply(&mut writer,writer_generation,*connection,*chain,*request) {break;}
+                            continue;
+                        }
+                        // Raw chunks and success markers never enter the
+                        // ordinary queue; only a validated writer owns RGB.
+                        FromGame::PublicShotChunk{..}|FromGame::PublicShotEnd{ok:true,..}=>continue,
+                        _=>{}
+                    }
                     let measurement = matches!(msg, FromGame::RenderReply(_, Reply::PresentIntervals { .. }));
                     let ok = crate::wire::write_message(&mut writer, &msg.encode()).is_ok();
                     if measurement {
@@ -1204,6 +1725,10 @@ fn start_client() {
                     }
                     ToGame::Config { overlay_mods, overlay_vk, shot_mods, shot_vk } => {
                         shared().set_hotkeys(overlay_mods, overlay_vk, shot_mods, shot_vk);
+                        shared().public_config(&body);
+                    }
+                    ToGame::PublicShotFrame { connection,chain,request,pixels_per_point,cursor:_,set,free,meshes } => {
+                        shared().queue_public_frame(connection,chain,request,pixels_per_point,set,free,meshes);
                     }
                     ToGame::TakeScreenshot => {
                         shared().request_screenshot();
@@ -1238,6 +1763,251 @@ fn start_client() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn public_scope(epoch:u64)->PublicScope{PublicScope{local:7,host:29,chain:13,epoch,size:(128,200)}}
+
+    fn public_fixture()->(Arc<Frame>,Vec<TexOp>){
+        let texture=TexSet{id:0,pos:None,size:[1,1],linear:true,rgba:vec![255;4]};
+        let mut vertices=Vec::new();
+        for [x,y] in [[1.0f32,1.0],[5.0,1.0],[1.0,5.0]] {
+            for f in [x,y,0.0,0.0] {vertices.extend_from_slice(&f.to_le_bytes());}
+            vertices.extend_from_slice(&[255;4]);
+        }
+        let mesh=Mesh{clip:[0.0,0.0,10.0,10.0],texture:0,vertices,indices:vec![0,1,2]};
+        (Arc::new(Frame{pixels_per_point:1.0,meshes:vec![mesh]}),vec![TexOp::Set(texture)])
+    }
+
+    fn public_request(lane:&mut PublicShotLane,local:u64,host:u64,chain:u64,request:u64,now:Instant)->bool{
+        let (frame,ops)=public_fixture();
+        lane.request(local,host,chain,request,now,frame,ops)
+    }
+
+    fn confirm_public(lane:&mut PublicShotLane,scope:PublicScope,now:Instant){
+        lane.observe(scope,now);
+        assert!(lane.confirm(scope.local,scope.host,scope.chain,now));
+        assert!(lane.ready_due(now));
+        lane.ready_queued=Some(scope);
+        assert!(lane.begin_ready(scope.local,scope.host,scope.chain,true,now));
+    }
+
+    #[test]
+    fn w50_public_shot_needs_new_config_exact_managed_scope_and_fresh_single_request(){
+        let now=Instant::now();
+        let scope=public_scope(1);
+        let mut lane=PublicShotLane::default();
+        let plain=ToGame::Config{overlay_mods:1,overlay_vk:9,shot_mods:0,shot_vk:123}.encode();
+        assert!(crate::wire::public_shot_config(&plain).is_none(),"old host cannot get Ready");
+        assert!(matches!(ToGame::decode(&plain),Ok(ToGame::Config{overlay_mods:1,overlay_vk:9,shot_mods:0,shot_vk:123})));
+        lane.observe(scope,now);
+        assert!(!lane.ready_due(now));
+        assert!(!public_request(&mut lane,7,29,13,1,now));
+        assert!(!lane.confirm(29,29,13,now)); // local socket generation != wire host
+        assert!(!lane.confirm(7,7,13,now));
+        assert!(!lane.confirm(7,29,14,now));
+        assert!(lane.confirm(7,29,13,now));
+        assert!(!public_request(&mut lane,7,29,13,1,now),"Ready has not entered writer");
+        lane.ready_queued=Some(scope);
+        assert!(!lane.begin_ready(7,29,13,false,now));
+        lane.ready_queued=Some(scope);
+        assert!(lane.begin_ready(7,29,13,true,now));
+        assert!(!public_request(&mut lane,7,7,13,1,now));
+        assert!(!public_request(&mut lane,7,29,14,1,now));
+        assert!(!public_request(&mut lane,7,29,13,0,now));
+        assert!(public_request(&mut lane,7,29,13,1,now));
+        assert!(!public_request(&mut lane,7,29,13,2,now),"single job is busy");
+        assert!(lane.take(7,13,(128,201),now).is_none());
+        let shot=lane.take(7,13,scope.size,now).expect("one exact frame");
+        assert!(lane.take(7,13,scope.size,now).is_none());
+        assert_eq!(shot.ticket.request,1);
+        assert_eq!(shot.frame.meshes[0].texture,0);
+        assert!(matches!(&shot.tex_ops[..],[TexOp::Set(t)] if t.id==0 && t.rgba==[255;4]));
+        lane.cancel(7,29,13,2);
+        assert!(lane.owns(shot.ticket,now),"cancel another ticket keeps this one");
+        lane.cancel(7,29,13,1);
+        assert!(!lane.owns(shot.ticket,now));
+        assert!(lane.finish(shot.ticket,Ok((128,200,vec![1;76800])),now).is_none());
+        assert!(!public_request(&mut lane,7,29,13,1,now));
+        assert!(!public_request(&mut lane,7,29,13,2,now));
+        assert!(public_request(&mut lane,7,29,13,3,now));
+    }
+
+    #[test]
+    fn w50_public_shot_config_in_memory_lane_never_reuses_or_mutates_ordinary_atlas(){
+        // A local in-memory Shared and mpsc receiver; no listener, socket,
+        // process-global env change, Vulkan or actual screen content.
+        let shared=Shared::new();
+        shared.shot_vk.store(123,Ordering::Release);
+        shared.connection_generation.store(7,Ordering::Release);
+        shared.present_connected.store(true,Ordering::Release);
+        let now=Instant::now();
+        {
+            let mut c=shared.control.lock().unwrap();
+            c.local=7;c.host=29;c.chain=13;c.last_offer=Some(now);
+        }
+        shared.present_window.lock().unwrap().observe((7,13),now,false);
+        let scope=public_scope(shared.public_present_epoch());
+        shared.public_shot.lock().unwrap().observe(scope,now);
+        let (tx,rx)=mpsc::channel();
+        *shared.out_tx.lock().unwrap()=Some(tx);
+        let (ordinary,ops)=public_fixture();
+        *shared.frame.lock().unwrap()=Some(ordinary.clone());
+        // Same texture id as public, intentionally different RGBA content.
+        let mut ordinary_ops=ops.into_iter();
+        let Some(TexOp::Set(mut color))=ordinary_ops.next() else {panic!("set");};
+        assert!(ordinary_ops.next().is_none());
+        color.rgba=vec![11,22,33,255];
+        shared.apply_and_queue_tex_ops(vec![color],vec![]);
+        let config=ToGame::Config{overlay_mods:1,overlay_vk:9,shot_mods:0,shot_vk:123}.encode();
+        let extension=|request:u64|{
+            let mut body=config.clone();
+            body.extend_from_slice(b"APS\x01");
+            for v in [29u64,13,request] {body.extend_from_slice(&v.to_le_bytes());}
+            body
+        };
+        // Old config never opens; use a real verified current present again
+        // because normal config invalidates any queued old capability.
+        shared.public_config(&config);
+        {let c=shared.control.lock().unwrap();shared.queue_public_ready(&c,Instant::now());}
+        assert!(rx.try_recv().is_err());
+        let scope=public_scope(shared.public_present_epoch());
+        shared.public_shot.lock().unwrap().observe(scope,Instant::now());
+        let grant=extension(0);
+        assert_eq!(crate::wire::public_shot_config(&grant),Some((29,13,0)));
+        assert!(matches!(ToGame::decode(&grant),Ok(ToGame::Config{overlay_mods:1,overlay_vk:9,shot_mods:0,shot_vk:123})));
+        shared.public_config(&grant);
+        {let c=shared.control.lock().unwrap();shared.queue_public_ready(&c,Instant::now());}
+        assert!(matches!(rx.try_recv(),Ok(FromGame::PublicShotReady{connection:29,chain:13})));
+        assert!(shared.begin_public_ready(7,29,13));
+        let dispatch=|request| {
+            let (fresh,ops)=public_fixture();
+            let sets=ops.into_iter().map(|op|match op{TexOp::Set(t)=>t,_=>panic!("set only")}).collect();
+            let wire=ToGame::PublicShotFrame{connection:29,chain:13,request,pixels_per_point:1.0,
+                cursor:0,set:sets,free:vec![],meshes:fresh.meshes.clone()}.encode();
+            let Ok(ToGame::PublicShotFrame{connection,chain,request,pixels_per_point,set,free,meshes,..})
+                = ToGame::decode(&wire) else {panic!("actual strict synthetic frame")};
+            shared.queue_public_frame(connection,chain,request,pixels_per_point,set,free,meshes);
+        };
+        dispatch(1);
+        let shot=shared.take_public_shot(7,13,scope.size).expect("one exact public frame");
+        assert!(!Arc::ptr_eq(&shot.frame,&ordinary));
+        assert!(matches!(&shot.tex_ops[..],[TexOp::Set(t)] if t.id==0 && t.rgba==[255;4]));
+        assert!(Arc::ptr_eq(&shared.current_frame().unwrap(),&ordinary));
+        assert_eq!(shared.tex.lock().unwrap().shadow[&0].rgba,[11,22,33,255]);
+        shared.public_config(&extension(1));
+        assert!(!shared.public_shot_current(shot.ticket));
+        shared.finish_public_shot(shot.ticket,Ok((128,200,vec![0;76800])));
+        assert!(rx.try_recv().is_err(),"a cancelled readback cannot leak bytes or success");
+        dispatch(2);
+        let next=shared.take_public_shot(7,13,scope.size).expect("new ticket remains possible");
+        shared.set_open_local(true); // private overlay retires this public grant
+        assert!(!shared.public_shot_current(next.ticket));
+        shared.finish_public_shot(next.ticket,Err(()));
+        assert!(rx.try_recv().is_err());
+        assert!(Arc::ptr_eq(&shared.current_frame().unwrap(),&ordinary));
+        assert_eq!(shared.tex.lock().unwrap().shadow[&0].rgba,[11,22,33,255]);
+        assert_eq!(shared.tex.lock().unwrap().ops.len(),1,"ordinary queued ops untouched");
+    }
+
+    #[test]
+    fn w50_public_shot_epoch_revoke_timeout_and_marker_bound_never_replay(){
+        let now=Instant::now();
+        let scope=public_scope(1);
+        let mut lane=PublicShotLane::default();
+        confirm_public(&mut lane,scope,now);
+        assert!(public_request(&mut lane,7,29,13,1,now));
+        let shot=lane.take(7,13,scope.size,now).unwrap();
+        // A new actual image epoch must not carry an old confirmed grant or ticket.
+        let next=public_scope(2);
+        lane.expire(2,now);
+        assert!(lane.finish(shot.ticket,Err(()),now).is_none());
+        lane.observe(next,now);
+        assert!(!lane.ready_due(now));
+        assert!(lane.confirm(7,29,13,now));
+        lane.ready_queued=Some(next);
+        assert!(lane.begin_ready(7,29,13,true,now));
+        assert!(!public_request(&mut lane,7,29,13,1,now),"same chain high water survived");
+        assert!(public_request(&mut lane,7,29,13,2,now));
+        let shot=lane.take(7,13,next.size,now).unwrap();
+        assert!(matches!(lane.finish(shot.ticket,Err(()),now),Some(FromGame::PublicShotEnd{ok:false,..})));
+        lane.cancel(7,29,13,2);
+        assert!(public_request(&mut lane,7,29,13,3,now));
+        let third=lane.take(7,13,next.size,now).unwrap();
+        assert!(lane.finish(third.ticket,Err(()),now).is_none(),"still one writer marker even after cancel");
+        assert!(lane.begin_reply(7,29,13,2,now).is_none(),"drain retired marker without bytes");
+        assert!(public_request(&mut lane,7,29,13,4,now));
+        lane.expire(2,now+PUBLIC_READY_TTL);
+        assert!(lane.take(7,13,next.size,now+PUBLIC_READY_TTL).is_none());
+        assert!(!lane.ready_due(now+PUBLIC_READY_TTL));
+        confirm_public(&mut lane,next,now+PUBLIC_READY_TTL);
+        assert!(!public_request(&mut lane,7,29,13,4,now+PUBLIC_READY_TTL));
+        assert!(public_request(&mut lane,7,29,13,5,now+PUBLIC_READY_TTL));
+        let deadline=now+PUBLIC_READY_TTL+PUBLIC_REQUEST_TTL;
+        // Heartbeats can renew capability/present evidence, never request TTL.
+        for i in 1..=5 {
+            let at=now+PUBLIC_READY_TTL+Duration::from_secs(i);
+            lane.observe(next,at);
+            assert!(lane.confirm(7,29,13,at));
+            lane.ready_queued=Some(next);
+            assert!(lane.begin_ready(7,29,13,true,at));
+        }
+        assert!(lane.take(7,13,next.size,deadline).is_none());
+        assert!(!public_request(&mut lane,7,29,13,5,deadline));
+        assert!(public_request(&mut lane,7,29,13,6,deadline));
+    }
+
+    #[test]
+    fn w50_public_shot_ordered_writer_revalidates_every_chunk_and_end(){
+        let now=Instant::now();
+        let scope=public_scope(1);
+        let mut lane=PublicShotLane::default();
+        confirm_public(&mut lane,scope,now);
+        assert!(public_request(&mut lane,7,29,13,1,now));
+        let shot=lane.take(7,13,scope.size,now).unwrap();
+        let rgb=vec![42;76800];
+        assert!(matches!(lane.finish(shot.ticket,Ok((128,200,rgb.clone())),now),
+            Some(FromGame::PublicShotStart{connection:29,chain:13,request:1,width:128,height:200})));
+        assert!(lane.begin_reply(29,29,13,1,now).is_none(),"wrong local writer cannot steal");
+        let (ticket,result)=lane.begin_reply(7,29,13,1,now).unwrap();
+        let mut packets=Vec::new();
+        assert_eq!(emit_public_reply(ticket,result,|msg|{
+            assert!(msg.encode().len()+4<64*1024);
+            packets.push(msg);Some(true)
+        }),Some(true));
+        assert_eq!(packets.len(),4);
+        assert!(matches!(&packets[0],FromGame::PublicShotStart{connection:29,chain:13,request:1,..}));
+        let mut rebuilt=Vec::new();
+        for msg in &packets[1..3] {
+            let FromGame::PublicShotChunk{connection,chain,request,offset,bytes}=msg else {panic!("expected chunk")};
+            assert_eq!((*connection,*chain,*request),(29,13,1));
+            assert_eq!(*offset as usize,rebuilt.len());
+            rebuilt.extend_from_slice(bytes);
+        }
+        assert_eq!(rebuilt,rgb);
+        assert!(matches!(&packets[3],FromGame::PublicShotEnd{connection:29,chain:13,request:1,ok:true}));
+        assert!(lane.begin_reply(7,29,13,1,now).is_none());
+        let mut emitted=Vec::new();
+        assert_eq!(emit_public_reply(ticket,Ok((128,200,rgb)),|msg|{
+            if emitted.len()==1 {return None;} // real revocation before any chunk
+            emitted.push(msg);Some(true)
+        }),None);
+        assert_eq!(emitted.len(),1);
+        assert!(matches!(&emitted[0],FromGame::PublicShotStart{..}));
+        lane.cancel(7,29,13,1);
+        assert!(!public_request(&mut lane,7,29,13,2,now),"retired in-flight writer remains the only RGB owner until drained");
+        lane.finish_writer(ticket);
+        assert!(public_request(&mut lane,7,29,13,3,now));
+        let invalid=lane.take(7,13,scope.size,now).unwrap();
+        // A malformed/incorrect actual readback has a scoped failure only,
+        // no old untagged screenshot and no Start or pixel chunk.
+        assert!(matches!(lane.finish(invalid.ticket,Ok((127,200,vec![0;76800])),now),
+            Some(FromGame::PublicShotEnd{connection:29,chain:13,request:3,ok:false})));
+        let (ticket,result)=lane.begin_reply(7,29,13,3,now).unwrap();
+        let mut count=0;
+        assert_eq!(emit_public_reply(ticket,result,|p|{
+            count+=1;assert!(matches!(p,FromGame::PublicShotEnd{ok:false,..}));Some(true)
+        }),Some(true));
+        assert_eq!(count,1);
+    }
 
     #[test]
     fn uiw35_tearing_needs_a_fresh_owned_surface_and_later_real_send() {
