@@ -56,7 +56,7 @@ impl Pane {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Scope {
-    owner: Option<model::SteamId>, epoch: u64, connection: Option<u64>,
+    owner: Option<model::SteamId>, epoch: u64, login: u64, connection: Option<u64>,
     generation: u64, visit: u64, since: u64, online: bool, demo: bool,
 }
 impl Scope {
@@ -66,10 +66,13 @@ impl Scope {
         (bp.active && bp.is_steam_skin() && !bp.in_game() && bp.page()==Page::Settings
             && bp.settings.section==STORE_SETTINGS && generation!=u64::MAX
             && !f.app.exiting && listed_dropdown_root(bp)
+            && !bp.is_lock_screen_active() && !bp.launch_modal_owns_input()
+            && !f.app.overlay.is_visible() && f.app.launch_popup.is_none()
             && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
             && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Store))
             .then_some(Self {
                 owner:crate::offline_ui::session_owner(state),epoch:state.launch_epoch,
+                login:f.app.qam_identity_epochs().0,
                 connection:state.connection_attempt,generation,visit:bp.page_focus_epoch,
                 since:bp.page_since.to_bits(),online:state.online(),demo:f.app.demo,
             })
@@ -79,15 +82,28 @@ impl Scope {
             && !ctx.will_discard() && !settings_dropdown_open(bp)
             && crate::bigpicture::handoff::focused(ctx)
     }
+    fn authenticated(self) -> bool {
+        !self.demo && self.owner.is_some_and(|owner| owner != 0)
+            && self.epoch != 0 && self.login != 0 && self.generation != u64::MAX
+    }
     fn remote(self)->Option<model::SteamId>{
-        (!self.demo && self.online && self.epoch!=0 && self.connection.is_some_and(|n|n!=0))
+        (self.authenticated() && self.online && self.connection.is_some_and(|n|n!=0))
             .then_some(self.owner).flatten()
     }
-    // Only the transport may change while retaining the parent's anchor.
-    // A different login, view generation or owner must not inherit focus/scroll.
+    // Strict equality for every action and result stays unchanged.
     fn same_owner_visit(self, next: Self) -> bool {
-        self.owner.is_some() && self.epoch != 0 && !self.demo
+        self.authenticated() && next.authenticated()
             && Self { connection: next.connection, online: next.online, ..self } == next
+    }
+    // personal_action_generation advances on Link events as well as login.
+    // Only a genuine observed transport change with a separately identical
+    // authenticated login can recover the parent anchor, NEVER the old lease.
+    fn transport_parent_return(self, next: Self) -> bool {
+        self.same_owner_visit(next)
+            || (self.authenticated() && next.authenticated()
+                && (self.connection != next.connection || self.online != next.online)
+                && Self { connection: next.connection, online: next.online,
+                    generation: next.generation, ..self } == next)
     }
 
     fn root_key(self,pane:Pane)->String {
@@ -138,15 +154,18 @@ thread_local! {
     static BACK_FENCE: RefCell<Option<BackFence>> = const { RefCell::new(None) };
 }
 
-fn same_back_visit(scope: Scope, bp: &BigPicture) -> bool {
+fn same_back_surface(scope: Scope, bp: &BigPicture) -> bool {
     bp.active && bp.is_steam_skin() && !bp.in_game()
         && bp.page() == Page::Settings && bp.settings.section == STORE_SETTINGS
         && listed_dropdown_root(bp) && !settings_dropdown_open(bp)
+        && !bp.is_lock_screen_active() && !bp.launch_modal_owns_input()
         && bp.page_focus_epoch == scope.visit && bp.page_since.to_bits() == scope.since
-        && scope.generation != u64::MAX
-        && super::security::personal_action_generation() == scope.generation
         && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
         && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Store)
+}
+fn same_back_visit(scope: Scope, bp: &BigPicture) -> bool {
+    same_back_surface(scope,bp) && scope.generation != u64::MAX
+        && super::security::personal_action_generation() == scope.generation
 }
 
 fn back_consumed(bp: &BigPicture) -> bool {
@@ -223,6 +242,18 @@ fn request_account(view: &mut Active, client: &client::Client) -> bool {
 }
 
 fn poll_account(view: &mut Active, mut clock: impl FnMut() -> Instant) {
+    // A read-only snapshot is never a projection for a disconnected or
+    // unauthenticated panel, even if its reply has already been queued.
+    if view.scope.remote().is_none() {
+        let pending = view.account_pending.take().is_some();
+        let value = view.account_values.take().is_some();
+        if pending || value {
+            view.notice = Notice::Idle;
+            view.revision = view.revision.saturating_add(1);
+            view.ctx.request_repaint();
+        }
+        return;
+    }
     let Some(pending) = view.account_pending.as_mut() else { return; };
     let now = clock();
     let result = if now >= pending.deadline {
@@ -306,14 +337,14 @@ fn register_retirement(ctx:&egui::Context){
             if ctx.will_discard(){return;}
             NAV.with(|slot|{
                 let mut state=slot.borrow_mut();
-                if state.as_ref().is_some_and(|v|v.viewport==ctx.viewport_id()
+                if state.as_ref().is_some_and(|v|&v.ctx==ctx && v.viewport==ctx.viewport_id()
                     &&(v.frame!=ctx.cumulative_frame_nr()||v.pass!=ctx.cumulative_pass_nr())){
                     state.take();
                 }
             });
             BACK_FENCE.with(|slot| {
                 let mut fence=slot.borrow_mut();
-                if fence.as_ref().is_some_and(|v|v.viewport==ctx.viewport_id()
+                if fence.as_ref().is_some_and(|v|&v.ctx==ctx && v.viewport==ctx.viewport_id()
                     &&v.frame!=ctx.cumulative_frame_nr()){fence.take();}
             });
         }));
@@ -371,16 +402,30 @@ fn info(label:impl Into<String>,value:impl Into<String>)->Row{
 /// Close precisely this visit and restore its original parent anchor.
 pub(super) fn consume_back(bp:&mut BigPicture)->bool{
     let view=NAV.with(|slot|slot.borrow_mut().take());
-    let Some(view)=view else {
+    let Some(mut view)=view else {
         // The explicit row Back, the queued controller B and the existing
         // parent rail observation share this one visit. A duplicate edge
         // in this same frame must not close the newly restored root as well.
         if back_consumed(bp) { bp.focus.take_press(); return true; }
         return false;
     };
-    if !same_back_visit(view.scope, bp) || view.viewport!=view.ctx.viewport_id() {
-        // Retire the stale receiver, never restore another login's opener.
+    if !same_back_surface(view.scope, bp) || view.viewport!=view.ctx.viewport_id() {
+        // The old child no longer owns B (e.g. a higher PIN surface).
         return false;
+    }
+    if !same_back_visit(view.scope, bp) {
+        // The link/login event can precede paint in this exact frame. B owns
+        // only the old child; immediately drop every capability/value, but
+        // defer anchor recovery until panel_rows sees the real current login.
+        // Never restore another account's focus or forward this B to the root.
+        view.pending=None;view.account_pending=None;view.values=None;view.account_values=None;
+        view.account_editor=AccountEditor::Idle;view.editor_lease=Arc::new(());
+        view.notice=Notice::Idle;view.revision=view.revision.saturating_add(1);
+        bp.focus.take_press();bp.focus.retire_drawer_pointer_for_repaint();
+        bp.settings.pending_step=None;
+        view.ctx.request_repaint();
+        NAV.with(|slot|*slot.borrow_mut()=Some(view));
+        return true;
     }
     let opener=view.opener;
     let scope=view.scope;
@@ -390,7 +435,8 @@ pub(super) fn consume_back(bp:&mut BigPicture)->bool{
 
 fn restore_parent(view: Active, scope: Scope, opener: Id, bp: &mut BigPicture) {
     let scroll=bp.scroller("rows");scroll.pos=view.old_scroll.0;scroll.target=view.old_scroll.1;
-    bp.focus.take_press();bp.focus.redirect_direction(opener);
+    bp.focus.take_press();bp.focus.retire_drawer_pointer_for_repaint();
+    bp.focus.redirect_direction(opener);bp.preferred=Some(opener);
     bp.settings.last_focus=Some(opener);bp.settings.last_row_index=None;
     bp.settings.rows_paused=None;bp.settings.pending_step=None;
     let frame=view.ctx.cumulative_frame_nr();
@@ -401,9 +447,16 @@ fn restore_parent(view: Active, scope: Scope, opener: Id, bp: &mut BigPicture) {
 }
 pub(super) fn panel_current(serial:u64,bp:&BigPicture,f:&Frame<'_>,ctx:&egui::Context)->bool{
     NAV.with(|slot|slot.borrow().as_ref().is_some_and(|v|{
-        v.serial==serial && v.viewport==ctx.viewport_id() && v.scope.action_current(bp,f,ctx)
+        v.serial==serial && &v.ctx==ctx && v.viewport==ctx.viewport_id() && v.scope.action_current(bp,f,ctx)
             && v.frame==ctx.cumulative_frame_nr() && v.pass==ctx.cumulative_pass_nr()
     }))
+}
+
+/// The distinct local Aurora filters stay behind their own currently
+/// authenticated Store disclosure; anonymous/replaced panels cannot edit.
+pub(super) fn panel_local_current(serial:u64,bp:&BigPicture,f:&Frame<'_>,ctx:&egui::Context)->bool {
+    panel_current(serial,bp,f,ctx)
+        && NAV.with(|slot|slot.borrow().as_ref().is_some_and(|v|v.scope.authenticated()))
 }
 
 fn queue_rows(view:&Active)->Vec<Row>{
@@ -419,7 +472,7 @@ fn queue_rows(view:&Active)->Vec<Row>{
     let mut rows=vec![info(view.pane.title(),status)];
     for index in 0..6u8 {
         let title=field_label(index as usize);
-        let known=view.values.and_then(|v|v[index as usize]);
+        let known=view.scope.remote().and_then(|_|view.values.and_then(|v|v[index as usize]));
         if let Some(on)=known {
             let enabled=view.pending.is_none() && view.scope.remote().is_some();
             rows.push(toggle_enabled(child_key(serial,revision,&format!("flag-{index}")),&title,
@@ -457,7 +510,7 @@ fn queue_rows(view:&Active)->Vec<Row>{
 fn account_copy_available(scope: Scope, pane: Pane) -> bool {
     // The destination is public, but only the current eligible account panel
     // may issue this action. Offline is allowed without asserting a connection.
-    pane.official_editor() && !scope.demo && scope.owner.is_some() && scope.epoch != 0
+    pane.official_editor() && scope.authenticated()
 }
 
 fn account_editor_available(view: &Active) -> bool {
@@ -511,13 +564,16 @@ fn account_flag(value: Option<bool>) -> &'static str {
 fn account_rows(view: &Active) -> Vec<Row> {
     let serial = view.serial;
     let revision = view.revision;
+    let current_values = if view.scope.remote().is_some() && view.account_pending.is_none() {
+        view.account_values
+    } else { None };
     let status = if view.scope.remote().is_none() { t!("This page needs a connection to Steam.") }
         else if view.account_pending.is_some() { t!("Checking") }
         else if view.notice == Notice::Failed { t!("Unavailable") }
-        else if account_known(view.pane, view.account_values) { t!("Ready") }
+        else if account_known(view.pane, current_values) { t!("Ready") }
         else { t!("Unknown") };
     let mut rows = vec![info(t!("Steam account"),status)];
-    let value = view.account_values.unwrap_or_default();
+    let value = current_values.unwrap_or_default();
     match view.pane {
         Pane::Platform => {
             rows.push(info("Windows",account_flag(value.platform_windows)));
@@ -674,7 +730,7 @@ fn queue_revision_focus(
     None
 }
 
-pub(super) struct PanelRows {pub pane:Pane,pub serial:u64,pub rows:Vec<Row>}
+pub(super) struct PanelRows {pub pane:Pane,pub serial:u64,pub authenticated:bool,pub rows:Vec<Row>}
 fn parent_rail_return(current:Option<Id>,same_scope:bool)->bool {
     same_scope && current==Some(nav_id(STORE_SETTINGS))
 }
@@ -694,12 +750,22 @@ pub(super) fn panel_rows(bp:&mut BigPicture,f:&Frame<'_>)->Option<PanelRows>{
         let mut state=slot.borrow_mut();
         if state.as_ref().is_some_and(|v| current_scope != Some(v.scope)) {
             let view = state.take()?;
-            if let Some(scope) = current_scope.filter(|s| view.scope.same_owner_visit(*s))
+            if let Some(scope) = current_scope.filter(|s| view.scope.transport_parent_return(*s))
                 && view.viewport == view.ctx.viewport_id() {
                 // Do not poll a reply from the old connection. Return to the
                 // exact same parent category, keyed to the current scope.
                 let opener = row_id(&scope.root_key(view.pane));
                 restore_parent(view, scope, opener, bp);
+            } else if current_scope.is_some() {
+                // Do not restore a private child's anchor or row input into
+                // a different login. The real Store rail is the safe target.
+                let rail=nav_id(STORE_SETTINGS);
+                let scroll=bp.scroller("rows");scroll.pos=0.0;scroll.target=0.0;
+                bp.focus.take_press();bp.focus.retire_drawer_pointer_for_repaint();
+                bp.focus.redirect_direction(rail);bp.preferred=Some(rail);
+                bp.settings.last_focus=Some(rail);bp.settings.last_row_index=None;
+                bp.settings.rows_paused=None;bp.settings.pending_step=None;
+                bp.settings.root_row_ids.clear();
             }
             return None;
         }
@@ -753,7 +819,7 @@ pub(super) fn panel_rows(bp:&mut BigPicture,f:&Frame<'_>)->Option<PanelRows>{
         } else if active.pane != Pane::Mature {
             rows.push(info(active.pane.title(),t!("This preference is unavailable.")));
         }
-        Some(PanelRows{pane:active.pane,serial,rows})
+        Some(PanelRows{pane:active.pane,serial,authenticated:active.scope.authenticated(),rows})
     })
 }
 
@@ -765,7 +831,7 @@ mod tests {
         assert!(Pane::Platform.account_readback() && Pane::Broadcasts.account_readback() && Pane::Exclusions.account_readback());
         assert!(!Pane::Discovery.account_readback() && !Pane::NewOnSteam.account_readback() && !Pane::Mature.account_readback());
         assert_eq!(Pane::Platform.queue(),None);
-        let old=Scope{owner:Some(7),epoch:1,connection:Some(2),generation:3,visit:4,since:0,online:true,demo:false};
+        let old=Scope{owner:Some(7),epoch:1,login:9,connection:Some(2),generation:3,visit:4,since:0,online:true,demo:false};
         assert_eq!(old.remote(),Some(7));
         assert_eq!(Scope{online:false,..old}.remote(),None);
         assert_eq!(Scope{connection:None,..old}.remote(),None);
@@ -793,7 +859,7 @@ mod tests {
     fn w52_account_late_reply_and_browser_launch_do_not_confirm() {
         let now=Instant::now();
         let ctx=egui::Context::default();
-        let scope=Scope{owner:Some(7),epoch:1,connection:Some(2),generation:3,visit:4,since:0,online:true,demo:false};
+        let scope=Scope{owner:Some(7),epoch:1,login:9,connection:Some(2),generation:3,visit:4,since:0,online:true,demo:false};
         for (late,cross_deadline,blur) in [(false,false,false),(true,false,false),(false,true,false),(false,false,true)] {
             let (tx,rx)=oneshot::channel();
             let lease=Arc::new(());
@@ -830,7 +896,7 @@ mod tests {
 
     #[test]
     fn w52_store_portal_copy_offline_and_stale_read_retirement() {
-        let offline=Scope{owner:Some(7),epoch:1,connection:None,generation:3,visit:4,since:0,online:false,demo:false};
+        let offline=Scope{owner:Some(7),epoch:1,login:9,connection:None,generation:3,visit:4,since:0,online:false,demo:false};
         assert!(account_copy_available(offline,Pane::Platform));
         assert!(account_copy_available(offline,Pane::Mature));
         assert!(!account_copy_available(offline,Pane::Discovery));
@@ -873,7 +939,7 @@ mod tests {
         bp.open_settings_at(STORE_SETTINGS,1.0);
         apply_live_skin_with_path(&ctx,&mut bp.settings,ActiveSkin::SteamGameMode,None);
         bp.sync_skin_with_ctx(&ctx);
-        let owner=Scope{owner:Some(7),epoch:1,connection:Some(2),
+        let owner=Scope{owner:Some(7),epoch:1,login:9,connection:Some(2),
             generation:super::super::security::personal_action_generation(),
             visit:bp.page_focus_epoch,since:bp.page_since.to_bits(),online:true,demo:false};
         let opener=row_id(&owner.root_key(Pane::Discovery));
@@ -916,7 +982,7 @@ mod tests {
     fn w51_expired_queue_reply_cannot_become_a_confirmed_preference() {
         let ctx=egui::Context::default();
         let now=Instant::now();
-        let scope=Scope{owner:Some(7),epoch:1,connection:Some(2),generation:3,
+        let scope=Scope{owner:Some(7),epoch:1,login:9,connection:Some(2),generation:3,
             visit:4,since:0,online:true,demo:false};
         for (read_at,send_reply,cross_deadline,want) in [
             (now,true,false,Notice::Saved),
@@ -994,7 +1060,7 @@ mod tests {
 
     #[test]
     fn w52_store_connection_replacement_recovers_only_same_owner_visit() {
-        let scope=Scope{owner:Some(7),epoch:1,connection:Some(2),generation:3,
+        let scope=Scope{owner:Some(7),epoch:1,login:9,connection:Some(2),generation:3,
             visit:4,since:0,online:true,demo:false};
         let offline=Scope{connection:None,online:false,..scope};
         assert!(scope.same_owner_visit(offline));
@@ -1010,6 +1076,99 @@ mod tests {
     }
 
     #[test]
+    fn w52_store_typed_transport_anchor_uses_independent_login_and_no_old_authority() {
+        let live=Scope{owner:Some(7),epoch:1,login:9,connection:Some(2),generation:3,
+            visit:4,since:0,online:true,demo:false};
+        let disconnected=Scope{connection:None,online:false,generation:4,..live};
+        let reconnected=Scope{connection:Some(5),online:true,generation:5,..live};
+        assert!(live.transport_parent_return(disconnected));
+        assert!(disconnected.transport_parent_return(reconnected));
+        assert_ne!(live,disconnected);
+        assert_eq!(disconnected.remote(),None);
+        assert!(account_copy_available(disconnected,Pane::Mature));
+        for stale in [
+            Scope{login:10,..disconnected}, Scope{owner:Some(8),..disconnected},
+            Scope{owner:None,..disconnected}, Scope{owner:Some(0),..disconnected},
+            Scope{epoch:2,..disconnected}, Scope{visit:5,..disconnected},
+            Scope{generation:u64::MAX,..disconnected}, Scope{demo:true,..disconnected},
+            Scope{generation:4,..live},
+        ] {
+            assert!(!live.transport_parent_return(stale));
+        }
+        assert!(!account_copy_available(Scope{login:0,..live},Pane::Platform));
+        assert!(!account_copy_available(Scope{owner:Some(0),..live},Pane::Platform));
+    }
+
+    #[test]
+    fn w52_store_typed_back_before_link_repaint_retires_without_old_focus_or_second_back() {
+        retire();
+        let ctx=egui::Context::default();
+        let mut bp=BigPicture::default();
+        bp.active=true;
+        bp.open_settings_at(STORE_SETTINGS,1.0);
+        apply_live_skin_with_path(&ctx,&mut bp.settings,ActiveSkin::SteamGameMode,None);
+        bp.sync_skin_with_ctx(&ctx);
+        let scope=Scope{owner:Some(7),epoch:1,login:9,connection:Some(2),
+            generation:super::super::security::personal_action_generation().wrapping_add(1),
+            visit:bp.page_focus_epoch,since:bp.page_since.to_bits(),online:true,demo:false};
+        let opener=row_id(&scope.root_key(Pane::Platform));
+        let child=row_id(&child_key(24,0,"back"));
+        let (tx,rx)=oneshot::channel();
+        let lease=Arc::new(());let weak=Arc::downgrade(&lease);
+        let mut pending=Some(AccountPending{_lease:lease,reply:rx,deadline:Instant::now()+MAX_REQUEST});
+        ctx.run_ui(egui::RawInput{focused:true,..Default::default()},|ui| {
+            if pending.is_none(){return;}
+            let c=ui.ctx();
+            NAV.with(|slot|*slot.borrow_mut()=Some(Active{
+                scope,pane:Pane::Platform,serial:24,revision:0,rendered_revision:0,
+                viewport:c.viewport_id(),ctx:c.clone(),frame:c.cumulative_frame_nr(),pass:c.cumulative_pass_nr(),
+                opener,old_scroll:(42.0,47.0),values:None,pending:None,notice:Notice::Checking,
+                account_values:Some(client::StoreAccountPreferences{platform_linux:Some(true),..Default::default()}),
+                account_pending:pending.take(),account_editor:AccountEditor::Idle,
+                editor_lease:Arc::new(()),refresh_focus:RefreshFocus::default(),
+            }));
+            bp.focus.current=Some(child);
+            assert!(consume_back(&mut bp));
+            assert!(consume_back(&mut bp),"duplicate B stays on the retired child until real scope paint");
+            assert_eq!(bp.focus.current,Some(child));
+            assert!(tx.is_closed() && weak.upgrade().is_none());
+            NAV.with(|slot| {
+                let state=slot.borrow();let view=state.as_ref().unwrap();
+                assert!(view.account_pending.is_none() && view.account_values.is_none());
+                assert_eq!(view.old_scroll,(42.0,47.0));
+            });
+        }).textures_delta.clear();
+        retire();
+    }
+
+    #[test]
+    fn w52_store_typed_offline_read_never_projects_queued_old_values() {
+        let ctx=egui::Context::default();
+        let scope=Scope{owner:Some(7),epoch:1,login:9,connection:None,generation:4,
+            visit:4,since:0,online:false,demo:false};
+        let now=Instant::now();
+        let (tx,reply)=oneshot::channel();
+        let lease=Arc::new(());
+        let weak=Arc::downgrade(&lease);
+        let known=client::StoreAccountPreferences{platform_windows:Some(true),platform_linux:Some(false),..Default::default()};
+        let mut view=Active{scope,pane:Pane::Platform,serial:12,revision:3,rendered_revision:3,
+            viewport:ctx.viewport_id(),ctx:ctx.clone(),frame:0,pass:0,
+            opener:row_id(&scope.root_key(Pane::Platform)),old_scroll:(32.0,49.0),values:None,
+            pending:None,notice:Notice::Checking,account_values:Some(known),
+            account_pending:Some(AccountPending{_lease:lease,reply,deadline:now+MAX_REQUEST}),
+            account_editor:AccountEditor::Idle,editor_lease:Arc::new(()),refresh_focus:RefreshFocus::default()};
+        assert!(tx.send(Ok(known)).is_ok());
+        let rows=account_rows(&view);
+        assert!(rows.iter().any(|r|matches!(r,Row::Info{label,value}
+            if label=="Windows" && value==t!("Unknown"))));
+        poll_account(&mut view,||now);
+        assert!(view.account_pending.is_none() && view.account_values.is_none() && weak.upgrade().is_none());
+        assert_eq!(view.revision,4);
+        assert_eq!(view.old_scroll,(32.0,49.0));
+        assert!(account_copy_available(view.scope,view.pane));
+    }
+
+    #[test]
     fn w50_store_queue_kind_and_six_optional_flags_are_exact() {
         assert_eq!(Pane::Discovery.queue(),Some(0));assert_eq!(Pane::NewOnSteam.queue(),Some(3));
         assert_eq!(Pane::Mature.queue(),None);
@@ -1022,7 +1181,7 @@ mod tests {
     }
     #[test]
     fn w50_store_scope_queue_rejects_unknown_and_changed_session(){
-        let old=Scope{owner:Some(7),epoch:1,connection:Some(2),generation:3,visit:4,since:0,online:true,demo:false};
+        let old=Scope{owner:Some(7),epoch:1,login:9,connection:Some(2),generation:3,visit:4,since:0,online:true,demo:false};
         assert_eq!(old.remote(),Some(7));
         assert_eq!(Scope{online:false,..old}.remote(),None);
         assert_eq!(Scope{connection:None,..old}.remote(),None);
