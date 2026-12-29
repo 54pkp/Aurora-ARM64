@@ -12,8 +12,10 @@ mod comment_thread;
 pub use comment_thread::{
     FriendStatusThread, FriendThreadComment, FriendThreadCursor, FriendThreadPage,
     FriendThreadReadError, FriendThreadReceipt, FriendThreadView, StatusThreadSource,
-    read_friend_status_thread,
+    read_friend_status_thread, FriendThreadActionEffect, FriendThreadActionError, FriendThreadIntent,
+    FriendThreadRating,
 };
+pub(crate) use comment_thread::{ActionPhase, ActionResult, PreparedAction, perform_friend_thread_action};
 mod parse;
 use model::SteamId;
 

@@ -7045,6 +7045,108 @@ async fn next_home_thread_read(job: &mut Option<HomeThreadRead>) -> crate::feed:
     }
 }
 
+// One action job and one actor-owned review for Home OR Detail. A retained
+// review is checked on every Online reducer turn, so a friendship/transport/
+// family/visit loss cannot be resurrected by an equal-looking later snapshot.
+struct HomeThreadActionReview {
+    target: crate::feed::FriendStatusThread,
+    generation: u64,
+    access: crate::HomeFriendThreadAccess,
+    current_visit: Box<dyn Fn() -> bool + Send + Sync>,
+    deadline: std::time::Instant,
+    live: Arc<std::sync::atomic::AtomicBool>,
+}
+impl Drop for HomeThreadActionReview {
+    fn drop(&mut self) { self.live.store(false, std::sync::atomic::Ordering::Release); }
+}
+impl HomeThreadActionReview {
+    fn current(&self, st: &Online) -> bool {
+        self.generation == st.generation && self.access.is_current()
+            && std::time::Instant::now() < self.deadline && (self.current_visit)()
+            && HomeThreadAction::live_target(&self.target, st)
+    }
+    fn matches(&self, request: &crate::ClaimedFriendThreadAction, st: &Online) -> bool {
+        self.current(st) && self.target == request.target
+            && request.previous_review.as_ref().is_some_and(|weak| weak.ptr_eq(&Arc::downgrade(&self.live)))
+            && request.previous_access.as_ref().is_some_and(|access| access.0.ptr_eq(&self.access.0))
+    }
+}
+struct HomeThreadAction {
+    request: crate::ClaimedFriendThreadAction,
+    generation: u64,
+    access: crate::HomeFriendThreadAccess,
+    task: std::pin::Pin<Box<dyn Future<Output=Result<crate::feed::ActionResult, crate::feed::FriendThreadActionError>> + Send>>,
+}
+impl HomeThreadAction {
+    fn live_target(target: &crate::feed::FriendStatusThread, st: &Online) -> bool {
+        st.live_social() && st.account != "demo" && st.voice.friends_ready
+            && target.home_transport(st.me, st.launch_epoch)
+                .is_some_and(|friend| st.friends.get(&friend) == Some(&Relationship::Friend))
+    }
+    fn live(request: &crate::ClaimedFriendThreadAction, st: &Online) -> bool {
+        Self::live_target(&request.target, st) && (request.current())()
+    }
+    fn start(mut request: crate::ClaimedFriendThreadAction, st: &Online,
+        review: &mut Option<HomeThreadActionReview>) -> Option<Self> {
+        let Some(access) = st.home_thread_family.permit(request.family_id).filter(|a| a.is_current())
+            .filter(|_| Self::live(&request, st)) else {
+                request.finish(None, None); return None;
+            };
+        let Some(phase) = request.phase.take() else {
+            request.finish(None, None); return None;
+        };
+        match &phase {
+            crate::feed::ActionPhase::Prepare(_) => { *review = None; }
+            crate::feed::ActionPhase::Confirm(offer) => {
+                if !offer.matches(&request.target)
+                    || !review.as_ref().is_some_and(|r| r.matches(&request, st))
+                    || !request.previous_access.as_ref().is_some_and(|prior|
+                        prior.is_current() && prior.0.ptr_eq(&access.0)) {
+                    request.finish(None, None); return None;
+                }
+                // Consume the actor-owned review exactly once, before
+                // any await/write. Its token cannot be replayed by a clone.
+                *review = None;
+            }
+        }
+        let current = request.current();
+        let lease = crate::HomeFriendThreadAccess(access.0.clone());
+        let conn = st.conn.clone();
+        let target = request.target.clone();
+        let task = Box::pin(async move {
+            crate::feed::perform_friend_thread_action(&conn, &target, phase,
+                || current() && lease.is_current()).await
+        });
+        Some(Self { request, generation: st.generation, access, task })
+    }
+    fn current(&self, st: &Online) -> bool {
+        self.generation == st.generation && self.access.is_current() && Self::live(&self.request, st)
+    }
+    fn finish(self, result: Result<crate::feed::ActionResult, crate::feed::FriendThreadActionError>,
+        st: &Online, review: &mut Option<HomeThreadActionReview>) {
+        if !self.current(st) {
+            self.request.finish(None, None); return;
+        }
+        let token = if let Ok(crate::feed::ActionResult::Review(offer)) = &result {
+            let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let token = Arc::downgrade(&live);
+            *review = Some(HomeThreadActionReview {
+                target: self.request.target.clone(), generation: self.generation,
+                access: crate::HomeFriendThreadAccess(self.access.0.clone()),
+                current_visit: Box::new(self.request.review_current()),
+                deadline: offer.expires(), live,
+            });
+            Some(token)
+        } else { None };
+        self.request.finish(Some((result, self.access)), token);
+    }
+}
+
+async fn next_home_thread_action(job: &mut Option<HomeThreadAction>)
+    -> Result<crate::feed::ActionResult, crate::feed::FriendThreadActionError> {
+    match job { Some(job) => job.task.as_mut().await, None => std::future::pending().await }
+}
+
 struct Online {
     osk_read: OskListRead,
     home_thread_family: HomeThreadFamily,
@@ -9593,6 +9695,8 @@ async fn online(
     let mut community_floor = community_order();
     let mut status_posts = StatusPostWindow::default();
     let mut home_thread_read: Option<HomeThreadRead> = None;
+    let mut home_thread_action: Option<HomeThreadAction> = None;
+    let mut home_thread_review: Option<HomeThreadActionReview> = None;
     let mut group_requests = crate::chat_groups::GroupWindow::default();
     launch::repair_registry();
     let (ipc_server, mut ipc_rx) = crate::ipc::Server::start();
@@ -10405,7 +10509,18 @@ async fn online(
                 job.request.send(crate::HomeFriendThreadReply::Unknown);
             }
         }
+        if home_thread_review.as_ref().is_some_and(|review| !review.current(&st)) {
+            home_thread_review = None;
+        }
+        if home_thread_action.as_ref().is_some_and(|job| !job.current(&st)) {
+            if let Some(job) = home_thread_action.take() { job.request.finish(None, None); }
+        }
         tokio::select! {
+            result = next_home_thread_action(&mut home_thread_action) => {
+                if let Some(job) = home_thread_action.take() {
+                    job.finish(result, &st, &mut home_thread_review);
+                }
+            }
             receipt = next_home_thread_read(&mut home_thread_read) => {
                 if let Some(job) = home_thread_read.take() {
                     let reply = if job.current(&st) {
@@ -12875,17 +12990,31 @@ async fn online(
                     }
                 }
                 Some(Command::ReadHomeFriendThread(request)) => {
-                    if let Some(claimed) = request.claim_for_slot(home_thread_read.is_some()) {
+                    if let Some(claimed) = request.claim_for_slot(home_thread_read.is_some() || home_thread_action.is_some()) {
                         if claimed.is_detail_source() == Some(false) {
                             home_thread_read = HomeThreadRead::start(claimed, &st);
                         } else { claimed.send(crate::HomeFriendThreadReply::Unknown); }
                     }
                 }
                 Some(Command::ReadDetailFriendThread(request)) => {
-                    if let Some(claimed) = request.claim_for_slot(home_thread_read.is_some()) {
+                    if let Some(claimed) = request.claim_for_slot(home_thread_read.is_some() || home_thread_action.is_some()) {
                         if claimed.is_detail_source() == Some(true) {
                             home_thread_read = HomeThreadRead::start(claimed, &st);
                         } else { claimed.send(crate::HomeFriendThreadReply::Unknown); }
+                    }
+                }
+                Some(Command::HomeFriendThreadAction(request)) => {
+                    if let Some(claimed) = request.claim_for_slot(home_thread_read.is_some() || home_thread_action.is_some()) {
+                        if claimed.is_detail_source() == Some(false) {
+                            home_thread_action = HomeThreadAction::start(claimed, &st, &mut home_thread_review);
+                        } else { claimed.finish(None, None); }
+                    }
+                }
+                Some(Command::DetailFriendThreadAction(request)) => {
+                    if let Some(claimed) = request.claim_for_slot(home_thread_read.is_some() || home_thread_action.is_some()) {
+                        if claimed.is_detail_source() == Some(true) {
+                            home_thread_action = HomeThreadAction::start(claimed, &st, &mut home_thread_review);
+                        } else { claimed.finish(None, None); }
                     }
                 }
                 Some(Command::PostStatusScoped(request)) => status_posts.submit(request, &st),
