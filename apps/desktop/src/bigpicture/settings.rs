@@ -1055,8 +1055,12 @@ fn w11_matrix_skips_missing_cells_and_leaves_real_edges_to_standard_navigation()
     assert_eq!(notification_matrix_neighbour(origin, Dir::Left, &all), None);
     // Preserve the old same-column/skip-missing assertions, now in the actual
     // official friend game-start, online, direct chat order.
-    assert_eq!(notification_matrix_neighbour(id("notif-screenshot-sound"), Dir::Down, &all), Some(id("notif-friend-ingame-sound")));
-    let subset: Vec<_> = all.iter().copied().filter(|&k| k != id("notif-screenshot-sound")).collect();
+    assert_eq!(notification_matrix_neighbour(id("notif-screenshot-sound"), Dir::Down, &all), Some(id("notif-recording-sound")));
+    assert_eq!(notification_matrix_neighbour(id("notif-recording-sound"), Dir::Down, &all), Some(id("notif-friend-ingame-sound")));
+    assert_eq!(notification_matrix_neighbour(id("notif-recording"), Dir::Right, &all), Some(id("notif-recording-sound")));
+    let no_recording: Vec<_> = all.iter().copied().filter(|&k| k != id("notif-recording-sound")).collect();
+    assert_eq!(notification_matrix_neighbour(id("notif-screenshot-sound"), Dir::Down, &no_recording), Some(id("notif-friend-ingame-sound")));
+    let subset: Vec<_> = no_recording.into_iter().filter(|&k| k != id("notif-screenshot-sound")).collect();
     assert_eq!(notification_matrix_neighbour(id("notif-downloads-sound"), Dir::Down, &subset), Some(id("notif-friend-ingame-sound")));
     assert!(notification_matrix_neighbour(id("notif-screenshot-sound"), Dir::Down, &subset).is_none());
     assert_eq!(notification_matrix_neighbour(id("notif-friend-ingame-sound"), Dir::Left, &all), Some(id("notif-friend-ingame")));

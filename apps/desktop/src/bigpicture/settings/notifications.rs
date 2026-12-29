@@ -639,6 +639,14 @@ fn local_notification_event_rows_observed(policy: &notif_rules::NotificationPoli
             t!("Screenshot pop-ups while playing"), EventCategory::ScreenshotSaved, Channel::WhilePlaying,
             t!("Screenshot confirmation can remain visible during Do Not Disturb.")),
     ]);
+    for (key, (channel, suffix, note)) in NOTIFICATION_PAIR_KEYS[6].into_iter().zip([
+        (Channel::Popup, t!("Pop-ups"), t!("Show a save confirmation even during Do Not Disturb.")),
+        (Channel::Sound, t!("Play sound"), t!("Play a sound for a confirmed save, even when its pop-up is off.")),
+        (Channel::WhilePlaying, t!("While playing"), t!("Allow the selected pop-up and sound during games.")),
+    ]) {
+        rows.push(local_notification_cell(policy, observation, readable, key,
+            &format!("{} · {suffix}", event_matrix_title(6)), EventCategory::RecordingSaved, channel, note));
+    }
     rows.push(Row::Info {
         label: t!("Friends notifications").into(),
         value: t!("Pop-ups").into(),
@@ -678,13 +686,14 @@ fn local_notification_event_rows_observed(policy: &notif_rules::NotificationPoli
 
 
 /// Provider-backed event triplets in their exact displayed matrix order.
-pub(super) const NOTIFICATION_PAIR_KEYS: [[&str; 3]; 9] = [
+pub(super) const NOTIFICATION_PAIR_KEYS: [[&str; 3]; 10] = [
     ["notif-achievements", "notif-achievements-sound", "notif-achievements-ingame"],
     ["notif-controller-connected", "notif-controller-connected-sound", "notif-controller-connected-ingame"],
     ["notif-controller-disconnected", "notif-controller-disconnected-sound", "notif-controller-disconnected-ingame"],
     ["notif-controller-battery", "notif-controller-battery-sound", "notif-controller-battery-ingame"],
     ["notif-downloads", "notif-downloads-sound", "notif-downloads-ingame"],
     ["notif-screenshot", "notif-screenshot-sound", "notif-screenshot-ingame"],
+    ["notif-recording", "notif-recording-sound", "notif-recording-ingame"],
     ["notif-friend-ingame", "notif-friend-ingame-sound", "notif-friend-ingame-while-playing"],
     ["notif-friend-online", "notif-friend-online-sound", "notif-friend-online-ingame"],
     ["notif-chat-message-toast", "notif-chat-message-sound", "notif-chat-message-ingame"],
@@ -698,9 +707,10 @@ fn event_matrix_title(index: usize) -> &'static str {
         3 => t!("Controller battery low"),
         4 => t!("Download complete"),
         5 => t!("Screenshot saved"),
-        6 => t!("Friend starts a game"),
-        7 => t!("Friend online"),
-        8 => t!("New chat messages"),
+        6 => t!("Recording or replay saved"),
+        7 => t!("Friend starts a game"),
+        8 => t!("Friend online"),
+        9 => t!("New chat messages"),
         _ => unreachable!("validated event matrix index"),
     }
 }
@@ -758,9 +768,9 @@ pub(super) fn notification_matrix_layout(rows: Vec<Row>, paired: bool) -> (Vec<N
     let combined = start.and_then(|i| rows.get(i + 7)).is_some_and(|row|
         matches!(row, Row::Toggle { key, .. } if key == NOTIFICATION_PAIR_KEYS[3][0]));
     let (friends_heading, events): (usize, &[(usize, usize)]) = if combined {
-        (16, &[(0,1), (1,4), (3,7), (4,10), (5,13), (6,23), (7,20), (8,17)])
+        (19, &[(0,1), (1,4), (3,7), (4,10), (5,13), (6,16), (7,26), (8,23), (9,20)])
     } else {
-        (19, &[(0,1), (1,4), (2,7), (3,10), (4,13), (5,16), (6,26), (7,23), (8,20)])
+        (22, &[(0,1), (1,4), (2,7), (3,10), (4,13), (5,16), (6,19), (7,29), (8,26), (9,23)])
     };
     let block_len = 2 + events.len() * 3;
     let valid = paired && start.is_some_and(|start| {
@@ -784,7 +794,7 @@ pub(super) fn notification_matrix_layout(rows: Vec<Row>, paired: bool) -> (Vec<N
     let mut output: Vec<_> = rows[..start].iter_mut().map(|r| Ordinary(r.take().unwrap())).collect();
     let mut while_playing = Vec::new();
     for &(event, offset) in events {
-        if event == 0 || event == 6 {
+        if event == 0 || event == 7 {
             let heading = start + if event == 0 { 0 } else { friends_heading };
             let Row::Info { label, .. } = rows[heading].take().unwrap() else { unreachable!() };
             output.push(Heading { label, columns: true });
@@ -927,7 +937,7 @@ fn persisted_notif_rows(
     [
         persisted_notif_choice(
             "notif-popup-schedule", t!("Show routine pop-ups..."),
-            t!("Choose when to permit routine notifications. Screenshot confirmations and independent safety alerts are separate."),
+            t!("Choose when to permit routine notifications. Save confirmations and independent safety alerts are separate."),
             PopupSchedule::ALL, popup_schedule_label, policy.popup_schedule(),
             notif_rules::PolicyEdit::Schedule, observation,
         ),
@@ -942,11 +952,12 @@ fn persisted_notif_rows(
 
 // These are real locally editable categories, not account delivery targets
 // or per-game profiles. Keep option identity independent of translated text.
-const NOTIFICATION_PREVIEW_EVENTS: [(EventCategory, &str, fn() -> &'static str); 7] = [
+const NOTIFICATION_PREVIEW_EVENTS: [(EventCategory, &str, fn() -> &'static str); 8] = [
     (EventCategory::AchievementUnlocked, "achievement", || t!("Achievement unlocked")),
     (EventCategory::ControllerLowBattery, "controller-low-battery", || t!("Controller battery low")),
     (EventCategory::DownloadComplete, "download", || t!("Download complete")),
     (EventCategory::ScreenshotSaved, "screenshot", || t!("Screenshot saved")),
+    (EventCategory::RecordingSaved, "recording", || t!("Recording or replay saved")),
     (EventCategory::ChatMessage, "chat", || t!("New chat messages")),
     (EventCategory::FriendOnline, "friend-online", || t!("Friend online")),
     (EventCategory::FriendInGame, "friend-ingame", || t!("Friend game start")),
@@ -965,6 +976,8 @@ fn notification_preview_channels(
     let local_sound = policy.allows_sound(category, in_game);
     match category {
         EventCategory::ScreenshotSaved => (popup.screenshots, !flags.do_not_disturb && local_sound),
+        // Explicit recording feedback bypasses quiet mode visually only.
+        EventCategory::RecordingSaved => (local_popup, popup.steam && local_sound),
         EventCategory::AchievementUnlocked => (in_game && popup.achievements, in_game && popup.steam && local_sound),
         EventCategory::ChatMessage => (
             flags.toast_messages && !flags.do_not_disturb && local_popup,
@@ -1028,8 +1041,9 @@ fn notification_playing_override_row(
     };
     choice(
         "notif-preview-playing", t!("Allow this category while playing"),
-        if current.is_some() { t!("The pop-up and quiet-mode settings still apply.") }
-        else { t!("Notifications unavailable") },
+        if current.is_none() { t!("Notifications unavailable") }
+        else if category == EventCategory::RecordingSaved { t!("Allow the selected pop-up and sound during games.") }
+        else { t!("The pop-up and quiet-mode settings still apply.") },
         current.map_or(t!("Unavailable"), |on| if on { t!("On") } else { t!("Off") }).into(),
         current != Some(true), current != Some(false), step,
     )
@@ -1871,7 +1885,7 @@ mod notif_persist_tests {
             assert!(policy.toggle_cell(EventCategory::FriendOnline, Channel::Popup));
             let original = local_notification_event_rows(&policy);
             let expected = cells(&original);
-            assert_eq!(expected.len(),27);
+            assert_eq!(expected.len(),30);
             let (projected, paired) = notification_matrix_layout(original,true);
             assert!(paired);
             let mut found = std::collections::BTreeMap::new();
@@ -1971,7 +1985,7 @@ mod notif_persist_tests {
             DownloadPlayingPopupReason::PolicyApplies, true);
         let (layout, paired) = notification_matrix_layout(project(true), true);
         assert!(paired);
-        assert_eq!(layout.iter().filter(|r| matches!(r, NotificationLayoutRow::Pair { .. })).count(), 8);
+        assert_eq!(layout.iter().filter(|r| matches!(r, NotificationLayoutRow::Pair { .. })).count(), 9);
         let (popup, sound) = layout.iter().find_map(|row| match row {
             NotificationLayoutRow::Pair { popup, sound, .. } if popup.key == NOTIFICATION_PAIR_KEYS[1][0] =>
                 Some((popup, sound)),
@@ -2067,7 +2081,7 @@ mod notif_persist_tests {
             } else { None }
         }).collect::<Vec<_>>();
         let normal = cells(&local_notification_event_rows(&policy));
-        assert_eq!(normal.len(), 27);
+        assert_eq!(normal.len(), 30);
         for (key, expected) in [
             ("notif-friend-online", true), ("notif-friend-online-sound", false),
             ("notif-friend-online-ingame", true), ("notif-friend-ingame", true),
@@ -2190,6 +2204,60 @@ mod notif_persist_tests {
         assert_eq!(frame(8, Some(&path)), Some(true)); // B out and back with a new page epoch
         assert_eq!(frame(8, Some(&path)), Some(false));
         assert_eq!(frame(8, Some(std::path::Path::new("other-fixture.json"))), Some(true));
+    }
+
+    #[test]
+    fn w52_recording_saved_controls_preview_and_readback_stay_separate_from_screenshots() {
+        use EventCategory::{RecordingSaved, ScreenshotSaved};
+        let flags = AppFlags { toast_notifications: true, ..Default::default() };
+        let ctx = egui::Context::default();
+        let index = NOTIFICATION_PREVIEW_EVENTS.iter().position(|&(event, key, _)|
+            event == RecordingSaved && key == "recording").unwrap();
+        let state = notification_preview_selection(&ctx).0;
+        ctx.data_mut(|data| data.insert_temp(state, index));
+        for bits in 0..8 {
+            let mut policy = notif_rules::NotificationPolicy::default();
+            let expected = [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0];
+            for (channel, on) in [Channel::Popup, Channel::Sound, Channel::WhilePlaying].into_iter().zip(expected) {
+                if !on { assert!(policy.toggle_cell(RecordingSaved, channel)); }
+                assert_eq!(policy.cell_value(ScreenshotSaved, channel), Some(true));
+            }
+            let [popup, sound, playing] = expected;
+            for readable in [true, false] {
+                let rows = local_notification_event_rows_observed(&policy, None, readable,
+                    DownloadPlayingPopupReason::PolicyApplies, true);
+                for (id, expected) in NOTIFICATION_PAIR_KEYS[6].into_iter().zip(expected) {
+                    assert!(rows.iter().any(|r|matches!(r, Row::Toggle {key, on, enabled, ..}
+                        if key == id && *on == expected && *enabled == readable)));
+                }
+            }
+            assert_eq!(notification_preview_channels(&policy, RecordingSaved, flags, false), (popup, sound));
+            assert_eq!(notification_preview_channels(&policy, RecordingSaved, flags, true),
+                (popup && playing, sound && playing));
+            for quiet in [AppFlags { do_not_disturb: true, ..flags }, AppFlags { toast_notifications: false, ..flags }] {
+                assert_eq!(notification_preview_channels(&policy, RecordingSaved, quiet, false), (popup, false));
+            }
+            let rows = notification_preview_rows(&ctx, Some(&policy), flags);
+            assert!(matches!(&rows[0], Row::Choice { step, .. } if step.menu.as_ref()
+                .is_some_and(|m| m.selected == Some(index) && m.entries[index].0 == "recording")));
+            assert!(matches!(&rows[2], Row::Info { value, .. }
+                if value == notification_rule_preview(Some(&policy), RecordingSaved, flags, true)));
+        }
+        assert!(notification_playing_target(RecordingSaved, ScreenshotSaved, true, ChoiceChange::Pick(0)).is_none());
+        assert!(matches!(notification_playing_target(RecordingSaved, RecordingSaved, true, ChoiceChange::Pick(0)),
+            Some(notif_rules::PolicyEdit::Cell(RecordingSaved, Channel::WhilePlaying, false))));
+        let mut current = notif_rules::NotificationPolicy::default();
+        let prior = NOTIF_FILE_STATE.get();
+        let mut confirmed = current.clone();
+        assert!(confirmed.toggle_cell(RecordingSaved, Channel::Sound));
+        assert!(finish_notif_change(&mut current, Ok(confirmed.clone())).is_none());
+        assert!(matches!(finish_notif_change(&mut current, Err(notif_rules::PolicyWriteError::Conflict)),
+            Some(Action::Toast(_))));
+        assert_eq!(current, confirmed);
+        assert_eq!(current.cell_value(RecordingSaved, Channel::Sound), Some(false));
+        assert_eq!(current.cell_value(ScreenshotSaved, Channel::Sound), Some(true));
+        assert_eq!(NOTIF_FILE_STATE.get().1, Some(notif_rules::PolicyWriteError::Conflict));
+        NOTIF_FILE_STATE.set(prior);
     }
 
     #[test]
@@ -2499,7 +2567,7 @@ mod notif_persist_tests {
         assert_eq!(current.corner, original.corner);
         assert_ne!(current.rule_for(category).show_toast, original.rule_for(category).show_toast);
         assert_eq!(load_notif_policy_from_path(&path).unwrap(), current);
-        assert!(!NOTIF_FILE_STATE.get().1);
+        assert_eq!(NOTIF_FILE_STATE.get(), (NotifRead::Saved, None));
     }
 
     #[test]
@@ -2511,16 +2579,16 @@ mod notif_persist_tests {
         let mut policy = notif_rules::NotificationPolicy::default();
         let old = policy.clone();
         let change = |p: &mut notif_rules::NotificationPolicy| p.corner = notif_rules::ToastCorner::TopRight;
-        NOTIF_FILE_STATE.set((NotifRead::Corrupt, false));
+        NOTIF_FILE_STATE.set((NotifRead::Corrupt, None));
         let feedback = apply_notif_change(&mut policy, change, |p| save_notif_policy_to_path(&blocked, p));
         assert!(matches!(feedback, Some(Action::Toast(text)) if !text.is_empty()));
         assert_eq!(policy, old);
-        assert_eq!(NOTIF_FILE_STATE.get(), (NotifRead::Corrupt, true));
+        assert_eq!(NOTIF_FILE_STATE.get(), (NotifRead::Corrupt, Some(notif_rules::PolicyWriteError::Failed)));
 
         let good = dir.path().join("policy.json");
         assert!(apply_notif_change(&mut policy, change, |p| save_notif_policy_to_path(&good, p)).is_none());
         assert_eq!(policy.corner, notif_rules::ToastCorner::TopRight);
-        assert_eq!(NOTIF_FILE_STATE.get(), (NotifRead::Saved, false));
+        assert_eq!(NOTIF_FILE_STATE.get(), (NotifRead::Saved, None));
         assert_eq!(load_notif_policy_from_path(&good).unwrap(), policy);
     }
 }
