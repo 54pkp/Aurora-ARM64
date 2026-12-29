@@ -3617,8 +3617,17 @@ fn poll_screenshot_saves(app: &mut SteamApp, ctx: &egui::Context, public: bool) 
             Ok(path) => {
                 if current || launcher_shot { app.overlay.capture_gate.settled(key, receipt_now); }
                 tracing::debug!("screenshot worker completed for app {origin_app}");
-                let late = ended && app.overlay.post_game_shots.late_saved(origin_app, origin_account, launch,
-                    current_account, idle, receipt_now);
+                let late = if ended {
+                    app.overlay.post_game_shots.late_saved_effects(
+                        origin_app, origin_account, launch, current_account, idle, receipt_now,
+                    )
+                } else {
+                    screenshot_receipts::LateSavedShot::default()
+                };
+                // For an Odin game-only save, Media auto-open is a separate
+                // preference from announcing this worker's terminal success.
+                // The original launch lease still owns both decisions.
+                let native_late_saved = matches!(source, ShotOrigin::NativeGameFrame) && late.notify;
                 // Post-game management has its own opt-in lease; it must not
                 // repopulate the retired in-game receipt log. A known duplicate
                 // named success must not replay a toast or overwrite newer feedback.
@@ -3630,7 +3639,7 @@ fn poll_screenshot_saves(app: &mut SteamApp, ctx: &egui::Context, public: bool) 
                         app.overlay.post_game_shots.record(origin_app,origin_account,start);
                     }
                 }
-                if late && app.prefs.bp_manage_screenshots_after_game && !app.demo
+                if late.open_gallery && app.prefs.bp_manage_screenshots_after_game && !app.demo
                     && app.state.phase == client::state::Phase::LoggedIn {
                     app.bigpicture.open_post_game_screenshots(origin_app, now);
                 }
@@ -3642,7 +3651,7 @@ fn poll_screenshot_saves(app: &mut SteamApp, ctx: &egui::Context, public: bool) 
                 } else {
                     app.state.app_name(origin_app).map(str::to_owned).unwrap_or_else(|| t!("App {id}", id = origin_app))
                 };
-                if newly_saved || late { present_saved_screenshot(app, now, &source); }
+                if newly_saved || late.open_gallery || native_late_saved { present_saved_screenshot(app, now, &source); }
             }
             Err(e) => {
                 tracing::warn!("streamed screenshot save failed");
