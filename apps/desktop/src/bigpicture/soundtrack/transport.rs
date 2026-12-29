@@ -665,7 +665,17 @@ impl Playing {
     fn update(mut self, s: &Shared) -> io::Result<Option<Self>> {
         let paused = match self.player.truth()? {
             PlaybackRead::State(paused) => paused,
-            PlaybackRead::Eof => return self.advance(s),
+            PlaybackRead::Eof => {
+                let defer = s.lock().map_err(|_| denied())?.as_mut().is_some_and(|a| {
+                    a.defer_album_end_for_skip(self.token, &self.grant, self.generation, Instant::now())
+                });
+                if defer {
+                    // The original command is already queued. Let the same
+                    // worker consume it normally; do not send or retarget it.
+                    return Ok(Some(self));
+                }
+                return self.advance(s);
+            }
         };
         let mut v = s.lock().map_err(|_| denied())?;
         let a = v
