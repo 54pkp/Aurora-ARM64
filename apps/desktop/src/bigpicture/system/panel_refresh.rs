@@ -32,6 +32,23 @@ pub(crate) const ODIN3_NATIVE_WIDTH: u32 = 1080;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const ODIN3_NATIVE_HEIGHT: u32 = 1920;
 
+/// Read-only orientation-adjusted native panel pixel geometry for the game
+/// resolution catalog. Caller must first prove the unique current powered DSI
+/// output from the existing observation; no mode/refresh/scale writes here.
+/// The portrait timing is never itself the landscape render recommendation,
+/// and compositor/UI text scale is not the panel pixel raster.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn native_panel_oriented_pixels(mode: (u32, u32, u32), rotation: Option<&str>) -> Option<(u32, u32)> {
+    let (w, h, mhz) = mode;
+    if (w, h) != (ODIN3_NATIVE_WIDTH, ODIN3_NATIVE_HEIGHT)
+        || OdinRefreshRate::from_mhz(mhz).is_none() { return None; }
+    match rotation? {
+        "normal" | "180" => Some((w, h)),
+        "90" | "270" => Some((h, w)),
+        _ => None,
+    }
+}
+
 /// Default launcher baseline refresh rate on Odin 3.
 pub(crate) const ODIN3_LAUNCHER_BASELINE_RATE: OdinRefreshRate = OdinRefreshRate::Hz120;
 
