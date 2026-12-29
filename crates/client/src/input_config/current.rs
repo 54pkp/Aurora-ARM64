@@ -112,7 +112,7 @@ fn detail_for(details: &[PublishedFileDetails], id: u64, app: AppId, owner: Stea
     community::download_detail(details, id, Some(app)).ok_or(WrongApp)
 }
 
-fn unique_root(text: &str) -> Result<(), CurrentReadError> {
+pub(crate) fn unique_root(text: &str) -> Result<(), CurrentReadError> {
     let root = vdf::parse(text.strip_prefix('\u{feff}').unwrap_or(text)).map_err(|_| CurrentReadError::InvalidDocument)?;
     let mut sections = root.iter().filter(|(key, _)| key.eq_ignore_ascii_case("controller_mappings"));
     if !sections.next().is_some_and(|(_, v)| v.as_obj().is_some()) || sections.next().is_some() {
@@ -121,7 +121,30 @@ fn unique_root(text: &str) -> Result<(), CurrentReadError> {
     Ok(())
 }
 
+/// A stored/current document may omit its controller kind, but an explicit
+/// declaration must not depend on which duplicate key a reader picks.
+pub(crate) fn declared_controller_kind(
+    doc: &LayoutDocument,
+) -> Result<Option<&str>, CurrentReadError> {
+    let mut declarations = doc
+        .mappings()
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("controller_type"));
+    let Some((_, value)) = declarations.next() else {
+        return Ok(None);
+    };
+    if declarations.next().is_some() {
+        return Err(CurrentReadError::ConflictingBody);
+    }
+    value
+        .as_str()
+        .filter(|kind| !kind.is_empty() && kind.trim() == *kind && !kind.chars().any(char::is_control))
+        .map(Some)
+        .ok_or(CurrentReadError::ConflictingBody)
+}
+
 fn verify_body(doc: &LayoutDocument, id: u64, app: AppId) -> Result<(), CurrentReadError> {
+    declared_controller_kind(doc)?;
     // Some real VDFs omit identity fields. In that case provenance is the exact,
     // authorized GetDetails row + its approved URL, never the displayed title.
     for (names, expected) in [
@@ -242,6 +265,26 @@ mod tests {
         }).await;
         assert_eq!(next, Err(Revoked));
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn w52_current_body_does_not_pick_a_controller_from_ambiguous_metadata() {
+        let check = |raw: &str| {
+            let text = format!(r#""controller_mappings" {{ "title" "Same" "appid" "41" "publishedfileid" "9" {raw} }}"#);
+            let doc = LayoutDocument::parse(&text).map_err(|_| InvalidDocument)?;
+            verify_body(&doc, 9, 41)
+        };
+        assert_eq!(check(""), Ok(())); // no declaration; still needs the authenticated descriptor
+        assert_eq!(check(r#""controller_type" "controller_xboxone""#), Ok(()));
+        for raw in [
+            r#""controller_type" "controller_xboxone" "CONTROLLER_TYPE" "controller_ps5""#,
+            r#""controller_type" "controller_ps5" "controller_type" "controller_ps5""#,
+            r#""controller_type" """#,
+            r#""controller_type" " controller_xboxone ""#,
+            r#""controller_type" { "name" "controller_xboxone" }"#,
+        ] {
+            assert_eq!(check(raw), Err(ConflictingBody), "{raw}");
+        }
     }
 
     #[test]
