@@ -143,31 +143,34 @@ fn read_sysfs_bounded(path: &Path, max_bytes: usize) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
-fn scan_power_supplies() -> Option<Vec<String>> {
-    let entries = std::fs::read_dir("/sys/class/power_supply").ok()?;
+const POWER_SUPPLY_LIMIT: usize = 32;
+
+// Only a complete directory walk can prove that no system battery is present.
+// Keep at most 32 names; the next entry is evidence of an incomplete sample.
+fn bounded_power_supply_names(
+    entries: impl IntoIterator<Item = Option<String>>,
+) -> Option<Vec<String>> {
     let mut names = Vec::new();
     for entry in entries {
-        let Ok(entry) = entry else { continue };
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
-        if names.len() >= 32 {
+        if names.len() == POWER_SUPPLY_LIMIT {
+            return None;
+        }
+        let name = entry?;
+        if !sane_sysfs_name(&name) {
             return None;
         }
         names.push(name);
     }
-    names.sort();
+    names.sort_unstable();
+    if names.windows(2).any(|pair| pair[0] == pair[1]) {
+        return None;
+    }
     Some(names)
 }
 
-fn cached_power_supplies() -> Option<Vec<String>> {
-    static CACHE: OnceLock<Vec<String>> = OnceLock::new();
-    if let Some(names) = CACHE.get() {
-        return Some(names.clone());
-    }
-    let names = scan_power_supplies()?;
-    if !names.is_empty() {
-        let _ = CACHE.set(names.clone());
-    }
-    Some(names)
+fn scan_power_supplies() -> Option<Vec<String>> {
+    let entries = std::fs::read_dir("/sys/class/power_supply").ok()?;
+    bounded_power_supply_names(entries.map(|entry| entry.ok()?.file_name().into_string().ok()))
 }
 
 fn brightnessctl_available() -> bool {
@@ -355,8 +358,7 @@ pub(super) trait Executor {
     }
     fn list_power_supplies(&mut self) -> Option<Vec<String>> {
         self.command("/usr/bin/ls", &["-1", "--", "/sys/class/power_supply"])
-            .map(|s| s.lines().take(33).map(str::to_owned).collect::<Vec<_>>())
-            .filter(|names| names.len() <= 32)
+            .and_then(|s| bounded_power_supply_names(s.lines().map(|name| Some(name.to_owned()))))
     }
     fn read_power_supply_field(&mut self, name: &str, field: &str) -> Option<String> {
         self.command("/usr/bin/cat", &[&format!("/sys/class/power_supply/{name}/{field}")])
@@ -439,7 +441,8 @@ impl Executor for Timed {
         read_sysfs_bounded(Path::new(path), PROC_NET_LIMIT)
     }
     fn list_power_supplies(&mut self) -> Option<Vec<String>> {
-        cached_power_supplies()
+        // A first USB-only scan must not hide a later or renumbered battery.
+        scan_power_supplies()
     }
     fn read_power_supply_field(&mut self, name: &str, field: &str) -> Option<String> {
         if !sane_sysfs_name(name) || !sane_sysfs_name(field) {
@@ -2801,7 +2804,7 @@ fn read_supply<E: Executor>(exec: &mut E, name: &str, allowed: &dyn Fn() -> bool
 pub(super) fn collect_battery<E: Executor>(exec: &mut E, allowed: &dyn Fn() -> bool) -> telemetry::Battery {
     let names = allowed().then(|| exec.list_power_supplies()).flatten();
     let mut samples = Vec::new();
-    if let Some(names) = names {
+    if let Some(names) = names.filter(|names| names.len() <= POWER_SUPPLY_LIMIT) {
         for name in names {
             if !sane_sysfs_name(&name) {
                 samples.push(None);
@@ -2810,6 +2813,8 @@ pub(super) fn collect_battery<E: Executor>(exec: &mut E, allowed: &dyn Fn() -> b
             samples.push(read_supply(exec, &name, allowed));
         }
     } else {
+        // Missing, unreadable or over-budget enumeration is not battery absence.
+        // Preserve the existing independent firmware readback on supported hosts.
         samples.push(None);
     }
     if !allowed() { return telemetry::Battery::Unknown; }
@@ -2870,8 +2875,11 @@ pub(super) fn collect<E: Executor>(exec: &mut E) -> Health {
 #[cfg(test)]
 #[test]
 fn w50_collect_battery_passive_reads_only_supply_and_refuses_revoked_source() {
-    struct Fixture { calls: Vec<&'static str> }
-    impl Executor for Fixture {
+    struct Fixture<'a> {
+        calls: Vec<&'static str>,
+        revoke_on_read: Option<&'a std::cell::Cell<bool>>,
+    }
+    impl Executor for Fixture<'_> {
         fn command(&mut self, _: &str, _: &[&str]) -> Option<String> {
             panic!("battery must never call a radio or system command");
         }
@@ -2883,16 +2891,125 @@ fn w50_collect_battery_passive_reads_only_supply_and_refuses_revoked_source() {
             assert_eq!(name, "BAT0");
             assert_eq!(field, "uevent");
             self.calls.push("uevent");
+            if let Some(allowed) = self.revoke_on_read {
+                allowed.set(false);
+            }
             Some("POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_SCOPE=System\nPOWER_SUPPLY_PRESENT=1\nPOWER_SUPPLY_CAPACITY=63\nPOWER_SUPPLY_STATUS=Charging\n".into())
         }
     }
-    let mut backend = Fixture { calls: Vec::new() };
+    let allowed = std::cell::Cell::new(true);
+    let mut backend = Fixture { calls: Vec::new(), revoke_on_read: None };
     assert!(matches!(collect_battery(&mut backend, &|| true),
         telemetry::Battery::Present { percent: Some(63), charge: telemetry::Charge::Charging, .. }));
     assert_eq!(backend.calls, ["list", "uevent"]);
     backend.calls.clear();
     assert_eq!(collect_battery(&mut backend, &|| false), telemetry::Battery::Unknown);
     assert!(backend.calls.is_empty());
+    backend.revoke_on_read = Some(&allowed);
+    assert_eq!(collect_battery(&mut backend, &|| allowed.get()), telemetry::Battery::Unknown);
+    assert_eq!(backend.calls, ["list", "uevent"]);
+}
+
+#[cfg(test)]
+mod w52_power_supply_hotplug_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Fixture {
+        entries: Vec<Option<String>>,
+        pack: Option<(&'static str, u8)>,
+        calls: Vec<String>,
+    }
+
+    impl Executor for Fixture {
+        fn command(&mut self, _: &str, _: &[&str]) -> Option<String> {
+            panic!("battery collection must not launch commands");
+        }
+
+        fn list_power_supplies(&mut self) -> Option<Vec<String>> {
+            self.calls.push("list".into());
+            bounded_power_supply_names(self.entries.iter().cloned())
+        }
+
+        fn read_power_supply_field(&mut self, name: &str, field: &str) -> Option<String> {
+            self.calls.push(format!("{name}/{field}"));
+            if field != "uevent" {
+                assert_eq!(field, "type");
+                return None;
+            }
+            if name == "USB0" {
+                return Some("POWER_SUPPLY_TYPE=USB\nPOWER_SUPPLY_ONLINE=0\n".into());
+            }
+            let (pack, percent) = self.pack?;
+            (name == pack).then(|| format!(
+                "POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_SCOPE=System\nPOWER_SUPPLY_PRESENT=1\n\
+                 POWER_SUPPLY_CAPACITY={percent}\nPOWER_SUPPLY_STATUS=Discharging\n"
+            ))
+        }
+    }
+
+    #[test]
+    fn w52_power_supply_hotplug_reenumerates_after_usb_only_unplug_and_renumber() {
+        let mut exec = Fixture { entries: vec![Some("USB0".into())], ..Fixture::default() };
+        assert_eq!(collect_battery(&mut exec, &|| true), telemetry::Battery::Absent);
+        assert_eq!(exec.calls, ["list", "USB0/uevent"]);
+        exec.calls.clear();
+        exec.entries.push(Some("BAT0".into()));
+        exec.pack = Some(("BAT0", 63));
+        assert!(matches!(collect_battery(&mut exec, &|| true),
+            telemetry::Battery::Present { percent: Some(63), .. }));
+        assert_eq!(exec.calls, ["list", "BAT0/uevent", "USB0/uevent"]);
+        exec.calls.clear();
+        exec.entries.pop();
+        exec.pack = None;
+        assert_eq!(collect_battery(&mut exec, &|| true), telemetry::Battery::Absent);
+        assert_eq!(exec.calls, ["list", "USB0/uevent"]);
+        exec.calls.clear();
+        exec.entries.push(Some("BAT7".into()));
+        exec.pack = Some(("BAT7", 0));
+        assert!(matches!(collect_battery(&mut exec, &|| true),
+            telemetry::Battery::Present { percent: Some(0), .. }));
+        assert_eq!(exec.calls, ["list", "BAT7/uevent", "USB0/uevent"]);
+    }
+
+    #[test]
+    fn w52_power_supply_hotplug_distinguishes_incomplete_inventory_and_recovers() {
+        let mut exec = Fixture {
+            entries: vec![Some("USB0".into()), None, Some("BAT2".into())],
+            ..Fixture::default()
+        };
+        assert_eq!(collect_battery(&mut exec, &|| true), telemetry::Battery::Unknown);
+        assert_eq!(exec.calls, ["list"]);
+        exec.calls.clear();
+        exec.entries.remove(1);
+        // Inventory succeeded, but the listed pack disappeared before its fields were read.
+        assert_eq!(collect_battery(&mut exec, &|| true), telemetry::Battery::Unknown);
+        assert_eq!(exec.calls, ["list", "BAT2/uevent", "BAT2/type", "USB0/uevent"]);
+        exec.calls.clear();
+        exec.pack = Some(("BAT2", 37));
+        assert!(matches!(collect_battery(&mut exec, &|| true),
+            telemetry::Battery::Present { percent: Some(37), .. }));
+        assert_eq!(exec.calls, ["list", "BAT2/uevent", "USB0/uevent"]);
+    }
+
+    #[test]
+    fn w52_power_supply_hotplug_inventory_rejects_partial_or_over_budget_walks() {
+        use std::cell::Cell;
+        assert_eq!(bounded_power_supply_names(std::iter::empty::<Option<String>>()), Some(vec![]));
+        let names = bounded_power_supply_names((0..32).rev().map(|i| Some(format!("S{i:02}")))).unwrap();
+        assert_eq!(names.len(), 32);
+        assert_eq!(names.first().map(String::as_str), Some("S00"));
+        assert_eq!(names.last().map(String::as_str), Some("S31"));
+        let visited = Cell::new(0);
+        let oversized = (0..80).map(|i| {
+            visited.set(visited.get() + 1);
+            Some(format!("S{i:02}"))
+        });
+        assert_eq!(bounded_power_supply_names(oversized), None);
+        assert_eq!(visited.get(), 33);
+        assert_eq!(bounded_power_supply_names([Some("bad\nname".into())]), None);
+        assert_eq!(bounded_power_supply_names([Some("BAT0".into()), Some("BAT0".into())]), None);
+    }
 }
 
 #[cfg(test)]
