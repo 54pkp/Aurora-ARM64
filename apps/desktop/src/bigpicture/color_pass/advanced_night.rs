@@ -139,9 +139,22 @@ pub(crate) fn advanced_night_applied(ctx: &Context, tint: NightTint, strength: f
         .is_some_and(|pass| pass.tint == tint && pass.strength == strength)
 }
 
+pub(crate) fn retire_root_night(ctx: &Context) {
+    if ctx.viewport_id() == ViewportId::ROOT {
+        ctx.data_mut(|d| {
+            d.remove::<Receipt>(receipt_key());
+            d.remove::<Scope>(request_key());
+        });
+    }
+}
+
 pub(crate) fn paint_root_color_pass(ctx: &Context, plan: &ColorPassPlan, eligible: bool) {
+    if !eligible {
+        retire_root_night(ctx);
+        return super::paint_tier2_color_pass(ctx, plan);
+    }
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-    if eligible && let Some(scope) = Scope::current(ctx) {
+    if let Some(scope) = Scope::current(ctx) {
         let request = match *plan {
             ColorPassPlan::Tier2ViewportOverlay { night, tint_rgba, .. } => (night, tint_rgba),
             ColorPassPlan::Identity => (None, [0; 4]),
@@ -154,7 +167,6 @@ pub(crate) fn paint_root_color_pass(ctx: &Context, plan: &ColorPassPlan, eligibl
             if request.0.is_some() { return; }
         }
     }
-    let _ = eligible;
     super::paint_tier2_color_pass(ctx, plan);
 }
 
@@ -225,5 +237,15 @@ mod tests {
             Scope { ppp: 1.5, ..next }, Scope { screen: Rect::NOTHING, ..next }] {
             assert!(!stale.follows(scope));
         }
+        let ctx = Context::default();
+        let grade = NightPass { tint: NightTint::default(), strength: 0.5, base: [0; 4] };
+        ctx.data_mut(|d| {
+            d.insert_temp(receipt_key(), Receipt { scope, applied: Some(grade) });
+            d.insert_temp(request_key(), next);
+        });
+        assert_eq!(receipt(&ctx, next).unwrap().applied, Some(grade));
+        paint_root_color_pass(&ctx, &ColorPassPlan::Identity, false);
+        assert!(receipt(&ctx, next).is_none());
+        assert!(ctx.data(|d| d.get_temp::<Scope>(request_key())).is_none());
     }
 }

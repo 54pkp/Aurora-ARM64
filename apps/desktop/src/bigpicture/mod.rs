@@ -7246,6 +7246,17 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         && focus::reader::preference_read_known(ui.ctx());
     set_accessibility_reader(ui.ctx(), speech_settings);
     focus::reader::begin(ui.ctx(), speech_settings.enabled && !app.demo && !app.exiting);
+    // The ROOT viewport can also host in-game Pages. Retire the prior
+    // launcher's receipt before settings can consume it on a different host.
+    let launcher_night = |bp: &BigPicture, app: &SteamApp| {
+        bp.active && !bp.in_game() && bp.playback == Playback::Idle
+            && app.state.playing.is_none() && app.state.launching.is_none()
+            && !app.demo && !app.exiting && !bp.magnifier_active
+    };
+    let night_at_start = launcher_night(&bp, app);
+    if !night_at_start {
+        color_pass::retire_root_night(ui.ctx());
+    }
     bp.frame(app, ui, actions);
     // Same-pass setting edits must retire an old queued utterance immediately.
     let mut speech_settings = bp.settings.ensure_accessibility_loaded().reader_settings();
@@ -7263,9 +7274,10 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     }
     if bp.active {
         let plan = bp.active_color_pass_plan(ui.ctx());
-        color_pass::paint_tier2_color_pass(ui.ctx(), &plan);
+        color_pass::paint_root_color_pass(ui.ctx(), &plan, night_at_start && launcher_night(&bp, app));
     }
     if !bp.active {
+        color_pass::retire_root_night(ui.ctx());
         if bp.embedded.take().is_some() {
             app.restore_desktop_page();
         }

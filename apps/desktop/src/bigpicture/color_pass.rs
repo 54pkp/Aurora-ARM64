@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod advanced_night;
 pub(crate) use advanced_night::{
     advanced_night_applied, advanced_night_available, advanced_night_sample,
-    paint_root_color_pass, with_advanced_night,
+    paint_root_color_pass, retire_root_night, with_advanced_night,
 };
 
 /// Process-wide live output HDR state reported by Sway `OutputSummary` (`hdr == Some(true)`).
