@@ -464,6 +464,13 @@ impl PulseEntry {
     fn can_dispatch(&self, id: &str, now: Instant) -> bool {
         self.pending(now) && self.scope.as_ref().is_none_or(|scope| scope.is_current(id))
     }
+
+    fn cancel(&mut self) {
+        self.queued = false;
+        if self.scope.take().is_some() || self.state == PulseFeedback::Requested {
+            self.state = PulseFeedback::NotDelivered;
+        }
+    }
 }
 
 impl InstancePulses {
@@ -502,9 +509,17 @@ impl InstancePulses {
 
     pub fn cancel(&mut self, id: &str) {
         if let Some(entry) = self.entries.get_mut(id) {
-            entry.queued = false;
-            if entry.scope.take().is_some() || entry.state == PulseFeedback::Requested {
-                entry.state = PulseFeedback::NotDelivered;
+            entry.cancel();
+        }
+    }
+
+    /// Revoke every existing scoped diagnostic request/receipt at sleep entry.
+    /// Keep the monotonic stamp, original cooldown and unscoped Identify work;
+    /// the motor-owning reader or worker performs any exact-effect release.
+    pub(super) fn cancel_scoped_for_sleep(&mut self) {
+        for entry in self.entries.values_mut() {
+            if entry.scope.is_some() {
+                entry.cancel();
             }
         }
     }
@@ -518,9 +533,7 @@ impl InstancePulses {
         let Some(entry) = self.entries.get_mut(&ticket.id)
             .filter(|entry| entry.stamp == ticket.stamp && entry.scope.is_some())
         else { return false; };
-        entry.queued = false;
-        entry.state = PulseFeedback::NotDelivered;
-        entry.scope = None;
+        entry.cancel();
         true
     }
 
@@ -755,6 +768,74 @@ fn w52_retired_diagnostic_ticket_cannot_cancel_or_read_a_replacement() {
     let other = queue.take(later)[&id];
     assert!(!queue.cancel_ticket(&old));
     assert!(queue.active_for(&id, other, later));
+}
+
+#[cfg(test)]
+#[test]
+fn w52_sleep_retires_scoped_queue_claims_and_receipts_without_touching_identify_or_game() {
+    let now = Instant::now();
+    let scope = || DiagnosticPulseScope { name: "Twin".into(), backend: "SDL3",
+        transport: super::ConnectionKind::Wired, ids: (1, 2), generation: Some((7, now)) };
+    let mut queue = InstancePulses::default();
+    let accepted = queue.request_inner("accepted", now, Some(scope())).unwrap();
+    let claimed = queue.request_inner("claimed", now, Some(scope())).unwrap();
+    let legacy_accepted = queue.request_inner("legacy-accepted", now, None).unwrap();
+    let batch = queue.take(now);
+    assert_eq!(batch["accepted"], accepted);
+    assert_eq!(batch["claimed"], claimed);
+    assert_eq!(batch["legacy-accepted"], legacy_accepted);
+    queue.record(accepted, true, now);
+    queue.record(legacy_accepted, true, now);
+    assert!(queue.accepted_entry(accepted, now).is_some());
+    let pending = queue.request_inner("pending", now, Some(scope())).unwrap();
+    let legacy_pending = queue.request_inner("legacy-pending", now, None).unwrap();
+
+    let mut sdl = AcceptedMotor::default();
+    assert!(sdl.write(MotorSource::Diagnostic(accepted), MotorTransport::Sdl,
+        (1, 2), 150, now, || Some(now)).accepted());
+    let mut evdev = AcceptedMotor::default();
+    let MotorWrite::Accepted(Some(effect)) = evdev.write(MotorSource::Diagnostic(accepted),
+        MotorTransport::Evdev, (1, 2), 150, now, || Some(now)) else { panic!("fixture accept"); };
+    let mut game = AcceptedMotor::default();
+    assert!(game.write(MotorSource::Other, MotorTransport::Sdl,
+        (3, 4), 150, now, || Some(now)).accepted());
+
+    queue.cancel_scoped_for_sleep();
+    queue.cancel_scoped_for_sleep();
+    for (id, stamp) in [("accepted", accepted), ("claimed", claimed), ("pending", pending)] {
+        assert!(!queue.active_for(id, stamp, now));
+        queue.record(stamp, true, now);
+        assert!(queue.accepted_entry(stamp, now).is_none());
+        assert!(queue.ticket_entry(&DiagnosticPulseTicket { id: id.into(), stamp, requested_at: now }).is_none());
+        assert_eq!(queue.feedback(id, now), Some(PulseFeedback::NotDelivered));
+    }
+    let remaining = queue.take(now);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining["legacy-pending"], legacy_pending);
+    assert!(queue.active_for("legacy-pending", legacy_pending, now));
+    assert_eq!(queue.feedback("legacy-accepted", now), Some(PulseFeedback::DriverAccepted));
+
+    let keep = |stamp| queue.accepted_entry(stamp, now).is_some();
+    let stops = std::cell::Cell::new(0);
+    sdl.release_sdl(now, &keep, || { stops.set(stops.get() + 1); true });
+    sdl.release_sdl(now, &keep, || panic!("sleep stop must remain one-shot"));
+    assert_eq!(stops.get(), 1);
+    evdev.revoke_evdev(&keep);
+    assert!(!evdev.owns_evdev(effect, now));
+    evdev.finish_evdev(effect);
+    game.release_sdl(now, &keep, || panic!("sleep diagnostics must not stop game vibration"));
+    assert_eq!(game.write(MotorSource::Diagnostic(pending), MotorTransport::Sdl,
+        (1, 2), 150, now, || panic!("game retains the motor")), MotorWrite::Blocked);
+
+    let later = now + Duration::from_millis(600);
+    let fresh = queue.request_inner("pending", later, Some(scope())).unwrap();
+    assert!(fresh > pending && fresh > legacy_pending);
+    let old = DiagnosticPulseTicket { id: "pending".into(), stamp: pending, requested_at: now };
+    assert!(!queue.cancel_ticket(&old));
+    assert_eq!(queue.take(later)["pending"], fresh);
+    queue.record(pending, true, later);
+    assert!(queue.ticket_entry(&DiagnosticPulseTicket { id: "pending".into(), stamp: fresh, requested_at: later })
+        .unwrap().pending(later));
 }
 
 #[cfg(test)]
