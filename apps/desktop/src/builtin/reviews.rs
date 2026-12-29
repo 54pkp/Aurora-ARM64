@@ -4,7 +4,7 @@
 //! Filter controls adapted from upstream work by `madonchik123` (PR #74 `be8d333`).
 
 use client::Command;
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 use egui::{Align, Layout, Margin, Ui, vec2};
 use extensions::Ctx;
 use i18n::t;
@@ -21,6 +21,114 @@ fn next_editor() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ReviewVisit {
+    app: AppId,
+    owner: model::SteamId,
+    login: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FeedVisit {
+    review: ReviewVisit,
+    language: String,
+    filter: ReviewFilter,
+}
+
+#[derive(Default)]
+struct ReviewHistory {
+    visit: Option<FeedVisit>,
+    // Outer Some = requested; inner None = first page, Some = exact continuation.
+    in_flight: Option<Option<String>>,
+    current: Option<model::AppReviews>,
+    error: Option<String>,
+    ids: HashSet<String>,
+    consumed_cursors: HashSet<String>,
+}
+
+impl ReviewHistory {
+    fn select(&mut self, visit: FeedVisit) -> bool {
+        if self.visit.as_ref() == Some(&visit) {
+            return false;
+        }
+        *self = Self { visit: Some(visit), ..Self::default() };
+        true
+    }
+
+    fn next_cursor(&self) -> Option<&str> {
+        let page = self.current.as_ref()?;
+        page.cursor.as_deref().filter(|cursor| {
+            !self.consumed_cursors.contains(*cursor)
+                && (page.total == 0 || page.items.len() < page.total as usize)
+        })
+    }
+
+    fn request(&mut self, cursor: Option<String>) -> Option<Command> {
+        let visit = self.visit.as_ref()?;
+        if self.in_flight.is_some()
+            || match cursor.as_deref() {
+                Some(next) => self.next_cursor() != Some(next),
+                None => self.current.is_some(),
+            }
+        {
+            return None;
+        }
+        self.in_flight = Some(cursor.clone());
+        self.error = None;
+        Some(Command::LoadAppReviews {
+            app_id: visit.review.app,
+            language: visit.language.clone(),
+            cursor,
+            filter: visit.filter,
+        })
+    }
+
+    fn receive(
+        &mut self,
+        now: &FeedVisit,
+        app: AppId,
+        filter: ReviewFilter,
+        more: bool,
+        result: &Result<model::AppReviews, String>,
+    ) {
+        // The legacy Event does not echo its language, cursor or request
+        // identity. Do not adopt the shared reducer's aggregate or an
+        // unsolicited continuation. Same-app/filter/phase superseded reads
+        // still need an exact receipt from the transport owner.
+        if self.visit.as_ref() != Some(now) || now.review.app != app || now.filter != filter
+            || !self.in_flight.as_ref().is_some_and(|cursor| cursor.is_some() == more)
+        {
+            return;
+        }
+        let requested = self.in_flight.take().expect("checked in-flight review read");
+        let page = match result {
+            Ok(page) => page,
+            Err(reason) => {
+                self.error = Some(reason.clone());
+                return;
+            }
+        };
+        if let Some(cursor) = requested {
+            if self.next_cursor() != Some(cursor.as_str()) {
+                return;
+            }
+            self.consumed_cursors.insert(cursor);
+            if let Some(current) = &mut self.current {
+                let ids = &mut self.ids;
+                current.items.extend(page.items.iter()
+                    .filter(|row| !row.id.is_empty() && ids.insert(row.id.clone())).cloned());
+                current.cursor = page.cursor.clone();
+            }
+        } else {
+            let mut current = page.clone();
+            self.ids.clear();
+            current.items.retain(|row| !row.id.is_empty() && self.ids.insert(row.id.clone()));
+            self.consumed_cursors.clear();
+            self.current = Some(current);
+        }
+    }
+}
+
 pub struct ReviewWindow {
     pub app: AppId,
     name: String,
@@ -34,9 +142,13 @@ pub struct ReviewWindow {
     public: Option<bool>,
     allow_comments: Option<bool>,
     owner: model::SteamId,
+    visit: Option<ReviewVisit>,
+    view_id: u64,
     editor_id: u64,
     seed: bool,
     waiting: bool,
+    own_read: Option<Result<Option<model::UserReview>, String>>,
+    history: ReviewHistory,
     ticket: Option<Arc<()>>,
     pending: Option<(Arc<()>, bool)>,
     confirm_delete: bool,
@@ -64,9 +176,13 @@ impl ReviewWindow {
             public: None,
             allow_comments: None,
             owner: 0,
+            visit: None,
+            view_id: next_editor(),
             editor_id: next_editor(),
             seed: write && owned,
             waiting: false,
+            own_read: None,
+            history: ReviewHistory::default(),
             ticket: None,
             pending: None,
             confirm_delete: false,
@@ -79,32 +195,69 @@ impl ReviewWindow {
         i18n::language().steam_name().to_string()
     }
 
-    fn load(&mut self, ctx: &mut Ctx) {
-        if ctx.state.account != "demo" {
-            ctx.send(Command::LoadAppReviews { app_id: self.app, language: self.language(), cursor: None, filter: self.filter });
-        }
-        if self.owned && ctx.state.online() && self.owner != 0 && ctx.state.account != "demo" {
-            self.waiting = true;
-            self.ticket = None;
-            ctx.send(Command::LoadMyReview { app_id: self.app });
-        }
-        self.loaded = true;
+    fn scope(&self, ctx: &Ctx) -> ReviewVisit {
+        ReviewVisit { app: self.app, owner: ctx.state.steam_id, login: ctx.state.launch_epoch }
     }
 
-    /// Look up cached reviews for `self.filter`; in `--demo` mode, filter and sort
-    /// the seeded baseline reviews locally so every filter stays responsive offline.
+    fn bind(&mut self, visit: ReviewVisit) -> bool {
+        if visit.app == 0 {
+            return false;
+        }
+        match self.visit {
+            Some(original) if original != visit => false,
+            Some(_) => true,
+            None => {
+                self.owner = visit.owner;
+                self.visit = Some(visit);
+                true
+            }
+        }
+    }
+
+    fn feed_visit(&self, ctx: &Ctx) -> FeedVisit {
+        FeedVisit { review: self.scope(ctx), language: self.language(), filter: self.filter }
+    }
+
+    fn load(&mut self, ctx: &mut Ctx) {
+        self.loaded = !self.owned || ctx.state.account == "demo";
+        if !self.loaded && ctx.state.online() && self.owner != 0 {
+            self.waiting = true;
+            self.own_read = None;
+            self.ticket = None;
+            ctx.send(Command::LoadMyReview { app_id: self.app });
+            self.loaded = true;
+        }
+    }
+
+    /// Real visits render only the list they accepted. The shared reducer is
+    /// kept for demo fixtures and the independently owned native Store page.
     fn visible_reviews(&self, ctx: &Ctx) -> Option<Result<model::AppReviews, String>> {
-        if let Some(res) = ctx.state.app_reviews.get(&(self.app, self.filter)) {
-            return Some(res.clone());
-        }
         if ctx.state.account != "demo" {
-            return None;
+            if !ctx.state.online() || self.history.visit.as_ref() != Some(&self.feed_visit(ctx)) {
+                return None;
+            }
+            return self.history.current.as_ref().map(|p| Ok(p.clone()))
+                .or_else(|| self.history.error.as_ref().map(|e| Err(e.clone())));
         }
-        let base = ctx.state.app_reviews.get(&(self.app, ReviewFilter::default()))?;
-        Some(base.clone().map(|mut r| {
-            r.items = filter_demo_reviews(&r.items, self.filter);
+        let base = ctx.state.app_reviews.get(&(self.app, self.filter));
+        let seed = ctx.state.app_reviews.get(&(self.app, ReviewFilter::default()));
+        Some(base.or(seed)?.clone().map(|mut r| {
+            if base.is_none() {
+                r.items = filter_demo_reviews(&r.items, self.filter);
+            }
+            let mut ids = HashSet::new();
+            r.items.retain(|row| !row.id.is_empty() && ids.insert(row.id.clone()));
             r
         }))
+    }
+
+    fn request_page(&mut self, ctx: &Ctx, cursor: Option<String>) {
+        if ctx.state.account != "demo" && ctx.state.online()
+            && self.history.visit.as_ref() == Some(&self.feed_visit(ctx))
+            && let Some(cmd) = self.history.request(cursor)
+        {
+            ctx.send(cmd);
+        }
     }
 
     fn discard(&mut self) {
@@ -146,6 +299,8 @@ impl ReviewWindow {
         self.allow_comments = None;
         self.loaded = false;
         self.waiting = false;
+        self.own_read = None;
+        self.history = ReviewHistory::default();
         self.ticket = None;
         self.confirm_delete = false;
         self.pending = None;
@@ -167,25 +322,32 @@ impl ReviewWindow {
                 }
                 self.disconnect();
             }
+            Event::AppReviews { app_id, filter, more, result }
+                if self.visit == Some(self.scope(ctx)) && ctx.state.account != "demo" && ctx.state.online() =>
+            {
+                let now = self.feed_visit(ctx);
+                self.history.receive(&now, *app_id, *filter, *more, result);
+            }
             Event::MyReview { app_id, ticket, result } if *app_id == self.app
-                && self.owner == ctx.state.steam_id && self.owned && self.pending.is_none() => {
+                && self.visit == Some(self.scope(ctx)) && self.owned && self.waiting
+                && self.pending.is_none() && ctx.state.online() => {
                 self.waiting = false;
                 self.confirm_delete = false;
                 self.public = None;
                 self.allow_comments = None;
+                let result = owner_review(self.app, result);
                 self.ticket = result.is_ok().then(|| ticket.clone());
-                if self.seed {
-                    if let Ok(review) = result {
-                        if let Some(r) = review {
-                            self.text = r.text.clone();
-                            self.recommended = Some(r.recommended);
-                        }
-                        self.seed = false;
+                if self.seed && let Ok(review) = &result {
+                    if let Some(r) = review {
+                        self.text = r.text.clone();
+                        self.recommended = Some(r.recommended);
                     }
+                    self.seed = false;
                 }
+                self.own_read = Some(result);
             }
             Event::ReviewSaved { app_id, request, deleted, result } if *app_id == self.app
-                && self.owner == ctx.state.steam_id => {
+                && self.visit == Some(self.scope(ctx)) => {
                 if !self.matches_request(request, *deleted) {
                     // A second view can share a read, never a completion.
                     if self.pending.is_none() && (result.is_ok() || self.waiting) {
@@ -209,8 +371,11 @@ impl ReviewWindow {
 
     /// Draw the window; returns false once it's closed.
     pub fn show(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) -> bool {
-        if self.app == 0 || (self.owner != 0 && self.owner != ctx.state.steam_id) { return false; }
-        self.owner = ctx.state.steam_id;
+        if !self.bind(self.scope(ctx)) {
+            self.disconnect();
+            self.discard();
+            return false;
+        }
         if !self.loaded {
             self.load(ctx);
         }
@@ -220,7 +385,7 @@ impl ReviewWindow {
         // Big: most of the window, so long reviews are easy to read.
         let width = (screen.width() - 120.0).clamp(360.0, 920.0);
         let height = (screen.height() - 240.0).max(280.0);
-        w::modal(ui.ctx(), egui::Id::unique(("reviews", self.app))).show(ui.ctx(), |ui| {
+        w::modal(ui.ctx(), egui::Id::unique(("reviews", self.view_id))).show(ui.ctx(), |ui| {
             ui.set_width(width);
             ui.horizontal(|ui| {
                 ui.label(w::text_bold(t!("Reviews: {name}", name = self.name.clone()), 18.0, t.text));
@@ -234,7 +399,9 @@ impl ReviewWindow {
             ui.add_space(6.0);
             self.summary(ui, t, ctx);
             ui.add_space(10.0);
-            egui::ScrollArea::vertical().min_scrolled_height(height).max_height(height).auto_shrink([false, false]).show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(("review-list", self.view_id, self.language(), self.filter))
+                .min_scrolled_height(height).max_height(height).auto_shrink([false, false]).show(ui, |ui| {
                 self.mine(ui, t, ctx);
                 ui.add_space(14.0);
                 self.list(ui, t, ctx);
@@ -248,7 +415,6 @@ impl ReviewWindow {
     }
 
     fn summary(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        let reviews = self.visible_reviews(ctx).and_then(|r| r.ok());
         let before = self.filter;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
@@ -279,10 +445,17 @@ impl ReviewWindow {
                     });
             }
         });
-        if before != self.filter && ctx.state.account != "demo" {
-            ctx.send(Command::LoadAppReviews { app_id: self.app, language: self.language(), cursor: None, filter: self.filter });
+        if before != self.filter {
+            self.expanded.clear();
         }
-        if let Some(r) = reviews.filter(|r| r.total > 0) {
+        if ctx.state.account != "demo" && ctx.state.online() {
+            let visit = self.feed_visit(ctx);
+            if self.history.select(visit) {
+                self.expanded.clear();
+                self.request_page(ctx, None);
+            }
+        }
+        if let Some(r) = self.visible_reviews(ctx).and_then(Result::ok).filter(|r| r.total > 0) {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 let pct = u64::from(r.positive) * 100 / (u64::from(r.positive) + u64::from(r.negative)).max(1);
@@ -309,8 +482,8 @@ impl ReviewWindow {
             w::loading(ui, t, if *delete { t!("Deleting…") } else { t!("Posting…") });
             return;
         }
-        let mine = if self.waiting { None } else { ctx.state.my_reviews.get(&self.app).cloned() };
-        let existing = match &mine {
+        let mine = if self.waiting { None } else { self.own_read.as_ref() };
+        let existing = match mine {
             None => {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().size(12.0).color(t.accent));
@@ -427,6 +600,11 @@ impl ReviewWindow {
     fn list(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         ui.label(w::caption_text(t, t!("WHAT PLAYERS SAY")));
         ui.add_space(4.0);
+        let demo = ctx.state.account == "demo";
+        if !demo && !ctx.state.online() {
+            ui.label(w::text(t!("Offline"), 13.0, t.text_faint));
+            return;
+        }
         let Some(result) = self.visible_reviews(ctx) else {
             w::loading(ui, t, t!("Loading reviews…"));
             return;
@@ -435,15 +613,20 @@ impl ReviewWindow {
             Ok(r) => r,
             Err(e) => {
                 ui.label(w::text(i18n::tr_dyn(&e), 13.0, t.danger));
+                if !demo && w::button(ui, t, None, t!("Retry"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                    self.request_page(ctx, None);
+                }
                 return;
             }
         };
-        if reviews.items.is_empty() {
+        let next = (!demo).then(|| self.history.next_cursor()).flatten().map(str::to_owned);
+        if reviews.items.is_empty() && next.is_none() {
             let msg = if self.filter == ReviewFilter::default() { t!("No reviews in this language yet.") } else { t!("No reviews match these filters.") };
             ui.label(w::text(msg, 13.0, t.text_faint));
             return;
         }
         for r in &reviews.items {
+            ui.push_id(("review", &r.id), |ui| {
             w::card(t).inner_margin(Margin::symmetric(18, 14)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -480,12 +663,21 @@ impl ReviewWindow {
                     }
                 });
             });
+            });
             ui.add_space(6.0);
         }
-        if let Some(cursor) = reviews.cursor.clone().filter(|_| reviews.items.len() < reviews.total as usize) {
+        if let Some(reason) = &self.history.error {
+            ui.label(w::text(i18n::tr_dyn(reason), 13.0, t.danger));
+        }
+        if let Some(cursor) = next {
             ui.vertical_centered(|ui| {
-                if w::button(ui, t, Some(icons::CARET_DOWN), t!("More reviews"), w::Kind::Secondary, w::Size::Md).clicked() {
-                    ctx.send(Command::LoadAppReviews { app_id: self.app, language: self.language(), cursor: Some(cursor), filter: self.filter });
+                if self.history.in_flight.is_some() {
+                    w::loading(ui, t, t!("Loading reviews…"));
+                } else {
+                    let label = if self.history.error.is_some() { t!("Retry") } else { t!("More reviews") };
+                    if w::button(ui, t, Some(icons::CARET_DOWN), label, w::Kind::Secondary, w::Size::Md).clicked() {
+                        self.request_page(ctx, Some(cursor));
+                    }
                 }
             });
         }
@@ -516,6 +708,17 @@ impl ReviewWindow {
         if close || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.confirm_delete = false;
         }
+    }
+}
+
+// The read carries its own app identity as well as the event's routing key.
+fn owner_review(
+    app: AppId,
+    result: &Result<Option<model::UserReview>, String>,
+) -> Result<Option<model::UserReview>, String> {
+    match result {
+        Ok(Some(row)) if row.app_id != app => Err("Couldn't verify all your reviews.".into()),
+        observed => observed.clone(),
     }
 }
 
@@ -581,6 +784,107 @@ fn filter_demo_reviews(items: &[model::AppReview], filter: ReviewFilter) -> Vec<
 #[cfg(test)]
 mod review_editor_tests {
     use super::*;
+
+    fn feed_visit(app: AppId, owner: model::SteamId, login: u64, language: &str) -> FeedVisit {
+        FeedVisit {
+            review: ReviewVisit { app, owner, login },
+            language: language.to_owned(),
+            filter: ReviewFilter::default(),
+        }
+    }
+
+    fn page(ids: &[&str], total: u32, cursor: Option<&str>) -> Result<model::AppReviews, String> {
+        Ok(model::AppReviews {
+            total,
+            cursor: cursor.map(str::to_owned),
+            items: ids.iter().map(|id| model::AppReview { id: (*id).to_owned(), ..Default::default() }).collect(),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn public_reviews_preserve_first_page_and_merge_stable_rows_on_retry() {
+        let visit = feed_visit(17, 1, 3, "english");
+        let mut cards = ReviewHistory::default();
+        assert!(cards.select(visit.clone()));
+        assert!(cards.request(None).is_some());
+        assert!(cards.request(None).is_none());
+        cards.receive(&visit, 17, visit.filter, true, &page(&["stale"], 0, None));
+        assert!(cards.current.is_none());
+        cards.receive(&visit, 17, visit.filter, false, &page(&["a","a","b"], 10, Some("next")));
+        assert_eq!(cards.current.as_ref().unwrap().items.len(), 2);
+        let next = Some("next".to_owned());
+        assert!(cards.request(Some("wrong".into())).is_none());
+        assert!(cards.request(next.clone()).is_some());
+        assert!(cards.request(next.clone()).is_none());
+        cards.receive(&visit, 17, visit.filter, false, &page(&["stale"], 0, None));
+        cards.receive(&visit, 17, visit.filter, true, &Err("retry fixture".into()));
+        assert_eq!(cards.current.as_ref().unwrap().total, 10);
+        assert_eq!(cards.error.as_deref(), Some("retry fixture"));
+        assert!(cards.request(next).is_some());
+        cards.receive(&visit, 17, visit.filter, true, &page(&["b","c","c"], 0, Some("next")));
+        let items = &cards.current.as_ref().unwrap().items;
+        assert_eq!(items.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["a","b","c"]);
+        assert_eq!(cards.current.as_ref().unwrap().total, 10);
+        assert!(cards.next_cursor().is_none());
+    }
+
+    #[test]
+    fn public_reviews_do_not_adopt_wrong_visit_or_late_append_into_empty() {
+        let old = feed_visit(17, 1, 3, "english");
+        let current = feed_visit(18, 1, 3, "french");
+        let other_login = feed_visit(18, 1, 4, "french");
+        let mut cards = ReviewHistory::default();
+        assert!(cards.select(old.clone()));
+        assert!(cards.request(None).is_some());
+        assert!(cards.select(current.clone()));
+        assert!(cards.request(None).is_some());
+        assert!(!cards.select(current.clone()));
+        let wrong_filter = ReviewFilter { all_languages: true, ..current.filter };
+        let rows = page(&["stale"], 20, Some("next"));
+        cards.receive(&old, 18, current.filter, false, &rows);
+        cards.receive(&other_login, 18, current.filter, false, &rows);
+        cards.receive(&current, 17, current.filter, false, &rows);
+        cards.receive(&current, 18, wrong_filter, false, &rows);
+        cards.receive(&current, 18, current.filter, true, &rows);
+        assert!(cards.current.is_none());
+        cards.receive(&current, 18, current.filter, false, &page(&[], 0, None));
+        cards.receive(&current, 18, current.filter, true, &rows);
+        assert!(cards.current.as_ref().unwrap().items.is_empty());
+        let changed_language = feed_visit(18, 1, 3, "russian");
+        assert!(cards.select(changed_language.clone()));
+        assert!(cards.current.is_none());
+        assert!(cards.request(None).is_some());
+        // A retired receipt when the host scope has changed is ignored.
+        cards.receive(&current, 18, current.filter, false, &rows);
+        assert!(cards.current.is_none());
+    }
+
+    #[test]
+    fn editor_stays_with_the_original_app_and_login() {
+        let first = feed_visit(17, 1, 3, "english").review;
+        let mut window = ReviewWindow::new(17, "Fixture", true, true);
+        assert!(window.bind(first));
+        window.text = "local draft".into();
+        assert!(window.bind(first));
+        for other in [
+            ReviewVisit { app: 18, ..first },
+            ReviewVisit { owner: 2, ..first },
+            ReviewVisit { login: 4, ..first },
+        ] {
+            assert!(!window.bind(other));
+            assert_eq!(window.visit, Some(first));
+        }
+        assert_eq!(window.text, "local draft");
+        let wrong_app = Ok(Some(model::UserReview { app_id: 18, ..Default::default() }));
+        assert!(owner_review(17, &wrong_app).is_err());
+        let right_app = Ok(Some(model::UserReview { app_id: 17, ..Default::default() }));
+        assert!(owner_review(17, &right_app).is_ok());
+        window.disconnect();
+        window.discard();
+        assert!(window.text.is_empty() && window.own_read.is_none());
+        assert!(window.begin(false).is_none());
+    }
 
     #[test]
     fn review_needs_both_explicit_choices_before_using_the_ticket() {
