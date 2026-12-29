@@ -236,6 +236,17 @@ impl Visit {
         self.store_failed = polled && matches!(result, Projection::Error(_));
     }
 
+    /// The header is painted before the provider poll. Observe the complete
+    /// update atomically so retiring a provider's prior count cannot erase
+    /// the evidence that one more paint is needed for the old pill.
+    pub(super) fn update_store_response<T>(&mut self, polled: bool, result: &Projection<T>,
+        count: Option<usize>) -> bool {
+        let before = (self.store_count, self.store_retry_key(), self.store_more_key());
+        self.observe_store(polled, result);
+        self.set_source_count(Source::Store, count);
+        before != (self.store_count, self.store_retry_key(), self.store_more_key())
+    }
+
     pub(super) fn store_retry_key(&self) -> Option<StoreRetryKey> {
         (self.store_issued && self.store_failed && self.scope.shows(Source::Store))
             .then_some(StoreRetryKey { generation: self.generation, attempt: self.store_attempt })
@@ -601,6 +612,25 @@ mod tests {
         visit.sync(logged.clone(), "a", 3, 1, false);
         assert!(!visit.friend_current(initial, &logged, "a", 3));
         assert!(visit.friend_current(visit.friend_key(id).unwrap(), &logged, "a", 3));
+    }
+
+    #[test]
+    fn w51_retracted_store_provider_invalidates_the_already_painted_pill() {
+        let mut visit = Visit::default();
+        let who = owner(7, "english");
+        visit.sync(who.clone(), "雪", 1, 1, false);
+        assert!(visit.update_store_response(true, &Projection::Ready(()), Some(54)));
+        let old = visit.store_more_key().unwrap();
+        assert_eq!(visit.pill_count(Scope::Store), Some(54));
+        assert!(!visit.update_store_response(true, &Projection::Ready(()), Some(54)));
+        assert!(visit.update_store_response(false, &Projection::<()>::Unavailable, None));
+        assert_eq!(visit.pill_count(Scope::Store), None);
+        assert!(visit.fresh_store_slot());
+        assert!(visit.store_more_key().is_none());
+        assert!(!visit.more_current(old, &who, "雪", 1));
+        assert!(!visit.update_store_response(false, &Projection::<()>::Unavailable, None));
+        assert!(visit.update_store_response(true, &Projection::Ready(()), Some(54)));
+        assert_ne!(visit.store_more_key(), Some(old));
     }
 
     #[test]

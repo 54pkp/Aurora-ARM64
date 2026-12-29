@@ -334,6 +334,7 @@ struct SearchTabExt {
     grid_focus: Option<GridFocusStamp>,
     ime: SearchIme,
     transition_frame: Option<u64>,
+    keyboard_return_pending: bool,
     library_games_count: Option<usize>,
     friends_count: Option<usize>,
     tools_count: Option<usize>,
@@ -345,6 +346,21 @@ impl SearchTabExt {
     fn transition_in_frame(&mut self, frame: u64, changed: bool) -> bool {
         if changed { self.transition_frame = Some(frame); }
         self.transition_frame == Some(frame)
+    }
+
+    // The shared root closes Search's OSK after body paint. Preserve its
+    // pending return through a disabled/covered frame; release it only when
+    // this visit owns the actual foreground again.
+    fn observe_keyboard(&mut self, open: bool, foreground: bool, reset: bool) -> bool {
+        if reset { self.keyboard_return_pending = false; }
+        if open {
+            self.keyboard_return_pending = true;
+            false
+        } else if foreground {
+            std::mem::take(&mut self.keyboard_return_pending)
+        } else {
+            false
+        }
     }
 
     fn clear_counts(&mut self) {
@@ -514,6 +530,13 @@ fn empty_store_results_label() -> String {
     i18n::steam_loc_or("#Search_NoResults", t!("No results"))
 }
 
+/// The official grid displays its shared empty state only for a non-empty
+/// search term. A complete empty idle category is neither a failure nor a
+/// typed zero-hit result; unavailable/restricted/partial notices remain.
+fn complete_search_empty_label(query_empty: bool) -> Option<String> {
+    (!query_empty).then(empty_store_results_label)
+}
+
 fn projected_store_stage<T>(waiting_for_locale: bool, rows: &Projection<T>)
     -> crate::bigpicture::qa_state::SearchStoreStage {
     use crate::bigpicture::qa_state::SearchStoreStage as Stage;
@@ -577,6 +600,17 @@ fn restore_search_result_focus(bp: &mut BigPicture, visit: &Visit) {
     }
     if visit.focus_anchor().is_some_and(|anchor| bp.focus.current == Some(focus_id(anchor))) {
         bp.focus.moved = true;
+    }
+}
+
+fn restore_search_after_keyboard(bp: &mut BigPicture, visit: &Visit, tab: SearchTab) {
+    if bp.focus.current.is_none() || bp.focus.current == Some(top_search_id()) {
+        let fallback = tab_focus_id(tab);
+        let target = visit.focus_anchor().map(focus_id).unwrap_or(fallback);
+        // The current grid will retire a no-longer-visible source/entity.
+        // Do not change the scroller or substitute the old slot occupant.
+        bp.preferred = Some(fallback);
+        bp.focus.redirect_direction(target);
     }
 }
 
@@ -1712,7 +1746,13 @@ impl Entry {
             bp.search_osk_open = false;
             restore_search_result_focus(bp, &visit);
         }
-        let transitioned = ext.transition_in_frame(frame, changed || return_from_result);
+        let keyboard_closed = ext.observe_keyboard(bp.search_osk_open,
+            owns_editor && !editor_fenced, changed || return_from_result);
+        if keyboard_closed {
+            restore_search_after_keyboard(bp, &visit, ext.tab);
+            ctx.request_repaint();
+        }
+        let transitioned = ext.transition_in_frame(frame, changed || return_from_result || keyboard_closed);
         if transitioned || editor_fenced {
             // Keep page geometry registered for the restored entity/scroll,
             // but the old A/Enter/pointer edge must not move or activate focus.
@@ -2009,8 +2049,7 @@ impl Entry {
                         })
                     });
                     qa_state::record_search_store(bp, stage, total);
-                    self.visit.observe_store(polled, &rows);
-                    counts_changed |= self.visit.set_source_count(Source::Store, total);
+                    counts_changed |= self.visit.update_store_response(polled, &rows, total);
                     Some(rows)
                 } else {
                     None
@@ -2378,20 +2417,29 @@ impl Entry {
                 // Empty / status notices for the active tab when zero unified cards exist.
                 match self.ext.tab {
                     SearchTab::Friends => {
-                        notice(ui, left, s, &mut y,
-                            if friend_ready { t!("No friends to show") }
-                            else if friends_offline { t!("Offline") } else { t!("Unavailable") }, false);
+                        if friend_ready {
+                            if let Some(text) = complete_search_empty_label(query_empty) {
+                                notice(ui, left, s, &mut y, &text, false);
+                            }
+                        } else {
+                            notice(ui, left, s, &mut y,
+                                if friends_offline { t!("Offline") } else { t!("Unavailable") }, false);
+                        }
                     }
                     SearchTab::Library => match lib_rows {
                         status if complete_empty_category(&status) => {
-                            notice(ui, left, s, &mut y, t!("No matching games"), false);
+                            if let Some(text) = complete_search_empty_label(query_empty) {
+                                notice(ui, left, s, &mut y, &text, false);
+                            }
                         }
                         Projection::Partial(_, _) => (), // Common partial notice below; the category is not known empty.
                         status => status_notice(ui, left, s, &mut y, status, false),
                     },
                     SearchTab::Tools => match lib_rows {
                         status if complete_empty_category(&status) => {
-                            notice(ui, left, s, &mut y, t!("No results"), false);
+                            if let Some(text) = complete_search_empty_label(query_empty) {
+                                notice(ui, left, s, &mut y, &text, false);
+                            }
                         }
                         Projection::Partial(_, _) => (), // Partial catalog cannot certify zero matching tools.
                         status => status_notice(ui, left, s, &mut y, status, false),
@@ -2416,10 +2464,16 @@ impl Entry {
                     SearchTab::Hidden => {
                         // Normally unreachable: an empty current projection
                         // removes this tab before painting or accepting input.
-                        notice(ui, left, s, &mut y, t!("No results"), false);
+                        if let Some(text) = complete_search_empty_label(query_empty) {
+                            notice(ui, left, s, &mut y, &text, false);
+                        }
                     }
                     SearchTab::All => match aggregate {
-                        All::Empty => notice(ui, left, s, &mut y, t!("No results"), false),
+                        All::Empty => {
+                            if let Some(text) = complete_search_empty_label(query_empty) {
+                                notice(ui, left, s, &mut y, &text, false);
+                            }
+                        },
                         All::Loading => notice(ui, left, s, &mut y, t!("Loading…"), false),
                         All::Failed if store_source_state == All::Failed =>
                             notice(ui, left, s, &mut y, t!("The store didn't load"), true),
@@ -3049,6 +3103,49 @@ mod tests {
         bp.focus.current=Some(tab_focus_id(SearchTab::Library));
         restore_search_result_focus(&mut bp,&visit);
         assert_eq!(bp.focus.current,Some(tab_focus_id(SearchTab::Library))); // user moved, do not steal focus
+    }
+
+    #[test]
+    fn w51_search_keyboard_returns_to_exact_result_or_tab_after_foreground_recovery() {
+        let mut ext = SearchTabExt::default();
+        let (mut visit, _) = w19_friend_visit(42);
+        let anchor = FocusAnchor::Row(visit.key(Source::Library, 99));
+        visit.remember_focus(anchor);
+        let mut bp = BigPicture::default();
+        bp.open(Page::Search, 1.0);
+        bp.focus.current = Some(top_search_id());
+        bp.scroller("page").pos = 230.0;
+        bp.scroller("page").target = 230.0;
+        assert!(!ext.observe_keyboard(true, false, false));
+        assert!(!ext.observe_keyboard(false, false, false));
+        assert!(ext.observe_keyboard(false, true, false));
+        restore_search_after_keyboard(&mut bp, &visit, SearchTab::All);
+        assert_eq!(bp.focus.current, Some(focus_id(anchor)));
+        assert_eq!(bp.scroller("page").pos, 230.0);
+        assert_eq!(bp.scroller("page").target, 230.0);
+        assert!(!ext.observe_keyboard(false, true, false));
+        // After a real edit there is no prior result authority, only the tab.
+        visit.clear_focus();
+        bp.focus.current = Some(top_search_id());
+        assert!(!ext.observe_keyboard(true, false, true));
+        assert!(ext.observe_keyboard(false, true, false));
+        restore_search_after_keyboard(&mut bp, &visit, SearchTab::Tools);
+        assert_eq!(bp.focus.current, Some(tab_focus_id(SearchTab::Tools)));
+        let other = tab_focus_id(SearchTab::Friends);
+        bp.focus.current = Some(other);
+        restore_search_after_keyboard(&mut bp, &visit, SearchTab::Tools);
+        assert_eq!(bp.focus.current, Some(other), "no stealing an already moved focus");
+        assert!(!ext.observe_keyboard(true, true, false));
+        assert!(!ext.observe_keyboard(false, true, true), "no old keyboard return on new owner/visit");
+    }
+
+    #[test]
+    fn w51_blank_empty_grid_is_neutral_but_typed_empty_uses_official_notice() {
+        assert!(complete_search_empty_label(true).is_none());
+        assert_eq!(complete_search_empty_label(false), Some(empty_store_results_label()));
+        assert!(!complete_empty_category(&Projection::<()>::Unavailable));
+        assert!(!complete_empty_category(&Projection::<()>::Loading));
+        assert!(!complete_empty_category(&Projection::Partial((), PartialStatus::Offline)));
     }
 
     #[test]
