@@ -5,6 +5,9 @@ use super::system::{report_settings_save, save_settings_json};
 use crate::bigpicture::steam_skin::SpPalette;
 use crate::builtin::downloads::RegionProbeStatus;
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[path = "../download_rate.rs"]
+mod download_rate;
 mod queue_readout;
 
 pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags, steam_launcher: bool) -> Vec<Row> {

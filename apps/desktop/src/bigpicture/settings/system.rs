@@ -3759,15 +3759,33 @@ fn bt_forget_review_layout(
     // Fit the complete identifier and translated actions in their own bands.
     // Only these control texts shrink when the real compact viewport requires it.
     let fit = |text: &str, mut font: egui::FontId, limit: egui::Vec2| {
-        let full = p.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER);
-        let k = (limit.x.max(1.0) / full.size().x.max(1.0))
-            .min(limit.y.max(1.0) / full.size().y.max(1.0));
-        if k < 1.0 {
-            font.size = (font.size * k * 0.94).max(1.0);
-            p.layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
-        } else {
-            full
+        let limit = limit.max(vec2(1.0, 1.0));
+        let mut full = p.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER);
+        // The first proportional estimate is not a layout receipt. Hinted
+        // faces and fontless/fallback glyphs have quantized advances: at a
+        // compact viewport, the smaller font can still overrun the band.
+        // Remeasure the complete, unelided label after each bounded shrink.
+        for _ in 0..8 {
+            if full.size().x <= limit.x && full.size().y <= limit.y {
+                return full;
+            }
+            let k = (limit.x / full.size().x.max(1.0))
+                .min(limit.y / full.size().y.max(1.0));
+            let next = (font.size * k * 0.94).min(font.size - 0.25).max(1.0);
+            if next >= font.size {
+                return full;
+            }
+            font.size = next;
+            full = p.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER);
         }
+        // A pathologically narrow viewport may not fit even the minimum
+        // size. Retain the complete text and existing clipping, never elide
+        // a device identifier or action to claim a successful fit.
+        if (full.size().x > limit.x || full.size().y > limit.y) && font.size > 1.0 {
+            font.size = 1.0;
+            return p.layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
+        }
+        full
     };
     let font = w::font_semibold(23.0 * s * text_scale);
     let wrapped = |font: egui::FontId, max_rows| {
@@ -4157,36 +4175,68 @@ mod w25_bt_forget_tests {
 
     #[test]
     fn w52_bluetooth_forget_review_wraps_title_but_retains_address_and_action_hits() {
-        let ctx = egui::Context::default();
         let title = "Forget · 合成控制器 A Long Display Name Для устройства sans lien";
         let address = "02:00:00:00:00:42";
         let labels = ["Annuler", "Dieses Gerät vergessen"];
-        let mut saw_wrapped = false;
-        for (viewport, unit) in [(vec2(250.0, 200.0), 1.5), (vec2(340.0, 260.0), 1.42),
-                                 (vec2(760.0, 440.0), 1.0)] {
-            for factor in [0.85, 1.0, 1.25, 1.5] {
-                let screen = Rect::from_min_size(egui::Pos2::ZERO, viewport);
-                let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                    let r = bt_forget_review_layout(ui.painter(), screen, unit, factor, title, address, labels);
-                    assert!(screen.contains_rect(r.card));
-                    assert!(r.card.contains_rect(r.title_box) && r.card.contains_rect(r.address_box));
-                    assert!(r.title_box.bottom() < r.address_box.top());
-                    assert!(!r.buttons[0].intersects(r.buttons[1]));
-                    for (i, rect) in r.buttons.into_iter().enumerate() {
-                        assert!(r.card.contains_rect(rect) && rect.top() > r.address_box.bottom());
-                        assert!(rect.height() >= 44.0);
-                        let g = &r.labels[i];
-                        assert_eq!(g.job.text, labels[i]);
-                        assert!(!g.elided && g.size().x <= rect.width() && g.size().y <= rect.height());
-                    }
-                    assert_eq!(r.address.job.text, address);
-                    assert!(!r.address.elided && r.address.size().x <= r.address_box.width());
-                    saw_wrapped |= r.title.rows.len() > 1;
-                });
-                frame.textures_delta.clear();
+        // Original bare-context matrix remains intact (fontless glyph
+        // rounding is a useful adversarial layout). Add the actual bundled
+        // default Heavy and Balanced faces, no system font scan or user data.
+        for bundled in 0..=2 {
+            let ctx = egui::Context::default();
+            if bundled != 0 {
+                let mut fonts = egui::FontDefinitions::default();
+                let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+                let (body, semibold): (&[u8], &[u8]) = if bundled == 1 {
+                    (include_bytes!("../../../../../crates/ui/assets/fonts/Geist-Bold.ttf"),
+                     include_bytes!("../../../../../crates/ui/assets/fonts/Geist-ExtraBold.ttf"))
+                } else {
+                    (include_bytes!("../../../../../crates/ui/assets/fonts/Inter-Regular.ttf"),
+                     include_bytes!("../../../../../crates/ui/assets/fonts/Inter-SemiBold.ttf"))
+                };
+                let body_name = "bt-review-fixture-body".to_owned();
+                let bold_name = "bt-review-fixture-semibold".to_owned();
+                fonts.font_data.insert(body_name.clone(), std::sync::Arc::new(egui::FontData::from_static(body)));
+                fonts.font_data.insert(bold_name.clone(), std::sync::Arc::new(egui::FontData::from_static(semibold)));
+                fonts.families.insert(egui::FontFamily::Proportional,
+                    std::iter::once(body_name).chain(fallback.iter().cloned()).collect());
+                fonts.families.insert(w::font_semibold(19.0).family,
+                    std::iter::once(bold_name).chain(fallback).collect());
+                ctx.set_fonts(fonts);
             }
+            let mut saw_wrapped = false;
+            for (viewport, unit) in [(vec2(250.0, 200.0), 1.5), (vec2(340.0, 260.0), 1.42),
+                                     (vec2(760.0, 440.0), 1.0)] {
+                for factor in [0.85, 1.0, 1.25, 1.5] {
+                    let screen = Rect::from_min_size(egui::Pos2::ZERO, viewport);
+                    let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        if bundled != 0 {
+                            // Prove the named family uses actual bundled glyphs,
+                            // rather than only measuring fontless tofu boxes.
+                            assert!(ui.painter().fonts_mut(|fonts|
+                                fonts.has_glyph(&w::font_semibold(19.0), 'G')));
+                        }
+                        let r = bt_forget_review_layout(ui.painter(), screen, unit, factor, title, address, labels);
+                        assert!(screen.contains_rect(r.card));
+                        assert!(r.card.contains_rect(r.title_box) && r.card.contains_rect(r.address_box));
+                        assert!(r.title_box.bottom() < r.address_box.top());
+                        assert!(!r.buttons[0].intersects(r.buttons[1]));
+                        for (i, rect) in r.buttons.into_iter().enumerate() {
+                            assert!(r.card.contains_rect(rect) && rect.top() > r.address_box.bottom());
+                            assert!(rect.height() >= 44.0);
+                            let g = &r.labels[i];
+                            assert_eq!(g.job.text, labels[i]);
+                            assert!(!g.elided && g.size().x <= rect.width() && g.size().y <= rect.height(),
+                                "font fixture {bundled}, viewport {viewport:?}, scale {unit}/{factor}, action {i}: {:?} vs {:?}", g.size(), rect.size());
+                        }
+                        assert_eq!(r.address.job.text, address);
+                        assert!(!r.address.elided && r.address.size().x <= r.address_box.width());
+                        saw_wrapped |= r.title.rows.len() > 1;
+                    });
+                    frame.textures_delta.clear();
+                }
+            }
+            assert!(saw_wrapped);
         }
-        assert!(saw_wrapped);
     }
 
     #[test]
@@ -6775,9 +6825,11 @@ fn restore_closed_bt_pair(
     let parked = (!retired).then(|| BtParkedFocus::Pair(
         BtPresentedRow::Device(bound.ticket.clone()), session.clone(),
     ));
+    // Reading the frame number inside data_mut would re-enter the Context lock.
+    let frame = ctx.cumulative_frame_nr();
     ctx.data_mut(|d| d.insert_temp(key, BtPublication {
         visit: BtPresentedVisit { scope, rows },
-        frame: ctx.cumulative_frame_nr(),
+        frame,
         parked,
     }));
     bp.osk.reset_focus();
@@ -8799,17 +8851,28 @@ mod wave8_settings_tests {
             let return_from = if case == "moved" { Id::unique("another-bluetooth-row") } else { old.id() };
             restore_modal_origin(&mut bp, return_from);
 
+            let mut close_frame = None;
             let mut output = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
                 bp.focus.begin(ui, None, false);
+                close_frame = Some(ctx.cumulative_frame_nr());
                 assert_eq!(restore_closed_bt_pair(&mut bp, &ctx, &session, scope, false, at),
                     case != "moved");
             });
             output.textures_delta.clear();
+            let publication_key = Id::unique(("bp-bt-presented-root", scope.viewport));
+            let publication = ctx.data(|d| d.get_temp::<BtPublication>(publication_key));
             if case == "moved" {
                 assert_eq!(bp.focus.current, Some(return_from));
+                assert!(publication.is_none(), "user movement must not park an old ticket");
                 continue;
             }
             assert_eq!(bp.focus.current, Some(bt_forget_refresh_origin()));
+            let publication = publication.expect("pair close parks only the original row");
+            assert_eq!(Some(publication.frame), close_frame);
+            assert_eq!(publication.visit.scope, scope);
+            assert!(publication.visit.rows.is_empty());
+            assert!(matches!(publication.parked,
+                Some(BtPresentedRow::Device(ref ticket)) if ticket == &old));
             let mut waiting = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
                 bp.focus.begin(ui, None, false);
                 publish_bluetooth_rows(&mut bp, &ctx, BtPresentedVisit { scope, rows: vec![] }, true);

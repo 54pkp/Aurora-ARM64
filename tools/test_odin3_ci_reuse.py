@@ -40,6 +40,7 @@ set -e -o pipefail
 RUNNER_TEMP=. rustlib=. artifacts=unused
 mktemp() { echo /dev/null; }
 timeout() {
+  printf 'budget:%s %s %s %s %s\n' "$tag" "$1" "$2" "$3" "$4"
   case "$tag" in
     hang) command timeout -k 1s 0.1s bash -c 'sleep 5';;
     runbad) return 7;;
@@ -48,7 +49,7 @@ timeout() {
 }
 python3() { printf 'audit:%s\n' "$tag"; if [[ "$tag" == auditbad ]]; then return 9; fi; }
 ''' + core + r'''
-for tag in hang runbad auditbad after; do checked "$tag" -- synthetic; done
+for tag in hang runbad auditbad aurora aurora-extra steamclient-standalone after; do checked "$tag" -- synthetic; done
 printf 'after:%s\n' "$failures"
 exit "$failures"
 '''
@@ -56,8 +57,19 @@ exit "$failures"
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 1, output)
         for expected in ("hang runner_rc=124 audit_rc=0", "runbad runner_rc=7 audit_rc=0",
-                         "auditbad runner_rc=0 audit_rc=9", "audit:after", "after:1"):
+                         "auditbad runner_rc=0 audit_rc=9", "audit:aurora",
+                         "audit:steamclient-standalone", "audit:after", "after:1"):
             self.assertIn(expected, output)
+        budgets = [line for line in output.splitlines() if line.startswith("budget:")]
+        self.assertEqual(budgets, [
+            "budget:hang -k 15s 3m python3",
+            "budget:runbad -k 15s 3m python3",
+            "budget:auditbad -k 15s 3m python3",
+            "budget:aurora -k 15s 10m python3",
+            "budget:aurora-extra -k 15s 3m python3",
+            "budget:steamclient-standalone -k 15s 6m cargo",
+            "budget:after -k 15s 3m python3",
+        ], output)
 
 
 import copy

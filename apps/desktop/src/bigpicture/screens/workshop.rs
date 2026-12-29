@@ -3654,36 +3654,84 @@ mod tests {
     }
 
     #[test]
+    fn w52_workshop_shared_osk_close_keeps_native_focus() {
+        let page = Page::Workshop(41, 11, None);
+        let mut bp = BigPicture::default();
+        bp.workshop.bind(41);
+        bp.workshop.reset_catalog_for_app(11);
+        bp.open(page.clone(), 1.0);
+        bp.workshop.submitted_search = "already submitted".into();
+        bp.workshop.search_text = "not applied".into();
+        bp.workshop.search_osk_open = true;
+        bp.workshop.search_osk_visit = Some((41, 11, bp.page_focus_epoch));
+
+        // A launcher-wide close still delegates to the local native owner.
+        assert!(!bp.osk_open());
+        assert!(bp.close_osk());
+        assert_eq!(bp.page(), page);
+        assert_eq!(bp.focus.current, Some(workshop_search_id(41, 11)));
+        assert_eq!(bp.workshop.search_text, "already submitted");
+        assert_eq!(bp.workshop.search_back_frame, None);
+        assert!(!bp.close_osk());
+    }
+
+    #[test]
     fn w52_workshop_search_clear_reflows_inside_content_and_has_a_real_focus_target() {
         use crate::bigpicture::steam_skin_switch::ActiveSkin;
         let theme = ui::Theme::default();
+        // Use the bundled SteamGameMode bold face and icon fallback without
+        // depending on the host font inventory of the headless runner.
+        let mut fonts = egui::FontDefinitions::default();
+        let bundled: [(&str, &'static [u8]); 2] = [
+            ("geist-extrabold", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/fonts/Geist-ExtraBold.ttf"))),
+            ("phosphor", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/Phosphor.ttf"))),
+        ];
+        for (name, bytes) in bundled {
+            fonts.font_data.insert(name.into(), std::sync::Arc::new(egui::FontData::from_static(bytes)));
+        }
+        fonts.families.insert(w::font_bold(24.0).family, vec!["geist-extrabold".into(), "phosphor".into()]);
+
+        let page = Page::Workshop(77, 42, None);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 640.0));
         for scale in [0.85, 1.0, 1.15, 1.25, 1.5] {
             let ctx = egui::Context::default();
+            ctx.set_fonts(fonts.clone());
             ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
-            let mut bp = BigPicture::default();
-            let page = Page::Workshop(77, 42, None);
-            bp.workshop.qa_frame(true);
-            bp.workshop.qa_page(77, 42, None, true);
-            let mut output = ctx.run_ui(egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 640.0))),
-                ..Default::default()
-            }, |ui| {
-                bp.focus.begin(ui, None, false);
-                let at = pos2(30.0, 30.0);
-                let label = "Suchfilter zurücksetzen";
-                let requested = paint::pill_width(ui, true, label, scale);
-                let no_term = workshop_search_layout(at, 210.0, scale, None);
-                assert_eq!(no_term.field.width(), 210.0);
-                assert!(no_term.clear.is_none());
-                for (width, stacked) in [(190.0, true), (720.0, false)] {
+            for width in [190.0_f32, 720.0, 920.0] {
+                let id = Id::new(("workshop-clear-test", width.to_bits()));
+                let mut bp = BigPicture::default();
+                bp.focus.current = Some(id);
+                bp.workshop.qa_frame(true);
+                bp.workshop.qa_page(77, 42, None, true);
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    bp.focus.begin(ui, None, true);
+                    let at = pos2(30.0, 30.0);
+                    let label = "Suchfilter zurücksetzen";
+                    let requested = paint::pill_width(ui, true, label, scale);
+                    let no_term = workshop_search_layout(at, 210.0, scale, None);
+                    assert_eq!(no_term.field.width(), 210.0);
+                    assert!(no_term.clear.is_none());
+
+                    // 720 pt is not always wide: at 150%, the full label plus
+                    // the minimum search field and gutter cannot fit. Keep
+                    // that width, and exercise both extremes at every scale.
+                    let stacked = if width == 720.0 {
+                        let needs_stack = requested + 172.0 * scale > width;
+                        if scale == 1.5 {
+                            assert!(needs_stack, "the long 150% label forces reflow at 720 pt");
+                        }
+                        needs_stack
+                    } else {
+                        width == 190.0
+                    };
                     let layout = workshop_search_layout(at, width, scale, Some(requested));
                     let clear = layout.clear.expect("query has a clear action");
-                    assert!((clear.top() >= layout.field.bottom()) == stacked);
+                    assert_eq!(clear.top() >= layout.field.bottom(), stacked, "width={width} scale={scale} requested={requested}");
                     assert!(layout.field.right() <= at.x + width + 0.01);
                     assert!(clear.right() <= at.x + width + 0.01);
                     assert!(clear.width() >= paint::MIN_HIT_TARGET_PX);
                     assert!(layout.bottom >= clear.bottom() && layout.bottom >= layout.field.bottom());
-                    let id = Id::new(("workshop-clear-test", stacked));
+                    assert!(!layout.field.intersect(clear).is_positive());
                     let (_, hit) = workshop_pill(
                         &mut bp, ui, &theme, scale, id, clear.min, clear.width(), Some(icons::TRASH),
                         label, paint::Kind::Secondary, QaAction::ClearSearch,
@@ -3691,12 +3739,16 @@ mod tests {
                     let clip = Rect::from_min_max(at, pos2(at.x + width + 0.02, layout.bottom + 1.0));
                     assert!(full_workshop_pill(clip, &hit));
                     assert!(bp.focus.exists(id));
+                    assert!(hit.focused && hit.activated, "a fresh controller A reaches the real Clear target");
+                    let response = hit.response.as_ref().expect("Clear registers a pointer response");
+                    assert!(clear.expand(0.01).contains_rect(response.interact_rect));
+                    assert!(response.interact_rect.contains(clear.center()));
                     assert_eq!(bp.workshop.qa_focus_codes(&page, id), Some(QaAction::ClearSearch.codes()));
                     let clipped = Rect::from_min_max(clip.min, pos2(clip.right(), clear.center().y));
                     assert!(!full_workshop_pill(clipped, &hit), "cropped Clear must not run");
-                }
-            });
-            output.textures_delta.clear();
+                });
+                output.textures_delta.clear();
+            }
         }
     }
 

@@ -7058,33 +7058,51 @@ mod power_tests {
 
     #[test]
     fn w26_menu_right_column_refuses_full_row_while_scrolling_or_changing_session() {
-        use steam_ui::main_menu::{MainMenuScope, MainMenuTarget};
-        let ctx = egui::Context::default();
+        use steam_ui::main_menu::{MainMenuScope, MainMenuTarget, main_menu_item_id, running_game_item_id};
+
         let model = w26_menu_model(Some(440));
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 400.0));
         let a = &[(Press::A, false)];
         let scope = MainMenuScope { owner: 10, login: 20, page: 30, playing_revision: 40 };
-        let mut menu = Menu::new(0.0);
-        menu.nav_sounds = false;
-        menu.set_view(View::RunningGame(440));
-        let frame = |menu: &mut Menu, scope, presses: &[(Press, bool)]| {
-            w26_menu_frame(&ctx, menu, &model, scope, screen, 1.5, 1.0, presses, vec![])
-        };
-        assert_eq!(frame(&mut menu, scope, &[]), None);
-        assert_eq!(frame(&mut menu, scope, a), Some(MainMenuTarget::ResumeGame(440)));
-        menu.scroll.target = 45.0;
-        assert_eq!(frame(&mut menu, scope, a), None, "smooth scrolling must block a still-visible row");
-        let next_scope = MainMenuScope { playing_revision: 41, ..scope };
-        menu.scroll.pos = 0.0;
-        menu.scroll.target = 0.0;
-        assert_eq!(frame(&mut menu, scope, &[]), None);
-        assert_eq!(frame(&mut menu, next_scope, a), None, "same AppID, replacement game launch");
-        assert_eq!(frame(&mut menu, next_scope, a), Some(MainMenuTarget::ResumeGame(440)));
-        assert_eq!(frame(&mut menu, next_scope, &[(Press::B, false)]), None);
-        assert_eq!(menu.view, View::Main);
-        assert_eq!(menu.focus.current, Some(steam_ui::main_menu::running_game_item_id()));
-        assert_eq!(frame(&mut menu, next_scope, a), None, "right pane evidence cannot arm left");
-        assert_eq!(frame(&mut menu, next_scope, a), Some(MainMenuTarget::OpenRunningGame(440)));
+        let replacement = MainMenuScope { playing_revision: 41, ..scope };
+        for live in [scope, replacement] {
+            let ctx = egui::Context::default();
+            let mut menu = Menu::new(0.0);
+            menu.nav_sounds = false;
+            menu.set_view(View::RunningGame(440));
+            let frame = |menu: &mut Menu, scope, presses: &[(Press, bool)]| {
+                w26_menu_frame(&ctx, menu, &model, scope, screen, 1.5, 1.0, presses, vec![])
+            };
+
+            assert_eq!(frame(&mut menu, scope, &[]), None);
+            assert_eq!(frame(&mut menu, scope, a), Some(MainMenuTarget::ResumeGame(440)));
+            menu.scroll.target = 45.0;
+            assert_eq!(frame(&mut menu, scope, a), None, "smooth scrolling must block a still-visible row");
+            menu.scroll.pos = 0.0;
+            menu.scroll.target = 0.0;
+            assert_eq!(frame(&mut menu, scope, &[]), None);
+            if live != scope {
+                assert_eq!(frame(&mut menu, live, a), None, "same AppID, replacement game launch");
+            }
+            assert_eq!(frame(&mut menu, live, a), Some(MainMenuTarget::ResumeGame(440)));
+
+            assert_eq!(frame(&mut menu, live, &[(Press::B, false)]), None);
+            assert_eq!(menu.view, View::Main);
+            assert_eq!(menu.focus.current, Some(running_game_item_id()));
+            assert_eq!(frame(&mut menu, live, a), None, "right pane evidence cannot arm left");
+
+            if live != scope {
+                // B restores a provisional opener ID, not the previous
+                // launch's authority. The active root must keep the new
+                // game reachable without selecting it on the stale edge.
+                assert_eq!(menu.focus.current, Some(main_menu_item_id("home")));
+                assert_eq!(frame(&mut menu, live, &[]), None, "the rejected A must not replay");
+                assert_eq!(menu.focus.current, Some(main_menu_item_id("home")));
+                assert_eq!(frame(&mut menu, live, &[(Press::Move(Dir::Up), false)]), None);
+            }
+            assert_eq!(menu.focus.current, Some(running_game_item_id()));
+            assert_eq!(frame(&mut menu, live, a), Some(MainMenuTarget::OpenRunningGame(440)));
+        }
     }
 
     #[test]

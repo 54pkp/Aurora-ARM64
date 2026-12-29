@@ -11,6 +11,7 @@ use super::net_diag::{
     EthernetReadback, SavedWifiNetwork, ScopedWifiReadback, WifiConnectionDetail, WifiNetwork, WifiNetworkDetails,
     WifiSecurity, is_valid_nmcli_uuid, validate_wifi_ssid,
 };
+pub use super::radio_error::RadioError;
 use super::{RUNTIME_TOUCHSCREEN, SystemStatus, host_hardware_info, local_clock_hm};
 use super::telemetry::{Battery, BluetoothPower, Health, Refresh, Wifi, minute};
 use std::path::PathBuf;
@@ -197,15 +198,6 @@ pub enum RadioState {
     Unavailable,
     Off,
     On,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum RadioError {
-    #[default]
-    None,
-    Unconfirmed,
-    Unavailable,
-    SshSessionActive,
 }
 
 /// Only a QAM radio power command creates this receipt. Passive refreshes,

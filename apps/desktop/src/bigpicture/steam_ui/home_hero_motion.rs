@@ -1823,21 +1823,35 @@ mod tests {
     #[test]
     fn w52_hero_terminal_miss_reverse_recovers_only_leased_a_after_resume_and_resize() {
         let (ctx, fixture, cards, urls, mut initial) = w28_still_fixture_with_textures();
-        let old_size = vec2(640.0, 320.0);
-        let new_size = vec2(720.0, 360.0);
+        let mut gpu = std::collections::HashMap::new();
+        // Consume the actual initialization frame before any fallible fixture
+        // setup. A failed assertion must not panic again when dropping it.
+        apply_hero_texture_frame(&mut initial, &mut gpu, &[]);
+        assert!(initial.is_empty());
+
         let density = ctx.pixels_per_point();
+        // Specify physical sizes through the real density: 640x320 and
+        // 720x360 share the 768x384 decode bucket, whereas 960x480 needs
+        // 1024x512. A same-bucket resize is deliberately not an upgrade.
+        let old_size = vec2(640.0, 320.0) / density;
+        let same_bucket = vec2(720.0, 360.0) / density;
+        let new_size = vec2(960.0, 480.0) / density;
         let a = home_hero_uri(&urls[0], old_size, density);
         let b = home_hero_uri(&urls[1], old_size, density);
-        let larger_a = held_resize_uri(&a, new_size, density).unwrap();
+        assert_eq!(home_hero_uri(&urls[0], same_bucket, density), a);
+        assert_eq!(held_resize_uri(&a, same_bucket, density), None);
+        let larger_a = held_resize_uri(&a, new_size, density)
+            .expect("fixture must cross a real decode bucket");
+        let (old_source, old_cover, old_w, old_h) = parse_sized(&a).unwrap();
+        let (new_source, new_cover, new_w, new_h) = parse_sized(&larger_a).unwrap();
+        assert_eq!((old_source, old_cover), (new_source, new_cover));
+        assert!(!old_cover && new_w > old_w && new_h > old_h);
+        assert_eq!((old_w, old_h, new_w, new_h), (768, 384, 1024, 512));
         fixture.set(&a, true);
         fixture.set(&b, false);
         fixture.set(&larger_a, false);
 
         let mut backdrop = None;
-        let mut gpu = std::collections::HashMap::new();
-        // Seed the same simulated renderer with the actual initialization
-        // frame (including any font atlas) rather than inventing textures.
-        apply_hero_texture_frame(&mut initial, &mut gpu, &[]);
         let mut draw = |size, css, at, focus, foreground| {
             let rect = Rect::from_min_size(egui::Pos2::ZERO, size);
             let mut drawn = Vec::new();

@@ -10,6 +10,12 @@ use client::download::held::{CancelTarget as Target, Queue as HeldQueue};
 use client::download::{TransferActivity, TransferPause, TransferReadback};
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[path = "../download_rate.rs"]
+mod download_rate;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) use self::download_rate::{observed_wire_rate, qualify_transfer_rates};
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use crate::builtin::downloads::{DownloadSettings, NativeTransfer, PreferenceRequest};
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use client::download::{LocalClockTime, ScheduleWindow, ThrottlePolicy};
@@ -62,25 +68,6 @@ fn confirmed_throttle_bytes(
         }
     }
     Some(bytes_per_sec)
-}
-
-/// A positive measured rate or published cap must not round to zero Mbps.
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-pub(crate) fn observed_wire_rate(
-    bytes_per_sec: u64,
-    show_bits: bool,
-    regular: impl FnOnce(u64) -> String,
-) -> String {
-    if show_bits && (1..=6_250).contains(&bytes_per_sec) {
-        let bits = bytes_per_sec * 8;
-        if bits >= 1000 {
-            format!("{:.1} Kbps", bits as f64 / 1000.0)
-        } else {
-            format!("{bits} bps")
-        }
-    } else {
-        regular(bytes_per_sec)
-    }
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -547,41 +534,6 @@ fn transfer_metrics(status: &DownloadStatus, online: bool, state: QueueVisualSta
     let eta = (net > 0 && status.download_total > status.downloaded)
         .then(|| (status.download_total - status.downloaded).div_ceil(net));
     render_transfer_metrics(done, total, net, disk, eta, state)
-}
-
-/// Retain admitted counters and the worker phase independently of the live
-/// rate window. The provider qualified owner, login, app and job before
-/// returning rates; a cached raw status cannot prove instantaneous I/O.
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-pub(crate) fn qualify_transfer_rates(
-    mut sample: TransferReadback, fresh_rates: Option<(u64, u64)>,
-) -> TransferReadback {
-    if fresh_rates != Some((sample.network_bps, sample.disk_bps)) {
-        sample.network_bps = 0;
-        sample.disk_bps = 0;
-        sample.eta_seconds = None;
-        return sample;
-    }
-    // A matching rate tuple is not authority to revive a wire window in
-    // Paused/Offline or any local-only phase. Keep the worker's actual
-    // activity and independent counters; qualify instantaneous rates only.
-    use TransferActivity::*;
-    if sample.phase != Downloading || sample.network.remaining() == Some(0) {
-        sample.network_bps = 0;
-    }
-    if !matches!(sample.phase, Checking | Downloading | DiskWrite | DiskReuse | Offline | Finishing | LocalVerify)
-        || sample.disk.remaining() == Some(0)
-    {
-        sample.disk_bps = 0;
-    }
-    // Use only the provider's own consistent ETA. A missing ETA stays
-    // missing; neither a completed wire nor a resumed cached rate creates one.
-    let consistent_eta = if sample.network_bps > 0 {
-        sample.network.remaining().filter(|&n| n > 0)
-            .map(|n| n.div_ceil(sample.network_bps))
-    } else { None };
-    sample.eta_seconds = sample.eta_seconds.filter(|eta| Some(*eta) == consistent_eta);
-    sample
 }
 
 /// The hero can retain the provider's counters/phase while its instantaneous

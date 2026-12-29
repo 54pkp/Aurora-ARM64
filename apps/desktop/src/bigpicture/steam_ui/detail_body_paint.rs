@@ -1742,27 +1742,54 @@ mod detail_material_tests {
 
     #[test]
     fn w44_compact_running_detail_retains_disjoint_action_targets() {
+        let eps = 0.01;
+        let min = paint::MIN_HIT_TARGET_PX;
         for width in [128.0_f32, 245.0, 320.0, 400.0, 520.0, 1920.0] {
-            for scale in [1.0_f32, 1.5, 1.8] {
+            for scale in [1.0_f32, 1.42, 1.5, 1.8] {
                 let vp = Rect::from_min_size(Pos2::ZERO, vec2(width, 740.0));
                 let golden = detail_hero_layout_golden(vp, 40.0, 40.0, false, true, scale);
                 let compact = detail_hero_layout_scoped(vp, 40.0, 40.0, false, true, scale, false, false);
-                for row in [golden, compact] {
-                    let [Some(controller), Some(gear), None] = row.icon_btn_rects else {
-                        panic!("expected game controls");
+                let native = detail_hero_layout_scoped(vp, 40.0, 40.0, false, true, scale, true, false);
+                for (variant, layout) in [("golden", golden), ("compact", compact), ("native", native)] {
+                    let [Some(controller), Some(gear), None] = layout.icon_btn_rects else {
+                        panic!("expected game controls in {variant} at {width}/{scale}");
                     };
-                    let stop = row.stop_btn_rect.expect("running uses a separate Stop");
-                    let ordered = [row.play_btn_rect, stop, controller, gear];
-                    for target in ordered {
-                        let body = row.action_row_rect.expand(0.01);
-                        assert!(target.is_positive() && body.contains_rect(target), "{target:?}");
-                        if width >= 245.0 {
-                            assert!(target.width() >= paint::MIN_HIT_TARGET_PX - 0.01);
-                            assert!(target.height() >= paint::MIN_HIT_TARGET_PX - 0.01);
+                    let stop = layout.stop_btn_rect.expect("running uses a separate Stop");
+                    let ordered = [layout.play_btn_rect, stop, controller, gear];
+                    let body = layout.action_row_rect.expand(eps);
+                    for (i, &target) in ordered.iter().enumerate() {
+                        assert!(target.is_positive() && body.contains_rect(target),
+                            "{variant} at {width}/{scale}: slot {i} outside action strip: {target:?}");
+                        assert!(target.width() >= min - eps && target.height() >= min - eps,
+                            "{variant} at {width}/{scale}: undersized slot {i}: {target:?}");
+                        for (j, &other) in ordered.iter().enumerate().skip(i + 1) {
+                            assert!(!target.intersect(other).is_positive(),
+                                "{variant} at {width}/{scale}: slots {i} and {j} intersect: {ordered:?}");
                         }
                     }
+
+                    // Canonical order is left-to-right within a row and top-to-bottom
+                    // across rows. Check the whole previous row's bottom, not just
+                    // its last square: the CTA can stand taller than its peers.
+                    let mut rows = 1;
+                    let mut row_bottom = ordered[0].bottom();
                     for pair in ordered.windows(2) {
-                        assert!(pair[0].right() <= pair[1].left() + 0.01, "{ordered:?}");
+                        let (previous, next) = (pair[0], pair[1]);
+                        if (previous.center().y - next.center().y).abs() <= eps {
+                            assert!(previous.right() <= next.left() + eps,
+                                "{variant} at {width}/{scale}: reversed row order: {ordered:?}");
+                            row_bottom = row_bottom.max(next.bottom());
+                        } else {
+                            assert!(row_bottom <= next.top() + eps,
+                                "{variant} at {width}/{scale}: reversed wrap order: {ordered:?}");
+                            rows += 1;
+                            row_bottom = next.bottom();
+                        }
+                    }
+                    if width >= 245.0 {
+                        assert_eq!(rows, 1, "{variant} at {width}/{scale}: wide strip must stay horizontal");
+                    } else {
+                        assert!(rows > 1, "{variant} at {width}/{scale}: narrow strip must wrap");
                     }
                 }
             }
