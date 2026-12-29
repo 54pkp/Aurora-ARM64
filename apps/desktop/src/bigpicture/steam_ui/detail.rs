@@ -1153,6 +1153,7 @@ pub(crate) fn draw(
     let notes_interact = detail_retry_input(bp, ui, f);
     let navigation = DetailNavView {
         family_review_binding,
+        tab_scope: secondary_scope.is_some().then(|| detail_tab_view_scope(bp, f, model)),
         scope: detail_nav_scope(bp, f, model),
         interactive: notes_interact,
         cards: detail_has_cards(f, model, steam_launcher),
@@ -1215,6 +1216,26 @@ pub(crate) fn draw(
     {
         let _ = take_primary_release(ui);
         action = None;
+    }
+
+    // Tab navigation does not require a launch/transfer permission. It does
+    // require the same live detail surface; shoulder navigation deliberately
+    // does not use detail_retry_input, which rejects shoulder edges themselves.
+    if matches!(action, Some(GameDetailAction::SelectTab(_))) {
+        let current_tab_surface = bp.page() == Page::Game(model.app_id)
+            && bp.steam_detail_tab == model.active_tab
+            && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+            && !f.app.exiting && bp.game_gear_menu.is_none()
+            && bp.menu.is_none() && bp.quick_access.is_none()
+            && !bp.launch_modal_owns_input() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+            && !bp.cloud_conflict.is_open() && !f.app.overlay.is_visible()
+            && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+            && super::super::handoff::focused(ui.ctx());
+        let pointer_or_a_current = row_surface_current
+            && navigation.tab_scope == Some(detail_tab_view_scope(bp, f, model));
+        if !current_tab_surface || (!(f.lb ^ f.rb) && !pointer_or_a_current) {
+            action = None;
+        }
     }
 
     // The row receipt is visit-local. Recheck the live binding immediately
@@ -1356,12 +1377,24 @@ struct DetailNavIntent {
 #[derive(Clone, Copy, Default)]
 struct DetailNavView {
     scope: Option<DetailNavScope>,
+    tab_scope: Option<Id>,
     interactive: bool,
     cards: bool,
     dlc: bool,
     soundtrack: Option<SoundtrackDetailNotice>,
     family_display_deadline: Option<Instant>,
     family_review_binding: Option<Id>,
+}
+
+// Unlike the primary CTA, a tab never commands the transfer/launch actor.
+// Its view identity is stable across progress counters, catalog revisions
+// and permission changes of that separate CTA; its exact hit geometry is
+// checked separately, as is the currently uncovered surface.
+fn detail_tab_view_scope(bp: &BigPicture, f: &Frame<'_>, model: &GameDetailModel) -> Id {
+    let state = &f.app.state;
+    private_ui_id((state.steam_id, state.launch_epoch, f.app.qam_identity_epochs().0,
+        std::mem::discriminant(&state.phase), f.app.demo, model.app_id, bp.page_since.to_bits(),
+        bp.page_focus_epoch, model.active_tab, bp.in_game()))
 }
 
 fn detail_nav_scope(bp: &BigPicture, f: &Frame<'_>, model: &GameDetailModel) -> Option<DetailNavScope> {
@@ -1941,6 +1974,7 @@ enum DetailSecondaryAction {
     Gear { soundtrack: bool },
     Favorite { was_favorite: bool },
     Workshop,
+    Tab { active: usize, target: usize },
 }
 
 fn detail_secondary_hit_rect(rect: Rect) -> Rect {
@@ -2715,7 +2749,16 @@ fn draw_inner_observed(
         prepared.tabs[3].as_sp(),
     ];
     let qa_tab_start = qa_detail.as_ref().map(|_| qa_tool_detail::cursor(ui));
-    if let Some(idx) = detail_tab_strip(
+    // Preserve the canonical navigation IDs; only their activation witness
+    // is visit-local. A relayout, transfer-driven action-row change, account/
+    // game switch or hidden pass cannot inherit an earlier tap on the same ID.
+    let tab_admission = (!fixture || input.secondary_scope.is_some()).then_some(DetailTabAdmission {
+        scope: if fixture { input.secondary_scope } else { navigation.tab_scope },
+        fresh_a: bp.recording_fresh_a,
+        inhibit: action.is_some() || auxiliary.is_some() || gear_owns_input
+            || input.lb || input.rb || input.start || bp.focus.last_dir.is_some(),
+    });
+    if let Some(idx) = detail_tab_strip_scoped(
         ui,
         &mut bp.focus,
         tab_bar_rect,
@@ -2725,6 +2768,7 @@ fn draw_inner_observed(
         if style.native_rail { GlyphFamily::Keyboard } else { input.glyph_family },
         style,
         compat_addon,
+        tab_admission,
     ) && action.is_none()
     {
         action = Some(GameDetailAction::SelectTab(DetailTab::from_index(idx)));
@@ -2743,9 +2787,12 @@ fn draw_inner_observed(
     } else {
         detail_activity_body_area(flow_strip, s)
     };
-    let body_ui = sticky_tabs.then(|| {
+    let switching_tab = matches!(action, Some(GameDetailAction::SelectTab(tab)) if tab != model.active_tab);
+    let retire_old_body = switching_tab && !fixture;
+    let body_ui = (sticky_tabs || retire_old_body).then(|| {
         let mut body = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
         body.set_clip_rect(body_clip);
+        if retire_old_body { body.disable(); }
         body
     });
     let content_ui = body_ui.as_ref().unwrap_or(ui);
@@ -2775,7 +2822,7 @@ fn draw_inner_observed(
             let (mut height, event, retry) = draw_your_stuff_tab(
                 bp, content_ui, panel_area, body_clip, model, s,
                 style.native_rail && !style.high_contrast, achievement,
-                DetailNavView { interactive:navigation.interactive && !gear_owns_input, ..navigation },
+                DetailNavView { interactive:navigation.interactive && !gear_owns_input && action.is_none() && auxiliary.is_none(), ..navigation },
                 &mut auxiliary,
             );
             if action.is_none() && auxiliary.is_none() && event.is_none() {
@@ -2789,7 +2836,7 @@ fn draw_inner_observed(
                 let title = t!("Card collection");
                 if let Some(scope) = navigation.scope {
                     let intent = DetailNavIntent { scope, target: DetailNavTarget::Cards };
-                    let available = navigation.interactive && !gear_owns_input;
+                    let available = navigation.interactive && !gear_owns_input && action.is_none() && auxiliary.is_none();
                     let (hit, open) = detail_nav_row(bp, content_ui, intent, rect, body_clip, available);
                     paint_detail_profile_entry(content_ui, rect, body_clip, title, t!("Open"), hit.focused, hit.glow, s);
                     if open && action.is_none() && auxiliary.is_none() && event.is_none() {
@@ -2889,11 +2936,29 @@ fn detail_game_info_addon(status: DetailCompatBadge, soundtrack: bool, native_ra
 }
 
 
+#[derive(Clone, Copy)]
+struct DetailTabAdmission {
+    scope: Option<Id>,
+    fresh_a: bool,
+    inhibit: bool,
+}
+
+// Legacy paint fixtures test navigation geometry without a dispatching host.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn detail_tab_strip(
     ui: &Ui, focus: &mut super::super::focus::Focus, strip: Rect, clip: Rect,
     tabs: &[SpTabItem<'_>; 4], active_idx: usize, family: GlyphFamily, style: DetailPaintStyle,
     addon: Option<SpTabAddon>,
+) -> Option<usize> {
+    detail_tab_strip_scoped(ui, focus, strip, clip, tabs, active_idx, family, style, addon, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detail_tab_strip_scoped(
+    ui: &Ui, focus: &mut super::super::focus::Focus, strip: Rect, clip: Rect,
+    tabs: &[SpTabItem<'_>; 4], active_idx: usize, family: GlyphFamily, style: DetailPaintStyle,
+    addon: Option<SpTabAddon>, admission: Option<DetailTabAdmission>,
 ) -> Option<usize> {
     use super::super::focus::Place;
     let mut activated = None;
@@ -2911,10 +2976,18 @@ fn detail_tab_strip(
         },
         addon,
         |i, hit_rect, clipped| {
+            let controller = admission.is_some_and(|a| a.fresh_a && focus.controller_press_on(tabs[i].id)
+                && !focus.moved && focus.last_dir.is_none());
             let hit = focus.item(ui, tabs[i].id, hit_rect, clipped, Place::Page);
-            if hit.activated {
-                activated = Some(i);
-            }
+            let accepted = if let Some(a) = admission {
+                observe_detail_secondary(ui, tabs[i].id, a.scope,
+                    DetailSecondaryAction::Tab { active: active_idx, target: i },
+                    hit_rect, clipped, &hit, !a.inhibit && activated.is_none(),
+                    controller && !focus.moved, a.inhibit || focus.moved)
+            } else {
+                hit.activated
+            };
+            if accepted { activated = Some(i); }
             if let Some(response) = hit.response {
                 response.on_hover_cursor(egui::CursorIcon::PointingHand);
             }
@@ -5027,6 +5100,27 @@ fn paint_detail_profile_entry(ui: &Ui, rect: Rect, clip: Rect, title: &str, hint
         hint, font, ink, hint_w);
 }
 
+// A narrow summary must never trade measured counts for an ellipsis or
+// overlap its label. Keep the stock single-line dimensions when both fit.
+fn achievement_summary_galleys(p: &Painter, width: f32, s: f32, title: &str, summary: &str)
+    -> (std::sync::Arc<egui::Galley>, std::sync::Arc<egui::Galley>, bool)
+{
+    let font = w::font_bold(SpTypography::FIELD_DESC * s);
+    let ink = SpPalette::FIELD_LABEL;
+    let available = (width - 28.0 * s).max(1.0);
+    let a = p.layout_no_wrap(title.to_owned(), font.clone(), ink);
+    let b = p.layout_no_wrap(summary.to_owned(), font.clone(), ink);
+    if a.size().x + b.size().x + 8.0 * s <= available {
+        return (a, b, false);
+    }
+    let wrapped = |text: &str| {
+        let mut job = egui::text::LayoutJob::simple(text.to_owned(), font.clone(), ink, available);
+        job.wrap.break_anywhere = true;
+        p.layout_job(job)
+    };
+    (wrapped(title), wrapped(summary), true)
+}
+
 fn draw_your_stuff_tab(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -5069,37 +5163,33 @@ fn draw_your_stuff_tab(
         let unlocked = model.achievements_unlocked.min(model.achievements_total);
         let frac = (unlocked as f32 / model.achievements_total as f32).clamp(0.0, 1.0);
         let pct = (frac * 100.0).round() as u32;
-        let card_h = 70.0 * s;
+        let title_txt = format!("{}  {}", icons::TROPHY, t!("Achievements"));
+        let summary_txt = format!("{unlocked} / {} ({pct}%)", model.achievements_total);
+        let (title_galley, summary_galley, stacked) =
+            achievement_summary_galleys(ui.painter(), width, s, &title_txt, &summary_txt);
+        let bar_y = if stacked {
+            12.0 * s + title_galley.size().y + 5.0 * s + summary_galley.size().y + 10.0 * s
+        } else { 39.0 * s };
+        let card_h = bar_y + 31.0 * s;
         let card = Rect::from_min_size(pos2(left, y), vec2(width, card_h));
         let p = ui.painter().with_clip_rect(clip.intersect(card));
         p.rect_filled(card, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_10.gamma_multiply(0.20));
-
         let pad_x = 14.0 * s;
-        let top_y = card.top() + 21.0 * s;
-        let title_txt = format!("{}  {}", icons::TROPHY, t!("Achievements"));
-        let summary_txt = format!("{unlocked} / {} ({pct}%)", model.achievements_total);
-        let _ = paint::line(
-            &p,
-            pos2(card.left() + pad_x, top_y),
-            Align2::LEFT_CENTER,
-            &title_txt,
-            w::font_bold(SpTypography::FIELD_DESC * s),
-            SpPalette::FIELD_LABEL,
-            (width * 0.58).max(40.0 * s),
-        );
-        let _ = paint::line(
-            &p,
-            pos2(card.right() - pad_x, top_y),
-            Align2::RIGHT_CENTER,
-            &summary_txt,
-            w::font_bold(SpTypography::FIELD_DESC * s),
-            SpPalette::FIELD_LABEL,
-            (width * 0.36).max(40.0 * s),
-        );
-
+        if stacked {
+            let title_y = card.top() + 12.0 * s;
+            let summary_y = title_y + title_galley.size().y + 5.0 * s;
+            p.galley(pos2(card.left() + pad_x, title_y), title_galley, SpPalette::FIELD_LABEL);
+            p.galley(pos2(card.left() + pad_x, summary_y), summary_galley, SpPalette::FIELD_LABEL);
+        } else {
+            let top_y = card.top() + 21.0 * s;
+            p.galley(pos2(card.left() + pad_x, top_y - title_galley.size().y * 0.5),
+                title_galley, SpPalette::FIELD_LABEL);
+            p.galley(pos2(card.right() - pad_x - summary_galley.size().x,
+                top_y - summary_galley.size().y * 0.5), summary_galley, SpPalette::FIELD_LABEL);
+        }
         let bar_h = 8.0 * s;
         let bar_rect = Rect::from_min_size(
-            pos2(card.left() + pad_x, card.top() + 39.0 * s),
+            pos2(card.left() + pad_x, card.top() + bar_y),
             vec2((width - pad_x * 2.0).max(1.0), bar_h),
         );
         let bar_cr = primitives::corner_radius(bar_h * 0.5);
@@ -9932,6 +10022,77 @@ mod tests {
         assert!(shapes.iter().all(|shape| !matches!(shape,
             Shape::Text(text) if text.galley.text() == icons::CHECK && (text.pos.y - tab.pos.y).abs() < 6.0
         )));
+    }
+
+    #[test]
+    fn w51_active_detail_tab_contact_does_not_follow_a_new_game_or_relayout() {
+        use super::super::super::focus::Focus;
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let tabs = DetailTab::ALL.map(|tab| SpTabItem {
+            id: tab.id(), label: tab.label(), count: None, unread_dot: false,
+        });
+        let mut focus = Focus::default();
+        let a = Id::new(("synthetic-detail", 1u64, 4u64, 10u32));
+        let b = Id::new(("synthetic-detail", 1u64, 4u64, 11u32));
+        for scale in [1.0, 1.42, 1.5] {
+            let mut frame = |scope, offset, inhibit, events| {
+                let mut result = (None, Rect::NOTHING);
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, events, ..Default::default()
+                }, |ui| {
+                    focus.begin(ui, None, false);
+                    let strip = Rect::from_min_size(pos2(60.0, 280.0 + offset), vec2(960.0, 64.0 * scale));
+                    let style = DetailPaintStyle::for_frame(ui, scale, Some(false));
+                    result.0 = detail_tab_strip_scoped(ui, &mut focus, strip, screen, &tabs,
+                        0, GlyphFamily::Keyboard, style, None,
+                        Some(DetailTabAdmission { scope: Some(scope), fresh_a: false, inhibit }));
+                    result.1 = ui.ctx().read_response(DetailTab::Community.id()).unwrap().interact_rect;
+                    focus.end(&[DetailTab::Activity.id()], DetailTab::Activity.id());
+                });
+                out.textures_delta.clear();
+                result
+            };
+            frame(a, 0.0, false, vec![]);
+            let p = frame(a, 0.0, false, vec![]).1.center();
+            let edge = |pressed| egui::Event::PointerButton {
+                pos: p, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            };
+            assert_eq!(frame(a, 0.0, false, vec![egui::Event::PointerMoved(p), edge(true)]).0, None);
+            assert_eq!(frame(b, 0.0, false, vec![edge(false)]).0, None);
+            frame(b, 0.0, false, vec![]);
+            assert_eq!(frame(b, 0.0, false, vec![edge(true)]).0, None);
+            assert_eq!(frame(b, 2.0, false, vec![edge(false)]).0, None);
+            frame(b, 0.0, false, vec![]);
+            assert_eq!(frame(b, 0.0, false, vec![edge(true)]).0, None);
+            assert_eq!(frame(b, 0.0, true, vec![edge(false)]).0, None);
+            frame(b, 0.0, false, vec![]);
+            assert_eq!(frame(b, 0.0, false, vec![edge(true)]).0, None);
+            assert_eq!(frame(b, 0.0, false, vec![edge(false)]).0, Some(2));
+        }
+    }
+
+    #[test]
+    fn w51_active_detail_achievement_counts_keep_full_text_at_narrow_scale() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let title = "Достижения и полная коллекция";
+        let summary = "100000 / 999999 (10%)";
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            for s in [1.0, 1.42, 1.5] {
+                let (a,b,stacked) = achievement_summary_galleys(ui.painter(), 180.0, s, title, summary);
+                assert!(stacked && !a.elided && !b.elided);
+                assert_eq!(a.text(), title);
+                assert_eq!(b.text(), summary);
+                assert!(a.size().x <= 180.0 - 28.0*s + 0.1);
+                assert!(b.size().x <= 180.0 - 28.0*s + 0.1);
+                let (_,_,stacked) = achievement_summary_galleys(ui.painter(), 1000.0, s, title, summary);
+                assert!(!stacked);
+            }
+        });
+        out.textures_delta.clear();
     }
 
     #[test]
