@@ -7107,3 +7107,18 @@
 "You upvoted this item." = "Has votado a favor de este elemento."
 "Your vote could not be checked." = "No se ha podido comprobar tu voto."
 "Your vote is unavailable offline." = "Tu voto no está disponible sin conexión."
+
+# ui-w52 M14I: branch review, help and replay
+"Branch details changed. Review the switch again." = "La información de la rama cambió. Revisa de nuevo el cambio."
+"Branch details unavailable." = "Información de la rama no disponible."
+"Branch manifest unavailable." = "Manifiesto de la rama no disponible."
+"Check Code" = "Verificar código"
+"Enter access code to unlock a private game version or beta:" = "Introduce el código de acceso para desbloquear una versión privada o beta del juego:"
+"Invalid branch manifest." = "Manifiesto de la rama no válido."
+"Private Versions" = "Versiones privadas"
+"Private installation authorization unavailable. No installation changes were made." = "Autorización de instalación privada no disponible. No se modificó la instalación."
+"Replay Guided Tour" = "Repetir visita guiada"
+"Report a Bug" = "Informar de un error"
+"Return to the game to save a replay" = "Vuelve al juego para guardar una repetición"
+"Visit Help Site" = "Visitar el sitio de ayuda"
+"With background recording authorized and the game fully unobscured, press Guide + Select to save a clip." = "Con la grabación en segundo plano autorizada y el juego totalmente visible, pulsa Guide + Select para guardar un clip."
