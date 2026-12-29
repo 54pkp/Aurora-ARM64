@@ -8873,8 +8873,18 @@ mod wave8_settings_tests {
             assert_eq!(Some(publication.frame), close_frame);
             assert_eq!(publication.visit.scope, scope);
             assert!(publication.visit.rows.is_empty());
-            assert!(matches!(publication.parked,
-                Some(BtPresentedRow::Device(ref ticket)) if ticket == &old));
+            if case == "retired_before_close" {
+                assert!(publication.parked.is_none(), "a retired request must not park focus");
+            } else {
+                assert!(
+                    matches!(
+                        publication.parked.as_ref(),
+                        Some(BtParkedFocus::Pair(BtPresentedRow::Device(ticket), parked_session))
+                            if ticket == &old && std::sync::Arc::ptr_eq(parked_session, &session)
+                    ),
+                    "{case}: parked focus must retain the original row and request"
+                );
+            }
             let mut waiting = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
                 bp.focus.begin(ui, None, false);
                 publish_bluetooth_rows(&mut bp, &ctx, BtPresentedVisit { scope, rows: vec![] }, true);
