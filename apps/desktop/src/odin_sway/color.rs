@@ -296,7 +296,49 @@ pub(super) fn replay() -> super::Result<()> {
     Ok(())
 }
 
+async fn collect_helper_output(
+    mut stdout: impl tokio::io::AsyncRead + Unpin,
+    wait_for_success: impl std::future::Future<Output = io::Result<bool>>,
+    deadline: tokio::time::Instant,
+) -> Option<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    use tokio::time::{Instant, timeout_at};
+
+    timeout_at(deadline, async {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        // One fixed buffer, including the extra byte that proves overflow.
+        // MAX_BYTES exactly is only accepted after EOF, not after a short read.
+        let mut bytes = vec![0; MAX_BYTES + 1];
+        let mut filled = 0;
+        while filled < bytes.len() {
+            let count = stdout.read(&mut bytes[filled..]).await.ok()?;
+            if count == 0 {
+                break;
+            }
+            filled += count;
+            if Instant::now() >= deadline {
+                return None;
+            }
+        }
+        if filled > MAX_BYTES || Instant::now() >= deadline {
+            return None;
+        }
+        if !wait_for_success.await.ok()? || Instant::now() >= deadline {
+            return None;
+        }
+        bytes.truncate(filled);
+        Some(bytes)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 pub(crate) async fn read() -> Option<Report> {
+    use tokio::time::{Instant, timeout_at};
+
     let exe = std::env::current_exe().ok()?;
     let helper = exe.parent()?.join("libexec/odin3-planes");
     if !helper.symlink_metadata().ok()?.is_file() {
@@ -307,18 +349,139 @@ pub(crate) async fn read() -> Option<Report> {
         .kill_on_drop(true)
         .env_clear()
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let output = tokio::time::timeout(Duration::from_secs(2), cmd.output()).await.ok()?.ok()?;
-    if !output.status.success() {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut child = cmd.spawn().ok()?;
+    let bytes = match child.stdout.take() {
+        Some(stdout) => {
+            collect_helper_output(
+                stdout,
+                async { child.wait().await.map(|status| status.success()) },
+                deadline,
+            )
+            .await
+        }
+        None => None,
+    };
+    let Some(bytes) = bytes else {
+        // Stop on overflow, failed I/O or timeout. If the same deadline
+        // expires before wait can reap, leave the child to Tokio's drop reaper.
+        // kill_on_drop also covers cancellation while reading or waiting.
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = child.start_kill();
+            let _ = timeout_at(deadline, child.wait()).await;
+        }
         return None;
-    }
-    inspect(&output.stdout)
+    };
+    inspect(&bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[tokio::test]
+    async fn w52_dsi_output_reads_only_one_overflow_byte_and_does_not_wait() {
+        let payload = vec![b'x'; MAX_BYTES + 513];
+        let mut stdout = payload.as_slice();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let bytes = collect_helper_output(
+            &mut stdout,
+            async { panic!("overflow must not wait for normal exit") },
+            deadline,
+        )
+        .await;
+        assert!(bytes.is_none());
+        assert_eq!(stdout.len(), 512);
+    }
+
+    #[tokio::test]
+    async fn w52_dsi_output_exact_limit_requires_eof_and_success() {
+        let mut payload = serde_json::to_vec(&data()).unwrap();
+        payload.resize(MAX_BYTES, b' ');
+        let bytes = collect_helper_output(
+            payload.as_slice(),
+            std::future::ready(Ok(true)),
+            tokio::time::Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bytes, payload);
+        assert_eq!(inspect(&bytes), report(&data()));
+
+        let (mut writer, reader) = tokio::io::duplex(MAX_BYTES);
+        tokio::io::AsyncWriteExt::write_all(&mut writer, &payload)
+            .await
+            .unwrap();
+        // No EOF yet, so not even a valid JSON prefix at the limit is usable.
+        let bytes = collect_helper_output(
+            reader,
+            async { panic!("the full buffer is not EOF") },
+            tokio::time::Instant::now() + Duration::from_millis(25),
+        )
+        .await;
+        assert!(bytes.is_none());
+        drop(writer);
+    }
+
+    #[tokio::test]
+    async fn w52_dsi_output_eof_does_not_grant_a_new_exit_budget() {
+        let payload = serde_json::to_vec(&data()).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(25);
+        let bytes = collect_helper_output(
+            payload.as_slice(),
+            std::future::pending::<io::Result<bool>>(),
+            deadline,
+        )
+        .await;
+        assert!(bytes.is_none());
+        assert!(tokio::time::Instant::now() >= deadline);
+
+        let bytes = collect_helper_output(
+            payload.as_slice(),
+            std::future::ready(Ok(true)),
+            deadline,
+        )
+        .await;
+        assert!(bytes.is_none(), "a fully ready helper cannot reuse an expired budget");
+    }
+
+    #[tokio::test]
+    async fn w52_dsi_output_rejects_nonzero_exit_with_valid_payload() {
+        let payload = serde_json::to_vec(&data()).unwrap();
+        let bytes = collect_helper_output(
+            payload.as_slice(),
+            std::future::ready(Ok(false)),
+            tokio::time::Instant::now() + Duration::from_secs(2),
+        )
+        .await;
+        assert!(bytes.is_none());
+    }
+
+    #[tokio::test]
+    async fn w52_dsi_output_normal_pipe_preserves_valid_inventory() {
+        let payload = serde_json::to_vec(&data()).unwrap();
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let send_payload = async {
+            tokio::io::AsyncWriteExt::write_all(&mut writer, &payload)
+                .await
+                .unwrap();
+            drop(writer);
+        };
+        let ((), bytes) = tokio::join!(
+            send_payload,
+            collect_helper_output(
+                reader,
+                std::future::ready(Ok(true)),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            ),
+        );
+        let bytes = bytes.unwrap();
+        assert_eq!(bytes, payload);
+        assert_eq!(inspect(&bytes), report(&data()));
+    }
 
     #[test]
     fn native_exports_require_exact_separate_profile_and_never_accept_dual_gate() {
