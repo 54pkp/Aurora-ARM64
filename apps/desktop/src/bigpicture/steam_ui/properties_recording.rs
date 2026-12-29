@@ -323,7 +323,7 @@
                         Some(t!("Manage Game Recording")), false, s).activated)
             };
             if rec_act && recording_property_input_pass(ui.ctx()) {
-                bp.open_settings_at(super::super::settings::GAME_RECORDING, f.now);
+                bp.open_property_recording_settings(ui.ctx(), f, id);
                 return (y - top + 36.0 * s).max(orig_view.height());
             }
             let policy_value = if global_mode == RecordingMode::Off { t!("Disabled") } else {

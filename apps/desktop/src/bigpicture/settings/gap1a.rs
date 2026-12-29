@@ -490,7 +490,7 @@ impl Group {
             (Self::Remote, Row::Info { .. }) => index > 0,
             (Self::Recording, Row::Choice { key, .. }) => matches!(
                 key.as_str(),
-                "rec-buffer-min" | "rec-quality" | "rec-max-storage"
+                "rec-buffer-min" | "rec-max-height" | "rec-quality" | "rec-max-storage"
             ),
             (Self::InGame, Row::Choice { key, .. } | Row::Toggle { key, .. }) => {
                 matches!(key.as_str(), "ov-fps" | "ov-fps-hc")
@@ -675,6 +675,7 @@ mod tests {
                 },
                 field("rec-mode"),
                 field("rec-buffer-min"),
+                field("rec-max-height"),
                 field("rec-quality"),
                 field("rec-max-storage"),
             ]
@@ -683,9 +684,9 @@ mod tests {
         let closed = Group::Recording.project(rows(), true);
         assert!(
             matches!(open.as_slice(), [Row::Info { .. }, Row::Choice { key: mode, .. },
-            Row::Button { key: fold, .. }, Row::Choice { key: a, .. }, Row::Choice { key: b, .. },
-            Row::Choice { key: c, .. }] if mode == "rec-mode" && fold == Group::Recording.key()
-                && a == "rec-buffer-min" && b == "rec-quality" && c == "rec-max-storage")
+            Row::Button { key: fold, .. }, Row::Choice { key: a, .. }, Row::Choice { key: height, .. },
+            Row::Choice { key: b, .. }, Row::Choice { key: c, .. }] if mode == "rec-mode" && fold == Group::Recording.key()
+                && a == "rec-buffer-min" && height == "rec-max-height" && b == "rec-quality" && c == "rec-max-storage")
         );
         assert!(
             matches!(closed.as_slice(), [Row::Info { .. }, Row::Choice { key, .. }, Row::Button { .. }] if key == "rec-mode")

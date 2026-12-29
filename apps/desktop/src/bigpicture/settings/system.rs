@@ -4711,6 +4711,46 @@ fn change_recording_buffer_preference(
     write(next)
 }
 
+fn recording_height_label(height: u16) -> String {
+    if height == 0 { t!("Automatic").to_owned() } else { format!("{height}p") }
+}
+
+fn change_recording_height(
+    shown: (recording::RecordingMode, u16), saved: &recording::RecordingConfig,
+    change: ChoiceChange,
+    write: impl FnOnce(recording::RecordingConfig) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let heights = &recording::RECORDING_MAX_HEIGHTS;
+    if (saved.mode, saved.max_height) != shown {
+        return Err(std::io::Error::other(t!("Recording state changed")));
+    }
+    let Some(index) = heights.iter().position(|&v| v == shown.1) else {
+        return Err(std::io::Error::other(t!("Recording state changed")));
+    };
+    let next = heights[change.index(heights.len(), index)];
+    if next == shown.1 { return Ok(()); }
+    write(recording::RecordingConfig { max_height: next, ..saved.clone() })
+}
+
+fn recording_height_row(cfg: &recording::RecordingConfig) -> Row {
+    let shown = (cfg.mode, cfg.max_height);
+    let heights = recording::RECORDING_MAX_HEIGHTS;
+    let selected = heights.iter().position(|&v| v == shown.1);
+    choice(
+        "rec-max-height", t!("Maximum recording resolution"),
+        t!("Limits video height starting with the next recording. Smaller sources are not enlarged."),
+        recording_height_label(shown.1), selected == Some(0), selected == Some(heights.len() - 1),
+        keyed_menu_step(heights.map(|v| (format!("rec-height-{v}"), recording_height_label(v))),
+            selected, move |_, f, _, change| {
+                let mut mgr = recording::RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+                let saved = mgr.config().clone();
+                if let Err(error) = change_recording_height(shown, &saved, change, |next| mgr.update_config(next)) {
+                    f.actions.push(Action::Toast(error.to_string()));
+                }
+            }),
+    )
+}
+
 pub(super) fn game_recording_rows() -> Vec<Row> {
     let (cfg, recording_status) = {
         let mut mgr = recording::RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
@@ -4778,6 +4818,7 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
                 }
             }),
         ),
+        recording_height_row(&cfg),
         choice(
             "rec-quality",
             t!("Recording quality"),
@@ -4818,6 +4859,37 @@ mod w40_recording_retention_tests {
     use super::*;
     use recording::{RecordingCapabilityReadback, RecordingReadbackPhase, RecordingScope};
     use std::cell::Cell;
+
+    #[test]
+    fn w52_recording_height_is_independent_of_quality_and_rejects_stale_choices() {
+        use recording::RecordingMode::{Background, Manual};
+        let heights = [0, 1440, 1200, 1080, 800, 720, 480];
+        for (i, height) in heights.into_iter().enumerate() {
+            let cfg = recording::RecordingConfig { mode: Manual, max_height: height,
+                buffer_minutes: 45, quality: recording::RecordingQuality::High, ..Default::default() };
+            let Row::Choice { step, value, at_start, at_end, .. } = recording_height_row(&cfg)
+                else { panic!("missing recording height selector") };
+            let menu = step.menu.unwrap();
+            assert_eq!(menu.selected, Some(i));
+            assert_eq!(menu.entries.len(), heights.len());
+            assert_eq!(value, menu.entries[i].1);
+            assert_eq!((at_start, at_end), (i == 0, i == 6));
+            let shown = (Manual, height);
+            for (change, index) in [(ChoiceChange::Step(-1), i.saturating_sub(1)),
+                (ChoiceChange::Step(1), (i + 1).min(6)), (ChoiceChange::Pick(4), 4),
+                (ChoiceChange::Pick(99), i)] {
+                let mut written = None;
+                change_recording_height(shown, &cfg, change, |next| { written = Some(next); Ok(()) }).unwrap();
+                assert_eq!(written, (i != index).then(|| recording::RecordingConfig {
+                    max_height: heights[index], ..cfg.clone()
+                }));
+            }
+            for stale in [(Background, height), (Manual, heights[(i + 1) % 7])] {
+                assert!(change_recording_height(stale, &cfg, ChoiceChange::Pick(3),
+                    |_| panic!("stale height picker wrote")).is_err());
+            }
+        }
+    }
 
     #[test]
     fn w52_left_right_reach_the_adjacent_preset_from_every_valid_saved_value() {
