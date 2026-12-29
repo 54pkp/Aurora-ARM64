@@ -254,6 +254,33 @@ impl State {
         }
     }
 
+    /// Match the exact wait at the real driver-call boundary, not the earlier
+    /// overlay/queue preparation. A freshly installed same-source permit may
+    /// have appeared after that preparation: its first actual call is an
+    /// unpaced anchor only. It is too late to sleep under the caller's locks.
+    fn associate_wait(&mut self, source: u64, wait: Option<Waited>) -> (Option<Waited>, bool) {
+        if let Some(wait) = wait.filter(|w| w.permit.chain_generation == source
+            && self.lease.as_ref().is_some_and(|l| l.busy && l.permit == w.permit))
+        {
+            return (Some(wait), false);
+        }
+        let Some(lease) = self.lease.as_mut().filter(|l| l.permit.chain_generation == source) else {
+            return (None, false);
+        };
+        if lease.busy || lease.last_call.is_some() {
+            // An unmatched call overtook an already reserved/established
+            // cadence. Do not borrow its sleep or old anchor, nor let a
+            // later completion manufacture evidence across the ambiguity.
+            self.rewarm(source);
+            return (None, true);
+        }
+        let permit = lease.permit;
+        lease.busy = true;
+        // No old wait/deadline is transferable to a replacement ticket.
+        // finish() may anchor this first accepted call, never emit Paced.
+        (Some(Waited { permit, deadline: None, waited: Duration::ZERO }), false)
+    }
+
     fn finish(&mut self, call: PresentCall, after: Instant, result: i32, per_chain: Option<i32>) {
         if self.connection != call.connection
             || self.clock_epoch != call.clock_epoch
@@ -277,6 +304,18 @@ impl State {
             self.sequence = self.sequence.saturating_add(1);
         } else {
             source.accepted = None;
+        }
+
+        // Another chain may have entered the driver before this permit was
+        // installed. Its successful completion is a newly active competing
+        // source just as much as its next begin would be: retire the lease
+        // now rather than continue pacing or emitting the old proof until
+        // the control worker's next poll. A retired chain cannot get here.
+        if accepted && self.lease.as_ref().is_some_and(|l|
+            l.permit.chain_generation != call.source)
+        {
+            self.cancel();
+            return;
         }
 
         let Some(wait) = call.wait else { return };
@@ -433,7 +472,16 @@ impl Controller {
                     .wait_timeout(state, remaining.min(CONNECTION_POLL))
                     .unwrap_or_else(|e| e.into_inner());
                 state = observed;
-                waited = waited.saturating_add(clock().mono.saturating_duration_since(before_sleep));
+                let awake = clock();
+                // This clock sample is used for measured waiting. It must
+                // also be a continuity witness; otherwise a wall/suspend
+                // discontinuity observed here and corrected before the next
+                // loop would be silently ignored.
+                if state.observe_clock(awake) {
+                    self.changed.notify_all();
+                    return None;
+                }
+                waited = waited.saturating_add(awake.mono.saturating_duration_since(before_sleep));
             }
         }
         Some(Waited {
@@ -618,13 +666,8 @@ pub(super) fn before_present(
         state.cancel();
         PACER.changed.notify_all();
     }
-    let wait = wait.filter(|w| {
-        w.permit.chain_generation == source
-            && state
-                .lease
-                .as_ref()
-                .is_some_and(|l| l.busy && l.permit == w.permit)
-    });
+    let (wait, retired) = state.associate_wait(source, wait);
+    if retired { PACER.changed.notify_all(); }
     Some(PresentCall {
         source,
         connection: current,
@@ -647,7 +690,9 @@ pub(super) fn after_present(
         PACER.changed.notify_all();
     }
     if live() {
+        let had_lease = state.lease.is_some();
         state.finish(call, after, result, per_chain);
+        if had_lease && state.lease.is_none() { PACER.changed.notify_all(); }
     } else {
         state.rewarm(call.source);
         PACER.changed.notify_all();
@@ -996,6 +1041,139 @@ mod tests {
         s.remove_matching(|src| src.instance == 4);
         assert!(s.lease.is_none() && s.evidence.is_empty());
         assert_eq!(s.install(next, after.mono), StaleOrUnknownChain);
+    }
+
+    #[test]
+    fn w52_cap_installed_between_wait_and_driver_call_anchors_only_the_new_ticket() {
+        use FramePacingAdmission::*;
+        let now = Instant::now();
+        let mut s = native_state(now);
+        let old = ticket(1, 24);
+        assert_eq!(s.install(old, now), Armed);
+        s.lease.as_mut().unwrap().busy = true;
+        let old_wait = Waited { permit: old, deadline: Some(now), waited: period(24).unwrap() };
+        let new = FramePacingPermit { output_generation: old.output_generation + 1, ..ticket(2, 120) };
+        assert_eq!(s.install(new, now), Armed);
+        let (actual, retired) = s.associate_wait(CHAIN, Some(old_wait));
+        assert!(!retired);
+        let anchor = actual.expect("actual first call of the newly admitted ticket");
+        assert_eq!(anchor.permit, new);
+        assert!(anchor.waited.is_zero() && anchor.deadline.is_none());
+        assert!(s.lease.as_ref().unwrap().busy);
+        let step = period(120).unwrap();
+        let before = now + Duration::from_millis(2);
+        s.finish(PresentCall { source: CHAIN, connection: CONNECTION,
+            clock_epoch: s.clock_epoch, wait: Some(anchor), before },
+            before + Duration::from_micros(50), VK_SUCCESS, None);
+        assert_eq!(s.lease.as_ref().unwrap().last_call, Some(before));
+        assert!(s.evidence.is_empty());
+        let next_due = deadline(s.lease.as_ref().unwrap().last_call, before + step/2, step);
+        assert_eq!(next_due, Some(before + step));
+        call(&mut s, new, before + step, next_due, step/2, VK_SUCCESS, None);
+        assert_eq!(s.evidence.len(), 1);
+        assert_eq!(s.evidence[0].permit, new);
+        assert_eq!(s.evidence[0].interval_ns, nanos(step));
+
+        // Explicit Off, including an old outstanding wait, cannot leave a
+        // cap anchor on the next real uncapped driver call.
+        let off = FramePacingPermit { request_id: 3, target_fps: 0, ..new };
+        let later = before + step * 2;
+        assert_eq!(s.install(off, later), Armed);
+        assert!(s.lease.is_none() && s.evidence.is_empty());
+        let (actual, retired) = s.associate_wait(CHAIN, Some(old_wait));
+        assert!(actual.is_none() && !retired);
+        assert!(s.lease.is_none());
+    }
+
+    #[test]
+    fn w52_wake_measurement_clock_rejects_discontinuity_before_next_poll() {
+        let start = ClockSample::now();
+        let mut s = native_state(start.mono);
+        let permit = ticket(1, 24);
+        assert_eq!(s.install(permit, start.mono), FramePacingAdmission::Armed);
+        s.lease.as_mut().unwrap().last_call = Some(start.mono);
+        let controller = Controller {state: Mutex::new(s), changed: Condvar::new()};
+        let samples = std::cell::Cell::new(0);
+        let waited = controller.wait(CHAIN, || CONNECTION, || true, || {
+            let n = samples.get() + 1;
+            samples.set(n);
+            match n {
+                1 | 2 => start,
+                // The measured sleep endpoint saw a clock discontinuity.
+                3 => start.advanced(Duration::from_millis(1), Duration::from_secs(5)),
+                // It would look continuous again at the subsequent poll.
+                _ => start.advanced(Duration::from_secs(1), Duration::from_secs(1)),
+            }
+        });
+        assert!(waited.is_none());
+        assert_eq!(samples.get(), 3);
+        let s = controller.lock();
+        assert!(s.lease.is_none() && s.evidence.is_empty());
+        assert!(!s.active_source(CHAIN, start.mono + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn w52_competing_chain_already_in_driver_retires_new_lease_on_completion() {
+        use FramePacingAdmission::*;
+        let now = Instant::now();
+        let mut s = native_state(now);
+        let other = CHAIN + 1;
+        s.sources.insert(other, Source {dev: 7, instance: 8, accepted: None, ambiguous_calls: 0});
+        // B started before A's newly authorized cap; at install B had
+        // never completed a real present and was only an allocated source.
+        let inflight = PresentCall { source: other, connection: CONNECTION,
+            clock_epoch: s.clock_epoch, wait: None, before: now };
+        let cap = ticket(1, 60);
+        assert_eq!(s.install(cap, now + Duration::from_micros(10)), Armed);
+        s.lease.as_mut().unwrap().busy = true;
+        let at = now + Duration::from_micros(50);
+        s.finish(inflight, at, VK_SUCCESS, None);
+        assert!(s.lease.is_none() && s.evidence.is_empty());
+        assert!(!s.active_source(CHAIN, at) && !s.active_source(other, at));
+        assert_eq!(s.install(ticket(2, 120), at), Conflict);
+        s.remove_source(other);
+        assert_eq!(s.install(ticket(3, 120), at), Armed);
+
+        // A late completion from a genuinely retired old swapchain is not
+        // active competing evidence and cannot hurt the valid successor.
+        let late = PresentCall { source: other, connection: CONNECTION,
+            clock_epoch: s.clock_epoch, wait: None, before: now };
+        s.finish(late, at + Duration::from_micros(10), VK_SUCCESS, None);
+        assert!(s.matching_lease(ticket(3, 120)));
+    }
+
+    #[test]
+    fn w52_unmatched_present_never_reuses_busy_or_established_cadence() {
+        use FramePacingAdmission::*;
+        let now = Instant::now();
+        for busy in [true, false] {
+            let mut s = native_state(now);
+            let permit = ticket(1, 60);
+            assert_eq!(s.install(permit, now), Armed);
+            let lease = s.lease.as_mut().unwrap();
+            lease.busy = busy;
+            if !busy { lease.last_call = Some(now); }
+            let (wait, retired) = s.associate_wait(CHAIN, None);
+            assert!(retired && wait.is_none());
+            assert!(s.lease.is_none() && s.evidence.is_empty());
+            assert!(!s.active_source(CHAIN, now));
+            assert_eq!(s.install(permit, now), StaleOrUnknownChain);
+        }
+        // No existing sleep; a fresh actual driver call under a new 24Hz
+        // permission may be the first anchor, but never the first receipt.
+        let mut s = native_state(now);
+        let permit = ticket(1, 24);
+        assert_eq!(s.install(permit, now), Armed);
+        let (anchor, retired) = s.associate_wait(CHAIN, None);
+        assert!(!retired);
+        let anchor = anchor.unwrap();
+        assert!(anchor.waited.is_zero() && anchor.deadline.is_none());
+        s.finish(PresentCall {source: CHAIN, connection: CONNECTION,
+            clock_epoch: s.clock_epoch, wait: Some(anchor), before: now},
+            now + Duration::from_micros(50), VK_ERROR_OUT_OF_DATE_KHR, None);
+        assert!(s.evidence.is_empty());
+        assert!(s.lease.as_ref().unwrap().last_call.is_none());
+        assert!(!s.active_source(CHAIN, now + Duration::from_micros(50)));
     }
 
     #[test]

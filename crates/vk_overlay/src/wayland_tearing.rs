@@ -74,10 +74,28 @@ struct Tracker {
     active: usize,
     candidate: Option<(u64, Source, ClockSample)>,
     last: Option<(NativeModeWitness, Source, ClockSample)>,
+    clock: Option<ClockSample>,
 }
 
 impl Tracker {
+    fn observe_clock(&mut self, at: ClockSample) {
+        // A read can occur between submit and completion while no last
+        // witness exists. Its actual observed discontinuity must still
+        // retire the in-flight candidate, even if both endpoint clocks
+        // later look close after a wall correction.
+        if self.clock.replace(at).is_some_and(|prior| at.continuous_age(prior).is_none()) {
+            self.candidate = None;
+            self.last = None;
+        }
+        if self.candidate.is_some_and(|(_, _, began)|
+            !at.continuous_age(began).is_some_and(|age| age < ACTIVE_WINDOW))
+        {
+            self.candidate = None;
+        }
+    }
+
     fn start(&mut self, source: Option<Source>, at: ClockSample) -> Option<u64> {
+        self.observe_clock(at);
         self.last = None;
         self.candidate = None;
         // Saturation is terminal: never recycle a sequence even at wraparound.
@@ -93,6 +111,7 @@ impl Tracker {
     }
 
     fn finish(&mut self, sequence: u64, accepted: bool, current_local: u64, at: ClockSample) {
+        self.observe_clock(at);
         self.active -= 1;
         if self.active != 0 {
             return;
@@ -121,12 +140,26 @@ impl Tracker {
     }
 
     fn read(&mut self, local: u64, chain: u64, at: ClockSample) -> Option<NativeModeWitness> {
+        self.observe_clock(at);
         let (witness, _, accepted_at) = self.last?;
         if !at.continuous_age(accepted_at).is_some_and(|age| age < ACTIVE_WINDOW) {
             self.last = None;
             return None;
         }
         (local == witness.local && chain == witness.chain).then_some(witness)
+    }
+
+    fn read_for_connection(&mut self, current: u64, requested: u64, chain: u64,
+        at: ClockSample) -> Option<NativeModeWitness> {
+        // The authoritative current connection, never the caller's requested
+        // stale ID, retires unaccepted and last observations. A stale reader
+        // cannot cancel a valid successor witness or rebind the old mode.
+        self.invalidate(|source| current == 0 || source.local != current);
+        if current == 0 || requested != current {
+            self.observe_clock(at);
+            return None;
+        }
+        self.read(requested, chain, at)
     }
 }
 
@@ -173,8 +206,7 @@ pub(super) fn retire_instance(instance: usize) {
 pub(crate) fn native_mode_readback(local: u64, chain: u64) -> Option<NativeModeWitness> {
     if local == 0 || chain == 0 || !crate::net::is_enabled() { return None; }
     let mut s = TRACKER.lock().ok()?;
-    (local == crate::net::shared().connection_generation())
-        .then(|| s.read(local, chain, ClockSample::now())).flatten()
+    s.read_for_connection(crate::net::shared().connection_generation(), local, chain, ClockSample::now())
 }
 
 #[cfg(test)]
@@ -235,6 +267,34 @@ mod tests {
         t.finish(b, true, 5, now);
         t.invalidate(|s| s.device == 7);
         assert!(t.read(5, 11, now).is_none());
+    }
+
+    #[test]
+    fn w52_inflight_read_observes_clock_aba_and_retired_connection() {
+        let start = ClockSample::now();
+        let mut tracker = Tracker::default();
+        let a = tracker.start(Some(source(10)), start).unwrap();
+        let discontinuity = start.advanced(Duration::from_millis(1), Duration::from_secs(4));
+        assert!(tracker.read_for_connection(5, 5, 10, discontinuity).is_none());
+        // Endpoints now resemble a continuous short call again, but the
+        // observed in-flight discontinuity permanently retired this submit.
+        let recovered = start.advanced(Duration::from_millis(2), Duration::from_millis(2));
+        tracker.finish(a, true, 5, recovered);
+        assert!(tracker.read_for_connection(5, 5, 10, recovered).is_none());
+
+        let b = tracker.start(Some(source(10)), recovered).unwrap();
+        assert!(tracker.read_for_connection(6, 5, 10, recovered).is_none());
+        // Even an old callback carrying its earlier local value cannot
+        // resurrect an observation already fenced by a new connection.
+        tracker.finish(b, true, 5, recovered);
+        assert!(tracker.read_for_connection(5, 5, 10, recovered).is_none());
+        let next = Source { local: 6, chain: 11, ..source(10) };
+        let c = tracker.start(Some(next), recovered).unwrap();
+        tracker.finish(c, true, 6, recovered);
+        assert!(tracker.read_for_connection(6, 5, 10, recovered).is_none());
+        assert_eq!(tracker.read_for_connection(6, 6, 11, recovered).unwrap().submit_sequence, c);
+        assert!(tracker.read_for_connection(0, 6, 11, recovered).is_none());
+        assert!(tracker.read_for_connection(6, 6, 11, recovered).is_none());
     }
 
     #[test]
