@@ -33,6 +33,10 @@ const DS5_WITH_COMPANION: [&str; 4] = ["ds5", "keyboard", "mouse", "xb360"];
 const PARENT_READY_BACKOFF_MS: &[i32] = &[25, 50, 50, 100, 150, 200, 200, 200];
 /// Short bounded backoff when InputPlumber is still registering on D-Bus at boot.
 const READ_READY_BACKOFF_MS: &[u64] = &[50, 100, 150, 200];
+/// One immediate probe plus five retries after a verified restart, at most 10.2 s
+/// of requested waits/read deadlines in total. Never extend the 30 s health poll.
+const RESTART_READY_BACKOFF_MS: &[u64] = &[100, 200, 400, 800, 1200];
+const RESTART_READ_TIMEOUT: Duration = Duration::from_millis(1250);
 /// Immediate t=0 confirmation check followed by short bounded backoff while targets settle.
 const CONFIRM_BACKOFF_MS: &[u64] = &[0, 50, 100, 150, 250, 250, 250, 250, 250, 250];
 
@@ -144,6 +148,15 @@ async fn reconcile_after_event(
     else {
         return;
     };
+    reconcile_snapshot(watch, session, reason, current).await;
+}
+
+async fn reconcile_snapshot(
+    watch: &Watch,
+    session: &mut Session<'_>,
+    reason: &str,
+    current: Controller,
+) {
     if watch.stopped(0).unwrap_or(true) { return; }
     let confirmed = match &session.activation {
         Activation::Confirmed(active) | Activation::Observed(active) => active,
@@ -175,11 +188,66 @@ async fn reconcile_after_event(
             // we own a companion target, not the capture lease. Once a complete
             // external switch is observed, do not reclaim even if its paths
             // later get reused by another Deck/DS5/xb360 target.
-            if session.original.superseded_by(confirmed, &current) {
-                session.activation = Activation::Superseded;
-            }
+            session.retire_if_superseded(&current);
         }
     }
+}
+
+enum RestartObservation {
+    Ready(Controller),
+    Conflict(Controller),
+}
+
+type RestartProbe<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<RestartObservation>> + 'a>>;
+type TargetSets = (&'static [&'static str], &'static [&'static str]);
+
+async fn probe_restart(
+    bus: &Connection,
+    owner: String,
+    expected: TargetSets,
+) -> Option<RestartObservation> {
+    let owner = owner.as_str();
+    // Use the same bus connection that delivered the signal and never follow
+    // the well-known name to a different owner during a pending retry.
+    read_restarted_with(owner, expected, RESTART_READY_BACKOFF_MS, RESTART_READ_TIMEOUT, || {
+        Controller::read_on(bus, Some(owner))
+    }).await
+}
+
+async fn read_restarted_with<R, Fut>(
+    owner: &str,
+    (base, augmented): TargetSets,
+    backoff_ms: &[u64],
+    read_deadline: Duration,
+    mut read: R,
+) -> Option<RestartObservation>
+where
+    R: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Controller>>>,
+{
+    for &delay_ms in std::iter::once(&0u64).chain(backoff_ms) {
+        if delay_ms != 0 {
+            sleep(Duration::from_millis(delay_ms)).await;
+        }
+        let current = match timeout(read_deadline, read()).await {
+            Ok(Ok(Some(current))) if current.owner == owner => current,
+            // The name moved again. Only a subsequent verified signal can
+            // open a fresh retry window; this one must not follow it.
+            Ok(Ok(_)) => return None,
+            _ => continue,
+        };
+        if current.matches(base) || current.matches(augmented) {
+            return Some(RestartObservation::Ready(current));
+        }
+        // Retry only an unambiguous, incomplete subset of the original face
+        // plus companion. A complete explicit switch (or malformed inventory)
+        // ends this window without enabling a write.
+        if current.name != "AYN Odin 3" || !current.partial_targets(augmented) {
+            return Some(RestartObservation::Conflict(current));
+        }
+    }
+    None
 }
 
 /// Multiplex parent-exit `pidfd` + signal `signalfd` with system D-Bus
@@ -248,25 +316,33 @@ async fn watch_and_reconcile(watch: &Watch, session: &mut Session<'_>) -> Result
         let period = Duration::from_secs(30);
         let mut health = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut restart: Option<RestartProbe<'_>> = None;
 
         loop {
+            let restart_pending = restart.is_some();
             tokio::select! {
                 biased;
                 _ = parent_fd.readable() => return Ok(()),
                 _ = signal_fd.readable() => return Ok(()),
-                _ = health.tick() => {
-                    reconcile_after_event(watch, session, "companion check").await;
-                }
                 change = owner_changes.next() => {
                     let Some(sig) = change else {
                         break;
                     };
                     let body = sig.body();
-                    if let Ok((_name, _old_owner, new_owner)) =
+                    if let Ok((name, old_owner, new_owner)) =
                         body.deserialize::<(String, String, String)>()
-                        && !new_owner.is_empty()
+                        && name == SERVICE
+                        && old_owner != new_owner
                     {
-                        reconcile_after_event(watch, session, "InputPlumber restart").await;
+                        // The biased owner branch also cancels a ready-but-not-yet
+                        // consumed old result. A loss signal alone grants nothing.
+                        restart = None;
+                        if new_owner.strip_prefix(':').is_some_and(|id| !id.is_empty())
+                            && matches!(&session.activation, Activation::Confirmed(_) | Activation::Observed(_))
+                            && let Some(expected) = session.original.companion_targets()
+                        {
+                            restart = Some(Box::pin(probe_restart(&bus, new_owner, expected)));
+                        }
                     }
                 }
                 sleep_ev = async {
@@ -279,9 +355,35 @@ async fn watch_and_reconcile(watch: &Watch, session: &mut Session<'_>) -> Result
                         sleep_signals = None;
                         continue;
                     };
-                    if let Ok(false) = sig.body().deserialize::<bool>() {
-                        reconcile_after_event(watch, session, "PrepareForSleep(false)").await;
+                    match sig.body().deserialize::<bool>() {
+                        Ok(true) => restart = None,
+                        // Don't race a verified restart with an unpinned wake read.
+                        Ok(false) if !restart_pending => {
+                            reconcile_after_event(watch, session, "PrepareForSleep(false)").await;
+                        }
+                        _ => {}
                     }
+                }
+                observation = async {
+                    match restart.as_mut() {
+                        Some(probe) => probe.as_mut().await,
+                        None => std::future::pending().await,
+                    }
+                }, if restart_pending => {
+                    restart = None;
+                    if watch.stopped(0)? { return Ok(()); }
+                    match observation {
+                        Some(RestartObservation::Ready(current)) => {
+                            reconcile_snapshot(watch, session, "InputPlumber restart", current).await;
+                        }
+                        Some(RestartObservation::Conflict(current)) => {
+                            session.retire_if_superseded(&current);
+                        }
+                        None => {}
+                    }
+                }
+                _ = health.tick(), if !restart_pending => {
+                    reconcile_after_event(watch, session, "companion check").await;
                 }
             }
         }
@@ -366,18 +468,25 @@ struct Controller {
 
 impl Controller {
     async fn read() -> Result<Self> {
-        // Use a fresh snapshot and pin calls to a unique owner. Never start a
-        // stopped service or overwrite a restarted InputPlumber's configuration.
         let bus = Connection::system().await?;
-        let dbus = Proxy::new(&bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus").await?;
+        Self::read_on(&bus, None).await?.ok_or_else(|| "missing controller snapshot".into())
+    }
+
+    async fn read_on(bus: &Connection, expected_owner: Option<&str>) -> Result<Option<Self>> {
+        // Pin calls to a unique owner. Never start a stopped service or
+        // follow a replacement owner under an earlier restart signal.
+        let dbus = Proxy::new(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus").await?;
         let owner = dbus.call_with_flags::<_, _, String>(
             "GetNameOwner", MethodFlags::NoAutoStart.into(), &(SERVICE,),
         ).await?.ok_or("missing InputPlumber owner reply")?;
+        if expected_owner.is_some_and(|expected| expected != owner.as_str()) {
+            return Ok(None);
+        }
         // zbus defaults to a lazy property cache. Its first get_property()
         // subscribes to changes and reads GetAll, including unrelated values.
         // Ask the pinned owner for the named property only. No subscriptions.
         let sample = Self::snapshot(&owner, async |path, interface, key| {
-            let proxy = Proxy::new(&bus, owner.as_str(), path, "org.freedesktop.DBus.Properties").await?;
+            let proxy = Proxy::new(bus, owner.as_str(), path, "org.freedesktop.DBus.Properties").await?;
             Ok(proxy.call_with_flags::<_, _, OwnedValue>(
                 "Get", MethodFlags::NoAutoStart.into(), &(interface, key),
             ).await?.ok_or("missing controller property reply")?)
@@ -385,8 +494,14 @@ impl Controller {
         let end = dbus.call_with_flags::<_, _, String>(
             "GetNameOwner", MethodFlags::NoAutoStart.into(), &(SERVICE,),
         ).await?.ok_or("missing InputPlumber owner readback")?;
-        if end != owner { return Err("InputPlumber changed while reading controller targets".into()); }
-        Ok(sample)
+        if end != owner {
+            return if expected_owner.is_some() {
+                Ok(None)
+            } else {
+                Err("InputPlumber changed while reading controller targets".into())
+            };
+        }
+        Ok(Some(sample))
     }
 
     async fn snapshot(owner: &str, get: impl AsyncFn(&str, &str, &str) -> Result<OwnedValue>) -> Result<Self> {
@@ -429,7 +544,7 @@ impl Controller {
 
     // Pin the primary face selected at entry. Never rewrite a deliberate
     // Deck <-> DS5 switch, an Xbox-only profile, or a mixed/foreign profile.
-    fn companion_targets(&self) -> Option<(&'static [&'static str], &'static [&'static str])> {
+    fn companion_targets(&self) -> Option<TargetSets> {
         if self.matches(&ORIGINAL) { Some((&ORIGINAL, &AUGMENTED)) }
         else if self.matches(&DS5_BASE) { Some((&DS5_BASE, &DS5_WITH_COMPANION)) }
         else { None }
@@ -466,12 +581,14 @@ impl Controller {
 
     fn settling(&self, current: &Self) -> bool {
         let Some((_, augmented)) = self.companion_targets() else { return false; };
-        self.owner == current.owner
-            && self.name == current.name
-            && current.targets.len() < augmented.len()
-            && current.valid_paths()
-            && current.targets.iter().enumerate().all(|(i, target)| {
-                augmented.contains(&target.as_str()) && !current.targets[..i].contains(target)
+        self.owner == current.owner && self.name == current.name && current.partial_targets(augmented)
+    }
+
+    fn partial_targets(&self, expected: &[&str]) -> bool {
+        self.targets.len() < expected.len()
+            && self.valid_paths()
+            && self.targets.iter().enumerate().all(|(i, target)| {
+                expected.contains(&target.as_str()) && !self.targets[..i].contains(target)
             })
     }
 
@@ -583,6 +700,14 @@ struct Session<'a> {
 }
 
 impl Session<'_> {
+    fn retire_if_superseded(&mut self, current: &Controller) {
+        if let Activation::Confirmed(confirmed) | Activation::Observed(confirmed) = &self.activation
+            && self.original.superseded_by(confirmed, current)
+        {
+            self.activation = Activation::Superseded;
+        }
+    }
+
     async fn restore(&self) -> Result<()> {
         // Allow late creation after a quick exit. Reserve separate readback
         // attempts even if the last observation is the first complete set.
@@ -992,6 +1117,96 @@ mod tests {
             .block_on(original.confirm_with(&[0, 1], || Ok(true), || async { Ok(odin(&AUGMENTED)) }))
             .unwrap();
         assert!(matches!(act, Activation::Pending));
+    }
+
+    #[test]
+    fn restart_probe_waits_for_bound_base_or_companion_after_transient_and_partial_reads() {
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        for (base, augmented) in [(ORIGINAL.as_slice(), AUGMENTED.as_slice()),
+            (DS5_BASE.as_slice(), DS5_WITH_COMPANION.as_slice())] {
+            let expected = odin(base).companion_targets().unwrap();
+            for complete in [base, augmented] {
+                let mut partial = odin(&["keyboard", "xb360"]);
+                partial.owner = ":1.20".into();
+                let mut ready = odin(complete);
+                ready.owner = ":1.20".into();
+                let mut samples: std::collections::VecDeque<Result<Option<Controller>>> = [
+                    Err("composite not registered".into()), Ok(Some(partial)), Ok(Some(ready)),
+                ].into();
+                let result = rt.block_on(read_restarted_with(":1.20", expected, &[0, 0, 0],
+                    RESTART_READ_TIMEOUT, || std::future::ready(samples.pop_front().unwrap())));
+                let Some(RestartObservation::Ready(current)) = result else {
+                    panic!("exact new owner did not become ready");
+                };
+                assert!(current.matches(complete));
+                assert!(samples.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn restart_probe_stops_on_later_owner_or_explicit_switch_without_consuming_next_sample() {
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        let original = odin(&ORIGINAL);
+        let confirmed = odin(&AUGMENTED);
+        let expected = original.companion_targets().unwrap();
+        let mut later_owner = odin(&ORIGINAL);
+        later_owner.owner = ":1.30".into();
+        let mut switched = odin(&DS5_BASE);
+        switched.owner = ":1.20".into();
+        let mut ambiguous = odin(&["keyboard", "keyboard"]);
+        ambiguous.owner = ":1.20".into();
+        ambiguous.paths[1] = "/mock/other-keyboard".into();
+        for (first, conflict) in [
+            (None, false), (Some(later_owner), false), (Some(switched), true), (Some(ambiguous), true),
+        ] {
+            let mut samples = std::collections::VecDeque::from([Ok(first), Ok(Some(odin(&ORIGINAL)))]);
+            let result = rt.block_on(read_restarted_with(":1.20", expected, &[0, 0],
+                RESTART_READ_TIMEOUT, || std::future::ready(samples.pop_front().unwrap())));
+            if conflict {
+                let Some(RestartObservation::Conflict(current)) = result else { panic!("missing conflict"); };
+                assert_eq!(
+                    original.superseded_by(&confirmed, &current), current.matches(&DS5_BASE),
+                    "only the complete explicit face switch proves supersession",
+                );
+            } else {
+                assert!(result.is_none());
+            }
+            assert_eq!(samples.len(), 1);
+        }
+    }
+
+    #[test]
+    fn restart_probe_deadlines_are_bounded_and_stop_can_drop_an_inflight_read() {
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        let expected = odin(&ORIGINAL).companion_targets().unwrap();
+        let attempts = std::cell::Cell::new(0);
+        let result = rt.block_on(read_restarted_with(":1.20", expected, &[0, 0], Duration::from_millis(1), || {
+            attempts.set(attempts.get() + 1);
+            std::future::pending::<Result<Option<Controller>>>()
+        }));
+        assert!(result.is_none());
+        assert_eq!(attempts.get(), 3);
+        let hard_bound_ms = RESTART_READY_BACKOFF_MS.iter().sum::<u64>() as u128
+            + (RESTART_READY_BACKOFF_MS.len() as u128 + 1) * RESTART_READ_TIMEOUT.as_millis();
+        assert_eq!(hard_bound_ms, 10_200);
+
+        attempts.set(0);
+        rt.block_on(async {
+            let read = read_restarted_with(":1.20", expected, &[0, 0], RESTART_READ_TIMEOUT, || {
+                attempts.set(attempts.get() + 1);
+                std::future::pending::<Result<Option<Controller>>>()
+            });
+            tokio::pin!(read);
+            tokio::select! {
+                biased;
+                _ = async {
+                    while attempts.get() == 0 { tokio::task::yield_now().await; }
+                } => {}
+                _ = &mut read => panic!("stop failed to preempt the stalled restart read"),
+            }
+        });
+        assert_eq!(attempts.get(), 1);
     }
 
     #[test]
