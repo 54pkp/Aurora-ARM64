@@ -217,14 +217,111 @@ mod w35_owned_osk_assets_tests {
     }
 }
 
-/// Compare only fields rendered by the social UI. Transport bookkeeping such
-/// as last_logoff is still saved on the session even without notifying the UI.
+/// Preserve S2's original visible-persona wake comparison. Last-seen
+/// metadata has a separate, narrower authenticated Offline-friend path.
 fn same_visible_persona(a: &Persona, b: &Persona) -> bool {
     a.name == b.name && a.nickname == b.nickname && a.state == b.state
         && a.game_app_id == b.game_app_id && a.game_name == b.game_name
         && a.rich_status == b.rich_status && a.connect == b.connect
         && a.server == b.server && a.lobby == b.lobby
         && a.broadcasting == b.broadcasting && a.avatar_hash == b.avatar_hash
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PersonaLogoffScope {
+    owner: SteamId,
+    login: u64,
+    generation: u64,
+}
+
+impl PersonaLogoffScope {
+    fn current(owner: SteamId, login: u64, generation: u64, live: bool, roster_ready: bool) -> Option<Self> {
+        // Generation zero is the legitimate first connection; login zero
+        // is not an authenticated owner. The full friend roster must have
+        // arrived in this transport, not just survived in the cached map.
+        (live && roster_ready && owner != 0 && login != 0)
+            .then_some(Self { owner, login, generation })
+    }
+}
+
+fn known_logoff(value: Option<u64>) -> Option<u64> {
+    value.filter(|&time| time != 0)
+}
+
+struct PendingLogoffMetadata {
+    before: Option<u64>,
+    snapshot: Persona,
+}
+
+/// One synchronous CM persona packet's metadata-only tail. This does not
+/// schedule a read or retain a cross-connection queue. Revalidate the exact
+/// live source, friend and snapshot before folding it into Event::Personas.
+struct PersonaLogoffBatch {
+    scope: Option<PersonaLogoffScope>,
+    pending: std::collections::BTreeMap<SteamId, PendingLogoffMetadata>,
+}
+
+impl PersonaLogoffBatch {
+    fn new(scope: Option<PersonaLogoffScope>) -> Self {
+        Self { scope, pending: Default::default() }
+    }
+
+    fn record(&mut self, previous: Option<&Persona>, next: &Persona,
+              relationship: Option<Relationship>, advertised: Option<u32>) {
+        let (Some(scope), Some(previous), Some(advertised)) = (self.scope, previous, advertised)
+        else { return; };
+        let id = next.steam_id;
+        if id == 0 || id == scope.owner || previous.steam_id != id
+            || relationship != Some(Relationship::Friend)
+            || previous.state != PersonaState::Offline || next.state != PersonaState::Offline
+            || !same_visible_persona(previous, next)
+            || next.last_logoff != Some(u64::from(advertised))
+        { return; }
+
+        // An omitted field is not a change and zero is the same unknown
+        // value as None. A reported zero can retire an existing known time.
+        let before = known_logoff(previous.last_logoff);
+        if before == known_logoff(next.last_logoff) { return; }
+        self.pending.entry(id)
+            .and_modify(|p| p.snapshot = next.clone())
+            .or_insert_with(|| PendingLogoffMetadata { before, snapshot: next.clone() });
+    }
+
+    fn visible_delta(&mut self, id: SteamId) {
+        // The normal visible row already carries that packet's timestamp.
+        self.pending.remove(&id);
+    }
+
+    fn finish(self, current: Option<PersonaLogoffScope>,
+              friends: &HashMap<SteamId, Relationship>, personas: &HashMap<SteamId, Persona>,
+              changed: &mut Vec<Persona>) {
+        let Some(scope) = self.scope.filter(|scope| Some(*scope) == current) else { return; };
+        if self.pending.is_empty() { return; }
+        let last_visible: HashMap<_, _> = changed.iter().enumerate()
+            .map(|(index, p)| (p.steam_id, index)).collect();
+        for (id, pending) in self.pending {
+            let Some(latest) = personas.get(&id) else { continue; };
+            let time = known_logoff(latest.last_logoff);
+            if id == 0 || id == scope.owner || latest.steam_id != id
+                || friends.get(&id) != Some(&Relationship::Friend)
+                || latest.state != PersonaState::Offline
+                || !same_visible_persona(&pending.snapshot, latest)
+                || time != known_logoff(pending.snapshot.last_logoff)
+                || time == pending.before
+            { continue; }
+
+            if let Some(&index) = last_visible.get(&id) {
+                // Keep the original visible row/order and absorb only the
+                // final metadata, not another wake for the same persona.
+                let row = &mut changed[index];
+                if same_visible_persona(row, latest) {
+                    row.last_logoff = latest.last_logoff;
+                }
+            } else {
+                changed.push(latest.clone());
+            }
+        }
+    }
 }
 
 fn publish_visible_personas(changed: Vec<Persona>, sink: &Sink) {
@@ -261,6 +358,167 @@ mod w36b_persona_wake_tests {
         changed!(lobby, Some(8));
         changed!(broadcasting, true);
         changed!(avatar_hash, Some("abc".into()));
+    }
+
+    fn logoff_scope() -> PersonaLogoffScope {
+        PersonaLogoffScope::current(7, 14, 0, true, true).unwrap()
+    }
+
+    fn offline_persona(time: Option<u64>) -> Persona {
+        Persona { steam_id: 8, name: "Fixture".into(), state: PersonaState::Offline,
+            last_logoff: time, ..Default::default() }
+    }
+
+    #[test]
+    fn w52_logoff_metadata_only_known_changes_and_zero_retirement() {
+        let scope = Some(logoff_scope());
+        let friends = HashMap::from([(8, Relationship::Friend)]);
+        for (old, next, wire, emitted) in [
+            (None, Some(0), Some(0), false),
+            (None, Some(50), Some(50), true),
+            (Some(0), Some(50), Some(50), true),
+            (Some(50), Some(50), Some(50), false),
+            (Some(50), Some(60), Some(60), true),
+            (Some(50), Some(0), Some(0), true),
+            (Some(50), Some(50), None, false),
+        ] {
+            let before = offline_persona(old);
+            let after = offline_persona(next);
+            assert!(same_visible_persona(&before, &after)); // S2 unchanged.
+            let people = HashMap::from([(8, after.clone())]);
+            let mut batch = PersonaLogoffBatch::new(scope);
+            batch.record(Some(&before), &after, Some(Relationship::Friend), wire);
+            // Identical metadata in the same packet cannot duplicate the event.
+            batch.record(Some(&after), &after, Some(Relationship::Friend), wire);
+            let mut changed = Vec::new();
+            batch.finish(scope, &friends, &people, &mut changed);
+            assert_eq!(changed.len(), usize::from(emitted));
+            // Exercise the real existing synchronous publisher/State receipt,
+            // not a new notification or transport operation.
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let output = seen.clone();
+            let sink: Sink = std::sync::Arc::new(move |event| {
+                let Event::Personas(rows) = event else { panic!("unexpected event") };
+                output.lock().unwrap().push(rows);
+            });
+            publish_visible_personas(changed, &sink);
+            let mut seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), usize::from(emitted));
+            if emitted {
+                let mut state = crate::State::default();
+                state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+                state.apply(&Event::LaunchEpoch { owner: 7, epoch: 14 });
+                state.apply(&Event::Link(Link::Online));
+                state.apply(&Event::Friends(vec![(8, Relationship::Friend)]));
+                state.apply(&Event::Personas(vec![before]));
+                state.apply(&Event::Personas(seen.pop().unwrap()));
+                let row = state.personas.get(&8).unwrap();
+                assert_eq!(row.state, PersonaState::Offline);
+                assert_eq!(row.last_logoff, next);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_logoff_metadata_rejects_noncurrent_scope_and_missing_snapshot() {
+        let scope = logoff_scope();
+        let before = offline_persona(Some(50));
+        let after = offline_persona(Some(60));
+        let friends = HashMap::from([(8, Relationship::Friend)]);
+        let people = HashMap::from([(8, after.clone())]);
+        for current in [
+            None,
+            Some(PersonaLogoffScope { owner: 9, ..scope }),
+            Some(PersonaLogoffScope { login: 15, ..scope }),
+            Some(PersonaLogoffScope { generation: 1, ..scope }),
+        ] {
+            let mut batch = PersonaLogoffBatch::new(Some(scope));
+            batch.record(Some(&before), &after, Some(Relationship::Friend), Some(60));
+            let mut changed = Vec::new();
+            batch.finish(current, &friends, &people, &mut changed);
+            assert!(changed.is_empty());
+        }
+        assert!(PersonaLogoffScope::current(7, 14, 0, false, true).is_none());
+        assert!(PersonaLogoffScope::current(7, 14, 0, true, false).is_none());
+        assert!(PersonaLogoffScope::current(7, 0, 0, true, true).is_none());
+        assert!(PersonaLogoffScope::current(0, 14, 0, true, true).is_none());
+        for (current_friends, current_people) in [
+            (friends.clone(), HashMap::new()),
+            (HashMap::from([(8, Relationship::Blocked)]), people.clone()),
+            (friends.clone(), HashMap::from([(8, Persona { steam_id: 9, ..after.clone() })])),
+            (friends.clone(), HashMap::from([(8, offline_persona(Some(70)))])),
+            (friends.clone(), HashMap::from([(8, Persona { name: "Replacement".into(), ..after.clone() })])),
+        ] {
+            let mut batch = PersonaLogoffBatch::new(Some(scope));
+            batch.record(Some(&before), &after, Some(Relationship::Friend), Some(60));
+            let mut changed = Vec::new();
+            batch.finish(Some(scope), &current_friends, &current_people, &mut changed);
+            assert!(changed.is_empty());
+        }
+    }
+
+    #[test]
+    fn w52_logoff_metadata_does_not_create_personas_or_online_edges() {
+        let scope = Some(logoff_scope());
+        let before = offline_persona(Some(50));
+        let after = offline_persona(Some(60));
+        let friends = HashMap::from([(8, Relationship::Friend)]);
+        for status in [PersonaState::Online, PersonaState::Away, PersonaState::Busy, PersonaState::Invisible] {
+            let before = Persona { state: status, ..before.clone() };
+            let after = Persona { state: status, ..after.clone() };
+            let mut batch = PersonaLogoffBatch::new(scope);
+            assert!(same_visible_persona(&before, &after));
+            batch.record(Some(&before), &after, Some(Relationship::Friend), Some(60));
+            let mut changed = Vec::new();
+            batch.finish(scope, &friends, &HashMap::from([(8, after)]), &mut changed);
+            assert!(changed.is_empty());
+        }
+        for (previous, relationship, wire) in [
+            (None, Some(Relationship::Friend), Some(60)),
+            (Some(&before), Some(Relationship::RequestRecipient), Some(60)),
+            (Some(&before), None, Some(60)),
+            (Some(&before), Some(Relationship::Friend), None),
+            (Some(&before), Some(Relationship::Friend), Some(61)),
+        ] {
+            let mut batch = PersonaLogoffBatch::new(scope);
+            batch.record(previous, &after, relationship, wire);
+            let mut changed = Vec::new();
+            batch.finish(scope, &friends, &HashMap::from([(8, after.clone())]), &mut changed);
+            assert!(changed.is_empty());
+        }
+    }
+
+    #[test]
+    fn w52_logoff_metadata_batch_retains_visible_order_and_final_timestamp() {
+        let scope = Some(logoff_scope());
+        let friends = HashMap::from([(8, Relationship::Friend)]);
+        let before = offline_persona(Some(50));
+        let middle = offline_persona(Some(60));
+        let after = offline_persona(Some(70));
+        let mut batch = PersonaLogoffBatch::new(scope);
+        batch.record(Some(&before), &middle, Some(Relationship::Friend), Some(60));
+        batch.record(Some(&middle), &after, Some(Relationship::Friend), Some(70));
+        let mut changed = vec![Persona { steam_id: 12, ..Default::default() }, before.clone()];
+        batch.finish(scope, &friends, &HashMap::from([(8, after.clone())]), &mut changed);
+        assert_eq!(changed.len(), 2);
+        assert_eq!(changed[0].steam_id, 12);
+        assert_eq!(changed[1].last_logoff, Some(70));
+
+        let mut batch = PersonaLogoffBatch::new(scope);
+        batch.record(Some(&before), &middle, Some(Relationship::Friend), Some(60));
+        batch.record(Some(&middle), &before, Some(Relationship::Friend), Some(50));
+        let mut changed = Vec::new();
+        batch.finish(scope, &friends, &HashMap::from([(8, before.clone())]), &mut changed);
+        assert!(changed.is_empty()); // Intermediate value returned to the original.
+
+        let mut batch = PersonaLogoffBatch::new(scope);
+        batch.record(Some(&before), &middle, Some(Relationship::Friend), Some(60));
+        batch.visible_delta(8);
+        let visible = Persona { state: PersonaState::Online, ..after };
+        let mut changed = vec![visible.clone()];
+        batch.finish(scope, &friends, &HashMap::from([(8, visible)]), &mut changed);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].state, PersonaState::Online);
     }
 
     #[test]
@@ -13589,9 +13847,13 @@ impl Online {
             emsg::CLIENT_PERSONA_STATE => {
                 let msg: CMsgClientPersonaState = p.body()?;
                 let mut changed = Vec::new();
+                let mut logoff = PersonaLogoffBatch::new(self.persona_logoff_scope());
                 let mut unknown_games = Vec::new();
                 for f in msg.friends {
                     let id = f.friendid();
+                    let had_persona = self.personas.contains_key(&id);
+                    let relationship = self.friends.get(&id).copied();
+                    let advertised_logoff = f.last_logoff;
                     let entry = self
                         .personas
                         .entry(id)
@@ -13690,9 +13952,13 @@ impl Online {
                         });
                     }
                     if !same_visible_persona(&previous, entry) {
+                        logoff.visible_delta(id);
                         changed.push(entry.clone());
+                    } else {
+                        logoff.record(had_persona.then_some(&previous), entry, relationship, advertised_logoff);
                     }
                 }
+                logoff.finish(self.persona_logoff_scope(), &self.friends, &self.personas, &mut changed);
                 publish_visible_personas(changed, sink);
                 self.cache_dirty = true;
                 // Names for games friends play that aren't in our library.
@@ -13898,6 +14164,11 @@ impl Online {
 
     fn live_social(&self) -> bool {
         social_transport(self.link, self.me, self.conn.steam_id(), self.conn.is_logged_on() && !self.conn.is_closed())
+    }
+
+    fn persona_logoff_scope(&self) -> Option<PersonaLogoffScope> {
+        PersonaLogoffScope::current(self.me, self.launch_epoch, self.generation,
+            self.live_social() && self.account != "demo", self.voice.friends_ready)
     }
 
     // Visibility is an independent user setting. Sending never calls set_persona
