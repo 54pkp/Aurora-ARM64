@@ -1863,6 +1863,38 @@ fn protected_notice_slot(
         .min_by(|a, b| a.min.distance_sq(first.min).total_cmp(&b.min.distance_sq(first.min)))
 }
 
+// Storage labels are disjoint. The ordinary single-axis search can miss
+// a full slot that requires moving both axes; preserve gaps between labels.
+fn protected_storage_notice_slot(
+    viewport: Rect, lower: f32, leading_floor: f32, preferred: Rect,
+    blocked: &[Rect], gap: f32,
+) -> Option<Rect> {
+    if let Some(slot) = protected_notice_slot(viewport, lower, leading_floor, preferred, blocked, gap) {
+        return Some(slot);
+    }
+    let safe = Rect::from_min_max(egui::pos2(viewport.left() + 4.0, leading_floor),
+        egui::pos2(viewport.right() - 4.0, lower));
+    if !safe.is_positive() || preferred.width() > safe.width() || preferred.height() > safe.height() {
+        return None;
+    }
+    let x_max = (safe.right() - preferred.width()).max(safe.left());
+    let y_max = (safe.bottom() - preferred.height()).max(safe.top());
+    let first = egui::pos2(preferred.left().clamp(safe.left(), x_max),
+        preferred.top().clamp(safe.top(), y_max));
+    let mut xs = vec![first.x, safe.left(), x_max];
+    let mut ys = vec![first.y, safe.top(), y_max];
+    for r in blocked {
+        xs.extend([(r.left() - gap - preferred.width()).clamp(safe.left(), x_max),
+            (r.right() + gap).clamp(safe.left(), x_max)]);
+        ys.extend([(r.top() - gap - preferred.height()).clamp(safe.top(), y_max),
+            (r.bottom() + gap).clamp(safe.top(), y_max)]);
+    }
+    xs.into_iter().flat_map(|x| ys.iter().map(move |&y| {
+        Rect::from_min_size(egui::pos2(x, y), preferred.size())
+    })).filter(|r| blocked.iter().all(|b| !r.shrink(0.01).intersects(b.expand(gap))))
+        .min_by(|a, b| a.min.distance_sq(first).total_cmp(&b.min.distance_sq(first)))
+}
+
 /// ROOT and shell publish/use a same-viewport, same-frame rectangle only.
 fn level_hud_key(ctx: &egui::Context) -> egui::Id {
     egui::Id::unique(("toast-level-hud", ctx.viewport_id()))
@@ -2043,6 +2075,17 @@ struct ToastPaintFootprint {
     rect: Rect,
 }
 
+#[derive(Clone)]
+struct ToastStorageCapacity {
+    frame: u64,
+    pass: u64,
+    rects: Vec<Rect>,
+}
+
+fn storage_capacity_key(viewport: egui::ViewportId) -> egui::Id {
+    egui::Id::unique(("w52-protected-storage-capacity", viewport))
+}
+
 fn qam_panel_key(viewport: egui::ViewportId) -> egui::Id {
     egui::Id::unique(("w50-painted-qam-panel", viewport))
 }
@@ -2065,9 +2108,11 @@ impl egui::plugin::Plugin for ToastPaintLifecycle {
     fn input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         let qam = qam_panel_key(input.viewport_id);
         let controller = controller_notice_key(input.viewport_id);
+        let storage = storage_capacity_key(input.viewport_id);
         ctx.data_mut(|data| {
             data.remove::<ToastPaintFootprint>(qam);
             data.remove::<ToastPaintFootprint>(controller);
+            data.remove::<ToastStorageCapacity>(storage);
         });
     }
 }
@@ -2115,6 +2160,37 @@ pub(crate) fn protect_visible_controller_row(ctx: &egui::Context, clipped: egui:
 
 pub(crate) fn painted_controller_notice_row(ctx: &egui::Context) -> Option<Rect> {
     current_toast_paint_rect(ctx, controller_notice_key(ctx.viewport_id()))
+}
+
+/// Actual clipped, nonempty amount ink from the shared storage row painter.
+pub(crate) fn protect_visible_storage_capacity(ctx: &egui::Context, rect: Rect) {
+    if !rect.is_finite() || !rect.is_positive() { return; }
+    let rect = rect.intersect(ctx.content_rect());
+    if !rect.is_finite() || !rect.is_positive() { return; }
+    if ctx.plugin_opt::<ToastPaintLifecycle>().is_none() {
+        ctx.add_plugin(ToastPaintLifecycle);
+    }
+    let key = storage_capacity_key(ctx.viewport_id());
+    let frame = ctx.cumulative_frame_nr();
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| {
+        let mut stamp = d.get_temp::<ToastStorageCapacity>(key)
+            .filter(|old| old.frame == frame && old.pass == pass)
+            .unwrap_or(ToastStorageCapacity { frame, pass, rects: Vec::new() });
+        if !stamp.rects.contains(&rect) {
+            stamp.rects.push(rect);
+            d.insert_temp(key, stamp);
+        }
+    });
+}
+
+pub(crate) fn painted_storage_capacity_rects(ctx: &egui::Context) -> Vec<Rect> {
+    let key = storage_capacity_key(ctx.viewport_id());
+    let frame = ctx.cumulative_frame_nr();
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<ToastStorageCapacity>(key))
+        .filter(|stamp| stamp.frame == frame && stamp.pass == pass)
+        .map_or_else(Vec::new, |stamp| stamp.rects)
 }
 
 pub(crate) fn qam_notice_left_region(viewport: Rect, panel: Rect, gap: f32) -> Option<Rect> {
@@ -2297,8 +2373,9 @@ fn render_toasts(
         .filter(|rect| rect.is_finite() && rect.is_positive());
     let qam = steam_skin.then(|| painted_qam_panel_rect(ctx)).flatten();
     let controller = steam_skin.then(|| painted_controller_notice_row(ctx)).flatten();
+    let storage = if steam_skin { painted_storage_capacity_rects(ctx) } else { Vec::new() };
     let base_scoped = protected || notice.is_some() || keyboard.is_some() || qam.is_some();
-    let preferred_stack = |count| {
+    let preferred_stack = |v: &ToastVisuals, count| {
         let height = ctx.fonts_mut(|fonts| {
             toasts.iter().rev().take(count).map(|toast| {
                 let (title, body) = toast.display_parts(hide_chat_previews);
@@ -2313,54 +2390,80 @@ fn render_toasts(
         let anchor = v.anchor.pos_in_rect(&viewport) + v.anchor_offset;
         v.anchor.anchor_size(anchor, vec2(outer_w, height))
     };
+    let anchor = v.anchor;
     let notice_pose = |toast: &crate::app::Toast| steam_notice_elapsed_ms(toast, now)
         .and_then(|elapsed| crate::bigpicture::steam_skin_overlay::SteamToastPose::for_frame(
-            ctx, elapsed, crate::app::Toast::DURATION_MS, v.anchor, reduced));
-    // Do not globally relocate or reduce a normal controller-page stack:
-    // enter the protected slot policy only if the actual current stack (also
-    // after an existing HUD move) can intersect the painted protected row.
-    let row_collision = !base_scoped && controller.is_some_and(|row| {
-        let preferred = preferred_stack(4);
+            ctx, elapsed, crate::app::Toast::DURATION_MS, anchor, reduced));
+    let motion = (!base_scoped && (controller.is_some() || !storage.is_empty())).then(|| {
+        let preferred = preferred_stack(&v, 4);
         let limit = Rect::from_min_max(viewport.min, egui::pos2(viewport.right(), limit_bottom));
         let placed = hud.and_then(|hud| avoid_level_hud(limit, preferred, hud, v.card_gap))
             .unwrap_or(preferred);
-        let motion = toasts.iter().rev().take(4).filter_map(notice_pose)
-            .fold(placed, |bounds, pose| bounds.union(placed.translate(vec2(pose.dx, 0.0))));
-        motion.expand(v.card_gap).intersects(row)
+        toasts.iter().rev().take(4).filter_map(notice_pose)
+            .fold(placed, |bounds, pose| bounds.union(placed.translate(vec2(pose.dx, 0.0))))
+            .expand(v.card_gap)
     });
-    let scoped_slot = base_scoped || row_collision;
+    let row_collision = motion.is_some_and(|motion| controller.is_some_and(|row| motion.intersects(row)));
+    let storage_collision = motion.is_some_and(|motion| storage.iter().any(|rect| motion.intersects(*rect)));
+    let scoped_slot = base_scoped || row_collision || storage_collision;
     let count = if scoped_slot { 1 } else { 4 };
-    // Constrained QAM or controller row: solve the actual animated X once.
-    // Original TTL/pose opacity still apply; a second paint transform cannot
-    // move an already-verified rectangle across an occupied edge.
-    let scoped_motion = scoped_slot && (qam.is_some() || controller.is_some());
+    // Solve the animated position once for all visible paint constraints.
+    let scoped_motion = scoped_slot && (qam.is_some() || controller.is_some() || !storage.is_empty());
     let scoped_pose = scoped_motion.then(|| toasts.last()).flatten().and_then(notice_pose);
-    let needs_geometry = scoped_slot || hud.is_some();
-    let moved = needs_geometry.then(|| {
-        let preferred = preferred_stack(count)
-            .translate(vec2(scoped_pose.as_ref().map_or(0.0, |pose| pose.dx), 0.0));
-        if scoped_slot {
-            // The top chrome alone did not include the title and leading
-            // controls. Keep that portion of the form out of the candidate
-            // space, and also avoid the current measured focus rectangle.
-            let leading_floor = leading.map_or(viewport.top() + 4.0, |header|
-                viewport.top() + (header + 100.0 * text_factor).max(viewport.height() * 0.42))
-                .max(keyboard_top_floor);
-            let focused = chrome.filter(|_| protected || notice.is_some() || qam.is_some() || row_collision)
-                .and_then(|c| c.focused);
-            let blocked: Vec<_> = hud.into_iter().chain(notice).chain(focused).chain(keyboard)
-                .chain(qam).chain(controller).collect();
-            let slot_viewport = match qam {
-                Some(panel) => qam_notice_left_region(viewport, panel, v.card_gap)?,
-                None => viewport,
+    let offset = vec2(scoped_pose.as_ref().map_or(0.0, |pose| pose.dx), 0.0);
+    let mut moved = None;
+    if scoped_slot {
+        let leading_floor = leading.map_or(viewport.top() + 4.0, |header|
+            viewport.top() + (header + 100.0 * text_factor).max(viewport.height() * 0.42))
+            .max(keyboard_top_floor);
+        let focused = chrome.filter(|_| protected || notice.is_some() || qam.is_some()
+            || row_collision || storage_collision).and_then(|c| c.focused);
+        let blocked: Vec<_> = hud.into_iter().chain(notice).chain(focused).chain(keyboard)
+            .chain(qam).chain(controller).chain(storage.iter().copied()).collect();
+        let slot_viewport = match qam {
+            Some(panel) => qam_notice_left_region(viewport, panel, v.card_gap),
+            None => Some(viewport),
+        };
+        if let Some(slot_viewport) = slot_viewport {
+            let fit = |visual: &ToastVisuals| {
+                let preferred = preferred_stack(visual, count).translate(offset);
+                if storage.is_empty() {
+                    protected_notice_slot(slot_viewport, limit_bottom, leading_floor,
+                        preferred, &blocked, visual.card_gap)
+                } else {
+                    protected_storage_notice_slot(slot_viewport, limit_bottom, leading_floor,
+                        preferred, &blocked, visual.card_gap)
+                }
             };
-            protected_notice_slot(slot_viewport, limit_bottom, leading_floor, preferred, &blocked, v.card_gap)
-        } else {
-            // HUD relocation must not undercut a real footer or OSK inset.
-            let limit = egui::Rect::from_min_max(viewport.min, egui::pos2(viewport.right(), limit_bottom));
-            hud.and_then(|hud| avoid_level_hud(limit, preferred, hud, v.card_gap))
+            moved = fit(&v);
+            if moved.is_none() && !storage.is_empty() {
+                // Re-measure the full card at bounded widths from the actual
+                // clear sides of the amount column. Font sizes and TTL stay.
+                let padding = f32::from(v.margin.left) + f32::from(v.margin.right) + 4.0;
+                let min_width = (120.0 * v.scale).min(v.width);
+                let left = storage.iter().map(|r| r.left()).fold(slot_viewport.right(), f32::min)
+                    - slot_viewport.left() - v.card_gap - 4.0 - padding;
+                let right = slot_viewport.right()
+                    - storage.iter().map(|r| r.right()).fold(slot_viewport.left(), f32::max)
+                    - v.card_gap - 4.0 - padding;
+                let mut widths = [left, right, v.width * 0.75, v.width * 0.5, min_width];
+                widths.sort_by(|a, b| b.total_cmp(a));
+                for width in widths {
+                    if width < min_width || width >= v.width { continue; }
+                    let mut trial = v;
+                    trial.width = width;
+                    if let Some(clear) = fit(&trial) {
+                        v = trial;
+                        moved = Some(clear);
+                        break;
+                    }
+                }
+            }
         }
-    }).flatten();
+    } else if let Some(hud) = hud {
+        let limit = Rect::from_min_max(viewport.min, egui::pos2(viewport.right(), limit_bottom));
+        moved = avoid_level_hud(limit, preferred_stack(&v, count), hud, v.card_gap);
+    }
     if scoped_slot && moved.is_none() {
         if let Some(delay) = toast_expiry_delay(toasts.iter().rev().take(count).map(|toast| toast.until), now) {
             ctx.request_repaint_after(delay);
@@ -2653,6 +2756,83 @@ fn w50_controller_protected_painted_row_avoids_toast_without_focus_or_deadline_c
     assert_eq!(frame(4.0, None).expect("row gone restores original").0, original);
     assert!(frame(5.0, None).is_none());
     assert!(cards.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn w52_storage_capacity_toast_preserves_visible_ink_focus_and_deadline() {
+    use crate::app::Toast;
+    use crate::bigpicture::system::notif_rules::ToastCorner;
+    let theme = Theme::default();
+    for (scale, width) in [(1.0, 1280.0), (1.42, 1920.0), (1.5, 620.0)] {
+        let ctx = egui::Context::default();
+        let other = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(width, 980.0));
+        let footer = Rect::from_min_max(egui::pos2(0.0, 900.0), screen.max);
+        let mut cards = vec![Toast::feedback_for_test("W52 storage fixture", "Original deadline", 5.0)];
+        let editor = egui::Id::unique("w52-storage-existing-focus");
+        let mut value = String::new();
+        let mut frame = |now, amounts: &[Rect]| {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), ..Default::default()
+            }, |ui| {
+                let focus = ui.add(egui::TextEdit::singleline(&mut value).id(editor));
+                focus.request_focus();
+                assert!(painted_storage_capacity_rects(ui.ctx()).is_empty());
+                for &amount in amounts {
+                    protect_visible_storage_capacity(ui.ctx(), amount);
+                    protect_visible_storage_capacity(ui.ctx(), amount);
+                }
+                protect_visible_storage_capacity(ui.ctx(), Rect::NOTHING);
+                assert_eq!(painted_storage_capacity_rects(ui.ctx()), amounts);
+                assert!(painted_storage_capacity_rects(&other).is_empty());
+                set_steam_chrome_footprint(ui.ctx(), footer, scale, Some(focus.rect), false);
+                render_toasts(&mut cards, ui.ctx(), &theme, 48.0, scale, true,
+                    true, true, ToastCorner::BottomRight, now, None);
+                assert_eq!(ui.ctx().memory(|m| m.focused()), Some(editor));
+            });
+            let title = out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "W52 storage fixture" => {
+                    let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                    assert!(shape.clip_rect.contains_rect(ink), "title must not be clipped");
+                    Some((text.pos, shape.clip_rect))
+                }
+                _ => None,
+            });
+            let body = out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "Original deadline" => {
+                    let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                    assert!(shape.clip_rect.contains_rect(ink), "body must not be clipped");
+                    Some(ink)
+                }
+                _ => None,
+            });
+            out.textures_delta.clear();
+            title.zip(body)
+        };
+        let _ = frame(0.25, &[]);
+        let original = frame(0.5, &[]).expect("normal corner paints both lines").0.0;
+        let disjoint = Rect::from_min_max(egui::pos2(width * 0.76, 100.0), egui::pos2(width - 16.0, 140.0));
+        assert_eq!(frame(1.0, &[disjoint]).expect("disjoint amount keeps notice").0.0, original);
+        // Several real-size, separate labels down the right side. On the
+        // narrow screen the full-width toast does not fit beside the column.
+        let amounts: Vec<_> = (0..12).map(|i| Rect::from_min_max(
+            egui::pos2(width * 0.73, 30.0 + i as f32 * 74.0),
+            egui::pos2(width - 16.0, 66.0 + i as f32 * 74.0),
+        )).collect();
+        let ((_, clip), body) = frame(2.0, &amounts).expect("entire notice still paints");
+        assert!(body.is_positive());
+        assert!(amounts.iter().all(|r| !clip.shrink(0.01).intersects(*r)));
+        assert!(clip.bottom() <= footer.top() - 8.0);
+        let scrolled = [amounts[10].translate(vec2(0.0, -280.0)), amounts[11].translate(vec2(0.0, -280.0))];
+        let (_, body) = frame(2.5, &scrolled).expect("scroll updates current geometry");
+        assert!(body.is_positive() && scrolled.iter().all(|r| !body.intersects(*r)));
+        let _ = frame(3.0, &[]);
+        assert_eq!(frame(4.0, &[]).expect("leaving restores the corner").0.0, original);
+        assert!(frame(5.0, &[]).is_none());
+        assert!(cards.is_empty());
+    }
 }
 
 #[cfg(test)]
