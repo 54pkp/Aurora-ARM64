@@ -570,7 +570,11 @@ fn project_with_receipt(
     mode: SnapshotMode, queue_order: &[AppId], trusts_terminal: impl Fn(AppId) -> bool,
     rate: impl Fn(u64) -> String, sampled: Option<TransferReadback>,
 ) -> Vec<Row> {
-    let mut snapshot_conflict = worker.is_some_and(|worker| worker.id == 0);
+    // Held wins the ordinary row's display precedence, not the authority to
+    // claim a complete queue. Check both observed queue views before either
+    // verifying or held rows are clipped to the preview.
+    let mut snapshot_conflict = worker.is_some_and(|worker| worker.id == 0)
+        || queue_order.iter().chain(state.download_queue.iter()).any(|id| held.contains_key(id));
     let worker = worker.filter(|worker| worker.id != 0);
     let mut visible = BTreeSet::from([0]);
     let mut out = summary(t!("Read-only"));
@@ -612,12 +616,9 @@ fn project_with_receipt(
         // The pump defers that AppID, so retain both observations in one row.
         let queued = queue_order.contains(&d.app_id);
         let hold = held.get(&d.app_id);
-        // The provider can withhold upcoming while it establishes this login's
-        // queue publication. A raw AppID must not independently label a local
-        // verification as queued. Still treat a raw queue/hold collision as
-        // contradictory rather than asserting which transfer marker won.
+        // Raw queue membership does not label unpublished work as queued,
+        // but still makes this verification's transfer marker ambiguous.
         let ambiguous = hold.is_some() && (queued || state.download_queue.contains(&d.app_id));
-        snapshot_conflict |= ambiguous;
         if index >= LIMIT { continue; }
         let mut value = active_observation(d, state.online(), PauseHint::None, mode, &rate);
         let transfer = if ambiguous {
@@ -1922,6 +1923,83 @@ mod tests {
         assert!(rows[1].1.contains(t!("Verifying files…")));
         assert!(rows[1].1.ends_with(&format!("{} · {}", t!("Downloads"), t!("Unknown"))));
         assert!(!rows[1].1.contains(t!("On hold")) && !rows[1].1.contains(t!("Queued")));
+    }
+
+    #[test]
+    fn ordinary_queue_hold_overlap_keeps_held_row_and_queue_order() {
+        let mut state = session();
+        let mixed = [8, 2, 5, 2];
+        let clear = [8, 5];
+        let held = fold_holds([(2, HoldTag::Paused), (4, HoldTag::Waiting)]);
+        let paused = HoldTag::Paused.label();
+        let waiting = HoldTag::Waiting.label();
+        let expected_rows = [
+            ("#8", t!("Queued")),
+            ("#5", t!("Queued")),
+            ("#2", paused.as_str()),
+            ("#4", waiting.as_str()),
+        ];
+
+        // Each observed view can reveal the collision, including a raw queue
+        // item that the current publication omits.
+        for (raw, published) in [
+            (mixed.as_slice(), mixed.as_slice()),
+            (mixed.as_slice(), clear.as_slice()),
+            (clear.as_slice(), mixed.as_slice()),
+        ] {
+            state.download_queue = raw.to_vec();
+            for mode in [SnapshotMode::Ready, SnapshotMode::CatalogPending] {
+                let rows = project_with_queue(&state, &held, None, mode, published,
+                    |_| unreachable!(), |_| unreachable!());
+                let rows = read(&rows);
+                let expected_status = match mode {
+                    SnapshotMode::Ready => t!("Unknown").to_owned(),
+                    SnapshotMode::CatalogPending => format!("{} · {}", t!("Loading…"), t!("Unknown")),
+                    SnapshotMode::Reconnecting => unreachable!(),
+                };
+                assert_eq!(rows[0], (t!("Downloads"), expected_status.as_str()));
+                assert_eq!(&rows[1..], &expected_rows);
+            }
+            assert_eq!(state.download_queue.as_slice(), raw);
+        }
+
+        state.download_queue = clear.to_vec();
+        let rows = project_details(&state, &held, None, |_| unreachable!());
+        let rows = read(&rows);
+        assert_eq!(rows[0], (t!("Downloads"), t!("Read-only")));
+        assert_eq!(&rows[1..], &expected_rows);
+    }
+
+    #[test]
+    fn ninth_ordinary_held_collision_hides_denominator_until_recovery_even_offline() {
+        let mut state = session();
+        let held = fold_holds((1..=9).map(|id| (id, HoldTag::Waiting)));
+        let waiting = HoldTag::Waiting.label();
+        let expected_labels = ["#1", "#2", "#3", "#4", "#5", "#6", "#7", "#8"];
+
+        for (link, clear_status, uncertain) in [
+            (client::Link::Online, t!("Read-only"), t!("Unknown").to_owned()),
+            (client::Link::Offline, t!("Offline"),
+                format!("{} · {}", t!("Offline"), t!("Unknown"))),
+        ] {
+            state.link = link;
+            let count = format!("{clear_status} · 8/9");
+            // The same preview stays visible on either side of a torn frame.
+            for (queue, status) in [
+                (vec![], count.as_str()),
+                (vec![9], uncertain.as_str()),
+                (vec![], count.as_str()),
+            ] {
+                state.download_queue = queue;
+                let rows = project_details(&state, &held, None, |_| unreachable!());
+                let rows = read(&rows);
+                assert_eq!(rows[0], (t!("Downloads"), status));
+                assert_eq!(rows.len(), 9);
+                for (row, label) in rows[1..].iter().zip(expected_labels) {
+                    assert_eq!(*row, (label, waiting.as_str()));
+                }
+            }
+        }
     }
 
     #[test]
