@@ -1111,6 +1111,8 @@ pub(super) struct ListedDropdown {
     // The global game-cap catalog has nonpersistent More options. Keep the
     // exact reviewed full origin while changing only the visible sheet.
     pub(super) resolution_more: bool,
+    resolution_more_parent: Option<usize>,
+    resolution_back_frame: Option<u64>,
 }
 
 fn game_cap_menu(origin:&ListedChoiceOrigin) -> bool {
@@ -1147,6 +1149,8 @@ impl ListedDropdown {
         }
         self.focus = crate::bigpicture::focus::Focus::default();
         self.geometry = SettingsPickerGeometry::default();
+        self.resolution_more_parent = None;
+        self.resolution_back_frame = None;
         self.resolution_more=game_cap_menu(&origin) && origin.options.selected.and_then(|i|origin.options.entries.get(i))
             .is_some_and(|(key,_)|key.starts_with("game-cap:extra:"));
         self.context = Some(ctx.clone());
@@ -1166,11 +1170,34 @@ impl ListedDropdown {
         self.context = None;
         self.fresh = None;
         self.resolution_more=false;
+        self.resolution_more_parent = None;
+        self.resolution_back_frame = None;
         self.focus = crate::bigpicture::focus::Focus::default();
         self.geometry = SettingsPickerGeometry::default();
         self.closed_frame = Some(ctx.cumulative_frame_nr());
         ctx.request_repaint();
         Some((origin.section, origin.row))
+    }
+
+    // More is an explicit child opened from the compact list, not a saved
+    // setting. Keep its parent's real origin and re-register the More row.
+    // A detailed list opened directly for a saved extra value has no parent.
+    fn back_from_resolution_more(&mut self, ctx: &egui::Context) -> bool {
+        let frame = ctx.cumulative_frame_nr();
+        let Some((origin, opened_frame)) = self.opened.as_mut() else { return false };
+        if self.resolution_back_frame == Some(frame) {
+            return true;
+        }
+        let Some(parent_row) = self.resolution_more_parent.take() else { return false };
+        self.resolution_more = false;
+        self.resolution_back_frame = Some(frame);
+        *opened_frame = frame;
+        self.focus = crate::bigpicture::focus::Focus::default();
+        self.focus.current = Some(origin.row.with(("listed-options", origin.section, frame)).with(parent_row));
+        // The normal just-opened fence discards the old child's remaining
+        // input batch before this parent's hit geometry is registered.
+        ctx.request_repaint();
+        true
     }
 
     pub(super) fn draw(
@@ -1184,8 +1211,13 @@ impl ListedDropdown {
         let fresh = self.fresh.as_ref().is_some_and(|(at, _)| *at == frame);
         if !fresh || !crate::bigpicture::handoff::focused(ctx) || !ui.is_enabled()
             || !screen.is_finite() || !screen.is_positive()
-            || ui.input(|i| i.key_pressed(egui::Key::Escape))
         {
+            return self.close(ctx).map(|(section, row)| (section, row, None));
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.back_from_resolution_more(ctx) {
+                return None;
+            }
             return self.close(ctx).map(|(section, row)| (section, row, None));
         }
         if *opened_frame == frame {
@@ -1264,6 +1296,7 @@ impl ListedDropdown {
                     // and same fresh source in place, but start a new sheet
                     // pass so the old A/tap cannot select a different cap.
                     self.resolution_more=true;
+                    self.resolution_more_parent = Some(actual_len);
                     self.focus=crate::bigpicture::focus::Focus::default();
                     if let Some((_,opened))=self.opened.as_mut(){*opened=frame;}
                     ctx.request_repaint();
@@ -1326,6 +1359,9 @@ pub(super) fn consume_listed_back(bp: &mut BigPicture) -> bool {
     if let Some(preview)=bp.settings.listed_dropdown.mode_preview.as_mut().filter(|p|!p.detached) {
         preview.request_cancel(&dock_profile::mode_snapshot(),std::time::Instant::now());
         ctx.request_repaint(); return true;
+    }
+    if bp.settings.listed_dropdown.back_from_resolution_more(&ctx) {
+        return true;
     }
     if let Some((section, row)) = bp.settings.listed_dropdown.close(&ctx) {
         restore_listed_choice(bp, section, row);
@@ -1633,6 +1669,71 @@ fn w51_audio_route_selector_uses_real_width_with_separate_caret_and_focus_readou
             assert!(cols.label_right<cols.selector_left && cols.selector_right<=540.0);
         });
         out.textures_delta.clear();
+    }
+}
+
+#[test]
+fn w52_game_cap_more_back_reveals_the_exact_parent_row_before_closing() {
+    use crate::app::{DisplayResolutionPrefs, ResolutionPreset};
+    use egui::{Event, Modifiers};
+    for (scale, text_pct) in [(0.85, 85), (1.0, 100), (1.25, 125), (1.42, 100), (1.5, 150)] {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(29.0, 31.0), vec2(930.0, 534.0));
+        let source = Id::unique(("bp-set-row", DISPLAY, "disp-max-game-resolution"));
+        let mut sheet = ListedDropdown::default();
+        let mut drive = |sheet: &mut ListedDropdown, open, dir: Option<Dir>, confirm, backs, events| {
+            let mut result = None;
+            let mut output = ctx.run_ui(egui::RawInput {
+                focused: true, screen_rect: Some(screen), events, ..Default::default()
+            }, |ui| {
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, text_pct);
+                let prefs = DisplayResolutionPrefs { game_max: ResolutionPreset::Default, ..Default::default() };
+                let Row::Choice { label: title, value, step, .. } = super::display::resolution_choice(prefs, true)
+                    else { panic!("real game cap row"); };
+                let origin = ListedChoiceOrigin { section: DISPLAY, row: source, title, value, options: step.menu.clone().unwrap() };
+                sheet.route_row(&ctx, origin, step, open);
+                for _ in 0..backs {
+                    assert!(sheet.back_from_resolution_more(&ctx));
+                }
+                let input = SettingsDropdownFrame { dir, confirm, raw_move: dir.is_some(), ..Default::default() };
+                result = sheet.draw(ui, screen, scale, &input, None).map(|(section, row, chosen)| {
+                    assert_eq!((section, row), (DISPLAY, source));
+                    assert!(chosen.is_none(), "Back and More are navigation only");
+                });
+            });
+            output.textures_delta.clear();
+            result
+        };
+        let more_id = |sheet: &ListedDropdown| {
+            let (_, opened) = sheet.opened.as_ref().unwrap();
+            source.with(("listed-options", DISPLAY, *opened)).with(7usize)
+        };
+        assert_eq!(drive(&mut sheet, true, None, true, 0, vec![]), None);
+        assert_eq!(drive(&mut sheet, false, None, false, 0, vec![]), None);
+        for _ in 0..7 {
+            assert_eq!(drive(&mut sheet, false, Some(Dir::Down), false, 0, vec![]), None);
+        }
+        assert_eq!(sheet.focus.current, Some(more_id(&sheet)));
+        assert_eq!(drive(&mut sheet, false, None, true, 0, vec![]), None);
+        assert!(sheet.resolution_more);
+        // A repeated B in the same batch and competing A cannot pop an
+        // additional layer, select, or reopen More on the replacement frame.
+        assert_eq!(drive(&mut sheet, false, None, true, 2, vec![]), None);
+        assert!(sheet.is_open() && !sheet.resolution_more);
+        assert_eq!(drive(&mut sheet, false, None, false, 0, vec![]), None);
+        assert_eq!(sheet.focus.current, Some(more_id(&sheet)));
+        assert_eq!(drive(&mut sheet, false, None, true, 0, vec![]), None);
+        assert!(sheet.resolution_more);
+        let escape = |pressed| Event::Key { key: egui::Key::Escape, physical_key: None,
+            pressed, repeat: false, modifiers: Modifiers::NONE };
+        assert_eq!(drive(&mut sheet, false, None, true, 0, vec![escape(true)]), None);
+        assert!(sheet.is_open() && !sheet.resolution_more);
+        assert_eq!(drive(&mut sheet, false, None, false, 0, vec![escape(false)]), None);
+        assert_eq!(sheet.focus.current, Some(more_id(&sheet)));
+        assert_eq!(drive(&mut sheet, false, None, false, 0, vec![escape(true)]), Some(()));
+        assert!(!sheet.is_open());
     }
 }
 

@@ -73,16 +73,53 @@ struct ScrollDrag {
     dragging: bool,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, PartialEq)]
+struct PickerGeometry {
+    clip: Rect,
+    body: Rect,
+    row_heights: Vec<f32>,
+    pixels_per_point: f32,
+}
+
+#[derive(Clone, Default)]
 struct PickerState {
     active: Option<usize>,
     offset: f32,
-    geometry: Option<(f32, f32, f32)>,
+    geometry: Option<PickerGeometry>,
+    options: Option<Id>,
+    frame: Option<u64>,
+    reflow_frame: Option<u64>,
+    retired_contact: Option<u64>,
     reveal: bool,
     drag: Option<ScrollDrag>,
 }
 
 impl PickerState {
+    fn observe(
+        &mut self, frame: u64, geometry: PickerGeometry, options: Id, contact: bool,
+    ) -> (bool, bool, bool) {
+        let first = self.frame.is_none_or(|last| frame.saturating_sub(last) > 1);
+        let changed = self.geometry.as_ref().is_some_and(|old| old != &geometry)
+            || self.options.is_some_and(|old| old != options);
+        if changed || first {
+            self.reflow_frame = Some(frame);
+            self.drag = None;
+        }
+        let reflow = self.reflow_frame == Some(frame);
+        if contact && (reflow || self.retired_contact.is_some()) {
+            self.retired_contact = Some(frame);
+        } else if !contact && self.retired_contact != Some(frame) {
+            // Another layout pass may not replay the pointer edge. Demand a
+            // distinct neutral frame before the next independent contact.
+            self.retired_contact = None;
+        }
+        let new_frame = self.frame != Some(frame);
+        self.frame = Some(frame);
+        self.geometry = Some(geometry);
+        self.options = Some(options);
+        (new_frame, reflow, self.retired_contact.is_some())
+    }
+
     /// Track the gesture only if it started in the scroll body. The release of
     /// a drag (including a release back over its starting row) is never a pick.
     fn drag_delta(
@@ -184,14 +221,26 @@ pub(crate) fn show_with_title(
     selected: Option<usize>, unit: f32, scale: f32, title: &str,
 ) -> SpDropdownOutcome {
     let state_key = id.with("picker-state");
+    let terminal_key = id.with("picker-terminal-frame");
+    let frame = ui.ctx().cumulative_frame_nr();
+    if ui.ctx().data(|d| d.get_temp::<u64>(terminal_key)) == Some(frame) {
+        // A repeated egui pass must not emit another Back/selection.
+        focus.take_press();
+        return SpDropdownOutcome::Open;
+    }
+    let finish = || ui.ctx().data_mut(|d| {
+        d.remove::<PickerState>(state_key);
+        d.insert_temp(terminal_key, frame);
+    });
     let min_hit = paint::MIN_HIT_TARGET_PX;
-    let screen = screen.intersect(ui.clip_rect());
+    let screen = screen.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
     let access = PickerAccess::from_ui(ui);
     let Some(metrics) = gap5_geometry::picker_metrics(
         menu, screen.width(), screen.height(), unit, access.text_pct, min_hit,
     ).filter(|_| !options.is_empty() && primitives::rect_is_finite(screen))
     else {
-        ui.ctx().data_mut(|d| d.remove::<PickerState>(state_key));
+        focus.take_press();
+        finish();
         return SpDropdownOutcome::Cancelled;
     };
     let colors = PickerColors::new(access.contrast);
@@ -221,7 +270,9 @@ pub(crate) fn show_with_title(
     let title_height = title_galley.as_ref().map_or(0.0, |g| g.size().y + pad);
     let max_view_height = metrics.max_height - title_height;
     let y_pad = (pad * 0.32).max(1.0).min(((max_view_height - line_h) * 0.5).max(1.0));
-    let max_lines = (((max_view_height - 2.0 * y_pad) / line_h).floor() as usize).clamp(1, 4);
+    // Use the actual vertical budget instead of truncating a real option
+    // at four lines when a short list can show the rest of its identity.
+    let max_lines = (((max_view_height - 2.0 * y_pad) / line_h).floor() as usize).max(1);
     let rows: Vec<_> = options.iter().enumerate().map(|(i, label)| {
         let left = if menu == Menu::Gyro && i > 0 && i + 1 < n {
             (99.0 * unit).min(metrics.width * 0.20).max(pad)
@@ -256,26 +307,56 @@ pub(crate) fn show_with_title(
 
     let row_id = |i: usize| id.with(i);
     let existing = focus.current.and_then(|cur| (0..n).find(|&i| row_id(i) == cur));
-    let active = existing.or(selected.filter(|&i| i < n)).unwrap_or(0);
-    focus.current = Some(row_id(active));
-    focus.hide_ring();
     let mut state: PickerState = existing.and_then(|_| ui.ctx().data(|d| d.get_temp(state_key)))
         .unwrap_or_default();
-    let (wheel, position, pressed, down, released) = ui.input(|i| {
+    let option_snapshot = Id::new((options, selected));
+    let replaced = state.options.is_some_and(|old| old != option_snapshot);
+    let active = existing.filter(|_| !replaced).or(selected.filter(|&i| i < n)).unwrap_or(0);
+    focus.current = Some(row_id(active));
+    if replaced {
+        state.active = None;
+        state.offset = 0.0;
+        focus.by_pointer = false;
+    }
+    focus.hide_ring();
+    let (wheel, position, pressed, down, released, contact, escape) = ui.input(|i| {
         let wheel = if i.pointer.hover_pos().is_some_and(|pt| body.contains(pt)) {
             i.smooth_scroll_delta.y
         } else { 0.0 };
-        (wheel, i.pointer.interact_pos(), i.pointer.primary_pressed(),
-            i.pointer.primary_down(), i.pointer.primary_released())
+        let pressed = i.pointer.primary_pressed();
+        let down = i.pointer.primary_down();
+        let released = i.pointer.primary_released();
+        let contact = pressed || down || released
+            || i.events.iter().any(|event| matches!(event, egui::Event::Touch { .. }));
+        (wheel, i.pointer.interact_pos(), pressed, down, released, contact,
+            i.key_pressed(egui::Key::Escape))
     });
-    let (drag, scrolling) = state.drag_delta(body, position, pressed, down, released);
-    let geometry = (body.width(), body.height(), total);
-    let previous = Some((if state.geometry == Some(geometry) && !state.reveal {
+    let geometry = PickerGeometry {
+        clip: screen,
+        body,
+        row_heights: rows.iter().map(|row| row.height).collect(),
+        pixels_per_point: ui.ctx().pixels_per_point(),
+    };
+    let (new_frame, reflow, retired) = state.observe(frame, geometry, option_snapshot, contact);
+    let (drag, scrolling) = if new_frame && !retired {
+        state.drag_delta(body, position, pressed, down, released)
+    } else {
+        (0.0, state.drag.is_some_and(|drag| drag.dragging))
+    };
+    if reflow || !new_frame || focus.moved || focus.last_dir.is_some() || escape {
+        focus.take_press();
+    }
+    if reflow || retired || !new_frame || escape {
+        // Keep today's geometry registered for the next genuine press, but
+        // don't let a contact from a different rectangle move or choose focus.
+        focus.retire_drawer_pointer_for_repaint();
+    }
+    let previous = Some((if !reflow && !state.reveal {
         state.active.unwrap_or(usize::MAX)
     } else { usize::MAX }, state.offset));
     let above = rows[..active].iter().map(|row| row.height).sum();
     let offset = gap5_geometry::scroll(previous, active, above, above + rows[active].height,
-        body.height(), total, wheel + drag);
+        body.height(), total, if new_frame && !reflow && !retired { wheel + drag } else { 0.0 });
     state.reveal = false;
     let p = p.with_clip_rect(body);
     let mut y = body.top() - offset;
@@ -297,11 +378,14 @@ pub(crate) fn show_with_title(
             ));
         }
         if hit.activated && !scrolling {
-            if target_fits {
+            let pointer_pick = hit.response.as_ref().is_some_and(|response| response.clicked());
+            let fully_revealed = rect.top() + 0.01 >= body.top()
+                && rect.bottom() - 0.01 <= body.bottom();
+            if target_fits && (pointer_pick || fully_revealed) {
                 picked = Some(i);
             } else {
-                // Controller confirm after a manual scroll must reveal the
-                // focused option before it can select a hidden value.
+                // A partly visible multiline option can still expose a real
+                // pointer target, but confirm must first reveal its full label.
                 state.reveal = true;
                 ui.ctx().request_repaint();
             }
@@ -338,13 +422,12 @@ pub(crate) fn show_with_title(
     if access.contrast {
         chrome.rect_stroke(card, 0, Stroke::new(1.0, colors.edge), StrokeKind::Inside);
     }
-    let closed = (!scrolling && shell.dismissed_outside)
-        || ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let closed = (new_frame && !reflow && !retired && !scrolling && shell.dismissed_outside)
+        || (new_frame && escape);
     if closed || picked.is_some() {
-        ui.ctx().data_mut(|d| d.remove::<PickerState>(state_key));
+        finish();
     } else {
         state.offset = offset;
-        state.geometry = Some(geometry);
         state.active = focus.current.and_then(|cur| (0..n).find(|&i| row_id(i) == cur));
         ui.ctx().data_mut(|d| d.insert_temp(state_key, state));
     }
@@ -462,6 +545,81 @@ mod tests {
                 pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
             assert_eq!(picker_frame(&ctx, &mut focus, screen, key, menu, &rows, None, true, vec![escape]), SpDropdownOutcome::Cancelled);
         }
+    }
+
+    #[test]
+    fn w52_picker_frames_retire_contacts_on_shift_and_equal_total_row_reflow() {
+        let clip = Rect::from_min_size(pos2(35.0, 22.0), vec2(310.0, 185.0));
+        let geometry = |clip: Rect, rows, ppp| PickerGeometry {
+            clip,
+            body: clip.shrink(4.0),
+            row_heights: rows,
+            pixels_per_point: ppp,
+        };
+        let stamp = Id::new("same native options");
+        let mut state = PickerState::default();
+        let first = geometry(clip, vec![78.0, 98.0], 1.0);
+        assert_eq!(state.observe(0, first.clone(), stamp, false), (true, true, false));
+        assert_eq!(state.observe(1, first, stamp, true), (true, false, false));
+        let relocated = geometry(clip.translate(vec2(74.0, 0.0)), vec![78.0, 98.0], 1.0);
+        assert_eq!(state.observe(2, relocated.clone(), stamp, true), (true, true, true));
+        assert_eq!(state.observe(2, relocated.clone(), stamp, false), (false, true, true));
+        assert_eq!(state.observe(3, relocated.clone(), stamp, true), (true, false, true));
+        assert_eq!(state.observe(4, relocated.clone(), stamp, false), (true, false, false));
+        let reversed = PickerGeometry { row_heights: vec![98.0, 78.0], ..relocated };
+        assert_eq!(state.observe(5, reversed.clone(), stamp, false), (true, true, false));
+        let physical_change = PickerGeometry { pixels_per_point: 1.42, ..reversed };
+        assert_eq!(state.observe(6, physical_change, stamp, true), (true, true, true));
+    }
+
+    #[test]
+    fn w52_picker_shifted_live_clip_drains_old_release_and_emits_one_escape() {
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = test_context();
+        let mut focus = Focus::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(580.0, 410.0));
+        let old = Rect::from_min_size(pos2(37.0, 29.0), vec2(295.0, 178.0));
+        let shifted = old.translate(vec2(24.0, 0.0));
+        let key = Id::unique("w52 picker clip owner");
+        let rows = ["One", "Another option with a translated name", "Three", "Four", "Cancel"];
+        let mut draw = |clip: Rect, inputs, duplicate| {
+            let mut result = Vec::new();
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), events: inputs, ..Default::default()
+            }, |ui| {
+                super::super::settings_paint::publish_native_text_scale(ui.ctx(), 150);
+                ui.set_clip_rect(clip);
+                focus.begin_drawer(ui, None, false, |_| false, false);
+                result.push(show(ui, &mut focus, screen, key, Menu::Language, &rows, Some(0), 1.0, 1.42));
+                if duplicate {
+                    result.push(show(ui, &mut focus, screen, key, Menu::Language, &rows, Some(0), 1.0, 1.42));
+                }
+            });
+            output.textures_delta.clear();
+            result
+        };
+        assert_eq!(draw(old, vec![], false), vec![SpDropdownOutcome::Open]);
+        let geometry = |ctx: &egui::Context| {
+            ctx.data(|d| d.get_temp::<PickerState>(key.with("picker-state"))).unwrap().geometry.unwrap()
+        };
+        let prior = geometry(&ctx);
+        assert_eq!(prior.clip, old);
+        assert!(old.contains_rect(prior.body));
+        let point = pos2(prior.body.center().x, prior.body.top() + prior.row_heights[0] * 0.5);
+        let edge = |pressed| Event::PointerButton {
+            pos: point, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+        };
+        assert_eq!(draw(old, vec![Event::PointerMoved(point), edge(true)], false),
+            vec![SpDropdownOutcome::Open]);
+        assert_eq!(draw(shifted, vec![edge(false)], false), vec![SpDropdownOutcome::Open]);
+        let current = geometry(&ctx);
+        assert_eq!(current.body, prior.body.translate(vec2(24.0, 0.0)));
+        assert!(shifted.contains_rect(current.body));
+        assert_eq!(draw(shifted, vec![], false), vec![SpDropdownOutcome::Open]);
+        let escape = Event::Key { key: egui::Key::Escape, physical_key: None,
+            pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        assert_eq!(draw(shifted, vec![escape], true),
+            vec![SpDropdownOutcome::Cancelled, SpDropdownOutcome::Open]);
     }
 
     #[test]
