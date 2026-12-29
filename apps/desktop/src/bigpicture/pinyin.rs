@@ -425,7 +425,16 @@ impl Pinyin {
         for n in (1..=prefix_len).rev() {
             let end = ends[n];
             let matches = self.cached_rows[n - 1].or_else(|| {
-                if n + 1 == code_len { initials.take() } else { None }
+                if (2..MAX_KEY).contains(&n) && end == n + 1 && raw[..end].ends_with('\'') {
+                    // A complete initials group before an explicit boundary
+                    // (yx'yx) can be selected independently. Never join two
+                    // groups into one abbreviation or override a full spelling.
+                    lookup(&code[..=n])
+                } else if n + 1 == code_len {
+                    initials.take()
+                } else {
+                    None
+                }
             });
             let Some(matches) = matches else { continue };
             let spelling = raw[..end].trim_end_matches('\'');
@@ -759,6 +768,33 @@ mod tests {
         assert_eq!(wan.consumed[i], 2);
         assert_eq!(wan.words.last(), Some(&"我爱你"));
         assert_eq!(compose("sedcswgzl").commit(0), Some("塞尔达传说王国之泪"));
+    }
+
+    #[test]
+    fn w51_repeated_initials_keep_page_offsets_and_the_next_group() {
+        let mut ime = compose("YX’yx'nihao");
+        let mut single = compose("yx");
+        assert_eq!(ime.candidates(), single.candidates());
+        assert!(ime.next_page() && single.next_page());
+        assert_eq!(ime.candidates(), single.candidates());
+        let expected = single.candidates()[1];
+        assert_eq!(ime.commit(1), Some(expected));
+        assert_eq!((ime.preedit(), ime.page()), ("yx'nihao", 1));
+        assert_eq!(ime.commit(0), Some("游戏"));
+        assert_eq!(ime.commit(0), Some("你好"));
+        assert!(ime.is_empty());
+
+        let mut repeated = compose("nh'nh");
+        assert_eq!(repeated.commit(0), Some("你好"));
+        assert_eq!(repeated.commit(0), Some("你好"));
+        assert!(repeated.is_empty());
+        let mut editing = compose("yx'");
+        assert_eq!(editing.candidates()[0], "游戏");
+        assert!(editing.push('n') && editing.backspace());
+        assert_eq!(editing.commit(0), Some("游戏"));
+        assert!(editing.is_empty());
+        assert!(!compose("y'x").words.contains(&"游戏"));
+        assert!(!compose("fa'yx").words.contains(&"方案"));
     }
 
     #[test]
