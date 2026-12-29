@@ -3333,6 +3333,12 @@ fn apply_settings_scale_footer(hints: &mut Vec<(Press, String)>, steps: Option<(
     hints[index] = (Press::Move(direction), label);
 }
 
+// Reader rails share the direction legend treatment, not the underlying
+// Display/T scale state or any Select/pointer action.
+fn apply_settings_reader_footer(hints:&mut Vec<(Press,String)>,steps:Option<(bool,bool)>,pad:bool){
+    apply_settings_scale_footer(hints,steps,pad);
+}
+
 fn apply_settings_audio_footer(hints: &mut Vec<(Press, String)>, step: Option<(bool, bool)>) {
     let Some((left, right)) = step else { return; };
     let Some(index) = hints.iter().position(|(press, _)| *press == Press::A) else { return; };
@@ -3495,6 +3501,7 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
         apply_settings_audio_footer(&mut hints, bp.settings_audio_footer_adjust(ui.ctx()));
         apply_settings_storage_footer(&mut hints, storage_ticket);
         apply_settings_scale_footer(&mut hints, bp.settings_scale_footer_adjust(ui.ctx()), pad_mode);
+        apply_settings_reader_footer(&mut hints,bp.settings_reader_footer_adjust(ui.ctx()),pad_mode);
     }
     if matches!(page, Page::Tab(Tab::Downloads)) && !bp.in_game() && !drawer_open && !modal_open
     {
@@ -3641,6 +3648,7 @@ fn draw_footer_items_with_menu_cap(
         .then(|| bp.settings_storage_footer(ui.ctx())).flatten();
     let storage_page = base_bindings && bp.storage_shortcut_page();
     let scale_steps = base_bindings.then(|| bp.settings_scale_footer_adjust(ui.ctx())).flatten();
+    let reader_steps=base_bindings.then(||bp.settings_reader_footer_adjust(ui.ctx())).flatten();
     let keyboard_delete = base_bindings && ((page.library_field() && bp.library_search_open)
         || bp.profile.active_text_mut(&page).is_some());
     let flash_press = bp
@@ -3659,7 +3667,7 @@ fn draw_footer_items_with_menu_cap(
                 .or_else(|| settings_storage_keycap(*press, storage_ticket, base_bindings && steam_skin && !pad_mode)) {
                 SteamGlyph::KeyCap(keycap)
             } else if !pad_mode && matches!(press, Press::Move(Dir::Left | Dir::Right))
-                && let Some((left, right)) = scale_steps && left != right
+                && let Some((left, right)) = scale_steps.or(reader_steps) && left != right
             {
                 SteamGlyph::KeyCap(if left { "←" } else { "→" })
             } else if !pad_mode && *press == Press::X && keyboard_delete {
@@ -3736,7 +3744,8 @@ fn draw_footer_items_with_menu_cap(
         // cannot choose left vs right or acquire an audio route ticket.
         // The actual slider track retains its native pointer interaction.
         if base_bindings && matches!(press, Press::Move(Dir::Left | Dir::Right))
-            && (bp.settings_audio_footer_adjust(ui.ctx()).is_some() || scale_steps.is_some()) { continue; }
+            && (bp.settings_audio_footer_adjust(ui.ctx()).is_some() || scale_steps.is_some()
+                || reader_steps.is_some()) { continue; }
         // Storage's touch footer is just another request on this same fully
         // painted row and frame. No stale/hidden button may queue an X/Y edge.
         if storage_page && matches!(press, Press::X | Press::Y)
@@ -3799,6 +3808,31 @@ mod tests {
             let mut hints = base.to_vec();
             apply_settings_scale_footer(&mut hints, Some((false, false)), pad);
             assert_eq!(hints.as_slice(), &base[1..]);
+        }
+    }
+
+    #[test]
+    fn w52_reader_adjust_legend_has_only_current_directions_and_preserves_other_controls(){
+        let base=[(Press::Guide,"Menu".to_owned()),(Press::X,"Other action".to_owned()),
+            (Press::A,"Select".to_owned()),(Press::B,"Back".to_owned())];
+        for pad in [false,true]{
+            let mut hints=base.to_vec();
+            apply_settings_reader_footer(&mut hints,None,pad);
+            assert_eq!(hints,base);
+            for (steps,dir,arrow) in [((true,true),Dir::Right,None),
+                ((true,false),Dir::Left,Some('←')),((false,true),Dir::Right,Some('→'))]{
+                let mut hints=base.to_vec();
+                apply_settings_reader_footer(&mut hints,Some(steps),pad);
+                assert_eq!(hints.iter().map(|(press,_)|*press).collect::<Vec<_>>(),
+                    vec![Press::Guide,Press::X,Press::Move(dir),Press::B]);
+                let label=&hints[2].1;
+                assert!(label.ends_with(t!("Adjust")));
+                if pad{assert_eq!(label.chars().next().filter(|c|matches!(*c,'←'|'→')),arrow);}
+                else{assert_eq!(label,t!("Adjust"));}
+            }
+            let mut hints=base.to_vec();
+            apply_settings_reader_footer(&mut hints,Some((false,false)),pad);
+            assert_eq!(hints,vec![base[0].clone(),base[1].clone(),base[3].clone()]);
         }
     }
 

@@ -369,6 +369,137 @@ fn read_audio_footer(ctx: &egui::Context, row: egui::Id, visit: u64, opened: u64
     } else { (false, false) })
 }
 
+// Reader controls are range/reveal-only, never an A/Select action.
+// Keep their current-pass proof independent of the V/T and audio stamps.
+const READER_FOOTER_ROWS:[&str;3]=["disp-reader-volume","disp-reader-rate","disp-reader-pitch"];
+#[derive(Clone,Copy)]
+struct SettingsReaderFooterStamp {
+    pass:settings_paint::SettingsPaintPass,
+    row:egui::Id,
+    visit:u64,
+    opened:u64,
+    track:egui::Rect,
+    clip:egui::Rect,
+    directions:(bool,bool),
+}
+fn settings_reader_footer_key(ctx:&egui::Context)->egui::Id{
+    egui::Id::unique(("w52-settings-reader-footer",ctx.viewport_id()))
+}
+fn clear_reader_footer(ctx:&egui::Context){
+    let key=settings_reader_footer_key(ctx);
+    ctx.data_mut(|d|d.remove::<SettingsReaderFooterStamp>(key));
+}
+fn reader_footer_row(section:usize,key:&str,kind:host::dropdowns::WideSliderKind)->bool{
+    section==host::ACCESSIBILITY && kind==host::dropdowns::WideSliderKind::Reader
+        && READER_FOOTER_ROWS.contains(&key)
+}
+fn reader_footer_focus(row:egui::Id)->bool{
+    READER_FOOTER_ROWS.iter().any(|&key|egui::Id::unique(("bp-set-row",host::ACCESSIBILITY,key))==row)
+}
+fn reader_footer_directions(allowed:bool,slider:host::dropdowns::WideSlider,fraction:Option<f32>,
+    (at_start,at_end):(bool,bool),track:egui::Rect,clip:egui::Rect)->(bool,bool){
+    let Some(v)=fraction.filter(|v|(0.0..=1.0).contains(v))else{return (false,false)};
+    if !allowed || !slider.enabled || slider.kind!=host::dropdowns::WideSliderKind::Reader
+        || slider.steps!=101 || !storage_row_whole(track,clip){
+        return (false,false);
+    }
+    // The current known value and the real row's step guards must both
+    // support a direction; zero and maximum cannot promise a no-op step.
+    (!at_start && v>0.0,!at_end && v<1.0)
+}
+fn publish_reader_footer(ctx:&egui::Context,row:egui::Id,visit:u64,opened:u64,
+    track:egui::Rect,clip:egui::Rect,directions:(bool,bool)){
+    if !reader_footer_focus(row){return;}
+    let pass=settings_paint::SettingsPaintPass::current(ctx);
+    let key=settings_reader_footer_key(ctx);
+    ctx.data_mut(|d|d.insert_temp(key,SettingsReaderFooterStamp{pass,row,visit,opened,track,clip,directions}));
+}
+fn read_reader_footer(ctx:&egui::Context,row:egui::Id,visit:u64,opened:u64)->Option<(bool,bool)>{
+    if !reader_footer_focus(row){return None;}
+    if ctx.viewport_id()!=egui::ViewportId::ROOT || ctx.will_discard(){return Some((false,false));}
+    let pass=settings_paint::SettingsPaintPass::current(ctx);
+    // An exact Reader focus whose freshly painted proof has retired is not
+    // permission to fall back to a generic Select (e.g. unknown readback).
+    let key=settings_reader_footer_key(ctx);
+    Some(ctx.data(|d|d.get_temp::<SettingsReaderFooterStamp>(key))
+        .filter(|stamp|stamp.pass==pass && stamp.row==row && stamp.visit==visit && stamp.opened==opened
+            && storage_row_whole(stamp.track,stamp.clip.intersect(ctx.content_rect())))
+        .map_or((false,false),|stamp|stamp.directions))
+}
+
+#[cfg(test)]
+#[test]
+fn w52_reader_footer_requires_current_actual_rail_and_never_borrows_old_focus(){
+    use egui::{Id,Rect,pos2,vec2};
+    use host::dropdowns::{WideSlider,WideSliderKind};
+    let reader=WideSlider{kind:WideSliderKind::Reader,steps:101,enabled:true};
+    let disabled=WideSlider{enabled:false,..reader};
+    let other=WideSlider{kind:WideSliderKind::TextScale,..reader};
+    let wrong_steps=WideSlider{steps:2,..reader};
+    for key in READER_FOOTER_ROWS{
+        assert!(reader_footer_row(host::ACCESSIBILITY,key,WideSliderKind::Reader));
+        assert!(!reader_footer_row(host::DISPLAY,key,WideSliderKind::Reader));
+        assert!(!reader_footer_row(host::ACCESSIBILITY,key,WideSliderKind::TextScale));
+    }
+    assert!(!reader_footer_row(host::ACCESSIBILITY,"disp-reader-language",WideSliderKind::Reader));
+
+    let ctx=egui::Context::default();
+    let screen=Rect::from_min_size(pos2(0.,0.),vec2(850.,500.));
+    let ids=READER_FOOTER_ROWS.map(|key|Id::unique(("bp-set-row",host::ACCESSIBILITY,key)));
+    let ordinary=Id::unique(("bp-set-row",host::ACCESSIBILITY,"disp-reader-language"));
+    for scale in [1.0,1.25,1.42,1.5]{
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            let ctx=ui.ctx();
+            let rect=Rect::from_min_size(pos2(20.,35.),vec2(690.,48.*scale));
+            let track=host::dropdowns::settings_wide_slider_track(rect,WideSliderKind::Reader,scale).0;
+            let clip=track.expand(2.);
+            assert!(storage_row_whole(track,clip));
+            let partial=clip.with_max_y(track.center().y);
+            let steps=|allow,slider,fraction,ends,clip|
+                reader_footer_directions(allow,slider,fraction,ends,track,clip);
+            assert_eq!(steps(true,reader,Some(0.5),(false,false),clip),(true,true));
+            assert_eq!(steps(true,reader,Some(0.),(true,false),clip),(false,true));
+            assert_eq!(steps(true,reader,Some(1.),(false,true),clip),(true,false));
+            assert_eq!(steps(true,reader,Some(0.),(false,false),clip),(false,true));
+            assert_eq!(steps(true,reader,Some(1.),(false,false),clip),(true,false));
+            assert_eq!(steps(true,reader,Some(0.4),(true,true),clip),(false,false));
+            assert_eq!(steps(false,reader,Some(0.5),(false,false),clip),(false,false));
+            assert_eq!(steps(true,disabled,Some(0.5),(false,false),clip),(false,false));
+            assert_eq!(steps(true,other,Some(0.5),(false,false),clip),(false,false));
+            assert_eq!(steps(true,wrong_steps,Some(0.5),(false,false),clip),(false,false));
+            assert_eq!(steps(true,reader,None,(false,false),clip),(false,false));
+            assert_eq!(steps(true,reader,Some(f32::NAN),(false,false),clip),(false,false));
+            assert_eq!(steps(true,reader,Some(1.1),(false,false),clip),(false,false));
+            assert_eq!(steps(true,reader,Some(0.5),(false,false),partial),(false,false));
+
+            assert_eq!(read_reader_footer(ctx,ids[0],7,19),Some((false,false)));
+            assert_eq!(read_reader_footer(ctx,ordinary,7,19),None);
+            // Focus/visit/callback/next-frame retirement are separate. The
+            // same-pass current rail, not a remembered ID, owns Adjust.
+            publish_reader_footer(ctx,ids[0],7,19,track,clip,(true,true));
+            assert_eq!(read_reader_footer(ctx,ids[0],7,19),Some((true,true)));
+            assert_eq!(read_reader_footer(ctx,ids[1],7,19),Some((false,false)));
+            assert_eq!(read_reader_footer(ctx,ids[0],8,19),Some((false,false)));
+            assert_eq!(read_reader_footer(ctx,ids[0],7,20),Some((false,false)));
+            publish_reader_footer(ctx,ids[1],7,19,track,clip,(true,false));
+            assert_eq!(read_reader_footer(ctx,ids[0],7,19),Some((false,false)));
+            assert_eq!(read_reader_footer(ctx,ids[1],7,19),Some((true,false)));
+            publish_reader_footer(ctx,ids[2],7,19,track,partial,(true,true));
+            assert_eq!(read_reader_footer(ctx,ids[2],7,19),Some((false,false)));
+            clear_reader_footer(ctx);
+            assert_eq!(read_reader_footer(ctx,ids[2],7,19),Some((false,false)));
+            publish_reader_footer(ctx,ids[2],7,19,track,clip,(false,true));
+            assert_eq!(read_reader_footer(ctx,ids[2],7,19),Some((false,true)));
+        });
+        out.textures_delta.clear();
+        let mut next=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            assert_eq!(read_reader_footer(ui.ctx(),ids[2],7,19),Some((false,false)));
+            assert_eq!(read_reader_footer(ui.ctx(),ordinary,7,19),None);
+        });
+        next.textures_delta.clear();
+    }
+}
+
 // The actual Display/TextScale row owns this proof. A settings-wide scale
 // readback or a saved focus id cannot authorize a direction by itself.
 #[derive(Clone, Copy)]
@@ -5341,6 +5472,9 @@ mod row_renderer {
                         let qa_title = paint::qa_choice_label(&label);
                         let scale_slider = wide_slider.filter(|slider| steam_skin && steam_launcher
                             && super::scale_footer_row(section, &key, slider.kind));
+                        let reader_slider=wide_slider.filter(|slider|steam_skin && steam_launcher
+                            && super::reader_footer_row(section,&key,slider.kind));
+                        let mut reader_footer=None;
                         let mut scale_footer = None;
                         let entry = dropdowns::ChoiceEntry {
                             key, label, note, value, at_start, at_end, slider_fraction, wide_slider, step,
@@ -5357,6 +5491,22 @@ mod row_renderer {
                                         reveal = Some((row.0, a, b));
                                     }
                                 }
+                                if let Some(slider)=reader_slider && row.1.focused {
+                                    // Identical geometry to the actual wide
+                                    // slider painter's shown row, not a
+                                    // reconstructed or generously clipped hit.
+                                    let track=dropdowns::settings_wide_slider_track(row.2,slider.kind,control_scale).0;
+                                    let clip=row_clip.intersect(body_input.clip).intersect(child.clip_rect())
+                                        .intersect(child.ctx().content_rect());
+                                    let pointer_edge=child.input(|i|i.pointer.primary_pressed()
+                                        || i.pointer.primary_down() || i.pointer.primary_released());
+                                    let ready=body_input.active && !body_input.scrolling && child.is_enabled()
+                                        && child.is_visible() && child.is_rect_visible(track)
+                                        && !pointer_edge && body_input.visible(rect,Some(track))
+                                        && dropdowns::settings_wide_slider_can_edit(slider,skin_overlay,slider_fraction);
+                                    reader_footer=Some((row.0,track,clip,super::reader_footer_directions(
+                                        ready,slider,slider_fraction,(at_start,at_end),track,clip)));
+                                }
                                 if let Some(slider) = scale_slider && row.1.focused {
                                     let track = dropdowns::settings_wide_slider_track(row.2, slider.kind, control_scale).0;
                                     let clip = row_clip.intersect(body_input.clip).intersect(child.ctx().content_rect());
@@ -5370,6 +5520,12 @@ mod row_renderer {
                                 }
                                 row
                             });
+                        if let Some((id,track,clip,steps))=reader_footer {
+                            // This frame may already owe an edit/readback;
+                            // don't advertise last frame's boundary after it.
+                            super::publish_reader_footer(child.ctx(),id,bp.page_focus_epoch,bp.page_since.to_bits(),
+                                track,clip,if next_step.is_none(){steps}else{(false,false)});
+                        }
                         if let Some((id, steps)) = scale_footer {
                             super::publish_scale_footer(child.ctx(), id, section, bp.page_focus_epoch,
                                 bp.page_since.to_bits(), if next_step.is_none() { steps } else { (false, false) });
@@ -6966,6 +7122,7 @@ mod columns {
             let ctx = &ui.ctx().clone();
             super::clear_audio_footer(ctx); // even early return/another same-pass layout retires old rows
             super::clear_scale_footer(ctx);
+            super::clear_reader_footer(ctx);
             let screen = ctx.content_rect();
             let ppp = ctx.pixels_per_point();
             let section = bp.settings.section;
@@ -7847,6 +8004,21 @@ mod page_session {
             if self.in_game() || self.settings.section != AUDIO || !self.w21_settings_body_confirm_scope()
                 || !crate::bigpicture::handoff::focused(ctx) { return None; }
             super::read_audio_footer(ctx, self.focus.current?, self.page_focus_epoch, self.page_since.to_bits())
+        }
+
+        /// Only the exact three Reader rails can suppress root Select.
+        /// An absent current proof on that focus remains non-adjustable;
+        /// a different actual control retains its own footer actions.
+        pub(in crate::bigpicture) fn settings_reader_footer_adjust(&self,ctx:&egui::Context)->Option<(bool,bool)>{
+            if self.in_game() || !self.is_steam_skin() || !matches!(self.page(),Page::Settings)
+                || self.settings.section!=ACCESSIBILITY{return None;}
+            let row=self.focus.current?;
+            if !super::reader_footer_focus(row){return None;}
+            // A modal or separate Settings owner keeps its own real
+            // Select prompt. Only the uncovered reader body suppresses A.
+            if !self.w21_settings_body_confirm_scope(){return None;}
+            if !crate::bigpicture::handoff::focused(ctx){return Some((false,false));}
+            super::read_reader_footer(ctx,row,self.page_focus_epoch,self.page_since.to_bits())
         }
 
         /// Current-pass focused Display/TextScale range: no Select, plus the
