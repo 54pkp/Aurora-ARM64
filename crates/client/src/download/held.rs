@@ -5,7 +5,7 @@ use super::{AppId, InstallRequest, PauseOrigin, odin::Target};
 use super::auto_guard::{Release, blocked};
 use local::odin_storage::StorageError;
 use serde_json::Value;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -91,7 +91,7 @@ struct ReconnectBatch {
     generation: u64,
     online: bool,
     worker: Option<(AppId, u64)>,
-    keys: std::collections::BTreeSet<u64>,
+    keys: BTreeSet<u64>,
 }
 
 pub(crate) fn ticket() -> u64 {
@@ -243,13 +243,20 @@ impl Queue {
 
     pub(crate) fn disconnected(&mut self, real_loss: bool) {
         self.reconnect = real_loss.then(|| ReconnectBatch {
-            generation: ticket(), online: false, worker: self.worker(), keys: Default::default(),
+            generation: ticket(),
+            online: false,
+            worker: self.worker.as_ref()
+                .filter(|w| w.pause_origin != Some(PauseOrigin::Manual))
+                .map(|w| (w.app_id, w.job)),
+            keys: self.current_reconnect_keys(),
         });
     }
 
     pub(crate) fn recovered(&mut self) {
-        if let Some(batch) = &mut self.reconnect && !batch.online {
-            batch.keys.extend(self.rows.iter().filter_map(Row::reconnect_ticket));
+        // The loss, not a later catalog/queue snapshot, seals membership.
+        // Only the exact worker captured at loss may add its terminal ticket.
+        self.prune_reconnect();
+        if let Some(batch) = &mut self.reconnect {
             batch.online = true;
         }
     }
@@ -260,16 +267,42 @@ impl Queue {
 
     pub fn admits_reconnect(&self, generation: u64, key: u64) -> bool {
         self.reconnect.as_ref().is_some_and(|b| b.online && b.generation == generation && b.keys.contains(&key))
-            && self.rows.iter().any(|row| row.reconnect_ticket() == Some(key))
+            && self.rows.iter().find(|row| row.reconnect_ticket() == Some(key))
+                .is_some_and(|row| self.admissible_reconnect_ticket(row) == Some(key))
     }
 
     pub(crate) fn has_reconnect_wake(&self) -> bool {
         self.reconnect.as_ref().is_some_and(|b| b.online && !b.keys.is_empty())
     }
 
+    fn unblocked_reconnect_ticket(&self, row: &Row) -> Option<u64> {
+        let key = row.reconnect_ticket()?;
+        (!self.dismissed.get(&row.request.app_id)
+            .is_some_and(|mark| mark.blocks(frozen(&row.request)))).then_some(key)
+    }
+
+    fn admissible_reconnect_ticket(&self, row: &Row) -> Option<u64> {
+        let key = self.unblocked_reconnect_ticket(row)?;
+        (self.rows.iter().filter(|other| other.request.app_id == row.request.app_id)
+            .take(2).count() == 1).then_some(key)
+    }
+
+    fn current_reconnect_keys(&self) -> BTreeSet<u64> {
+        // Dispatch has exactly one owner per AppId. Count every held branch,
+        // including paused/non-retry rows, rather than electing a winner.
+        let mut by_app = BTreeMap::new();
+        for row in &self.rows {
+            by_app.entry(row.request.app_id)
+                .and_modify(|key| *key = None)
+                .or_insert_with(|| self.unblocked_reconnect_ticket(row));
+        }
+        by_app.into_values().flatten().collect()
+    }
+
     pub(crate) fn prune_reconnect(&mut self) {
+        if self.reconnect.as_ref().is_none_or(|batch| batch.keys.is_empty()) { return; }
+        let current = self.current_reconnect_keys();
         if let Some(batch) = &mut self.reconnect {
-            let current: std::collections::BTreeSet<_> = self.rows.iter().filter_map(Row::reconnect_ticket).collect();
             batch.keys.retain(|key| current.contains(key));
         }
     }
@@ -360,6 +393,22 @@ impl Queue {
 
     pub(crate) fn dismiss(&mut self, req: &InstallRequest) {
         self.suppress(req.app_id, frozen(req).cloned());
+        self.retire_cancelled_reconnects(Some(req.app_id));
+        self.prune_reconnect();
+    }
+
+    fn retire_cancelled_reconnects(&mut self, app: Option<AppId>) {
+        // Keep the user's held rows and their review tickets. Only automatic
+        // retry authority for a cancelled release (or unknown app-wide hold)
+        // is retired; another verified branch is not the cancelled release.
+        for row in &mut self.rows {
+            if row.network_ticket.is_some() && app.is_none_or(|id| id == row.request.app_id)
+                && self.dismissed.get(&row.request.app_id)
+                    .is_some_and(|mark| mark.blocks(frozen(&row.request)))
+            {
+                row.network_ticket = None;
+            }
+        }
     }
 
     pub(crate) fn release(&self, req: &InstallRequest, app: Option<&model::OwnedApp>) -> Option<Release> {
@@ -513,10 +562,15 @@ impl Queue {
                 self.failed.insert(id, frozen(req).cloned());
             }
         }
-        if let Some(batch) = &mut self.reconnect && batch.worker == Some((id, source_job)) {
-            batch.worker = None;
-            if batch.online && let Some(key) = self.rows.last().and_then(|r| r.reconnect_ticket_for_job((id, source_job))) {
-                batch.keys.insert(key);
+        let source = (id, source_job);
+        if self.reconnect.as_ref().is_some_and(|batch| batch.worker == Some(source)) {
+            let key = self.rows.last().and_then(|row| {
+                let key = row.reconnect_ticket_for_job(source)?;
+                (self.admissible_reconnect_ticket(row) == Some(key)).then_some(key)
+            });
+            if let Some(batch) = &mut self.reconnect {
+                batch.worker = None;
+                batch.keys.extend(key);
             }
         }
     }
@@ -560,6 +614,11 @@ impl Queue {
         if let Some(w) = self.worker.as_mut().filter(|w| w.app_id == id) {
             w.games.clear();
             w.pause_origin = paused.then_some(PauseOrigin::Manual);
+            if paused && let Some(batch) = &mut self.reconnect && batch.worker == Some((id, w.job)) {
+                // User ownership retires this loss's receipt even if the
+                // same worker is later explicitly resumed.
+                batch.worker = None;
+            }
         }
     }
 
@@ -592,6 +651,7 @@ impl Queue {
         let reason = if request.target.is_none() { Reason::Legacy } else { reason };
         let row_id = ticket();
         self.rows.push(Row { request, reason, step: Step::Idle, row_id, ticket: row_id, commit_failed: false, prompt: 0, network_ticket: None });
+        self.prune_reconnect();
     }
 
     pub(crate) fn load(input: std::io::Result<Vec<u8>>) -> Self {
@@ -673,6 +733,9 @@ impl Queue {
         for mark in state.dismissed.values_mut() {
             mark.metadata.dedup();
         }
+        // Old snapshots may have the typed retry hint before or after a
+        // cancellation. Clearing the hint in memory is format-compatible.
+        state.retire_cancelled_reconnects(None);
         Some(state)
     }
 
@@ -742,6 +805,16 @@ impl Queue {
             }
             self.rows.push(row);
         }
+    }
+
+    /// Retire only automatic recovery for this exact human review receipt.
+    /// The caller owns validation of the user's intent and durable persistence;
+    /// this neither queues a request nor changes the row's review state.
+    pub(crate) fn revoke_reconnect_for_review_ticket(&mut self, review_ticket: u64) -> bool {
+        let revoked = self.rows.iter_mut().find(|row| row.ticket == review_ticket)
+            .and_then(|row| row.network_ticket.take()).is_some();
+        if revoked { self.prune_reconnect(); }
+        revoked
     }
 
     pub(crate) fn reject_commit(&mut self, key: u64) {
@@ -815,7 +888,6 @@ impl Queue {
             (Action::Remove, Step::Removing) => {
                 let removed = self.rows.remove(index);
                 self.dismiss(&removed.request);
-                self.prune_reconnect();
                 return true;
             }
             (Action::Review, Step::Idle) if row.request.target.is_some() => {
@@ -848,10 +920,9 @@ impl Queue {
         // An accepted human action supersedes this attempt's reconnect right.
         // Commit its revocation even without enqueueing: otherwise a restart
         // can restore the old retry_on_reconnect flag from the saved queue.
-        let revoked_reconnect = row.network_ticket.take().is_some();
         row.commit_failed = false;
-        row.ticket = ticket();
-        if revoked_reconnect { self.prune_reconnect(); }
+        let revoked_reconnect = self.revoke_reconnect_for_review_ticket(key);
+        self.rows[index].ticket = ticket();
         revoked_reconnect
     }
 }
@@ -1834,6 +1905,196 @@ mod tests {
         q.reject_commit(key_b);
         assert!(!q.admits_reconnect(generation, key_b));
         assert!(!q.has_reconnect_wake());
+    }
+
+    #[test]
+    fn w52_reconnect_seals_before_a_late_original_worker_finishes() {
+        let mut q = live();
+        let net = super::super::Failure::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        let game = app("public", 50);
+        let mut first = request("public");
+        assert!(q.dispatch(&mut first, &game));
+        q.complete(17, Some(&first), Err(&net));
+        let kept = q.rows[0].reconnect_ticket().unwrap();
+
+        let mut old = request("public");
+        old.app_id = 42;
+        let mut other = app("public", 51);
+        other.app_id = 42;
+        assert!(q.dispatch(&mut old, &other));
+        let source = q.worker().unwrap();
+        q.disconnected(true);
+        assert!(q.reconnect_generation().is_none() && !q.has_reconnect_wake());
+        q.complete(42, Some(&old), Err(&net));
+        let late = q.rows[1].reconnect_ticket_for_job(source).unwrap();
+
+        // Exercise the Queue boundary with another job completed between
+        // notification of loss and delivery of the online receipt.
+        let mut newer = request("public");
+        newer.app_id = 43;
+        other.app_id = 43;
+        assert!(q.dispatch(&mut newer, &other));
+        q.complete(43, Some(&newer), Err(&net));
+        let after_loss = q.rows[2].reconnect_ticket().unwrap();
+
+        q.recovered();
+        let generation = q.reconnect_generation().unwrap();
+        assert!(q.admits_reconnect(generation, kept));
+        assert!(q.admits_reconnect(generation, late));
+        assert!(!q.admits_reconnect(generation, after_loss));
+        q.recovered();
+        assert!(!q.admits_reconnect(generation, after_loss));
+        q.disconnected(true);
+        q.recovered();
+        let next = q.reconnect_generation().unwrap();
+        assert_ne!(generation, next);
+        assert!(q.admits_reconnect(next, after_loss));
+        assert!(!q.admits_reconnect(generation, late));
+    }
+
+    #[test]
+    fn w52_manual_pause_retires_a_captured_worker_even_if_resumed_before_its_error() {
+        let net = super::super::Failure::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        for pause_before_loss in [true, false] {
+            for finish_before_online in [true, false] {
+                let mut q = live();
+                let mut req = request("public");
+                assert!(q.dispatch(&mut req, &app("public", 53)));
+                let source = q.worker().unwrap();
+                if pause_before_loss { q.manual_control(17, true); }
+                q.disconnected(true);
+                if !pause_before_loss { q.manual_control(17, true); }
+                q.manual_control(17, false);
+                if !finish_before_online { q.recovered(); }
+                q.complete(17, Some(&req), Err(&net));
+                let key = q.rows[0].reconnect_ticket_for_job(source).unwrap();
+                if finish_before_online { q.recovered(); }
+                let generation = q.reconnect_generation().unwrap();
+                assert!(!q.admits_reconnect(generation, key) && !q.has_reconnect_wake());
+                q.disconnected(true);
+                q.recovered();
+                assert!(q.admits_reconnect(q.reconnect_generation().unwrap(), key));
+            }
+        }
+    }
+
+    #[test]
+    fn w52_ambiguous_sibling_retires_old_batch_key_without_losing_other_apps_or_branches() {
+        let mut q = live();
+        let net = super::super::Failure::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        let mut first = request("public");
+        assert!(q.dispatch(&mut first, &app("public", 60)));
+        q.complete(17, Some(&first), Err(&net));
+        let public = q.rows[0].reconnect_ticket().unwrap();
+        let mut other = app("public", 61);
+        other.app_id = 42;
+        let mut sibling = request("public");
+        sibling.app_id = 42;
+        assert!(q.dispatch(&mut sibling, &other));
+        q.complete(42, Some(&sibling), Err(&net));
+        let independent = q.rows[1].reconnect_ticket().unwrap();
+
+        q.disconnected(true);
+        q.recovered();
+        let generation = q.reconnect_generation().unwrap();
+        assert!(q.admits_reconnect(generation, public));
+        let mut beta = request("beta");
+        q.pin(&mut beta, Some(&app("beta", 60)));
+        q.hold(beta, Reason::Paused);
+        assert!(!q.admits_reconnect(generation, public));
+        assert!(q.admits_reconnect(generation, independent));
+
+        let mut pending = VecDeque::new();
+        let visit = q.visit();
+        let index = 2;
+        let open = q.rows[index].ticket;
+        assert!(!q.resolve(open, visit, Action::AskRemove, true, &mut pending));
+        let remove = q.rows[index].ticket;
+        assert!(q.resolve(remove, visit, Action::Remove, true, &mut pending));
+        assert!(pending.is_empty());
+        assert_eq!(q.rows[0].reconnect_ticket(), Some(public));
+        assert!(!q.admits_reconnect(generation, public));
+        assert!(q.admits_reconnect(generation, independent));
+        q.disconnected(true);
+        q.recovered();
+        let next = q.reconnect_generation().unwrap();
+        assert!(q.admits_reconnect(next, public));
+        assert!(q.admits_reconnect(next, independent));
+    }
+
+    #[test]
+    fn w52_cancelled_release_retires_its_retry_hint_not_the_other_verified_branch() {
+        let mut q = live();
+        let mut public = request("public");
+        let mut beta = request("beta");
+        q.pin(&mut public, Some(&app("public", 7)));
+        q.pin(&mut beta, Some(&app("beta", 7)));
+        let transfer = |req: &InstallRequest| {
+            let mut item = serde_json::to_value(req).unwrap();
+            item["held"] = "transfer".into();
+            item["retry_on_reconnect"] = true.into();
+            item
+        };
+        let cancel = serde_json::json!({"skip_auto": 17, "release": frozen(&public).unwrap()});
+        let p = transfer(&public);
+        let b = transfer(&beta);
+        for items in [vec![cancel.clone(), p.clone(), b.clone()], vec![p.clone(), b.clone(), cancel]] {
+            let mut loaded = Queue::load(Ok(serde_json::to_vec(&items).unwrap()));
+            assert!(loaded.rows[0].reconnect_ticket().is_none());
+            assert!(loaded.rows[1].reconnect_ticket().is_some());
+            let mut pending = VecDeque::new();
+            let visit = loaded.visit();
+            let ask = loaded.skipped().next().unwrap().ticket;
+            assert!(!loaded.resolve(ask, visit, Action::AskEnable, true, &mut pending));
+            let enable = loaded.skipped().next().unwrap().ticket;
+            assert!(loaded.resolve(enable, visit, Action::Enable, true, &mut pending));
+            assert!(!loaded.has_skip(17));
+            assert!(loaded.rows[0].reconnect_ticket().is_none() && pending.is_empty());
+        }
+
+        let mut live = Queue::load(Ok(serde_json::to_vec(&[p, b]).unwrap()));
+        let exact_review = live.rows[0].ticket;
+        assert!(live.rows[0].reconnect_ticket().is_some());
+        live.dismiss(&public);
+        assert_eq!(live.rows[0].ticket, exact_review);
+        assert!(live.rows[0].reconnect_ticket().is_none());
+        assert!(live.rows[1].reconnect_ticket().is_some());
+        let bytes = live.encode(None, false, &VecDeque::new()).unwrap();
+        let saved: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
+        assert!(saved[0].get("retry_on_reconnect").is_none());
+        assert_eq!(saved[1]["retry_on_reconnect"], true);
+        assert!(saved.iter().all(|item| item.get("source_job").is_none() && item.get("generation").is_none()));
+    }
+
+    #[test]
+    fn w52_manual_reselect_helper_revokes_only_the_exact_human_ticket() {
+        let net = super::super::Failure::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        let mut q = live();
+        let mut req = request("public");
+        assert!(q.dispatch(&mut req, &app("public", 8)));
+        q.complete(17, Some(&req), Err(&net));
+        let mut second = request("public");
+        second.app_id = 42;
+        let mut other = app("public", 9);
+        other.app_id = 42;
+        assert!(q.dispatch(&mut second, &other));
+        q.complete(42, Some(&second), Err(&net));
+        q.disconnected(true);
+        q.recovered();
+        let generation = q.reconnect_generation().unwrap();
+        let automatic = q.rows[0].reconnect_ticket().unwrap();
+        let review = q.rows[0].ticket;
+        let independent = q.rows[1].reconnect_ticket().unwrap();
+
+        assert!(!q.revoke_reconnect_for_review_ticket(automatic));
+        assert!(q.admits_reconnect(generation, automatic));
+        assert!(q.revoke_reconnect_for_review_ticket(review));
+        assert!(!q.revoke_reconnect_for_review_ticket(review));
+        assert!(!q.admits_reconnect(generation, automatic));
+        assert!(q.admits_reconnect(generation, independent));
+        assert_eq!(q.rows[0].ticket, review);
+        assert!(matches!(q.rows[0].step, Step::Idle));
+        assert!(restart(&q, &VecDeque::new()).rows[0].reconnect_ticket().is_none());
     }
 
     #[test]
