@@ -2,7 +2,7 @@
 //! Browse, Subscribed, and Session History tabs, OSK search, item detail
 //! preview with required dependencies, and Subscribe / Unsubscribe / Sync actions.
 use super::super::{osk, steam_skin::SpPalette};
-use super::{BigPicture, Frame, Page, Place, button, compact_row, heading, paint};
+use super::{BigPicture, Frame, Page, Place, compact_row, heading, paint};
 use crate::app::native_workshop_catalog::{CatalogReceipt, QueryKey};
 use client::{
     Command, Event, WorkshopMutationTicket,
@@ -2323,6 +2323,32 @@ fn draw_pill_row_inner(
     activated
 }
 
+struct WorkshopSearchLayout {
+    field: Rect,
+    clear: Option<Rect>,
+    bottom: f32,
+}
+
+fn workshop_search_layout(at: egui::Pos2, width: f32, scale: f32, clear_width: Option<f32>) -> WorkshopSearchLayout {
+    let field_height = (60.0 * scale).max(44.0);
+    let width = width.max(0.0);
+    let gap = 12.0 * scale;
+    let pill_height = 72.0 * scale;
+    if let Some(clear_width) = clear_width {
+        let clear_width = clear_width.min(width);
+        let inline = width >= 160.0 * scale + gap + clear_width;
+        let field_width = if inline { width - gap - clear_width } else { width };
+        let field_top = if inline { at.y + (pill_height - field_height).max(0.0) * 0.5 } else { at.y };
+        let field = Rect::from_min_size(pos2(at.x, field_top), vec2(field_width, field_height));
+        let clear_at = if inline { pos2(field.right() + gap, at.y) } else { pos2(at.x, field.bottom() + gap) };
+        let clear = Rect::from_min_size(clear_at, vec2(clear_width, pill_height));
+        WorkshopSearchLayout { field, clear: Some(clear), bottom: field.bottom().max(clear.bottom()) }
+    } else {
+        let field = Rect::from_min_size(at, vec2(width, field_height));
+        WorkshopSearchLayout { field, clear: None, bottom: field.bottom() }
+    }
+}
+
 fn draw_search_bar(
     bp: &mut BigPicture,
     ui: &mut Ui,
@@ -2335,18 +2361,21 @@ fn draw_search_bar(
     active: bool,
 ) -> Option<CatalogSearchAction> {
     let s = f.s;
-    let row_h = (60.0 * s).max(44.0);
     let can_clear = !bp.workshop.displayed_search().is_empty() || !bp.workshop.submitted_search.is_empty();
-    let clear_w = if can_clear {
-        paint::pill_width(ui, true, t!("Clear"), s) + 12.0 * s
-    } else {
-        0.0
-    };
-    let field_w = (rw - clear_w).max(160.0 * s);
-    let field = Rect::from_min_size(pos2(x, *y), vec2(field_w, row_h));
+    let clear_width = can_clear.then(|| paint::pill_width(ui, true, t!("Clear"), s));
+    let layout = workshop_search_layout(pos2(x, *y), rw, s, clear_width);
+    let field = layout.field;
+    let clip = f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
     let search_id = Id::unique(("ws-search", owner, app));
-    let hit = bp.focus.item(ui, search_id, field, ui.clip_rect(), Place::Page);
-    qa_record(bp.workshop.qa_frame.as_mut(), ui, search_id, QaAction::Search, &hit);
+    let hit = if field.width() >= paint::MIN_HIT_TARGET_PX {
+        bp.focus.item(ui, search_id, field, clip, Place::Page)
+    } else {
+        inert_workshop_hit()
+    };
+    let field_visible = full_workshop_pill(clip, &hit);
+    if field_visible {
+        qa_record(bp.workshop.qa_frame.as_mut(), ui, search_id, QaAction::Search, &hit);
+    }
 
     let editing = bp.workshop.search_osk_open;
     let p = ui.painter();
@@ -2373,16 +2402,20 @@ fn draw_search_bar(
     if !active_steam {
         p.rect_stroke(field, r, Stroke::new(if hit.focused || editing { 2.0 } else { 1.0 }, border), StrokeKind::Inside);
     }
-    p.text(
-        pos2(field.left() + 18.0 * s, field.center().y),
-        Align2::LEFT_CENTER,
-        icons::SEARCH,
-        w::font(19.0 * s),
-        icon_col,
-    );
+    let show_icon = field.width() >= 100.0 * s;
+    if show_icon {
+        p.text(
+            pos2(field.left() + 18.0 * s, field.center().y),
+            Align2::LEFT_CENTER,
+            icons::SEARCH,
+            w::font(19.0 * s),
+            icon_col,
+        );
+    }
+    let horizontal_pad = (16.0 * s).min(field.width() * 0.25);
     let inner = Rect::from_min_max(
-        pos2(field.left() + 48.0 * s, field.top() + 8.0 * s),
-        pos2(field.right() - 16.0 * s, field.bottom() - 8.0 * s),
+        pos2(field.left() + if show_icon { 48.0 * s } else { horizontal_pad }, field.top() + 8.0 * s),
+        pos2(field.right() - horizontal_pad, field.bottom() - 8.0 * s),
     );
     let caret = if editing {
         bp.osk.caret
@@ -2418,7 +2451,8 @@ fn draw_search_bar(
     );
 
     let mut action = None;
-    if active && (hit.activated || (f.x && !editing)) {
+    let action_active = active && !ui.ctx().will_discard() && bp.page() == Page::Workshop(owner, app, None);
+    if action_active && ((field_visible && hit.activated) || (f.x && !editing && hit.response.is_some())) {
         bp.workshop.search_osk_open = !bp.workshop.search_osk_open;
         if bp.workshop.search_osk_open {
             bp.osk.field_rect = Some(field);
@@ -2428,28 +2462,19 @@ fn draw_search_bar(
         ui.ctx().request_repaint();
     }
 
-    if can_clear {
+    if let Some(clear) = layout.clear {
         let clear_id = Id::unique(("ws-search-clear", owner, app));
-        let clear_at = pos2(field.right() + 12.0 * s, *y + (row_h - 72.0 * s) * 0.5);
-        let (_, clear_hit) = button(
-            bp,
-            ui,
-            f,
-            clear_id,
-            clear_at,
-            0.0,
-            Some(icons::TRASH),
-            t!("Clear"),
-            paint::Kind::Secondary,
-            None,
+        let (_, clear_hit) = workshop_pill(
+            bp, ui, &f.t, s, clear_id, clear.min, clear.width(), Some(icons::TRASH), t!("Clear"),
+            paint::Kind::Secondary, QaAction::ClearSearch,
         );
-        qa_record(bp.workshop.qa_frame.as_mut(), ui, clear_id, QaAction::ClearSearch, &clear_hit);
-        if clear_hit.activated && active {
+        if action_active && clear_hit.activated && full_workshop_pill(clip, &clear_hit) {
             // The Clear control may disappear next frame. Return focus to the
             // stable field, but do not retire the term until the list commits.
             bp.focus.current = Some(search_id);
             bp.focus.by_pointer = false;
             bp.preferred = Some(search_id);
+            bp.focus.moved = true;
             action = Some(CatalogSearchAction::Clear);
             ui.ctx().request_repaint();
         }
@@ -2511,7 +2536,7 @@ fn draw_search_bar(
         }
     }
 
-    *y += row_h + (14.0 * s).max(8.0);
+    *y = layout.bottom + (14.0 * s).max(8.0);
     action
 }
 
@@ -3401,6 +3426,53 @@ mod tests {
     use super::*;
     use client::hub::{FileEntry, Item};
 
+
+    #[test]
+    fn w52_workshop_search_clear_reflows_inside_content_and_has_a_real_focus_target() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        let theme = ui::Theme::default();
+        for scale in [0.85, 1.0, 1.15, 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+            let mut bp = BigPicture::default();
+            let page = Page::Workshop(77, 42, None);
+            bp.workshop.qa_frame(true);
+            bp.workshop.qa_page(77, 42, None, true);
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 640.0))),
+                ..Default::default()
+            }, |ui| {
+                bp.focus.begin(ui, None, false);
+                let at = pos2(30.0, 30.0);
+                let label = "Suchfilter zurücksetzen";
+                let requested = paint::pill_width(ui, true, label, scale);
+                let no_term = workshop_search_layout(at, 210.0, scale, None);
+                assert_eq!(no_term.field.width(), 210.0);
+                assert!(no_term.clear.is_none());
+                for (width, stacked) in [(190.0, true), (720.0, false)] {
+                    let layout = workshop_search_layout(at, width, scale, Some(requested));
+                    let clear = layout.clear.expect("query has a clear action");
+                    assert!((clear.top() >= layout.field.bottom()) == stacked);
+                    assert!(layout.field.right() <= at.x + width + 0.01);
+                    assert!(clear.right() <= at.x + width + 0.01);
+                    assert!(clear.width() >= paint::MIN_HIT_TARGET_PX);
+                    assert!(layout.bottom >= clear.bottom() && layout.bottom >= layout.field.bottom());
+                    let id = Id::new(("workshop-clear-test", stacked));
+                    let (_, hit) = workshop_pill(
+                        &mut bp, ui, &theme, scale, id, clear.min, clear.width(), Some(icons::TRASH),
+                        label, paint::Kind::Secondary, QaAction::ClearSearch,
+                    );
+                    let clip = Rect::from_min_max(at, pos2(at.x + width + 0.02, layout.bottom + 1.0));
+                    assert!(full_workshop_pill(clip, &hit));
+                    assert!(bp.focus.exists(id));
+                    assert_eq!(bp.workshop.qa_focus_codes(&page, id), Some(QaAction::ClearSearch.codes()));
+                    let clipped = Rect::from_min_max(clip.min, pos2(clip.right(), clear.center().y));
+                    assert!(!full_workshop_pill(clipped, &hit), "cropped Clear must not run");
+                }
+            });
+            output.textures_delta.clear();
+        }
+    }
 
     #[test]
     fn w105_workshop_real_pills_skip_muted_and_publish_static_actions() {
