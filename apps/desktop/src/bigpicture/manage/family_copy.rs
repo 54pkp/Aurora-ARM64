@@ -12,6 +12,7 @@ type Key = (SteamId, AppId);
 // The desktop request counter starts at zero. Keep controller requests distinct
 // across page exits, changes of installation and reconstruction of ManageState.
 static NEXT: AtomicU64 = AtomicU64::new(1 << 63);
+const FAMILY_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Target {
@@ -297,6 +298,18 @@ impl Panel {
         identity::family_note(state, app)
     }
 
+    // A receipt or first paint at this boundary can retire the request. The
+    // paint that brings the editor rows back must not reuse the waiting-frame
+    // A/touch batch, even if the old focus ID happens to match a new row.
+    fn expire_if_due(&mut self, now: Instant) -> bool {
+        if self.waiting_since.is_some_and(|start| now.saturating_duration_since(start) >= FAMILY_REPLY_TIMEOUT) {
+            self.expire();
+            true
+        } else {
+            false
+        }
+    }
+
     fn expire(&mut self) {
         if let Some((request, target)) = self.pending.take() {
             self.superseded.insert(request, target);
@@ -435,8 +448,7 @@ impl Panel {
             return false;
         }
         // The panel may have been hidden for the whole timeout.
-        if self.waiting_since.is_some_and(|start| start.elapsed() >= Duration::from_secs(30)) {
-            self.expire();
+        if self.expire_if_due(Instant::now()) {
             return false;
         }
         self.pending = None;
@@ -779,14 +791,12 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         let live = Catalog::read(&f.app.state, key);
         panel.verify_accepted(key, live.as_ref());
     }
-    // A timeout is not a rejection. Require a fresh read, never resend a write.
+    // A timeout is not a rejection. Require a fresh read, never resend a
+    // write, and fence input on the same pass in which rows return.
+    let now = Instant::now();
+    review_retired |= panel.expire_if_due(now);
     if let Some(start) = panel.waiting_since {
-        let left = Duration::from_secs(30).saturating_sub(start.elapsed());
-        if left.is_zero() {
-            panel.expire();
-        } else {
-            ui.ctx().request_repaint_after(left);
-        }
+        ui.ctx().request_repaint_after(FAMILY_REPLY_TIMEOUT.saturating_sub(now.saturating_duration_since(start)));
     }
     // Refresh hides its row. A changed snapshot can also remove Confirm.
     // Focus::end honors this fallback only when the focused row disappeared;
@@ -1359,6 +1369,27 @@ mod tests {
         p.begin_reload();
         p.expire();
         assert!(!p.fresh((7, 92)) && !p.loading && p.notice.is_some());
+    }
+
+    #[test]
+    fn w52_family_timeout_reports_the_first_unblocked_paint_with_one_exact_retirement() {
+        let mut panel = ready();
+        let (request, target) = panel.confirm(
+            Catalog::build(&group(), (7, 91)).as_ref(), 11, None).unwrap();
+        let start = std::time::Instant::now();
+        panel.waiting_since = Some(start);
+        assert!(!panel.expire_if_due(start + FAMILY_REPLY_TIMEOUT - Duration::from_millis(1)));
+        assert_eq!(panel.pending, Some((request, target)));
+
+        // show() uses this exact boolean to veto actions on the returning
+        // frame, not just on the following retired_input frame.
+        assert!(panel.expire_if_due(start + FAMILY_REPLY_TIMEOUT));
+        assert!(panel.pending.is_none());
+        assert_eq!(panel.superseded.get(&request), Some(&target));
+        assert!(panel.fresh((7, 92)) && panel.notice_for((7, 92)).is_none());
+        assert!(!panel.fresh(target.key));
+        assert!(!panel.expire_if_due(start + FAMILY_REPLY_TIMEOUT));
+        assert!(!panel.receipt(request, target), "an old reply cannot own a new review");
     }
 
     #[test]
