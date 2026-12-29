@@ -234,11 +234,13 @@ pub(crate) enum HomeActivityTarget {
     Workshop(AppId, u64),
     File(u64),
     Image,
+    /// Read-only currently scoped ordinary shared post, never an external URL.
+    Post,
 }
 
 impl HomeActivityTarget {
     pub(crate) fn openable(self) -> bool {
-        matches!(self, Self::Game(_)) || (cfg!(all(target_os = "linux", target_arch = "aarch64"))
+        matches!(self, Self::Game(_) | Self::Post) || (cfg!(all(target_os = "linux", target_arch = "aarch64"))
             && matches!(self, Self::Workshop(_, _)))
     }
 }

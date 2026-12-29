@@ -2711,9 +2711,44 @@ fn home_friend_roster<'a>(
     roster
 }
 
-fn home_activity_objects(event: Id, post: &client::feed::Post) -> Vec<super::steam_ui::home::HomeActivityObject> {
+fn ordinary_home_shared_post(post:&client::feed::Post)->bool {
+    use client::feed::PostKind::*;
+    matches!(post.kind,Status|Screenshot|Artwork|Other)
+        && (!post.title.trim().is_empty()||!post.text.trim().is_empty()||post.file_id!=0
+            ||post.images.iter().any(|image|!image.trim().is_empty()))
+        && (post.time!=0||!post.when.trim().is_empty())
+        && (!post.action.trim().is_empty()||!post.title.trim().is_empty()||!post.text.trim().is_empty())
+}
+
+// Identity is the existing event occurrence projection, not a list position
+// or shared file ID. Do not open URLs from this opaque equality witness.
+fn home_activity_event_id(owner:model::SteamId,language:&str,post:&client::feed::Post)->Id {
+    Id::unique((
+        ("bp-home-activity-event",owner,language,post.author,post.app_id,
+            post.file_id,post.time,if post.time==0{post.when.trim()}else{""}),
+        (std::mem::discriminant(&post.kind),&post.url,&post.action,&post.title,&post.text,&post.images),
+    ))
+}
+
+pub(super) fn current_home_shared_post<'a>(state:&'a client::State,owner:model::SteamId,
+    login:u64,language:&str,event:Id)->Option<&'a client::feed::Post>{
+    if login==0||state.launch_epoch!=login||!state.online()
+        ||!crate::offline_ui::matches_session(state,Some(owner)){return None;}
+    let feed=state.hub.home_activity(owner,language)?.as_ref().ok()?;
+    let mut matches=feed.posts.iter().filter(|post|post.author!=0&&post.author!=owner
+        &&state.friends.get(&post.author)==Some(&model::Relationship::Friend)
+        &&ordinary_home_shared_post(post)&&home_activity_event_id(owner,language,post)==event);
+    let post=matches.next()?;
+    // Indistinguishable duplicates are not a unique read receipt. Refuse
+    // rather than silently select the first row or a neighboring event.
+    matches.next().is_none().then_some(post)
+}
+
+fn home_activity_objects(event: Id, post: &client::feed::Post,reader_allowed:bool) -> Vec<super::steam_ui::home::HomeActivityObject> {
     use super::steam_ui::home::{HomeActivityObject, HomeActivityTarget};
     let mut objects = Vec::new();
+    let ordinary=reader_allowed&&ordinary_home_shared_post(post);
+    let mut has_reader=false;
     if post.app_id != 0 {
         let label = if post.game.trim().is_empty() { format!("{} {}", t!("Game"), post.app_id) } else { post.game.clone() };
         objects.push(HomeActivityObject { focus_id: Id::unique((event, "game", post.app_id)),
@@ -2723,6 +2758,7 @@ fn home_activity_objects(event: Id, post: &client::feed::Post) -> Vec<super::ste
         let workshop = post.app_id != 0 && matches!(post.kind, client::feed::PostKind::Workshop);
         let label = if workshop { t!("Workshop").to_string() } else { i18n::tr_dyn("Shared file") };
         let target = if workshop { HomeActivityTarget::Workshop(post.app_id, post.file_id) }
+            else if ordinary { has_reader=true;HomeActivityTarget::Post }
             else { HomeActivityTarget::File(post.file_id) };
         objects.push(HomeActivityObject { focus_id: Id::unique((event, "file", post.file_id)),
             label, target });
@@ -2730,11 +2766,16 @@ fn home_activity_objects(event: Id, post: &client::feed::Post) -> Vec<super::ste
     let mut seen = std::collections::HashSet::new();
     for image in post.images.iter().filter(|url| !url.trim().is_empty()) {
         if seen.insert(image) {
-            // No generic native friend-image viewer currently exists. Preserve
-            // the entity identity without loading external/private image data.
+            // Ordinary shared pictures open their same post, not a generic
+            // URL, guide or Workshop item. Other image kinds stay unchanged.
+            let target=if ordinary{has_reader=true;HomeActivityTarget::Post}else{HomeActivityTarget::Image};
             objects.push(HomeActivityObject { focus_id: Id::unique((event, "image", image)),
-                label: i18n::tr_dyn("Image"), target: HomeActivityTarget::Image });
+                label: i18n::tr_dyn("Image"), target });
         }
+    }
+    if ordinary&&!has_reader{
+        objects.push(HomeActivityObject{focus_id:Id::unique((event,"read-post")),
+            label:t!("Details").into(),target:HomeActivityTarget::Post});
     }
     objects
 }
@@ -2745,7 +2786,7 @@ fn home_activity_keeps_distinct_real_entities_without_fake_image_route() {
     use super::steam_ui::home::HomeActivityTarget;
     let post = client::feed::Post { app_id: 3, file_id: 7, kind: client::feed::PostKind::Workshop,
         images: vec!["synthetic-1".into(), "synthetic-1".into(), "synthetic-2".into()], ..Default::default() };
-    let objects = home_activity_objects(Id::unique("fixture"), &post);
+    let objects = home_activity_objects(Id::unique("fixture"), &post,true);
     assert_eq!(objects.len(), 4);
     assert_eq!(objects[0].target, HomeActivityTarget::Game(3));
     assert_eq!(objects[1].target, HomeActivityTarget::Workshop(3, 7));
@@ -2764,6 +2805,13 @@ fn home_friends_activity(
         Some(Err(_)) => return HomeFriendActivity::Unavailable,
         Some(Ok(feed)) => feed,
     };
+    let mut reader_counts=std::collections::HashMap::<Id,usize>::new();
+    for post in &feed.posts{
+        if post.author!=0&&post.author!=owner
+            &&state.friends.get(&post.author)==Some(&model::Relationship::Friend)&&ordinary_home_shared_post(post){
+            *reader_counts.entry(home_activity_event_id(owner,language,post)).or_default()+=1;
+        }
+    }
     let mut seen = std::collections::HashSet::<Id>::new();
     let rows = feed.posts.iter().filter_map(|post| {
         if post.author == 0 || post.author == owner
@@ -2794,12 +2842,7 @@ fn home_friends_activity(
         // Include the actual event day/timestamp and author/app. With no
         // explicit event gid, indistinguishable duplicate rows share an ID;
         // never assign order-derived identities that move after deletion.
-        let focus_id = Id::unique((
-            ("bp-home-activity-event", owner, language, post.author, post.app_id,
-                post.file_id, post.time, if post.time == 0 { post.when.trim() } else { "" }),
-            (std::mem::discriminant(&post.kind), &post.url, &post.action,
-                &post.title, &post.text, &post.images),
-        ));
+        let focus_id = home_activity_event_id(owner,language,post);
         if !seen.insert(focus_id) { return None; }
         Some(HomeFriendActivityRow {
             focus_id, author: post.author, date, name: name.to_owned(),
@@ -2807,7 +2850,7 @@ fn home_friends_activity(
             // The feed parser uses zero for "not supplied" as well as zero.
             // Don't turn absent/localization-missed metadata into a count.
             comments: std::num::NonZeroU32::new(post.comments),
-            objects: home_activity_objects(focus_id, post),
+            objects: home_activity_objects(focus_id, post,state.launch_epoch!=0&&reader_counts.get(&focus_id)==Some(&1)),
         })
     }).collect();
     HomeFriendActivity::Ready(rows)
@@ -2855,6 +2898,41 @@ fn steam_home_friends_roster_keeps_offline_favorites_but_never_uses_stale_presen
     assert!(home_friend_roster(&state, Some(42), &picked).is_empty());
     state.apply(&client::Event::Link(client::Link::Offline));
     assert!(home_friend_roster(&state, Some(41), &picked).iter().all(|(_, online, _)| !online));
+}
+
+#[cfg(test)]
+#[test]
+fn w52_shared_post_reader_revalidates_exact_unique_current_event() {
+    use client::feed::{Post,PostKind,Feed};
+    let post=Post{author:100,time:1_700_000_000,kind:PostKind::Status,text:"Synthetic share".into(),..Default::default()};
+    let event=home_activity_event_id(41,"english",&post);
+    let load=|posts:Vec<Post>|{
+        let mut state=client::State::default();
+        state.apply(&client::Event::Link(client::Link::Reconnecting{attempt:1,retry_in:0}));
+        state.apply(&client::Event::LoggedIn{steam_id:41,account:"fixture".into()});
+        state.apply(&client::Event::LaunchEpoch{owner:41,epoch:3});
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.apply(&client::Event::Friends(vec![(100,model::Relationship::Friend)]));
+        let Some(client::hub::Request::ScopedHomeActivity(ticket))=state.hub.begin_home_activity(41,3,"english",false)
+            else{panic!("synthetic current feed ticket")};
+        state.apply(&client::Event::Hub(client::hub::Response::ScopedHomeActivity{ticket,result:Ok(Feed{posts,next:0})}));
+        state
+    };
+    let mut state=load(vec![post.clone()]);
+    assert!(current_home_shared_post(&state,41,3,"english",event).is_some());
+    assert!(current_home_shared_post(&state,41,4,"english",event).is_none());
+    assert!(current_home_shared_post(&state,42,3,"english",event).is_none());
+    assert!(current_home_shared_post(&state,41,3,"schinese",event).is_none());
+    let duplicate=load(vec![post.clone(),post.clone()]);
+    assert!(current_home_shared_post(&duplicate,41,3,"english",event).is_none());
+    let deleted=load(vec![]);
+    assert!(current_home_shared_post(&deleted,41,3,"english",event).is_none());
+    let super::steam_ui::home::HomeFriendActivity::Ready(rows)=home_friends_activity(&duplicate,Some(41),"english")
+        else{panic!("duplicate fixture feed")};
+    assert!(rows[0].objects.iter().all(|o|o.target!=super::steam_ui::home::HomeActivityTarget::Post));
+    state.apply(&client::Event::Friends(vec![]));
+    assert!(current_home_shared_post(&state,41,3,"english",event).is_none());
+    assert!(!ordinary_home_shared_post(&Post{kind:PostKind::Workshop,..post}));
 }
 
 #[cfg(test)]
@@ -3606,6 +3684,20 @@ fn apply_home_action(
                 .and_then(|row| row.objects.iter().find(|o| o.focus_id == object)).map(|o| o.target) else { return; };
             match target {
                 HomeActivityTarget::Game(id) => open_game(bp, f, id),
+                HomeActivityTarget::Post => {
+                    let Some(owner)=owner else{return;};
+                    if bp.page()!=Page::Tab(Tab::Home)||f.app.demo||f.app.exiting||bp.in_game()
+                        ||f.app.state.playing.is_some()||f.app.qam_identity_epochs().0==0{return;}
+                    let language=i18n::language().steam_name();
+                    let launch=f.app.state.launch_epoch;
+                    if current_home_shared_post(&f.app.state,owner,launch,language,event).is_none(){return;}
+                    // The actual selected Home object retains its stable focus
+                    // and scroll through the existing open/back stack.
+                    bp.focus.current=Some(object);
+                    bp.open(Page::CommunityNews(owner,community_news::View::feed(
+                        event,object,launch,f.app.qam_identity_epochs().0,language)),
+                        f.now);
+                }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 HomeActivityTarget::Workshop(app, file) => {
                     if let Some(owner) = owner { bp.open(Page::Workshop(owner, app, Some(file)), f.now); }
