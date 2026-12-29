@@ -1655,7 +1655,7 @@ pub enum Command {
     ReadPropertiesQuota(cloud::PropertiesQuotaTicket),
     /// Refresh a still-held launch review without consuming its offer or permitting launch.
     CheckHeldCloudCopy { source: CloudReportSource, scope: LaunchScope, review: Arc<()>, request: u64 },
-    LoadAppUserNews { app_id: AppId, language: String },
+    LoadAppUserNews { app_id: AppId, language: String, read: DetailNewsRead },
     PostStatusToFriends { app_id: AppId, status_text: String, language: String },
     /// Explicit actual-login-scoped status post; receipt only via its handle.
     PostStatusScoped(StatusPostRequest),
@@ -2067,7 +2067,7 @@ impl std::fmt::Debug for Command {
             Command::CartModify { .. } => f.write_str("CartModify"),
             Command::CartRemove { .. } => f.write_str("CartRemove"),
             Command::LoadFriendsGameplayInfo { app_id } => f.debug_struct("LoadFriendsGameplayInfo").field("app_id",app_id).finish(),
-            Command::LoadAppUserNews { app_id,language } => f.debug_struct("LoadAppUserNews").field("app_id",app_id).field("language",language).finish(),
+            Command::LoadAppUserNews { app_id,language,.. } => f.debug_struct("LoadAppUserNews").field("app_id",app_id).field("language",language).finish(),
             Command::PostStatusToFriends { app_id,.. } => f.debug_struct("PostStatusToFriends").field("app_id",app_id).finish_non_exhaustive(),
             Command::PostStatusScoped(request) => f.debug_struct("PostStatusScoped")
                 .field("app_id", &request.ticket.app_id).field("attempt", &request.ticket.attempt).finish_non_exhaustive(),
@@ -2876,7 +2876,7 @@ pub enum Event {
     /// Answer to a [`Command::Hub`] request.
     Hub(hub::Response),
     DetailFriendsGameplay { owner: SteamId, app_id: AppId, result: Result<model::detail_social::FriendsGameplayInfo,String> },
-    DetailUserNews { owner: SteamId, app_id: AppId, language: String, result: Result<Vec<model::detail_social::AppUserNewsEvent>,String> },
+    DetailUserNews { read: DetailNewsRead, result: Result<Vec<model::detail_social::AppUserNewsEvent>,String> },
     DetailStatusPosted { owner: SteamId, app_id: AppId, result: Result<(),String> },
 }
 
@@ -4498,6 +4498,7 @@ fn preferences_changed() {
 }
 
 mod detail_social;
+pub use detail_social::DetailNewsRead;
 
 #[cfg(test)]
 mod w13_explicit_admission_tests {
