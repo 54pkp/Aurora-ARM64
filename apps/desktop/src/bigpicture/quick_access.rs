@@ -68,6 +68,8 @@ pub(crate) mod loopback_webview;
 pub(crate) mod framegen_status;
 pub(crate) mod perf_profile;
 mod perf_status;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+mod hud_state;
 mod help_report;
 
 const OPEN_SECS: f32 = 0.24;
@@ -5971,6 +5973,23 @@ fn show_with_geometry(
                 // receipt cannot remain a current success under that cover.
                 let shortcut_hud = bp.managed_shortcut_hud_observation(f.app,
                     drawer_surface || bp.in_game() || rows.ui.is_visible());
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let game_hud_visit = if drawer_surface && steam_skin && bp.active
+                    && drawer.closing.is_none() && !animating && modal_clear
+                    && native_qam_uncovered(bp, rows.ui.ctx()) && !f.app.exiting
+                    && f.app.state.launching.is_none()
+                    && !f.app.resume.as_ref().is_some_and(|manager| manager.has_pending())
+                    && !rows.ui.ctx().will_discard()
+                {
+                    // Native sheet receives the live ROOT editor scope, not
+                    // the output/HUD receipt. Opening QAM retires that receipt.
+                    hud_scope.filter(|scope| bp.managed_game_hud_profile.scope == Some(*scope)
+                        && Some(scope.app) == perf_app)
+                        .and_then(|scope| painted_scope.and_then(|paint|
+                            hud_state::CoveredHudVisit::from_context(scope, paint, rows.ui.ctx())))
+                } else { None };
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let game_hud_playback = bp.playback;
                 let early_profile = steam_skin && !f.app.demo;
                 if steam_skin {
                     let owner = Id::new((
@@ -6028,6 +6047,20 @@ fn show_with_geometry(
                     let battery_request = drawer.perf_status.show(&mut rows, bp, f, live, |rows| {
                         if early_profile {
                             profile.show(rows, f, perf_app, step, shortcut_hud, &launch);
+                            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                            if let Some(witness) = game_hud_visit {
+                                let current = ManagedHudSession::current(f.app, game_hud_playback)
+                                    .filter(|_| f.app.state.launching.is_none()
+                                        && !f.app.resume.as_ref().is_some_and(|manager| manager.has_pending()))
+                                    .and_then(|scope| painted_scope.and_then(|paint|
+                                        hud_state::CoveredHudVisit::from_context(scope, paint, rows.ui.ctx())));
+                                let level = profile.current_qam_hud_level(witness.session());
+                                if hud_state::should_observe_after_collapsing(current, Some(witness), level)
+                                    && !rows.ui.ctx().will_discard()
+                                {
+                                    rows.note(t!("Close Quick Access to observe the HUD."));
+                                }
+                            }
                         }
                         !early_profile || profile.diagnostics_open()
                     });

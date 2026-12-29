@@ -3054,6 +3054,25 @@ impl Panel {
         }
     }
 
+    /// Current QAM editor value only. No read/worker, no persisted receipt or
+    /// renderer grant: the caller independently owns this exact game visit.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(super) fn current_qam_hud_level(&self, scope: super::ManagedHudSession) -> Option<PerfOverlayLevel> {
+        let session = self.save_session?;
+        let live = self.live_context?;
+        if !self.store_ready() || self.corrupt_fallback || self.last_app != Some(scope.app)
+            || scope.app == 0 || scope.playing_revision == 0 || scope.game_instance == 0
+            || !session.allows_retry()
+            || (session.owner, session.login, session.transport)
+                != (scope.owner, scope.login, scope.launch_epoch)
+            || (live.owner, live.login, live.running, live.revision)
+                != (scope.owner, scope.launch_epoch, Some(scope.app), scope.playing_revision)
+        {
+            return None;
+        }
+        Some(PerfOverlayLevel::from_profile_level(self.store.active_profile(Some(scope.app)).overlay_level))
+    }
+
     /// Read the same active profile as QAM, including its live edits. Opening an
     /// overlay before QAM was visited must not create or edit the profile store.
     pub(super) fn managed_game_hud_level(
@@ -6727,6 +6746,39 @@ fn publish_hud(rows: &mut DrawerRows<'_>, overlay: OverlayLevel,
         // Preserve the existing Steam/legacy display (not a shortcut grant).
         rows.note(t!("Native FPS & frame-time HUD"));
     }
+}
+
+#[test]
+fn w52_qam_hud_level_is_only_the_current_loaded_editor_preference() {
+    let scope = super::ManagedHudSession { owner: 7, launch_epoch: 8, login: 9, app: 42,
+        playing_revision: 10, game_instance: 11, wake: 12 };
+    let mut panel = Panel::default();
+    assert_eq!(panel.current_qam_hud_level(scope), None);
+    panel.loaded = true;
+    panel.last_app = Some(scope.app);
+    panel.save_session = Some(ProfileSaveSession { owner: scope.owner, login: scope.login,
+        transport: scope.launch_epoch, authenticated: true, isolated: false });
+    panel.live_context = Some(LiveProfileContext::new(scope.owner, scope.launch_epoch,
+        Some(scope.app), scope.playing_revision));
+    assert_eq!(panel.current_qam_hud_level(scope), Some(PerfOverlayLevel::Off));
+    panel.store.update_active(Some(scope.app), |profile| profile.overlay_level = OverlayLevel::Detailed);
+    assert_eq!(panel.current_qam_hud_level(scope),
+        Some(PerfOverlayLevel::from_profile_level(OverlayLevel::Detailed)));
+    for stale in [
+        super::ManagedHudSession { owner: 19, ..scope },
+        super::ManagedHudSession { login: 20, ..scope },
+        super::ManagedHudSession { launch_epoch: 21, ..scope },
+        super::ManagedHudSession { app: 43, ..scope },
+        super::ManagedHudSession { playing_revision: 22, ..scope },
+    ] {
+        assert_eq!(panel.current_qam_hud_level(stale), None);
+    }
+    panel.corrupt_fallback = true;
+    assert_eq!(panel.current_qam_hud_level(scope), None);
+    panel.corrupt_fallback = false;
+    panel.loaded = false;
+    assert_eq!(panel.current_qam_hud_level(scope), None);
+    assert!(panel.hud_profile_read.is_none() && panel.hud_profile_cache.is_none());
 }
 
 #[test]
