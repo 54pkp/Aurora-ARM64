@@ -440,6 +440,156 @@ impl ExtendedPointerCapture {
     }
 }
 
+/// Native-only contact for a long press that may cross from its original
+/// letter to a visible extended strip. Mouse's independent tap path below
+/// remains unchanged. No text buffer or private input is retained.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct NativeExtendedView {
+    owner: Id,
+    viewport: egui::ViewportId,
+    layout: Id,
+    cap_clip: Rect,
+    surface_clip: Rect,
+}
+
+#[derive(Clone, Debug)]
+struct NativeExtendedStrip {
+    popup: Rect,
+    clip: Rect,
+    pills: Vec<Rect>,
+}
+
+impl NativeExtendedStrip {
+    fn new(popup: Rect, clip: Rect, pills: &[Rect]) -> Option<Self> {
+        (popup.is_finite() && popup.is_positive() && clip.is_finite() && clip.is_positive()
+            && pills.iter().any(|&r| complete_cap(r, clip))).then(||
+            Self { popup, clip, pills: pills.to_vec() })
+    }
+    fn same_geometry(&self, popup: Rect, clip: Rect, pills: &[Rect]) -> bool {
+        self.popup == popup && self.clip == clip && self.pills.as_slice() == pills
+    }
+    fn variant(&self, pos: Pos2) -> Option<usize> {
+        if !self.clip.contains(pos) || !self.popup.contains(pos) { return None; }
+        let mut hits = self.pills.iter().enumerate().filter(|(_, rect)| complete_cap(**rect, self.clip) && rect.contains(pos));
+        let (index, _) = hits.next()?;
+        hits.next().is_none().then_some(index)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct NativeExtendedTouch {
+    view: NativeExtendedView,
+    device: egui::TouchDeviceId,
+    finger: egui::TouchId,
+    anchor: Id,
+    anchor_rect: Rect,
+    base: char,
+    pos: Pos2,
+    frame: u64,
+    strip: Option<NativeExtendedStrip>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NativeExtendedEdge {
+    Held,
+    End(Pos2),
+    Retired,
+}
+
+impl NativeExtendedTouch {
+    fn begin(view: NativeExtendedView, cap: &RenderedCap, events: &[egui::Event],
+        frame: u64, pressed: bool, down: bool, released: bool) -> Option<Self> {
+        use egui::{Event, TouchPhase};
+        if !pressed || !down || released || !complete_cap(cap.rect, view.cap_clip) {
+            return None;
+        }
+        let mut contacts = events.iter().filter_map(|event| match *event {
+            Event::Touch { device_id, id, phase, pos, .. } => Some((device_id, id, phase, pos)),
+            _ => None,
+        });
+        let (device, finger, phase, pos) = contacts.next()?;
+        if phase != TouchPhase::Start || contacts.next().is_some()
+            || !cap.rect.contains(pos) || !view.surface_clip.contains(pos)
+            || events.iter().any(|e| matches!(e, Event::WindowFocused(false) | Event::PointerGone)) {
+            return None;
+        }
+        Some(Self { view, device, finger, anchor: cap.id, anchor_rect: cap.rect,
+            base: cap.extended_base?, pos, frame, strip: None })
+    }
+
+    // Preserve an already-projected legitimate quick tap; do not invent
+    // a click when the original Focus gate did not accept it.
+    fn same_batch_short_tap(cap: &RenderedCap, events: &[egui::Event]) -> bool {
+        use egui::{Event, TouchPhase};
+        let mut contact = None;
+        let mut ended = false;
+        for e in events {
+            match *e {
+                Event::WindowFocused(false) => return false,
+                Event::PointerGone if !ended => return false,
+                Event::Touch { device_id, id, phase, pos, .. } => {
+                    if !cap.rect.contains(pos) || ended { return false; }
+                    match phase {
+                        TouchPhase::Start if contact.is_none() => contact = Some((device_id, id)),
+                        TouchPhase::Move if contact == Some((device_id, id)) => {},
+                        TouchPhase::End if contact == Some((device_id, id)) => ended = true,
+                        _ => return false,
+                    }
+                }
+                _ => {}
+            }
+        }
+        ended
+    }
+
+    fn current_anchor(&self, view: NativeExtendedView, caps: &[RenderedCap]) -> bool {
+        self.view == view && caps.iter().any(|cap| cap.id == self.anchor
+            && cap.rect == self.anchor_rect && cap.extended_base == Some(self.base)
+            && complete_cap(cap.rect, view.cap_clip))
+    }
+
+    fn advance(&mut self, frame: u64, events: &[egui::Event],
+        pressed: bool, down: bool, released: bool) -> NativeExtendedEdge {
+        use egui::{Event, TouchPhase};
+        // A repeated egui pass must not consume the same native edge twice.
+        if frame == self.frame { return NativeExtendedEdge::Held; }
+        if self.frame.checked_add(1) != Some(frame) || pressed {
+            return NativeExtendedEdge::Retired;
+        }
+        let region = self.strip.as_ref().map_or(self.anchor_rect, |strip|
+            self.anchor_rect.union(strip.popup).intersect(strip.clip));
+        let mut end = None;
+        let mut gone = false;
+        for event in events {
+            match *event {
+                Event::WindowFocused(false) => return NativeExtendedEdge::Retired,
+                Event::PointerGone => gone = true,
+                Event::Touch { device_id, id, phase, pos, .. } => {
+                    if self.device != device_id || self.finger != id || end.is_some()
+                        || !pos.x.is_finite() || !pos.y.is_finite()
+                        || !region.contains(pos) || !self.view.surface_clip.contains(pos) {
+                        return NativeExtendedEdge::Retired;
+                    }
+                    match phase {
+                        TouchPhase::Move => self.pos = pos,
+                        TouchPhase::End => { self.pos = pos; end = Some(pos); }
+                        _ => return NativeExtendedEdge::Retired,
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.frame = frame;
+        if let Some(pos) = end {
+            // A native end may have a matching projected PointerGone. A
+            // second held mouse/finger or a standalone lost pointer is not it.
+            if down { NativeExtendedEdge::Retired } else { NativeExtendedEdge::End(pos) }
+        } else if gone || released || !down {
+            NativeExtendedEdge::Retired
+        } else { NativeExtendedEdge::Held }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LauncherCaretField {
     Search,
@@ -852,7 +1002,11 @@ pub struct OskState {
     // Back, confirm or trigger again against the underlying keyboard.
     layer_back_on: Option<(egui::ViewportId, u64)>,
     physical_draft_frame: Option<u64>,
+    /// Effective modifier retained for existing callers and key legend code.
     pub shift: bool,
+    // Only the ordinary Steam screen Shift cap may enter the sticky state.
+    // Caps/L3 and the legacy LT boolean are independent.
+    shift_locked: bool,
     pub caps: bool,
     pub symbols: bool,
     pub emoji_mode: bool,
@@ -895,6 +1049,7 @@ pub struct OskState {
     last_hovered_key: [Option<Id>; 2],
     pad_holds: [Option<PadPress<HoldState>>; 2],
     pointer_hold: Option<HoldState>,
+    native_extended_touch: Option<NativeExtendedTouch>,
     native_candidate_press: Option<NativeCandidatePress>,
     emoji_pointer_nav: Option<(Id, Rect)>,
     // A valid game Cancel capture remains exclusive through its release
@@ -964,6 +1119,7 @@ impl Default for OskState {
             layer_back_on: None,
             physical_draft_frame: None,
             shift: false,
+            shift_locked: false,
             caps: false,
             symbols: false,
             emoji_mode: false,
@@ -1003,6 +1159,7 @@ impl Default for OskState {
             last_hovered_key: [None; 2],
             pad_holds: [None; 2],
             pointer_hold: None,
+            native_extended_touch: None,
             native_candidate_press: None,
             emoji_pointer_nav: None,
             game_cancel_pointer_pending: false,
@@ -1075,6 +1232,8 @@ impl OskState {
         self.last_hovered_key = [None; 2];
         self.pad_holds = [None; 2];
         self.pointer_hold = None;
+        self.extended_release_fence |= self.native_extended_touch.is_some();
+        self.native_extended_touch = None;
         self.native_candidate_press = None;
         self.emoji_pointer_nav = None;
         self.owned_asset_drag = None;
@@ -1159,13 +1318,48 @@ impl OskState {
         true
     }
 
+    fn steam_shift_cycle(&self, ctx: &egui::Context) -> bool {
+        self.steam_extra_layout(ctx) && !self.cancel_owner && !self.game_layer_back_cancels()
+    }
+
+    fn steam_shift_visual(&self) -> SteamOskShiftVisual {
+        if !self.shift { SteamOskShiftVisual::Idle }
+        else if self.shift_locked { SteamOskShiftVisual::Locked }
+        else { SteamOskShiftVisual::OneShot }
+    }
+
+    fn clear_shift(&mut self) {
+        self.shift = false;
+        self.shift_locked = false;
+    }
+
+    fn consume_shift(&mut self) {
+        if !self.shift_locked || !self.shift { self.clear_shift(); }
+    }
+
+    // This is the original controller/legacy toggle, not the new screen cap.
+    // LT on a sticky Shift exits it; LT from Off remains the ordinary one-shot.
+    fn toggle_legacy_shift(&mut self) {
+        self.shift = !self.shift;
+        self.shift_locked = false;
+    }
+
+    fn toggle_screen_shift(&mut self, cycle: bool) {
+        if !cycle { self.toggle_legacy_shift(); return; }
+        match self.steam_shift_visual() {
+            SteamOskShiftVisual::Idle => { self.shift = true; self.shift_locked = false; }
+            SteamOskShiftVisual::OneShot => { self.shift = true; self.shift_locked = true; }
+            SteamOskShiftVisual::Locked => self.clear_shift(),
+        }
+    }
+
     // Release transient keyboard modifiers when an edit takes over the
     // spelling. Otherwise the next letter could run a clipboard shortcut.
     fn reset_preedit_keys(&mut self) {
         self.discard_presses();
         self.ctrl = false;
         self.alt = false;
-        self.shift = false;
+        self.clear_shift();
     }
 
     // The word key becomes Send/Post/Save when the spelling disappears.
@@ -2840,7 +3034,7 @@ pub fn apply_overlay_action(
     if state.ctrl && let OverlayAction::Char(ch) = action {
         state.ctrl = false;
         state.alt = false;
-        state.shift = false;
+        state.clear_shift();
         match ch.to_ascii_lowercase() {
             'a' | 'ф' | 'Ф' => {
                 state.chat_selection = None;
@@ -2867,17 +3061,17 @@ pub fn apply_overlay_action(
             let mut buf = [0u8; 4];
             let s = ch.encode_utf8(&mut buf);
             out.changed = insert_text_at_caret(state, text, s, max_chars, uppercase);
-            state.shift = false;
+            state.consume_shift();
             state.alt = false;
         }
         OverlayAction::Tab => {
             out.tab_dir = if state.shift { -1 } else { 1 };
-            state.shift = false;
+            state.clear_shift();
             state.cancel_preedit();
         }
         OverlayAction::BackTab => {
             out.tab_dir = -1;
-            state.shift = false;
+            state.clear_shift();
             state.cancel_preedit();
         }
         OverlayAction::Backspace => {
@@ -3027,7 +3221,7 @@ pub fn draw_desktop(ui: &mut Ui, state: &mut OskState, t: &Theme, go_label: &str
                 "clear" => out = Some(Key::Clear),
                 "shift" => {
                     state.symbols = false;
-                    state.shift = !state.shift;
+                    state.toggle_legacy_shift();
                 }
                 "sym" => state.symbols = !state.symbols,
                 "lang" => {
@@ -3808,6 +4002,11 @@ fn search_field_outside_shell(screen: Rect, field: Rect, shell: Rect, top: bool)
 impl OskState {
     fn prepare_overlay_preferences(&mut self, ctx: &egui::Context) -> bool {
         self.sync_prefs(ctx);
+        // Existing callers can still clear the public effective boolean.
+        // Never preserve a latent lock across a different surface/theme.
+        if self.shift_locked && (!self.shift || !self.steam_shift_cycle(ctx)) {
+            self.clear_shift();
+        }
         let steam_extra_pages = self.steam_extra_pages(ctx);
         if !steam_extra_pages && self.steam_extra_page != SteamExtraPage::Keyboard {
             self.set_steam_extra_page(SteamExtraPage::Keyboard);
@@ -4093,7 +4292,11 @@ fn compose(state: &mut OskState, action: OverlayAction, out: &mut Vec<OverlayAct
     let pending = !state.pinyin.is_empty();
     match action {
         Char(c) if c.is_ascii_lowercase() || c == 'ü' || (pending && c == '\'') => {
+            let before = state.pinyin.revision();
             state.pinyin.push(c);
+            // A composed letter can change preedit without emitting an
+            // OverlayAction to the owner. Consume a real one-shot here too.
+            if state.pinyin.revision() != before { state.consume_shift(); }
         }
         Backspace if pending => state.erase_preedit(),
         CaretLeft | PageUp if pending => {
@@ -4227,7 +4430,7 @@ fn apply_alias_overlay_edits(
                 && span.len() <= alias_room_for_insert(state, text, max)
             {
                 insert_text_at_caret(state, text, &literal, Some(max), false);
-                state.shift = false;
+                state.consume_shift();
                 state.alt = false;
             }
             index = span.end;
@@ -4296,6 +4499,10 @@ fn draw_overlay_pass(
         return Vec::new();
     }
     let physical_draft = state.physical_draft_frame(ui.ctx());
+    // Save the original competing input batch before popup/trigger routing
+    // consumes it. A native slide never shares an edit with A/RT/other keys.
+    let native_extended_competing = input.confirm || input.dir.is_some() || input.lt || input.rt
+        || input.l3 || input.x || input.y || input.lb || input.rb || input.back || input.toggle;
     if physical_draft {
         input = OskInput { back: input.back, toggle: input.toggle, ..Default::default() };
     }
@@ -4499,7 +4706,7 @@ fn draw_overlay_pass(
         // caps (including a held touch whose base has no alternate).
         state.discard_presses();
         state.cancel_confirm();
-        state.shift ^= input.lt;
+        if input.lt { state.toggle_legacy_shift(); }
         state.caps ^= input.l3;
     }
     // Physical Enter and RT both select the first word. A simultaneous
@@ -4968,6 +5175,8 @@ fn draw_panel(
         y += master_h + gap * 1.2;
     }
 
+    let screen_shift_cycle = state.steam_shift_cycle(ui.ctx());
+    let shift_visual = state.steam_shift_visual();
     let OskState { cyrillic, caps: caps_lock, shift, master_bar, .. } = *state;
     let extra_page = state.steam_extra_page;
     let in_steam_extra = extra_page != SteamExtraPage::Keyboard;
@@ -5370,7 +5579,13 @@ fn draw_panel(
         w3.extend(std::iter::repeat_n(1.0, 10));
         w3.push(2.6);
         let x3 = row(y, key_h, &w3, &[(0, 0.14), (11, 0.14)]);
-        let shift_style = if shift && !caps_lock {
+        let shift_style = if screen_shift_cycle {
+            match shift_visual {
+                SteamOskShiftVisual::Idle => CapStyle::Modifier,
+                SteamOskShiftVisual::OneShot => CapStyle::OneShotShift,
+                SteamOskShiftVisual::Locked => CapStyle::ActiveModifier,
+            }
+        } else if shift && !caps_lock {
             CapStyle::OneShotShift
         } else if shift {
             CapStyle::ActiveModifier
@@ -5686,7 +5901,7 @@ fn draw_panel(
     {
         state.discard_presses();
         state.cancel_confirm();
-        state.shift = !state.shift;
+        state.toggle_legacy_shift();
         play_osk_cue(state, ui, super::nav_sound::Cue::Confirm);
         state.focus.end(&[home_id], home_id);
         ui.ctx().request_repaint();
@@ -5968,8 +6183,80 @@ fn draw_panel(
         offer_repeat(BackspaceRepeat::new(BackspaceOrigin::Pointer, cap, composing, now));
     }
 
+    // Native extended-letter contact proof is additional to the existing
+    // projected primary gesture. Only the ordinary already-authorized Steam
+    // keyboard may slide; protected/game/legacy owners keep their policy.
+    let native_view = state.active_target.filter(|_| default_steam && !state.cancel_owner
+        && !state.game_layer_back_cancels()).map(|owner| NativeExtendedView {
+        owner, viewport: ui.ctx().viewport_id(),
+        layout: Id::new(((state.cyrillic, state.pinyin_enabled, state.pinyin.revision()),
+            (state.shift, state.shift_locked, state.caps, state.symbols),
+            (state.master_bar, state.fn_keys_page, state.steam_extra_page as u8),
+            state.opened_at.map(f64::to_bits))),
+        cap_clip: panel_ui.clip_rect(), surface_clip: cap_scope.surface_clip,
+    });
+    let native_frame = ui.ctx().cumulative_frame_nr();
+    let native_armed = native_view.is_some() && armed && ui.is_enabled() && ui.is_visible()
+        && !ui.ctx().will_discard() && !native_extended_competing
+        && !physical_draft && !pointer_scrolled && !any_pad_editing && !confirm_editing;
+    let mut native_extended_rejected = false;
+    if !popup_at_start {
+        let projected_click = op_triggered.and_then(|(id, _)| {
+            ui.ctx().read_response(id).is_some_and(|r| r.clicked_by(egui::PointerButton::Primary))
+                .then_some(id)
+        });
+        if let Some(mut capture) = state.native_extended_touch.take() {
+            let live = native_armed && !stale_pointer
+                && native_view.is_some_and(|view| capture.current_anchor(view, caps))
+                && capture.strip.is_none();
+            if !live {
+                native_extended_rejected = true;
+            } else {
+                let edge = ui.input(|i| capture.advance(native_frame, &i.raw.events, pressed, down, released));
+                match edge {
+                    NativeExtendedEdge::Held if pointer_down_cap == Some(capture.anchor) => {
+                        state.native_extended_touch = Some(capture);
+                    }
+                    NativeExtendedEdge::End(_) if projected_click == Some(capture.anchor) => {
+                        // A genuine short native tap retains the existing
+                        // same-cap short character path, never a variant.
+                    }
+                    _ => native_extended_rejected = true,
+                }
+            }
+        } else if let Some(view) = native_view {
+            let native_start = ui.input(|i| i.raw.events.iter().any(|event| matches!(event,
+                egui::Event::Touch { phase: egui::TouchPhase::Start, pos, .. }
+                    if caps.iter().any(|cap| cap.extended_base.is_some()
+                        && complete_cap(cap.rect, view.cap_clip) && cap.rect.contains(*pos)))));
+            if native_start {
+                let candidate = pointer_down_cap.or(projected_click).and_then(|id| caps.iter().find(|cap|
+                    cap.id == id && cap.extended_base.is_some() && cap_scope.live(cap.rect)));
+                let mut short_tap = false;
+                if native_armed && !stale_pointer && let Some(cap) = candidate {
+                    short_tap = pressed && released && projected_click == Some(cap.id)
+                        && ui.input(|i| NativeExtendedTouch::same_batch_short_tap(cap, &i.raw.events));
+                    if !short_tap {
+                        state.native_extended_touch = ui.input(|i| NativeExtendedTouch::begin(
+                            view, cap, &i.raw.events, native_frame, pressed, down, released));
+                    }
+                }
+                native_extended_rejected = !short_tap && state.native_extended_touch.is_none();
+            }
+        }
+        if native_extended_rejected {
+            state.discard_presses();
+            state.cancel_confirm();
+            state.extended_release_fence = true;
+            pointer_down_cap = None;
+            op_triggered = None;
+            operations.clear();
+            shortcut = None;
+        }
+    }
+
     // Pointer / touch long-press state machine.
-    let mut suppress_pointer_click = false;
+    let mut suppress_pointer_click = native_extended_rejected;
     if let Some(down_id) = pointer_down_cap {
         let same = state.pointer_hold.as_ref().is_some_and(|h| h.id == down_id);
         if !same {
@@ -6379,6 +6666,54 @@ fn draw_panel(
         let clip = p.clip_rect().intersect(screen);
         if steam_metrics.is_some() && pill_rects.is_empty() {
             state.extended_popup = None;
+        } else if let Some(mut capture) = state.native_extended_touch.take() {
+            // The original touch can enter a pill only after the actual strip
+            // has painted. New mouse presses are handled by the old path,
+            // after this original contact has retired.
+            let same_anchor = native_view.is_some_and(|view| capture.current_anchor(view, caps))
+                && capture.anchor == popup.anchor_id && capture.base == popup.base_char;
+            let geometry_ok = if let Some(strip) = &capture.strip {
+                strip.same_geometry(popup_rect, clip, &pill_rects)
+            } else {
+                capture.strip = NativeExtendedStrip::new(popup_rect, clip, &pill_rects);
+                capture.strip.is_some()
+            };
+            if !native_armed || !same_anchor || !geometry_ok || popup_confirm
+                || popup_navigation_batch || native_extended_rejected {
+                state.extended_popup = None;
+                native_extended_rejected = true;
+            } else {
+                let edge = ui.input(|i| capture.advance(native_frame, &i.raw.events,
+                    pressed, down, released));
+                match edge {
+                    NativeExtendedEdge::Held => {
+                        if let Some(index) = capture.strip.as_ref().and_then(|strip| strip.variant(capture.pos))
+                            && let Some(live) = state.extended_popup.as_mut() && live.selected != index {
+                            live.selected = index;
+                            ui.ctx().request_repaint();
+                        }
+                        state.native_extended_touch = Some(capture);
+                    }
+                    NativeExtendedEdge::End(pos) => {
+                        if let Some(index) = capture.strip.as_ref().and_then(|strip| strip.variant(pos))
+                            && let Some(&ch) = popup.variants.get(index) {
+                            extended_chosen = Some(ch);
+                            state.extended_popup = None;
+                            play_osk_cue(state, ui, super::nav_sound::Cue::Confirm);
+                        }
+                        // Release without a full pill leaves the ordinary
+                        // popup available to a fresh tap. This native release
+                        // itself never clicks the base or an old projected cap.
+                        state.extended_release_fence = true;
+                        state.ignore_pointer_release = true;
+                        ui.ctx().request_repaint();
+                    }
+                    NativeExtendedEdge::Retired => {
+                        state.extended_popup = None;
+                        native_extended_rejected = true;
+                    }
+                }
+            }
         } else if popup_at_start {
             if popup_confirm && !pointer_scrolled {
                 // The selected cell must still be fully present in this
@@ -6494,7 +6829,7 @@ fn draw_panel(
         }
         return actions;
     }
-    if modifier_transition || retired_popup_touch {
+    if modifier_transition || retired_popup_touch || native_extended_rejected {
         state.discard_presses();
         state.cancel_confirm();
         return actions;
@@ -6609,14 +6944,15 @@ fn draw_panel(
         ui.ctx().request_repaint();
         return actions;
     }
-    if steam_extra_pages && let Some(op) = operations.iter().find_map(|&(_, op)| match op {
-        KeyOp::ToggleShift | KeyOp::ToggleCaps => Some(op),
+    if let Some(op) = operations.iter().find_map(|&(_, op)| match op {
+        KeyOp::ToggleShift if steam_extra_pages || screen_shift_cycle => Some(op),
+        KeyOp::ToggleCaps if steam_extra_pages => Some(op),
         _ => None,
     }) {
         state.discard_presses();
         state.cancel_confirm();
         match op {
-            KeyOp::ToggleShift => state.shift = !state.shift,
+            KeyOp::ToggleShift => state.toggle_screen_shift(screen_shift_cycle),
             KeyOp::ToggleCaps => state.caps = !state.caps,
             _ => unreachable!(),
         }
@@ -6692,7 +7028,7 @@ fn draw_panel(
                 }
             }
             KeyOp::Candidate(index) => commit_candidate(state, index, &mut actions),
-            KeyOp::ToggleShift => state.shift = !state.shift,
+            KeyOp::ToggleShift => state.toggle_screen_shift(screen_shift_cycle),
             KeyOp::ToggleCaps => state.caps = !state.caps,
             KeyOp::ToggleLang => state.switch_layout(),
             KeyOp::ToggleEmoji => {
@@ -13663,6 +13999,156 @@ mod tests {
 
     fn w41_cap_rect(state: &OskState, id: Id) -> Rect {
         state.last_caps.iter().find(|&&(key, _)| key == id).expect("published cap").1
+    }
+
+    fn w52_native_extended_edge(pos: Pos2, finger: u64, phase: egui::TouchPhase) -> Vec<egui::Event> {
+        let mut events = match phase {
+            egui::TouchPhase::Start => w18_osk_pointer_edge(pos, true),
+            egui::TouchPhase::End => w18_osk_pointer_edge(pos, false),
+            _ => vec![egui::Event::PointerMoved(pos)],
+        };
+        events.push(egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1), id: egui::TouchId(finger), phase, pos, force: None,
+        });
+        events
+    }
+
+    fn w52_native_extended_fixture(ctx: &egui::Context, scale: f32, dock: OskPositionMode) -> OskState {
+        let mut state = w41_steam_fixture();
+        state.apply_preferences(OskPreferences { position: dock, scale_pct: (scale * 100.0) as u8,
+            enabled_languages: vec![OskInputLanguage::EnUsQwerty], ..Default::default() });
+        state.allow_pinyin(false);
+        state.sync_target(Id::unique("w52-extended-owner"), "");
+        let frame = |state: &mut OskState, time, events| {
+            w41_steam_synthetic_frame(ctx, state, scale, time, events, OskInput::default()).0
+        };
+        assert!(frame(&mut state, 1.0, vec![]).is_empty());
+        assert!(frame(&mut state, 1.1, vec![]).is_empty());
+        let anchor = w41_cap_rect(&state, Id::unique(("bp-osk-k", 2usize, 1usize))).center();
+        assert!(frame(&mut state, 1.2,
+            w52_native_extended_edge(anchor, 7, egui::TouchPhase::Start)).is_empty());
+        assert!(state.native_extended_touch.is_some(), "actual registered extended cap captures the original touch");
+        assert!(frame(&mut state, 1.2 + EXTENDED_KEY_LONG_PRESS_SECS + 0.02, vec![]).is_empty());
+        assert_eq!(state.extended_popup().unwrap().base_char, 'a');
+        assert!(state.native_extended_touch.as_ref().unwrap().strip.is_some());
+        state
+    }
+
+    #[test]
+    fn w52_original_extended_touch_selects_a_real_visible_pill_once() {
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            for dock in [OskPositionMode::DockTop, OskPositionMode::DockBottom] {
+                let ctx = m5_steam_context();
+                let mut state = w52_native_extended_fixture(&ctx, scale, dock);
+                let strip = state.native_extended_touch.as_ref().unwrap().strip.as_ref().unwrap();
+                let pos = strip.pills[1].center();
+                assert_eq!(strip.variant(pos), Some(1));
+                let chosen = state.extended_popup().unwrap().variants[1];
+                let frame = |state: &mut OskState, time, events| {
+                    w41_steam_synthetic_frame(&ctx, state, scale, time, events, OskInput::default()).0
+                };
+                assert!(frame(&mut state, 1.7,
+                    w52_native_extended_edge(pos, 7, egui::TouchPhase::Move)).is_empty());
+                assert_eq!(state.extended_popup().unwrap().selected, 1);
+                assert_eq!(frame(&mut state, 1.8,
+                    w52_native_extended_edge(pos, 7, egui::TouchPhase::End)), [OverlayAction::Char(chosen)]);
+                assert!(state.extended_popup().is_none() && state.native_extended_touch.is_none());
+                assert!(frame(&mut state, 1.9, vec![]).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn w52_extended_touch_revocation_keeps_original_release_inert() {
+        for revoke in 0..5 {
+            let ctx = m5_steam_context();
+            let mut state = w52_native_extended_fixture(&ctx, 1.0, OskPositionMode::DockBottom);
+            let pos = state.native_extended_touch.as_ref().unwrap().strip.as_ref().unwrap().pills[1].center();
+            let mut events = vec![];
+            let mut input = OskInput::default();
+            match revoke {
+                0 => events = w52_native_extended_edge(pos, 8, egui::TouchPhase::Start),
+                1 => events.push(egui::Event::WindowFocused(false)),
+                2 => { input.confirm = true; input.rt = true; }
+                3 => { state.sync_target(Id::unique("w52-other-extended-owner"), ""); }
+                _ => { input.back = true; }
+            }
+            assert!(w41_steam_synthetic_frame(&ctx, &mut state, 1.0, 1.7, events, input).0.is_empty());
+            assert!(state.native_extended_touch.is_none());
+            assert!(w41_steam_synthetic_frame(&ctx, &mut state, 1.0, 1.8,
+                w52_native_extended_edge(pos, 7, egui::TouchPhase::End), OskInput::default()).0.is_empty());
+        }
+        let a = Rect::from_min_size(pos2(10.0, 10.0), vec2(20.0, 20.0));
+        let b = a.translate(vec2(30.0, 0.0));
+        let strip = NativeExtendedStrip::new(a.union(b),
+            Rect::from_min_max(Pos2::ZERO, pos2(50.0, 40.0)), &[a, b]).unwrap();
+        assert_eq!(strip.variant(a.center()), Some(0));
+        assert_eq!(strip.variant(b.center()), None, "a partly clipped pill is not a live choice");
+    }
+
+    #[test]
+    fn w52_screen_shift_cycles_independently_of_caps_on_real_keyboard() {
+        let ctx = m5_steam_context();
+        let mut state = w41_steam_fixture();
+        state.apply_preferences(OskPreferences { enabled_languages: vec![OskInputLanguage::EnUsQwerty],
+            ..Default::default() });
+        state.allow_pinyin(false);
+        state.sync_target(Id::unique("w52-shift-owner"), "");
+        let mut now = 1.0;
+        let frame = |state: &mut OskState, now: f64, events, input|
+            w41_steam_synthetic_frame(&ctx, state, 1.0, now, events, input).0;
+        assert!(frame(&mut state, now, vec![], OskInput::default()).is_empty());
+        let mut tap = |state: &mut OskState, id| {
+            now += 0.1;
+            assert!(frame(state, now, vec![], OskInput::default()).is_empty());
+            let pos = w41_cap_rect(state, id).center();
+            now += 0.1;
+            assert!(frame(state, now, w18_osk_pointer_edge(pos, true), OskInput::default()).is_empty());
+            now += 0.1;
+            frame(state, now, w18_osk_pointer_edge(pos, false), OskInput::default())
+        };
+        let shift = Id::unique(("bp-osk-k", 3usize, 0usize));
+        let number = Id::unique(("bp-osk-k", 0usize, 1usize));
+        assert_eq!(state.steam_shift_visual(), SteamOskShiftVisual::Idle);
+        assert!(tap(&mut state, shift).is_empty());
+        assert_eq!(state.steam_shift_visual(), SteamOskShiftVisual::OneShot);
+        assert!(tap(&mut state, shift).is_empty());
+        assert_eq!(state.steam_shift_visual(), SteamOskShiftVisual::Locked);
+        let mut draft = String::new();
+        for expected in ["!", "!!"] {
+            let actions = tap(&mut state, number);
+            assert_eq!(actions, [OverlayAction::Char('!')]);
+            // Apply the emitted action through the existing editor, as a
+            // launcher field does; it must not consume sticky Shift.
+            apply_overlay_action(&mut state, &mut draft, actions[0], None, false);
+            assert_eq!(draft, expected);
+            assert_eq!(state.steam_shift_visual(), SteamOskShiftVisual::Locked);
+        }
+        assert!(tap(&mut state, shift).is_empty());
+        assert_eq!(state.steam_shift_visual(), SteamOskShiftVisual::Idle);
+        assert_eq!(tap(&mut state, number), [OverlayAction::Char('1')]);
+        assert!(tap(&mut state, shift).is_empty());
+        assert_eq!(state.steam_shift_visual(), SteamOskShiftVisual::OneShot);
+        let actions = tap(&mut state, number);
+        assert_eq!(actions, [OverlayAction::Char('!')]);
+        apply_overlay_action(&mut state, &mut draft, actions[0], None, false);
+        assert_eq!(draft, "!!!");
+        assert_eq!(state.steam_shift_visual(), SteamOskShiftVisual::Idle);
+        assert!(tap(&mut state, shift).is_empty());
+        assert!(tap(&mut state, shift).is_empty());
+        let caps = state.caps;
+        assert_eq!(state.steam_shift_visual(), SteamOskShiftVisual::Locked);
+        now += 0.1;
+        assert!(frame(&mut state, now, vec![], OskInput { l3: true, ..Default::default() }).is_empty());
+        assert_ne!(state.caps, caps);
+        assert_eq!(state.steam_shift_visual(), SteamOskShiftVisual::Locked);
+        state.sync_target(Id::unique("w52-next-shift-owner"), "");
+        assert_eq!(state.steam_shift_visual(), SteamOskShiftVisual::Idle);
+        let mut protected = OskState::game_draft();
+        assert!(!protected.steam_shift_cycle(&ctx));
+        protected.toggle_screen_shift(false);
+        protected.toggle_screen_shift(false);
+        assert_eq!(protected.steam_shift_visual(), SteamOskShiftVisual::Idle);
     }
 
     fn w41_focus_fill(shape: &egui::Shape, rect: Rect) -> bool {
