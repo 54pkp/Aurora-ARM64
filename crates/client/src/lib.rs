@@ -1660,6 +1660,8 @@ pub enum Command {
     PostStatusScoped(StatusPostRequest),
     ReadHomeFriendThread(HomeFriendThreadRequest),
     ReadDetailFriendThread(HomeFriendThreadRequest),
+    HomeFriendThreadAction(FriendThreadActionRequest),
+    DetailFriendThreadAction(FriendThreadActionRequest),
     Hub(hub::Request),
     /// Reply to a game's `ISteamUtils::ShowGamepadTextInput` or
     /// `ShowFloatingGamepadTextInput` request (`714` / `738`).
@@ -2073,6 +2075,8 @@ impl std::fmt::Debug for Command {
             Command::Hub(hub::Request::PostStatus { app_id, .. }) => f.debug_struct("HubPostStatus").field("app_id", app_id).finish_non_exhaustive(),
             Command::ReadHomeFriendThread(_) => f.write_str("ReadHomeFriendThread"),
             Command::ReadDetailFriendThread(_) => f.write_str("ReadDetailFriendThread"),
+            Command::HomeFriendThreadAction(_) => f.write_str("HomeFriendThreadAction"),
+            Command::DetailFriendThreadAction(_) => f.write_str("DetailFriendThreadAction"),
             Command::Hub(req) => f.debug_tuple("Hub").field(req).finish(),
             // Do not log the voice target, device names or per-person volume map.
             Command::Voice(_) => f.write_str("Voice(..)"),
@@ -3462,12 +3466,20 @@ impl VoiceRooms {
 struct HomeFriendThreadLease {
     refreshed: std::sync::Mutex<std::time::Instant>,
     active: std::sync::atomic::AtomicU64,
+    action_revision: std::sync::atomic::AtomicU64,
     // Absent only on the existing Home source. A Detail read has a weak
     // capability to the exact successful UserNews snapshot.
     detail_snapshot: Option<std::sync::Weak<std::sync::atomic::AtomicBool>>,
 }
 
 impl HomeFriendThreadLease {
+    fn action_current(&self, attempt: u64, revision: u64) -> bool {
+        use std::sync::atomic::Ordering;
+        attempt != 0 && revision != 0 && self.source_current()
+            && self.active.load(Ordering::Acquire) == attempt
+            && self.action_revision.load(Ordering::Acquire) == revision
+            && self.refreshed.lock().is_ok_and(|at| at.elapsed() < std::time::Duration::from_secs(2))
+    }
     fn source_current(&self) -> bool {
         self.detail_snapshot.as_ref().is_none_or(|weak| weak.upgrade()
             .is_some_and(|v| v.load(std::sync::atomic::Ordering::Acquire)))
@@ -3482,6 +3494,7 @@ fn fresh_home_thread_number(counter: &std::sync::atomic::AtomicU64) -> Option<u6
 // Both source domains share one unique visit namespace, so an older-page
 // cursor from Home can never collide with a Detail visit of the same post.
 static FRIEND_THREAD_VISITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static FRIEND_THREAD_ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub struct HomeFriendThreadVisit {
     target: feed::FriendStatusThread,
@@ -3518,6 +3531,7 @@ impl HomeFriendThreadVisit {
             lease: Arc::new(HomeFriendThreadLease {
                 refreshed: std::sync::Mutex::new(std::time::Instant::now()),
                 active: std::sync::atomic::AtomicU64::new(0),
+                action_revision: std::sync::atomic::AtomicU64::new(1),
                 detail_snapshot: None,
             }),
         })
@@ -3529,7 +3543,7 @@ impl HomeFriendThreadVisit {
     }
 
     pub fn keep_visible(&self, state: &State, post: &feed::Post, language: &str) -> bool {
-        if !self.is_current(state, post, language) { return false; }
+        if !self.is_current(state, post, language) { self.cancel_actions(); return false; }
         self.renew_visible()
     }
 
@@ -3539,13 +3553,30 @@ impl HomeFriendThreadVisit {
         // An expired in-flight attempt cannot be renewed. After the attempt
         // has been dropped, an explicit Retry on this still-exact visit can
         // renew an idle lease and start from the first page.
-        if self.lease.active.load(std::sync::atomic::Ordering::Acquire) != 0
-            && refreshed.elapsed() >= std::time::Duration::from_secs(2)
-        { return false; }
+        if refreshed.elapsed() >= std::time::Duration::from_secs(2) {
+            if self.lease.active.load(std::sync::atomic::Ordering::Acquire) != 0 { return false; }
+            // Even idle renewal after a visibility gap must not resurrect
+            // a previous explicit action review.
+            if self.lease.action_revision.fetch_update(std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire, |n| (n != 0).then(|| n.checked_add(1)).flatten()).is_err() {
+                self.lease.action_revision.store(0,std::sync::atomic::Ordering::Release);
+                return false;
+            }
+        }
         *refreshed = std::time::Instant::now();
         true
     }
 
+    /// B/close/selection/permission loss retires unsubmitted reviews.
+    /// An already-admitted remote operation may be indeterminate; cancel its
+    /// pending handle as well. Never resubmit an unknown result automatically.
+    pub fn cancel_actions(&self) {
+        use std::sync::atomic::Ordering;
+        if self.lease.action_revision.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+            |n| (n != 0).then(|| n.checked_add(1)).flatten()).is_err() {
+            self.lease.action_revision.store(0,Ordering::Release);
+        }
+    }
     pub fn target(&self) -> &feed::FriendStatusThread { &self.target }
 }
 
@@ -3598,6 +3629,7 @@ impl DetailFriendThreadVisit {
                 lease: Arc::new(HomeFriendThreadLease {
                     refreshed: std::sync::Mutex::new(std::time::Instant::now()),
                     active: std::sync::atomic::AtomicU64::new(0),
+                    action_revision: std::sync::atomic::AtomicU64::new(1),
                     detail_snapshot: Some(Arc::downgrade(&snapshot.live)),
                 }),
             },
@@ -3616,9 +3648,11 @@ impl DetailFriendThreadVisit {
     pub fn keep_visible(&self, state: &State, post: &model::detail_social::AppUserNewsEvent,
         language: &str) -> bool
     {
-        self.is_current(state, post, language) && self.inner.renew_visible()
+        if !self.is_current(state, post, language) { self.cancel_actions(); return false; }
+        self.inner.renew_visible()
     }
 
+    pub fn cancel_actions(&self) { self.inner.cancel_actions(); }
     pub fn target(&self) -> &feed::FriendStatusThread { self.inner.target() }
 }
 
@@ -3713,6 +3747,166 @@ impl Drop for HomeFriendThreadPending {
     }
 }
 
+/// Opaque, move-only action review. A caller can display the original intent
+/// and server-read rating, but cannot change its destination or mint a write.
+pub struct FriendThreadActionOffer {
+    reviewed: feed::PreparedAction,
+    valid: std::sync::Weak<HomeFriendThreadLease>,
+    revision: u64,
+    access: HomeFriendThreadAccess,
+    review_live: std::sync::Weak<std::sync::atomic::AtomicBool>,
+}
+impl FriendThreadActionOffer {
+    pub fn intent(&self) -> &feed::FriendThreadIntent { self.reviewed.intent() }
+    pub fn rating(&self) -> Option<feed::FriendThreadRating> { self.reviewed.rating() }
+    /// A live actor review is necessary, not sufficient: the UI also checks
+    /// its exact visibly selected source via visit.is_current before Confirm.
+    pub fn is_live(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.access.is_current() && std::time::Instant::now() < self.reviewed.expires()
+            && self.review_live.upgrade().is_some_and(|live| live.load(Ordering::Acquire))
+            && self.valid.upgrade().is_some_and(|lease| lease.source_current()
+                && lease.action_revision.load(Ordering::Acquire) == self.revision
+                && lease.refreshed.lock().is_ok_and(|at| at.elapsed() < std::time::Duration::from_secs(2)))
+    }
+}
+
+pub enum FriendThreadActionReply {
+    Review(FriendThreadActionOffer),
+    Confirmed(feed::FriendThreadActionEffect),
+    Unavailable,
+    Changed,
+    Unknown,
+}
+struct ActionDelivery {
+    reply: FriendThreadActionReply,
+    access: Option<HomeFriendThreadAccess>,
+}
+
+/// Cloneable queue envelope, with a single move-only claimed action.
+#[derive(Clone)]
+pub struct FriendThreadActionRequest(Arc<std::sync::Mutex<Option<ClaimedFriendThreadAction>>>);
+pub(crate) struct ClaimedFriendThreadAction {
+    pub(crate) target: feed::FriendStatusThread,
+    pub(crate) family_id: u64,
+    pub(crate) phase: Option<feed::ActionPhase>,
+    pub(crate) previous_access: Option<HomeFriendThreadAccess>,
+    pub(crate) previous_review: Option<std::sync::Weak<std::sync::atomic::AtomicBool>>,
+    attempt: u64,
+    revision: u64,
+    deadline: Option<std::time::Instant>,
+    valid: std::sync::Weak<HomeFriendThreadLease>,
+    reply: tokio::sync::oneshot::Sender<ActionDelivery>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+impl FriendThreadActionRequest {
+    fn new(request: ClaimedFriendThreadAction) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(Some(request))))
+    }
+    pub(crate) fn claim_for_slot(self, occupied: bool) -> Option<ClaimedFriendThreadAction> {
+        let request = self.0.lock().ok()?.take()?;
+        if occupied { request.finish(None, None); None } else { Some(request) }
+    }
+}
+impl ClaimedFriendThreadAction {
+    pub(crate) fn is_detail_source(&self) -> Option<bool> {
+        Some(self.valid.upgrade()?.detail_snapshot.is_some())
+    }
+    pub(crate) fn current(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let (valid, attempt, revision, deadline) =
+            (self.valid.clone(), self.attempt, self.revision, self.deadline);
+        move || deadline.is_none_or(|time| std::time::Instant::now() < time)
+            && valid.upgrade().is_some_and(|lease| lease.action_current(attempt, revision))
+    }
+    pub(crate) fn review_current(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        use std::sync::atomic::Ordering;
+        let (valid, revision) = (self.valid.clone(), self.revision);
+        move || valid.upgrade().is_some_and(|lease| lease.source_current()
+            && lease.action_revision.load(Ordering::Acquire) == revision
+            && lease.refreshed.lock().is_ok_and(|at| at.elapsed() < std::time::Duration::from_secs(2)))
+    }
+    pub(crate) fn finish(self, result: Option<(Result<feed::ActionResult, feed::FriendThreadActionError>, HomeFriendThreadAccess)>,
+        review_live: Option<std::sync::Weak<std::sync::atomic::AtomicBool>>) {
+        use feed::{ActionResult, FriendThreadActionError as Error};
+        let (reply, access) = match result {
+            Some((result, access)) if access.is_current() && (self.current())() => {
+                let reply = match result {
+                    Ok(ActionResult::Review(reviewed)) => match review_live {
+                        Some(review_live) => FriendThreadActionReply::Review(FriendThreadActionOffer {
+                            reviewed, valid: self.valid.clone(), revision: self.revision,
+                            access: HomeFriendThreadAccess(access.0.clone()), review_live,
+                        }),
+                        None => FriendThreadActionReply::Unknown,
+                    },
+                    Ok(ActionResult::Confirmed(effect)) => FriendThreadActionReply::Confirmed(effect),
+                    Err(Error::Unavailable) => FriendThreadActionReply::Unavailable,
+                    Err(Error::Changed) => FriendThreadActionReply::Changed,
+                    Err(Error::Unverified | Error::Retired) => FriendThreadActionReply::Unknown,
+                };
+                (reply, Some(access))
+            }
+            _ => (FriendThreadActionReply::Unknown, None),
+        };
+        if self.reply.send(ActionDelivery { reply, access }).is_ok() { (self.wake)(); }
+    }
+}
+
+pub struct FriendThreadActionPending {
+    attempt: u64,
+    revision: u64,
+    recv: tokio::sync::oneshot::Receiver<ActionDelivery>,
+    valid: std::sync::Weak<HomeFriendThreadLease>,
+    done: bool,
+}
+impl FriendThreadActionPending {
+    fn release(&mut self) {
+        use std::sync::atomic::Ordering;
+        if self.done { return; }
+        self.done = true;
+        if let Some(lease) = self.valid.upgrade() {
+            let _ = lease.active.compare_exchange(self.attempt, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+    pub fn is_finished(&self) -> bool { self.done }
+    fn poll_current(&mut self, visit: &HomeFriendThreadVisit, current: bool) -> Option<FriendThreadActionReply> {
+        use tokio::sync::oneshot::error::TryRecvError;
+        if self.done { return None; }
+        if !current || !self.valid.ptr_eq(&Arc::downgrade(&visit.lease))
+            || !visit.lease.action_current(self.attempt, self.revision) {
+            self.release();
+            return None; // obsolete outcome must not appear in the new visit
+        }
+        let result = match self.recv.try_recv() {
+            Ok(delivery) if delivery.access.as_ref().is_some_and(|access| !access.is_current()) =>
+                { self.release(); return None; }
+            Ok(delivery) => match delivery.reply {
+                FriendThreadActionReply::Review(offer) if !offer.review_live.upgrade().is_some_and(|live|
+                    live.load(std::sync::atomic::Ordering::Acquire)) => { self.release(); return None; }
+                reply => reply,
+            },
+            Err(TryRecvError::Closed) => FriendThreadActionReply::Unknown,
+            Err(TryRecvError::Empty) => return None,
+        };
+        self.release(); // only then may the reviewed offer be confirmed
+        Some(result)
+    }
+    pub fn poll_home(&mut self, visit: &HomeFriendThreadVisit, state: &State,
+        post: &feed::Post, language: &str) -> Option<FriendThreadActionReply> {
+        let current=visit.is_current(state, post, language);
+        if !current { visit.cancel_actions(); }
+        self.poll_current(visit, current)
+    }
+    pub fn poll_detail(&mut self, visit: &DetailFriendThreadVisit, state: &State,
+        post: &model::detail_social::AppUserNewsEvent, language: &str) -> Option<FriendThreadActionReply> {
+        let current=visit.is_current(state, post, language);
+        if !current { visit.cancel_actions(); }
+        self.poll_current(&visit.inner, current)
+    }
+}
+impl Drop for FriendThreadActionPending {
+    fn drop(&mut self) { self.release(); }
+}
+
 #[cfg(test)]
 mod home_friend_thread_claim_tests {
     use super::*;
@@ -3740,6 +3934,7 @@ mod home_friend_thread_claim_tests {
             lease: Arc::new(HomeFriendThreadLease {
                 refreshed: std::sync::Mutex::new(std::time::Instant::now()),
                 active: std::sync::atomic::AtomicU64::new(0),
+                action_revision: std::sync::atomic::AtomicU64::new(1),
                 detail_snapshot: None,
             }),
         }
@@ -3767,6 +3962,36 @@ mod home_friend_thread_claim_tests {
             panic!("wrong home-thread command");
         };
         request
+    }
+
+    #[test]
+    fn w52_friend_action_queue_claim_cancel_and_revision_are_one_shot() {
+        let visit=visit();
+        let (client, mut rx)=engine();
+        let pending=client.enqueue_friend_thread_action(&visit,
+            Some(feed::FriendThreadIntent::Reply("synthetic".into())),None,||{}).unwrap();
+        assert!(client.enqueue_friend_thread_action(&visit,
+            Some(feed::FriendThreadIntent::SetUpvoted(true)),None,||{}).is_none());
+        let queued=rx.try_recv().unwrap();
+        let Command::HomeFriendThreadAction(request)=Command::clone(queued.transfer_parts().0)
+            else{panic!("wrong scope")};
+        let duplicate=request.clone();
+        let claim=request.claim_for_slot(false).unwrap();
+        assert!(duplicate.claim_for_slot(false).is_none());
+        let active=claim.current();
+        let review=claim.review_current();
+        assert!(active() && review());
+        drop(pending);
+        assert!(!active()); // no live submission after cancellation
+        visit.cancel_actions();
+        assert!(!review()); // no resurrecting a previously reviewed intent
+        let next=client.enqueue_friend_thread_action(&visit,
+            Some(feed::FriendThreadIntent::SetUpvoted(true)),None,||{}).unwrap();
+        claim.finish(None,None);
+        assert!(!active());
+        assert!(visit.lease.active.load(Ordering::Acquire)!=0);
+        drop(next);
+        assert_eq!(visit.lease.active.load(Ordering::Acquire),0);
     }
 
     fn detail_fixture(posts: Vec<model::detail_social::AppUserNewsEvent>) -> State {
@@ -4155,11 +4380,10 @@ impl Client {
     fn enqueue_friend_thread_read(&self, visit: &HomeFriendThreadVisit,
         cursor: Option<feed::FriendThreadCursor>, wake: impl Fn() + Send + Sync + 'static,
     ) -> Option<HomeFriendThreadPending> {
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::atomic::Ordering;
         if !visit.lease.source_current() { return None; }
         let ClientTx::Engine(tx, inbox) = &self.tx else { return None; };
-        static ATTEMPTS: AtomicU64 = AtomicU64::new(1);
-        let attempt = fresh_home_thread_number(&ATTEMPTS)?;
+        let attempt = fresh_home_thread_number(&FRIEND_THREAD_ATTEMPTS)?;
         visit.lease.active.compare_exchange(0, attempt, Ordering::AcqRel, Ordering::Acquire).ok()?;
         let (reply, recv) = tokio::sync::oneshot::channel();
         let valid = Arc::downgrade(&visit.lease);
@@ -4171,6 +4395,81 @@ impl Client {
         let command = if visit.lease.detail_snapshot.is_some() {
             Command::ReadDetailFriendThread(request)
         } else { Command::ReadHomeFriendThread(request) };
+        tx.send(session::Queued::new(command, inbox)).ok()?;
+        Some(pending)
+    }
+
+    /// First distinct explicit gesture. Performs a fresh read, not a write.
+    pub fn try_prepare_home_friend_thread_action(&self, visit: &HomeFriendThreadVisit,
+        state: &State, post: &feed::Post, language: &str, intent: feed::FriendThreadIntent,
+        wake: impl Fn() + Send + Sync + 'static) -> Option<FriendThreadActionPending> {
+        if !visit.is_current(state, post, language) { visit.cancel_actions(); return None; }
+        self.enqueue_friend_thread_action(visit, Some(intent), None, wake)
+    }
+    pub fn try_prepare_detail_friend_thread_action(&self, visit: &DetailFriendThreadVisit,
+        state: &State, post: &model::detail_social::AppUserNewsEvent, language: &str,
+        intent: feed::FriendThreadIntent, wake: impl Fn() + Send + Sync + 'static)
+        -> Option<FriendThreadActionPending> {
+        if !visit.is_current(state, post, language) { visit.cancel_actions(); return None; }
+        self.enqueue_friend_thread_action(&visit.inner, Some(intent), None, wake)
+    }
+
+    /// Second distinct explicit confirmation gesture, consuming its exact
+    /// review once. No caller can substitute new text, target, or rating.
+    pub fn try_confirm_home_friend_thread_action(&self, visit: &HomeFriendThreadVisit,
+        state: &State, post: &feed::Post, language: &str, offer: FriendThreadActionOffer,
+        wake: impl Fn() + Send + Sync + 'static) -> Option<FriendThreadActionPending> {
+        if !visit.is_current(state, post, language) { visit.cancel_actions(); return None; }
+        self.enqueue_friend_thread_action(visit, None, Some(offer), wake)
+    }
+    pub fn try_confirm_detail_friend_thread_action(&self, visit: &DetailFriendThreadVisit,
+        state: &State, post: &model::detail_social::AppUserNewsEvent, language: &str,
+        offer: FriendThreadActionOffer, wake: impl Fn() + Send + Sync + 'static)
+        -> Option<FriendThreadActionPending> {
+        if !visit.is_current(state, post, language) { visit.cancel_actions(); return None; }
+        self.enqueue_friend_thread_action(&visit.inner, None, Some(offer), wake)
+    }
+
+    fn enqueue_friend_thread_action(&self, visit: &HomeFriendThreadVisit,
+        intent: Option<feed::FriendThreadIntent>, offer: Option<FriendThreadActionOffer>,
+        wake: impl Fn() + Send + Sync + 'static) -> Option<FriendThreadActionPending> {
+        use std::sync::atomic::Ordering;
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return None; };
+        if !visit.lease.source_current() { return None; }
+        let refreshed = visit.lease.refreshed.lock().ok()?;
+        if refreshed.elapsed() >= std::time::Duration::from_secs(2) { return None; }
+        let attempt = fresh_home_thread_number(&FRIEND_THREAD_ATTEMPTS)?;
+        visit.lease.active.compare_exchange(0, attempt, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        let (reply, recv) = tokio::sync::oneshot::channel();
+        let valid = Arc::downgrade(&visit.lease);
+        // RAII releases the active claim on every rejected/failed enqueue.
+        let mut pending = FriendThreadActionPending {
+            attempt, revision: 0, recv, valid: valid.clone(), done: false,
+        };
+        let (phase, revision, deadline, previous_access, previous_review) = match (intent, offer) {
+            (Some(intent), None) if intent.valid() => {
+                let revision = visit.lease.action_revision.fetch_update(
+                    Ordering::AcqRel, Ordering::Acquire, |n| (n != 0).then(|| n.checked_add(1)).flatten()).ok()?.checked_add(1)?;
+                (feed::ActionPhase::Prepare(intent), revision, None, None, None)
+            }
+            (None, Some(offer)) if offer.valid.ptr_eq(&valid)
+                && offer.revision == visit.lease.action_revision.load(Ordering::Acquire)
+                && offer.access.is_current() && offer.reviewed.matches(&visit.target)
+                && offer.review_live.upgrade().is_some_and(|live| live.load(Ordering::Acquire)) => {
+                let deadline = offer.reviewed.expires();
+                (feed::ActionPhase::Confirm(offer.reviewed), offer.revision, Some(deadline), Some(offer.access), Some(offer.review_live))
+            }
+            _ => return None,
+        };
+        pending.revision = revision;
+        drop(refreshed);
+        let request = FriendThreadActionRequest::new(ClaimedFriendThreadAction {
+            target: visit.target.clone(), family_id: visit.family_id, phase: Some(phase),
+            previous_access, previous_review, attempt, revision, deadline, valid, reply, wake: Arc::new(wake),
+        });
+        let command = if visit.lease.detail_snapshot.is_some() {
+            Command::DetailFriendThreadAction(request)
+        } else { Command::HomeFriendThreadAction(request) };
         tx.send(session::Queued::new(command, inbox)).ok()?;
         Some(pending)
     }

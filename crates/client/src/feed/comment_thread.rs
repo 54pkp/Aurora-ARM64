@@ -1,4 +1,5 @@
-//! Read-only CM comments for a currently authorized, visible Friend Status.
+//! CM comments for a currently authorized, visible Friend Status.
+//! Explicit mutation lives in the separate two-step action module.
 //!
 //! Local SteamUI protocol: UserNews UserStatus's eventtime is the same
 //! Player.GetPostedStatus postid and UserStatusPublished gidfeature. The
@@ -12,6 +13,10 @@ use net::{Connection, Packet, emsg, eresult};
 use prost::Message;
 use proto::{CMsgProtoBufHeader, CPlayerGetPostedStatusRequest, CPlayerGetPostedStatusResponse};
 use std::{collections::HashSet, future::Future, time::Duration};
+
+mod actions;
+pub use actions::{FriendThreadActionEffect, FriendThreadActionError, FriendThreadIntent, FriendThreadRating};
+pub(crate) use actions::{ActionPhase, ActionResult, PreparedAction, perform_friend_thread_action};
 
 const STATUS_THREAD: u32 = 15; // ECommentThreadTypeUserStatusPublished
 const THREAD_METHOD: &str = "Community.GetCommentThread#1";
@@ -277,7 +282,8 @@ impl FriendThreadReceipt {
 }
 
 // Subset of the locally verified SteamUI protobuf. Do not decode deleted
-// lists, IP/user reaction metadata, or the server's write capability.
+// lists, IP/user reaction metadata, or voter metadata. Optional action witnesses are used only by the separate
+// explicit action path.
 #[derive(Clone, PartialEq, Message)]
 struct GetThread {
     #[prost(fixed64, optional, tag = "1")]
@@ -328,6 +334,12 @@ struct WirePage {
     count: Option<i32>,
     #[prost(int32, optional, tag = "7")]
     total: Option<i32>,
+    #[prost(int32, optional, tag = "8")]
+    upvotes: Option<i32>,
+    #[prost(bool, optional, tag = "11")]
+    user_upvoted: Option<bool>,
+    #[prost(bool, optional, tag = "15")]
+    can_post: Option<bool>,
     #[prost(uint32, optional, tag = "16")]
     kind: Option<u32>,
     #[prost(fixed64, optional, tag = "17")]
@@ -608,6 +620,7 @@ mod tests {
             count: Some(rows.len() as i32), comments: rows, actor: Some(actor()), thread_id: Some(55),
             start: Some(start), total: Some(total), kind: Some(STATUS_THREAD),
             feature: Some(101), feature2: None,
+            upvotes: None, user_upvoted: None, can_post: None,
         }
     }
 
