@@ -975,6 +975,51 @@ mod w52_net_join_owner_tests {
     }
 
     #[test]
+    fn w52_controls_equality_distinguishes_private_join_receipt_and_retry_identity() {
+        let now = Instant::now();
+        let initial = Controls {
+            wifi_join_reply: Some(WifiJoinReply {
+                ticket: 7,
+                at: now,
+                result: Err(RadioError::Unconfirmed),
+                saved_retry: Some(WifiAp {
+                    device: WifiScanDevice {
+                        name: "wlan-fixture".into(),
+                        object: "/fixture/device/4".into(),
+                    },
+                    bssid: PEER.into(),
+                    ssid: "fixture".into(),
+                    security: WifiSecurity::Wpa2,
+                    saved_uuid: Some(UUID.into()),
+                }),
+            }),
+            ..Controls::default()
+        };
+        // Compare the real projected Controls without emitting private identifiers.
+        assert!(initial == initial.clone());
+        let check = |change: fn(&mut WifiJoinReply)| {
+            let mut altered = initial.clone();
+            change(altered.wifi_join_reply.as_mut().unwrap());
+            assert!(initial != altered);
+        };
+        check(|r| r.ticket += 1);
+        check(|r| r.at = r.at + Duration::from_millis(1));
+        check(|r| r.result = Ok(()));
+        check(|r| r.saved_retry = None);
+        check(|r| r.saved_retry.as_mut().unwrap().device.name = "wlan-other".into());
+        check(|r| r.saved_retry.as_mut().unwrap().device.object = "/fixture/device/5".into());
+        check(|r| r.saved_retry.as_mut().unwrap().bssid = "02:00:00:00:00:14".into());
+        check(|r| r.saved_retry.as_mut().unwrap().ssid = "other-fixture".into());
+        check(|r| r.saved_retry.as_mut().unwrap().security = WifiSecurity::Wpa3);
+        check(|r| r.saved_retry.as_mut().unwrap().saved_uuid = None);
+        check(|r| r.saved_retry.as_mut().unwrap().saved_uuid =
+            Some("550e8400-e29b-41d4-a716-446655440001".into()));
+        let mut retired = initial.clone();
+        retired.wifi_join_reply = None;
+        assert!(initial != retired);
+    }
+
+    #[test]
     fn w52_saved_ap_retry_cannot_migrate_to_same_name_or_revive_after_removal() {
         let now = Instant::now();
         let mut s = state(now);
@@ -1099,7 +1144,7 @@ pub(super) struct WifiScanDevice {
     pub object: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct WifiAp {
     device: WifiScanDevice,
     bssid: String,
@@ -1151,7 +1196,7 @@ impl WifiAp {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct WifiJoinReply {
     ticket: u64,
     at: Instant,

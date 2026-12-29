@@ -5498,7 +5498,7 @@ fn draw_home_friend_activity(
     // cached roster owner alone. The shared composer emits a local intent;
     // there is no direct send (or new unhandled HomeAction) in this renderer.
     if let Some(owner) = owner.filter(|_| !matches!(activity, HomeFriendActivity::Offline | HomeFriendActivity::Inactive)) {
-        let scope = ui.ctx().data(|d| d.get_temp::<HomeOpenState>(home_open_state_id(ui)))
+        let scope = ui.ctx().data(|d| d.get_temp::<HomeOpenState>(home_id))
             .and_then(|state| state.scope)
             .filter(|scope| scope.tab == HomeTab::Friends && scope.visit == bp.page_focus_epoch)
             .and_then(|scope| scope.account.filter(|&(id,login)| id == owner && login != 0))
@@ -6330,6 +6330,32 @@ fn advance_horizontal_scroller(
 mod tests {
     use super::*;
     use egui::Shape;
+
+    #[test]
+    fn w52_m17h_home_friend_activity_reuses_viewport_key_outside_context_lock() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let mut bp = BigPicture::default();
+        let mut painted = false;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+            ..Default::default() }, |ui| {
+            if ui.ctx().current_pass_index() != 0 { return; }
+            ui.set_clip_rect(screen);
+            // A cached roster owner alone is not an authenticated composer.
+            // Exercise the actual read with a mismatched current scope.
+            begin_home_open_frame(&bp, ui, screen, HomeTab::Friends, Some((43, 9)), 1.0, false, false);
+            let (height, action) = draw_home_friend_activity(&mut bp, ui, 20.0, 20.0, 400.0, screen,
+                &HomeFriendActivity::Loading, Some(42), 1.0, screen, true);
+            assert!(height > 0.0);
+            assert_eq!(action, None);
+            let key = home_open_state_id(ui);
+            let observed = ui.ctx().data(|d| d.get_temp::<HomeOpenState>(key)).unwrap();
+            assert_eq!(observed.scope.unwrap().account, Some((43, 9)));
+            painted = true;
+        });
+        out.textures_delta.clear();
+        assert!(painted);
+    }
 
     // Existing one-pass art tests still sample only their requested output
     // frame. Prime the actual layout's registration without invoking loaders.

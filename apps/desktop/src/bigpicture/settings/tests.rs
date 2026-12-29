@@ -423,8 +423,7 @@ fn w17_display_collapsed_root_shows_real_brightness_refresh_night_and_dock() {
     assert_eq!(w17_read_display_order(&view), [
         "Brightness", "disp-refresh-rate", DISPLAY_COLOR_DISCLOSURE, "disp-night-mode", "disp-dock-scaling", "HDR",
     ]);
-    assert!(matches!(&view[2], Row::Button {label, act:Act::Effect(_), danger:false, ..}
-        if label == t!("Adjust Display Colors")));
+    w17_assert_color_editor_entry(&view);
     assert!(!view.iter().any(display_color_group_member));
 }
 
@@ -435,19 +434,54 @@ fn w17_expanded_display_has_every_real_original_color_control_no_placeholders() 
         "Brightness", "disp-refresh-rate", DISPLAY_COLOR_DISCLOSURE, "disp-color-preset", "disp-vibrancy",
         "disp-color-temp", "preview", "disp-color-reset", "disp-night-mode", "disp-dock-scaling", "HDR",
     ]);
-    assert!(matches!(&view[2], Row::Button {label,..}
-        if label == t!("Hide Display Color Controls")));
-    assert!(matches!(&view[6], Row::ColorPreview { hdr_bypass:true,.. }));
-    let empty = steam_display_with_color_disclosure(vec![Row::Info {
-        label:"Unavailable".into(), value:"".into()
-    }], false);
-    assert_eq!(w17_read_display_order(&empty), ["Unavailable"]);
+    // The independent color editor now owns the original Adjust action in
+    // both projections. Expansion must not turn it into a stale Hide button
+    // or a placeholder. The exact sequence above still forbids reordering,
+    // missing rows and duplicate controls.
+    w17_assert_color_editor_entry(&view);
+    for wanted in ["disp-color-preset", "disp-vibrancy", "disp-color-temp"] {
+        let mut found = view.iter().filter(|r| matches!(r, Row::Choice { key, .. } if key == wanted));
+        assert!(matches!(found.next(), Some(Row::Choice {
+            label, note, value, at_start: false, at_end: false, step, ..
+        }) if label == wanted && note == "fixture-note" && value == &format!("fixture-value:{wanted}")
+            && step.menu.is_none()), "original color choice {wanted} must retain its input payload");
+        assert!(found.next().is_none(), "duplicate color choice {wanted}");
+    }
+    let mut previews = view.iter().filter(|row| matches!(row, Row::ColorPreview { .. }));
+    assert!(matches!(previews.next(), Some(Row::ColorPreview { params, hdr_bypass: true })
+        if *params == w17_color_fixture()));
+    assert!(previews.next().is_none());
+    assert!(matches!(view.iter().find(|r| matches!(r, Row::Button { key, .. } if key == "disp-color-reset")),
+        Some(Row::Button { label, act: Act::Effect(_), danger: false, checked: false, .. }) if label == "Reset"));
+    assert_eq!(view.iter().filter(|r| display_color_group_member(r)).count(), 5);
+    for expanded in [false, true] {
+        let empty = steam_display_with_color_disclosure(vec![Row::Info {
+            label:"Unavailable".into(), value:"".into()
+        }], expanded);
+        assert_eq!(w17_read_display_order(&empty), ["Unavailable"]);
+    }
+}
+
+fn w17_assert_color_editor_entry(view: &[Row]) {
+    let mut entries = view.iter().filter(|r| matches!(r, Row::Button { key, .. } if key == DISPLAY_COLOR_DISCLOSURE));
+    assert!(matches!(entries.next(), Some(Row::Button {
+        label, act: Act::Effect(_), danger: false, checked: false, ..
+    }) if label == t!("Adjust Display Colors")));
+    assert!(entries.next().is_none(), "a second editor entry would register a duplicate action");
+}
+
+fn w17_color_fixture() -> super::super::color_pass::DisplayColorParams {
+    super::super::color_pass::DisplayColorParams {
+        vibrancy: 1.2, temperature_k: 5100, ..Default::default()
+    }
 }
 
 fn w17_sample_display_rows() -> Vec<Row> {
-    let var = |key| choice(key, "sample", "", "x".into(), false, false, step_act(|_,_,_,_|{}));
+    // Distinct synthetic payloads are witnesses of the original Row::Choice
+    // values surviving projection, not inferred placeholder controls.
+    let var = |key: &str| choice(key, key, "fixture-note", format!("fixture-value:{key}"), false, false, step_act(|_,_,_,_|{}));
     steam_display_rows(vec![
-        Row::ColorPreview { params: super::super::color_pass::DisplayColorParams::default(), hdr_bypass: true },
+        Row::ColorPreview { params: w17_color_fixture(), hdr_bypass: true },
         var("disp-refresh-rate"), var("disp-color-preset"), var("disp-vibrancy"), var("disp-color-temp"),
         toggle("disp-night-mode", "Night", "", false, act(|_,_,_|{})),
         var("disp-dock-scaling"),

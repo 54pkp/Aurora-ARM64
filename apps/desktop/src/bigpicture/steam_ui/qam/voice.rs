@@ -399,12 +399,14 @@ mod tests {
             let up = || vec![cursor(false)];
             let mut gestures = Gestures::default();
             let theme = super::super::Theme::default();
+            // The drawer owns one Focus across its frames; rebuilding it for
+            // every release erases the observed down and correctly retires it.
+            let mut focus = crate::bigpicture::focus::Focus::default();
             let mut frame = |owner, scope, full, a, events| {
                 let mut chosen = None;
                 let mut output = ctx.run_ui(RawInput { screen_rect: Some(bounds), focused: true,
                     events, ..Default::default() }, |ui| {
                     let action = Action::Leave(scope);
-                    let mut focus = crate::bigpicture::focus::Focus::default();
                     focus.current = Some(action.id());
                     focus.begin(ui, None, a);
                     let clip = if full { bounds } else {
@@ -429,6 +431,13 @@ mod tests {
             assert_eq!(frame(2, next, true, false, up()), None, "new visit doesn't inherit touch");
             assert_eq!(frame(2, next, true, false, down()), None);
             assert_eq!(frame(2, next, true, false, up()), Some(Action::Leave(next)), "fresh same-row touch");
+            assert_eq!(frame(2, next, true, false, up()), None, "orphan release cannot repeat leave");
+            assert_eq!(frame(2, next, true, false, down()), None);
+            let outside = pos2(bounds.right() - 1.0, bounds.bottom() - 1.0);
+            assert_eq!(frame(2, next, true, false, vec![Event::PointerMoved(outside),
+                Event::PointerMoved(point), cursor(false)]), None, "leaving the row revokes the contact");
+            assert_eq!(frame(2, next, true, false, down()), None);
+            assert_eq!(frame(2, next, true, false, up()), Some(Action::Leave(next)), "next fresh contact remains usable");
         }
     }
 
