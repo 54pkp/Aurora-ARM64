@@ -32,6 +32,21 @@ const OBSERVE: Duration = Duration::from_millis(250);
 const LEASE: Duration = Duration::from_millis(650);
 const START_TIMEOUT: Duration = Duration::from_secs(2);
 const AUDIO_INTENT_TTL: Duration = Duration::from_secs(3);
+
+// Only the lease checks under test share this thread-local clock; a real
+// observer, producer or unrelated test always uses the platform clock.
+#[cfg(test)]
+thread_local! {
+    static TEST_LEASE_NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+fn lease_now() -> Instant {
+    #[cfg(test)]
+    if let Some(now) = TEST_LEASE_NOW.with(std::cell::Cell::get) {
+        return now;
+    }
+    Instant::now()
+}
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 pub(crate) const XR24: u32 = u32::from_le_bytes(*b"XR24");
 pub(crate) const AR24: u32 = u32::from_le_bytes(*b"AR24");
@@ -239,7 +254,7 @@ impl CaptureBinding {
     fn is_current(&self) -> bool {
         self.is_live()
             && self.observed.lock().is_ok_and(|sample| sample.as_ref().is_some_and(|o|
-                o.matches_at(&self.scope, self.eligible, &self.candidate, Instant::now())))
+                o.matches_at(&self.scope, self.eligible, &self.candidate, lease_now())))
             && self.is_live()
     }
 }
@@ -324,7 +339,7 @@ impl Worker {
         // A new worker can have no observation while probing; after its first
         // witness the observer must expose a dead worker, not a refreshable gap.
         if !self.observed.lock().is_ok_and(|sample|
-            sample.as_ref().is_none_or(|o| o.fresh_at(Instant::now())))
+            sample.as_ref().is_none_or(|o| o.fresh_at(lease_now())))
         {
             self.lose_source();
         }
@@ -332,13 +347,13 @@ impl Worker {
     }
     pub(super) fn touch(&self) {
         if self.live() {
-            if let Ok(mut at) = self.heartbeat.lock() { *at = Instant::now(); }
+            if let Ok(mut at) = self.heartbeat.lock() { *at = lease_now(); }
         }
     }
     pub(super) fn scope(&self) -> Option<RecordingScope> {
         if !self.live() { return None; }
         let scope = self.observed.lock().ok()?.as_ref()
-            .filter(|m| m.fresh_at(Instant::now())).map(|m| m.scope.clone())?;
+            .filter(|m| m.fresh_at(lease_now())).map(|m| m.scope.clone())?;
         self.live().then_some(scope)
     }
     fn cancel(&self) { retire_stream(&self.live,&self.inbox,StreamStatus::Closed); }
@@ -353,7 +368,7 @@ impl Worker {
     fn binding(&self, scope: &RecordingScope) -> io::Result<CaptureBinding> {
         if !self.live() { return Err(invalid()); }
         let observed = self.observed.lock().map_err(|_| invalid())?;
-        let sample = observed.as_ref().filter(|o| o.fresh_at(Instant::now()) && &o.scope == scope)
+        let sample = observed.as_ref().filter(|o| o.fresh_at(lease_now()) && &o.scope == scope)
             .ok_or_else(invalid)?;
         Ok(CaptureBinding { scope: sample.scope.clone(), eligible: sample.eligible,
             candidate: sample.candidate.clone(), live: self.live.clone(), heartbeat: self.heartbeat.clone(),
@@ -395,7 +410,7 @@ impl Drop for Worker { fn drop(&mut self) { self.cancel(); } }
 
 fn is_live(live: &Liveness, heartbeat: &Mutex<Instant>) -> bool {
     if !live.active() { return false; }
-    if !heartbeat.lock().is_ok_and(|at| at.elapsed() <= LEASE) {
+    if !heartbeat.lock().is_ok_and(|at| lease_now().saturating_duration_since(*at) <= LEASE) {
         live.end(StreamStatus::Lost);
         return false;
     }
@@ -993,21 +1008,58 @@ mod tests {
         }
     }
 
+    struct ScopedLeaseClock(Option<Instant>);
+    impl ScopedLeaseClock {
+        fn start(now: Instant) -> Self {
+            Self(TEST_LEASE_NOW.with(|slot| slot.replace(Some(now))))
+        }
+        fn set(&self, now: Instant) {
+            TEST_LEASE_NOW.with(|slot| slot.set(Some(now)));
+        }
+    }
+    impl Drop for ScopedLeaseClock {
+        fn drop(&mut self) {
+            TEST_LEASE_NOW.with(|slot| slot.set(self.0));
+        }
+    }
+
     #[test]
     fn w41_capture_live_heartbeat_does_not_extend_retired_observation() {
+        let start = Instant::now();
+        let clock = ScopedLeaseClock::start(start);
         let (worker,scope)=fixture_worker();
         let (_tx,rx)=mpsc::sync_channel(1);
         let mut frames=GameFrames { binding:worker.binding(&scope).unwrap(),frames:fixture_inbox(rx),delivered:None,audio_consumed:false };
         assert!(frames.is_live());
-        let now=Instant::now();
-        worker.observed.lock().unwrap().as_mut().unwrap().at=now.checked_sub(LEASE+TICK).unwrap();
+
+        // A heartbeat at the last valid instant is accepted, but it renews
+        // only the heartbeat, never the timestamp of the observed witness.
+        let boundary = start + LEASE;
+        clock.set(boundary);
         worker.touch();
         assert!(worker.live());
+        assert!(frames.is_live());
+        assert_eq!(*worker.heartbeat.lock().unwrap(), boundary);
+        assert_eq!(worker.observed.lock().unwrap().as_ref().unwrap().at, start);
+
+        clock.set(boundary + TICK);
+        // The heartbeat alone is still fresh. The frozen witness fence now
+        // retires the worker itself on touch, before the consumer checks it.
+        assert!(is_live(&worker.live, &worker.heartbeat));
+        worker.touch();
+        assert!(!worker.live());
+        assert_eq!(worker.live.status(), StreamStatus::Lost);
+        assert_eq!(*worker.heartbeat.lock().unwrap(), boundary);
         assert!(!frames.is_live());
-        worker.observed.lock().unwrap().as_mut().unwrap().at=Instant::now();
+        worker.observed.lock().unwrap().as_mut().unwrap().at=lease_now();
+        worker.touch();
+        assert_eq!(*worker.heartbeat.lock().unwrap(), boundary);
         assert!(!frames.is_live());
         assert!(frames.next_frame(TICK).is_err());
         assert!(!worker.live());
+        assert!(worker.scope().is_none());
+        assert!(worker.binding(&scope).is_err());
+        assert_eq!(worker.live.status(), StreamStatus::Lost);
         let (worker,scope)=fixture_worker();
         let (_tx,rx)=mpsc::sync_channel(1);
         let frames=GameFrames { binding:worker.binding(&scope).unwrap(),frames:fixture_inbox(rx),delivered:None,audio_consumed:false };
@@ -1021,7 +1073,7 @@ mod tests {
         use crate::{odin_sway::focus::{RecordingCandidate, View},
             bigpicture::system::recording_audio::GamePlaybackOwner};
         let live = Arc::new(Liveness::default());
-        let now = Instant::now();
+        let now = lease_now();
         let heartbeat = Arc::new(Mutex::new(now));
         let scope = RecordingScope { account: 1, app_id: 7, session: 9, output: "DSI-1".into() };
         let m = meta();

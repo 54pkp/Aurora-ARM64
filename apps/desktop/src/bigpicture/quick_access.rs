@@ -7313,12 +7313,15 @@ fn w34_qam_voice_cross_frame_press_only_navigates_the_fresh_presented_target() {
     let new_invite = state(None, 0, Some(15));
 
     let mut gesture = QamVoiceGesture::default();
+    // The actual drawer keeps SectionState.focus between frames. Recreating
+    // it here discards the observed primary down, so Focus rightly fences
+    // every subsequent isolated release as an orphan rather than a click.
+    let mut focus = Focus::default();
+    focus.current = Some(id);
     let mut frame = |state: &client::State, events, visible, a| {
         let mut result = None;
         let mut output = ctx.run_ui(RawInput { screen_rect: Some(bounds), focused: true,
             events, ..Default::default() }, |ui| {
-            let mut focus = Focus::default();
-            focus.current = Some(id);
             focus.begin(ui, None, a);
             let hit = focus.item(ui, id, rect, if visible { bounds } else { Rect::NOTHING }, Place::Page);
             if let Some(target) = QamVoiceTarget::current(state) {
@@ -7333,10 +7336,12 @@ fn w34_qam_voice_cross_frame_press_only_navigates_the_fresh_presented_target() {
     };
 
     assert_eq!(frame(&idle, vec![], true, false), None);
+    assert_eq!(frame(&idle, up(), true, false), None, "orphan release cannot navigate");
     assert_eq!(frame(&idle, down(), true, false), None);
     assert_eq!(frame(&friend, up(), true, false), None, "the new friend cannot inherit the old gesture");
     assert_eq!(frame(&friend, down(), true, false), None);
     assert_eq!(frame(&friend, up(), true, false), Some(VoiceRoute::Friends(Some(peer))));
+    assert_eq!(frame(&friend, up(), true, false), None, "release cannot repeat navigation");
     // ABA and actual same-group room replacement both require a new press.
     assert_eq!(frame(&friend, down(), true, false), None);
     assert_eq!(frame(&other, vec![], true, false), None);
@@ -8410,12 +8415,14 @@ fn w26_qam_perf_edit_waits_for_stability_and_tracks_pointer_ownership() {
         super::steam_skin_switch::ActiveSkin::SteamGameMode));
     let bounds = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 180.0));
     let id = qa_id("w26-qa-choice-fixture");
-    let frame = |visit, profile, basic, settled, a, delta, events: Vec<Event>| {
+    // Preserve actual focus/input ownership across the synthetic paint
+    // sequence, as in SectionState; a new Focus may not claim an old up.
+    let mut focus = Focus::default();
+    focus.current = Some(id);
+    let mut frame = |visit, profile, basic, settled, a, delta, events: Vec<Event>| {
         let theme = Theme::daylight();
-        let mut focus = Focus::default();
         let mut applied = 0;
         let mut output = ctx.run_ui(RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ui| {
-            focus.current = Some(id);
             focus.begin(ui, None, a);
             let pending = PendingInput {
                 press: a,
@@ -8466,6 +8473,7 @@ fn w26_qam_perf_edit_waits_for_stability_and_tracks_pointer_ownership() {
         pressed, modifiers: Modifiers::NONE };
     let down = || vec![Event::PointerMoved(inside), button(true)];
     let up = || vec![button(false)];
+    assert_eq!(frame(2, game, false, true, false, 0, up()), 0, "orphan release cannot edit");
     assert_eq!(frame(2, game, false, true, false, 0, down()), 0);
     assert_eq!(frame(2, game, false, true, false, 0,
         vec![Event::PointerMoved(outside), Event::PointerMoved(inside), button(false)]), 0);
@@ -8474,6 +8482,7 @@ fn w26_qam_perf_edit_waits_for_stability_and_tracks_pointer_ownership() {
     assert_eq!(frame(3, game, false, true, false, 0, up()), 0, "old release in new visit");
     assert_eq!(frame(3, game, false, true, false, 0, down()), 0);
     assert_eq!(frame(3, game, false, true, false, 0, up()), 2, "fresh same-row touch");
+    assert_eq!(frame(3, game, false, true, false, 0, up()), 0, "release cannot repeat edit");
     assert_eq!(frame(3, game, false, true, false, 0, no_pointer()), 0);
 }
 
@@ -8489,12 +8498,14 @@ fn w52_half_rate_qam_edit_requires_current_proof_on_advanced_return_and_touch_re
     let item = qa_id("perf-profile-half-rate-shading");
     let first = Some(Id::new("fixture-half-rate-current"));
     let second = Some(Id::new("fixture-half-rate-reacquired"));
-    let frame = |scoped, proof, basic, a, events: Vec<Event>| {
+    // Keep the real observed down/up history; capability changes are still
+    // independently fenced by the actual QAM proof and presented row.
+    let mut focus = Focus::default();
+    focus.current = Some(item);
+    let mut frame = |scoped, proof, basic, a, events: Vec<Event>| {
         let theme = Theme::daylight();
-        let mut focus = Focus::default();
         let mut result = None;
         let mut out = ctx.run_ui(RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ui| {
-            focus.current = Some(item);
             focus.begin(ui, None, a);
             if scoped {
                 begin_qam_perf_edits(ui.ctx(), Id::new("fixture-current-profile-visit"), bounds,
@@ -8529,11 +8540,13 @@ fn w52_half_rate_qam_edit_requires_current_proof_on_advanced_return_and_touch_re
         pressed, modifiers: Modifiers::NONE };
     let down = || vec![Event::PointerMoved(pos), button(true)];
     let up = || vec![button(false)];
+    assert_eq!(frame(true, first, false, false, up()), None, "orphan release cannot change proof-bound setting");
     assert_eq!(frame(true, first, false, false, down()), None);
     assert_eq!(frame(true, second, false, false, up()), None, "release from revoked proof");
     assert_eq!(frame(true, second, false, false, vec![]), None);
     assert_eq!(frame(true, second, false, false, down()), None);
     assert_eq!(frame(true, second, false, false, up()), Some(true), "real new scoped contact");
+    assert_eq!(frame(true, second, false, false, up()), None, "release cannot repeat scoped edit");
     assert_eq!(frame(true, None, false, true, vec![]), None, "withdrawal");
 }
 

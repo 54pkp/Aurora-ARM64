@@ -6403,12 +6403,37 @@ fn draw_panel(
         && !is_reduced_motion(ui.ctx(), state) && ui.is_visible();
     let conflicting_pad = !state.pad_clicks.is_empty() || state.pad_holds.iter().any(Option::is_some)
         || state.touchpads.iter().any(|finger| finger.click);
+    // The ordinary reduced-motion launcher is already armed on its first
+    // cold sizing pass. CapScope registers its measured current visible
+    // targets deliberately, even though the child has no live egui pointer
+    // response yet. A completed physical pad tap can use that existing
+    // contract; a hold, repeat, trigger or protected/retired owner cannot.
+    let cold_completed_pad_tap = default_steam && is_reduced_motion(ui.ctx(), state) && armed
+        && !state.cancel_owner && !state.game_layer_back_cancels()
+        && ui.is_sizing_pass() && ui.ctx().current_pass_index() == 0
+        && state.opened_at == Some(now) && state.last_caps.is_empty()
+        && cap_scope.eligible && !popup_at_start && !modifier_transition
+        && !physical_draft && !composing && extra_page == SteamExtraPage::Keyboard
+        && !retired_hold && !retired_popup_touch && !stale_pointer
+        && !pointer_editing && !confirm_editing && input.dir.is_none()
+        && operations.is_empty() && shortcut.is_none()
+        && state.pad_clicks.len() == 1 && state.pad_holds.iter().all(Option::is_none)
+        && state.touchpads.iter().all(|finger| !finger.down && !finger.click);
     for (index, press) in state.pad_clicks.drain(..) {
-        if !pad_frame_live || !press.value.click {
+        let cold_tap = !pad_frame_live && cold_completed_pad_tap && press.released;
+        if (!pad_frame_live && !cold_tap) || !press.value.click {
             continue;
         }
         let Some(cap) = pad_pos(index, press.value).and_then(|pos| find_key_at(caps, pos, exact_pad_hit))
         else { continue; };
+        // Only one already completed ordinary character edit, from the
+        // exact current complete registered cap. No cold Submit, B, page
+        // switch, new hold or backspace/repeat grant. The queue is drained
+        // exactly once, so a later pass cannot replay the tap.
+        if cold_tap && !(cap_scope.live(cap.rect) && state.focus.exists(cap.id)
+            && matches!(cap.op, KeyOp::Action(OverlayAction::Char(_)))) {
+            continue;
+        }
         let held = !press.released && state.touchpads[index].click && pad_positions[index].is_some();
         if !press.released && !held {
             continue;
@@ -11562,6 +11587,60 @@ mod tests {
         assert_eq!(w112_tail_frame(&reduced_ctx, &mut reduced, 1.0, OskInput::default(), vec![], true),
             [OverlayAction::Char('`')]);
         assert!(!reduced.launcher_motion_settled, "instant preference needs no tail latch");
+    }
+
+    #[test]
+    fn w52_cold_instant_completed_pad_tap_is_single_and_cannot_cross_owner_or_clip() {
+        let ctx = m5_steam_context();
+        let mut state = w112_tail_state(OskPositionMode::DockTop, true);
+        // The original first cold-frame contract, not a manually injected
+        // key or synthetic target. The input actor observed both pad edges.
+        w112_pad_tap(&mut state, 0, 0.0, 0.0);
+        assert_eq!(w112_tail_frame(&ctx, &mut state, 1.0, OskInput::default(), vec![], true),
+            [OverlayAction::Char('`')]);
+        assert!(state.pad_clicks.is_empty() && state.pad_holds.iter().all(Option::is_none));
+        assert!(!state.launcher_motion_settled);
+        assert!(w112_tail_frame(&ctx, &mut state, 1.1, OskInput::default(), vec![], true).is_empty());
+
+        for invalid in 0..4 {
+            let ctx = m5_steam_context();
+            let mut state = w112_tail_state(OskPositionMode::DockTop, invalid != 0);
+            if invalid == 2 {
+                state.update_touchpads([client::TouchpadFinger { down: false, click: true,
+                    x: 0.0, y: 0.0 }, client::TouchpadFinger::default()], true);
+                state.update_touchpads(Default::default(), true);
+            } else {
+                w112_pad_tap(&mut state, 0, 0.0, 0.0);
+            }
+            if invalid == 3 {
+                // A new editor discards the former owner's completed tap.
+                state.sync_target(Id::unique("w52-cold-replacement-owner"), "");
+            }
+            assert!(w112_tail_frame(&ctx, &mut state, 2.0, OskInput::default(), vec![], invalid != 1).is_empty());
+            assert!(w112_tail_frame(&ctx, &mut state, 2.31, OskInput::default(), vec![], true).is_empty());
+            assert!(state.pad_clicks.is_empty() && state.pad_holds.iter().all(Option::is_none));
+            w112_pad_tap(&mut state, 0, 0.0, 0.0);
+            assert_eq!(w112_tail_frame(&ctx, &mut state, 2.32, OskInput::default(), vec![], true),
+                [OverlayAction::Char('`')], "a fresh currently visible tap still works");
+        }
+
+        let ctx = m5_steam_context();
+        let mut state = w112_tail_state(OskPositionMode::DockTop, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        w112_pad_tap(&mut state, 0, 0.0, 0.0);
+        let mut pending = true;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(3.0),
+            ..Default::default() }, |ui| {
+            if std::mem::take(&mut pending) {
+                // Exclude the real top dock rather than fabricating a cap.
+                ui.set_clip_rect(Rect::from_min_max(pos2(0.0, 500.0), screen.max));
+                assert!(draw_overlay(&mut state, ui, &Theme::default(), 1.0, screen,
+                    3.0, "Search", OskInput::default()).is_empty());
+            }
+        });
+        out.textures_delta.clear();
+        assert!(w112_tail_frame(&ctx, &mut state, 3.1, OskInput::default(), vec![], true).is_empty());
+        assert!(state.pad_clicks.is_empty());
     }
 
     #[test]

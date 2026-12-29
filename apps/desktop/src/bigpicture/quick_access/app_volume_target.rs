@@ -1606,20 +1606,21 @@ impl Gate {
             && presentation.as_ref().is_some_and(|b| matches!(&b.kind, BindingKind::Mixer));
         let mute_enabled = mute_present && binding.is_some();
         let mute_geometry = control_geometry(rows, if steam_skin { 48.0 } else if rows.open_style { 56.0 } else { 50.0 });
-        let mute_activated = if show_mute && mute_present {
+        let (mute_activated, mute_readback_visible) = if show_mute && mute_present {
             // The gain header can scroll completely offscreen while this
             // independent action remains visible. Keep the mute verb and the
             // already-numbered track name at the beginning of its label;
             // long names may elide, but the separate state and ID do not change.
             let named_mute = format!("{mute_label} \u{00b7} {name}");
-            super::qa_button(rows, mute_id, super::icons::SPEAKER_HIGH, &named_mute, mute_value, false)
+            draw_mixer_mute_button(rows, mute_id, &named_mute, mute_value)
         } else {
             if show_mute {
                 rows.note(&format!("{mute_label}: {mute_value}"));
             }
-            false
+            (false, false)
         };
-        let mute_response = (show_mute && mute_enabled).then(|| ctx.read_response(mute_id)).flatten();
+        let mute_response = (show_mute && mute_enabled && mute_readback_visible)
+            .then(|| ctx.read_response(mute_id)).flatten();
         let mute_rect = mute_geometry.filter(|_| mute_response.is_some());
         let mute_visible = mute_rect.is_some();
         let consecutive = self.last_frame.and_then(|old| old.checked_add(1)) == Some(frame)
@@ -1779,6 +1780,107 @@ fn dedicated_mute_confirmed(
                     receipt.same_track(binding.receipt) && receipt.secure_process().is_some()
                 })
         })
+}
+
+fn mute_galley_extent(galley: &egui::Galley) -> egui::Rect {
+    if galley.mesh_bounds.is_positive() && galley.mesh_bounds.is_finite() {
+        galley.rect.union(galley.mesh_bounds)
+    } else { galley.rect }
+}
+
+/// The observed mute bit is independently actionable. Keep the same Steam
+/// action surface/geometry, but measure the actual no-wrap value galley once.
+/// The generic action painter's advance-width column can cut the state's
+/// overhanging/rounded glyph edges even with ample remaining row width.
+fn draw_mixer_mute_button(rows: &mut DrawerRows<'_>, id: Id, label: &str, value: &str) -> (bool, bool) {
+    use egui::{Align2, Color32, Rect, pos2};
+    use super::{paint, steam_skin_panels as panels, w};
+    let icon = super::icons::SPEAKER_HIGH;
+    if !super::is_steam_skin(rows.ui.ctx()) {
+        return (super::qa_button(rows, id, icon, label, value, false), true);
+    }
+
+    // Identical row advance, bleed, focus ID and hit registration to qa_button.
+    let rect = super::steam_qam_field_rect(rows, 48.0);
+    let s = if rows.s.is_finite() && rows.s > 0.0 { rows.s.clamp(0.25, 4.0) } else { 1.0 };
+    let palette = panels::SteamSkinPalette::steam_deck_dark();
+    let p = rows.ui.painter().with_clip_rect(rows.clip.intersect(rows.ui.clip_rect()));
+    let pad = (16.0 * s).min(rect.width() * 0.1);
+    let left = rect.left() + pad;
+    let right = rect.right() - pad;
+    let width = (right - left).max(0.0);
+    let icon_w = (28.0 * s).min(width * 0.23);
+    let label_left = left + icon_w;
+    let gap = (8.0 * s).min(width * 0.05);
+
+    // The measured ink/mesh and the logical layout box both belong to the
+    // value; reserve their union plus a physical pixel of slack on each edge.
+    let state = p.layout_no_wrap(value.to_owned(), w::font_medium(14.0 * s), Color32::PLACEHOLDER);
+    let extent = mute_galley_extent(&state);
+    let pixel = 1.0 / p.pixels_per_point().max(1.0);
+    let state_left = right - extent.width() - 2.0 * pixel;
+    let state_cell = Rect::from_min_max(pos2(state_left, rect.top()), pos2(right, rect.bottom()));
+    let label_cell = Rect::from_min_max(pos2(label_left, rect.top()), pos2(state_left - gap, rect.bottom()));
+    let state_origin = pos2(right - pixel - extent.right(), rect.center().y - extent.center().y);
+    let state_bounds = extent.translate(state_origin.to_vec2());
+    let state_fits = rect.is_finite() && rect.is_positive() && !state.elided
+        && state.mesh_bounds.is_positive() && state.mesh_bounds.is_finite()
+        && label_cell.is_positive() && state_cell.contains_rect(state_bounds)
+        && extent.height() + 2.0 * pixel <= rect.height();
+
+    // The name can elide, unlike On/Off. Keep the same complete verb/ordinal
+    // prefix and leave measured overhang room rather than clipping glyphs at
+    // the new state boundary. Only re-layout on a real extent mismatch.
+    let label_available = (label_cell.width() - 2.0 * pixel).max(0.0);
+    let mut budget = label_available;
+    let mut label_layout = None;
+    for _ in 0..3 {
+        if budget < 1.0 { break; }
+        let galley = paint::layout_line(&p, label, w::font_medium(15.0 * s),
+            palette.text_primary, budget);
+        let bounds = mute_galley_extent(&galley);
+        if galley.mesh_bounds.is_positive() && galley.mesh_bounds.is_finite()
+            && bounds.width() <= label_available && bounds.height() <= label_cell.height()
+        {
+            label_layout = Some((galley, bounds));
+            break;
+        }
+        budget -= (bounds.width() - label_available).max(pixel);
+    }
+    let fits = state_fits && label_layout.is_some();
+    let clip = if rows.active && fits { rows.clip } else { Rect::NOTHING };
+    let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
+    if hit.focused {
+        panels::paint_qam_focused_surface(&p, rect,
+            paint::radius(rect.width().min(rect.height()) * 0.5), s);
+    } else {
+        panels::paint_qam_field_surface(&p, rect, false, s);
+    }
+    paint::qa_record_control(&p, rect, label);
+    let fg = palette.text_primary;
+    let value_fg = if hit.focused { palette.text_primary } else { palette.text_secondary };
+    let glyph = Rect::from_min_max(pos2(left, rect.top()), pos2(label_left, rect.bottom()));
+    if glyph.is_positive() {
+        paint::line(&p.with_clip_rect(glyph.intersect(p.clip_rect())),
+            glyph.left_center(), Align2::LEFT_CENTER, icon, w::font(19.0 * s), fg, glyph.width());
+    }
+    if let Some((galley, bounds)) = label_layout {
+        let origin = pos2(label_cell.left() + pixel - bounds.left(), rect.center().y - bounds.center().y);
+        let pos = origin + galley.rect.min.to_vec2();
+        paint::line_galley(&p.with_clip_rect(label_cell.intersect(p.clip_rect())),
+            pos, Align2::LEFT_TOP, label, galley, fg);
+    }
+    if state_fits {
+        // Reuse the exact galley, no second width-constrained layout. Anchor
+        // its actual ink envelope wholly inside the separate state cell.
+        let state_p = p.with_clip_rect(state_cell.intersect(p.clip_rect()));
+        let logical_top_left = state_origin + state.rect.min.to_vec2();
+        paint::line_galley(&state_p, logical_top_left, Align2::LEFT_TOP, value, state, value_fg);
+    }
+    // The existing complete row lease still gates actual interaction. Also
+    // refuse a state whose real value ink is not fully visible on this pass.
+    let readback_visible = fits && p.clip_rect().contains_rect(state_bounds);
+    (hit.activated && readback_visible, readback_visible)
 }
 
 fn draw_dedicated_mute_note(rows: &mut DrawerRows<'_>, name: &str) {
@@ -4336,6 +4438,75 @@ mod tests {
                 TrackChange::Mute { was: index != 0, set: index == 0 },
             )));
             assert!(frame(clip, selected, false, 0).0.is_none(), "no replay of confirmation");
+        }
+    }
+
+    #[test]
+    fn w52_mixer_mute_readback_ink_fits_the_actual_row_at_fractional_scale_and_dpr() {
+        fn collect(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, String, Rect, Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let bounds = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                    let shown = text.galley.rows.iter()
+                        .flat_map(|row| row.row.glyphs.iter().map(|glyph| glyph.chr)).collect();
+                    out.push((text.galley.text().to_owned(), shown, bounds, clip));
+                }
+                egui::Shape::Vec(children) => {
+                    for child in children { collect(child, clip, out); }
+                }
+                _ => {}
+            }
+        }
+        let prefix = format!("{} \u{00b7} 2/2 \u{00b7} \u{5408}", super::super::t!("Muted"));
+        let title = format!("{prefix}{}", "\u{6210}\u{957f}\u{5e94}\u{7528}\u{540d}".repeat(25));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let span = Rangef::new(160.0, 620.0);
+        let theme = Theme::default();
+        for scale in [1.0, 1.25, 1.5] {
+            for dpr in [1.0, 1.5] {
+                for value in [super::super::t!("Off"), super::super::t!("On")] {
+                    let ctx = egui::Context::default();
+                    ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+                    ui::install_fonts(&ctx);
+                    let selected = Id::new("synthetic-mixer-mute-ink");
+                    let mut focus = Focus::default();
+                    let row = Rect::from_min_size(Pos2::new(span.min, 90.0),
+                        vec2(span.span(), 48.0 * scale));
+                    let clip = Rect::from_min_max(egui::pos2(screen.left(), row.top()),
+                        egui::pos2(screen.right(), row.bottom()));
+                    let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                    raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+                    let mut result = (true, false);
+                    let mut actual_dpr = 0.0;
+                    let mut output = ctx.run_ui(raw, |ui| {
+                        ui.set_clip_rect(clip);
+                        actual_dpr = ui.ctx().pixels_per_point();
+                        focus.current = Some(selected);
+                        focus.begin(ui, None, false);
+                        let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip,
+                            span, y: row.top(), s: scale, active: true, place: Place::Page, open_style: true };
+                        result = draw_mixer_mute_button(&mut rows, selected, &title, value);
+                        rows.focus.end(&[selected], selected);
+                    });
+                    output.textures_delta.clear();
+                    assert_eq!(actual_dpr, dpr);
+                    assert_eq!(result, (false, true), "only a visible readback, not an input action");
+                    let mut painted = Vec::new();
+                    for shape in &output.shapes {
+                        collect(&shape.shape, clip.intersect(shape.clip_rect), &mut painted);
+                    }
+                    let state: Vec<_> = painted.iter().filter(|(job, _, _, _)| job == value).collect();
+                    assert_eq!(state.len(), 1, "one actual state galley, no overpaint substitute");
+                    let (_, shown, bounds, clip) = state[0];
+                    assert_eq!(shown, value);
+                    assert!(bounds.is_positive() && clip.contains_rect(*bounds));
+                    assert!(row.contains_rect(*bounds), "state stays inside the actual hit row");
+                    let label = painted.iter().find(|(job, shown, ink, clip)| job == &title
+                        && shown.starts_with(&prefix) && ink.is_positive() && clip.contains_rect(*ink))
+                        .expect("visible complete verb and ordinal plus the beginning of the real name");
+                    assert!(label.2.right() < bounds.left(), "no label/state ink overlap");
+                }
+            }
         }
     }
 

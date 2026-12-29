@@ -122,7 +122,7 @@ impl Fold {
 /// Preserve the compact official band for a short readout; let long, passive
 /// localized reasons grow before applying the common Launch Options translation.
 pub(super) fn quota_passive_row(base: Rect, wrapped_info_h: f32) -> Rect {
-    Rect::from_min_size(base.min, vec2(base.width(), wrapped_info_h.max(base.height())))
+    Rect::from_min_max(base.min, pos2(base.right(), quota_enclosing_end(base.top(), wrapped_info_h.max(base.height()))))
 }
 
 /// The actual measured retry band, not a passive quota caption.
@@ -132,33 +132,46 @@ pub(super) struct QuotaRetryRow {
     pub(super) button: Option<Rect>,
 }
 
+// A measured extent must survive translation into the pane's absolute
+// coordinates. Rounding the far edge to nearest f32 can make its resulting
+// Rect dimension smaller than the measured galley (or minimum hit target).
+fn quota_enclosing_end(start: f32, extent: f32) -> f32 {
+    let exact = f64::from(start) + f64::from(extent);
+    let end = exact as f32;
+    if f64::from(end) < exact { end.next_up() } else { end }
+}
+
 pub(super) fn quota_retry_row(
     base: Rect, row_h: f32, info_width: f32, wrapped_info_h: f32, label_width: f32, s: f32,
 ) -> QuotaRetryRow {
     let button_h = row_h.max(paint::MIN_HIT_TARGET_PX).max(base.height());
+    let info_h = wrapped_info_h.max(base.height());
     let min = paint::MIN_HIT_TARGET_PX;
     let gap = 6.0 * s;
     let width = base.width();
     let preferred = (102.0 * s).max(label_width + 28.0 * s).max(min);
+    let full_info = quota_passive_row(base, wrapped_info_h);
     // The button cannot register an inflated touch region outside its row.
     // A pane narrower than even one minimum target has only passive copy.
     if width < min {
-        let rect = quota_passive_row(base, wrapped_info_h);
-        return QuotaRetryRow { rect, info: rect, button: None };
+        return QuotaRetryRow { rect: full_info, info: full_info, button: None };
     }
     let button_w = preferred.min(width);
-    if width >= info_width + gap + button_w {
-        let rect = Rect::from_min_size(base.min, vec2(width, button_h));
-        let button = Rect::from_min_max(pos2(rect.right() - button_w, rect.top()), rect.max);
-        let info = Rect::from_min_max(rect.min, pos2(button.left() - gap, rect.bottom()));
+    let button_left = (-quota_enclosing_end(-base.right(), button_w)).max(base.left());
+    let info_right = -quota_enclosing_end(-button_left, gap);
+    if info_right - base.left() >= info_width {
+        let rect = Rect::from_min_max(base.min,
+            pos2(base.right(), quota_enclosing_end(base.top(), button_h.max(info_h))));
+        let button = Rect::from_min_max(pos2(button_left, rect.top()), rect.max);
+        let info = Rect::from_min_max(rect.min, pos2(info_right, rect.bottom()));
         QuotaRetryRow { rect, info, button: Some(button) }
     } else {
         // Keep the same full-size Retry/Confirm target below the text when
         // the two localized labels cannot coexist. The pane owns scrolling.
-        let info = quota_passive_row(base, wrapped_info_h);
-        let button = Rect::from_min_size(pos2(base.right() - button_w, info.bottom() + gap),
-            vec2(button_w, button_h));
-        QuotaRetryRow { rect: info.union(button), info, button: Some(button) }
+        let button_top = quota_enclosing_end(full_info.bottom(), gap);
+        let button = Rect::from_min_max(pos2(button_left, button_top),
+            pos2(base.right(), quota_enclosing_end(button_top, button_h)));
+        QuotaRetryRow { rect: full_info.union(button), info: full_info, button: Some(button) }
     }
 }
 
@@ -692,6 +705,39 @@ mod tests {
             }
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_quota_retry_measured_extent_survives_scroll_and_fractional_coordinates() {
+        // Fractional height at an absolute fold origin can lose a fraction
+        // of a point when constructing the far edge with ordinary f32 add.
+        for s in [1.0, 1.15, 1.42, 1.5] {
+            for top in [-1000.0, -300.0, -50.5, 0.0, 380.25, 800.0] {
+                for width in [35.0, 44.0, 260.0, 900.0] {
+                    let form = Fold { left: 30.25, top, width, s };
+                    let base = form.rect(Band::Quota);
+                    let wrapped = 82.31 * s;
+                    let retry = quota_retry_row(base, 46.0 * s, 300.0 * s, wrapped, 64.0 * s, s);
+                    assert!(retry.info.height() >= wrapped);
+                    assert!(retry.rect.contains_rect(retry.info));
+                    assert_eq!(retry.rect.top(), base.top());
+                    assert_eq!(retry.rect.left(), base.left());
+                    assert_eq!(retry.rect.right(), base.right());
+                    if width < paint::MIN_HIT_TARGET_PX {
+                        assert!(retry.button.is_none());
+                        assert_eq!(retry.rect, retry.info);
+                    } else {
+                        let button = retry.button.expect("room for the real minimum target");
+                        assert!(button.width() >= paint::MIN_HIT_TARGET_PX);
+                        assert!(button.height() >= paint::MIN_HIT_TARGET_PX);
+                        assert!(retry.rect.contains_rect(button) && !button.intersects(retry.info));
+                    }
+                    let launch = form.after_quota(retry.rect);
+                    assert!(launch.rect(Band::LaunchTitle).top() >= retry.rect.bottom());
+                    assert!(launch.rect(Band::Launch).bottom() <= launch.top + launch.height());
+                }
+            }
+        }
     }
 
     #[test]
