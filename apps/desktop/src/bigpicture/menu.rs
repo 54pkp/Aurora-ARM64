@@ -1643,10 +1643,11 @@ impl Menu {
         {
             return None;
         }
-        let command = self.stop_review?.route.command(state, id)?;
+        let command = self.stop_review.as_mut()?.route.consume_command(state, id)?;
         if matches!(&command, Command::StopGameReviewed { .. }) {
             if let Some(review) = &mut self.stop_review {
-                review.route = GameStopReview::Informational { submitted: true };
+                // Shared reviewed dispatch has already consumed the original
+                // ticket. Only a real actor/game receipt may advance status.
                 review.presented = None;
             }
         } else {
@@ -5573,11 +5574,12 @@ mod power_tests {
         power: None,
     };
 
-    fn seed_legacy_stop(menu: &mut Menu, state: &client::State) {
+    fn seed_stop_route(menu: &mut Menu, state: &client::State) {
+        let route = GameStopReview::capture_with_info(state, 42).expect("current source route");
         menu.stop_review = Some(StopReview {
             scope: StopScope { owner: state.steam_id, login: 1, instance: 1, app: 42,
                 playing_revision: state.playing_revision, visit: 1, page: 1 },
-            route: GameStopReview::Legacy, from_detail: false, force_quit: None,
+            route, from_detail: false, force_quit: None,
             opened: 0.0, opened_frame: 0, presented: Some(1),
         });
     }
@@ -5586,21 +5588,36 @@ mod power_tests {
     fn confirmed_stop_dispatch_retires_drawer_once_without_waiting_for_game_exit() {
         let mut state = client::State::default();
         state.steam_id = 7;
+        state.account = "exit-fixture".into();
+        state.phase = client::state::Phase::LoggedIn;
+        state.launch_epoch = 9;
         state.playing = Some(42);
+        state.playing_revision = 1;
         state.launch_modes.insert(42, client::LaunchMode::HeadlessHost { steam_drm: false });
         let power = PowerStatus::default();
         let (review, _) = review_snapshot(View::ConfirmStop(42), &state, &power);
         let mut menu = Menu::new(0.0);
         menu.set_view(View::ConfirmStop(42));
-        seed_legacy_stop(&mut menu, &state);
+        seed_stop_route(&mut menu, &state);
         assert!(!menu.review(&review, true));
         assert!(menu.confirmed_stop(42, &state, 2.0, false).is_none());
         assert!(menu.review(&review, true));
         assert!(menu.permits_dispatch(View::ConfirmStop(42), &state, &power, true));
-        assert!(matches!(menu.confirmed_stop(42, &state, 2.0, true), Some(Command::StopGame { app_id: 42 })));
-        assert_eq!(menu.closing, Some(2.0));
-        assert_eq!(state.playing, Some(42));
-        assert!(menu.reviewed.is_none());
+        let command = menu.confirmed_stop(42, &state, 2.0, true);
+        if GameStopReview::native_ticket_required(&state, 42) {
+            // A desktop fixture cannot manufacture the actor's opaque ticket.
+            // Native must stay read-only even after a seemingly ready review.
+            assert_eq!(state.game_exit_status(42), client::GameExitStatus::Unavailable);
+            assert!(command.is_none());
+            assert_eq!(menu.stop_review.unwrap().route.information(), Some(false));
+            assert!(menu.closing.is_none());
+            assert!(menu.reviewed.is_some());
+        } else {
+            assert!(matches!(command, Some(Command::StopGame { app_id: 42 })));
+            assert_eq!(menu.closing, Some(2.0));
+            assert!(menu.reviewed.is_none());
+        }
+        assert_eq!(state.playing, Some(42), "dispatch or unavailable review is not game exit");
         assert!(menu.confirmed_stop(42, &state, 2.1, true).is_none());
     }
 
@@ -5621,12 +5638,16 @@ mod power_tests {
         for change in 0..3 {
             let mut state = client::State::default();
             state.steam_id = 7;
+            state.account = "exit-fixture".into();
+            state.phase = client::state::Phase::LoggedIn;
+            state.launch_epoch = 9;
             state.playing = Some(42);
+            state.playing_revision = 1;
             let power = PowerStatus::default();
             let (review, _) = review_snapshot(View::ConfirmStop(42), &state, &power);
             let mut menu = Menu::new(0.0);
             menu.set_view(View::ConfirmStop(42));
-            seed_legacy_stop(&mut menu, &state);
+            seed_stop_route(&mut menu, &state);
             assert!(!menu.review(&review, true));
             assert!(menu.review(&review, true));
             match change {

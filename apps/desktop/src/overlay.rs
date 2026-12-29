@@ -576,6 +576,21 @@ impl<T: Copy + Eq> GameStopReview<T> {
             Self::Informational { .. } => required,
         }
     }
+
+    /// Take authority for the exact route seen by the user. The reviewed
+    /// path loses its ticket before returning it for dispatch; subsequent
+    /// frames remain informational even if an actor readback arrives later.
+    fn take_dispatch(&mut self, required: bool, live: Option<T>) -> Option<Self> {
+        if !self.matches_route(required, live) { return None; }
+        match *self {
+            Self::Legacy => Some(Self::Legacy), // caller consumes legacy prompt
+            original @ Self::Reviewed(_) => {
+                *self = Self::Informational { submitted: true };
+                Some(original)
+            }
+            Self::Informational { .. } => None,
+        }
+    }
 }
 
 impl GameStopReview {
@@ -614,11 +629,17 @@ impl GameStopReview {
         self.matches_route(Self::native_ticket_required(state, app), state.stop_review_ticket(app))
     }
 
-    pub(crate) fn command(self, state: &client::State, app: AppId) -> Option<Command> {
-        if !self.is_current(state, app) { return None; }
+    // Quick Access already consumes its route by value. Preserve its API and
+    // use the same exact-ticket check as the two persistent confirmation UIs.
+    pub(crate) fn command(mut self, state: &client::State, app: AppId) -> Option<Command> {
+        self.consume_command(state, app)
+    }
+
+    pub(crate) fn consume_command(&mut self, state: &client::State, app: AppId) -> Option<Command> {
         // The live lookup is a comparison only. Never submit the live ticket
         // in place of the one that was presented to the user.
-        Some(match self {
+        let original = self.take_dispatch(Self::native_ticket_required(state, app), state.stop_review_ticket(app))?;
+        Some(match original {
             Self::Legacy => Command::StopGame { app_id: app },
             Self::Reviewed(ticket) => Command::StopGameReviewed { ticket },
             Self::Informational { .. } => return None,
@@ -2843,26 +2864,36 @@ impl Overlay {
             return None;
         }
         let prompt = self.confirm_stop.as_mut()?;
-        let button = match input {
-            ConfirmStopInput::Select(choice) => {
-                prompt.focus = choice;
-                return None;
+        let button = if prompt.route.information().is_some() {
+            // The informational presentation only offers Back. Even an
+            // obsolete higher-layer Stop edge cannot select or confirm it.
+            match input {
+                ConfirmStopInput::Back | ConfirmStopInput::Accept
+                | ConfirmStopInput::Click(ConfirmStopChoice::Cancel) => ConfirmStopChoice::Cancel,
+                _ => return None,
             }
-            ConfirmStopInput::Back => ConfirmStopChoice::Cancel,
-            ConfirmStopInput::Accept => prompt.focus,
-            ConfirmStopInput::Click(choice) => choice,
+        } else {
+            match input {
+                ConfirmStopInput::Select(choice) => {
+                    prompt.focus = choice;
+                    return None;
+                }
+                ConfirmStopInput::Back => ConfirmStopChoice::Cancel,
+                ConfirmStopInput::Accept => prompt.focus,
+                ConfirmStopInput::Click(choice) => choice,
+            }
         };
         // Consume the prompt before returning a command: a repeat, second
         // device, or second egui pass cannot stop the same game twice.
-        let prompt = self.confirm_stop.take()?;
+        let mut prompt = self.confirm_stop.take()?;
         use crate::bigpicture::steam_skin_overlay::{OverlayFocusTarget, OverlayMenuItem};
         self.steam_drawer_focus = OverlayFocusTarget::MenuItem(OverlayMenuItem::ExitGame);
         if button != ConfirmStopChoice::Stop { return None; }
-        let command = prompt.route.command(state, prompt.game.0)?;
+        let command = prompt.route.consume_command(state, prompt.game.0)?;
         if matches!(&command, Command::StopGameReviewed { .. }) {
             // The real actor receipt, not dispatch, controls the closing display.
             self.confirm_stop = Some(ConfirmStopPrompt {
-                route: GameStopReview::Informational { submitted: true },
+                // consume_command() already consumed the exact reviewed authority.
                 focus: ConfirmStopChoice::Cancel, first_frame: None, presented: None, ..prompt
             });
         }
@@ -7937,6 +7968,9 @@ mod overlay_return_tests {
     fn fixture_stop_state() -> client::State {
         let mut state = client::State::default();
         state.steam_id = 7;
+        state.account = "exit-fixture".into();
+        state.phase = client::state::Phase::LoggedIn;
+        state.launch_epoch = 9;
         state.playing = Some(570);
         state.playing_revision = 1;
         state.launch_modes.insert(570, client::LaunchMode::HeadlessHost { steam_drm: false });
@@ -7948,7 +7982,8 @@ mod overlay_return_tests {
         let state = fixture_stop_state();
         let stamp = OverlayStopStamp::current(&state, (1, 1));
         overlay.steam_drawer_focus = OverlayFocusTarget::MenuItem(OverlayMenuItem::ExitGame);
-        overlay.open_stop_review(570, stamp, GameStopReview::Legacy);
+        let route = GameStopReview::capture_with_info(&state, 570).expect("current source route");
+        overlay.open_stop_review(570, stamp, route);
         assert!(overlay.open);
         assert_eq!(overlay.steam_drawer_focus, OverlayFocusTarget::MenuItem(OverlayMenuItem::ExitGame));
         assert_eq!(overlay.confirm_stop.as_ref().map(|p| (p.game.0, p.focus)), Some((570, ConfirmStopChoice::Cancel)));
@@ -8001,6 +8036,33 @@ mod overlay_return_tests {
     }
 
     #[test]
+    fn w51_reviewed_route_consumes_only_original_authority_and_never_equates_dispatch_with_exit() {
+        // Same production consume helper as menu and overlay. Actor tickets
+        // are opaque outside client; scalars are isolated comparison-only
+        // witnesses, never construct or send a real client command.
+        type Route = GameStopReview<u64>;
+        let mut reviewed = Route::capture_route(true, Some(48)).unwrap();
+        assert_eq!(reviewed.take_dispatch(true, None), None); // expired
+        assert_eq!(reviewed.take_dispatch(true, Some(49)), None); // same app, new launch
+        assert_eq!(reviewed, Route::Reviewed(48));
+        assert_eq!(reviewed.take_dispatch(true, Some(48)), Some(Route::Reviewed(48)));
+        assert_eq!(reviewed, Route::Informational { submitted: true });
+        for live in [Some(48), Some(49), None] {
+            assert_eq!(reviewed.take_dispatch(true, live), None);
+        }
+        let mut unverified = Route::Informational { submitted: false };
+        assert_eq!(unverified.take_dispatch(true, Some(48)), None);
+        let mut legacy = Route::capture_route(false, None).unwrap();
+        assert_eq!(legacy.take_dispatch(true, None), None);
+        assert_eq!(legacy.take_dispatch(true, Some(48)), None);
+        assert_eq!(legacy.take_dispatch(false, None), Some(Route::Legacy));
+        let state = fixture_stop_state();
+        assert_eq!(state.playing, Some(570));
+        assert_eq!(state.game_exit_status(570), client::GameExitStatus::Unavailable);
+        assert_ne!(GameStopReview::status_text(&state, 570, true), t!("Exiting game..."));
+    }
+
+    #[test]
     fn confirm_stop_default_accept_and_back_only_dismiss_the_prompt() {
         use crate::bigpicture::steam_skin_overlay::{OverlayFocusTarget, OverlayMenuItem};
         let mut overlay = running_stop_overlay();
@@ -8027,10 +8089,22 @@ mod overlay_return_tests {
         let select = take_confirm_stop_key(&mut same_batch).unwrap();
         assert!(same_batch.is_empty());
         assert!(confirm_fixture(&mut overlay, select).is_none());
-        assert_eq!(overlay.confirm_stop.as_ref().unwrap().focus, ConfirmStopChoice::Stop);
+        let state = fixture_stop_state();
+        let native = GameStopReview::native_ticket_required(&state, 570);
+        let prompt = overlay.confirm_stop.as_ref().expect("selection cannot close the prompt");
+        assert_eq!(prompt.focus, if native { ConfirmStopChoice::Cancel } else { ConfirmStopChoice::Stop });
+        assert_eq!(prompt.route.information(), native.then_some(false));
         assert!(take_confirm_stop_key(&mut vec![key(Key::Enter, true)]).is_none());
         let accept = take_confirm_stop_key(&mut vec![key(Key::Enter, false)]).unwrap();
-        assert!(matches!(confirm_fixture(&mut overlay, accept), Some(Command::StopGame { app_id: 570 })));
+        let command = confirm_fixture(&mut overlay, accept);
+        if native {
+            assert!(command.is_none(), "unverified native game only offers Back");
+            assert_eq!(state.game_exit_status(570), client::GameExitStatus::Unavailable);
+        } else {
+            assert!(matches!(command, Some(Command::StopGame { app_id: 570 })));
+        }
+        assert_eq!(state.playing, Some(570));
+        assert!(overlay.confirm_stop.is_none());
         assert!(confirm_fixture(&mut overlay, accept).is_none());
         assert!(confirm_fixture(&mut overlay, ConfirmStopInput::Click(ConfirmStopChoice::Stop)).is_none());
     }
@@ -8043,8 +8117,19 @@ mod overlay_return_tests {
         assert!(overlay.open);
         enter_exit_row(&mut overlay);
         let stop = ConfirmStopInput::Click(ConfirmStopChoice::Stop);
-        assert!(matches!(confirm_fixture(&mut overlay, stop), Some(Command::StopGame { app_id: 570 })));
-        assert!(confirm_fixture(&mut overlay, stop).is_none());
+        let state = fixture_stop_state();
+        let command = confirm_fixture(&mut overlay, stop);
+        if GameStopReview::native_ticket_required(&state, 570) {
+            assert!(command.is_none());
+            assert_eq!(overlay.confirm_stop.as_ref().unwrap().route.information(), Some(false));
+            assert_eq!(overlay.confirm_stop.as_ref().unwrap().focus, ConfirmStopChoice::Cancel);
+            assert!(confirm_fixture(&mut overlay, stop).is_none());
+            assert!(confirm_fixture(&mut overlay, ConfirmStopInput::Back).is_none());
+        } else {
+            assert!(matches!(command, Some(Command::StopGame { app_id: 570 })));
+            assert!(confirm_fixture(&mut overlay, stop).is_none());
+        }
+        assert!(overlay.confirm_stop.is_none());
         enter_exit_row(&mut overlay);
         overlay.game = Some((42, Instant::now()));
         assert!(confirm_fixture(&mut overlay, stop).is_none());
