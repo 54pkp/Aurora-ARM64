@@ -18,6 +18,7 @@ const CACHE_ENTRIES: usize = 3; // active, inactive, hidden next
 static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 type Key = (std::path::PathBuf, u32, model::AppId);
 
+#[derive(Clone)]
 struct Sample {
     image: Arc<egui::ColorImage>,
     delay: u32,
@@ -65,11 +66,17 @@ impl Phase {
 pub(super) enum Paint {
     Preload { animate: bool },
     Still,
+    // The blend has no visible incoming pixels yet. Decode the animation,
+    // but don't start its clock until an incoming frame is actually seen.
+    EntryPoster,
     Follow { elapsed: f64, continuing: bool },
 }
 impl Paint {
     fn wants_animation(self) -> bool {
-        matches!(self, Self::Follow { .. } | Self::Preload { animate: true })
+        matches!(
+            self,
+            Self::Follow { .. } | Self::EntryPoster | Self::Preload { animate: true }
+        )
     }
     fn is_preload(self) -> bool {
         matches!(self, Self::Preload { .. })
@@ -81,7 +88,7 @@ struct Asset {
     source_digest: [u8; 32],
     clip: Clip,
     phase: Phase,
-    // A new CPU clip invalidates the uploaded frame index, not the handle.
+    // A new CPU clip can reuse the handle; the uploaded sample is identified separately.
     gpu: Option<(Option<usize>, egui::TextureHandle)>,
 }
 enum State {
@@ -99,7 +106,15 @@ fn replace_ready(slot: &mut State, mut ready: Option<Asset>) -> State {
         // sample does not catch up on wall time spent decoding.
         new.phase = old.phase;
         new.phase.last_scene_elapsed = None;
-        new.gpu = old.gpu.take().map(|(_, handle)| (None, handle));
+        new.gpu = old.gpu.take().map(|(uploaded, handle)| {
+            // A cold progressive load shares the already presented first
+            // sample with the final clip. Avoid a redundant full-size upload.
+            let uploaded = uploaded.filter(|&i| {
+                old.clip.samples.get(i).zip(new.clip.samples.get(i))
+                    .is_some_and(|(a, b)| Arc::ptr_eq(&a.image, &b.image))
+            });
+            (uploaded, handle)
+        });
     }
     std::mem::replace(slot, State::Ready(ready))
 }
@@ -180,7 +195,7 @@ pub(super) fn frame(
         }
         return Ok(None);
     };
-    frame_with_decoder_mode(
+    frame_with_staged_decoder(
         ctx,
         (root.to_owned(), uid, app),
         paint,
@@ -189,7 +204,7 @@ pub(super) fn frame(
         |job| {
             rt.spawn_blocking(job);
         },
-        |key, animated, live| read(&key.0, key.1, key.2, animated, live),
+        |key, animated, live, poster| read(&key.0, key.1, key.2, animated, live, poster),
     )
 }
 
@@ -208,6 +223,7 @@ fn frame_with_decoder(
     frame_with_decoder_mode(ctx, key, paint, [None; 2], workers, spawn, load)
 }
 
+#[cfg(test)]
 fn frame_with_decoder_mode(
     ctx: &Context,
     key: Key,
@@ -216,6 +232,20 @@ fn frame_with_decoder_mode(
     workers: &'static tokio::sync::Semaphore,
     spawn: impl FnOnce(Box<dyn FnOnce() + Send>),
     load: impl FnOnce(&Key, bool, &dyn Fn() -> bool) -> Option<Asset> + Send + 'static,
+) -> Result<Option<(String, egui::TextureHandle)>, ()> {
+    frame_with_staged_decoder(ctx, key, paint, keep, workers, spawn, move |k, play, live, _| {
+        load(k, play, live)
+    })
+}
+
+fn frame_with_staged_decoder(
+    ctx: &Context,
+    key: Key,
+    paint: Paint,
+    keep: [Option<model::AppId>; 2],
+    workers: &'static tokio::sync::Semaphore,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>),
+    load: impl FnOnce(&Key, bool, &dyn Fn() -> bool, &dyn Fn(Asset)) -> Option<Asset> + Send + 'static,
 ) -> Result<Option<(String, egui::TextureHandle)>, ()> {
     let viewport = ctx.viewport_id();
     let cache = ctx.data_mut(|d| {
@@ -300,9 +330,33 @@ fn frame_with_decoder_mode(
             // Do not keep the cache cell alive during I/O, decoding or resize.
             // Leaving Home, a scope change or eviction invalidates the job.
             let live = || weak.strong_count() != 0;
+            let wake_current = || {
+                let view = wake_cache.upgrade().and_then(|cache| {
+                    let mut cache = cache.lock().ok()?;
+                    cache.take_completion_view(&weak)
+                });
+                if let Some(view) = view {
+                    repaint_ctx.request_repaint_of(view);
+                }
+            };
+            let poster = |asset| {
+                let published = weak.upgrade().is_some_and(|cell| {
+                    let Ok(mut slot) = cell.lock() else { return false };
+                    // A warm/refresh job already displaying the same or
+                    // previous art should not regress to frame zero.
+                    if matches!(&*slot, State::Ready(Some(_))) {
+                        return false;
+                    }
+                    *slot = State::Ready(Some(asset));
+                    true
+                });
+                if published {
+                    wake_current();
+                }
+            };
             let mut published = false;
             if live() {
-                let found = load(&key, animate, &live);
+                let found = load(&key, animate, &live, &poster);
                 if (found.is_some() || !keep_poster_on_failed_upgrade)
                     && let Some(cell) = weak.upgrade()
                 {
@@ -320,11 +374,8 @@ fn frame_with_decoder_mode(
             // before its own job completes. Match the result cell at delivery,
             // not the launch mode or AppID. Busy foreground polls retry on
             // their own deadline; stale or warm jobs need not wake any view.
-            if published && let Some(view) = wake_cache.upgrade().and_then(|cache| {
-                let mut cache = cache.lock().ok()?;
-                cache.take_completion_view(&weak)
-            }) {
-                repaint_ctx.request_repaint_of(view);
+            if published {
+                wake_current();
             }
         }));
         entry
@@ -393,6 +444,7 @@ fn read(
     app: u32,
     animated: bool,
     live: &dyn Fn() -> bool,
+    poster: &dyn Fn(Asset),
 ) -> Option<Asset> {
     if !live() || app == 0 || uid == 0 || !root.is_absolute() || !plain_dir(root) {
         return None;
@@ -439,11 +491,21 @@ fn read(
         let Some(bytes) = read_source(file, live) else {
             continue;
         };
-        if let Some(clip) = decode(&bytes, animated, live) {
-            let uri = reqwest::Url::from_file_path(&path).ok()?.to_string();
+        let uri = reqwest::Url::from_file_path(&path).ok()?.to_string();
+        let digest = std::cell::OnceCell::<[u8; 32]>::new();
+        let source_digest = || *digest.get_or_init(|| Sha256::digest(&bytes).into());
+        if let Some(clip) = decode_staged(&bytes, animated, live, &|clip| {
+            poster(Asset {
+                uri: uri.clone(),
+                source_digest: source_digest(),
+                clip,
+                phase: Phase::default(),
+                gpu: None,
+            });
+        }) {
             return Some(Asset {
                 uri,
-                source_digest: Sha256::digest(&bytes).into(),
+                source_digest: source_digest(),
                 clip,
                 phase: Phase::default(),
                 gpu: None,
@@ -475,7 +537,17 @@ fn read_source(reader: impl Read, live: &dyn Fn() -> bool) -> Option<Vec<u8>> {
 const KEEP_BYTES: usize = 16 * 1024 * 1024;
 const FRAME_LIMIT: usize = 240;
 const PIXEL_WORK_LIMIT: u64 = 320_000_000;
+#[cfg(test)]
 fn decode(bytes: &[u8], play: bool, live: &dyn Fn() -> bool) -> Option<Clip> {
+    decode_staged(bytes, play, live, &|_| {})
+}
+
+fn decode_staged(
+    bytes: &[u8],
+    play: bool,
+    live: &dyn Fn() -> bool,
+    poster: &dyn Fn(Clip),
+) -> Option<Clip> {
     use image::{AnimationDecoder, ImageDecoder};
     use std::io::Cursor;
     let mut limits = image::Limits::default();
@@ -521,7 +593,7 @@ fn decode(bytes: &[u8], play: bool, live: &dyn Fn() -> bool) -> Option<Clip> {
         if !live() {
             return None;
         }
-        return collect(decoder.apng().ok()?.into_frames(), w, h, n, play, live);
+        return collect_staged(decoder.apng().ok()?.into_frames(), w, h, n, play, live, poster);
     }
     if bytes.get(..4) != Some(b"RIFF") || bytes.get(8..12) != Some(b"WEBP") {
         return None;
@@ -540,7 +612,7 @@ fn decode(bytes: &[u8], play: bool, live: &dyn Fn() -> bool) -> Option<Clip> {
     if n == 0 {
         render_static(image::DynamicImage::from_decoder(decoder).ok()?)
     } else {
-        collect(decoder.into_frames(), w, h, n, play, live)
+        collect_staged(decoder.into_frames(), w, h, n, play, live, poster)
     }
 }
 fn png_count(mut s: &[u8], live: &dyn Fn() -> bool) -> Option<usize> {
@@ -611,13 +683,26 @@ fn webp_layout(bytes: &[u8], live: &dyn Fn() -> bool) -> Option<(usize, Option<(
     }
     Some((count, largest))
 }
+#[cfg(test)]
 fn collect(
+    frames: impl Iterator<Item = image::ImageResult<image::Frame>>,
+    w: u32,
+    h: u32,
+    declared: usize,
+    play: bool,
+    live: &dyn Fn() -> bool,
+) -> Option<Clip> {
+    collect_staged(frames, w, h, declared, play, live, &|_| {})
+}
+
+fn collect_staged(
     mut frames: impl Iterator<Item = image::ImageResult<image::Frame>>,
     w: u32,
     h: u32,
     declared: usize,
     play: bool,
     live: &dyn Fn() -> bool,
+    poster: &dyn Fn(Clip),
 ) -> Option<Clip> {
     let pixels = u64::from(w) * u64::from(h);
     let can_play = (2..=FRAME_LIMIT).contains(&declared)
@@ -640,7 +725,7 @@ fn collect(
         if !live() {
             return None;
         }
-        let frame = frames.next()?.ok()?;
+        let Some(Ok(frame)) = frames.next() else { break };
         if !live() {
             return None;
         }
@@ -648,7 +733,7 @@ fn collect(
         let delay = (num / den.max(1)).clamp(1, 60_000);
         let img = frame.into_buffer();
         if img.dimensions() != (w, h) {
-            return None;
+            break;
         }
         let img = if img.dimensions() == dims {
             img
@@ -661,16 +746,39 @@ fn collect(
         if !live() {
             return None;
         }
-        samples.push(Sample {
+        let sample = Sample {
             delay,
             image: Arc::new(egui::ColorImage::from_rgba_unmultiplied(
                 [dims.0 as usize, dims.1 as usize],
                 img.as_raw(),
             )),
-        });
+        };
+        if full && samples.is_empty() {
+            // Let the actual first composited frame drive the fade before
+            // decoding the tail. Keep one decoder and share this pixel Arc.
+            poster(Clip {
+                samples: vec![sample.clone()],
+                total: u64::from(delay),
+                can_play,
+            });
+        }
+        samples.push(sample);
         total += u64::from(delay);
     }
-    live().then_some(Clip { samples, total, can_play })
+    if !live() || samples.is_empty() {
+        return None;
+    }
+    if samples.len() != n {
+        // Bad/truncated later frames do not invalidate a usable poster or
+        // make the visible hero fall back to a different source mid-fade.
+        samples.truncate(1);
+        return Some(Clip {
+            total: u64::from(samples[0].delay),
+            samples,
+            can_play: false,
+        });
+    }
+    Some(Clip { samples, total, can_play })
 }
 
 #[cfg(test)]
@@ -711,6 +819,91 @@ mod tests {
             assert_eq!(poster.at(8.0), 0);
         }
     }
+    #[test]
+    fn w52_hero_cold_apng_webp_publish_first_frame_before_tail() {
+        use std::{cell::RefCell, sync::mpsc, thread};
+
+        static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let wait = Duration::from_secs(5);
+        for bytes in [APNG, WEBP] {
+            let ctx = Context::default();
+            let key = (std::path::PathBuf::from("fixture"), 7, 41);
+            let (first_tx, first_rx) = mpsc::channel();
+            let (resume_tx, resume_rx) = mpsc::channel();
+            let next = RefCell::new(None::<Box<dyn FnOnce() + Send>>);
+            let follow = |elapsed| Paint::Follow { elapsed, continuing: true };
+            let paint = |mode| frame_with_staged_decoder(
+                &ctx, key.clone(), mode, [None; 2], &POOL,
+                |_| panic!("the same result cell should be reused"),
+                |_, _, _, _| panic!("must not decode twice"),
+            );
+            let demand = || {
+                let cache = ctx.data(|d| d.get_temp::<CacheCell>(cache_id())).unwrap();
+                let pending = cache.lock().unwrap().foreground.is_some();
+                pending
+            };
+            assert!(frame_with_staged_decoder(
+                &ctx, key.clone(), follow(0.0), [None; 2], &POOL,
+                |job| assert!(next.borrow_mut().replace(job).is_none()),
+                move |_, play, live, publish| {
+                    let make = |clip| Asset {
+                        uri: "fixture:cold".into(),
+                        source_digest: Sha256::digest(bytes).into(),
+                        clip,
+                        phase: Phase::default(),
+                        gpu: None,
+                    };
+                    decode_staged(bytes, play, live, &|first| {
+                        assert_eq!(first.samples.len(), 1);
+                        assert!(first.samples[0].image.pixels[0].r() > 225);
+                        publish(make(first));
+                        first_tx.send(()).unwrap();
+                        resume_rx.recv_timeout(wait).unwrap();
+                    }).map(make)
+                },
+            ).is_err());
+            let worker = thread::spawn(next.borrow_mut().take().unwrap());
+            first_rx.recv_timeout(wait).unwrap();
+            assert!(!demand(), "the first ready frame must wake the exact painter");
+            assert_eq!(uploaded_frame(&ctx, &key), None, "worker publishes CPU pixels only");
+            let (_, first) = paint(follow(4.0)).unwrap().unwrap();
+            assert_eq!(paint(follow(9.0)).unwrap().unwrap().1.id(), first.id());
+            assert_eq!(uploaded_frame(&ctx, &key), Some(0));
+
+            retire_repaint(&ctx);
+            resume_tx.send(()).unwrap();
+            worker.join().unwrap();
+            assert!(!demand(), "a hidden owner must not receive the tail completion");
+            assert_eq!(uploaded_frame(&ctx, &key), Some(0), "the identical poster Arc stays uploaded");
+            assert_eq!(paint(follow(20.0)).unwrap().unwrap().1.id(), first.id());
+            assert_eq!(uploaded_frame(&ctx, &key), Some(0), "decoding time did not consume frames");
+            paint(follow(20.15)).unwrap().unwrap();
+            assert_eq!(uploaded_frame(&ctx, &key), Some(1));
+        }
+    }
+
+    #[test]
+    fn w52_hero_valid_first_frame_survives_a_bad_tail_without_reupload() {
+        use std::cell::RefCell;
+        let frames = [
+            Ok(image::Frame::new(image::RgbaImage::from_pixel(
+                8, 4, image::Rgba([255, 0, 0, 255]),
+            ))),
+            Err(image::ImageError::IoError(std::io::Error::from(
+                std::io::ErrorKind::UnexpectedEof,
+            ))),
+        ];
+        let first = RefCell::new(None);
+        let clip = collect_staged(frames.into_iter(), 8, 4, 2, true, &|| true, &|clip| {
+            assert!(first.replace(Some(clip)).is_none());
+        }).expect("a tail error is not a first-frame miss");
+        let first = first.into_inner().unwrap();
+        assert_eq!(clip.samples.len(), 1);
+        assert!(!clip.can_play);
+        assert!(Arc::ptr_eq(&first.samples[0].image, &clip.samples[0].image));
+        assert_eq!(clip.at(100.0), 0);
+    }
+
     #[test]
     fn w10_qp03_home_exit_releases_both_workers_at_a_frame_boundary() {
         use std::{sync::mpsc, thread};
@@ -1051,11 +1244,76 @@ mod tests {
         assert_eq!(uploaded_frame(&ctx, &key(42)), Some(0));
         assert_eq!(jobs.borrow().len(), 2, "no extra decode for a resize/resume");
         sample_live(&scene, 41, 0.58).unwrap().unwrap();
+        assert_eq!(uploaded_frame(&ctx, &key(41)), Some(1), "first visible return shows the held frame");
+        sample_live(&scene, 41, 0.65).unwrap().unwrap();
         assert_eq!(uploaded_frame(&ctx, &key(41)), Some(0), "clip progresses from prior phase");
         run(); // C was evicted, so its late job must not publish.
         run(); // The newest probe can complete without allocating a texture.
         assert_eq!(uploaded_frame(&ctx, &key(43)), None);
         assert_eq!(uploaded_frame(&ctx, &key(44)), None);
+    }
+
+    #[test]
+    fn w52_hero_first_visible_frame_and_warm_no_image_return_do_not_skip_pts() {
+        use super::super::{Art, Scene};
+
+        let ctx = Context::default();
+        let make = |bytes: &[u8], app| {
+            let uri = format!("fixture:{app}");
+            Arc::new(Mutex::new(State::Ready(Some(Asset {
+                uri, source_digest: Sha256::digest(bytes).into(),
+                clip: decode(bytes, true, &|| true).unwrap(), phase: Phase::default(), gpu: None,
+            }))))
+        };
+        let a = make(APNG, 41);
+        let b = make(WEBP, 42);
+        let frame = |state: &Arc<Mutex<State>>, scene: &Scene, app, time| {
+            let (uri, handle) = render_state(&ctx, state, scene.custom_paint(app, time, true))
+                .unwrap().unwrap();
+            let slot = state.lock().unwrap();
+            let State::Ready(Some(asset)) = &*slot else { panic!("missing art") };
+            (Art { app, uri, texture: egui::load::SizedTexture::from_handle(&handle), _owner: Some(handle) },
+                asset.gpu.as_ref().unwrap().0.unwrap())
+        };
+        let mut scene = Scene::default();
+        scene.select(41, 0, 0.0);
+        let (first_a, i) = frame(&a, &scene, 41, 0.0);
+        let a_id = first_a.texture.id;
+        assert_eq!(i, 0);
+        scene.present(Some(first_a), false, 0.0, true);
+        assert_eq!(frame(&a, &scene, 41, 0.15).1, 1);
+
+        // An unresolved selection changes focus; it does not change what's on
+        // screen. Instant reversal can't add the clock gap to the retained clip.
+        scene.select(43, 2, 3.0);
+        scene.present(None, true, 3.0, true);
+        scene.select(41, 0, 7.0);
+        // The first paint can come on a later pass if the pane was hidden.
+        scene.select(41, 0, 7.01);
+        let (resumed, i) = frame(&a, &scene, 41, 7.02);
+        assert_eq!(i, 1);
+        scene.present(Some(resumed), false, 7.02, true);
+        assert!(!scene.clip_reanchor);
+
+        scene.select(42, 1, 8.0);
+        let (first_b, i) = frame(&b, &scene, 42, 8.0);
+        assert_eq!(i, 0);
+        scene.present(Some(first_b), false, 8.0, true);
+        assert_eq!(frame(&b, &scene, 42, 8.0).1, 0, "same-time pass stays invisible");
+        // Deliberately skip the early blend samples. The first visible B
+        // frame is the decoded first frame even though 150ms would be frame 1.
+        assert_eq!(frame(&b, &scene, 42, 8.15).1, 0);
+        assert_eq!(frame(&b, &scene, 42, 8.30).1, 1);
+
+        scene.select(43, 2, 8.40);
+        scene.present(None, false, 8.40, true);
+        assert!(scene.active.is_none(), "a terminal miss must not paint a different app");
+        scene.select(41, 0, 9.0);
+        let (warm, i) = frame(&a, &scene, 41, 9.0);
+        assert_eq!((warm.texture.id, i), (a_id, 1), "warm return after a blank reuses A");
+        let (cold, i) = frame(&make(APNG, 41), &scene, 41, 9.0);
+        assert_ne!(cold.texture.id, a_id);
+        assert_eq!(i, 0, "a cold visit starts at the real first frame");
     }
 
     #[test]
@@ -1130,12 +1388,12 @@ mod tests {
         let grid = tmp.path().join("userdata/7/config/grid");
         std::fs::create_dir_all(&grid).unwrap();
         std::fs::write(grid.join("42_hero.png"), APNG).unwrap();
-        let asset = read(tmp.path(), 7, 42, true, &|| true).unwrap();
+        let asset = read(tmp.path(), 7, 42, true, &|| true, &|_| {}).unwrap();
         assert!(asset.uri.ends_with("/7/config/grid/42_hero.png"));
         assert_eq!(asset.clip.samples.len(), 2);
-        assert!(read(tmp.path(), 8, 42, true, &|| true).is_none());
-        assert!(read(tmp.path(), 7, 43, true, &|| true).is_none());
-        assert!(read(tmp.path(), 0, 42, true, &|| true).is_none());
+        assert!(read(tmp.path(), 8, 42, true, &|| true, &|_| {}).is_none());
+        assert!(read(tmp.path(), 7, 43, true, &|| true, &|_| {}).is_none());
+        assert!(read(tmp.path(), 0, 42, true, &|| true, &|_| {}).is_none());
     }
 }
 
