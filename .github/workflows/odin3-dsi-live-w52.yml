@@ -368,21 +368,124 @@ jobs:
           export PKG_CONFIG_PATH="$prefix/lib64/pkgconfig" LD_LIBRARY_PATH="$prefix/lib64"
           test "$(pkg-config --variable=prefix wlroots-0.20)" = "$prefix"
           test "$(pkg-config --modversion wlroots-0.20)" = 0.20.2
+          # Sway 1.12 reads these features from its matched wlroots package;
+          # it has no independent xwayland option. Verify native-only build
+          # features at the actual private package rather than pass a no-op.
+          require_private_feature() {
+            local key=$1 expected=$2 actual
+            actual="$(pkg-config --variable="$key" wlroots-0.20)" || return 1
+            test "$actual" = "$expected"
+          }
+          require_private_feature have_xwayland false
+          require_private_feature have_x11_backend false
+          for feature in drm_backend libinput_backend vulkan_renderer session color_management; do
+            require_private_feature "have_$feature" true
+          done
           cc -std=gnu11 -DWLR_USE_UNSTABLE $(pkg-config --cflags wlroots-0.20) -x c -fsyntax-only - <<'ABI'
           #include <stdint.h>
           #include <stdbool.h>
+          #include <time.h>
           #include <wlr/types/wlr_scene.h>
           #include <wlr/types/wlr_output.h>
           #define CHECK(T, member, type) _Static_assert(_Generic(((struct T *)0)->member, type: 1, default: 0), #member)
-          CHECK(wlr_scene_output_state_options, odin_native_g22_preset, uint32_t);
-          CHECK(wlr_scene_output_state_options, odin_native_g22_revision, uint64_t);
-          CHECK(wlr_output, WLR_PRIVATE.odin_native_g22_709_supported, bool);
-          CHECK(wlr_output, WLR_PRIVATE.odin_native_g22_applied_preset, uint32_t);
-          CHECK(wlr_output, WLR_PRIVATE.odin_native_g22_applied_seq, uint32_t);
-          CHECK(wlr_output, WLR_PRIVATE.odin_native_g22_applied_revision, uint64_t);
+          /* Exact fields read/written by the paired Sway and actual WLR
+             source/deadline/completion path, not an invented preset IPC. */
+          CHECK(wlr_scene_output_state_options, odin_native_game_surface, struct wlr_surface *);
+          CHECK(wlr_scene_output_state_options, odin_native_untagged_sdr, bool);
+          CHECK(wlr_scene_output_state_options, odin_native_g22_apply_after, struct timespec);
+          CHECK(wlr_scene, WLR_PRIVATE.odin_native_g22_content_root, struct wlr_surface *);
+          CHECK(wlr_scene, WLR_PRIVATE.odin_native_g22_uniform_committed, bool);
+          CHECK(wlr_scene_surface, WLR_PRIVATE.odin_native_content_commit, struct timespec);
+          CHECK(wlr_scene_output, WLR_PRIVATE.prev_scanout, bool);
+          CHECK(wlr_scene_output, WLR_PRIVATE.odin_native_last_flag, uint32_t);
+          CHECK(wlr_output_state, odin_dsi_auto_source, bool);
+          CHECK(wlr_output, WLR_PRIVATE.odin_native_busy_seq, uint32_t);
+          CHECK(wlr_output_event_present, commit_seq, uint32_t);
+          CHECK(wlr_output_event_present, presented, bool);
+          CHECK(wlr_output_event_present, flags, uint32_t);
+          CHECK(wlr_output_event_present, odin_native_transition, uint8_t);
+          CHECK(wlr_output_event_present, odin_dsi_mapping, enum wlr_odin_dsi_mapping);
+          _Static_assert(WLR_ODIN_DSI_UNKNOWN == 0 && WLR_ODIN_DSI_NATIVE_PQ == 1 &&
+            WLR_ODIN_DSI_STANDARD_PQ == 2 && WLR_ODIN_DSI_AUTO == 3, "completed mapping enum");
           ABI
+          # The signed postimages must supply the real source classification,
+          # deadline, commit and readback chain. These checks describe native
+          # code evidence; neither these checks nor ELF strings assert a panel
+          # measurement or an unimplemented dynamic preset acknowledgement.
+          python3 -I -B - "$wlr" "$sway" <<'ABI_SOURCE'
+          from pathlib import Path
+          import sys
+
+          def check_sources(wlr, sway):
+              expected = (
+                  (wlr, "types/scene/wlr_scene.c", (
+                      "options->odin_native_game_surface",
+                      "options->odin_native_untagged_sdr",
+                      "options->odin_native_g22_apply_after",
+                      "odin_native_select_lut(",
+                      "scene_output->scene->odin_native_g22_uniform_committed = true;",
+                  )),
+                  (wlr, "types/scene/surface.c", (
+                      "scene->odin_native_g22_content_root",
+                      "clock_gettime(CLOCK_MONOTONIC, &surface->odin_native_content_commit)",
+                  )),
+                  (wlr, "include/types/odin_native_source.h", (
+                      "ODIN_NATIVE_G22_709",
+                      "struct timespec apply_after, struct timespec content_commit",
+                      "content_commit.tv_nsec >= apply_after.tv_nsec",
+                  )),
+                  (wlr, "backend/drm/drm.c", (
+                      "getenv(\"WLR_ODIN_DSI_HEADROOM\")",
+                      "native transition lacks completion event",
+                      "present_event.odin_native_transition = drm_odin_native_complete(",
+                  )),
+                  (wlr, "backend/drm/odin_dsi_native.h", (
+                      "odin_native_readback_tables(drm->fd, data, e->kind, hash)",
+                      "drm_odin_native_fail(drm, \"transition readback\")",
+                      "pl->odin_native_verified_kind = e->kind;",
+                      "return odin_native_present_transition(conn, e->kind ? 1 : 2);",
+                  )),
+                  (sway, "sway/ipc-server.c", (
+                      "getenv(\"WLR_ODIN_DSI_G22_POLICY\")",
+                      "!strcmp(policy, \"native-preview\")",
+                      "getenv(\"WLR_ODIN_DSI_HEADROOM\")",
+                      "WLR_PRIVATE.odin_native_g22_content_root = con->view->surface;",
+                      "*g22_apply_after = odin_color.g22_apply_after;",
+                  )),
+                  (sway, "sway/desktop/output.c", (
+                      "&opts.odin_native_untagged_sdr, &opts.odin_native_g22_apply_after",
+                      "WLR_PRIVATE.odin_native_busy_seq",
+                      "WLR_OUTPUT_PRESENT_HW_CLOCK | WLR_OUTPUT_PRESENT_HW_COMPLETION",
+                      "output_event->commit_seq == output->wlr_output->commit_seq",
+                      "output->odin_map = output_event->odin_dsi_mapping;",
+                      "ipc_odin_headroom_present(output, output_event->odin_native_transition",
+                  )),
+                  (sway, "sway/ipc-json.c", (
+                      "\"aurora_live_output\"", "\"aurora_game_present_series\"",
+                      "\"aurora_drm_output_flip\"", "\"dsi_color\"",
+                      "\"native-pq\"", "\"standard-pq\"",
+                  )),
+                  (sway, "protocols/meson.build", (
+                      "'aurora-odin-menu-v1.xml'", "'aurora-game-capture-v1.xml'",
+                      "'aurora-game-input-v1.xml'", "'aurora-game-scaling-v1.xml'",
+                  )),
+                  (sway, "sway/meson.build", (
+                      "'odin_menu.c'", "'game_capture.c'", "'game_input.c'", "'game_scaling.c'",
+                  )),
+              )
+              for root, rel, needles in expected:
+                  source = root(rel)
+                  for needle in needles:
+                      if needle not in source:
+                          raise SystemExit(f"{rel}: missing matched native proof: {needle}")
+
+          check_sources(
+              lambda rel: (Path(sys.argv[1]) / rel).read_text(encoding="utf-8"),
+              lambda rel: (Path(sys.argv[2]) / rel).read_text(encoding="utf-8"),
+          )
+          ABI_SOURCE
           meson setup sway-build "$sway" --buildtype=release --wrap-mode=nofallback \
-            --prefix="$prefix" --libdir=lib64 -Dxwayland=disabled -Dman-pages=disabled -Ddefault-wallpaper=false
+            --prefix="$prefix" --libdir=lib64 -Dman-pages=disabled -Ddefault-wallpaper=false
           meson compile -C sway-build
           meson install -C sway-build --no-rebuild
 
@@ -420,11 +523,14 @@ jobs:
           for token in aurora_live_output aurora_game_present_series dsi_color aurora_odin_menu_v1 \
                        aurora_game_capture_v1 aurora_game_input_v1 aurora_game_scaling_v1 \
                        AURORA_ODIN_SWAY_TITLELESS_STACKS WLR_ODIN_MENU_NAV AURORA_SWAY_EXECUTABLE \
-                       G22_OFFER1 G22_ACCEPTED1 G22_APPLIED1 WLR_ODIN_DSI_NATIVE_HDR; do
+                       aurora_drm_output_flip native-pq standard-pq \
+                       WLR_ODIN_DSI_G22_POLICY native-preview WLR_ODIN_DSI_HEADROOM WLR_ODIN_DSI_NATIVE_HDR; do
             grep -aFq "$token" "$stage/sway"
           done
-          grep -aFq 'WLR_ODIN_DSI_NATIVE_HDR' "$stage/libwlroots-0.20.so"
-          grep -aFq 'WLR_ODIN_DSI_HDR' "$stage/libwlroots-0.20.so"
+          for token in WLR_ODIN_DSI_NATIVE_HDR WLR_ODIN_DSI_HDR WLR_ODIN_DSI_HEADROOM \
+                       'native transition lacks completion event' 'transition readback'; do
+            grep -aFq "$token" "$stage/libwlroots-0.20.so"
+          done
           python3 -I -B - "$stage/libwlroots-0.20.so" "$embed" <<'PY'
           import hashlib, json, sys
           from pathlib import Path
@@ -458,6 +564,10 @@ jobs:
               "lut_sha256": json.loads((stage / "proof/four-luts.json").read_text()),
               "private_same_root_ldd": "proof/sway.ldd.txt", "private_prefix_ldd": "proof/private-prefix.ldd.txt",
               "boundaries": "proof/stack-boundaries.sha256", "native_tests": ["wlroots-live-stack-replay","sway-native-postimage-10","present-history","present-series","policy-positive","policy-negative"],
+              "paired_header_abi": "MATCHED_SOURCE_DEADLINE_PHYSICAL_PRESENT_READBACK",
+              "g22_policy_evidence": "FIXED_FOUR_LUTS_NATIVE_AND_NATIVE_PREVIEW_SOURCE_AND_ELF",
+              "dynamic_extra_g22_presets": "NOT_IMPLEMENTED_NOT_PROVEN",
+              "physical_present_runtime": "NOT_RUN",
               "hardware_scanout_panel": "NOT_RUN", "production_install": "NOT_RUN",
           }
           (stage / "BUILD-PROVENANCE.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
