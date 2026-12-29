@@ -28,6 +28,7 @@ zbus = { version = "5", default-features = false, features = ["tokio", "p2p"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing = "0.1"
+egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
 i18n = { path = "stubs/i18n" }
 client = { path = "stubs/client" }
 
@@ -707,6 +708,14 @@ pub(crate) use const_label;
         accessibility_adapter + accessibility, encoding="utf-8",
     )
     shutil.copyfile(system_src / "ui_text_scale.rs", system_dst / "ui_text_scale.rs")
+    # Compile the complete real display policy, including its new nested
+    # saver module and all cfg(test) regressions. The saver uses egui's real
+    # in-memory Context and the parent persistence policy; its test launcher
+    # does not access a user profile or a physical display.
+    shutil.copyfile(system_src / "display_ergonomics.rs", system_dst / "display_ergonomics.rs")
+    saver_dst = system_dst / "display_ergonomics"
+    saver_dst.mkdir()
+    shutil.copyfile(system_src / "display_ergonomics" / "saver.rs", saver_dst / "saver.rs")
 
 
 def main():
@@ -721,7 +730,7 @@ def main():
         shutil.copytree(DESKTOP / "odin_resume", src / "odin_resume")
         system_dst = src / "bigpicture" / "system"
         system_dst.mkdir(parents=True)
-        for name in ("armada_power.rs", "display_ergonomics.rs", "panel_refresh.rs"):
+        for name in ("armada_power.rs", "panel_refresh.rs"):
             shutil.copyfile(DESKTOP / "bigpicture" / "system" / name, system_dst / name)
         armada_power_dst = system_dst / "armada_power"
         armada_power_dst.mkdir()
