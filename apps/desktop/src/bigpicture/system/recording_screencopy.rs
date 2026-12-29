@@ -3,7 +3,7 @@
 //! output, desktop, window-title, portal, microphone, or default-sink fallback.
 use super::{CaptureGrant, LIVE_SEGMENT_SECS, RecordingQuality, ReplayLedger, VideoEncoder, media_command};
 use crate::bigpicture::system::recording_audio::{self, GameAudio, WakeFence};
-use crate::odin_sway::game_capture::{AR24, GameFrame, GameFrames, XR24, open_game_frames};
+use crate::odin_sway::game_capture::{AR24, GameFrame, GameFrames, StreamStatus, XR24, open_game_frames};
 use std::{
     fs::File,
     io::{self, Read, Write},
@@ -220,15 +220,50 @@ fn now_monotonic_ns()->Result<u64>{
 #[derive(Clone)]
 struct GameStream(Arc<Mutex<GameFrames>>);
 impl GameStream {
-    fn is_live(&self)->bool{self.0.lock().is_ok_and(|game|game.is_live())}
-    fn cancel(&self){if let Ok(game)=self.0.lock(){game.cancel();}}
+    fn status(&self) -> StreamStatus {
+        self.0.lock().map_or(StreamStatus::Lost, |game| game.status())
+    }
+    fn is_live(&self) -> bool { self.status() == StreamStatus::Live }
+    fn cancel(&self) { self.0.lock().unwrap_or_else(|e| e.into_inner()).cancel(); }
+    fn close(&self) -> StreamStatus {
+        match self.0.lock() {
+            Ok(game) => game.close(),
+            Err(error) => { error.into_inner().cancel(); StreamStatus::Lost }
+        }
+    }
     fn next_frame(&self)->Result<Option<GameFrame>>{
         self.0.lock().map_err(|_|io::Error::other("game stream unavailable"))?.next_frame(TICK)
     }
 }
+// An admitted descriptor is not automatically permission to request the next
+// one. Cancel before its RAII drop on a failed write/read/fence or cover drain;
+// only an intentionally skipped or fully delivered current frame can recycle.
+struct HeldFrame<'a> {
+    game: &'a GameStream,
+    frame: GameFrame,
+    recycle: bool,
+}
+
+impl HeldFrame<'_> {
+    fn recycle(mut self, grant: &CaptureGrant, stop: &AtomicBool, wake: WakeFence) {
+        self.recycle = !stop.load(Ordering::Acquire) && grant.valid() && wake.epoch_current();
+    }
+}
+impl std::ops::Deref for HeldFrame<'_> {
+    type Target = GameFrame;
+    fn deref(&self) -> &GameFrame { &self.frame }
+}
+impl Drop for HeldFrame<'_> {
+    fn drop(&mut self) {
+        if !self.recycle { self.game.cancel(); }
+    }
+}
+
 fn input_current(game:&GameStream,grant:&CaptureGrant,stop:&AtomicBool,pts:u64)->Result<()>{
+    let status = game.status();
+    if status == StreamStatus::Lost { return Err(status.frame_error()); }
     if stop.load(Ordering::Acquire)||!grant.valid(){return Err(cancelled());}
-    if !game.is_live(){return stream_end(false,false);}
+    stream_end(false,false,status)?;
     if !now_monotonic_ns()?.checked_sub(pts).is_some_and(|age|age<=FRESH_NS) {
         return Err(io::ErrorKind::TimedOut.into());
     }
@@ -1298,9 +1333,23 @@ fn source_gap_valid(previous:u64,next:u64)->bool {
     next!=0 && (previous==0 || next.checked_sub(previous).is_some_and(|gap|gap>0&&gap<=FRESH_NS))
 }
 
-fn stream_end(requested:bool,stream_live:bool)->Result<()> {
-    if requested||stream_live {Ok(())} else {Err(io::Error::new(io::ErrorKind::UnexpectedEof,
-        "game capture disconnected before normal stop"))}
+fn stream_end(requested: bool, allow_occluded_end: bool, status: StreamStatus) -> Result<()> {
+    match status {
+        StreamStatus::Live => Ok(()),
+        StreamStatus::Closed if requested => Ok(()),
+        StreamStatus::Occluded if requested && allow_occluded_end => Ok(()),
+        StreamStatus::Closed => Err(io::Error::new(io::ErrorKind::UnexpectedEof,
+            "game capture closed before normal stop")),
+        StreamStatus::Occluded | StreamStatus::Lost => Err(status.frame_error()),
+    }
+}
+
+fn capture_stream_result(result: Result<()>, requested: bool,
+    allow_occluded_end: bool, status: StreamStatus) -> Result<()> {
+    // Preserve concrete faults. Generic cancellation/normal EOF can be
+    // reported by a later Stop after the source had already failed.
+    if result.as_ref().is_err_and(|e| e.kind() != io::ErrorKind::Interrupted) { return result; }
+    stream_end(requested, allow_occluded_end, status).and(result)
 }
 
 fn frame_wait_expired(now:Instant,ready:bool,startup:Instant,last_frame:Instant)->bool{
@@ -1338,6 +1387,13 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
     let mut pixels=Vec::new();
     let mut frames=0u64;
     let mut last_frame=Instant::now();
+    let close_intent = || {
+        let expected = stop.load(Ordering::Acquire) || !grant.valid();
+        // Manual pre-cover can drain one already admitted private packet.
+        // A stopped replay can flush old packets, not admit or credit a new one.
+        let allow_occluded_end = grant.ordinary_cover.load(Ordering::Acquire) || target.replay().is_some();
+        (expected, allow_occluded_end)
+    };
     let result=(||{
         while !stop.load(Ordering::Acquire)&&grant.valid()&&game.is_live(){
             wake.ensure_current()?;
@@ -1358,15 +1414,15 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
             if let Target::Manual(p)=&target && std::fs::metadata(p).is_ok_and(|m|m.len()>=grant.budget()){break;}
             let tick=Instant::now();
             let frame=match game.next_frame(){
-                Ok(Some(frame))=>frame,
-                Ok(None)=>continue,
-                Err(_) if !game.is_live()=>{
-                    // Latch the observed loss here; a later user Stop must
-                    // not turn this unexpected disconnect into success.
-                    stream_end(stop.load(Ordering::Acquire)||!grant.valid(),false)?;
+                Ok(Some(frame)) => HeldFrame { game: &game, frame, recycle: false },
+                Ok(None) => continue,
+                Err(e) => {
+                    let status = game.status();
+                    let (requested, allow_occluded_end) = close_intent();
+                    if status == StreamStatus::Live { return Err(e); }
+                    stream_end(requested, allow_occluded_end, status)?;
                     break;
                 },
-                Err(e)=>return Err(e),
             };
             // CLOCK_MONOTONIC PTS and frame serials can still look current
             // before the compositor processes a wake. Do not read that frame.
@@ -1376,7 +1432,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
             if let Some(initial)=admitted && !initial.geometry(spec) {return Err(io::Error::other("approved game changed layout"));}
             match input_current(&game,grant,&stop,frame.pts_ns) {
                 Ok(())=>{},
-                Err(e) if e.kind()==io::ErrorKind::TimedOut=>continue,
+                Err(e) if e.kind()==io::ErrorKind::TimedOut => { frame.recycle(grant,&stop,wake); continue; }
                 Err(e)=>return Err(e),
             }
             if codec.is_none(){
@@ -1384,7 +1440,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
                 // Do NOT redeem audio on the metadata/probe frame: negotiation
                 // can outlive that frame. First real video must independently
                 // pass epoch/order, scope, freshness and layout again.
-                drop(frame);
+                frame.recycle(grant,&stop,wake);
                 admitted=Some(spec);
                 let dir=target.directory().ok_or_else(||io::Error::other("invalid recording directory"))?;
                 codec=Some(target_roundtrip(path,spec,quality,dir,grant,&stop,startup,&game,wake)?);
@@ -1414,14 +1470,14 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
             }
             pixels.resize(size,0);
             match input_current(&game,grant,&stop,frame.pts_ns){
-                Err(e) if e.kind()==io::ErrorKind::TimedOut=>continue,
+                Err(e) if e.kind()==io::ErrorKind::TimedOut => { frame.recycle(grant,&stop,wake); continue; }
                 result=>result?,
             }
             wake.ensure_current()?;
             frame.file().read_exact_at(&mut pixels,0)?; // exact immutable read-only snapshot supplied by 02
             wake.ensure_current()?;
             match input_current(&game,grant,&stop,frame.pts_ns){
-                Err(e) if e.kind()==io::ErrorKind::TimedOut=>continue,
+                Err(e) if e.kind()==io::ErrorKind::TimedOut => { frame.recycle(grant,&stop,wake); continue; }
                 result=>result?,
             }
             let captured_at=Instant::now();
@@ -1455,7 +1511,10 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
                             "recording source crossed wake during video write"));
                     }
                     let drain=accepted&&grant.ordinary_cover.load(Ordering::Acquire);
-                    let wrote=if drain{out.write(bytes)}else{
+                    let wrote=if drain {
+                        if game.status() == StreamStatus::Lost { return Err(StreamStatus::Lost.frame_error()); }
+                        out.write(bytes)
+                    } else {
                         input_current(&game,grant,&stop,frame.pts_ns).and_then(|()|
                             grant.submit_if_current(||{
                                 if !game.is_live(){return Err(io::Error::new(io::ErrorKind::UnexpectedEof,
@@ -1488,10 +1547,11 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
             let manual_tail=target.replay().is_none() && accepted
                 && grant.ordinary_cover.load(Ordering::Acquire);
             if !manual_tail {input_current(&game,grant,&stop,frame.pts_ns)?;}
+            else if game.status() == StreamStatus::Lost { return Err(StreamStatus::Lost.frame_error()); }
             if let Some(ledger)=target.replay(){ledger.note_source_frame(captured_at,frame.pts_ns).map_err(io::Error::other)?;}
             clock.complete(frame.pts_ns);
             prior_ms=Some(ms);
-            drop(frame);
+            frame.recycle(grant,&stop,wake);
             last_frame=Instant::now();
             if manual_tail {break;}
             let admitted=encoder.as_mut().ok_or_else(||io::Error::other("missing video encoder"))?
@@ -1506,8 +1566,9 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
     // Unexpected transport death while authorization is still live is not
     // ordinary Stop. Do not publish a purported successful final replay.
     // Previously authorized ordinary fence/user stop remains separate.
-    let expected=stop.load(Ordering::Acquire)||!grant.valid();
-    let result=result.and_then(|()|stream_end(expected,game.is_live()));
+    let status = game.close();
+    let (expected, allow_occluded_end) = close_intent();
+    let result = capture_stream_result(result, expected, allow_occluded_end, status);
     let initial_wake = wake.ensure_current();
     let initial_wake_failed = initial_wake.is_err();
     let result = initial_wake.and(result);
@@ -1517,7 +1578,6 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
     latch_capture_fault(ledger, ready, initial_fault, if initial_wake_failed {
         "Replay source crossed suspend or wake generation"
     } else { "Replay capture ended unsuccessfully" });
-    game.cancel();
     let audio_ok=audio.as_mut().is_none_or(|feed|feed.finish()&&clock.audio_tail_proven());
     // A complete ordinary stop may flush its admitted packets, but no failed
     // software or Iris pipeline can certify additional closes after a fault.
@@ -1557,6 +1617,22 @@ fn capture_end(result:Result<()>,expected_stop:bool,first_frame:bool,flushed:boo
 mod tests{
     use super::*;
     fn spec(format:u32)->Spec{Spec{format,width:640,height:480,stride:640*4+8}}
+    #[test]
+    fn w52_known_game_source_loss_survives_stop_and_ordinary_cover() {
+        for requested in [false, true] {
+            for cover in [false, true] {
+                let loss = capture_stream_result(Ok(()), requested, cover, StreamStatus::Lost);
+                assert_eq!(capture_end(loss, requested, true, true).unwrap_err().kind(),
+                    io::ErrorKind::UnexpectedEof);
+                let loss = capture_stream_result(Err(cancelled()), requested, cover, StreamStatus::Lost);
+                assert_eq!(loss.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+            }
+        }
+        assert!(stream_end(true, true, StreamStatus::Occluded).is_ok());
+        assert!(stream_end(false, true, StreamStatus::Occluded).is_err());
+        assert!(stream_end(true, false, StreamStatus::Occluded).is_err());
+    }
+
     #[test]
     fn w52_manual_close_transfers_only_the_complete_worker_count() {
         let worker = |flushed, frames| thread::spawn(move || {
@@ -1660,9 +1736,9 @@ mod tests{
         assert!(!source_gap_valid(start,start));
         assert!(!source_gap_valid(start,start-1));
         assert!(!source_gap_valid(start,start+FRESH_NS+1));
-        assert!(stream_end(true,false).is_ok()); // authorized explicit stop
-        assert!(stream_end(false,true).is_ok()); // supported quota completion
-        assert_eq!(stream_end(false,false).unwrap_err().kind(),io::ErrorKind::UnexpectedEof);
+        assert!(stream_end(true,false,StreamStatus::Closed).is_ok()); // authorized explicit stop
+        assert!(stream_end(false,false,StreamStatus::Live).is_ok()); // supported quota completion
+        assert_eq!(stream_end(false,false,StreamStatus::Closed).unwrap_err().kind(),io::ErrorKind::UnexpectedEof);
     }
 
     #[test]

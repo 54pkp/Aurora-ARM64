@@ -271,6 +271,7 @@ pub(crate) fn poll(owner: u64, app_id: u32, playing_revision: u64,
     }
     let key = Key { owner, app: app_id, launch: playing_revision };
     if state.key != Some(key) {
+        if let Some(worker) = &state.worker { worker.lose_source(); }
         state.revoke();
         state.key = Some(key);
     }
