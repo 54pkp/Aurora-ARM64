@@ -1442,43 +1442,157 @@ fn invite_expiry_delay(invite_time: u64, now_unix: u64) -> Option<std::time::Dur
 enum GameAccess {
     Ready,
     NotInstalled,
-    Unowned,
+    Unknown,
+    FamilyBlocked,
+    NonGame,
 }
 
+// The family report is an opaque, equality-comparable current observation.
+// Do not keep launch arguments or print raw local/source identities in debug.
+#[derive(Clone, PartialEq, Eq)]
+struct GameAccessProof {
+    source: Id,
+    family: Option<(client::family::FamilyGuardScope, client::family::CopyOccupancy)>,
+}
+
+impl std::fmt::Debug for GameAccessProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GameAccessProof { .. }")
+    }
+}
+
+struct GameAccessReadback {
+    access: GameAccess,
+    proof: Option<GameAccessProof>,
+    refresh_after: Option<std::time::Duration>,
+}
+
+impl GameAccessReadback {
+    fn neutral(access: GameAccess) -> Self {
+        Self { access, proof: None, refresh_after: None }
+    }
+}
+
+fn game_access_readback(state: &client::State, local: &local::LocalState,
+    app: AppId, local_rev: u64) -> GameAccessReadback
+{
+    use client::family::{self, Availability, CopySource, CopyUse, Ownership};
+    let unknown = || GameAccessReadback::neutral(GameAccess::Unknown);
+    let Some(owner) = family::viewer(state).filter(|_| state.online() && state.launch_epoch != 0) else {
+        return unknown();
+    };
+    let Some(row) = state.apps.as_ref().and_then(|apps| apps.get(&app))
+        .filter(|row| app != 0 && row.app_id == app) else { return unknown(); };
+    // This is a positive, authenticated PERSONAL receipt, not the cached
+    // display catalogue. Its absence does not prove that the game is unowned.
+    let personal = state.has_current_catalog_license(app);
+    let turn = personal.then(|| state.current_catalog_license.as_ref().map(|p| p.turn)).flatten();
+    if row.is_dlc() || local::is_music_kind(&row.kind) {
+        return if personal {
+            GameAccessReadback {
+                access: GameAccess::NonGame,
+                proof: Some(GameAccessProof {
+                    source: Id::unique(("bp-invite-content", owner, state.launch_epoch, app, turn)),
+                    family: None,
+                }),
+                refresh_after: None,
+            }
+        } else { unknown() };
+    }
+    let family_status = family::inspect(state, app);
+    if family_status.conflict().is_some()
+        || matches!(&family_status.ownership, Ownership::Excluded { owned_by_viewer: false })
+    {
+        return GameAccessReadback::neutral(GameAccess::FamilyBlocked);
+    }
+
+    // A personal licence without confirmed family availability is not proof
+    // of a free family copy. A borrowed game needs its exact sole/preferred
+    // lender and fresh, connection-scoped occupancy; never choose an alternate.
+    let mut family_proof = None;
+    let mut refresh_after = None;
+    let source = match (&family_status.ownership, &family_status.availability) {
+        (Ownership::NoFamily, Availability::NoFamily)
+        | (Ownership::Excluded { owned_by_viewer: true }, Availability::Excluded) if personal => owner,
+        (Ownership::Owned { .. }, Availability::Available { .. }) if personal => owner,
+        (Ownership::Borrowed { lender: Some(lender), .. }, Availability::Available { .. })
+            if !personal && *lender != 0 && *lender != owner
+                && matches!(family_status.source, CopySource::Sole(id) | CopySource::Preferred(id) if id == *lender) => *lender,
+        _ => return unknown(),
+    };
+    if matches!(family_status.availability, Availability::Available { .. }) {
+        let Some(scope) = family::family_guard_scope(state).filter(|s| s.has_connection_identity()) else {
+            return unknown();
+        };
+        let Some((occupancy, remaining)) = family::copy_occupancy_with_lifetime(state, app) else {
+            return unknown();
+        };
+        if occupancy.copy_use(source) != CopyUse::NotInUseByOther {
+            return unknown();
+        }
+        family_proof = Some((scope, occupancy));
+        refresh_after = Some(remaining);
+    }
+    if state.fresh_other_device_playing().is_some_and(|(blocked, _)| blocked) {
+        return unknown();
+    }
+
+    // On the managed platform games is folded by AppID. Use the complete
+    // installed-copy projection, not a coincidental display-list winner.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let rows = {
+        if !local.incomplete_scans.is_empty() { return unknown(); }
+        &local.installations
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let rows = &local.games;
+    if local.libraries.is_empty() { return unknown(); }
+    let mut copies = rows.iter().filter(|g| g.app_id == app);
+    let copy = copies.next();
+    if copies.next().is_some() { return unknown(); }
+    let (access, copy_id) = match copy {
+        None => (GameAccess::NotInstalled, None),
+        Some(copy) if local.libraries.contains(&copy.library) && !copy.install_dir.as_os_str().is_empty() => {
+            let access = match copy.state {
+                InstallState::Installed => GameAccess::Ready,
+                InstallState::Downloading => GameAccess::NotInstalled,
+                InstallState::Unknown | InstallState::UpdateRequired => GameAccess::Unknown,
+            };
+            (access, Some(Id::unique((&copy.library, &copy.install_dir))))
+        }
+        _ => return unknown(),
+    };
+    if access == GameAccess::Unknown { return unknown(); }
+    GameAccessReadback {
+        access,
+        proof: Some(GameAccessProof {
+            source: Id::unique(("bp-invite-access", owner, state.launch_epoch, app, turn, source, local_rev, copy_id)),
+            family: family_proof,
+        }),
+        refresh_after,
+    }
+}
+
+#[cfg(test)]
 fn game_access(state: &client::State, local: &local::LocalState, app: AppId) -> GameAccess {
-    if app == 0 {
-        return GameAccess::Unowned;
-    }
-    let owned = state
-        .apps
-        .as_ref()
-        .and_then(|apps| apps.get(&app))
-        .is_some_and(|a| !a.is_dlc() && !local::is_music_kind(&a.kind));
-    if !owned {
-        return GameAccess::Unowned;
-    }
-    let installed = local
-        .games
-        .iter()
-        .any(|g| g.app_id == app && g.state == InstallState::Installed);
-    if installed {
-        GameAccess::Ready
-    } else {
-        GameAccess::NotInstalled
-    }
+    game_access_readback(state, local, app, 0).access
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InviteStatus {
     Joinable,
     NeedsInstall,
-    NotOwned,
+    NonGameStore,
+    Unknown,
+    FamilyBlocked,
     ViewGame,
 }
 
 fn invite_status(card: &Card, access: GameAccess) -> InviteStatus {
     match access {
-        GameAccess::Unowned => InviteStatus::NotOwned,
+        GameAccess::Unknown => InviteStatus::Unknown,
+        GameAccess::FamilyBlocked => InviteStatus::FamilyBlocked,
+        GameAccess::NonGame => InviteStatus::NonGameStore,
         GameAccess::NotInstalled => InviteStatus::NeedsInstall,
         GameAccess::Ready if card.friend => InviteStatus::Joinable,
         GameAccess::Ready => InviteStatus::ViewGame,
@@ -1495,8 +1609,9 @@ enum InviteTarget {
 fn invite_destination(card: &Card, status: InviteStatus) -> InviteTarget {
     match status {
         InviteStatus::Joinable => InviteTarget::Friend(card.from),
-        InviteStatus::NeedsInstall | InviteStatus::ViewGame => InviteTarget::Game(card.app),
-        InviteStatus::NotOwned => InviteTarget::Store(card.app),
+        InviteStatus::NeedsInstall | InviteStatus::Unknown | InviteStatus::FamilyBlocked | InviteStatus::ViewGame =>
+            InviteTarget::Game(card.app),
+        InviteStatus::NonGameStore => InviteTarget::Store(card.app),
     }
 }
 
@@ -1505,8 +1620,8 @@ fn primary_action_label(status: InviteStatus, decision: InviteDecision) -> &'sta
         InviteStatus::Joinable if decision == InviteDecision::Accepted => t!("View friend"),
         InviteStatus::Joinable => t!("Accept"),
         InviteStatus::NeedsInstall => t!("Not installed"),
-        InviteStatus::NotOwned => t!("Store page"),
-        InviteStatus::ViewGame => t!("Game details"),
+        InviteStatus::NonGameStore => t!("Store page"),
+        InviteStatus::Unknown | InviteStatus::FamilyBlocked | InviteStatus::ViewGame => t!("Game details"),
     }
 }
 
@@ -1595,7 +1710,7 @@ enum InviteDecision {
 // Track only opaque hashes per surface so a same-account reconnect cannot act
 // on an invite that was already at the tail before disconnecting, and
 // declined/dismissed invites stay hidden until a fresh invite or account switch.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct InviteGuard {
     account_scope: Option<Id>,
     scope: Option<Id>,
@@ -1607,6 +1722,7 @@ struct InviteGuard {
     decisions: [Option<(Id, InviteDecision)>; 16],
     focus_keys: Option<(Id, Id)>,
     presented: Option<(Id, u64, u64)>,
+    access: Option<(GameAccess, Option<GameAccessProof>)>,
     tap: super::chat_emoticons::VisibleTap,
     history_focus: Option<Id>,
     feedback: Option<(Id, std::time::Instant)>,
@@ -1692,14 +1808,30 @@ impl InviteGuard {
         self.presented_with_neutral(action, frame, true)
     }
 
+    fn bind_access(&mut self, access: GameAccess, proof: Option<GameAccessProof>) {
+        let current = Some((access, proof));
+        if self.access != current {
+            self.reset_input();
+            self.access = current;
+        }
+    }
+
     fn reset_input(&mut self) {
         self.presented = None;
+        self.access = None;
         self.tap = super::chat_emoticons::VisibleTap::default();
     }
 
     fn decision(&self, id: Id) -> InviteDecision {
         self.decisions.iter().flatten().find_map(|(key, decision)| (*key == id).then_some(*decision))
             .unwrap_or(InviteDecision::Pending)
+    }
+
+    fn record_navigation(&mut self, id: Id, status: InviteStatus) {
+        // Read-only game/store details are not an acceptance of an invite.
+        if status == InviteStatus::Joinable {
+            self.record(id, InviteDecision::Accepted);
+        }
     }
 
     fn record(&mut self, id: Id, decision: InviteDecision) {
@@ -2067,12 +2199,17 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
         ui.ctx().request_repaint_after(delay);
     }
     let decision = guard.decision(id);
-    let access = game_access(state, &f.app.local, card.app);
-    let status = invite_status(&card, access);
+    let readback = game_access_readback(state, &f.app.local, card.app, f.app.local_rev);
+    if let Some(delay) = readback.refresh_after {
+        ui.ctx().request_repaint_after(delay);
+    }
+    let status = invite_status(&card, readback.access);
+    let source = readback.proof.as_ref().map(|proof| proof.source);
+    guard.bind_access(readback.access, readback.proof);
     let row_rect = Rect::from_min_size(area.left_bottom() - vec2(0.0, 62.0 * s), vec2(area.width(), 62.0 * s));
     let visit = bp.page_focus_epoch;
-    let key = Id::unique(("bp-invite", scope, visit, card, status as u8, decision as u8));
-    let secondary_key = Id::unique(("bp-invite-dismiss", scope, visit, card, status as u8, decision as u8));
+    let key = Id::unique(("bp-invite", scope, visit, card, status as u8, decision as u8, source));
+    let secondary_key = Id::unique(("bp-invite-dismiss", scope, visit, card, status as u8, decision as u8, source));
     if guard.owns_focus(bp.focus.current) && guard.focus_keys != Some((key, secondary_key)) {
         restore_focus_after_invite(bp, has_history, guard.history_focus);
     }
@@ -2110,8 +2247,9 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
     let (hit, secondary_hit) = if let Some(layout) = &measured {
         let accent = match status {
             InviteStatus::Joinable => super::chat_history::STEAM_FRIEND_IN_GAME,
-            InviteStatus::NotOwned => super::chat_history::STEAM_FRIEND_ONLINE,
-            InviteStatus::NeedsInstall | InviteStatus::ViewGame => super::chat_history::STEAM_ACCENT_BLUE,
+            InviteStatus::NonGameStore => super::chat_history::STEAM_FRIEND_ONLINE,
+            InviteStatus::NeedsInstall | InviteStatus::Unknown | InviteStatus::FamilyBlocked | InviteStatus::ViewGame =>
+                super::chat_history::STEAM_ACCENT_BLUE,
         };
         let paint_steam_row = |bp: &mut BigPicture,
                                id: Id,
@@ -2215,7 +2353,7 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
         if navigated {
             // Do not publish a false accepted decision or stale return
             // bookmark if PIN/navigation/draft parking denied the route.
-            guard.record(id, InviteDecision::Accepted);
+            guard.record_navigation(id, status);
             ui.ctx().data_mut(|d| d.insert_temp(return_key(bp.in_game()), reader));
         }
         ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
@@ -3119,28 +3257,69 @@ mod tests {
         assert!(invite_expiry_delay(10_001, 10_000).is_none());
     }
 
+    fn invite_access_fixture() -> client::State {
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 1, account: "fixture".into() });
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.apply(&client::Event::LaunchEpoch { owner: 1, epoch: 1 });
+        state.apply(&client::Event::Apps(vec![
+            model::OwnedApp { app_id: 42, kind: "dlc".into(), ..Default::default() },
+            model::OwnedApp { app_id: 43, kind: "music".into(), ..Default::default() },
+            model::OwnedApp { app_id: 44, kind: "game".into(), ..Default::default() },
+        ]));
+        state.apply(&client::Event::Family { steam_id: 1, result: Ok(model::FamilyStatus::default()) });
+        state
+    }
+
+    fn invite_license(state: &mut client::State, epoch: u64, turn: u64, apps: Option<&[AppId]>) {
+        state.apply(&client::Event::CurrentCatalogLicense(client::CurrentCatalogLicense {
+            owner: 1, epoch, turn,
+            apps: apps.map(|ids| std::sync::Arc::new(ids.iter().copied().collect())),
+        }));
+    }
+
+    fn invite_install_rows(local: &mut local::LocalState) -> &mut Vec<model::InstalledGame> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { &mut local.installations }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { &mut local.games }
+    }
+
+    fn invite_install_fixture(local: &mut local::LocalState, status: InstallState) {
+        local.libraries.push("/tmp".into());
+        invite_install_rows(local).push(model::InstalledGame {
+            app_id: 44, name: "Game".into(), install_dir: "/tmp/g".into(), library: "/tmp".into(),
+            size_on_disk: 1024, last_updated: None, last_update_bytes: None, last_played: None,
+            playtime_minutes: None, state: status,
+        });
+    }
+
     #[test]
     fn invite_guards_unowned_uninstalled_dlc_and_soundtrack_games() {
-        let mut state = client::State::default();
+        let mut state = invite_access_fixture();
         let mut local = local::LocalState::default();
+        local.libraries.push("/tmp".into());
         let card = Card { from: 2, app: 42, time: 100, ordinal: 0, destination: 7, friend: true };
 
-        // Catalog not loaded -> treated as unowned, routes to Store page.
-        assert_eq!(game_access(&state, &local, 42), GameAccess::Unowned);
-        assert_eq!(invite_status(&card, GameAccess::Unowned), InviteStatus::NotOwned);
-        assert_eq!(invite_destination(&card, InviteStatus::NotOwned), InviteTarget::Store(42));
-        assert_eq!(primary_action_label(InviteStatus::NotOwned, InviteDecision::Pending), t!("Store page"));
+        // An absent or only cached catalogue is UNKNOWN, not disproved ownership.
+        assert_eq!(game_access(&client::State::default(), &local, 42), GameAccess::Unknown);
+        assert_eq!(game_access(&state, &local, 42), GameAccess::Unknown);
+        assert_eq!(invite_status(&card, GameAccess::Unknown), InviteStatus::Unknown);
+        assert_eq!(invite_destination(&card, InviteStatus::Unknown), InviteTarget::Game(42));
+        assert_eq!(primary_action_label(InviteStatus::Unknown, InviteDecision::Pending), t!("Game details"));
+        assert_eq!(game_access(&state, &local, 44), GameAccess::Unknown);
 
-        // Owned DLC or soundtrack is never joinable.
-        state.apps = Some([
-            (42, model::OwnedApp { app_id: 42, kind: "dlc".into(), ..Default::default() }),
-            (43, model::OwnedApp { app_id: 43, kind: "music".into(), ..Default::default() }),
-            (44, model::OwnedApp { app_id: 44, kind: "game".into(), ..Default::default() }),
-        ].into_iter().collect());
-        assert_eq!(game_access(&state, &local, 42), GameAccess::Unowned);
-        assert_eq!(game_access(&state, &local, 43), GameAccess::Unowned);
+        // Confirmed DLC or soundtrack is never joinable. Keep its read-only
+        // Store destination without declaring that the content is unowned.
+        invite_license(&mut state, 1, 1, None);
+        invite_license(&mut state, 1, 1, Some(&[42, 43, 44]));
+        assert_eq!(game_access(&state, &local, 42), GameAccess::NonGame);
+        assert_eq!(game_access(&state, &local, 43), GameAccess::NonGame);
+        assert_eq!(invite_status(&card, GameAccess::NonGame), InviteStatus::NonGameStore);
+        assert_eq!(invite_destination(&card, InviteStatus::NonGameStore), InviteTarget::Store(42));
+        assert_eq!(primary_action_label(InviteStatus::NonGameStore, InviteDecision::Pending), t!("Store page"));
 
-        // Owned game but not installed -> routes to Game page (install), never Friend join.
+        // Confirmed game but not installed -> routes to Game details, never Friend join.
         assert_eq!(game_access(&state, &local, 44), GameAccess::NotInstalled);
         let owned_card = Card { app: 44, ..card };
         assert_eq!(invite_status(&owned_card, GameAccess::NotInstalled), InviteStatus::NeedsInstall);
@@ -3148,15 +3327,11 @@ mod tests {
         assert_eq!(primary_action_label(InviteStatus::NeedsInstall, InviteDecision::Pending), t!("Not installed"));
 
         // Downloading manifest is not ready yet.
-        local.games.push(model::InstalledGame {
-            app_id: 44, name: "Game".into(), install_dir: "/tmp/g".into(), library: "/tmp".into(),
-            size_on_disk: 1024, last_updated: None, last_update_bytes: None, last_played: None,
-            playtime_minutes: None, state: InstallState::Downloading,
-        });
+        invite_install_fixture(&mut local, InstallState::Downloading);
         assert_eq!(game_access(&state, &local, 44), GameAccess::NotInstalled);
 
         // Installed + owned + live friend match -> Joinable (Accept -> Friend page).
-        local.games[0].state = InstallState::Installed;
+        invite_install_rows(&mut local)[0].state = InstallState::Installed;
         assert_eq!(game_access(&state, &local, 44), GameAccess::Ready);
         assert_eq!(invite_status(&owned_card, GameAccess::Ready), InviteStatus::Joinable);
         assert_eq!(invite_destination(&owned_card, InviteStatus::Joinable), InviteTarget::Friend(2));
@@ -3164,6 +3339,110 @@ mod tests {
         assert_eq!(primary_action_label(InviteStatus::Joinable, InviteDecision::Accepted), t!("View friend"));
         assert_eq!(secondary_action_label(InviteStatus::Joinable, InviteDecision::Pending), t!("Decline"));
         assert_eq!(secondary_action_label(InviteStatus::Joinable, InviteDecision::Accepted), t!("Dismiss"));
+    }
+
+    #[test]
+    fn w52_game_invite_current_licence_copy_and_read_only_navigation() {
+        let mut state = invite_access_fixture();
+        let mut local = local::LocalState::default();
+        invite_install_fixture(&mut local, InstallState::Installed);
+        assert_eq!(game_access(&state, &local, 44), GameAccess::Unknown);
+        invite_license(&mut state, 1, 1, Some(&[44])); // unsolicited receipt
+        assert_eq!(game_access(&state, &local, 44), GameAccess::Unknown);
+        invite_license(&mut state, 1, 1, None);
+        invite_license(&mut state, 1, 1, Some(&[44]));
+        assert_eq!(game_access(&state, &local, 44), GameAccess::Ready);
+        let one = game_access_readback(&state, &local, 44, 10);
+        let replaced = game_access_readback(&state, &local, 44, 11);
+        assert_eq!(replaced.access, GameAccess::Ready);
+        assert_ne!(one.proof, replaced.proof);
+
+        let id = Id::unique("fixture-game-invite");
+        let mut guard = InviteGuard::default();
+        guard.bind_access(one.access, one.proof);
+        assert!(!guard.presented_with_neutral(id, 1, true));
+        assert!(guard.presented_with_neutral(id, 2, false));
+        guard.bind_access(replaced.access, replaced.proof);
+        assert!(!guard.presented_with_neutral(id, 3, false));
+        assert!(!guard.presented_with_neutral(id, 4, false));
+        assert!(!guard.presented_with_neutral(id, 5, true));
+        assert!(guard.presented_with_neutral(id, 6, false));
+        guard.record_navigation(id, InviteStatus::Unknown);
+        guard.record_navigation(id, InviteStatus::FamilyBlocked);
+        guard.record_navigation(id, InviteStatus::NonGameStore);
+        assert_eq!(guard.decision(id), InviteDecision::Pending);
+        guard.record_navigation(id, InviteStatus::Joinable);
+        assert_eq!(guard.decision(id), InviteDecision::Accepted);
+
+        let mut duplicate = invite_install_rows(&mut local)[0].clone();
+        duplicate.install_dir = "/tmp/other".into();
+        invite_install_rows(&mut local).push(duplicate);
+        assert_eq!(game_access(&state, &local, 44), GameAccess::Unknown);
+        invite_install_rows(&mut local).pop();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            local.incomplete_scans.push("/tmp/unknown".into());
+            assert_eq!(game_access(&state, &local, 44), GameAccess::Unknown);
+            local.incomplete_scans.clear();
+        }
+        invite_install_rows(&mut local)[0].state = InstallState::Unknown;
+        assert_eq!(game_access(&state, &local, 44), GameAccess::Unknown);
+        invite_install_rows(&mut local)[0].state = InstallState::Installed;
+        invite_license(&mut state, 1, 2, None);
+        invite_license(&mut state, 1, 1, Some(&[44])); // delayed old receipt
+        assert_eq!(game_access(&state, &local, 44), GameAccess::Unknown);
+        invite_license(&mut state, 1, 2, Some(&[])); // no positive current membership
+        assert_eq!(game_access(&state, &local, 44), GameAccess::Unknown);
+        invite_license(&mut state, 1, 3, None);
+        invite_license(&mut state, 1, 3, Some(&[44]));
+        assert_eq!(game_access(&state, &local, 44), GameAccess::Ready);
+        state.apply(&client::Event::LoggedIn { steam_id: 1, account: "fixture".into() });
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.apply(&client::Event::LaunchEpoch { owner: 1, epoch: 2 });
+        invite_license(&mut state, 1, 3, Some(&[44]));
+        assert_eq!(game_access(&state, &local, 44), GameAccess::Unknown);
+        state.apply(&client::Event::Link(client::Link::Offline));
+        assert_eq!(game_access(&state, &local, 44), GameAccess::Unknown);
+    }
+
+    #[test]
+    fn w52_game_invite_family_requires_exact_available_copy_and_current_generation() {
+        use model::{Family, FamilyMember, FamilyRole, FamilyStatus, SharedApp};
+        let mut state = invite_access_fixture();
+        let mut local = local::LocalState::default();
+        invite_install_fixture(&mut local, InstallState::Installed);
+        state.apply(&client::Event::InventoryAccess { owner: 1, key: std::sync::Arc::new(()) });
+        state.apply(&client::Event::Family { steam_id: 1, result: Ok(FamilyStatus {
+            role: FamilyRole::Adult,
+            family: Some(Family {
+                id: 21, shared_available: true,
+                members: [1, 3, 4].into_iter().map(|steam_id| FamilyMember {
+                    steam_id, role: FamilyRole::Adult, ..Default::default()
+                }).collect(),
+                shared: vec![SharedApp { app_id: 44, owners: vec![3], ..Default::default() }],
+                ..Default::default()
+            }), ..Default::default()
+        }) });
+        let report = |members: Vec<model::FamilyPlayingMember>| client::Event::FamilyRunningApps {
+            steam_id: 1, family_id: 21,
+            apps: vec![model::FamilyRunningApp { app_id: 44, playing_members: members }],
+        };
+        assert_eq!(game_access(&state, &local, 44), GameAccess::Unknown);
+        state.apply(&report(vec![]));
+        let available = game_access_readback(&state, &local, 44, 10);
+        assert_eq!(available.access, GameAccess::Ready);
+        assert!(available.refresh_after.is_some());
+        state.apply(&report(vec![model::FamilyPlayingMember { member: 4, owner: 3 }]));
+        let blocked = game_access_readback(&state, &local, 44, 10);
+        assert_eq!(blocked.access, GameAccess::FamilyBlocked);
+        let card = Card { from: 2, app: 44, time: 100, ordinal: 0, destination: 7, friend: true };
+        assert_eq!(invite_destination(&card, invite_status(&card, blocked.access)), InviteTarget::Game(44));
+        state.apply(&report(vec![]));
+        let renewed = game_access_readback(&state, &local, 44, 10);
+        assert_eq!(renewed.access, GameAccess::Ready);
+        assert_ne!(available.proof, renewed.proof);
+        state.apply(&client::Event::InventoryAccess { owner: 1, key: std::sync::Arc::new(()) });
+        assert_eq!(game_access(&state, &local, 44), GameAccess::Unknown);
     }
 
     #[test]
@@ -3416,7 +3695,9 @@ mod tests {
         for (access, expected_status, expected_target) in [
             (GameAccess::Ready, InviteStatus::Joinable, InviteTarget::Friend(2)),
             (GameAccess::NotInstalled, InviteStatus::NeedsInstall, InviteTarget::Game(42)),
-            (GameAccess::Unowned, InviteStatus::NotOwned, InviteTarget::Store(42)),
+            (GameAccess::NonGame, InviteStatus::NonGameStore, InviteTarget::Store(42)),
+            (GameAccess::Unknown, InviteStatus::Unknown, InviteTarget::Game(42)),
+            (GameAccess::FamilyBlocked, InviteStatus::FamilyBlocked, InviteTarget::Game(42)),
         ] {
             let status = invite_status(&card, access);
             assert_eq!(status, expected_status);
