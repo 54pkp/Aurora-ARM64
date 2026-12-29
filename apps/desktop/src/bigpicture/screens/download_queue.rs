@@ -64,14 +64,35 @@ fn confirmed_throttle_bytes(
     Some(bytes_per_sec)
 }
 
+/// A positive measured rate or published cap must not round to zero Mbps.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn observed_wire_rate(
+    bytes_per_sec: u64,
+    show_bits: bool,
+    regular: impl FnOnce(u64) -> String,
+) -> String {
+    if show_bits && (1..=6_250).contains(&bytes_per_sec) {
+        let bits = bytes_per_sec * 8;
+        if bits >= 1000 {
+            format!("{:.1} Kbps", bits as f64 / 1000.0)
+        } else {
+            format!("{bits} bps")
+        }
+    } else {
+        regular(bytes_per_sec)
+    }
+}
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn throttle_rate_text(bytes_per_sec: u64, show_bits: bool) -> String {
-    if show_bits {
-        format!("{:.1} Mbps", bytes_per_sec as f64 * 8.0 / 1_000_000.0)
-    } else {
-        // The verified cap is an integral number of KiB/s, never decimal KB/s.
-        format!("{} KiB/s", bytes_per_sec / 1024)
-    }
+    observed_wire_rate(bytes_per_sec, show_bits, |bytes| {
+        if show_bits {
+            format!("{:.1} Mbps", bytes as f64 * 8.0 / 1_000_000.0)
+        } else {
+            // The verified cap is an integral number of KiB/s, never decimal KB/s.
+            format!("{} KiB/s", bytes / 1024)
+        }
+    })
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -526,6 +547,23 @@ fn transfer_metrics(status: &DownloadStatus, online: bool, state: QueueVisualSta
     let eta = (net > 0 && status.download_total > status.downloaded)
         .then(|| (status.download_total - status.downloaded).div_ceil(net));
     render_transfer_metrics(done, total, net, disk, eta, state)
+}
+
+/// Retain admitted counters and the worker phase independently of the live
+/// rate window. The provider qualified owner, login, app and job before
+/// returning rates; a cached raw status cannot prove instantaneous I/O.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn qualify_transfer_rates(
+    mut sample: TransferReadback, fresh_rates: Option<(u64, u64)>,
+) -> TransferReadback {
+    if matches!(sample.phase, TransferActivity::Paused(_))
+        || fresh_rates != Some((sample.network_bps, sample.disk_bps))
+    {
+        sample.network_bps = 0;
+        sample.disk_bps = 0;
+        sample.eta_seconds = None;
+    }
+    sample
 }
 
 fn reviewed_transfer_metrics(
@@ -1065,7 +1103,20 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
     let (admitted, observed, network_rate) = super::with_downloads(f.app, f.actions, |dl, cx| {
         let live = dl.native_queue_frame(cx.state);
         let (admitted, sampled) = review_evidence(review, live.as_ref());
-        let rate = sampled.filter(|v| v.network_bps > 0).map(|v| dl.tv_rate(v.network_bps));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let (sampled, rate) = {
+            let fresh_rates = live.as_ref().and_then(|frame| frame.current.as_ref())
+                .filter(|_| sampled.is_some())
+                .and_then(|job| dl.native_throughput(cx.state, job))
+                .and_then(|throughput| throughput.rates);
+            let sampled = sampled.map(|sample| qualify_transfer_rates(sample, fresh_rates));
+            let rate = sampled.filter(|sample| sample.network_bps > 0).map(|sample| {
+                observed_wire_rate(sample.network_bps, dl.tv_settings().show_bits, |n| dl.tv_rate(n))
+            });
+            (sampled, rate)
+        };
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let rate: Option<String> = None;
         (admitted, sampled, rate)
     }).unwrap_or_default();
     if !admitted {
@@ -1710,6 +1761,43 @@ mod tests {
             QueueVisualState::Active, Some("retired-wire"));
         assert!(disk_only.bytes_line.starts_with(t!("Disk")) && disk_only.bytes_line.contains("20%"));
         assert!(!disk_only.rate_eta_line.contains("retired-wire"));
+    }
+
+    #[test]
+    fn w52_dl_shape_review_requires_a_fresh_exact_rate_window() {
+        let raw = DownloadStatus {
+            app_id: 42, phase: Phase::Downloading, downloaded: 25, download_total: 100,
+            disk_done: 25, disk_total: 200, speed: 12, disk_speed: 5, ..Default::default()
+        };
+        let active = client::download::transfer_readback(&raw, true, None);
+        let fresh = qualify_transfer_rates(active, Some((12, 5)));
+        let fresh_metrics = reviewed_transfer_metrics(fresh, QueueVisualState::Active, Some("wire-live"));
+        assert!(fresh_metrics.rate_eta_line.contains("wire-live"));
+        assert!(review_progress_animates(QueueVisualState::Active, Some(fresh)));
+        for rates in [None, Some((12, 4))] {
+            let stale = qualify_transfer_rates(active, rates);
+            assert_eq!((stale.network_bps, stale.disk_bps, stale.eta_seconds), (0, 0, None));
+            let stale_metrics = reviewed_transfer_metrics(stale, QueueVisualState::Active, Some("wire-old"));
+            assert!(stale_metrics.rate_eta_line.is_empty());
+            assert_eq!(stale_metrics.bytes_line, fresh_metrics.bytes_line);
+            assert!(!review_progress_animates(QueueVisualState::Active, Some(stale)));
+        }
+        let offline = client::download::transfer_readback(&raw, false, None);
+        let stale = qualify_transfer_rates(offline, None);
+        assert_eq!(stale.disk_bps, 0);
+        assert_eq!(stale.disk.done, offline.disk.done);
+        let local = qualify_transfer_rates(offline, Some((0, 5)));
+        assert_eq!((local.network_bps, local.disk_bps, local.eta_seconds), (0, 5, None));
+        let paused = client::download::transfer_readback(&raw, true, Some(TransferPause::Storage));
+        let paused = qualify_transfer_rates(paused, Some((12, 5)));
+        assert_eq!((paused.network_bps, paused.disk_bps, paused.eta_seconds), (0, 0, None));
+    }
+
+    #[test]
+    fn w52_dl_shape_positive_published_cap_keeps_its_bits_unit() {
+        assert_eq!(throttle_rate_text(1024, true), "8.2 Kbps");
+        assert_eq!(throttle_rate_text(1024, false), "1 KiB/s");
+        assert_eq!(throttle_rate_text(128 * 1024, true), "1.0 Mbps");
     }
 
     #[test]

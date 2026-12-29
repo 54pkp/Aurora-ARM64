@@ -18877,6 +18877,13 @@ fn steam_downloads(
             // A non-native/raw transfer does not provide a scoped limits receipt.
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let throttle_rate: Option<String> = None;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let show_bits = dl.tv_settings().show_bits;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let rate = |v: Option<u64>| v.map(|value| {
+                download_queue::observed_wire_rate(value, show_bits, |n| dl.tv_rate(n))
+            }).unwrap_or_else(|| "—".into());
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let rate = |v: Option<u64>| v.map(|value| dl.tv_rate(value)).unwrap_or_else(|| "—".into());
             (rate(net), rate(hist.peak), rate(disk), throttle_rate)
         }).unwrap_or_else(|| {
