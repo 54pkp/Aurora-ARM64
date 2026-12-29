@@ -2206,10 +2206,19 @@ impl SettingsPageLayout {
     pub(in crate::bigpicture::settings) fn layout_steam_system_status_with_focus(
         p: &Painter, label: &str, value: &str, width: f32, scale: f32, focused: bool,
     ) -> SteamSystemStatus {
+        Self::layout_steam_system_status_fields(p, label, value, width, scale, focused, None)
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn layout_steam_system_status_fields(
+        p: &Painter, label: &str, value: &str, width: f32, scale: f32, focused: bool,
+        update_text_scale: Option<f32>,
+    ) -> SteamSystemStatus {
         let s = primitives::sanitize_scale(scale);
+        let text = update_text_scale.unwrap_or(1.0);
         let pad = steam_skin_settings::settings_field_inset(width, s);
         let inner = (width - 2.0 * pad).max(1.0);
-        let stacked = !value.is_empty() && inner < 320.0 * s;
+        let stacked = !value.is_empty() && inner < 320.0 * s * text;
         let gap = if stacked { 4.0 * s } else { 16.0 * s };
         let (label_width, value_width) = if value.is_empty() {
             (inner, 0.0)
@@ -2224,10 +2233,13 @@ impl SettingsPageLayout {
         } else {
             (steam_skin_settings::COLOR_SETTING_LABEL, steam_skin_settings::COLOR_SETTING_SECONDARY)
         };
-        let layout = |text: &str, col, max_width, max_rows, break_anywhere| {
-            let mut job = egui::text::LayoutJob::simple(text.into(), w::font(16.0 * s), col, max_width);
-            job.wrap.max_rows = max_rows;
-            job.wrap.break_anywhere = break_anywhere;
+        let font = settings_paint::with_text_scale(w::font(16.0 * s), text);
+        let layout = |caption: &str, col, max_width, max_rows, break_anywhere| {
+            let mut job = egui::text::LayoutJob::simple(caption.into(), font.clone(), col, max_width);
+            // The compact Updates readback grows for its real wrapped label
+            // and value. It never borrows rows from the primary action card.
+            job.wrap.max_rows = if update_text_scale.is_some() { usize::MAX } else { max_rows };
+            job.wrap.break_anywhere = break_anywhere || update_text_scale.is_some();
             job.wrap.overflow_character = Some('…');
             p.layout_job(job)
         };
@@ -2356,21 +2368,6 @@ impl SettingsPageLayout {
         }
     }
 
-    fn paint_display_color_action_field(
-        p: &Painter, field: SettingsActionField, button: &str, focused: bool, s: f32,
-    ) {
-        // This captured row has one caption on the action itself, no left title.
-        let font = w::font(16.0 * s);
-        let available = (field.button.width() - 16.0 * s).max(0.0);
-        if p.layout_no_wrap(button.to_owned(), font.clone(), Color32::WHITE).size().x > available {
-            let ink = settings_paint::paint_action_button_face(p, field.button, focused, s);
-            let clipped = p.with_clip_rect(field.button.intersect(p.clip_rect()));
-            paint::line(&clipped, field.button.center(), Align2::CENTER_CENTER, button, font, ink, available);
-            return;
-        }
-        settings_paint::paint_secondary_button(p, field.button, button, font, focused,
-            settings_paint::SECONDARY_BASELINE * s, s);
-    }
 
 
 
@@ -2835,6 +2832,198 @@ mod row_renderer {
             SystemGroup::ClientPackage | SystemGroup::BetaParticipation => 2,
             SystemGroup::Clock | SystemGroup::Maintenance | SystemGroup::Device => 0,
         }
+    }
+
+    // The native Display disclosure is one secondary button on an otherwise
+    // empty card, including when reference calibration is absent. Always keep
+    // the same row registration; the face only measures and paints the caption.
+    struct DisplayColorFace {
+        caption: std::sync::Arc<egui::Galley>,
+        pad: f32,
+        text_pad: f32,
+        button_size: egui::Vec2,
+        height: f32,
+        scale: f32,
+        reference_line: bool,
+    }
+
+    impl DisplayColorFace {
+        fn measure(p: &Painter, label: &str, width: f32, scale: f32, text: f32) -> Self {
+            let s = primitives::sanitize_scale(scale);
+            let pad = steam_skin_settings::settings_field_inset(width, s);
+            let bw = (160.0 * s).min((width - 2.0 * pad).max(0.0));
+            let text_pad = (8.0 * s).min(bw * 0.125);
+            let font = settings_paint::with_text_scale(w::font(16.0 * s), text);
+            let job = egui::text::LayoutJob::simple(label.to_owned(), font,
+                Color32::PLACEHOLDER, (bw - 2.0 * text_pad).max(1.0));
+            let caption = p.layout_job(job);
+            let reference_line = text == 1.0 && caption.rows.len() == 1 && !caption.elided;
+            let bh = (40.0 * s).max(caption.size().y + 12.0 * s);
+            let height = (bh + 24.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
+            Self { caption, pad, text_pad, button_size: vec2(bw, bh), height, scale: s, reference_line }
+        }
+
+        fn button(&self, row: Rect) -> Rect {
+            settings_paint::action_button(row, self.pad, self.button_size.x, self.button_size.y)
+        }
+
+        fn paint(&self, p: &Painter, row: Rect, focused: bool) -> Rect {
+            let button = self.button(row);
+            let clip = button.intersect(row).intersect(p.clip_rect());
+            if clip.is_positive() {
+                let s = self.scale;
+                let p = p.with_clip_rect(row.intersect(p.clip_rect()));
+                if self.reference_line {
+                    settings_paint::paint_secondary_button(&p, button, self.caption.text(),
+                        w::font(16.0 * s), focused, settings_paint::SECONDARY_BASELINE * s, s);
+                } else {
+                    let ink = settings_paint::paint_action_button_face(&p, button, focused, s);
+                    let inner = button.shrink2(vec2(self.text_pad, 0.0));
+                    p.with_clip_rect(inner.intersect(clip)).galley(
+                        inner.center() - self.caption.size() * 0.5 - self.caption.rect.min.to_vec2(),
+                        self.caption.clone(), ink,
+                    );
+                }
+            }
+            button
+        }
+    }
+
+    fn native_display_color_face(steam_skin: bool, steam_launcher: bool, section: usize, key: &str) -> bool {
+        steam_skin && steam_launcher && section == DISPLAY && key == DISPLAY_COLOR_DISCLOSURE
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn w52_display_color_single_card_keeps_one_full_caption_at_all_scales() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, 1000.0));
+        let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            for view in (85..=150).step_by(5).map(|pct| pct as f32 / 100.0)
+                .chain(std::iter::once(1.42))
+            {
+                for text in [1.0, 1.15, 1.25, 1.5] {
+                    for width in [220.0, 430.0, 1007.0] {
+                        for label in ["Adjust Display Colors", "调整显示器颜色", "Настройка цветов экрана",
+                            "Régler les couleurs d'affichage", "Ajustar los colores de la pantalla"]
+                        {
+                            let face = DisplayColorFace::measure(ui.painter(), label, width, view, text);
+                            let row = Rect::from_min_size(pos2(20.0, 40.0), vec2(width, face.height));
+                            let button = face.button(row);
+                            assert!(row.expand(0.01).contains_rect(button) && button.is_positive());
+                            assert!(row.height() >= steam_skin_settings::MIN_TOUCH_TARGET_PX);
+                            assert_eq!(face.caption.text(), label);
+                            assert!(!face.caption.elided && face.caption.size().y <= button.height());
+                            assert!(face.caption.size().x <= button.width() - 2.0 * face.text_pad + 1.0);
+                        }
+                    }
+                }
+            }
+            assert!(native_display_color_face(true, true, DISPLAY, DISPLAY_COLOR_DISCLOSURE));
+            assert!(!native_display_color_face(false, true, DISPLAY, DISPLAY_COLOR_DISCLOSURE));
+            assert!(!native_display_color_face(true, false, DISPLAY, DISPLAY_COLOR_DISCLOSURE));
+            assert!(!native_display_color_face(true, true, SYSTEM, DISPLAY_COLOR_DISCLOSURE));
+            assert!(!native_display_color_face(true, true, DISPLAY, "disp-color-reset"));
+            let face = DisplayColorFace::measure(ui.painter(), "Ajustar los colores de la pantalla", 220.0, 1.5, 1.5);
+            let row = Rect::from_min_size(pos2(20.0, 40.0), vec2(220.0, face.height));
+            assert!(face.caption.rows.len() > 1 && face.height > 64.0 * 1.5);
+            face.paint(ui.painter(), row, true);
+        });
+        let labels: Vec<_> = frame.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        }).collect();
+        assert_eq!(labels, ["Ajustar los colores de la pantalla"]);
+        frame.textures_delta.clear();
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn w52_display_color_single_card_uses_original_full_row_focus_and_touch() {
+        use dropdowns::{W21BodyActivation as A, W21BodyInput};
+        use egui::{Event, Modifiers, PointerButton, Sense};
+        for scale in [0.85, 1.0, 1.15, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 650.0));
+            let id = Id::unique(("bp-set-row", DISPLAY, DISPLAY_COLOR_DISCLOSURE));
+            let mut geometry = None;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let face = DisplayColorFace::measure(ui.painter(), "Adjust Display Colors", 460.0, scale, 1.5);
+                let row = Rect::from_min_size(pos2(80.0, 110.0), vec2(460.0, face.height));
+                geometry = Some((row, face.button(row)));
+            }).textures_delta.clear();
+            let (row, button) = geometry.unwrap();
+            let focus = Hit { focused: true, activated: true, glow: 1.0, response: None };
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let cropped = Rect::from_min_max(pos2(screen.left(), row.top() + 1.0), screen.max);
+                let input = W21BodyInput { native: true, active: true, scrolling: false, direction: None,
+                    clip: cropped, reveal: std::cell::Cell::new(None) };
+                assert!(input.activate(ui, id, &focus, row, Some(button)) == A::None);
+                assert_eq!(input.reveal.get(), Some((id, row)));
+            }).textures_delta.clear();
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let input = W21BodyInput { native: true, active: true, scrolling: false, direction: None,
+                    clip: screen, reveal: std::cell::Cell::new(None) };
+                assert!(input.activate(ui, id, &focus, row, Some(button)) == A::Confirm);
+                assert!(input.activate(ui, id, &focus, row, Some(button)) == A::None);
+            }).textures_delta.clear();
+            let frame = |at, event| {
+                let mut accepted = false;
+                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events: vec![event], ..Default::default() }, |ui| {
+                    let response = ui.interact(row, id, Sense::click());
+                    let input = W21BodyInput { native: true, active: true, scrolling: false, direction: None,
+                        clip: screen, reveal: std::cell::Cell::new(None) };
+                    assert!(input.visible(row, Some(button)) && row.contains(at));
+                    accepted = input.pointer(ui, id, row, Some(&response), response.clicked());
+                }).textures_delta.clear();
+                accepted
+            };
+            for at in [pos2(row.left() + 4.0, row.center().y), button.center()] {
+                assert!(!frame(at, Event::PointerMoved(at)));
+                let click = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary,
+                    pressed, modifiers: Modifiers::NONE };
+                assert!(!frame(at, click(true)));
+                assert!(frame(at, click(false)));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn w52_compact_os_update_readback_uses_own_real_wrapped_height() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            for s in [0.85, 1.0, 1.15, 1.42, 1.5] {
+                let gap = settings_paint::CARD_GAP * s;
+                for width in [240.0 * s, 450.0 * s, 1007.0 * s] {
+                    let column = RowColumn { x: 16.0, width };
+                    let p = ui.painter();
+                    let value = "OS build readback\nSecond line\nThird line\nFourth line\nLast line";
+                    let normal = SettingsPageLayout::layout_steam_system_status_fields(
+                        p, "Software update status", value, width, s, false, Some(1.0));
+                    let large = SettingsPageLayout::layout_steam_system_status_fields(
+                        p, "Software update status", value, width, s, true, Some(1.5));
+                    let g = large.value.as_ref().unwrap();
+                    assert_eq!(g.text(), value);
+                    assert!(!g.elided && g.rows.len() >= 5 && large.height > normal.height);
+                    let label_h = large.label.size().y;
+                    let filled = if large.stacked { label_h + large.gap + g.size().y } else { label_h.max(g.size().y) };
+                    assert!(large.height >= filled + 22.0 * s - 0.01);
+                    let mut budget = system_tall_card_budget(true, SystemGroup::Updates);
+                    let face = OsUpdateFace::measure_in_group(p, "Check for updates", width, s,
+                        w::font(24.0 * s), &mut budget);
+                    assert_eq!(budget, 0);
+                    let mut y = 20.0;
+                    let primary = column.next(&mut y, face.height, gap);
+                    let compact = column.next(&mut y, large.height, gap);
+                    let next = column.next(&mut y, 47.0 * s, gap);
+                    assert!(primary.bottom() < compact.top() && compact.bottom() < next.top());
+                    SettingsPageLayout::paint_steam_system_status(p, compact, large);
+                }
+            }
+        }).textures_delta.clear();
     }
 
     // SYSTEM primary OS update face, not a new action or provider.
@@ -3558,6 +3747,8 @@ mod row_renderer {
             // Non-native platforms keep a zero budget; the specialised
             // primary faces are compiled on those platforms as well.
             let mut update_card_remaining: u8 = 0;
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            let mut in_system_updates = false;
             let mut display_subheader = None;
             let display_output_scope = if steam_skin && steam_launcher && section == DISPLAY {
                 display::launcher_output_scope(child.ctx())
@@ -3965,6 +4156,7 @@ mod row_renderer {
                         // followed by a compact 46.5 CSS px status card, while the channel/package
                         // group uses two 64 CSS px cards.
                         update_card_remaining = system_tall_card_budget(gap2_system, group);
+                        in_system_updates = group == SystemGroup::Updates;
                         let title = group.title();
                         let r = steam_system_group_rect(pos2(x, y), width, control_scale);
                         settings_paint::paint_section_subheader(
@@ -4195,9 +4387,18 @@ mod row_renderer {
                             } else {
                                 (f.t.text, f.t.text_dim)
                             };
-                            let system_status = (section == SYSTEM && steam_skin && !bp.in_game() && text == 1.0)
-                                .then(|| layout_steam_system_status(&q, &label, &value, width, control_scale));
-                            let use_tall_update_card = take_tall_system_card(&mut update_card_remaining);
+                            let update_status = section == SYSTEM && steam_skin && steam_launcher
+                                && in_system_updates;
+                            let update_text = update_status.then_some(text);
+                            let system_status = if update_status {
+                                Some(SettingsPageLayout::layout_steam_system_status_fields(
+                                    &q, &label, &value, width, control_scale, false, update_text))
+                            } else {
+                                (section == SYSTEM && steam_skin && !bp.in_game() && text == 1.0)
+                                    .then(|| layout_steam_system_status(&q, &label, &value, width, control_scale))
+                            };
+                            let use_tall_update_card = take_tall_system_card(&mut update_card_remaining)
+                                && !update_status;
                             let (h, status_galley) = if let Some(status) = system_status.as_ref() {
                                 (if use_tall_update_card { gap2_system_card_height(status.height, control_scale, false) } else { status.height }, None)
                             } else if storage_info && text == 1.0 {
@@ -4253,9 +4454,9 @@ mod row_renderer {
                             } else if let Some(status) = system_status {
                                 // The same existing bp-status ID, row hit rectangle and
                                 // reveal path remain in use, with no new action.
-                                let status = if calibrated && hit.focused {
-                                    SettingsPageLayout::layout_steam_system_status_with_focus(
-                                        &q, &label, &value, width, control_scale, true,
+                                let status = if (calibrated || update_status) && hit.focused {
+                                    SettingsPageLayout::layout_steam_system_status_fields(
+                                        &q, &label, &value, width, control_scale, true, update_text,
                                     )
                                 } else {
                                     status
@@ -4932,6 +5133,16 @@ mod row_renderer {
                         if next_step.is_some() { picked_step = next_step; }
                     }
                     Row::Button { key, icon, label, danger, checked, act } => {
+                        if native_display_color_face(steam_skin, steam_launcher, section, &key) {
+                            let face = DisplayColorFace::measure(&q, &label, width, control_scale, text);
+                            let r = column.next(&mut y, face.height, row_gap);
+                            let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows,
+                                &mut first_row, &mut reveal, &key, r, &label);
+                            let button = face.paint(&q, shown, hit.focused);
+                            dispatch_body(&child, &mut picked, f.actions, id, &hit, r,
+                                Some(button), true, None, act);
+                            continue;
+                        }
                         if steam_skin && steam_launcher && section == DOWNLOADS
                             && let Act::OpenDownloadCap(offer) = &act
                         {
@@ -5337,19 +5548,13 @@ mod row_renderer {
                                 } else {
                                     c
                                 };
-                                if steam_launcher && reference.is_some() && section == DISPLAY && key == DISPLAY_COLOR_DISCLOSURE {
-                                    SettingsPageLayout::paint_display_color_action_field(
-                                        &q, field, button, hit.focused, control_scale,
-                                    );
-                                } else {
-                                    match action_lead {
-                                        SettingsActionLead::Text(icon) => SettingsPageLayout::paint_settings_action_field(
-                                            &q, field, icon, &label_g, title_col, button, hit.focused, control_scale,
-                                        ),
-                                        lead @ SettingsActionLead::InventoryGamepad => SettingsPageLayout::paint_settings_action_field_with_lead(
-                                            &q, field, lead, &label_g, title_col, button, hit.focused, control_scale,
-                                        ),
-                                    }
+                                match action_lead {
+                                    SettingsActionLead::Text(icon) => SettingsPageLayout::paint_settings_action_field(
+                                        &q, field, icon, &label_g, title_col, button, hit.focused, control_scale,
+                                    ),
+                                    lead @ SettingsActionLead::InventoryGamepad => SettingsPageLayout::paint_settings_action_field_with_lead(
+                                        &q, field, lead, &label_g, title_col, button, hit.focused, control_scale,
+                                    ),
                                 }
                                 if let Some((rect, caption)) = connection.zip(transport) {
                                     let galley = layout_wrapped(&q, caption, transport_font.clone(), title_col, rect.width().max(1.0), 2);
