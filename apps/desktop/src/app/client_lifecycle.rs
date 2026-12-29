@@ -442,7 +442,7 @@ mod tests {
 
 mod recording_ui {
 //! Process-lifetime UI state for recording; independent of a page or layer.
-use crate::bigpicture::system::recording::{RecordingMode, RecordingScope};
+use crate::bigpicture::system::recording::{RecordingMode, RecordingScope, SAVE_JOB_CANCELLED};
 use std::{
     collections::{BTreeSet, VecDeque},
     time::{Duration, Instant},
@@ -518,12 +518,14 @@ pub(crate) enum RecordingSaveFailure {
     PublicationUnconfirmed,
     EncoderUnavailable,
     Export,
+    Cancelled,
     Unknown,
 }
 
 impl RecordingSaveFailure {
     pub(crate) fn from_receipt_error(error: &str) -> Self {
         match error {
+            SAVE_JOB_CANCELLED => Self::Cancelled,
             "Recording storage limit reached" | "No recording within the current quota" => Self::StorageLimit,
             "Recording destination volume is full" => Self::DestinationFull,
             "Recording destination filesystem quota exceeded" => Self::FilesystemQuota,
@@ -559,6 +561,7 @@ impl RecordingSaveFailure {
             Self::PublicationUnconfirmed => t!("Clip save not confirmed"),
             Self::EncoderUnavailable => t!("Recording encoder unavailable"),
             Self::Export => t!("Recording export failed"),
+            Self::Cancelled => t!("Recording save cancelled"),
             Self::Unknown => t!("Unable to save clip"),
         }
     }
@@ -591,6 +594,9 @@ pub(crate) struct RecordingUiLifecycle {
     // Keep the real busy fence until its terminal receipt, even if the
     // presentation scope is retired. A new output must not inherit it.
     pending_visible: bool,
+    // The exact current worker accepted the user-cancel CAS. This is not a
+    // terminal receipt and does not retire the real busy/publication fence.
+    pending_cancel_admitted: bool,
     last_recent: Option<(RecordingScope, RecentRecordingState, Instant)>,
     terminal: TerminalCursor,
     published: VecDeque<(u32, u64)>,
@@ -732,6 +738,7 @@ impl RecordingUiLifecycle {
         self.target = None;
         self.sealed = None;
         self.pending_visible = false;
+        self.pending_cancel_admitted = false;
         self.last_recent = None;
     }
 
@@ -851,6 +858,38 @@ impl RecordingUiLifecycle {
         self.last_recent = None;
         self.pending_visible = self.target.as_ref() == Some(&scope) && Some(identity(&scope)) == self.launch;
         self.pending_recent = Some((scope, job_id));
+        self.pending_cancel_admitted = false;
+    }
+
+    /// Current visible admission, not a generic manager Saving indication.
+    /// Do not resurrect a transferable/retired notice after an output returns.
+    pub(crate) fn pending_qam_save(&self, launch: RecordingIdentity, login: u64)
+        -> Option<(&RecordingScope, u64, bool)>
+    {
+        if !self.pending_visible || launch.0 == 0 || launch.1 == 0 || launch.2 == 0
+            || !self.matches_session(launch.0, login, Some(launch)) {
+            return None;
+        }
+        let (scope, job) = self.pending_recent.as_ref()?;
+        (*job != 0 && !scope.output.is_empty() && identity(scope) == launch
+            && self.target.as_ref() == Some(scope))
+            .then_some((scope, *job, self.pending_cancel_admitted))
+    }
+
+    /// Recheck the exact UI admission at the commit edge before invoking the
+    /// backend's nonblocking same-job/current-output cancellation CAS. A false
+    /// backend receipt leaves the worker and its original terminal untouched.
+    pub(crate) fn request_qam_save_cancel(
+        &mut self, launch: RecordingIdentity, login: u64, shown: &RecordingScope,
+        shown_job: u64, request: impl FnOnce() -> bool,
+    ) -> bool {
+        if !self.pending_qam_save(launch, login).is_some_and(|(scope, job, requested)|
+            scope == shown && job == shown_job && !requested) {
+            return false;
+        }
+        if !request() { return false; }
+        self.pending_cancel_admitted = true;
+        true
     }
 
     // Transfer presentation eligibility only. Never move a worker fence,
@@ -881,6 +920,7 @@ impl RecordingUiLifecycle {
             return false;
         }
         self.pending_recent = None;
+        self.pending_cancel_admitted = false;
         let visible = std::mem::take(&mut self.pending_visible)
             && self.target.as_ref() == Some(scope) && Some(identity(scope)) == self.launch;
         if !visible { return false; }
@@ -1018,6 +1058,82 @@ mod tests {
         ui.bind(Some(1), new_launch);
         assert_eq!(ui.recent_state(new_launch), None);
         assert_eq!(ui.sealed_for_save(new_launch, now), None);
+    }
+
+    #[test]
+    fn w52_qam_save_cancel_admission_is_not_terminal_and_checks_every_identity() {
+        let mut ui = RecordingUiLifecycle::default();
+        let now = Instant::now();
+        let game = scope(1, 2, "output-one");
+        let launch = identity(&game);
+        let calls = std::cell::Cell::new(0);
+        let request = || { calls.set(calls.get()+1); true };
+        ui.bind_session(Some(1), 7, Some(launch));
+        ui.observe(&game);
+        ui.record_recent_admission(game.clone(), 41, false);
+        assert_eq!(ui.pending_qam_save(launch, 7), Some((&game, 41, false)));
+        for (wrong_launch, wrong_login, wrong_scope, wrong_job) in [
+            ((99, launch.1, launch.2),7,game.clone(),41),
+            ((launch.0,99,launch.2),7,game.clone(),41),
+            ((launch.0,launch.1,99),7,game.clone(),41),
+            (launch,0,game.clone(),41),
+            (launch,8,game.clone(),41),
+            (launch,7,scope(1,2,"output-two"),41),
+            (launch,7,game.clone(),0),
+            (launch,7,game.clone(),42),
+        ] {
+            assert!(!ui.request_qam_save_cancel(wrong_launch, wrong_login, &wrong_scope, wrong_job, request));
+        }
+        assert_eq!(calls.get(), 0);
+        assert!(!ui.request_qam_save_cancel(launch, 7, &game, 41, || false));
+        assert_eq!(ui.pending_qam_save(launch,7), Some((&game,41,false)));
+        assert!(ui.request_qam_save_cancel(launch, 7, &game, 41, request));
+        assert_eq!(ui.pending_qam_save(launch,7), Some((&game,41,true)));
+        assert!(!ui.request_qam_save_cancel(launch, 7, &game, 41, request));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(ui.recent_state_at(Some(launch),now), Some(RecentRecordingState::Saving));
+        let cancelled = RecordingSaveFailure::from_receipt_error(SAVE_JOB_CANCELLED);
+        assert_eq!(cancelled, RecordingSaveFailure::Cancelled);
+        assert!(!ui.record_recent_terminal(&game, 42, Err(cancelled), now));
+        assert!(ui.record_recent_terminal(&game, 41, Err(cancelled), now));
+        assert_eq!(ui.pending_qam_save(launch,7), None);
+        assert_eq!(ui.recent_state_at(Some(launch),now), Some(RecentRecordingState::Failed { reason: cancelled }));
+        assert!(!ui.record_recent_terminal(&game, 41, Ok(30000), now));
+        // A genuine disk error after a cancel CAS is still its own terminal.
+        ui.record_recent_admission(game.clone(), 43, false);
+        assert!(ui.request_qam_save_cancel(launch, 7, &game, 43, request));
+        let full = RecordingSaveFailure::from_receipt_error("Recording destination volume is full");
+        assert!(ui.record_recent_terminal(&game, 43, Err(full), now));
+        assert_eq!(ui.recent_state_at(Some(launch),now), Some(RecentRecordingState::Failed { reason: full }));
+        assert_eq!(full, RecordingSaveFailure::DestinationFull);
+    }
+
+    #[test]
+    fn w52_qam_save_cancel_retires_output_relogin_and_replacement_job() {
+        let mut ui = RecordingUiLifecycle::default();
+        let game = scope(1, 2, "old-output");
+        let other = scope(1, 2, "replacement-output");
+        let launch = identity(&game);
+        ui.bind_session(Some(1), 7, Some(launch));
+        ui.observe(&game);
+        ui.record_recent_admission(game.clone(), 51, false);
+        ui.observe(&other);
+        ui.observe(&game);
+        assert!(ui.pending_qam_save(launch,7).is_none()); // no resurrection
+        assert!(!ui.request_qam_save_cancel(launch,7,&game,51,|| panic!("retired")));
+        ui.record_recent_admission(game.clone(), 52, false);
+        assert!(ui.request_qam_save_cancel(launch,7,&game,52,|| true));
+        ui.record_recent_admission(game.clone(), 53, false);
+        assert_eq!(ui.pending_qam_save(launch,7),Some((&game,53,false)));
+        assert!(!ui.request_qam_save_cancel(launch,7,&game,52,|| panic!("replaced")));
+        ui.bind_session(Some(1), 8, Some(launch));
+        ui.observe(&game);
+        assert!(ui.pending_qam_save(launch,7).is_none());
+        assert!(ui.pending_qam_save(launch,8).is_none());
+        ui.record_recent_admission(game.clone(),54,false);
+        ui.retire_pending_notice();
+        assert!(!ui.request_qam_save_cancel(launch,8,&game,54,|| panic!("transferred")));
+        assert!(ui.recent_busy(Some(launch))); // worker did not disappear
     }
 
     #[test]

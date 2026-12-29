@@ -3643,6 +3643,8 @@ impl QuickAccess {
             self.steam_recording.manual.clear_input();
             self.steam_recording.replay.retire_presentation();
             self.steam_recording.replay_notice = None;
+            self.steam_recording.save_cancel = QamSaveCancelGesture::default();
+            self.steam_recording.save_cancel_rejected = None;
             self.perf_status.leave();
             self.pending = PendingInput { block_activate: true, ..Default::default() };
             self.stop.0 = None;
@@ -3659,6 +3661,8 @@ impl QuickAccess {
             self.steam_recording.manual.clear_input();
             self.steam_recording.replay.retire_presentation();
             self.steam_recording.replay_notice = None;
+            self.steam_recording.save_cancel = QamSaveCancelGesture::default();
+            self.steam_recording.save_cancel_rejected = None;
         }
         steam_offline_switch::cancel_surface(steam_offline_switch::Surface::QuickAccess);
         #[cfg(target_os = "linux")]
@@ -13619,6 +13623,258 @@ fn w52_replay_media_gesture_never_rebinds_new_job_or_visit() {
     assert!(gesture.pointer.is_none() && gesture.focused.is_none());
 }
 
+// An admitted save is independent from the capture/revoke toggle and the
+// manual-tail discard review. No generic Saving state can create this target.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QamSaveTarget {
+    scope: RecordingScope,
+    login: u64,
+    job: u64,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn qam_save_target(
+    lifecycle: &crate::app::client_lifecycle::RecordingUiLifecycle,
+    session: Option<QamRecordingSession>,
+) -> Option<(QamSaveTarget, bool)> {
+    let (launch, login) = session?;
+    let (scope, job, requested) = lifecycle.pending_qam_save(launch, login)?;
+    Some((QamSaveTarget { scope: scope.clone(), login, job }, requested))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QamSaveCancelKey {
+    target: QamSaveTarget,
+    drawer: u64,
+    visit: u64,
+    page: u64,
+    viewport: egui::ViewportId,
+    configure: u64,
+    rect: [u32; 4],
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Default)]
+struct QamSaveCancelInput {
+    pressed: bool,
+    down: bool,
+    released: bool,
+    origin_inside: bool,
+    position_inside: bool,
+    clicked: bool,
+    focused: bool,
+    activated: bool,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+struct QamSaveCancelGesture {
+    gate: QamPresentedGate<QamSaveCancelKey>,
+    pointer: Option<QamSaveCancelKey>,
+    focused: Option<(QamSaveCancelKey, u64)>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl QamSaveCancelGesture {
+    fn step(&mut self, key: Option<QamSaveCancelKey>, frame: u64, input: QamSaveCancelInput)
+        -> (bool, bool)
+    {
+        if key.is_none() || self.gate.scope != key || frame < self.gate.last_frame
+            || frame > self.gate.last_frame.saturating_add(1) {
+            self.pointer = None;
+            self.focused = None;
+        }
+        let armed = self.gate.observe(key.clone(), frame);
+        let Some(key) = key else { return (false, false); };
+        let pointer_busy = input.pressed || input.down || input.released;
+        let prior_focus = self.focused.as_ref().is_some_and(|(old, at)|
+            old == &key && at.checked_add(1) == Some(frame));
+        if input.pressed {
+            self.pointer = (armed && input.origin_inside).then(|| key.clone());
+        }
+        if !pointer_busy || input.down && !input.position_inside {
+            self.pointer = None;
+        }
+        let touch = input.released && input.clicked && armed && input.position_inside
+            && self.pointer.as_ref() == Some(&key);
+        if input.released { self.pointer = None; }
+        let pad = !pointer_busy && input.activated && input.focused && prior_focus && armed;
+        self.focused = input.focused.then(|| (key.clone(), frame));
+        if touch || pad {
+            self.gate.spend(frame);
+            self.pointer = None;
+            self.focused = None;
+            return (true, true);
+        }
+        let repaint = self.gate.presented(frame, true, !pointer_busy && !input.activated)
+            || !armed && (input.released || input.activated);
+        (false, repaint)
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn draw_qam_save_cancel_row(rows: &mut DrawerRows<'_>, gesture: &mut QamSaveCancelGesture,
+    key: Option<QamSaveCancelKey>) -> Option<QamSaveCancelKey> {
+    let label = t!("Cancel saving clip");
+    let ctx = rows.ui.ctx().clone();
+    let frame = ctx.cumulative_frame_nr();
+    let s = rows.s;
+    let width = rows.span.span() + 2.0*steam_skin_panels::QAM_CONTENT_PAD_X*s;
+    let (pad, icon_w, galley) = manual_caption_size(rows.ui.painter(), width, s, label);
+    let rect = steam_qam_field_rect(rows, (galley.size().y + 18.0*s).max(48.0*s)/s);
+    let full = manual_whole_row(rect, rows.clip, rows.ui.clip_rect());
+    let enabled = key.is_some() && rows.active && rows.ui.is_enabled() && !ctx.will_discard();
+    let key = key.map(|mut key| {
+        key.rect = [rect.left(), rect.top(), rect.right(), rect.bottom()].map(f32::to_bits);
+        key
+    });
+    let interactive = enabled && full.is_some() && rows.ui.is_visible();
+    // Like the other native recording rows, clipped geometry is focus-reveal
+    // only, never a click or A action.
+    let hit = enabled.then(|| rows.focus.item(rows.ui, qa_id("recording-cancel-save-job"),
+        rect, full.unwrap_or(Rect::NOTHING), rows.place));
+    let focused = hit.as_ref().is_some_and(|hit| hit.focused);
+    if focused { rows.focus.hide_ring(); }
+    let mut input = rows.ui.input(|i| {
+        let p = &i.pointer;
+        QamSaveCancelInput {
+            pressed: p.primary_pressed(), down: p.primary_down(), released: p.primary_released(),
+            origin_inside: p.press_origin().is_some_and(|pos| rect.contains(pos)),
+            position_inside: p.interact_pos().is_some_and(|pos| rect.contains(pos)),
+            ..Default::default()
+        }
+    });
+    input.focused = focused;
+    input.activated = hit.as_ref().is_some_and(|hit| hit.activated);
+    input.clicked = hit.as_ref().and_then(|hit| hit.response.as_ref()).is_some_and(|r| r.clicked());
+    let (accepted, repaint) = gesture.step(if interactive { key.clone() } else { None }, frame, input);
+    if repaint { ctx.request_repaint(); }
+    let visible = rect.intersect(rows.clip).intersect(rows.ui.clip_rect());
+    if visible.is_positive() {
+        let palette = SteamSkinPalette::steam_deck_dark();
+        let mut painter = rows.ui.painter().with_clip_rect(visible);
+        if !enabled { painter.set_opacity(rows.ui.opacity()*0.55); }
+        if focused {
+            steam_skin_panels::paint_qam_focused_surface(&painter, rect,
+                paint::radius(rect.width().min(rect.height())*0.5), s);
+        } else {
+            steam_skin_panels::paint_qam_field_surface(&painter, rect, false, s);
+        }
+        paint::qa_record_control(&painter, rect, label);
+        paint::line(&painter, pos2(rect.left()+pad, rect.center().y),
+            Align2::LEFT_CENTER, icons::X, w::font(19.0*s), palette.text_primary, icon_w);
+        paint::line_galley(&painter, pos2(rect.left()+pad+icon_w, rect.center().y),
+            Align2::LEFT_CENTER, label, galley, palette.text_primary);
+    }
+    if accepted { key } else { None }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn qam_save_cancel_scene(app: &crate::app::SteamApp, bp: &BigPicture, ctx: &egui::Context,
+    target: &QamSaveTarget, eligible: bool) -> Option<u64> {
+    // This is an input fence for the live native drawer, not a new recording
+    // grant. The backend separately checks the permit and output at commit.
+    if !eligible || !bp.active || !bp.in_game_normal_play() || !bp.is_steam_skin()
+        || bp.playback != super::Playback::Steam(target.scope.app_id) || bp.menu.is_some()
+        || bp.chat_input_blocked || bp.recording_drawer_blocked()
+        || bp.focus_arbitrator.active_layer() != super::focus_arbitrator::ForegroundLayer::RightQam
+        || super::recording_private_cover(app, bp)
+        || super::settings::quick_chat_host::private_surface(bp, ctx)
+        || app.overlay.recording_covers_game() || !crate::odin_session::is_drm_session()
+        || !super::handoff::focused(ctx) || ctx.will_discard() || ctx.current_pass_index() != 0
+    { return None; }
+    super::qam_visible_configure_generation(ctx, true).filter(|generation| *generation != 0)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn qam_save_job_phase(target: &QamSaveTarget) -> Option<super::system::recording::SaveJobPhase> {
+    let manager = super::system::recording::RecordingManager::try_global()?.try_lock().ok()?;
+    manager.try_qam_save_job_phase(&target.scope, target.job)
+}
+
+#[test]
+fn w52_qam_save_cancel_pending_projection_and_foreground_gesture_are_exact() {
+    use crate::app::client_lifecycle::{RecordingUiLifecycle, identity};
+    let scope = RecordingScope { account: 4, app_id: 5, session: 6, output: "fixture-output".into() };
+    let session = Some((identity(&scope), 7));
+    let mut lifecycle = RecordingUiLifecycle::default();
+    lifecycle.bind_session(Some(4),7,Some(identity(&scope)));
+    lifecycle.observe(&scope);
+    assert!(qam_save_target(&lifecycle,session).is_none()); // generic Saving never means a job
+    lifecycle.record_recent_admission(scope.clone(), 8, false);
+    assert!(qam_save_target(&lifecycle,None).is_none());
+    assert!(qam_save_target(&lifecycle,Some((identity(&scope),9))).is_none());
+    let (target, requested) = qam_save_target(&lifecycle,session).unwrap();
+    assert!(!requested);
+    assert_eq!(target.scope, scope);
+    assert_eq!(target.job,8);
+    let key = QamSaveCancelKey { target, drawer: 10, visit: 11, page: 12,
+        viewport: egui::ViewportId::ROOT, configure: 13, rect: [1,2,3,4] };
+    let neutral = QamSaveCancelInput { focused: true, ..Default::default() };
+    let press = QamSaveCancelInput { pressed: true, down: true, origin_inside: true, position_inside: true, ..neutral };
+    let release = QamSaveCancelInput { released: true, clicked: true, position_inside: true, ..neutral };
+    let activate = QamSaveCancelInput { activated: true, ..neutral };
+    for change in 0..11 {
+        let mut successor = key.clone();
+        match change {
+            0 => successor.target.job += 1,
+            1 => successor.target.login += 1,
+            2 => successor.target.scope.account += 1,
+            3 => successor.target.scope.app_id += 1,
+            4 => successor.target.scope.session += 1,
+            5 => successor.target.scope.output.push_str("-new"),
+            6 => successor.drawer += 1,
+            7 => successor.visit += 1,
+            8 => successor.page += 1,
+            9 => successor.configure += 1,
+            _ => successor.rect[0] += 1,
+        }
+        let mut g = QamSaveCancelGesture::default();
+        assert_eq!(g.step(Some(key.clone()),10,neutral),(false,true));
+        assert!(!g.step(Some(key.clone()),11,press).0);
+        assert!(!g.step(Some(successor.clone()),12,release).0, "stale touch change {change}");
+        assert!(!g.step(Some(successor.clone()),13,activate).0, "stale A change {change}");
+        assert!(g.step(Some(successor.clone()),14,neutral).1);
+        assert!(g.step(Some(successor.clone()),15,activate).0);
+        assert!(!g.step(Some(successor),15,activate).0); // repeated pass
+    }
+}
+
+#[test]
+fn w52_qam_save_cancel_fences_clip_drag_hidden_pass_and_first_focus() {
+    let key = QamSaveCancelKey {
+        target: QamSaveTarget {
+            scope: RecordingScope { account: 1, app_id: 2, session: 3, output: "fixture".into() },
+            login: 4, job: 5,
+        },
+        drawer: 6, visit: 7, page: 8, viewport: egui::ViewportId::ROOT, configure: 9, rect: [1,2,3,4],
+    };
+    let neutral = QamSaveCancelInput { focused: true,..Default::default() };
+    let activate = QamSaveCancelInput { activated:true,..neutral };
+    let press = QamSaveCancelInput { pressed:true,down:true,origin_inside:true,position_inside:true,..neutral };
+    let release = QamSaveCancelInput { released:true,clicked:true,position_inside:true,..neutral };
+    let mut g = QamSaveCancelGesture::default();
+    assert!(!g.step(None,1,activate).0); // clipped reveal only
+    assert!(!g.step(Some(key.clone()),2,activate).0); // newly visible focus cannot cancel
+    assert!(g.step(Some(key.clone()),3,neutral).1);
+    assert!(!g.step(Some(key.clone()),4,press).0);
+    let drag_out = QamSaveCancelInput { down:true,position_inside:false,..neutral };
+    assert!(!g.step(Some(key.clone()),5,drag_out).0);
+    assert!(!g.step(Some(key.clone()),6,release).0);
+    assert!(!g.step(Some(key.clone()),7,press).0);
+    assert!(!g.step(None,8,neutral).0); // cover/clip
+    assert!(!g.step(Some(key.clone()),9,release).0);
+    assert!(g.step(Some(key.clone()),10,neutral).1);
+    assert!(!g.step(Some(key.clone()),11,press).0);
+    assert!(g.step(Some(key.clone()),12,release).0);
+    assert!(!g.step(Some(key.clone()),12,release).0);
+    assert!(!g.step(Some(key.clone()),14,activate).0); // missed frame retires
+    assert!(g.step(Some(key.clone()),15,neutral).1);
+    assert!(g.step(Some(key),16,activate).0);
+}
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Default)]
 struct SteamQamRecording {
@@ -13627,6 +13883,8 @@ struct SteamQamRecording {
     confirm: QamPresentedGate<QamRecordingButtonKey>,
     replay: QamCoveredReplayGesture,
     replay_nav: ReplayNavGesture,
+    save_cancel: QamSaveCancelGesture,
+    save_cancel_rejected: Option<QamSaveTarget>,
     replay_notice: Option<(QamRecordingSession, std::time::Instant,
         Option<crate::app::client_lifecycle::RecentRecordingState>, &'static str)>,
     review: Option<SteamQamRecordingReview>,
@@ -13655,6 +13913,8 @@ impl SteamQamRecording {
         self.confirm = QamPresentedGate::default();
         self.replay.retire_presentation();
         self.replay_nav = ReplayNavGesture::default();
+        self.save_cancel = QamSaveCancelGesture::default();
+        self.save_cancel_rejected = None;
         self.replay_notice = None;
         if app.recording_ui.is_reviewing(crate::app::client_lifecycle::RecordingSurface::QuickAccess) {
             app.recording_ui.cancel_unconfirmed();
@@ -13788,8 +14048,42 @@ impl SteamQamRecording {
         let mut manual_ui_consumed = false;
         let manual_current = self.manual.key.clone();
         // A real result is separate from the request admission. Never label
-        // the accepted SaveManual call as a saved clip.
-        draw_qam_recording_receipt(rows, info);
+        // the accepted SaveManual or cancellation CAS as a terminal receipt.
+        use super::system::recording::SaveJobPhase;
+        let pending = qam_save_target(&f.app.recording_ui, session).filter(|_| saving);
+        let phase = pending.as_ref().and_then(|(target, _)| qam_save_job_phase(target));
+        let cancelling = pending.as_ref().is_some_and(|(_, requested)| *requested)
+            || phase == Some(SaveJobPhase::Cancelling);
+        if self.save_cancel_rejected.as_ref().is_some_and(|old|
+            pending.as_ref().is_none_or(|(target, _)| target != old)) || cancelling {
+            self.save_cancel_rejected = None;
+        }
+        if cancelling {
+            draw_qam_recording_note(rows, t!("Cancelling recording save…"));
+        } else {
+            draw_qam_recording_receipt(rows, info);
+        }
+        let save_cancel_intent = if phase.is_some_and(SaveJobPhase::can_cancel) && !cancelling {
+            let key = pending.as_ref().and_then(|(target, _)| {
+                let configure = qam_save_cancel_scene(f.app, bp, &ctx, target, eligible
+                    && !(control.reviewing || control.awaiting_return || control.review_elsewhere))?;
+                Some(QamSaveCancelKey {
+                    target: target.clone(), drawer, visit, page: page_epoch,
+                    viewport: ctx.viewport_id(), configure, rect: [0; 4],
+                })
+            });
+            draw_qam_save_cancel_row(rows, &mut self.save_cancel, key)
+        } else {
+            self.save_cancel = QamSaveCancelGesture::default();
+            None
+        };
+        if pending.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if self.save_cancel_rejected.is_some() {
+            draw_qam_recording_note(rows, t!("Save cancellation was not accepted"));
+        }
+        let eligible = eligible && save_cancel_intent.is_none();
         // The HUD remains passive. A live native QAM may offer its own row only
         // after its actual original completion card was fully painted and the
         // owning native layer received Ready. The existing ordinary launcher
@@ -13805,7 +14099,7 @@ impl SteamQamRecording {
             draw_qam_recording_note(rows, &t!("Clip saved locally ({seconds}s)", seconds = seconds));
             let key = ReplayNavRowKey { receipt, native, drawer, visit, page: page_epoch,
                 viewport: ctx.viewport_id(), rect: [0;4] };
-            let nav_eligible = owns_input && action_free && !control.reviewing
+            let nav_eligible = owns_input && action_free && save_cancel_intent.is_none() && !control.reviewing
                 && !control.awaiting_return && !control.review_elsewhere
                 && bp.focus_arbitrator.active_layer() == super::focus_arbitrator::ForegroundLayer::RightQam;
             if draw_replay_navigation_row(rows, &mut self.replay_nav, key, nav_eligible) {
@@ -13928,6 +14222,34 @@ impl SteamQamRecording {
         }
         if let Some((_, _, _, why)) = self.replay_notice.as_ref() { draw_qam_recording_note(rows,i18n::tr(*why)); }
         if let Some((_, _, _, why)) = self.notice.as_ref() { draw_qam_recording_note(rows,i18n::tr(*why)); }
+        if let Some(key) = save_cancel_intent {
+            // The exact current scope and visible native configure are checked
+            // again; no replacement/next row can inherit the accepted gesture.
+            let current = qam_recording_session(f.app);
+            let shown = &key.target;
+            let same = key.drawer == drawer && key.visit == visit
+                && key.page == bp.page_focus_epoch && key.viewport == ctx.viewport_id()
+                && qam_save_cancel_scene(f.app, bp, &ctx, shown, owns_input && action_free)
+                    == Some(key.configure)
+                && qam_save_target(&f.app.recording_ui, current).as_ref()
+                    .is_some_and(|(target, requested)| target == shown && !requested)
+                && !f.app.recording_ui.has_review();
+            let accepted = same && current.is_some_and(|(launch, login)|
+                f.app.recording_ui.request_qam_save_cancel(launch, login, &shown.scope, shown.job, || {
+                    super::system::recording::RecordingManager::try_global()
+                        .and_then(|global| global.try_lock().ok())
+                        .is_some_and(|manager| manager.try_cancel_qam_save_job(&shown.scope, shown.job))
+                }));
+            // A denied CAS may mean publication already won. Never convert it
+            // to cancellation or a save failure. Scope the short refusal only
+            // to the still-current job; the matching terminal always wins.
+            self.save_cancel_rejected = (!accepted && same).then(|| shown.clone());
+            self.save_cancel = QamSaveCancelGesture::default();
+            rows.focus.take_press();
+            if accepted { play_sound(&ctx, bp, f, Cue::Confirm); }
+            ctx.request_repaint();
+            return true;
+        }
         if manual_ui_consumed {
             self.replay.retire_presentation();
             rows.focus.take_press();

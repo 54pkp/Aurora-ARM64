@@ -14,6 +14,8 @@ mod screencopy;
 mod job_control;
 pub(crate) use job_control::SaveJobPhase;
 use job_control::{SaveJobControl, USER_CANCELLED};
+/// Exact trusted worker terminal category shared with the UI receipt reducer.
+pub(crate) const SAVE_JOB_CANCELLED: &str = USER_CANCELLED;
 
 #[cfg(any(target_os = "linux", test))]
 mod recovery;
@@ -11022,6 +11024,63 @@ mod w33_qam_readback_tests {
         assert!(!manager.try_cancel_qam_save_job(&scope, 3));
         assert!(other.valid());
         release.send(()).unwrap();
+    }
+
+    #[test]
+    fn w52_qam_save_cancel_real_cas_and_worker_exit_retire_only_that_ui_job() {
+        use crate::app::client_lifecycle::{RecordingUiLifecycle, RecordingSaveFailure,
+            RecentRecordingState, identity};
+        let (mut manager, scope) = fixture();
+        let launch = identity(&scope);
+        let mut ui = RecordingUiLifecycle::default();
+        ui.bind_session(Some(scope.account),8,Some(launch));
+        ui.observe(&scope);
+        ui.record_recent_admission(scope.clone(),61,false);
+        let permit = PublicationPermit::new().for_managed_save();
+        let other = PublicationPermit::new().for_managed_save();
+        let (release, waiting) = std::sync::mpsc::channel();
+        let worker = permit.4.as_ref().unwrap();
+        worker.attach_worker(std::thread::spawn(move || { let _ = waiting.recv(); }));
+        worker.advances_to(SaveJobPhase::WritingClip);
+        {
+            let mut jobs = manager.async_save.lock().unwrap();
+            jobs.in_flight = 2;
+            jobs.scoped_pending.insert(61,scope.clone());
+            jobs.save_permits.insert(61,permit.clone());
+            jobs.scoped_pending.insert(62,scope.clone());
+            jobs.save_permits.insert(62,other.clone());
+        }
+        assert_eq!(manager.try_qam_save_job_phase(&scope,61),Some(SaveJobPhase::WritingClip));
+        assert!(!ui.request_qam_save_cancel(launch,8,&scope,62,
+            || panic!("replacement job must not cross the frontend")));
+        assert!(ui.request_qam_save_cancel(launch,8,&scope,61,
+            || manager.try_cancel_qam_save_job(&scope,61)));
+        assert_eq!(manager.try_qam_save_job_phase(&scope,61),Some(SaveJobPhase::Cancelling));
+        assert_eq!(ui.recent_state(Some(launch)),Some(RecentRecordingState::Saving));
+        assert!(other.valid()); // other worker untouched
+        assert_eq!(permit.publish(|| panic!("cancel won the publication claim")),Err::<(),_>("Recording publication authorization revoked"));
+        record_scoped_save_receipt(&manager.async_save,61,Some(scope.app_id),None,Some(scope.clone()),
+            Err("Recording produced no video data"),None,None);
+        assert!(manager.save_receipt(&scope,61).is_none());
+        assert!(manager.take_completed_save_receipt().is_none()); // original worker still held
+        assert_eq!(ui.pending_qam_save(launch,8),Some((&scope,61,true)));
+        release.send(()).unwrap();
+        let deadline = Instant::now()+Duration::from_secs(5);
+        while !worker.worker_exited() {
+            assert!(Instant::now() < deadline,"in-memory worker did not exit");
+            std::thread::yield_now();
+        }
+        let receipt = manager.take_completed_save_receipt().unwrap();
+        assert_eq!(receipt.job_id,61);
+        assert_eq!(receipt.result,Err(SAVE_JOB_CANCELLED));
+        let now = Instant::now();
+        let reason = RecordingSaveFailure::from_receipt_error(receipt.result.unwrap_err());
+        assert_eq!(reason,RecordingSaveFailure::Cancelled);
+        assert!(ui.record_recent_terminal(&scope,61,Err(reason),now));
+        assert_eq!(ui.recent_state_at(Some(launch),now),Some(RecentRecordingState::Failed { reason }));
+        assert!(ui.pending_qam_save(launch,8).is_none());
+        assert!(other.valid());
+        assert!(manager.take_completed_save_receipt().is_none());
     }
 
     #[test]
