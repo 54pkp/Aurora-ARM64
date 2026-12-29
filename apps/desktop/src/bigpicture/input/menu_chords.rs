@@ -172,13 +172,22 @@ pub(crate) fn store_draft(ctx: &Context, draft: Option<Draft>) {
     let id = draft_id(ctx);
     let closed = id.with("closed-frame");
     let frame = ctx.cumulative_frame_nr();
-    ctx.data_mut(|d| {
-        if let Some(draft) = draft { d.insert_temp(id, draft); }
-        else {
-            if d.get_temp::<Draft>(id).is_some() { d.insert_temp(closed,frame); }
+    let retired = ctx.data_mut(|d| {
+        if let Some(draft) = draft {
+            d.insert_temp(id, draft);
+            false
+        } else {
+            let retired = d.get_temp::<Draft>(id).is_some();
+            if retired { d.insert_temp(closed, frame); }
             d.remove::<Draft>(id);
+            retired
         }
     });
+    if retired {
+        // The modal still owns this batch when it closes. A changed prefs
+        // view can retire it before take_draft_edge gets to drain the input.
+        retire_draft_keys(ctx);
+    }
 }
 pub(crate) fn modal_fenced(ctx:&Context)->bool {
     let id=draft_id(ctx);
@@ -195,9 +204,6 @@ pub(crate) fn retain_draft(ctx: &Context, expected: Option<EditScope>) -> bool {
         || ctx.input(|i|i.events.iter().any(|e|matches!(e,Event::WindowFocused(false))))
     {
         store_draft(ctx, None);
-        // The caller knows a prior modal owned these events. Keep its old
-        // capture input from replaying into a replacement visit/account.
-        retire_draft_keys(ctx);
         false
     } else { true }
 }
@@ -233,11 +239,16 @@ pub(crate) fn take_draft_edge(ctx: &Context, draft: &mut Draft) -> DraftEdge {
         _ => true,
     }));
     let pad = draft.pad.take().filter(|(at,_)|*at==frame).map(|(_,e)|e);
-    if pad == Some(DraftEdge::Cancel) { return DraftEdge::Cancel; }
+    // Cancel is safe even when another input owner in this batch would
+    // make confirmation ambiguous. Treat fresh bare Escape like pad Back.
+    if pad == Some(DraftEdge::Cancel)
+        || edges.contains(&(Key::Escape, Modifiers::NONE))
+    {
+        return DraftEdge::Cancel;
+    }
     if edges.is_empty() { return pad.unwrap_or(DraftEdge::None); }
     if edges.len() != 1 || pad.is_some() { return DraftEdge::None; }
     let (key, mods) = edges[0];
-    if mods == Modifiers::NONE && key == Key::Escape { return DraftEdge::Cancel; }
     if mods == Modifiers::NONE && key == Key::Enter { return DraftEdge::Confirm; }
     if let Some(value) = Chord::from_edge(key, mods) {
         draft.update(Some(value));
@@ -311,6 +322,89 @@ mod tests {
             assert!(!modal_fenced(ui.ctx()));
         });
         next.textures_delta.clear();
+    }
+
+    fn w52_open_draft(ctx: &Context) -> EditScope {
+        let scope = EditScope {
+            owner: ScreenshotUiScope::synthetic(11, 12, Some(13)),
+            visit: 14,
+            opened: 15,
+            viewport: ViewportId::ROOT,
+        };
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            if ctx.current_pass_index() == 0 {
+                store_draft(ctx, Some(Draft::new(
+                    scope, Which::Guide, MenuChords::default(), ctx.cumulative_frame_nr(),
+                )));
+            }
+        });
+        scope
+    }
+
+    #[test]
+    fn w52_escape_cancels_shortcut_modal_even_with_competing_input() {
+        for competing_pad in [false, true] {
+            let ctx = Context::default();
+            let scope = w52_open_draft(&ctx);
+            let mut events = vec![edge(Key::Escape, false, false, false)];
+            if !competing_pad {
+                events.push(edge(Key::Enter, false, false, false));
+            }
+            let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                let ctx = ui.ctx();
+                if ctx.current_pass_index() != 0 { return; }
+                assert!(retain_draft(ctx, Some(scope)));
+                if competing_pad { queue_draft_pad(ctx, DraftEdge::Confirm); }
+                let mut current = draft(ctx).unwrap();
+                assert_eq!(take_draft_edge(ctx, &mut current), DraftEdge::Cancel);
+                assert_eq!(current.replacement(), Some(MenuChords::default()));
+                assert!(!ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Key { .. }))));
+            });
+        }
+    }
+
+    #[test]
+    fn w52_retired_shortcut_modal_drains_its_batch_without_replaying_into_root() {
+        for focus_lost in [false, true] {
+            let ctx = Context::default();
+            let scope = w52_open_draft(&ctx);
+            let guide = edge(Key::Tab, true, false, false);
+            let pointer = Event::PointerMoved(egui::pos2(30.0, 30.0));
+            let mut events = vec![guide, Event::Text("fixture".into()), pointer.clone()];
+            if focus_lost { events.push(Event::WindowFocused(false)); }
+            let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                let ctx = ui.ctx();
+                if ctx.current_pass_index() != 0 { return; }
+                if focus_lost {
+                    assert!(!retain_draft(ctx, Some(scope)));
+                } else {
+                    // Production shortcut editor drops the draft before
+                    // capture when its displayed binding becomes stale.
+                    store_draft(ctx, None);
+                }
+                assert!(draft(ctx).is_none());
+                assert!(modal_fenced(ctx));
+                assert_eq!(take_press(ctx, &MenuChords::default(), true), None);
+                ctx.input(|i| {
+                    assert!(i.events.contains(&pointer));
+                    assert!(!i.events.iter().any(|e| matches!(e, Event::Key { .. } | Event::Text(_))));
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn w52_duplicate_shortcut_releases_cannot_open_root_drawer() {
+        let pair = MenuChords::default();
+        let release = Event::Key {
+            key: Key::Tab, physical_key: None, pressed: false, repeat: false,
+            modifiers: Modifiers::SHIFT,
+        };
+        let mut events = vec![edge(Key::Tab, true, false, false), release.clone(), release.clone()];
+        assert_eq!(take_events(&mut events, &pair), Some(Press::Guide));
+        assert_eq!(events, [release.clone(), release]);
+        assert_eq!(take_events(&mut events, &pair), None);
     }
 
     #[test]
