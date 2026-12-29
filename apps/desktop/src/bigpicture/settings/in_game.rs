@@ -30,6 +30,8 @@ struct Visit {
 impl Visit {
     fn current(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<Self> {
         if !bp.active || !bp.is_steam_skin() || bp.in_game() || bp.page() != Page::Settings
+            || f.app.state.playing.is_some() || f.app.state.launching.is_some()
+            || ctx.viewport_id() != egui::ViewportId::ROOT
             || bp.settings.section != OVERLAY || !listed_dropdown_root(bp)
             || settings_dropdown_open(bp) || f.app.demo || f.app.exiting
             || bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
@@ -119,6 +121,8 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
             let current_visit = Visit::current(bp, f, ctx);
             let admitted = current_visit == Some(shown.visit)
                 && shown.frame == ctx.cumulative_frame_nr()
+                && !settings_dropdown_closed_this_frame(bp, ctx)
+                && !crate::bigpicture::input::menu_chords::modal_fenced(ctx)
                 && !ctx.will_discard() && ctx.current_pass_index() == 0
                 && bp.w21_settings_body_confirm_scope()
                 && bp.focus.current == Some(Id::unique(("bp-set-row", OVERLAY, KEY)));
