@@ -7915,15 +7915,30 @@ fn draw_properties_inner(
         line_y + 14.0 * s
     };
 
+    let transfer_top = y;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if active_tab == GamePropertiesTab::General && manage::progress_show(bp, ui, f, id, &mut y, width) {
+        f.view = orig_view;
+        f.pad = orig_pad;
+        f.s = orig_s;
+        return (y - top).max(orig_view.height());
+    }
+    let controls_form = if compact && active_tab == GamePropertiesTab::General {
+        form.after_transfer_readout(transfer_top, y)
+    } else {
+        form
+    };
+    // Propagate the same translated fold to both the row layout and the
+    // outer scroll extent. The original title and no-receipt layout stay put.
+    let (fold_language, form_below_language) = if controls_form.top != form.top {
+        properties_language_band(controls_form, language_access)
+    } else {
+        (fold_language, form_below_language)
+    };
+
     match active_tab {
         GamePropertiesTab::General => {
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if manage::progress_show(bp, ui, f, id, &mut y, width) {
-                f.view = orig_view;
-                f.pad = orig_pad;
-                f.s = orig_s;
-                return (y - top).max(orig_view.height());
-            }
+            let form = controls_form;
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if installed.is_none()
                 && !op_busy
@@ -14689,6 +14704,36 @@ mod tests {
                 assert!((lower.rect(band).top() - form.rect(band).top() - dy).abs() < 0.01);
             }
         }
+    }
+
+    #[test]
+    fn w52_cross_device_move_readout_advances_the_whole_compact_form() {
+        use general_fold::{Band, Fold};
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for (scale, width) in [(1.0, 370.0), (1.42, 310.0), (1.5, 260.0)] {
+                let form = Fold { left: 123.0, top: 46.0, width, s: scale };
+                let start = form.rect(Band::Title).top() + 48.0 * scale;
+                let overlay = form.rect(Band::Overlay);
+                assert_eq!(form.after_transfer_readout(start, start).rect(Band::Overlay), overlay);
+                let text = format!("Move could not finish.\nFrom: /fixture/{}.\nTo: /fixture/{}", "a".repeat(90), "b".repeat(90));
+                let mut job = egui::text::LayoutJob::simple(text, w::font(21.0 * scale), Color32::WHITE, width);
+                job.wrap.break_anywhere = true;
+                let end = start + ui.painter().layout_job(job).size().y + 12.0 * scale;
+                let controls = form.after_transfer_readout(start, end);
+                let shifted = controls.rect(Band::Overlay);
+                assert!(shifted.top() > overlay.top());
+                assert!((shifted.top() - end).abs() < 0.01);
+                assert!((shifted.height() - overlay.height()).abs() < 0.01);
+                let (row, lower) = properties_language_band(controls, PropertyLanguageAccess::Select);
+                assert!(row.unwrap().top() > shifted.bottom());
+                assert!(lower.rect(Band::Cloud).top() > shifted.bottom());
+                let extent = form.height() + lower.top - form.top;
+                assert!((extent + form.top - lower.top - lower.height()).abs() < 0.01);
+            }
+        });
+        out.textures_delta.clear();
     }
 
     #[test]
