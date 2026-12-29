@@ -2416,6 +2416,24 @@ pub(crate) fn format_size_bytes(bytes: u64) -> String {
     }
 }
 
+// Linux filesystems cap one filename component at 255 UTF-8 bytes. The
+// range, optional collision number and MP4 extension are never shortened.
+const TRIM_FILENAME_BYTES: usize = 255;
+
+fn trimmed_filename(stem: &str, range: ClipTrimRangeMs, sequence: Option<u64>) -> String {
+    let start = trim_seconds_text(range.start_ms);
+    let end = trim_seconds_text(range.end_ms);
+    let suffix = match sequence {
+        Some(seq) => format!("_trim_{start}_{end}_{seq}.mp4"),
+        None => format!("_trim_{start}_{end}.mp4"),
+    };
+    // Even the longest u64 endpoints and sequence leave ample stem space.
+    let budget = TRIM_FILENAME_BYTES - suffix.len();
+    let mut keep = stem.len().min(budget);
+    while !stem.is_char_boundary(keep) { keep -= 1; }
+    format!("{}{suffix}", &stem[..keep])
+}
+
 /// Build the sibling output path for a locally trimmed clip without overwriting
 /// the source file.
 fn trimmed_output_path(parent: &Path, source: &Path, range: ClipTrimRangeMs) -> Result<PathBuf, &'static str> {
@@ -2425,13 +2443,10 @@ fn trimmed_output_path(parent: &Path, source: &Path, range: ClipTrimRangeMs) -> 
         .filter(|s| !s.is_empty() && !s.starts_with('.'))
         .ok_or_else(|| i18n::t!("Invalid clip filename"))?;
     // Exports are always MP4, even when the selected source is Matroska.
-    let ext = "mp4";
-    let prefix = format!("{stem}_trim_{}_{}", trim_seconds_text(range.start_ms), trim_seconds_text(range.end_ms));
+    // Re-budget each collision candidate for the actual full sequence suffix.
     for i in 0..128 {
-        let path = if i == 0 { parent.join(format!("{prefix}.{ext}")) } else {
-            let seq = CLIP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-            parent.join(format!("{prefix}_{seq}.{ext}"))
-        };
+        let sequence = (i != 0).then(|| CLIP_FILE_SEQ.fetch_add(1, Ordering::Relaxed));
+        let path = parent.join(trimmed_filename(stem, range, sequence));
         match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(path),
             Ok(_) => continue,
@@ -7502,6 +7517,103 @@ mod tests {
             assert!(!pending());
             assert_eq!(fs::read(&source).unwrap(), movie);
         }
+    }
+
+    #[test]
+    fn w52_trim_filename_preserves_millisecond_suffix_and_utf8_component_budget() {
+        let whole = ClipTrimRangeMs { start_ms: 1000, end_ms: 2000 };
+        assert_eq!(trimmed_filename("aurora_clip_42_100", whole, None),
+            "aurora_clip_42_100_trim_1_2.mp4");
+        assert_eq!(trimmed_filename("aurora_clip_42_100", whole, Some(123)),
+            "aurora_clip_42_100_trim_1_2_123.mp4");
+        let range = ClipTrimRangeMs { start_ms: 1234, end_ms: 4321 };
+        let suffix = "_trim_1.234_4.321.mp4";
+        let budget = TRIM_FILENAME_BYTES - suffix.len();
+        let exact = "x".repeat(budget);
+        assert_eq!(trimmed_filename(&exact, range, None), format!("{exact}{suffix}"));
+        assert_eq!(trimmed_filename(&format!("{exact}x"), range, None).len(), TRIM_FILENAME_BYTES);
+        // The next scalar crosses the boundary: keep the maximal whole
+        // UTF-8 prefix, never slice the character or shorten the range.
+        let prefix = "x".repeat(budget-1);
+        let long = format!("{prefix}界tail");
+        let name = trimmed_filename(&long, range, None);
+        assert_eq!(name, format!("{prefix}{suffix}"));
+        assert_eq!(name.len(), TRIM_FILENAME_BYTES-1);
+        let wide = "🎮界é".repeat(80);
+        let max = ClipTrimRangeMs { start_ms: ClipTrimRangeMs::MAX_MS-1,
+            end_ms: ClipTrimRangeMs::MAX_MS };
+        let complete = format!("_trim_{}_{}_{}.mp4", trim_seconds_text(max.start_ms),
+            trim_seconds_text(max.end_ms), u64::MAX);
+        let output = trimmed_filename(&wide, max, Some(u64::MAX));
+        let kept = output.strip_suffix(&complete).expect("full exact range, sequence and extension");
+        assert!(wide.starts_with(kept) && output.len() <= TRIM_FILENAME_BYTES);
+        let next = wide[kept.len()..].chars().next().unwrap();
+        assert!(output.len()+next.len_utf8() > TRIM_FILENAME_BYTES);
+    }
+
+    #[test]
+    fn w52_trim_repeated_long_clips_keep_newest_interval_and_distinct_collision_suffix() {
+        let mut stem = "界🎮".repeat(35); // 245 bytes, valid original component with .mp4
+        for i in 0..40_u64 {
+            let range = ClipTrimRangeMs { start_ms: i*1000+7, end_ms: i*1000+888 };
+            let suffix = format!("_trim_{}_{}.mp4", trim_seconds_text(range.start_ms),
+                trim_seconds_text(range.end_ms));
+            let name = trimmed_filename(&stem, range, None);
+            assert!(name.ends_with(&suffix) && name.len() <= TRIM_FILENAME_BYTES);
+            let alternate = trimmed_filename(&stem, range, Some(i));
+            assert_ne!(name, alternate);
+            assert!(alternate.ends_with(&format!("_trim_{}_{}_{i}.mp4",
+                trim_seconds_text(range.start_ms), trim_seconds_text(range.end_ms))));
+            assert!(alternate.len() <= TRIM_FILENAME_BYTES);
+            stem = Path::new(&name).file_stem().unwrap().to_str().unwrap().to_owned();
+        }
+    }
+
+    #[test]
+    fn w52_trim_long_sibling_collisions_and_late_link_never_clobber_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let stem = "界".repeat(83);
+        let source = root.join(format!("{stem}.mp4"));
+        let range = ClipTrimRangeMs {start_ms:1234,end_ms:4321};
+        fs::write(&source,b"synthetic original bytes").unwrap();
+        let stamp=TrimSourceStamp::read(&source).unwrap();
+        let first=trimmed_output_path(root,&source,range).unwrap();
+        assert_eq!(first.parent(),Some(root));
+        assert_ne!(first,source);
+        assert!(first.file_name().unwrap().to_str().unwrap().len()<=TRIM_FILENAME_BYTES);
+        assert!(first.file_name().unwrap().to_str().unwrap().ends_with("_trim_1.234_4.321.mp4"));
+        fs::write(&first,b"existing synthetic sibling").unwrap();
+        let next=trimmed_output_path(root,&source,range).unwrap();
+        assert_ne!(next,first);
+        assert_ne!(next,source);
+        assert_eq!(next.parent(),Some(root));
+        let name=next.file_name().unwrap().to_str().unwrap();
+        assert!(name.len()<=TRIM_FILENAME_BYTES);
+        let seq=name.strip_suffix(".mp4").unwrap().rsplit_once('_').unwrap();
+        assert!(seq.0.ends_with("_trim_1.234_4.321") && seq.1.parse::<u64>().is_ok());
+        assert_eq!(fs::read(&first).unwrap(),b"existing synthetic sibling");
+        // The chosen vacant name can still be occupied before publication.
+        // The actual no-clobber publisher must refuse that exact target.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&source,&next).unwrap();
+        #[cfg(not(unix))]
+        fs::write(&next,b"late synthetic sibling").unwrap();
+        let after=trimmed_output_path(root,&source,range).unwrap();
+        assert_ne!(after,next);
+        assert_ne!(after,first);
+        let mut staged=tempfile::NamedTempFile::new_in(root).unwrap();
+        use std::io::Write;
+        staged.write_all(b"synthetic output bytes").unwrap();
+        staged.as_file().sync_all().unwrap();
+        assert!(publish_trim(staged,&source,stamp,&next).is_err());
+        #[cfg(unix)]
+        assert_eq!(fs::read_link(&next).unwrap(),source);
+        #[cfg(not(unix))]
+        assert_eq!(fs::read(&next).unwrap(),b"late synthetic sibling");
+        assert_eq!(TrimSourceStamp::read(&source).unwrap(),stamp);
+        assert_eq!(fs::read(&source).unwrap(),b"synthetic original bytes");
+        assert_eq!(fs::read(&first).unwrap(),b"existing synthetic sibling");
     }
 
     #[test]
