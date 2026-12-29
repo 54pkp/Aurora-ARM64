@@ -32,11 +32,9 @@ const MIN_BATTERY_TEMP_DECI_C: i16 = -600;
 const MAX_BATTERY_TEMP_DECI_C: i16 = 1500;
 
 /// Maximum plausible handheld battery capacity in microamp-hours (100 Ah).
-#[cfg(any(test, target_os = "linux"))]
 const MAX_PLAUSIBLE_CHARGE_UAH: u64 = 100_000_000;
 
 /// Maximum plausible handheld battery energy in microwatt-hours (1000 Wh).
-#[cfg(any(test, target_os = "linux"))]
 const MAX_PLAUSIBLE_ENERGY_UWH: u64 = 1_000_000_000;
 
 /// Maximum plausible battery cycle count before treating as an uninitialized `u32::MAX` sentinel.
@@ -321,6 +319,8 @@ pub(crate) struct BatteryHealthTelemetry {
     pub design_capacity_uwh: Option<u64>,
     /// Last full charge capacity in microwatt-hours (`POWER_SUPPLY_ENERGY_FULL`).
     pub full_capacity_uwh: Option<u64>,
+    /// Same-sample (full, design) capacity in microamp-hours when both are reported.
+    pub(crate) full_and_design_charge_uah: Option<(u64, u64)>,
     /// Instantaneous power draw in microwatts (`POWER_SUPPLY_POWER_NOW`).
     pub power_now_uw: Option<i64>,
     /// Battery charge cycle count (`POWER_SUPPLY_CYCLE_COUNT`).
@@ -332,14 +332,21 @@ pub(crate) struct BatteryHealthTelemetry {
 }
 
 impl BatteryHealthTelemetry {
-    /// Battery health percentage (`full_capacity_uwh / design_capacity_uwh * 100`),
-    /// rounded to the nearest integer and clamped to `0..=100`.
+    /// Battery health from a complete same-unit capacity pair, preferring energy.
+    /// Rounded to the nearest integer and clamped to `0..=100`.
     pub(crate) fn health_percent(&self) -> Option<u8> {
-        let design = self.design_capacity_uwh?;
-        let full = self.full_capacity_uwh?;
-        if design == 0 {
-            return None;
+        fn valid_pair((full, design): (u64, u64), max: u64) -> bool {
+            (1..=max).contains(&full) && (1..=max).contains(&design)
         }
+
+        let (full, design) = self
+            .full_capacity_uwh
+            .zip(self.design_capacity_uwh)
+            .filter(|&pair| valid_pair(pair, MAX_PLAUSIBLE_ENERGY_UWH))
+            .or_else(|| {
+                self.full_and_design_charge_uah
+                    .filter(|&pair| valid_pair(pair, MAX_PLAUSIBLE_CHARGE_UAH))
+            })?;
         let design_128 = u128::from(design);
         let full_128 = u128::from(full);
         let pct = (full_128.saturating_mul(100).saturating_add(design_128 / 2)) / design_128;
@@ -396,7 +403,6 @@ pub(crate) fn parse_power_supply_uevent(uevent: &str) -> BatteryHealthTelemetry 
     let mut charge_full_design_uah: Option<u64> = None;
     let mut charge_full_uah: Option<u64> = None;
     let mut current_now_ua: Option<i64> = None;
-    let mut voltage_min_design_uv: Option<u64> = None;
     let mut voltage_now_uv: Option<u64> = None;
 
     for line in uevent.lines() {
@@ -453,9 +459,6 @@ pub(crate) fn parse_power_supply_uevent(uevent: &str) -> BatteryHealthTelemetry 
                     .ok()
                     .filter(|ua| ua.unsigned_abs() <= MAX_PLAUSIBLE_CURRENT_UA);
             }
-            "POWER_SUPPLY_VOLTAGE_MIN_DESIGN" => {
-                voltage_min_design_uv = parse_plausible_voltage_uv(val);
-            }
             "POWER_SUPPLY_VOLTAGE_NOW" => {
                 voltage_now_uv = parse_plausible_voltage_uv(val);
             }
@@ -463,17 +466,9 @@ pub(crate) fn parse_power_supply_uevent(uevent: &str) -> BatteryHealthTelemetry 
         }
     }
 
-    // Fallback: derive uWh from uAh * nominal voltage when ENERGY_* keys are absent.
-    let nominal_uv = voltage_min_design_uv.or(voltage_now_uv);
-    if let Some(uv) = nominal_uv {
-        if telemetry.design_capacity_uwh.is_none() {
-            telemetry.design_capacity_uwh =
-                charge_full_design_uah.and_then(|uah| uah_uv_to_uwh(uah, uv));
-        }
-        if telemetry.full_capacity_uwh.is_none() {
-            telemetry.full_capacity_uwh = charge_full_uah.and_then(|uah| uah_uv_to_uwh(uah, uv));
-        }
-    }
+    // Keep the charge pair in its original units. A one-sided reported energy
+    // reading must not be paired with capacity inferred from a live voltage.
+    telemetry.full_and_design_charge_uah = charge_full_uah.zip(charge_full_design_uah);
 
     // Fallback: derive uW only from two instantaneous samples. A battery's
     // design voltage is not a measurement of its voltage under load.
@@ -514,12 +509,6 @@ fn parse_plausible_voltage_uv(raw: &str) -> Option<u64> {
     raw.parse::<u64>()
         .ok()
         .filter(|v| (MIN_PLAUSIBLE_VOLTAGE_UV..=MAX_PLAUSIBLE_VOLTAGE_UV).contains(v))
-}
-
-#[cfg(any(test, target_os = "linux"))]
-fn uah_uv_to_uwh(uah: u64, uv: u64) -> Option<u64> {
-    let uwh = (u128::from(uah) * u128::from(uv)) / 1_000_000;
-    u64::try_from(uwh).ok()
 }
 
 /// Safely parse a Linux sysfs thermal zone temperature in millidegrees Celsius
@@ -1090,18 +1079,82 @@ mod tests {
 POWER_SUPPLY_STATUS=Discharging
 POWER_SUPPLY_ENERGY_FULL_DESIGN=50000000
 POWER_SUPPLY_ENERGY_FULL=46000000
+POWER_SUPPLY_CHARGE_FULL_DESIGN=5000000
+POWER_SUPPLY_CHARGE_FULL=3900000
 POWER_SUPPLY_POWER_NOW=12500000
 POWER_SUPPLY_CYCLE_COUNT=42
 POWER_SUPPLY_TEMP=345
 ";
         let tel = parse_power_supply_uevent(sample);
         assert_eq!(tel.status, BatteryStatus::Discharging);
+        assert_eq!(tel.full_capacity_uwh, Some(46_000_000));
+        assert_eq!(tel.design_capacity_uwh, Some(50_000_000));
+        assert_eq!(tel.full_and_design_charge_uah, Some((3_900_000, 5_000_000)));
         assert_eq!(tel.health_percent(), Some(92));
         assert!((tel.watts().unwrap() - 12.5).abs() < 0.01);
         assert_eq!(tel.cycle_count, Some(42));
         assert!((tel.temperature_celsius().unwrap() - 34.5).abs() < 0.01);
         assert!(tel.format_summary(DisplayLocale::En).contains("Health 92%"));
         assert!(tel.format_summary(DisplayLocale::ZhCn).contains("健康度 92%"));
+    }
+
+    #[test]
+    fn w52_battery_health_charge_pair_is_independent_of_voltage_and_partial_energy() {
+        const CHARGE: &str =
+            "POWER_SUPPLY_CHARGE_FULL=4600000\nPOWER_SUPPLY_CHARGE_FULL_DESIGN=5000000\n";
+        for (energy, reported_full, reported_design) in [
+            ("", None, None),
+            ("POWER_SUPPLY_ENERGY_FULL=45000000\n", Some(45_000_000), None),
+            ("POWER_SUPPLY_ENERGY_FULL_DESIGN=51000000\n", None, Some(51_000_000)),
+        ] {
+            for voltage in [
+                "",
+                "POWER_SUPPLY_VOLTAGE_NOW=0\n",
+                "POWER_SUPPLY_VOLTAGE_NOW=4294967295\n",
+                "POWER_SUPPLY_VOLTAGE_NOW=3700000\n",
+                "POWER_SUPPLY_VOLTAGE_MIN_DESIGN=3500000\nPOWER_SUPPLY_VOLTAGE_NOW=4200000\n",
+            ] {
+                let tel = parse_power_supply_uevent(&format!("{CHARGE}{energy}{voltage}"));
+                assert_eq!(tel.health_percent(), Some(92), "{energy}{voltage}");
+                assert_eq!(tel.full_capacity_uwh, reported_full);
+                assert_eq!(tel.design_capacity_uwh, reported_design);
+                assert_eq!(tel.power_now_uw, None, "voltage alone is not power");
+            }
+        }
+    }
+
+    #[test]
+    fn w52_battery_health_requires_a_complete_positive_pair() {
+        for bad in ["0", "-1", "4294967295", "18446744073709551615", "invalid"] {
+            let energy = format!(
+                "POWER_SUPPLY_ENERGY_FULL_DESIGN=50000000\nPOWER_SUPPLY_ENERGY_FULL={bad}\n"
+            );
+            let charge = format!(
+                "POWER_SUPPLY_CHARGE_FULL=4600000\nPOWER_SUPPLY_CHARGE_FULL_DESIGN={bad}\n"
+            );
+            let mixed = parse_power_supply_uevent(&format!(
+                "{energy}{charge}POWER_SUPPLY_VOLTAGE_NOW=4000000\n"
+            ));
+            assert_eq!(mixed.health_percent(), None, "{bad}");
+            assert_eq!(mixed.full_capacity_uwh, None);
+            assert_eq!(mixed.design_capacity_uwh, Some(50_000_000));
+            assert_eq!(mixed.full_and_design_charge_uah, None);
+
+            let valid_charge = parse_power_supply_uevent(&format!(
+                "{energy}POWER_SUPPLY_CHARGE_FULL=4600000\nPOWER_SUPPLY_CHARGE_FULL_DESIGN=5000000\n"
+            ));
+            assert_eq!(valid_charge.health_percent(), Some(92), "{bad}");
+        }
+
+        for partial in [
+            "POWER_SUPPLY_ENERGY_FULL=46000000\nPOWER_SUPPLY_CHARGE_FULL_DESIGN=5000000\n",
+            "POWER_SUPPLY_ENERGY_FULL_DESIGN=50000000\nPOWER_SUPPLY_CHARGE_FULL=4600000\n",
+        ] {
+            let tel = parse_power_supply_uevent(&format!(
+                "{partial}POWER_SUPPLY_VOLTAGE_NOW=4000000\n"
+            ));
+            assert_eq!(tel.health_percent(), None, "{partial}");
+        }
     }
 
     #[test]
@@ -1134,7 +1187,12 @@ POWER_SUPPLY_TEMP=345
         let telemetry = parse_power_supply_uevent(&measured);
         assert_eq!(telemetry.power_now_uw, Some(-6_000_000));
         assert_eq!(telemetry.watts(), Some(6.0));
-        assert_eq!(parse_power_supply_uevent(&reported_zero).watts(), Some(0.0));
+        assert_eq!(telemetry.health_percent(), None);
+        assert_eq!(telemetry.full_capacity_uwh, None);
+        assert_eq!(telemetry.design_capacity_uwh, None);
+        let zero = parse_power_supply_uevent(&reported_zero);
+        assert_eq!(zero.power_now_uw, Some(0));
+        assert_eq!(zero.watts(), Some(0.0));
     }
 
     #[test]
@@ -1175,6 +1233,12 @@ POWER_SUPPLY_TEMP=345
             design_capacity_uwh: Some(100), full_capacity_uwh: Some(92),
             cycle_count: Some(37), status: BatteryStatus::Discharging, ..Default::default()
         };
+        let charge_battery = parse_power_supply_uevent(concat!(
+            "POWER_SUPPLY_CHARGE_FULL=4600000\n",
+            "POWER_SUPPLY_CHARGE_FULL_DESIGN=5000000\n",
+            "POWER_SUPPLY_CYCLE_COUNT=37\n",
+            "POWER_SUPPLY_STATUS=Discharging\n",
+        ));
         let mount = StorageMountSummary {
             kind: StorageKind::MicroSd, total_bytes: 2_000_000_000,
             available_bytes: 1_000_000_000, filesystem: "fs-{pct}".into(), ..Default::default()
@@ -1198,8 +1262,10 @@ POWER_SUPPLY_TEMP=345
             system.proton_default = "GE-Proton-{name}".into();
             assert_eq!(system.format_rows(locale)[5].1, "GE-Proton-{name}");
 
-            let line = battery.format_summary(locale);
-            assert!(line.contains(health) && line.contains(cycles), "{lang:?}: {line}");
+            for sample in [battery, charge_battery] {
+                let line = sample.format_summary(locale);
+                assert!(line.contains(health) && line.contains(cycles), "{lang:?}: {line}");
+            }
             let badge = mount.format_drive_health_badge(locale);
             for part in [sd, "50", "1.0 GB", "fs-{pct}"] {
                 assert!(badge.contains(part), "{lang:?}: {badge}");
