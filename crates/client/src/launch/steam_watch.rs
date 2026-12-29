@@ -111,18 +111,54 @@ pub(super) fn client() -> Option<(u32, u64)> {
     Some((pid, live_start(pid)?))
 }
 
+// The ordinary watcher must distinguish a potentially incomplete target
+// wrapper from an unrelated reaper. Only launch-side arguments before "--"
+// may identify the requested app; application arguments cannot do so.
+fn target_launch_prefix(cmdline: &[u8], app: &[u8]) -> bool {
+    let mut args = cmdline.split(|&c| c == 0);
+    let name = args.next().unwrap_or_default().rsplit(|&c| c == b'/').next();
+    if name != Some(b"reaper".as_slice()) || args.next() != Some(b"SteamLaunch".as_slice()) {
+        return false;
+    }
+    args.take_while(|arg| *arg != b"--").any(|arg| arg == app)
+}
+
+fn read_ordinary_launch(mut input: impl Read, app: &[u8]) -> io::Result<Launch> {
+    let mut head = [0u8; 2048];
+    let mut len = 0;
+    // A successful Read can return any nonzero prefix. Keep the existing
+    // byte budget, collecting the complete bounded record or observing EOF.
+    while len < head.len() {
+        match input.read(&mut head[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let argv = &head[..len];
+    let launch = classify(argv, app);
+    // At the cap there is no evidence of EOF; likewise a target without a
+    // complete NUL-terminated command is unresolved, not another game's Busy.
+    // InvalidData flows through merge as unknown and resets Watch::absent.
+    if target_launch_prefix(argv, app)
+        && (len == head.len() || argv.last() != Some(&0) || launch == Launch::Other)
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Incomplete Steam launch observation"));
+    }
+    Ok(match launch {
+        Launch::Other => Launch::Busy,
+        known => known,
+    })
+}
+
 fn probe(pid: u32, app: &[u8], uid: u32) -> std::io::Result<Launch> {
     let path = std::path::PathBuf::from(format!("/proc/{pid}"));
     // Read only same-user reaper launch records. No arguments are logged.
     if path.metadata()?.uid() != uid || std::fs::read(path.join("comm"))? != b"reaper\n" {
         return Ok(Launch::Other);
     }
-    let mut head = [0; 2048];
-    let len = std::fs::File::open(path.join("cmdline"))?.read(&mut head)?;
-    Ok(match classify(&head[..len], app) {
-        Launch::Other => Launch::Busy,
-        launch => launch,
-    })
+    read_ordinary_launch(std::fs::File::open(path.join("cmdline"))?, app)
 }
 
 // A disappearing proc entry is normal. Permission and I/O errors, however,
@@ -1170,6 +1206,80 @@ mod tests {
         assert_eq!(merge(unknown, Ok(Launch::Installer)), None);
         assert_eq!(merge(unknown, Ok(Launch::Game)), Some(Launch::Game));
         assert_eq!(merge(Some(Launch::Busy), Ok(Launch::Installer)), Some(Launch::Installer));
+    }
+
+    #[test]
+    fn w52_ordinary_steam_watch_collects_short_reads_within_the_original_budget() {
+        struct Chunked<'a> { bytes: &'a [u8], pos: usize, max_read: usize }
+        impl Read for Chunked<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                let n = out.len().min(self.max_read).min(self.bytes.len() - self.pos);
+                out[..n].copy_from_slice(&self.bytes[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        let app = b"AppId=42";
+        let prefix = b"/steam/reaper\0SteamLaunch\0AppId=42\0";
+        let whole = [prefix.as_slice(), b"--\0run\0"].concat();
+        // The old single read would return only AppId and wrongly produce Busy.
+        for max_read in [1, 7, prefix.len(), 2048] {
+            let mut input = Chunked { bytes: &whole, pos: 0, max_read };
+            assert_eq!(read_ordinary_launch(&mut input, app).unwrap(), Launch::Game);
+            assert_eq!(input.pos, whole.len());
+        }
+        let installed = [prefix.as_slice(), b"Install=1\0--\0run\0"].concat();
+        let input = Chunked { bytes: &installed, pos: 0, max_read: 3 };
+        assert_eq!(read_ordinary_launch(input, app).unwrap(), Launch::Installer);
+
+        let mut capped = prefix.to_vec();
+        capped.resize(2048, b'x');
+        capped.extend(b"\0--\0run\0");
+        let mut input = Chunked { bytes: &capped, pos: 0, max_read: 37 };
+        let result = read_ordinary_launch(&mut input, app);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(input.pos, 2048, "never read past the budget, including to check EOF");
+        // Even a seemingly complete command at the cap might have a truncated tail.
+        let mut at_cap = whole.clone();
+        at_cap.resize(2048, 0);
+        assert_eq!(read_ordinary_launch(at_cap.as_slice(), app).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let mut other_cap = b"reaper\0SteamLaunch\0AppId=420\0--\0run\0".to_vec();
+        other_cap.resize(2048, b'x');
+        assert_eq!(read_ordinary_launch(other_cap.as_slice(), app).unwrap(), Launch::Busy);
+    }
+
+    #[test]
+    fn w52_truncated_target_never_advances_ordinary_watch_exit_window() {
+        let app = b"AppId=42";
+        let target = b"reaper\0SteamLaunch\0AppId=42\0--\0run\0";
+        let other = b"reaper\0SteamLaunch\0AppId=420\0--\0run\0";
+        let clear = Some(Launch::Other);
+        let busy = merge(clear, read_ordinary_launch(other.as_slice(), app));
+        assert_eq!(busy, Some(Launch::Busy));
+        // AppId appearing behind the separator does not identify the launch.
+        assert_eq!(read_ordinary_launch(&b"reaper\0SteamLaunch\0AppId=420\0--\0run\0AppId=42\0"[..], app).unwrap(), Launch::Busy);
+        let mut w = Watch::default();
+        let now = Instant::now();
+        assert_eq!(w.sample(now, merge(clear, read_ordinary_launch(target.as_slice(), app))), Action::Started);
+        assert_eq!(w.sample(now + Duration::from_secs(1), busy), Action::Wait);
+        for (index, cut) in [
+            &b"reaper\0SteamLaunch\0AppId=42"[..],
+            b"reaper\0SteamLaunch\0AppId=42\0",
+            b"reaper\0SteamLaunch\0AppId=42\0--",
+            b"reaper\0SteamLaunch\0AppId=42\0--\0",
+            b"reaper\0SteamLaunch\0AppId=42\0--\0ru",
+        ].into_iter().enumerate() {
+            let unknown = merge(clear, read_ordinary_launch(cut, app));
+            assert_eq!(unknown, None);
+            assert_eq!(w.sample(now + Duration::from_secs(3 + index as u64), unknown), Action::Wait);
+            assert!(w.absent.is_none());
+            assert!(!may_close(unknown, Some(OWNER), Some(OWNER)));
+        }
+        assert_eq!(w.sample(now + Duration::from_secs(8), busy), Action::Wait);
+        assert_eq!(w.sample(now + Duration::from_secs(9), busy), Action::Wait);
+        assert_eq!(w.sample(now + Duration::from_secs(10), busy), Action::Finished);
+        assert!(!may_close(busy, Some(OWNER), Some(OWNER)));
+        assert!(may_close(clear, Some(OWNER), Some(OWNER)));
     }
 
     #[test]
