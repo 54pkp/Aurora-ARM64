@@ -427,9 +427,33 @@ fn family_change(change: FamilyChange, origin: SettingsOrigin, witness: PinWitne
     })
 }
 
+// Presentation only: an untrusted clock cannot justify a numeric countdown.
+// Use the controller's existing maximum cooldown, not a second policy timer.
+fn family_pin_status(configured: bool, state: family_pin::PinLockState, now_secs: Option<u64>) -> String {
+    match (configured, state) {
+        (false, _) => t!("Not configured").to_owned(),
+        (true, family_pin::PinLockState::Locked) => t!("PIN configured · Locked").to_owned(),
+        (true, family_pin::PinLockState::Unlocked) => t!("PIN configured · Unlocked").to_owned(),
+        (true, family_pin::PinLockState::CooldownUntil(until)) => {
+            let remaining = now_secs.and_then(|now| until.checked_sub(now)).filter(|&secs| {
+                secs > 0 && family_pin::cooldown_secs_for_failures(u32::MAX)
+                    .is_some_and(|max| secs <= max)
+            });
+            if let Some(secs) = remaining {
+                t!("Too many incorrect attempts. Try again in {secs}s.", secs = secs)
+            } else {
+                format!("{} · {}: {}", t!("PIN configured · Locked"), t!("Countdown timer"), t!("Unavailable"))
+            }
+        }
+    }
+}
+
 pub(super) fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row> {
+    family_pin_rows_at(bp, key_prefix, net_diag::current_unix_secs())
+}
+
+fn family_pin_rows_at(bp: &mut BigPicture, key_prefix: &str, now_secs: Option<u64>) -> Vec<Row> {
     retire_personal_focus_on_render(bp);
-    let now_secs = net_diag::current_unix_secs().unwrap_or(0);
     let restricted = bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
         || bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Store);
     let origin = SettingsOrigin::capture(bp);
@@ -446,23 +470,13 @@ pub(super) fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row>
     }
     let pin_ctrl = bp.pin_controller_mut();
     if live { pin_ctrl.bind_session_owner(origin.scope.map(|scope| scope.owner)); }
-    pin_ctrl.tick(now_secs);
+    // Preserve the existing security clock input and state transitions.
+    pin_ctrl.tick(now_secs.unwrap_or(0));
     let witness = PinWitness::observe(pin_ctrl);
     let pin_configured = pin_ctrl.is_configured();
     let pin_state = pin_ctrl.state();
     let pin_policy = pin_ctrl.policy();
-    let mut pin_status = match (pin_configured, pin_state) {
-        (false, _) => t!("Not configured").to_owned(),
-        (true, family_pin::PinLockState::Locked) => {
-            t!("PIN configured · Locked").to_owned()
-        }
-        (true, family_pin::PinLockState::Unlocked) => {
-            t!("PIN configured · Unlocked").to_owned()
-        }
-        (true, family_pin::PinLockState::CooldownUntil(_)) => {
-            t!("Too many incorrect attempts. Try again in {secs}s.", secs = pin_ctrl.remaining_cooldown_secs(now_secs))
-        }
-    };
+    let mut pin_status = family_pin_status(pin_configured, pin_state, now_secs);
     if restricted {
         pin_status.push_str(&format!(" · {}", t!("Restricted by Family View PIN")));
     }
@@ -947,6 +961,52 @@ mod persistence_tests {
         policy.lock_on_wake = !policy.lock_on_wake;
         ctrl.set_policy(policy);
         assert!(!locked.current(&ctrl));
+    }
+
+    #[test]
+    fn w52_pin_clock_display_is_locked_without_a_plausible_countdown_and_recovers() {
+        use family_pin::PinLockState;
+        let until = 1_800_000_000u64;
+        let max = family_pin::cooldown_secs_for_failures(u32::MAX).unwrap();
+        let cooldown = PinLockState::CooldownUntil(until);
+        let unavailable = format!("{} · {}: {}", t!("PIN configured · Locked"), t!("Countdown timer"), t!("Unavailable"));
+        // No clock, Unix epoch, implausible rollback and inconsistent future
+        // samples cannot be displayed as billions of seconds or "unlocked".
+        for now in [None, Some(0), Some(until - max - 1), Some(until), Some(until + 1)] {
+            assert_eq!(family_pin_status(true, cooldown, now), unavailable);
+        }
+        for secs in [max, 5, 1] {
+            assert_eq!(family_pin_status(true, cooldown, Some(until - secs)),
+                t!("Too many incorrect attempts. Try again in {secs}s.", secs = secs));
+        }
+        // An invalid sample does not latch off the next valid readout.
+        assert_eq!(family_pin_status(true, cooldown, None), unavailable);
+        assert_eq!(family_pin_status(true, cooldown, Some(until - 2)),
+            t!("Too many incorrect attempts. Try again in {secs}s.", secs = 2));
+        assert_eq!(family_pin_status(true, PinLockState::Locked, None), t!("PIN configured · Locked"));
+        assert_eq!(family_pin_status(true, PinLockState::Unlocked, None), t!("PIN configured · Unlocked"));
+        assert_eq!(family_pin_status(false, cooldown, None), t!("Not configured"));
+    }
+
+    #[test]
+    fn w52_pin_clock_display_hides_another_scope_before_reading_controller() {
+        // No PIN fixture or verification needed: the existing scoped readout
+        // must return before obtaining the controller, for any clock sample.
+        let old = family_pin::PinSessionScope::new(Some(7), 2);
+        let other = family_pin::PinSessionScope::new(Some(8), 3);
+        assert!(old.is_some() && other.is_some() && old != other);
+        let previous = PERSONAL_PRESENTATION.with(|slot| std::mem::replace(
+            &mut *slot.borrow_mut(), PersonalPresentation { scope: other, ..Default::default() }));
+        let mut bp = BigPicture { active: true, pin_session_scope: old, ..Default::default() };
+        assert!(bp.pin_controller.is_none());
+        for now in [None, Some(0), Some(1_800_000_000)] {
+            let rows = family_pin_rows_at(&mut bp, "sec-pin", now);
+            assert!(rows.iter().all(|row| matches!(row, Row::Info { .. })));
+            assert!(rows.iter().any(|row| matches!(row, Row::Info { label, value }
+                if label == t!("Family View PIN") && value == t!("Unavailable"))));
+            assert!(bp.pin_controller.is_none(), "must not touch the old controller");
+        }
+        PERSONAL_PRESENTATION.with(|slot| *slot.borrow_mut() = previous);
     }
 
     #[test]
