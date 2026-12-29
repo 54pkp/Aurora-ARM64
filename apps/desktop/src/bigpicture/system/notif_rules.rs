@@ -549,6 +549,54 @@ impl PopupSchedule {
     pub(crate) const ALL: [Self; 3] = [Self::Always, Self::OutsideGames, Self::Never];
 }
 
+/// A scope supplied by a verified event, never inferred from the current game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AppNotificationKey {
+    account: u64,
+    app: u32,
+}
+
+impl AppNotificationKey {
+    pub(crate) fn new(account: u64, app: u32) -> Option<Self> {
+        (account != 0 && app != 0).then_some(Self { account, app })
+    }
+
+    pub(crate) const CATEGORIES: [NotificationCategory; 4] = [
+        NotificationCategory::AchievementUnlocked,
+        NotificationCategory::FriendInGame,
+        NotificationCategory::RecordingSaved,
+        NotificationCategory::ScreenshotSaved,
+    ];
+
+    fn storage_key(self) -> String {
+        format!("{}:{}", self.account, self.app)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct AppCategoryOverride {
+    show_toast: Option<bool>,
+    play_sound: Option<bool>,
+    show_in_game: Option<bool>,
+}
+
+impl AppCategoryOverride {
+    fn get(self, channel: PresentationChannel) -> Option<bool> {
+        match channel {
+            PresentationChannel::Popup => self.show_toast,
+            PresentationChannel::Sound => self.play_sound,
+            PresentationChannel::WhilePlaying => self.show_in_game,
+        }
+    }
+}
+
+const APP_CHANNELS: [PresentationChannel; 3] = [
+    PresentationChannel::Popup,
+    PresentationChannel::Sound,
+    PresentationChannel::WhilePlaying,
+];
+
 /// Persisted Steam Game Mode notification and Do-Not-Disturb policy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -565,6 +613,9 @@ pub struct NotificationPolicy {
     pub corner: ToastCorner,
     /// Per-category toast, sound, and in-game visibility overrides.
     pub rules: BTreeMap<NotificationCategory, CategoryNotifRule>,
+    /// Sparse preferences keyed by the signed-in account's ID and confirmed AppId.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) app_rules: BTreeMap<String, BTreeMap<NotificationCategory, AppCategoryOverride>>,
 }
 
 impl Default for NotificationPolicy {
@@ -577,6 +628,7 @@ impl Default for NotificationPolicy {
             critical_battery_bypasses_dnd: true,
             corner: ToastCorner::BottomRight,
             rules: default_rules(),
+            app_rules: BTreeMap::new(),
         }
     }
 }
@@ -590,6 +642,15 @@ impl NotificationPolicy {
     pub(crate) fn protected_presentation(mut self) -> Self {
         self.do_not_disturb = true;
         self.hide_chat_previews = true;
+        // A read fault cannot revive a suppressed save confirmation or let
+        // a stale app-specific "On" enable a globally disabled one.
+        for app in self.app_rules.values_mut() {
+            for category in app.values_mut() {
+                for cell in [&mut category.show_toast, &mut category.play_sound, &mut category.show_in_game] {
+                    if *cell == Some(true) { *cell = None; }
+                }
+            }
+        }
         self
     }
 
@@ -600,6 +661,35 @@ impl NotificationPolicy {
             .get(&category)
             .copied()
             .unwrap_or_else(|| category.default_rule())
+    }
+
+    pub(crate) fn app_cell_value(
+        &self,
+        key: AppNotificationKey,
+        category: NotificationCategory,
+        channel: PresentationChannel,
+    ) -> Option<bool> {
+        if !AppNotificationKey::CATEGORIES.contains(&category) {
+            return None;
+        }
+        self.app_rules.get(&key.storage_key())?.get(&category)?.get(channel)
+    }
+
+    fn rule_for_app(
+        &self, category: NotificationCategory, key: Option<AppNotificationKey>,
+    ) -> CategoryNotifRule {
+        let mut rule = self.rule_for(category);
+        if let Some(key) = key
+            && AppNotificationKey::CATEGORIES.contains(&category)
+            && let Some(overrides) = self.app_rules.get(&key.storage_key()).and_then(|app| app.get(&category))
+        {
+            for channel in APP_CHANNELS {
+                if let Some(value) = overrides.get(channel) {
+                    channel.set(&mut rule, value);
+                }
+            }
+        }
+        rule
     }
 
     pub(crate) fn popup_schedule(&self) -> PopupSchedule {
@@ -655,7 +745,13 @@ impl NotificationPolicy {
     /// True when a toast for `category` should be shown under this policy.
     #[must_use]
     pub fn allows_category(&self, category: NotificationCategory, in_game: bool) -> bool {
-        let rule = self.rule_for(category);
+        self.allows_category_for(category, in_game, None)
+    }
+
+    pub(crate) fn allows_category_for(
+        &self, category: NotificationCategory, in_game: bool, key: Option<AppNotificationKey>,
+    ) -> bool {
+        let rule = self.rule_for_app(category, key);
         if !rule.show_toast || (in_game && !rule.show_in_game) {
             return false;
         }
@@ -674,7 +770,13 @@ impl NotificationPolicy {
     /// True when a notification sound for `category` is permitted under this policy.
     #[must_use]
     pub fn allows_sound(&self, category: NotificationCategory, in_game: bool) -> bool {
-        let rule = self.rule_for(category);
+        self.allows_sound_for(category, in_game, None)
+    }
+
+    pub(crate) fn allows_sound_for(
+        &self, category: NotificationCategory, in_game: bool, key: Option<AppNotificationKey>,
+    ) -> bool {
+        let rule = self.rule_for_app(category, key);
         self.play_popup_sounds && rule.play_sound && (!in_game || rule.show_in_game)
             && !self.effective_dnd(in_game)
     }
@@ -780,6 +882,7 @@ pub(crate) enum PolicyEdit {
     ChatPreviewPrivacy(bool),
     Corner(ToastCorner),
     Cell(NotificationCategory, PresentationChannel, bool),
+    AppCell(AppNotificationKey, NotificationCategory, PresentationChannel, Option<bool>),
     ControllerConnectionCell(PresentationChannel, bool),
 }
 
@@ -833,7 +936,8 @@ impl PolicyEditWitnesses {
             PolicyEdit::MasterSound(_) => same(MASTER_SOUND_WITNESS),
             PolicyEdit::ChatPreviewPrivacy(_) => same(2),
             PolicyEdit::Corner(_) => same(3),
-            PolicyEdit::Cell(category, channel, _) => channel_current(category, channel),
+            PolicyEdit::Cell(category, channel, _) | PolicyEdit::AppCell(_, category, channel, _) =>
+                channel_current(category, channel),
             PolicyEdit::ControllerConnectionCell(channel, _) =>
                 CONTROLLER_CONNECTION_CATEGORIES.into_iter().all(|category| channel_current(category, channel)),
         }
@@ -893,6 +997,40 @@ fn write_cell_to_policy(
     Ok(())
 }
 
+fn write_app_cell(
+    root: &mut serde_json::Map<String, serde_json::Value>,
+    key: AppNotificationKey,
+    category: NotificationCategory,
+    channel: PresentationChannel,
+    value: Option<bool>,
+) -> Result<(), PolicyWriteError> {
+    use serde_json::{Map, Value};
+    let empty_object = || Value::Object(Map::new());
+    let all = root.entry("app_rules").or_insert_with(empty_object)
+        .as_object_mut().ok_or(PolicyWriteError::Invalid)?;
+    let key = key.storage_key();
+    let app = all.entry(key.as_str()).or_insert_with(empty_object)
+        .as_object_mut().ok_or(PolicyWriteError::Invalid)?;
+    let category = serde_json::to_value(category).map_err(|_| PolicyWriteError::Invalid)?;
+    let category = category.as_str().ok_or(PolicyWriteError::Invalid)?;
+    let cells = app.entry(category).or_insert_with(empty_object)
+        .as_object_mut().ok_or(PolicyWriteError::Invalid)?;
+    let field = match channel {
+        PresentationChannel::Popup => "show_toast",
+        PresentationChannel::Sound => "play_sound",
+        PresentationChannel::WhilePlaying => "show_in_game",
+    };
+    if let Some(value) = value {
+        cells.insert(field.into(), value.into());
+    } else {
+        cells.remove(field);
+        if cells.is_empty() { app.remove(category); }
+        if app.is_empty() { all.remove(&key); }
+        if all.is_empty() { root.remove("app_rules"); }
+    }
+    Ok(())
+}
+
 fn edit_latest(raw: &mut serde_json::Value, displayed: &NotificationPolicy,
     latest: &NotificationPolicy, edit: PolicyEdit) -> Result<NotificationPolicy, PolicyWriteError>
 {
@@ -931,6 +1069,19 @@ fn edit_latest(raw: &mut serde_json::Value, displayed: &NotificationPolicy,
                 || (channel == PresentationChannel::Sound && (!displayed.play_popup_sounds || !latest.play_popup_sounds))
             { return Err(PolicyWriteError::Conflict); }
             write_cell_to_policy(root, latest, &mut next, category, channel, value)?;
+        }
+        AppCell(key, category, channel, value) => {
+            if !AppNotificationKey::CATEGORIES.contains(&category) || !channel.supported(category) {
+                return Err(PolicyWriteError::Invalid);
+            }
+            if latest.app_rules != displayed.app_rules {
+                return Err(PolicyWriteError::Conflict);
+            }
+            // Store intent even during mute; the sound master still gates dispatch.
+            write_app_cell(root, key, category, channel, value)?;
+            next.app_rules = root.get("app_rules").cloned()
+                .map(serde_json::from_value).transpose().map_err(|_| PolicyWriteError::Invalid)?
+                .unwrap_or_default();
         }
         ControllerConnectionCell(channel, value) => {
             if latest.controller_connection_cell(channel) != displayed.controller_connection_cell(channel)
@@ -972,7 +1123,7 @@ fn transact_policy_with_cache(
     {
         return Err(PolicyWriteError::Conflict);
     }
-    let combined = matches!(edit, PolicyEdit::ControllerConnectionCell(..));
+    let combined = matches!(edit, PolicyEdit::ControllerConnectionCell(..) | PolicyEdit::AppCell(..));
     if combined && let Some(generation) = &observed.generation
         && !same_scope_cache.as_ref().is_some_and(|cache| Arc::ptr_eq(&cache.generation, generation))
     {
@@ -1187,6 +1338,78 @@ impl LivePolicyCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_app_rules_inherit_and_revert_without_crossing_scope_or_gates() {
+        use NotificationCategory::{AchievementUnlocked, ChatMessage, RecordingSaved};
+        use PresentationChannel::{Popup, Sound, WhilePlaying};
+        let app = AppNotificationKey::new(7, 12).unwrap();
+        let other_owner = AppNotificationKey::new(8, 12).unwrap();
+        let other_app = AppNotificationKey::new(7, 13).unwrap();
+        assert_eq!(AppNotificationKey::new(0, 12), None);
+        assert_eq!(AppNotificationKey::new(7, 0), None);
+        let mut raw = serde_json::json!({"future": {"untouched": true}});
+        let baseline: NotificationPolicy = serde_json::from_value(raw.clone()).unwrap();
+        let mut policy = edit_latest(&mut raw, &baseline, &baseline,
+            PolicyEdit::AppCell(app, AchievementUnlocked, Popup, Some(false))).unwrap();
+        assert_eq!(policy.app_cell_value(app, AchievementUnlocked, Popup), Some(false));
+        let reloaded: NotificationPolicy = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(reloaded, policy);
+        assert_eq!(reloaded.app_cell_value(app, AchievementUnlocked, Sound), None);
+        assert!(!reloaded.allows_category_for(AchievementUnlocked, true, Some(app)));
+        for scope in [None, Some(other_owner), Some(other_app)] {
+            assert!(reloaded.allows_category_for(AchievementUnlocked, true, scope));
+        }
+        assert!(reloaded.allows_sound_for(AchievementUnlocked, true, Some(app)));
+        assert!(matches!(edit_latest(&mut raw, &baseline, &baseline,
+            PolicyEdit::AppCell(app, ChatMessage, Popup, Some(true))), Err(PolicyWriteError::Invalid)));
+
+        policy = edit_latest(&mut raw, &policy, &policy,
+            PolicyEdit::AppCell(app, AchievementUnlocked, Popup, None)).unwrap();
+        assert_eq!(policy, baseline);
+        assert!(raw.get("app_rules").is_none());
+        assert_eq!(raw["future"]["untouched"], true);
+        let policy = edit_latest(&mut raw, &policy, &policy,
+            PolicyEdit::AppCell(app, RecordingSaved, WhilePlaying, Some(false))).unwrap();
+        assert!(!policy.allows_category_for(RecordingSaved, true, Some(app)));
+        assert!(!policy.allows_sound_for(RecordingSaved, true, Some(app)));
+        assert!(policy.allows_category_for(RecordingSaved, true, Some(other_app)));
+
+        let mut audible = edit_latest(&mut raw, &policy, &policy,
+            PolicyEdit::AppCell(app, AchievementUnlocked, Sound, Some(true))).unwrap();
+        audible.play_popup_sounds = false;
+        assert!(!audible.allows_sound_for(AchievementUnlocked, false, Some(app)));
+        audible.play_popup_sounds = true;
+        audible.do_not_disturb = true;
+        assert!(!audible.allows_sound_for(AchievementUnlocked, false, Some(app)));
+        assert!(!audible.allows_category_for(AchievementUnlocked, false, Some(app)));
+    }
+
+    #[test]
+    fn w52_app_policy_readback_rejects_a_retired_edit_receipt() {
+        use NotificationCategory::ScreenshotSaved;
+        use PresentationChannel::Popup;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        let mut cache = LivePolicyCache::default();
+        cache.refresh(&path);
+        let observed = cache.observation().2.unwrap();
+        let game = AppNotificationKey::new(19, 55).unwrap();
+        let set = PolicyEdit::AppCell(game, ScreenshotSaved, Popup, Some(false));
+        let restore = PolicyEdit::AppCell(game, ScreenshotSaved, Popup, None);
+        let stored = transact_policy_with_cache(&path, &observed, set,
+            |file, json| std::fs::write(file, json), Some(&mut cache)).unwrap();
+        assert!(!stored.allows_category_for(ScreenshotSaved, true, Some(game)));
+        assert!(!stored.clone().protected_presentation().allows_category_for(ScreenshotSaved, true, Some(game)));
+        assert_eq!(transact_policy_with_cache(&path, &observed, restore,
+            |_, _| panic!("a stale receipt cannot write"), Some(&mut cache)), Err(PolicyWriteError::Conflict));
+
+        let confirmed = cache.observation().2.unwrap();
+        let restored = transact_policy_with_cache(&path, &confirmed, restore,
+            |file, json| std::fs::write(file, json), Some(&mut cache)).unwrap();
+        assert!(restored.allows_category_for(ScreenshotSaved, true, Some(game)));
+        assert_eq!(load_policy_from_path(&path), restored);
+    }
 
     #[test]
     fn w38_notification_observation_protects_dispatch_without_editing_saved_choices() {
@@ -2052,6 +2275,7 @@ mod tests {
             critical_battery_bypasses_dnd: false,
             corner: ToastCorner::BottomLeft,
             rules: default_rules(),
+            app_rules: BTreeMap::new(),
         };
         policy.rules.insert(
             NotificationCategory::GameInvite,

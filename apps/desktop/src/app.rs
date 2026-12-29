@@ -2104,7 +2104,8 @@ pub struct Activate {
 }
 
 use crate::bigpicture::system::notif_rules::{
-    ControllerNotice, ControllerNoticeKind, FriendPresenceFeed, FriendPresenceKind, FriendPresenceNotice,
+    AppNotificationKey, ControllerNotice, ControllerNoticeKind, FriendPresenceFeed, FriendPresenceKind, FriendPresenceNotice,
+    NotificationCategory, NotificationPolicy,
 };
 
 // In-memory identity for an admitted, verified replay publication only.
@@ -2175,9 +2176,27 @@ pub(crate) struct ReplayNavigationProof {
 }
 
 #[derive(Clone, Copy)]
+struct ScreenshotNoticeScope {
+    owner: model::SteamId,
+    app: model::AppId,
+    epoch: u64,
+    launch: std::time::Instant,
+}
+
+impl ScreenshotNoticeScope {
+    fn remains_current(self, state: &client::State, game: Option<(model::AppId, std::time::Instant)>) -> bool {
+        notification_owner(state) == Some(self.owner) && state.launch_epoch == self.epoch
+            && state.launching.is_none()
+            && ((game == Some((self.app, self.launch)) && state.playing == Some(self.app))
+                || (game.is_none() && state.playing.is_none()))
+    }
+}
+
+#[derive(Clone, Copy)]
 enum ToastKind {
     Feedback,
     Screenshot { saved: bool },
+    ScopedScreenshotSaved(ScreenshotNoticeScope),
     ReplayFeedback(ReplayFeedbackKey),
     Voice(crate::bigpicture::steam_ui::VoiceNoticeKey),
     DownloadComplete,
@@ -2244,22 +2263,33 @@ impl PopupPolicy {
         steam: bool,
         hide_chat_previews: bool,
         in_game: bool,
-        rules: &crate::bigpicture::system::notif_rules::NotificationPolicy,
+        rules: &NotificationPolicy,
     ) -> Self {
-        use crate::bigpicture::system::notif_rules::NotificationCategory;
+        Self::from_flags_and_app_rules(quiet, chat, steam, hide_chat_previews, in_game, rules, None)
+    }
+
+    pub(crate) fn from_flags_and_app_rules(
+        quiet: bool,
+        chat: bool,
+        steam: bool,
+        hide_chat_previews: bool,
+        in_game: bool,
+        rules: &NotificationPolicy,
+        key: Option<AppNotificationKey>,
+    ) -> Self {
         let effective_quiet = quiet || rules.effective_dnd(in_game);
         let chat_allowed = chat
             && !effective_quiet
             && rules.allows_category(NotificationCategory::ChatMessage, in_game);
         let steam_allowed = steam && !effective_quiet;
         let local_event = |category| EventPresentation {
-            popup: steam_allowed && rules.allows_category(category, in_game),
-            sound: steam_allowed && rules.allows_sound(category, in_game),
+            popup: steam_allowed && rules.allows_category_for(category, in_game, key),
+            sound: steam_allowed && rules.allows_sound_for(category, in_game, key),
         };
         let achievements = steam
             && !quiet
-            && rules.allows_category(NotificationCategory::AchievementUnlocked, in_game);
-        let screenshots = rules.allows_category(NotificationCategory::ScreenshotSaved, in_game);
+            && rules.allows_category_for(NotificationCategory::AchievementUnlocked, in_game, key);
+        let screenshots = rules.allows_category_for(NotificationCategory::ScreenshotSaved, in_game, key);
         let sound = !effective_quiet
             && (rules.allows_sound(NotificationCategory::ChatMessage, in_game)
                 || rules.allows_sound(NotificationCategory::GameInvite, in_game)
@@ -2283,12 +2313,12 @@ impl PopupPolicy {
             sound,
             achievements,
             screenshots,
-            screenshot_sound: !quiet && rules.allows_sound(NotificationCategory::ScreenshotSaved, in_game),
+            screenshot_sound: !quiet && rules.allows_sound_for(NotificationCategory::ScreenshotSaved, in_game, key),
             // An explicit save keeps its existing quiet-mode visual exception.
             // Its cue still observes the shared sound gates independently.
             replay: EventPresentation {
-                popup: rules.allows_category(NotificationCategory::RecordingSaved, in_game),
-                sound: steam_allowed && rules.allows_sound(NotificationCategory::RecordingSaved, in_game),
+                popup: rules.allows_category_for(NotificationCategory::RecordingSaved, in_game, key),
+                sound: steam_allowed && rules.allows_sound_for(NotificationCategory::RecordingSaved, in_game, key),
             },
             hide_chat_previews: hide_chat_previews || rules.hide_chat_previews,
             corner: rules.corner,
@@ -2312,7 +2342,7 @@ impl PopupPolicy {
 
     fn allows(self, kind: ToastKind) -> bool {
         match kind {
-            ToastKind::Screenshot { saved: true } => self.screenshots,
+            ToastKind::Screenshot { saved: true } | ToastKind::ScopedScreenshotSaved(_) => self.screenshots,
             ToastKind::ReplayFeedback(_) => self.replay.popup,
             ToastKind::Screenshot { saved: false } | ToastKind::Feedback => true,
             ToastKind::Voice(_)=>self.chat,
@@ -2329,6 +2359,7 @@ impl PopupPolicy {
     fn allows_sound(self, kind: ToastKind) -> bool {
         match kind {
             ToastKind::Screenshot { saved } => saved && self.screenshot_sound,
+            ToastKind::ScopedScreenshotSaved(_) => self.screenshot_sound,
             ToastKind::ReplayFeedback(_) => self.replay.sound,
             ToastKind::Feedback | ToastKind::Voice(_) => false,
             ToastKind::DownloadComplete => self.download_sound,
@@ -2372,6 +2403,18 @@ fn notification_policy_for_state(
 
 fn notification_owner(state: &client::State) -> Option<model::SteamId> {
     (state.steam_id != 0 && state.phase == client::state::Phase::LoggedIn).then_some(state.steam_id)
+}
+
+fn notification_toast_app(kind: ToastKind) -> Option<model::AppId> {
+    match kind {
+        ToastKind::FriendPresence(notice) => match notice.kind {
+            FriendPresenceKind::InGame(app) => Some(app),
+            FriendPresenceKind::Online => None,
+        },
+        ToastKind::ReplayFeedback(proof) => Some(proof.app_id),
+        ToastKind::ScopedScreenshotSaved(proof) => Some(proof.app),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2494,11 +2537,11 @@ impl Toast {
     }
 
     pub(crate) fn is_screenshot(&self) -> bool {
-        matches!(self.kind, ToastKind::Screenshot { .. })
+        matches!(self.kind, ToastKind::Screenshot { .. } | ToastKind::ScopedScreenshotSaved(_))
     }
 
     pub(crate) fn is_feedback(&self) -> bool {
-        matches!(self.kind, ToastKind::Feedback | ToastKind::Screenshot { .. } | ToastKind::ReplayFeedback(_))
+        self.is_screenshot() || matches!(self.kind, ToastKind::Feedback | ToastKind::ReplayFeedback(_))
     }
 
     pub(crate) fn replay_feedback_key(&self) -> Option<ReplayFeedbackKey> {
@@ -2508,8 +2551,17 @@ impl Toast {
         }
     }
 
+    #[cfg(test)]
     fn refresh_visible(queue: &mut Vec<Self>, policy: PopupPolicy, newly_private: bool, screenshots_allowed: bool) {
+        Self::refresh_visible_with(queue, |_| policy, newly_private, screenshots_allowed);
+    }
+
+    fn refresh_visible_with(
+        queue: &mut Vec<Self>, policy_for: impl Fn(ToastKind) -> PopupPolicy,
+        newly_private: bool, screenshots_allowed: bool,
+    ) {
         queue.retain_mut(|toast| {
+            let policy = policy_for(toast.kind);
             if toast.is_screenshot() {
                 if !screenshots_allowed { return false; }
                 // A hidden source or error detail must never reappear when
@@ -3268,6 +3320,59 @@ mod popup_policy_tests {
         assert_eq!(cards[0].until, 6.0);
         retire_login_notices(&mut cards, &mut Vec::new(), &Event::LoginCancelled);
         assert!(cards.is_empty());
+    }
+
+    #[test]
+    fn w52_game_rules_use_only_event_identity_and_retire_visible_cards() {
+        use super::{AppNotificationKey, ScreenshotNoticeScope, notification_toast_app};
+        use crate::bigpicture::system::notif_rules::NotificationPolicy;
+        let rules: NotificationPolicy = serde_json::from_value(serde_json::json!({
+            "app_rules": {
+                "7:12": {
+                    "ScreenshotSaved": {"show_toast": false, "play_sound": false},
+                    "RecordingSaved": {"show_toast": false}
+                }
+            }
+        })).unwrap();
+        let make_policy = |key| PopupPolicy::from_flags_and_app_rules(false, true, true, false, true, &rules, key);
+        let global = make_policy(None);
+        let replay = ToastKind::ReplayFeedback(ReplayFeedbackKey::new(7, 12, 1, 1, 9));
+        let launch = std::time::Instant::now();
+        let scope = ScreenshotNoticeScope { owner: 7, app: 12, epoch: 1, launch };
+        let capture = ToastKind::ScopedScreenshotSaved(scope);
+        for unscoped in [ToastKind::DownloadComplete, ToastKind::Chat,
+            ToastKind::Screenshot { saved: true }, ToastKind::Steam(13, 1)]
+        {
+            assert_eq!(notification_toast_app(unscoped), None);
+        }
+        let account = |id: u64| move |kind| {
+            notification_toast_app(kind).and_then(|app| AppNotificationKey::new(id, app))
+        };
+        assert!(!make_policy(account(7)(replay)).allows(replay));
+        assert!(make_policy(account(7)(replay)).allows_sound(replay));
+        assert!(!make_policy(account(7)(capture)).allows(capture));
+        assert!(!make_policy(account(7)(capture)).allows_sound(capture));
+        assert!(make_policy(account(8)(capture)).allows(capture));
+
+        let toast = |kind| Toast { kind, title: String::new(), body: String::new(), until: 5.0 };
+        let mut shown = vec![toast(replay), toast(capture), toast(ToastKind::Screenshot { saved: true })];
+        Toast::refresh_visible_with(&mut shown, |kind| {
+            account(7)(kind).map(|key| make_policy(Some(key))).unwrap_or(global)
+        }, false, true);
+        assert_eq!(shown.len(), 1);
+        assert!(matches!(shown[0].kind, ToastKind::Screenshot { saved: true }));
+
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 1 });
+        state.playing = Some(12);
+        assert!(scope.remains_current(&state, Some((12, launch))));
+        assert!(!scope.remains_current(&state, Some((12, launch + std::time::Duration::from_millis(1)))));
+        state.playing = Some(13);
+        assert!(!scope.remains_current(&state, Some((12, launch))));
+        state.playing = None;
+        state.apply(&client::Event::LoggedIn { steam_id: 8, account: "fixture".into() });
+        assert!(!scope.remains_current(&state, None));
     }
 
     #[test]
@@ -5450,6 +5555,26 @@ impl SteamApp {
         self.deliver_media_feedback(policy, ToastKind::Screenshot { saved }, now, title, body);
     }
 
+    // The overlay already verified an exact owner, app, launch and active/ended receipt.
+    // Launcher-only screenshots stay on the unscoped route.
+    pub(crate) fn toast_verified_screenshot(
+        &mut self, now: f64, app: model::AppId, launch: std::time::Instant, detail: &str,
+    ) {
+        if !self.screenshot_feedback_allowed() { return; }
+        let Some(owner) = notification_owner(&self.state) else { return; };
+        if app == 0 || self.state.launch_epoch == 0 {
+            self.toast_screenshot_result(now, true, detail);
+            return;
+        }
+        let proof = ScreenshotNoticeScope { owner, app, epoch: self.state.launch_epoch, launch };
+        if !proof.remains_current(&self.state, self.overlay.game) { return; }
+        let global = self.refresh_popups();
+        let policy = self.live_event_popup_policy(Some(app), global);
+        let body = if policy.hide_chat_previews { "" } else { detail };
+        self.deliver_media_feedback(policy, ToastKind::ScopedScreenshotSaved(proof), now,
+            i18n::t!("Screenshot saved"), body);
+    }
+
     fn deliver_media_feedback(&mut self, policy: PopupPolicy, kind: ToastKind, now: f64,
         title: &str, body: &str)
     {
@@ -5471,7 +5596,8 @@ impl SteamApp {
         // The terminal cursor owns delivery. Also reject an already queued
         // key here, before any sound or deadline can be repeated.
         if key.already_delivered(self.replay_navigation.as_ref().map(|proof| proof.key), &self.toasts) { return; }
-        let policy = self.refresh_popups();
+        let global = self.refresh_popups();
+        let policy = self.live_event_popup_policy(Some(key.app_id), global);
         // The passive toast keeps its independent original TTL. Only the
         // latest proven save can supply a dedicated local Media navigation row.
         self.replay_navigation = Some(ReplayNavigationProof { key, asset });
@@ -5531,6 +5657,40 @@ impl SteamApp {
         }
     }
 
+    pub(crate) fn notification_app_owner(&self) -> Option<model::SteamId> {
+        if self.demo || self.exiting || self.login.cancelling || self.login.signing_in.is_some()
+            || self.state.launch_epoch == 0
+        {
+            return None;
+        }
+        notification_owner(&self.state)
+    }
+
+    fn live_event_popup_policy(&self, app: Option<model::AppId>, unscoped: PopupPolicy) -> PopupPolicy {
+        let Some(key) = self.notification_app_owner()
+            .and_then(|owner| AppNotificationKey::new(owner, app?)) else { return unscoped; };
+        let flags = *self.flags.lock().unwrap();
+        let rules = crate::bigpicture::system::notif_rules::live_policy();
+        PopupPolicy::from_flags_and_app_rules(
+            flags.do_not_disturb, flags.toast_messages, flags.toast_notifications,
+            flags.hide_chat_previews, self.state.playing.is_some() || self.overlay.game.is_some(),
+            &rules, Some(key),
+        )
+    }
+
+    pub(crate) fn achievement_notification_sound(&self, event_app: model::AppId) -> bool {
+        if self.state.playing != Some(event_app) || self.overlay.game.map(|(app, _)| app) != Some(event_app) {
+            return false;
+        }
+        let Some(key) = self.notification_app_owner().and_then(|owner| AppNotificationKey::new(owner, event_app)) else {
+            return false;
+        };
+        let flags = *self.flags.lock().unwrap();
+        flags.toast_notifications && !flags.do_not_disturb
+            && crate::bigpicture::system::notif_rules::live_policy()
+                .allows_sound_for(NotificationCategory::AchievementUnlocked, true, Some(key))
+    }
+
     // A controller may change the shared flags while the launcher is hidden.
     // Apply the same snapshot before previews, drawing and persistence.
     pub(crate) fn refresh_popups(&mut self) -> PopupPolicy {
@@ -5540,11 +5700,28 @@ impl SteamApp {
         self.prefs.do_not_disturb = flags.do_not_disturb;
         self.prefs.toast_messages = flags.toast_messages;
         self.prefs.toast_notifications = flags.toast_notifications;
-        let policy = notification_policy_for_state(
-            &self.state, self.overlay.game.is_some(),
+        let game = self.overlay.game;
+        let in_game = self.state.playing.is_some() || game.is_some();
+        let owner = self.notification_app_owner();
+        let mut policy = notification_policy_for_state(
+            &self.state, game.is_some(),
             flags.do_not_disturb, flags.toast_messages, flags.toast_notifications,
             flags.hide_chat_previews, &rules,
         );
+        let event_policy = |app| {
+            let key = owner.and_then(|owner| AppNotificationKey::new(owner, app))?;
+            Some(PopupPolicy::from_flags_and_app_rules(
+                flags.do_not_disturb, flags.toast_messages, flags.toast_notifications,
+                flags.hide_chat_previews, in_game, &rules, Some(key),
+            ))
+        };
+        // Achievement cards hold an exact AppId and launch instant in the overlay.
+        // Do not project the current game's choices onto other categories.
+        if let Some((app, _)) = game {
+            policy.achievements = notification_owner(&self.state).is_some()
+                && self.state.playing == Some(app)
+                && event_policy(app).map_or(policy.achievements, |scoped| scoped.achievements);
+        }
         // Retire old call generations (including same-account relogin) before
         // either renderer can copy a notice. No private caller/room names.
         let voice=crate::bigpicture::steam_ui::voice_projection(&self.state);
@@ -5560,6 +5737,7 @@ impl SteamApp {
         let now = std::time::Instant::now();
         self.toasts.retain(|toast| match toast.kind {
             ToastKind::FriendPresence(notice) => presence.keeps_visible(state, notice),
+            ToastKind::ScopedScreenshotSaved(proof) => proof.remains_current(state, game),
             ToastKind::Controller(notice) => controller.is_some_and(|observer| observer.keeps_notice(notice, now)),
             _ => true,
         });
@@ -5567,7 +5745,9 @@ impl SteamApp {
         let newly_private = policy.hide_chat_previews && !self.prefs.hide_chat_previews;
         self.prefs.hide_chat_previews = policy.hide_chat_previews;
         let screenshots_allowed = self.screenshot_feedback_allowed();
-        Toast::refresh_visible(&mut self.toasts, policy, newly_private, screenshots_allowed);
+        Toast::refresh_visible_with(&mut self.toasts, |kind| {
+            notification_toast_app(kind).and_then(event_policy).unwrap_or(policy)
+        }, newly_private, screenshots_allowed);
         self.overlay.set_achievement_quiet(!policy.achievements);
         policy
     }
@@ -5986,7 +6166,8 @@ impl SteamApp {
                 let playback = self.notification_playback_policy();
                 for notice in friend_notices {
                     let kind = ToastKind::FriendPresence(notice);
-                    post_popups.dispatch_notification(kind, playback, |effect| match effect {
+                    let policy = self.live_event_popup_policy(notification_toast_app(kind), post_popups);
+                    policy.dispatch_notification(kind, playback, |effect| match effect {
                         NotificationEffect::Popup => {
                             let (title, body) = friend_presence_toast_text(&self.state, notice);
                             self.push_toast(kind, now, title, body);
@@ -6524,7 +6705,10 @@ impl SteamApp {
                 Event::GameAchievementsUnlocked { app_id, achievements } => {
                     if notification_owner(&self.state).is_some() && post_popups.steam
                         && client::app_overlay_enabled(*app_id) {
-                        self.overlay.game_achievements_unlocked(*app_id, achievements);
+                        let cue_owner = self.notification_app_owner()
+                            .filter(|_| self.achievement_notification_sound(*app_id))
+                            .map(|owner| (owner, self.state.launch_epoch));
+                        self.overlay.game_achievements_unlocked(*app_id, achievements, cue_owner);
                     }
                 }
                 Event::ControllerLayoutRoute { app_id, enabled } => {

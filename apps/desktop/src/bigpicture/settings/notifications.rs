@@ -393,7 +393,7 @@ fn toast_corner_label(corner: notif_rules::ToastCorner) -> &'static str {
     }
 }
 
-use notif_rules::{NotificationCategory as EventCategory, PopupSchedule, PresentationChannel as Channel};
+use notif_rules::{AppNotificationKey, NotificationCategory as EventCategory, PopupSchedule, PresentationChannel as Channel};
 
 fn popup_schedule_label(schedule: PopupSchedule) -> &'static str {
     match schedule {
@@ -963,17 +963,25 @@ const NOTIFICATION_PREVIEW_EVENTS: [(EventCategory, &str, fn() -> &'static str);
     (EventCategory::FriendInGame, "friend-ingame", || t!("Friend game start")),
 ];
 
+#[cfg(test)]
 fn notification_preview_channels(
     policy: &notif_rules::NotificationPolicy, category: EventCategory, flags: AppFlags, in_game: bool,
 ) -> (bool, bool) {
+    notification_preview_channels_for(policy, category, flags, in_game, None)
+}
+
+fn notification_preview_channels_for(
+    policy: &notif_rules::NotificationPolicy, category: EventCategory, flags: AppFlags,
+    in_game: bool, key: Option<AppNotificationKey>,
+) -> (bool, bool) {
     // Use the dispatcher's shared policy gates. This is eligibility, not
     // a promise that an event, visible overlay, or audio device exists.
-    let popup = crate::app::PopupPolicy::from_flags_and_rules(
+    let popup = crate::app::PopupPolicy::from_flags_and_app_rules(
         flags.do_not_disturb, flags.toast_messages, flags.toast_notifications,
-        flags.hide_chat_previews, in_game, policy,
+        flags.hide_chat_previews, in_game, policy, key,
     );
-    let local_popup = policy.allows_category(category, in_game);
-    let local_sound = policy.allows_sound(category, in_game);
+    let local_popup = policy.allows_category_for(category, in_game, key);
+    let local_sound = policy.allows_sound_for(category, in_game, key);
     match category {
         EventCategory::ScreenshotSaved => (popup.screenshots, !flags.do_not_disturb && local_sound),
         // Explicit recording feedback bypasses quiet mode visually only.
@@ -990,8 +998,15 @@ fn notification_preview_channels(
 fn notification_rule_preview(
     policy: Option<&notif_rules::NotificationPolicy>, category: EventCategory, flags: AppFlags, in_game: bool,
 ) -> &'static str {
+    notification_rule_preview_for(policy, category, flags, in_game, None)
+}
+
+fn notification_rule_preview_for(
+    policy: Option<&notif_rules::NotificationPolicy>, category: EventCategory, flags: AppFlags,
+    in_game: bool, key: Option<AppNotificationKey>,
+) -> &'static str {
     let Some(policy) = policy else { return t!("Unavailable"); };
-    match notification_preview_channels(policy, category, flags, in_game) {
+    match notification_preview_channels_for(policy, category, flags, in_game, key) {
         (true, true) => t!("Pop-ups and sound"),
         (true, false) => t!("Pop-ups only"),
         (false, true) => t!("Sound only"),
@@ -1098,6 +1113,144 @@ fn notification_preview_rows(
                 Some(_) => t!("Visible"),
                 None => t!("Unavailable"),
             }.into(),
+        });
+    }
+    rows
+}
+
+type AppNotificationVisit = (model::SteamId, u64, u64, u64);
+
+fn notification_app_settings_visit(bp: &BigPicture, frame: &Frame<'_>) -> Option<AppNotificationVisit> {
+    if bp.settings.section != NOTIFICATIONS || bp.in_game() || !listed_dropdown_root(bp) {
+        return None;
+    }
+    let owner = frame.app.notification_app_owner()?;
+    Some((owner, frame.app.state.launch_epoch, bp.page_focus_epoch, bp.page_since.to_bits()))
+}
+
+fn notification_catalog_game(state: &client::State, app: model::AppId) -> Option<&str> {
+    if !state.has_current_catalog_license(app) { return None; }
+    let game = state.apps.as_ref()?.get(&app)?;
+    let title = game.name.trim();
+    (!title.is_empty() && matches!(game.kind.as_str(), "game" | "demo")).then_some(title)
+}
+
+fn app_rule_label(value: Option<bool>) -> &'static str {
+    match value {
+        None => t!("Use global setting"),
+        Some(false) => t!("Off"),
+        Some(true) => t!("On"),
+    }
+}
+
+fn notification_app_rows(
+    bp: &BigPicture, frame: &Frame<'_>, ctx: &egui::Context,
+    observation: Option<&notif_rules::PolicyObservation>, flags: AppFlags,
+) -> Vec<Row> {
+    let unavailable = |reason: &str| vec![Row::Info {
+        label: t!("Per-game notifications").into(), value: reason.into(),
+    }];
+    let Some(visit) = notification_app_settings_visit(bp, frame) else {
+        return unavailable(t!("Sign in to choose a game."));
+    };
+    let Some(observed) = observation else { return unavailable(t!("Notifications unavailable")); };
+    let state = &frame.app.state;
+    let mut games: Vec<_> = state.apps.iter().flat_map(|apps| apps.keys())
+        .filter_map(|&app| notification_catalog_game(state, app).map(|name| (app, name)))
+        .collect();
+    games.sort_by_cached_key(|&(app, title)| (title.to_lowercase(), app));
+    if games.is_empty() { return unavailable(t!("No games are available in your current library.")); }
+
+    // Zero is the explicit no-selection row, never a saved game identity.
+    let selection = Id::new(("notif-game-selection", ctx.viewport_id(), visit));
+    let current = ctx.data(|data| data.get_temp::<model::AppId>(selection)).unwrap_or(0);
+    let selected = games.iter().position(|&(app, _)| app == current).map_or(0, |i| i + 1);
+    let game_title = (selected > 0).then(|| games[selected - 1].1);
+    let ids = std::iter::once(0).chain(games.iter().map(|&(id, _)| id)).collect::<Vec<_>>();
+    let game_step = keyed_menu_step(
+        std::iter::once(("none".to_owned(), t!("Choose a game").to_owned()))
+            .chain(games.iter().map(|&(id, name)| (format!("app:{id}"), name.to_owned()))),
+        Some(selected),
+        move |bp, frame, ctx, change| {
+            let actual = ctx.data(|data| data.get_temp::<model::AppId>(selection)).unwrap_or(0);
+            if notification_app_settings_visit(bp, frame) != Some(visit) || actual != current { return; }
+            let target = ids[change.index(ids.len(), selected)];
+            if target != 0 && notification_catalog_game(&frame.app.state, target).is_none() { return; }
+            ctx.data_mut(|data| data.insert_temp(selection, target));
+            ctx.request_repaint();
+        },
+    );
+    let mut rows = vec![choice(
+        "notif-game", t!("Per-game notifications"),
+        t!("Overrides apply only to events that identify this game, for this account."),
+        game_title.unwrap_or_else(|| t!("Choose a game")).into(),
+        selected == 0, selected == games.len(), game_step,
+    )];
+    let Some(key) = game_title.and_then(|_| AppNotificationKey::new(visit.0, current)) else { return rows; };
+
+    let categories = NOTIFICATION_PREVIEW_EVENTS
+        .iter().copied().filter(|(category, _, _)| AppNotificationKey::CATEGORIES.contains(category))
+        .collect::<Vec<_>>();
+    let category_select = Id::new(("notif-game-category", selection, current));
+    let shown = ctx.data(|data| data.get_temp::<EventCategory>(category_select));
+    let index = categories.iter().position(|&(cat, _, _)| Some(cat) == shown).unwrap_or(0);
+    let (category, _, title) = categories[index];
+    let category_step = keyed_menu_step(
+        categories.iter().map(|&(_, key, name)| (key.to_owned(), name().to_owned())).collect::<Vec<_>>(),
+        Some(index),
+        move |bp, frame, ctx, change| {
+            if notification_app_settings_visit(bp, frame) != Some(visit)
+                || notification_catalog_game(&frame.app.state, current).is_none()
+                || ctx.data(|data| data.get_temp::<model::AppId>(selection)) != Some(current)
+                || ctx.data(|data| data.get_temp::<EventCategory>(category_select)) != shown
+            {
+                return;
+            }
+            let next = categories[change.index(categories.len(), index)].0;
+            ctx.data_mut(|data| data.insert_temp(category_select, next));
+            ctx.request_repaint();
+        },
+    );
+    rows.push(choice("notif-game-category", t!("Event category"), "", title().into(),
+        index == 0, index + 1 == AppNotificationKey::CATEGORIES.len(), category_step));
+
+    let options = [None, Some(false), Some(true)];
+    for (row, label, channel) in [
+        ("notif-game-popup", t!("Pop-ups for this game"), Channel::Popup),
+        ("notif-game-sound", t!("Sounds for this game"), Channel::Sound),
+        ("notif-game-playing", t!("Allow while playing"), Channel::WhilePlaying),
+    ] {
+        let stored = observed.policy.app_cell_value(key, category, channel);
+        let selected = options.iter().position(|&v| v == stored).unwrap_or(0);
+        let receipt = observed.clone();
+        let step = keyed_menu_step(
+            options.into_iter().zip(["inherit", "off", "on"]).map(|(value, id)|
+                (id.to_owned(), app_rule_label(value).to_owned())),
+            Some(selected),
+            move |bp, frame, ctx, change| {
+                if notification_app_settings_visit(bp, frame) != Some(visit)
+                    || notification_catalog_game(&frame.app.state, current).is_none()
+                    || ctx.data(|data| data.get_temp::<model::AppId>(selection)) != Some(current)
+                    || ctx.data(|data| data.get_temp::<EventCategory>(category_select)) != shown
+                {
+                    return;
+                }
+                let target = options[change.index(options.len(), selected)];
+                if target != stored {
+                    frame.actions.extend(apply_live_notif_change(
+                        &mut bp.settings.notif_policy, Some(&receipt),
+                        notif_rules::PolicyEdit::AppCell(key, category, channel, target), ctx,
+                    ));
+                }
+            },
+        );
+        rows.push(choice(row, label, "", app_rule_label(stored).into(),
+            selected == 0, selected + 1 == options.len(), step));
+    }
+    for (label, in_game) in [(t!("Outside games"), false), (t!("While playing"), true)] {
+        rows.push(Row::Info {
+            label: label.into(),
+            value: notification_rule_preview_for(Some(&observed.policy), category, flags, in_game, Some(key)).into(),
         });
     }
     rows
@@ -1232,6 +1385,9 @@ pub(super) fn notification_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::
         rows.extend(notification_preview_rows(ctx, observation.as_ref().map(|receipt| &receipt.policy),
             flags));
         rows.push(notification_playing_override_row(ctx, observation.as_ref()));
+        if launcher {
+            rows.extend(notification_app_rows(bp, f, ctx, observation.as_ref(), flags));
+        }
     }
     rows.push(Row::Button {
         key: "notif-open-inbox".into(),
@@ -2340,6 +2496,30 @@ mod notif_persist_tests {
         let missing = notification_playing_override_row(&egui::Context::default(), None);
         assert!(matches!(missing, Row::Choice { key, value, at_start: true, at_end: true, step, .. }
             if key == "notif-preview-playing" && value == t!("Unavailable") && step.menu.is_none()));
+    }
+
+    #[test]
+    fn w52_game_picker_never_uses_held_or_retired_catalog_rows() {
+        use client::{Event, Link};
+        let mut state = client::State::default();
+        let login = |owner| Event::LoggedIn { steam_id: owner, account: "fixture".into() };
+        state.apply(&login(7));
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 1 });
+        state.apply(&Event::Apps(vec![
+            model::OwnedApp { app_id: 10, name: "Synthetic game".into(), kind: "game".into(), ..Default::default() },
+            model::OwnedApp { app_id: 11, name: "Synthetic tool".into(), kind: "tool".into(), ..Default::default() },
+        ]));
+        assert!(notification_catalog_game(&state, 10).is_none());
+        let receipt = |apps| Event::CurrentCatalogLicense(client::CurrentCatalogLicense {
+            owner: 7, epoch: 1, turn: 1, apps,
+        });
+        state.apply(&receipt(None));
+        state.apply(&receipt(Some(std::sync::Arc::new([10, 11].into_iter().collect()))));
+        assert_eq!(notification_catalog_game(&state, 10), Some("Synthetic game"));
+        assert!(notification_catalog_game(&state, 11).is_none());
+        state.apply(&login(8));
+        assert!(notification_catalog_game(&state, 10).is_none());
     }
 
     #[test]
