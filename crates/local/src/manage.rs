@@ -5998,6 +5998,165 @@ pub fn installed_build(game: &InstalledGame) -> (u64, String) {
     installed_build_manifest(&manifest_file(game))
 }
 
+// Ready's worker must never reuse the path+mtime+length cache if the same
+// location was replaced by another mounted library or manifest. This is an
+// independent read-only receipt; existing installed_build callers are intact.
+const READY_MANIFEST_MAX:u64=4*1024*1024;
+
+fn ready_manifest_folder(game:&InstalledGame)->Option<&str>{
+    let folder=game.install_dir.file_name()?.to_str()?;
+    (game.app_id!=0 && game.state==InstallState::Installed && game.library.is_absolute()
+        && crate::is_valid_folder_name(folder)
+        && game.install_dir==game.library.join("steamapps/common").join(folder)).then_some(folder)
+}
+
+fn parse_ready_build(game:&InstalledGame,bytes:&[u8])->Option<(u64,String)>{
+    fn unique<'a>(obj:&'a vdf::Obj,key:&str)->Option<Option<&'a vdf::Value>>{
+        let mut entries=obj.iter().filter(|(name,_)|name.eq_ignore_ascii_case(key));
+        let value=entries.next().map(|(_,value)|value);
+        entries.next().is_none().then_some(value)
+    }
+    fn number(obj:&vdf::Obj,key:&str)->Option<Option<u64>>{
+        match unique(obj,key)?{
+            Some(value)=>Some(Some(value.as_str()?.trim().parse().ok()?)),
+            None=>Some(None),
+        }
+    }
+    let folder=ready_manifest_folder(game)?;
+    if bytes.len() as u64>READY_MANIFEST_MAX{return None;}
+    let text=std::str::from_utf8(bytes).ok()?;
+    let doc=vdf::parse(text.strip_prefix('\u{feff}').unwrap_or(text)).ok()?;
+    let app=unique(&doc,"AppState")??.as_obj()?;
+    if number(app,"appid")??!=u64::from(game.app_id)
+        || unique(app,"installdir")??.as_str()?!=folder
+        || InstallState::from_flags(number(app,"StateFlags")??)!=InstallState::Installed
+        || number(app,"LastUpdated")?.filter(|v|*v>0)!=game.last_updated
+        || number(app,"BytesDownloaded")?.filter(|v|*v>0)!=game.last_update_bytes
+    {return None;}
+    // Match the normal scanner's exact size projection including its depot
+    // fallback, without reading any directory or borrowing a different row.
+    let _=number(app,"SizeOnDisk")?;
+    let _=unique(app,"InstalledDepots")?;
+    if crate::manifest_size_on_disk(app)!=game.size_on_disk{return None;}
+    let build=number(app,"buildid")??;
+    if build==0{return None;}
+    let branch=match unique(app,"UserConfig")?{
+        Some(value)=>match unique(value.as_obj()?,"BetaKey")?{
+            Some(raw)=>raw.as_str()?,
+            None=>"",
+        },
+        None=>"",
+    };
+    // Same branch rule as installed_build: no preference means public.
+    // Do not truncate a real build id or repair a malformed branch.
+    if branch.len()>512||branch.chars().any(char::is_control)||branch.trim()!=branch{return None;}
+    Some((build,if branch.is_empty(){"public".into()}else{branch.to_owned()}))
+}
+
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+fn read_ready_manifest_bytes(game:&InstalledGame)->Option<Vec<u8>>{
+    use rustix::fs::{Mode,OFlags,open,openat};
+    use std::os::{fd::AsRawFd,unix::fs::MetadataExt};
+    let canonical=game.library.canonicalize().ok()?;
+    let flags=OFlags::PATH|OFlags::DIRECTORY|OFlags::NOFOLLOW|OFlags::CLOEXEC;
+    let root=fs::File::from(open(&canonical,flags,Mode::empty()).ok()?);
+    let apps=fs::File::from(openat(&root,"steamapps",flags,Mode::empty()).ok()?);
+    let name=format!("appmanifest_{}.acf",game.app_id);
+    let pin_flags=OFlags::PATH|OFlags::NOFOLLOW|OFlags::CLOEXEC;
+    let pinned=fs::File::from(openat(&apps,name.as_str(),pin_flags,Mode::empty()).ok()?);
+    let meta=pinned.metadata().ok()?;
+    if !meta.is_file()||meta.nlink()!=1||meta.len()>READY_MANIFEST_MAX{return None;}
+    let stamp=|m:&fs::Metadata|(m.dev(),m.ino(),m.mode(),m.nlink(),m.len(),m.mtime(),m.mtime_nsec(),m.ctime(),m.ctime_nsec());
+    let identity=|f:&fs::File|f.metadata().ok().map(|m|(m.dev(),m.ino()));
+    // Reopen only the pinned ordinary file, never a path following symlink.
+    let file=fs::File::open(format!("/proc/self/fd/{}",pinned.as_raw_fd())).ok()?;
+    if stamp(&file.metadata().ok()?)!=stamp(&meta){return None;}
+    let mut bytes=Vec::new();
+    (&file).take(READY_MANIFEST_MAX+1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64!=meta.len()||stamp(&file.metadata().ok()?)!=stamp(&meta)
+        || game.library.canonicalize().ok()?!=canonical {return None;}
+    let current_root=fs::File::from(open(&canonical,flags,Mode::empty()).ok()?);
+    let current_apps=fs::File::from(openat(&current_root,"steamapps",flags,Mode::empty()).ok()?);
+    if identity(&root)?!=identity(&current_root)?||identity(&apps)?!=identity(&current_apps)?{return None;}
+    let current_entry=fs::File::from(openat(&current_apps,name.as_str(),pin_flags,Mode::empty()).ok()?);
+    if stamp(&current_entry.metadata().ok()?)!=stamp(&meta){return None;}
+    Some(bytes)
+}
+
+#[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+fn read_ready_manifest_bytes(game:&InstalledGame)->Option<Vec<u8>>{
+    let canonical=game.library.canonicalize().ok()?;
+    let relative=PathBuf::from("steamapps").join(format!("appmanifest_{}.acf",game.app_id));
+    let path=resolve_inside_no_symlinks(&game.library,&canonical,&relative).ok()?;
+    let meta=fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file()||crate::is_symlink_or_reparse(&meta)||meta.len()>READY_MANIFEST_MAX{return None;}
+    let mut opts=fs::OpenOptions::new();opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Read alone; deny concurrent writes/deletes while this file is pinned,
+        // and do not follow the final reparse point.
+        opts.share_mode(0x1).custom_flags(0x0020_0000);
+    }
+    let file=opts.open(&path).ok()?;
+    let same=|a:&fs::Metadata,b:&fs::Metadata|{
+        let same=a.is_file()&&b.is_file()&&!crate::is_symlink_or_reparse(a)&&!crate::is_symlink_or_reparse(b)
+            && a.len()==b.len()&&a.modified().ok().is_some_and(|at|b.modified().ok()==Some(at));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            same&&a.dev()==b.dev()&&a.ino()==b.ino()&&a.ctime()==b.ctime()&&a.ctime_nsec()==b.ctime_nsec()
+        }
+        #[cfg(not(unix))]
+        {same}
+    };
+    if !same(&file.metadata().ok()?,&meta){return None;}
+    let mut bytes=Vec::new();
+    (&file).take(READY_MANIFEST_MAX+1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64!=meta.len()||!same(&file.metadata().ok()?,&meta)
+        ||game.library.canonicalize().ok()?!=canonical
+        ||resolve_inside_no_symlinks(&game.library,&canonical,&relative).ok()?!=path
+        ||!same(&fs::symlink_metadata(path).ok()?,&meta){return None;}
+    Some(bytes)
+}
+
+/// Uncached, bounded, exact manifest observation for the Ready-only background
+/// reader. The caller holds/rechecks current account and selected LibraryId;
+/// returning a build never grants Play, installation or any write permission.
+pub fn installed_build_uncached_for_ready(game:&InstalledGame)->Option<(u64,String)>{
+    ready_manifest_folder(game)?;
+    parse_ready_build(game,&read_ready_manifest_bytes(game)?)
+}
+
+#[cfg(test)]
+#[test]
+fn w52_ready_manifest_exact_copy_uncached_same_shape_and_unknowns(){
+    let root=PathBuf::from(if cfg!(windows){r"C:\fixture"}else{"/fixture"});
+    let game=InstalledGame{app_id:42,name:"fixture".into(),install_dir:root.join("steamapps/common/fixture"),library:root,
+        size_on_disk:100,last_updated:Some(7),last_update_bytes:Some(5),last_played:None,playtime_minutes:None,
+        state:InstallState::Installed};
+    let a=r#""AppState"{"appid" "42" "installdir" "fixture" "StateFlags" "4" "SizeOnDisk" "100" "LastUpdated" "7" "BytesDownloaded" "5" "buildid" "4294967297" "UserConfig" {"BetaKey" "alpha"}}"#;
+    let b=a.replace("4294967297","4294967298");
+    assert_eq!(a.len(),b.len());
+    // Same manifest path and scanner stamps/size: parse the actual new bytes,
+    // never replay a path+mtime+length cached observation.
+    assert_eq!(parse_ready_build(&game,a.as_bytes()),Some((4294967297,"alpha".into())));
+    assert_eq!(parse_ready_build(&game,b.as_bytes()),Some((4294967298,"alpha".into())));
+    let public=a.replace(r#""BetaKey" "alpha""#,"");
+    assert_eq!(parse_ready_build(&game,public.as_bytes()),Some((4294967297,"public".into())));
+    for invalid in [
+        a.replace(r#""appid" "42""#,r#""appid" "43""#),
+        a.replace(r#""installdir" "fixture""#,r#""installdir" "other""#),
+        a.replace(r#""StateFlags" "4""#,r#""StateFlags" "2""#),
+        a.replace(r#""LastUpdated" "7""#,r#""LastUpdated" "8""#),
+        a.replace(r#""buildid" "4294967297""#,r#""buildid" "0""#),
+        a.replace(r#""buildid" "4294967297""#,r#""buildid" "1" "BuildID" "2""#),
+    ]{assert!(parse_ready_build(&game,invalid.as_bytes()).is_none());}
+    assert!(parse_ready_build(&game,&vec![b' ';READY_MANIFEST_MAX as usize+1]).is_none());
+    let mut wrong=game.clone();wrong.install_dir=wrong.library.join("steamapps/music/fixture");
+    assert!(parse_ready_build(&wrong,a.as_bytes()).is_none());
+}
+
 /// Branch Steam has installed for an app given its `install_dir`
 /// (`<library>/steamapps/common/<folder>`), defaulting to `"public"`.
 pub fn installed_branch_for(app_id: AppId, install_dir: &Path) -> String {
