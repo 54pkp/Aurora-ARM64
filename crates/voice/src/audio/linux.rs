@@ -371,7 +371,11 @@ impl Drop for ChildGuard {
 }
 
 fn snapshot(stop: &AtomicBool) -> Result<Graph, String> {
-    if stop.load(Ordering::Acquire) {
+    snapshot_until(|| stop.load(Ordering::Acquire))
+}
+
+fn snapshot_until(mut stopped: impl FnMut() -> bool) -> Result<Graph, String> {
+    if stopped() {
         return Err("PipeWire graph read cancelled".into());
     }
     let mut child = ChildGuard(Command::new("pw-dump")
@@ -387,7 +391,7 @@ fn snapshot(stop: &AtomicBool) -> Result<Graph, String> {
     }).map_err(|e| e.to_string())?;
     let deadline = Instant::now() + DUMP_LIMIT;
     let status = loop {
-        if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+        if stopped() || Instant::now() >= deadline {
             break Err("PipeWire graph read cancelled or timed out".into());
         }
         match child.0.try_wait() {
@@ -469,6 +473,9 @@ struct Signal {
     // Complete pipe transfer may be startup silence or pre-proof input.
     // Only a frame started and completed after route proof qualifies ready.
     io_pulse: AtomicU64,
+    // Playback only: the exact proof/transfer time, not the time the graph
+    // supervisor happened to notice a pulse. No callback takes this lock.
+    playback_progress: Mutex<Option<Instant>>,
     pulse: AtomicU64,
     verified: AtomicBool,
     failure: Mutex<Option<String>>,
@@ -516,6 +523,27 @@ impl Signal {
         ).is_err() {
             // Never wrap into an older permitted PCM epoch.
             self.retire();
+        }
+    }
+
+    fn arm_playback_watch(&self, at: Instant) {
+        *self.playback_progress.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+    }
+
+    fn note_playback_transfer(&self, at: Instant) {
+        let mut progress = self.playback_progress.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(last) = progress.as_mut() {
+            *last = (*last).max(at);
+        }
+    }
+
+    fn fail_overdue_playback(&self, now: Instant) {
+        if !self.live() { return; }
+        let progress = self.playback_progress.lock().unwrap_or_else(|e| e.into_inner());
+        if progress.is_some_and(|at| now.saturating_duration_since(at) >= PCM_CONTINUITY_LIMIT) {
+            // The pump may still be blocked inside Write or Pull. Seal this
+            // pipe before teardown; an admitted syscall is not retractable.
+            self.fail(frame_timeout("playback").to_string());
         }
     }
 
@@ -798,6 +826,9 @@ fn playback(mut pipe: impl Write, mut pull: Pull, signal: &Signal) -> io::Result
             break;
         }
         continuity.frame_finished(checked_at, measured);
+        if measured {
+            signal.note_playback_transfer(checked_at);
+        }
         // Do not use a pipe's free capacity to drain the mixer ahead of time.
         // Missed ticks are discarded rather than replayed in a burst.
         while !signal.stopping() && Instant::now() < next {
@@ -976,8 +1007,14 @@ fn supervise(
     let mut last_io = started;
     let mut next_probe = started;
     let mut linked_stream = None;
+    let media_stopped = || {
+        if chosen.direction == Direction::Output {
+            signal.fail_overdue_playback(Instant::now());
+        }
+        signal.stopping()
+    };
     let fault = loop {
-        if signal.stopping() {
+        if media_stopped() {
             // A pump can fail closed immediately while the graph supervisor
             // is waiting for its next poll. Preserve that actual failure.
             break signal.failure();
@@ -996,10 +1033,13 @@ fn supervise(
         // Probe immediately before granting the path and independently of
         // later PCM: a stale pw-cat pipe can remain writable without a route.
         if Instant::now() >= next_probe {
-            let probe = snapshot(&signal.stop).and_then(|graph| {
+            // Check the verified playback deadline even while pw-dump is
+            // pending, rather than waiting for a blocked pump or a graph timeout.
+            let probe = snapshot_until(&media_stopped).and_then(|graph| {
                 graph.check_route(&chosen, &route, follows_default)?;
                 graph.stream_linked(&chosen, pid)
             });
+            if media_stopped() { break signal.failure(); }
             match observe_link(chosen.direction, linked_stream, probe) {
                 Ok(Some(identity)) => {
                     if signal.stopping() { break None; }
@@ -1009,6 +1049,9 @@ fn supervise(
                     linked_stream = Some(identity);
                     last_pulse = signal.pulse.load(Ordering::Relaxed);
                     last_io = Instant::now();
+                    if chosen.direction == Direction::Output {
+                        signal.arm_playback_watch(last_io);
+                    }
                     if !signal.verify() { break signal.failure(); }
                 }
                 Ok(None) => {}
@@ -2264,6 +2307,38 @@ mod tests {
         assert_eq!(next.pulse.load(Ordering::Relaxed), 1);
         old.retire();
         assert!(!next.stopping());
+    }
+
+    #[test]
+    fn w52_playback_watchdog_seals_a_stalled_verified_pipe_before_io_returns() {
+        let proof = Instant::now();
+        let old = Signal::default();
+        // A slow initial graph/quiet startup must not use the verified budget.
+        old.fail_overdue_playback(proof + STALL);
+        assert!(!old.stopping());
+        old.arm_playback_watch(proof);
+        assert!(old.verify());
+        let transferred = proof + PERIOD;
+        old.note_playback_transfer(transferred);
+        let admitted = old.admit_media().unwrap(); // simulate one stuck syscall
+        let deadline = transferred + PCM_CONTINUITY_LIMIT;
+        old.fail_overdue_playback(deadline - Duration::from_millis(1));
+        assert!(old.live());
+        old.fail_overdue_playback(deadline);
+        assert!(!old.live());
+        assert!(old.failure().unwrap().contains("continuity budget"));
+        drop(admitted);
+        assert!(old.admit_media().is_none());
+        assert!(old.admit_callback().is_none());
+
+        let replacement = Signal::default();
+        replacement.arm_playback_watch(deadline);
+        assert!(replacement.verify());
+        old.note_playback_transfer(deadline);
+        old.retire();
+        replacement.fail_overdue_playback(deadline + PERIOD);
+        assert!(replacement.live());
+        assert!(replacement.failure().is_none());
     }
 
     #[test]
