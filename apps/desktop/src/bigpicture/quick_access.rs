@@ -182,6 +182,7 @@ pub(super) mod steam_offline_switch {
         deadline: Instant,
         reply: Option<Receiver<GoOnlineReceipt>>,
         terminal: Option<GoOnlineResult>,
+        observed_online: bool,
     }
 
     #[derive(Default)]
@@ -258,7 +259,35 @@ pub(super) mod steam_offline_switch {
         FailedStillOffline,
     }
 
+    // A Go Online affordance must not lend its confirm/touch to Account
+    // navigation, nor can a held Account press cross a login or page visit.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(super) struct SignInGuidance {
+        request: u64,
+        owner: SteamId,
+        login: u64,
+        transport: u64,
+        page: u64,
+        visit: u64,
+    }
+
     impl Transition {
+        fn current_online_failure(&self, live: &Login, actual: Option<bool>)
+            -> Option<&(Request, GoOnlineResult)>
+        {
+            let failure = self.online_failure.as_ref()?;
+            (actual == Some(true) && !failure.0.offline && failure.0.login.current_for(live))
+                .then_some(failure)
+        }
+
+        fn sign_in_guidance(&self, scope: &Scope, actual: Option<bool>) -> Option<SignInGuidance> {
+            let (request, result) = self.current_online_failure(&scope.login, actual)?;
+            (*result == GoOnlineResult::AuthenticationRequired).then_some(SignInGuidance {
+                request: request.id, owner: scope.login.owner, login: scope.login.generation,
+                transport: scope.login.transport, page: scope.page, visit: scope.visit,
+            })
+        }
+
         /// Status only, with no receipt consumption, consent change or retry.
         /// The operation owner, login generation, transport and source Link
         /// must all still match for a request to describe this session.
@@ -276,10 +305,7 @@ pub(super) mod steam_offline_switch {
                 return Some(ConnectionActivity::Pending);
             }
 
-            let (request, result) = self.online_failure.as_ref()?;
-            if request.offline || link != client::Link::Offline || !request.login.current_for(live) {
-                return None;
-            }
+            let (_, result) = self.current_online_failure(live, known(link))?;
             match result {
                 GoOnlineResult::AuthenticationRequired => Some(ConnectionActivity::AuthenticationRequired),
                 GoOnlineResult::FailedStillOffline => Some(ConnectionActivity::FailedStillOffline),
@@ -357,7 +383,10 @@ pub(super) mod steam_offline_switch {
             if self.unconfirmed.as_ref().is_some_and(|r| !live.is_some_and(|l| r.still_owned(l))) {
                 self.unconfirmed = None;
             }
-            if self.online_failure.as_ref().is_some_and(|(r, _)| !live.is_some_and(|l| r.login.current_for(l))) {
+            if self.online_failure.as_ref().is_some_and(|(r, result)| {
+                !live.is_some_and(|l| r.login.current_for(l))
+                    || (actual == Some(false) && *result == GoOnlineResult::AuthenticationRequired)
+            }) {
                 self.online_failure = None;
             }
             let p = self.pending.as_mut()?;
@@ -373,6 +402,9 @@ pub(super) mod steam_offline_switch {
                 return None;
             }
 
+            // Keep waiting for exact authenticated success as before, but
+            // do not let a refusal arriving after recovery revive an old block.
+            p.observed_online |= actual == Some(false);
             if p.terminal.is_none() {
                 if let Some(rx) = p.reply.as_mut() {
                     match rx.try_recv() {
@@ -397,7 +429,10 @@ pub(super) mod steam_offline_switch {
                     }
                 }
                 Some(result) => {
-                    if p.request.login.current_for(live) {
+                    // An already restored link must not pick up an old auth refusal.
+                    if p.request.login.current_for(live)
+                        && !(p.observed_online && result == GoOnlineResult::AuthenticationRequired)
+                    {
                         self.online_failure = self.pending.take().map(|p| (p.request, result));
                     } else {
                         self.pending = None;
@@ -418,6 +453,7 @@ pub(super) mod steam_offline_switch {
         }
 
         fn arm(&mut self, scope: Scope, actual: Option<bool>, now: f64) -> bool {
+            if self.sign_in_guidance(&scope, actual).is_some() { return false; }
             let Some(actual) = actual.filter(|_| self.pending.is_none() && now.is_finite()) else {
                 return false;
             };
@@ -428,7 +464,7 @@ pub(super) mod steam_offline_switch {
         fn take(&mut self, scope: &Scope, actual: Option<bool>, now: f64, sent_at: Instant, confirm: bool) -> Option<u64> {
             let r = self.review.as_ref()?;
             if r.scope.surface != scope.surface { return None; }
-            if !confirm || !r.current(scope, actual, now) {
+            if !confirm || !r.current(scope, actual, now) || self.sign_in_guidance(scope, actual).is_some() {
                 self.review = None;
                 return None;
             }
@@ -440,7 +476,7 @@ pub(super) mod steam_offline_switch {
             self.review = None;
             self.unconfirmed = None;
             self.online_failure = None;
-            self.pending = Some(Pending { request, deadline, reply: None, terminal: None });
+            self.pending = Some(Pending { request, deadline, reply: None, terminal: None, observed_online: false });
             Some(id)
         }
     }
@@ -479,6 +515,22 @@ pub(super) mod steam_offline_switch {
         })
     }
 
+    /// Non-consuming witness for the QAM row and its activation. No auth
+    /// input is read here; the existing Account page owns any later sign-out.
+    pub(super) fn sign_in_guidance(bp: &BigPicture, f: &Frame<'_>) -> Option<SignInGuidance> {
+        let scope = live_scope(bp, live_login(f).as_ref(), Surface::QuickAccess)?;
+        SWITCH.with(|slot| slot.borrow().sign_in_guidance(&scope, known(f.app.state.link)))
+    }
+
+    pub(super) fn sign_in_navigation_current(
+        bp: &BigPicture, f: &Frame<'_>, ctx: &egui::Context, painted: SignInGuidance,
+    ) -> bool {
+        super::super::handoff::focused(ctx) && !ctx.will_discard()
+            && !ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && scope_input(bp, Surface::QuickAccess)
+            && sign_in_guidance(bp, f) == Some(painted)
+    }
+
     pub(crate) fn view(bp: &BigPicture, f: &mut Frame<'_>, surface: Surface, active: bool) -> View {
         let login = live_login(f);
         let scope = live_scope(bp, login.as_ref(), surface);
@@ -490,11 +542,14 @@ pub(super) mod steam_offline_switch {
             // offline_ui::on_event is the single preference writer on a real
             // Link event, even when none of these surfaces is visible. A UI
             // request (or a late observation from one) must not write it again.
-            let _ = switch.observe(login.as_ref(), actual, Instant::now());
+            let observed_at = Instant::now();
+            let _ = switch.observe(login.as_ref(), actual, observed_at);
+            let activity = switch.connection_activity(login.as_ref(), f.app.state.link, observed_at);
+            let needs_sign_in = activity == Some(ConnectionActivity::AuthenticationRequired);
             let review = switch.review.as_mut().and_then(|r| {
                 // Passive paint of a sibling surface cannot discard a visible review.
                 if r.scope.surface != surface { return None; }
-                if owns_input && scope.as_ref().is_some_and(|s| r.current(s, actual, now)) {
+                if !needs_sign_in && owns_input && scope.as_ref().is_some_and(|s| r.current(s, actual, now)) {
                     r.last_seen = now;
                     Some(r.offline)
                 } else {
@@ -504,7 +559,6 @@ pub(super) mod steam_offline_switch {
             if review.is_none() && switch.review.as_ref().is_some_and(|r| r.scope.surface == surface) {
                 switch.review = None;
             }
-            let activity = switch.connection_activity(login.as_ref(), f.app.state.link, Instant::now());
             let note = if scope.is_none() {
                 t!("Unavailable")
             } else if let Some(activity) = activity {
@@ -528,7 +582,8 @@ pub(super) mod steam_offline_switch {
             };
             View {
                 offline: actual.filter(|_| scope.is_some()),
-                available: owns_input && scope.is_some() && actual.is_some() && switch.pending.is_none(),
+                available: owns_input && scope.is_some() && actual.is_some()
+                    && switch.pending.is_none() && !needs_sign_in,
                 review,
                 note,
             }
@@ -907,8 +962,8 @@ pub(super) mod steam_offline_switch {
             let mut previous = 0;
             for (result, wrong_ticket, expected) in [
                 (GoOnlineResult::FailedStillOffline, false, Some(A::FailedStillOffline)),
-                (GoOnlineResult::AuthenticationRequired, false, Some(A::AuthenticationRequired)),
                 (GoOnlineResult::FailedStillOffline, true, None),
+                (GoOnlineResult::AuthenticationRequired, false, Some(A::AuthenticationRequired)),
             ] {
                 let id = issue(&mut tx, &current, Link::Offline, now);
                 assert!(id > previous);
@@ -940,10 +995,10 @@ pub(super) mod steam_offline_switch {
             let ticket = tx.pending.as_ref().unwrap().request.online_ticket();
             let (reply, rx) = tokio::sync::oneshot::channel();
             tx.pending.as_mut().unwrap().reply = Some(rx);
-            reply.send(GoOnlineReceipt { ticket, result: GoOnlineResult::AuthenticationRequired }).unwrap();
+            reply.send(GoOnlineReceipt { ticket, result: GoOnlineResult::FailedStillOffline }).unwrap();
             assert_eq!(tx.observe(Some(&s.login), Some(true), now), None);
             assert!(tx.pending.is_none() && tx.unconfirmed.is_none());
-            assert_eq!(tx.online_failure.as_ref().map(|(r,x)| (r.id,*x)), Some((old, GoOnlineResult::AuthenticationRequired)));
+            assert_eq!(tx.online_failure.as_ref().map(|(r,x)| (r.id,*x)), Some((old, GoOnlineResult::FailedStillOffline)));
             let fresh = issue(&mut tx, &s, Link::Offline, now);
             assert_ne!(old, fresh);
             let (reply, rx) = tokio::sync::oneshot::channel();
@@ -951,6 +1006,71 @@ pub(super) mod steam_offline_switch {
             reply.send(GoOnlineReceipt { ticket, result: GoOnlineResult::Authenticated { transport: 31 } }).unwrap();
             assert_eq!(tx.observe(Some(&s.login), Some(true), now), None);
             assert_eq!(tx.online_failure.as_ref().map(|(r,x)| (r.id,*x)), Some((fresh, GoOnlineResult::Replaced)));
+        }
+
+        #[test]
+        fn w52_offline_auth_refusal_blocks_retry_and_old_confirm_on_all_three_surfaces() {
+            let state = state(7, Link::Offline, 30);
+            let now = Instant::now();
+            for surface in [Surface::QuickAccess, Surface::Account, Surface::Internet] {
+                let s = scope(&state, surface, 1, 2);
+                let mut tx = Transition::default();
+                let id = issue(&mut tx, &s, Link::Offline, now);
+                let ticket = tx.pending.as_ref().unwrap().request.online_ticket();
+                let (reply, rx) = tokio::sync::oneshot::channel();
+                tx.pending.as_mut().unwrap().reply = Some(rx);
+                reply.send(GoOnlineReceipt { ticket, result: GoOnlineResult::AuthenticationRequired }).unwrap();
+                assert_eq!(tx.observe(Some(&s.login), Some(true), now), None);
+                let painted = tx.sign_in_guidance(&s, Some(true)).unwrap();
+                assert_eq!(painted.request, id);
+                assert!(!tx.arm(s.clone(), Some(true), 3.0));
+                for confirm in [true, false] {
+                    // A controller/touch confirm queued against the old review
+                    // must not erase the denial; B still does not submit.
+                    tx.review = Some(Review { scope: s.clone(), offline: false, opened: 3.0, last_seen: 3.0 });
+                    assert_eq!(tx.take(&s, Some(true), 3.1, now, confirm), None);
+                    assert!(tx.review.is_none() && tx.pending.is_none());
+                    assert_eq!(tx.last_request, id);
+                    assert_eq!(tx.sign_in_guidance(&s, Some(true)), Some(painted));
+                }
+            }
+        }
+
+        #[test]
+        fn w52_offline_sign_in_guidance_retires_on_scope_change_and_observed_online() {
+            let mut state = state(7, Link::Offline, 30);
+            let now = Instant::now();
+            let s = scope_at_generation(&state, Surface::QuickAccess, 3, 5, 4);
+            let mut tx = Transition::default();
+            let old = issue(&mut tx, &s, Link::Offline, now);
+            let ticket = tx.pending.as_ref().unwrap().request.online_ticket();
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            tx.pending.as_mut().unwrap().reply = Some(rx);
+            reply.send(GoOnlineReceipt { ticket, result: GoOnlineResult::AuthenticationRequired }).unwrap();
+            assert_eq!(tx.observe(Some(&s.login), Some(true), now), None);
+            let painted = tx.sign_in_guidance(&s, Some(true)).unwrap();
+            let next_visit = Scope { visit: 6, ..s.clone() };
+            assert_ne!(tx.sign_in_guidance(&next_visit, Some(true)), Some(painted));
+            assert_eq!(tx.sign_in_guidance(&s, None), None);
+            assert_eq!(tx.sign_in_guidance(&s, Some(false)), None);
+            let next_login = scope_at_generation(&state, Surface::QuickAccess, 3, 5, 5);
+            assert_eq!(tx.sign_in_guidance(&next_login, Some(true)), None);
+            let new_owner = self::state(8, Link::Offline, 30);
+            assert_eq!(tx.sign_in_guidance(&scope(&new_owner, Surface::QuickAccess, 3, 5), Some(true)), None);
+            state.apply(&Event::LaunchEpoch { owner: 7, epoch: 31 });
+            let new_transport = scope_at_generation(&state, Surface::QuickAccess, 3, 5, 4);
+            assert_eq!(tx.sign_in_guidance(&new_transport, Some(true)), None);
+            assert_eq!(tx.observe(Some(&s.login), Some(false), now), None);
+            assert_eq!(tx.sign_in_guidance(&s, Some(true)), None);
+            assert!(issue(&mut tx, &new_transport, Link::Offline, now) > old);
+            let ticket = tx.pending.as_ref().unwrap().request.online_ticket();
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            tx.pending.as_mut().unwrap().reply = Some(rx);
+            assert_eq!(tx.observe(Some(&new_transport.login), Some(false), now), None);
+            reply.send(GoOnlineReceipt { ticket, result: GoOnlineResult::AuthenticationRequired }).unwrap();
+            assert_eq!(tx.observe(Some(&new_transport.login), Some(true), now), None);
+            assert!(tx.pending.is_none());
+            assert_eq!(tx.sign_in_guidance(&new_transport, Some(true)), None);
         }
 
         #[test]
@@ -11627,15 +11747,23 @@ fn steam_quick_settings_rows(
             return true; // successful explicit recording navigation closes the drawer
         }
         if action.is_none() && accepts_quick_writes && !free && !revealing { *action_admitted = true; }
-        draw_offline_switch(rows, bp, f, free);
+        let sign_in_navigation = draw_offline_switch(rows, bp, f, free, Some((drawer_instance, drawer_visit)));
         rows.active = rows_were_active;
+        if let Some(opened) = sign_in_navigation {
+            *action_admitted = true;
+            return opened;
+        }
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     {
         let free = action.is_none() && accepts_quick_writes && !revealing;
         let rows_were_active=rows.active;
         rows.active=rows_were_active && !revealing;
-        draw_offline_switch(rows, bp, f, free);
+        if let Some(opened) = draw_offline_switch(rows, bp, f, free, Some((drawer_instance, drawer_visit))) {
+            rows.active = rows_were_active;
+            *action_admitted = true;
+            return opened;
+        }
         // Preserve the row geometry during the reveal but no activation.
         let recording_navigate=(free || revealing)
             && recording_rows(rows, bp, f, palette, true, recording_notice);
@@ -11888,16 +12016,32 @@ fn offline_switch_button(
     hit.is_some_and(|h| h.activated)
 }
 
-fn draw_offline_switch(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>, action_free: bool) {
+// Some means an explicit Account navigation consumed this input. A PIN or
+// other existing route guard can retain the drawer rather than opening Settings.
+fn draw_offline_switch(
+    rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>,
+    action_free: bool, drawer_scope: Option<(u64, u64)>,
+) -> Option<bool> {
     use steam_offline_switch::{self as transition, Surface};
-    if f.app.demo { return; }
+    if f.app.demo { return None; }
     let ctx = rows.ui.ctx().clone();
     let active = rows.active && rows.ui.is_enabled() && super::handoff::focused(&ctx);
     let view = transition::view(bp, f, Surface::QuickAccess, active);
     let id = qa_id("offline");
     let cancel_id = qa_id("offline-cancel");
     let confirm_id = qa_id("offline-confirm");
-    if let Some(offline) = view.review {
+    if let Some(painted) = transition::sign_in_guidance(bp, f) {
+        let recovery_id = qa_id("offline-sign-in-account").with((drawer_scope, painted));
+        if offline_switch_button(rows, recovery_id, icons::USER_CIRCLE, t!("Account"),
+            view.note, active && action_free)
+            && transition::sign_in_navigation_current(bp, f, &ctx, painted)
+        {
+            play_sound(&ctx, bp, f, Cue::Confirm);
+            let before = bp.page_focus_epoch;
+            bp.open_settings_from_qam(settings::ACCOUNT, Section::System, f.now);
+            return Some(bp.page_focus_epoch != before && bp.page() == Page::Settings);
+        }
+    } else if let Some(offline) = view.review {
         rows.note(transition::direction(offline));
         let cancelled = offline_switch_button(rows, cancel_id, icons::X, t!("Cancel"), "", active && action_free);
         let confirmed = offline_switch_button(rows, confirm_id, icons::CHECK, t!("Confirm"), "", active && action_free);
@@ -11915,6 +12059,7 @@ fn draw_offline_switch(rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut F
             rows.focus.current = Some(cancel_id);
         }
     }
+    None
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -13875,7 +14020,7 @@ fn system_rows(
         bp.leave(rows.ui.ctx());
         return true;
     }
-    draw_offline_switch(rows, bp, f, true);
+    if let Some(opened) = draw_offline_switch(rows, bp, f, true, None) { return opened; }
     let status = f.app.state.me().map_or(PersonaState::Online, |p| p.state);
     let item = qa_id("status");
     let delta = qa_choice(rows, step, item, icons::USER_CIRCLE, t!("Status"), &i18n::tr_dyn(status.label()));
