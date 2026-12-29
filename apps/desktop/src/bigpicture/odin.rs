@@ -2617,16 +2617,24 @@ impl Drawer {
                         let opened = drawer_open_timestamp(now, instant_menus);
                         bp.open_quick_access(ui.ctx(), quick_access::Section::System, opened);
                         if bp.is_steam_skin()
-                            && let Some(tab) = quick_access::NativeQamWindowScope::recall(main, qam_window)
+                            && let Some(nav) = quick_access::NativeQamWindowScope::recall(main, qam_window)
                             && let Some(drawer) = bp.quick_access.as_mut()
                         {
-                            drawer.restore_native_tab(tab);
+                            drawer.restore_native_navigation(nav);
                         }
                         let after = native_drawer_side(bp.menu.is_some(), bp.quick_access.is_some());
                         if commit_drawer_open(&mut self.drawer_opened_at, before, after,
                             NativeDrawerSide::Qam, opened)
                         {
                             play_drawer_cue_once(&mut open_cued, nav_sound::Cue::Confirm, policy, nav_sound::play_with_policy);
+                        }
+                    }
+                    Press::QuickAccess if bp.is_steam_skin()
+                        && bp.quick_access.as_ref().is_some_and(|drawer| drawer.is_closing()) =>
+                    {
+                        let nav = quick_access::NativeQamWindowScope::recall(main, qam_window);
+                        if let Some(drawer) = bp.quick_access.as_mut() {
+                            drawer.reverse_native_close(now, nav);
                         }
                     }
                     _ if bp.menu.is_some() => {
@@ -2729,10 +2737,10 @@ impl Drawer {
                 if bp.quick_access.as_mut().is_some_and(quick_access::QuickAccess::take_native_decky_returned) {
                     self.native_decky_input.arm(shield_now);
                 }
-                qam_footer = paint.and_then(|paint| paint.footer_for(ui.ctx()));
+                qam_footer = paint.as_ref().and_then(|paint| paint.footer_for(ui.ctx()));
                 if color_side == Some(NativeDrawerSide::Qam)
                     && let Some(start) = color_start.take()
-                    && paint.is_some_and(|paint| paint.can_publish(ui.ctx(), bp))
+                    && paint.as_ref().is_some_and(|paint| paint.can_publish(ui.ctx(), bp))
                     && let Some((footer, _)) = qam_footer
                 {
                     let band = Rect::from_min_max(screen.min, egui::pos2(screen.right(), footer.top()));
@@ -2740,9 +2748,9 @@ impl Drawer {
                 }
                 if sound_front && drawer_focus
                     && let Some(window) = qam_window
-                    && let Some(tab) = paint.and_then(|paint| paint.visible_tab(ui.ctx(), bp))
+                    && let Some(nav) = paint.as_ref().and_then(|paint| paint.visible_navigation(ui.ctx(), bp))
                 {
-                    window.remember(main, tab);
+                    window.remember(main, nav);
                 }
                 // A retired, covered or replaced drawer cannot publish the
                 // previous tab's witness or infer its page scale from picture s.
@@ -4200,7 +4208,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         && !app.resume.as_ref().is_some_and(|m| m.has_pending());
     let qam_window = quick_access::NativeQamWindowScope::current(main, app, qam_active);
     // Retire across account/window/resume changes even if no drawer is opened.
-    let _ = quick_access::NativeQamWindowScope::recall(main, qam_window);
+    quick_access::NativeQamWindowScope::retire(main, qam_window);
     let hud_session = qam_active.then(||
         quick_access::ManagedHudSession::current(app, app.bigpicture.playback)).flatten();
     app.bigpicture.managed_game_hud_profile.begin_pass(hud_session);
