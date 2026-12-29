@@ -308,6 +308,27 @@ struct Seen {
     first: u64,
     batch: Weak<Results>,
     presented: Option<Id>,
+    target_rows: Arc<[InstallTargetRow]>,
+}
+
+#[derive(Clone, Copy)]
+struct InstallTargetRow {
+    key: Id,
+    rect: Rect,
+    clip: Rect,
+    usable: bool,
+    contact: Option<super::super::RecordingContactDown>,
+}
+
+impl InstallTargetRow {
+    fn same_presentation(self, other: Self) -> bool {
+        self.key == other.key && self.rect == other.rect && self.clip == other.clip
+            && self.usable == other.usable
+    }
+}
+
+fn install_input_allowed(active: bool, pass: usize, discarding: bool) -> bool {
+    active && pass == 0 && !discarding
 }
 
 impl Seen {
@@ -320,6 +341,9 @@ impl Seen {
         {
             self.first = old.first;
             self.presented = old.presented;
+            if old.frame.checked_add(1) == Some(self.frame) {
+                self.target_rows = old.target_rows.clone();
+            }
         }
     }
 }
@@ -529,7 +553,7 @@ fn withdraw_unavailable_approval(
 use super::super::screens::steam_install_modal_metrics;
 
 fn install_row_fully_visible(rect: Rect, clip: Rect) -> bool {
-    rect.is_positive() && clip.contains_rect(rect)
+    rect.is_finite() && clip.is_finite() && rect.is_positive() && clip.contains_rect(rect)
 }
 
 fn steam_install_location_budget(bottom: f32, y: f32, caller_scale: f32) -> f32 {
@@ -719,8 +743,8 @@ pub(crate) fn locations(
     }
     let (local_recovery, active) =
         install_location_actions(owner_view && signed_in && accepts(bp, ui), online, connection_pending);
-    let input_active = active && first_pass;
-    let recovery_input = local_recovery && first_pass && !ui.ctx().will_discard();
+    let input_active = install_input_allowed(active, ui.ctx().current_pass_index(), ui.ctx().will_discard());
+    let recovery_input = install_input_allowed(local_recovery, ui.ctx().current_pass_index(), ui.ctx().will_discard());
     let platform = bp
         .install
         .as_ref()
@@ -757,22 +781,31 @@ pub(crate) fn locations(
     let ready = rows.get();
     let frame = ui.ctx().cumulative_frame_nr();
     let seen_key = Id::unique(("bp-install-shown", ui.ctx().viewport_id()));
-    let (first, previously_presented) = ui.ctx().data_mut(|data| {
+    let retained_pass = first_pass && !ui.ctx().will_discard();
+    let (first, previously_presented, previously_revealed) = ui.ctx().data_mut(|data| {
         if ready.is_none() || !local_recovery {
-            data.remove::<Seen>(seen_key);
-            return (frame, None);
+            if retained_pass {
+                data.remove::<Seen>(seen_key);
+            }
+            return (frame, None, Arc::default());
         }
         let mut now = Seen { owner, app: id, review, frame, first: frame,
-            batch: Arc::downgrade(&rows), presented: None };
+            batch: Arc::downgrade(&rows), presented: None, target_rows: Arc::default() };
         if let Some(old) = data.get_temp::<Seen>(seen_key) {
             now.follow(&old);
+        }
+        if !retained_pass {
+            // Extra paint retains the existing navigation IDs, not input proof.
+            return (now.first, None, Arc::default());
         }
         if !active {
             // Keep the witness for a non-mutating local Recheck, not an
             // offline Install footer or a pre-disconnect destination.
             now.presented = None;
         }
-        let result = (now.first, now.presented);
+        let previous_rows = std::mem::take(&mut now.target_rows);
+        let result = (now.first, now.presented,
+            if active { previous_rows } else { Arc::default() });
         data.insert_temp(seen_key, now);
         result
     });
@@ -783,6 +816,7 @@ pub(crate) fn locations(
     let mut details = Details::default();
     let mut steam_detail = None;
     let mut presented_now = None;
+    let mut revealed_now = Vec::new();
     let caller_scale = if steam_skin {
         super::super::screens::steam_views_scale(bp, ui, f)
     } else {
@@ -804,7 +838,7 @@ pub(crate) fn locations(
         if let Some((_, path, ..)) = bp.install.as_mut() && path.as_path() == chosen {
             withdraw_unavailable_approval(picker, path, listed.map(|(_, probe)| probe), selected_readout.ready);
         }
-        if steam_skin && active && !shown && !bp.focus.moved && !bp.focus.by_pointer
+        if steam_skin && input_active && !shown && !bp.focus.moved && !bp.focus.by_pointer
             && bp.focus.current == Some(refresh)
             && let Some((path, probe)) = listed
             && picker.marks_selected(chosen, path, probe)
@@ -838,7 +872,7 @@ pub(crate) fn locations(
         };
         let mut draw_rows = |ui: &mut Ui, y: &mut f32| {
             let row_width = if steam_skin { width.min(ui.available_width()).max(1.0) } else { width };
-            let clip = ui.clip_rect().intersect(f.view);
+            let clip = ui.clip_rect().intersect(f.view).intersect(ui.ctx().content_rect());
             for (index, (path, probe)) in entries.iter().enumerate() {
                 // A release can arrive several frames after a card swap.
                 let key = Id::unique(("bp-install-lib", owner, id, first, path));
@@ -918,7 +952,31 @@ pub(crate) fn locations(
                 }
                 details.observe(&title, &status, media, usable && !awaiting_reselect,
                     path == chosen, hit.focused && visible);
-                if input_active && shown && visible && !changed && !bp.focus.moved && hit.activated
+                // Give navigation focus even while revealing a row, but only a
+                // retained, fully drawn target can receive a new selection. An
+                // ID is deliberately stable within a probe batch, so require
+                // the actual preceding geometry and the original pointer down.
+                let mut target = InstallTargetRow { key, rect: row_rect, clip, usable, contact: None };
+                let fully_revealed = install_row_fully_visible(row_rect, clip)
+                    && hit.response.as_ref().is_some_and(|r|
+                        r.enabled() && r.rect == row_rect && r.interact_rect == row_rect);
+                let target_active = input_active && !ui.ctx().will_discard()
+                    && ui.is_visible() && fully_revealed;
+                let previous = previously_revealed.iter().copied().find(|old| old.same_presentation(target));
+                let can_select = target_active && shown && !changed && !bp.focus.moved && previous.is_some();
+                let (down, released) = if can_select {
+                    ui.input(|input| super::super::recording_contact_edges(
+                        &input.events, row_rect, previous.and_then(|old| old.contact), true,
+                    ))
+                } else {
+                    (None, false)
+                };
+                target.contact = down;
+                if target_active && !changed {
+                    revealed_now.push(target);
+                }
+                let clicked = hit.response.as_ref().is_some_and(|r| r.clicked());
+                if can_select && hit.activated && (!clicked || released)
                     && let Some(choice) = bp.install.as_mut().filter(|choice| choice.0 == id)
                 {
                     // Retain the user's destination even on a refused pick, but
@@ -1190,17 +1248,23 @@ pub(crate) fn locations(
     if changed || (!shown && active && ready.is_some()) {
         ui.ctx().request_repaint();
     }
-    if active && first_pass && let Some(presented) = presented_now {
+    let input_active = input_active && !ui.ctx().will_discard();
+    if input_active {
         ui.ctx().data_mut(|data| {
             if let Some(mut seen) = data.get_temp::<Seen>(seen_key)
                 && seen.owner == owner && seen.app == id && seen.review == review && seen.frame == frame
                 && seen.batch.ptr_eq(&Arc::downgrade(&rows))
             {
-                seen.presented = Some(presented);
+                if let Some(presented) = presented_now {
+                    seen.presented = Some(presented);
+                }
+                if !changed {
+                    seen.target_rows = revealed_now.into();
+                }
                 data.insert_temp(seen_key, seen);
             }
         });
-        if previously_presented != Some(presented) {
+        if presented_now.is_some() && previously_presented != presented_now {
             ui.ctx().request_repaint();
         }
     }
@@ -2025,6 +2089,65 @@ mod tests {
     }
 
     #[test]
+    fn w52_install_choice_requires_retained_geometry_and_original_contact() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let rect = Rect::from_min_size(pos2(20.0, 34.0), vec2(280.0, 54.0));
+        let clip = Rect::from_min_max(pos2(0.0, 10.0), pos2(360.0, 160.0));
+        let row = InstallTargetRow { key: Id::new("sd-original"), rect, clip, usable: true, contact: None };
+        let click = |pressed| Event::PointerButton {
+            pos: rect.center(), button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let (contact, released) =
+            crate::bigpicture::recording_contact_edges(&[click(true)], rect, None, true);
+        assert!(contact.is_some() && !released);
+        let down = InstallTargetRow { contact, ..row };
+        assert!(row.same_presentation(down));
+        let can_release = |current: InstallTargetRow, previous: Option<&InstallTargetRow>| {
+            let previous = previous.filter(|old| old.same_presentation(current));
+            crate::bigpicture::recording_contact_edges(
+                &[click(false)], current.rect, previous.and_then(|old| old.contact), previous.is_some(),
+            ).1
+        };
+        assert!(can_release(row, Some(&down)));
+        assert!(!can_release(row, None));
+        for changed in [
+            InstallTargetRow { key: Id::new("sd-replacement"), ..row },
+            InstallTargetRow { rect: rect.translate(vec2(1.0, 0.0)), ..row },
+            InstallTargetRow { clip: clip.translate(vec2(0.0, 2.0)), ..row },
+            InstallTargetRow { usable: false, ..row },
+        ] {
+            assert!(!can_release(changed, Some(&down)));
+        }
+        assert!(install_row_fully_visible(rect, clip));
+        assert!(!install_row_fully_visible(rect, Rect::from_min_max(pos2(0.0, 76.0), clip.max)));
+        assert!(install_input_allowed(true, 0, false));
+        assert!(!install_input_allowed(true, 0, true));
+        assert!(!install_input_allowed(true, 1, false));
+        assert!(!install_input_allowed(false, 0, false));
+
+        let batch = Arc::new(Results::new());
+        let replacement = Arc::new(Results::new());
+        let old = Seen {
+            owner: 7, app: 42, review: (11, 12, "windows", 64), frame: 11, first: 9,
+            batch: Arc::downgrade(&batch), presented: Some(row.key), target_rows: vec![down].into(),
+        };
+        let fresh = |frame, visit, batch: &Arc<Results>| Seen {
+            review: (11, visit, "windows", 64), frame, first: frame, batch: Arc::downgrade(batch),
+            presented: None, target_rows: Arc::default(), ..old.clone()
+        };
+        let mut next = fresh(12, 12, &batch);
+        next.follow(&old);
+        assert!(can_release(row, next.target_rows.first()));
+        for mut changed in [fresh(11, 12, &batch), fresh(13, 12, &batch),
+            fresh(12, 13, &batch), fresh(12, 12, &replacement)]
+        {
+            changed.follow(&old);
+            assert!(!can_release(row, changed.target_rows.first()));
+        }
+    }
+
+    #[test]
     fn install_target_focus_does_not_substitute_another_drive() {
         let mut targets = Targets::default();
         let retry = Id::unique("retry");
@@ -2076,6 +2199,7 @@ mod tests {
         let old = Seen {
             owner: 7, app: 42, review: (1, 4, "linux", 128 << 20),
             frame: 11, first: 9, batch: Arc::downgrade(&batch), presented: Some(card),
+            target_rows: Arc::default(),
         };
         let mut now = Seen { frame: 12, first: 12, presented: None, ..old.clone() };
         now.follow(&old);
@@ -2098,6 +2222,7 @@ mod tests {
         let b = Arc::new(Results::new());
         let seen = |owner, app, frame, rows| Seen {
             owner, app, review: (4, 3, "windows", 0), frame, first: frame, batch: Arc::downgrade(rows), presented: None,
+            target_rows: Arc::default(),
         };
         let old = seen(7, 42, 10, &a);
         let mut same = seen(7, 42, 11, &a);
@@ -2115,6 +2240,7 @@ mod tests {
         let old = Seen {
             owner: 7, app: 42, review: (1, 4, "windows", 0),
             frame: 10, first: 9, batch: Arc::downgrade(&batch), presented: None,
+            target_rows: Arc::default(),
         };
         for review in [(1, 4, "windows", 1), (1, 5, "windows", 0),
                        (2, 4, "windows", 0), (1, 4, "linux", 0)] {
@@ -2223,9 +2349,9 @@ mod tests {
         let replacement = Arc::new(Results::new());
         let chosen = Id::unique("synthetic-current-volume");
         let old = Seen { owner: 7, app: 42, review: (11,12,"windows",64),
-            frame: 10, first: 9, batch: Arc::downgrade(&batch), presented: Some(chosen) };
+            frame: 10, first: 9, batch: Arc::downgrade(&batch), presented: Some(chosen), target_rows: Arc::default() };
         let fresh = |b: &Arc<Results>, review| Seen { owner: 7, app: 42, review,
-            frame: 11, first: 11, batch: Arc::downgrade(b), presented: None };
+            frame: 11, first: 11, batch: Arc::downgrade(b), presented: None, target_rows: Arc::default() };
         let mut same = fresh(&batch, old.review);
         same.follow(&old);
         assert_eq!(same.presented, Some(chosen));
