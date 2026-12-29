@@ -93,37 +93,79 @@ impl ConfirmationFence {
     }
 }
 
-// The capture reducer consumes keys and may return None for an ambiguous
-// batch or a same-value edit. Neither is evidence of a clean pointer confirm.
-fn capture_key_batch(ctx: &egui::Context) -> bool {
-    ctx.input(|i| i.events.iter().any(|event|
-        matches!(event, egui::Event::Key { pressed: true, .. })))
+// Inspect the physical key batch before the capture reducer drains it.
+// The reducer ignores repeats as chord candidates, but a queued pad A can
+// still yield Confirm. A repeat (including Escape), mixed key batch, or
+// invalid key is not the same consent as a lone fresh bare Enter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CaptureKeys { Quiet, Enter, Competing }
+
+fn capture_key_batch(ctx: &egui::Context) -> CaptureKeys {
+    ctx.input(|i| {
+        let mut pressed = i.events.iter().filter(|event|
+            matches!(event, egui::Event::Key { pressed: true, .. }));
+        match (pressed.next(), pressed.next()) {
+            (None, None) => CaptureKeys::Quiet,
+            (Some(egui::Event::Key { key: egui::Key::Enter, repeat: false, modifiers, .. }), None)
+                if *modifiers == egui::Modifiers::NONE => CaptureKeys::Enter,
+            _ => CaptureKeys::Competing,
+        }
+    })
 }
 
-fn confirm_intent(edge: DraftEdge, pointer_confirm: bool, key_batch: bool, pointer_batch: bool) -> bool {
+fn confirm_intent(edge: DraftEdge, pointer_confirm: bool, keys: CaptureKeys, pointer_batch: bool) -> bool {
     match edge {
         DraftEdge::Cancel => false,
-        DraftEdge::Confirm => !pointer_confirm && !pointer_batch,
-        DraftEdge::None => pointer_confirm && pointer_batch && !key_batch,
+        DraftEdge::Confirm => !pointer_confirm && !pointer_batch && keys != CaptureKeys::Competing,
+        DraftEdge::None => pointer_confirm && pointer_batch && keys == CaptureKeys::Quiet,
     }
+}
+
+fn opener_id(which: Which) -> Id {
+    let key = match which { Which::Guide => GUIDE, Which::Quick => QUICK };
+    Id::unique(("bp-set-row", OVERLAY, key))
+}
+
+fn owns_capture(draft: &Draft, current: Option<EditScope>, focus: Option<Id>) -> bool {
+    current == Some(draft.scope) && focus == Some(opener_id(draft.which))
+}
+
+fn close_capture(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, draft: &Draft) {
+    // A modal close is not a navigation request. Only this live opener may
+    // reclaim its original Settings row; a different visit/owner/focus wins.
+    let current = Visit::current(bp, f, ctx).map(edit_scope);
+    if owns_capture(draft, current, bp.focus.current) {
+        let id = opener_id(draft.which);
+        bp.focus.pause_frame();
+        bp.settings.last_focus = Some(id);
+        bp.preferred = Some(id);
+    }
+    menu_chords::store_draft(ctx,None);
+    ctx.request_repaint();
 }
 
 fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current: Option<EditScope>) {
     if !menu_chords::retain_draft(ctx,current) { return; }
     let Some(mut draft) = menu_chords::draft(ctx) else { return; };
-    let view = f.app.prefs.menu_chord_view(Some(draft.scope.owner));
-    if view.pair != draft.initial || view.pending {
+    let admitted_pass = ctx.current_pass_index() == 0 && !ctx.will_discard();
+    if admitted_pass && !owns_capture(&draft, current, bp.focus.current) {
+        // The root modal fence still drains the original batch, but a
+        // replaced row must never resume or commit its old draft.
         menu_chords::store_draft(ctx,None);
+        ctx.request_repaint();
         return;
     }
-    let admitted_pass = ctx.current_pass_index() == 0 && !ctx.will_discard();
+    let view = f.app.prefs.menu_chord_view(Some(draft.scope.owner));
+    if view.pair != draft.initial || view.pending {
+        close_capture(bp,f,ctx,&draft);
+        return;
+    }
     // Keep only the fact of a competing key batch, never the input contents.
     // Inspect before take_draft_edge consumes even rejected keys.
     let key_batch = capture_key_batch(ctx);
     let edge = menu_chords::take_draft_edge(ctx,&mut draft);
     if edge == DraftEdge::Cancel {
-        menu_chords::store_draft(ctx,None);
-        ctx.request_repaint();
+        close_capture(bp,f,ctx,&draft);
         return;
     }
     // A confirm only consents to the replacement already presented. A
@@ -159,7 +201,7 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
                 ui.colored_label(Color32::from_rgb(255,181,100), t!("Invalid shortcut"));
             }
             let edited = ui.horizontal_wrapped(|ui| {
-                let pointer_edit = admitted_pass && stable && !key_batch && edge != DraftEdge::Confirm;
+                let pointer_edit = admitted_pass && stable && key_batch == CaptureKeys::Quiet && edge != DraftEdge::Confirm;
                 let unbind = ui.add_enabled(pointer_edit, egui::Button::new(t!("Unbind")))
                     .clicked_by(egui::PointerButton::Primary);
                 let reset = ui.add_enabled(pointer_edit, egui::Button::new(t!("Reset to default")))
@@ -194,19 +236,17 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
     // A fresh explicit modal action only; B/Escape never confirms or enters
     // lower settings navigation. A stale owner or visit cannot save.
     if cancel || panel.should_close() {
-        menu_chords::store_draft(ctx,None);
-        ctx.request_repaint();
+        close_capture(bp,f,ctx,&draft);
         return;
     }
     if let Some(replacement) = shown.confirmed(&draft, stable, edited,
         confirm_intent(edge, confirm, key_batch, pointer)) {
         let current = Visit::current(bp,f,ctx).map(edit_scope);
-        if current == Some(draft.scope)
+        if owns_capture(&draft, current, bp.focus.current)
             && ctx.current_pass_index() == 0 && !ctx.will_discard()
             && f.app.prefs.request_menu_chords(draft.scope.owner,view,replacement)
         {
-            menu_chords::store_draft(ctx,None);
-            ctx.request_repaint();
+            close_capture(bp,f,ctx,&draft);
             return;
         }
     }
@@ -274,17 +314,17 @@ mod tests {
         // A reducer can return None despite a competing captured key(s),
         // including a retyped identical chord. No pointer action can use it.
         assert!(shown.confirmed(&draft, true, false,
-            confirm_intent(DraftEdge::None, true, true, true)).is_none());
-        assert!(!confirm_intent(DraftEdge::None, true, false, false));
-        assert!(!confirm_intent(DraftEdge::Confirm, true, true, true));
-        assert!(!confirm_intent(DraftEdge::Confirm, false, false, true)); // pad A + held pointer
-        assert!(!confirm_intent(DraftEdge::Cancel, true, false, true));
+            confirm_intent(DraftEdge::None, true, CaptureKeys::Competing, true)).is_none());
+        assert!(!confirm_intent(DraftEdge::None, true, CaptureKeys::Quiet, false));
+        assert!(!confirm_intent(DraftEdge::Confirm, true, CaptureKeys::Enter, true));
+        assert!(!confirm_intent(DraftEdge::Confirm, false, CaptureKeys::Quiet, true)); // pad A + held pointer
+        assert!(!confirm_intent(DraftEdge::Cancel, true, CaptureKeys::Quiet, true));
         assert!(shown.confirmed(&draft, true, false,
-            confirm_intent(DraftEdge::None, true, false, true)).is_some());
+            confirm_intent(DraftEdge::None, true, CaptureKeys::Quiet, true)).is_some());
         assert!(shown.confirmed(&draft, true, false,
-            confirm_intent(DraftEdge::Confirm, false, false, false)).is_some()); // pad
+            confirm_intent(DraftEdge::Confirm, false, CaptureKeys::Quiet, false)).is_some()); // pad
         assert!(shown.confirmed(&draft, true, false,
-            confirm_intent(DraftEdge::Confirm, false, true, false)).is_some()); // bare Enter
+            confirm_intent(DraftEdge::Confirm, false, CaptureKeys::Enter, false)).is_some()); // bare Enter
     }
 
     #[test]
@@ -307,16 +347,85 @@ mod tests {
                 draft.frame = ctx.cumulative_frame_nr().saturating_sub(1);
                 let shown = ConfirmationView::from_draft(&draft);
                 let competing = capture_key_batch(ctx);
-                assert!(competing);
+                assert_eq!(competing, CaptureKeys::Competing);
                 let edge = menu_chords::take_draft_edge(ctx, &mut draft);
                 assert_eq!(edge, DraftEdge::None);
                 assert_eq!(ConfirmationView::from_draft(&draft), shown);
-                assert!(!capture_key_batch(ctx)); // reducer consumed them
+                assert_eq!(capture_key_batch(ctx), CaptureKeys::Quiet); // reducer consumed them
                 assert!(shown.confirmed(&draft, true, false,
                     confirm_intent(edge, true, competing, true)).is_none());
             });
             output.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn w52_hotkey_repeated_escape_or_chord_cannot_borrow_pad_confirmation() {
+        let key = |key, modifiers, repeat| egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat, modifiers,
+        };
+        for repeated in [
+            key(egui::Key::Escape, egui::Modifiers::NONE, true),
+            key(egui::Key::Tab, egui::Modifiers::SHIFT, true),
+            key(egui::Key::Enter, egui::Modifiers::NONE, true),
+        ] {
+            let ctx = egui::Context::default();
+            let initial = synthetic_draft().initial;
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ctx = ui.ctx();
+                if ctx.current_pass_index() != 0 { return; }
+                let mut draft = synthetic_draft();
+                draft.frame = ctx.cumulative_frame_nr();
+                draft.update(None); // reviewed but not yet committed
+                menu_chords::store_draft(ctx,Some(draft));
+            }).textures_delta.clear();
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ctx = ui.ctx();
+                if ctx.current_pass_index() != 0 { return; }
+                // Inject exactly the synthetic repeat that the existing
+                // capture reducer receives after native queue admission.
+                ctx.input_mut(|i| i.events.push(repeated.clone()));
+                menu_chords::queue_draft_pad(ctx,DraftEdge::Confirm);
+                let mut draft = menu_chords::draft(ctx).unwrap();
+                let presented = ConfirmationView::from_draft(&draft);
+                let keys = capture_key_batch(ctx);
+                assert_eq!(keys,CaptureKeys::Competing);
+                let edge = menu_chords::take_draft_edge(ctx,&mut draft);
+                assert_eq!(edge,DraftEdge::Confirm); // existing pad reducer
+                assert_eq!(draft.initial,initial);
+                assert_eq!(capture_key_batch(ctx),CaptureKeys::Quiet);
+                assert!(presented.confirmed(&draft,true,false,
+                    confirm_intent(edge,false,keys,false)).is_none());
+                // Fresh explicit Back still owns the batch and never stores
+                // an exit key, despite the pending valid candidate.
+                menu_chords::store_draft(ctx,Some(draft.clone()));
+                menu_chords::queue_draft_pad(ctx,DraftEdge::Cancel);
+                let mut draft = menu_chords::draft(ctx).unwrap();
+                let edge = menu_chords::take_draft_edge(ctx,&mut draft);
+                assert_eq!(edge,DraftEdge::Cancel);
+                assert!(!confirm_intent(edge,false,CaptureKeys::Quiet,false));
+                assert_eq!(draft.initial,initial);
+                menu_chords::store_draft(ctx,None);
+                assert!(menu_chords::modal_fenced(ctx));
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_hotkey_capture_remains_owned_by_exact_opener_and_visit() {
+        let draft = synthetic_draft();
+        let original = draft.initial.clone();
+        assert!(owns_capture(&draft,Some(draft.scope),Some(opener_id(Which::Guide))));
+        assert!(!owns_capture(&draft,Some(draft.scope),Some(opener_id(Which::Quick))));
+        assert!(!owns_capture(&draft,Some(draft.scope),None));
+        assert!(!owns_capture(&draft,None,Some(opener_id(Which::Guide))));
+        let mut next = draft.scope;
+        next.visit += 1;
+        assert!(!owns_capture(&draft,Some(next),Some(opener_id(Which::Guide))));
+        next = draft.scope;
+        next.owner = crate::app::ScreenshotUiScope::synthetic(1002,2,Some(3));
+        assert!(!owns_capture(&draft,Some(next),Some(opener_id(Which::Guide))));
+        assert_eq!(draft.initial,original);
     }
 
     #[test]
