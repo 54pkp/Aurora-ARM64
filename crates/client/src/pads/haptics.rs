@@ -1117,6 +1117,8 @@ pub struct DualStageTriggerState {
     soft_trough: f32,
     soft_armed_hair: bool,
     full_peak: f32,
+    full_trough: f32,
+    full_armed_hair: bool,
     hip_lock: HipFireLock,
 }
 
@@ -1136,6 +1138,8 @@ impl DualStageTriggerState {
             soft_trough: 0.0,
             soft_armed_hair: false,
             full_peak: 0.0,
+            full_trough: 0.0,
+            full_armed_hair: false,
             hip_lock: HipFireLock::None,
         }
     }
@@ -1156,6 +1160,8 @@ impl DualStageTriggerState {
         self.soft_trough = 0.0;
         self.soft_armed_hair = false;
         self.full_peak = 0.0;
+        self.full_trough = 0.0;
+        self.full_armed_hair = false;
         self.hip_lock = HipFireLock::None;
     }
 
@@ -1223,17 +1229,31 @@ impl DualStageTriggerState {
             }
         }
 
-        // Full stage with peak-release hysteresis.
+        // Full stage has its own release valley. A release above the full
+        // threshold must not be treated as a new pull at the same travel.
         if self.full_active {
             if a > self.full_peak {
                 self.full_peak = a;
             }
             if a <= 0.0 || a <= (self.full_peak - delta).max(0.0) {
                 self.full_active = false;
+                self.full_trough = a;
+                self.full_armed_hair = a >= cfg.full_pull_threshold;
             }
-        } else if a >= cfg.full_pull_threshold {
-            self.full_active = true;
-            self.full_peak = a;
+        } else {
+            if a < self.full_trough {
+                self.full_trough = a;
+            }
+            if a < cfg.full_pull_threshold {
+                self.full_armed_hair = false;
+            }
+            let engage = a >= cfg.full_pull_threshold && (!self.full_armed_hair
+                || a >= (self.full_trough + delta).min(1.0));
+            if engage {
+                self.full_active = true;
+                self.full_peak = a;
+                self.full_armed_hair = false;
+            }
         }
     }
 
@@ -2062,6 +2082,32 @@ mod tests {
             ControllerErgonomicsProfile::thumbstick_led_label(false),
             ControllerErgonomicsProfile::thumbstick_led_label(true)
         );
+    }
+
+    #[test]
+    fn w52_hair_full_release_above_threshold_requires_new_movement() {
+        let cfg = DualStageTriggerConfig {
+            mode: TriggerResponseMode::HairTrigger, ..Default::default()
+        };
+        let mut left = DualStageTriggerState::new(cfg);
+        let mut right = DualStageTriggerState::new(cfg);
+        assert!(left.evaluate(1.0).full_active);
+        assert!(right.evaluate(1.0).full_active);
+        for a in [0.91, 0.91, 0.91, 0.905, 0.905, 0.94] {
+            assert!(!left.evaluate(a).full_active);
+            assert!(right.evaluate(1.0).full_active);
+        }
+        assert!(left.evaluate(1.0).full_active);
+        assert!(!left.evaluate(0.91).full_active);
+        assert!(!left.evaluate(0.89).full_active);
+        assert!(left.evaluate(0.91).full_active);
+        assert!(!right.evaluate(0.91).full_active);
+        right.reset();
+        assert!(right.evaluate(0.91).full_active);
+        left.evaluate(1.0);
+        assert!(!left.evaluate(0.91).full_active);
+        left.set_config(cfg);
+        assert!(left.evaluate(0.91).full_active);
     }
 
     #[test]
