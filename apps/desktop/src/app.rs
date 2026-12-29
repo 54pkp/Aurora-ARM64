@@ -5614,6 +5614,14 @@ impl SteamApp {
                 }
             }
         });
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            use raw_window_handle::{HasDisplayHandle as _, RawDisplayHandle};
+            let wayland = cc.display_handle().is_ok_and(|d| matches!(d.as_raw(), RawDisplayHandle::Wayland(_)));
+            // Seed the launch worker before it can consume a real request.
+            publish_overlay_launch_preference(wayland, demo, None, prefs.overlay_enabled,
+                client::set_overlay_enabled);
+        }
         let client = if demo {
             crate::demo::spawn(rt.handle(), &local, sink)
         } else {
@@ -7760,6 +7768,10 @@ impl SteamApp {
     }
 
     pub fn apply_actions(&mut self, ctx: &egui::Context, actions: Vec<Action>) {
+        if !actions.is_empty() {
+            // A drawer can edit the flag and hand back actions in one pass.
+            self.sync_overlay_launch_preference();
+        }
         let now = ctx.input(|i| i.time);
         for a in actions {
             match a {
@@ -7978,6 +7990,21 @@ impl SteamApp {
         { return false; }
         self.sync_network_share(); // immediate narrow; a broader value is still pending
         true
+    }
+
+    fn apply_overlay_launch_preference(&mut self, enabled: bool) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        publish_overlay_launch_preference(self.tray.wayland(), self.demo,
+            Some(self.prefs.overlay_enabled), enabled, client::set_overlay_enabled);
+        self.prefs.overlay_enabled = enabled;
+    }
+
+    fn sync_overlay_launch_preference(&mut self) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.tray.wayland() && !self.demo {
+            let enabled = self.flags.lock().unwrap_or_else(|e| e.into_inner()).overlay_enabled;
+            self.apply_overlay_launch_preference(enabled);
+        }
     }
 
     fn sync_client_preferences(&mut self, force: bool) {
@@ -9995,11 +10022,28 @@ impl SteamApp {
     }
 }
 
+// Publish only the next-launch preference. Per-app opt-outs and a
+// running game's already-created overlay are not changed here.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn publish_overlay_launch_preference(
+    wayland: bool,
+    demo: bool,
+    previous: Option<bool>,
+    enabled: bool,
+    publish: impl FnOnce(bool),
+) {
+    if wayland && !demo && previous != Some(enabled) {
+        publish(enabled);
+    }
+}
+
 impl eframe::App for SteamApp {
     /// Runs before every frame, and also while the window gets no frames
     /// (minimized or behind a fullscreen game on Wayland). This drives the
     /// in-game overlay and handles the window overlay's shortcut.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Hidden ROOT still routes queued launches and Steam links.
+        self.sync_overlay_launch_preference();
         if ctx.viewport_id() == egui::ViewportId::ROOT && !self.demo && !self.exiting {
             self.bigpicture.initialize_root_view_scale(&mut self.prefs);
         }
@@ -10134,6 +10178,8 @@ impl eframe::App for SteamApp {
             // A full Pages UI here belongs to the independent layer host,
             // not to ROOT. It determines whether that host may park.
             crate::bigpicture::frame_pacer::with_drawer_pass(|| crate::bigpicture::odin::logic(self, ctx));
+            // The independent QAM may edit settings without a ROOT UI frame.
+            self.sync_overlay_launch_preference();
             crate::odin_sway::feedback::schedule_close_sample(&self._rt);
             let quiet = self.quiet_game_root(ctx);
             if self.drm_root_quiet.swap(quiet, std::sync::atomic::Ordering::AcqRel)
@@ -10333,7 +10379,7 @@ impl eframe::App for SteamApp {
             self.prefs.smooth_scroll = f.smooth_scroll;
             self.prefs.cap_fps = f.cap_fps;
             self.prefs.drm_host_ack = f.drm_host_ack;
-            self.prefs.overlay_enabled = f.overlay_enabled;
+            self.apply_overlay_launch_preference(f.overlay_enabled);
             self.prefs.fps_counter = f.fps_counter;
             self.prefs.fps_high_contrast = f.fps_high_contrast;
             self.prefs.show_whats_new = f.show_whats_new;
@@ -10402,6 +10448,7 @@ impl eframe::App for SteamApp {
                 crate::launch_popup::show(self, &ctx);
             }
             crate::tray::show(self, &ctx);
+            self.sync_overlay_launch_preference();
             let env = Env {
                 state: &self.state,
                 local: &self.local,
@@ -10730,6 +10777,9 @@ impl eframe::App for SteamApp {
             crate::tray::show(self, &ctx);
         }
 
+        // Settings/QAM run during the draw above; background launch reviews
+        // below may dispatch immediately rather than enqueueing an Action.
+        self.sync_overlay_launch_preference();
         let env = Env {
             state: &self.state,
             local: &self.local,
@@ -10819,6 +10869,7 @@ impl eframe::App for SteamApp {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.sync_overlay_launch_preference();
         self.sync_client_preferences(true);
         self.refresh_popups();
         self.prefs.steam_profile_ui = self.flags.lock().unwrap().steam_profile_ui;
@@ -11072,6 +11123,53 @@ fn sync_texture(
 #[cfg(test)]
 mod tests {
     use super::{Prefs, ScreenshotUiScope, clamp_position_to_monitor, clamp_window_to_monitor, safe_work_area};
+
+    #[test]
+    fn launch_overlay_restores_saved_off_on_a_fresh_real_client() {
+        use crate::builtin::settings::AppFlags;
+        let mut prefs = Prefs::default();
+        assert!(prefs.overlay_enabled);
+        let flags = AppFlags { overlay_enabled: false, ..AppFlags::default() };
+        let bytes = prefs.with_save_snapshot(flags, false, |snapshot| serde_json::to_vec(snapshot).unwrap());
+        let restored: Prefs = serde_json::from_slice(&bytes).unwrap();
+        let mut launch_value = true; // worker default before publishing
+        super::publish_overlay_launch_preference(true, false, None, restored.overlay_enabled,
+            |value| launch_value = value);
+        assert!(!launch_value);
+        assert!(prefs.overlay_enabled); // serialization alone did not consume the transition
+    }
+
+    #[test]
+    fn launch_overlay_toggle_publishes_edges_without_changing_app_opt_outs() {
+        use std::cell::Cell;
+        let launch_value = Cell::new(true);
+        let opted_out = Cell::new(false);
+        let publish = |value| launch_value.set(value);
+        let read_launch = || launch_value.get() && !opted_out.get();
+        super::publish_overlay_launch_preference(true, false, Some(true), false, publish);
+        assert!(!read_launch());
+        opted_out.set(true); // independent app edit during global Off
+        super::publish_overlay_launch_preference(true, false, Some(false), true, publish);
+        assert!(!read_launch());
+        opted_out.set(false);
+        assert!(read_launch());
+        super::publish_overlay_launch_preference(true, false, Some(true), true,
+            |_| panic!("unchanged frame must not republish"));
+        super::publish_overlay_launch_preference(true, false, Some(true), false, publish);
+        assert!(!read_launch());
+    }
+
+    #[test]
+    fn launch_overlay_demo_and_non_wayland_never_publish() {
+        for (wayland, demo) in [(true, true), (false, false), (false, true)] {
+            for prior in [None, Some(false), Some(true)] {
+                for enabled in [false, true] {
+                    super::publish_overlay_launch_preference(wayland, demo, prior, enabled,
+                        |_| panic!("non-production startup or edit must not publish"));
+                }
+            }
+        }
+    }
 
     #[test]
     fn steam_deck_1280x800_window_clamping_clears_kde_taskbar() {
