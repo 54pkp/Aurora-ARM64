@@ -45,6 +45,54 @@ pub(super) fn card_geometry(card: Rect, scale: f32) -> Option<(Rect,Rect)> {
     (card.contains_rect(button) && card.contains_rect(label) && label.is_positive()).then_some((label,button))
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ConfirmationView {
+    scope: EditScope,
+    which: Which,
+    opened: u64,
+    pair: Option<menu_chords::MenuChords>,
+}
+
+impl ConfirmationView {
+    fn from_draft(draft: &Draft) -> Self {
+        Self { scope: draft.scope, which: draft.which, opened: draft.frame, pair: draft.replacement() }
+    }
+
+    fn confirmed(&self, draft: &Draft, stable: bool, edited: bool, confirm: bool)
+        -> Option<menu_chords::MenuChords>
+    {
+        (stable && !edited && confirm && *self == Self::from_draft(draft))
+            .then(|| self.pair.clone()).flatten()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ConfirmationFence {
+    shown: Option<(u64, ConfirmationView)>,
+    blocked: bool,
+    retire_pointer: bool,
+}
+
+impl ConfirmationFence {
+    fn observe(&mut self, frame: u64, shown: ConfirmationView, pointer: bool) -> bool {
+        let continuous = self.shown.as_ref().is_some_and(|(old_frame, old)| {
+            (*old_frame == frame || old_frame.checked_add(1) == Some(frame)) && *old == shown
+        });
+        let blocked_this_frame = self.blocked
+            && self.shown.as_ref().is_some_and(|(old_frame, _)| *old_frame == frame);
+        self.retire_pointer |= !continuous && pointer;
+        self.blocked = !continuous || blocked_this_frame || (self.retire_pointer && pointer);
+        if !pointer { self.retire_pointer = false; }
+        self.shown = Some((frame, shown));
+        !self.blocked
+    }
+
+    fn edited(&mut self, pointer: bool) {
+        self.shown = None;
+        self.retire_pointer |= pointer;
+    }
+}
+
 fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current: Option<EditScope>) {
     if !menu_chords::retain_draft(ctx,current) { return; }
     let Some(mut draft) = menu_chords::draft(ctx) else { return; };
@@ -59,6 +107,16 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
         ctx.request_repaint();
         return;
     }
+    // A confirm only consents to the replacement already presented. A
+    // changed key and pointer Confirm, or pad A and a pointer reset/unbind,
+    // can arrive in the same frame even though neither intended both actions.
+    let shown = ConfirmationView::from_draft(&draft);
+    let (down, pointer_edge) = ctx.input(|i| (i.pointer.primary_down(),
+        i.pointer.primary_pressed() || i.pointer.primary_released()));
+    let pointer = down || pointer_edge;
+    let witness_key = Id::unique(("w52-menu-chord-confirmation", ctx.viewport_id()));
+    let mut fence = ctx.data(|d| d.get_temp::<ConfirmationFence>(witness_key)).unwrap_or_default();
+    let stable = fence.observe(ctx.cumulative_frame_nr(), shown.clone(), pointer);
     let width = (540.0 * f.s).min(ctx.content_rect().width()*0.86).max(1.0);
     let scale = f.s.max(0.5);
     let panel = egui::Modal::new(Id::unique(("w50-menu-chord-modal",ctx.viewport_id())))
@@ -78,19 +136,29 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
             } else if draft.invalid {
                 ui.colored_label(Color32::from_rgb(255,181,100), t!("Invalid shortcut"));
             }
-            ui.horizontal_wrapped(|ui| {
-                if ui.button(t!("Unbind")).clicked() { draft.update(None); }
-                if ui.button(t!("Reset to default")).clicked() { draft.reset(); }
-            });
+            let edited = ui.horizontal_wrapped(|ui| {
+                let unbind = ui.button(t!("Unbind")).clicked();
+                let reset = ui.button(t!("Reset to default")).clicked();
+                match (unbind, reset) {
+                    (true, false) => draft.update(None),
+                    (false, true) => draft.reset(),
+                    _ => {}
+                }
+                unbind || reset
+            }).inner;
             ui.add_space(12.0*scale);
-            let valid = draft.replacement().is_some();
+            let valid = stable && !edited && shown.pair.is_some();
             ui.horizontal_wrapped(|ui| {
                 let confirm = ui.add_enabled(valid,egui::Button::new(t!("Confirm"))).clicked();
                 let cancel = ui.button(t!("Cancel")).clicked();
-                (confirm,cancel)
+                (confirm,cancel,edited)
             }).inner
         });
-    let (confirm,cancel)=panel.inner;
+    let (confirm,cancel,edited)=panel.inner;
+    if edited { fence.edited(pointer); }
+    ctx.data_mut(|d| d.insert_temp(witness_key, fence));
+    // Paint a quiet frame after a retired release as well as after a key edit.
+    if edited || (!stable && !down) { ctx.request_repaint(); }
     // A fresh explicit modal action only; B/Escape never confirms or enters
     // lower settings navigation. A stale owner or visit cannot save.
     if cancel || panel.should_close() {
@@ -98,7 +166,7 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
         ctx.request_repaint();
         return;
     }
-    if (confirm || edge == DraftEdge::Confirm) && let Some(replacement)=draft.replacement() {
+    if let Some(replacement) = shown.confirmed(&draft, stable, edited, confirm || edge == DraftEdge::Confirm) {
         let current = Visit::current(bp,f,ctx).map(edit_scope);
         if current == Some(draft.scope)
             && ctx.current_pass_index() == 0 && !ctx.will_discard()
@@ -117,7 +185,7 @@ fn begin_row(key: &'static str, title: &'static str, visit: Option<Visit>, frame
 {
     action_row(key, "", title, act(move |bp,f,ctx| {
         let Some(visit) = visit else { return };
-        if shown.pending || menu_chords::draft(ctx).is_some()
+        if shown.pending || menu_chords::modal_fenced(ctx)
             || Visit::current(bp,f,ctx) != Some(visit) || !bp.w21_settings_body_confirm_scope()
             || bp.focus.current != Some(Id::unique(("bp-set-row",OVERLAY,key)))
             || ctx.cumulative_frame_nr() != frame || ctx.current_pass_index()!=0 || ctx.will_discard()
@@ -141,6 +209,55 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn synthetic_draft() -> Draft {
+        Draft::new(EditScope { owner: crate::app::ScreenshotUiScope::synthetic(1001, 2, Some(3)),
+            visit: 4, opened: 5, viewport: egui::ViewportId::ROOT },
+            Which::Guide, menu_chords::MenuChords::default(), 6)
+    }
+
+    #[test]
+    fn w52_hotkey_confirmation_only_commits_the_presented_candidate() {
+        let mut draft = synthetic_draft();
+        let initial = ConfirmationView::from_draft(&draft);
+        assert_eq!(initial.confirmed(&draft, true, false, true).as_ref(), initial.pair.as_ref());
+        draft.update(None);
+        assert!(initial.confirmed(&draft, true, false, true).is_none());
+        let unbound = ConfirmationView::from_draft(&draft);
+        assert!(unbound.confirmed(&draft, true, true, true).is_none()); // mixed A/Unbind
+        assert!(unbound.confirmed(&draft, true, false, false).is_none());
+        assert!(unbound.confirmed(&draft, true, false, true).unwrap().get(Which::Guide).is_none());
+        let conflict = draft.initial.get(Which::Quick).cloned();
+        draft.update(conflict);
+        assert!(ConfirmationView::from_draft(&draft).confirmed(&draft, true, false, true).is_none());
+        draft.reset();
+        assert_eq!(ConfirmationView::from_draft(&draft), initial);
+    }
+
+    #[test]
+    fn w52_hotkey_confirmation_retires_held_pointer_and_new_visit() {
+        let mut draft = synthetic_draft();
+        let mut fence = ConfirmationFence::default();
+        let at_default = ConfirmationView::from_draft(&draft);
+        assert!(!fence.observe(7, at_default.clone(), false));
+        assert!(!fence.observe(7, at_default.clone(), false)); // same paint pass
+        assert!(fence.observe(8, at_default, true));
+        draft.update(None);
+        let changed = ConfirmationView::from_draft(&draft);
+        assert!(!fence.observe(9, changed.clone(), true)); // captured key with held pointer
+        assert!(!fence.observe(10, changed.clone(), true)); // stale release cannot confirm
+        assert!(fence.observe(11, changed.clone(), false));
+        assert!(fence.observe(12, changed.clone(), true)); // new press
+        assert!(fence.observe(13, changed.clone(), true)); // new release
+        fence.edited(true); // reset/unbind button won this batch
+        assert!(!fence.observe(14, changed.clone(), true));
+        assert!(fence.observe(15, changed, false));
+        draft.scope.visit += 1;
+        let replacement = ConfirmationView::from_draft(&draft);
+        assert!(!fence.observe(16, replacement.clone(), false));
+        assert!(fence.observe(17, replacement.clone(), false));
+        assert!(!fence.observe(19, replacement, false)); // the modal wasn't presented in between
+    }
+
     #[test]
     fn w50_hotkey_card_preserves_separate_positive_label_and_button_at_scales() {
         for factor in [1.0,1.25,1.5] {
