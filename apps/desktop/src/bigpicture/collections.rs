@@ -2776,16 +2776,47 @@ pub(crate) fn resolve_collection_member(owner: SteamId, member: &Member, catalog
     Some(row.clone())
 }
 
+// Keep the complete native/shortcut route namespaces separate. This is the
+// exact route key, not a secondary hash, title, or persisted shortcut identity.
+fn collection_route_index_key(route: CollectionMemberRoute) -> (u8, u64) {
+    match route {
+        CollectionMemberRoute::Steam(id) => (0, u64::from(id)),
+        CollectionMemberRoute::Shortcut(id) => (1, id.value()),
+    }
+}
+
 pub(crate) fn resolve_collection_set(owner: SteamId, members: &BTreeSet<Member>, catalog: &[CollectionCatalogRow])
     -> CollectionResolution {
+    if owner == 0 || members.is_empty() {
+        return CollectionResolution { rows: Vec::new(), missing: members.len() };
+    }
+    // One pass over this owner's current catalog. Index every valid row,
+    // including non-members: outside rows can still make a route ambiguous.
+    // Neither index is retained between calls or used for click-time proof.
+    let mut by_member = BTreeMap::new();
+    let mut unique_route = BTreeMap::new();
+    for row in catalog.iter().filter(|row| row.valid(owner)) {
+        by_member.entry(&row.member).and_modify(|slot| *slot = None).or_insert(Some(row));
+        unique_route.entry(collection_route_index_key(row.route)).and_modify(|unique| *unique = false).or_insert(true);
+    }
+
     let mut rows = Vec::new();
     let mut seen = BTreeSet::new();
     let mut missing = 0;
     for member in members {
-        let Some(row) = resolve_collection_member(owner, member, catalog) else {
-            missing += 1; continue;
+        let resolved = (|| {
+            if !member.valid(owner) { return None; }
+            let wanted = member.resolved_identity()?;
+            let row = (*by_member.get::<Member>(&wanted)?)?;
+            // With a unique identity, any second valid row on this route
+            // necessarily belongs to a different member. Never pick a winner.
+            (unique_route.get(&collection_route_index_key(row.route)) == Some(&true)).then_some(row)
+        })();
+        let Some(row) = resolved else {
+            missing += 1;
+            continue;
         };
-        if seen.insert(row.member.clone()) { rows.push(row); }
+        if seen.insert(&row.member) { rows.push(row.clone()); }
     }
     rows.sort_by(|a,b| a.title.to_lowercase().cmp(&b.title.to_lowercase()).then(a.member.cmp(&b.member)));
     CollectionResolution { rows, missing }
@@ -5374,6 +5405,91 @@ mod tests {
         assert!(upsert_local_shelf_collection(41, &"A".repeat(129), &[10]).is_err());
         let too_many: Vec<u32> = (1..=4097).collect();
         assert!(upsert_local_shelf_collection(41, "Huge", &too_many).is_err());
+    }
+
+    #[test]
+    fn w52_static_collection_index_matches_old_scan_for_4096_saved_members() {
+        use client::collections::local::ShortcutSource;
+
+        let owner = 41;
+        let steam = |row_owner, id, route| CollectionCatalogRow {
+            owner: row_owner, member: Member::Steam(id),
+            title: if id % 2 == 0 { "Same title".into() } else { "same title".into() },
+            route: CollectionMemberRoute::Steam(route), login: 4,
+            facts: local::FacetFacts { categories: vec![id % 3], ..Default::default() },
+        };
+        let shortcut = |actor, app_id, entity: &str| Member::Shortcut {
+            owner: actor, app_id, source: ShortcutSource::Plugin, entity: entity.repeat(64),
+        };
+        let shortcut_row = |row_owner, member, key| CollectionCatalogRow {
+            owner: row_owner, member, title: "Same title".into(), route: CollectionMemberRoute::Shortcut(key),
+            login: 4, facts: Default::default(),
+        };
+        let old = shortcut(owner, 9001, "a");
+        let moved = shortcut(owner, 9002, "b");
+        let duplicate = shortcut(owner, 9003, "c");
+        let duplicate_exact = shortcut(owner, 9004, "d");
+        let collision = shortcut(owner, 9005, "e");
+        let isolated = shortcut(owner, 9006, "f");
+        let foreign = shortcut(owner + 1, 9007, "1");
+        let low_alias = Member::Legacy(17);
+        let high_id = 0x8000_004d;
+        let current_moved = shortcut_row(owner, moved.clone(), Id::new("current-route"));
+        let current_isolated = shortcut_row(owner, isolated.clone(), Id::new("isolated-route"));
+        let duplicated_row = shortcut_row(owner, duplicate_exact.clone(), Id::new("duplicate-exact"));
+        let contested_route = Id::new("contested-route");
+        let isolated_route = Id::new("isolated-route");
+
+        let mut catalog: Vec<_> = (1..=8192).rev().map(|id| steam(owner, id, id)).collect();
+        catalog.extend([
+            steam(owner + 1, 10_000, 10_000),
+            steam(owner, 10_001, 1), // Wrong typed route cannot poison the real Steam(1).
+            steam(owner, 9001, 9001),
+            steam(owner, high_id, high_id),
+            shortcut_row(owner, shortcut(owner, high_id, "2"), Id::new("old-untyped")),
+            shortcut_row(owner, shortcut(owner, 9001, "3"), Id::new("old-reused-route")),
+            current_moved.clone(),
+            shortcut_row(owner, duplicate.clone(), Id::new("duplicate-one")),
+            shortcut_row(owner, duplicate.clone(), Id::new("duplicate-two")),
+            duplicated_row.clone(),
+            duplicated_row,
+            shortcut_row(owner, collision.clone(), contested_route),
+            shortcut_row(owner, shortcut(owner, 9008, "4"), contested_route), // Not a saved member.
+            current_isolated.clone(),
+            shortcut_row(owner + 1, foreign.clone(), isolated_route),
+            shortcut_row(owner, foreign.clone(), isolated_route), // Wrong inner owner.
+            shortcut_row(owner, shortcut(owner, 9009, "z"), isolated_route), // Invalid identity.
+        ]);
+        let mut members: BTreeSet<_> = (1..=4084).map(Member::Steam).collect();
+        members.extend([
+            low_alias, Member::Legacy(high_id), Member::Steam(0), Member::Steam(10_000),
+            Member::Steam(10_001), old, moved, duplicate, duplicate_exact, collision, isolated, foreign,
+        ]);
+        assert_eq!(members.len(), 4096);
+
+        // The retained single-target click guard is the exact old resolver.
+        let mut reference = CollectionResolution { rows: Vec::new(), missing: 0 };
+        let mut seen = BTreeSet::new();
+        for member in &members {
+            match resolve_collection_member(owner, member, &catalog) {
+                Some(row) => {
+                    if seen.insert(row.member.clone()) { reference.rows.push(row); }
+                }
+                None => reference.missing += 1,
+            }
+        }
+        reference.rows.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()).then(a.member.cmp(&b.member)));
+        assert_eq!((reference.rows.len(), reference.missing), (4086, 9));
+        assert!(reference.rows.contains(&current_moved));
+        assert!(reference.rows.contains(&current_isolated));
+        assert_eq!(resolve_collection_set(owner, &members, &catalog), reference);
+        catalog.reverse();
+        assert_eq!(resolve_collection_set(owner, &members, &catalog), reference);
+
+        assert_eq!(resolve_collection_set(owner, &BTreeSet::new(), &catalog),
+            CollectionResolution { rows: Vec::new(), missing: 0 });
+        assert_eq!(resolve_collection_set(0, &members, &catalog),
+            CollectionResolution { rows: Vec::new(), missing: members.len() });
     }
 
     #[test]
