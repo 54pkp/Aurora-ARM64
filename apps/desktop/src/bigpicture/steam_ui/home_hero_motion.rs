@@ -39,6 +39,47 @@ impl Art {
     }
 }
 
+// A terminal miss must not show the previous app. Remember just enough to
+// recognize a direct reversal to that same still-resident source, without
+// keeping a GPU handle or treating the snapshot as a presentation layer.
+#[derive(Clone)]
+struct FailedRetarget {
+    app: AppId,
+    missed: AppId,
+    uri: String,
+    texture: SizedTexture,
+    custom: bool,
+    elapsed: f64,
+}
+
+impl FailedRetarget {
+    fn matches(&self, art: &Art) -> bool {
+        if self.app != art.app || self.custom != art._owner.is_some() {
+            return false;
+        }
+        if self.custom {
+            return self.uri == art.uri && self.texture.id == art.texture.id;
+        }
+        self.uri == art.uri
+            || parse_sized(&self.uri).zip(parse_sized(&art.uri)).is_some_and(
+                |((old, old_cover, _, _), (new, new_cover, _, _))| !old_cover && !new_cover && old == new,
+            )
+    }
+
+    fn leased_still(&self, ctx: &Context, app: AppId) -> Option<Art> {
+        if self.custom || self.app != app {
+            return None;
+        }
+        let art = Art {
+            app,
+            uri: self.uri.clone(),
+            texture: self.texture,
+            _owner: None,
+        };
+        art.retain_for_pass(ctx).then_some(art)
+    }
+}
+
 // The request identity is the Home owner/visit (Scene.scope), app, and full
 // source+bucket. The serial separates demand changes even within one visit.
 #[derive(Clone, PartialEq, Eq)]
@@ -119,6 +160,7 @@ struct Scene {
     clip_reanchor: bool,
     active: Option<Art>,
     inactive: Option<Art>,
+    failed_retarget: Option<FailedRetarget>,
     transition_at: f64,
     // Already-visible swaps own their geometry; pending focus moves must not
     // rewrite the outgoing layer's zoom or reverse its direction mid-flight.
@@ -344,6 +386,9 @@ impl Scene {
     }
 
     fn select(&mut self, id: AppId, index: usize, now: f64) {
+        if self.failed_retarget.as_ref().is_some_and(|old| id != old.app && id != old.missed) {
+            self.failed_retarget = None;
+        }
         if self.selection.is_some_and(|(app, _)| app == id) {
             self.selection = Some((id, index));
             return;
@@ -416,6 +461,11 @@ impl Scene {
         if entering || invisible {
             return custom::Paint::EntryPoster;
         }
+        if !same_layer
+            && let Some(old) = self.failed_retarget.as_ref().filter(|old| old.app == app && old.custom)
+        {
+            return custom::Paint::ResumeAfterMiss { elapsed: old.elapsed.min(2.0 * PERIOD), texture: old.texture.id };
+        }
         let elapsed = if same_layer {
             self.active_elapsed(now).min(2.0 * PERIOD)
         } else {
@@ -425,7 +475,12 @@ impl Scene {
     }
 
     fn custom_keep(&self) -> [Option<AppId>; 2] {
-        [self.active.as_ref().map(|a| a.app), self.inactive.as_ref().map(|a| a.app)]
+        [
+            self.active.as_ref().map(|a| a.app).or_else(|| {
+                self.failed_retarget.as_ref().filter(|a| a.custom).map(|a| a.app)
+            }),
+            self.inactive.as_ref().map(|a| a.app),
+        ]
     }
 
     fn visible_active(&self, app: AppId, animate: bool) -> Option<&Art> {
@@ -437,6 +492,9 @@ impl Scene {
     fn keeps_uri(&self, uri: &str) -> bool {
         self.active.as_ref().is_some_and(|a| a.uri == uri)
             || self.inactive.as_ref().is_some_and(|a| a.uri == uri)
+            // Home's backdrop LRU clears on a neutral frame. Let the bounded
+            // shared texture cache, not that one-frame clear, retire the ID.
+            || self.failed_retarget.as_ref().is_some_and(|a| !a.custom && a.uri == uri)
             || self.preloaded.as_deref() == Some(uri)
             || self.held_upgrade.as_ref().is_some_and(|u| u.uri == uri)
     }
@@ -534,6 +592,9 @@ impl Scene {
             return;
         }
         if let Some(next) = next {
+            let return_elapsed = self.failed_retarget.take()
+                .filter(|old| moving && self.active.is_none() && old.matches(&next))
+                .map_or(0.0, |old| old.elapsed);
             if self.active.as_ref().is_none_or(|old| old.app != next.app) {
                 if self.active.is_some() && moving {
                     self.outgoing_elapsed = if self.sampled_motion { self.active_elapsed(now) } else { 0.0 };
@@ -541,14 +602,28 @@ impl Scene {
                     self.transition_at = now;
                     self.transition_direction = self.direction;
                 }
-                self.focused_at = now;
+                self.focused_at = now - return_elapsed;
                 self.focus_away_at = None;
             }
             self.active = Some(next);
             self.clip_reanchor = false;
         } else if !pending {
-            // A real miss still clears. Pending input cannot blank the
-            // resident image before valid replacement art is ready.
+            // A real miss still clears. Preserve only the last painted
+            // source/pose for an exact reversal; never paint it for the miss.
+            if let (Some(old), Some((missed, _))) = (self.active.as_ref(), self.selection)
+                && moving && self.sampled_motion && old.app != missed
+            {
+                self.failed_retarget = Some(FailedRetarget {
+                    app: old.app,
+                    missed,
+                    uri: old.uri.clone(),
+                    texture: old.texture,
+                    custom: old._owner.is_some(),
+                    elapsed: self.active_elapsed(now),
+                });
+            } else if self.active.is_some() || !moving {
+                self.failed_retarget = None;
+            }
             self.active = None;
             self.inactive = None;
             self.focus_away_at = None;
@@ -744,6 +819,9 @@ pub(super) fn paint(
     // The model can change while Home remains mounted. A removed game is no
     // longer eligible, even as an outgoing image held during a pending load.
     let still_listed = |id: AppId| cards.iter().any(|c| c.app_id != 0 && c.app_id == id);
+    if !animate || scene.failed_retarget.as_ref().is_some_and(|old| !still_listed(old.app)) {
+        scene.failed_retarget = None;
+    }
     if scene.active.as_ref().is_some_and(|a| !still_listed(a.app)) {
         scene.active = None;
     }
@@ -826,7 +904,8 @@ pub(super) fn paint(
             );
         }
         scene.active.as_ref().map(|a| a.uri.clone())
-    } else if hold && scene.visible_active(app, animate).is_some() {
+    } else if hold && (scene.visible_active(app, animate).is_some() || scene.failed_retarget.is_some()) {
+        // A held neutral composition cannot consume a failed return ticket.
         custom::retire_repaint(ctx);
         if selected_resident {
             scene.refresh_held_resolution(ctx, rect.size());
@@ -836,11 +915,12 @@ pub(super) fn paint(
         scene.active.as_ref().map(|a| a.uri.clone())
     } else {
         scene.clear_held_upgrade(ctx);
+        let return_still = scene.failed_retarget.as_ref().and_then(|old| old.leased_still(ctx, app));
         let resident = scene.active.as_ref().filter(|art| art.app == app).or_else(|| {
             retiring_selected_still
                 .as_ref()
                 .filter(|art| art.retain_for_pass(ctx))
-        });
+        }).or(return_still.as_ref());
         let (current, picked, pending) = poll(
             ui,
             rect,
@@ -1666,6 +1746,81 @@ mod tests {
         let (uri, shown) = paint_stills_with_motion(&ctx, &cards, wide, Some(0), 1.20, false);
         assert_eq!(uri.as_deref(), Some(pending_a.as_str()));
         assert!(shown.is_empty());
+    }
+
+    #[test]
+    fn w52_hero_terminal_miss_reverse_recovers_only_leased_a_after_resume_and_resize() {
+        let (ctx, fixture, cards, urls) = w28_still_fixture();
+        let old_size = vec2(640.0, 320.0);
+        let new_size = vec2(720.0, 360.0);
+        let density = ctx.pixels_per_point();
+        let a = home_hero_uri(&urls[0], old_size, density);
+        let b = home_hero_uri(&urls[1], old_size, density);
+        let larger_a = held_resize_uri(&a, new_size, density).unwrap();
+        fixture.set(&a, true);
+        fixture.set(&b, false);
+        fixture.set(&larger_a, false);
+
+        let mut backdrop = None;
+        let mut gpu = std::collections::HashSet::new();
+        let mut draw = |size, css, at, focus, foreground| {
+            let rect = Rect::from_min_size(egui::Pos2::ZERO, size);
+            let mut drawn = Vec::new();
+            let output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(rect), time: Some(at), ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(rect);
+                let mut shapes = Vec::new();
+                let uri = paint(ui, rect, &cards, focus, None, at, css, true, foreground, true, 1, &mut shapes);
+                super::super::sync_home_backdrop(ui.ctx(), &mut backdrop, uri);
+                drawn = shapes.into_iter().map(|shape| {
+                    let egui::Shape::Mesh(mesh) = shape else { panic!("Hero must be a mesh") };
+                    let alpha = mesh.vertices.iter().map(|v| v.color.a()).max().unwrap();
+                    (mesh.texture_id, alpha)
+                }).collect();
+            });
+            // Follow renderer order: apply sets, verify drawn mesh IDs, then free.
+            for (id, delta) in output.textures_delta.set {
+                if delta.pos.is_none() {
+                    gpu.insert(id);
+                }
+            }
+            assert!(drawn.iter().all(|(id, _)| gpu.contains(id)));
+            for id in output.textures_delta.free {
+                gpu.remove(&id);
+            }
+            (backdrop.clone(), drawn)
+        };
+
+        let first = draw(old_size, 1.42, 1.0, Some(0), true);
+        assert_eq!(first.0.as_deref(), Some(a.as_str()));
+        assert_eq!(first.1.len(), 1);
+        let a_id = first.1[0].0;
+        let _ = draw(old_size, 1.42, 26.0, Some(0), true);
+        assert_eq!(draw(old_size, 1.42, 26.04, Some(1), true).1, vec![(a_id, 255)]);
+        let scene = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
+        let frozen_zoom = scene.active_zoom(scene.sample_time.unwrap());
+        assert!(frozen_zoom > 1.09);
+
+        fixture.0.lock().unwrap().remove(&b);
+        ctx.forget_image(&b);
+        assert_eq!(draw(old_size, 1.42, 26.08, Some(1), true), (None, vec![]));
+        assert!(ctx.tex_manager().read().meta(a_id).is_some(), "neutral B must not flush A's valid lease");
+        assert_eq!(draw(new_size, 1.5, 100.0, None, false), (None, vec![]));
+        fixture.set(&home_hero_uri(&urls[1], new_size, density), true); // Late B cannot replace A.
+        assert_eq!(draw(new_size, 1.5, 101.0, Some(0), true), (Some(a.clone()), vec![(a_id, 255)]));
+        let scene = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
+        assert!(scene.inactive.is_none());
+        assert!((scene.active_zoom(scene.sample_time.unwrap()) - frozen_zoom).abs() < 0.00001);
+
+        // A now switches only its resolution. No fade from late B or reset
+        // of the saved anchor when the larger bucket becomes ready.
+        fixture.set(&larger_a, true);
+        let (uri, drawn) = draw(new_size, 1.5, 101.03, Some(0), true);
+        assert_eq!(uri.as_deref(), Some(larger_a.as_str()));
+        assert_eq!(drawn.len(), 1);
+        assert_ne!(drawn[0].0, a_id);
+        assert_eq!(drawn[0].1, 255);
     }
 
     #[test]
