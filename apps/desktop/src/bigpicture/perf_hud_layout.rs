@@ -260,7 +260,12 @@ impl FrametimeRing {
     }
 
     /// Maps ring-buffer samples into screen-space points strictly bounded within `plot_rect`.
+    #[cfg(test)]
     pub(crate) fn sparkline_points(&self, plot_rect: Rect) -> Vec<Pos2> {
+        self.sparkline_points_with_bounds(plot_rect, self.sparkline_bounds())
+    }
+
+    fn sparkline_points_with_bounds(&self, plot_rect: Rect, bounds: SparklineBounds) -> Vec<Pos2> {
         if self.samples.is_empty()
             || !plot_rect.is_positive()
             || !plot_rect.min.x.is_finite()
@@ -270,7 +275,6 @@ impl FrametimeRing {
         {
             return Vec::new();
         }
-        let bounds = self.sparkline_bounds();
         let span = (bounds.max_ms - bounds.min_ms).max(1.0);
         let n = self.samples.len();
         let mut pts = Vec::with_capacity(n);
@@ -320,8 +324,10 @@ impl PackReadout {
     }
 
     pub(crate) fn text(self) -> Option<String> {
-        let watts = self.system_power_watts.or(self.terminal_watts);
-        let power = sanitize_non_negative(watts, 250.0).map(|w| {
+        // A bad preferred value cannot mask a separately valid terminal reading.
+        let watts = sanitize_non_negative(self.system_power_watts, 250.0)
+            .or_else(|| sanitize_non_negative(self.terminal_watts, 250.0));
+        let power = watts.map(|w| {
             let flow = match self.charging { Some(true) => "↑", Some(false) => "↓", None => "" };
             format!("{flow}{}", format_watts(Some(w)))
         });
@@ -796,7 +802,8 @@ pub(crate) fn compute_perf_hud_layout(
     corner: HudCorner,
     locale: HudLocale,
 ) -> Option<PerfHudLayout> {
-    layout_with_pack(level, snapshot, snapshot.pack, viewport, corner, locale, None)
+    layout_with_pack(level, snapshot, snapshot.pack, viewport, corner, locale,
+        HudRates::from_snapshot(snapshot, None), None)
 }
 
 fn layout_with_pack(
@@ -806,6 +813,7 @@ fn layout_with_pack(
     viewport: Rect,
     corner: HudCorner,
     locale: HudLocale,
+    rates: HudRates,
     window_interval_ms: Option<f32>,
 ) -> Option<PerfHudLayout> {
     if !level.is_visible()
@@ -833,8 +841,8 @@ fn layout_with_pack(
     let font_size = (13.5 * scale).round();
     let row_h = (22.0 * scale).round();
 
-    let native_fps = snapshot.sanitized_native_fps();
-    let framegen_fps = snapshot.sanitized_framegen_fps();
+    let native_fps = sanitize_non_negative(rates.native_fps, 9999.0);
+    let framegen_fps = sanitize_non_negative(rates.framegen_output_fps, 9999.0);
     let frametime_ms = snapshot.sanitized_frametime_ms();
     // The native layer and waiting/revoked hook scopes can have no admitted
     // intervals. Do not reserve a blank graph at the expense of real units.
@@ -844,7 +852,7 @@ fn layout_with_pack(
     let framegen_seg = framegen_fps.map(|fg| {
         // Ordinary output can be counted before a producer observes any
         // generated frames. Keep the measured value but make no FG claim.
-        let label = if snapshot.generated_frames.is_some_and(|n| n > 0) {
+        let label = if rates.generated_frames.is_some_and(|n| n > 0) {
             l.framegen_fps
         } else {
             label_for!(locale.lang(), t!("Output FPS"))
@@ -872,14 +880,14 @@ fn layout_with_pack(
     );
 
     let counter = || HudSegment::new(label_for!(locale.lang(), t!("Generated frames")),
-        snapshot.generated_frames.map_or_else(|| MISSING_METRIC.to_owned(), |v| v.to_string()),
-        if snapshot.generated_frames.is_some() { MetricTone::Normal } else { MetricTone::Muted });
-    let upscale = || HudSegment::new("SGSR", snapshot.upscale.text(locale.lang(), MISSING_METRIC),
-        if snapshot.upscale.active.is_some() { MetricTone::Normal } else { MetricTone::Muted });
+        rates.generated_frames.map_or_else(|| MISSING_METRIC.to_owned(), |v| v.to_string()),
+        if rates.generated_frames.is_some() { MetricTone::Normal } else { MetricTone::Muted });
+    let upscale = || HudSegment::new("SGSR", rates.upscale.text(locale.lang(), MISSING_METRIC),
+        if rates.upscale.active.is_some() { MetricTone::Normal } else { MetricTone::Muted });
     let scanout = || HudSegment::new(label_for!(locale.lang(), t!("Direct scanout")),
-        match snapshot.direct_scanout { Some(true) => label_for!(locale.lang(), t!("Yes")),
+        match rates.direct_scanout { Some(true) => label_for!(locale.lang(), t!("Yes")),
             Some(false) => label_for!(locale.lang(), t!("No")), None => MISSING_METRIC }.to_owned(),
-        if snapshot.direct_scanout.is_some() { MetricTone::Normal } else { MetricTone::Muted });
+        if rates.direct_scanout.is_some() { MetricTone::Normal } else { MetricTone::Muted });
     let (rows, panel_rect, content_rect, sparkline_rect) = match level {
         PerfOverlayLevel::Off => return None,
         PerfOverlayLevel::FpsOnly => {
@@ -887,7 +895,7 @@ fn layout_with_pack(
             if let Some(fg) = framegen_seg { segs.push(fg); }
             // Keep the native-only pill unchanged. When a layer or a plane
             // is measured, show the independent panel state, never infer it.
-            if framegen_fps.is_some() || snapshot.direct_scanout.is_some() {
+            if framegen_fps.is_some() || rates.direct_scanout.is_some() {
                 segs.push(scanout());
             }
             let width = (match segs.len() { 1 => 142.0, 2 => 288.0, _ => 420.0 } * scale).round();
@@ -901,7 +909,7 @@ fn layout_with_pack(
             if let Some(fg) = framegen_seg {
                 segs.push(fg);
             }
-            if framegen_fps.is_some() || snapshot.direct_scanout.is_some() {
+            if framegen_fps.is_some() || rates.direct_scanout.is_some() {
                 segs.push(scanout());
             }
             segs.push(ft_seg);
@@ -1086,6 +1094,7 @@ pub(crate) fn paint_perf_hud(
     corner: HudCorner,
     locale: HudLocale,
 ) -> Option<PerfHudLayout> {
+    if !level.is_visible() { return None; }
     let observed = visible_hud_observation(ctx, client::pads::active_game_app_id());
     paint_perf_hud_with_observation(ctx, level, snapshot, corner, locale, observed, false)
 }
@@ -1096,6 +1105,7 @@ pub(crate) fn paint_perf_hud_for_managed_game(
     ctx: &egui::Context, level: PerfOverlayLevel, snapshot: &PerfHudSnapshot,
     corner: HudCorner, launch: (model::AppId, u64),
 ) -> Option<PerfHudLayout> {
+    if !level.is_visible() { return None; }
     let observed = managed_standalone_observation(ctx, launch);
     paint_perf_hud_with_observation(ctx, level, snapshot, corner, HudLocale::current(), observed, true)
 }
@@ -1109,20 +1119,43 @@ fn managed_standalone_observation(
     (written == stamp && launch.0 != 0 && launch.1 != 0 && observed.launch == launch).then_some(observed)
 }
 
-fn snapshot_with_observation(snapshot: &PerfHudSnapshot, observed: HudObservation) -> PerfHudSnapshot {
-    let mut s = snapshot.clone();
-    if let Some(mfps) = observed.native_mfps { s.native_fps = Some(mfps as f32 / 1000.0); }
-    s.framegen_output_fps = observed.output_mfps.map(|v| v as f32 / 1000.0);
-    s.generated_frames = observed.generated;
-    s.upscale = observed.upscale;
-    s.direct_scanout = observed.direct;
-    s
+/// View of the independent scoped rate fields; history and long text remain
+/// borrowed from the original measured snapshot.
+#[derive(Clone, Copy)]
+struct HudRates {
+    native_fps: Option<f32>,
+    framegen_output_fps: Option<f32>,
+    generated_frames: Option<u64>,
+    upscale: UpscaleReadout,
+    direct_scanout: Option<bool>,
 }
 
-fn window_interval_ms(snapshot: &PerfHudSnapshot) -> Option<f32> {
+impl HudRates {
+    fn from_snapshot(snapshot: &PerfHudSnapshot, observed: Option<HudObservation>) -> Self {
+        if let Some(observed) = observed {
+            Self {
+                native_fps: observed.native_mfps.map(|v| v as f32 / 1000.0).or(snapshot.native_fps),
+                framegen_output_fps: observed.output_mfps.map(|v| v as f32 / 1000.0),
+                generated_frames: observed.generated,
+                upscale: observed.upscale,
+                direct_scanout: observed.direct,
+            }
+        } else {
+            Self {
+                native_fps: snapshot.native_fps,
+                framegen_output_fps: snapshot.framegen_output_fps,
+                generated_frames: snapshot.generated_frames,
+                upscale: snapshot.upscale,
+                direct_scanout: snapshot.direct_scanout,
+            }
+        }
+    }
+}
+
+fn window_interval_ms(native_fps: Option<f32>) -> Option<f32> {
     // FPS from a window gives only an average interval estimate. It is
     // display-only, never a measured frame or an entry in the history.
-    snapshot.sanitized_native_fps().filter(|fps| *fps > 0.0)
+    sanitize_non_negative(native_fps, 9999.0).filter(|fps| *fps > 0.0)
         .map(|fps| 1000.0_f32 / fps).filter(|ms| valid_frametime(*ms))
 }
 
@@ -1131,8 +1164,7 @@ fn paint_perf_hud_with_observation(
     corner: HudCorner, locale: HudLocale, observed: Option<HudObservation>, estimate_interval: bool,
 ) -> Option<PerfHudLayout> {
     if !level.is_visible() { return None; }
-    let enriched = observed.map(|sample| snapshot_with_observation(snapshot, sample));
-    let snapshot = enriched.as_ref().unwrap_or(snapshot);
+    let rates = HudRates::from_snapshot(snapshot, observed);
     // Production overlay snapshots carry the battery percent but not its terminal
     // measurement. Reuse the Odin background refresh; never read sysfs in a frame.
     #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
@@ -1142,10 +1174,10 @@ fn paint_perf_hud_with_observation(
     let live: Option<PackReadout> = None;
     // A display-only approximate FT never feeds the L4 range/plot. Actual
     // successful-present data, if available, wins over this scalar estimate.
-    let estimate = estimate_interval.then(|| window_interval_ms(snapshot)).flatten();
+    let estimate = estimate_interval.then(|| window_interval_ms(rates.native_fps)).flatten();
     let viewport = ctx.content_rect();
     let mut layout = layout_with_pack(
-        level, snapshot, live.unwrap_or(snapshot.pack), viewport, corner, locale, estimate,
+        level, snapshot, live.unwrap_or(snapshot.pack), viewport, corner, locale, rates, estimate,
     )?;
     reflow_hud_rows(ctx, &mut layout, viewport, corner);
     // Draw absolute geometry in the current pass. An Area retains sizing
@@ -1466,7 +1498,8 @@ fn paint_sparkline(p: &egui::Painter, plot_rect: Rect, history: &FrametimeRing, 
         );
     }
 
-    let pts = history.sparkline_points(plot);
+    // Reuse the bounds already used by the target line; avoid a second peak scan.
+    let pts = history.sparkline_points_with_bounds(plot, bounds);
     let line_color = Color32::from_rgb(104, 224, 146);
     let clipped_peaks: Vec<_> = history.samples.iter().zip(&pts)
         .filter_map(|(&ms, &point)| (ms > bounds.max_ms).then_some(point)).collect();
@@ -1716,9 +1749,10 @@ mod tests {
                     for other in [(7, 4), (8, 3), (7, 0)] {
                         assert!(managed_standalone_observation(ctx, other).is_none());
                     }
-                    let snapshot = snapshot_with_observation(&PerfHudSnapshot::default(), observed);
-                    assert_eq!(snapshot.native_fps, Some(41.0));
-                    assert_eq!(snapshot.framegen_output_fps, Some(84.0));
+                    let snapshot = PerfHudSnapshot::default();
+                    let rates = HudRates::from_snapshot(&snapshot, Some(observed));
+                    assert_eq!(rates.native_fps, Some(41.0));
+                    assert_eq!(rates.framegen_output_fps, Some(84.0));
                     assert_eq!(snapshot.sanitized_frametime_ms(), None);
                     assert!(snapshot.frametime_history.stats().is_none());
                     let draw = paint_perf_hud_with_observation(
@@ -1735,30 +1769,70 @@ mod tests {
                             let mut measured = PerfHudSnapshot::default();
                             measured.push_frametime(8.0);
                             measured.push_frametime(20.0);
-                            let direct = snapshot_with_observation(&measured, observed);
-                            let layout = layout_with_pack(level, &direct, direct.pack, viewport_1080p(),
-                                HudCorner::TopLeft, HudLocale::En, window_interval_ms(&direct)).unwrap();
+                            let direct = HudRates::from_snapshot(&measured, Some(observed));
+                            let layout = layout_with_pack(level, &measured, measured.pack, viewport_1080p(),
+                                HudCorner::TopLeft, HudLocale::En, direct, window_interval_ms(direct.native_fps)).unwrap();
                             let actual = flat_text(&layout);
                             assert!(actual.contains("FT 20.0 ms"), "{actual}");
                             assert!(actual.contains("FT Range 8.0/14.0/20.0 ms"), "{actual}");
                             assert!(!actual.contains("≈"), "{actual}");
-                            assert_eq!(direct.frametime_history.len(), 2);
+                            assert_eq!(measured.frametime_history.len(), 2);
                         }
                     }
                 });
                 assert!(managed_standalone_observation(ctx, launch).is_none());
             }
-            let missing = snapshot_with_observation(&PerfHudSnapshot::default(), HudObservation {
+            let missing = HudRates::from_snapshot(&PerfHudSnapshot::default(), Some(HudObservation {
                 native_mfps: None, ..receipt
-            });
+            }));
             assert_eq!(missing.native_fps, None);
-            assert!(window_interval_ms(&missing).is_none());
-            let stopped = snapshot_with_observation(&PerfHudSnapshot::default(), HudObservation {
+            assert!(window_interval_ms(missing.native_fps).is_none());
+            let stopped = HudRates::from_snapshot(&PerfHudSnapshot::default(), Some(HudObservation {
                 native_mfps: Some(0), ..receipt
-            });
+            }));
             assert_eq!(stopped.native_fps, Some(0.0));
-            assert!(window_interval_ms(&stopped).is_none());
+            assert!(window_interval_ms(stopped.native_fps).is_none());
         }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w51_receipt_projection_keeps_real_history_and_clears_old_output() {
+        let mut snapshot = sample_snapshot();
+        snapshot.native_fps = Some(62.0);
+        snapshot.framegen_output_fps = Some(120.0);
+        snapshot.generated_frames = Some(77);
+        snapshot.direct_scanout = Some(true);
+        snapshot.frametime_history.clear();
+        for ms in [8.0, 500.0, 16.0] { snapshot.push_frametime(ms); }
+        let rates = HudRates::from_snapshot(&snapshot, Some(HudObservation {
+            launch: (7, 3), native_mfps: None, output_mfps: None, generated: None,
+            direct: None, upscale: Default::default(),
+        }));
+        assert_eq!(rates.native_fps, Some(62.0));
+        assert!(rates.framegen_output_fps.is_none() && rates.generated_frames.is_none() && rates.direct_scanout.is_none());
+        let layout = layout_with_pack(PerfOverlayLevel::FullVertical, &snapshot, snapshot.pack,
+            viewport_1080p(), HudCorner::TopRight, HudLocale::En, rates,
+            window_interval_ms(rates.native_fps)).unwrap();
+        let text = flat_text(&layout);
+        assert!(text.contains("Native FPS 62") && text.contains("Output FPS --"));
+        assert!(text.contains("FT 16.0 ms") && text.contains("FT Range 8.0/174.7/500.0 ms"));
+        assert!(!text.contains("FrameGen Out 120") && !text.contains("≈"));
+        assert_eq!(snapshot.framegen_output_fps, Some(120.0));
+        assert_eq!(snapshot.frametime_history.len(), 3);
+        assert_eq!(snapshot.frametime_history.stats().unwrap().max_ms, 500.0);
+    }
+
+    #[test]
+    fn w51_invalid_preferred_power_keeps_valid_terminal_and_temperature() {
+        let pack = PackReadout { system_power_watts: Some(f32::NAN),
+            terminal_watts: Some(12.5), temp_tenths_c: Some(310), charging: Some(false),
+            ..Default::default() };
+        let reading = pack.text().unwrap();
+        assert!(reading.contains("↓12.5\u{00a0}W") && reading.contains("31.0\u{00a0}°C"), "{reading}");
+        let invalid = PackReadout { terminal_watts: Some(-1.0), ..pack };
+        assert_eq!(invalid.text().as_deref(), Some("31.0\u{00a0}°C"));
+        let measured_zero = PackReadout { system_power_watts: Some(0.0), ..pack };
+        assert!(measured_zero.text().unwrap().contains("0.0\u{00a0}W"));
     }
 
     #[test]
@@ -1906,7 +1980,7 @@ mod tests {
         snap.cpu_percent = Some(0.0); // real measured zero load is retained
         snap.gpu_temp_c = Some(73.0);
 
-        for dpi in [1.0, 1.25, 1.5] {
+        for dpi in [1.0, 1.25, 1.42, 1.5] {
             for level in PerfOverlayLevel::ALL.into_iter().filter(|l| l.is_visible()) {
                 let vp = Rect::from_min_size(Pos2::ZERO, vec2(480.0, 320.0) / dpi);
                 let ctx = egui::Context::default();
@@ -2350,19 +2424,24 @@ mod tests {
         let snap = sample_snapshot();
         let background = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
         let steps = [
-            PerfOverlayLevel::FpsOnly, PerfOverlayLevel::HorizontalBar,
-            PerfOverlayLevel::FullVertical, PerfOverlayLevel::DetailVertical,
-            PerfOverlayLevel::FpsOnly, PerfOverlayLevel::Off, PerfOverlayLevel::FullVertical,
+            (PerfOverlayLevel::FpsOnly, HudCorner::TopLeft),
+            (PerfOverlayLevel::FpsOnly, HudCorner::BottomRight),
+            (PerfOverlayLevel::HorizontalBar, HudCorner::BottomRight),
+            (PerfOverlayLevel::FullVertical, HudCorner::TopRight),
+            (PerfOverlayLevel::DetailVertical, HudCorner::BottomLeft),
+            (PerfOverlayLevel::FpsOnly, HudCorner::TopLeft),
+            (PerfOverlayLevel::Off, HudCorner::BottomRight),
+            (PerfOverlayLevel::FullVertical, HudCorner::BottomRight),
         ];
         for scale in [1.0_f32, 1.25, 1.42, 1.5] {
             let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0 / scale, 800.0 / scale));
-            for level in steps {
+            for (level, corner) in steps {
                 let mut panel = None;
                 let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(viewport), ..Default::default()
                 }, |ui| {
                     panel = paint_perf_hud_with_observation(ui.ctx(), level, &snap,
-                        HudCorner::TopLeft, HudLocale::En, None, false).map(|layout| layout.panel_rect);
+                        corner, HudLocale::En, None, false).map(|layout| layout.panel_rect);
                 });
                 let painted: Vec<_> = out.shapes.iter().filter_map(|shape| {
                     match &shape.shape {
@@ -2374,6 +2453,13 @@ mod tests {
                 if let Some(panel) = panel {
                     assert_eq!(painted, vec![(panel, panel)]);
                     assert!(viewport.contains_rect(panel));
+                    let corner = if level == PerfOverlayLevel::HorizontalBar { HudCorner::TopLeft } else { corner };
+                    match corner {
+                        HudCorner::TopLeft => assert!(panel.left() < viewport.center().x && panel.top() < viewport.center().y),
+                        HudCorner::TopRight => assert!(panel.right() > viewport.center().x && panel.top() < viewport.center().y),
+                        HudCorner::BottomLeft => assert!(panel.left() < viewport.center().x && panel.bottom() > viewport.center().y),
+                        HudCorner::BottomRight => assert!(panel.right() > viewport.center().x && panel.bottom() > viewport.center().y),
+                    }
                 } else {
                     assert!(painted.is_empty());
                 }
