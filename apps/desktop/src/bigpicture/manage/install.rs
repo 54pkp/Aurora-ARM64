@@ -1,7 +1,9 @@
 //! First installs share the game detail page's picker. Never treat a lost
 //! copy or a failed download as an invitation to choose a new destination.
 use super::*;
-use crate::builtin::library::{InstallDepotEstimate, MainAction, install_depot_estimate};
+use crate::builtin::library::{CurrentInstallEstimate, InstallDepotEstimate, MainAction};
+#[cfg(test)]
+use crate::builtin::library::install_depot_estimate;
 use crate::builtin::library::install_storage::{self, Picker, Probe};
 use crate::builtin::{is_soundtrack_app, is_soundtrack_entry};
 use local::odin_storage::{Space, StorageError};
@@ -64,6 +66,7 @@ fn preflight_target_status(incomplete: bool, probe: &Probe, estimated_bytes: u64
         return (false, t!("Scan incomplete").to_string());
     }
     match probe {
+        Err(StorageError::Unavailable) => (false, t!("Target unavailable").to_string()),
         Err(error) => (false, install_storage::message(*error).to_string()),
         Ok((_, space)) => match preflight_space(*space, estimated_bytes) {
             Ok(free) => (true, t!("{free} free", free = capacity_bound(free, false))),
@@ -119,6 +122,7 @@ fn estimated_install_bytes(app: Option<&model::OwnedApp>, platform: &str) -> u64
 /// exact selected volume approval and strict safety margin. No filesystem
 /// access here: the only capacity evidence is the current Picker batch.
 pub(crate) struct InstallLocationReadout {
+    pub(crate) estimate: CurrentInstallEstimate,
     pub estimated_bytes: u64,
     pub required_bytes: Option<u64>,
     pub available_bytes: Option<u64>,
@@ -126,22 +130,36 @@ pub(crate) struct InstallLocationReadout {
     pub issue: Option<String>,
 }
 
-pub(crate) fn install_location_readout(
+pub(crate) fn current_install_estimate(f: &mut Frame, id: AppId, platform: &str) -> CurrentInstallEstimate {
+    if f.app.demo || f.app.exiting { return CurrentInstallEstimate::default(); }
+    super::super::screens::with_library(f.app, f.actions, |lib, cx|
+        lib.current_install_estimate(cx, id, platform)).unwrap_or_default()
+}
+
+pub(crate) fn scoped_install_location_readout(
+    estimate: CurrentInstallEstimate, picker: &Picker, chosen: &Path, incomplete: bool,
+) -> InstallLocationReadout {
+    let mut readout = install_location_readout_with(estimate.bytes(), picker, chosen, incomplete);
+    readout.estimate = estimate;
+    readout
+}
+
+#[cfg(test)]
+fn install_location_readout(
     app: Option<&model::OwnedApp>, platform: &str, picker: &Picker,
     chosen: &Path, incomplete: bool,
 ) -> InstallLocationReadout {
-    install_location_readout_with(
-        install_depot_estimate(app, platform), picker, chosen, incomplete,
-    )
+    install_location_readout_with(install_depot_estimate(app, platform), picker, chosen, incomplete)
 }
 
 fn install_location_readout_with(
     estimate: InstallDepotEstimate, picker: &Picker, chosen: &Path, incomplete: bool,
 ) -> InstallLocationReadout {
-    // The host displays Unknown for 0, independently of the existing
-    // numeric safety margin and comparison against the known subtotal.
+    // Keep the conservative known subtotal for real shortfall warnings.
+    // A sufficient subtotal is not evidence that the full request fits.
     let estimated_bytes = estimate.lower_bound;
     let mut readout = InstallLocationReadout {
+        estimate: CurrentInstallEstimate::default(),
         estimated_bytes: estimate.total.unwrap_or(0),
         required_bytes: install_required_bytes(estimated_bytes).ok(),
         available_bytes: None, ready: false, issue: None,
@@ -155,12 +173,14 @@ fn install_location_readout_with(
             readout.available_bytes = probe.as_ref().ok().map(|(_, space)| space.available);
             let (usable, status, awaiting_reselect) = install_display_status(
                 false, probe, estimated_bytes, true, picker.marks_selected(chosen, path, probe));
-            readout.ready = usable && !awaiting_reselect;
+            readout.ready = usable && !awaiting_reselect && estimate.total.is_some();
             if !readout.ready {
-                readout.issue = Some(status);
+                readout.issue = Some(if usable && !awaiting_reselect && estimate.total.is_none() {
+                    t!("Unknown").to_string()
+                } else { status });
             }
         } else {
-            readout.issue = Some(t!("Read only: the selected drive is missing. Reinsert or remount it, then recheck storage.").to_string());
+            readout.issue = Some(t!("Target unavailable").to_string());
         }
     } else {
         readout.issue = Some(t!("Checking storage…").to_string());
@@ -302,6 +322,7 @@ struct Seen {
     owner: model::SteamId,
     app: AppId,
     review: (u64, u64, &'static str, u64), // login epoch, visit, platform, estimated bytes
+    estimate: CurrentInstallEstimate, // exact request, not just numeric size
     frame: u64,
     first: u64,
     batch: Weak<Results>,
@@ -334,6 +355,7 @@ impl Seen {
         if self.owner == old.owner
             && self.app == old.app
             && self.review == old.review
+            && self.estimate == old.estimate
             && self.batch.ptr_eq(&old.batch)
             && (old.frame..=old.frame.saturating_add(1)).contains(&self.frame)
         {
@@ -964,9 +986,6 @@ fn draw_install_readable(
 fn install_display_status(incomplete: bool, probe: &Probe, estimated: u64,
     chosen: bool, approved: bool) -> (bool, String, bool) {
     let (usable, status) = preflight_target_status(incomplete, probe, estimated);
-    let status = if chosen && matches!(probe, Err(StorageError::Unavailable)) {
-        t!("Read only: the selected drive is missing. Reinsert or remount it, then recheck storage.").to_string()
-    } else { status };
     let awaiting_reselect = chosen && usable && !approved;
     let status = if awaiting_reselect {
         format!("{} · {status}", install_storage::message(StorageError::ConfirmationRequired))
@@ -1035,6 +1054,14 @@ pub(crate) fn locations(
     let online = signed_in && f.app.state.online();
     let first_pass = ui.ctx().current_pass_index() == 0;
     let retained_pass = first_pass && !ui.ctx().will_discard();
+    // The actual Back pop created a new visit. While the bounded fresh probe
+    // is pending, don't replay old geometry, and let any new navigation win.
+    if retained_pass && bp.install_storage_return.as_ref().is_some_and(|origin|
+        !owner_view || !signed_in || !origin.matches_parent(bp,owner,f.app.state.launch_epoch,id)
+        || bp.focus.by_pointer || bp.focus.last_dir.is_some() || f.x || f.y
+        || bp.focus.current.is_some_and(|key| key!=origin.origin && key!=refresh)) {
+        bp.install_storage_return=None;
+    }
     let connection_key = Id::unique(("bp-install-connection", ui.ctx().viewport_id()));
     let visit = (owner, f.app.state.launch_epoch, bp.page_focus_epoch, id);
     let probe_age_key = Id::unique(("bp-install-probe-age", ui.ctx().viewport_id()));
@@ -1090,7 +1117,6 @@ pub(crate) fn locations(
         .as_ref()
         .filter(|(app, ..)| *app == id)
         .map_or("windows", |(_, _, _, os)| *os);
-    let app = f.app.state.apps.as_ref().and_then(|apps| apps.get(&id));
     if owner_view && retained_pass && ui.is_visible() && ui.clip_rect().intersect(f.view).is_positive() {
         let remaining = probe_age.remaining(now);
         if picker.rows.get().is_none() && probe_age.batch.ptr_eq(&Arc::downgrade(&picker.rows)) {
@@ -1107,10 +1133,10 @@ pub(crate) fn locations(
             }
         }
     }
-    let estimate = install_depot_estimate(app, platform);
-    let selected_readout = install_location_readout_with(estimate, picker, chosen,
+    let estimate = current_install_estimate(f, id, platform);
+    let selected_readout = scoped_install_location_readout(estimate.clone(), picker, chosen,
         f.app.local.incomplete_scans.iter().any(|path| path.as_path() == chosen));
-    let estimated_bytes = estimate.lower_bound;
+    let estimated_bytes = estimate.bytes().lower_bound;
     let review = (f.app.state.launch_epoch, bp.page_focus_epoch, platform, estimated_bytes);
     let rows = picker.rows.clone();
     let ready = rows.get();
@@ -1124,7 +1150,7 @@ pub(crate) fn locations(
             }
             return (frame, None, Arc::default());
         }
-        let mut now = Seen { owner, app: id, review, frame, first: frame,
+        let mut now = Seen { owner, app: id, review, estimate: estimate.clone(), frame, first: frame,
             batch: Arc::downgrade(&rows), presented: None, target_rows: Arc::default() };
         if let Some(old) = data.get_temp::<Seen>(seen_key) {
             now.follow(&old);
@@ -1234,7 +1260,10 @@ pub(crate) fn locations(
             numbers
         });
         if let Some((_, path, ..)) = bp.install.as_mut() && path.as_path() == chosen {
-            withdraw_unavailable_approval(picker, path, listed.map(|(_, probe)| probe), selected_readout.ready);
+            let storage_usable = listed.is_some_and(|(path, probe)|
+                !f.app.local.incomplete_scans.contains(path)
+                && preflight_space_if_observed(probe, estimated_bytes));
+            withdraw_unavailable_approval(picker, path, listed.map(|(_, probe)| probe), storage_usable);
         }
         if steam_skin && input_active && !shown && !bp.focus.moved && !bp.focus.by_pointer
             && bp.focus.current == Some(refresh)
@@ -1249,14 +1278,20 @@ pub(crate) fn locations(
             !f.app.local.incomplete_scans.contains(path)
                 && probe.as_ref().is_ok_and(|(_, space)| preflight_space(*space, estimated_bytes).is_ok())
         });
+        if retained_pass && !recovery_needed {
+            // If storage recovered, the old Recovery action is no longer
+            // present. Never redirect its ticket to a different row.
+            bp.install_storage_return=None;
+        }
         let list_height = if steam_skin {
             let count = entries.len().max(1) + usize::from(missing);
             let recover_h = if recovery_needed { (58.0 * s).max(44.0) + 14.0 * s } else { 0.0 };
             let mut scroll_details = false;
             let extra: f32 = entry_rows().zip(&numbers).map(|((path, probe, _), &number)| {
-                let (_, status, _) = install_display_status(
+                let (usable, mut status, _) = install_display_status(
                     f.app.local.incomplete_scans.iter().any(|item| item.as_path() == path), probe, estimated_bytes,
                     path == chosen, picker.marks_selected(chosen, path, probe));
+                if usable && estimate.bytes().total.is_none() { status = format!("{} · {status}", t!("Unknown")); }
                 let stack = install_status_stack(ui.painter(), width, ms, &status);
                 let height = install_status_row_height(steam_row_h, ms, stack.as_deref());
                 let title = install_target_title(path, &f.app.local.steam_root, probe, number);
@@ -1283,8 +1318,9 @@ pub(crate) fn locations(
                 let incomplete = !missing && f.app.local.incomplete_scans.iter()
                     .any(|item| item.as_path() == path);
                 let matches = picker.marks_selected(chosen, path, probe);
-                let (usable, status, awaiting_reselect) = install_display_status(
+                let (usable, mut status, awaiting_reselect) = install_display_status(
                     incomplete, probe, estimated_bytes, path == chosen, matches);
+                if usable && estimate.bytes().total.is_none() { status = format!("{} · {status}", t!("Unknown")); }
                 let is_chosen = matches || (path == chosen && !usable);
                 // A replacement at the same path must not inherit preferred focus.
                 if !missing { targets.add(key, usable, is_chosen); }
@@ -1647,7 +1683,8 @@ pub(crate) fn locations(
                 data.remove::<InstallReadableProof>(readable_key);
             }
             if let Some(mut seen) = data.get_temp::<Seen>(seen_key)
-                && seen.owner == owner && seen.app == id && seen.review == review && seen.frame == frame
+                && seen.owner == owner && seen.app == id && seen.review == review
+                && seen.estimate == estimate && seen.frame == frame
                 && seen.batch.ptr_eq(&Arc::downgrade(&rows))
             {
                 if changed {
@@ -3105,7 +3142,7 @@ mod tests {
         let batch = Arc::new(Results::new());
         let replacement = Arc::new(Results::new());
         let old = Seen {
-            owner: 7, app: 42, review: (11, 12, "windows", 64), frame: 11, first: 9,
+            owner: 7, app: 42, estimate: CurrentInstallEstimate::default(), review: (11, 12, "windows", 64), frame: 11, first: 9,
             batch: Arc::downgrade(&batch), presented: Some(row.key), target_rows: vec![down].into(),
         };
         let fresh = |frame, visit, batch: &Arc<Results>| Seen {
@@ -3173,7 +3210,7 @@ mod tests {
         let replaced = Id::new(("fixture-library", 10));
         let batch = Arc::new(Results::new());
         let old = Seen {
-            owner: 7, app: 42, review: (1, 4, "linux", 128 << 20),
+            owner: 7, app: 42, estimate: CurrentInstallEstimate::default(), review: (1, 4, "linux", 128 << 20),
             frame: 11, first: 9, batch: Arc::downgrade(&batch), presented: Some(card),
             target_rows: Arc::default(),
         };
@@ -3197,7 +3234,7 @@ mod tests {
         let a = Arc::new(Results::new());
         let b = Arc::new(Results::new());
         let seen = |owner, app, frame, rows| Seen {
-            owner, app, review: (4, 3, "windows", 0), frame, first: frame, batch: Arc::downgrade(rows), presented: None,
+            owner, app, estimate: CurrentInstallEstimate::default(), review: (4, 3, "windows", 0), frame, first: frame, batch: Arc::downgrade(rows), presented: None,
             target_rows: Arc::default(),
         };
         let old = seen(7, 42, 10, &a);
@@ -3214,7 +3251,7 @@ mod tests {
     fn w37_install_review_revokes_the_presented_action_on_new_size_or_visit() {
         let batch = Arc::new(Results::new());
         let old = Seen {
-            owner: 7, app: 42, review: (1, 4, "windows", 0),
+            owner: 7, app: 42, estimate: CurrentInstallEstimate::default(), review: (1, 4, "windows", 0),
             frame: 10, first: 9, batch: Arc::downgrade(&batch), presented: None,
             target_rows: Arc::default(),
         };
@@ -3256,7 +3293,7 @@ mod tests {
         picker.rows.set(vec![(root.to_owned(), initial)]).unwrap();
         let mut app = model::OwnedApp::default();
         let first = install_location_readout(Some(&app), "windows", &picker, &chosen, false);
-        assert!(first.ready && first.issue.is_none());
+        assert!(!first.ready && first.issue.as_deref() == Some(t!("Unknown")));
         assert_eq!(first.estimated_bytes, 0);
         assert_eq!(first.required_bytes, Some(INSTALL_MIN_SAFETY_MARGIN));
         assert_eq!(first.available_bytes, Some(128 << 20));
@@ -3358,7 +3395,7 @@ mod tests {
         assert!(!picker.marks_selected(&chosen, root, &initial));
         assert!(!age.can_refresh_automatically(&picker.rows));
         assert!(age.can_recheck(&picker.rows));
-        let seen = Seen { owner: 7, app: 42, review: (8,10,"windows",0),
+        let seen = Seen { owner: 7, app: 42, estimate: CurrentInstallEstimate::default(), review: (8,10,"windows",0),
             frame: 10, first: 10, batch: Arc::downgrade(&picker.rows),
             presented: None, target_rows: Arc::default() };
         assert!(age.permits_prepaint_recheck((7,8,10,42), &picker.rows, Some(&seen), 11));
@@ -3382,7 +3419,7 @@ mod tests {
         assert!(retry.expire(&picker.rows, retry_expired, root, &known, &chosen));
         assert!(!retry.can_recheck(&picker.rows), "two unresolved workers stop more manual replacements");
         assert!(!retry.can_refresh_automatically(&picker.rows));
-        let retry_seen = Seen { owner: 7, app: 42, review: (8,9,"windows",0),
+        let retry_seen = Seen { owner: 7, app: 42, estimate: CurrentInstallEstimate::default(), review: (8,9,"windows",0),
             frame: 20, first: 20, batch: Arc::downgrade(&picker.rows),
             presented: None, target_rows: Arc::default() };
         assert!(!retry.permits_prepaint_recheck(visit, &picker.rows, Some(&retry_seen), 21));
@@ -3411,7 +3448,9 @@ mod tests {
         targets.add(healthy, true, false);
         assert_eq!(targets.preferred(false, Id::new("synthetic recheck")), healthy);
         picker.select(&mut chosen, root, &initial);
-        assert!(install_location_readout(None, "windows", &picker, &chosen, false).ready);
+        let unknown=install_location_readout(None, "windows", &picker, &chosen, false);
+        assert!(!unknown.ready && unknown.issue.as_deref()==Some(t!("Unknown")));
+        assert!(picker.checked(&chosen).is_ok(), "known volume remains readable");
     }
 
     #[test]
@@ -3419,9 +3458,9 @@ mod tests {
         let batch = Arc::new(Results::new());
         let replacement = Arc::new(Results::new());
         let chosen = Id::unique("synthetic-current-volume");
-        let old = Seen { owner: 7, app: 42, review: (11,12,"windows",64),
+        let old = Seen { owner: 7, app: 42, estimate: CurrentInstallEstimate::default(), review: (11,12,"windows",64),
             frame: 10, first: 9, batch: Arc::downgrade(&batch), presented: Some(chosen), target_rows: Arc::default() };
-        let fresh = |b: &Arc<Results>, review| Seen { owner: 7, app: 42, review,
+        let fresh = |b: &Arc<Results>, review| Seen { owner: 7, app: 42, estimate: CurrentInstallEstimate::default(), review,
             frame: 11, first: 11, batch: Arc::downgrade(b), presented: None, target_rows: Arc::default() };
         let mut same = fresh(&batch, old.review);
         same.follow(&old);
@@ -3438,6 +3477,33 @@ mod tests {
     }
 
     #[test]
+    fn w52_install_review_retires_equal_byte_manifest_and_dlc_change() {
+        let batch=Arc::new(Results::new());
+        let mut scope=CurrentInstallEstimate {owner:7,login:11,app:42,..Default::default()};
+        scope.request.manifests=vec![(5,99,64,None)];
+        scope.request.total=Some(64);
+        let chosen=Id::new("exact synthetic selection");
+        let old=Seen {owner:7,app:42,review:(11,12,"windows",64),estimate:scope.clone(),
+            frame:4,first:3,batch:Arc::downgrade(&batch),presented:Some(chosen),target_rows:Arc::default()};
+        for mutation in [0,1,2,3] {
+            let mut other=scope.clone();
+            match mutation {
+                0=>other.request.manifests[0].1=100,
+                1=>other.request.branch="beta".into(),
+                2=>other.request.authorized_dlc.push(43),
+                _=>other.login+=1,
+            }
+            let mut next=Seen {estimate:other,frame:5,first:5,presented:None,..old.clone()};
+            next.follow(&old);
+            assert_eq!(next.presented,None);
+            assert_eq!(next.first,5);
+        }
+        let mut same=Seen {frame:5,first:5,presented:None,..old.clone()};
+        same.follow(&old);
+        assert_eq!(same.presented,Some(chosen));
+    }
+
+    #[test]
     fn w37_install_capacity_bounds_preserve_a_single_byte_shortfall_and_unit_carry() {
         let p = 2_u64 << 30;
         assert_eq!(capacity_bound(p, true), format!("2.0 {}", t!("GB")));
@@ -3446,6 +3512,21 @@ mod tests {
         assert_eq!(capacity_bound((1 << 20) - 1, false), format!("1023.9 {}", t!("KB")));
         assert_eq!(capacity_bound(1023, true), format!("1023 {}", t!("B")));
         assert!(capacity_bound(u64::MAX, true).ends_with(t!("TB")));
+    }
+
+    #[test]
+    fn w52_install_unavailable_is_neutral_and_typed_denial_remains_specific() {
+        for chosen in [false,true] {
+            let (usable,label,_)=install_display_status(false,&Err(StorageError::Unavailable),0,chosen,false);
+            assert!(!usable);
+            assert_eq!(label,t!("Target unavailable"));
+        }
+        let (usable,label,_)=install_display_status(false,&Err(StorageError::ReadOnly),0,true,false);
+        assert!(!usable);
+        assert_eq!(label,install_storage::message(StorageError::ReadOnly));
+        let (usable,label,_)=install_display_status(false,&Err(StorageError::PermissionDenied),0,true,false);
+        assert!(!usable);
+        assert_eq!(label,install_storage::message(StorageError::PermissionDenied));
     }
 
     #[test]

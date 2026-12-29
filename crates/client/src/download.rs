@@ -1038,6 +1038,11 @@ pub fn has_build(app: &OwnedApp, os: &str) -> bool {
 /// (plus any the user turned on), so owned-but-uninstalled DLC never turns
 /// an update into a multi-gigabyte download.
 pub fn pick_depots<'a>(app: &'a OwnedApp, owned: &HashSet<AppId>, req: &InstallRequest, installed: &HashSet<u32>) -> Vec<&'a model::DepotInfo> {
+    pick_depots_inner(app, owned, req, installed, false)
+}
+
+fn pick_depots_inner<'a>(app: &'a OwnedApp, owned: &HashSet<AppId>, req: &InstallRequest,
+    installed: &HashSet<u32>, include_unavailable: bool) -> Vec<&'a model::DepotInfo> {
     let platform = platform_for(app, req, installed);
     let os_ok = |d: &&model::DepotInfo| d.os.is_empty() || d.os.split(',').any(|o| o.trim() == platform);
     let lang_ok = |d: &&model::DepotInfo| d.language.is_empty() || d.language == req.language;
@@ -1045,7 +1050,7 @@ pub fn pick_depots<'a>(app: &'a OwnedApp, owned: &HashSet<AppId>, req: &InstallR
     // 64-bit), like Steam; the OS/language/arch choice is for new content.
     let was = |d: &&model::DepotInfo| installed.contains(&d.id);
     let base_ok = |d: &&model::DepotInfo| !d.low_violence && !d.shared_install && d.is_global_realm()
-        && d.manifest(&req.branch).is_some_and(|(gid, _)| gid != 0);
+        && (include_unavailable || d.manifest(&req.branch).is_some_and(|(gid, _)| gid != 0));
     let dlc_ok = |d: &&model::DepotInfo| match d.dlc_app {
         Some(dlc) => owned.contains(&dlc) && !req.skip_dlc.contains(&dlc) && (installed.is_empty() || was(d) || req.add_dlc.contains(&dlc)),
         None => true,
@@ -1068,6 +1073,110 @@ pub fn pick_depots<'a>(app: &'a OwnedApp, owned: &HashSet<AppId>, req: &InstallR
             .filter(|d| d.language == "english" && !localized.contains(&d.dlc_app)));
     }
     out
+}
+
+/// Read-only estimate for the exact new-install request. Same picker and
+/// manifest resolution as the worker; not an admission or a disk reservation.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct NewInstallEstimate {
+    pub requested_platform: String,
+    pub platform: String,
+    pub branch: String,
+    pub language: String,
+    pub skip_dlc: Vec<AppId>,
+    pub add_dlc: Vec<AppId>,
+    pub authorized_dlc: Vec<AppId>,
+    pub manifests: Vec<(u32, u64, u64, Option<AppId>)>,
+    pub lower_bound: u64,
+    pub total: Option<u64>,
+}
+
+pub fn new_install_estimate(app: &OwnedApp, owned: &HashSet<AppId>,
+    req: &InstallRequest) -> NewInstallEstimate {
+    let mut result = NewInstallEstimate::default();
+    if req.app_id == 0 || app.app_id != req.app_id || !owned.contains(&req.app_id)
+        || req.branch.is_empty() || req.language.is_empty() {
+        return result;
+    }
+    let installed = HashSet::new();
+    result.requested_platform = req.platform.clone();
+    result.platform = platform_for(app, req, &installed).to_owned();
+    result.branch = req.branch.clone();
+    result.language = req.language.clone();
+    result.skip_dlc = req.skip_dlc.clone();
+    result.add_dlc = req.add_dlc.clone();
+    result.authorized_dlc = app.depots.iter().filter_map(|d| d.dlc_app)
+        .filter(|id| owned.contains(id)).collect();
+    for ids in [&mut result.skip_dlc, &mut result.add_dlc, &mut result.authorized_dlc] {
+        ids.sort_unstable();
+        ids.dedup();
+    }
+    let picked = pick_depots(app, owned, req, &installed);
+    // Look for a missing eligible manifest using exactly the same structural
+    // filters, including per-product arch/language fallback. Do not add
+    // hypothetical depots to the worker's actual known subtotal.
+    let possible = pick_depots_inner(app, owned, req, &installed, true);
+    let mut complete = !picked.is_empty()
+        && possible.iter().all(|d| d.manifest(&req.branch).is_some_and(|(gid, bytes)| gid != 0 && bytes != 0));
+    let mut seen = HashSet::new();
+    for d in picked {
+        let Some((gid, bytes)) = d.manifest(&req.branch) else { complete = false; continue };
+        // Invalid or duplicate catalog rows do not prove a complete size.
+        if d.id == 0 || !seen.insert(d.id) || gid == 0 {
+            complete = false;
+            continue;
+        }
+        let effective_branch = if d.manifests.iter().any(|m| m.0==req.branch) { req.branch.as_str() } else { "public" };
+        complete &= bytes != 0 && d.manifests.iter().filter(|m| m.0==effective_branch).count()==1;
+        result.manifests.push((d.id, gid, bytes, d.dlc_app));
+        result.lower_bound = match result.lower_bound.checked_add(bytes) {
+            Some(size) => size,
+            None => { complete = false; u64::MAX }
+        };
+    }
+    result.manifests.sort_unstable();
+    result.total = (complete && !result.manifests.is_empty()).then_some(result.lower_bound);
+    result
+}
+
+#[cfg(test)]
+#[test]
+fn w52_new_install_estimate_uses_exact_worker_manifest_and_entitlement_selection() {
+    fn depot(id:u32, os:&str, lang:&str, dlc:Option<AppId>, gid:u64, bytes:u64)->model::DepotInfo {
+        model::DepotInfo { id, os:os.into(), language:lang.into(), dlc_app:dlc,
+            manifests: vec![("public".into(), gid+100, 10),("beta".into(),gid,bytes)],
+            ..Default::default() }
+    }
+    let mut app=OwnedApp { app_id:42, depots:vec![
+        depot(1,"linux","",None,11,1024),
+        depot(2,"windows","",None,12,9000),
+        depot(3,"linux","french",None,13,50),
+        depot(4,"linux","english",None,14,70),
+        depot(5,"linux","",Some(43),15,256),
+        depot(6,"linux","",Some(44),16,4096),
+        model::DepotInfo { shared_install:true,..depot(7,"linux","",None,17,9000) },
+        model::DepotInfo { low_violence:true,..depot(8,"linux","",None,18,9000) },
+        model::DepotInfo { realm:"steamchina".into(),..depot(9,"linux","",None,19,9000) },
+    ],..Default::default() };
+    let owned=HashSet::from([42,43]);
+    let mut req=InstallRequest {app_id:42, library:Default::default(),
+        #[cfg(all(target_os="linux",target_arch="aarch64"))] target:None,
+        steam_root:Default::default(), branch:"beta".into(),language:"french".into(),
+        skip_dlc:vec![],add_dlc:vec![],platform:"linux".into()};
+    let exact=new_install_estimate(&app,&owned,&req);
+    assert_eq!(exact.total,Some(1330));
+    assert_eq!(exact.manifests.iter().map(|r|r.0).collect::<Vec<_>>(),
+        pick_depots(&app,&owned,&req,&HashSet::new()).iter().map(|d|d.id).collect::<Vec<_>>());
+    req.skip_dlc.push(43);
+    assert_eq!(new_install_estimate(&app,&owned,&req).total,Some(1074));
+    req.branch="public".into();
+    assert_eq!(new_install_estimate(&app,&owned,&req).total,Some(20));
+    req.branch="beta".into();
+    app.depots.push(model::DepotInfo { id:10,os:"linux".into(),..Default::default() });
+    let partial=new_install_estimate(&app,&owned,&req);
+    assert_eq!(partial.lower_bound,1074);
+    assert_eq!(partial.total,None);
+    assert_eq!(new_install_estimate(&app,&HashSet::new(),&req).total,None);
 }
 
 /// Depots installed before that should be removed on this update: DLC the user

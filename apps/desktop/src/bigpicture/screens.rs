@@ -16043,7 +16043,7 @@ fn install_readout_unchanged(
     shown: &super::manage::install::InstallLocationReadout,
     now: &super::manage::install::InstallLocationReadout,
 ) -> bool {
-    shown.estimated_bytes == now.estimated_bytes
+    shown.estimate == now.estimate && shown.estimated_bytes == now.estimated_bytes
         && shown.required_bytes == now.required_bytes
         && shown.available_bytes == now.available_bytes
         && shown.ready == now.ready
@@ -16130,6 +16130,7 @@ fn w51_install_host_readout_requires_known_sufficient_current_capacity() {
 fn w51_install_host_recovery_requires_the_new_presented_capacity() {
     use super::manage::install::InstallLocationReadout;
     let state = |available_bytes, ready| InstallLocationReadout {
+        estimate: Default::default(),
         estimated_bytes: 64, required_bytes: Some(128), available_bytes, ready,
         issue: (!ready).then(|| "Synthetic readback changed".to_string()),
     };
@@ -16139,6 +16140,9 @@ fn w51_install_host_recovery_requires_the_new_presented_capacity() {
     assert!(install_readout_unchanged(&recovered, &state(Some(128), true)));
     assert!(!install_readout_unchanged(&recovered, &state(Some(129), true)));
     assert!(!install_readout_unchanged(&recovered, &state(None, false)));
+    let mut replaced=state(Some(128),true);
+    replaced.estimate.request.manifests.push((5,100,64,None));
+    assert!(!install_readout_unchanged(&recovered,&replaced));
 }
 
 #[test]
@@ -16244,10 +16248,11 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
     let name = f.app.state.app_name(id).unwrap_or_default().to_string();
     let steam_skin = is_steam_skin(ui.ctx());
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let readout = super::manage::install::install_location_readout(
-        f.app.state.apps.as_ref().and_then(|apps| apps.get(&id)), platform,
-        &plan.picker, &chosen, f.app.local.incomplete_scans.contains(&chosen),
-    );
+    let readout = {
+        let estimate = super::manage::install::current_install_estimate(f,id,platform);
+        super::manage::install::scoped_install_location_readout(
+            estimate, &plan.picker, &chosen, f.app.local.incomplete_scans.contains(&chosen))
+    };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let readout_ready = install_readout_ready(readout.ready, readout.required_bytes, readout.available_bytes);
 
@@ -16396,9 +16401,9 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
                     return;
                 }
                 bp.install_plan_cache = Some((id, platform, plan.clone()));
-                let current = super::manage::install::install_location_readout(
-                    f.app.state.apps.as_ref().and_then(|apps| apps.get(&id)), platform,
-                    &plan.picker, &chosen, f.app.local.incomplete_scans.contains(&chosen),
+                let current_estimate = super::manage::install::current_install_estimate(f,id,platform);
+                let current = super::manage::install::scoped_install_location_readout(
+                    current_estimate, &plan.picker, &chosen, f.app.local.incomplete_scans.contains(&chosen),
                 );
                 let same = install_readout_unchanged(&readout, &current);
                 if !same { ui.ctx().request_repaint(); }
@@ -16473,7 +16478,7 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
                     *app == id && *path == chosen && *link == shortcut && *os == platform
                 })
             {
-                if with_library(f.app, f.actions, |lib, cx| lib.install_selected(cx, id, chosen.clone(), shortcut, platform, &plan.picker)) == Some(true) {
+                if with_library(f.app, f.actions, |lib, cx| lib.install_selected(cx, id, chosen.clone(), shortcut, platform, &plan.picker, &readout.estimate)) == Some(true) {
                     bp.install = None;
                     bp.install_plan_cache = None;
                     bp.back(f.now);
@@ -16618,9 +16623,9 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
             return y - top;
         }
         bp.install_plan_cache = Some((id, platform, plan.clone()));
-        let current = super::manage::install::install_location_readout(
-            f.app.state.apps.as_ref().and_then(|apps| apps.get(&id)), platform,
-            &plan.picker, &chosen, f.app.local.incomplete_scans.contains(&chosen),
+        let current_estimate = super::manage::install::current_install_estimate(f,id,platform);
+        let current = super::manage::install::scoped_install_location_readout(
+            current_estimate, &plan.picker, &chosen, f.app.local.incomplete_scans.contains(&chosen),
         );
         let same = install_readout_unchanged(&readout, &current);
         if !same { ui.ctx().request_repaint(); }
@@ -16665,7 +16670,7 @@ fn install_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: A
             *app == id && *path == chosen && *link == shortcut && *os == platform
         })
     {
-        if with_library(f.app, f.actions, |lib, cx| lib.install_selected(cx, id, chosen, shortcut, platform, &plan.picker)) == Some(true) {
+        if with_library(f.app, f.actions, |lib, cx| lib.install_selected(cx, id, chosen, shortcut, platform, &plan.picker, &readout.estimate)) == Some(true) {
             bp.install = None;
             bp.install_plan_cache = None;
             bp.back(f.now);
