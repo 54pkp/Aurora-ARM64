@@ -296,6 +296,7 @@ pub(crate) enum Page {
     #[cfg(target_os = "linux")]
     Compatibility(AppId),
     StoreApp(AppId),
+    StoreShelf(crate::builtin::store::NativeShelf, u64),
     DiscoveryQueue(usize),
     Cart,
     Wishlist,
@@ -1294,6 +1295,29 @@ mod w52_store_route_tests {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn w52_store_shelf_back_keeps_exact_origin_and_child_page() {
+    use crate::builtin::store::NativeShelf;
+    let mut bp=BigPicture::default();
+    bp.switch_tab(Tab::Store,1.0,true);
+    let original=Id::new(("synthetic see all",NativeShelf::Specials));
+    bp.focus.current=Some(original);
+    let shelf=Page::StoreShelf(NativeShelf::Specials,bp.page_focus_epoch.wrapping_add(1));
+    bp.open(shelf.clone(),2.0);
+    assert_eq!(bp.page(),shelf);
+    let item=Id::new(("synthetic shelf item",49));
+    bp.focus.current=Some(item);
+    bp.open(Page::StoreApp(49),3.0);
+    bp.back(4.0);
+    assert_eq!(bp.page(),shelf);
+    assert_eq!(bp.focus.current,Some(item));
+    bp.back(5.0);
+    assert_eq!(bp.page(),Page::Tab(Tab::Store));
+    assert_eq!(bp.focus.current,Some(original));
+    assert!(BigPicture::is_store_route(&shelf) && BigPicture::is_store_online_only_route(&shelf));
+}
+
 #[derive(Default)]
 pub struct BigPicture {
     editor_footer_ime: EditorFooterIme,
@@ -1409,6 +1433,7 @@ pub struct BigPicture {
     gap6_keyboard_active: bool,
     support_pending: Option<((SteamId, Option<AppId>), u64)>,
     pub(crate) store_handoff: Option<(StoreHandoff, u64)>,
+    store_shelf_live: Option<u64>,
     store_route_owner: Option<(SteamId, u64, u64, bool, bool)>,
     store_route_online: Option<bool>,
     pub(crate) market_requested: Option<SteamId>,
@@ -3872,7 +3897,7 @@ impl BigPicture {
     /// Native Store scope, including the child routes that are only opened
     /// from Store product detail. Global Search and Library are independent.
     pub(super) fn is_store_route(page: &Page) -> bool {
-        matches!(page, Page::Tab(Tab::Store) | Page::StoreApp(_) | Page::Shots(..)
+        matches!(page, Page::Tab(Tab::Store) | Page::StoreApp(_) | Page::StoreShelf(..) | Page::Shots(..)
             | Page::Video(..) | Page::Review(..) | Page::Cart | Page::Wishlist
             | Page::DiscoveryQueue(_) | Page::Market(_))
             || matches!(page, Page::Embedded(name, _) if name == "store")
@@ -3881,7 +3906,7 @@ impl BigPicture {
     pub(super) fn is_store_online_only_route(page: &Page) -> bool {
         // Preserve existing native offline readouts (in particular Wishlist).
         // Embedded Store and streaming/remote review content require a link.
-        matches!(page, Page::Video(..) | Page::Review(..))
+        matches!(page, Page::Video(..) | Page::Review(..) | Page::StoreShelf(..))
             || matches!(page, Page::Embedded(name, _) if name == "store")
     }
 
@@ -9868,6 +9893,10 @@ impl BigPicture {
             false
         };
         if store_route_retired {
+            if !self.stack.iter().any(|page| matches!(page,Page::StoreShelf(..)))
+                && self.store_shelf_live.take().is_some() {
+                screens::with_store(app,actions,|store,_|store.close_native_shelf());
+            }
             if was_video || self.video_on {
                 screens::with_store(app, actions, |store, _| store.stop_trailer());
                 self.video_on = false;
@@ -19874,6 +19903,7 @@ mod qa_state {
             #[cfg(target_os = "linux")]
             Page::Compatibility(..) => "Compatibility",
             Page::StoreApp(..) => "StoreApp",
+            Page::StoreShelf(..) => "StoreShelf",
             Page::DiscoveryQueue(..) => "DiscoveryQueue",
             Page::Cart => "Cart",
             Page::Wishlist => "Wishlist",
