@@ -1540,6 +1540,11 @@ impl Runner {
         match self.friend_wire.opened(call, result) {
             None => return,
             Some(FriendOpenDisposition::RemoteEnded) => {
+                // This receipt promoted a previously unbound terminal to a
+                // proven chat identity. It must outlive the bounded notice cache.
+                if let FriendResult::Opened(id) = result {
+                    self.remember_retired(id);
+                }
                 if machine.call_scope() == Some(call) {
                     // The reducer has no chat ID yet. Use its normal Finished
                     // teardown without feeding the success that would replay
@@ -2801,6 +2806,41 @@ impl Runner {
         self.actions(actions, machine);
     }
 
+    fn room_authority(&self, call: VoiceCallScope) -> Option<(RoomKey, ActiveGroups, u64)> {
+        let key = RoomKey::of(call)?;
+        let (group, room, lease) = self.room_lease?;
+        if (key.group, key.room) != (group, room) { return None; }
+        Some((key, self.groups.clone()?, lease))
+    }
+
+    fn prepare_room_rejoin(
+        &mut self, machine: &mut Machine, call: VoiceCallScope, group: u64, room: u64,
+    ) -> Option<Vec<Action>> {
+        if !self.is_current(machine, call.session)
+            || call.target != (CallTarget::Room { group, room })
+            || !machine.can_rejoin_room(call)
+            || !self.room_wire.can_move(call)
+        {
+            return None;
+        }
+        let (key, groups, lease) = self.room_authority(call)?;
+        let mut prepared = None;
+        // Keep the original admission through the transition, never remint
+        // it from a rebuilt same-ID room. The lock order is roster -> capture.
+        groups.with_voice_lease(key.group, key.room, lease, || {
+            if !self.is_current(machine, call.session) || !self.visits.take_move() { return; }
+            self.capture.retire(|live| live == call);
+            let actions = machine.handle_session(call.session, Input::Notice(Notice::Rejoin { group, room }));
+            if let Some(next) = machine.call_scope().filter(|next| *next != call) {
+                self.room_wire.move_to(call, next);
+                prepared = Some(actions);
+            }
+        });
+        // Apply effects outside the roster lock. Any resulting RPC still
+        // checks the original scope and lease again at actual dispatch.
+        prepared
+    }
+
     fn end_unauthorized_room(&mut self, machine: &mut Machine) {
         if let Some(call) = machine.call_scope()
             && let CallTarget::Room { group, room } = call.target
@@ -2830,27 +2870,6 @@ impl Runner {
                 Input::Reply(Reply::Reported(_)) => Reply::Reported(Err(VOICE_TRANSPORT_LOST.into())),
                 _ => unreachable!(),
             });
-        }
-        // Match the reducer's actual outstanding receipt, not merely its call
-        // generation, before mutating the actor's account-notice identity.
-        let chat_receipt = match &input {
-            Input::Reply(Reply::Joined(Ok(id))) => Some((true, *id)),
-            Input::Reply(Reply::Requested(Ok(id))) => Some((false, *id)),
-            _ => None,
-        };
-        if let Some((joined, id)) = chat_receipt {
-            if !machine.expects_chat_receipt(call, joined) { return; }
-            if !self.retired.admits_receipt(id) {
-                self.remember_retired(id);
-                // The existing FriendWire/RoomWire already owns the exact
-                // operation, so ordinary scoped failure/cleanup still runs.
-                let reason = "Steam returned a retired or unconfirmed voice chat identity. Reconnect or confirm a new call.".into();
-                input = Input::Reply(if joined { Reply::Joined(Err(reason)) } else { Reply::Requested(Err(reason)) });
-            } else {
-                // Must precede dispatch: an early decline may synchronously
-                // retire this accepted ID and stop the old engine.
-                self.voice_chat = Some(id);
-            }
         }
         match &input {
             Input::Engine(voice::EngineEvent::TalkingScoped { generation, .. }) => {
@@ -2939,8 +2958,62 @@ impl Runner {
             Input::Engine(voice::EngineEvent::NoMic(_)) => return,
             _ => {}
         }
-        let actions = machine.handle_call(call, input);
+        if matches!(call.target, CallTarget::Room { .. })
+            && matches!(&input, Input::Reply(Reply::Joined(Ok(_)) | Reply::Reported(Ok(())))
+                | Input::Engine(voice::EngineEvent::MediaBack))
+        {
+            let joined_id = match &input {
+                Input::Reply(Reply::Joined(Ok(id))) => Some(*id),
+                _ => None,
+            };
+            let mut accepted = None;
+            if let Some((key, groups, lease)) = self.room_authority(call) {
+                // An earlier mailbox check alone isn't enough: the room can
+                // be removed/recreated while CM results are already queued.
+                // Reduce under the original lease; do not dispatch effects here.
+                groups.with_voice_lease(key.group, key.room, lease, || {
+                    if self.is_current(machine, call.session) {
+                        accepted = Some(self.reduce_call_input(machine, call, input));
+                    }
+                });
+            }
+            if let Some(actions) = accepted {
+                self.actions(actions, machine);
+            } else {
+                if let Some(id) = joined_id {
+                    self.remember_retired(id);
+                }
+                self.end_unauthorized_room(machine);
+            }
+            return;
+        }
+        let actions = self.reduce_call_input(machine, call, input);
         self.actions(actions, machine);
+    }
+
+    fn reduce_call_input(&mut self, machine: &mut Machine, call: VoiceCallScope, mut input: Input) -> Vec<Action> {
+        // Match the reducer's actual outstanding receipt, not merely its call
+        // generation, before mutating the actor's account-notice identity.
+        let chat_receipt = match &input {
+            Input::Reply(Reply::Joined(Ok(id))) => Some((true, *id)),
+            Input::Reply(Reply::Requested(Ok(id))) => Some((false, *id)),
+            _ => None,
+        };
+        if let Some((joined, id)) = chat_receipt {
+            if !machine.expects_chat_receipt(call, joined) { return Vec::new(); }
+            if !self.retired.admits_receipt(id) {
+                self.remember_retired(id);
+                // The existing FriendWire/RoomWire already owns the exact
+                // operation, so ordinary scoped failure/cleanup still runs.
+                let reason = "Steam returned a retired or unconfirmed voice chat identity. Reconnect or confirm a new call.".into();
+                input = Input::Reply(if joined { Reply::Joined(Err(reason)) } else { Reply::Requested(Err(reason)) });
+            } else {
+                // Must precede dispatch: an early decline may synchronously
+                // retire this accepted ID and stop the old engine.
+                self.voice_chat = Some(id);
+            }
+        }
+        machine.handle_call(call, input)
     }
 
     fn detach(&mut self, machine: &mut Machine, scope: VoiceSessionScope) {
@@ -3049,16 +3122,7 @@ async fn run(
             }
             Msg::RejoinRoom(call, group, room) if runner.is_current(&machine, call.session) => {
                 runner.end_unauthorized_room(&mut machine);
-                if machine.call_scope() == Some(call) && runner.allows_room(group, room)
-                    && call.target == (CallTarget::Room { group, room })
-                    && machine.state().call.is_some_and(|c| c.phase == CallPhase::InCall)
-                    && runner.room_wire.can_move(call) && runner.visits.take_move()
-                {
-                    runner.capture.retire(|live| live == call);
-                    let actions = machine.handle_session(call.session, Input::Notice(Notice::Rejoin { group, room }));
-                    if let Some(next) = machine.call_scope().filter(|next| *next != call) {
-                        runner.room_wire.move_to(call, next);
-                    }
+                if let Some(actions) = runner.prepare_room_rejoin(&mut machine, call, group, room) {
                     runner.actions(actions, &machine);
                 }
             }
@@ -3195,6 +3259,9 @@ async fn run(
             }
             _ => {}
         }
+        // A roster update can precede its mailbox wake, including while an
+        // otherwise current reply was being reduced. Recheck before publishing.
+        runner.end_unauthorized_room(&mut machine);
         runner.publish(&mut machine);
     }
 }
@@ -3409,6 +3476,7 @@ mod tests {
         let session = VoiceSessionScope { account: 1, epoch: 2 };
         let (mut runner, _rx, _seen) = offline_friend_runner(session.epoch);
         let (mut machine, call) = w52_synthetic_voice_room(session);
+        w52_room_permission(&mut runner);
         *runner.capture.current.lock().unwrap() = Some((call, Weak::new()));
         runner.engine_setup = 1;
         let old_revision = runner.capture.ticket();
@@ -3613,6 +3681,179 @@ mod tests {
         assert_eq!(receipt.status_for(call), Some(LeaveStatus::Queued));
         drop(msg);
         assert_eq!(receipt.status_for(call), Some(LeaveStatus::Rejected));
+    }
+
+    // Offline fixtures use the real registry and reducer but never start CM,
+    // the audio engine, the setup timer, or any device.
+    fn w52_room_permission(runner: &mut Runner) -> ActiveGroups {
+        let groups = ActiveGroups::default();
+        groups.test_replace_voice_room(3, 4);
+        runner.room_lease = Some((3, 4, groups.voice_room_lease(3, 4).unwrap()));
+        runner.groups = Some(groups.clone());
+        groups
+    }
+
+    fn w52_room_await_join(machine: &mut Machine, call: VoiceCallScope) {
+        machine.handle_call(call, Input::Reply(Reply::Offer(Ok("synthetic".into()))));
+        machine.handle_call(call, Input::Engine(voice::EngineEvent::Connected));
+        assert_eq!(machine.handle_call(call, Input::Notice(Notice::SessionConnected(Session {
+            ssrc: 9, client_ip: 1, client_port: 2, server_ip: 3, server_port: 4,
+        }))), [Action::JoinRoom { group: 3, room: 4 }]);
+    }
+
+    #[test]
+    fn w52_party_rejoin_current_room_can_move_during_media_loss() {
+        let session = VoiceSessionScope { account: 1, epoch: 2 };
+        let (mut runner, mut rx, seen) = offline_friend_runner(session.epoch);
+        let (mut machine, old) = w52_synthetic_voice_room(session);
+        w52_room_permission(&mut runner);
+        runner.visits.begin(&mut RoomMoveHistory::default(), session.account, 3, 4);
+        assert!(runner.room_wire.begin(old));
+        assert_eq!(runner.room_wire.joined(old, joined_room()), Some(None));
+        runner.voice_chat = Some(77);
+        machine.grant_microphone(old);
+        machine.handle_session(session, Input::Notice(Notice::UserJoined { voice_chat: 77, user: 9 }));
+        runner.publish(&mut machine);
+        seen.lock().unwrap().clear();
+        runner.deliver(&mut machine, old, Input::Engine(voice::EngineEvent::MediaLost));
+        assert_eq!(machine.state().call.unwrap().phase, CallPhase::Reconnecting);
+        assert!(machine.muted() && !machine.microphone_authorized());
+        seen.lock().unwrap().clear();
+
+        let effects = runner.prepare_room_rejoin(&mut machine, old, 3, 4).unwrap();
+        assert_eq!(effects, [Action::Transmit(false), Action::StopEngine, Action::Connect]);
+        let next = machine.call_scope().unwrap();
+        assert_ne!(next, old);
+        assert_eq!(next.target, old.target);
+        runner.actions(effects.into_iter().filter(|a| !matches!(a, Action::Connect)).collect(), &machine);
+        runner.publish(&mut machine);
+        assert!(matches!(seen.lock().unwrap().as_slice(), [
+            Event::VoiceScope(None), Event::Voice(VoiceEvent::State(state)), Event::VoiceScope(Some(scope)),
+        ] if *scope == next && state.call.as_ref().is_some_and(|c|
+            c.phase == CallPhase::Connecting && c.muted && c.people.is_empty())));
+        assert!(!machine.microphone_authorized());
+        assert!(runner.retired.known.contains(&77));
+
+        w52_room_await_join(&mut machine, next);
+        assert!(runner.room_wire.begin(next));
+        runner.room_join_settled(&mut machine, old, joined_room());
+        runner.deliver(&mut machine, old, Input::Reply(Reply::Reported(Ok(()))));
+        runner.deliver(&mut machine, old, Input::Engine(voice::EngineEvent::MediaBack));
+        runner.notice(&mut machine, session, Wire::Call(Notice::Ended { voice_chat: 77 }));
+        assert!(runner.prepare_room_rejoin(&mut machine, old, 3, 4).is_none());
+        assert!(machine.handle_call(old, Input::Op(VoiceOp::SetMuted(false))).is_empty());
+        assert!(machine.expects_chat_receipt(next, true));
+        assert_eq!(runner.voice_chat, None);
+        assert!(rx.try_recv().is_err(), "old receipt cannot schedule Report");
+
+        runner.room_join_settled(&mut machine, next, RoomJoinResult::Joined(std::num::NonZeroU64::new(78).unwrap()));
+        assert_eq!(runner.voice_chat, Some(78));
+        assert_eq!(machine.state().call.unwrap().phase, CallPhase::Connecting);
+        assert!(matches!(rx.try_recv(), Ok(Msg::ForCall(call, Input::Reply(Reply::Reported(Err(_))))) if call == next));
+        // Synthetic confirmed current Report, no runner effects are executed.
+        machine.handle_call(next, Input::Reply(Reply::Reported(Ok(()))));
+        assert!(machine.state().call.is_some_and(|c| c.phase == CallPhase::InCall && c.muted));
+        assert!(!machine.microphone_authorized());
+        assert!(runner.prepare_room_rejoin(&mut machine, next, 3, 4).is_none(), "the one pinned move was already used");
+    }
+
+    #[test]
+    fn w52_party_rejoin_old_lease_cannot_adopt_join_success_after_room_rebuild() {
+        let session = VoiceSessionScope { account: 1, epoch: 2 };
+        let (mut runner, mut rx, seen) = offline_friend_runner(session.epoch);
+        let groups = w52_room_permission(&mut runner);
+        let old_lease = runner.room_lease.unwrap().2;
+        let mut machine = Machine::new(session.account, VoiceSettings::default());
+        machine.bind_session(session);
+        let join = || Input::Op(VoiceOp::JoinRoom { group: 3, room: 4 });
+        machine.handle_session(session, join());
+        let old = machine.call_scope().unwrap();
+        w52_room_await_join(&mut machine, old);
+        assert!(runner.room_wire.begin(old));
+        groups.test_replace_voice_room(3, 5);
+        groups.test_replace_voice_room(3, 4);
+        let new_lease = groups.voice_room_lease(3, 4).unwrap();
+        assert_ne!(new_lease, old_lease);
+
+        // The ingress watcher has not delivered its wake yet. The real
+        // receipt reducer must not allow the same-ID replacement membership.
+        runner.deliver(&mut machine, old, Input::Reply(Reply::Joined(Ok(77))));
+        assert!(machine.call_scope().is_none());
+        assert!(machine.muted() && !machine.microphone_authorized());
+        assert_eq!(runner.voice_chat, None);
+        assert!(runner.retired.known.contains(&77));
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(seen.lock().unwrap().as_slice(), [
+            Event::Voice(VoiceEvent::Ended(CallEnd::Failed(_))),
+        ]));
+        assert!(runner.room_wire.blocks(session, 3, 4));
+        assert_eq!(runner.room_wire.joined(old, joined_room()), Some(Some(old)));
+        // The actual confirmed old Leave releases only that exact wire entry.
+        runner.room_wire.left(old, true);
+        assert!(!runner.room_wire.blocks(session, 3, 4));
+
+        machine.handle_session(session, join());
+        let next = machine.call_scope().unwrap();
+        runner.room_lease = Some((3, 4, new_lease));
+        w52_room_await_join(&mut machine, next);
+        assert!(runner.room_wire.begin(next));
+        runner.room_join_settled(&mut machine, old, joined_room());
+        runner.room_wire.left(old, true);
+        assert!(machine.expects_chat_receipt(next, true));
+        assert!(runner.room_wire.blocks(session, 3, 4));
+        assert!(rx.try_recv().is_err());
+        assert!(machine.state().call.is_some_and(|c| c.phase == CallPhase::Connecting && c.muted));
+    }
+
+    #[test]
+    fn w52_party_rejoin_revoked_membership_rejects_old_move_and_media_back() {
+        let session = VoiceSessionScope { account: 1, epoch: 2 };
+        let (mut runner, mut rx, _seen) = offline_friend_runner(session.epoch);
+        let (mut machine, call) = w52_synthetic_voice_room(session);
+        let groups = w52_room_permission(&mut runner);
+        runner.visits.begin(&mut RoomMoveHistory::default(), session.account, 3, 4);
+        assert!(runner.room_wire.begin(call));
+        assert_eq!(runner.room_wire.joined(call, joined_room()), Some(None));
+        runner.voice_chat = Some(77);
+        runner.deliver(&mut machine, call, Input::Engine(voice::EngineEvent::MediaLost));
+        groups.test_replace_voice_room(3, 5);
+        groups.test_replace_voice_room(3, 4);
+        assert!(runner.prepare_room_rejoin(&mut machine, call, 3, 4).is_none());
+        assert_eq!(machine.call_scope(), Some(call), "the synthetic watcher wake is still held");
+        runner.deliver(&mut machine, call, Input::Engine(voice::EngineEvent::MediaBack));
+        assert!(machine.call_scope().is_none());
+        assert!(machine.muted() && !machine.microphone_authorized());
+        assert!(rx.try_recv().is_err());
+        assert!(runner.room_wire.blocks(session, 3, 4), "unconfirmed wire teardown still holds");
+    }
+
+    #[test]
+    fn w52_party_rejoin_peer_withdrawal_promotes_the_resolved_chat_to_retired() {
+        let session = VoiceSessionScope { account: 1, epoch: 2 };
+        let (mut runner, mut rx, _seen) = offline_friend_runner(session.epoch);
+        let mut machine = Machine::new(session.account, VoiceSettings::default());
+        machine.bind_session(session);
+        machine.handle_session(session, Input::Op(VoiceOp::CallFriend(9)));
+        let call = machine.call_scope().unwrap();
+        machine.handle_call(call, Input::Reply(Reply::Offer(Ok("synthetic".into()))));
+        machine.handle_call(call, Input::Engine(voice::EngineEvent::Connected));
+        machine.handle_call(call, Input::Notice(Notice::SessionConnected(Session {
+            ssrc: 9, client_ip: 1, client_port: 2, server_ip: 3, server_port: 4,
+        })));
+        assert!(runner.friend_wire.begin(call, FriendOpen::Request));
+        runner.notice(&mut machine, session, Wire::Call(Notice::Ended { voice_chat: 77 }));
+        assert!(!runner.retired.known.contains(&77), "notice is still unbound");
+        runner.friend_opened(&mut machine, call, FriendOpen::Request, FriendResult::Opened(77));
+        assert!(machine.call_scope().is_none());
+        assert!(machine.muted() && !machine.microphone_authorized());
+        assert!(rx.try_recv().is_err(), "remote withdrawal must not send a peer-wide End");
+        assert!(!runner.friend_wire.blocks(session, 9));
+        for id in 1000..1000 + MAX_SUPERSEDED as u64 + 1 {
+            assert!(runner.terminal_chat_notice(id).is_none());
+        }
+        assert!(runner.retired.known.contains(&77));
+        assert!(!eligible_invite(session.account, false, &runner.pending, &runner.retired, 9, 77));
+        assert!(eligible_invite(session.account, false, &runner.pending, &runner.retired, 9, 78));
     }
 
     #[test]
