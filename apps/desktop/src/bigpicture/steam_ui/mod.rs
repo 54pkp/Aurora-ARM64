@@ -23,6 +23,7 @@ pub(in crate::bigpicture) mod content_transition;
 pub(crate) mod controller;
 pub(crate) mod controller_overview_paint;
 pub(crate) mod detail;
+pub(in crate::bigpicture) mod compat_feedback;
 mod detail_body_paint;
 mod library_backplate_paint;
 mod library_material_paint;

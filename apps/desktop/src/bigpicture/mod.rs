@@ -1450,6 +1450,8 @@ pub struct BigPicture {
     pub(crate) steam_library_collection: Option<(steam_ui::library::CollectionKey, String)>,
     /// Active lower 4-tab selection on the SteamOS Game Mode Game Detail screen.
     pub(crate) steam_detail_tab: steam_ui::detail::DetailTab,
+    // A non-cloneable client feedback lease, scoped to this actual detail visit.
+    detail_compat_feedback: Option<steam_ui::compat_feedback::DetailVisit>,
     /// Active `⚙` Gear Context Menu overlay on Game Detail (synced with `FocusArbitratorState`).
     pub(crate) game_gear_menu: Option<steam_ui::game_menus::GameGearMenuState>,
     /// Exclusive Steam Library overlay: `X` Filter Drawer or `☰` Sort By dialog.
@@ -2742,6 +2744,7 @@ impl BigPicture {
     }
 
     fn leave_unchecked(&mut self, ctx: &egui::Context) {
+        steam_ui::compat_feedback::retire(self);
         dispatch_accessibility_reader(focus::reader::retire(ctx));
         self.startup_movie.leave(ctx);
         input::reset_voice_ptt();
@@ -3585,6 +3588,7 @@ impl BigPicture {
     }
 
     fn arrive(&mut self, now: f64, slide: f32) {
+        steam_ui::compat_feedback::retire(self);
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         {
             self.settings.layout_view.reset();
@@ -3927,6 +3931,7 @@ impl BigPicture {
     }
 
     pub(crate) fn back(&mut self, now: f64) {
+        if steam_ui::compat_feedback::consume_back(self) { return; }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if !self.activate_product.is_open() && !self.pin_modal_open()
             && !self.cloud_conflict.is_open() && !self.launch_dialog
@@ -8672,6 +8677,7 @@ impl BigPicture {
         let _skin_frame_guard = SteamSkinFrameGuard::enter(self.is_steam_skin());
         cloud_conflict::sync_state(self, app, actions, ctx.cumulative_frame_nr());
         self.sync_modal_focus_arbitration();
+        steam_ui::compat_feedback::reconcile(self, app, &ctx);
         let quick_chat_owned = settings::quick_chat_host::prepare_root(self,&app.state,app.demo,app.exiting,&ctx);
         // The real view is on this stack, not app.bigpicture's temporary
         // placeholder. Retire the worker before private rows can paint.
@@ -9621,6 +9627,7 @@ impl BigPicture {
                     }
                     Press::B => {
                         if self.consume_private_editor_exit(&ctx, &app.state)
+                            || steam_ui::compat_feedback::consume_back(self)
                             || dismiss_recording_policy_on_back(self, &ctx, signed_recording_owner(app))
                             || (!from_keys && steam_ui::game_menus::consume_properties_physical_back(
                                 self, &ctx, (app.state.steam_id != 0).then_some(app.state.steam_id)))

@@ -1225,6 +1225,9 @@ pub(crate) fn draw(
         };
     let can_share = activity_enabled && model.full_game.is_none();
     let mut open_share = false;
+    super::compat_feedback::prepare(bp, ui, f, model.app_id,
+        steam_launcher && !model.is_soundtrack && model.full_game.is_none()
+            && model.active_tab == DetailTab::Activity);
     let mut qa_detail = qa_tool_detail::begin(bp, ui, f, model);
     let primary_scope = super::super::screens::detail_primary_scope(bp, f, model.app_id);
     // The current live primary binding already contains account/login, app,
@@ -1364,6 +1367,9 @@ pub(crate) fn draw(
         if !still_current || !same_favorite { action = None; }
     }
 
+    let feedback_competing = action.is_some() || open_share || auxiliary.is_some();
+    super::compat_feedback::finish(bp, ui, f,
+        row_surface_current && !feedback_competing, feedback_competing);
     if action.is_none() && !open_share && auxiliary.is_none() {
         if let Some(q) = qa_detail { q.finish(ui, bp); }
     }
@@ -3045,6 +3051,19 @@ fn draw_inner_observed(
         body
     });
     let content_ui = body_ui.as_ref().unwrap_or(ui);
+    // Keep the question in the actual Activity scroller, before its original
+    // content. Hidden/unqualified visits contribute no geometry or focus.
+    let feedback_h = if model.active_tab == DetailTab::Activity {
+        if let Some(mut visit) = bp.detail_compat_feedback.take() {
+            let active = navigation.interactive && !gear_owns_input && !retire_old_body
+                && action.is_none() && auxiliary.is_none() && !input.lb && !input.rb && !input.start
+                && content_ui.is_enabled();
+            let height = visit.paint(bp, content_ui, model.app_id, panel_area, body_clip, s, active);
+            bp.detail_compat_feedback = Some(visit);
+            height
+        } else { 0.0 }
+    } else { 0.0 };
+    let panel_area = panel_area.translate(vec2(0.0, feedback_h));
     let (panel_h, panel_action) = match model.active_tab {
         DetailTab::Activity => {
             let retry_interactive = navigation.interactive && !gear_owns_input
