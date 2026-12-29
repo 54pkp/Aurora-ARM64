@@ -23,6 +23,19 @@ pub(crate) enum Transport {
     Stop,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PlaybackIntent {
+    Single,
+    Album,
+}
+impl PlaybackIntent {
+    #[cfg(any(target_os = "linux", test))]
+    fn after_eof(self, index: usize, len: usize) -> Option<usize> {
+        let next = index.checked_add(1)?;
+        (self == Self::Album && next < len).then_some(next)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Snapshot {
     pub app_id: u32,
@@ -94,6 +107,7 @@ fn grant(app: &SteamApp, id: u32, root: &Path) -> Option<Grant> {
 
 struct Active {
     grant: Grant,
+    grant_seen_at: Instant,
     token: u64,
     view: Option<(Snapshot, Instant)>,
     pending: Option<PendingTransport>,
@@ -104,12 +118,33 @@ impl Active {
     fn new(grant: Grant, token: u64) -> Self {
         Self {
             grant,
+            grant_seen_at: Instant::now(),
             token,
             view: None,
             pending: None,
             #[cfg(target_os = "linux")]
             child: None,
         }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn album_end_is_current(&self, token: u64, grant: &Grant, now: Instant) -> bool {
+        self.token == token
+            && &self.grant == grant
+            && self.pending.is_none()
+            && now.checked_duration_since(self.grant_seen_at).is_some_and(|age| age <= FRESH)
+    }
+
+    // Never let an EOF race an admitted manual transport action or an old login,
+    // catalogue/install grant, or worker. Clear the previous readback before
+    // any filesystem check or replacement player can publish a new generation.
+    #[cfg(any(target_os = "linux", test))]
+    fn claim_album_end(&mut self, token: u64, grant: &Grant, now: Instant) -> bool {
+        if !self.album_end_is_current(token, grant, now) {
+            return false;
+        }
+        self.view = None;
+        true
     }
 
     // The internal view is the worker's admission proof. Do not publish it
@@ -174,7 +209,7 @@ impl PendingTransport {
 }
 type Shared = Arc<Mutex<Option<Active>>>;
 enum Request {
-    Play(u64, Grant, PathBuf, Arc<local::soundtrack::SoundtrackAlbum>),
+    Play(u64, Grant, PathBuf, Arc<local::soundtrack::SoundtrackAlbum>, PlaybackIntent),
     Command(u64, u64, Transport),
 }
 struct Service {
@@ -237,11 +272,12 @@ pub(super) fn observe(app: &SteamApp) -> bool {
 }
 
 fn retain_grant(active: &mut Option<Active>, read: impl FnOnce(&Grant) -> Option<Grant>) {
-    if active
-        .as_ref()
-        .is_some_and(|a| read(&a.grant).as_ref() != Some(&a.grant))
-    {
-        *active = None;
+    if let Some(a) = active {
+        if read(&a.grant).as_ref() == Some(&a.grant) {
+            a.grant_seen_at = Instant::now();
+        } else {
+            *active = None;
+        }
     }
 }
 pub(super) fn revoke() {
@@ -301,6 +337,29 @@ pub(crate) fn play(
     album: &Arc<local::soundtrack::SoundtrackAlbum>,
     track: &Path,
 ) -> bool {
+    request_play(app, app_id, album, track, PlaybackIntent::Single)
+}
+
+// Only an explicit Play Album action may call this. In particular, selecting
+// a track (even the first row of a multi-track album) remains single play.
+#[allow(dead_code)] // The separate detail-screen action is an integration follow-up.
+pub(crate) fn play_album(
+    app: &SteamApp,
+    app_id: u32,
+    album: &Arc<local::soundtrack::SoundtrackAlbum>,
+) -> bool {
+    album.tracks.first().is_some_and(|first| {
+        request_play(app, app_id, album, &first.path, PlaybackIntent::Album)
+    })
+}
+
+fn request_play(
+    app: &SteamApp,
+    app_id: u32,
+    album: &Arc<local::soundtrack::SoundtrackAlbum>,
+    track: &Path,
+    intent: PlaybackIntent,
+) -> bool {
     observe(app);
     let root = &album.root_dir;
     let Some(g) = grant(app, app_id, root) else {
@@ -323,7 +382,7 @@ pub(crate) fn play(
     };
     let Some(token) = next_id() else { return false };
     if s.tx
-        .try_send(Request::Play(token, g.clone(), rel.into(), Arc::clone(album)))
+        .try_send(Request::Play(token, g.clone(), rel.into(), Arc::clone(album), intent))
         .is_err()
     {
         return false;
@@ -335,6 +394,56 @@ pub(crate) fn play(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_eof_progresses_only_explicit_albums_without_wrap() {
+        assert_eq!(PlaybackIntent::Single.after_eof(0, 3), None);
+        assert_eq!(PlaybackIntent::Album.after_eof(0, 3), Some(1));
+        assert_eq!(PlaybackIntent::Album.after_eof(1, 3), Some(2));
+        assert_eq!(PlaybackIntent::Album.after_eof(2, 3), None);
+        assert_eq!(PlaybackIntent::Album.after_eof(0, 1), None);
+        assert_eq!(PlaybackIntent::Album.after_eof(0, 0), None);
+        assert_eq!(PlaybackIntent::Album.after_eof(usize::MAX, usize::MAX), None);
+    }
+
+    #[test]
+    fn w52_album_end_needs_current_login_catalog_and_no_manual_action() {
+        let grant = Grant {
+            owner: 1, epoch: 2, catalog_turn: 3, app_id: 4,
+            root: "fixture".into(), installed: (10, None, None),
+        };
+        let mut a = Active::new(grant.clone(), 5);
+        let now = a.grant_seen_at;
+        a.view = Some((Snapshot {
+            app_id: 4, title: "Fixture".into(), paused: false,
+            can_next: true, can_previous: false, generation: 6,
+        }, now));
+        assert!(!a.claim_album_end(3, &grant, now));
+        let reconnected = Grant { epoch: 7, ..grant.clone() };
+        let refreshed = Grant { catalog_turn: 8, ..grant.clone() };
+        let reinstall = Grant { installed: (10, Some(9), None), ..grant.clone() };
+        let different_album = Grant { root: "other-fixture".into(), ..grant.clone() };
+        for changed in [reconnected, refreshed, reinstall, different_album] {
+            assert!(!a.claim_album_end(5, &changed, now));
+        }
+        assert!(!a.claim_album_end(5, &grant, now + FRESH + Duration::from_millis(1)));
+        for action in [Transport::Pause, Transport::Resume, Transport::Next, Transport::Previous, Transport::Stop] {
+            a.pending = Some(PendingTransport {
+                generation: 6, action, queued_at: now, started_at: None,
+            });
+            assert!(!a.claim_album_end(5, &grant, now));
+            assert!(a.view.is_some());
+        }
+        a.pending = None;
+        assert!(a.claim_album_end(5, &grant, now + FRESH));
+        assert!(a.view.is_none());
+        // A cold replacement must recheck the same grant before unpausing.
+        assert!(!a.album_end_is_current(5, &grant, now + FRESH + Duration::from_millis(1)));
+        assert!(!admitted(&Snapshot {
+            app_id: 4, title: "Next fixture".into(), paused: false,
+            can_next: true, can_previous: true, generation: 7,
+        }, 6, Transport::Next));
+    }
 
     #[test]
     fn w52_soundtrack_readback_retires_controls_while_transport_is_pending() {

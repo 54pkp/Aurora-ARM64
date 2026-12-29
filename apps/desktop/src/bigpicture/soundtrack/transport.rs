@@ -164,6 +164,7 @@ fn presented_queue(
     tracks: Vec<Track>,
     shown: &local::soundtrack::SoundtrackAlbum,
     selected: &Path,
+    intent: PlaybackIntent,
 ) -> io::Result<(Vec<Track>, usize)> {
     let mut available: std::collections::HashMap<_, _> = tracks
         .into_iter()
@@ -184,6 +185,11 @@ fn presented_queue(
             queue.push(track);
         }
     }
+    // Album continuation is an authorization for this exact ordered list.
+    // A stale row means no automatic play; never build a shortened queue.
+    if intent == PlaybackIntent::Album && queue.len() != shown.tracks.len() {
+        return Err(denied());
+    }
     // A vanished selection must not silently become the next track at its
     // old index. Previous and next skip any missing neighbours.
     let index = queue
@@ -194,6 +200,15 @@ fn presented_queue(
 }
 
 impl Album {
+    fn verify_root(&self, root: &Path) -> io::Result<()> {
+        let pinned = self.dir.metadata()?;
+        let current = root_dir(root)?.metadata()?;
+        if (pinned.dev(), pinned.ino()) != (current.dev(), current.ino()) {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
     fn file(&self, track: &Track) -> io::Result<File> {
         let mut dir = self.dir.try_clone()?;
         let mut parts = track.rel.components().peekable();
@@ -276,14 +291,111 @@ fn audio_output(v: &Value) -> bool {
                 .and_then(Value::as_str)
                 .is_some_and(|x| !x.trim().is_empty()))
 }
+// One event latch belongs to one private socket and one fixed stdin entry.
+// Never infer EOF from a process exit, a property going absent, or a reply ID.
+#[derive(Default)]
+struct PlaybackEvents {
+    entry: Option<u64>,
+    saw_start: bool,
+    playing_at: Option<Instant>,
+    end: Option<bool>,
+}
+impl PlaybackEvents {
+    fn observe(&mut self, msg: &Value, now: Instant) {
+        if msg.get("request_id").is_some() {
+            return;
+        }
+        let entry = || msg.get("playlist_entry_id").and_then(Value::as_u64).filter(|id| *id != 0);
+        match msg.get("event").and_then(Value::as_str) {
+            Some("start-file") => {
+                if self.saw_start {
+                    self.end = Some(false);
+                }
+                self.saw_start = true;
+                self.bind_entry(entry());
+            }
+            Some("end-file") => {
+                self.end = Some(
+                    self.end.is_none()
+                        && self.entry.is_some()
+                        && self.entry == entry()
+                        && msg.get("reason").and_then(Value::as_str) == Some("eof")
+                        && msg.get("file_error").is_none_or(Value::is_null)
+                        && self.playing_at.is_some_and(|at| {
+                            now.checked_duration_since(at).is_some_and(|age| age <= FRESH)
+                        }),
+                );
+            }
+            Some("shutdown" | "queue-overflow") => self.end = Some(false),
+            _ => {}
+        }
+    }
+
+    // A cold process may have started the entry before the IPC client saw
+    // start-file. The same peer can independently identify its sole fd entry.
+    fn bind_playlist(&mut self, value: &Value) {
+        if value.is_null() {
+            return;
+        }
+        let entry = value.as_array().and_then(|rows| {
+            let [row] = rows.as_slice() else { return None };
+            (row.get("filename").and_then(Value::as_str) == Some("fd://0")
+                && (row.get("playing").and_then(Value::as_bool) == Some(true)
+                    || row.get("current").and_then(Value::as_bool) == Some(true)))
+                .then(|| row.get("id").and_then(Value::as_u64))
+                .flatten()
+        });
+        self.bind_entry(entry.filter(|id| *id != 0));
+    }
+
+    fn bind_entry(&mut self, entry: Option<u64>) {
+        if entry.is_none() || self.end.is_some() || self.entry.is_some_and(|id| Some(id) != entry) {
+            self.end = Some(false);
+        } else {
+            self.entry = entry;
+        }
+    }
+
+    fn note_readback(&mut self, paused: Option<bool>, now: Instant) {
+        match paused {
+            Some(false) => self.playing_at = Some(now),
+            Some(true) => self.playing_at = None,
+            // An EOF can remove path/output during the successive RPCs;
+            // let the prior authenticated, short-lived readback age out.
+            None => {}
+        }
+    }
+
+    fn end(&self) -> io::Result<bool> {
+        match self.end {
+            Some(true) => Ok(true),
+            Some(false) => Err(denied()),
+            None => Ok(false),
+        }
+    }
+}
+
+enum PlaybackRead {
+    State(Option<bool>),
+    Eof,
+}
+
 struct Player {
     child: Process,
     ipc: BufReader<UnixStream>,
     serial: u64,
+    album_end: bool,
+    events: PlaybackEvents,
 }
 impl Player {
-    fn start(f: File, fmt: &'static str, s: &Shared, token: u64) -> io::Result<Self> {
-        let live = || current(s, token);
+    fn start(
+        f: File,
+        fmt: &'static str,
+        s: &Shared,
+        token: u64,
+        intent: PlaybackIntent,
+        live: impl Fn() -> bool,
+    ) -> io::Result<Self> {
         if !live() {
             return Err(denied());
         }
@@ -312,13 +424,18 @@ impl Player {
             "--demuxer-lavf-o=protocol_whitelist=pipe",
             "--ao=pipewire",
             "--pause=yes",
-        ])
-        .arg(format!("--demuxer-lavf-format={fmt}"))
-        .arg(format!("--input-ipc-client=fd://{ipc_fd}"))
-        .args(["--", "fd://0"])
-        .stdin(Stdio::from(f))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        ]);
+        if intent == PlaybackIntent::Album {
+            // Leave the same private peer able to deliver end-file and a
+            // trailing poll reply. The owning actor always reaps it at EOF.
+            cmd.args(["--idle=yes", "--keep-open=no"]);
+        }
+        cmd.arg(format!("--demuxer-lavf-format={fmt}"))
+            .arg(format!("--input-ipc-client=fd://{ipc_fd}"))
+            .args(["--", "fd://0"])
+            .stdin(Stdio::from(f))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         // The player must not outlive the owning application (even on abrupt exit).
         unsafe {
             cmd.pre_exec(move || {
@@ -342,6 +459,8 @@ impl Player {
             child,
             ipc: BufReader::new(stream),
             serial: 0,
+            album_end: intent == PlaybackIntent::Album,
+            events: PlaybackEvents::default(),
         };
         loop {
             if !live() || Instant::now() >= end || player.child.0.try_wait()?.is_some() {
@@ -356,6 +475,16 @@ impl Player {
             .ipc
             .get_mut()
             .set_read_timeout(Some(Duration::from_millis(140)))?;
+        if !live() {
+            return Err(denied());
+        }
+        if intent == PlaybackIntent::Album {
+            let playlist = player.get("playlist")?;
+            player.events.bind_playlist(&playlist);
+            if player.events.end()? {
+                return Err(denied());
+            }
+        }
         if !live() {
             return Err(denied());
         }
@@ -375,6 +504,9 @@ impl Player {
                 return Err(denied());
             }
             let msg: Value = serde_json::from_slice(&line).map_err(|_| denied())?;
+            if self.album_end {
+                self.events.observe(&msg, Instant::now());
+            }
             if msg.get("request_id").and_then(Value::as_u64) != Some(self.serial) {
                 continue;
             }
@@ -391,18 +523,57 @@ impl Player {
             .unwrap_or(Value::Null))
     }
     fn pause(&mut self, on: bool) -> io::Result<()> {
+        // Explicit Pause/Resume owns this transition. Re-arm only from a
+        // subsequent unpaused output readback, not an accepted RPC.
+        self.events.playing_at = None;
         self.rpc(json!(["set_property", "pause", on]))?
             .map(|_| ())
             .ok_or_else(denied)
     }
-    fn truth(&mut self) -> io::Result<Option<bool>> {
+    fn truth(&mut self) -> io::Result<PlaybackRead> {
         if self.child.0.try_wait()?.is_some() {
             return Err(denied());
         }
-        if self.get("path")?.as_str() != Some("fd://0")
-            || self.get("current-ao")?.as_str() != Some("pipewire")
-            || !audio_output(&self.get("audio-out-params")?)
-        {
+        if self.events.end()? {
+            return Ok(PlaybackRead::Eof);
+        }
+        let read = self.readback()?;
+        if self.child.0.try_wait()?.is_some() {
+            return Err(denied());
+        }
+        if self.events.end()? {
+            return Ok(PlaybackRead::Eof);
+        }
+        if self.album_end {
+            self.events.note_readback(read, Instant::now());
+        }
+        Ok(PlaybackRead::State(read))
+    }
+
+    fn readback(&mut self) -> io::Result<Option<bool>> {
+        let path = self.get("path")?;
+        if path.as_str() != Some("fd://0") {
+            // A disappearing path can be part of normal teardown. Another
+            // path is never evidence for this player's pinned entry.
+            if !path.is_null() {
+                self.events.playing_at = None;
+                if self.events.end.is_some() {
+                    return Err(denied());
+                }
+            }
+            return Ok(None);
+        }
+        let ao = self.get("current-ao")?;
+        if ao.as_str() != Some("pipewire") {
+            if !ao.is_null() {
+                self.events.playing_at = None;
+                if self.events.end.is_some() {
+                    return Err(denied());
+                }
+            }
+            return Ok(None);
+        }
+        if !audio_output(&self.get("audio-out-params")?) {
             return Ok(None);
         }
         Ok(self.get("pause")?.as_bool())
@@ -410,7 +581,8 @@ impl Player {
 }
 struct Playing {
     token: u64,
-    app: u32,
+    grant: Grant,
+    intent: PlaybackIntent,
     album: Album,
     idx: usize,
     generation: u64,
@@ -424,23 +596,45 @@ impl Playing {
         g: &Grant,
         rel: &Path,
         shown: &local::soundtrack::SoundtrackAlbum,
+        intent: PlaybackIntent,
     ) -> io::Result<Self> {
         if shown.root_dir != g.root {
             return Err(denied());
         }
         let Album { dir, tracks } = scan(&g.root, || current(s, token))?;
-        let (tracks, idx) = presented_queue(tracks, shown, rel)?;
+        let (tracks, idx) = presented_queue(tracks, shown, rel, intent)?;
         let album = Album { dir, tracks };
-        Self::select(s, token, g.app_id, album, idx)
+        Self::select(s, token, g.clone(), album, idx, intent, false)
     }
-    fn select(s: &Shared, token: u64, app: u32, album: Album, idx: usize) -> io::Result<Self> {
+    fn select(
+        s: &Shared,
+        token: u64,
+        grant: Grant,
+        album: Album,
+        idx: usize,
+        intent: PlaybackIntent,
+        after_eof: bool,
+    ) -> io::Result<Self> {
+        let live = || {
+            if after_eof {
+                s.lock().is_ok_and(|slot| {
+                    slot.as_ref().is_some_and(|a| a.album_end_is_current(token, &grant, Instant::now()))
+                })
+            } else {
+                current(s, token)
+            }
+        };
+        if !live() {
+            return Err(denied());
+        }
         let track = album.tracks.get(idx).ok_or_else(denied)?;
         let f = album.file(track)?;
         let generation = next_id().ok_or_else(denied)?;
-        let player = Player::start(f, track.format, s, token)?;
+        let player = Player::start(f, track.format, s, token, intent, live)?;
         Ok(Self {
             token,
-            app,
+            grant,
+            intent,
             album,
             idx,
             generation,
@@ -448,8 +642,31 @@ impl Playing {
             since: Instant::now(),
         })
     }
-    fn update(&mut self, s: &Shared) -> io::Result<()> {
-        let paused = self.player.truth()?;
+    fn advance(self, s: &Shared) -> io::Result<Option<Self>> {
+        let Some(idx) = self.intent.after_eof(self.idx, self.album.tracks.len()) else {
+            return Ok(None);
+        };
+        {
+            let mut slot = s.lock().map_err(|_| denied())?;
+            if !slot.as_mut().is_some_and(|a| {
+                a.claim_album_end(self.token, &self.grant, Instant::now())
+            }) {
+                return Ok(None);
+            }
+        }
+        drop(self.player);
+        self.album.verify_root(&self.grant.root)?;
+        // The outgoing entry and the immediate successor must still belong
+        // to this pinned list. select revalidates the next file; no skip/rescan.
+        self.album.file(&self.album.tracks[self.idx])?;
+        Self::select(s, self.token, self.grant, self.album, idx, self.intent, true).map(Some)
+    }
+
+    fn update(mut self, s: &Shared) -> io::Result<Option<Self>> {
+        let paused = match self.player.truth()? {
+            PlaybackRead::State(paused) => paused,
+            PlaybackRead::Eof => return self.advance(s),
+        };
         let mut v = s.lock().map_err(|_| denied())?;
         let a = v
             .as_mut()
@@ -458,7 +675,7 @@ impl Playing {
         a.view = paused.map(|paused| {
             (
                 Snapshot {
-                    app_id: self.app,
+                    app_id: self.grant.app_id,
                     title: self.album.tracks[self.idx].title.clone(),
                     paused,
                     can_next: self.idx + 1 < self.album.tracks.len(),
@@ -468,13 +685,18 @@ impl Playing {
                 Instant::now(),
             )
         });
+        if a.pending.is_some_and(|pending| {
+            a.view.as_ref().is_some_and(|(view, seen)| pending.is_confirmed(view, *seen))
+        }) {
+            a.pending = None;
+        }
         if paused.is_some() {
             self.since = Instant::now();
         }
         if self.since.elapsed() > Duration::from_secs(4) {
             return Err(denied());
         }
-        Ok(())
+        Ok(Some(self))
     }
     fn cmd(self, s: &Shared, generation: u64, action: Transport) -> io::Result<Self> {
         let mut this = self;
@@ -509,7 +731,7 @@ impl Playing {
                 }
                 .ok_or_else(denied)?;
                 drop(this.player);
-                Self::select(s, this.token, this.app, this.album, idx)
+                Self::select(s, this.token, this.grant, this.album, idx, this.intent, false)
             }
             Transport::Stop => Err(denied()),
         }
@@ -527,9 +749,9 @@ pub(super) fn run(s: Shared, rx: Receiver<Request>) {
             rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
         match req {
-            Ok(Request::Play(t, g, rel, shown)) if current(&s, t) => {
+            Ok(Request::Play(t, g, rel, shown, intent)) if current(&s, t) => {
                 drop(playing.take());
-                match Playing::start(&s, t, &g, &rel, &shown) {
+                match Playing::start(&s, t, &g, &rel, &shown, intent) {
                     Ok(p) => playing = Some(p),
                     Err(_) => retire(&s, t),
                 }
@@ -547,11 +769,15 @@ pub(super) fn run(s: Shared, rx: Receiver<Request>) {
             Err(RecvTimeoutError::Disconnected) => return,
             _ => {}
         }
-        if let Some(p) = playing.as_mut()
-            && (!current(&s, p.token) || p.update(&s).is_err())
-        {
-            retire(&s, p.token);
-            playing = None;
+        if let Some(p) = playing.take() {
+            let token = p.token;
+            if current(&s, token)
+                && let Ok(Some(next)) = p.update(&s)
+            {
+                playing = Some(next);
+            } else {
+                retire(&s, token);
+            }
         }
     }
 }
@@ -577,14 +803,100 @@ mod tests {
                 rel: name.into(), title: "Fixture".into(), format: format(Path::new(name)).unwrap(),
                 stamp: Stamp(1, 2, 42, 3, 4),
             }).collect::<Vec<_>>();
-        let (queue, selected) = presented_queue(scan_rows(), &shown, Path::new(paths[2])).unwrap();
+        let (queue, selected) = presented_queue(scan_rows(), &shown, Path::new(paths[2]), PlaybackIntent::Single).unwrap();
         assert_eq!(selected, 1);
         assert_eq!(queue.iter().map(|t| t.rel.as_path()).collect::<Vec<_>>(),
             [Path::new(paths[0]), Path::new(paths[2]), Path::new(paths[3])]);
-        assert!(presented_queue(scan_rows(), &shown, Path::new(paths[1])).is_err());
-        assert!(presented_queue(scan_rows(), &shown, Path::new("new.wav")).is_err());
-        shown.tracks[2].size_bytes += 1;
-        assert!(presented_queue(scan_rows(), &shown, Path::new(paths[2])).is_err());
+        assert!(presented_queue(scan_rows(), &shown, Path::new(paths[1]), PlaybackIntent::Single).is_err());
+        assert!(presented_queue(scan_rows(), &shown, Path::new("new.wav"), PlaybackIntent::Single).is_err());
+        assert!(presented_queue(scan_rows(), &shown, Path::new(paths[2]), PlaybackIntent::Album).is_err());
+        shown.tracks.remove(1); // New painted list contains only the three present rows.
+        let (ordered, idx) = presented_queue(
+            scan_rows(), &shown, Path::new(paths[0]), PlaybackIntent::Album,
+        ).unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(ordered.iter().map(|t| t.rel.as_path()).collect::<Vec<_>>(),
+            [Path::new(paths[0]), Path::new(paths[2]), Path::new(paths[3])]);
+        shown.tracks[1].size_bytes += 1;
+        assert!(presented_queue(scan_rows(), &shown, Path::new(paths[2]), PlaybackIntent::Single).is_err());
+    }
+
+    #[test]
+    fn w52_private_peer_eof_requires_current_entry_and_recent_unpaused_output() {
+        let now = Instant::now();
+        let start = json!({"event":"start-file","playlist_entry_id":7});
+        let eof = json!({"event":"end-file","playlist_entry_id":7,"reason":"eof"});
+        let ready = || {
+            let mut e = PlaybackEvents::default();
+            e.observe(&start, now);
+            e.note_readback(Some(false), now);
+            e
+        };
+        let mut e = ready();
+        e.note_readback(None, now);
+        e.observe(&eof, now + FRESH);
+        assert!(matches!(e.end(), Ok(true)));
+        e.observe(&eof, now + FRESH);
+        assert!(e.end().is_err());
+        let mut e = ready();
+        e.observe(&eof, now + FRESH + Duration::from_millis(1));
+        assert!(e.end().is_err());
+        let mut e = ready();
+        e.note_readback(Some(true), now);
+        e.observe(&eof, now);
+        assert!(e.end().is_err());
+        let mut e = PlaybackEvents::default();
+        e.observe(&start, now);
+        e.observe(&eof, now);
+        assert!(e.end().is_err());
+        let mut e = PlaybackEvents::default(); // No entry authenticated on this new peer.
+        e.note_readback(Some(false), now);
+        e.observe(&eof, now);
+        assert!(e.end().is_err());
+        for rejected in [
+            json!({"event":"end-file","reason":"eof"}),
+            json!({"event":"end-file","playlist_entry_id":6,"reason":"eof"}),
+            json!({"event":"end-file","playlist_entry_id":7,"reason":"error"}),
+            json!({"event":"end-file","playlist_entry_id":7,"reason":"stop"}),
+            json!({"event":"end-file","playlist_entry_id":7,"reason":"quit"}),
+            json!({"event":"end-file","playlist_entry_id":7,"reason":"redirect"}),
+            json!({"event":"end-file","playlist_entry_id":7,"reason":"eof","file_error":"decode"}),
+            json!({"event":"shutdown"}),
+            json!({"event":"queue-overflow"}),
+            start.clone(), // unexpected second file start
+        ] {
+            let mut e = ready();
+            e.observe(&rejected, now);
+            assert!(e.end().is_err(), "{rejected}");
+        }
+        let mut e = ready();
+        e.observe(&json!({"request_id":2,"event":"end-file","playlist_entry_id":7,"reason":"eof"}), now);
+        assert!(matches!(e.end(), Ok(false))); // Reply-looking fields are not events.
+    }
+
+    #[test]
+    fn w52_playlist_readback_can_bind_existing_fd_entry_but_not_another_peer_or_list() {
+        let now = Instant::now();
+        let row = json!({"filename":"fd://0","current":true,"id":17});
+        let eof = json!({"event":"end-file","playlist_entry_id":17,"reason":"eof"});
+        let mut e = PlaybackEvents::default();
+        e.bind_playlist(&json!([row.clone()]));
+        e.observe(&json!({"event":"start-file","playlist_entry_id":17}), now);
+        e.note_readback(Some(false), now);
+        e.observe(&eof, now);
+        assert!(matches!(e.end(), Ok(true)));
+        for list in [
+            json!([row.clone(), row]),
+            json!([{"filename":"different","current":true,"id":17}]),
+            json!([{"filename":"fd://0","current":false,"id":17}]),
+            json!([{"filename":"fd://0","current":true,"id":0}]),
+        ] {
+            let mut e = PlaybackEvents::default();
+            e.bind_playlist(&list);
+            e.note_readback(Some(false), now);
+            e.observe(&eof, now);
+            assert!(e.end().is_err(), "{list}");
+        }
     }
 
     #[test]
