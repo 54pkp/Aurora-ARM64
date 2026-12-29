@@ -785,13 +785,14 @@ pub(crate) fn draw_with_shortcut(
         let panel_right = (layout.bounds.left() + drawer_w * e)
             .clamp(layout.bounds.left(), layout.bounds.right());
         let exposed = launcher_exposed_backdrop_rect(layout.bounds, panel_right);
+        let mut body_marker = false;
         if exposed.is_positive() {
             // Share QAM's outer `<BackgroundGlass>` root Glow two-pass Gaussian
             // blur transport (`8.0 CSS px`, `σ ≈ 11.36px` at `1.42x`) strictly on
             // the right-hand exposed canvas across ALL underlying routes before
             // the single `rgba(0, 0, 0, 0.70)` dark dim (`sp.js` Mod 13434 / 80096).
             let blur_painter = ui.painter().with_clip_rect(layout.bounds);
-            super::modal_backdrop_gl::paint_launcher_side_drawer_blur(
+            body_marker = super::modal_backdrop_gl::paint_launcher_side_drawer_blur(
                 &blur_painter,
                 exposed,
                 LAUNCHER_BACKDROP_BLUR_CSS_PX,
@@ -808,12 +809,16 @@ pub(crate) fn draw_with_shortcut(
         );
         if footer_band.is_positive() {
             let footer_painter = ui.painter().with_clip_rect(footer_band);
-            super::modal_backdrop_gl::paint_launcher_side_drawer_blur(
+            // A body callback may already have changed the Gaussian halo.
+            // The footer must pair with that exact pre-glass source or keep
+            // the unchanged single dim; never sample the filtered body.
+            super::modal_backdrop_gl::paint_launcher_side_drawer_footer_blur(
                 &footer_painter,
                 footer_band,
                 LAUNCHER_BACKDROP_BLUR_CSS_PX,
                 s,
                 e,
+                body_marker,
             );
             super::modal_backdrop_paint::paint_background_glass_footer_dim(
                 &footer_painter,
