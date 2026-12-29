@@ -443,7 +443,7 @@ impl QamCounterWindow {
         } else {
             self.advancing = false;
         }
-        self.last = Some((scope, stamp, Some(count)));
+        self.last = Some((scope, stamp, count));
         self.advancing
     }
 }
