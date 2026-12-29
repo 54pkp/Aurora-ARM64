@@ -1595,11 +1595,33 @@ pub(crate) enum IdlePowerAction {
     TriggerAutoSleep,
 }
 
+/// Time in which a newly requested dim can first be corroborated by the
+/// periodic backlight observation. This is not a dim or sleep timer.
+const IDLE_DIM_READBACK_WINDOW: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Copy, Debug)]
+struct IdleDimRound {
+    previous_raw: u32,
+    target_raw: u32,
+    max_raw: u32,
+    requested_at: Instant,
+    confirmed: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum IdleDimState {
+    Ready,
+    Requested(IdleDimRound),
+    // A different level or range belongs to the user/provider, not this dim.
+    // A new input/wake re-arms dimming without treating it as a restoration.
+    Overridden,
+}
+
 /// Portable zero-DPMS idle dim & auto-sleep state machine driven by input activity.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct IdlePowerState {
     last_activity: Instant,
-    dimmed_from_raw: Option<u32>,
+    dim: IdleDimState,
     sleep_triggered: bool,
 }
 
@@ -1607,7 +1629,7 @@ impl IdlePowerState {
     pub(crate) fn new(now: Instant) -> Self {
         Self {
             last_activity: now,
-            dimmed_from_raw: None,
+            dim: IdleDimState::Ready,
             sleep_triggered: false,
         }
     }
@@ -1616,24 +1638,21 @@ impl IdlePowerState {
         now.saturating_duration_since(self.last_activity).as_secs()
     }
 
-    /// Record user input (gamepad, touch, pointer, keyboard). If the panel was
-    /// dimmed by the idle timer, returns `RestoreBacklight { target_raw }`.
+    /// Record input immediately. The input callback has no raw brightness/range
+    /// observation; only the policy tick can safely emit a restoration.
     pub(crate) fn on_user_activity(&mut self, now: Instant) -> IdlePowerAction {
         self.last_activity = now;
         self.sleep_triggered = false;
-        if let Some(prev_raw) = self.dimmed_from_raw.take() {
-            IdlePowerAction::RestoreBacklight {
-                target_raw: prev_raw,
-            }
-        } else {
-            IdlePowerAction::None
+        if matches!(self.dim, IdleDimState::Overridden) {
+            self.dim = IdleDimState::Ready;
         }
+        IdlePowerAction::None
     }
 
     /// Reset idle timer after system wake so a freshly woken device never immediately re-sleeps.
     pub(crate) fn on_wake(&mut self, now: Instant) {
         self.last_activity = now;
-        self.dimmed_from_raw = None;
+        self.dim = IdleDimState::Ready;
         self.sleep_triggered = false;
     }
 
@@ -1650,31 +1669,73 @@ impl IdlePowerState {
     ) -> IdlePowerAction {
         let policy = policy.sanitized();
         if activity_inhibited {
-            return self.on_user_activity(now);
+            self.on_user_activity(now);
         }
         if self.sleep_triggered {
             return IdlePowerAction::None;
         }
         let idle_secs = self.idle_secs(now);
         let sleep_mins = policy.sleep_mins_for(on_ac);
-        if sleep_mins > 0
-            && !self.sleep_triggered
-            && idle_secs >= u64::from(sleep_mins).saturating_mul(60)
-        {
+        if sleep_mins > 0 && idle_secs >= u64::from(sleep_mins).saturating_mul(60) {
             self.sleep_triggered = true;
             return IdlePowerAction::TriggerAutoSleep;
         }
+
         let dim_mins = policy.dim_mins_for(on_ac);
-        if dim_mins > 0
-            && self.dimmed_from_raw.is_none()
-            && max_brightness > 0
-            && idle_secs >= u64::from(dim_mins).saturating_mul(60)
-        {
+        let dim_due = !activity_inhibited
+            && dim_mins > 0
+            && idle_secs >= u64::from(dim_mins).saturating_mul(60);
+
+        if let IdleDimState::Requested(mut round) = self.dim {
+            if (max_brightness != 0 && max_brightness != round.max_raw)
+                || (!round.confirmed
+                    && now.saturating_duration_since(round.requested_at) > IDLE_DIM_READBACK_WINDOW)
+            {
+                self.dim = IdleDimState::Overridden;
+                return IdlePowerAction::None;
+            }
+
+            match current_raw_brightness {
+                Some(raw) if max_brightness == round.max_raw && raw == round.target_raw => {
+                    if !dim_due {
+                        // Consume before dispatch: repeated observations of the
+                        // target may arrive while the restore is in flight.
+                        self.dim = IdleDimState::Ready;
+                        return IdlePowerAction::RestoreBacklight {
+                            target_raw: round.previous_raw,
+                        };
+                    }
+                    round.confirmed = true;
+                    self.dim = IdleDimState::Requested(round);
+                }
+                Some(raw)
+                    if !round.confirmed
+                        && max_brightness == round.max_raw
+                        && raw == round.previous_raw =>
+                {
+                    // The asynchronous dim may not have landed yet.
+                }
+                // A failed read cannot qualify a restore. A subsequent fresh
+                // match can still qualify, unless the original request expired.
+                None => {}
+                Some(_) => self.dim = IdleDimState::Overridden,
+            }
+            return IdlePowerAction::None;
+        }
+
+        if dim_due && matches!(self.dim, IdleDimState::Ready) && max_brightness > 0 {
             let floor = safe_min_visible_floor(max_brightness);
             if let Some(cur) = current_raw_brightness
                 && cur > floor
+                && cur <= max_brightness
             {
-                self.dimmed_from_raw = Some(cur);
+                self.dim = IdleDimState::Requested(IdleDimRound {
+                    previous_raw: cur,
+                    target_raw: floor,
+                    max_raw: max_brightness,
+                    requested_at: now,
+                    confirmed: false,
+                });
                 return IdlePowerAction::DimBacklight { target_raw: floor };
             }
         }
@@ -2054,13 +2115,20 @@ mod tests {
             idle.tick(t_dim, policy, false, false, Some(2048), ODIN3_MAX_BRIGHTNESS),
             IdlePowerAction::DimBacklight { target_raw: 41 }
         );
-        // User activity restores exact pre-dim brightness.
+        // Input retires the idle interval immediately; no unqualified write
+        // is allowed until the policy tick sees this round's actual dim target.
+        let t_input = t_dim + Duration::from_secs(1);
+        assert_eq!(idle.on_user_activity(t_input), IdlePowerAction::None);
         assert_eq!(
-            idle.on_user_activity(t_dim + Duration::from_secs(1)),
+            idle.tick(t_input, policy, false, false, Some(41), ODIN3_MAX_BRIGHTNESS),
             IdlePowerAction::RestoreBacklight { target_raw: 2048 }
         );
+        assert_eq!(
+            idle.tick(t_input + Duration::from_secs(1), policy, false, false, Some(41), ODIN3_MAX_BRIGHTNESS),
+            IdlePowerAction::None
+        );
         // After 15m idle on battery, emits TriggerAutoSleep once.
-        let t_sleep = t_dim + Duration::from_secs(1) + Duration::from_secs(15 * 60);
+        let t_sleep = t_input + Duration::from_secs(15 * 60);
         assert_eq!(
             idle.tick(t_sleep, policy, false, false, Some(2048), ODIN3_MAX_BRIGHTNESS),
             IdlePowerAction::TriggerAutoSleep
@@ -2069,6 +2137,109 @@ mod tests {
             idle.tick(t_sleep + Duration::from_secs(5), policy, false, false, Some(2048), ODIN3_MAX_BRIGHTNESS),
             IdlePowerAction::None
         );
+    }
+
+    #[test]
+    fn w52_idle_dim_reconciles_both_power_edges_and_keeps_original_sleep_deadline() {
+        for new_source in [false, true] {
+            for new_dim in [0, 10] {
+                let t0 = Instant::now();
+                let mut idle = IdlePowerState::new(t0);
+                let policy = PowerSleepPolicy {
+                    ac_dim_mins: if new_source { new_dim } else { 5 },
+                    battery_dim_mins: if new_source { 5 } else { new_dim },
+                    ac_sleep_mins: 12,
+                    battery_sleep_mins: 12,
+                    ..Default::default()
+                };
+                let mut tick = |seconds, source, raw| {
+                    idle.tick(t0 + Duration::from_secs(seconds), policy, source, false, raw, 4095)
+                };
+                assert_eq!(tick(300, !new_source, Some(2048)), IdlePowerAction::DimBacklight { target_raw: 41 });
+                assert_eq!(tick(301, !new_source, Some(41)), IdlePowerAction::None);
+                assert_eq!(tick(360, new_source, Some(41)), IdlePowerAction::RestoreBacklight { target_raw: 2048 });
+                assert_eq!(tick(361, new_source, Some(41)), IdlePowerAction::None);
+                assert_eq!(tick(599, new_source, Some(2048)), IdlePowerAction::None);
+                let at_new_deadline = if new_dim == 0 {
+                    IdlePowerAction::None
+                } else {
+                    IdlePowerAction::DimBacklight { target_raw: 41 }
+                };
+                assert_eq!(tick(600, new_source, Some(2048)), at_new_deadline);
+                assert_eq!(tick(601, new_source, Some(41)), IdlePowerAction::None);
+                assert_eq!(tick(719, new_source, Some(41)), IdlePowerAction::None);
+                assert_eq!(tick(720, new_source, Some(41)), IdlePowerAction::TriggerAutoSleep);
+                assert_eq!(tick(721, new_source, Some(41)), IdlePowerAction::None);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_idle_dim_manual_override_or_new_range_cannot_reacquire_old_round() {
+        // 4095 and 4090 have the same numeric floor; target equality alone
+        // does not establish that the brightness observation has the old range.
+        for (raw, max) in [(180, 4095), (41, 4090), (4100, 4095)] {
+            let t0 = Instant::now();
+            let mut idle = IdlePowerState::new(t0);
+            let policy = PowerSleepPolicy {
+                ac_dim_mins: 0,
+                battery_dim_mins: 5,
+                ..Default::default()
+            };
+            assert_eq!(idle.tick(t0 + Duration::from_secs(300), policy, false, false, Some(2048), 4095),
+                IdlePowerAction::DimBacklight { target_raw: 41 });
+            assert_eq!(idle.tick(t0 + Duration::from_secs(301), policy, false, false, Some(41), 4095),
+                IdlePowerAction::None);
+            assert_eq!(idle.tick(t0 + Duration::from_secs(302), policy, true, false, Some(raw), max),
+                IdlePowerAction::None);
+            assert_eq!(idle.tick(t0 + Duration::from_secs(303), policy, true, false, Some(41), 4095),
+                IdlePowerAction::None);
+            assert_eq!(idle.tick(t0 + Duration::from_secs(304), policy, false, false, Some(900), 4095),
+                IdlePowerAction::None);
+            assert_eq!(idle.on_user_activity(t0 + Duration::from_secs(305)), IdlePowerAction::None);
+            assert_eq!(idle.tick(t0 + Duration::from_secs(605), policy, false, false, Some(900), 4095),
+                IdlePowerAction::DimBacklight { target_raw: 41 });
+        }
+    }
+
+    #[test]
+    fn w52_idle_dim_requires_matching_readback_and_sleep_still_wins_at_boundary() {
+        let t0 = Instant::now();
+        let policy = PowerSleepPolicy {
+            ac_dim_mins: 0,
+            battery_dim_mins: 5,
+            ac_sleep_mins: 6,
+            battery_sleep_mins: 15,
+            ..Default::default()
+        };
+        for sleep_due in [false, true] {
+            let mut idle = IdlePowerState::new(t0);
+            let mut tick = |seconds, on_ac, raw, max| {
+                idle.tick(t0 + Duration::from_secs(seconds), policy, on_ac, false, raw, max)
+            };
+            assert_eq!(tick(299, false, Some(0), 4095), IdlePowerAction::None);
+            assert_eq!(tick(300, false, Some(5000), 4095), IdlePowerAction::None);
+            assert_eq!(tick(301, false, Some(2048), 4095), IdlePowerAction::DimBacklight { target_raw: 41 });
+            assert_eq!(tick(302, true, Some(2048), 4095), IdlePowerAction::None);
+            assert_eq!(tick(303, true, None, 0), IdlePowerAction::None);
+            if sleep_due {
+                assert_eq!(tick(304, false, Some(41), 4095), IdlePowerAction::None);
+                assert_eq!(tick(360, true, Some(41), 4095), IdlePowerAction::TriggerAutoSleep);
+                assert_eq!(tick(361, true, Some(41), 4095), IdlePowerAction::None);
+                idle.on_wake(t0 + Duration::from_secs(362));
+                assert_eq!(idle.tick(t0 + Duration::from_secs(363), policy, true, false, Some(41), 4095),
+                    IdlePowerAction::None);
+            } else {
+                assert_eq!(tick(304, true, Some(41), 4095), IdlePowerAction::RestoreBacklight { target_raw: 2048 });
+                assert_eq!(tick(305, true, Some(41), 4095), IdlePowerAction::None);
+            }
+        }
+
+        let mut idle = IdlePowerState::new(t0);
+        assert_eq!(idle.tick(t0 + Duration::from_secs(300), policy, false, false, Some(2048), 4095),
+            IdlePowerAction::DimBacklight { target_raw: 41 });
+        assert_eq!(idle.tick(t0 + Duration::from_secs(304), policy, true, false, Some(41), 4095),
+            IdlePowerAction::None); // An expired request cannot authorize a late match.
     }
 
     fn start_w19_battery_countdown(guard: &mut BatteryGuard, t0: Instant) -> Instant {
