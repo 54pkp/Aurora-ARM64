@@ -1,0 +1,609 @@
+//! Home news card context. No store recommendation/server priority mutations.
+use super::*;
+use crate::app::SteamApp;
+use crate::bigpicture::{Page, Tab};
+use crate::bigpicture::focus::{Dir, Scroller};
+use std::{collections::BTreeSet, io::{self, Read, Write}, path::{Path, PathBuf}, sync::Arc};
+
+const MAX_HIDDEN: usize = 2048;
+const MAX_BYTES: u64 = 512 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+struct NewsKey(AppId, String);
+
+impl NewsKey {
+    fn valid(&self) -> bool {
+        self.0 != 0 && !self.1.is_empty() && self.1.len() <= 128
+            && self.1.trim() == self.1 && !self.1.chars().any(char::is_control)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Hidden {
+    owner: SteamId,
+    entries: BTreeSet<NewsKey>,
+}
+impl Hidden {
+    fn empty(owner: SteamId) -> Self { Self { owner, entries: BTreeSet::new() } }
+    fn valid(&self, owner: SteamId) -> bool {
+        owner != 0 && self.owner == owner && self.entries.len() <= MAX_HIDDEN
+            && self.entries.iter().all(NewsKey::valid)
+    }
+    fn edited(&self, edit: &Edit) -> Option<Self> {
+        let mut next = self.clone();
+        match edit {
+            Edit::Hide(key) if key.valid() && next.entries.len() < MAX_HIDDEN =>
+                if !next.entries.insert(key.clone()) { return None; },
+            Edit::RestoreAll if !next.entries.is_empty() => next.entries.clear(),
+            _ => return None,
+        }
+        Some(next)
+    }
+}
+
+fn invalid() -> io::Error { io::ErrorKind::InvalidData.into() }
+fn pref_path(root: &Path, owner: SteamId) -> PathBuf {
+    root.join(format!("home-news-hidden-v1-{owner}.json"))
+}
+fn read_hidden(root: &Path, owner: SteamId) -> io::Result<Hidden> {
+    let path = pref_path(root, owner);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Hidden::empty(owner)),
+        Err(e) => return Err(e),
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_BYTES { return Err(invalid()); }
+    let mut raw = Vec::new();
+    std::fs::File::open(path)?.take(MAX_BYTES + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_BYTES { return Err(invalid()); }
+    let value: Hidden = serde_json::from_slice(&raw).map_err(|_| invalid())?;
+    if !value.valid(owner) { return Err(invalid()); }
+    Ok(value)
+}
+
+// Explicit edits only. Strict current read, atomic persist and readback;
+// malformed/unreadable preferences never become an empty overwrite.
+fn persist_edit(root: &Path, expected: &Hidden, edit: &Edit) -> io::Result<Hidden> {
+    if !expected.valid(expected.owner) { return Err(invalid()); }
+    let next = expected.edited(edit).ok_or_else(invalid)?;
+    let path = pref_path(root, expected.owner);
+    let lock_path = root.join(format!("home-news-hidden-v1-{}.lock", expected.owner));
+    match std::fs::symlink_metadata(&lock_path) {
+        Ok(meta) if !meta.file_type().is_file() => return Err(invalid()),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(lock_path)?;
+    lock.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
+    if read_hidden(root, expected.owner)? != *expected { return Err(invalid()); }
+    let bytes = serde_json::to_vec(&next).map_err(|_| invalid())?;
+    if bytes.len() as u64 > MAX_BYTES { return Err(invalid()); }
+    let mut tmp = tempfile::NamedTempFile::new_in(root)?;
+    tmp.write_all(&bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    std::fs::File::open(root)?.sync_all()?;
+    if read_hidden(root, expected.owner)? != next { return Err(invalid()); }
+    Ok(next)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Scope {
+    owner: SteamId,
+    login: u64,
+    launch: u64,
+    visit: u64,
+    country: String,
+    language: &'static str,
+}
+fn scope(bp: &BigPicture, app: &SteamApp) -> Option<Scope> {
+    let owner = crate::offline_ui::session_owner(&app.state)?;
+    let login = app.qam_identity_epochs().0;
+    let launch = app.state.launch_epoch;
+    if app.demo || app.exiting || login == 0 || launch == 0 || !bp.is_steam_skin()
+        || bp.page() != Page::Tab(Tab::Home) || bp.steam_home_tab != HomeTab::WhatsNew
+        || home_covered(bp) || home_under_drawer(bp) || bp.launch_dialog || bp.shortcut_picker.is_some()
+    { return None; }
+    let country = match app.state.country.trim() {
+        "" => "us".to_owned(), cc => cc.to_ascii_lowercase(),
+    };
+    Some(Scope { owner, login, launch, visit: bp.page_focus_epoch, country,
+        language: i18n::language().steam_name() })
+}
+
+fn live_matches(scope: &Scope, live: &HomeNewsLive) -> bool {
+    scope.owner == live.owner && scope.login == live.login_epoch
+        && scope.country == live.country && scope.language == live.language
+}
+fn card_key(live: &HomeNewsLive, card: &HomeNewsCard) -> Option<NewsKey> {
+    let gid = verified_news_gid(live, card)?;
+    if live.articles.iter().filter(|(app, _, candidate)| *app == card.app_id && candidate == gid).count() != 1 {
+        return None;
+    }
+    let key = NewsKey(card.app_id, gid.to_owned());
+    key.valid().then_some(key)
+}
+
+#[derive(Clone, PartialEq)]
+struct Witness {
+    key: NewsKey,
+    id: Id,
+    order: usize,
+    index: usize,
+    rect: Rect,
+}
+#[derive(Clone)]
+struct Menu {
+    card: Witness,
+    selection: usize,
+    opened: u64,
+    painted: u64,
+    painted_rect: Option<Rect>,
+    page_scroll: Scroller,
+    rail_scroll: Scroller,
+}
+#[derive(Clone)]
+enum Edit { Hide(NewsKey), RestoreAll }
+#[derive(Clone)]
+struct PendingEdit {
+    scope: Scope,
+    edit: Edit,
+    expected: Arc<Hidden>,
+    order: Option<usize>,
+}
+#[derive(Clone)]
+struct Preference { root: PathBuf, value: Option<Arc<Hidden>> }
+#[derive(Clone)]
+struct State {
+    scope: Scope,
+    frame: u64,
+    prior: Vec<Witness>,
+    drawn: Vec<Witness>,
+    menu: Option<Menu>,
+    prefs: Preference,
+    pending: Option<PendingEdit>,
+    restore: Option<(Rect, u64)>,
+    previous_restore: Option<Rect>,
+    start: bool,
+    fresh: bool,
+    retired: bool,
+    hidden_in_feed: bool,
+}
+impl State {
+    fn new(scope: Scope, frame: u64, prefs: Preference) -> Self {
+        Self { scope, frame, prior: Vec::new(), drawn: Vec::new(), menu: None,
+            prefs, pending: None, restore: None, previous_restore: None,
+            start: false, fresh: false, retired: false, hidden_in_feed: false }
+    }
+    fn advance(&mut self, frame: u64, start: bool, fresh: bool) {
+        if self.frame != frame {
+            self.prior = std::mem::take(&mut self.drawn);
+            self.previous_restore = self.restore.take().map(|(rect, _)| rect);
+            self.frame = frame;
+            self.pending = None;
+            self.retired = false;
+        }
+        self.start = start;
+        self.fresh = fresh;
+    }
+}
+
+fn state_id(ctx: &egui::Context) -> Id { Id::unique(("home-news-menu-v1", ctx.viewport_id())) }
+fn restore_id(scope: &Scope) -> Id { Id::unique(("home-news-restore", scope.owner, scope.login, scope.launch)) }
+fn row_id(menu: &Menu, row: usize) -> Id { menu.card.id.with(("news-context-row", row)) }
+
+fn close_menu(bp: &mut BigPicture, menu: &Menu, current: bool) {
+    bp.focus.take_press();
+    bp.focus.suppress_drawer_pointer();
+    bp.focus.current = Some(if current { menu.card.id } else { HomeTab::WhatsNew.id() });
+    bp.focus.by_pointer = false;
+    // An open menu does not move the opener's page or news rail.
+    if current {
+        *bp.scroller("page") = menu.page_scroll;
+        *bp.scroller("steam-home-news") = menu.rail_scroll;
+    }
+    bp.focus.moved = false;
+}
+
+fn back_matches(state: &State, current: Option<&Scope>, frame: u64) -> bool {
+    current == Some(&state.scope) && frame >= state.frame && frame - state.frame <= 1
+        && state.menu.as_ref().is_some_and(|m| m.painted == state.frame && m.painted_rect.is_some())
+}
+
+pub(in crate::bigpicture) fn consume_back(bp: &mut BigPicture, ctx: &egui::Context, app: &SteamApp) -> bool {
+    let id = state_id(ctx);
+    let Some(mut state) = ctx.data_mut(|d| d.remove_temp::<State>(id)) else { return false; };
+    if !super::super::super::handoff::focused(ctx)
+        || !back_matches(&state, scope(bp, app).as_ref(), ctx.cumulative_frame_nr()) { return false; }
+    let menu = state.menu.take().expect("checked menu");
+    close_menu(bp, &menu, true);
+    state.retired = true;
+    // B is handled before Home's draw; keep this retirement through the pass.
+    state.frame = ctx.cumulative_frame_nr();
+    state.drawn.clear();
+    state.prior.clear();
+    ctx.data_mut(|d| d.insert_temp(id, state));
+    ctx.request_repaint();
+    true
+}
+
+pub(super) fn begin(bp: &mut BigPicture, ui: &Ui, f: &Frame, model: &HomeModel, live: Option<&HomeNewsLive>) {
+    let ctx = ui.ctx();
+    let id = state_id(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    let current = scope(bp, f.app).filter(|s| model.show_whats_new && model.active_tab == HomeTab::WhatsNew
+        && home_art_interaction_allowed(bp, ui) && live.is_some_and(|live| live_matches(s, live)));
+    let previous = ctx.data_mut(|d| d.remove_temp::<State>(id));
+    let Some(current) = current else {
+        if let Some(menu) = previous.and_then(|s| s.menu) {
+            if bp.page() == Page::Tab(Tab::Home) && bp.steam_home_tab == HomeTab::WhatsNew
+                && home_art_interaction_allowed(bp, ui) {
+                close_menu(bp, &menu, false);
+            }
+        }
+        return;
+    };
+    let root = if cfg!(test) { PathBuf::new() } else { client::store::config_dir_for_read() };
+    let mut state = match previous {
+        Some(state) if state.scope == current && state.prefs.root == root
+            && frame.saturating_sub(state.frame) <= 1 => state,
+        previous => {
+            if let Some(menu) = previous.and_then(|s| s.menu) { close_menu(bp, &menu, false); }
+            let value = if cfg!(test) { Some(Arc::new(Hidden::empty(current.owner))) }
+                else { read_hidden(&root, current.owner).ok().map(Arc::new) };
+            State::new(current, frame, Preference { root, value })
+        }
+    };
+    state.hidden_in_feed = state.prefs.value.as_ref().is_some_and(|v| model.news.iter().any(|card|
+        v.entries.contains(&NewsKey(card.app_id, card.gid.clone()))));
+    state.advance(frame, f.start && !f.lb && !f.rb && !f.x && !f.y && !f.lt && !f.rt && f.stick_scroll == 0.0,
+        bp.recording_fresh_a);
+    // A reordered, removed or ambiguous card is not the old menu. Never
+    // select a new card by its previous ordinal.
+    if let Some(menu) = state.menu.as_ref() {
+        let current = model.news.iter().filter(|card| !state.prefs.value.as_ref().is_some_and(|v|
+            v.entries.contains(&NewsKey(card.app_id, card.gid.clone())))).nth(menu.card.order).is_some_and(|card| card.post_index == menu.card.index
+            && live.and_then(|l| card_key(l, card)).as_ref() == Some(&menu.card.key));
+        if !current || f.lb || f.rb {
+            let menu = state.menu.take().expect("checked menu");
+            close_menu(bp, &menu, current);
+            state.retired = true;
+        }
+    }
+    ctx.data_mut(|d| d.insert_temp(id, state));
+}
+
+pub(super) fn hidden_projection(ctx: &egui::Context, model: &HomeModel) -> Option<HomeModel> {
+    let hidden = ctx.data(|d| d.get_temp::<State>(state_id(ctx))).and_then(|state| state.prefs.value)?;
+    let is_hidden = |card: &HomeNewsCard| hidden.entries.contains(&NewsKey(card.app_id, card.gid.clone()));
+    if !model.news.iter().any(is_hidden) { return None; }
+    let mut projected = model.clone();
+    projected.news.retain(|card| !is_hidden(card));
+    Some(projected)
+}
+pub(super) fn hidden_in_feed(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<State>(state_id(ctx))).is_some_and(|state| state.hidden_in_feed)
+}
+pub(super) fn restore_focus(ctx: &egui::Context) -> Option<Id> {
+    let state = ctx.data(|d| d.get_temp::<State>(state_id(ctx)))?;
+    state.prefs.value.as_ref().is_some_and(|v| !v.entries.is_empty()).then(|| restore_id(&state.scope))
+}
+pub(super) fn blocking(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<State>(state_id(ctx))).is_some_and(|s| s.menu.is_some() || s.retired)
+}
+
+// Independently witness a settled, fully visible card on consecutive passes.
+// The ordinary A witness treats Options as alternate input, so it must not
+// be used to authorize this different action.
+pub(super) fn offer(bp: &mut BigPicture, ui: &Ui, live: Option<&HomeNewsLive>,
+    card: &HomeNewsCard, order: usize, id: Id, rect: Rect, clip: Rect,
+    settled: bool, hit: &Hit) -> bool {
+    let Some(key) = live.and_then(|live| card_key(live, card)) else { return false; };
+    if !settled || !home_art_interaction_allowed(bp, ui) || !ui.is_visible()
+        || ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard()
+        || !rect.is_positive() || !rect.is_finite() || rect.intersect(clip).intersect(ui.clip_rect()) != rect {
+        return false;
+    }
+    let frame = ui.ctx().cumulative_frame_nr();
+    let witness = Witness { key, id, order, index: card.post_index, rect };
+    let secondary = hit.response.as_ref().is_some_and(|r| r.enabled() && r.secondary_clicked());
+    let scroll = *bp.scroller("page");
+    let rail = *bp.scroller("steam-home-news");
+    let opened = ui.ctx().data_mut(|d| {
+        let id = state_id(ui.ctx());
+        let Some(mut state) = d.remove_temp::<State>(id) else { return false; };
+        let mut opened = false;
+        if state.frame == frame && state.menu.is_none() && !state.retired {
+            let previous = state.prior.contains(&witness);
+            state.drawn.push(witness.clone());
+            if previous && bp.focus.last_dir.is_none()
+                && ((state.start && hit.focused && !bp.focus.moved) || secondary) {
+                state.menu = Some(Menu { card: witness, selection: 0, opened: frame,
+                    painted: 0, painted_rect: None, page_scroll: scroll, rail_scroll: rail });
+                opened = true;
+            }
+        }
+        d.insert_temp(id, state);
+        opened
+    });
+    if opened {
+        bp.focus.take_press();
+        bp.focus.suppress_drawer_pointer();
+        bp.focus.current = Some(id.with(("news-context-row", 0usize)));
+        bp.focus.by_pointer = false;
+        bp.focus.moved = false;
+        ui.ctx().request_repaint();
+    }
+    opened
+}
+
+pub(super) fn option_focus(ctx: &egui::Context, focus: Option<Id>) -> Option<Id> {
+    let state = ctx.data(|d| d.get_temp::<State>(state_id(ctx)))?;
+    let id = focus?;
+    (!state.retired && state.menu.is_none() && state.drawn.iter().any(|w| w.id == id)).then_some(id)
+}
+
+// A separate explicit restore control remains available even when the last
+// article was hidden. The operation is clearly local and scoped to this owner.
+pub(super) fn restore_row(bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, width: f32,
+    clip: Rect, scale: f32) -> f32 {
+    let ctx = ui.ctx();
+    let Some(state) = ctx.data(|d| d.get_temp::<State>(state_id(ctx))) else { return 0.0; };
+    let Some(value) = state.prefs.value.filter(|v| !v.entries.is_empty()) else { return 0.0; };
+    let active = !state.retired && state.menu.is_none() && ui.is_enabled();
+    let id = restore_id(&state.scope);
+    let rect = Rect::from_min_size(pos2(left, top + 8.0*scale), vec2(width, (44.0*scale).max(32.0)));
+    let complete = rect.is_finite() && rect.is_positive() && rect.intersect(clip).intersect(ui.clip_rect()) == rect;
+    let controller = bp.focus.controller_press_on(id);
+    if active { home_pane_observe_row(ui, id, rect, clip); }
+    let hit = active.then(|| bp.focus.item(ui, id, rect, clip, Place::Page));
+    let label = t!("Restore hidden news on this device");
+    let painter = ui.painter().with_clip_rect(clip);
+    painter.rect_filled(rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_7);
+    paint::line(&painter, rect.center(), Align2::CENTER_CENTER, label, w::font(18.0*scale),
+        SpPalette::HIGH_EMPHASIS, rect.width()-12.0*scale);
+    if let Some(r) = hit.as_ref().and_then(|h| h.response.as_ref()) {
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+    }
+    if active && complete && home_art_interaction_allowed(bp, ui) && ctx.current_pass_index() == 0 && !ctx.will_discard() {
+        ctx.data_mut(|d| {
+            let id = state_id(ctx);
+            if let Some(mut s) = d.remove_temp::<State>(id) {
+                s.restore = Some((rect, s.frame));
+                if hit.as_ref().is_some_and(|h| h.activated) && s.previous_restore == Some(rect) && (!controller || s.fresh) {
+                    s.pending = Some(PendingEdit { scope: s.scope.clone(), edit: Edit::RestoreAll, expected: value, order: None });
+                    s.retired = true;
+                }
+                d.insert_temp(id, s);
+            }
+        });
+    }
+    rect.bottom() - top
+}
+
+pub(super) fn draw_menu(bp: &mut BigPicture, ui: &Ui, f: &Frame, model: &HomeModel) -> Option<HomeAction> {
+    let ctx = ui.ctx();
+    let id = state_id(ctx);
+    let mut state = ctx.data_mut(|d| d.remove_temp::<State>(id))?;
+    let Some(mut menu) = state.menu.take() else {
+        ctx.data_mut(|d| d.insert_temp(id, state)); return None;
+    };
+    if scope(bp, f.app).as_ref() != Some(&state.scope) || !home_art_interaction_allowed(bp, ui)
+        || ctx.current_pass_index() != 0 || ctx.will_discard() {
+        close_menu(bp, &menu, false);
+        return None;
+    }
+    // Re-bind the target's on-screen headline from this pass, not saved content.
+    let Some(card) = model.news.get(menu.card.order).filter(|card| card.post_index == menu.card.index
+        && home_news_live(ctx).as_ref().and_then(|live| card_key(live, card)).as_ref() == Some(&menu.card.key))
+        else { close_menu(bp, &menu, false); return None; };
+    // Exact source still bound by begin(). No server priority pseudo-actions.
+    let can_hide = state.prefs.value.as_ref().is_some_and(|v|
+        v.entries.len() < MAX_HIDDEN && !v.entries.contains(&menu.card.key));
+    let rows = [t!("View game details"), t!("Hide this news on this device"), t!("Cancel")];
+    let can_detail = f.app.state.apps.as_ref().is_some_and(|apps| apps.contains_key(&menu.card.key.0))
+        || f.app.local.games.iter().any(|game| game.app_id == menu.card.key.0);
+    let available = [can_detail, can_hide, true];
+    let view = f.view.intersect(ui.clip_rect());
+    let scale = primitives::sanitize_scale(f.s);
+    let row_h = (52.0*scale).max(32.0).min(view.height()/4.0);
+    let width = (620.0*scale).min(view.width());
+    if !view.is_finite() || width <= 0.0 || row_h <= 0.0 {
+        close_menu(bp, &menu, true);
+        return None;
+    }
+    let rect = Rect::from_center_size(view.center(), vec2(width, 4.0*row_h));
+    let current = menu.opened != state.frame && menu.painted.saturating_add(1) == state.frame
+        && menu.painted_rect == Some(rect);
+    if current && let Some(dir) = bp.focus.last_dir {
+        let step = match dir { Dir::Up => -1, Dir::Down => 1, _ => 0 };
+        if step != 0 {
+            let mut next = menu.selection as isize;
+            for _ in 0..3 {
+                next = (next + step).clamp(0, 2);
+                if available[next as usize] { menu.selection = next as usize; break; }
+            }
+        }
+    }
+    if !available[menu.selection] { menu.selection = available.iter().position(|x| *x).unwrap_or(2); }
+    bp.focus.current = Some(row_id(&menu, menu.selection));
+    bp.focus.by_pointer = false;
+    bp.focus.moved = false;
+    if !current || bp.focus.last_dir.is_some() { bp.focus.take_press(); }
+    let p = ui.painter().with_clip_rect(view);
+    p.rect_filled(view, CornerRadius::ZERO, Color32::from_black_alpha(170));
+    p.rect_filled(rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
+    let header = Rect::from_min_size(rect.min, vec2(width, row_h));
+    paint::wrapped(&p.with_clip_rect(header), pos2(header.left()+12.0*scale, header.top()+6.0*scale),
+        &card.title, w::font_semibold(17.0*scale), SpPalette::HIGH_EMPHASIS,
+        (header.width()-24.0*scale).max(1.0), 2);
+    let mut chosen = None;
+    for (i, label) in rows.into_iter().enumerate() {
+        let row = Rect::from_min_size(pos2(rect.left(), rect.top()+(i+1) as f32*row_h), vec2(width,row_h));
+        let row_id = row_id(&menu, i);
+        let controller = bp.focus.controller_press_on(row_id);
+        let hit = bp.focus.item(ui, row_id, row, view, Place::Bar);
+        if hit.focused && available[i] { menu.selection = i; }
+        if hit.focused { p.rect_filled(row, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_8); }
+        let text = if i == 0 && !can_detail { t!("Game details unavailable") }
+            else if i == 1 && !can_hide {
+                if state.prefs.value.as_ref().is_some_and(|v| v.entries.len() >= MAX_HIDDEN) {
+                    t!("Hidden news limit reached")
+                } else { t!("Local news preferences unavailable") }
+            } else { label };
+        paint::line(&p, pos2(row.left()+12.0*scale, row.center().y), Align2::LEFT_CENTER,
+            text, w::font(18.0*scale), if available[i] { SpPalette::HIGH_EMPHASIS } else { SpPalette::LABEL_SUBTEXT },
+            (row.width()-24.0*scale).max(1.0));
+        if let Some(r) = &hit.response { r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, available[i], text)); }
+        if current && bp.focus.last_dir.is_none() && available[i] && hit.activated && (!controller || state.fresh) && chosen.is_none() {
+            chosen = Some(i);
+        }
+    }
+    let mut action = None;
+    if let Some(i) = chosen {
+        close_menu(bp, &menu, true);
+        state.retired = true;
+        match i {
+            0 => action = Some(HomeAction::OpenGame(menu.card.key.0)),
+            1 => if let Some(expected) = state.prefs.value.clone() {
+                state.pending = Some(PendingEdit { scope: state.scope.clone(), edit: Edit::Hide(menu.card.key.clone()), expected,
+                    order: Some(menu.card.order) });
+            },
+            _ => {}
+        }
+        ctx.request_repaint();
+    } else {
+        menu.painted = state.frame;
+        menu.painted_rect = Some(rect);
+        *bp.scroller("page") = menu.page_scroll;
+        *bp.scroller("steam-home-news") = menu.rail_scroll;
+        state.menu = Some(menu);
+    }
+    ctx.data_mut(|d| d.insert_temp(id, state));
+    action
+}
+
+pub(super) fn commit_pending(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, model: &HomeModel) {
+    let ctx = ui.ctx();
+    let id = state_id(ctx);
+    let Some(mut state) = ctx.data_mut(|d| d.remove_temp::<State>(id)) else { return; };
+    if let Some(pending) = state.pending.take() {
+        if scope(bp, f.app).as_ref() == Some(&pending.scope) && pending.scope == state.scope
+            && home_art_interaction_allowed(bp, ui) && ctx.current_pass_index() == 0 && !ctx.will_discard()
+            && !cfg!(test) {
+            // Never route a local preference to a different config root.
+            let outcome = if client::store::config_dir_for_read() == state.prefs.root
+                && client::store::config_dir() == state.prefs.root {
+                persist_edit(&state.prefs.root, &pending.expected, &pending.edit)
+            } else { Err(invalid()) };
+            match outcome {
+                Ok(next) => {
+                    let live = home_news_live(ctx);
+                    let remaining: Vec<_> = model.news.iter().filter(|card|
+                        !next.entries.contains(&NewsKey(card.app_id, card.gid.clone()))).collect();
+                    bp.focus.current = Some(pending.order.and_then(|order| remaining.get(order.min(remaining.len().saturating_sub(1))))
+                        .map_or(HomeTab::WhatsNew.id(), |card| news_card_id(live.as_ref(), card)));
+                    state.prefs.value = Some(Arc::new(next));
+                    bp.focus.by_pointer = false;
+                    bp.focus.moved = true;
+                }
+                Err(_) => {
+                    state.prefs.value = if client::store::config_dir_for_read() == state.prefs.root {
+                        read_hidden(&state.prefs.root, state.scope.owner).ok().map(Arc::new)
+                    } else { None };
+                    f.app.toast(f.now, t!("What's New"), t!("Couldn't save local news preferences"));
+                }
+            }
+            ctx.request_repaint();
+        }
+    }
+    ctx.data_mut(|d| d.insert_temp(id, state));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn w52_news_local_hidden_is_single_event_and_account_scoped() {
+        let a = NewsKey(7, "fixture-a".into());
+        let b = NewsKey(7, "fixture-b".into());
+        let c = NewsKey(8, "fixture-a".into());
+        let hidden = Hidden::empty(42).edited(&Edit::Hide(a.clone())).unwrap();
+        assert!(hidden.entries.contains(&a));
+        assert!(!hidden.entries.contains(&b) && !hidden.entries.contains(&c));
+        assert!(!hidden.valid(43));
+        assert_eq!(hidden.edited(&Edit::RestoreAll).unwrap(), Hidden::empty(42));
+        assert!(hidden.edited(&Edit::Hide(a)).is_none());
+    }
+    #[test]
+    fn w52_news_prefs_write_readback_and_reject_damaged_or_changed_fixture() {
+        // Isolated synthetic root; never select the machine's real config.
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let a = NewsKey(7, "fixture-a".into());
+        let b = NewsKey(7, "fixture-b".into());
+        let empty = read_hidden(root, 42).unwrap();
+        let first = persist_edit(root, &empty, &Edit::Hide(a.clone())).unwrap();
+        assert_eq!(read_hidden(root, 42).unwrap(), first);
+        assert_eq!(read_hidden(root, 43).unwrap(), Hidden::empty(43));
+        assert!(persist_edit(root, &empty, &Edit::Hide(b.clone())).is_err());
+        assert_eq!(read_hidden(root, 42).unwrap(), first);
+        let path = pref_path(root, 42);
+        std::fs::write(&path, b"not-json").unwrap();
+        assert!(read_hidden(root, 42).is_err());
+        assert!(persist_edit(root, &first, &Edit::Hide(b)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"not-json");
+        std::fs::write(&path, serde_json::to_vec(&first).unwrap()).unwrap();
+        assert_eq!(persist_edit(root, &first, &Edit::RestoreAll).unwrap(), empty);
+    }
+    #[test]
+    fn w52_news_exact_witness_rejects_duplicate_and_stale_ordinal() {
+        let mut live = HomeNewsLive { scope_valid: true, online: true, pending: false, failed: false,
+            exhausted: false, owner: 42, login_epoch: 9, country: "us".into(), language: "english",
+            articles: vec![(7, 1, "fixture-a".into())] };
+        let mut card = HomeNewsCard { app_id: 7, post_index: 1, gid: "fixture-a".into(), title: "fixture".into(),
+            summary: String::new(), source_meta: String::new(), image_urls: vec![] };
+        let key = card_key(&live, &card).unwrap();
+        live.articles.push((7, 2, "fixture-a".into()));
+        assert!(card_key(&live, &card).is_none());
+        live.articles.remove(0);
+        assert!(card_key(&live, &card).is_none());
+        card.post_index = 2;
+        assert_eq!(card_key(&live, &card), Some(key));
+        live.scope_valid = false;
+        assert!(card_key(&live, &card).is_none());
+    }
+
+    #[test]
+    fn w52_news_menu_scope_and_geometry_are_not_replaceable() {
+        let scope = Scope { owner: 42, login: 1, launch: 2, visit: 3, country: "us".into(), language: "english" };
+        let mut other = scope.clone();
+        other.login += 1;
+        assert_ne!(scope, other);
+        other = scope.clone(); other.visit += 1;
+        assert_ne!(scope, other);
+        let rect = Rect::from_min_size(pos2(2.0, 4.0), vec2(128.0, 96.0));
+        let witness = Witness { key: NewsKey(7, "fixture-a".into()), id: Id::unique("fixture-news"), order: 0, index: 1, rect };
+        for changed in [Witness { order: 1, ..witness.clone() },
+            Witness { index: 2, ..witness.clone() },
+            Witness { rect: rect.translate(vec2(1.0, 0.0)), ..witness.clone() }] {
+            assert!(changed != witness);
+        }
+        let mut state = State::new(scope, 10, Preference { root: PathBuf::new(), value: None });
+        state.drawn.push(witness.clone());
+        state.advance(11, true, false);
+        assert!(state.prior.contains(&witness));
+        state.advance(12, true, false);
+        assert!(!state.prior.contains(&witness));
+        let current = state.scope.clone();
+        state.menu = Some(Menu { card: witness, selection: 0, opened: 11, painted: 12,
+            painted_rect: Some(rect), page_scroll: Scroller::default(), rail_scroll: Scroller::default() });
+        assert!(back_matches(&state, Some(&current), 13));
+        assert!(!back_matches(&state, Some(&other), 13));
+        assert!(!back_matches(&state, Some(&current), 14));
+        assert!(!back_matches(&state, None, 13));
+    }
+}

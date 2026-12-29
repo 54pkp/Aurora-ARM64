@@ -46,6 +46,9 @@ pub(in crate::bigpicture) fn status_thread_object(event: Id) -> Id {
     Id::unique((event, "read-status-comments"))
 }
 
+#[path = "home_news_menu.rs"]
+pub(in crate::bigpicture) mod news_menu;
+
 const MAX_BACKDROP_LRU: usize = 6;
 
 /// URI order only: the image loader still owns textures and can trim all of them on launch.
@@ -516,6 +519,7 @@ fn observed_news_focus(ctx: &egui::Context, model: &HomeModel, id: Id) -> bool {
     let live = home_news_live(ctx);
     model.show_whats_new && (live.as_ref().is_some_and(|v|
         home_news_retry_available(v) && id == home_news_retry_id(v))
+        || news_menu::restore_focus(ctx) == Some(id)
         || model.news.iter().any(|card| news_card_id(live.as_ref(), card) == id))
 }
 
@@ -525,6 +529,7 @@ fn home_news_visible_ids_key() -> Id {
 
 fn sync_news_focus(bp: &mut BigPicture, ctx: &egui::Context, model: &HomeModel, live: Option<&HomeNewsLive>) {
     let focus = bp.focus.current.filter(|_| model.active_tab == HomeTab::WhatsNew);
+    let restore = news_menu::restore_focus(ctx);
     let retired = ctx.data_mut(|data| {
         let ids = data.get_temp_mut_or_insert_with(home_news_visible_ids_key(), Vec::<Id>::new);
         // Carry only previous membership across the refill. Derive every new
@@ -533,6 +538,7 @@ fn sync_news_focus(bp: &mut BigPicture, ctx: &egui::Context, model: &HomeModel, 
         ids.clear();
         if model.show_whats_new {
             ids.extend(model.news.iter().map(|card| news_card_id(live, card)));
+            ids.extend(restore);
             if let Some(v) = live.filter(|v| home_news_retry_available(v)) {
                 ids.push(home_news_retry_id(v));
             }
@@ -1750,6 +1756,7 @@ pub(crate) struct HomeNavigation {
     lower_top: Option<f32>,
     news_anchor: Option<f32>,
     options: Option<(Id, AppId)>,
+    news_options: Option<Id>,
 }
 
 impl HomeNavigation {
@@ -1760,6 +1767,9 @@ impl HomeNavigation {
             id == HomeTab::WhatsNew.id() || id == news_store_id()))
     }
     pub(crate) fn footer(&self, focus: &Focus) -> HomeFooter {
+        if self.news_options.is_some_and(|id| focus.current == Some(id)) {
+            return HomeFooter::Carousel { options: true };
+        }
         if self.lower_top.is_some_and(|top| {
             focus.focused().is_some_and(|(rect, place)| place == Place::Page && rect.center().y >= top)
         }) {
@@ -2106,6 +2116,9 @@ pub(crate) fn draw(
         } else { None }
     });
     let model = masked.as_ref().unwrap_or(model);
+    news_menu::begin(bp, ui, f, model, live.as_ref());
+    let filtered = news_menu::hidden_projection(ui.ctx(), model);
+    let model = filtered.as_ref().unwrap_or(model);
     ui.ctx().data_mut(|d| {
         d.remove::<bool>(home_news_retry_request_id());
         if let Some(live) = &live { d.insert_temp(home_news_live_id(), live.clone()); }
@@ -2154,9 +2167,16 @@ pub(crate) fn draw(
             d.remove::<HomePaneVisit>(key);
         }
     });
-    let result = draw_inner_with_open_scope(
+    let blocked = news_menu::blocking(ui.ctx());
+    let mut disabled;
+    let draw_ui = if blocked {
+        disabled = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()).disabled());
+        disabled.set_clip_rect(ui.clip_rect());
+        &mut disabled
+    } else { &mut *ui };
+    let mut result = draw_inner_with_open_scope(
         bp,
-        ui,
+        draw_ui,
         HomeDrawInput {
             view: f.view,
             top,
@@ -2184,6 +2204,10 @@ pub(crate) fn draw(
         fresh_confirm,
         friend_online,
     );
+    if blocked || news_menu::blocking(ui.ctx()) {
+        result.1 = news_menu::draw_menu(bp, ui, f, model);
+    }
+    news_menu::commit_pending(bp, ui, f, model);
     let retry = ui.ctx().data_mut(|d| {
         d.remove::<HomeNewsLive>(home_news_live_id());
         d.remove_temp::<bool>(home_news_retry_request_id()).unwrap_or(false)
@@ -3905,6 +3929,7 @@ fn draw_lower_tabs(
         bp.focus.focused().is_some_and(|(rect, _)| rect.intersect(clip).is_positive())
     });
     bp.steam_home_navigation.options = options;
+    bp.steam_home_navigation.news_options = news_menu::option_focus(ui.ctx(), bp.focus.current);
     if input.start && ui.is_enabled() && action.is_none() {
         action = options.map(|(_, app_id)| HomeAction::OpenOptions(app_id));
     }
@@ -4970,6 +4995,20 @@ fn draw_whats_new_panel(
     reduced_motion: bool,
     s: f32,
 ) -> (f32, Option<HomeAction>) {
+    let (height, action) = draw_whats_new_cards(rail, bp, ui, top, clip, model, reduced_motion, s);
+    let restore = if model.show_whats_new {
+        news_menu::restore_row(bp, ui, rail.left, top + height, rail.width, clip, s)
+    } else { 0.0 };
+    (height + restore, action)
+}
+
+fn draw_whats_new_cards(
+    rail: NewsRail, bp: &mut BigPicture, ui: &Ui, top: f32,
+    clip: Rect,
+    model: &HomeModel,
+    reduced_motion: bool,
+    s: f32,
+) -> (f32, Option<HomeAction>) {
     let NewsRail { left, width, card_w, img_h, meta_h, date_h, gap, odin, .. } = rail;
     if !model.show_whats_new {
         return (
@@ -5003,7 +5042,9 @@ fn draw_whats_new_panel(
         }
         if phase == HomeNewsPhase::Empty {
             let height = paint_lower_empty_notice(&ui.painter().with_clip_rect(clip),
-                left, top, width, t!("No news yet"), s);
+                left, top, width, if news_menu::hidden_in_feed(ui.ctx()) {
+                    t!("News hidden on this device")
+                } else { t!("No news yet") }, s);
             return (date_h + height, None);
         }
         return (date_h + paint_news_status(bp, ui, left, top, width, clip, phase, live.as_ref(), s), None);
@@ -5027,7 +5068,9 @@ fn draw_whats_new_panel(
         if odin && let Some(r) = &hit.response {
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &item.title));
         }
-        if open && witnessed && action.is_none()
+        let menu_opened = news_menu::offer(bp, ui, live.as_ref(), item, i, id, rect, input.clip,
+            !input.manual && !input.moving, &hit);
+        if !menu_opened && !news_menu::blocking(ui.ctx()) && open && witnessed && action.is_none()
             && let Some(gid) = live.as_ref().and_then(|observation| verified_news_gid(observation, item))
         {
             bp.focus.current = Some(id);

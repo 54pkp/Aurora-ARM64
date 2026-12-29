@@ -11027,6 +11027,7 @@ impl BigPicture {
                                 self, &ctx, (app.state.steam_id != 0).then_some(app.state.steam_id)))
                             || steam_ui::game_menus::dismiss_properties_dropdown_on_back(
                             self, &ctx, (app.state.steam_id != 0).then_some(app.state.steam_id))
+                            || steam_ui::home::news_menu::consume_back(self, &ctx, app)
                             || self.consume_steam_home_back() || settings::consume_active_settings_back(self)
                             || screens::close_download_options_on_back(self, &ctx, app.state.steam_id)
                             || (native_hidden && screens::close_hidden_options_on_back(self, &ctx, app)) {
