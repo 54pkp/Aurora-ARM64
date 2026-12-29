@@ -1221,7 +1221,7 @@ mod tests {
         let mut model=sample_idle_model(MainMenuRoute::Home);
         let launch=(101,42,12);
         let ticket=std::time::Instant::now();
-        model.running_game=Some(MainMenuRunningGame{app_id:42,name:"Synthetic".into(),icon_uri:None,in_game:true,
+        model.running_game=Some(MainMenuRunningGame{app_id:42,name:"Synthetic".into(),icon_uri:None,in_game:true,can_resume:true,
             notes_available:false,recording_available:true,recording:Some(RunningRecording{launch,
                 sealed_ticket:Some(ticket),savable_ms:Some(3000),recent:None}),can_switch_windows:false});
         let replay=main_menu_item_id("running-save-replay").with((launch,ticket));
