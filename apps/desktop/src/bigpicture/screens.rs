@@ -14171,7 +14171,7 @@ struct WishlistRow {
     rank: usize,
     added: u64,
     name: String,
-    discount: u8,
+    discount: Option<u8>,
     price_label: String,
 }
 
@@ -14185,7 +14185,7 @@ fn filter_and_sort_wishlist_rows(
         .iter()
         .filter(|r| match filter {
             WishlistFilter::All => true,
-            WishlistFilter::OnSale => r.discount > 0,
+            WishlistFilter::OnSale => r.discount.is_some_and(|d| d > 0),
         })
         .cloned()
         .collect();
@@ -14218,9 +14218,16 @@ fn wishlist_page_window(total: usize, page: usize, page_size: usize) -> (usize, 
     (clamped_page, total_pages, start, end)
 }
 
-fn wishlist_focus_view(visit: u64, page: usize, filter: client::wishlist::WishlistFilter,
-    sort: client::wishlist::WishlistSort) -> Id {
-    Id::unique(("bp-wish-destination", visit, page, filter as u8, sort as u8))
+fn wishlist_focus_view(visit: u64, epoch: u64, ready: bool, page: usize,
+    filter: client::wishlist::WishlistFilter, sort: client::wishlist::WishlistSort) -> Id {
+    Id::unique(("bp-wish-destination", visit, epoch, ready, page, filter as u8, sort as u8))
+}
+
+fn wishlist_row_anchor_page(rows: &[WishlistRow], current: Option<Id>) -> Option<usize> {
+    let current = current?;
+    rows.iter()
+        .position(|row| Id::unique(("bp-wish-row", row.app_id)) == current)
+        .map(|index| index / BP_WISHLIST_PAGE_SIZE)
 }
 
 fn take_wishlist_focus(pending: &mut Option<super::steam_skin_store_extra::WishlistPageFocus>,
@@ -14232,8 +14239,24 @@ fn take_wishlist_focus(pending: &mut Option<super::steam_skin_store_extra::Wishl
     pending.take()?.destination(owner, view, frame, manual, registered)
 }
 
+/// A local status only: it registers no click target or retry action.
+fn store_status_readout(ui: &Ui, f: &Frame, top: f32, icon: &str, title: &str, body: &str) {
+    use super::steam_skin::SpPalette;
+    let colors = if is_steam_skin(ui.ctx()) {
+        [SpPalette::GREYNEUTRAL_10, SpPalette::HIGH_EMPHASIS, SpPalette::GREYNEUTRAL_11]
+    } else {
+        [f.t.text_faint, f.t.text, f.t.text_dim]
+    };
+    let area = Rect::from_min_max(
+        pos2(f.view.left() + f.pad, top),
+        pos2(f.view.right() - f.pad, top + 380.0 * f.s),
+    );
+    super::steam_skin_store_extra::paint_store_status(ui.painter(), area, (icon, title, body), colors, f.s);
+}
+
 pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     use client::wishlist::{WishlistFilter, WishlistSort};
+    use super::steam_skin_store_extra as ssse;
 
     let s = f.s;
     let left = f.view.left() + f.pad;
@@ -14264,18 +14287,26 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
 
     heading(ui, f, &mut y, t!("Your wishlist"));
 
-    let raw_entries: Vec<(AppId, u64)> = f.app.state.wishlist.clone().unwrap_or_default();
-    let app_ids: Vec<AppId> = raw_entries.iter().map(|(id, _)| *id).collect();
-    let batch = if app_ids.is_empty() {
-        Some(crate::builtin::store::WishlistItemsBatch {
-            items: std::sync::Arc::from(Vec::new()),
-            total_requested: 0,
-            done: true,
-            error: None,
-        })
-    } else {
+    let (members, entries) = ssse::wishlist_members(&f.app.state, f.app.demo);
+    let raw_entries = entries.to_vec();
+    let batch = if members == ssse::WishlistMembership::Ready && !raw_entries.is_empty() {
+        let app_ids: Vec<AppId> = raw_entries.iter().map(|(id, _)| *id).collect();
         with_store(f.app, f.actions, |st, cx| st.bp_wishlist_items(cx, &app_ids)).flatten()
+    } else {
+        None
     };
+    let view_epoch = f.app.state.launch_epoch;
+    let view_ready = members == ssse::WishlistMembership::Ready;
+    let scope_key = focus_key.with("scope");
+    let scope = (owner, view_epoch, visit, f.app.demo);
+    let same_scope = ui.ctx().data_mut(|d| {
+        let previous = d.get_temp::<(model::SteamId, u64, u64, bool)>(scope_key);
+        d.insert_temp(scope_key, scope);
+        previous == Some(scope)
+    });
+    if !same_scope {
+        pending_focus = None;
+    }
     let batch_map: std::collections::HashMap<AppId, &store::query::QueryItem> = match &batch {
         Some(b) => b.items.iter().map(|it| (it.app_id, it)).collect(),
         None => std::collections::HashMap::new(),
@@ -14288,13 +14319,16 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
             .filter(|n| !n.trim().is_empty())
             .or_else(|| f.app.state.app_name(app_id).map(String::from))
             .unwrap_or_else(|| format!("App {app_id}"));
-        let discount = item.map_or(0, |it| it.price.discount);
+        let discount = item.and_then(|it| ssse::wishlist_offer_discount(
+            it.is_free, it.formatted_price.as_deref(), it.price.final_, &it.price.currency, it.price.discount,
+        ));
         let price_label = item
+            .filter(|_| discount.is_some())
             .map(|it| {
                 if it.is_free {
                     t!("Free").to_string()
-                } else if let Some(formatted) = &it.formatted_price {
-                    formatted.clone()
+                } else if let Some(formatted) = it.formatted_price.as_deref().filter(|text| !text.trim().is_empty()) {
+                    formatted.to_string()
                 } else if let Some(cents) = it.price.final_ {
                     store::Price::format(cents, &it.price.currency)
                 } else {
@@ -14312,43 +14346,39 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
         });
     }
 
-    let on_sale_count = all_rows.iter().filter(|r| r.discount > 0).count();
     let batch_done = batch.as_ref().is_some_and(|b| b.done);
-    let batch_failed = batch.as_ref().is_some_and(|b| b.done && b.items.is_empty() && b.error.is_some());
-    let batch_loading = !all_rows.is_empty() && !batch_done;
-    let hydrated_count = batch.as_ref().map_or(0, |b| b.items.len());
-    let total_requested = batch.as_ref().map_or(all_rows.len(), |b| b.total_requested.max(all_rows.len()));
-    let batch_missing = if batch_done && !batch_failed {
-        all_rows.len().saturating_sub(hydrated_count)
-    } else {
-        0
-    };
+    let offers = ssse::WishlistOffers::observe(
+        all_rows.iter().map(|r| r.discount),
+        batch_done,
+        batch.as_ref().is_some_and(|b| b.done && b.error.is_some()),
+    );
     if !all_rows.is_empty() {
-        let mut summary = t!("{n} games · {sale} on sale now", n = all_rows.len(), sale = on_sale_count);
-        if batch_loading {
-            if hydrated_count > 0 {
-                summary = format!("{summary}  ·  {} ({hydrated_count} / {total_requested})", t!("Loading…"));
-            } else {
-                summary = format!("{summary}  ·  {}", t!("Loading…"));
+        let summary = if !view_ready {
+            members.message().to_string()
+        } else if offers.exact() {
+            t!("{n} games · {sale} on sale now", n = all_rows.len(), sale = offers.discounted)
+        } else {
+            let mut summary = t!("{n} games", n = all_rows.len());
+            if offers.discounted > 0 {
+                summary = format!("{summary}  ·  {}: ≥{}", t!("Specials"), offers.discounted);
             }
-        } else if batch_failed {
-            summary = format!("{summary}  ·  {}", t!("Couldn't load the games on your wishlist."));
-        } else if batch_missing > 0 {
-            summary = format!(
-                "{summary}  ·  {}",
-                t!("Store details unavailable for {n} wishlist entries.", n = batch_missing)
-            );
-        }
-        paint::line(
+            let status = offers.message();
+            if offers.pending && offers.known > 0 {
+                summary = format!("{summary}  ·  {status} ({} / {})", offers.known, all_rows.len());
+            } else if !status.is_empty() {
+                summary = format!("{summary}  ·  {status}");
+            }
+            summary
+        };
+        let rect = ssse::paint_wishlist_summary(
             ui.painter(),
             pos2(left, y),
-            Align2::LEFT_TOP,
             &summary,
-            w::font_medium(19.0 * s),
             if steam_skin { super::steam_skin::SpPalette::GREYNEUTRAL_12 } else { f.t.text_dim },
             width,
+            s,
         );
-        y += 34.0 * s;
+        y = rect.bottom() + 12.0 * s;
     }
 
     // Filter & sort chips + safe browser handoff (>= 44px controls).
@@ -14391,8 +14421,8 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
     {
         with_store(f.app, f.actions, |st, _| st.bp_retry_wishlist_items());
         f.app.client.send(retry);
-    } else if batch_done
-        && (batch_failed || batch_missing > 0)
+    } else if view_ready && f.app.state.online() && batch_done
+        && (offers.failed || offers.missing > 0)
         && place_chip(bp, ui, f, Id::unique("bp-wish-retry-items"), Some(icons::REFRESH), t!("Try again"), false, &mut x, &mut y)
     {
         with_store(f.app, f.actions, |st, _| st.bp_retry_wishlist_items());
@@ -14407,22 +14437,54 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
 
     let visible = filter_and_sort_wishlist_rows(&all_rows, filter, sort);
     if visible.is_empty() {
+        use ssse::{WishlistEmpty, WishlistMembership};
+        let empty_state = ssse::wishlist_empty(members, all_rows.len(), offers);
+        let next_page = match empty_state {
+            WishlistEmpty::EmptyWishlist | WishlistEmpty::NoMatchingGames => 0,
+            WishlistEmpty::MembersPending | WishlistEmpty::OffersPending => page,
+        };
         ui.ctx().data_mut(|d| {
-            d.insert_temp(state_key, (filter, sort, 0usize));
-            d.remove::<super::steam_skin_store_extra::WishlistPageFocus>(focus_key);
+            d.insert_temp(state_key, (filter, sort, next_page));
+            d.remove::<ssse::WishlistPageFocus>(focus_key);
         });
-        let (title, body) = if all_rows.is_empty() {
-            (
+        let offer_message;
+        let (title, body, action) = match empty_state {
+            WishlistEmpty::MembersPending => (
+                members.message(),
+                if members == WishlistMembership::Offline {
+                    t!("Connect to Steam to view this page.")
+                } else { "" },
+                None,
+            ),
+            WishlistEmpty::EmptyWishlist => (
                 t!("Your wishlist is empty"),
                 t!("Add games from their store pages and you'll be told when they go on sale."),
-            )
-        } else {
-            (t!("No matching games"), t!("Clear filters"))
+                Some((icons::STORE, t!("Store"))),
+            ),
+            WishlistEmpty::OffersPending => {
+                offer_message = offers.message();
+                (offer_message.as_str(), "", None)
+            }
+            WishlistEmpty::NoMatchingGames => (
+                t!("No matching games"), t!("Clear filters"), Some((icons::STORE, t!("Store"))),
+            ),
         };
-        if empty(bp, ui, f, y, icons::HEART, title, body, Some((icons::STORE, t!("Store")))) == Some(true) {
-            bp.switch_tab(Tab::Store, f.now, true);
+        if let Some(action) = action {
+            if empty(bp, ui, f, y, icons::HEART, title, body, Some(action)) == Some(true) {
+                bp.switch_tab(Tab::Store, f.now, true);
+            }
+        } else {
+            store_status_readout(ui, f, y, icons::HEART, title, body);
         }
         return y - top + 380.0 * s;
+    }
+
+    // If a late quote moves the focused AppID across a page boundary, keep
+    // that item registered. An explicit pager/filter/sort action owns its move.
+    if same_scope && pending_focus.is_none() && filter == prev_filter && sort == prev_sort
+        && let Some(anchor) = wishlist_row_anchor_page(&visible, bp.focus.current)
+    {
+        page = anchor;
     }
 
     let (clamped_page, total_pages, start, end) =
@@ -14444,12 +14506,10 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
     };
     let main_w = if editable { (width - remove_w - 14.0 * s).max(160.0) } else { width };
     for (idx, row) in page_rows.iter().enumerate() {
-        let value = if row.discount > 0 && !row.price_label.is_empty() {
-            format!("-{}%  ·  {}", row.discount, row.price_label)
-        } else if row.discount > 0 {
-            format!("-{}%", row.discount)
-        } else {
-            row.price_label.clone()
+        let value = match row.discount.filter(|d| *d > 0) {
+            Some(discount) if row.price_label.is_empty() => format!("-{discount}%"),
+            Some(discount) => format!("-{discount}%  ·  {}", row.price_label),
+            None => row.price_label.clone(),
         };
         let row_id = Id::unique(("bp-wish-row", row.app_id));
         if idx == 0 {
@@ -14486,7 +14546,7 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
         let ids: Vec<AppId> = page_rows.iter().map(|row| row.app_id).collect();
         let manual = bp.focus.last_dir.is_some() || ui.input(|i| i.key_pressed(egui::Key::Tab)
             || i.pointer.any_pressed() || (bp.focus.by_pointer && i.pointer.delta() != egui::Vec2::ZERO));
-        if let Some(id) = take_wishlist_focus(&mut pending_focus, owner, wishlist_focus_view(visit, page, filter, sort), frame, manual, &ids) {
+        if let Some(id) = take_wishlist_focus(&mut pending_focus, owner, wishlist_focus_view(visit, view_epoch, view_ready, page, filter, sort), frame, manual, &ids) {
             bp.focus.current = Some(id);
             bp.focus.by_pointer = false;
             bp.focus.moved = true;
@@ -14542,7 +14602,7 @@ pub(super) fn wishlist_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top
             // destination. Clearing it now makes Focus::end fall back to the All chip.
             pending_focus = visible[next_start..next_end].iter().find(|row| row.app_id != 0).map(|row|
                 super::steam_skin_store_extra::WishlistPageFocus { owner, issued_frame: frame,
-                    view: wishlist_focus_view(visit, page, filter, sort), first_app: row.app_id });
+                    view: wishlist_focus_view(visit, view_epoch, view_ready, page, filter, sort), first_app: row.app_id });
             let sc = bp.scroller("page");
             sc.pos = 0.0;
             sc.target = 0.0;
@@ -15250,6 +15310,10 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     y += 72.0 * s + 44.0 * s;
     let front = with_store(f.app, f.actions, |st, cx| st.front_for(cx)).flatten();
     match front {
+        None if super::steam_skin_store_extra::offline_store_locale_missing(&f.app.state, f.app.demo) => {
+            store_status_readout(ui, f, y, icons::STORE, t!("Steam is offline"), t!("Connect to Steam to view this page."));
+            y += 400.0 * s;
+        }
         None => {
             heading(ui, f, &mut y, t!("Featured"));
             for i in 0..3 {
@@ -15392,6 +15456,10 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             return 500.0 * s;
         }
         Some(Err(error)) => return store_details_error(bp, ui, f, top, id, &error),
+        None if super::steam_skin_store_extra::offline_store_locale_missing(&f.app.state, f.app.demo) => {
+            store_status_readout(ui, f, top, icons::STORE, t!("Steam is offline"), t!("Connect to Steam to view this page."));
+            return 500.0 * s;
+        }
         None => {
             empty(bp, ui, f, top, icons::STORE, t!("Loading…"), "", None);
             return 500.0 * s;
@@ -27790,7 +27858,7 @@ mod steam_skin_screens_tests {
                 rank: 0,
                 added: 1000,
                 name: "Zelda-like".into(),
-                discount: 0,
+                discount: Some(0),
                 price_label: "$19.99".into(),
             },
             WishlistRow {
@@ -27798,7 +27866,7 @@ mod steam_skin_screens_tests {
                 rank: 1,
                 added: 3000,
                 name: "Alpha".into(),
-                discount: 50,
+                discount: Some(50),
                 price_label: "$9.99".into(),
             },
             WishlistRow {
@@ -27806,7 +27874,7 @@ mod steam_skin_screens_tests {
                 rank: 2,
                 added: 2000,
                 name: "Beta".into(),
-                discount: 25,
+                discount: Some(25),
                 price_label: "$14.99".into(),
             },
         ];
@@ -27828,9 +27896,25 @@ mod steam_skin_screens_tests {
     }
 
     #[test]
+    fn w52_wishlist_late_discount_keeps_focused_member_registered_after_page_change() {
+        use client::wishlist::{WishlistFilter::All, WishlistSort::Discount};
+
+        let mut rows: Vec<_> = (1..=61).map(|app_id| WishlistRow {
+            app_id, rank: app_id as usize, added: 0, name: format!("Fixture {app_id}"),
+            discount: None, price_label: String::new(),
+        }).collect();
+        let focused = Id::unique(("bp-wish-row", 61u32));
+        assert_eq!(wishlist_row_anchor_page(&rows, Some(focused)), Some(2));
+        rows[60].discount = Some(80);
+        let reordered = filter_and_sort_wishlist_rows(&rows, All, Discount);
+        assert_eq!(wishlist_row_anchor_page(&reordered, Some(focused)), Some(0));
+        assert_eq!(wishlist_row_anchor_page(&reordered, Some(Id::unique("bp-wish-page-next"))), None);
+    }
+
+    #[test]
     fn wishlist_page_consumes_registered_destination_once_and_yields_to_manual_navigation() {
         use client::wishlist::{WishlistFilter::*, WishlistSort::*};
-        let view = wishlist_focus_view(9, 1, All, Rank);
+        let view = wishlist_focus_view(9, 10, true, 1, All, Rank);
         let ticket = super::super::steam_skin_store_extra::WishlistPageFocus { owner: 7, issued_frame: 20, view, first_app: 31 };
         let mut pending = Some(ticket);
         assert_eq!(take_wishlist_focus(&mut pending, 7, view, 20, false, &[1, 2]), None);
@@ -27839,8 +27923,9 @@ mod steam_skin_screens_tests {
         assert_eq!(take_wishlist_focus(&mut pending, 7, view, 21, false, &[32, 31]), Some(row));
         assert_eq!(take_wishlist_focus(&mut pending, 7, view, 21, false, &[32, 31]), None);
         for (owner, dest, manual) in [(8, view, false), (7, view, true),
-            (7, wishlist_focus_view(9, 1, OnSale, Rank), false), (7, wishlist_focus_view(9, 1, All, Name), false),
-            (7, wishlist_focus_view(10, 1, All, Rank), false), (7, wishlist_focus_view(9, 0, All, Rank), false)] {
+            (7, wishlist_focus_view(9, 10, true, 1, OnSale, Rank), false), (7, wishlist_focus_view(9, 10, true, 1, All, Name), false),
+            (7, wishlist_focus_view(10, 10, true, 1, All, Rank), false), (7, wishlist_focus_view(9, 10, true, 0, All, Rank), false),
+            (7, wishlist_focus_view(9, 11, true, 1, All, Rank), false), (7, wishlist_focus_view(9, 10, false, 1, All, Rank), false)] {
             let mut pending = Some(ticket);
             assert_eq!(take_wishlist_focus(&mut pending, owner, dest, 21, manual, &[31]), None);
             assert!(pending.is_none());
