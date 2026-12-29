@@ -297,7 +297,7 @@
     fn public_beta_pick_signature(owned: &model::OwnedApp, app: AppId, name: &str,
         scope: Id, previous: &str) -> Option<Id> {
         let (branch, manifests) = public_beta_manifest(owned, app, name).ok()?;
-        Some(scope.with((name, branch.build_id, branch.updated, manifests, previous)))
+        Some(beta_branch_input_scope(scope, branch).with((manifests, previous)))
     }
 
     fn public_beta_hold_label(hold: PublicBetaHold) -> &'static str {
@@ -532,7 +532,9 @@
     }
 
     fn beta_branch_input_scope(view: Id, branch: &model::Branch) -> Id {
-        view.with((&branch.name, branch.build_id, branch.updated))
+        // A developer can replace the warning without changing build or
+        // timestamp. A press on the previous description is no longer current.
+        view.with((&branch.name, &branch.description, branch.build_id, branch.updated))
     }
 
     fn beta_wrapped_text(
@@ -732,6 +734,9 @@
             assert_eq!(public_beta_manifest(&owned, 7, "preview").unwrap().1, vec![(11, 31, 45)]);
             let pick_scope=Id::new("w37-branch-pick");
             let pick=public_beta_pick_signature(&owned,7,"preview",pick_scope,"public").unwrap();
+            let mut relabeled = owned.clone();
+            relabeled.branches[0].description = "Different release notes".into();
+            assert_ne!(public_beta_pick_signature(&relabeled,7,"preview",pick_scope,"public"), Some(pick));
             assert_ne!(public_beta_pick_signature(&owned,7,"preview",pick_scope,"other"),Some(pick));
             assert!(public_beta_pick_signature(&owned,7,"missing",pick_scope,"public").is_none());
             let mut changed=owned.clone();
@@ -1175,7 +1180,7 @@
             .fold(0u64, |sum, (_, _, bytes)| sum.saturating_add(*bytes));
         let signature = Id::new((owner, login_epoch, visit, id, &g.library, &g.install_dir,
             (g.last_updated, g.last_update_bytes, g.size_on_disk), &bp.manage.installed_build,
-            &snap.branch, target.build_id, target.updated, exact)).with(beta_presentation);
+            &snap.branch, target.build_id, target.updated, exact)).with((beta_presentation, &target.description));
         Ok((preview, signature))
     };
     let candidate = switch_id.map(|_| current_review(bp));
@@ -1185,7 +1190,7 @@
         && !defer_copy && !blocked_by_game && !snap.dlc_pending && bp.manage.dlc_plan.is_none()
         && !bp.in_game() && !f.app.demo && !exiting)
         .map(|owner| Id::new((owner, login_epoch, visit, id,
-            installed.as_ref().map(|g|(&g.library,&g.install_dir,g.last_updated)),
+            installed.as_ref().map(|g|(&g.library,&g.install_dir,g.last_updated,g.last_update_bytes,g.size_on_disk)),
             &bp.manage.installed_build, beta_presentation)));
     let selection_scope = presentation_scope.filter(|_|public_switch_allowed);
     let pick_signature = |branch: &model::Branch| selection_scope.and_then(|scope|
@@ -1372,7 +1377,7 @@
             }
         };
         let permit=signature.filter(|_|enabled&&!no_reuse&&!picked&&ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard())
-            .zip(branch_view).map(|(sig,view)|sig.with(beta_branch_input_scope(view,branch)));
+            .zip(branch_view).map(|(sig,view)|sig.with(view));
         beta_reveal_clipped_press(ui,&mut bp.focus,branch_id,target,clip,permit.is_some());
         let activated=guarded_complete_property_row(ui,&mut bp.focus,branch_id,target,clip,permit,draw);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
