@@ -488,14 +488,21 @@ impl OskPreferences {
 
     /// Atomically persist sanitized preferences to `path` via a sibling temp file + rename.
     pub fn save_to_path(&self, path: &Path) -> io::Result<()> {
+        let _write = OSK_PREF_WRITE.lock().map_err(|_| io::ErrorKind::Other)?;
+        self.save_unlocked(path)
+    }
+
+    fn save_unlocked(&self, path: &Path) -> io::Result<()> {
+        let json = self.to_json().map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        Self::write_json_unlocked(path, &json)
+    }
+
+    fn write_json_unlocked(path: &Path, json: &str) -> io::Result<()> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
         }
-        let json = self
-            .to_json()
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, json)?;
         std::fs::rename(&tmp, path)
@@ -508,19 +515,87 @@ impl OskPreferences {
     }
 
     pub(super) fn save_confirmed_to_path(&self, path: &Path) -> io::Result<()> {
+        let _write = OSK_PREF_WRITE.lock().map_err(|_| io::ErrorKind::Other)?;
+        self.save_unlocked(path)?;
+        let raw = Self::read_layout_raw(path)?.ok_or(io::ErrorKind::NotFound)?;
+        if !self.confirms_exact_readback(&raw) { return Err(io::ErrorKind::InvalidData.into()); }
+        Ok(())
+    }
+
+    // Unlike load_or_default, a missing, malformed or replaced record never
+    // masquerades as a previously confirmed preference. Existing bounded
+    // readback and atomic sibling-temp path contract are shared.
+    fn read_layout_raw(path: &Path) -> io::Result<Option<String>> {
         use std::io::Read as _;
-        self.save_to_path(path)?;
         let invalid = || io::Error::from(io::ErrorKind::InvalidData);
-        let meta = std::fs::symlink_metadata(path)?;
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
         if !meta.file_type().is_file() || meta.len() > MAX_PREFS_FILE_BYTES { return Err(invalid()); }
         let file = std::fs::File::open(path)?;
         if !file.metadata()?.is_file() { return Err(invalid()); }
         let mut raw = String::new();
         file.take(MAX_PREFS_FILE_BYTES + 1).read_to_string(&mut raw)?;
-        if raw.len() as u64 > MAX_PREFS_FILE_BYTES || !self.confirms_exact_readback(&raw) {
-            return Err(invalid());
+        if raw.len() as u64 > MAX_PREFS_FILE_BYTES { return Err(invalid()); }
+        Ok(Some(raw))
+    }
+
+    // Only a validated explicit ordinary Globe receipt enters this path.
+    // Preserve other JSON members, including unrecognized future members.
+    // Never turn a corrupt load fallback into evidence of a saved choice.
+    fn globe_layout_delta(raw: Option<&str>, before: &Self, to: OskInputLanguage)
+        -> io::Result<(serde_json::Value, Self)>
+    {
+        let stale = || io::Error::from(io::ErrorKind::WouldBlock);
+        let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+        let mut value = match raw {
+            Some(raw) => {
+                if Self::try_from_json(raw).map_err(|_| invalid())? != *before { return Err(stale()); }
+                serde_json::from_str::<serde_json::Value>(raw).map_err(|_| invalid())?
+            }
+            None if *before == Self::default() => serde_json::json!({}),
+            None => return Err(stale()),
+        };
+        let mut next = before.clone();
+        if !next.select_layout(to) { return Err(stale()); }
+        value.as_object_mut().ok_or_else(invalid)?.insert(
+            "current_layout".into(), serde_json::to_value(to).map_err(|_| invalid())?);
+        Ok((value, next))
+    }
+
+    pub(super) fn save_globe_layout_confirmed(before: &Self, to: OskInputLanguage) -> io::Result<Self> {
+        // Synthetic UI fixtures must inject their own save/readback, never
+        // open the actual user's configuration file.
+        #[cfg(test)]
+        { let _ = (before, to); Err(io::ErrorKind::PermissionDenied.into()) }
+        #[cfg(not(test))]
+        {
+            let path = Self::default_store_path().ok_or(io::ErrorKind::NotFound)?;
+            Self::save_globe_layout_confirmed_at(&path, before, to)
         }
-        Ok(())
+    }
+
+    fn save_globe_layout_confirmed_at(path: &Path, before: &Self, to: OskInputLanguage) -> io::Result<Self> {
+        let _write = OSK_PREF_WRITE.lock().map_err(|_| io::ErrorKind::Other)?;
+        let raw = Self::read_layout_raw(path)?;
+        let (value, next) = Self::globe_layout_delta(raw.as_deref(), before, to)?;
+        let json = serde_json::to_string_pretty(&value).map_err(|_| io::ErrorKind::InvalidData)?;
+        // All existing Aurora preference writers share this process lock.
+        // Compare the exact previous record again before the atomic replace.
+        if Self::read_layout_raw(path)? != raw { return Err(io::ErrorKind::WouldBlock.into()); }
+        match std::fs::symlink_metadata(path.with_extension("json.tmp")) {
+            Ok(meta) if !meta.file_type().is_file() => return Err(io::ErrorKind::InvalidData.into()),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        Self::write_json_unlocked(path, &json)?;
+        let saved = Self::read_layout_raw(path)?.ok_or(io::ErrorKind::NotFound)?;
+        if serde_json::from_str::<serde_json::Value>(&saved).ok().as_ref() != Some(&value)
+            || Self::try_from_json(&saved).ok().as_ref() != Some(&next)
+        { return Err(io::ErrorKind::InvalidData.into()); }
+        Ok(next)
     }
 
     pub(super) fn save_confirmed(&self) -> io::Result<()> {
@@ -543,6 +618,10 @@ impl OskPreferences {
         self.save_to_path(&path)
     }
 }
+
+// Existing normal save and conditional Globe share one in-process write lock.
+// No new service, persistence path, or behavior change to other preferences.
+static OSK_PREF_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -782,6 +861,35 @@ mod tests {
         );
         assert_eq!(OskPreferences::from_json(""), OskPreferences::default());
         assert!(OskPreferences::try_from_json("{bad").is_err());
+    }
+
+    #[test]
+    fn w52_globe_delta_readback_changes_only_layout_and_rejects_newer_or_damaged_record() {
+        use OskInputLanguage::{EnUsQwerty as En, ZhCnPinyin as Zh};
+        let dir = tempfile::tempdir().unwrap(); // isolated fixture, never default_store_path
+        let path = dir.path().join(OSK_PREFS_FILENAME);
+        let raw = r#"{"opacity_pct":88,"current_layout":"EnUsQwerty","unknown_future":{"keep":true}}"#;
+        std::fs::write(&path, raw).unwrap();
+        let before = OskPreferences::try_from_json(raw).unwrap();
+        assert_eq!(before.current_layout, Some(En));
+        let next = OskPreferences::save_globe_layout_confirmed_at(&path, &before, Zh).unwrap();
+        assert_eq!(next.current_layout, Some(Zh));
+        let mut expected: serde_json::Value = serde_json::from_str(raw).unwrap();
+        expected["current_layout"] = serde_json::json!("ZhCnPinyin");
+        let actual = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&actual).unwrap(), expected);
+        assert_eq!(OskPreferences::try_from_json(&actual).unwrap(), next);
+        assert!(OskPreferences::save_globe_layout_confirmed_at(&path, &before, Zh).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), actual);
+        std::fs::write(&path, "{bad").unwrap();
+        assert!(OskPreferences::save_globe_layout_confirmed_at(&path, &next, En).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{bad");
+        let missing = dir.path().join("first-use.json");
+        let default = OskPreferences::default();
+        let selected = OskPreferences::save_globe_layout_confirmed_at(&missing, &default, En).unwrap();
+        assert_eq!(selected.current_layout, Some(En));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(missing).unwrap()).unwrap(),
+            serde_json::json!({"current_layout":"EnUsQwerty"}));
     }
 
     #[test]
