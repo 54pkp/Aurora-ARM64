@@ -1318,6 +1318,19 @@ fn armada_provider(bus: &str, service: &str) -> Option<ArmadaProvider> {
     Some(ArmadaProvider { bus: id, unique })
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn charge_threshold_for_wake(
+    issued_wake: u64,
+    mut wake: impl FnMut() -> u64,
+    read: impl FnOnce() -> Option<u8>,
+) -> Option<u8> {
+    if wake() != issued_wake {
+        return None;
+    }
+    let pct = read()?;
+    (wake() == issued_wake).then_some(pct)
+}
+
 #[cfg(target_os = "linux")]
 fn probe_armada_telemetry_blocking(ticket: ArmadaReadTicket) -> Option<ArmadaSample> {
     use armada_power::{ArmadaBusctlRawOutputs, ArmadaProperty};
@@ -1351,7 +1364,6 @@ fn probe_armada_telemetry_blocking(ticket: ArmadaReadTicket) -> Option<ArmadaSam
     };
     let mut telemetry = validated_panel_telemetry(&raw);
     armada_power::read_tuning(&mut telemetry);
-    telemetry.charge_threshold_pct = armada_power::probe_system_charge_limit().current_threshold_pct;
     let power = power_before.filter(|owner| armada_provider("--system", armada_power::ARMADA_SERVICE).as_ref() == Some(owner));
     let cpu = cpu_before.filter(|owner| armada_provider("--user", armada_power::STEAMOS_MANAGER_SERVICE).as_ref() == Some(owner));
     if power.is_none() {
@@ -1364,6 +1376,13 @@ fn probe_armada_telemetry_blocking(ticket: ArmadaReadTicket) -> Option<ArmadaSam
         telemetry.cpu_lavd = None;
         telemetry.download_leases = None;
     }
+    // Stay on this worker and use the original ticket's wake generation;
+    // an old request cannot acquire a new wake merely by starting late.
+    telemetry.charge_threshold_pct = charge_threshold_for_wake(
+        ticket.charge_wake,
+        super::current_wake_epoch,
+        armada_power::probe_verified_charge_threshold_pct,
+    );
     let finished_at = Instant::now();
     (ticket.view.in_wake(super::current_wake_epoch()) && telemetry != ArmadaPowerTelemetry::default())
         .then_some(ArmadaSample { ticket, read_at, finished_at, power, cpu, telemetry })
@@ -2787,6 +2806,9 @@ struct ArmadaReadTicket {
     view: ArmadaView,
     request: u64,
     issued: Instant,
+    // Charge display only: other Armada observations and writes keep their
+    // existing independent issue/owner/provider gates.
+    charge_wake: u64,
 }
 
 #[derive(Debug)]
@@ -2806,6 +2828,13 @@ impl ArmadaSample {
         self.ticket.issued <= self.read_at && self.read_at <= self.finished_at
             && self.finished_at <= now
             && now.checked_duration_since(self.read_at).is_some_and(|age| age < ARMADA_VALID)
+    }
+
+    fn observed_charge_threshold_at(&self, now: Instant, wake: u64) -> Option<u8> {
+        if self.ticket.charge_wake != wake || !self.fresh_at(now) {
+            return None;
+        }
+        self.telemetry.charge_threshold_pct
     }
 
     fn preset(&self) -> Option<ArmadaPowerProfile> {
@@ -2939,7 +2968,12 @@ impl ArmadaReadback {
     fn ticket(&mut self, now: Instant) -> Option<ArmadaReadTicket> {
         let view = self.view?;
         self.request = self.request.wrapping_add(1);
-        Some(ArmadaReadTicket { view, request: self.request, issued: now })
+        Some(ArmadaReadTicket {
+            view,
+            request: self.request,
+            issued: now,
+            charge_wake: view.wake,
+        })
     }
 
     fn current(&self, now: Instant) -> Option<&ArmadaSample> {
@@ -5341,13 +5375,14 @@ impl Panel {
             if !isolated && let Some(draw) = super::super::system::SystemStatus::latest_pack_readout().and_then(system_draw_readout) {
                 telemetry_note(rows, &[draw]);
             }
-            if let Some(tel) = self.armada.current_for(self.armada_owner(&f.app.state, active_app), Instant::now())
-                .map(|sample| &sample.telemetry) {
+            let telemetry_now = Instant::now();
+            if let Some(sample) = self.armada.current_for(self.armada_owner(&f.app.state, active_app), telemetry_now) {
+                let tel = &sample.telemetry;
                 let mut parts = Vec::new();
                 if let Some(temp) = tel.temperature_c {
                     parts.push(format!("{temp:.1}°C"));
                 }
-                if let Some(pct) = tel.charge_threshold_pct {
+                if let Some(pct) = sample.observed_charge_threshold_at(telemetry_now, super::current_wake_epoch()) {
                     parts.push(t!("Observed charge limit: {pct}%", pct = pct));
                 }
                 if let Some(rpm) = tel.fan_rpm {
@@ -6374,11 +6409,70 @@ mod w22_armada_freshness_tests {
         assert_eq!(picker.confirm(Some(&fresh), targets), None);
 
         let t0 = Instant::now();
-        let ticket = ArmadaReadTicket { view: a, request: 1, issued: t0 };
+        let ticket = ArmadaReadTicket { view: a, request: 1, issued: t0, charge_wake: 0 };
         let sample = armada_fixture_sample(ticket, t0, t0, observed(ArmadaPowerProfile::Eco, 11));
         assert!(sample.gpu_admits_generation(&cap.generation, 501));
         assert!(!sample.gpu_admits_generation(&cap.generation, 502));
         assert!(!sample.gpu_admits_generation(&new_cap.generation, 501));
+    }
+
+    #[test]
+    fn w52_qam_charge_worker_requires_its_original_wake_on_both_sides() {
+        use std::cell::Cell;
+        let awake = Cell::new(7);
+        let reads = Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            Some(80)
+        };
+        assert_eq!(charge_threshold_for_wake(6, || awake.get(), read), None);
+        assert_eq!(reads.get(), 0, "a queued old request must not probe under a new wake");
+        assert_eq!(charge_threshold_for_wake(7, || awake.get(), read), Some(80));
+        assert_eq!(charge_threshold_for_wake(7, || awake.get(), || {
+            let pct = read();
+            awake.set(8);
+            pct
+        }), None, "a resume during either scan retires the observation");
+        assert_eq!(charge_threshold_for_wake(8, || awake.get(), || None), None);
+        assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn w52_qam_charge_projection_never_reuses_an_old_wake_or_view() {
+        let t0 = Instant::now();
+        let a = view(42);
+        let mut read = ArmadaReadback::default();
+        read.bind_view(Some(a), 1, false);
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let ticket = ArmadaReadTicket { charge_wake: 7, ..read.ticket(at(0)).unwrap() };
+        let mut measured = observed(ArmadaPowerProfile::Eco, 11);
+        measured.charge_threshold_pct = Some(80);
+        let sample = armada_fixture_sample(ticket, at(1), at(2), measured.clone());
+        assert_eq!(sample.observed_charge_threshold_at(at(1), 7), None, "future finish");
+        assert!(read.accept(ticket, Some(sample), at(2)));
+        let inspect = |read: &ArmadaReadback, owner, now, wake| {
+            read.current_for(owner, now)?
+                .observed_charge_threshold_at(now, wake)
+        };
+        assert_eq!(inspect(&read, a.owner, at(2), 7), Some(80));
+        assert_eq!(inspect(&read, a.owner, at(2), 8), None, "same Instant after wake");
+        assert_eq!(inspect(&read, view(99).owner, at(2), 7), None);
+        assert_eq!(inspect(&read, a.owner, at(1) + ARMADA_VALID, 7), None);
+        assert_eq!(read.current(at(2)).and_then(ArmadaSample::preset), Some(ArmadaPowerProfile::Eco));
+
+        let new_ticket = ArmadaReadTicket { charge_wake: 8, ..read.ticket(at(3)).unwrap() };
+        measured.charge_threshold_pct = None;
+        let unknown = armada_fixture_sample(new_ticket, at(3), at(3), measured.clone());
+        assert!(read.accept(new_ticket, Some(unknown), at(3)));
+        assert_eq!(inspect(&read, a.owner, at(3), 8), None, "no old number on an unknown read");
+        let new_ticket = ArmadaReadTicket { charge_wake: 8, ..read.ticket(at(4)).unwrap() };
+        measured.charge_threshold_pct = Some(100);
+        let awake = armada_fixture_sample(new_ticket, at(4), at(4), measured);
+        assert!(read.accept(new_ticket, Some(awake), at(4)));
+        assert_eq!(inspect(&read, a.owner, at(4), 8), Some(100));
+        read.bind_view(Some(ArmadaView { visit: Some(2), ..a }), 2, false);
+        assert_eq!(inspect(&read, a.owner, at(4), 8), None);
+        assert!(read.apply.is_none(), "readback cannot request a write");
     }
 
     #[test]

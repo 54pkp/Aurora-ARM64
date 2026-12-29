@@ -688,8 +688,9 @@ pub(crate) fn draw_power_modal_for_client(
         launcher_scale,
         false,
     );
-    // Cancel dismisses the launcher popup; it never becomes a host/review intent.
-    if action == Some(PowerModalItemAction::Back) { (None, true) } else { (action, dismissed) }
+    // Preserve the explicit navigation action separately from the scrim.
+    // The owner alone knows whether this Power page has a live Guide opener.
+    (action, dismissed)
 }
 
 /// Read-only model for `View::SystemPower` diagnostic/action modal.
@@ -5710,7 +5711,7 @@ mod tests {
     }
 
     #[test]
-    fn w14_power_cancel_can_be_reached_and_closes_without_an_action() {
+    fn w14_power_cancel_can_be_reached_and_emits_only_explicit_back() {
         use super::super::super::focus::Dir;
         let ctx = egui::Context::default();
         let mut focus = Focus::default();
@@ -5743,7 +5744,7 @@ mod tests {
         assert_eq!(laid_out.0, (None, false));
         assert!(laid_out.1, "focused Cancel must be wholly reachable in the scrolled viewport");
         assert_eq!(frame(None, true, false).0, (None, false));
-        assert_eq!(frame(None, true, true).0, (None, true));
+        assert_eq!(frame(None, true, true).0, (Some(PowerModalItemAction::Back), false));
     }
 
     #[test]
@@ -7281,7 +7282,7 @@ mod tests {
                 (restart, true, 0.0, (Some(PowerModalItemAction::ConfirmSystem(PowerAction::Restart)), false)),
                 (cancel, true, 20_000.0, (None, false)), // A while manually reading
                 (cancel, false, 0.0, (None, false)),
-                (cancel, true, 0.0, (None, true)),
+                (cancel, true, 0.0, (Some(PowerModalItemAction::Back), false)),
             ].into_iter().enumerate() {
                 let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), focused: true, ..Default::default()

@@ -1655,6 +1655,7 @@ pub enum Command {
     PostStatusToFriends { app_id: AppId, status_text: String, language: String },
     /// Explicit actual-login-scoped status post; receipt only via its handle.
     PostStatusScoped(StatusPostRequest),
+    ReadHomeFriendThread(HomeFriendThreadRequest),
     Hub(hub::Request),
     /// Reply to a game's `ISteamUtils::ShowGamepadTextInput` or
     /// `ShowFloatingGamepadTextInput` request (`714` / `738`).
@@ -2066,6 +2067,7 @@ impl std::fmt::Debug for Command {
             Command::PostStatusScoped(request) => f.debug_struct("PostStatusScoped")
                 .field("app_id", &request.ticket.app_id).field("attempt", &request.ticket.attempt).finish_non_exhaustive(),
             Command::Hub(hub::Request::PostStatus { app_id, .. }) => f.debug_struct("HubPostStatus").field("app_id", app_id).finish_non_exhaustive(),
+            Command::ReadHomeFriendThread(_) => f.write_str("ReadHomeFriendThread"),
             Command::Hub(req) => f.debug_tuple("Hub").field(req).finish(),
             // Do not log the voice target, device names or per-person volume map.
             Command::Voice(_) => f.write_str("Voice(..)"),
@@ -3294,6 +3296,142 @@ impl VoiceRooms {
     }
 }
 
+// Only the actual Home page may keep this short-lived read lease warm. One
+// page attempt at a time; the worker holds a weak reference and cannot renew it.
+struct HomeFriendThreadLease {
+    refreshed: std::sync::Mutex<std::time::Instant>,
+    active: std::sync::atomic::AtomicU64,
+}
+
+fn fresh_home_thread_number(counter: &std::sync::atomic::AtomicU64) -> Option<u64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    counter.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).ok()
+}
+
+pub struct HomeFriendThreadVisit {
+    target: feed::FriendStatusThread,
+    family_id: u64,
+    lease: Arc<HomeFriendThreadLease>,
+}
+
+impl HomeFriendThreadVisit {
+    // Missing/unknown/child is not an authorization. The existing account
+    // model does not preserve explicit "not a family member" separately
+    // from omitted fields, so absence is not a positive grant either.
+    pub(crate) fn adult_family(viewer: SteamId, status: &model::FamilyStatus) -> Option<u64> {
+        (status.role == model::FamilyRole::Adult && family::status_matches_viewer(viewer, status))
+            .then(|| status.family.as_ref().map(|group| group.id)).flatten()
+    }
+
+    pub fn verified_home_family(state: &State) -> Option<u64> {
+        if !state.online() || state.phase != state::Phase::LoggedIn || state.account == "demo" {
+            return None;
+        }
+        Self::adult_family(state.steam_id, state.family.as_ref()?.as_ref().ok()?)
+    }
+
+    pub fn open(state: &State, post: &feed::Post, language: &str) -> Option<Self> {
+        static VISITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let family_id = Self::verified_home_family(state)?;
+        let visit = fresh_home_thread_number(&VISITS)?;
+        // launch_epoch rotates on login and on every actual CM reconnect.
+        let target = feed::FriendStatusThread::from_current_home_activity(feed::FriendThreadView {
+            viewer: state.steam_id, login_generation: state.launch_epoch, link_generation: state.launch_epoch,
+            access_generation: visit, reader_visit: visit, language: language.into(),
+        }, state, post)?;
+        Some(Self {
+            target, family_id,
+            lease: Arc::new(HomeFriendThreadLease {
+                refreshed: std::sync::Mutex::new(std::time::Instant::now()),
+                active: std::sync::atomic::AtomicU64::new(0),
+            }),
+        })
+    }
+
+    pub fn is_current(&self, state: &State, post: &feed::Post, language: &str) -> bool {
+        Self::verified_home_family(state) == Some(self.family_id)
+            && self.target.still_current_home_activity(state, post, language)
+    }
+
+    pub fn keep_visible(&self, state: &State, post: &feed::Post, language: &str) -> bool {
+        if !self.is_current(state, post, language) { return false; }
+        let Ok(mut refreshed) = self.lease.refreshed.lock() else { return false; };
+        // An expired in-flight attempt cannot be renewed. After the attempt
+        // has been dropped, an explicit Retry on this still-exact visit can
+        // renew an idle lease and start from the first page.
+        if self.lease.active.load(std::sync::atomic::Ordering::Acquire) != 0
+            && refreshed.elapsed() >= std::time::Duration::from_secs(2)
+        { return false; }
+        *refreshed = std::time::Instant::now();
+        true
+    }
+
+    pub fn target(&self) -> &feed::FriendStatusThread { &self.target }
+}
+
+pub struct HomeFriendThreadRequest {
+    pub(crate) target: feed::FriendStatusThread,
+    pub(crate) cursor: Option<feed::FriendThreadCursor>,
+    pub(crate) family_id: u64,
+    pub(crate) attempt: u64,
+    valid: std::sync::Weak<HomeFriendThreadLease>,
+    reply: tokio::sync::oneshot::Sender<HomeFriendThreadReply>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+pub enum HomeFriendThreadReply {
+    Receipt(feed::FriendThreadReceipt, HomeFriendThreadAccess),
+    Unknown,
+}
+
+pub struct HomeFriendThreadAccess(pub(crate) std::sync::Weak<std::sync::atomic::AtomicBool>);
+impl HomeFriendThreadAccess {
+    pub fn is_current(&self) -> bool {
+        self.0.upgrade().is_some_and(|v| v.load(std::sync::atomic::Ordering::Acquire))
+    }
+}
+
+impl HomeFriendThreadRequest {
+    pub(crate) fn current(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let (valid, attempt) = (self.valid.clone(), self.attempt);
+        move || valid.upgrade().is_some_and(|lease| {
+            lease.active.load(std::sync::atomic::Ordering::Acquire) == attempt
+                && lease.refreshed.lock().is_ok_and(|at| at.elapsed() < std::time::Duration::from_secs(2))
+        })
+    }
+
+    pub(crate) fn send(self, reply: HomeFriendThreadReply) {
+        if self.reply.send(reply).is_ok() { (self.wake)(); }
+    }
+}
+
+pub struct HomeFriendThreadPending {
+    attempt: u64,
+    recv: tokio::sync::oneshot::Receiver<HomeFriendThreadReply>,
+    valid: std::sync::Weak<HomeFriendThreadLease>,
+}
+
+impl HomeFriendThreadPending {
+    pub fn attempt(&self) -> u64 { self.attempt }
+
+    pub fn poll(&mut self) -> Option<HomeFriendThreadReply> {
+        use tokio::sync::oneshot::error::TryRecvError;
+        match self.recv.try_recv() {
+            Ok(reply) => Some(reply),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Closed) => Some(HomeFriendThreadReply::Unknown),
+        }
+    }
+}
+impl Drop for HomeFriendThreadPending {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        if let Some(lease) = self.valid.upgrade() {
+            let _ = lease.active.compare_exchange(self.attempt, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Client {
     tx: ClientTx,
@@ -3447,6 +3585,27 @@ impl Client {
         request.wake = Some(Arc::new(wake));
         tx.send(session::Queued::new(Command::GoOnlineScoped(request), inbox)).ok()?;
         Some(rx)
+    }
+
+    /// Enqueue only a single scoped read on the real engine channel.
+    /// No fallback to a Custom/demo client or any Web request.
+    pub fn try_read_home_friend_thread(&self, visit: &HomeFriendThreadVisit,
+        cursor: Option<feed::FriendThreadCursor>, wake: impl Fn() + Send + Sync + 'static,
+    ) -> Option<HomeFriendThreadPending> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return None; };
+        static ATTEMPTS: AtomicU64 = AtomicU64::new(1);
+        let attempt = fresh_home_thread_number(&ATTEMPTS)?;
+        visit.lease.active.compare_exchange(0, attempt, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        let (reply, recv) = tokio::sync::oneshot::channel();
+        let valid = Arc::downgrade(&visit.lease);
+        let pending = HomeFriendThreadPending { attempt, recv, valid: valid.clone() };
+        let request = HomeFriendThreadRequest {
+            target: visit.target.clone(), cursor, family_id: visit.family_id,
+            attempt, valid, reply, wake: Arc::new(wake),
+        };
+        tx.send(session::Queued::new(Command::ReadHomeFriendThread(request), inbox)).ok()?;
+        Some(pending)
     }
 
     /// Submit one scoped post from an explicit confirmation. Custom/demo clients

@@ -16,8 +16,11 @@ pub(crate) struct PreviewHistory {
 }
 
 impl PreviewHistory {
-    pub(crate) fn previews(
-        &mut self, owner: model::SteamId, rows: &[proto::webui::SteamNotificationData],
+    pub(crate) fn popup_previews(
+        &mut self,
+        owner: model::SteamId,
+        rows: &[proto::webui::SteamNotificationData],
+        mut current_targets: impl FnMut(i32) -> Option<u32>,
     ) -> Vec<model::Notification> {
         if owner == 0 {
             return Vec::new();
@@ -41,7 +44,14 @@ impl PreviewHistory {
                     self.seen.remove(&oldest);
                 }
             }
-            previews.push(convert(row));
+            // Count the stable receipt before checking delivery so later repeats
+            // cannot resurrect a notice that was already seen with Popup off.
+            // A scoped explicit zero is authoritative; missing is not an opt-in.
+            let targets = row.notification_type.filter(|kind| *kind > 0)
+                .and_then(|kind| current_targets(kind).or(row.notification_targets));
+            if targets.is_some_and(|mask| crate::NotificationDelivery::Popup.enabled(mask)) {
+                previews.push(convert(row));
+            }
         }
         previews
     }
@@ -177,8 +187,59 @@ mod preview_tests {
     fn row(id: u64, read: bool) -> proto::webui::SteamNotificationData {
         proto::webui::SteamNotificationData {
             notification_id: Some(id),
+            notification_type: Some(6),
+            notification_targets: Some(0x08),
             read: Some(read),
             ..Default::default()
+        }
+    }
+
+    fn wire_previews(
+        history: &mut PreviewHistory,
+        owner: model::SteamId,
+        rows: &[proto::webui::SteamNotificationData],
+    ) -> Vec<model::Notification> {
+        history.popup_previews(owner, rows, |_| None)
+    }
+
+    #[test]
+    fn w52_account_popup_wire_and_scoped_preference_matrix() {
+        for (wire, no_readback) in [
+            (None, false),
+            (Some(0x00), false),
+            (Some(0x01), false),
+            (Some(0x02), false),
+            (Some(0x03), false),
+            (Some(0x08), true),
+            (Some(0x09), true),
+            (Some(0x8000_0001), false),
+            (Some(0x8000_0008), true),
+        ] {
+            for (preference, expected) in [
+                (None, no_readback),
+                (Some(0x00), false),
+                (Some(0x01), false),
+                (Some(0x03), false),
+                (Some(0x09), true),
+            ] {
+                let mut history = PreviewHistory::default();
+                let mut push = row(7, false);
+                push.notification_targets = wire;
+                let preview = history.popup_previews(1, std::slice::from_ref(&push), |kind| {
+                    assert_eq!(kind, 6);
+                    preference
+                });
+                assert_eq!(!preview.is_empty(), expected, "wire={wire:?}, preference={preference:?}");
+                assert!(!convert(&push).read);
+            }
+        }
+        for kind in [None, Some(0), Some(-1)] {
+            let mut history = PreviewHistory::default();
+            let mut push = row(7, false);
+            push.notification_type = kind;
+            assert!(history.popup_previews(1, &[push], |_| {
+                panic!("a missing or invalid type is not a preference lookup")
+            }).is_empty());
         }
     }
 
@@ -186,23 +247,23 @@ mod preview_tests {
     fn w52_notification_preview_receipts_survive_same_owner_rejoin() {
         let mut history = PreviewHistory::default();
         let original = row(7, false);
-        assert!(history.previews(0, &[original.clone()]).is_empty());
-        assert_eq!(history.previews(1, &[original.clone(), original.clone()]).len(), 1);
-        assert!(history.previews(1, &[original.clone()]).is_empty());
+        assert!(wire_previews(&mut history, 0, &[original.clone()]).is_empty());
+        assert_eq!(wire_previews(&mut history, 1, &[original.clone(), original.clone()]).len(), 1);
+        assert!(wire_previews(&mut history, 1, &[original.clone()]).is_empty());
         let fresh = row(8, false);
-        assert_eq!(history.previews(1, &[original.clone(), fresh])[0].id, 8);
+        assert_eq!(wire_previews(&mut history, 1, &[original.clone(), fresh])[0].id, 8);
         assert!(!convert(&original).read, "preview dedupe cannot mark an inbox row read");
-        assert_eq!(history.previews(2, &[original])[0].id, 7, "scope is owner-specific");
+        assert_eq!(wire_previews(&mut history, 2, &[original])[0].id, 7, "scope is owner-specific");
     }
 
     #[test]
     fn w52_notification_preview_receipts_are_bounded_and_do_not_guess_an_id() {
         let mut history = PreviewHistory::default();
-        assert!(history.previews(3, &[row(9, true)]).is_empty());
-        assert_eq!(history.previews(3, &[row(9, false)]).len(), 1);
-        assert_eq!(history.previews(3, &[row(0, false)])[0].id, 0);
+        assert!(wire_previews(&mut history, 3, &[row(9, true)]).is_empty());
+        assert_eq!(wire_previews(&mut history, 3, &[row(9, false)]).len(), 1);
+        assert_eq!(wire_previews(&mut history, 3, &[row(0, false)])[0].id, 0);
         for id in 10..10 + PREVIEW_HISTORY as u64 {
-            assert_eq!(history.previews(3, &[row(id, false)]).len(), 1);
+            assert_eq!(wire_previews(&mut history, 3, &[row(id, false)]).len(), 1);
         }
         assert_eq!(history.order.len(), PREVIEW_HISTORY);
         assert_eq!(history.seen.len(), PREVIEW_HISTORY);

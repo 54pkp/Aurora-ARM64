@@ -395,8 +395,9 @@ impl Player {
         token: u64,
         intent: PlaybackIntent,
         live: impl Fn() -> bool,
+        before_spawn: impl Fn() -> bool,
     ) -> io::Result<Self> {
-        if !live() {
+        if !live() || !before_spawn() {
             return Err(denied());
         }
         // An inherited Unix socketpair has no filesystem address and admits no second IPC client.
@@ -448,6 +449,9 @@ impl Player {
                 Ok(())
             });
         }
+        // The preflight deadline governs admission, not the cold-start
+        // readback period. Recheck at the actual new-child boundary.
+        if !live() || !before_spawn() { return Err(denied()); }
         let child = Process(cmd.spawn()?);
         drop(peer);
         Revoker::arm(s, token, &child.0)?;
@@ -491,6 +495,20 @@ impl Player {
         player.pause(false)?;
         Ok(player)
     }
+    // A manual replacement needs positive termination of the former child
+    // before admitting the new one. Keep the ordinary best-effort Drop as
+    // cleanup, but never treat an unconfirmed kill/wait as a successful handoff.
+    fn retire_for_handoff(mut self) -> io::Result<()> {
+        if self.child.0.try_wait()?.is_some() {
+            return Ok(());
+        }
+        if let Err(error) = self.child.0.kill() {
+            if self.child.0.try_wait()?.is_some() { return Ok(()); }
+            return Err(error);
+        }
+        self.child.0.wait().map(|_| ())
+    }
+
     fn rpc(&mut self, command: Value) -> io::Result<Option<Value>> {
         self.serial = self.serial.checked_add(1).ok_or_else(denied)?;
         let mut bytes = serde_json::to_vec(&json!({"command":command,"request_id":self.serial}))
@@ -579,6 +597,38 @@ impl Player {
         Ok(self.get("pause")?.as_bool())
     }
 }
+// Prepare exactly one adjacent entry, while the old player is still
+// owned. The opened handle is returned by value, never re-opened by path.
+// This generic boundary also permits deterministic fake-handle tests.
+struct PreparedSkip<H> {
+    idx: usize,
+    handle: H,
+}
+impl<H> PreparedSkip<H> {
+    fn handoff<P, N>(self, old: P,
+        retire: impl FnOnce(P) -> io::Result<()>,
+        start: impl FnOnce(usize, H) -> io::Result<N>,
+    ) -> io::Result<N> {
+        retire(old)?;
+        start(self.idx, self.handle)
+    }
+}
+
+fn prepare_skip<H>(
+    current_idx: usize, len: usize, action: Transport,
+    live: impl Fn() -> bool, open: impl FnOnce(usize) -> io::Result<H>,
+) -> Option<PreparedSkip<H>> {
+    let idx = match action {
+        Transport::Next => current_idx.checked_add(1),
+        Transport::Previous => current_idx.checked_sub(1),
+        _ => None,
+    }.filter(|&idx| current_idx < len && idx < len)?;
+    if !live() { return None; }
+    let handle = open(idx).ok()?;
+    if !live() { return None; }
+    Some(PreparedSkip { idx, handle })
+}
+
 struct Playing {
     token: u64,
     grant: Grant,
@@ -630,7 +680,7 @@ impl Playing {
         let track = album.tracks.get(idx).ok_or_else(denied)?;
         let f = album.file(track)?;
         let generation = next_id().ok_or_else(denied)?;
-        let player = Player::start(f, track.format, s, token, intent, live)?;
+        let player = Player::start(f, track.format, s, token, intent, live, || true)?;
         Ok(Self {
             token,
             grant,
@@ -682,23 +732,16 @@ impl Playing {
             .as_mut()
             .filter(|a| a.token == self.token)
             .ok_or_else(denied)?;
-        a.view = paused.map(|paused| {
-            (
-                Snapshot {
-                    app_id: self.grant.app_id,
-                    title: self.album.tracks[self.idx].title.clone(),
-                    paused,
-                    can_next: self.idx + 1 < self.album.tracks.len(),
-                    can_previous: self.idx > 0,
-                    generation: self.generation,
-                },
-                Instant::now(),
-            )
+        let view = paused.map(|paused| Snapshot {
+            app_id: self.grant.app_id,
+            title: self.album.tracks[self.idx].title.clone(),
+            paused,
+            can_next: self.idx + 1 < self.album.tracks.len(),
+            can_previous: self.idx > 0,
+            generation: self.generation,
         });
-        if a.pending.is_some_and(|pending| {
-            a.view.as_ref().is_some_and(|(view, seen)| pending.is_confirmed(view, *seen))
-        }) {
-            a.pending = None;
+        if !a.worker_readback(self.token, &self.grant, view, Instant::now()) {
+            return Err(denied());
         }
         if paused.is_some() {
             self.since = Instant::now();
@@ -713,11 +756,11 @@ impl Playing {
         if generation != this.generation {
             return Ok(this);
         }
-        {
+        let ticket = {
             let mut slot = s.lock().map_err(|_| denied())?;
             let a = slot
                 .as_mut()
-                .filter(|a| a.token == this.token)
+                .filter(|a| a.token == this.token && a.grant == this.grant)
                 .ok_or_else(denied)?;
             if !a.begin_pending(generation, action, Instant::now()) {
                 return Ok(this);
@@ -727,24 +770,63 @@ impl Playing {
             if matches!(action, Transport::Next | Transport::Previous) {
                 a.view = None;
             }
-        }
+            a.pending.ok_or_else(denied)?
+        };
         match action {
             Transport::Pause | Transport::Resume => {
                 this.player.pause(action == Transport::Pause)?;
                 Ok(this)
             }
-            Transport::Next | Transport::Previous => {
-                let idx = if action == Transport::Next {
-                    this.idx.checked_add(1)
-                } else {
-                    this.idx.checked_sub(1)
-                }
-                .ok_or_else(denied)?;
-                drop(this.player);
-                Self::select(s, this.token, this.grant, this.album, idx, this.intent, false)
-            }
+            Transport::Next | Transport::Previous => this.skip(s, ticket),
             Transport::Stop => Err(denied()),
         }
+    }
+
+    fn skip(self, s: &Shared, ticket: PendingTransport) -> io::Result<Self> {
+        let token = self.token;
+        let preflight_live = || s.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|a| {
+            a.skip_preflight_current(token, &self.grant, ticket, Instant::now())
+        }));
+        let prepared = prepare_skip(self.idx, self.album.tracks.len(), ticket.action,
+            &preflight_live, |idx| {
+                self.album.verify_root(&self.grant.root)?;
+                let track = self.album.tracks.get(idx).ok_or_else(denied)?;
+                self.album.file(track)
+            });
+        let prepared = prepared.filter(|p| {
+            // The same readable descriptor must still have the frozen identity.
+            p.handle.metadata().is_ok_and(|m| m.is_file()
+                && stamp(&m) == self.album.tracks[p.idx].stamp)
+                && preflight_live()
+        });
+        let next = prepared.and_then(|p| next_id().map(|generation| (p, generation)));
+        let Some((prepared, generation)) = next.filter(|_| preflight_live()) else {
+            // No new child has been admitted; leave the old child alone.
+            // A fresh peer readback will release only this exact refused action.
+            let mut slot = s.lock().map_err(|_| denied())?;
+            let retained = slot.as_mut().is_some_and(|a|
+                a.reject_skip_preflight(token, &self.grant, ticket, Instant::now()));
+            drop(slot);
+            return if retained { Ok(self) } else { Err(denied()) };
+        };
+        // Irreversible handoff. The old child is killed/reaped before the
+        // new player can start. The preflight descriptor is moved exactly once.
+        let Self { token, grant, intent, album, player, .. } = self;
+        let idx = prepared.idx;
+        let player = prepared.handoff(player, Player::retire_for_handoff, |idx, handle| {
+            let track = album.tracks.get(idx).ok_or_else(denied)?;
+            if !handle.metadata().is_ok_and(|m| m.is_file() && stamp(&m) == track.stamp) {
+                return Err(denied()); // Post-handoff failure; never revive old evidence.
+            }
+            let before_spawn = || s.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|a|
+                a.skip_preflight_current(token, &grant, ticket, Instant::now())));
+            let live = || s.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|a|
+                a.skip_ticket_current(token, &grant, ticket, Instant::now())));
+            Player::start(handle, track.format, s, token, intent, live, before_spawn)
+        })?;
+        Ok(Self {
+            token, grant, intent, album, idx, generation, player, since: Instant::now(),
+        })
     }
 }
 pub(super) fn run(s: Shared, rx: Receiver<Request>) {
@@ -795,6 +877,97 @@ pub(super) fn run(s: Shared, rx: Receiver<Request>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w52_manual_skip_preflights_exact_adjacent_handle_before_handoff() {
+        use std::cell::{Cell, RefCell};
+        // A non-copy fake handle; no file, media, process or actual decoder.
+        struct Handle(u32);
+        struct Old<'a>(&'a RefCell<Vec<&'static str>>);
+        impl Drop for Old<'_> {
+            fn drop(&mut self) { self.0.borrow_mut().push("old dropped"); }
+        }
+        for (action, index, expected) in [
+            (Transport::Next, 0, 1), (Transport::Previous, 2, 1),
+        ] {
+            let log = RefCell::new(Vec::new());
+            let old = Old(&log);
+            let prepared = prepare_skip(index, 3, action, || true, |target| {
+                assert_eq!(target, expected);
+                log.borrow_mut().push("opened");
+                Ok(Handle(42))
+            }).unwrap();
+            assert_eq!(&*log.borrow(), &["opened"]);
+            let returned = prepared.handoff(old, |old| {
+                drop(old);
+                Ok(())
+            }, |idx, handle| {
+                assert_eq!(idx, expected);
+                assert_eq!(&*log.borrow(), &["opened", "old dropped"]);
+                log.borrow_mut().push("new start");
+                Ok(handle)
+            }).unwrap();
+            assert_eq!(returned.0, 42);
+            assert_eq!(&*log.borrow(), &["opened", "old dropped", "new start"]);
+        }
+        // A failed open, mismatching identity, permission denial, or temporal
+        // revocation must never consume the old player or open another file.
+        for failure in [io::ErrorKind::NotFound, io::ErrorKind::InvalidData, io::ErrorKind::PermissionDenied] {
+            let log = RefCell::new(Vec::new());
+            let old = Old(&log);
+            let out = prepare_skip::<Handle>(0, 2, Transport::Next, || true, |_| {
+                log.borrow_mut().push("opened");
+                Err(io::Error::from(failure))
+            });
+            assert!(out.is_none());
+            assert_eq!(&*log.borrow(), &["opened"]);
+            drop(old);
+        }
+        for (index, len, action) in [
+            (0, 2, Transport::Previous), (1, 2, Transport::Next),
+            (usize::MAX, 2, Transport::Next), (0, 0, Transport::Next),
+            (0, 2, Transport::Pause),
+        ] {
+            assert!(prepare_skip::<Handle>(index, len, action, || true, |_| panic!("invalid neighbour opened")).is_none());
+        }
+        let allowed = Cell::new(true);
+        let opens = Cell::new(0);
+        assert!(prepare_skip(1, 3, Transport::Next, || allowed.get(), |_| {
+            opens.set(opens.get() + 1);
+            allowed.set(false); // expiry or revoke during the preflight
+            Ok(Handle(11))
+        }).is_none());
+        assert_eq!(opens.get(), 1);
+        assert!(prepare_skip::<Handle>(1, 3, Transport::Next, || false, |_| panic!("stale action opened")).is_none());
+    }
+
+    #[test]
+    fn w52_skip_preflight_post_handoff_start_failure_does_not_revive_old() {
+        use std::cell::Cell;
+        struct Old<'a>(&'a Cell<bool>);
+        impl Drop for Old<'_> {
+            fn drop(&mut self) { self.0.set(true); }
+        }
+        let stopped = Cell::new(false);
+        let ready = prepare_skip(0, 2, Transport::Next, || true, |_| Ok(9u64)).unwrap();
+        let outcome = ready.handoff(Old(&stopped), |old| {
+            drop(old);
+            Ok(())
+        }, |idx, handle| -> io::Result<()> {
+            assert_eq!((idx, handle), (1, 9));
+            assert!(stopped.get());
+            Err(denied())
+        });
+        assert!(outcome.is_err());
+        assert!(stopped.get());
+        stopped.set(false);
+        let ready = prepare_skip(0, 2, Transport::Next, || true, |_| Ok(9u64)).unwrap();
+        let not_reaped = ready.handoff(Old(&stopped), |old| {
+            drop(old); // Cleanup attempted, but no positive termination proof.
+            Err(denied())
+        }, |_, _| -> io::Result<()> { panic!("replacement started without reaping old child") });
+        assert!(not_reaped.is_err());
+    }
+
     #[test]
     fn w52_queue_preserves_displayed_discs_formats_and_exact_selected_file() {
         use local::soundtrack::{AudioFormat, SoundtrackAlbum, SoundtrackTrack};

@@ -6,6 +6,8 @@ use model::{AppId, OwnedApp, Persona, PersonaState, Relationship, SteamId};
 use net::{Connection, Packet, emsg, eresult};
 use proto::*;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -6452,8 +6454,147 @@ fn ui_w18_inspection_scope_retirement_rejects_old_worker_after_same_owner_relogi
     assert_eq!(*old_worker.lock().unwrap(), None);
 }
 
+// Separate observer of the already authenticated Family response. Missing
+// role/snapshot does not grant a read. Forwarding family events is unchanged.
+type HomeThreadPolicy = (bool, Option<(u64, Arc<std::sync::atomic::AtomicBool>)>);
+
+#[derive(Default)]
+struct HomeThreadFamily(Arc<std::sync::Mutex<HomeThreadPolicy>>, bool);
+
+impl Clone for HomeThreadFamily {
+    fn clone(&self) -> Self { Self(self.0.clone(), false) }
+}
+
+impl Drop for HomeThreadFamily {
+    fn drop(&mut self) {
+        // Only the Online owner retires, not an observer/sink clone.
+        if self.1 { self.retire(); }
+    }
+}
+
+impl HomeThreadFamily {
+    fn connected() -> Self { Self(Arc::new(std::sync::Mutex::new((true, None))), true) }
+
+    fn retire(&self) {
+        if let Ok(mut state) = self.0.lock() {
+            state.0 = false;
+            if let Some((_, lease)) = state.1.take() {
+                lease.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
+    fn observe(&self, owner: SteamId, event: &Event) {
+        let next = match event {
+            Event::Family { steam_id, result } if *steam_id == owner =>
+                result.as_ref().ok().and_then(|status| crate::HomeFriendThreadVisit::adult_family(owner, status)),
+            Event::FamilyAction(Ok(_)) => None,
+            _ => return,
+        };
+        let Ok(mut state) = self.0.lock() else { return; };
+        if !state.0 { return; }
+        let known = &mut state.1;
+        if known.as_ref().map(|(id, _)| *id) != next {
+            if let Some((_, retired)) = known.take() {
+                retired.store(false, std::sync::atomic::Ordering::Release);
+            }
+            *known = next.map(|id| (id, Arc::new(std::sync::atomic::AtomicBool::new(true))));
+        }
+    }
+
+    fn permit(&self, family: u64) -> Option<crate::HomeFriendThreadAccess> {
+        let known = self.0.lock().ok()?;
+        let (id, live) = known.1.as_ref()?;
+        (*id == family).then(|| crate::HomeFriendThreadAccess(Arc::downgrade(live)))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_home_thread_family_requires_positive_adult_and_retires_old_receipts() {
+    let policy = HomeThreadFamily::connected();
+    let observer = policy.clone();
+    let roster = |role| model::FamilyStatus {
+        role,
+        family: Some(model::Family {
+            id: 2, members: vec![model::FamilyMember { steam_id: 7, role, ..Default::default() }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let answer = |steam_id, result| Event::Family { steam_id, result };
+    observer.observe(7, &answer(8, Ok(roster(model::FamilyRole::Adult))));
+    assert!(observer.permit(2).is_none());
+    observer.observe(7, &answer(7, Ok(model::FamilyStatus::default())));
+    assert!(observer.permit(2).is_none());
+    observer.observe(7, &answer(7, Ok(roster(model::FamilyRole::Child))));
+    assert!(observer.permit(2).is_none());
+    observer.observe(7, &answer(7, Ok(roster(model::FamilyRole::Adult))));
+    let first = observer.permit(2).unwrap();
+    assert!(first.is_current());
+    observer.observe(7, &answer(7, Err("fixture unverified".into())));
+    assert!(!first.is_current());
+    observer.observe(7, &answer(7, Ok(roster(model::FamilyRole::Adult))));
+    let renewed = observer.permit(2).unwrap();
+    assert!(renewed.is_current());
+    assert!(!first.is_current());
+    drop(policy);
+    observer.observe(7, &answer(7, Ok(roster(model::FamilyRole::Adult))));
+    assert!(!renewed.is_current());
+    assert!(observer.permit(2).is_none());
+}
+
+struct HomeThreadRead {
+    request: crate::HomeFriendThreadRequest,
+    generation: u64,
+    access: crate::HomeFriendThreadAccess,
+    task: std::pin::Pin<Box<dyn Future<Output=crate::feed::FriendThreadReceipt> + Send>>,
+}
+
+impl HomeThreadRead {
+    fn live(request: &crate::HomeFriendThreadRequest, st: &Online) -> bool {
+        st.live_social() && st.account != "demo" && st.voice.friends_ready
+            && request.target.home_transport(st.me, st.launch_epoch)
+                .is_some_and(|friend| st.friends.get(&friend) == Some(&Relationship::Friend))
+            && (request.current())()
+    }
+
+    fn start(request: crate::HomeFriendThreadRequest, st: &Online) -> Option<Self> {
+        let Some(access) = st.home_thread_family.permit(request.family_id).filter(|p| p.is_current())
+            .filter(|_| Self::live(&request, st)) else {
+                request.send(crate::HomeFriendThreadReply::Unknown);
+                return None;
+            };
+        let current = request.current();
+        let lease = crate::HomeFriendThreadAccess(access.0.clone());
+        let (conn, target, cursor, attempt) = (
+            st.conn.clone(), request.target.clone(), request.cursor.clone(), request.attempt,
+        );
+        // Polled by the session select loop, rather than a detached worker.
+        // The owning actor rechecks its live friendship before each poll;
+        // the worker checks the visit/family leases again at each RPC boundary.
+        let task = Box::pin(async move {
+            crate::feed::read_friend_status_thread(&conn, &target, cursor.as_ref(), attempt,
+                || (current() && lease.is_current()).then(|| (target.clone(), attempt))).await
+        });
+        Some(Self { request, generation: st.generation, access, task })
+    }
+
+    fn current(&self, st: &Online) -> bool {
+        self.generation == st.generation && self.access.is_current() && Self::live(&self.request, st)
+    }
+}
+
+async fn next_home_thread_read(job: &mut Option<HomeThreadRead>) -> crate::feed::FriendThreadReceipt {
+    match job {
+        Some(job) => job.task.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
 struct Online {
     osk_read: OskListRead,
+    home_thread_family: HomeThreadFamily,
     launch_epoch: u64,
     legacy_link_floor: u64,
     inspection_epoch: InspectionEpoch,
@@ -8995,6 +9136,7 @@ async fn online(
     let mut chat_window = crate::chat_delivery::Window::new();
     let mut community_floor = community_order();
     let mut status_posts = StatusPostWindow::default();
+    let mut home_thread_read: Option<HomeThreadRead> = None;
     let mut group_requests = crate::chat_groups::GroupWindow::default();
     launch::repair_registry();
     let (ipc_server, mut ipc_rx) = crate::ipc::Server::start();
@@ -9128,6 +9270,7 @@ async fn online(
         discovery_reads:Default::default(),
         family_events: login_events::LoginEvents::new(sink),
         family_launch: Default::default(),
+        home_thread_family: Default::default(),
         store_recs_attempt: 0,
         family_gate: family_gate.clone(),
         rich_presence: Default::default(),
@@ -9796,7 +9939,22 @@ async fn online(
         let transport_events = st.profile_events.chat.clone();
         let chat_sink = &transport_events;
         let mut cloud_review = None;
+        if home_thread_read.as_ref().is_some_and(|job| !job.current(&st)) {
+            if let Some(job) = home_thread_read.take() {
+                job.request.send(crate::HomeFriendThreadReply::Unknown);
+            }
+        }
         tokio::select! {
+            receipt = next_home_thread_read(&mut home_thread_read) => {
+                if let Some(job) = home_thread_read.take() {
+                    let reply = if job.current(&st) {
+                        crate::HomeFriendThreadReply::Receipt(receipt, job.access)
+                    } else {
+                        crate::HomeFriendThreadReply::Unknown
+                    };
+                    job.request.send(reply);
+                }
+            }
             result = st.peer_content_settings.next() => {
                 let live = st.live_social() && st.account != "demo";
                 st.peer_content_settings.complete(result, st.me, st.launch_epoch, st.generation, live);
@@ -12211,6 +12369,13 @@ async fn online(
                 }
                 Some(Command::LoadAppUserNews { app_id,language }) => {
                     if st.live_social() { tokio::spawn(crate::detail_social::load_news(conn.clone(),st.me,app_id,language,chat_sink.clone())); }
+                }
+                Some(Command::ReadHomeFriendThread(request)) => {
+                    if home_thread_read.is_none() {
+                        home_thread_read = HomeThreadRead::start(request, &st);
+                    } else {
+                        request.send(crate::HomeFriendThreadReply::Unknown);
+                    }
                 }
                 Some(Command::PostStatusScoped(request)) => status_posts.submit(request, &st),
                 Some(Command::PostStatusToFriends { app_id,status_text,language }) => {
@@ -17298,6 +17463,7 @@ impl Online {
                 self.legacy_link_floor = legacy_link_order();
             }
             if link!=Link::Online {
+                self.home_thread_family.retire();
                 self.network_privacy_login.retire();
                 self.retire_store_os(sink);
                 self.discovery_reads.retire();
@@ -17493,7 +17659,16 @@ impl Online {
         self.family_launch.retire();
         self.family_launch = crate::family::FamilyLaunchSnapshot::connected(self.me, self.launch_epoch);
         self.store_recs_attempt = 0;
-        self.family_events = login_events::LoginEvents::new(&self.family_launch.sink(sink));
+        self.home_thread_family.retire();
+        self.home_thread_family = HomeThreadFamily::connected();
+        let thread_family = self.home_thread_family.clone();
+        let family_sink = self.family_launch.sink(sink);
+        let me = self.me;
+        let scoped_family_sink: Sink = Arc::new(move |event| {
+            thread_family.observe(me, &event);
+            family_sink(event);
+        });
+        self.family_events = login_events::LoginEvents::new(&scoped_family_sink);
         // A new actual login/CM connection, never a resumption of the old call.
         self.active_groups.retire();
         self.active_groups = Default::default();

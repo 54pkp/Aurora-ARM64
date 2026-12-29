@@ -3731,6 +3731,24 @@ pub(crate) fn probe_charge_capability() -> ChargeProbe {
     probe_charge_snapshot(false).capability
 }
 
+// QAM only needs an observation. Use the same pinned, unique kernel
+// evidence as Settings Power, without discovering or invoking its writer.
+#[cfg(target_os = "linux")]
+pub(crate) fn probe_verified_charge_threshold_pct() -> Option<u8> {
+    verified_charge_threshold_pct(|| read_charge_kernel(false).0)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn verified_charge_threshold_pct(mut read: impl FnMut() -> ChargeKernelProbe) -> Option<u8> {
+    let ChargeKernelProbe::Measured(first) = read() else {
+        return None;
+    };
+    match read_only_charge_if_still_observed(&first, read()) {
+        ChargeProbe::ReadOnly(pct) => Some(pct),
+        _ => None,
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn probe_charge_settings() -> ChargeSettingsProbe {
     probe_charge_snapshot(true)
@@ -5091,6 +5109,41 @@ mod w16_charge_transaction_tests{
             Some(Present(Some(ChargeKernelSample {
                 supply: (1, 2), attribute: (1, 4), present_attribute: None, pct: 80,
             }))));
+    }
+
+    #[test]
+    fn w52_qam_charge_threshold_requires_repeated_unique_kernel_evidence() {
+        let first = ChargeKernelSample {
+            supply: (1, 2),
+            attribute: (1, 4),
+            present_attribute: Some((1, 3)),
+            pct: 80,
+        };
+        let observe = |before, after| {
+            let mut samples = [before, after].into_iter();
+            verified_charge_threshold_pct(|| samples.next().expect("bounded read"))
+        };
+        assert_eq!(
+            observe(ChargeKernelProbe::Measured(first.clone()), ChargeKernelProbe::Measured(first.clone())),
+            Some(80)
+        );
+        for later in [
+            ChargeKernelProbe::Unknown, // Includes more than one primary candidate.
+            ChargeKernelProbe::Unsupported,
+            ChargeKernelProbe::Measured(ChargeKernelSample { supply: (1, 5), ..first.clone() }),
+            ChargeKernelProbe::Measured(ChargeKernelSample { attribute: (1, 5), ..first.clone() }),
+            ChargeKernelProbe::Measured(ChargeKernelSample { present_attribute: None, ..first.clone() }),
+            ChargeKernelProbe::Measured(ChargeKernelSample { present_attribute: Some((1, 5)), ..first.clone() }),
+            ChargeKernelProbe::Measured(ChargeKernelSample { pct: 75, ..first.clone() }),
+        ] {
+            assert_eq!(observe(ChargeKernelProbe::Measured(first.clone()), later), None);
+        }
+        let mut calls = 0;
+        assert_eq!(verified_charge_threshold_pct(|| {
+            calls += 1;
+            ChargeKernelProbe::Unknown
+        }), None);
+        assert_eq!(calls, 1, "no retry on missing unique evidence");
     }
 
     #[test]

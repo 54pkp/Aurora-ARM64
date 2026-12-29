@@ -7,7 +7,7 @@ use proto::webui::{
     CSteamNotificationGetPreferencesRequest, CSteamNotificationGetPreferencesResponse,
     CSteamNotificationNotificationsReceivedNotification,
     CSteamNotificationPreferencesUpdatedNotification, CSteamNotificationSetPreferencesRequest,
-    CSteamNotificationSetPreferencesResponse, SteamNotificationPreference,
+    CSteamNotificationSetPreferencesResponse, SteamNotificationData, SteamNotificationPreference,
 };
 use std::{
     future::Future,
@@ -489,11 +489,30 @@ impl Gate {
             return Ok(false);
         }
         let push: CSteamNotificationNotificationsReceivedNotification = packet.body()?;
-        let rows = self.previews.previews(scope.owner, &push.notifications);
+        Ok(self.dispatch_authenticated_push(scope, &push.notifications, sink))
+    }
+
+    fn dispatch_authenticated_push(
+        &mut self,
+        scope: Scope,
+        notifications: &[SteamNotificationData],
+        sink: &crate::Sink,
+    ) -> bool {
+        // The readback belongs to one authenticated owner, login and transport.
+        // Never reuse a previous scope's account preferences or start a new read here.
+        let preferences = self.current.as_ref().and_then(|(_, snapshot)| {
+            (self.scope == Some(scope) && snapshot.scope == scope).then_some(snapshot.rows.as_ref())
+        });
+        let rows = self.previews.popup_previews(scope.owner, notifications, |kind| {
+            let preferences = preferences?;
+            let index = preferences.binary_search_by_key(&kind, |row| row.notification_type).ok()?;
+            Some(preferences[index].notification_targets)
+        });
         if !rows.is_empty() {
             sink(crate::Event::NotificationsArrived(rows));
         }
-        Ok(true)
+        // Even Feed-only, read or duplicate pushes still request the original inbox refresh.
+        true
     }
 
     pub(super) fn preferences_updated(&mut self, packet: &Packet, live: Option<Scope>, conn: &Connection) {
@@ -610,6 +629,78 @@ mod tests {
         assert!(rx.try_recv().is_err());
         live(receipt());
         assert!(matches!(rx.try_recv(), Ok(Event::AchievementUnlocks { app_id: 42, since: 18, .. })));
+    }
+
+    fn pushed(id: u64, kind: i32, targets: Option<u32>) -> SteamNotificationData {
+        SteamNotificationData {
+            notification_id: Some(id),
+            notification_type: Some(kind),
+            notification_targets: targets,
+            ..Default::default()
+        }
+    }
+
+    fn preview_ids(rx: &std::sync::mpsc::Receiver<crate::Event>) -> Vec<u64> {
+        match rx.try_recv() {
+            Ok(crate::Event::NotificationsArrived(rows)) => rows.iter().map(|row| row.id).collect(),
+            Err(std::sync::mpsc::TryRecvError::Empty) => Vec::new(),
+            _ => panic!("push preview must not publish other events"),
+        }
+    }
+
+    #[test]
+    fn w52_account_popup_only_uses_exact_owner_epoch_and_transport_readback() {
+        let original = Scope::new(7, 2, 0, true).unwrap();
+        for (live, expected) in [
+            (original, 102),
+            (Scope::new(8, 2, 0, true).unwrap(), 101),
+            (Scope::new(7, 3, 0, true).unwrap(), 101),
+            (Scope::new(7, 2, 1, true).unwrap(), 101),
+        ] {
+            let (view, _rx) = watch::channel(NotificationPreferencesState::Loading);
+            let (tx, received) = std::sync::mpsc::channel();
+            let sink: crate::Sink = Arc::new(move |event| tx.send(event).unwrap());
+            let mut gate = Gate::default();
+            gate.scope = Some(original);
+            gate.view = Some(view);
+            gate.publish(original, Ok(rows(vec![
+                wire(Some(6), Some(0x01)),
+                wire(Some(8), Some(0x09)),
+            ]).unwrap())).unwrap();
+
+            let batch = [
+                pushed(101, 6, Some(0x09)),
+                pushed(102, 8, Some(0x01)),
+                pushed(103, 99, None),
+            ];
+            assert!(gate.dispatch_authenticated_push(live, &batch, &sink));
+            assert_eq!(preview_ids(&received), [expected], "{live:?}");
+            assert!(gate.dispatch_authenticated_push(live, &batch, &sink));
+            assert!(preview_ids(&received).is_empty(), "{live:?}: a duplicate still refreshes Feed");
+        }
+    }
+
+    #[test]
+    fn w52_account_popup_invalidation_preserves_feed_and_does_not_replay() {
+        let scope = Scope::new(7, 2, 3, true).unwrap();
+        let (view, _rx) = watch::channel(NotificationPreferencesState::Loading);
+        let (tx, received) = std::sync::mpsc::channel();
+        let sink: crate::Sink = Arc::new(move |event| tx.send(event).unwrap());
+        let mut gate = Gate::default();
+        gate.scope = Some(scope);
+        gate.view = Some(view);
+        gate.publish(scope, Ok(rows(vec![wire(Some(6), Some(0x01))]).unwrap())).unwrap();
+        let suppressed = pushed(101, 6, Some(0x09));
+        assert!(gate.dispatch_authenticated_push(scope, std::slice::from_ref(&suppressed), &sink));
+        assert!(preview_ids(&received).is_empty());
+        assert!(!crate::notify::convert(&suppressed).read, "popup denial cannot mark Feed read");
+
+        gate.invalidate();
+        let batch = [suppressed, pushed(102, 6, Some(0x09)), pushed(103, 6, None)];
+        assert!(gate.dispatch_authenticated_push(scope, &batch, &sink));
+        assert_eq!(preview_ids(&received), [102]);
+        assert!(gate.dispatch_authenticated_push(scope, &[], &sink));
+        assert!(preview_ids(&received).is_empty());
     }
 
     #[test]

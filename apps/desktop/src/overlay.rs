@@ -6077,10 +6077,14 @@ fn content(
                 .default_size(full.size())
                 .constrain(false)
                 .show(&ctx, |ui| {
-                    let _ = crate::bigpicture::steam_skin_overlay::paint_chord_sheet(
+                    // An already open game-overlay viewport is not a ROOT
+                    // admission witness. Do not borrow an earlier uncovered frame.
+                    use crate::bigpicture::steam_skin_overlay::{self, GuideScreenshotHint};
+                    let _ = steam_skin_overlay::paint_chord_sheet(
                         ui.painter(),
                         full,
                         1.0,
+                        GuideScreenshotHint::Unavailable,
                     );
                 });
         }

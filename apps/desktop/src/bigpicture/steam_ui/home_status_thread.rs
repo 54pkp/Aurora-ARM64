@@ -1,0 +1,118 @@
+//! Paint-only native status comments. All data/requests belong to the reader.
+use crate::bigpicture::{BigPicture, Frame, focus::Place, paint};
+use client::feed::FriendThreadComment;
+use egui::{Align2, Color32, CornerRadius, Id, Rect, Ui, pos2, vec2};
+use i18n::t;
+use ui::widgets as w;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) enum Stage {
+    Initial, LoadingFirst, LoadingOlder, Ready, Empty, Filtered, Unknown, Error, Unavailable, Changed, Limit,
+}
+
+impl Stage {
+    pub(in crate::bigpicture) fn retryable(self) -> bool {
+        matches!(self, Self::Unknown | Self::Error | Self::Changed)
+    }
+
+    pub(in crate::bigpicture) fn has_verified_content(self) -> bool {
+        matches!(self, Self::Ready | Self::Empty | Self::Filtered | Self::Limit | Self::LoadingOlder)
+    }
+
+    fn notice(self) -> Option<String> {
+        Some(match self {
+            Self::Initial | Self::LoadingFirst => t!("Loading…").into(),
+            Self::LoadingOlder => i18n::tr_dyn("Loading older comments…"),
+            Self::Empty => i18n::tr_dyn("No comments"),
+            Self::Filtered => i18n::tr_dyn("No comments are visible on this page."),
+            Self::Unknown => i18n::tr_dyn("Comment access or status could not be verified."),
+            Self::Error => i18n::tr_dyn("Could not load comments."),
+            Self::Unavailable => t!("Unavailable").into(),
+            Self::Changed => i18n::tr_dyn("The comment thread changed. Reload it to continue."),
+            Self::Limit => i18n::tr_dyn("Older comments aren’t shown here."),
+            Self::Ready => return None,
+        })
+    }
+}
+
+pub(in crate::bigpicture) enum Action { Older, Retry }
+
+fn reader_stop(bp: &mut BigPicture, ui: &Ui, id: Id, rect: Rect) {
+    if !rect.is_finite() || !rect.is_positive() { return; }
+    if bp.focus.current == Some(id) { bp.focus.take_press(); }
+    if bp.focus.item(ui, id, rect, Rect::NOTHING, Place::Page).focused {
+        bp.focus.hide_ring();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::bigpicture) fn draw(
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, scope: Id, revision: u64,
+    stage: Stage, rows: &[FriendThreadComment], has_next: bool, active: bool,
+) -> (f32, Option<Action>) {
+    let s = f.s;
+    let width = (f.view.width() - 2.0 * f.pad).min(900.0 * s);
+    if !width.is_finite() || width <= 0.0 || !s.is_finite() || s <= 0.0 {
+        return (0.0, None);
+    }
+    let left = f.view.left() + ((f.view.width() - width) / 2.0);
+    let bounds = f.view.intersect(ui.clip_rect());
+    let p = ui.painter().with_clip_rect(bounds);
+    let id = scope.with("heading");
+    let header = paint::wrapped(&p, pos2(left, top + 20.0 * s), t!("Comments"),
+        w::font_bold(32.0 * s), Color32::WHITE, width, usize::MAX);
+    reader_stop(bp, ui, id, Rect::from_min_max(header.min, pos2(left + width, header.bottom())));
+    bp.preferred = Some(id);
+    let mut y = header.bottom() + 24.0 * s;
+    for row in rows {
+        // Literal text only: no rich markup, URLs, images, actions or writes.
+        let text = paint::wrapped(&p, pos2(left, y), &row.text, w::font(22.0 * s),
+            Color32::WHITE, width, usize::MAX);
+        let step = (bounds.height() * 0.45).max(24.0 * s);
+        let mut at = 0.0;
+        let mut part = 0;
+        while at < text.height() {
+            let h = (text.height() - at).min(step);
+            reader_stop(bp, ui, scope.with((row.id, part)),
+                Rect::from_min_size(pos2(left, y + at), vec2(width, h)));
+            at += h;
+            part += 1;
+        }
+        y = text.bottom() + 18.0 * s;
+        p.hline(left..=left + width, y, egui::Stroke::new(1.0, Color32::from_white_alpha(36)));
+        y += 14.0 * s;
+    }
+    if let Some(notice) = stage.notice() {
+        y = paint::wrapped(&p, pos2(left, y), &notice, w::font(20.0 * s), f.t.text_dim,
+            width, usize::MAX).bottom() + 10.0 * s;
+    }
+    let control = if stage.retryable() { Some((Action::Retry, t!("Retry").into())) }
+        else if has_next && matches!(stage, Stage::Ready | Stage::Filtered) {
+            Some((Action::Older, i18n::tr_dyn("Load older comments")))
+        } else { None };
+    let mut output = None;
+    if let Some((action, label)) = control {
+        let rect = Rect::from_min_size(pos2(left, y), vec2(width, 48.0 * s));
+        let hit = bp.focus.item(ui, scope.with(("thread-button", stage as u8, revision)), rect, bounds, Place::Page);
+        p.rect_filled(rect, CornerRadius::ZERO,
+            if hit.focused { Color32::from_rgb(68, 100, 135) } else { Color32::from_rgb(42, 52, 68) });
+        p.text(rect.center(), Align2::CENTER_CENTER, label, w::font(19.0 * s), Color32::WHITE);
+        if hit.focused { bp.focus.ring_around(rect, 0.0); }
+        if active && hit.activated && bounds.contains_rect(rect) { output = Some(action); }
+        y = rect.bottom();
+    }
+    ((y - top + 36.0 * s).max(f.view.height()), output)
+}
+
+#[cfg(test)]
+#[test]
+fn w52_status_notices_distinguish_unknown_zero_error_and_filtered() {
+    let labels = [Stage::Empty, Stage::Filtered, Stage::Unknown, Stage::Error,
+        Stage::Unavailable, Stage::LoadingFirst, Stage::LoadingOlder, Stage::Changed]
+        .map(|s| s.notice().unwrap());
+    let unique: std::collections::HashSet<_> = labels.iter().collect();
+    assert_eq!(unique.len(), labels.len());
+    assert!(!Stage::Empty.retryable());
+    assert!(!Stage::Filtered.retryable());
+    assert!(Stage::Error.retryable() && Stage::Changed.retryable() && Stage::Unknown.retryable());
+}
