@@ -3156,24 +3156,76 @@ impl NativePendingLaunches {
     }
 }
 
+const NATIVE_PREPARATION_126: &str = "Launcher exit code 126 before the game window was ready. Check execute permission on the launcher and whether its runtime can be executed.";
+const NATIVE_PREPARATION_127: &str = "Launcher exit code 127 before the game window was ready. Check that the launcher and its required runtime files are installed.";
+const NATIVE_PREPARATION_255: &str = "Launcher exit code 255 before the game window was ready. Check the selected compatibility tool and the drive containing the game.";
+const NATIVE_PREPARATION_UNVERIFIED: &str = "Game launch could not be verified.";
+const PREPARATION_CODE_PREFIX: &str = "Launcher exit code ";
+const PREPARATION_CODE_SUFFIX: &str = " before the game window was ready.";
+const PREPARATION_SIGNAL_PREFIX: &str = "A system signal (";
+const PREPARATION_SIGNAL_SUFFIX: &str = ") terminated the launcher before the game window was ready.";
+
+fn valid_native_preparation_exit(reason: crate::NativeLauncherReason) -> bool {
+    use crate::NativeLauncherReason::{Code, Signal};
+    // Linux wait status: real nonzero exit codes are eight bits; signals
+    // are the Linux signal numbers, not conventions such as exit code 137.
+    matches!(reason, Code(1..=255) | Signal(1..=64))
+}
+
+fn native_preparation_failure_copy(reason: Option<crate::NativeLauncherReason>) -> std::borrow::Cow<'static, str> {
+    use crate::NativeLauncherReason::{Code, Signal};
+    use std::borrow::Cow;
+    match reason.filter(|r| valid_native_preparation_exit(*r)) {
+        Some(Code(126)) => Cow::Borrowed(NATIVE_PREPARATION_126),
+        Some(Code(127)) => Cow::Borrowed(NATIVE_PREPARATION_127),
+        Some(Code(255)) => Cow::Borrowed(NATIVE_PREPARATION_255),
+        Some(Code(code)) => Cow::Owned(format!("{PREPARATION_CODE_PREFIX}{code}{PREPARATION_CODE_SUFFIX}")),
+        Some(Signal(signal)) => Cow::Owned(format!("{PREPARATION_SIGNAL_PREFIX}{signal}{PREPARATION_SIGNAL_SUFFIX}")),
+        None => Cow::Borrowed(NATIVE_PREPARATION_UNVERIFIED),
+    }
+}
+
+impl crate::LaunchOutcome {
+    /// Decode the bounded native preparation diagnostic for presentation.
+    /// This is not an admission check. Only use it on the current native
+    /// Spawn receipt after existing scope validation, not on generic Error
+    /// strings. Render localized fixed copy and this number, not raw text.
+    pub fn native_preparation_exit_detail(&self) -> Option<crate::NativeLauncherReason> {
+        use crate::NativeLauncherReason::{Code, Signal};
+        let Self::Failed(copy) = self else { return None };
+        let reason = match copy.as_str() {
+            NATIVE_PREPARATION_126 => Code(126),
+            NATIVE_PREPARATION_127 => Code(127),
+            NATIVE_PREPARATION_255 => Code(255),
+            other => {
+                if let Some(code) = other.strip_prefix(PREPARATION_CODE_PREFIX)
+                    .and_then(|s| s.strip_suffix(PREPARATION_CODE_SUFFIX))
+                {
+                    Code(code.parse().ok()?)
+                } else {
+                    let signal = other.strip_prefix(PREPARATION_SIGNAL_PREFIX)?
+                        .strip_suffix(PREPARATION_SIGNAL_SUFFIX)?;
+                    Signal(signal.parse().ok()?)
+                }
+            }
+        };
+        // Canonical spelling only: no extra bytes, signs, leading zeroes,
+        // out-of-range numbers, or alternate spellings of the three hints.
+        (valid_native_preparation_exit(reason)
+            && native_preparation_failure_copy(Some(reason)).as_ref() == copy.as_str()).then_some(reason)
+    }
+}
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn native_unverified_terminal(scope: crate::LaunchScope, cancelled: bool, clean: bool, relaunch: bool,
-    failure: Option<std::borrow::Cow<'static, str>>, mut emit: impl FnMut(Event)) {
+    observed_exit: Option<crate::NativeLauncherReason>, mut emit: impl FnMut(Event)) {
     let outcome = if cancelled || clean || relaunch {
         // A clean launcher exit is not a proved game start or a diagnostic
         // failure. Retire preparation; preserve the existing DRM prompt.
         crate::LaunchOutcome::Cancelled
     } else {
-        // The observer already logged its actual exit evidence. Allow only
-        // fixed recovery hints into UI; no private/raw dynamic error text, and
-        // a numeric shell convention is not proof of a particular root cause.
-        let reason = match failure.as_deref() {
-            Some(reason @ ("Launcher exit code 126 before the game window was ready. Check execute permission on the launcher and whether its runtime can be executed."
-            | "Launcher exit code 127 before the game window was ready. Check that the launcher and its required runtime files are installed."
-            | "Launcher exit code 255 before the game window was ready. Check the selected compatibility tool and the drive containing the game.")) => reason.to_owned(),
-            _ => "Game launch could not be verified.".into(),
-        };
-        crate::LaunchOutcome::Failed(reason)
+        // Only typed facts from the exact owned waiter can supply detail.
+        crate::LaunchOutcome::Failed(native_preparation_failure_copy(observed_exit).into_owned())
     };
     emit(Event::LaunchScoped { scope, outcome });
     if relaunch && !cancelled {
@@ -3217,8 +3269,7 @@ mod w38_native_launch_terminals {
             let admitted = ledger.take_terminal(42, Some(&run), s, Some(11), true, true).unwrap();
             let mut events = Vec::new();
             native_unverified_terminal(admitted, cancelled, clean, drm,
-                Some("Launcher exit code 126 before the game window was ready. Check execute permission on the launcher and whether its runtime can be executed.".into()),
-                |event| events.push(event));
+                Some(crate::NativeLauncherReason::Code(126)), |event| events.push(event));
             assert_eq!(events.len(), if drm && !cancelled { 2 } else { 1 });
             assert!(matches!(&events[0], Event::LaunchScoped { scope, outcome } if *scope == s
                 && if cancelled || clean || drm { *outcome == Outcome::Cancelled }
@@ -3261,9 +3312,47 @@ mod w38_native_launch_terminals {
             assert!(ledger.take_terminal(42, Some(&run), live, preparation, pending, observed).is_none());
         }
         let mut events = Vec::new();
-        native_unverified_terminal(next, false, false, false, Some("fixture private path".into()), |event| events.push(event));
+        let raw = Outcome::Failed("fixture private path".into());
+        native_unverified_terminal(next, false, false, false, raw.native_preparation_exit_detail(), |event| events.push(event));
         assert!(matches!(&events[0], Event::LaunchScoped { outcome: Outcome::Failed(reason), .. }
             if reason == "Game launch could not be verified."));
+    }
+
+    #[test]
+    fn w52_observer_exit_detail_round_trips_only_canonical_bounded_copy() {
+        use crate::NativeLauncherReason::{Code, Signal};
+
+        for observed in (1..=255).map(Code).chain((1..=64).map(Signal)) {
+            let s = scope(21);
+            let mut events = Vec::new();
+            native_unverified_terminal(s, false, false, false, Some(observed), |event| events.push(event));
+            let [Event::LaunchScoped { scope: reported, outcome: outcome @ Outcome::Failed(_) }] = events.as_slice() else {
+                panic!("expected only a single scoped failure");
+            };
+            assert_eq!(*reported, s);
+            assert_eq!(outcome.native_preparation_exit_detail(), Some(observed));
+        }
+        for observed in [None, Some(Code(0)), Some(Code(-1)), Some(Code(256)), Some(Signal(0)), Some(Signal(65))] {
+            let mut events = Vec::new();
+            native_unverified_terminal(scope(21), false, false, false, observed, |event| events.push(event));
+            assert!(matches!(events.as_slice(), [Event::LaunchScoped { outcome: Outcome::Failed(copy), .. }]
+                if copy == "Game launch could not be verified."));
+        }
+        for copy in [
+            "Launcher exit code 042 before the game window was ready.",
+            "Launcher exit code +42 before the game window was ready.",
+            "Launcher exit code 0 before the game window was ready.",
+            "Launcher exit code 126 before the game window was ready.",
+            "Launcher exit code 2147483648 before the game window was ready.",
+            "Launcher exit code 42 before the game window was ready. fixture/private",
+            "A system signal (0) terminated the launcher before the game window was ready.",
+            "A system signal (65) terminated the launcher before the game window was ready.",
+            "A system signal (15) terminated the launcher before the game window was ready.\nextra",
+        ] {
+            assert_eq!(Outcome::Failed(copy.into()).native_preparation_exit_detail(), None, "{copy}");
+        }
+        assert_eq!(Outcome::CloudFailed(native_preparation_failure_copy(Some(Signal(15))).into_owned())
+            .native_preparation_exit_detail(), None);
     }
 }
 
@@ -12580,6 +12669,8 @@ async fn online(
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let mut clean_exit = false;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let mut observed_preparation_exit = None;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let mut abort_window = None;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let mut hdr = None;
@@ -12599,13 +12690,17 @@ async fn online(
                             && !abort.as_ref().is_some_and(|a| a.app == app_id) {
                             hdr = receipt.take_hdr();
                         }
+                        let observed = receipt.before_window_exit();
                         let Some(update) = receipt.take_for(app_id, st.stop_flags.get(&app_id), pending, st.playing) else { continue };
+                        // Do not carry the number past a rejected waiter or
+                        // use it before the exact Spawn binding is consumed.
+                        observed_preparation_exit = observed;
                         scoped_observer = true;
                         update
                     }
                     other => other,
                 };
-                let (host_cloud_dir, failure) = match update {
+                let (host_cloud_dir, _legacy_failure) = match update {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     LaunchUpdate::Scoped(_) => unreachable!("scoped receipt resolved above"),
                     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -12825,7 +12920,7 @@ async fn online(
                     {
                         let relaunch = st.drm_relaunch.remove(&app_id);
                         if let Some(scope) = native_pending_scope {
-                            native_unverified_terminal(scope, cancelled, clean_exit, relaunch, failure, |event| sink(event));
+                            native_unverified_terminal(scope, cancelled, clean_exit, relaunch, observed_preparation_exit, |event| sink(event));
                         }
                         // The old worker is cleaned up above even when its
                         // context has retired. Do not publish an AppID-only
@@ -12835,7 +12930,7 @@ async fn online(
                     if st.drm_relaunch.remove(&app_id) {
                         sink(Event::RelaunchForSteamDrm { app_id });
                     } else {
-                        sink(Event::Error(failure.unwrap_or_else(|| "Game launch could not be verified.".into()).into_owned()));
+                        sink(Event::Error(_legacy_failure.unwrap_or_else(|| "Game launch could not be verified.".into()).into_owned()));
                     }
                     continue;
                 }

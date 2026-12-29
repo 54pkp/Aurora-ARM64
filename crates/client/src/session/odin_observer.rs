@@ -69,7 +69,7 @@ enum Edge {
     },
     Stopped(Option<NativeLauncherTerminal>),
     Clean,
-    Failed(Cow<'static, str>),
+    Failed(ExitEvidence),
 }
 
 enum Decision<T> {
@@ -133,6 +133,13 @@ impl RunUpdate {
             _ => None,
         }
     }
+    // Snapshot facts only; Session must still accept this same exact worker
+    // and consume its original Spawn binding before publishing the number.
+    pub(super) fn before_window_exit(&self) -> Option<crate::NativeLauncherReason> {
+        let Edge::Failed(evidence) = &self.edge else { return None };
+        before_window_exit_reason(*evidence)
+    }
+
     pub(super) fn take_for(self, app: AppId, current: Option<&Arc<AtomicBool>>, pending: bool, playing: Option<AppId>) -> Option<LaunchUpdate> {
         let current = current?;
         if !self.run.ptr_eq(&Arc::downgrade(current)) { return None; }
@@ -150,7 +157,7 @@ impl RunUpdate {
                 && !current.load(Ordering::Acquire) => LaunchUpdate::NativeExited(terminal),
             Edge::Stopped(_) => LaunchUpdate::Exited(None),
             Edge::Clean => LaunchUpdate::CleanExit,
-            Edge::Failed(reason) => LaunchUpdate::Failed(reason),
+            Edge::Failed(evidence) => LaunchUpdate::Failed(format_unverified_exit_reason(evidence)),
         })
     }
 }
@@ -167,16 +174,23 @@ fn accepted_exit_reason(accepted_alive: bool, evidence: ExitEvidence) -> Option<
     }
 }
 
+fn before_window_exit_reason(evidence: ExitEvidence) -> Option<crate::NativeLauncherReason> {
+    use crate::NativeLauncherReason::{Code, Signal};
+    let reason = match evidence {
+        ExitEvidence::Code(code) => Code(code),
+        ExitEvidence::Signal(signal) => Signal(signal),
+        _ => return None,
+    };
+    super::valid_native_preparation_exit(reason).then_some(reason)
+}
+
 // Report observed facts only. Numeric shell conventions are recovery hints,
 // not proof of a particular compatibility, permission or memory fault.
 fn format_unverified_exit_reason(evidence: ExitEvidence) -> Cow<'static, str> {
     match evidence {
         ExitEvidence::UserStopped => Cow::Borrowed("Game launch cancelled."),
-        ExitEvidence::Code(255) => Cow::Borrowed("Launcher exit code 255 before the game window was ready. Check the selected compatibility tool and the drive containing the game."),
-        ExitEvidence::Code(126) => Cow::Borrowed("Launcher exit code 126 before the game window was ready. Check execute permission on the launcher and whether its runtime can be executed."),
-        ExitEvidence::Code(127) => Cow::Borrowed("Launcher exit code 127 before the game window was ready. Check that the launcher and its required runtime files are installed."),
-        ExitEvidence::Code(code) => Cow::Owned(format!("Launcher exit code {code} before the game window was ready.")),
-        ExitEvidence::Signal(signal) => Cow::Owned(format!("A system signal ({signal}) terminated the launcher before the game window was ready.")),
+        ExitEvidence::Code(_) | ExitEvidence::Signal(_) =>
+            super::native_preparation_failure_copy(before_window_exit_reason(evidence)),
         ExitEvidence::NoVerifiedWindow => Cow::Borrowed("The launcher exited with code 0, but no game window was verified."),
         ExitEvidence::Unknown => Cow::Borrowed("No game window or reliable launcher exit reason could be verified."),
     }
@@ -686,8 +700,7 @@ impl Probe {
                 Some(Change::Failed(_)) => {
                     let evidence = ExitEvidence::observed(leader, leader_signal, cancelled, false);
                     tracing::warn!(app_id, ?evidence, "launcher closed before a game window was verified");
-                    let reason = format_unverified_exit_reason(evidence);
-                    let _ = send(Edge::Failed(reason));
+                    let _ = send(Edge::Failed(evidence));
                     return;
                 }
                 None => {}
@@ -719,6 +732,34 @@ mod receipts {
         for (code, signal) in [(Some(255), None), (Some(0), None), (None, Some(15))] {
             let observed = ExitEvidence::observed(super::Leader::Exited(code), signal, true, false);
             assert_eq!(format_unverified_exit_reason(observed), "Game launch cancelled.");
+        }
+    }
+
+    #[test]
+    fn w52_before_window_exit_snapshot_stays_with_exact_waiter() {
+        use super::{Edge, Leader, RunUpdate};
+        use crate::NativeLauncherReason::{Code, Signal};
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        let owner = Arc::new(AtomicBool::new(false));
+        let replacement = Arc::new(AtomicBool::new(false));
+        for (leader, signal, cancelled, expected) in [
+            (Leader::Exited(Some(137)), None, false, Some(Code(137))),
+            (Leader::Exited(None), Some(9), false, Some(Signal(9))),
+            (Leader::Exited(Some(0)), None, false, None),
+            (Leader::Exited(None), Some(15), true, None),
+            (Leader::Unknown, Some(15), false, None),
+        ] {
+            let edge = || RunUpdate {
+                run: Arc::downgrade(&owner),
+                edge: Edge::Failed(ExitEvidence::observed(leader, signal, cancelled, false)),
+            };
+            assert_eq!(edge().before_window_exit(), expected);
+            assert!(edge().take_for(7, Some(&replacement), true, None).is_none());
+            assert!(matches!(edge().take_for(7, Some(&owner), true, None), Some(super::LaunchUpdate::Failed(_))));
+        }
+        for edge in [Edge::Clean, Edge::Stopped(None)] {
+            assert_eq!(RunUpdate { run: Arc::downgrade(&owner), edge }.before_window_exit(), None);
         }
     }
 
