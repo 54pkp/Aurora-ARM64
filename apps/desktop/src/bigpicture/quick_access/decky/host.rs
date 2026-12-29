@@ -1224,8 +1224,24 @@ impl Host {
     }
 
     fn queue_pending_hide(&mut self) -> bool {
-        if self.hide_pending && !self.page_best_effort("visible", Value::Bool(false)) {
-            return false;
+        if self.hide_pending {
+            // Always-render hosts can survive a drawer visit. Withdraw these
+            // native scalars before hide (and before a later visible=true).
+            let mut diff = serde_json::Map::new();
+            if let Some(mut audio) = self.last_telemetry.get("audioState").and_then(Value::as_object).cloned()
+                && audio.remove("bMuted").is_some()
+            {
+                diff.insert("audioState".to_owned(), Value::Object(audio));
+            }
+            if self.last_telemetry.get("perfState").and_then(|p| p.get("nOverlayLevel")).is_some() {
+                diff.insert("perfState".to_owned(),
+                    super::context::perf_level_snapshot(self.last_telemetry.get("perfState"), None));
+            }
+            if !diff.is_empty() {
+                if !self.offer_telemetry_update(Instant::now(), diff.clone()) { return false; }
+                for (key, value) in diff { self.last_telemetry[key] = value; }
+            }
+            if !self.page_best_effort("visible", Value::Bool(false)) { return false; }
         }
         self.hide_pending = false;
         true
@@ -2046,7 +2062,7 @@ impl Host {
         }
     }
 
-    pub(super) fn drain_ui_actions(&mut self, f: &mut Frame<'_>) {
+    pub(super) fn drain_ui_actions(&mut self, f: &mut Frame<'_>, live: super::LiveState) {
         while let Ok(action) = self.ui_actions.try_recv() {
             match action {
                 HostUiAction::RunGame { appid } => {
@@ -2108,7 +2124,7 @@ impl Host {
         } else {
             self.ctx.data_mut(|d| d.remove_temp::<Option<&'static str>>(toast_key));
         }
-        self.sync_live_telemetry(f);
+        self.sync_live_telemetry(f, live);
     }
 
     fn steam_non_blocking_notice(&self) -> Option<&'static str> {
@@ -2251,10 +2267,14 @@ impl Host {
         self.last_playback_appid = current_playing;
     }
 
-    fn sync_live_telemetry(&mut self, f: &mut Frame<'_>) {
+    fn sync_live_telemetry(&mut self, f: &mut Frame<'_>, live: super::LiveState) {
         let now = Instant::now();
+        let audio = super::context::audio_state_snapshot(&f.app.prefs, live.muted);
+        let perf = super::context::perf_level_snapshot(self.last_telemetry.get("perfState"), live.hud_level);
         let current_playing = f.app.state.playing.filter(|&id| id != 0);
-        let changed = current_playing != self.last_playback_appid
+        let changed = self.last_telemetry.get("audioState") != Some(&audio)
+            || self.last_telemetry.get("perfState") != Some(&perf)
+            || current_playing != self.last_playback_appid
             || self.catalog_key.is_some_and(|(_, rev, n, _)| {
                 rev != f.app.state.playing_revision || n != f.app.local.installations.len()
             });
@@ -2264,7 +2284,7 @@ impl Host {
         let playback = super::context::live_playback(f);
         let key = telemetry_catalog_key(f, playback);
         if telemetry_catalog_due(self.catalog_key.as_ref(), &key, now.saturating_duration_since(self.last_catalog_at)) {
-            let next = super::context::live_telemetry_snapshot(f, playback);
+            let next = super::context::live_telemetry_snapshot(f, playback, live);
             self.sync_telemetry_catalog(now, current_playing, key, next);
         } else {
             // These are the same allowlisted projections used by the full
@@ -2276,7 +2296,8 @@ impl Host {
                 ("downloads", downloads),
                 ("downloadsPaused", Value::Bool(paused)),
                 ("networkState", super::context::network_state_snapshot(&f.app.state.link)),
-                ("audioState", super::context::audio_state_snapshot(&f.app.prefs)),
+                ("audioState", audio),
+                ("perfState", perf),
                 ("settings", super::context::settings_snapshot(&f.app.prefs)),
             ].into_iter().chain(battery));
         }
@@ -2847,6 +2868,36 @@ mod tests {
         assert!(host.begin_telemetry_poll(next, 15, false));
         host.sync_telemetry_delta(next, snapshot());
         assert!(actions.try_recv().is_err());
+    }
+
+    #[test]
+    fn w52_decky_live_mute_and_hud_delta_once_revoke_on_hide_and_close() {
+        let (mut host, events, mut actions) = telemetry_host();
+        let prefs = crate::app::Prefs::default();
+        let audio = |muted| super::super::context::audio_state_snapshot(&prefs, muted);
+        let perf = |level| super::super::context::perf_state_snapshot(&prefs, Some(60000), level);
+        host.last_telemetry = json!({"audioState":audio(Some(true)), "perfState":perf(Some(4))});
+        assert_eq!(host.last_telemetry["audioState"]["bMuted"], true);
+        assert_eq!(host.last_telemetry["perfState"]["nOverlayLevel"], 4);
+        let now = host.last_telemetry_at + TELEMETRY_REFRESH_INTERVAL;
+        assert!(host.begin_telemetry_poll(now, 1, true));
+        let next_perf = super::super::context::perf_level_snapshot(host.last_telemetry.get("perfState"), Some(0));
+        assert_eq!(next_perf, perf(Some(0)));
+        let next = || [("audioState", audio(Some(false))), ("perfState", next_perf.clone())];
+        host.sync_telemetry_delta(now, next());
+        assert_eq!(take_telemetry_update(&mut actions), json!({"audioState":audio(Some(false)), "perfState":perf(Some(0))}));
+        host.sync_telemetry_delta(now, next());
+        assert!(actions.try_recv().is_err());
+        host.hide_pending = true;
+        assert!(host.queue_pending_hide());
+        assert_eq!(take_telemetry_update(&mut actions), json!({"audioState":audio(None), "perfState":perf(None)}));
+        let Ok(Action::Page(visible)) = actions.try_recv() else { panic!("missing hide"); };
+        assert_eq!(visible["action"], "visible");
+        assert_eq!(visible["data"], false);
+        assert!(host.queue_pending_hide());
+        assert!(actions.try_recv().is_err());
+        drop(events);
+        assert!(!host.begin_telemetry_poll(now + Duration::from_secs(2), 2, true));
     }
 
     fn telemetry_game(app: u32, volume: u32, battery: u32) -> Value {
