@@ -1363,6 +1363,7 @@ enum InviteDecision {
 // declined/dismissed invites stay hidden until a fresh invite or account switch.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct InviteGuard {
+    account_scope: Option<Id>,
     scope: Option<Id>,
     session_scope: Option<Id>,
     retired: [Option<Id>; 16],
@@ -1386,9 +1387,20 @@ impl InviteGuard {
         self.retired[0] = Some(id);
     }
 
-    fn bind_session(&mut self, logical_scope: Id, session_scope: Id) {
-        if self.scope != Some(logical_scope) {
-            *self = Self { scope: Some(logical_scope), ..Self::default() };
+    fn bind_session(&mut self, account_scope: Id, logical_scope: Id, session_scope: Id) {
+        if self.account_scope != Some(account_scope) {
+            *self = Self { account_scope: Some(account_scope), scope: Some(logical_scope), ..Self::default() };
+        } else if self.scope != Some(logical_scope) {
+            // A local decline/dismissal is not undone by reading another
+            // conversation. Invite IDs already include viewer and chat.
+            // Focus, feedback, and an in-progress press never cross chats.
+            *self = Self {
+                account_scope: Some(account_scope),
+                scope: Some(logical_scope),
+                retired: self.retired,
+                decisions: self.decisions,
+                ..Self::default()
+            };
         }
         if self.session_scope != Some(session_scope) {
             // A relogin to the same account does not resurrect an old
@@ -1402,10 +1414,7 @@ impl InviteGuard {
         }
     }
 
-    fn allow(&mut self, scope: Id, online: bool, current: Option<Id>) -> bool {
-        if self.scope != Some(scope) {
-            *self = Self { scope: Some(scope), ..Self::default() };
-        }
+    fn allow(&mut self, online: bool, current: Option<Id>) -> bool {
         if !online {
             self.retire_tail(self.last_online);
             self.retire_tail(current);
@@ -1754,8 +1763,9 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
     let scope = super::chat_history::reader_scope(state.steam_id, f.app.qam_identity_epochs().0, state.launch_epoch, target);
     let tail_id = invite_id(state, target);
     let mut guard = ui.ctx().data(|d| d.get_temp::<InviteGuard>(guard_key(bp.in_game()))).unwrap_or_default();
-    guard.bind_session(logical_scope, scope);
-    let allowed = guard.allow(logical_scope, online, tail_id);
+    let account_scope = Id::unique(("bp-chat-invite-owner", state.steam_id));
+    guard.bind_session(account_scope, logical_scope, scope);
+    let allowed = guard.allow(online, tail_id);
     let steam_skin = super::chat_history::is_steam_skin(ui.ctx());
     let url_open = steam_skin && ui.ctx().data(|d|
         d.get_temp::<Option<String>>(Id::unique(("bp-chat-pending-url", target))).flatten().is_some());
@@ -2076,12 +2086,12 @@ mod tests {
 
         let mut guard = InviteGuard::default();
         let logical = Id::unique((1_u64, origin));
-        guard.bind_session(logical, scope);
-        assert!(guard.allow(logical, true, Some(via)));
+        guard.bind_session(Id::unique(1_u64), logical, scope);
+        assert!(guard.allow(true, Some(via)));
         assert!(!guard.already_presented(via, 1));
         assert!(guard.already_presented(via, 2));
-        guard.bind_session(logical, next_login);
-        assert!(!guard.allow(logical, true, Some(via)));
+        guard.bind_session(Id::unique(1_u64), logical, next_login);
+        assert!(!guard.allow(true, Some(via)));
         assert!(!guard.already_presented(via, 3));
 
         let mut group_ui = GroupInviteUi::default();
@@ -2458,7 +2468,8 @@ mod tests {
         assert_eq!(guard.decision(b), InviteDecision::Pending);
         assert!(guard.already_presented(b, 3));
         let other = Id::unique(("account", 8));
-        guard.allow(other, true, Some(b));
+        guard.bind_session(Id::unique(8_u64), other, other);
+        guard.allow(true, Some(b));
         assert!(!guard.already_presented(b, 4));
         // The outbound chooser is read-only and must track the *currently* running title.
         let mut state = client::State::default();
@@ -2506,11 +2517,12 @@ mod tests {
         let second_id = invite_id(&state, target).unwrap();
         let scope = Id::unique((state.steam_id, target));
         let mut guard = InviteGuard::default();
-        assert!(guard.allow(scope, true, Some(first_id)));
+        guard.bind_session(Id::unique(state.steam_id), scope, scope);
+        assert!(guard.allow(true, Some(first_id)));
         guard.record(first_id, InviteDecision::Dismissed);
-        assert!(guard.allow(scope, true, Some(second_id)));
+        assert!(guard.allow(true, Some(second_id)));
         guard.record(second_id, InviteDecision::Accepted);
-        assert!(!guard.allow(scope, true, Some(first_id)));
+        assert!(!guard.allow(true, Some(first_id)));
         assert_eq!(guard.decision(second_id), InviteDecision::Accepted);
         let origin = Id::unique(("fixture-history-row", target));
         let saved = ReaderReturn { scope, through: None, via: second_id, focus: origin, follow: false,
@@ -2575,26 +2587,67 @@ mod tests {
         let stale = Id::unique(("invite", 1_u64, 42_u32, 9_u64));
         let fresh = Id::unique(("invite", 1_u64, 42_u32, 10_u64));
 
-        assert!(guard.allow(scope_a, true, Some(stale)));
+        guard.bind_session(Id::unique(1_u64), scope_a, scope_a);
+        assert!(guard.allow(true, Some(stale)));
         // Disconnect retires the pre-disconnect tail invite.
-        assert!(!guard.allow(scope_a, false, Some(stale)));
+        assert!(!guard.allow(false, Some(stale)));
         // Same-account reconnect must not immediately re-enable the stale invite.
-        assert!(!guard.allow(scope_a, true, Some(stale)));
+        assert!(!guard.allow(true, Some(stale)));
         // A newer invite after reconnect is accepted.
-        assert!(guard.allow(scope_a, true, Some(fresh)));
-        assert!(!guard.allow(scope_a, true, Some(stale)), "reordered old tail stays retired");
+        assert!(guard.allow(true, Some(fresh)));
+        assert!(!guard.allow(true, Some(stale)), "reordered old tail stays retired");
         let offline_tail = Id::unique(("invite", 1_u64, 42_u32, 11_u64));
-        assert!(!guard.allow(scope_a, false, Some(offline_tail)));
-        assert!(!guard.allow(scope_a, true, Some(fresh)), "last online is retired even when the cached tail changed");
-        assert!(!guard.allow(scope_a, true, Some(offline_tail)));
-        assert!(guard.allow(scope_b, true, Some(stale)), "another account has its own scope");
+        assert!(!guard.allow(false, Some(offline_tail)));
+        assert!(!guard.allow(true, Some(fresh)), "last online is retired even when the cached tail changed");
+        assert!(!guard.allow(true, Some(offline_tail)));
+        guard.bind_session(Id::unique(9_u64), scope_b, scope_b);
+        assert!(guard.allow(true, Some(stale)), "another account has its own scope");
 
         // An invite already cached when opening offline is also retired across reconnect.
         let mut offline_open = InviteGuard::default();
-        assert!(!offline_open.allow(scope_a, false, Some(stale)));
-        assert!(!offline_open.allow(scope_a, true, Some(stale)));
+        offline_open.bind_session(Id::unique(1_u64), scope_a, scope_a);
+        assert!(!offline_open.allow(false, Some(stale)));
+        assert!(!offline_open.allow(true, Some(stale)));
         // Switching accounts resets scope cleanly.
-        assert!(offline_open.allow(scope_b, true, Some(stale)));
+        offline_open.bind_session(Id::unique(9_u64), scope_b, scope_b);
+        assert!(offline_open.allow(true, Some(stale)));
+    }
+
+    #[test]
+    fn w52_local_invite_decisions_survive_chat_round_trip_without_inheriting_input() {
+        let account = Id::unique(1_u64);
+        let direct = Id::unique((account, ChatTarget::Friend(2)));
+        let room = Id::unique((account, ChatTarget::Group(3, 4)));
+        let dismissed = Id::unique((direct, 42_u32, 5_u64));
+        let retired = Id::unique((direct, 42_u32, 6_u64));
+        let accepted = Id::unique((direct, 42_u32, 7_u64));
+        let other = Id::unique((room, 42_u32, 5_u64));
+        let mut guard = InviteGuard::default();
+
+        guard.bind_session(account, direct, direct);
+        assert!(guard.allow(true, Some(dismissed)));
+        guard.record(dismissed, InviteDecision::Dismissed);
+        assert!(guard.allow(true, Some(retired)));
+        assert!(!guard.allow(false, Some(retired)));
+        assert!(guard.allow(true, Some(accepted)));
+        guard.record(accepted, InviteDecision::Accepted);
+        guard.history_focus = Some(accepted);
+        assert!(!guard.already_presented(accepted, 1));
+        assert!(guard.already_presented(accepted, 2));
+
+        guard.bind_session(account, room, room);
+        assert!(guard.allow(true, Some(other)), "same game and timestamp is a different room");
+        assert!(guard.history_focus.is_none() && guard.presented.is_none() && guard.feedback.is_none());
+        guard.bind_session(account, direct, direct);
+        assert!(!guard.allow(true, Some(dismissed)));
+        assert!(!guard.allow(true, Some(retired)));
+        assert!(guard.allow(true, Some(accepted)));
+        assert_eq!(guard.decision(accepted), InviteDecision::Accepted);
+        assert!(!guard.already_presented(accepted, 3), "return must present before acting again");
+
+        guard.bind_session(Id::unique(9_u64), direct, direct);
+        assert_eq!(guard.decision(accepted), InviteDecision::Pending);
+        assert!(guard.allow(true, Some(dismissed)), "owner change clears the old decisions");
     }
 
     #[test]
@@ -2774,10 +2827,11 @@ mod tests {
         assert!(main.right() < secondary.left() && secondary.right() == wide.right());
         let (scope, id) = (Id::unique("scope"), Id::unique("invite"));
         let mut g = InviteGuard::default();
-        assert!(g.allow(scope, true, Some(id)));
+        g.bind_session(Id::unique(1_u64), scope, scope);
+        assert!(g.allow(true, Some(id)));
         g.record(id, InviteDecision::Declined);
-        assert!(!g.allow(scope, true, None));
-        assert!(!g.allow(scope, true, Some(id)));
+        assert!(!g.allow(true, None));
+        assert!(!g.allow(true, Some(id)));
         let (_, start) = g.feedback.unwrap();
         assert!(g.local_feedback(Some(id), start).is_some());
         assert!(g.local_feedback(None, start).is_none());
@@ -2792,24 +2846,26 @@ mod tests {
         let inv_a = Id::unique(("inv", 1_u64));
         let inv_b = Id::unique(("inv", 2_u64));
 
-        assert!(guard.allow(scope, true, Some(inv_a)));
+        guard.bind_session(Id::unique(1_u64), scope, scope);
+        assert!(guard.allow(true, Some(inv_a)));
         assert_eq!(guard.decision(inv_a), InviteDecision::Pending);
 
         // Accept keeps invite visible (returning via Back stays anchored) until dismissed.
         guard.record(inv_a, InviteDecision::Accepted);
-        assert!(guard.allow(scope, true, Some(inv_a)));
+        assert!(guard.allow(true, Some(inv_a)));
         assert_eq!(guard.decision(inv_a), InviteDecision::Accepted);
 
         // Declining hides the invite until a new invite arrives or account switches.
         guard.record(inv_a, InviteDecision::Declined);
-        assert!(!guard.allow(scope, true, Some(inv_a)));
-        assert!(guard.allow(scope, true, Some(inv_b)));
+        assert!(!guard.allow(true, Some(inv_a)));
+        assert!(guard.allow(true, Some(inv_b)));
         assert_eq!(guard.decision(inv_b), InviteDecision::Pending);
 
         // Dismissing hides inv_b too; switching accounts resets scope cleanly.
         guard.record(inv_b, InviteDecision::Dismissed);
-        assert!(!guard.allow(scope, true, Some(inv_b)));
-        assert!(guard.allow(other_scope, true, Some(inv_b)));
+        assert!(!guard.allow(true, Some(inv_b)));
+        guard.bind_session(Id::unique(9_u64), other_scope, other_scope);
+        assert!(guard.allow(true, Some(inv_b)));
 
         // Gamepad focus restoration after decline/dismiss or invite disappearance.
         let mut bp = BigPicture::default();

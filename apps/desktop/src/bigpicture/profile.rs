@@ -826,29 +826,25 @@ fn profile_button(
         let h = profile_button_height(s, true);
         let wdt = profile_button_width(ui, icon, label, s, true).max(min_w);
         let rect = Rect::from_min_size(at, vec2(wdt, h));
-        let (idle_state, destructive) = match kind {
-            Kind::Primary => (zoo::ZooButtonState::PrimaryBlue, false),
-            Kind::Play => (zoo::ZooButtonState::PrimaryGreen, false),
-            Kind::Danger => (zoo::ZooButtonState::Idle, true),
-            Kind::Muted => (zoo::ZooButtonState::MutedSecondary, false),
-            Kind::Secondary => (zoo::ZooButtonState::Idle, false),
-        };
-        let hit = zoo::zoo_focus_button(
-            ui,
-            &mut bp.focus,
-            id,
-            rect,
-            ui.clip_rect(),
-            icon,
-            label,
-            idle_state,
-            destructive,
-            true,
-            s,
-        );
+        let hit = profile_steam_action_button(bp, ui, id, rect, ui.clip_rect(), icon, label, kind, s);
         return (rect, hit);
     }
     button(bp, ui, f, id, at, min_w, icon, label, kind, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn profile_steam_action_button(
+    bp: &mut BigPicture, ui: &Ui, id: Id, rect: Rect, clip: Rect,
+    icon: Option<&str>, label: &str, kind: Kind, scale: f32,
+) -> super::focus::Hit {
+    let (idle_state, destructive) = match kind {
+        Kind::Primary => (zoo::ZooButtonState::PrimaryBlue, false),
+        Kind::Play => (zoo::ZooButtonState::PrimaryGreen, false),
+        Kind::Danger => (zoo::ZooButtonState::Idle, true),
+        Kind::Muted => (zoo::ZooButtonState::MutedSecondary, false),
+        Kind::Secondary => (zoo::ZooButtonState::Idle, false),
+    };
+    zoo::zoo_focus_button(ui, &mut bp.focus, id, rect, clip, icon, label, idle_state, destructive, true, scale)
 }
 
 fn profile_progress_bar(ui: &Ui, t: &Theme, rect: Rect, fraction: f32, steam_skin: bool, s: f32) {
@@ -859,7 +855,21 @@ fn profile_progress_bar(ui: &Ui, t: &Theme, rect: Rect, fraction: f32, steam_ski
     }
 }
 
-/// Section heading with an optional right-aligned button; guarantees no vertical or horizontal overlap.
+// Keep the normal right-aligned action; when it crowds the title, place the
+// action on its own line. The button's painter can wrap an oversized label.
+fn steam_profile_section_header(at: egui::Pos2, width: f32, natural_button: f32, s: f32) -> (Rect, Rect) {
+    let button_w = natural_button.min(width);
+    let row_h = profile_button_height(s, true);
+    let title_w = width - button_w - 24.0 * s;
+    let stacked = title_w < 80.0 * s;
+    let title = Rect::from_min_size(at, vec2(if stacked { width } else { title_w }, row_h));
+    let button_y = if stacked { title.bottom() + 6.0 * s } else { at.y };
+    let button_h = if natural_button > width { row_h.max(60.0 * s) } else { row_h };
+    let button = Rect::from_min_size(pos2(at.x + width - button_w, button_y), vec2(button_w, button_h));
+    (title, button)
+}
+
+/// Section heading with an optional right-aligned button.
 #[allow(clippy::too_many_arguments)]
 fn section_header_button(
     bp: &mut BigPicture,
@@ -875,24 +885,26 @@ fn section_header_button(
     let steam_skin = is_steam_skin(ui.ctx());
     if let Some((id, icon, label)) = btn {
         let bw = profile_button_width(ui, icon, label, s, steam_skin);
-        let (r, hit) = profile_button(bp, ui, f, id, pos2(left + width - bw, *y), bw, icon, label, Kind::Secondary);
-        let title_font = if steam_skin {
-            w::font_bold(SpTypography::PAGE_TITLE * s)
-        } else {
-            w::font_bold(30.0 * s)
-        };
-        paint::line(
-            ui.painter(),
-            pos2(left, r.center().y),
-            Align2::LEFT_CENTER,
-            title,
-            title_font,
-            if steam_skin { SpPalette::HIGH_EMPHASIS } else { f.t.text },
-            (width - bw - 24.0 * s).max(80.0 * s),
-        );
         if steam_skin {
-            ui.painter().hline(left..=(left + width), r.bottom() + 8.0 * s, Stroke::new((1.0 * s).max(1.0), SpPalette::FIELD_SEPARATOR));
+            if width <= 0.0 { return false; }
+            let (lane, action) = steam_profile_section_header(pos2(left, *y), width, bw, s);
+            let panel_clip = if action.width() < paint::MIN_HIT_TARGET_PX {
+                ui.clip_rect().intersect(lane.union(action))
+            } else {
+                ui.clip_rect()
+            };
+            let hit = profile_steam_action_button(bp, ui, id, action, panel_clip, icon, label, Kind::Secondary, s);
+            let p = ui.painter().with_clip_rect(lane);
+            paint::line(&p, pos2(lane.left(), lane.center().y), Align2::LEFT_CENTER, title,
+                w::font_bold(SpTypography::PAGE_TITLE * s), SpPalette::HIGH_EMPHASIS, lane.width());
+            ui.painter().hline(left..=(left + width), action.bottom() + 8.0 * s,
+                Stroke::new((1.0 * s).max(1.0), SpPalette::FIELD_SEPARATOR));
+            *y = action.bottom() + 18.0 * s;
+            return hit.activated;
         }
+        let (r, hit) = profile_button(bp, ui, f, id, pos2(left + width - bw, *y), bw, icon, label, Kind::Secondary);
+        paint::line(ui.painter(), pos2(left, r.center().y), Align2::LEFT_CENTER, title,
+            w::font_bold(30.0 * s), f.t.text, (width - bw - 24.0 * s).max(80.0 * s));
         *y = r.bottom() + 18.0 * s;
         hit.activated
     } else {
@@ -4373,6 +4385,22 @@ mod tests {
             }
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_profile_section_action_does_not_overlap_the_title_at_narrow_scales() {
+        let at = pos2(17.0, 23.0);
+        for s in [1.42, 1.42 * 1.25, 1.42 * 1.5] {
+            let (title, action) = steam_profile_section_header(at, 480.0 * s, 180.0 * s, s);
+            assert_eq!(title.top(), action.top());
+            assert!(title.right() < action.left());
+            let (title, action) = steam_profile_section_header(at, 230.0 * s, 180.0 * s, s);
+            assert!(title.bottom() < action.top(), "the 80px minimum title must not cover the action");
+            assert!((action.right() - (at.x + 230.0 * s)).abs() < 0.01);
+            let (title, action) = steam_profile_section_header(at, 150.0 * s, 180.0 * s, s);
+            assert!(title.bottom() < action.top() && action.height() >= 59.0 * s);
+            assert!((action.width() - title.width()).abs() < 0.01);
+        }
     }
 
     #[test]
