@@ -1140,6 +1140,53 @@ fn w50_discovery_preferences_command_clone_has_one_reply_claim() {
     assert_eq!(rx.try_recv().unwrap(), Err("session changed".to_owned()));
 }
 
+/// Optional current Steam account Store preferences. This is a distinct
+/// source from a discovery queue, never a local filter or a write response.
+/// Only the needed fields are materialized: no excluded-tag names, age
+/// descriptors, country, or other personal content.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoreAccountPreferences {
+    pub platform_windows: Option<bool>,
+    pub platform_mac: Option<bool>,
+    pub platform_linux: Option<bool>,
+    pub hide_store_broadcast: Option<bool>,
+    pub disable_microtrailers: Option<bool>,
+    pub excluded_tag_count: Option<usize>,
+}
+
+/// A cloned command shares a single claim; no duplicate read or receipt.
+#[derive(Clone)]
+pub struct StoreAccountPreferencesReply(
+    std::sync::Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<StoreAccountPreferences, String>>>>>,
+);
+impl StoreAccountPreferencesReply {
+    pub fn new(sender: tokio::sync::oneshot::Sender<Result<StoreAccountPreferences, String>>) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(Some(sender))))
+    }
+    pub(crate) fn take(&self) -> Option<tokio::sync::oneshot::Sender<Result<StoreAccountPreferences, String>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+    pub(crate) fn reject(&self, reason: &str) {
+        if let Some(reply) = self.take() { let _ = reply.send(Err(reason.to_owned())); }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_store_account_command_clone_has_one_read_claim() {
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let token = std::sync::Arc::new(());
+    let cmd = Command::StoreAccountPreferences {
+        owner: 7, launch_epoch: 9, request: std::sync::Arc::downgrade(&token),
+        reply: StoreAccountPreferencesReply::new(tx),
+    };
+    let Command::StoreAccountPreferences { reply, .. } = cmd.clone() else { unreachable!() };
+    reply.reject("retired");
+    let Command::StoreAccountPreferences { reply, .. } = cmd else { unreachable!() };
+    assert!(reply.take().is_none());
+    assert!(matches!(rx.try_recv().unwrap(), Err(reason) if reason == "retired"));
+}
+
 #[derive(Clone)]
 pub enum Command {
     /// Log in with account name and password.
@@ -1350,6 +1397,9 @@ pub enum Command {
     /// holds the sole strong request token for the owning presentation.
     DiscoveryPreferences { owner: SteamId, launch_epoch: u64, kind: u8,
         change: Option<(u8, bool)>, request: std::sync::Weak<()>, reply: DiscoveryPreferencesReply },
+    /// Read-only global Store account preferences through the current authenticated CM.
+    StoreAccountPreferences { owner: SteamId, launch_epoch: u64,
+        request: std::sync::Weak<()>, reply: StoreAccountPreferencesReply },
     /// Load your Steam Points Shop balance.
     LoadPointsBalance,
     /// Mark a game in your discovery queue as seen ("Next in queue").
@@ -1831,6 +1881,7 @@ impl std::fmt::Debug for Command {
             Command::LoadDiscoveryQueue { country, rebuild } => f.debug_struct("LoadDiscoveryQueue").field("country", country).field("rebuild", rebuild).finish(),
             Command::LoadDiscoveryQueueScoped { country, rebuild, .. } => f.debug_struct("LoadDiscoveryQueueScoped").field("country", country).field("rebuild", rebuild).finish(),
             Command::DiscoveryPreferences { kind, change, .. } => f.debug_struct("DiscoveryPreferences").field("kind", kind).field("write", &change.is_some()).finish_non_exhaustive(),
+            Command::StoreAccountPreferences { .. } => f.debug_struct("StoreAccountPreferences").finish_non_exhaustive(),
             Command::LoadPointsBalance => write!(f, "LoadPointsBalance"),
             Command::SkipDiscoveryQueueItem { app_id, .. } => f.debug_struct("SkipDiscoveryQueueItem").field("app_id", app_id).finish(),
             Command::IgnoreApp { app_id, ignore } => f.debug_struct("IgnoreApp").field("app_id", app_id).field("ignore", ignore).finish(),
