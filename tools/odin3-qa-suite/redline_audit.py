@@ -92,6 +92,105 @@ def parse_kernel(lines, prefix_len=0):
     return {"n": n, "errors": errors, "chain": h.hexdigest(), "prefix": prefix}
 
 
+def _vdf_identity(info):
+    return (_file_id(info), info.st_mode, info.st_nlink, info.st_size, info.st_mtime_ns)
+
+
+def _windows_vdf_basic_info(fd):
+    from ctypes import wintypes
+    import msvcrt
+
+    class FileBasicInfo(ctypes.Structure):
+        _fields_ = [
+            ("creation_time", ctypes.c_int64), ("last_access_time", ctypes.c_int64),
+            ("last_write_time", ctypes.c_int64), ("change_time", ctypes.c_int64),
+            ("attributes", wintypes.DWORD),
+        ]
+
+    query = ctypes.WinDLL("kernel32", use_last_error=True).GetFileInformationByHandleEx
+    query.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    query.restype = wintypes.BOOL
+    info = FileBasicInfo()
+    file_basic_info = 0
+    if not query(msvcrt.get_osfhandle(fd), file_basic_info, ctypes.byref(info), ctypes.sizeof(info)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    def unix_ns(value):
+        return (value - 116444736000000000) * 100  # Windows 100ns ticks since 1601.
+
+    return (unix_ns(info.creation_time), unix_ns(info.last_write_time),
+            unix_ns(info.change_time), info.attributes)
+
+
+@contextmanager
+def _windows_vdf_path_fd(path):
+    # Same attribute-only, non-following path witness as the portable QA stamp.
+    # The content reader gets no extra permissions; this handle never reads data.
+    from ctypes import wintypes
+    import msvcrt
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                       wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = (wintypes.HANDLE,)
+    close.restype = wintypes.BOOL
+    file_read_attributes, share_read_write_delete, open_existing = 0x80, 0x7, 3
+    open_reparse_point = 0x00200000
+    handle = create(str(path), file_read_attributes, share_read_write_delete,
+                    None, open_existing, open_reparse_point, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        close(handle)
+        raise
+    try:
+        yield fd
+    finally:
+        os.close(fd)  # CRT owns the handle after open_osfhandle succeeds.
+
+
+def _check_windows_vdf_stat(info, identity, birth, change, attributes):
+    if (_vdf_identity(info) != identity or not info.st_ino
+            or getattr(info, "st_birthtime_ns", birth) != birth
+            or info.st_ctime_ns not in (birth, change)
+            or info.st_file_attributes != attributes or info.st_reparse_tag != 0
+            or attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError("VDF changed while checking Windows metadata")
+
+
+def _vdf_fd_stamp(fd, info):
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("non-regular VDF")
+    identity = _vdf_identity(info)
+    if os.name != "nt":
+        return (identity, info.st_ctime_ns), info.st_ctime_ns
+    birth, write, change, attributes = _windows_vdf_basic_info(fd)
+    if info.st_mtime_ns != write:
+        raise ValueError("VDF changed while checking Windows write time")
+    _check_windows_vdf_stat(info, identity, birth, change, attributes)
+    # Both native clocks are kept. CPython 3.9 reports creation time for fd
+    # ctime; 3.12 can report ChangeTime for fd but creation time for paths.
+    return (identity, birth, change, attributes), info.st_ctime_ns
+
+
+def _vdf_path_stamp(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("not a stable regular .vdf")
+    identity = _vdf_identity(info)
+    if os.name != "nt":
+        return (identity, info.st_ctime_ns), info.st_ctime_ns
+    with _windows_vdf_path_fd(path) as fd:
+        canonical, _ = _vdf_fd_stamp(fd, os.fstat(fd))
+    _check_windows_vdf_stat(info, *canonical)
+    return canonical, info.st_ctime_ns
+
+
 def vdfs(roots, exact_count=None):
     hashes = {}
     root_ids = []
@@ -114,17 +213,20 @@ def vdfs(roots, exact_count=None):
         for f in sorted(files):
             if f.suffix.lower() != ".vdf" or f.is_symlink() or not f.is_file():
                 raise ValueError("not a stable regular .vdf")
+            before_path = _vdf_path_stamp(f)
             h = hashlib.sha256()
             with f.open("rb") as stream:
-                a = os.fstat(stream.fileno())
-                if not stat.S_ISREG(a.st_mode):
-                    raise ValueError("non-regular VDF")
+                fd = stream.fileno()
+                a = os.fstat(fd)
+                before_handle = _vdf_fd_stamp(fd, a)
+                if before_handle[0] != before_path[0]:
+                    raise ValueError("VDF changed before hashing")
                 for block in iter(lambda: stream.read(262144), b""):
                     h.update(block)
-                b = os.fstat(stream.fileno())
-            def fingerprint(s):
-                return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
-            if fingerprint(a) != fingerprint(b) or fingerprint(b) != fingerprint(f.stat()):
+                after_handle = _vdf_fd_stamp(fd, os.fstat(fd))
+            # Compare each raw ctime to its own source, not the other API;
+            # the canonical evidence (including native ChangeTime) must agree.
+            if before_handle != after_handle or before_path != _vdf_path_stamp(f):
                 raise ValueError("VDF changed while hashing")
             ident = _file_id(a)
             if ident in physical:

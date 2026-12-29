@@ -126,7 +126,8 @@ HCI0_ADAPTER_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])hci\d+(?![A-Za-z0-9_])")
 WATTAGE_TELEMETRY_RE = re.compile(
     r"(?<![A-Za-z0-9_.])\d+(?:\.\d+)?\s*(?:mW|W)(?![A-Za-z0-9_])"
     r"|(?<![0-9.])\d+(?:\.\d+)?\s*瓦"
-    r"|(?i)\b\d+(?:\.\d+)?\s*watts?\b"
+    r"|\b\d+(?:\.\d+)?\s*watts?\b",
+    re.IGNORECASE,
 )
 LEGACY_DECKY_HERO_TEXT_RE = re.compile(
     r"(?i)(?:只读\s*NPU|NPU\s*只读|read-?only\s+NPU\s+(?:status|card))"
