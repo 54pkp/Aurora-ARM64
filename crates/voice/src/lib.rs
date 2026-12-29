@@ -43,6 +43,7 @@
 pub mod audio;
 pub mod codec;
 pub mod engine;
+mod input_processing;
 pub mod link;
 pub mod mix;
 pub mod ptt;
@@ -51,5 +52,6 @@ pub mod sdp;
 
 pub use audio::{Device, Devices};
 pub use engine::{Engine, EngineConfig, EngineEvent};
+pub use input_processing::{InputProcessingConfig, NoiseGateLevel};
 pub use link::{Connected, Link, LinkEvent};
 pub use sdp::Description;

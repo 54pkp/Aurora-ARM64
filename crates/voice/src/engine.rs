@@ -32,6 +32,7 @@
 
 use crate::audio::{Backend, DeviceRoute, OutputRetirement, PcmTime, Pull, Stream, System};
 use crate::codec::{Encoder, FRAME};
+use crate::input_processing::{InputProcessingConfig, InputProcessor};
 use crate::link::{Link, LinkEvent};
 use crate::mix::Mixer;
 use crate::ptt;
@@ -200,6 +201,7 @@ impl Gate {
 
 enum Control {
     InputGain(f32),
+    InputProcessing(InputProcessingConfig),
     Input { request: Option<u64>, device: Option<String> },
     Output(OutputRequest),
     Barrier(ControlSender<()>),
@@ -635,7 +637,20 @@ impl Engine {
 
     pub fn set_deaf(&self, deaf: bool) { self.shared.revise_receive(|rx| rx.set_deaf(deaf)); }
     pub fn set_output_gain(&self, gain: f32) { self.shared.revise_receive(|rx| rx.set_master(finite_gain(gain))); }
-    pub fn set_input_gain(&self, gain: f32) { let _ = self.control.send(Control::InputGain(finite_gain(gain))); }
+    pub fn set_input_gain(&self, gain: f32) {
+        let _serial = self.transitions.lock().unwrap_or_else(|p| p.into_inner());
+        let gain = finite_gain(gain);
+        if self.control.send(Control::InputGain(gain)).is_ok() && gain == 0.0 {
+            // Do not return from a hard zero with audible PCM staged in transport.
+            self.barrier();
+        }
+    }
+
+    /// Configure the outgoing PCM path only. Does not open or authorize input,
+    /// change manual volume, or perturb the receive/output policy or RTP clock.
+    pub fn set_input_processing(&self, config: InputProcessingConfig) {
+        let _ = self.control.send(Control::InputProcessing(config));
+    }
 
     pub fn set_receive_members(&self, call: ptt::PadCall, members: Vec<ReceiveMember>) -> bool {
         self.shared.revise_receive(|rx| {
@@ -1186,27 +1201,36 @@ struct AudioSender {
     base_time: u32,
     last_samples: Option<u64>,
     gain: f32,
+    processing: InputProcessor,
     last_speech: Option<PcmTime>,
 }
 impl AudioSender {
     fn new(gain: f32, ssrc: u32) -> Self {
         Self { encoder: None, seq: (ssrc as u64 ^ std::process::id() as u64) & 0x3fff,
             origin: Instant::now(), base_time: ssrc.rotate_left(13), last_samples: None,
-            gain: finite_gain(gain), last_speech: None }
+            gain: finite_gain(gain), processing: InputProcessor::default(), last_speech: None }
     }
-    fn begin(&mut self) -> Result<(), String> { self.encoder = Some(Encoder::new()?); Ok(()) }
-    fn clear(&mut self) { self.encoder = None; self.last_speech = None; }
+    fn begin(&mut self) -> Result<(), String> {
+        self.clear();
+        self.encoder = Some(Encoder::new()?);
+        Ok(())
+    }
+    fn clear(&mut self) {
+        self.encoder = None;
+        self.last_speech = None;
+        self.processing.reset();
+    }
+    fn set_processing(&mut self, config: InputProcessingConfig) {
+        self.processing.configure(config);
+    }
     fn talking_at(&self, now: PcmTime) -> bool {
         self.last_speech.is_some_and(|speech| !now.exceeds(speech, TALKING_HOLD))
     }
     // Called only under the same gate+PTT lock as the transport's bounded step.
     fn frame(&mut self, frame: &CapturedFrame, transport: &mut dyn Transport) -> Result<(), String> {
-        let mut out = [0f32; FRAME];
-        let mut power = 0.0;
-        for (o, s) in out.iter_mut().zip(&frame.pcm) {
-            *o = (*s * self.gain).clamp(-1.0,1.0);
-            power += *o * *o;
-        }
+        let mut out = frame.pcm;
+        self.processing.process(&mut out, self.gain);
+        let power: f32 = out.iter().map(|s| s * s).sum();
         let mut packet = [0u8; 500];
         let Some(encoder) = self.encoder.as_mut() else { return Err("voice encoder not open".into()); };
         let n = encoder.encode(&out, &mut packet)?;
@@ -1252,7 +1276,7 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
     shared: Arc<Shared>, controls: Receiver<Control>, on_event: OnEvent, changed: Option<OnOutputChanged>)
 {
     let mut sender = AudioSender::new(config.input_gain, transport.ssrc());
-    let mut capture = None;
+    let mut capture: Option<Capture> = None;
     let mut transport_epoch = None;
     let backend: Arc<dyn Backend> = Arc::from(backend);
     let mut speakers = OutputSwitch {
@@ -1275,7 +1299,28 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
         if shared.retired.load(Ordering::Acquire) { break; }
         while let Ok(c) = controls.try_recv() {
             match c {
-                Control::InputGain(g) => sender.gain = g,
+                Control::InputGain(g) => {
+                    if (sender.gain == 0.0) != (g == 0.0) {
+                        // Drop queued PCM and the Opus lookahead at both ends of
+                        // hard silence. Keep the authorized stream and RTP clock;
+                        // never replay audio captured while the fader was zero.
+                        let _gate = shared.gate.lock().unwrap_or_else(|p| p.into_inner());
+                        if let Some(c) = &capture {
+                            while c.frames.try_recv().is_ok() {}
+                        }
+                        if transport_epoch.take().is_some()
+                            && let Err(e) = transport.discard_pending() {
+                            transport.close(); failure = Some(e); break 'worker;
+                        }
+                        if sender.encoder.is_some() {
+                            if let Err(e) = sender.begin() { failure = Some(e); break 'worker; }
+                        } else {
+                            sender.clear();
+                        }
+                    }
+                    sender.gain = g;
+                }
+                Control::InputProcessing(config) => sender.set_processing(config),
                 Control::Input { request, device } => {
                     let result = backend.resolve_input(device.as_deref());
                     if let Ok(route) = &result {
@@ -2193,6 +2238,74 @@ mod tests {
         f.hold.store(false, Ordering::SeqCst);
         inject(&f, 1);
         wait_for(|| f.wire.load(Ordering::SeqCst) == 1);
+    }
+
+
+    #[test]
+    fn w52_voice_processing_authority_ptt_mute_zero_and_device_edges() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let (e, f, _) = engine(EngineConfig { push_to_talk: Some("F20".into()), ..Default::default() });
+        let on = InputProcessingConfig { noise_gate: crate::NoiseGateLevel::Medium, auto_gain_control: true };
+        e.set_input_processing(on);
+        e.barrier();
+        assert_eq!(f.opens.load(Ordering::SeqCst), 0);
+        authorize(&e);
+        e.barrier();
+        assert_eq!(f.opens.load(Ordering::SeqCst), 0); // PTT up
+        ptt::set_key("F20", true);
+        wait_for(|| f.opens.load(Ordering::SeqCst) == 1);
+        pending_frame(&f, 0); // private, already encoded, not sent by the fixture
+        e.set_input_gain(0.0);
+        assert_eq!(f.queue.load(Ordering::SeqCst), 0);
+        assert_eq!(f.opens.load(Ordering::SeqCst), 1); // fader is not a new device or grant
+        pending_frame(&f, 0); // approved silence still follows the normal packet path
+        e.set_input_gain(0.5);
+        e.barrier();
+        assert_eq!(f.queue.load(Ordering::SeqCst), 0);
+        e.set_muted(true);
+        e.set_input_processing(on);
+        e.barrier();
+        assert_eq!(f.closes.load(Ordering::SeqCst), 1);
+        let writes = f.writes.load(Ordering::SeqCst);
+        inject(&f, 0); settle();
+        assert_eq!(f.writes.load(Ordering::SeqCst), writes);
+        e.set_input_device(Some("fixture-next-input".into()));
+        e.set_muted(false);
+        ptt::set_key("F20", true);
+        e.barrier();
+        assert_eq!(f.opens.load(Ordering::SeqCst), 1);
+        assert_eq!(f.wire.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn w52_voice_processing_gate_closed_keeps_rtp_clock_and_clears_stale_gain() {
+        let mut transport = FakeTransport(Arc::new(FakeState::default()));
+        let mut sender = AudioSender::new(1.0, transport.ssrc());
+        let cfg = InputProcessingConfig { noise_gate: crate::NoiseGateLevel::Medium, auto_gain_control: true };
+        sender.set_processing(cfg);
+        sender.begin().unwrap();
+        let quiet = CapturedFrame { captured_at: PcmTime::now(), pcm: [0.001; FRAME] };
+        let mut seq = sender.seq;
+        let mut prev = None;
+        for _ in 0..30 {
+            sender.frame(&quiet, &mut transport).unwrap();
+            seq += 1;
+            assert_eq!(sender.seq, seq);
+            let current = sender.last_samples.unwrap();
+            if let Some(last) = prev { assert!(current >= last + FRAME as u64); }
+            prev = Some(current);
+        }
+        assert_eq!(transport.0.writes.load(Ordering::SeqCst), 30);
+        assert!(!sender.talking_at(PcmTime::now()));
+        let probe = [0.031; FRAME];
+        let mut fresh = InputProcessor::default(); fresh.configure(cfg);
+        let mut expected = probe; fresh.process(&mut expected, 1.0);
+        for _ in 0..50 { let mut warm = probe; sender.processing.process(&mut warm, 1.0); }
+        sender.clear(); sender.begin().unwrap();
+        let mut reset = probe; sender.processing.process(&mut reset, 1.0);
+        assert_eq!(reset, expected);
+        assert_eq!(sender.seq, seq);
+        assert_eq!(sender.last_samples, prev);
     }
 
     #[test]
