@@ -20,6 +20,174 @@ pub struct LayoutRequest {
     pub request_id: u64,
 }
 
+// Offline schema source: bundled SteamUI AccountHardware.GetDesiredControllerConfigForApp#1
+// (authenticated privilege 1). Its repeated rows are selection pointers, not layouts.
+const CURRENT_CONFIG_METHOD: &str = "AccountHardware.GetDesiredControllerConfigForApp#1";
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct DesiredControllerRequest {
+    #[prost(string, optional, tag = "1")]
+    serial_number: Option<String>,
+    // Field 2 is controller_code. Never supply codes or guess a serial.
+    #[prost(uint32, optional, tag = "3")]
+    accountid: Option<u32>,
+    #[prost(string, optional, tag = "4")]
+    appidorname: Option<String>,
+    #[prost(int32, optional, tag = "5")]
+    controller_type: Option<i32>,
+    #[prost(bool, optional, tag = "6")]
+    only_for_this_serial: Option<bool>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct DesiredControllerRow {
+    #[prost(string, optional, tag = "1")]
+    appidorname: Option<String>,
+    #[prost(uint64, optional, tag = "2")]
+    publishedfileid: Option<u64>,
+    #[prost(string, optional, tag = "3")]
+    templatename: Option<String>,
+    #[prost(string, optional, tag = "4")]
+    serial_number: Option<String>,
+    #[prost(bool, optional, tag = "5")]
+    autosave: Option<bool>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct DesiredControllerResponse {
+    #[prost(message, repeated, tag = "1")]
+    configurations: Vec<DesiredControllerRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CurrentControllerSource {
+    PublishedFile(u64),
+    TemplateName(String),
+}
+
+#[derive(Clone)]
+struct CurrentControllerTarget {
+    owner: model::SteamId,
+    epoch: u64,
+    key: LayoutRequest,
+    serial: String,
+    controller_type: i32,
+}
+
+/// A current-selection preview only. This never selects or caches a layout.
+pub struct CurrentControllerPreview {
+    target: Arc<CurrentControllerTarget>,
+    source: CurrentControllerSource,
+    document: Result<LayoutDocument, String>,
+}
+
+impl CurrentControllerPreview {
+    pub fn matches(&self, owner: model::SteamId, epoch: u64, key: LayoutRequest,
+        serial: &str, controller_type: i32) -> bool {
+        self.target.owner == owner && self.target.epoch == epoch && self.target.key == key
+            && self.target.serial == serial && self.target.controller_type == controller_type
+    }
+
+    pub fn source(&self) -> &CurrentControllerSource { &self.source }
+    pub fn document(&self) -> Result<&LayoutDocument, &str> { self.document.as_ref().map_err(String::as_str) }
+}
+
+pub type CurrentControllerPreviewResult = Result<CurrentControllerPreview, &'static str>;
+
+/// Captures the explicit UI intent. The one-shot can be claimed only once even
+/// if the command is cloned. Serial numbers and returned documents are not logged.
+#[derive(Clone)]
+pub struct CurrentControllerLookup {
+    target: Arc<CurrentControllerTarget>,
+    order: u64,
+    reply: Arc<Mutex<Option<tokio::sync::oneshot::Sender<CurrentControllerPreviewResult>>>>,
+}
+
+impl CurrentControllerLookup {
+    pub(crate) fn begin(owner: model::SteamId, epoch: u64, key: LayoutRequest, serial: String,
+        controller_type: i32) -> Option<(Self, tokio::sync::oneshot::Receiver<CurrentControllerPreviewResult>)> {
+        if owner == 0 || epoch == 0 || key.account == 0 || key.account != model::account_id(owner)
+            || key.app_id == 0 || key.request_id == 0 || controller_type <= 0 || serial.is_empty()
+            || serial.len() > 128 || serial.trim() != serial || serial.chars().any(char::is_control) {
+            return None;
+        }
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let order = NEXT.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).ok()?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        Some((Self {
+            target: Arc::new(CurrentControllerTarget { owner, epoch, key, serial, controller_type }),
+            order,
+            reply: Arc::new(Mutex::new(Some(tx))),
+        }, rx))
+    }
+
+    pub(crate) fn order(&self) -> u64 { self.order }
+    pub(crate) fn admits(&self, owner: model::SteamId, epoch: u64) -> bool {
+        (self.target.owner, self.target.epoch) == (owner, epoch)
+    }
+    pub(crate) fn take_reply(&self) -> Option<tokio::sync::oneshot::Sender<CurrentControllerPreviewResult>> {
+        self.reply.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    fn wire(&self) -> DesiredControllerRequest {
+        DesiredControllerRequest {
+            serial_number: Some(self.target.serial.clone()),
+            accountid: Some(self.target.key.account),
+            appidorname: Some(self.target.key.app_id.to_string()),
+            controller_type: Some(self.target.controller_type),
+            only_for_this_serial: Some(true),
+        }
+    }
+}
+
+fn exact_current_source(rows: &[DesiredControllerRow], target: &CurrentControllerTarget)
+    -> Result<CurrentControllerSource, &'static str> {
+    if rows.len() > 64 { return Err("Current controller response exceeds its row limit"); }
+    let app = target.key.app_id.to_string();
+    let mut exact = rows.iter().filter(|r| r.appidorname.as_deref() == Some(app.as_str())
+        && r.serial_number.as_deref() == Some(target.serial.as_str()));
+    let row = exact.next().ok_or("No current configuration for this app and controller")?;
+    if exact.next().is_some() { return Err("Ambiguous current configurations"); }
+    match (row.publishedfileid.unwrap_or(0), row.templatename.as_deref().unwrap_or("")) {
+        (id, "") if id != 0 => Ok(CurrentControllerSource::PublishedFile(id)),
+        (0, name) if !name.is_empty() && name.len() <= 128 && !name.contains("..")
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')) =>
+            Ok(CurrentControllerSource::TemplateName(name.to_owned())),
+        _ => Err("Unverified current configuration descriptor"),
+    }
+}
+
+pub(crate) async fn inspect_current_controller(conn: &Connection, lookup: CurrentControllerLookup,
+    current: impl Fn() -> bool) -> CurrentControllerPreviewResult {
+    let authorized = || current() && !conn.is_closed() && conn.is_logged_on()
+        && conn.steam_id() == lookup.target.owner;
+    if !authorized() { return Err("Current controller request is no longer active"); }
+    // Use the authenticated request envelope only; never fall back to a non-authenticated UM call.
+    let wire = lookup.wire();
+    let header = CMsgProtoBufHeader { target_job_name: Some(CURRENT_CONFIG_METHOD.into()), ..Default::default() };
+    let packet = conn.request_with(net::emsg::SERVICE_METHOD_CALL_FROM_CLIENT, header, &wire).await
+        .map_err(|_| "Current controller lookup unavailable")?;
+    if !authorized() { return Err("Current controller request is no longer active"); }
+    let packet = packet.check().map_err(|_| "Current controller lookup rejected")?;
+    if packet.body.len() > 64 * 1024 { return Err("Current controller response exceeds its byte limit"); }
+    let response: DesiredControllerResponse = packet.body().map_err(|_| "Invalid current controller response")?;
+    let source = exact_current_source(&response.configurations, &lookup.target)?;
+    let document = match &source {
+        CurrentControllerSource::PublishedFile(id) => {
+            // Reuse the exact app / approved-host / bounded VDF read, but not the
+            // CommunityDownload path (it would keep a cache and an apply lease).
+            match download_text(conn, *id, Some(lookup.target.key.app_id)).await {
+                Ok(text) => LayoutDocument::parse(&text).map_err(|_| "Invalid current layout document".into()),
+                Err(_) => Err("The exact current layout could not be previewed".into()),
+            }
+        }
+        CurrentControllerSource::TemplateName(_) => Err("The selected template has no verified remote layout body".into()),
+    };
+    if !authorized() { return Err("Current controller request is no longer active"); }
+    Ok(CurrentControllerPreview { target: lookup.target, source, document })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QueryMode {
     /// Live Steam CM query: `appid = 241100`, `filetype = 15`, `required_kv_tags = [app = <game>]`.
@@ -510,6 +678,54 @@ pub(crate) async fn download(conn: &Connection, ticket: CommunityDownload, lease
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prost::Message;
+
+    #[test]
+    fn w52_current_lookup_uses_verified_wire_and_exact_descriptor() {
+        let owner = model::account_to_steam_id(7);
+        let key = LayoutRequest { account: 7, app_id: 41, request_id: 9 };
+        let (lookup, _) = CurrentControllerLookup::begin(owner, 13, key, "fixture-pad".into(), 2).unwrap();
+        assert_eq!(lookup.wire().encode_to_vec(), [
+            10, 11, b'f', b'i', b'x', b't', b'u', b'r', b'e', b'-', b'p', b'a', b'd',
+            24, 7, 34, 2, b'4', b'1', 40, 2, 48, 1,
+        ]);
+        let fixture = |app: &str, serial: &str, id| DesiredControllerRow {
+            appidorname: Some(app.into()), serial_number: Some(serial.into()),
+            publishedfileid: Some(id), ..Default::default()
+        };
+        let correct = fixture("41", "fixture-pad", 12);
+        let other_app = fixture("42", "fixture-pad", 21);
+        let other_controller = fixture("41", "other", 21);
+        let wildcard = fixture("41", "", 21);
+        assert!(exact_current_source(&[wildcard.clone(), other_app.clone(), other_controller.clone()], &lookup.target).is_err());
+        assert_eq!(exact_current_source(&[other_app, other_controller, wildcard, correct.clone()], &lookup.target),
+            Ok(CurrentControllerSource::PublishedFile(12)));
+        assert!(exact_current_source(&[correct.clone(), fixture("41", "fixture-pad", 15)], &lookup.target).is_err());
+        let unverified = DesiredControllerRow { templatename: Some("looks_like_a_template".into()), ..correct };
+        assert!(exact_current_source(&[unverified], &lookup.target).is_err());
+    }
+
+    #[test]
+    fn w52_current_lookup_is_one_shot_and_cannot_relabel_the_target() {
+        let owner = model::account_to_steam_id(7);
+        let key = LayoutRequest { account: 7, app_id: 41, request_id: 9 };
+        let (lookup, _) = CurrentControllerLookup::begin(owner, 13, key, "fixture".into(), 2).unwrap();
+        assert!(lookup.admits(owner, 13));
+        assert!(!lookup.admits(owner, 14));
+        assert!(!lookup.admits(model::account_to_steam_id(8), 13));
+        assert!(lookup.clone().take_reply().is_some());
+        assert!(lookup.take_reply().is_none());
+        assert!(CurrentControllerLookup::begin(owner, 13, key, "".into(), 2).is_none());
+        assert!(CurrentControllerLookup::begin(owner, 13, key, "fixture".into(), 0).is_none());
+        let preview = CurrentControllerPreview { target: lookup.target,
+            source: CurrentControllerSource::TemplateName("fixture".into()), document: Err("no verified body".into()) };
+        assert!(preview.matches(owner, 13, key, "fixture", 2));
+        assert!(!preview.matches(owner, 14, key, "fixture", 2));
+        assert!(!preview.matches(owner, 13, key, "other", 2));
+        assert!(!preview.matches(owner, 13, LayoutRequest { app_id: 42, ..key }, "fixture", 2));
+        assert!(!preview.matches(owner, 13, LayoutRequest { request_id: 10, ..key }, "fixture", 2));
+        assert!(preview.document().is_err());
+    }
 
     #[test]
     fn w40_community_page_identity_keeps_same_named_distinct_workshop_items() {

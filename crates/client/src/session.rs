@@ -6072,6 +6072,7 @@ impl ActiveFrozenDlc {
 #[derive(Default)]
 struct InspectionEpoch {
     live: std::sync::Arc<std::sync::Mutex<Option<(SteamId, u64, u64)>>>,
+    latest_current_config: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl InspectionEpoch {
@@ -6091,6 +6092,54 @@ impl InspectionEpoch {
             crate::input_config::retire_inspections(owner, epoch, generation);
         }
     }
+}
+
+// Keep rank updates and final replies under the existing login/transport
+// scope lock so a replacement cannot interleave with publishing an old preview.
+struct CurrentControllerGuard {
+    live: std::sync::Arc<std::sync::Mutex<Option<(SteamId, u64, u64)>>>,
+    latest: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    scope: (SteamId, u64, u64),
+    order: u64,
+}
+
+impl InspectionEpoch {
+    fn claim_current_controller(&self, scope: (SteamId, u64, u64), order: u64) -> Option<CurrentControllerGuard> {
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        if *live != Some(scope) || self.latest_current_config.fetch_max(order, std::sync::atomic::Ordering::Relaxed) >= order {
+            return None;
+        }
+        Some(CurrentControllerGuard {
+            live: self.live.clone(), latest: self.latest_current_config.clone(), scope, order,
+        })
+    }
+}
+
+impl CurrentControllerGuard {
+    fn read<R>(&self, f: impl FnOnce(bool) -> R) -> R {
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        f(*live == Some(self.scope) && self.latest.load(std::sync::atomic::Ordering::Relaxed) == self.order)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_current_controller_guard_retires_on_replacement_and_transport_loss() {
+    let epoch = InspectionEpoch::default();
+    let owner = model::account_to_steam_id(u32::MAX - 21);
+    let first = (owner, 22, 0);
+    epoch.activate(first.0, first.1, first.2);
+    let old = epoch.claim_current_controller(first, 1).unwrap();
+    let newer = epoch.claim_current_controller(first, 2).unwrap();
+    assert!(!old.read(|live| live));
+    assert!(newer.read(|live| live));
+    assert!(epoch.claim_current_controller(first, 2).is_none());
+    epoch.retire();
+    assert!(!newer.read(|live| live));
+    let next = (owner, 22, 1);
+    epoch.activate(next.0, next.1, next.2);
+    assert!(epoch.claim_current_controller(first, 3).is_none());
+    assert!(epoch.claim_current_controller(next, 3).unwrap().read(|live| live));
 }
 
 impl Drop for InspectionEpoch {
@@ -10063,6 +10112,32 @@ async fn online(
                             && crate::input_config::inspection_is_current(&ticket) {
                             sink(Event::InputConfigInspected { key, report });
                         }
+                    });
+                }
+                Some(Command::InspectCurrentControllerConfig { lookup }) => {
+                    let Some(reply) = lookup.take_reply() else { continue; };
+                    if reply.is_closed() { continue; }
+                    let scope = (st.me, st.launch_epoch, st.generation);
+                    if !lookup.admits(scope.0, scope.1) || st.link != Link::Online
+                        || st.account == "demo" || !st.conn.is_logged_on() || st.conn.steam_id() != scope.0 {
+                        let _ = reply.send(Err("Current controller lookup requires the original online session"));
+                        continue;
+                    }
+                    st.inspection_epoch.activate(scope.0, scope.1, scope.2);
+                    let Some(guard) = st.inspection_epoch.claim_current_controller(scope, lookup.order()) else {
+                        let _ = reply.send(Err("Current controller request was replaced"));
+                        continue;
+                    };
+                    let conn = st.conn.clone();
+                    tokio::spawn(async move {
+                        let current = || !reply.is_closed() && guard.read(|live| live);
+                        let result = crate::input_config::community::inspect_current_controller(&conn, lookup, current).await;
+                        guard.read(|live| {
+                            let result = if live && !conn.is_closed() && conn.is_logged_on() && conn.steam_id() == scope.0 {
+                                result
+                            } else { Err("Current controller request was retired") };
+                            let _ = reply.send(result);
+                        });
                     });
                 }
                 Some(Command::QueryControllerLayouts { key, cursor }) => {
