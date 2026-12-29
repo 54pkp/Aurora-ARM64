@@ -255,11 +255,20 @@ impl Navigation {
             wanted, rows.iter().filter(|row| row.action.is_some()).map(|row| row.id))
     }
 
+    fn choice_order_changed(&self, groups: &[(Group, Vec<Choice>)]) -> bool {
+        Group::ALL.into_iter().any(|group| {
+            let current = groups.iter().find(|(key, _)| *key == group)
+                .into_iter().flat_map(|(_, rows)| rows)
+                .filter(|row| row.action.is_some()).map(|row| row.id);
+            self.choice_order[group as usize].iter().copied().ne(current)
+        })
+    }
+
     fn remember_choices(&mut self, groups: &[(Group, Vec<Choice>)]) {
+        for order in &mut self.choice_order { order.clear(); }
         for (group, rows) in groups {
-            let order = &mut self.choice_order[*group as usize];
-            order.clear();
-            order.extend(rows.iter().filter(|row| row.action.is_some()).map(|row| row.id));
+            self.choice_order[*group as usize]
+                .extend(rows.iter().filter(|row| row.action.is_some()).map(|row| row.id));
         }
     }
 
@@ -1735,6 +1744,10 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     }
 
     let groups = centered_groups(m, &selection);
+    // begin_drawer walks the preceding paint's registration order. A
+    // catalog re-rank or collapse must publish the new order before a
+    // direction edge (or hover at the old row position) can claim it.
+    let reconcile = first_pass && active && !opening && state.gap16.choice_order_changed(&groups);
 
     // A dynamic option can disappear on refresh. Recover only a stable
     // surviving neighbor from the preceding observed choice order, not a new
@@ -1786,13 +1799,15 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         }
         blocked=true;
     }
+    blocked |= reconcile;
     state.focus.begin_drawer(&body,dir.filter(|_|!blocked),
         !blocked&&!scroll_in_motion&&!manual_wheel&&raw_dir.is_none()&&press,|_|false,false);
-    if manual_wheel {
+    if manual_wheel || reconcile {
         // Keep clipped hit geometry registered for the next fresh tap,
         // but do not let this frame claim a click or its focus cue.
         state.focus.retire_drawer_pointer_for_repaint();
     }
+    if reconcile { ui.ctx().request_repaint(); }
     // The scroll tail is a two-button row. Override the tentative horizontal
     // move before any item consumes input, including when the tail is clipped.
     if !blocked && in_footer && matches!(raw_dir, Some(Dir::Left | Dir::Right)) {
@@ -2027,16 +2042,16 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     let content=(y-start).max(0.0);
     let reveal=state.gap16.reveal.take().filter(|id|Some(*id)==current);
     let reflow = !touch.blocks_tap && !manual_wheel && shift.is_finite() && shift.abs()>0.5;
-    // Choose one correction. follow_drawer already reveals the NEW content
-    // location; then adding the same anchor shift overcorrects after late
-    // inventory insertion/removal. Preserve the old screen anchor instead.
-    // The helper still paints the thumb at this frame's actual scroll.
-    menu::scroll_body_with_follow(&body,&state.focus,&mut state.scroll,viewport,content,0.0,true,
-        !touch.blocks_tap&&!reflow);
+    // Apply the signed content delta to the old coordinates before the
+    // scroller clamps them to the NEW extent. A shrinking tail otherwise
+    // loses the removed height twice. Do not additionally follow focus;
+    // that would substitute a different screen anchor.
     if reflow {
         apply_anchor_reflow(&mut state.scroll, shift, content, viewport.height());
         ui.ctx().request_repaint();
     }
+    menu::scroll_body_with_follow(&body,&state.focus,&mut state.scroll,viewport,content,0.0,true,
+        !touch.blocks_tap&&!reflow);
     if !touch.blocks_tap && !manual_wheel
         && (reveal.is_some() || (!blocked && (press || state.focus.moved)))
         && let Some((r, _)) = state.focus.focused()
@@ -2413,6 +2428,143 @@ mod w40_library_filter_tests {
                 "a new shortcut edge after the focused row settles is explicit Cancel");
             assert!(!drawer.draft_dirty());
             assert_eq!(m.steamos_filter, SteamOsFilter::All, "closing did not commit");
+        }
+    }
+
+    fn draw_catalog_refresh_frame(
+        ctx: &egui::Context, drawer: &mut LibraryFilterDrawerState, m: &LibraryModel,
+        screen: Rect, scale: f32, now: &mut f64,
+    ) {
+        *now += 0.1;
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), time: Some(*now), focused: true, ..Default::default()
+        }, |ui| {
+            assert_eq!(draw_centered_live(drawer, ui, screen, scale, m), (None, false),
+                "a refresh, navigation, and a staged facet produce no host action");
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_filter_catalog_refresh_fences_old_direction_and_recovers_by_identity() {
+        let picked = "Synthetic draft genre";
+        let formerly_next = "Synthetic old neighbor";
+        let now_next = "Synthetic new neighbor";
+        for scale in [1.0, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(540.0, 500.0));
+            let mut m = model(LibraryTab::AllGames, "");
+            m.available_tags = [picked, formerly_next, now_next].map(str::to_owned).to_vec();
+            m.gap16_languages = vec!["english".into(), "russian".into()];
+            let mut drawer = LibraryFilterDrawerState::new(1.0);
+            drawer.bind_scope(m.filter_scope.unwrap());
+            let mut now = 1.0;
+            let mut frame = |drawer: &mut LibraryFilterDrawerState, m: &LibraryModel| {
+                draw_catalog_refresh_frame(&ctx, drawer, m, screen, scale, &mut now);
+            };
+            frame(&mut drawer, &m);
+            drawer.stage_filter(LibraryAction::ToggleCategory(2));
+            drawer.stage_filter(LibraryAction::ToggleCategory(29));
+            drawer.stage_filter(LibraryAction::SetFacetLanguage(Some("english".into())));
+            drawer.stage_filter(LibraryAction::ToggleTag(Some(picked.into())));
+            let draft = drawer.draft_for_live(&m, None).unwrap();
+
+            let picked_id = drawer_tag_id(picked);
+            drawer.focus.current = Some(picked_id);
+            frame(&mut drawer, &m);
+            assert_eq!(drawer.gap16.edit, Some(Group::Genre));
+            m.available_tags.swap(1, 2);
+
+            assert!(!drawer.handle_press(Press::Move(Dir::Down), 2.0));
+            frame(&mut drawer, &m);
+            assert_eq!(drawer.focus.current, Some(picked_id),
+                "the refresh frame must not use the old next row");
+            assert_eq!(drawer.draft_for_live(&m, None), Some(draft.clone()));
+
+            assert!(!drawer.handle_press(Press::Move(Dir::Down), 2.1));
+            frame(&mut drawer, &m);
+            assert_eq!(drawer.focus.current, Some(drawer_tag_id(now_next)),
+                "a fresh direction follows the new painted order");
+
+            m.available_tags.clear();
+            assert!(m.games.is_empty());
+            assert!(!drawer.handle_press(Press::A, 2.2));
+            frame(&mut drawer, &m);
+            assert_eq!(drawer.focus.current, Some(picked_id),
+                "recover the surviving old key, not a replacement at that ordinal");
+            assert_eq!(drawer.draft_for_live(&m, None), Some(draft.clone()),
+                "the retired A cannot clear the recovered tag or apply the draft");
+            let rows = choices(Group::Genre, &m, &FilterValues {
+                tag: draft.selected_tag.clone(), ..FilterValues::from_model(&m, None)
+            });
+            assert_eq!(rows.len(), 2, "only All and the removable draft tag survive");
+            assert!(rows.iter().any(|row| row.id == picked_id && row.checked
+                && row.action == Some(LibraryAction::ToggleTag(None))));
+
+            for _ in 0..3 {
+                drawer.scroll.pos = drawer.scroll.target;
+                frame(&mut drawer, &m);
+            }
+            assert!(drawer.gap16.live_input.painted.contains_key(&picked_id));
+            assert!(!drawer.handle_press(Press::A, 2.3));
+            frame(&mut drawer, &m);
+            let cleared = drawer.draft_for_live(&m, None).unwrap();
+            assert_eq!(cleared.selected_tag, None, "fresh A removes only the absent tag");
+            assert_eq!(cleared.gap16_facets, draft.gap16_facets);
+            frame(&mut drawer, &m);
+            assert_eq!(drawer.focus.current, Some(Id::unique("gap16-all-genres")));
+
+            assert!(!drawer.handle_press(Press::B, 2.4));
+            assert_eq!(drawer.focus.current, Some(Group::Genre.id()));
+            frame(&mut drawer, &m);
+            assert_eq!(drawer.draft_for_live(&m, None), Some(cleared));
+            assert!(drawer.handle_press(Press::B, 2.5));
+            assert!(!drawer.draft_dirty());
+            assert!(m.selected_tag.is_none() && m.gap16_facets.categories.is_empty());
+        }
+    }
+
+    #[test]
+    fn w52_filter_shrinking_tail_rebases_before_new_extent_clamp() {
+        for scale in [1.0, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(460.0, 440.0));
+            let mut m = model(LibraryTab::AllGames, "");
+            m.available_tags = vec![
+                "Synthetic short genre".into(),
+                "A synthetic label with several long localized words ".repeat(18),
+                "Synthetic final genre".into(),
+            ];
+            m.gap16_languages = vec!["english".into(), "russian".into()];
+            let mut drawer = LibraryFilterDrawerState::new(1.0);
+            drawer.bind_scope(m.filter_scope.unwrap());
+            let mut now = 1.0;
+            let mut frame = |drawer: &mut LibraryFilterDrawerState, m: &LibraryModel| {
+                draw_catalog_refresh_frame(&ctx, drawer, m, screen, scale, &mut now);
+            };
+            frame(&mut drawer, &m);
+            drawer.focus.current = Some(cancel_id());
+            // Start from the real tail extent, not a guessed fixed offset.
+            drawer.scroll.pos = 100_000.0;
+            drawer.scroll.target = 100_000.0;
+            frame(&mut drawer, &m);
+            frame(&mut drawer, &m);
+            let (old_id, old_y) = drawer.gap16.layout_anchor.unwrap();
+            let old_scroll = drawer.scroll.pos;
+            assert_eq!(old_id, cancel_id());
+            assert!(drawer.gap16.live_input.painted.contains_key(&old_id));
+
+            m.available_tags.clear();
+            m.gap16_languages.clear();
+            frame(&mut drawer, &m);
+            let (live_id, live_y) = drawer.gap16.layout_anchor.unwrap();
+            assert_eq!(live_id, old_id);
+            assert!(old_y - live_y > paint::MIN_HIT_TARGET_PX);
+            assert!((drawer.scroll.pos - (old_scroll + live_y - old_y)).abs() < 0.5,
+                "a shrinking tail must not subtract the same extent twice");
+            frame(&mut drawer, &m);
+            assert!(drawer.gap16.live_input.painted.contains_key(&live_id));
+            assert_eq!(drawer.focus.current, Some(cancel_id()));
         }
     }
 
