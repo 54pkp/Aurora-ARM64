@@ -2562,11 +2562,11 @@ impl Overlay {
         self.achievement_notifications.enqueue(app_id, since, achievements);
     }
 
-    pub fn game_achievements_unlocked(&mut self, app_id: AppId, achievements: &[model::Achievement]) {
-        use crate::bigpicture::system::notif_rules::{self, NotificationCategory};
+    pub fn game_achievements_unlocked(
+        &mut self, app_id: AppId, achievements: &[model::Achievement], cue_owner: Option<(model::SteamId, u64)>,
+    ) {
         if let Some(launch) = self.game.filter(|(id, _)| *id == app_id) {
-            let audible = notif_rules::live_policy().allows_sound(NotificationCategory::AchievementUnlocked, true);
-            self.achievement_cues.observe(launch, achievements, unix_now_secs(), Instant::now(), audible);
+            self.achievement_cues.observe(launch, achievements, unix_now_secs(), Instant::now(), cue_owner);
         }
         self.achievement_notifications.enqueue_stored(app_id, achievements);
     }
@@ -3651,7 +3651,9 @@ fn poll_screenshot_saves(app: &mut SteamApp, ctx: &egui::Context, public: bool) 
                 } else {
                     app.state.app_name(origin_app).map(str::to_owned).unwrap_or_else(|| t!("App {id}", id = origin_app))
                 };
-                if newly_saved || late.open_gallery || native_late_saved { present_saved_screenshot(app, now, &source); }
+                if newly_saved || late.open_gallery || native_late_saved {
+                    present_saved_screenshot(app, key, now, &source);
+                }
             }
             Err(e) => {
                 tracing::warn!("streamed screenshot save failed");
@@ -3671,11 +3673,14 @@ fn poll_screenshot_saves(app: &mut SteamApp, ctx: &egui::Context, public: bool) 
 fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     publish_screenshot_authority(app, ctx);
-    if app.overlay.achievement_cues.take(app.overlay.game, Instant::now())
-        && app.state.phase == client::state::Phase::LoggedIn && !app.demo
-        && app.refresh_popups().steam
+    let cue_owner = app.notification_app_owner().map(|owner| (owner, app.state.launch_epoch));
+    if app.overlay.achievement_cues.take(app.overlay.game, cue_owner, Instant::now())
+        && let Some((event_app, _)) = app.overlay.game
     {
-        play_local_event_sound(app, crate::bigpicture::system::notif_rules::NotificationCategory::AchievementUnlocked);
+        app.refresh_popups();
+        if app.achievement_notification_sound(event_app) {
+            play_local_achievement_sound(app);
+        }
     }
     if !client::ingame::parent_screenshot_allowed() {
         app.overlay.discard_private_screenshots();
@@ -3966,41 +3971,45 @@ pub(crate) fn retire_ingame(app: &mut SteamApp, ctx: &egui::Context) {
 struct AchievementCueGate {
     since: u64,
     last: u64,
-    pending: Option<(AppId, Instant, Instant)>,
+    pending: Option<((AppId, Instant), (model::SteamId, u64), Instant)>,
 }
 
 impl AchievementCueGate {
-    fn observe(&mut self, launch: (AppId, Instant), rows: &[model::Achievement], unix: u64, now: Instant, audible: bool) {
+    fn observe(
+        &mut self, launch: (AppId, Instant), rows: &[model::Achievement], unix: u64,
+        now: Instant, cue_owner: Option<(model::SteamId, u64)>,
+    ) {
         let newest = rows.iter().filter(|a| a.unlocked && a.unlock_time > self.since
             && a.unlock_time <= unix && unix - a.unlock_time <= 2)
             .map(|a| a.unlock_time).max();
         if let Some(stamp) = newest.filter(|v| *v > self.last) {
             self.last = stamp;
-            self.pending = audible.then_some((launch.0, launch.1, now));
+            self.pending = cue_owner.map(|owner| (launch, owner, now));
         }
     }
 
-    fn take(&mut self, game: Option<(AppId, Instant)>, now: Instant) -> bool {
-        self.pending.take().is_some_and(|(id, start, stamp)| game == Some((id, start))
-            && now.saturating_duration_since(stamp) <= std::time::Duration::from_secs(2))
+    fn take(&mut self, game: Option<(AppId, Instant)>, cue_owner: Option<(model::SteamId, u64)>, now: Instant) -> bool {
+        self.pending.take().is_some_and(|(launch, owner, stamp)| game == Some(launch)
+            && cue_owner == Some(owner) && now.saturating_duration_since(stamp) <= std::time::Duration::from_secs(2))
     }
 }
 
-fn play_local_event_sound(app: &SteamApp, event: crate::bigpicture::system::notif_rules::NotificationCategory) {
-    use crate::bigpicture::{nav_sound::{self, Cue, PlaybackPolicy}, system::notif_rules};
-    let in_game = app.state.playing.is_some() || app.overlay.game.is_some();
-    if notif_rules::live_policy().allows_sound(event, in_game) {
-        nav_sound::play_with_policy(Cue::Confirm, PlaybackPolicy {
-            ui_nav_sounds: app.prefs.ui_nav_sounds, do_not_disturb: app.prefs.do_not_disturb,
-            system_muted: app.bigpicture.sys_status.volume_muted,
-            volume_percent: app.bigpicture.sys_status.volume_percent,
-        });
-    }
+fn play_local_achievement_sound(app: &SteamApp) {
+    use crate::bigpicture::nav_sound::{self, Cue, PlaybackPolicy};
+    nav_sound::play_with_policy(Cue::Confirm, PlaybackPolicy {
+        ui_nav_sounds: app.prefs.ui_nav_sounds, do_not_disturb: app.prefs.do_not_disturb,
+        system_muted: app.bigpicture.sys_status.volume_muted,
+        volume_percent: app.bigpicture.sys_status.volume_percent,
+    });
 }
 
-// Only a completed, scoped screenshot receipt reaches this function.
-fn present_saved_screenshot(app: &mut SteamApp, now: f64, source: &str) {
-    app.toast_screenshot_result(now, true, source);
+// Only a completed, owner/launch-validated screenshot receipt reaches this function.
+fn present_saved_screenshot(app: &mut SteamApp, key: screenshot_receipts::CaptureKey, now: f64, source: &str) {
+    if key.game == 0 {
+        app.toast_screenshot_result(now, true, source);
+    } else if let Some(launch) = key.launch {
+        app.toast_verified_screenshot(now, key.game, launch, source);
+    }
 }
 
 fn deliver_capture(app: &mut SteamApp, ctx: &egui::Context, origin_app: AppId, res: crate::ingame::PollResult) {
@@ -4051,7 +4060,7 @@ fn deliver_capture_owned(
                 app.overlay.post_game_shots.record(origin_app, account_id, since);
             }
             app.overlay.last_shot_origin = Some((key, ShotOrigin::RendererReceipt));
-            present_saved_screenshot(app, now, "");
+            present_saved_screenshot(app, key, now, "");
         } else {
             #[cfg(target_os = "linux")]
             let fell_back = spawn_wayland_screenshot_capture(app, ctx, origin_app);
@@ -9164,18 +9173,32 @@ mod overlay_page_tests {
     #[test]
     fn w11_achievement_cue_requires_new_current_launch_evidence_and_never_replays() {
         let t = Instant::now(); let g = (11, t);
+        let owner = Some((7, 1));
         let row = |unlocked, unlock_time| model::Achievement { unlocked, unlock_time, ..Default::default() };
         let mut gate = AchievementCueGate { since: 100, ..Default::default() };
-        gate.observe(g, &[row(true, 100), row(false, 101), row(true, 0), row(true, 150)], 102, t, true);
-        assert!(!gate.take(Some(g), t));
+        gate.observe(g, &[row(true, 100), row(false, 101), row(true, 0), row(true, 150)], 102, t, owner);
+        assert!(!gate.take(Some(g), owner, t));
         let event = [row(true, 101), row(true, 102)];
-        gate.observe(g, &event, 102, t, true);
-        assert!(gate.take(Some(g), t)); assert!(!gate.take(Some(g), t));
-        gate.observe(g, &event, 102, t, true); assert!(!gate.take(Some(g), t));
-        gate.observe(g, &[row(true, 103)], 103, t, false);
-        gate.observe(g, &[row(true, 103)], 103, t, true); assert!(!gate.take(Some(g), t));
-        gate.observe(g, &[row(true, 104)], 104, t, true);
-        assert!(!gate.take(Some((g.0, t + std::time::Duration::from_secs(1))), t));
+        gate.observe(g, &event, 102, t, owner);
+        assert!(gate.take(Some(g), owner, t)); assert!(!gate.take(Some(g), owner, t));
+        gate.observe(g, &event, 102, t, owner); assert!(!gate.take(Some(g), owner, t));
+        gate.observe(g, &[row(true, 103)], 103, t, None);
+        gate.observe(g, &[row(true, 103)], 103, t, owner); assert!(!gate.take(Some(g), owner, t));
+        gate.observe(g, &[row(true, 104)], 104, t, owner);
+        assert!(!gate.take(Some((g.0, t + std::time::Duration::from_secs(1))), owner, t));
+    }
+
+    #[test]
+    fn w52_achievement_cue_is_retired_on_owner_or_epoch_change() {
+        let now = Instant::now();
+        let game = (11, now);
+        let mut gate = AchievementCueGate::default();
+        for (stamp, changed) in [(11, (8, 1)), (12, (7, 2))] {
+            let row = model::Achievement { unlocked: true, unlock_time: stamp, ..Default::default() };
+            gate.observe(game, &[row], stamp, now, Some((7, 1)));
+            assert!(!gate.take(Some(game), Some(changed), now));
+            assert!(!gate.take(Some(game), Some((7, 1)), now));
+        }
     }
 
     #[test]
