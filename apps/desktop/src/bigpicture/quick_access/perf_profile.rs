@@ -4065,7 +4065,7 @@ impl Panel {
                     visit: native_perf_state(rows.ui.ctx()).drawer_visit, profile: scope,
                 };
                 performance_settings_info(rows, &mut self.launch_help, help_scope, live_scope);
-                compact_perf_note(rows, match scope {
+                performance_scope_caption(rows, match scope {
                     ProfileScope::Global => t!("Using the default profile"),
                     ProfileScope::PerGame(_) => t!("Using the per-game profile"),
                 });
@@ -7093,32 +7093,55 @@ impl PerfLaunchHelp {
 }
 
 fn perf_note_galley(p: &egui::Painter, width: f32, s: f32, text: &str) -> std::sync::Arc<egui::Galley> {
+    perf_note_with_font(p, width, w::font(12.5 * s), None, text)
+}
+
+fn perf_note_with_font(
+    p: &egui::Painter, width: f32, font: egui::FontId, line_height: Option<f32>, text: &str,
+) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = width.max(1.0);
     job.wrap.break_anywhere = text.split_whitespace().any(|word|
-        paint::text_width(p, word, w::font(12.5 * s)) > job.wrap.max_width);
+        paint::text_width(p, word, font.clone()) > job.wrap.max_width);
     job.append(text, 0.0, egui::text::TextFormat {
-        font_id: w::font(12.5 * s),
+        font_id: font, line_height,
         color: super::super::steam_ui::qam::panel_paint::QamPalette::FIELD_SUBTEXT_INK,
         ..Default::default()
     });
     p.layout_job(job)
 }
 
-// The reference scope caption is small secondary type, unlike the generic
-// 17.5pt four-line DrawerRows note. Reserve actual complete wrapped height
-// for the locale and scale; no ellipsis or hidden failure state.
-fn compact_perf_note(rows: &mut DrawerRows<'_>, text: &str) {
-    let inset = (4.0 * rows.s).min(rows.span.span() * 0.1);
-    let width = (rows.span.span() - 2.0 * inset).max(1.0);
-    let galley = perf_note_galley(rows.ui.painter(), width, rows.s, text);
-    let rect = egui::Rect::from_min_size(pos2(rows.span.min + inset, rows.y), vec2(width, galley.size().y));
+fn paint_perf_note(
+    rows: &mut DrawerRows<'_>, span: egui::Rangef, galley: std::sync::Arc<egui::Galley>, bottom_gap: f32,
+) {
+    let rect = egui::Rect::from_min_size(pos2(span.min, rows.y),
+        vec2(span.span().max(1.0), galley.size().y));
     let visible = rect.intersect(rows.clip).intersect(rows.ui.clip_rect());
     if visible.is_positive() {
         rows.ui.painter().with_clip_rect(visible).galley(rect.min, galley,
             super::super::steam_ui::qam::panel_paint::QamPalette::FIELD_SUBTEXT_INK);
     }
-    rows.y = rect.bottom() + 7.0 * rows.s;
+    rows.y = rect.bottom() + bottom_gap * rows.s;
+}
+
+// Scope caption #044 shares the heading's column. Its 12/16 CSS type and
+// 13 CSS before the rail header are separate from the expanded-help rhythm.
+// Exceptionally tall or wrapped locale rows push the rail down rather than
+// shrinking, ellipsizing, or drawing over its title and input lane.
+fn performance_scope_caption(rows: &mut DrawerRows<'_>, text: &str) {
+    let span = rows.span;
+    let painter = rows.ui.painter();
+    let font = w::font(12.0 * rows.s);
+    let line = painter.fonts_mut(|fonts| fonts.row_height(&font)).max(16.0 * rows.s);
+    let galley = perf_note_with_font(painter, span.span(), font, Some(line), text);
+    paint_perf_note(rows, span, galley, 13.0);
+}
+
+fn compact_perf_note(rows: &mut DrawerRows<'_>, text: &str) {
+    let inset = (4.0 * rows.s).min(rows.span.span() * 0.1);
+    let span = egui::Rangef::new(rows.span.min + inset, rows.span.max - inset);
+    let galley = perf_note_galley(rows.ui.painter(), span.span(), rows.s, text);
+    paint_perf_note(rows, span, galley, 7.0);
 }
 
 fn performance_launch_help_body(rows: &mut DrawerRows<'_>, live_scope: bool) {
@@ -7201,6 +7224,69 @@ fn profile_heading(rows: &mut DrawerRows<'_>, scope: ProfileScope, no_game: bool
 
 #[cfg(test)]
 #[test]
+fn w52_scope_caption_reserves_full_localized_height_above_actual_fps_rail() {
+    use super::super::focus::Place;
+    use super::super::steam_ui::qam::performance;
+    let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 900.0));
+    let texts = ["Fixture for a global performance profile", "示例：当前配置采用全局性能设置",
+        "Пример выбора общих настроек производительности",
+        "Exemple de configuration globale des performances",
+        "Ejemplo de configuración global del rendimiento"];
+    for s in [1.0_f32, 1.25, 1.42, 1.5] {
+        for pane_width in [492.0_f32, 660.0, 142.0] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let theme = ui::Theme::daylight();
+            let span = egui::Rangef::new(90.0, 90.0 + pane_width - 32.0 * s);
+            let mut focus = super::super::focus::Focus::default();
+            for text in texts {
+                let mut measured = (0.0, 0.0);
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    focus.begin(ui, None, false);
+                    let mut rows = DrawerRows {
+                        ui, theme: &theme, focus: &mut focus, clip: screen, span, y: 100.0,
+                        s, active: true, place: Place::Page, open_style: true,
+                    };
+                    performance_settings_title(&mut rows);
+                    let caption_top = rows.y;
+                    performance_scope_caption(&mut rows, text);
+                    let rail_top = rows.y;
+                    assert!(rail_top > caption_top + 13.0 * s);
+                    let height = performance::paired_performance_row_height(
+                        ui.painter(), pane_width, s, "Framerate Limit", "120 FPS (120 Hz)");
+                    let rect = super::steam_qam_field_rect(&mut rows, height);
+                    assert_eq!(rect.top(), rail_top);
+                    let rail = performance::paint_performance_slider(
+                        ui.painter(), rect, "Framerate Limit", "120 FPS (120 Hz)", Some(1.0),
+                        &["24", "120"], false, s, None);
+                    measured = (caption_top, rail.top());
+                    if pane_width >= 492.0 { assert!(rail.is_positive()); }
+                });
+                out.textures_delta.clear();
+                let caption = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == text => Some((t, shape.clip_rect)),
+                    _ => None,
+                }).expect("entire scope caption is painted");
+                let (caption, clip) = caption;
+                assert!(!caption.galley.elided);
+                assert!((caption.pos.x - span.min).abs() < 0.02);
+                assert!(caption.galley.size().x <= span.span() + 1.0);
+                assert!(clip.expand(1.0).contains_rect(caption.galley.mesh_bounds.translate(caption.pos.to_vec2())));
+                if pane_width >= 492.0 {
+                    assert!(measured.0 + caption.galley.size().y + 13.0 * s < measured.1);
+                    let header = out.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.text() == t!("Performance settings") => Some(t),
+                        _ => None,
+                    }).expect("production title");
+                    assert!((header.pos.x - caption.pos.x).abs() <= s);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn w30_perf_launch_help_is_explicit_complete_and_scope_bound() {
     use super::super::focus::Place;
     let scope = PerfLaunchHelpScope {
@@ -7251,7 +7337,7 @@ fn w30_perf_launch_help_is_explicit_complete_and_scope_bound() {
                 // Reference DOM: 24 before, 22 for the title, 22 after.
                 // Verify the actual host allocation rather than only its painter.
                 assert!((rows.y - before - (24. + 22. + 22.) * s).abs() < 0.01);
-                compact_perf_note(&mut rows, t!("Using the per-game profile"));
+                performance_scope_caption(&mut rows, t!("Using the per-game profile"));
                 if help.open { performance_launch_help_body(&mut rows, true); }
                 height = rows.y - before;
                 for lang in i18n::Lang::ALL {

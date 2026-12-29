@@ -217,6 +217,48 @@ pub(crate) fn draw_battery_hero(
     );
 }
 
+/// Read-only details of a current confirmed full sample. The QAM host owns
+/// the source, all input admission, and restoration of the hero's focus.
+pub(crate) fn draw_full_battery_details(
+    ui: &Ui, focus: &mut Focus, bounds: Rect, scale: f32, detail: &str, confirm: bool,
+) -> Option<bool> {
+    let screen = bounds.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
+    if !screen.is_finite() || !screen.is_positive() || ui.ctx().will_discard()
+        || !ui.is_visible() || !ui.is_enabled()
+    { return None; }
+    let s = primitives::sanitize_scale(scale)
+        .min(screen.width() / 320.0).min(screen.height() / 220.0);
+    let width = (480.0 * s).min(screen.width() - 16.0 * s);
+    let pad = 24.0 * s;
+    let lane = width - 2.0 * pad;
+    let p = ui.painter();
+    let title_ink = SpPalette::HIGH_EMPHASIS;
+    let title = wrap_performance_field(p, t!("Battery"), w::font_semibold(22.0 * s), title_ink, lane);
+    let body = wrap_performance_field(p, detail, w::font(16.0 * s), SpPalette::FIELD_LABEL, lane);
+    let button_h = (48.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let height = 2.0 * pad + title.size().y + 12.0 * s + body.size().y + 18.0 * s + button_h;
+    if lane < paint::MIN_HIT_TARGET_PX || height + 16.0 * s > screen.height() { return None; }
+    let card = Rect::from_center_size(screen.center(), egui::vec2(width, height));
+    let chrome = primitives::sp_modal_dialog_shell(ui, screen, card, 1.0, s);
+    let clip = card.intersect(screen);
+    let p = p.with_clip_rect(clip);
+    let origin = card.min + egui::vec2(pad, pad);
+    let body_top = origin.y + title.size().y + 12.0 * s;
+    p.galley(origin, title, title_ink);
+    p.galley(pos2(origin.x, body_top), body, SpPalette::FIELD_LABEL);
+    let button = Rect::from_min_max(
+        pos2(card.left() + pad, card.bottom() - pad - button_h),
+        pos2(card.right() - pad, card.bottom() - pad),
+    );
+    let id = egui::Id::unique("qam-full-battery-details-ok");
+    focus.begin(ui, None, confirm);
+    let hit = primitives::sp_button(
+        ui, focus, id, button, clip, None, t!("OK"), primitives::SpButtonKind::Neutral, None, s,
+    );
+    focus.end(&[id], id);
+    Some(chrome.dismissed_outside || hit.activated)
+}
+
 /// Keep the allocated layout row and its outer breathing space separate
 /// from the actual mode-switch face (reference: a 40-point button).
 pub(crate) const VIEW_MODE_ROW_HEIGHT: f32 = PERFORMANCE_MODE_ROW_HEIGHT_CSS;
@@ -306,18 +348,30 @@ pub(crate) fn draw_view_mode_button(
     }
     let visible = face.intersect(ancestor);
     if !visible.is_positive() { return; }
+    let radius = paint::radius(2.0 * s);
     if focused {
         // The drawer child owns the full pane, including the asymmetric
         // content gutters. Only paint spans those gutters, never input.
         let pane = ui.max_rect();
         let outer = Rect::from_min_max(pos2(pane.left(), row.top()), pos2(pane.right(), row.bottom()));
         if primitives::rect_is_finite(outer) && outer.is_positive() {
-            border.rect_filled(outer, paint::radius(2.0 * s), QamPalette::SURFACE_15);
+            border.rect_filled(outer, radius, QamPalette::SURFACE_15);
+            let shadow_clip = outer.intersect(ancestor);
+            if ui.is_enabled() && shadow_clip.is_positive() {
+                // Focused QAM DialogButton: 0/4/4 CSS at .25 black. Keep
+                // the decoration in the ancestor row, outside the hit math.
+                let d = (4.0 * s).round().clamp(1.0, 127.0);
+                let shadow = egui::epaint::Shadow {
+                    offset: [0, d as i8], blur: d as u8, spread: 0,
+                    color: Color32::from_black_alpha(64),
+                };
+                border.with_clip_rect(shadow_clip).add(shadow.as_shape(face, radius));
+            }
         }
     }
     let p = ui.painter().with_clip_rect(visible);
     let palette = SteamSkinPalette::steam_deck_dark();
-    p.rect_filled(face, paint::radius(2.0 * s), if focused { palette.focus_fill } else { palette.value_pill_bg });
+    p.rect_filled(face, radius, if focused { palette.focus_fill } else { palette.value_pill_bg });
     let ink = if focused { egui::Color32::from_rgb(23, 27, 32) } else { SpPalette::HIGH_EMPHASIS };
     let galley = paint::layout_line(&p, label, w::font_medium(SpTypography::FIELD_LABEL * s),
         ink, (face.width() - 12.0 * s).max(1.0));
@@ -498,8 +552,10 @@ pub(crate) fn paint_stock_performance_toggle(
         let clip = Rect::from_min_max(pos2(rect.left() + slot.min, rect.top()),
             pos2(rect.left() + slot.max, rect.bottom())).intersect(visible);
         if clip.is_positive() {
+            // The available switch has the same high-emphasis label and
+            // icon when either on or off. The unavailable painter stays dim.
             glyph.paint(&p.with_clip_rect(clip), pos2(rect.left() + slot.center(), cy), s,
-                if focused { palette.text_primary } else { palette.text_secondary });
+                if focused { palette.text_primary } else { SpPalette::FIELD_LABEL });
         }
     }
     let high_contrast = p.ctx().data(|d| {
@@ -1729,6 +1785,40 @@ mod tests {
                         _ => None,
                     }).expect("the real face must never disappear at fractional coordinates");
                     assert_eq!(painted, expected, "paint and exact visible hit use identical face clip");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_performance_focus_button_shadow_stays_paint_only_at_both_drawer_widths() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 750.0));
+        for s in [1.0_f32, 1.25, 1.42, 1.5] {
+            for pane_width in [492.0_f32, 660.0] {
+                let row = Rect::from_min_size(pos2(30.0, 60.0), vec2(pane_width - 32.0 * s, VIEW_MODE_ROW_HEIGHT * s));
+                let face = view_mode_button_face(row, s).unwrap();
+                let cut = Rect::from_min_max(screen.min, pos2(screen.right(), face.center().y));
+                for (focused, clip) in [(false, screen), (true, screen), (true, cut)] {
+                    let ctx = egui::Context::default();
+                    ui::install_fonts(&ctx);
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        draw_view_mode_button(ui, row, face, clip, s, focused, t!("Basic View"), true);
+                        let label = take_view_mode_label(ui, face, true);
+                        assert_eq!(label.is_some(), focused && clip.contains_rect(face));
+                    });
+                    out.textures_delta.clear();
+                    let mut shadows = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                        Shape::Rect(r) if r.fill == Color32::from_black_alpha(64) => Some((shape.clip_rect, r.rect)),
+                        _ => None,
+                    });
+                    if focused {
+                        let (actual_clip, bounds) = shadows.next().expect("visible focused button shadow");
+                        assert!(clip.contains_rect(actual_clip));
+                        assert!(actual_clip.top() >= row.top() && actual_clip.bottom() <= row.bottom());
+                        assert!(bounds.center().y > face.center().y && bounds.bottom() < row.bottom());
+                    }
+                    assert!(shadows.next().is_none());
+                    assert!((face.height() - 40.0 * s).abs() < 0.01);
                 }
             }
         }

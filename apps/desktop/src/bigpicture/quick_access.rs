@@ -1678,6 +1678,7 @@ struct PendingInput {
     // Consume the whole input drain while a Help detail goes back.
     help_back: bool,
     perf_help_back: bool,
+    perf_battery_back: bool,
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     recording_back: bool,
     // Focus-only handoff after changing tabs; never carry the A press.
@@ -2000,6 +2001,16 @@ struct QamPresetFrameScope {
     page_epoch: u64,
     wake_epoch: u64,
     viewport: egui::ViewportId,
+}
+
+type QamBatteryVisit = (QamPresetFrameScope, u64, (u64, u64));
+
+struct QamBatteryDetails {
+    scope: QamBatteryVisit,
+    source: perf_status::FullBatterySource,
+    focus: Focus,
+    presented: bool,
+    confirm: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2405,6 +2416,8 @@ pub struct QuickAccess {
     // A terminal legacy dropdown can finish before painting the release pass.
     // Retain ownership of that entire viewport/frame, including extra egui passes.
     preset_retired_frame: Option<(egui::ViewportId, u64)>,
+    battery_details: Option<QamBatteryDetails>,
+    battery_retired_frame: Option<(egui::ViewportId, u64)>,
     perf_status: perf_status::Panel,
     recording_notice: Option<QamRecordingNotice>,
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -2530,6 +2543,8 @@ impl QuickAccess {
             perf_profile: perf_profile::Panel::default(),
             preset_frame_scope: None,
             preset_retired_frame: None,
+            battery_details: None,
+            battery_retired_frame: None,
             perf_status: perf_status::Panel::default(),
             recording_notice: None,
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -2636,6 +2651,8 @@ impl QuickAccess {
             self.qam_radio = QamRadioUi::default();
         }
         self.perf_status.leave();
+        self.battery_details = None;
+        self.battery_retired_frame = None;
         self.perf_profile.preset_preview.dismiss();
         self.perf_profile.dismiss_launch_help();
         self.reset_help_visit();
@@ -2954,6 +2971,8 @@ impl QuickAccess {
             }
         }
         if !self.help_active && self.section == Section::Performance {
+            self.battery_details = None;
+            self.battery_retired_frame = None;
             self.perf_profile.preset_preview.dismiss();
             self.perf_profile.dismiss_launch_help();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3231,7 +3250,25 @@ impl QuickAccess {
             return false;
         }
         self.closing.is_none() && !self.protect_decky
-            && !self.preset_owns_input() && !self.report.owns_input() && self.stop.0.is_none()
+            && !self.preset_owns_input() && self.battery_details.is_none()
+            && self.battery_retired_frame.is_none() && !self.pending.perf_battery_back
+            && !self.report.owns_input() && self.stop.0.is_none()
+    }
+
+    fn close_battery_details(
+        &mut self, restore: bool, retired: Option<(egui::ViewportId, u64)>,
+    ) {
+        if self.battery_details.take().is_none() { return; }
+        self.battery_retired_frame = retired;
+        if restore && self.section == Section::Performance && !self.help_active {
+            let state = &mut self.sections[Section::Performance.index()];
+            state.focus.current = Some(qa_id("perf-battery"));
+            state.focus.by_pointer = false;
+            state.steam_manual_row = None;
+            self.pending_sound = Some(Cue::Back);
+        }
+        self.scoped_input = QamPresentedGate::default();
+        self.pending = PendingInput { perf_battery_back: true, block_activate: true, ..Default::default() };
     }
 
     fn preset_owns_input(&self) -> bool {
@@ -3329,7 +3366,7 @@ impl QuickAccess {
                 }
             }
         }
-        if self.pending.help_back || self.pending.perf_help_back {
+        if self.pending.help_back || self.pending.perf_help_back || self.pending.perf_battery_back {
             if presses.iter().any(|&(p, _)| p == Press::QuickAccess) {
                 self.close(now);
             }
@@ -3411,6 +3448,20 @@ impl QuickAccess {
                     }
                     press => self.perf_profile.preset_preview.input(press),
                 }
+            }
+            return;
+        }
+        if self.battery_details.is_some() || self.battery_retired_frame.is_some() {
+            // Read-only child owns A/B and the rest of the drain, as the
+            // adjacent preset child does. The hardware QAM key keeps its
+            // ordinary priority and closes the entire drawer.
+            if toggle {
+                self.close(now);
+            } else if presses.iter().any(|&(p, _)| p == Press::B) {
+                // Defer restoration until paint validates the originating visit.
+                self.pending = PendingInput { perf_battery_back: true, block_activate: true, ..Default::default() };
+            } else if let Some(details) = self.battery_details.as_mut() {
+                details.confirm |= details.presented && presses.iter().any(|&(p, _)| p == Press::A);
             }
             return;
         }
@@ -4070,6 +4121,47 @@ fn launcher_chrome_rejects_preview_protected_and_closing_drawer() {
         decky.decky.enter_manage_for_test(&mut decky.sections[Section::Decky.index()]);
         assert!(!decky.ordinary_launcher_chrome());
     }
+}
+
+#[test]
+fn w52_full_battery_child_owns_back_drain_and_restores_same_hero_only() {
+    let mut drawer = QuickAccess::new(0.0, Section::Performance);
+    let now = std::time::Instant::now();
+    let viewport = egui::ViewportId::ROOT;
+    let scope = (QamPresetFrameScope {
+        owner: 1, launch_epoch: 2, playing: None, revision: 1, page_epoch: 1,
+        wake_epoch: 1, viewport,
+    }, drawer.visit, (2, 1));
+    let state = Section::Performance.index();
+    let hero = qa_id("perf-battery");
+    let elsewhere = qa_id("perf-profile-overlay");
+    drawer.sections[state].focus.current = Some(elsewhere);
+    drawer.battery_details = Some(QamBatteryDetails {
+        scope, source: perf_status::FullBatterySource::Snapshot(now),
+        focus: Focus::default(), presented: false, confirm: false,
+    });
+    drawer.input(&[(Press::A, false)], 0.5);
+    assert!(!drawer.battery_details.as_ref().unwrap().confirm && !drawer.pending.press);
+    drawer.battery_details.as_mut().unwrap().presented = true;
+    drawer.input(&[(Press::B, false)], 0.6);
+    drawer.input(&[(Press::A, false), (Press::B, false)], 0.6);
+    assert!(drawer.pending.perf_battery_back);
+    assert!(!drawer.pending.press && !drawer.battery_details.as_ref().unwrap().confirm);
+    assert_eq!(drawer.sections[state].focus.current, Some(elsewhere), "restore waits for scoped paint");
+    drawer.close_battery_details(true, Some((viewport, 7)));
+    assert_eq!(drawer.sections[state].focus.current, Some(hero));
+    assert!(drawer.battery_details.is_none() && drawer.closing.is_none());
+    drawer.input(&[(Press::B, false), (Press::A, false)], 0.6);
+    assert!(!drawer.pending.press && drawer.closing.is_none());
+    drawer.pending = PendingInput::default();
+    drawer.battery_retired_frame = None;
+    drawer.sections[state].focus.current = Some(elsewhere);
+    drawer.battery_details = Some(QamBatteryDetails {
+        scope, source: perf_status::FullBatterySource::Snapshot(now),
+        focus: Focus::default(), presented: true, confirm: false,
+    });
+    drawer.close_battery_details(false, Some((viewport, 8)));
+    assert_eq!(drawer.sections[state].focus.current, Some(elsewhere), "different visit cannot steal focus");
 }
 
 #[test]
@@ -4932,6 +5024,42 @@ fn show_with_geometry(
             return None;
         }
     }
+    // A fresh paint must still belong to precisely the source visit. The
+    // child bypasses no parent/seat input gate and paints no live body beneath.
+    let battery_scope = (preset_scope, drawer.visit, f.app.qam_identity_epochs());
+    let battery_frame = (ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr());
+    if drawer.battery_retired_frame == Some(battery_frame) {
+        ui.ctx().request_repaint();
+        bp.quick_access = Some(drawer);
+        return None;
+    }
+    drawer.battery_retired_frame = None;
+    if let Some(details) = drawer.battery_details.as_mut() {
+        let same_visit = allow_preset_preview && details.scope == battery_scope
+            && !f.app.demo && native_qam_uncovered(bp, ui.ctx()) && !ui.ctx().will_discard();
+        let readback = same_visit.then(|| drawer.perf_status.full_battery_details(
+            details.source, std::time::Instant::now(),
+        )).flatten();
+        let dismiss = drawer.pending.perf_battery_back;
+        let outcome = if dismiss { Some(true) } else { readback.as_deref().and_then(|text| {
+            qam::performance::draw_full_battery_details(ui, &mut details.focus, screen, s, text,
+                std::mem::take(&mut details.confirm))
+        }) };
+        if outcome == Some(false) {
+            details.presented = true;
+            // Validate the current cached state while open, without adding
+            // any underlying telemetry poll or refreshing a stale sample.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        } else {
+            drawer.close_battery_details(same_visit, Some(battery_frame));
+            if let Some(cue) = drawer.pending_sound.take() { play_sound(ui.ctx(), bp, f, cue); }
+            ui.ctx().request_repaint();
+        }
+        drawer.scoped_input = QamPresentedGate::default();
+        bp.quick_access = Some(drawer);
+        return None;
+    }
+    let mut battery_open = None;
     let (panel, outside, content_pane) = if let Some(layout) = steam_layout {
         let is_ingame = bp.in_game() || drawer_surface;
         paint_steam_qam_outer_backdrop(
@@ -4956,7 +5084,7 @@ fn show_with_geometry(
     let native_web_body_shield = false;
     let reopening = drawer.fence_reopen_paint(ui.ctx());
     if outside && !reopening && !preset_owns_frame && !native_web_body_shield
-        && drawer.dismiss_outside(now, focused, editing)
+        && !drawer.pending.perf_battery_back && drawer.dismiss_outside(now, focused, editing)
     {
         if let Some(cue) = drawer.pending_sound.take() {
             play_sound(ui.ctx(), bp, f, cue);
@@ -4965,7 +5093,7 @@ fn show_with_geometry(
     }
     let active = focused && !std::mem::take(&mut drawer.protect_decky) && !editing
         && drawer.closing.is_none() && !reopening && !preset_owns_frame && !drawer.pending.help_back
-        && !native_web_body_shield;
+        && !drawer.pending.perf_battery_back && !native_web_body_shield;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let active = if !drawer.help_active && drawer.section == Section::System {
         if !bp.in_game() { drawer.system_focus(focused); }
@@ -5036,7 +5164,7 @@ fn show_with_geometry(
         (repeated, fresh)
     });
     if native_odin && repeat_confirm && !fresh_confirm { input.press = false; }
-    if input.preset_back || input.perf_help_back {
+    if input.preset_back || input.perf_help_back || input.perf_battery_back {
         ui.ctx().request_repaint();
     }
     #[cfg(target_os = "linux")]
@@ -5523,12 +5651,14 @@ fn show_with_geometry(
                         _marker: std::marker::PhantomData,
                     };
                     let profile = &mut drawer.perf_profile;
-                    drawer.perf_status.show(&mut rows, bp, f, live, |rows| {
+                    let battery_request = drawer.perf_status.show(&mut rows, bp, f, live, |rows| {
                         if early_profile {
                             profile.show(rows, f, perf_app, step, shortcut_hud, &launch);
                         }
                         !early_profile || profile.diagnostics_open()
                     });
+                    battery_open = battery_request.filter(|_| active && !input.block_activate
+                        && !body_input_blocked && !animating && native_qam_uncovered(bp, rows.ui.ctx()));
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if color_visible && defer_color_note && !drawer.perf_profile.steam_basic_view() && drawer.color.before_menu_ready() {
@@ -5648,7 +5778,7 @@ fn show_with_geometry(
             color_report: if color_visible { drawer.color.report() } else { None },
             _marker: std::marker::PhantomData,
         };
-        drawer.perf_status.show(&mut rows, bp, f, live, |_| true);
+        let _ = drawer.perf_status.show(&mut rows, bp, f, live, |_| true);
     }
     if close || drawer.closing.is_some() || help_active || active_section != Section::Performance {
         drawer.perf_status.leave();
@@ -5935,6 +6065,18 @@ fn show_with_geometry(
         drawer.perf_profile.preset_preview.dismiss();
     }
     drawer.preset_frame_scope = drawer.perf_profile.preset_preview.is_open().then_some(preset_scope);
+    if let Some(source) = battery_open
+        && allow_preset_preview && !drawer.preset_owns_input()
+        && drawer.closing.is_none() && !drawer.help_active && drawer.section == Section::Performance
+        && drawer.visit == battery_scope.1 && native_qam_uncovered(bp, ui.ctx())
+        && !ui.ctx().will_discard()
+    {
+        drawer.battery_details = Some(QamBatteryDetails {
+            scope: battery_scope, source, focus: Focus::default(), presented: false, confirm: false,
+        });
+        drawer.scoped_input = QamPresentedGate::default();
+        ui.ctx().request_repaint();
+    }
     if drawer.report.owns_input() {
         let valid = focused && bp.active && !close && !animating && drawer.help_active
             && drawer.closing.is_none() && !body_input_blocked && modal_clear && !f.app.exiting

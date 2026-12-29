@@ -116,6 +116,67 @@ impl BatteryTelemetry {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FullBatterySource {
+    Snapshot(Instant),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    NativeSystem,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct FullBatteryHitKey {
+    source: FullBatterySource,
+    viewport: egui::ViewportId,
+    rect: egui::Rect,
+}
+
+#[derive(Default)]
+struct FullBatteryHit {
+    shown: Option<(FullBatteryHitKey, u64)>,
+    touch_armed: bool,
+}
+
+impl FullBatteryHit {
+    fn admit(&mut self, key: Option<FullBatteryHitKey>, frame: u64, fresh_down: bool,
+        held: bool, pointer_click: bool, activated: bool,
+    ) -> bool {
+        let Some(key) = key else {
+            *self = Self::default();
+            return false;
+        };
+        let current = self.shown.is_some_and(|(old, previous)| old == key
+            && frame.checked_sub(previous) == Some(1));
+        if !current { self.touch_armed = false; }
+        if fresh_down { self.touch_armed = current; }
+        let allow = current && activated && (!pointer_click || self.touch_armed);
+        if pointer_click || !held { self.touch_armed = false; }
+        self.shown = Some((key, frame));
+        allow
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn current_qam_system_battery() -> Option<BatteryTelemetry> {
+    use super::super::system::SystemStatus;
+    SystemStatus::latest_qam_battery_readback().map(|pack| BatteryTelemetry {
+        percent: pack.percent,
+        state: match (pack.full, pack.stopped, pack.direction) {
+            (true, _, _) => ChargeState::Full,
+            (_, true, _) => ChargeState::NotCharging,
+            (_, _, Some(true)) => ChargeState::Charging,
+            (_, _, Some(false)) => ChargeState::Discharging,
+            _ => ChargeState::Unknown,
+        },
+        power_mw: pack.power_mw,
+        ac_input_mw: pack.ac_input_mw,
+        remaining_secs: pack.seconds,
+        temp_tenths_c: pack.temp_tenths_c,
+        fault: pack.fault,
+        ac: pack.ac,
+        low: pack.low,
+    })
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct ThermalTelemetry {
     /// CPU package / hot-spot temperature in tenths of °C.
@@ -2155,6 +2216,7 @@ pub(super) struct Panel {
     profile_history: ProfileReadback,
     profile_readout: Option<(ProfileSource, ReadbackTier)>,
     readback_owner: Option<(u64,u64)>,
+    full_battery_hit: FullBatteryHit,
     timing_published: Option<(egui::Context, TimingSample)>,
     playing_scope: Option<(Option<model::AppId>, u64)>,
     scope_started: Option<std::time::SystemTime>,
@@ -2218,9 +2280,28 @@ impl Panel {
             .is_some_and(|age|age < STATUS_MAX_AGE)
     }
 
+    /// Read the same existing source as the hero, without another device query.
+    /// A snapshot opening is tied to its exact generation and age. The native
+    /// source's cache already rejects stale/wrong-scope reads.
+    pub(super) fn full_battery_details(&self, source: FullBatterySource, now: Instant) -> Option<String> {
+        let battery = match source {
+            FullBatterySource::Snapshot(sampled) => {
+                if self.last_updated != Some(sampled) || !self.snapshot_is_current(now) {
+                    return None;
+                }
+                self.snapshot.as_ref()?.battery
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            FullBatterySource::NativeSystem => current_qam_system_battery()?,
+        };
+        steam_battery_hero(&battery).shows_full()
+            .then(|| format_battery_summary_for(&battery, true))
+    }
+
     /// Called when leaving the Performance tab, closing QAM, or losing focus.
     /// Drop the receiver and revoke the readout before any later paint.
     pub(super) fn leave(&mut self) {
+        self.full_battery_hit = FullBatteryHit::default();
         self.abort_pending();
         self.snapshot = None;
         self.profile_readout = None;
@@ -2486,7 +2567,7 @@ impl Panel {
         f: &Frame<'_>,
         live: LiveContext<'_>,
         after_battery: impl FnOnce(&mut DrawerRows<'rows>) -> bool,
-    ) {
+    ) -> Option<FullBatterySource> {
         let now = Instant::now();
         let demo = f.app.demo;
         let isolated = std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1");
@@ -2566,24 +2647,7 @@ impl Panel {
         if steam_battery {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if active && diagnostic_allowed {
-                use super::super::system::SystemStatus;
-                view.battery = SystemStatus::latest_qam_battery_readback().map(|pack| BatteryTelemetry {
-                    percent: pack.percent,
-                    state: match (pack.full, pack.stopped, pack.direction) {
-                        (true, _, _) => ChargeState::Full,
-                        (_, true, _) => ChargeState::NotCharging,
-                        (_, _, Some(true)) => ChargeState::Charging,
-                        (_, _, Some(false)) => ChargeState::Discharging,
-                        _ => ChargeState::Unknown,
-                    },
-                    power_mw: pack.power_mw,
-                    ac_input_mw: pack.ac_input_mw,
-                    remaining_secs: pack.seconds,
-                    temp_tenths_c: pack.temp_tenths_c,
-                    fault: pack.fault,
-                    ac: pack.ac,
-                    low: pack.low,
-                }).unwrap_or_default();
+                view.battery = current_qam_system_battery().unwrap_or_default();
             } else {
                 view.battery = BatteryTelemetry::default();
             }
@@ -2678,11 +2742,30 @@ impl Panel {
             }
         }
         let decky_text = format_decky_summary(view.decky);
-        let (show_diagnostics, hud_selection) = draw_with_current_hud_selection(&ctx, || {
+        let battery_source = if active && diagnostic_allowed && super::is_steam_skin(&ctx) {
+            if steam_battery {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                { Some(FullBatterySource::NativeSystem) }
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                { None }
+            } else if snapshot_current && self.snapshot.as_ref()
+                .is_some_and(|snap| steam_battery_hero(&snap.battery).shows_full())
+            {
+                self.last_updated.map(FullBatterySource::Snapshot)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if battery_source.is_none() { self.full_battery_hit = FullBatteryHit::default(); }
+        let ((show_diagnostics, open_battery), hud_selection) = draw_with_current_hud_selection(&ctx, || {
             render_performance_heading(
-                rows, &view.battery, &battery_text, battery_eta_note.as_deref(), after_battery,
+                rows, &view.battery, &battery_text, battery_eta_note.as_deref(),
+                battery_source.map(|source| (&mut self.full_battery_hit, source)), after_battery,
             )
         });
+        let battery_request = battery_source.filter(|_| open_battery);
         // Keep the actual game's hint separate from scanout telemetry. The
         // drawer's saved boolean is a request, not a Wayland surface receipt.
         if super::is_steam_skin(rows.ui.ctx())
@@ -2704,7 +2787,7 @@ impl Panel {
             if let Some(delay) = self.next_repaint_delay(Instant::now(), demo, isolated, active, framegen_expires) {
                 rows.ui.ctx().request_repaint_after(delay);
             }
-            return;
+            return battery_request;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some(value) = scaling
@@ -2824,6 +2907,7 @@ impl Panel {
         if let Some(delay) = self.next_repaint_delay(Instant::now(), demo, isolated, active, framegen_expires) {
             rows.ui.ctx().request_repaint_after(delay);
         }
+        battery_request
     }
 }
 
@@ -2879,16 +2963,18 @@ fn render_performance_heading<'rows>(
     battery: &BatteryTelemetry,
     battery_text: &str,
     eta_note: Option<&str>,
+    battery_input: Option<(&mut FullBatteryHit, FullBatterySource)>,
     after_battery: impl FnOnce(&mut DrawerRows<'rows>) -> bool,
-) -> bool {
+) -> (bool, bool) {
     let steam_hero = super::is_steam_skin(rows.ui.ctx());
     let battery_warn = battery.fault || battery.percent.is_some_and(|p| p <= 15);
-    if steam_hero {
-        render_battery_hero(rows, battery, battery_text);
+    let open = if steam_hero {
+        render_battery_hero(rows, battery, battery_text, battery_input)
     } else {
         qa_caption(rows, t!("Performance & Display"));
         status_row(rows, "perf-battery", icons::LIGHTNING, t!("Battery"), battery_text, battery_warn);
-    }
+        false
+    };
     if let Some(note) = eta_note {
         rows.note(note);
     }
@@ -2897,9 +2983,9 @@ fn render_performance_heading<'rows>(
         // without deleting any read-only diagnostics or polling twice.
         let show = after_battery(rows);
         if show { qa_caption(rows, t!("Performance & Display")); }
-        return show;
+        return (show, open);
     }
-    true
+    (true, false)
 }
 
 
@@ -2947,7 +3033,7 @@ fn w19_qam_steam_battery_controls_then_telemetry_and_default_keeps_its_order() {
                     span: Rangef::new(1380.4, 1889.6), y: 224.51, s: 1.495, active: true,
                     place: Place::Page, open_style: true,
                 };
-                render_performance_heading(&mut rows, &battery, &battery_text, None, |rows| {
+                render_performance_heading(&mut rows, &battery, &battery_text, None, None, |rows| {
                     profile_calls += 1;
                     let change = super::perf_profile::profile_notch_slider(
                         rows, super::Step { item: None, delta: 0 },
@@ -3023,7 +3109,7 @@ fn w52_native_battery_eta_and_hud_slider_keep_distinct_bounds_at_user_scales() {
                 ui, theme: &theme, focus: &mut focus, clip: viewport,
                 span, y: 100.0, s, active: true, place: Place::Page, open_style: true,
             };
-            render_performance_heading(&mut rows, &battery, &detail, Some(note), |rows| {
+            render_performance_heading(&mut rows, &battery, &detail, Some(note), None, |rows| {
                 let labels = [t!("Off"), "1", "2", "3", "4"];
                 let change = super::perf_profile::profile_notch_slider(
                     rows, super::Step { item: None, delta: 0 },
@@ -3052,15 +3138,75 @@ fn w52_native_battery_eta_and_hud_slider_keep_distinct_bounds_at_user_scales() {
     }
 }
 
-fn render_battery_hero(rows: &mut DrawerRows<'_>, battery: &BatteryTelemetry, detail: &str) {
+fn render_battery_hero(
+    rows: &mut DrawerRows<'_>, battery: &BatteryTelemetry, detail: &str,
+    battery_input: Option<(&mut FullBatteryHit, FullBatterySource)>,
+) -> bool {
     use super::super::steam_ui::qam::performance::draw_battery_hero;
     let rect = rows.next_rect(66.0);
     let clip = if rows.active { rows.clip } else { egui::Rect::NOTHING };
     let hit = rows.focus.item(rows.ui, qa_id("perf-battery"), rect, clip, rows.place);
+    let model = steam_battery_hero(battery);
+    let ancestor = clip.intersect(rows.ui.clip_rect()).intersect(rows.ui.painter().clip_rect());
+    let can_open = battery_input.is_some() && model.shows_full() && rows.active
+        && rows.ui.is_visible() && rows.ui.is_enabled() && !rows.ui.ctx().will_discard()
+        && rect.is_finite() && rect.is_positive() && ancestor.contains_rect(rect);
+    let pointer_click = hit.response.as_ref().is_some_and(|response| response.clicked());
     if let Some(response) = hit.response {
+        let response = if can_open {
+            response.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            response
+        };
         let _ = response.on_hover_text(detail);
     }
-    draw_battery_hero(rows.ui, rect, rows.clip, rows.s, hit.focused, &steam_battery_hero(battery));
+    draw_battery_hero(rows.ui, rect, rows.clip, rows.s, hit.focused, &model);
+    let Some((proof, source)) = battery_input else { return false; };
+    // Focus still makes the actual activation decision. Observe a down only
+    // to deny stale contact release across a different visible readout.
+    let (fresh_down, held) = rows.ui.input(|input| {
+        let fresh_down = input.events.iter().any(|event| matches!(event,
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. }
+            if rect.contains(*pos)));
+        (fresh_down, input.pointer.primary_down())
+    });
+    let ctx = rows.ui.ctx();
+    proof.admit(can_open.then_some(FullBatteryHitKey { source, viewport: ctx.viewport_id(), rect }),
+        ctx.cumulative_frame_nr(), fresh_down, held, pointer_click, hit.activated)
+}
+
+#[cfg(test)]
+#[test]
+fn w52_full_battery_proof_rejects_a_and_touch_from_old_readouts() {
+    let now = Instant::now();
+    let first = FullBatterySource::Snapshot(now);
+    let mut panel = Panel { last_updated: Some(now), snapshot: Some(TelemetrySnapshot {
+        battery: BatteryTelemetry { percent: Some(100), state: ChargeState::Full, ..Default::default() },
+        ..Default::default()
+    }), ..Default::default() };
+    assert!(panel.full_battery_details(first, now).unwrap().contains("100%"));
+    assert!(panel.full_battery_details(first, now + STATUS_MAX_AGE).is_none());
+    panel.snapshot.as_mut().unwrap().battery.state = ChargeState::Charging;
+    assert!(panel.full_battery_details(first, now).is_none(), "100% alone is not Full");
+    panel.snapshot.as_mut().unwrap().battery.state = ChargeState::Full;
+    panel.snapshot.as_mut().unwrap().battery.fault = true;
+    assert!(panel.full_battery_details(first, now).is_none());
+    panel = Panel::default();
+    assert!(panel.full_battery_details(first, now).is_none());
+
+    let key = FullBatteryHitKey { source: first, viewport: egui::ViewportId::ROOT,
+        rect: egui::Rect::from_min_size(pos2(120.0, 10.0), vec2(270.0, 66.0)) };
+    let next = FullBatteryHitKey { source: FullBatterySource::Snapshot(now + Duration::from_millis(10)), ..key };
+    let mut hit = FullBatteryHit::default();
+    assert!(!hit.admit(Some(key), 1, false, false, false, true));
+    assert!(hit.admit(Some(key), 2, false, false, false, true), "fresh A uses presented hero");
+    assert!(!hit.admit(Some(key), 3, true, true, false, false));
+    assert!(!hit.admit(Some(next), 4, false, false, true, true), "release from previous sample");
+    assert!(!hit.admit(Some(next), 5, false, false, true, true), "old release remains retired");
+    assert!(!hit.admit(Some(next), 6, true, true, false, false));
+    assert!(hit.admit(Some(next), 7, false, false, true, true), "new same-host touch");
+    assert!(!hit.admit(None, 8, false, false, false, true));
+    assert!(!hit.admit(Some(next), 9, false, false, true, true), "old gesture after cover");
 }
 
 fn render_thermals(rows: &mut DrawerRows<'_>, thermals: &ThermalTelemetry) {
