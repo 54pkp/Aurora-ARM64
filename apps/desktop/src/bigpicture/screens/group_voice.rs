@@ -9,6 +9,29 @@
 use super::{BigPicture, Frame, Ui, friends_voice::{self, View}};
 use client::State;
 
+/// Local presentation only. Neither notice grants admission or confirms a
+/// server response; the room ticket and wire latch still own those decisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JoinNotice {
+    Rejected,
+    RoomChanged,
+}
+
+impl JoinNotice {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Rejected => i18n::t!("Voice request rejected. Check the current session and retry."),
+            Self::RoomChanged => match i18n::language() {
+                i18n::Lang::English => "The voice channel changed. Select a channel again.",
+                i18n::Lang::French => "Le canal vocal a changé. Sélectionnez à nouveau un canal.",
+                i18n::Lang::Spanish => "El canal de voz ha cambiado. Selecciona un canal de nuevo.",
+                i18n::Lang::Russian => "Голосовой канал изменился. Выберите канал заново.",
+                i18n::Lang::SimplifiedChinese => "语音频道已变化，请重新选择。",
+            },
+        }
+    }
+}
+
 pub(super) struct Room {
     pub(super) id: u64,
     pub(super) name: String,

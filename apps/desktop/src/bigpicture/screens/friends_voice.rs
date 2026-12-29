@@ -172,14 +172,25 @@ struct RoomJoinRejection {
 }
 
 impl RoomJoinRejection {
-    // Local queue refusal/expired consent is not an actor reply. Explain it
-    // only in the originating visit during this or the next real frame; it
-    // never attaches to a replacement room lease or later call.
-    fn visible(self, place: FeedbackPlace, state: &State, pending: bool) -> bool {
-        place.follows(self.place) && self.ticket.identifies(place.session)
-            && place.view.includes(self.ticket.target())
-            && session_scope(state) == Some(place.session)
-            && call_slot_empty(state) && !pending
+    // A queue refusal is evidence only for the exact submitted lease.
+    // A review just retired by a lease change may explain the change for
+    // this frame, but it cannot report rejection on a replacement row.
+    fn visible(self, place: FeedbackPlace, state: &State, pending: bool,
+        live_room: impl FnOnce(VoiceRoomTicket) -> bool) -> Option<super::group_voice::JoinNotice> {
+        use super::group_voice::JoinNotice;
+        if !place.follows(self.place) || !self.ticket.identifies(place.session)
+            || !place.view.includes(self.ticket.target())
+            || session_scope(state) != Some(place.session)
+            || !call_slot_empty(state) || pending {
+            return None;
+        }
+        if live_room(self.ticket) {
+            Some(JoinNotice::Rejected)
+        } else if place.frame == self.place.frame {
+            Some(JoinNotice::RoomChanged)
+        } else {
+            None
+        }
     }
 }
 
@@ -2947,13 +2958,18 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
     }
     // Never echo backend free-form errors; they may contain private details.
     let feedback = voice_id("room-join-rejected");
-    let local_rejected = controls.feedback_place().is_some_and(|place|
+    let local_notice = controls.feedback_place().and_then(|place|
         ui.ctx().data(|d| d.get_temp::<RoomJoinRejection>(feedback))
-            .is_some_and(|rejection| rejection.visible(place, state,
-                controls.pending.is_some() || controls.requests.admission.is_some())));
-    if !local_rejected {
+            .and_then(|rejection| rejection.visible(place, state,
+                controls.pending.is_some() || controls.requests.admission.is_some(),
+                |ticket| current_room_ticket(state, &f.app.client, ticket))));
+    let local_rejected = matches!(local_notice, Some(super::group_voice::JoinNotice::Rejected));
+    if local_notice.is_none() {
         ui.ctx().data_mut(|d| d.remove::<RoomJoinRejection>(feedback));
     } else {
+        if let Some(notice @ super::group_voice::JoinNotice::RoomChanged) = local_notice {
+            panel.text(ui, notice.label(), false);
+        }
         ui.ctx().request_repaint();
     }
     let call_feedback = voice_id("call-feedback");
@@ -5325,16 +5341,35 @@ mod tests {
         assert!(marker.is_some());
         assert!(end.is_none() && !rejected);
         assert_eq!(request_label(100.0,1.0),t!("Not confirmed"));
+        use super::super::group_voice::JoinNotice;
         let local=RoomJoinRejection {place,ticket};
-        assert!(local.visible(later,&state,false));
-        assert!(!local.visible(later,&state,true));
-        assert!(!local.visible(FeedbackPlace{frame:place.frame+2,..place},&state,false));
-        assert!(!local.visible(FeedbackPlace{visit:place.visit+1,..place},&state,false));
-        assert!(!local.visible(FeedbackPlace{view:View::Group(23),..place},&state,false));
+        let notice = |snapshot: &State, latest: Option<VoiceRoomTicket>, at, pending| {
+            local.visible(at, snapshot, pending, |expected|
+                latest == Some(expected) && target_allowed(snapshot, expected.target()))
+        };
+        assert_eq!(notice(&state, Some(ticket), later, false), Some(JoinNotice::Rejected));
+        assert_eq!(notice(&state, Some(ticket), later, true), None);
+        assert_eq!(notice(&state, Some(ticket), FeedbackPlace{frame:place.frame+2,..place}, false), None);
+        assert_eq!(notice(&state, Some(ticket), FeedbackPlace{visit:place.visit+1,..place}, false), None);
+        assert_eq!(notice(&state, Some(ticket), FeedbackPlace{view:View::Group(23),..place}, false), None);
+        for replacement in [None, Some(next_ticket), Some(VoiceRoomTicket{lease:5,..ticket})] {
+            assert_eq!(notice(&state, replacement, place, false), Some(JoinNotice::RoomChanged));
+            assert_eq!(notice(&state, replacement, later, false), None);
+        }
+        // Permissions can be revoked in the published roster before the
+        // client retires the old lease. Neither half alone proves current.
+        let original = state.chat_groups.get_mut(&ticket.group).unwrap().rooms.iter_mut()
+            .find(|room| room.id == ticket.room).unwrap();
+        original.voice_allowed = false;
+        assert_eq!(notice(&state, Some(ticket), place, false), Some(JoinNotice::RoomChanged));
+        assert_eq!(notice(&state, Some(ticket), later, false), None);
+        state.link = client::Link::Offline;
+        assert_eq!(notice(&state, Some(ticket), place, false), None);
+        state.link = client::Link::Online;
         state.voice_session_scope=Some(VoiceSessionScope{epoch:session.epoch+1,..session});
         assert!(requests.reconcile(&state));
         assert!(requests.ordinary_ready());
-        assert!(!local.visible(later,&state,false));
+        assert_eq!(notice(&state, Some(ticket), later, false), None);
     }
 
     #[test]
