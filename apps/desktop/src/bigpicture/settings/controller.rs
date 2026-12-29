@@ -632,10 +632,11 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
         deadzone("ctrl-trig", t!("Trigger threshold"), cal.trigger_threshold, |c| &mut c.trigger_threshold),
         pad_details::stick_curve_row(true),
         pad_details::stick_curve_row(false),
-        pad_details::trigger_threshold_row(false),
-        pad_details::trigger_threshold_row(true),
+        pad_details::trigger_threshold_row(true, false),
+        pad_details::trigger_threshold_row(true, true),
+        pad_details::trigger_threshold_row(false, false),
+        pad_details::trigger_threshold_row(false, true),
         pad_details::rumble_intensity_row(),
-        controller_cloud_row(),
     ]);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
@@ -1970,6 +1971,7 @@ pub(super) fn hub_rows(profile: HubProfile, pane: HubPane, preview: client::pads
                         None => format!("{:?}", binding.mode),
                     } });
             }
+            rows.push(controller_cloud_row());
             rows.push(controller_toggle("ctrl-hub-face-layout", t!("Nintendo face-button layout (global)"),
                 cfg.calibration.nintendo_layout, |c| &mut c.calibration.nintendo_layout));
         }
@@ -2396,8 +2398,14 @@ mod qam_reorder_tests {
             let (curve, trigger, first, last, reset) = (pos("ctrl-curve-left"), pos("ctrl-trig-soft"),
                 pos("ctrl-paddle-1"), pos("ctrl-paddle-4"), pos("ctrl-reset"));
             assert!(curve < first && trigger < first && first + 3 == last && last < reset);
+            assert_eq!([trigger, trigger + 1, trigger + 2, trigger + 3],
+                [pos("ctrl-trig-soft"), pos("ctrl-trig-full"), pos("ctrl-trig-right-soft"), pos("ctrl-trig-right-full")]);
+            assert!(!rows.iter().any(|row| matches!(row,
+                Row::Info { label, .. } if label == t!("Controller layout cloud sync"))));
             let rows = settings_rows_for_skin(&bp, rows, steam);
             let rows = if steam { gap18_inventory::project(rows, true) } else { rows };
+            assert!(!rows.iter().any(|row| matches!(row,
+                Row::Info { label, .. } if label == t!("Controller layout cloud sync"))));
             let keys: Vec<_> = rows.iter().filter_map(|r| match r {
                 Row::Choice { key, step, .. } if key.starts_with("ctrl-paddle-") => {
                     assert_eq!(step.menu.as_ref().unwrap().entries.len(), PaddleAction::ALL.len());

@@ -254,59 +254,71 @@ pub(super) fn stick_curve_row(left: bool) -> Row {
     )
 }
 
-/// Interactive dual-stage trigger threshold selector (soft pull or full pull).
-pub(super) fn trigger_threshold_row(full_pull: bool) -> Row {
-    const SOFT_STEPS: [u8; 8] = [10, 20, 25, 35, 45, 55, 70, 85];
-    const FULL_STEPS: [u8; 7] = [55, 65, 75, 85, 90, 95, 100];
-    let profile = ergonomics_profile();
+// Each native trigger is independently configured in the client profile. Keep
+// both its displayed value and the applied step on that exact side; changing
+// one threshold must not clamp another control or overwrite the opposite side.
+fn trigger_threshold_value(config: client::pads::haptics::DualStageTriggerConfig, full_pull: bool) -> f32 {
+    if full_pull { config.full_pull_threshold } else { config.soft_pull_threshold }
+}
+
+fn trigger_threshold_next(
+    config: client::pads::haptics::DualStageTriggerConfig, full_pull: bool, delta: i32,
+) -> Option<f32> {
+    const SOFT_STEPS: [u8; 10] = [5, 10, 20, 25, 35, 45, 55, 70, 85, 90];
+    const FULL_STEPS: [u8; 8] = [50, 55, 65, 75, 85, 90, 95, 100];
+    if delta == 0 { return None; }
+    let config = config.clamped();
+    let current = trigger_threshold_value(config, full_pull);
     let steps: &[u8] = if full_pull { &FULL_STEPS } else { &SOFT_STEPS };
-    let cur_pct = if full_pull {
-        (profile.left_trigger.full_pull_threshold * 100.0).round() as u8
+    let legal = || steps.iter().map(|p| f32::from(*p) / 100.0).filter(move |next|
+        if full_pull { *next >= config.soft_pull_threshold }
+        else { *next <= config.full_pull_threshold });
+    let same = |next: f32| (next - current).abs() < 0.000001;
+    // Off-step values are real persisted readback, not the nearest preset.
+    // Move to the first legal candidate in the requested direction.
+    if delta < 0 {
+        legal().rev().find(|next| *next < current && !same(*next))
     } else {
-        (profile.left_trigger.soft_pull_threshold * 100.0).round() as u8
+        legal().find(|next| *next > current && !same(*next))
+            .or_else(|| (delta > 1).then(|| legal().next()).flatten().filter(|next| !same(*next)))
+    }
+}
+
+fn apply_trigger_threshold_step(
+    profile: &mut ControllerErgonomicsProfile, left: bool, full_pull: bool, delta: i32,
+) -> bool {
+    let config = if left { &mut profile.left_trigger } else { &mut profile.right_trigger };
+    let Some(next) = trigger_threshold_next(*config, full_pull, delta) else { return false };
+    if full_pull { config.full_pull_threshold = next; }
+    else { config.soft_pull_threshold = next; }
+    true
+}
+
+pub(super) fn trigger_threshold_row(left: bool, full_pull: bool) -> Row {
+    trigger_threshold_row_for(&ergonomics_profile(), left, full_pull)
+}
+
+fn trigger_threshold_row_for(profile: &ControllerErgonomicsProfile, left: bool, full_pull: bool) -> Row {
+    let config = (if left { profile.left_trigger } else { profile.right_trigger }).clamped();
+    let key = match (left, full_pull) {
+        (true, false) => "ctrl-trig-soft",
+        (true, true) => "ctrl-trig-full",
+        (false, false) => "ctrl-trig-right-soft",
+        (false, true) => "ctrl-trig-right-full",
     };
-    let idx = steps
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, v)| v.abs_diff(cur_pct))
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-    let label = if full_pull {
-        t!("Dual-stage trigger full pull")
-    } else {
-        t!("Dual-stage trigger soft pull")
-    };
-    let key = if full_pull { "ctrl-trig-full" } else { "ctrl-trig-soft" };
+    let label = format!("{} · {}", if left { "LT" } else { "RT" },
+        if full_pull { t!("Dual-stage trigger full pull") } else { t!("Dual-stage trigger soft pull") });
+    let note = format!("{} · {}", t!("Global settings"), trigger_mode_label(config.mode));
     choice(
-        key,
-        label,
-        trigger_mode_label(profile.left_trigger.mode),
-        format!("{}%", steps[idx]),
-        idx == 0,
-        idx + 1 >= steps.len(),
+        key, &label, &note,
+        format!("{:.1}%", trigger_threshold_value(config, full_pull) * 100.0),
+        trigger_threshold_next(config, full_pull, -1).is_none(),
+        trigger_threshold_next(config, full_pull, 1).is_none(),
         step_act(move |_, f, _, delta| {
-            let steps: &[u8] = if full_pull { &FULL_STEPS } else { &SOFT_STEPS };
+            let mut snapshot = ergonomics_profile();
+            if !apply_trigger_threshold_step(&mut snapshot, left, full_pull, delta) { return; }
             persist_ergonomics_change(|p| {
-                let raw = if full_pull {
-                    (p.left_trigger.full_pull_threshold * 100.0).round() as u8
-                } else {
-                    (p.left_trigger.soft_pull_threshold * 100.0).round() as u8
-                };
-                let cur = steps
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, v)| v.abs_diff(raw))
-                    .map(|(i, _)| i)
-                    .unwrap_or(0);
-                let next = step_index(steps.len(), cur, delta, delta > 1);
-                let val = f32::from(steps[next]) / 100.0;
-                if full_pull {
-                    p.left_trigger.full_pull_threshold = val;
-                    p.right_trigger.full_pull_threshold = val;
-                } else {
-                    p.left_trigger.soft_pull_threshold = val;
-                    p.right_trigger.soft_pull_threshold = val;
-                }
+                apply_trigger_threshold_step(p, left, full_pull, delta);
             }, |action| f.actions.push(action));
         }),
     )
@@ -1237,13 +1249,15 @@ pub(super) fn device(ctx: &Context, index: usize, pads: &[DetectedController], f
         curve_label(ergo.left_stick.curve),
         curve_label(ergo.right_stick.curve),
     );
-    let curve_note = t!("Left Stick Response Curve");
+    let curve_note = format!("{} · {}", t!("Global settings"), t!("Left Stick Response Curve"));
     let trig_val = format!(
-        "{}% / {}%",
-        (ergo.left_trigger.soft_pull_threshold * 100.0).round() as u32,
-        (ergo.left_trigger.full_pull_threshold * 100.0).round() as u32,
+        "LT {:.1}% / {:.1}% · RT {:.1}% / {:.1}%",
+        ergo.left_trigger.soft_pull_threshold * 100.0,
+        ergo.left_trigger.full_pull_threshold * 100.0,
+        ergo.right_trigger.soft_pull_threshold * 100.0,
+        ergo.right_trigger.full_pull_threshold * 100.0,
     );
-    let trig_note = t!("Dual-stage trigger soft / full pull");
+    let trig_note = format!("{} · {}", t!("Global settings"), t!("Dual-stage trigger soft / full pull"));
     let rumble_val = format!(
         "{}% · {}",
         ergo.rumble.intensity_pct,
@@ -1257,8 +1271,8 @@ pub(super) fn device(ctx: &Context, index: usize, pads: &[DetectedController], f
         (family, status),
         (&caps_value, &caps_note),
         (&order_value, t!("Detection order only. Game order unknown.")),
-        (&curve_val, curve_note),
-        (&trig_val, trig_note),
+        (&curve_val, &curve_note),
+        (&trig_val, &trig_note),
         (&rumble_val, rumble_note),
         (&slot_text, slot_note),
     ])
@@ -1765,6 +1779,43 @@ mod tests {
     }
 
     #[test]
+    fn trigger_threshold_steps_keep_each_source_and_pair_order() {
+        let mut profile = ControllerErgonomicsProfile::default();
+        profile.left_trigger.soft_pull_threshold = 0.32;
+        profile.left_trigger.full_pull_threshold = 0.55;
+        profile.right_trigger.soft_pull_threshold = 0.85;
+        profile.right_trigger.full_pull_threshold = 0.95;
+        assert!(matches!(trigger_threshold_row_for(&profile, true, false),
+            Row::Choice { value, at_start: false, at_end: false, .. } if value == "32.0%"));
+        assert!(matches!(trigger_threshold_row_for(&profile, false, false),
+            Row::Choice { value, .. } if value == "85.0%"));
+        let right_before = profile.right_trigger;
+        assert!(apply_trigger_threshold_step(&mut profile, true, false, 1));
+        assert_eq!(profile.left_trigger.soft_pull_threshold, 0.35);
+        assert_eq!(profile.left_trigger.full_pull_threshold, 0.55);
+        assert_eq!(profile.right_trigger, right_before);
+        profile.left_trigger.soft_pull_threshold = 0.55;
+        assert!(!apply_trigger_threshold_step(&mut profile, true, false, 1));
+        assert!(!apply_trigger_threshold_step(&mut profile, true, true, -1));
+        assert!(apply_trigger_threshold_step(&mut profile, true, false, 2));
+        assert_eq!(profile.left_trigger.soft_pull_threshold, 0.05);
+        let left_before = profile.left_trigger;
+        assert!(apply_trigger_threshold_step(&mut profile, false, true, -1));
+        assert_eq!(profile.right_trigger.full_pull_threshold, 0.90);
+        assert!(apply_trigger_threshold_step(&mut profile, false, true, -1));
+        assert_eq!(profile.right_trigger.full_pull_threshold, 0.85);
+        assert!(!apply_trigger_threshold_step(&mut profile, false, true, -1));
+        assert_eq!(profile.left_trigger, left_before);
+        let before = profile.clone();
+        assert!(!apply_trigger_threshold_step(&mut profile, false, true, 0));
+        assert_eq!(profile.left_trigger, before.left_trigger);
+        assert_eq!(profile.right_trigger, before.right_trigger);
+        let normalized = profile.clone().clamped();
+        assert_eq!(profile.left_trigger, normalized.left_trigger);
+        assert_eq!(profile.right_trigger, normalized.right_trigger);
+    }
+
+    #[test]
     fn haptics_curves_dual_stage_triggers_rumble_and_multi_pad_reorder_work() {
         // Ergonomics JSON roundtrip & clamping.
         let mut profile = ControllerErgonomicsProfile::default();
@@ -1782,8 +1833,10 @@ mod tests {
         // Stick curve, trigger threshold, and rumble rows are constructible.
         assert!(matches!(stick_curve_row(true), Row::Choice { key, .. } if key == "ctrl-curve-left"));
         assert!(matches!(stick_curve_row(false), Row::Choice { key, .. } if key == "ctrl-curve-right"));
-        assert!(matches!(trigger_threshold_row(false), Row::Choice { key, .. } if key == "ctrl-trig-soft"));
-        assert!(matches!(trigger_threshold_row(true), Row::Choice { key, .. } if key == "ctrl-trig-full"));
+        assert!(matches!(trigger_threshold_row_for(&profile, true, false), Row::Choice { key, .. } if key == "ctrl-trig-soft"));
+        assert!(matches!(trigger_threshold_row_for(&profile, true, true), Row::Choice { key, .. } if key == "ctrl-trig-full"));
+        assert!(matches!(trigger_threshold_row_for(&profile, false, false), Row::Choice { key, .. } if key == "ctrl-trig-right-soft"));
+        assert!(matches!(trigger_threshold_row_for(&profile, false, true), Row::Choice { key, .. } if key == "ctrl-trig-right-full"));
         assert!(matches!(rumble_intensity_row(), Row::Choice { key, .. } if key == "ctrl-rumble-intensity"));
 
         // Multi-pad P1–P4 deterministic reorder with sysfs shadow ignored.
