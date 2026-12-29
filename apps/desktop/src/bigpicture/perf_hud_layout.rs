@@ -540,6 +540,7 @@ pub(crate) struct HudSegment {
     pub value: String,
     pub tone: MetricTone,
     text_value: bool,
+    value_width_hint: Option<&'static str>,
 }
 
 impl HudSegment {
@@ -549,7 +550,13 @@ impl HudSegment {
             value: value.into(),
             tone,
             text_value: false,
+            value_width_hint: None,
         }
+    }
+
+    fn stable_value_width(mut self, widest_reading: &'static str) -> Self {
+        self.value_width_hint = Some(widest_reading);
+        self
     }
 
     fn text_value(mut self) -> Self {
@@ -859,7 +866,8 @@ fn layout_with_pack(
     // intervals. Do not reserve a blank graph at the expense of real units.
     let has_frametime_history = !snapshot.frametime_history.is_empty();
 
-    let native_seg = HudSegment::new(l.native_fps, format_fps(native_fps), fps_tone(native_fps));
+    let native_seg = HudSegment::new(l.native_fps, format_fps(native_fps), fps_tone(native_fps))
+        .stable_value_width("0.999");
     let framegen_seg = framegen_fps.map(|fg| {
         // Ordinary output can be counted before a producer observes any
         // generated frames. Keep the measured value but make no FG claim.
@@ -868,7 +876,14 @@ fn layout_with_pack(
         } else {
             label_for!(locale.lang(), t!("Output FPS"))
         };
-        HudSegment::new(label, format_fps(Some(fg)), MetricTone::Accent)
+        let value = format_fps(Some(fg));
+        // Some generated-output translations do not include a rate unit.
+        if label.contains("FPS") {
+            HudSegment::new(label, value, MetricTone::Accent).stable_value_width("0.999")
+        } else {
+            HudSegment::new(label, format!("{value} FPS"), MetricTone::Accent)
+                .stable_value_width("0.999 FPS")
+        }
     });
     // L1 never paints intervals or host metrics. Build these only on the
     // levels that consume them, including when every sensor is missing.
@@ -881,10 +896,12 @@ fn layout_with_pack(
             if estimated { format!("≈{display}") } else { display },
             if estimated || frametime_ms.is_some() { MetricTone::Normal } else { MetricTone::Muted },
         )
+        .stable_value_width("≈10000.0 ms")
     };
     let processor = |label, percent, temp| {
         let temp = super::system::SystemStatus::valid_hud_host_temperature(temp);
         HudSegment::new(label, format_proc_metric(percent, temp), temp_tone(temp))
+            .stable_value_width("100% 150°C")
     };
     let cpu_seg = || processor(l.cpu, rates.cpu_percent, snapshot.cpu_temp_c);
     let gpu_seg = || processor(l.gpu, rates.gpu_percent, snapshot.gpu_temp_c);
@@ -1419,6 +1436,39 @@ fn hud_galley_bounds(g: &egui::Galley) -> Rect {
     } else { g.rect }
 }
 
+// Actual text still wins for an unusually wide glyph or longer formatted
+// value. The hint is only a stable floor for fit, never displayed telemetry.
+fn hud_value_width(
+    segment: &HudSegment,
+    stable: bool,
+    measure: &mut impl FnMut(&str, Color32) -> f32,
+) -> f32 {
+    let color = segment.tone.color();
+    if segment.text_value {
+        return measure("…", color);
+    }
+    let actual = measure(&segment.value, color);
+    if let Some(hint) = segment.value_width_hint.filter(|_| stable) {
+        actual.max(measure(hint, color))
+    } else {
+        actual
+    }
+}
+
+fn hud_segment_width(
+    segment: &HudSegment,
+    label_gap: f32,
+    stable: bool,
+    measure: &mut impl FnMut(&str, Color32) -> f32,
+) -> f32 {
+    let label = if segment.label.is_empty() {
+        0.0
+    } else {
+        measure(&segment.label, HUD_LABEL_COLOR) + label_gap
+    };
+    label + hud_value_width(segment, stable, measure)
+}
+
 /// Wrap whole readings, not their glyphs or units. Normal-width geometry
 /// remains unchanged; narrow viewports grow only by the necessary rows.
 fn reflow_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout, viewport: Rect, corner: HudCorner) {
@@ -1447,11 +1497,7 @@ fn reflow_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout, viewport: Re
         for row in &layout.rows {
             let mut used = 0.0;
             for (index, seg) in row.segments.iter().enumerate() {
-                let label = if seg.label.is_empty() { 0.0 } else {
-                    width(&seg.label, HUD_LABEL_COLOR) + label_gap
-                };
-                let value = if seg.text_value { "…" } else { &seg.value };
-                let size = label + width(value, seg.tone.color());
+                let size = hud_segment_width(seg, label_gap, true, &mut width);
                 widest = widest.max(size);
                 if index > 0 { used += group_gap + separator; }
                 used += size;
@@ -1461,7 +1507,9 @@ fn reflow_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout, viewport: Re
         (widest, longest)
     });
     let needed_width = widest + 2.0;
-    if bar && had_plot && needed_width > hud_text_rect(layout).width() {
+    if bar && had_plot && longest_row > (hud_text_rect(layout).width() - 2.0).max(0.0) {
+        // Lay out the same full-width readings with or without history.
+        // The plot can move below those rows, not force them to wrap.
         layout.bar_plot_below = true;
         layout.sparkline_rect = None;
     } else if !bar && needed_width > layout.content_rect.width() {
@@ -1475,7 +1523,7 @@ fn reflow_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout, viewport: Re
         }
     }
 
-    let room = (hud_text_rect(layout).width() - 1.0).max(0.0);
+    let room = (hud_text_rect(layout).width() - 2.0).max(0.0);
     if !layout.bar_plot_below && (longest_row <= room || layout.rows.iter().all(|r| r.segments.len() <= 1)) {
         return;
     }
@@ -1496,7 +1544,7 @@ fn reflow_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout, viewport: Re
             let mut segments = Vec::new();
             let mut used = 0.0;
             for seg in row.segments {
-                let size = width(&seg.label, HUD_LABEL_COLOR) + label_gap + width(&seg.value, seg.tone.color());
+                let size = hud_segment_width(&seg, label_gap, true, &mut width);
                 if !segments.is_empty() && used + group_gap + sep + size > room {
                     rows.push(HudRow { segments: std::mem::take(&mut segments) });
                     used = 0.0;
@@ -1586,15 +1634,20 @@ fn paint_layout_contents(p: &Painter, layout: &PerfHudLayout, snapshot: &PerfHud
             let mut label_gap = label_gap;
             let mut group_gap = group_gap;
             let room = (text.width() - 2.0).max(0.0);
-            for _ in 0..4 {
-                let measure = |text: &str, color| hud_galley_bounds(&clipped.layout_no_wrap(text.to_owned(), font.clone(), color)).width();
+            let row_width = |font: &FontId, label_gap, group_gap, stable| {
+                let mut measure = |text: &str, color| {
+                    hud_galley_bounds(&clipped.layout_no_wrap(text.to_owned(), font.clone(), color)).width()
+                };
                 let separator_w = if bar { measure("|", sep_color) } else { 0.0 };
-                let needed = row.segments.iter().map(|seg| {
-                    let label_w = if seg.label.is_empty() { 0.0 } else { measure(&seg.label, label_color) + label_gap };
-                    let value_w = if seg.text_value { measure("…", seg.tone.color()) }
-                        else { measure(&seg.value, seg.tone.color()) };
-                    label_w + value_w
-                }).sum::<f32>() + row.segments.len().saturating_sub(1) as f32 * (group_gap + separator_w);
+                row.segments.iter().map(|seg| {
+                    hud_segment_width(seg, label_gap, stable, &mut measure)
+                }).sum::<f32>() + row.segments.len().saturating_sub(1) as f32 * (group_gap + separator_w)
+            };
+            // If a very tight row cannot afford padding, keep the real text
+            // rather than shrinking to satisfy a non-data width hint.
+            let stable = row_width(&font, label_gap, group_gap, true) <= room;
+            for _ in 0..4 {
+                let needed = row_width(&font, label_gap, group_gap, stable);
                 if needed <= room || needed <= 0.0 || font.size <= 5.0 { break; }
                 let ratio = (room / needed).clamp(5.0 / font.size, 1.0);
                 font.size *= ratio;
@@ -1643,7 +1696,13 @@ fn paint_layout_contents(p: &Painter, layout: &PerfHudLayout, snapshot: &PerfHud
                 if value_ink.width() > value_room || value_ink.height() > row_h {
                     continue;
                 }
-                let label_room = (room - value_ink.width() - label_gap).max(0.0);
+                let width = value_ink.width();
+                let value_cell_width = if let Some(hint) = seg.value_width_hint.filter(|_| stable) {
+                    width.max(hud_galley_bounds(&clipped.layout_no_wrap(hint.to_owned(), font.clone(), color)).width())
+                } else {
+                    width
+                };
+                let label_room = (room - value_cell_width - label_gap).max(0.0);
                 let label = if let Some(label) = text_label {
                     (hud_galley_bounds(&label).height() <= row_h).then_some(label)
                 } else if label_room > 0.0 {
@@ -1664,11 +1723,10 @@ fn paint_layout_contents(p: &Painter, layout: &PerfHudLayout, snapshot: &PerfHud
                     paint_hud_galley(&clipped, x, cy, label, label_color);
                     x += label_w + label_gap;
                 }
-                let width = value_ink.width();
                 let value_x = if !bar && row.segments.len() == 1 {
                     text.right() - width
                 } else {
-                    x
+                    x + value_cell_width - width
                 };
                 paint_hud_galley(&clipped, value_x, cy, value, color);
                 x = value_x + width;
@@ -2153,7 +2211,7 @@ mod tests {
                 let l = labels_for(locale);
                 let direct = label_for!(locale.lang(), t!("Direct scanout"));
                 let yes = label_for!(locale.lang(), t!("Yes"));
-                let expected = [l.native_fps, "41", l.framegen_fps, "83", direct, yes];
+                let expected = [l.native_fps, "41", l.framegen_fps, "83 FPS", direct, yes];
                 for level in levels {
                     let vp = Rect::from_min_size(Pos2::ZERO, screen);
                     let mut layout = compute_perf_hud_layout(level, &snap, vp, HudCorner::TopLeft, locale).unwrap();
@@ -2693,6 +2751,92 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn w52_mix_hud_reserves_rate_and_processor_cells_across_sample_loss() {
+        let ctx = egui::Context::default();
+        for factor in [1.0_f32, 1.25, 1.42, 1.5] {
+            for level in PerfOverlayLevel::ALL.into_iter().filter(|level| level.is_visible()) {
+                let viewport = Rect::from_min_size(pos2(9.25, 12.5), vec2(780.0, 480.0) / factor);
+                let mut previous = None::<Vec<f32>>;
+                for complete in [true, false, true] {
+                    let mut snap = sample_snapshot();
+                    snap.native_fps = complete.then_some(120.0);
+                    snap.framegen_output_fps = Some(if complete { 240.0 } else { 0.0 });
+                    snap.generated_frames = Some(1);
+                    snap.frametime_ms = complete.then_some(8.3);
+                    snap.cpu_percent = complete.then_some(100.0);
+                    snap.gpu_percent = complete.then_some(0.0);
+                    snap.cpu_temp_c = complete.then_some(150.0);
+                    snap.gpu_temp_c = complete.then_some(68.0);
+                    let mut output = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(viewport), ..Default::default()
+                    }, |ui| {
+                        crate::shell::set_steam_chrome_footprint(ui.ctx(), viewport, factor, None, false);
+                        let _ = paint_perf_hud_with_observation(ui.ctx(), level, &snap,
+                            HudCorner::TopRight, HudLocale::En, None, false);
+                    });
+                    output.textures_delta.clear();
+                    let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                        Shape::Text(text) => {
+                            let ink = text.visual_bounding_rect();
+                            assert!(shape.clip_rect.expand(1.0).contains_rect(ink), "{level:?} {ink:?}");
+                            Some((text.galley.text(), ink))
+                        }
+                        _ => None,
+                    }).collect();
+                    let find = |name| texts.iter().find(|(text, _)| *text == name).map(|(_, rect)| *rect);
+                    assert!(find(if complete { "240 FPS" } else { "0 FPS" }).is_some(), "{level:?} {texts:?}");
+                    let mut columns = vec![find("FrameGen Out").unwrap().left()];
+                    if level != PerfOverlayLevel::FpsOnly {
+                        assert!(find(if complete { "100% 150°C" } else { "-- --" }).is_some());
+                        assert!(find(if complete { "0% 68°C" } else { "-- --" }).is_some());
+                        columns.extend([find("CPU").unwrap().left(), find("GPU").unwrap().left()]);
+                    }
+                    if let Some(prev) = &previous {
+                        assert!(prev.iter().zip(&columns).all(|(a, b)| (a - b).abs() < 0.01),
+                            "{level:?} at {factor}: {prev:?} -> {columns:?}");
+                    }
+                    previous = Some(columns);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_mix_hud_side_plot_defers_to_same_full_width_rows() {
+        let ctx = egui::Context::default();
+        let viewport = Rect::from_min_size(pos2(10.0, 12.0), vec2(430.0, 270.0));
+        let mut snapshot = sample_snapshot();
+        snapshot.framegen_output_fps = Some(203.0);
+        snapshot.generated_frames = Some(1);
+        snapshot.direct_scanout = Some(false);
+        let mut previous = None;
+        for has_history in [true, false] {
+            if !has_history {
+                snapshot.frametime_history.clear();
+            }
+            let mut layout = None;
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(viewport), ..Default::default()
+            }, |ui| {
+                crate::shell::set_steam_chrome_footprint(ui.ctx(), viewport, 1.5, None, false);
+                layout = paint_perf_hud_with_observation(ui.ctx(), PerfOverlayLevel::HorizontalBar,
+                    &snapshot, HudCorner::TopLeft, HudLocale::En, None, false);
+            });
+            output.textures_delta.clear();
+            let layout = layout.unwrap();
+            if has_history {
+                assert!(layout.bar_plot_below);
+                let plot = layout.sparkline_rect.unwrap();
+                assert!(hud_text_rect(&layout).bottom() < plot.top());
+            } else {
+                assert!(layout.sparkline_rect.is_none());
+                assert_eq!(previous.as_ref(), Some(&layout.rows));
+            }
+            previous = Some(layout.rows);
         }
     }
 
