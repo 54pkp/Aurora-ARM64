@@ -85,21 +85,40 @@ fn random_seed()->u64 {
 }
 
 #[derive(Clone)]
-struct Preview { scope:Scope,visit:u64,choice:Choice,frame:u64 }
+struct Preview { scope:Scope,visit:u64,choice:Choice,prefs:Prefs,frame:u64 }
+impl Preview {
+    fn current(&self, scope:Scope, prefs:Prefs, visit:Option<u64>, id:u64)->bool {
+        self.scope==scope && self.prefs==prefs && Some(self.visit)==visit && self.choice.id==id
+    }
+}
 fn preview_key()->Id { Id::new("owned-startup-movie-preview") }
 
 /// Bind the originating authenticated settings view and its exact admitted
 /// catalog row. The captured URL is only a comparison witness; the player
 /// always selects a fresh validated resource from the current owned list.
-pub(crate) fn request_preview(ctx:&Context,owner:u64,epoch:u64,visit:u64,id:u64,app_id:model::AppId,url:&str) {
-    if owner==0 || epoch==0 || id==0 || app_id==0 || ctx.viewport_id()!=egui::ViewportId::ROOT
-        || ctx.will_discard() || ctx.current_pass_index()!=0 {return;}
+pub(crate) fn request_preview(ctx:&Context,owner:u64,epoch:u64,visit:u64,id:u64,app_id:model::AppId,url:&str,app:&SteamApp)->bool {
+    let scope=Scope{owner,epoch};
+    let choice=Choice{id,app_id,url:url.to_owned()};
+    if Scope::live(app)!=Some(scope)
+        || !app.state.owned_startup_movies().is_some_and(|items|choice_still_owned(items,&choice))
+    {return false;}
+    enqueue_preview(ctx,scope,visit,choice,Prefs::from_app(app))
+}
+
+fn enqueue_preview(ctx:&Context,scope:Scope,visit:u64,choice:Choice,prefs:Prefs)->bool {
+    if scope.owner==0 || scope.epoch==0 || choice.id==0 || choice.app_id==0
+        || ctx.viewport_id()!=egui::ViewportId::ROOT || ctx.will_discard() || ctx.current_pass_index()!=0
+    {return false;}
     // Context::data_mut holds its exclusive lock. Snapshot the frame
     // before taking that lock; even a read-only frame getter re-enters it.
     let frame=ctx.cumulative_frame_nr();
-    ctx.data_mut(|d|d.insert_temp(preview_key(),Preview {scope:Scope{owner,epoch},visit,
-        choice:Choice{id,app_id,url:url.to_owned()},frame}));
-    ctx.request_repaint();
+    let accepted=ctx.data_mut(|d|{
+        if d.get_temp::<Preview>(preview_key()).is_some() {return false;}
+        d.insert_temp(preview_key(),Preview {scope,visit,choice,prefs,frame});
+        true
+    });
+    if accepted {ctx.request_repaint();}
+    accepted
 }
 fn take_preview(ctx:&Context,scope:Scope,last:Option<Scope>,preview_visit:Option<u64>)->Option<Preview> {
     let preview=ctx.data(|d|d.get_temp::<Preview>(preview_key()))?;
@@ -153,10 +172,13 @@ struct Attempt {
 
 impl Attempt {
     fn current(&self,scope:Scope,prefs:Prefs,visit:Option<u64>)->bool {
-        !self.retiring && self.scope==scope && if let Cause::Preview(id)=self.cause {
-            prefs.owner==scope.owner && prefs.id==id
-                && self.preview.as_ref().is_some_and(|ticket|Some(ticket.visit)==visit)
-        } else { self.prefs==prefs }
+        !self.retiring && self.scope==scope && self.prefs==prefs
+            && if let Cause::Preview(id)=self.cause {
+                // The preview belongs to the explicitly requested owned card,
+                // not necessarily the saved startup selection. Freeze ALL
+                // existing preferences for the lifetime of that one attempt.
+                self.preview.as_ref().is_some_and(|ticket|ticket.current(scope,prefs,visit,id))
+            } else { true }
     }
 
     fn remaining(&self, elapsed: Duration) -> Duration {
@@ -266,7 +288,7 @@ impl Runtime {
             return true;
         }
         let cause=if let Some(preview)=&preview {
-                if prefs.owner!=scope.owner || prefs.id!=preview.choice.id {return false;}
+                if !preview.current(scope,prefs,preview_visit,preview.choice.id) {return false;}
                 Cause::Preview(preview.choice.id)
             }
             else if launch {Cause::Launch}
@@ -413,19 +435,25 @@ mod tests {
         let id=8;
         let app_id=10;
         let witness="synthetic comparison witness";
+        let prefs=Prefs{owner:41,id:77,shuffle:true,resume:true};
+        let request=|ctx:&Context,owner,epoch,visit,id,app_id,url:&str|
+            enqueue_preview(ctx,Scope{owner,epoch},visit,Choice{id,app_id,url:url.into()},prefs);
         ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx=ui.ctx();
             for (owner,epoch,id,app_id) in [(0,7,8,10),(41,0,8,10),(41,7,0,10),(41,7,8,0)] {
-                request_preview(ctx,owner,epoch,visit,id,app_id,witness);
+                assert!(!request(ctx,owner,epoch,visit,id,app_id,witness));
                 assert!(ctx.data(|d|d.get_temp::<Preview>(preview_key())).is_none());
             }
             // Invoke the actual writer on egui's live Context, not the pure
             // preview_cause surrogate. No player, decoder or IO is constructed.
             let frame=ctx.cumulative_frame_nr();
-            request_preview(ctx,scope.owner,scope.epoch,visit,id,app_id,witness);
+            assert!(request(ctx,scope.owner,scope.epoch,visit,id,app_id,witness));
             let saved=ctx.data(|d|d.get_temp::<Preview>(preview_key())).expect("actual ticket");
             assert_eq!((saved.scope,saved.visit,saved.frame),(scope,visit,frame));
             assert_eq!(saved.choice,Choice{id,app_id,url:witness.into()});
+            assert_eq!(saved.prefs,prefs);
+            assert!(!request(ctx,scope.owner,scope.epoch,visit,id+1,app_id,witness));
+            assert_eq!(ctx.data(|d|d.get_temp::<Preview>(preview_key())).unwrap().choice.id,id);
             assert!(take_preview(ctx,scope,Some(scope),Some(visit)).is_none());
             assert!(ctx.data(|d|d.get_temp::<Preview>(preview_key())).is_some());
         }).textures_delta.clear();
@@ -434,24 +462,24 @@ mod tests {
             let accepted=take_preview(ctx,scope,Some(scope),Some(visit)).expect("fresh next frame");
             assert_eq!(accepted.choice,Choice{id,app_id,url:witness.into()});
             assert!(take_preview(ctx,scope,Some(scope),Some(visit)).is_none());
-            request_preview(ctx,scope.owner,scope.epoch,visit,id,app_id,witness);
+            assert!(request(ctx,scope.owner,scope.epoch,visit,id,app_id,witness));
         }).textures_delta.clear();
         ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx=ui.ctx();
             let next=Scope{owner:scope.owner,epoch:scope.epoch+1};
             assert!(take_preview(ctx,next,Some(scope),Some(visit)).is_none());
             assert!(ctx.data(|d|d.get_temp::<Preview>(preview_key())).is_none());
-            request_preview(ctx,scope.owner,scope.epoch,visit,id,app_id,witness);
+            assert!(request(ctx,scope.owner,scope.epoch,visit,id,app_id,witness));
         }).textures_delta.clear();
         ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx=ui.ctx();
             assert!(take_preview(ctx,scope,Some(scope),Some(visit+1)).is_none());
             assert!(ctx.data(|d|d.get_temp::<Preview>(preview_key())).is_none());
             let mut runtime=Runtime::default();
-            request_preview(ctx,scope.owner,scope.epoch,visit,id,app_id,witness);
+            assert!(request(ctx,scope.owner,scope.epoch,visit,id,app_id,witness));
             runtime.hide(ctx);
             assert!(ctx.data(|d|d.get_temp::<Preview>(preview_key())).is_none());
-            request_preview(ctx,scope.owner,scope.epoch,visit,id,app_id,witness);
+            assert!(request(ctx,scope.owner,scope.epoch,visit,id,app_id,witness));
             runtime.retire(ctx);
             assert!(ctx.data(|d|d.get_temp::<Preview>(preview_key())).is_none());
         }).textures_delta.clear();
@@ -491,12 +519,14 @@ mod tests {
     fn w51_preview_rechecks_selection_and_expires_before_late_probe() {
         let scope=Scope{owner:12,epoch:4};
         let prefs=Prefs{owner:12,id:9,shuffle:false,resume:false};
-        let preview=Preview{scope,visit:8,choice:Choice{id:9,app_id:10,url:"fixture".into()},frame:4};
+        let preview=Preview{scope,visit:8,choice:Choice{id:9,app_id:10,url:"fixture".into()},prefs,frame:4};
         let attempt=Attempt{scope,prefs,cause:Cause::Preview(9),at:Instant::now(),requested:false,
             retiring:false,preview:Some(preview),selected:None,player:None};
         assert!(attempt.current(scope,prefs,Some(8)));
         assert!(!attempt.current(scope,Prefs{id:5,..prefs},Some(8)));
         assert!(!attempt.current(scope,Prefs{owner:13,..prefs},Some(8)));
+        assert!(!attempt.current(scope,Prefs{shuffle:true,..prefs},Some(8)));
+        assert!(!attempt.current(scope,Prefs{resume:true,..prefs},Some(8)));
         assert!(!attempt.current(scope,prefs,Some(9)));
         assert_eq!(attempt.remaining(LOAD_LIMIT - Duration::from_millis(1)), Duration::from_millis(1));
         assert!(attempt.remaining(LOAD_LIMIT).is_zero());
@@ -521,6 +551,32 @@ mod tests {
             suppress_legacy: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn w52_preview_other_owned_card_preserves_all_saved_preferences_and_retires_on_change() {
+        let scope=Scope{owner:12,epoch:4};
+        let prefs=Prefs{owner:12,id:9,shuffle:true,resume:true};
+        let item=ProfileItemChoice {id:17,app_id:10,movie:"items/10/fixture.webm".into(),..Default::default()};
+        let choice=choose(std::slice::from_ref(&item),prefs,Cause::Preview(17),0).expect("real admitted fixture");
+        let ticket=Preview{scope,visit:8,choice:choice.clone(),prefs,frame:4};
+        assert!(ticket.current(scope,prefs,Some(8),17));
+        assert!(!ticket.current(scope,Prefs{id:17,..prefs},Some(8),17));
+        assert!(!ticket.current(Scope{epoch:5,..scope},prefs,Some(8),17));
+        assert!(!ticket.current(scope,prefs,Some(9),17));
+        assert!(choice_still_owned(std::slice::from_ref(&item),&choice));
+        assert!(!choice_still_owned(&[],&choice));
+        let attempt=Attempt{scope,prefs,cause:Cause::Preview(17),at:Instant::now(),requested:false,
+            retiring:false,preview:Some(ticket),selected:None,player:None};
+        assert!(attempt.current(scope,prefs,Some(8)));
+        assert!(!attempt.current(scope,Prefs{resume:false,..prefs},Some(8)));
+        assert!(!attempt.current(scope,Prefs{shuffle:false,..prefs},Some(8)));
+        let mut runtime=Runtime{active:Some(attempt),..Default::default()};
+        assert!(runtime.owns_existing_frame(scope,Prefs{id:4,..prefs},Some(8)));
+        assert_eq!(runtime.finish_if_due(false,Instant::now()),Some(FrameResult::Completed));
+        assert!(runtime.active.is_none());
+        assert_eq!(prefs.id,9);
+        assert!(prefs.shuffle && prefs.resume);
     }
 
     #[test]
@@ -602,7 +658,7 @@ mod tests {
     fn w49_preview_default_or_other_owner_cannot_start_and_url_format_is_real() {
         let owner=Scope {owner:1,epoch:2};let next=Scope {owner:1,epoch:3};
         let preview=Preview{scope:owner,visit:41,choice:Choice{id:8,app_id:10,
-            url:"synthetic witness".into()},frame:20};
+            url:"synthetic witness".into()},prefs:Prefs{owner:1,id:0,shuffle:false,resume:true},frame:20};
         assert_eq!(preview_cause(&preview,owner,Some(owner),Some(41),21),Some(Cause::Preview(8)));
         assert!(preview_cause(&preview,next,Some(owner),Some(41),21).is_none());
         assert!(preview_cause(&preview,next,Some(next),Some(41),21).is_none());
@@ -635,7 +691,7 @@ mod tests {
         assert!(!choice_still_owned(&[revoked],&first));
         assert!(choose(&[item.clone(),item.clone()],p,Cause::Preview(item.id),0).is_none());
         // Same ID and convenient valid URL are not the exact selected movie.
-        let ticket=Preview { scope:owner,visit:41,choice:first.clone(),frame:21 };
+        let ticket=Preview { scope:owner,visit:41,choice:first.clone(),prefs:selected,frame:21 };
         assert!(choice_still_owned(&rows,&ticket.choice));
         let changed_url=ProfileItemChoice {movie:"items/10/replacement.webm".into(),..item.clone()};
         assert!(choose(std::slice::from_ref(&changed_url),p,Cause::Preview(item.id),0).is_some());

@@ -77,6 +77,21 @@ impl LoadGate {
             && self.requested_at.is_some_and(|at| now - at >= REQUEST_WAIT)
     }
 
+    // A real inventory can also have an unavailable card or a temporarily
+    // missing saved choice. Only an explicit current-scope recheck may
+    // refresh that inventory, sharing the existing 15-second request gate.
+    fn may_refresh(self, now: f64) -> bool {
+        self.login.is_some() && now.is_finite()
+            && self.requested_at.is_none_or(|at| now - at >= REQUEST_WAIT)
+    }
+
+    fn refresh(&mut self, login: (u64, u64), now: f64) -> bool {
+        // A stale action cannot re-arm the gate for another login.
+        if self.login != Some(login) || !self.may_refresh(now) { return false; }
+        self.requested_at = Some(now);
+        true
+    }
+
     fn request(&mut self, login: (u64, u64), available: bool, now: f64, retry: bool) -> bool {
         self.observe(Some(login));
         if !now.is_finite()
@@ -205,6 +220,12 @@ impl Catalog {
 
     fn stamp(&self) -> Id {
         Id::new(self)
+    }
+
+    fn needs_available_refresh(&self, saved: Selection, owner: u64) -> bool {
+        self.available && (self.rows.iter().any(|row| row.playable.is_none())
+            || (saved.owner==owner && saved.id!=0 && self.identity(saved.id).is_none())
+            || saved.launch_mode(saved.effective(owner,self),true)==LaunchMode::Fallback)
     }
 }
 
@@ -393,10 +414,41 @@ fn request_catalog(scope: Scope, available: bool, f: &mut Frame<'_>, retry: bool
         send
     });
     if send {
-        f.app.client.send(client::Command::LoadProfileEdit {
-            language: i18n::language().steam_name().to_string(),
-        });
+        send_catalog_read(f);
     }
+}
+
+fn send_catalog_read(f: &mut Frame<'_>) {
+    f.app.client.send(client::Command::LoadProfileEdit {
+        language: i18n::language().steam_name().to_string(),
+    });
+}
+
+fn refresh_available_act(scope: Scope, stamp: Id, observed: Selection) -> Act {
+    act(move |bp, f, ctx| {
+        let Some(catalog) = still_current(scope, stamp, bp, f, ctx) else {
+            changed_notice(f);
+            return;
+        };
+        if Selection::read(f) != observed || !catalog.needs_available_refresh(observed,scope.owner) {
+            changed_notice(f);
+            return;
+        }
+        let send = LOAD.with(|slot| {
+            let mut gate = slot.get();
+            let send = gate.refresh(scope.login(), f.now);
+            slot.set(gate);
+            send
+        });
+        if send {
+            // Ask only for the already existing authenticated inventory.
+            // Never download/rewrite a movie or claim a successful refresh
+            // merely because the command was queued.
+            send_catalog_read(f);
+            ctx.request_repaint();
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(REQUEST_WAIT));
+        }
+    })
 }
 
 fn reset_load_if_logged_out(f: &Frame<'_>) {
@@ -447,22 +499,21 @@ fn append_movie_cards(
                 mode == LaunchMode::Fixed(row.id),
                 change_act(scope, stamp, observed, Change::Choose(Some(item.clone()))),
             ));
-            // Preview is authorized by the still-owned remembered ID even in
-            // Shuffle mode; it does not change what the next launch will play.
-            if current.id == row.id {
+            // Each real owned playable card has its own explicit preview.
+            // Preview does not select the card or change launch/shuffle/wake.
+            {
                 let item = item.clone();
                 out.push(row_button(
                     row.key(scope, "preview"),
                     icons::EYE,
-                    t!("Preview startup movie").into(),
+                    format!("{} · {}", t!("Preview startup movie"), row.name),
                     false,
                     act(move |bp, f, ctx| {
                         let Some(catalog) = still_current(scope, stamp, bp, f, ctx) else {
                             changed_notice(f);
                             return;
                         };
-                        let current = Selection::read(f).effective(scope.owner, &catalog);
-                        if current.id != item.id || !catalog.admits(&item) {
+                        if Selection::read(f) != observed || !catalog.admits(&item) {
                             changed_notice(f);
                             return;
                         }
@@ -476,8 +527,10 @@ fn append_movie_cards(
                         }
                         // Selecting/previewing are separate. Preview does not change
                         // preferences; the shared owner intercepts and restores focus.
-                        crate::bigpicture::startup_movie::request_preview(ctx, scope.owner, scope.epoch, scope.visit,
-                            item.id, item.app, &item.url);
+                        if !crate::bigpicture::startup_movie::request_preview(ctx, scope.owner, scope.epoch, scope.visit,
+                            item.id, item.app, &item.url, &*f.app) {
+                            changed_notice(f);
+                        }
                         ctx.request_repaint();
                     }),
                 ));
@@ -608,6 +661,16 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>) -> Vec<Row> {
     }
 
     append_movie_cards(&mut out, scope, stamp, observed, current, &catalog);
+    if catalog.needs_available_refresh(observed,scope.owner) {
+        // A received inventory can still lack a currently verified resource.
+        // Offer an actual bounded re-read, not a fake download or a passive
+        // card that silently changes the saved preference.
+        let gate = LOAD.with(|slot| slot.get());
+        if gate.may_refresh(f.now) {
+            out.push(row_button(scope.key(stamp,"retry"),icons::REFRESH,t!("Retry").into(),false,
+                refresh_available_act(scope,stamp,observed)));
+        }
+    }
     out.push(row_button(
         scope.key(stamp, "shop"),
         icons::STOREFRONT,
@@ -714,6 +777,7 @@ mod tests {
             (catalog.rows[0].key(scope, "select"), true),
             (catalog.rows[0].key(scope, "preview"), false),
             (catalog.rows[1].key(scope, "select"), false),
+            (catalog.rows[1].key(scope, "preview"), false),
         ]);
         catalog.rows[0].playable = None;
         assert_ne!(catalog.stamp(), stamp);
@@ -721,10 +785,11 @@ mod tests {
         assert_eq!(new_rows, vec![
             (catalog.rows[0].key(scope, "unavailable"), false),
             (catalog.rows[1].key(scope, "select"), false),
+            (catalog.rows[1].key(scope, "preview"), false),
         ]);
         assert_ne!(new_rows[0].0, old_rows[0].0);
         assert!(!new_rows.iter().any(|(key, _)| key == &old_rows[1].0));
-        assert_eq!(new_rows[1], old_rows[2]);
+        assert_eq!(&new_rows[1..], &old_rows[2..]);
     }
 
     #[test]
@@ -749,21 +814,24 @@ mod tests {
         refreshed.rows.insert(0, lower);
         assert_ne!(original.stamp(), refreshed.stamp());
         let shifted = rows(&refreshed, scope, saved);
-        assert_eq!(&shifted[1..], before.as_slice());
+        assert_eq!(&shifted[2..], before.as_slice());
         assert!(!shifted[0].1, "a preceding card must not inherit the check");
+        assert_eq!(shifted[1],(refreshed.rows[0].key(scope,"preview"),false));
         let switched = saved.next(scope.owner, &refreshed,
             &Change::Choose(refreshed.identity(7).cloned())).unwrap();
         assert_eq!(rows(&refreshed, scope, switched), vec![
             (refreshed.rows[0].key(scope, "select"), true),
             (refreshed.rows[0].key(scope, "preview"), false),
             (refreshed.rows[1].key(scope, "select"), false),
+            (refreshed.rows[1].key(scope, "preview"), false),
         ]);
 
         let replacement = refreshed.rows[1].playable.as_mut().unwrap();
         replacement.url = "https://fixture.invalid/replaced.mp4".into();
         let replaced = rows(&refreshed, scope, saved);
-        assert_ne!(replaced[1].0, before[0].0);
-        assert_ne!(replaced[2].0, before[1].0);
+        assert_ne!(replaced[2].0, before[0].0);
+        assert_ne!(replaced[3].0, before[1].0);
+        assert_eq!(&replaced[..2], &shifted[..2]);
         assert_ne!(rows(&original, Scope { visit: 6, ..scope }, saved)[1].0, before[1].0);
     }
 
@@ -818,6 +886,34 @@ mod tests {
     }
 
     #[test]
+    fn w52_each_owned_playable_card_previews_without_changing_default_or_shuffle_checks() {
+        let scope=Scope{owner:11,epoch:2,visit:8,since:0};
+        let mut catalog=synthetic_catalog();
+        let mut second=catalog.rows[0].clone();
+        second.id=18;
+        second.playable.as_mut().unwrap().id=18;
+        second.name="Distinct synthetic movie".into();
+        catalog.rows.push(second);
+        for saved in [
+            Selection{owner:11,..Selection::default()},
+            Selection{owner:11,id:9,shuffle:true,resume:true},
+            Selection{owner:99,id:9,shuffle:true,resume:true},
+        ] {
+            let mut rows=Vec::new();
+            append_movie_cards(&mut rows,scope,catalog.stamp(),saved,saved.effective(scope.owner,&catalog),&catalog);
+            let entries=rows.into_iter().map(|row|match row {
+                Row::Button{key,label,checked,..}=>(key,label,checked),
+                _=>panic!("expected real card/control"),
+            }).collect::<Vec<_>>();
+            assert_eq!(entries.len(),4);
+            assert!(entries.iter().all(|(_,_,checked)| !checked));
+            assert_eq!(entries[1].0,catalog.rows[0].key(scope,"preview"));
+            assert_eq!(entries[3].0,catalog.rows[1].key(scope,"preview"));
+            assert!(entries[3].1.contains(catalog.rows[1].name.as_str()));
+        }
+    }
+
+    #[test]
     fn w49_startup_movie_requests_once_per_live_epoch_and_retry_is_bounded() {
         let mut gate = LoadGate::default();
         gate.observe(None);
@@ -830,6 +926,38 @@ mod tests {
         assert!(gate.request((11, 2), false, 51.0, false));
         assert!(gate.request((12, 2), false, 52.0, false));
         assert!(!gate.request((12, 2), false, 53.0, true));
+    }
+
+    #[test]
+    fn w52_startup_available_but_missing_media_can_recheck_only_current_catalog() {
+        let mut catalog = synthetic_catalog();
+        let saved = Selection { owner:11,id:9,resume:true,..Selection::default() };
+        assert!(!catalog.needs_available_refresh(saved,11));
+        // A remembered movie can disappear while another genuine owned
+        // candidate keeps Shuffle effective. Recheck, but never change
+        // that owner's remembered selection just to enable a preview.
+        assert!(catalog.needs_available_refresh(Selection{id:7,shuffle:true,..saved},11));
+        assert!(!catalog.needs_available_refresh(Selection{id:7,shuffle:true,..saved},12));
+        assert!(!Catalog::default().needs_available_refresh(saved,11));
+        assert!(!Catalog::from_inventory(Some(&[])).needs_available_refresh(saved,12));
+        assert!(Catalog::from_inventory(Some(&[])).needs_available_refresh(saved,11));
+        catalog.rows[0].playable=None;
+        assert!(catalog.needs_available_refresh(saved,11));
+        let mut gate=LoadGate::default();
+        assert!(!gate.refresh((11,1),0.0));
+        assert!(!gate.request((11,1),true,1.0,false));
+        assert!(gate.may_refresh(1.0));
+        assert!(gate.refresh((11,1),1.0));
+        assert!(!gate.refresh((11,1),1.0));
+        assert!(!gate.refresh((11,1),15.9));
+        assert!(!gate.refresh((12,2),16.0));
+        assert!(!gate.refresh((11,1),f64::NAN));
+        assert!(gate.refresh((11,1),16.0));
+        assert_eq!(saved.id,9);
+        assert!(saved.resume);
+        assert!(!gate.request((12,2),true,17.0,false));
+        assert!(!gate.refresh((11,1),40.0));
+        assert!(gate.refresh((12,2),17.0));
     }
 
     #[test]
