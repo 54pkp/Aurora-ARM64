@@ -8186,6 +8186,48 @@ impl BigPicture {
         state.composing || state.event_frame == Some(frame) || self.osk.composing()
     }
 
+    // Share only the edit boundary, never composition or clipboard text.
+    fn native_search_replacement_frame(ctx: &egui::Context, visit: u64) -> bool {
+        let key = Id::unique("bp-native-search-ime-input");
+        ctx.data(|d| d.get_temp::<(u64, u64, bool)>(key)) == Some((visit, ctx.cumulative_frame_nr(), true))
+    }
+
+    fn reserve_native_search_ime_input(ctx: &egui::Context, visit: u64, was_composing: bool) {
+        use egui::{Event, ImeEvent, Key};
+        let key = Id::unique("bp-native-search-ime-input");
+        let frame = ctx.cumulative_frame_nr();
+        let earlier = ctx.data(|d| d.get_temp::<(u64, u64, bool)>(key))
+            .filter(|&(old_visit, old_frame, _)| old_visit == visit && old_frame == frame);
+        let replay = earlier.is_some_and(|(_, _, replacement)| replacement);
+        let replacement = ctx.input_mut(|input| {
+            let active = earlier.is_some() || was_composing || input.events.iter().any(|event| match event {
+                Event::Ime(ImeEvent::Preedit { text, .. } | ImeEvent::Commit(text)) => !text.is_empty(),
+                Event::Ime(ImeEvent::DeleteSurrounding { .. }) => true,
+                _ => false,
+            });
+            if !active {
+                return None;
+            }
+            let replacement = !replay && input.events.iter().any(|event|
+                matches!(event, Event::Paste(_) | Event::Cut));
+            input.events.retain(|event| match event {
+                // A literal echo is not a second committed edit. Leave the
+                // actual IME events for Search and explicit paste/cut for its
+                // original physical editor, once for the physical frame.
+                Event::Text(_) => false,
+                Event::Paste(_) | Event::Cut => !replay,
+                Event::Key { key: Key::Enter | Key::Escape | Key::Space | Key::Backspace | Key::Delete
+                    | Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End,
+                    .. } => false,
+                _ => true,
+            });
+            Some(replacement || replay)
+        });
+        if let Some(replacement) = replacement {
+            ctx.data_mut(|d| d.insert_temp(key, (visit, frame, replacement)));
+        }
+    }
+
     fn take_editor_footer_presses(
         &self,
         ctx: &egui::Context,
@@ -8869,6 +8911,8 @@ impl BigPicture {
             && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(
                 egui::ImeEvent::Preedit { .. } | egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled
             ))));
+        let search_system_preedit = page == Page::Search
+            && self.editor_footer_ime.visit == self.page_focus_epoch && self.editor_footer_ime.composing;
         let editor_footer_ime_fenced = self.is_steam_skin()
             && !Self::editor_footer_bindings(&page).is_empty()
             && self.observe_editor_footer_ime(&ctx);
@@ -8974,6 +9018,18 @@ impl BigPicture {
             }
         };
         let owns_launch_edit = !activate_open && launch_edit_scope.is_some();
+        // Search's body is painted after physical editing and key routing.
+        // Reserve only native Search's system IME edges before either can
+        // turn the same candidate into literal input, submission or Back.
+        if page == Page::Search && typing && self.is_steam_skin() && self.active && !self.in_game()
+            && !app.exiting && !activate_open && !self.osk.composing()
+            && ctx.viewport_id() == egui::ViewportId::ROOT && handoff::focused(&ctx)
+            && self.menu.is_none() && self.quick_access.is_none() && self.game_gear_menu.is_none()
+            && !self.guide_chord_sheet && !self.launch_modal_owns_input()
+            && !self.is_lock_screen_active() && self.shortcut_picker.is_none()
+        {
+            Self::reserve_native_search_ime_input(&ctx, self.page_focus_epoch, search_system_preedit);
+        }
         while typing && (!(owns_launch_edit || status_typing || achievement_typing) || handoff::focused(&ctx))
             && (activate_open || !matches!(page, Page::Chat(target)
                 if !self.drafts.accepts_editor_input_for(&app.state, target)))
@@ -13781,6 +13837,51 @@ mod w25_editor_footer_tests {
                 assert_eq!(bp.take_editor_footer_presses(ctx, &page, visit, actual_fence), (!fenced, false));
             }).textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn w52_search_ime_host_routes_literal_paste_once_before_entry() {
+        use egui::{Event, ImeEvent, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut bp = launcher();
+        bp.open(Page::Search, 1.0);
+        bp.close_osk();
+        let visit = bp.page_focus_epoch;
+        let mut draft = String::new();
+        bp.osk.sync_target(screens::search_input_id(), &draft);
+        let paste = "  newest \u{661f}\u{6cb3}  ";
+        let mut first = true;
+        ctx.run_ui(Default::default(), |ui| {
+            if !std::mem::take(&mut first) { return; }
+            let ctx = ui.ctx();
+            ctx.input_mut(|i| i.events.extend([
+                Event::Ime(ImeEvent::Commit("\u{65e7}".into())),
+                Event::Text("\u{65e7}".into()),
+                key(Key::Enter, true, false, Modifiers::NONE),
+                Event::Paste(paste.into()),
+            ]));
+            BigPicture::reserve_native_search_ime_input(ctx, visit, true);
+            assert!(BigPicture::native_search_replacement_frame(ctx, visit));
+            assert!(!BigPicture::native_search_replacement_frame(ctx, visit + 1));
+            assert!(ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Ime(ImeEvent::Commit(_))))));
+            assert!(osk::edit_physical_segment(&mut bp.osk, &mut draft, ctx, false, false, true, false).0);
+            assert_eq!(draft, paste);
+            assert!(!input::keyboard_root(ctx, true, false).contains(&Press::A));
+            ctx.input_mut(|i| i.events.extend([Event::Text("echo".into()), Event::Paste(paste.into())]));
+            BigPicture::reserve_native_search_ime_input(ctx, visit, false);
+            assert!(!osk::edit_physical_segment(&mut bp.osk, &mut draft, ctx, false, false, true, false).0);
+            assert_eq!(draft, paste);
+        }).textures_delta.clear();
+        let mut first = true;
+        ctx.run_ui(Default::default(), |ui| {
+            if !std::mem::take(&mut first) { return; }
+            let ctx = ui.ctx();
+            ctx.input_mut(|i| i.events.push(Event::Text("z".into())));
+            BigPicture::reserve_native_search_ime_input(ctx, visit, false);
+            assert!(!BigPicture::native_search_replacement_frame(ctx, visit));
+            assert!(osk::edit_physical_segment(&mut bp.osk, &mut draft, ctx, false, false, true, false).0);
+            assert_eq!(draft, format!("{paste}z"));
+        }).textures_delta.clear();
     }
 
     #[test]

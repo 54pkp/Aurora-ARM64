@@ -221,6 +221,17 @@ impl Visit {
         (changed, arrival_changed && back && !changed)
     }
 
+    /// Only Store authority changed. The same Search visit, edited text
+    /// and local identity remain eligible for fresh paint-level focus proof.
+    pub(super) fn only_store_authority_changed(
+        &self, owner: &Owner, query: &str, edit_epoch: u64, arrival: u64,
+    ) -> bool {
+        self.arrival == Some(arrival)
+            && self.query == query
+            && self.edit_epoch == edit_epoch
+            && self.owner.as_ref().is_some_and(|old| old != owner && old.keeps_category_for(owner))
+    }
+
     /// Carry a paint-only local focus target across an availability change.
     /// The old input key and all Store projection state still retire in sync;
     /// only the current grid can attest that the re-keyed row still exists.
@@ -236,14 +247,7 @@ impl Visit {
         let local = focused.filter(|&anchor| {
             self.focus_anchor == Some(anchor)
                 && self.anchor_current(anchor)
-                && self.arrival == Some(arrival)
-                && self.query == query
-                && self.edit_epoch == edit_epoch
-                && self.owner.as_ref().is_some_and(|old| {
-                    old != &owner
-                        && old.country == owner.country
-                        && old.keeps_category_for(&owner)
-                })
+                && self.only_store_authority_changed(&owner, query, edit_epoch, arrival)
                 && matches!(
                     anchor,
                     FocusAnchor::Row(RowKey { source: Source::Library, .. })
@@ -1089,6 +1093,40 @@ mod tests {
 
         assert!(view.sync_session((7, 20)));
         assert!(view.sync_with_local_focus(offline, query, 1, 8, false, Some(local)).2.is_none());
+    }
+
+    #[test]
+    fn w52_search_ime_cross_page_revoke_old_store_key_keep_exact_local_back_focus() {
+        let known = owner(7, "schinese");
+        let waiting = Owner { country: None, ..known.clone() };
+        let session = (7, 19);
+        let query = "\u{661f}\u{6cb3} xing";
+        let mut visit = Visit::default();
+        visit.sync_session(session);
+        visit.sync(waiting.clone(), query, 1, 8, false);
+        let stale = visit.key(Source::Store, 42);
+        visit.observe_store(true, &Projection::<()>::Loading);
+        let before = FocusAnchor::Row(visit.key(Source::Library, 42));
+        visit.remember_focus(before);
+        assert!(visit.only_store_authority_changed(&known, query, 1, 8));
+        assert!(!visit.only_store_authority_changed(&known, query, 1, 9));
+        assert!(!visit.only_store_authority_changed(&known, query, 2, 8));
+        let (changed, returned, retained) =
+            visit.sync_with_local_focus(known.clone(), query, 1, 8, false, Some(before));
+        let current = FocusAnchor::Row(visit.key(Source::Library, 42));
+        assert_eq!((changed, returned, retained), (true, false, Some(current)));
+        assert_ne!(current, before);
+        assert!(!visit.current(stale, &known, query, 1));
+        assert!(visit.focus_anchor().is_none(), "a rekey does not itself admit activation");
+
+        // Confirmed current paint, then a detail round-trip. An expired Store
+        // answer for the same numeric AppID cannot commandeer the local row.
+        assert_eq!(visit.reconcile_focus(Some(current), false), None);
+        assert_eq!(visit.sync(known.clone(), query, 1, 9, true), (false, true));
+        assert_eq!(visit.focus_anchor(), Some(current));
+        assert!(!visit.current(stale, &known, query, 1));
+        assert_eq!(visit.store_poll(&waiting, session, query, 1, query, false), None);
+        assert_eq!(visit.store_poll(&known, session, query, 1, query, false), Some(true));
     }
 
     #[test]
