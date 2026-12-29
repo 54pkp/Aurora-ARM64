@@ -7570,7 +7570,12 @@ fn qa_perf_reset(rows: &mut DrawerRows<'_>, has_override: bool) -> bool {
 // register a focus, pointer or step target while the backend is unavailable.
 fn qa_steam_perf_preset(rows: &mut DrawerRows<'_>, step: Step, label: &str, value: &str, enabled: bool) -> (i32, bool) {
     let item = qa_id("perf-armada-profile");
-    let rect = steam_qam_field_rect(rows, 86.0);
+    let bleed = steam_skin_panels::QAM_CONTENT_PAD_X * rows.s;
+    let row_span = Rangef::new(rows.span.min - bleed, rows.span.max + bleed);
+    let height = qam::panel_paint::qam_dropdown_row_height(
+        rows.ui.painter(), row_span, rows.span, label, value, rows.s,
+    );
+    let rect = steam_qam_field_rect(rows, height);
     if !enabled {
         let mut painter = rows.ui.painter().with_clip_rect(rows.ui.painter().clip_rect().intersect(rows.clip));
         painter.set_opacity(rows.ui.opacity() * 0.55);

@@ -996,8 +996,16 @@ fn stacked_readout(p: &Painter, width: f32, s: f32, label: &str, label_width: f3
     );
     let value = wrap_performance_field(p, value, w::font_medium(font_size), Color32::PLACEHOLDER, width);
     let value_y = (28.0 * s).max(7.0 * s + label.size().y + 4.0 * s);
-    let height = MIN_READOUT_ROW.max(((value_y + value.size().y) / s + 8.0).ceil());
+    let height = ((value_y + value.size().y) / s + 8.0).ceil();
     StackedReadout { label, value, value_y, height }
+}
+
+fn readout_min_height(kind: ReadoutKind) -> f32 {
+    if matches!(kind, ReadoutKind::GlobalProfile | ReadoutKind::PerGameProfile) {
+        64.0
+    } else {
+        MIN_READOUT_ROW
+    }
 }
 
 /// Use the same text and width as the painter before Focus registers the row.
@@ -1010,9 +1018,9 @@ pub(crate) fn readout_row_height(p: &Painter, row_width: f32, scale: f32, kind: 
     let label_width = paint::text_width(p, label, w::font_semibold(font_size));
     let value_width = paint::text_width(p, value, w::font_medium(font_size));
     if !value.contains('\n') && inline_readout(width, label_width, value_width, s) {
-        MIN_READOUT_ROW
+        readout_min_height(kind)
     } else {
-        stacked_readout(p, width, s, label, label_width, value).height
+        stacked_readout(p, width, s, label, label_width, value).height.max(readout_min_height(kind))
     }
 }
 
@@ -1060,14 +1068,26 @@ pub(crate) fn draw_readout(
         )
     };
     p.rect_filled(rect, primitives::corner_radius(2.0 * s), bg);
-    p.text(
-        rect.left_center() + egui::vec2(22.0 * s, 0.0),
-        Align2::CENTER_CENTER,
-        icon,
-        w::font(20.0 * s),
-        icon_fg,
-    );
     let (left, width) = readout_columns(rect.width(), s);
+    // A narrowed icon lane must shrink with its copy inset, rather than
+    // drawing the fixed-size icon across the translated profile text.
+    if matches!(model.kind, K::GlobalProfile | K::PerGameProfile) {
+        let icon_lane = Rect::from_min_max(rect.min, pos2(rect.left() + left, rect.bottom()));
+        let icon_x = (22.0 * s).min(left * 0.5 + s);
+        let icon_size = (20.0 * s).min((2.0 * icon_x.min(left - icon_x) - 2.0 * s).max(1.0));
+        let icon_clip = visible.intersect(icon_lane);
+        if icon_clip.is_positive() {
+            p.with_clip_rect(icon_clip).text(
+                rect.left_center() + egui::vec2(icon_x, 0.0),
+                Align2::CENTER_CENTER, icon, w::font(icon_size), icon_fg,
+            );
+        }
+    } else {
+        p.text(
+            rect.left_center() + egui::vec2(22.0 * s, 0.0),
+            Align2::CENTER_CENTER, icon, w::font(20.0 * s), icon_fg,
+        );
+    }
     let left = rect.left() + left;
     let font_size = SpTypography::ACTIVITY_META * s;
     let title_width = paint::text_width(&p, label, w::font_semibold(font_size));
@@ -1080,33 +1100,11 @@ pub(crate) fn draw_readout(
             w::font_medium(font_size), value_fg, value_width + 1.0);
         return;
     }
-    // Fixed-height profile rows are owned by another caller. Preserve their
-    // established pill layout; diagnostic rows have already reserved the
-    // full measured stack in perf_status before reaching this painter.
-    if !matches!(model.kind, K::GlobalProfile | K::PerGameProfile) {
-        let stack = stacked_readout(&p, width, s, label, title_width, model.value);
-        p.galley(pos2(left, rect.top() + 7.0 * s), stack.label, title_fg);
-        p.galley(pos2(left, rect.top() + stack.value_y), stack.value, value_fg);
-        return;
-    }
-    paint::line(
-        &p,
-        pos2(left, rect.top() + 7.0 * s),
-        Align2::LEFT_TOP,
-        label,
-        w::font_semibold(stacked_label_size(font_size, width, title_width)),
-        title_fg,
-        width,
-    );
-    paint::wrapped(
-        &p,
-        pos2(left, rect.top() + 28.0 * s),
-        model.value,
-        w::font_medium(SpTypography::ACTIVITY_META * s),
-        value_fg,
-        width,
-        2,
-    );
+    // Profile scope and diagnostic rows now both reserve this exact stack at
+    // their production allocation point. Keep the supplied value intact.
+    let stack = stacked_readout(&p, width, s, label, title_width, model.value);
+    p.galley(pos2(left, rect.top() + 7.0 * s), stack.label, title_fg);
+    p.galley(pos2(left, rect.top() + stack.value_y), stack.value, value_fg);
 }
 
 fn stacked_label_size(size: f32, available: f32, measured: f32) -> f32 {
@@ -2041,6 +2039,137 @@ mod tests {
             );
         }
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_qam_profile_dropdown_preserves_long_copy_and_indicator_in_both_shells() {
+        use super::super::{panel_paint as pp, rail};
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let title = "Профиль производительности";
+        let value = "Current sustained high performance profile unavailable";
+        for game in [false, true] {
+            for zoom in [100, 150, 200] {
+                let host = if game { screen } else {
+                    Rect::from_min_max(screen.min, pos2(screen.right(), screen.bottom() - 41.5 * 1.42))
+                };
+                let (layout, s) = rail::compute_calibrated_qam_layout(host, 1.90, 1.0, zoom, false, 1.0, game);
+                let expected_width = if game { 660.0 } else { 492.03 * f32::from(zoom) / 100.0 };
+                assert!((layout.panel_rect.width() - expected_width).abs() < 0.5);
+                assert_eq!(layout.rail_rect.right(), layout.content_pane.left());
+                assert_eq!(layout.header_rect.bottom(), layout.viewport.top());
+                assert!(layout.viewport.bottom() < layout.panel_rect.bottom());
+                let span = pp::qam_content_span(layout.content_pane, s);
+                let row = Rangef::new(span.min - 16.0*s, span.max + 16.0*s);
+                for focused in [false, true] {
+                    let ctx = egui::Context::default();
+                    ui::install_fonts(&ctx);
+                    let mut bounds = Rect::NOTHING;
+                    let mut compact_height = 0.0;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), ..Default::default()
+                    }, |ui| {
+                        let p = ui.painter().with_clip_rect(layout.viewport);
+                        compact_height = pp::qam_dropdown_row_height(&p, row, span, "Performance profile", "Balanced", s);
+                        let height = pp::qam_dropdown_row_height(&p, row, span, title, value, s);
+                        bounds = Rect::from_min_size(pos2(row.min, layout.viewport.top() + 4.0*s),
+                            vec2(row.span(), height*s));
+                        pp::paint_qam_dropdown_row(&p, bounds, span, title, value, focused, s);
+                    });
+                    out.textures_delta.clear();
+                    if zoom == 100 {
+                        assert!((compact_height - 86.0).abs() < 0.01);
+                    }
+                    assert!(bounds.bottom() <= layout.viewport.bottom());
+                    let locate = |expected: &str| out.shapes.iter().find_map(|shape| match &shape.shape {
+                        Shape::Text(t) if t.galley.job.text == expected => {
+                            let ink = Rect::from_min_size(t.pos, t.galley.size());
+                            assert!(!t.galley.elided, "{expected}");
+                            assert!(shape.clip_rect.expand(0.5).contains_rect(ink), "{expected}: {ink:?}");
+                            assert!(layout.viewport.expand(0.5).contains_rect(ink));
+                            Some(ink)
+                        }
+                        _ => None
+                    }).expect("complete translated field");
+                    let label = locate(title);
+                    let selected = locate(value);
+                    let indicator = out.shapes.iter().find_map(|shape| match &shape.shape {
+                        Shape::Path(path) if path.points.len() == 3 => {
+                            Some(path.points.iter().map(|pt| pt.x).fold(f32::INFINITY, f32::min))
+                        }
+                        _ => None
+                    }).expect("downward indicator");
+                    assert!(label.bottom() < selected.top());
+                    assert!(selected.right() + 0.5 < indicator, "selected value encroached on the arrow");
+                    if game && zoom == 200 {
+                        assert!(bounds.height() > 86.0*s, "long copy must grow the scroll row, not the panel");
+                        // The logical row has the same size when scrolled
+                        // partly out of view; nothing escapes the body clip.
+                        let cut = bounds.translate(vec2(0.0, layout.viewport.bottom() - bounds.center().y));
+                        assert!(cut.top() < layout.viewport.bottom() && cut.bottom() > layout.viewport.bottom());
+                        let mut clipped = ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(screen), ..Default::default()
+                        }, |ui| pp::paint_qam_dropdown_row(
+                            &ui.painter().with_clip_rect(layout.viewport),
+                            cut, span, title, value, focused, s,
+                        ));
+                        clipped.textures_delta.clear();
+                        let field_shapes: Vec<_> = clipped.shapes.iter().filter(|shape| match &shape.shape {
+                            Shape::Text(t) => t.galley.job.text == title || t.galley.job.text == value,
+                            Shape::Path(path) => path.points.len() == 3,
+                            _ => false,
+                        }).collect();
+                        assert!(!field_shapes.is_empty());
+                        for shape in field_shapes {
+                            assert!(layout.viewport.expand(0.01).contains_rect(shape.clip_rect));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_qam_profile_readout_reserves_multiline_game_name_and_separate_icon() {
+        use super::super::{panel_paint as pp, rail};
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let value = "Per-game · A Very Long Game Title With Extended Alternate Localized Name (#553420)";
+        for zoom in [100, 150, 200] {
+            let (layout, s) = rail::compute_calibrated_qam_layout(screen, 1.90, 1.0, zoom, false, 1.0, true);
+            let span = pp::qam_content_span(layout.content_pane, s);
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut bounds = Rect::NOTHING;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                let height = readout_row_height(ui.painter(), span.span(), s, ReadoutKind::PerGameProfile, value);
+                bounds = Rect::from_min_size(pos2(span.min, layout.viewport.top() + 4.0*s),
+                    vec2(span.span(), height*s));
+                let model = PerformanceReadout { kind: ReadoutKind::PerGameProfile, value, alert: false };
+                draw_readout(ui, bounds, layout.viewport, s, true, &model);
+            });
+            out.textures_delta.clear();
+            assert!(bounds.bottom() <= layout.viewport.bottom());
+            if zoom == 200 {
+                assert!(bounds.height() > 64.0*s);
+            }
+            let (icon, heading) = readout_icon_label(ReadoutKind::PerGameProfile);
+            let find = |expected: &str| out.shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Text(t) if t.galley.job.text == expected => Some((Rect::from_min_size(t.pos, t.galley.size()), shape.clip_rect, t.galley.rows.len(), t.galley.elided)),
+                _ => None,
+            }).expect("complete supplied readout");
+            let (heading, heading_clip, _, heading_elided) = find(heading);
+            let (copy, copy_clip, lines, copy_elided) = find(value);
+            let (icon, icon_clip, _, _) = find(icon);
+            assert!(!heading_elided && !copy_elided);
+            assert!(heading_clip.expand(0.5).contains_rect(heading));
+            assert!(copy_clip.expand(0.5).contains_rect(copy));
+            assert!(icon_clip.right() <= copy.left() + 0.01);
+            assert!(icon.intersect(icon_clip).right() <= copy.left() + 0.01);
+            assert!(heading.bottom() < copy.top());
+            assert!(lines > 1);
+            assert!(ctx.read_response(Id::unique(("bp-qa", "perf-profile-scope"))).is_none());
+        }
     }
 
     #[test]

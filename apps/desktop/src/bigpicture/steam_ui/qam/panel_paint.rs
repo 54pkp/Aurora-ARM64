@@ -1786,7 +1786,103 @@ pub fn paint_soundtrack_card(
 }
 
 
-/// Paint a QAM dropdown/combobox row (`性能配置文件` -> `均衡 ▾`).
+const PROFILE_DROPDOWN_ROW_CSS: f32 = 86.0;
+const PROFILE_DROPDOWN_FACE_TOP_CSS: f32 = 36.0;
+const PROFILE_DROPDOWN_FACE_HEIGHT_CSS: f32 = 40.0;
+const PROFILE_DROPDOWN_TAIL_CSS: f32 = 10.0;
+
+struct ProfileDropdownColumns {
+    title: Rangef,
+    face: Rangef,
+    value: Rangef,
+    chevron_x: f32,
+    chevron_scale: f32,
+}
+
+fn profile_dropdown_columns(
+    row: Rangef, content: Rangef, s: f32,
+) -> Option<ProfileDropdownColumns> {
+    let title = Rangef::new(row.min.max(content.min), row.max.min(content.max));
+    let face_width = (title.span() + 2.2 * s).min(row.span() - (27.0 * s).min(row.span() * 0.4))
+        .min(row.max - title.min);
+    if !(title.span() > 1.0 && face_width > 1.0) {
+        return None;
+    }
+    let face = Rangef::new(title.min, title.min + face_width);
+    let chevron_scale = s.min(face_width / 54.0);
+    let chevron_x = face.max - 23.0 * chevron_scale;
+    let value = Rangef::new(face.min + (15.5 * s).min(face_width * 0.2),
+        chevron_x - 10.0 * chevron_scale);
+    Some(ProfileDropdownColumns { title, face, value, chevron_x, chevron_scale })
+}
+
+fn profile_dropdown_copy(
+    p: &Painter, text: &str, width: f32, s: f32, max_height: Option<f32>,
+) -> std::sync::Arc<egui::Galley> {
+    let font = font_regular(16.0 * s);
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font.clone(), Color32::PLACEHOLDER, width);
+    job.wrap.break_anywhere = text.split_whitespace().any(|word|
+        p.layout_no_wrap(word.to_owned(), font.clone(), Color32::PLACEHOLDER).size().x > width);
+    if let Some(height) = max_height {
+        let line = p.layout_no_wrap("Ag".to_owned(), font, Color32::PLACEHOLDER).size().y;
+        job.wrap.max_rows = (height / line.max(1.0)).floor().max(1.0) as usize;
+        job.wrap.overflow_character = Some('\u{2026}');
+    }
+    p.layout_job(job)
+}
+
+struct ProfileDropdownText {
+    title: std::sync::Arc<egui::Galley>,
+    value: std::sync::Arc<egui::Galley>,
+    face_top: f32,
+    face_height: f32,
+}
+
+impl ProfileDropdownText {
+    fn measure(p: &Painter, columns: &ProfileDropdownColumns, label: &str, value: &str, s: f32) -> Self {
+        let title = profile_dropdown_copy(p, label, columns.title.span(), s, None);
+        let value = profile_dropdown_copy(p, value, columns.value.span(), s, None);
+        let face_top = (PROFILE_DROPDOWN_FACE_TOP_CSS * s).max(title.size().y + 4.0 * s);
+        let face_height = (PROFILE_DROPDOWN_FACE_HEIGHT_CSS * s).max(value.size().y + 4.0 * s);
+        Self { title, value, face_top, face_height }
+    }
+
+    fn height(&self, s: f32) -> f32 {
+        PROFILE_DROPDOWN_ROW_CSS.max((self.face_top + self.face_height) / s + PROFILE_DROPDOWN_TAIL_CSS)
+    }
+}
+
+/// The CSS height of the exact painted row. Keep the reference's 86 CSS px
+/// when the translated copy fits; grow vertically instead of growing the rail.
+pub fn qam_dropdown_row_height(
+    p: &Painter, row: Rangef, content: Rangef, label: &str, value: &str, scale: f32,
+) -> f32 {
+    let s = sanitize_scale(scale);
+    profile_dropdown_columns(row, content, s).map_or(PROFILE_DROPDOWN_ROW_CSS, |columns|
+        ProfileDropdownText::measure(p, &columns, label, value, s).height(s))
+}
+
+fn paint_profile_dropdown_copy(
+    p: &Painter, lane: Rect, center_y: f32, text: &str, galley: std::sync::Arc<egui::Galley>,
+    s: f32, ink: Color32,
+) {
+    let visible = lane.intersect(p.clip_rect());
+    if !visible.is_positive() {
+        return;
+    }
+    let galley = if galley.size().y > lane.height() + 0.01 {
+        // A caller with an undersized row must not borrow another row's
+        // space or the indicator lane, even during a clipped scroll frame.
+        profile_dropdown_copy(p, text, lane.width(), s, Some(lane.height()))
+    } else {
+        galley
+    };
+    let top = (center_y - galley.size().y * 0.5)
+        .clamp(lane.top(), (lane.bottom() - galley.size().y).max(lane.top()));
+    p.with_clip_rect(visible).galley(pos2(lane.left(), top), galley, ink);
+}
+
+/// Paint a QAM dropdown/combobox row (heading, selected value and down indicator).
 pub fn paint_qam_dropdown_row(
     p: &Painter,
     row_rect: Rect,
@@ -1812,26 +1908,29 @@ fn paint_qam_dropdown_row_sep(
 ) {
     let s = sanitize_scale(scale);
     let clip = row_rect.intersect(p.clip_rect());
-    if !clip.is_positive() {
+    if !rect_is_finite(row_rect) || !clip.is_positive() {
         return;
     }
+    let row = Rangef::new(row_rect.left(), row_rect.right());
+    let Some(columns) = profile_dropdown_columns(row, content_span_x, s) else { return };
+    let measured = ProfileDropdownText::measure(p, &columns, label, selected_value, s);
     let sp = p.with_clip_rect(clip);
     if focused {
         sp.rect_filled(row_rect, corner_radius(2.0 * s), QamPalette::SURFACE_15);
     }
     let ink = if focused { QamPalette::WHITE } else { QamPalette::FIELD_LABEL_INK };
-    // Official DOM node 36: `rect=[64, 219, 268, 20]` -> vertical center at `row_rect.top() + 18.8 CSS`.
-    sp.text(
-        pos2(content_span_x.min, row_rect.top() + 18.8 * s),
-        Align2::LEFT_CENTER,
-        label,
-        font_regular(16.0 * s),
-        ink,
-    );
+    let (face_top, face_height) = if row_rect.height() + 0.01 >= measured.height(s) * s {
+        (measured.face_top, measured.face_height)
+    } else {
+        (PROFILE_DROPDOWN_FACE_TOP_CSS * s, PROFILE_DROPDOWN_FACE_HEIGHT_CSS * s)
+    };
     let box_rect = Rect::from_min_size(
-        pos2(content_span_x.min, row_rect.top() + 36.0 * s),
-        vec2((content_span_x.span() + 2.2 * s).min(row_rect.width() - 27.0 * s), 40.0 * s),
+        pos2(columns.face.min, row_rect.top() + face_top), vec2(columns.face.span(), face_height),
     );
+    // The ordinary one-line label remains centered at the reference +18.8 CSS.
+    let title_lane = Rect::from_min_max(pos2(columns.title.min, row_rect.top() + 2.0 * s),
+        pos2(columns.title.max, box_rect.top() - 2.0 * s));
+    paint_profile_dropdown_copy(&sp, title_lane, row_rect.top() + 18.8 * s, label, measured.title, s, ink);
     let (box_bg, box_fg) = if focused {
         for (dy, alpha) in [(1.5_f32, 34u8), (3.5, 22u8), (5.5, 10u8)] {
             sp.rect_filled(
@@ -1845,22 +1944,20 @@ fn paint_qam_dropdown_row_sep(
         (QamPalette::SURFACE_15, QamPalette::FIELD_LABEL_INK)
     };
     sp.rect_filled(box_rect, corner_radius(2.0 * s), box_bg);
-    sp.text(
-        pos2(box_rect.left() + 15.5 * s, box_rect.center().y - 1.0 * s),
-        Align2::LEFT_CENTER,
-        selected_value,
-        font_regular(16.0 * s),
-        box_fg,
-    );
-    // Downward chevron triangle on right (`svg [302, 257, 16, 16]` -> `cx = box.right - 23 CSS`).
-    let cx = box_rect.right() - 23.0 * s;
+    let value_lane = Rect::from_min_max(pos2(columns.value.min, box_rect.top() + 2.0 * s),
+        pos2(columns.value.max, box_rect.bottom() - 2.0 * s));
+    paint_profile_dropdown_copy(&sp, value_lane, box_rect.center().y - 1.0 * s,
+        selected_value, measured.value, s, box_fg);
+    // Reserve the right lane for the reference down indicator even under zoom.
+    let cx = columns.chevron_x;
     let cy = box_rect.center().y + 0.4 * s;
+    let c = columns.chevron_scale;
     poly(
         &sp,
         vec![
-            pos2(cx - 5.8 * s, cy - 3.0 * s),
-            pos2(cx + 5.8 * s, cy - 3.0 * s),
-            pos2(cx, cy + 4.0 * s),
+            pos2(cx - 5.8 * c, cy - 3.0 * c),
+            pos2(cx + 5.8 * c, cy - 3.0 * c),
+            pos2(cx, cy + 4.0 * c),
         ],
         box_fg,
     );
@@ -3066,7 +3163,10 @@ fn paint_performance_body(
 
     // 3. Performance profile dropdown (`y=209..295 CSS`, label `219`, box `245..285`,
     //    separator at `295 CSS` -> `476px`).
-    let dd_row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + 86.0 * s));
+    let dd_height = qam_dropdown_row_height(
+        p, Rangef::new(pane_l, pane_r), span, v.profile_label, v.profile_value, s,
+    );
+    let dd_row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + dd_height * s));
     match row_clip_decision(dd_row, viewport, allow_partial) {
         RowVisibility::Paint(c) => {
             paint_qam_dropdown_row_sep(

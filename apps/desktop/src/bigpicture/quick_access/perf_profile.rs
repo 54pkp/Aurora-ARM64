@@ -7366,7 +7366,10 @@ fn scope_row(rows: &mut DrawerRows<'_>, scope: ProfileScope, state: &client::Sta
         }
     };
     if super::is_steam_skin(rows.ui.ctx()) {
-        super::draw_steam_performance_readout(rows, "perf-profile-scope", 64.0, kind, &value, false);
+        let height = super::super::steam_ui::qam::performance::readout_row_height(
+            rows.ui.painter(), rows.span.span(), rows.s, kind, &value,
+        ).max(64.0);
+        super::draw_steam_performance_readout(rows, "perf-profile-scope", height, kind, &value, false);
         return;
     }
     let rect = rows.next_rect(64.0);
