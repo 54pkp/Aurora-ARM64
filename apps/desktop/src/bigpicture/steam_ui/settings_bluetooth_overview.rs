@@ -196,6 +196,10 @@ pub(super) fn draw(
     let focus = if active { focus } else { &mut passive };
     let hit_clip = if active { clip } else { Rect::NOTHING };
     let p = ui.painter().with_clip_rect(clip);
+    // Same actual global setting and outline as the Back row. The readouts
+    // still retain their own scroll/focus IDs, not a synthetic device action.
+    let high_contrast = ui.ctx().data(|data|
+        data.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false));
     let row = |y, height| super::settings_detail_row(span, y, height, s);
     let (first, back) = draw_cached_back(
         ui, focus, back_id(), clip, span, start_y, s, active, place, t!("Cached device overview"),
@@ -224,7 +228,12 @@ pub(super) fn draw(
         let rect = row(y, layout.row_height(61.0, s));
         y = rect.bottom();
         let id = info_id(key);
-        let hit = focus.item(ui, id, rect, hit_clip, place);
+        let hit = {
+            // Keep pointer/DPAD focus and the reader registration, but a
+            // read-only count is not a confirmation action or a control.
+            let _readout_cue = super::super::nav_sound::mute_generic_focus_cues(ui.ctx());
+            focus.item(ui, id, rect, hit_clip, place)
+        };
         if active && hit.focused {
             focused_readout = Some((id, rect));
         }
@@ -235,15 +244,22 @@ pub(super) fn draw(
         let painter = p.with_clip_rect(visible);
         if hit.focused {
             focus.hide_ring();
-            painter.rect_filled(
-                rect,
-                primitives::corner_radius(4.0 * s),
-                SpPalette::GREYNEUTRAL_8,
-            );
+            let radius = primitives::corner_radius(4.0 * s);
+            painter.rect_filled(rect, radius, SpPalette::GREYNEUTRAL_8);
+            if high_contrast {
+                painter.rect_stroke(rect, radius,
+                    egui::Stroke::new((2.0 * s).max(1.5), SpPalette::FOCUS_BG),
+                    egui::StrokeKind::Inside);
+            }
         }
         layout.paint(&painter, rect);
     }
-    reveal_reflow(ui, focus, back_id(), clip, start_y, focused_readout);
+    // A covered/passive duplicate paint must not clear the active owner's
+    // previous geometry observation in this context. The shared helper
+    // already rejects nonadjacent frames when the leaf is actually reopened.
+    if active {
+        reveal_reflow(ui, focus, back_id(), clip, start_y, focused_readout);
+    }
     BodyResult { next_y: y, action }
 }
 
@@ -459,6 +475,91 @@ mod tests {
         // itself was delayed beyond the sample lease.
         duplicate.0 = now + CACHE_TTL;
         assert_eq!(project(Some(&duplicate), duplicate.0), DeviceOverview::default());
+    }
+
+    #[test]
+    fn w51_same_long_names_remain_distinct_and_case_duplicate_retires_count() {
+        let now = Instant::now();
+        let mut cache = publication(now);
+        let label = "Synthetic identical label ".repeat(12);
+        let first = parse_bluetoothctl_info(&format!(
+            "Device 02:AB:00:00:00:01\nName: {label}\nPaired: yes\nConnected: yes"
+        )).unwrap();
+        let second = parse_bluetoothctl_info(&format!(
+            "Device 02:AB:00:00:00:02\nName: {label}\nPaired: yes\nConnected: no"
+        )).unwrap();
+        cache.1.devices = vec![first.clone(), second];
+        let observed = project(Some(&cache), now);
+        assert_eq!((observed.paired, observed.connected, observed.unknown), (Some(2), Some(1), None));
+        let mut conflicting = first;
+        conflicting.mac = conflicting.mac.to_ascii_lowercase();
+        conflicting.connected = false;
+        cache.1.devices.insert(0, conflicting);
+        let duplicate = project(Some(&cache), now);
+        assert_eq!((duplicate.paired, duplicate.connected, duplicate.unknown), (Some(1), None, Some(1)));
+        cache.1.devices.reverse();
+        assert_eq!(project(Some(&cache), now), duplicate, "publication ordering is not an identity");
+        assert_eq!(project(Some(&cache), now + CACHE_TTL), DeviceOverview::default());
+    }
+
+    #[test]
+    fn w51_cached_readout_high_contrast_stroke_tracks_actual_focus_at_scaled_text() {
+        use crate::bigpicture::steam_ui::settings_paint;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 720.0));
+        let pane = Rect::from_min_size(egui::pos2(250.0, 12.0), vec2(180.0, 690.0));
+        let overview = DeviceOverview { radio: CachedRadio::Unavailable, ..Default::default() };
+        for scale in [1.0, 1.25, 1.5] {
+            for pct in [100_u8, 125, 150] {
+                for high_contrast in [false, true] {
+                    let ctx = egui::Context::default();
+                    settings_paint::publish_native_text_scale(&ctx, pct);
+                    ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), high_contrast));
+                    let mut focus = Focus::default();
+                    let mut focused_rect = Rect::NOTHING;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        focus.current = Some(info_id("paired"));
+                        focus.begin(ui, None, true);
+                        let body = draw(ui, &mut focus, pane, pane.x_range(), pane.top(), scale, true, Place::Page, &overview);
+                        assert_eq!(body.action, None, "readout confirm never acts");
+                        assert_eq!(focus.current, Some(info_id("paired")));
+                        focused_rect = focus.focused().expect("actual readout registration").0;
+                        assert!(pane.contains_rect(focused_rect));
+                        assert!(body.next_y > focused_rect.bottom());
+                    });
+                    out.textures_delta.clear();
+                    assert_eq!(out.shapes.iter().filter(|shape| matches!(&shape.shape, Shape::Rect(r)
+                        if r.rect == focused_rect && r.stroke.color == SpPalette::FOCUS_BG
+                            && r.stroke.width >= 1.5 && r.stroke_kind == egui::StrokeKind::Inside)).count(),
+                        usize::from(high_contrast));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w51_passive_paint_cannot_erase_owner_reflow_observation() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
+        let old = Rect::from_min_size(egui::pos2(240.0, 20.0), vec2(460.0, 660.0));
+        let next = Rect::from_min_size(old.min, vec2(180.0, 100.0));
+        let ctx = egui::Context::default();
+        let overview = DeviceOverview::default();
+        let mut focus = Focus::default();
+        let id = info_id("connected");
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.current = Some(id);
+            focus.begin(ui, None, false);
+            assert_eq!(draw(ui, &mut focus, old, old.x_range(), old.top(), 1.0, true, Place::Page, &overview).action, None);
+            assert!(old.contains_rect(focus.focused().unwrap().0));
+            assert_eq!(draw(ui, &mut focus, old, old.x_range(), old.top(), 1.0, false, Place::Page, &overview).action, None);
+            assert_eq!(focus.current, Some(id));
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            assert_eq!(draw(ui, &mut focus, next, next.x_range(), next.top(), 1.0, true, Place::Page, &overview).action, None);
+            assert_eq!(focus.current, Some(id));
+            assert!(!next.intersects(focus.focused().unwrap().0));
+            assert!(focus.moved, "same active focus must reveal after actual viewport reflow");
+        }).textures_delta.clear();
     }
 
     #[test]
