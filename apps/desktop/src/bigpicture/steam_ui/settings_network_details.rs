@@ -600,6 +600,9 @@ pub(super) fn draw_with_ipv6(
     }
     let hit_clip = if active { clip } else { Rect::NOTHING };
     let p = ui.painter().with_clip_rect(clip);
+    let high_contrast = ui.ctx().data(|data| {
+        data.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+    });
     let row = |y, height| super::settings_detail_row(span, y, height, s);
     let (first, back) = draw_cached_back(
         ui, focus, back_id(), clip, span, start_y, s, active, place, t!("Cached network details"),
@@ -629,15 +632,24 @@ pub(super) fn draw_with_ipv6(
         let painter = p.with_clip_rect(visible);
         if hit.focused {
             focus.hide_ring();
-            painter.rect_filled(
-                rect,
-                primitives::corner_radius(4.0 * s),
-                SpPalette::GREYNEUTRAL_8,
-            );
+            let radius = primitives::corner_radius(4.0 * s);
+            painter.rect_filled(rect, radius, SpPalette::GREYNEUTRAL_8);
+            if high_contrast {
+                painter.rect_stroke(
+                    rect,
+                    radius,
+                    egui::Stroke::new((2.0 * s).max(1.5), SpPalette::FOCUS_BG),
+                    egui::StrokeKind::Inside,
+                );
+            }
         }
         layout.paint(&painter, rect);
     }
-    reveal_reflow(ui, focus, back_id(), clip, start_y, focused_readout);
+    // A covered copy has no active focus, but it must not erase the
+    // owner's geometry observation for the next active frame.
+    if active {
+        reveal_reflow(ui, focus, back_id(), clip, start_y, focused_readout);
+    }
     BodyResult { next_y: y, action }
 }
 
@@ -942,6 +954,81 @@ mod tests {
         assert!(reached_row(Rect::from_min_max(pos2(240.0, 85.0), pos2(500.0, 180.0)), clip));
         assert!(!reached_row(Rect::from_min_max(pos2(240.0, 138.0), pos2(500.0, 230.0)), clip));
         assert!(reached_row(Rect::from_min_max(pos2(240.0, 75.0), pos2(500.0, 335.0)), clip));
+    }
+
+    #[test]
+    fn w52_network_readout_keeps_high_contrast_focus_on_the_wrapped_row() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 780.0));
+        let pane = Rect::from_min_size(pos2(240.0, 12.0), vec2(156.0, 740.0));
+        let dns = Vec::new();
+        let mut cached = fixture(&dns);
+        let label = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW";
+        cached.observed_ssid = Some(label);
+        cached.cache_active_ssid = Some(label);
+        let target = info_id("ssid");
+        for scale in [1.0_f32, 1.25, 1.42, 1.5] {
+            for high_contrast in [false, true] {
+                let ctx = egui::Context::default();
+                settings_paint::publish_native_text_scale(&ctx, 150);
+                ctx.data_mut(|d| {
+                    d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), high_contrast);
+                });
+                let mut focus = Focus::default();
+                focus.current = Some(target);
+                let mut focused_rect = Rect::NOTHING;
+                let mut output = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| {
+                        focus.begin(ui, None, true);
+                        let result = draw(ui, &mut focus, pane, pane.x_range(), pane.top(), scale,
+                                          true, Place::Page, &cached);
+                        assert_eq!(result.action, None);
+                        assert_eq!(focus.current, Some(target));
+                        focused_rect = focus.focused().expect("registered readout").0;
+                        assert!(pane.contains_rect(focused_rect));
+                    },
+                );
+                output.textures_delta.clear();
+                assert!(output.shapes.iter().any(|entry| matches!(&entry.shape, Shape::Text(text)
+                    if text.galley.job.text == label && text.galley.rows.len() > 1)));
+                assert_eq!(output.shapes.iter().filter(|entry| matches!(&entry.shape, Shape::Rect(r)
+                    if r.rect == focused_rect && r.stroke.color == SpPalette::FOCUS_BG
+                        && r.stroke.width >= 1.5 && r.stroke_kind == egui::StrokeKind::Inside)).count(),
+                    usize::from(high_contrast));
+            }
+        }
+    }
+
+    #[test]
+    fn w52_passive_network_details_cannot_erase_active_reflow_observation() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
+        let initial = Rect::from_min_size(pos2(240.0, 20.0), vec2(460.0, 660.0));
+        let resized = Rect::from_min_size(initial.min, vec2(180.0, 100.0));
+        let dns = Vec::new();
+        let cached = fixture(&dns);
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let target = info_id("clock");
+        focus.current = Some(target);
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            for active in [true, false] {
+                let result = draw(ui, &mut focus, initial, initial.x_range(), initial.top(), 1.0,
+                                  active, Place::Page, &cached);
+                assert_eq!(result.action, None);
+                assert_eq!(focus.current, Some(target));
+                assert!(initial.contains_rect(focus.focused().unwrap().0));
+            }
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            let result = draw(ui, &mut focus, resized, resized.x_range(), resized.top(), 1.0,
+                              true, Place::Page, &cached);
+            assert_eq!(result.action, None);
+            assert_eq!(focus.current, Some(target));
+            assert!(!resized.intersects(focus.focused().unwrap().0));
+            assert!(focus.moved, "viewport reflow must reveal the same focused readout");
+        }).textures_delta.clear();
     }
 
     #[test]
