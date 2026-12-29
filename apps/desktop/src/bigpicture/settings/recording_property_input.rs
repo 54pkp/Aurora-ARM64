@@ -74,6 +74,72 @@ pub(in crate::bigpicture) fn recording_property_info_layout(
     RecordingPropertyInfoLayout { label, value, stacked, pad, line_gap, height }
 }
 
+/// Focus returns only to the current live page. A revoked/unavailable
+/// selector cannot receive the canceled pick's old confirm.
+pub(in crate::bigpicture) fn recording_property_exit_focus(
+    view_clear: bool, policy_ready: bool, policy: Id, settings: Id,
+) -> Option<Id> {
+    view_clear.then_some(if policy_ready {policy} else {settings})
+}
+
+/// Actual row geometry for narrow or magnified recording action labels.
+/// The ordinary inline face keeps its known reference placement. A stacked
+/// action uses the same complete row as its existing consent/press witness.
+pub(in crate::bigpicture) struct RecordingPropertyActionLayout {
+    pub label: std::sync::Arc<egui::Galley>,
+    pub button: std::sync::Arc<egui::Galley>,
+    pub stacked: bool,
+    pub button_only: bool,
+    pub pad: f32,
+    pub gap: f32,
+    pub button_height: f32,
+    pub content_height: f32,
+    pub height: f32,
+}
+
+pub(in crate::bigpicture) fn recording_property_action_layout(
+    painter: &egui::Painter, label: &str, button: &str, font: egui::FontId,
+    width: f32, minimum_height: f32, scale: f32,
+) -> RecordingPropertyActionLayout {
+    use super::property_input::recording_wrapped_galley;
+    let pad=(12.0*scale).min(width*0.08);
+    let inner=(width-2.0*pad).max(1.0);
+    let label_width=painter.layout_no_wrap(label.to_owned(),font.clone(),egui::Color32::WHITE).size().x;
+    let button_width=painter.layout_no_wrap(button.to_owned(),font.clone(),egui::Color32::WHITE).size().x;
+    let inline_button=(button_width+32.0*scale).clamp(140.0*scale,260.0*scale).min(inner*0.48);
+    let inline_label=(inner-inline_button-12.0*scale).max(1.0);
+    let inline_button_text=(inline_button-16.0*scale).max(1.0);
+    let stacked=label_width>inline_label || button_width>inline_button_text;
+    let button_only=stacked && label==button;
+    let label=recording_wrapped_galley(painter,label,font.clone(),if stacked {inner} else {inline_label});
+    let button=recording_wrapped_galley(painter,button,font,
+        if stacked {(inner-16.0*scale).max(1.0)} else {inline_button_text});
+    let gap=8.0*scale;
+    let button_height=(40.0*scale).max(button.size().y+12.0*scale);
+    let content_height=if button_only {button_height} else if stacked {
+        label.size().y+gap+button_height
+    } else {label.size().y.max(button_height)};
+    let height=minimum_height.max(content_height+20.0*scale);
+    RecordingPropertyActionLayout {label,button,stacked,button_only,pad,gap,button_height,content_height,height}
+}
+
+/// The review prepaint lifetime and actual drawn action rows use the same
+/// heights and gap. A partially shown last row can never prove a live review.
+pub(in crate::bigpicture) fn recording_property_review_visible(
+    left: f32, top: f32, width: f32, heights: &[f32], gap: f32,
+    clip: egui::Rect, ui_clip: egui::Rect,
+) -> bool {
+    let mut y=top;
+    for &height in heights {
+        let row=egui::Rect::from_min_size(egui::pos2(left,y),egui::vec2(width,height));
+        if row.is_finite() && row.is_positive() && clip.contains_rect(row) && ui_clip.contains_rect(row) {
+            return true;
+        }
+        y+=height+gap;
+    }
+    false
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(in crate::bigpicture) enum RecordingPropertyRow {
     Review, ReviewCancel, Audio, Confirm, AwaitingCancel, Save, Discard, Revoke,
@@ -254,6 +320,49 @@ mod tests {
                 assert!(info.value.size().x <= 280.0 - 2.0 * info.pad + 1.0);
             }
         }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w51_recording_choice_exit_never_reanchors_an_obsolete_policy() {
+        use super::recording_property_exit_focus as focus;
+        let policy=Id::new("current-policy");
+        let settings=Id::new("current-settings");
+        assert_eq!(focus(true,true,policy,settings),Some(policy));
+        assert_eq!(focus(true,false,policy,settings),Some(settings));
+        assert_eq!(focus(false,true,policy,settings),None);
+        assert_eq!(focus(false,false,policy,settings),None);
+    }
+
+    #[test]
+    fn w51_recording_long_action_rows_have_measured_complete_review_geometry() {
+        use super::{recording_property_action_layout as layout, recording_property_review_visible as visible};
+        let ctx=egui::Context::default();
+        let long="Review and confirm the exact recording authorization for this game";
+        let value="Include game audio only after the explicit reviewed choice";
+        let mut output=ctx.run_ui(egui::RawInput::default(),|ui|{
+            for s in [1.0,1.25,1.5] {
+                let font=egui::FontId::proportional(16.0*s);
+                let wide=layout(ui.painter(),"Stop recording","Stop recording",font.clone(),1100.0,64.0*s,s);
+                assert!(!wide.stacked && !wide.button_only);
+                let button=layout(ui.painter(),long,long,font.clone(),280.0,64.0*s,s);
+                assert!(button.stacked && button.button_only && !button.button.elided);
+                assert_eq!(button.button.job.text,long);
+                let confirm=layout(ui.painter(),long,value,font,280.0,64.0*s,s);
+                assert!(confirm.stacked && !confirm.button_only && !confirm.label.elided && !confirm.button.elided);
+                assert_eq!(confirm.label.job.text,long);
+                assert_eq!(confirm.button.job.text,value);
+                assert!(confirm.height>=confirm.label.size().y+confirm.gap+confirm.button_height+20.0*s);
+                let gap=6.0*s;
+                let top=10.0;
+                let heights=[button.height,confirm.height];
+                let second_y=top+button.height+gap;
+                let complete=egui::Rect::from_min_size(egui::pos2(0.0,second_y),egui::vec2(280.0,confirm.height+1.0));
+                let clipped=egui::Rect::from_min_size(complete.min,egui::vec2(280.0,confirm.height-1.0));
+                assert!(visible(0.0,top,280.0,&heights,gap,complete,complete));
+                assert!(!visible(0.0,top,280.0,&heights,gap,complete,clipped));
+            }
+        });
+        output.textures_delta.clear();
     }
 
     #[test]

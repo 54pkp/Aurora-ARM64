@@ -2,7 +2,8 @@
             use super::super::settings::recording_property_input::{
                 RecordingPropertyInput, RecordingPropertyRow as Row, RecordingPropertyRows as Rows,
                 recording_property_presentation_scope, recording_property_presentation_is_current,
-                recording_property_stack, recording_property_info_layout,
+                recording_property_stack, recording_property_info_layout, recording_property_exit_focus,
+                recording_property_action_layout, recording_property_review_visible, RecordingPropertyActionLayout,
             };
             use super::super::settings::property_input::{
                 PropertyCommit, commit_property_value, recording_preference_readout,
@@ -65,8 +66,8 @@
                     d.remove::<Id>(identity_key);
                 });
                 // Restore a real opener only on the still-live Properties page.
-                let next = property_view_clear(bp, ui, id, has_inline_confirm)
-                    .then_some(if policy_ready { policy_id } else { settings_id });
+                let next = recording_property_exit_focus(property_view_clear(bp, ui, id, has_inline_confirm),
+                    policy_ready, policy_id, settings_id);
                 reset_recording_focus(&mut bp.focus, next);
             }
             if let Some(mut sheet) = dropdown.take() {
@@ -118,7 +119,18 @@
                         d.remove::<PropertiesDropdownInput>(input_key);
                         d.remove::<Id>(identity_key);
                     });
-                    reset_recording_focus(&mut bp.focus, Some(policy_id));
+                    // Restore only a real opener after the terminal reread.
+                    // The master can turn Off or the signed page can retire
+                    // during this picker; never leave stale policy focus.
+                    let master_now=RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner()).config().mode;
+                    let owner_now=super::super::signed_recording_owner(f.app);
+                    let scope_now=property_preference_key(bp,ui,id,owner_now,&f.app.state,has_inline_confirm);
+                    let ready_now=recording_property_presentation_is_current(preference_scope,scope_now,
+                        i18n::language().code(),&snap.language)
+                        && recording_preference_readout(master_now,super::super::game_recording_policy(f.app,id)).editable;
+                    let next=recording_property_exit_focus(property_view_clear(bp,ui,id,has_inline_confirm),
+                        ready_now,policy_id,settings_id);
+                    reset_recording_focus(&mut bp.focus, next);
                     ui.ctx().request_repaint();
                 }
                 return (y - top + 36.0 * s).max(orig_view.height());
@@ -455,12 +467,58 @@
             // validates each exact action's separate prepaint/release witness.
             let rec_row_h=if odin_body {card_detail_h}else{row_h};
             let rec_row_gap=if odin_body {card_gap}else{0.0};
+            let action_layout = |ui: &Ui, label: &str, value: Option<&str>| {
+                recording_property_action_layout(ui.painter(),label,value.unwrap_or(label),
+                    w::font(SpTypography::FIELD_LABEL*s),width,rec_row_h,s)
+            };
+            let action_height = |ui: &Ui,label: &str,value: Option<&str>| {
+                if odin_body { action_layout(ui,label,value).height } else {rec_row_h}
+            };
+            // Keep the standard inline card when both captions fit. A
+            // measured stacked action retains the exact same complete hit
+            // row and witness; its label and action value cannot overlap.
+            let paint_action = |ui: &Ui,focus: &mut Focus,row_id: Id,r: Rect,
+                label: &str,value: Option<&str>,layout: &RecordingPropertyActionLayout| {
+                if !layout.stacked {
+                    return paint_properties_card_action(ui,focus,row_id,r,clip,label,None,value,false,s);
+                }
+                let hit=focus.item(ui,row_id,r,clip,Place::Page);
+                record_qa_focus_label(row_id,r,clip,hit.focused,label);
+                if hit.focused {focus.hide_ring();}
+                if let Some(response)=hit.response {response.on_hover_cursor(egui::CursorIcon::PointingHand);}
+                let visible=r.intersect(clip).intersect(ui.clip_rect());
+                if visible.is_positive() {
+                    let p=ui.painter().with_clip_rect(visible);
+                    let radius=primitives::corner_radius(2.0*s);
+                    p.rect_filled(r,radius,if hit.focused {SpPalette::SETTINGS_FOCUS_END}else{SpPalette::GREYNEUTRAL_6});
+                    let x=r.left()+layout.pad;
+                    let text_top=r.center().y-layout.content_height*0.5;
+                    let btn_top=if layout.button_only {text_top}else {
+                        paint::line_galley(&p,pos2(x,text_top),Align2::LEFT_TOP,label,
+                            layout.label.clone(),if hit.focused {SpPalette::HIGH_EMPHASIS}else{SpPalette::FIELD_LABEL});
+                        text_top+layout.label.size().y+layout.gap
+                    };
+                    let button=Rect::from_min_size(pos2(x,btn_top),
+                        vec2((r.width()-2.0*layout.pad).max(1.0),layout.button_height));
+                    let (fill,ink)=if hit.focused {(SpPalette::FOCUS_BG,SpPalette::FOCUS_INK)}
+                        else {(Color32::from_rgb(0x44,0x46,0x4d),SpPalette::FIELD_LABEL)};
+                    p.rect_filled(button,radius,fill);
+                    paint::line_galley(&p,button.center(),Align2::CENTER_CENTER,
+                        value.unwrap_or(label),layout.button.clone(),ink);
+                }
+                hit.activated
+            };
             let audio_available=super::super::property_recording_audio_available();
-            let review_rows=if audio_available{3}else{2};
-            let body_visible=runtime_current&&ctl.manual_ticket.is_none()&&(0..review_rows).any(|index|{
-                let row=Rect::from_min_size(pos2(left,y+index as f32*(rec_row_h+rec_row_gap)),vec2(width,rec_row_h));
-                complete_row_clip(row,clip)&&complete_row_clip(row,ui.clip_rect())
-            });
+            let cancel_h=action_height(ui,t!("Cancel"),None);
+            // Both possible audio values reserve the same measured row,
+            // so revealing/toggling audio never shifts the consent witness.
+            let audio_h=action_height(ui,t!("Include game audio"),Some(t!("On")))
+                .max(action_height(ui,t!("Include game audio"),Some(t!("Off"))));
+            let confirm_h=action_height(ui,t!("Confirm recording"),Some(t!("Include game audio")))
+                .max(action_height(ui,t!("Confirm recording"),Some(t!("Video only"))));
+            let review_heights=if audio_available {vec![cancel_h,audio_h,confirm_h]} else {vec![cancel_h,confirm_h]};
+            let body_visible=runtime_current&&ctl.manual_ticket.is_none()
+                &&recording_property_review_visible(left,y,width,&review_heights,rec_row_gap,clip,ui.clip_rect());
             let reviewing=super::super::property_recording_review_state(f.app,id,visit,frame,body_visible);
             let rows = RecordingPropertyInput {
                 current: runtime_current,
@@ -510,14 +568,19 @@
             };
             if runtime_current {
                 let mut authorization_row = |action: PropertyRecordingAction, row: Row, label: &str, value: Option<&str>| {
-                    let r = Rect::from_min_size(pos2(left, y), vec2(width, rec_row_h));
+                    let layout=action_layout(ui,label,value);
+                    let height=match row {
+                        Row::ReviewCancel=>cancel_h, Row::Audio=>audio_h, Row::Confirm=>confirm_h,
+                        _=>if odin_body {layout.height}else{rec_row_h},
+                    };
+                    let r = Rect::from_min_size(pos2(left, y), vec2(width, height));
                     y = r.bottom() + rec_row_gap;
                     let row_id = row.id(id);
                     // Keep the native press/contact witness. The additional
                     // row scope prevents a prior mode/grant from arming it.
                     let witness = super::super::begin_property_recording_reveal(bp, f.app, ui, id, visit, action, row_id, r, clip);
                     let activated = if odin_body {
-                        paint_properties_card_action(ui, &mut bp.focus, row_id, r, clip, label, None, value, false, s)
+                        paint_action(ui,&mut bp.focus,row_id,r,label,value,&layout)
                     } else {
                         primitives::sp_row_action(ui, &mut bp.focus, row_id, r, clip, label, None, value, false, s).activated
                     };
@@ -554,12 +617,13 @@
                     // Exact manual ticket or same-session Stop, never one as
                     // a stand-in for the other and never an inferred replay.
                     let mut runtime_row = |row: Row, label: &str| {
-                        let r = Rect::from_min_size(pos2(left, y), vec2(width, rec_row_h));
+                        let layout=action_layout(ui,label,None);
+                        let r = Rect::from_min_size(pos2(left, y), vec2(width, if odin_body {layout.height}else{rec_row_h}));
                         y = r.bottom() + rec_row_gap;
                         let row_id = row.id(id);
                         guarded_complete_property_row(ui, &mut bp.focus, row_id, r, clip,
                             gesture_scope.map(|scope| scope.with(row)), |ui, focus| if odin_body {
-                                paint_properties_card_action(ui, focus, row_id, r, clip, label, None, None, false, s)
+                                paint_action(ui,focus,row_id,r,label,None,&layout)
                             } else {
                                 primitives::sp_row_action(ui, focus, row_id, r, clip, label, None, None, false, s).activated
                             })
@@ -655,12 +719,14 @@
             #[cfg(target_os = "linux")]
             if property_link_policy::available(f.app.demo, f.app.state.steam_id, id, f.app.state.online()).0 {
                 let media_act = if odin_body {
-                    let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
-                    y += card_detail_h + card_gap;
+                    let label=t!("Screenshots and game clips");
+                    let value=Some(t!("Open"));
+                    let layout=action_layout(ui,label,value);
+                    let r = Rect::from_min_size(pos2(left, y), vec2(width, layout.height));
+                    y += layout.height + card_gap;
                     let row_id=Id::unique(("bp-game-recording-media",id));
                     guarded_complete_property_row(ui,&mut bp.focus,row_id,r,clip,preference_scope,|ui,focus|
-                        paint_properties_card_action(ui,focus,row_id,r,clip,
-                            t!("Screenshots and game clips"),None,Some(t!("Open")),false,s))
+                        paint_action(ui,focus,row_id,r,label,value,&layout))
                 } else {
                     let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
                     y += row_h;

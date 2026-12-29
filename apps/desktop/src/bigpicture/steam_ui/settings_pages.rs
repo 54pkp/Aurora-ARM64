@@ -5516,12 +5516,12 @@ mod columns {
             let saved_view = bp.settings.loaded_view_scale_multiplier(legacy);
             let saved_preference = bp.settings.cached_view_scale_preference(legacy);
             let saved_text = bp.settings.ensure_accessibility_loaded().ui_text_scale_pct;
-            let draft = display::refresh_scale_preview(ctx, section,
+            let draft = display::refresh_scale_preview(ctx, section, bp.page_focus_epoch,
                 steam_skin && scale_section && in_body && matches!(bp.page(), Page::Settings)
                     && crate::bigpicture::handoff::focused(ctx));
             let preview = draft.filter(|p| p.matches_saved(saved_text, saved_preference));
             if draft.is_some() && preview.is_none() {
-                display::refresh_scale_preview(ctx, section, false);
+                display::refresh_scale_preview(ctx, section, bp.page_focus_epoch, false);
             }
             let text_preview = preview.and_then(|draft| draft.text()).map(|(_, next)| next);
             super::settings_paint::publish_settings_text_preview(ctx, text_preview);
@@ -5751,7 +5751,7 @@ mod columns {
             if bp.settings.section != section {
                 let ctx = ui.ctx();
                 mixed_section = true;
-                display::refresh_scale_preview(ctx, bp.settings.section, false);
+                display::refresh_scale_preview(ctx, bp.settings.section, bp.page_focus_epoch, false);
                 super::settings_paint::publish_settings_text_preview(ctx, None);
                 if preview.is_some() { ctx.request_repaint(); }
             }
@@ -6593,7 +6593,7 @@ mod page_session {
             let steam_skin = current_active_skin(ui.ctx(), &mut bp.settings).is_steam_game_mode();
             let launcher = !bp.in_game();
             if bp.settings.initialize_section(steam_skin, launcher) {
-                display::refresh_scale_preview(ui.ctx(), bp.settings.section, false);
+                display::refresh_scale_preview(ui.ctx(), bp.settings.section, bp.page_focus_epoch, false);
                 bp.focus.current = None;
                 for key in ["nav", "rows"] {
                     let scroll = bp.scroller(key);
@@ -6607,16 +6607,16 @@ mod page_session {
             quick_chat::prepare(bp,f,ui.ctx());
             super::readout::sync_display_color_scope(bp);
             if system::show_bt_pair_modal(bp, ui, f) {
-                display::refresh_scale_preview(ui.ctx(), bp.settings.section, false);
+                display::refresh_scale_preview(ui.ctx(), bp.settings.section, bp.page_focus_epoch, false);
                 return f.view.height();
             }
             if show_eject_confirm_modal(bp, ui, f, steam_skin) {
-                display::refresh_scale_preview(ui.ctx(), bp.settings.section, false);
+                display::refresh_scale_preview(ui.ctx(), bp.settings.section, bp.page_focus_epoch, false);
                 return f.view.height();
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if show_wifi_modal(bp, ui, f, steam_skin) {
-                display::refresh_scale_preview(ui.ctx(), bp.settings.section, false);
+                display::refresh_scale_preview(ui.ctx(), bp.settings.section, bp.page_focus_epoch, false);
                 return f.view.height();
             }
             if steam_skin {

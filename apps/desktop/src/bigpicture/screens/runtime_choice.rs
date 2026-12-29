@@ -235,6 +235,7 @@ impl Check {
 #[derive(Debug, PartialEq, Eq)]
 enum ApplyReview {
     Changed,
+    Rechecked,
     Failed,
     Saved,
 }
@@ -249,6 +250,19 @@ fn apply_review(
         ApplyReview::Saved
     } else {
         ApplyReview::Failed
+    }
+}
+
+/// The unavailable review has a read-only recheck action, not a hidden
+/// apply. A fresh tool becoming available does not authorize saving it.
+fn review_secondary(
+    draft: &Check, fresh: &Check, saved: &Option<String>, current: &Option<String>,
+    save: impl FnOnce() -> bool,
+) -> ApplyReview {
+    if !draft.can_apply() {
+        ApplyReview::Rechecked
+    } else {
+        apply_review(draft, fresh, saved, current, save)
     }
 }
 
@@ -288,10 +302,10 @@ struct ReviewLayout {
     card: Rect,
     body: Rect,
     cancel: Rect,
-    apply: Option<Rect>,
+    secondary: Option<Rect>,
 }
 
-fn review_layout(view: Rect, s: f32, wanted: [f32; 2], text_h: f32, can_apply: bool) -> ReviewLayout {
+fn review_layout(view: Rect, s: f32, wanted: [f32; 2], text_h: f32, has_secondary: bool) -> ReviewLayout {
     use crate::bigpicture::steam_ui::modals::{confirm_card_width, zoo};
 
     let inset = (16.0 * s).min(view.width().min(view.height()) * 0.04);
@@ -300,7 +314,9 @@ fn review_layout(view: Rect, s: f32, wanted: [f32; 2], text_h: f32, can_apply: b
     let pad = (24.0 * s).min(width * 0.08).min(room.height() * 0.08);
     let inner_w = width - 2.0 * pad;
     let gap = (12.0 * s).min(inner_w * 0.08).min(room.height() * 0.05);
-    let stack = can_apply && wanted[0] + gap + wanted[1] > inner_w;
+    // The horizontal pair has equal widths. Sum alone is insufficient
+    // when either translation is much longer than the other.
+    let stack = has_secondary && 2.0 * wanted[0].max(wanted[1]) + gap > inner_w;
     let btn_h = (zoo::BUTTON_HEIGHT_CSS * s).max(paint::MIN_HIT_TARGET_PX)
         .min(room.height() * 0.33);
     let actions_h = if stack { 2.0 * btn_h + gap } else { btn_h };
@@ -312,7 +328,7 @@ fn review_layout(view: Rect, s: f32, wanted: [f32; 2], text_h: f32, can_apply: b
         content.min, pos2(content.right(), (action_top - gap).max(content.top())),
     );
     let button = |x, y, w| Rect::from_min_size(pos2(x, y), vec2(w, btn_h));
-    let (cancel, apply) = if !can_apply {
+    let (cancel, secondary) = if !has_secondary {
         (button(content.left(), action_top, inner_w), None)
     } else if stack {
         (
@@ -326,7 +342,7 @@ fn review_layout(view: Rect, s: f32, wanted: [f32; 2], text_h: f32, can_apply: b
             Some(button(content.right() - w, action_top, w)),
         )
     };
-    ReviewLayout { card, body, cancel, apply }
+    ReviewLayout { card, body, cancel, secondary }
 }
 
 fn clean(name: &str) -> String {
@@ -495,12 +511,52 @@ fn suppress_outer_ring_if_steam(bp: &mut BigPicture, steam_skin: bool, focused: 
     }
 }
 
+struct RuntimeRowText {
+    normal: std::sync::Arc<egui::Galley>,
+    emphasized: std::sync::Arc<egui::Galley>,
+    status: Option<std::sync::Arc<egui::Galley>>,
+    stack_status: bool,
+    label_height: f32,
+    block_height: f32,
+    height: f32,
+}
+
+fn runtime_row_text(p: &egui::Painter, width: f32, s: f32, label: &str, status: &str) -> RuntimeRowText {
+    let wrap = |text: &str, font: egui::FontId, width: f32| {
+        let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, Color32::PLACEHOLDER, width.max(1.0));
+        job.wrap.break_anywhere = true;
+        p.layout_job(job)
+    };
+    let inline_status = (!status.is_empty()).then(|| wrap(status, w::font_semibold(15.0 * s), width * 0.35));
+    let status_w = inline_status.as_ref().map_or(0.0, |g| g.size().x + 24.0 * s);
+    let full_label_w = width - 62.0 * s;
+    let stack_status = inline_status.is_some() && full_label_w - status_w < 180.0 * s;
+    let status = if stack_status {
+        Some(wrap(status, w::font_semibold(15.0 * s), full_label_w))
+    } else {
+        inline_status
+    };
+    let label_w = if stack_status { full_label_w } else { full_label_w - status_w };
+    let normal = wrap(label, w::font(17.0 * s), label_w);
+    let emphasized = wrap(label, w::font_semibold(17.0 * s), label_w);
+    // Measure both weight variants before registering the hit box. Focus
+    // changes must not move this row or the exact selection below it.
+    let label_height = normal.size().y.max(emphasized.size().y);
+    let status_height = status.as_ref().map_or(0.0, |g| g.size().y);
+    let block_height = if stack_status { label_height + 6.0 * s + status_height }
+        else { label_height.max(status_height) };
+    let height = (54.0 * s).max(44.0).max(block_height + 16.0 * s);
+    RuntimeRowText { normal, emphasized, status, stack_status, label_height, block_height, height }
+}
+
 fn row(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32, key: Id, icon: &str, label: &str, status: &str, ready: bool) -> bool {
-    let h = (54.0 * f.s).max(44.0);
-    let rect = Rect::from_min_size(pos2(f.view.left() + f.pad, *y), vec2((f.view.width() - 2.0 * f.pad).min(950.0 * f.s), h));
+    let width = (f.view.width() - 2.0 * f.pad).min(950.0 * f.s);
+    let text = f.is_steam_skin().then(|| runtime_row_text(ui.painter(), width, f.s, label, status));
+    let h = text.as_ref().map_or((54.0 * f.s).max(44.0), |text| text.height);
+    let rect = Rect::from_min_size(pos2(f.view.left() + f.pad, *y), vec2(width, h));
     *y += h + (8.0 * f.s).max(6.0);
     let clip = ui.clip_rect().intersect(f.view);
-    let hit = if f.is_steam_skin() {
+    let hit = if let Some(text) = text {
         use crate::bigpicture::steam_ui::modals::zoo;
         let hit = bp.focus.item(ui, key, rect, clip, Place::Page);
         suppress_outer_ring_if_steam(bp, true, hit.focused);
@@ -523,36 +579,25 @@ fn row(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32, key: Id, icon: &str
         let cy = rect.center().y;
         let icon_x = rect.left() + 18.0 * f.s;
         p.text(pos2(icon_x, cy), Align2::LEFT_CENTER, icon, w::font(18.0 * f.s), icon_color);
-        let status_w = if status.is_empty() {
-            0.0
-        } else {
-            let status_cap = (rect.width() * 0.35).max(1.0);
-            let sw = paint::text_width(p, status, w::font_semibold(15.0 * f.s)).min(status_cap);
-            paint::line(
-                p,
-                pos2(rect.right() - 16.0 * f.s, cy),
-                Align2::RIGHT_CENTER,
-                status,
-                w::font_semibold(15.0 * f.s),
-                sub_ink,
-                status_cap,
-            );
-            sw + 24.0 * f.s
-        };
+        let text_painter = p.with_clip_rect(rect.intersect(clip));
         let text_left = icon_x + 28.0 * f.s;
-        let max_w = (rect.right() - text_left - status_w - 16.0 * f.s).max(1.0);
-        paint::line(
-            p,
-            pos2(text_left, cy),
-            Align2::LEFT_CENTER,
-            label,
-            if hit.focused || is_selected {
-                w::font_semibold(17.0 * f.s)
+        let top = cy - text.block_height * 0.5;
+        if let Some(galley) = text.status {
+            let (pos, align) = if text.stack_status {
+                (pos2(text_left, top + text.label_height + 6.0 * f.s), Align2::LEFT_TOP)
             } else {
-                w::font(17.0 * f.s)
-            },
-            ink,
-            max_w,
+                (pos2(rect.right() - 16.0 * f.s, cy), Align2::RIGHT_CENTER)
+            };
+            paint::line_galley(&text_painter, pos, align, status, galley, sub_ink);
+        }
+        let (pos, align) = if text.stack_status {
+            (pos2(text_left, top), Align2::LEFT_TOP)
+        } else {
+            (pos2(text_left, cy), Align2::LEFT_CENTER)
+        };
+        paint::line_galley(
+            &text_painter, pos, align, label,
+            if hit.focused || is_selected { text.emphasized } else { text.normal }, ink,
         );
         hit
     } else {
@@ -695,9 +740,11 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
     let input_ready = picker_input_ready(ui.ctx().current_pass_index(), picker.first_frame, frame, return_to.is_some());
     if let Some(draft) = &picker.draft {
         let cancel = visit.with("cancel");
-        let apply = visit.with("apply");
         let can_apply = draft.can_apply();
-        if bp.focus.current != Some(cancel) && (!can_apply || bp.focus.current != Some(apply)) {
+        // Distinct IDs prevent a queued recheck click from applying the
+        // preference after the repaired tool becomes available.
+        let secondary = visit.with(if can_apply { "apply" } else { "review-refresh" });
+        if bp.focus.current != Some(cancel) && bp.focus.current != Some(secondary) {
             let _ = bp.focus.take_press();
             bp.focus.redirect_direction(cancel);
         }
@@ -705,7 +752,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
         let ready = input_ready && frame > picker.review_opened;
         let save_error = t!("Launch options could not be saved; try again.");
         let cancel_activated;
-        let mut apply_activated = false;
+        let mut secondary_activated = false;
         if f.is_steam_skin() {
             use crate::bigpicture::steam_ui::modals::zoo;
             let s = f.s;
@@ -716,9 +763,9 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
                 ui.ctx().data_mut(|d| d.remove::<Picker>(key));
                 return false;
             }
-            let labels = [t!("Cancel"), t!("Apply")];
+            let labels = [t!("Cancel"), if can_apply { t!("Apply") } else { t!("Refresh") }];
             let wanted = labels.map(|label| paint::pill_width(ui, true, label, s));
-            let measure = review_layout(view, s, wanted, 0.0, can_apply).body.width();
+            let measure = review_layout(view, s, wanted, 0.0, true).body.width();
             let mut lines = vec![(
                 t!("Review launch preference").to_owned(), w::font_bold(24.0 * s),
                 SpPalette::HIGH_EMPHASIS,
@@ -750,7 +797,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
             let gap = 8.0 * s;
             let text_h = rows.iter().map(|(galley, _)| galley.size().y).sum::<f32>()
                 + gap * rows.len().saturating_sub(1) as f32;
-            let layout = review_layout(view, s, wanted, text_h, can_apply);
+            let layout = review_layout(view, s, wanted, text_h, true);
             let can_interact = ready && ui.is_enabled() && !bp.focus.moved && !bp.launch_dialog
                 && bp.menu.is_none() && bp.quick_access.is_none() && bp.game_gear_menu.is_none()
                 && !bp.osk_open() && super::super::handoff::focused(ui.ctx());
@@ -795,12 +842,14 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
             );
             cancel_activated = can_interact && (chrome.dismissed_outside
                 || (cancel_hit.activated && cancel_hit.response.is_some() && view.contains_rect(layout.cancel)));
-            if let Some(rect) = layout.apply {
-                let apply_hit = zoo::zoo_focus_button(
-                    &buttons, &mut bp.focus, apply, rect, view, Some(icons::CHECK), labels[1],
-                    zoo::ZooButtonState::PrimaryBlue, false, true, s,
+            if let Some(rect) = layout.secondary {
+                let secondary_hit = zoo::zoo_focus_button(
+                    &buttons, &mut bp.focus, secondary, rect, view,
+                    Some(if can_apply { icons::CHECK } else { icons::REFRESH }), labels[1],
+                    if can_apply { zoo::ZooButtonState::PrimaryBlue } else { zoo::ZooButtonState::Idle },
+                    false, true, s,
                 );
-                apply_activated = can_interact && apply_hit.activated && apply_hit.response.is_some()
+                secondary_activated = can_interact && secondary_hit.activated && secondary_hit.response.is_some()
                     && view.contains_rect(rect);
             }
             *y = layout.card.bottom() + 16.0 * s;
@@ -820,15 +869,17 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
                 note(ui, f, y, t!("Apply saves this choice for this game. Cancel keeps the previous setting."));
             }
             cancel_activated = row(bp, ui, f, y, cancel, icons::X, t!("Cancel"), "", ready);
-            if !cancel_activated && can_apply {
-                apply_activated = row(bp, ui, f, y, apply, icons::CHECK, t!("Apply"), "", ready);
+            if !cancel_activated {
+                secondary_activated = row(bp, ui, f, y, secondary,
+                    if can_apply { icons::CHECK } else { icons::REFRESH },
+                    if can_apply { t!("Apply") } else { t!("Refresh") }, "", ready);
             }
         }
         if cancel_activated {
             refresh = true;
-        } else if apply_activated && draft.can_apply() {
+        } else if secondary_activated {
             let fresh = Check::read(id, source(bp, f, id, dir), draft.choice.clone());
-            match apply_review(draft, &fresh, &picker.saved.choice, &client::app_proton(id), || {
+            match review_secondary(draft, &fresh, &picker.saved.choice, &client::app_proton(id), || {
                 client::runtime_config::set_compat_tool(id, draft.choice.clone())
                     .is_ok_and(|applied| applied.compat_tool == draft.choice)
             }) {
@@ -838,8 +889,8 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
                     picker.review_scroll = 0.0;
                     ui.ctx().request_repaint();
                 }
-                ApplyReview::Changed => {
-                    picker.changed = true;
+                decision @ (ApplyReview::Changed | ApplyReview::Rechecked) => {
+                    picker.changed = decision == ApplyReview::Changed || *draft != fresh;
                     picker.save_failed = false;
                     picker.review_scroll = 0.0;
                     picker.review_opened = frame;
@@ -998,21 +1049,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn w51_runtime_long_version_and_status_keep_complete_stable_row_bounds() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let prefix = "Synthetic-Proton-very-long-identical-build-prefix-".repeat(2);
+        let a = format!("{}-aarch64", &prefix[..80]);
+        let b = format!("{}-other-arm64", &prefix[..80]);
+        let status = "Selected compatibility tool";
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            for s in [1.0, 1.25, 1.42, 1.5] {
+                for width in [360.0, 644.0] {
+                    for label in [&a, &b] {
+                        let text = runtime_row_text(ui.painter(), width, s, label, status);
+                        assert_eq!(text.normal.job.text.as_str(), label.as_str());
+                        assert_eq!(text.emphasized.job.text.as_str(), label.as_str());
+                        assert!(!text.normal.elided && !text.emphasized.elided);
+                        assert!(text.normal.rows.len() > 1 && text.emphasized.rows.len() > 1);
+                        let status_galley = text.status.as_ref().unwrap();
+                        assert!(!status_galley.elided);
+                        let reserved = if text.stack_status { 0.0 } else { status_galley.size().x + 24.0 * s };
+                        let available = width - 62.0 * s - reserved;
+                        assert!(text.normal.size().x <= available + 1.0);
+                        assert!(text.emphasized.size().x <= available + 1.0);
+                        assert!(text.height >= text.block_height + 16.0 * s);
+                        assert!(text.height >= 44.0);
+                        assert!(text.height < screen.height());
+                        if text.stack_status {
+                            assert!(text.block_height >= text.label_height + status_galley.size().y + 6.0 * s);
+                        }
+                    }
+                }
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
     fn w37_runtime_review_keeps_cancel_and_apply_inside_small_scaled_view() {
         let view = Rect::from_min_size(pos2(18.0, 36.0), vec2(644.0, 264.0));
         for s in [1.0, 1.25, 1.42, 1.5] {
-            for wanted in [[70.0 * s, 74.0 * s], [290.0 * s, 320.0 * s]] {
+            for wanted in [[70.0 * s, 74.0 * s], [290.0 * s, 320.0 * s], [70.0 * s, 300.0 * s]] {
                 for can_apply in [false, true] {
                     let layout = review_layout(view, s, wanted, 1100.0 * s, can_apply);
                     assert!(view.contains_rect(layout.card));
                     assert!(layout.card.contains_rect(layout.body));
                     assert!(layout.card.contains_rect(layout.cancel));
                     assert!(layout.body.bottom() <= layout.cancel.top());
-                    if let Some(apply) = layout.apply {
+                    if let Some(apply) = layout.secondary {
                         assert!(layout.card.contains_rect(apply));
                         assert!(!layout.cancel.intersect(apply).is_positive());
                     }
-                    assert_eq!(layout.apply.is_some(), can_apply);
+                    assert_eq!(layout.secondary.is_some(), can_apply);
+                    if let Some(action) = layout.secondary
+                        && action.top() == layout.cancel.top() {
+                        assert!(action.width() + 0.1 >= wanted[0].max(wanted[1]));
+                    }
                 }
             }
         }
@@ -1049,6 +1140,14 @@ mod tests {
             ApplyReview::Changed);
         assert_eq!(apply_review(&draft, &draft, &None, &None, || false), ApplyReview::Failed);
         assert_eq!(apply_review(&draft, &draft, &None, &None, || true), ApplyReview::Saved);
+        // Repairing an unavailable tool only refreshes the review. Even
+        // when the new source verifies, no preference write is allowed
+        // until the distinct, fresh Apply action.
+        assert_eq!(review_secondary(&stale, &draft, &None, &None, || panic!("recheck may not write")),
+            ApplyReview::Rechecked);
+        assert_eq!(review_secondary(&stale, &stale, &None, &None, || panic!("still unavailable")),
+            ApplyReview::Rechecked);
+        assert_eq!(review_secondary(&draft, &draft, &None, &None, || true), ApplyReview::Saved);
     }
 
     #[test]

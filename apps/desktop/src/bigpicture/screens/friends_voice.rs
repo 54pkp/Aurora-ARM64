@@ -1396,12 +1396,31 @@ impl Panel {
 fn target_name(state: &State, target: CallTarget) -> String {
     match target {
         CallTarget::Friend(id) if is_friend(state, id) => state.persona(id).display_name(),
-        CallTarget::Room { group, room } =>
-            super::group_voice::current_room(state, group, room)
-                .map(|r| r.name.clone()).filter(|name| !name.is_empty())
-                .unwrap_or_else(|| t!("Voice channel").to_string()),
+        CallTarget::Room { group, room } => {
+            let name = super::group_voice::current_room(state, group, room)
+                .map(super::group_voice::room_display_name)
+                .unwrap_or_else(|| t!("Voice channel").to_string());
+            // The group is part of the actual target, not the same-name
+            // room label. Keep its context in reviews and active call links.
+            match super::group_voice::current_group_display_name(state, group) {
+                Some(group_name) => format!("{group_name} · {name}"),
+                None => name,
+            }
+        }
         _ => t!("Voice chat").to_string(),
     }
+}
+
+// A foreign live call is not a foreign command target. Give this page a
+// route back to the exact current owner, even if its roster row was removed.
+// No Join/Accept/Leave or microphone operation is attached to this link.
+fn other_call_route(state: &State, view: View, expected: VoiceCallScope) -> Option<VoiceRoute> {
+    if call_scope(state) != Some(expected) || view.includes(expected.target) { return None; }
+    let route = match expected.target {
+        CallTarget::Friend(id) => VoiceRoute::Friends(Some(id)),
+        CallTarget::Room { group, .. } => VoiceRoute::Group(group),
+    };
+    crate::bigpicture::steam_ui::voice_route_available(state, route).then_some(route)
 }
 
 type InvitePresentation = (View, u64, u64, Vec<VoiceInviteTicket>, Vec<VoiceInviteTicket>);
@@ -2512,8 +2531,36 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
 
     if let Some((call, scope)) = call_in_view(state, view) {
         render_call_safety(bp, ui, f, &mut panel, &mut controls, call, scope);
-    } else if call_scope(state).is_some() {
+    } else if let Some(scope) = call_scope(state) {
         panel.text(ui, t!("Already in another voice chat"), false);
+        if let Some(route) = other_call_route(state, view, scope) {
+            let current_route = match view {
+                View::Friend(peer) => VoiceRoute::Friends(peer),
+                View::Group(group) => VoiceRoute::Group(group),
+            };
+            // screens.rs already paints the companion route when a separate
+            // incoming request coexists. Do not duplicate that exact link.
+            let companion = crate::bigpicture::steam_ui::voice_companion_route(state, current_route);
+            let keyboard = egui::LayerId::new(egui::Order::Foreground, Id::unique("bp-osk-overlay"));
+            let keyboard_open = ui.ctx().memory(|memory| memory.areas().is_visible(&keyboard));
+            let enabled = controls.session == Some(scope.session) && controls.intent.is_none()
+                && controls.device_picker.is_none() && !controls.block_panel
+                && !keyboard_open && !ui.ctx().will_discard();
+            if companion.is_none_or(|(other, _)| other != route)
+                && panel.card(bp, ui, voice_id((scope, "return-current-call")),
+                    t!("Voice call in progress"), Some(&target_name(state, scope.target)),
+                    Some(t!("Open")), false, enabled)
+                && bp.page_focus_epoch == controls.visit
+                && View::from_voice_page(bp.page(), scope.session) == Some(view)
+                && other_call_route(&f.app.state, view, scope) == Some(route)
+                && bp.open_voice(&f.app.state, route, f.now, false)
+            {
+                // Finish only the old paint; the new visit must get its own
+                // fresh input witness before any existing safety action.
+                controls.finish(&mut panel, ui, f);
+                return (panel.y - top + 24.0 * panel.scale).max(f.view.height());
+            }
+        }
     } else if state.voice.call.is_some() && ended.is_none() {
         // A raw snapshot can survive scope retirement until the next actor
         // event. Never show its old label, members, or buttons.
@@ -2997,6 +3044,93 @@ mod tests {
             assert_eq!(label(&state, next, &remote), t!("In voice chat"));
             assert_eq!(label(&state, next, &own), t!("In voice chat"));
         }
+    }
+
+    #[test]
+    fn w51_other_call_navigation_is_exact_even_after_group_or_friend_roster_retirement() {
+        for target in [CallTarget::Friend(9), w36_room()] {
+            let (mut state, session, old) = w17_state(target);
+            state.phase = client::state::Phase::LoggedIn;
+            state.account = "fixture".into();
+            let (own, other, route) = match target {
+                CallTarget::Friend(id) => (View::Friend(Some(id)), View::Group(23), VoiceRoute::Friends(Some(id))),
+                CallTarget::Room { group, .. } => (View::Group(group), View::Group(23), VoiceRoute::Group(group)),
+            };
+            assert!(!target_allowed(&state, target), "simulate roster already removed");
+            assert_eq!(other_call_route(&state, own, old), None);
+            assert_eq!(other_call_route(&state, other, old), Some(route));
+            // A navigation card never broadens the scoped exit or microphone route.
+            assert!(route_visible(&state, other, session, Intent::Scoped(old, VoiceOp::Leave), |_| false).is_none());
+            assert!(route_visible(&state, own, session, Intent::Scoped(old, VoiceOp::Leave), |_| false).is_some());
+            assert!(route_visible(&state, other, session, Intent::Confirmed(Confirm::Microphone(old, 1)), |_| false).is_none());
+            state.voice.call.as_mut().unwrap().phase = CallPhase::Reconnecting;
+            assert_eq!(other_call_route(&state, other, old), Some(route));
+            let new = VoiceCallScope { generation: old.generation + 1, ..old };
+            state.voice_call_scope = Some(new);
+            assert_eq!(other_call_route(&state, other, old), None);
+            assert_eq!(other_call_route(&state, other, new), Some(route));
+            state.voice_call_scope = None;
+            assert_eq!(other_call_route(&state, other, new), None);
+            state.voice_call_scope = Some(new);
+            state.link = client::Link::Offline;
+            assert_eq!(other_call_route(&state, other, new), None);
+        }
+    }
+
+    #[test]
+    fn w51_room_review_has_actual_group_context_without_selecting_by_name() {
+        let (mut state, _, _) = w17_state(w36_room());
+        for (group, name) in [(22, "Group A"), (23, "Group B")] {
+            state.chat_groups.insert(group, model::ChatGroup {
+                id: group, name: name.into(),
+                rooms: vec![model::ChatRoomChannel { id: 8, name: "Same name".into(),
+                    voice_allowed: true, ..Default::default() }], ..Default::default()
+            });
+        }
+        assert_eq!(target_name(&state, CallTarget::Room { group: 22, room: 8 }), "Group A · Same name");
+        assert_eq!(target_name(&state, CallTarget::Room { group: 23, room: 8 }), "Group B · Same name");
+        let room = state.chat_groups.get_mut(&23).unwrap().rooms.first_mut().unwrap();
+        room.name = "  ".into();
+        assert_eq!(target_name(&state, CallTarget::Room { group: 23, room: 8 }),
+            format!("Group B · {}", t!("Voice channel")));
+        state.chat_groups.remove(&23);
+        assert_eq!(target_name(&state, CallTarget::Room { group: 23, room: 8 }), t!("Voice channel"));
+    }
+
+    #[test]
+    fn w51_room_refresh_and_same_name_never_rebind_old_join_contact_or_pad_edge() {
+        use egui::TouchPhase::{Start, End};
+        let session = VoiceSessionScope { account: 7, epoch: 3 };
+        let old = VoiceRoomTicket { session, group: 22, room: 8, lease: 4 };
+        let different = VoiceRoomTicket { room: 9, ..old };
+        let refreshed = VoiceRoomTicket { lease: 5, ..old };
+        let view = View::Group(22);
+        let surface = VoiceSurface { view, session: Some(session), call: None, call_presentation: None, ..w26_surface() };
+        let row = |ticket: VoiceRoomTicket| voice_id((Some(session), ticket.group, ticket.room, Some(ticket), "room"))
+            .with(("Same name", Some(t!("Join voice"))));
+        let paint = w26_paint();
+        let center = paint.rect.center();
+        let mut initial = VoiceGate::new(None, surface, 1, true, false);
+        initial.observe(row(old), paint, &[], false);
+        let mut held = VoiceGate::new(Some(initial.next), surface, 2, true, false);
+        assert!(held.observe(row(old), paint, &[w26_touch(1, Start, center)], false).held);
+        for next in [different, refreshed] {
+            let mut replaced = VoiceGate::new(Some(held.next.clone()), surface, 3, true, false);
+            let stale = replaced.observe(row(next), paint, &[w26_touch(1, End, center)], false);
+            assert!(!stale.accepts(true, false) && !stale.accepts(false, false));
+            // A new visit/real physical contact must establish its own witness.
+            let mut fresh = VoiceGate::new(Some(replaced.next), surface, 4, true, false);
+            assert!(fresh.observe(row(next), paint, &[w26_touch(2, Start, center)], false).held);
+            let mut up = VoiceGate::new(Some(fresh.next), surface, 5, true, false);
+            let proof = up.observe(row(next), paint, &[w26_touch(2, End, center)], false);
+            assert!(up.permit(&proof, true, false));
+        }
+        // Same lease reordered to a different rectangle still cannot inherit
+        // a touch on its previous position.
+        let mut moved = VoiceGate::new(Some(held.next), surface, 3, true, false);
+        let shifted = VoicePaint { rect: paint.rect.translate(vec2(0.0, 20.0)), ..paint };
+        let proof = moved.observe(row(old), shifted, &[w26_touch(1, End, center)], false);
+        assert!(!proof.accepts(true, false) && !proof.accepts(false, false));
     }
 
     #[test]

@@ -315,6 +315,16 @@ impl FrameProof {
     }
 }
 
+// Navigation can retire a loading player before any decoded frame exists.
+// Scope the Back gesture to this exact session and painted geometry instead
+// of inventing a FrameProof or accepting the preceding layout's egui release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BackView {
+    ticket: u64,
+    selection: bool,
+    geometry: TimelineGeometry,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RailInput {
     Pointer,
@@ -569,6 +579,7 @@ pub(super) struct Session {
     volume_draft: Option<RailDraft>,
     seek_pointer: TimelinePointer<RailView>,
     volume_pointer: TimelinePointer<RailView>,
+    back_pointer: TimelinePointer<BackView>,
     button_gestures: [ButtonGesture; 4],
     preferred: bool,
     selection: Option<SelectionPreview>,
@@ -720,7 +731,7 @@ impl Session {
             recheck: None, play_on_frame: selection.is_none(), closing: None, notice: None,
             seek_draft: None, volume_draft: None,
             seek_pointer: Default::default(), volume_pointer: Default::default(),
-            button_gestures: Default::default(),
+            back_pointer: Default::default(), button_gestures: Default::default(),
             preferred: true, selection,
         })
     }
@@ -818,6 +829,7 @@ impl Session {
         self.volume_draft = None;
         self.seek_pointer = Default::default();
         self.volume_pointer = Default::default();
+        self.back_pointer = Default::default();
         self.button_gestures = Default::default();
         self.cancelled.store(true, Ordering::Release);
         self.lease.cancel();
@@ -973,6 +985,25 @@ fn edit_rail(
     // Rect::NOTHING prevents a second egui click widget over the same rail.
     let hit = focus.item(ui, id, rail, Rect::NOTHING, Place::Page);
     (hit.focused, pointer.blocking, target)
+}
+
+fn player_back_action(
+    pointer: &mut TimelinePointer<BackView>, ui: &Ui, rect: Rect, clip: Rect,
+    scale: f32, ticket: u64, selection: bool, eligible: bool,
+    controller: bool, response: Option<&egui::Response>,
+) -> bool {
+    let sample = TimelinePointerSample::read(ui, rect, clip, response);
+    let view = (eligible && sample.live && ticket != 0 && !ui.ctx().will_discard())
+        .then(|| TimelineGeometry::new(rect, rect, ui.ctx().pixels_per_point(), scale))
+        .flatten().map(|geometry| BackView { ticket, selection, geometry });
+    let observed = pointer.observe(ui.ctx().cumulative_frame_nr(), view, sample);
+    // Unlike scrubbing, Back is a button, not an endpoint-clamping drag.
+    let click = response.is_some_and(|r| r.clicked_by(egui::PointerButton::Primary))
+        && ui.input(|i| i.raw.events.iter().any(|e| matches!(e,
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. }
+            if rect.contains(*pos) && clip.contains(*pos))));
+    (view.is_some() && observed.committed_x.is_some() && click)
+        || (controller && view.is_some() && !observed.blocking)
 }
 
 fn rail_art(rail: Rect) -> Rect {
@@ -1261,8 +1292,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                 let atomic_confirm = continuous && eligible && focused_press && hit.activated && !pointer_busy
                     && !hit.response.as_ref().is_some_and(|r| r.clicked());
                 if chosen.is_none() && (pointer_action == Some(intent) || atomic_confirm) { chosen=Some(slot); }
-            } else if active && hit.activated && !bp.focus.moved {
-                chosen=Some(slot);
+            } else {
+                let eligible = active && !bp.focus.moved && pointer_context_live;
+                let controller = focused_press && hit.activated && !pointer_busy
+                    && !hit.response.as_ref().is_some_and(|r| r.clicked());
+                if player_back_action(&mut s.back_pointer,ui,rect,clip,scale,s.lease.ticket(),
+                    true,eligible,controller,hit.response.as_ref()) { chosen=Some(slot); }
             }
             if rect.is_positive() {
                 paint::pill(ui,&f.t,rect,None,label,if active {Kind::Secondary} else {Kind::Muted},&hit,scale,None);
@@ -1420,8 +1455,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             if action.is_none() {
                 action = pointer_action.or_else(|| atomic_confirm.then_some(intent)).map(PlaybackAction::Button);
             }
-        } else if active && hit.activated && !bp.focus.moved {
-            action = Some(PlaybackAction::Back);
+        } else {
+            let eligible = active && !bp.focus.moved && pointer_context_live;
+            let controller = focused_press && hit.activated && !pointer_busy
+                && !hit.response.as_ref().is_some_and(|r| r.clicked());
+            if player_back_action(&mut s.back_pointer,ui,rect,clip,scale,s.lease.ticket(),
+                false,eligible,controller,hit.response.as_ref()) { action=Some(PlaybackAction::Back); }
         }
         if rect.is_positive() {
             let kind = if active { Kind::Secondary } else { Kind::Muted };
@@ -1477,9 +1516,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         None => {}
     }
 
+    // The picture was submitted earlier in this pass. Back or a late
+    // selected-scope retirement must erase it in that *same* pass, just as
+    // selection preview does. Never leave it on the 120ms live cadence.
+    let closing = s.closing.is_some();
+    if closing { painter.rect_filled(stage, 0.0, Color32::BLACK); }
     // Renew even while paused, with no unbounded queue or hidden audio.
     bp.media.local_player = Some(s);
-    ui.ctx().request_repaint_after(if authorized { Duration::from_millis(120) } else { SETTLE });
+    ui.ctx().request_repaint_after(if authorized && !closing { Duration::from_millis(120) } else { SETTLE });
     true
 }
 
@@ -1501,6 +1545,28 @@ mod tests{
             proof: FrameProof::from_frame(&frame, Version(1, 2, 3, 4, 5)),
             intent,
             rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(60.0, 30.0)),
+        }
+    }
+
+    #[test]
+    fn w51_player_back_receipt_is_bound_to_session_geometry_even_before_picture() {
+        let rect=Rect::from_min_size(pos2(500.0,40.0),vec2(100.0,44.0));
+        let geometry=|r|TimelineGeometry::new(r,r,1.06,1.42).unwrap();
+        let old=BackView{ticket:7,selection:false,geometry:geometry(rect)};
+        let moved=BackView{geometry:geometry(rect.translate(vec2(3.0,0.0))),..old};
+        let other=BackView{ticket:8,..old};
+        let selection=BackView{selection:true,..old};
+        let idle=TimelinePointerSample{live:true,..Default::default()};
+        let down=TimelinePointerSample{pressed:true,down:true,captured_press:true,..idle};
+        let up=TimelinePointerSample{released_x:Some(520.0),..idle};
+        for changed in [moved,other,selection] {
+            let mut pointer=TimelinePointer::default();
+            pointer.observe(1,Some(old),idle);
+            pointer.observe(2,Some(old),down);
+            assert_eq!(pointer.observe(3,Some(changed),up).committed_x,None);
+            pointer.observe(4,Some(changed),idle);
+            pointer.observe(5,Some(changed),down);
+            assert_eq!(pointer.observe(6,Some(changed),up).committed_x,Some(520.0));
         }
     }
 
