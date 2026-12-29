@@ -3,11 +3,38 @@
 use crate::vk_abi::{VK_SUBOPTIMAL_KHR, VK_SUCCESS};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-const ACTIVE_WINDOW: Duration = Duration::from_millis(1500);
+pub(super) const ACTIVE_WINDOW: Duration = Duration::from_millis(1500);
 const CONNECTION_POLL: Duration = Duration::from_millis(2);
 const MAX_EVIDENCE: usize = 64;
+// Linux Instant may stop during system suspend. Only the monotonic clock
+// schedules a frame; the second clock is a conservative continuity check.
+// A wall-clock correction can invalidate evidence, never advance a deadline.
+const CLOCK_SKEW: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy)]
+pub(super) struct ClockSample {
+    pub(super) mono: Instant,
+    wall: SystemTime,
+}
+
+impl ClockSample {
+    pub(super) fn now() -> Self {
+        Self { mono: Instant::now(), wall: SystemTime::now() }
+    }
+
+    pub(super) fn continuous_age(self, prior: Self) -> Option<Duration> {
+        let mono = self.mono.checked_duration_since(prior.mono)?;
+        let wall = self.wall.duration_since(prior.wall).ok()?;
+        (mono.abs_diff(wall) <= CLOCK_SKEW).then_some(mono)
+    }
+
+    #[cfg(test)]
+    pub(super) fn advanced(self, mono: Duration, wall: Duration) -> Self {
+        Self { mono: self.mono + mono, wall: self.wall + wall }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct FramePacingPermit {
@@ -86,6 +113,8 @@ struct State {
     lease: Option<Lease>,
     sequence: u64,
     evidence: VecDeque<FramePacingEvidence>,
+    clock: Option<ClockSample>,
+    clock_epoch: u64,
 }
 
 impl State {
@@ -123,6 +152,28 @@ impl State {
                 .all(|(&id, s)| id == source || !self.is_recent(s, now))
     }
 
+    fn expire_lease(&mut self, now: Instant) -> bool {
+        if self.lease.as_ref().is_some_and(|lease| {
+            !self.sources.get(&lease.permit.chain_generation).is_some_and(|source| self.is_recent(source, now))
+        }) {
+            self.cancel();
+            return true;
+        }
+        false
+    }
+
+    fn observe_clock(&mut self, now: ClockSample) -> bool {
+        if self.clock.replace(now).is_some_and(|last| now.continuous_age(last).is_none()) {
+            self.clock_epoch = self.clock_epoch.saturating_add(1);
+            self.cancel();
+            for source in self.sources.values_mut() {
+                source.accepted = None;
+            }
+            return true;
+        }
+        self.expire_lease(now.mono)
+    }
+
     fn matching_lease(&self, permit: FramePacingPermit) -> bool {
         self.lease.as_ref().is_some_and(|l| l.permit == permit)
     }
@@ -135,8 +186,10 @@ impl State {
         if permit.target_fps != 0 && period(permit.target_fps).is_none() {
             return Unsupported;
         }
+        // A repeated ticket cannot resurrect a cooled-down source.
+        self.expire_lease(now);
         if self.matching_lease(permit) {
-            return Armed; // Keep the same lease's clock and receipt sequence.
+            return Armed; // Keep the same live lease's clock and receipt sequence.
         }
         if permit.request_id <= self.last_request {
             return StaleOrUnknownChain;
@@ -194,17 +247,30 @@ impl State {
         self.sources.remove(&source);
     }
 
+    fn remove_matching(&mut self, predicate: impl Fn(&Source) -> bool) {
+        self.sources.retain(|_, source| !predicate(source));
+        if self.lease.as_ref().is_some_and(|l| !self.sources.contains_key(&l.permit.chain_generation)) {
+            self.cancel();
+        }
+    }
+
     fn finish(&mut self, call: PresentCall, after: Instant, result: i32, per_chain: Option<i32>) {
-        if self.connection != call.connection {
+        if self.connection != call.connection
+            || self.clock_epoch != call.clock_epoch
+            || self.clock_epoch == u64::MAX
+        {
             return;
         }
         let Some(source) = self.sources.get_mut(&call.source) else {
             return;
         };
-        if source.ambiguous_calls != 0 {
+        if source.ambiguous_calls != 0
+            || source.accepted.is_some_and(|(_, at)| at > after)
+        {
             return;
         }
-        let accepted = matches!(result, VK_SUCCESS | VK_SUBOPTIMAL_KHR)
+        let accepted = after.checked_duration_since(call.before).is_some_and(|age| age < ACTIVE_WINDOW)
+            && matches!(result, VK_SUCCESS | VK_SUBOPTIMAL_KHR)
             && per_chain.is_none_or(|r| matches!(r, VK_SUCCESS | VK_SUBOPTIMAL_KHR));
         if accepted {
             source.accepted = Some((call.connection, after));
@@ -274,6 +340,7 @@ fn deadline(last_call: Option<Instant>, now: Instant, period: Duration) -> Optio
     // Late frames proceed once immediately, then anchor to the actual driver
     // call. No debt or catch-up bursts after a stall.
     last_call
+        .filter(|&t| t <= now)
         .and_then(|t| t.checked_add(period))
         .filter(|&at| at > now)
 }
@@ -288,6 +355,7 @@ pub(super) struct Waited {
 pub(super) struct PresentCall {
     source: u64,
     connection: u64,
+    clock_epoch: u64,
     wait: Option<Waited>,
     before: Instant,
 }
@@ -310,10 +378,17 @@ impl Controller {
         source: u64,
         generation: impl Fn() -> u64,
         live: impl Fn() -> bool,
+        clock: impl Fn() -> ClockSample,
     ) -> Option<Waited> {
         let mut state = self.lock();
         state.sync_connection(generation());
+        let now = clock();
+        if state.observe_clock(now) {
+            self.changed.notify_all();
+        }
         if !live() {
+            state.rewarm(source);
+            self.changed.notify_all();
             return None;
         }
         let lease = state
@@ -328,8 +403,7 @@ impl Controller {
             return None;
         }
         let permit = lease.permit;
-        let now = Instant::now();
-        let due = deadline(lease.last_call, now, period(permit.target_fps)?);
+        let due = deadline(lease.last_call, now.mono, period(permit.target_fps)?);
         lease.busy = true;
         let mut waited = Duration::ZERO;
         if let Some(due) = due {
@@ -344,17 +418,22 @@ impl Controller {
                     }
                     return None;
                 }
-                let at = Instant::now();
-                let Some(remaining) = due.checked_duration_since(at).filter(|d| !d.is_zero())
+                let observed = clock();
+                if state.observe_clock(observed) {
+                    self.changed.notify_all();
+                    return None;
+                }
+                let Some(remaining) = due.checked_duration_since(observed.mono).filter(|d| !d.is_zero())
                 else {
                     break;
                 };
+                let before_sleep = observed.mono;
                 let (observed, _) = self
                     .changed
                     .wait_timeout(state, remaining.min(CONNECTION_POLL))
                     .unwrap_or_else(|e| e.into_inner());
                 state = observed;
-                waited = waited.saturating_add(at.elapsed());
+                waited = waited.saturating_add(clock().mono.saturating_duration_since(before_sleep));
             }
         }
         Some(Waited {
@@ -374,7 +453,9 @@ fn connection() -> u64 {
 pub(crate) fn install_permit(permit: FramePacingPermit) -> FramePacingAdmission {
     let mut state = PACER.lock();
     state.sync_connection(connection());
-    let admission = state.install(permit, Instant::now());
+    let now = ClockSample::now();
+    state.observe_clock(now);
+    let admission = state.install(permit, now.mono);
     PACER.changed.notify_all();
     admission
 }
@@ -391,13 +472,16 @@ pub(crate) fn revoke_permit(connection_generation: u64) {
 pub(crate) fn capabilities() -> Vec<FramePacingCapability> {
     let mut state = PACER.lock();
     state.sync_connection(connection());
-    let now = Instant::now();
+    let now = ClockSample::now();
+    if state.observe_clock(now) {
+        PACER.changed.notify_all();
+    }
     let mut capabilities: Vec<_> = state
         .sources
         .keys()
         .map(|&chain_generation| FramePacingCapability {
             chain_generation,
-            supported: state.active_source(chain_generation, now),
+            supported: state.active_source(chain_generation, now.mono),
         })
         .collect();
     capabilities.sort_unstable_by_key(|c| c.chain_generation);
@@ -409,6 +493,9 @@ pub(crate) fn drain_evidence(connection_generation: u64) -> Vec<FramePacingEvide
     state.sync_connection(connection());
     if state.connection != connection_generation || connection_generation == 0 {
         return Vec::new();
+    }
+    if state.observe_clock(ClockSample::now()) {
+        PACER.changed.notify_all();
     }
     state.evidence.drain(..).collect()
 }
@@ -444,14 +531,7 @@ pub(super) fn instance_destroyed(instance: usize) {
 
 fn remove_matching(predicate: impl Fn(&Source) -> bool) {
     let mut state = PACER.lock();
-    state.sources.retain(|_, source| !predicate(source));
-    if state
-        .lease
-        .as_ref()
-        .is_some_and(|l| !state.sources.contains_key(&l.permit.chain_generation))
-    {
-        state.cancel();
-    }
+    state.remove_matching(predicate);
     PACER.changed.notify_all();
 }
 
@@ -489,7 +569,7 @@ impl Drop for Ambiguous {
 }
 
 pub(super) fn wait(source: u64, live: impl Fn() -> bool) -> Option<Waited> {
-    PACER.wait(source, connection, live)
+    PACER.wait(source, connection, live, ClockSample::now)
 }
 
 /// Revalidate after any intervening overlay/queue work, directly before
@@ -502,6 +582,10 @@ pub(super) fn before_present(
     let mut state = PACER.lock();
     let current = connection();
     state.sync_connection(current);
+    let now = ClockSample::now();
+    if state.observe_clock(now) {
+        PACER.changed.notify_all();
+    }
     if current == 0
         || !state
             .sources
@@ -509,6 +593,8 @@ pub(super) fn before_present(
             .is_some_and(|s| s.ambiguous_calls == 0)
         || !live()
     {
+        state.rewarm(source);
+        PACER.changed.notify_all();
         return None;
     }
     // A second native source is now presenting, not merely allocated.
@@ -528,12 +614,12 @@ pub(super) fn before_present(
                 .as_ref()
                 .is_some_and(|l| l.busy && l.permit == w.permit)
     });
-    drop(state);
     Some(PresentCall {
         source,
         connection: current,
+        clock_epoch: state.clock_epoch,
         wait,
-        before: Instant::now(),
+        before: now.mono,
     })
 }
 
@@ -546,8 +632,14 @@ pub(super) fn after_present(
 ) {
     let mut state = PACER.lock();
     state.sync_connection(connection());
+    if state.observe_clock(ClockSample::now()) {
+        PACER.changed.notify_all();
+    }
     if live() {
         state.finish(call, after, result, per_chain);
+    } else {
+        state.rewarm(call.source);
+        PACER.changed.notify_all();
     }
 }
 
@@ -602,6 +694,7 @@ mod tests {
             PresentCall {
                 source: permit.chain_generation,
                 connection: permit.connection_generation,
+                clock_epoch: s.clock_epoch,
                 before,
                 wait: Some(Waited {
                     permit,
@@ -791,13 +884,13 @@ mod tests {
 
     #[test]
     fn w19_native_frame_pacing_wait_releases_mutex_and_revocation_interrupts() {
-        // A synthetic future previous call gives the test a long wait without
-        // assuming that the test scheduler runs within a real 24-Hz frame.
-        let now = Instant::now();
-        let mut s = native_state(now);
+        // The simulated clock holds the caller before its deadline regardless
+        // of the test scheduler, without fabricating an invalid future anchor.
+        let clock = ClockSample::now();
+        let mut s = native_state(clock.mono);
         let permit = ticket(1, 24);
-        assert_eq!(s.install(permit, now), FramePacingAdmission::Armed);
-        s.lease.as_mut().unwrap().last_call = Some(now + Duration::from_secs(30));
+        assert_eq!(s.install(permit, clock.mono), FramePacingAdmission::Armed);
+        s.lease.as_mut().unwrap().last_call = Some(clock.mono);
         let controller = Controller {
             state: Mutex::new(s),
             changed: Condvar::new(),
@@ -818,6 +911,7 @@ mod tests {
                         CONNECTION
                     },
                     || true,
+                    || clock,
                 )
                 .is_none()
             });
@@ -827,5 +921,107 @@ mod tests {
             entered && waiter.join().unwrap()
         });
         assert!(interrupted);
+    }
+
+    #[test]
+    fn w52_pause_expiry_clears_receipts_and_requires_new_ticket() {
+        use FramePacingAdmission::*;
+        let start = ClockSample::now();
+        let mut s = native_state(start.mono);
+        assert!(!s.observe_clock(start));
+        let old = ticket(1, 60);
+        let p = period(60).unwrap();
+        assert_eq!(s.install(old, start.mono), Armed);
+        call(&mut s, old, start.mono, None, Duration::ZERO, VK_SUCCESS, None);
+        call(&mut s, old, start.mono + p, Some(start.mono + p), p, VK_SUCCESS, None);
+        assert_eq!(s.evidence.len(), 1);
+
+        let accepted = s.sources[&CHAIN].accepted.unwrap().1;
+        let age = accepted.duration_since(start.mono) + ACTIVE_WINDOW;
+        let resumed = start.advanced(age, age);
+        assert!(s.observe_clock(resumed));
+        assert!(s.lease.is_none() && s.evidence.is_empty());
+        assert_eq!(s.install(old, resumed.mono), StaleOrUnknownChain);
+        let next = ticket(2, 120);
+        assert_eq!(s.install(next, resumed.mono), StaleOrUnknownChain);
+        // A real present warms the same live source again, but its old ticket
+        // never comes back and the new rate starts without the old deadline.
+        call(&mut s, old, resumed.mono, None, Duration::ZERO, VK_SUCCESS, None);
+        let fresh = resumed.mono + Duration::from_micros(50);
+        assert_eq!(s.install(old, fresh), StaleOrUnknownChain);
+        assert_eq!(s.install(next, fresh), Armed);
+        assert_eq!(s.lease.as_ref().unwrap().last_call, None);
+        assert!(s.evidence.is_empty());
+    }
+
+    #[test]
+    fn w52_suspend_without_monotonic_advance_retires_inflight_and_device_rebuild() {
+        use FramePacingAdmission::*;
+        let before = ClockSample::now();
+        let mut s = native_state(before.mono);
+        assert!(!s.observe_clock(before));
+        let old = ticket(1, 60);
+        assert_eq!(s.install(old, before.mono), Armed);
+        let queued = PresentCall { source: CHAIN, connection: CONNECTION, clock_epoch: s.clock_epoch, wait: None, before: before.mono };
+        let elapsed = Duration::from_millis(5);
+        let after = before.advanced(elapsed, Duration::from_secs(5));
+        assert!(s.observe_clock(after));
+        s.finish(queued, after.mono, VK_SUCCESS, None);
+        assert!(!s.active_source(CHAIN, after.mono));
+        assert!(s.lease.is_none() && s.evidence.is_empty());
+
+        // A separately live device becomes the only authorized source. Old
+        // device retirement/recreation cannot clear that other device's lease.
+        let other = CHAIN + 1;
+        s.sources.insert(other, Source {
+            dev: 3, instance: 4, accepted: Some((CONNECTION, after.mono)), ambiguous_calls: 0,
+        });
+        let next = FramePacingPermit { chain_generation: other, output_generation: 13, ..ticket(2, 120) };
+        assert_eq!(s.install(next, after.mono), Armed);
+        s.remove_matching(|src| src.dev == 1);
+        assert!(s.matching_lease(next));
+        s.sources.insert(CHAIN + 2, Source { dev: 1, instance: 2, accepted: None, ambiguous_calls: 0 });
+        assert!(s.matching_lease(next) && !s.active_source(CHAIN + 2, after.mono));
+        s.remove_matching(|src| src.instance == 4);
+        assert!(s.lease.is_none() && s.evidence.is_empty());
+        assert_eq!(s.install(next, after.mono), StaleOrUnknownChain);
+    }
+
+    #[test]
+    fn w52_60_to_120_wakes_old_waiter_without_cancelling_successor() {
+        use FramePacingAdmission::*;
+        let clock = ClockSample::now();
+        let first = ticket(1, 60);
+        let next = FramePacingPermit { output_generation: first.output_generation + 1, ..ticket(2, 120) };
+        let mut s = native_state(clock.mono);
+        assert_eq!(s.install(first, clock.mono), Armed);
+        s.lease.as_mut().unwrap().last_call = Some(clock.mono);
+        let controller = Controller { state: Mutex::new(s), changed: Condvar::new() };
+        let interrupted = std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let c = &controller;
+            let waiter = scope.spawn(move || {
+                let count = std::cell::Cell::new(0);
+                c.wait(CHAIN, || {
+                    let n = count.get() + 1;
+                    count.set(n);
+                    if n == 2 { let _ = tx.send(()); }
+                    CONNECTION
+                }, || true, || clock).is_none()
+            });
+            let arrived = rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            let result = controller.lock().install(next, clock.mono);
+            controller.changed.notify_all();
+            let stopped = waiter.join().unwrap();
+            arrived && result == Armed && stopped
+        });
+        assert!(interrupted);
+        let guard = controller.lock();
+        let lease = guard.lease.as_ref().unwrap();
+        assert_eq!(lease.permit, next);
+        assert_eq!(lease.last_call, None);
+        assert!(!lease.busy && guard.evidence.is_empty());
+        assert_eq!(period(next.target_fps), Some(Duration::from_nanos(8_333_334)));
+        assert_eq!(deadline(Some(clock.mono + Duration::from_secs(1)), clock.mono, period(60).unwrap()), None);
     }
 }
