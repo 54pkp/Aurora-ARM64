@@ -3570,6 +3570,39 @@ impl RecordingManager {
         GLOBAL_MANAGER.get()
     }
 
+    /// A passive Off summary may collapse duplicate information only when
+    /// the manager can prove that no capture or publication is in flight.
+    /// A missing scoped projection or an idle-looking pending ring is not
+    /// this proof. Never initialize, probe, retire or wait here.
+    pub(crate) fn confirmed_off_quiet(&self) -> bool {
+        if self.config.mode != RecordingMode::Off || !matches!(self.state,RecordingState::Idle)
+            || self.background_armed || self.observed.is_some() || self.consent.is_some()
+            || self.capture_scope.is_some() || self.active_output.is_some() || self.active_staging.is_some()
+            || self.capture_dir.is_some() || self.readback_scope.is_some() || self.start_failure.is_some()
+            || self.ring_issue.is_some() || self.pending_manual_start.is_some() || self.pending_manual_close.is_some()
+        { return false; }
+        #[cfg(target_os="linux")]
+        if self.pending_ring.is_some() || self.ring.is_some() || self.sealed_manual.is_some()
+            || self.cover_offer.is_some() || self.covered.is_some()
+            || self.ring_stopping.as_ref().is_some_and(|done|!done.load(Ordering::Acquire))
+            || !self.child.try_lock().is_ok_and(|child|child.is_none())
+        { return false; }
+        // As for the existing state readout, unmeasured/unavailable support
+        // remains an exceptional state rather than a confirmed idle claim.
+        let backend_known = self.backend_override.as_ref().map(|caps|caps.recorder.is_some())
+            .or_else(|| project_fresh_backend_cache(BACKEND_PROBE.get()?.as_ref(),|value|
+                value.as_ref().is_ok_and(|found|found.caps.recorder.is_some())));
+        if backend_known != Some(true) { return false; }
+        self.async_save.try_lock().is_ok_and(|save|{
+            if save.in_flight != 0 || !save.cancel_exits.is_empty() || !save.pending_delivery.is_empty()
+                || !save.scoped_pending.is_empty() || !save.save_permits.is_empty() || save.last_error.is_some()
+            { return false; }
+            #[cfg(any(target_os="linux",test))]
+            if !save.replay_reads.is_empty() { return false; }
+            true
+        })
+    }
+
     /// Eligibility to open a review, not permission to start a capture.
     pub(crate) fn recording_review_ready(&self) -> bool {
         if self.capture_scope.is_some() || self.config.mode == RecordingMode::Off {
@@ -11479,6 +11512,51 @@ mod w33_qam_readback_tests {
         let mut manager = RecordingManager::in_memory_for_test(config, caps);
         manager.observed = Some((scope.clone(), Instant::now()));
         (manager, scope)
+    }
+
+    #[test]
+    fn w52_confirmed_off_quiet_rejects_unknown_activity_pending_and_busy_lock() {
+        let (mut manager,scope)=fixture();
+        assert!(!manager.confirmed_off_quiet());
+        manager.config.mode=RecordingMode::Off;
+        manager.observed=None;
+        assert!(manager.confirmed_off_quiet());
+        for state in [RecordingState::Saving,RecordingState::Recording{started_unix_secs:1,app_id:Some(scope.app_id)},
+            RecordingState::Unavailable{reason:"synthetic unknown"}] {
+            manager.state=state;
+            assert!(!manager.confirmed_off_quiet());
+        }
+        manager.state=RecordingState::Idle;
+        manager.capture_scope=Some(scope.clone());
+        assert!(!manager.confirmed_off_quiet());
+        manager.capture_scope=None;
+        manager.background_armed=true;
+        assert!(!manager.confirmed_off_quiet());
+        manager.background_armed=false;
+        manager.start_failure=Some((scope.clone(),"synthetic failure"));
+        assert!(!manager.confirmed_off_quiet());
+        manager.start_failure=None;
+        manager.async_save.lock().unwrap().in_flight=1;
+        assert!(!manager.confirmed_off_quiet());
+        manager.async_save.lock().unwrap().in_flight=0;
+        manager.async_save.lock().unwrap().last_error=Some("synthetic failure");
+        assert!(!manager.confirmed_off_quiet());
+        manager.async_save.lock().unwrap().last_error=None;
+        {
+            let _busy=manager.async_save.lock().unwrap();
+            assert!(!manager.confirmed_off_quiet(),"busy must not be mistaken for idle");
+        }
+        #[cfg(target_os="linux")]
+        {
+            let retired=Arc::new(AtomicBool::new(false));
+            manager.ring_stopping=Some(retired.clone());
+            assert!(!manager.confirmed_off_quiet());
+            retired.store(true,Ordering::Release);
+            assert!(manager.confirmed_off_quiet());
+            let _busy=manager.child.lock().unwrap();
+            assert!(!manager.confirmed_off_quiet());
+        }
+        assert!(manager.confirmed_off_quiet());
     }
 
     #[cfg(target_os = "linux")]
