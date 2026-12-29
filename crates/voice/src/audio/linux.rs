@@ -614,13 +614,19 @@ fn read_frame(reader: &mut impl Read, signal: &Signal, frame: &mut [u8; FRAME_BY
     Ok(!signal.stopping())
 }
 
+#[derive(Clone, Copy)]
+enum CaptureCheckpoint {
+    Pipe,
+    Callback,
+}
+
 /// One fixed-size mono frame on this exact pipe. The supplied time witness
 /// lets offline tests prove discontinuity without sleeping or opening audio.
-fn capture_one_frame(pipe: &mut impl Read, on_frame: &mut OnFrame, signal: &Signal,
+fn capture_one_frame_checked(pipe: &mut impl Read, on_frame: &mut OnFrame, signal: &Signal,
     bytes: &mut [u8; FRAME_BYTES], frame: &mut [f32; FRAME],
-    mut expired: impl FnMut() -> bool) -> io::Result<bool> {
+    mut expired: impl FnMut(CaptureCheckpoint) -> bool) -> io::Result<bool> {
     let began_verified = signal.verified.load(Ordering::Acquire);
-    if !read_frame(pipe, signal, bytes, || began_verified && expired())? {
+    if !read_frame(pipe, signal, bytes, || began_verified && expired(CaptureCheckpoint::Pipe))? {
         return Ok(false);
     }
     if signal.stopping() { return Ok(false); }
@@ -634,15 +640,43 @@ fn capture_one_frame(pipe: &mut impl Read, on_frame: &mut OnFrame, signal: &Sign
     // Check the clock before acquiring the final callback permit. If the
     // stream is retired while checking time, no callback has been admitted.
     // An already-executing callback remains nonblocking on retirement.
-    if expired() { return Err(frame_timeout("capture")); }
+    if expired(CaptureCheckpoint::Callback) { return Err(frame_timeout("capture")); }
     let Some(_callback) = signal.admit_callback() else { return Ok(!signal.stopping()); };
     on_frame(frame);
     if signal.stopping() { return Ok(false); }
     // The already-admitted callback may have consumed that frame. Do not
     // call it a timely media proof or drain more old input after a long stall.
-    if expired() { return Err(frame_timeout("capture")); }
+    if expired(CaptureCheckpoint::Callback) { return Err(frame_timeout("capture")); }
     signal.pulse.fetch_add(1, Ordering::Relaxed);
     Ok(true)
+}
+
+#[cfg(test)]
+fn capture_one_frame(pipe: &mut impl Read, on_frame: &mut OnFrame, signal: &Signal,
+    bytes: &mut [u8; FRAME_BYTES], frame: &mut [f32; FRAME],
+    mut expired: impl FnMut() -> bool) -> io::Result<bool> {
+    capture_one_frame_checked(pipe, on_frame, signal, bytes, frame, |_| expired())
+}
+
+fn capture_continuous_frame(pipe: &mut impl Read, on_frame: &mut OnFrame, signal: &Signal,
+    bytes: &mut [u8; FRAME_BYTES], frame: &mut [f32; FRAME],
+    continuity: &mut PcmContinuity, mut now: impl FnMut() -> Instant) -> io::Result<bool> {
+    let started = now();
+    let deadline = continuity.deadline(started);
+    let mut pipe_checked_at = None;
+    let keep = capture_one_frame_checked(pipe, on_frame, signal, bytes, frame, |checkpoint| {
+        let checked_at = now();
+        if matches!(checkpoint, CaptureCheckpoint::Pipe) {
+            pipe_checked_at = Some(checked_at);
+        }
+        checked_at >= deadline
+    })?;
+    if keep {
+        // Callback work is bounded by the same deadline, but is not a byte
+        // transfer. A delayed callback must not lend the old pipe a fresh age.
+        continuity.frame_finished(pipe_checked_at.unwrap_or(started), pipe_checked_at.is_some());
+    }
+    Ok(keep)
 }
 
 fn capture(mut pipe: impl Read, mut on_frame: OnFrame, signal: &Signal) -> io::Result<()> {
@@ -650,14 +684,10 @@ fn capture(mut pipe: impl Read, mut on_frame: OnFrame, signal: &Signal) -> io::R
     let mut frame = [0.0; FRAME];
     let mut continuity = PcmContinuity::default();
     while !signal.stopping() {
-        let mut checked_at = Instant::now();
-        let deadline = continuity.deadline(checked_at);
-        let mut measured = false;
-        if !capture_one_frame(&mut pipe, &mut on_frame, signal, &mut bytes, &mut frame,
-            || { measured = true; pcm_expired(&mut checked_at, deadline) })? {
+        if !capture_continuous_frame(&mut pipe, &mut on_frame, signal,
+            &mut bytes, &mut frame, &mut continuity, Instant::now)? {
             break;
         }
-        continuity.frame_finished(checked_at, measured);
     }
     Ok(())
 }
@@ -2066,6 +2096,37 @@ mod tests {
         ).unwrap());
         assert_eq!(source.position(), FRAME_BYTES as u64);
         assert_eq!(replacement_input.pulse.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn w52_capture_callback_does_not_extend_the_last_pipe_read_deadline() {
+        let start = Instant::now();
+        let read_at = start + PERIOD;
+        let callback_returned = start + Duration::from_millis(240);
+        let next_iteration = read_at + PCM_CONTINUITY_LIMIT;
+        let signal = Signal::default();
+        assert!(signal.verify());
+        let deliveries = Arc::new(AtomicU64::new(0));
+        let count = deliveries.clone();
+        let mut callback: OnFrame = Box::new(move |_| { count.fetch_add(1, Ordering::Relaxed); });
+        let mut pipe = Cursor::new([0; FRAME_BYTES * 2]);
+        let mut bytes = [0; FRAME_BYTES];
+        let mut frame = [0.0; FRAME];
+        let mut continuity = PcmContinuity::default();
+        let mut clock = [start, start, read_at, read_at, callback_returned].into_iter();
+        assert!(capture_continuous_frame(&mut pipe, &mut callback, &signal, &mut bytes,
+            &mut frame, &mut continuity, || clock.next().unwrap()).unwrap());
+        assert_eq!(deliveries.load(Ordering::Relaxed), 1);
+        assert_eq!(continuity.deadline(next_iteration), next_iteration);
+
+        let error = capture_continuous_frame(&mut pipe, &mut callback, &signal, &mut bytes,
+            &mut frame, &mut continuity, || next_iteration).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(pipe.position(), FRAME_BYTES as u64, "old pipe must not read a second frame");
+        assert_eq!(deliveries.load(Ordering::Relaxed), 1);
+        finish_io(&signal, Direction::Input, Err(error));
+        assert!(signal.admit_callback().is_none());
+        assert!(!signal.verify(), "the faulted pipe cannot be revived");
     }
 
     #[test]
