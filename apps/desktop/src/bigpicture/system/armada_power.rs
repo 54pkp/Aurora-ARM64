@@ -1652,41 +1652,74 @@ pub(crate) struct GamePowerReadout {
 }
 
 #[cfg(any(target_os = "linux", test))]
+const GAME_PROFILE_VALID: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy)]
+struct ProfileReadbackScope {
+    issued: std::time::Instant,
+    wake: u64,
+}
+
+#[cfg(any(target_os = "linux", test))]
 #[derive(Default)]
 struct TransitionJournal {
     game: Option<u32>,
     generation: u64,
+    scope: Option<ProfileReadbackScope>,
     receipt: Option<GamePowerReadout>,
 }
 
 #[cfg(any(target_os = "linux", test))]
 impl TransitionJournal {
-    fn advance(&mut self, game: Option<u32>) -> (Option<u32>, u64) {
+    fn advance(&mut self, game: Option<u32>, scope: ProfileReadbackScope) -> (Option<u32>, u64) {
         let previous = self.game;
         self.game = game;
         self.generation = self.generation.wrapping_add(1);
+        self.scope = Some(scope);
         self.receipt = None;
         (previous, self.generation)
     }
 
+    fn retire_readback_for(&mut self, game: Option<u32>) {
+        if self.game == game {
+            self.scope = None;
+            self.receipt = None;
+        }
+    }
+
     fn publish(&mut self, game: Option<u32>, generation: u64, receipt: GamePowerReadout) -> bool {
         if (self.game, self.generation) != (game, generation) { return false; }
-        self.receipt = Some(receipt);
+        // Preserve the worker's ownership and existing restoration decisions;
+        // a retired transition no longer supplies a UI observation.
+        if self.scope.is_some() { self.receipt = Some(receipt); }
         true
     }
 
-    fn for_game(&self, game: Option<u32>) -> Option<GamePowerReadout> {
-        self.receipt.filter(|_| self.game == game)
+    fn for_game(&self, game: Option<u32>, wake: u64, now: std::time::Instant) -> Option<GamePowerReadout> {
+        let scope = self.scope?;
+        self.receipt.filter(|_| self.game == game && scope.wake == wake
+            && now.checked_duration_since(scope.issued).is_some_and(|age| age < GAME_PROFILE_VALID))
     }
 }
 
 #[cfg(target_os = "linux")]
 static GAME_TRANSITIONS: std::sync::Mutex<TransitionJournal> = std::sync::Mutex::new(
-    TransitionJournal { game: None, generation: 0, receipt: None });
+    TransitionJournal { game: None, generation: 0, scope: None, receipt: None });
+
+#[cfg(target_os = "linux")]
+fn game_profile_wake_epoch() -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    { crate::odin_resume::recovery::global_wake_epoch() }
+    // Other Linux targets do not own the Odin suspend monitor.
+    #[cfg(not(target_arch = "aarch64"))]
+    { 0 }
+}
 
 #[cfg(target_os = "linux")]
 pub(crate) fn game_power_readout(game: Option<u32>) -> Option<GamePowerReadout> {
-    GAME_TRANSITIONS.try_lock().ok()?.for_game(game)
+    GAME_TRANSITIONS.try_lock().ok()?.for_game(game,
+        game_profile_wake_epoch(), std::time::Instant::now())
 }
 
 #[cfg(target_os = "linux")]
@@ -1697,7 +1730,12 @@ fn queue_game_power(game: Option<u32>, edit: Option<GameTargets>) {
     let (from, ticket) = {
         let mut journal = GAME_TRANSITIONS.lock().unwrap_or_else(|e| e.into_inner());
         if edit.is_some() && journal.game != game { return; }
-        journal.advance(game)
+        // Bound the entire request, including queue time. A callback after
+        // suspend does not make a pre-wake or late observation fresh.
+        journal.advance(game, ProfileReadbackScope {
+            issued: std::time::Instant::now(),
+            wake: game_profile_wake_epoch(),
+        })
     };
     let sender = QUEUE.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Work>();
@@ -1762,25 +1800,57 @@ mod game_transition_tests {
 
     #[test]
     fn w26b_stale_transition_cannot_overwrite_readback_of_b_or_relaunch() {
-        use super::{GamePowerReadout, TransitionJournal};
+        use super::{GamePowerReadout, ProfileReadbackScope, TransitionJournal};
         let mut j = TransitionJournal::default();
-        let (_, a) = j.advance(Some(1));
+        let issued = std::time::Instant::now();
+        let scope = ProfileReadbackScope { issued, wake: 3 };
+        let (_, a) = j.advance(Some(1), scope);
         let receipt = GamePowerReadout {
             reason: "game_override", active_profile: Some(P::Eco), baseline_profile: Some(P::Balanced),
         };
         assert!(j.publish(Some(1), a, receipt));
-        let (_, b) = j.advance(Some(2));
-        assert_eq!(j.for_game(Some(1)), None);
-        assert_eq!(j.for_game(Some(2)), None);
+        let (_, b) = j.advance(Some(2), scope);
+        assert_eq!(j.for_game(Some(1), 3, issued), None);
+        assert_eq!(j.for_game(Some(2), 3, issued), None);
         assert!(!j.publish(Some(1), a, receipt));
         let failed = GamePowerReadout { reason: "unconfirmed", active_profile: None, ..receipt };
         assert!(j.publish(Some(2), b, failed));
-        assert_eq!(j.for_game(Some(2)), Some(failed));
-        let (_, next) = j.advance(Some(2));
+        assert_eq!(j.for_game(Some(2), 3, issued), Some(failed));
+        let (_, next) = j.advance(Some(2), scope);
         assert!(!j.publish(Some(2), b, receipt));
         assert!(j.publish(Some(2), next, receipt));
-        j.advance(None);
-        assert_eq!(j.for_game(None), None);
+        j.advance(None, scope);
+        assert_eq!(j.for_game(None, 3, issued), None);
+    }
+
+    #[test]
+    fn w52_profile_readback_cannot_survive_scope_retirement_or_delayed_wake() {
+        use super::{GAME_PROFILE_VALID, GamePowerReadout, ProfileReadbackScope, TransitionJournal};
+        use std::time::{Duration, Instant};
+
+        let issued = Instant::now();
+        let scope = ProfileReadbackScope { issued, wake: 3 };
+        let mut j = TransitionJournal::default();
+        let (_, first) = j.advance(Some(7), scope);
+        let old = GamePowerReadout {
+            reason: "game_override", active_profile: Some(P::Eco), baseline_profile: None,
+        };
+        assert!(j.publish(Some(7), first, old));
+        assert_eq!(j.for_game(Some(7), 3, issued + Duration::from_secs(1)), Some(old));
+        assert_eq!(j.for_game(Some(7), 3, issued + GAME_PROFILE_VALID), None);
+        assert_eq!(j.for_game(Some(7), 4, issued + Duration::from_secs(1)), None);
+        j.retire_readback_for(Some(8));
+        assert_eq!(j.for_game(Some(7), 3, issued), Some(old));
+        j.retire_readback_for(Some(7));
+        assert!(j.publish(Some(7), first, old)); // writer unchanged; receipt cannot return
+        assert_eq!(j.for_game(Some(7), 3, issued), None);
+        let after = issued + Duration::from_secs(1);
+        let (_, next) = j.advance(Some(7), ProfileReadbackScope { issued: after, wake: 4 });
+        assert!(!j.publish(Some(7), first, old));
+        let fresh = GamePowerReadout { active_profile: Some(P::Balanced), ..old };
+        assert!(j.publish(Some(7), next, fresh));
+        assert_eq!(j.for_game(Some(7), 4, issued), None);
+        assert_eq!(j.for_game(Some(7), 4, after), Some(fresh));
     }
 
     #[test]
@@ -2875,12 +2945,19 @@ static TUNING_CONTEXT: std::sync::LazyLock<std::sync::Mutex<TuningContext>> =
 #[cfg(target_os = "linux")]
 pub(crate) fn observe_tuning_context(account: u64, app: Option<u32>, revision: u64) {
     let owner = TuningOwner { account, app: app.unwrap_or(0), revision };
-    if let Ok(mut context) = TUNING_CONTEXT.lock() && context.owner != owner {
+    let same_app_new_owner = if let Ok(mut context) = TUNING_CONTEXT.lock() && context.owner != owner {
+        let same_app = context.owner.app == owner.app;
         context.owner = owner;
         context.takeover = None;
         context.result = None;
         context.gpu_state = None;
         context.gpu_retry = None;
+        same_app
+    } else { false };
+    // sync_active_game_app_id has already advanced the lifecycle ticket on an
+    // AppID change. A same-App relaunch/relogin needs a display-only fence.
+    if same_app_new_owner && let Ok(mut transitions) = GAME_TRANSITIONS.lock() {
+        transitions.retire_readback_for(app.filter(|id| *id != 0));
     }
 }
 /// Existing confirmed Odin wake hook. No device I/O or additional writer here.

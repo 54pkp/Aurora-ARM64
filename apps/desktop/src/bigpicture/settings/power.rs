@@ -308,6 +308,43 @@ fn charge_journal(ctx:&egui::Context)->Option<ChargeJournal>{
     ctx.data(|d|d.get_temp::<ChargeJournal>(journal_key())).filter(|j|j.request.ticket==seq)
 }
 fn charge_pending(ctx:&egui::Context)->bool{charge_journal(ctx).is_some_and(|j|j.result.is_none())}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChargePendingView {
+    Idle,
+    Current,
+    Retiring,
+}
+
+impl ChargePendingView {
+    fn project(
+        pending: Option<(ChargeScope, PowerPreferenceReadback)>,
+        scope: ChargeScope,
+        prefs: PowerPreferenceReadback,
+        scope_live: bool,
+    ) -> Self {
+        match pending {
+            None => Self::Idle,
+            Some((origin, saved)) if scope_live && origin == scope && prefs.same_charge(saved) =>
+                Self::Current,
+            // A previous Set might still be running. Retire its UI proof, not
+            // the serial guard: no replacement edit or hardware value yet.
+            Some(_) => Self::Retiring,
+        }
+    }
+
+    fn blocks_edit(self) -> bool {
+        self != Self::Idle
+    }
+
+    fn note(self) -> Option<&'static str> {
+        match self {
+            Self::Idle => None,
+            Self::Current => Some(t!("Charge limit request pending")),
+            Self::Retiring => Some(t!("Charge limit review expired; effect not confirmed")),
+        }
+    }
+}
 #[derive(Clone)]
 enum ChargeView { Waiting, NoSource, Stale, Probe(armada_power::ChargeProbe) }
 impl ChargeView {
@@ -795,25 +832,27 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     let charge_scope = charge_gate.scope;
     let charge = refresh_charge_probe(f, ctx, &charge_gate);
     let journal = charge_journal(ctx);
-    let pending = journal.as_ref().is_some_and(|j| j.result.is_none());
-    let journal = journal.filter(|j| j.scope == charge_scope && charge_gate.live(ctx));
-    let pending_here = journal.as_ref().is_some_and(|j| j.result.is_none() && prefs.same_charge(j.saved));
+    let scope_live = charge_gate.live(ctx);
+    let pending = ChargePendingView::project(
+        journal.as_ref().filter(|j| j.result.is_none()).map(|j| (j.scope, j.saved)),
+        charge_scope, prefs, scope_live,
+    );
+    let journal = journal.filter(|j| j.scope == charge_scope && scope_live
+        && (j.result.is_some() || pending == ChargePendingView::Current));
     let cap=charge.writable().cloned();
     let saved = if prefs.wake == charge_scope.wake { prefs.charge } else { None };
     let known = saved.is_some();
-    let enabled=cap.is_some()&&!pending&&known&&!f.app.demo&&charge_gate.live(ctx);
+    let enabled=cap.is_some()&&!pending.blocks_edit()&&known&&!f.app.demo&&scope_live;
     let pol=saved.unwrap_or(bp.settings.charge_limit_policy).sanitized();
     // The configured switch/slider is not proof of effect. Never expose a
     // pre-write sample as current hardware while its request is pending.
-    let actual = if !pending && charge_gate.live(ctx) {
+    let actual = if !pending.blocks_edit() && scope_live {
         charge.observed_threshold_pct()
     } else {
         None
     };
-    let note=if !known { t!("Charge limit preference could not be read") }
-        else if pending_here { t!("Charge limit request pending") }
-        else if matches!(&charge, ChargeView::NoSource) { charge.message() }
-        else if pending { ChargeView::Waiting.message() }
+    let note=if let Some(note) = pending.note() { note }
+        else if !known { t!("Charge limit preference could not be read") }
         else if enabled && actual.is_some_and(|pct| pct != pol.expected_readback_pct()) {
             t!("Configured charge limit differs from the hardware reading")
         }
@@ -1793,6 +1832,36 @@ mod w16_charge_pref_tests{
         order_power_rows(&mut rows);
         assert!(matches!(&rows[2], Row::Toggle { key, .. } if key == "power-battery-dim"));
         assert_eq!(rows.len(), 10);
+    }
+
+    #[test]
+    fn w52_power_pending_does_not_cross_wake_reopen_ac_or_saved_revision() {
+        use ChargePendingView::{Current, Idle, Retiring};
+        let at = Instant::now();
+        let scope = ChargeScope {
+            visit: 7, wake: 3, input: None,
+            power: ChargePowerStamp { revision: 1, source: Some(IdlePowerSource::Ac) },
+        };
+        let prefs = PowerPreferenceReadback {
+            visit: scope.visit, wake: scope.wake, sampled: at, charge_revision: 4,
+            sleep_revision: 2, charge: Some(Default::default()), sleep: None,
+        };
+        let old = Some((scope, prefs));
+        assert_eq!(ChargePendingView::project(old, scope, prefs, true), Current);
+        let replace_ac = ChargeScope {
+            power: ChargePowerStamp { revision: 2, source: Some(IdlePowerSource::Battery) },
+            ..scope
+        };
+        for next in [replace_ac, ChargeScope { visit: 8, ..scope }, ChargeScope { wake: 4, ..scope }] {
+            let pending = ChargePendingView::project(old, next, prefs, true);
+            assert_eq!(pending, Retiring);
+            assert!(pending.blocks_edit());
+        }
+        assert_eq!(ChargePendingView::project(old, scope, prefs, false), Retiring);
+        assert_eq!(ChargePendingView::project(old, scope,
+            PowerPreferenceReadback { charge_revision: 5, charge: None, ..prefs }, true), Retiring);
+        assert!(!ChargePendingView::project(None, scope, prefs, true).blocks_edit());
+        assert_eq!(ChargePendingView::project(None, scope, prefs, true), Idle);
     }
 
     #[test]
