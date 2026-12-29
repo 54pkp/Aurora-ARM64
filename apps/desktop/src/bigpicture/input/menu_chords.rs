@@ -119,7 +119,24 @@ fn take_events(events: &mut Vec<Event>, pair: &MenuChords) -> Option<Press> {
         // Matching repeats cannot reach the old Shift+Tab LB mapping.
         false
     });
-    (count == 1).then_some(accepted).flatten()
+    if count != 1 {
+        return None;
+    }
+    // The root drains the legacy key map after this function and inserts our
+    // action before those presses. A Back or another explicit menu key in
+    // this batch must keep its original owner; the configured edge has
+    // already been consumed and must not replay through the Tab fallback.
+    let legacy = super::key_map(false);
+    let competing_menu_edge = events.iter().any(|event| {
+        let Event::Key { key, pressed: true, modifiers, .. } = event else {
+            return false;
+        };
+        modifiers.matches_logically(Modifiers::NONE)
+            && legacy.iter().any(|(mapped, press)| {
+                mapped == key && matches!(press, Press::B | Press::Guide | Press::QuickAccess | Press::Start)
+            })
+    });
+    accepted.filter(|_| !competing_menu_edge)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -391,6 +408,55 @@ mod tests {
                     assert!(!i.events.iter().any(|e| matches!(e, Event::Key { .. } | Event::Text(_))));
                 });
             });
+        }
+    }
+
+    #[test]
+    fn w52_menu_chord_yields_to_root_back_or_other_menu_key_in_the_same_pass() {
+        let pair = MenuChords::default();
+        for (key, inherited) in [
+            (Key::Escape, Press::B),
+            (Key::Home, Press::Guide),
+            (Key::F2, Press::QuickAccess),
+            (Key::F1, Press::Start),
+            (Key::M, Press::Start),
+        ] {
+            for chord_first in [false, true] {
+                let ctx = Context::default();
+                let configured = edge(Key::Tab, true, true, false);
+                let mut events = vec![edge(key, false, false, false), configured.clone()];
+                if chord_first {
+                    events.reverse();
+                }
+                let mut competing = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                    let ctx = ui.ctx();
+                    if ctx.current_pass_index() != 0 {
+                        return;
+                    }
+                    assert_eq!(take_press(ctx, &pair, true), None);
+                    assert!(!ctx.input(|i| i.events.contains(&configured)));
+                    assert_eq!(super::super::keyboard(ctx, false), vec![inherited]);
+                });
+                competing.textures_delta.clear();
+
+                let up = Event::Key {
+                    key: Key::Tab, physical_key: None, pressed: false, repeat: false,
+                    modifiers: Modifiers::NONE,
+                };
+                let mut fresh = ctx.run_ui(egui::RawInput {
+                    events: vec![up, configured],
+                    ..Default::default()
+                }, |ui| {
+                    let ctx = ui.ctx();
+                    if ctx.current_pass_index() != 0 {
+                        return;
+                    }
+                    assert_eq!(take_press(ctx, &pair, true), Some(Press::QuickAccess));
+                    assert_eq!(take_press(ctx, &pair, true), None);
+                    assert!(super::super::keyboard(ctx, false).is_empty());
+                });
+                fresh.textures_delta.clear();
+            }
         }
     }
 
