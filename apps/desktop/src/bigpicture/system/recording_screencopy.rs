@@ -1244,6 +1244,10 @@ fn pcm_write_wake_current(current: bool) -> Result<()> {
     }
 }
 
+fn pcm_video_source_unbroken(status: StreamStatus) -> Result<()> {
+    if status == StreamStatus::Lost { Err(status.frame_error()) } else { Ok(()) }
+}
+
 fn pcm_feed_failed(partial: bool, proof_fault: bool, source_expected: bool) -> bool {
     partial || proof_fault || source_expected
 }
@@ -1304,10 +1308,15 @@ impl PcmFeed {
                             // already admitted to this private packet.
                             pcm_proof(pcm_write_wake_current(wake.epoch_current()),&mut proof_fault)?;
                             let drain=accepted&&grant.ordinary_cover.load(Ordering::Acquire);
-                            let result=if drain {pipe.write(bytes)} else {
+                            let result=if drain {
+                                pcm_proof(pcm_video_source_unbroken(game.status()), &mut proof_fault)?;
+                                source.submit_if_source_unbroken(true, ||
+                                    write_live_pcm(packet.pts_ns, now_monotonic_ns, &mut proof_fault, || pipe.write(bytes)))
+                            } else {
                                 grant.submit_if_current(||{
                                     if flag.load(Ordering::Acquire)||!game.is_live()||!source.is_current(epoch){return Err(cancelled());}
-                                    write_live_pcm(packet.pts_ns,now_monotonic_ns,&mut proof_fault,||pipe.write(bytes))
+                                    source.submit_if_source_unbroken(false, ||
+                                        write_live_pcm(packet.pts_ns, now_monotonic_ns, &mut proof_fault, || pipe.write(bytes)))
                                 })
                             };
                             match result {
@@ -1328,14 +1337,22 @@ impl PcmFeed {
                     // Do not credit a successfully transferred packet if the
                     // wake/timebase proof failed just after the last write.
                     pcm_proof(wake.ensure_current(),&mut proof_fault)?;
-                    pcm_proof(clock.note_pcm(packet.pts_ns,end),&mut proof_fault)?;
+                    pcm_proof(pcm_video_source_unbroken(game.status()), &mut proof_fault)?;
+                    pcm_proof(source.submit_if_source_unbroken(true, ||
+                        clock.note_pcm(packet.pts_ns,end)), &mut proof_fault)?;
                     partial=false;sent_header=true;previous_ms=Some(ms);last_accepted=Instant::now();
                     status.store(1,Ordering::Release);
                 }
                 Ok(())
             })();
-            if pcm_feed_failed(partial,proof_fault,expected()){status.store(2,Ordering::Release);}
+            if pcm_feed_failed(partial,proof_fault || source.source_lost()
+                || pcm_video_source_unbroken(game.status()).is_err(),expected()) {
+                status.store(2,Ordering::Release);
+            }
             source.revoke();
+            // Revocation also joins the route monitor. Preserve any loss it
+            // latched before normal shutdown won.
+            if source.source_lost() { status.store(2,Ordering::Release); }
             if let Err(e)=result && e.kind()!=io::ErrorKind::Interrupted {
                 tracing::warn!(kind=?e.kind(),"scoped game PCM stopped");
             }
@@ -1865,6 +1882,16 @@ mod tests{
     }
 
     #[test]
+    fn w52_pcm_cover_and_watermark_reject_known_display_source_loss() {
+        for status in [StreamStatus::Live, StreamStatus::Closed, StreamStatus::Occluded] {
+            assert!(pcm_video_source_unbroken(status).is_ok());
+        }
+        let mut fault = false;
+        assert!(pcm_proof(pcm_video_source_unbroken(StreamStatus::Lost), &mut fault).is_err());
+        assert!(pcm_feed_failed(false, fault, false)); // even if a complete older tail existed
+    }
+
+    #[test]
     fn w51_pcm_wake_fault_cannot_admit_or_credit_an_ordinary_cover_packet() {
         let mut fault=false;
         assert!(pcm_proof(pcm_write_wake_current(true),&mut fault).is_ok());
@@ -1955,6 +1982,22 @@ mod tests{
             Ok(bytes.len())
         },||panic!("not a blocked write")).unwrap();
         assert_eq!(writes,1);
+    }
+
+    #[test]
+    fn w52_stride_can_change_only_as_current_frame_padding_not_layout_or_epoch() {
+        let initial = Spec { format: XR24, width: 1, height: 2, stride: 4 };
+        let padded = Spec { stride: 8, ..initial };
+        assert!(initial.geometry(padded));
+        assert!(!initial.geometry(Spec { height: 3, ..padded }));
+        let bytes = [1, 2, 3, 4, 99, 99, 99, 99, 5, 6, 7, 8, 99, 99, 99, 99];
+        assert_eq!(padded.size().unwrap(), bytes.len());
+        let payload = frame_payload_chunks(&bytes, padded.stride as usize, padded.row().unwrap())
+            .unwrap().flatten().copied().collect::<Vec<_>>();
+        assert_eq!(payload, [1, 2, 3, 4, 5, 6, 7, 8]);
+        let mut order = FrameOrder::default();
+        assert!(order.accept(1, 1, 1, 1));
+        assert!(!order.accept(2, 2, 2, 2)); // replacement cannot reuse the old timeline
     }
 
     #[test]
