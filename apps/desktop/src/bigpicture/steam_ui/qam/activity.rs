@@ -92,6 +92,7 @@ pub(crate) struct FriendRowItem {
 
 #[derive(Clone, Debug)]
 pub(crate) struct FriendsModel {
+    pub owner_epoch: (SteamId, u64),
     pub compact: bool,
     pub friends: Vec<FriendRowItem>,
 }
@@ -374,19 +375,20 @@ fn observe_notice_roster(ui: &Ui, focus: &mut Focus, active: bool, model: &Notif
 // reorder, removal or density change without retaining any names or text.
 #[derive(Clone, PartialEq, Eq)]
 struct FriendRoster {
+    owner_epoch: (SteamId, u64),
     compact: bool,
     ids: Vec<SteamId>,
 }
 
 impl FriendRoster {
     fn from_model(model: &FriendsModel) -> Self {
-        Self { compact: model.compact, ids: model.friends.iter().map(|f| f.steam_id).collect() }
+        Self { owner_epoch: model.owner_epoch, compact: model.compact, ids: model.friends.iter().map(|f| f.steam_id).collect() }
     }
 
     fn resolve_focus(&self, previous: &Self, current: Id) -> Option<Id> {
         let id = *previous.ids.iter().find(|&&id| friend_id(id) == current)?;
         let unique = |ids: &[SteamId]| ids.iter().filter(|&&i| i == id).take(2).count() == 1;
-        Some(if id != 0 && unique(&previous.ids) && unique(&self.ids) {
+        Some(if self.owner_epoch == previous.owner_epoch && id != 0 && unique(&previous.ids) && unique(&self.ids) {
             friend_id(id)
         } else {
             qa_id("friends-page")
@@ -1314,7 +1316,7 @@ mod tests {
     #[test]
     fn w51_friend_roster_keeps_exact_identity_and_retires_old_controller_press() {
         let ids = [MOCK_FRIEND, MOCK_FRIEND+1, MOCK_FRIEND+2];
-        let mut model = FriendsModel { compact:false, friends:ids.into_iter().map(|steam_id| FriendRowItem {
+        let mut model = FriendsModel { owner_epoch: (1, 1), compact:false, friends:ids.into_iter().map(|steam_id| FriendRowItem {
             steam_id, display_name:"Synthetic".into(), status_text:"Online".into(),
             status_color:SpPalette::BLUE_8, unread:0,
         }).collect() };
@@ -1343,9 +1345,69 @@ mod tests {
         assert_eq!(frame(&mut focus,&model,true),None);
         assert_eq!(focus.current,Some(target));
         assert_eq!(frame(&mut focus,&model,true),Some(ActivityAction::OpenChat(ids[1])));
+        for owner_epoch in [(2, 1), (2, 2)] {
+            model.owner_epoch = owner_epoch;
+            assert_eq!(frame(&mut focus, &model, true), None);
+            assert_eq!(focus.current, Some(qa_id("friends-page")));
+            focus.current = Some(target);
+            assert_eq!(frame(&mut focus, &model, true), Some(ActivityAction::OpenChat(ids[1])));
+        }
         model.friends.retain(|f|f.steam_id!=ids[1]);
         assert_eq!(frame(&mut focus,&model,true),None);
         assert_eq!(focus.current,Some(qa_id("friends-page")));
+    }
+
+    #[test]
+    fn w52_friend_touch_cannot_follow_an_identical_roster_into_a_new_login() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut model = FriendsModel {
+            owner_epoch: (1, 1), compact: false,
+            friends: vec![FriendRowItem {
+                steam_id: MOCK_FRIEND, display_name: "Fixture".into(), status_text: "Offline".into(),
+                status_color: SpPalette::BLUE_8, unread: 2,
+            }],
+        };
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
+        let pane = Rect::from_min_max(pos2(50.0, 60.0), pos2(650.0, 640.0));
+        let span = Rangef::new(72.0, 628.0);
+        let mut focus = Focus::default();
+        let mut frame = |model: &FriendsModel, events, time| {
+            let mut observed = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() },
+                |ui| {
+                    if observed.is_some() { return; }
+                    focus.begin(ui, None, false);
+                    let mut avatar = None;
+                    let action = draw_friends(ui, &mut focus, pane, span, 80.0, 1.0, true, Place::Page,
+                        model, None, |_, _, rect| avatar = Some(rect.center())).1;
+                    let key = activity_press_key(ui, ActivityPressDomain::Friend);
+                    let held = ui.ctx().data(|d| d.get_temp::<NoticePress>(key)).map(|p| (p.id, p.touch));
+                    observed = Some((action, avatar.unwrap(), held));
+                },
+            );
+            output.textures_delta.clear();
+            observed.unwrap()
+        };
+        let pos = frame(&model, vec![], 1.0).1;
+        let touch = |pressed| vec![
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            Event::Touch { device_id: TouchDeviceId(1), id: TouchId(1),
+                phase: if pressed { TouchPhase::Start } else { TouchPhase::End }, pos, force: None },
+        ];
+        assert_eq!(frame(&model, vec![Event::PointerMoved(pos)], 1.1).0, None);
+        let press = frame(&model, touch(true), 1.2);
+        assert_eq!(press.0, None);
+        assert_eq!(press.2, Some((friend_id(MOCK_FRIEND), Some((TouchDeviceId(1), TouchId(1))))));
+        model.owner_epoch = (1, 2);
+        let release = frame(&model, touch(false), 1.3);
+        assert_eq!(release.0, None);
+        assert_eq!(release.2, None);
+        assert_eq!(frame(&model, vec![Event::PointerMoved(pos)], 1.9).0, None);
+        assert_eq!(frame(&model, touch(true), 2.0).0, None);
+        assert_eq!(frame(&model, touch(false), 2.1).0, Some(ActivityAction::OpenChat(MOCK_FRIEND)));
     }
 
     #[test]
@@ -1374,7 +1436,7 @@ mod tests {
     #[test]
     fn w51_friends_toolbar_requires_a_fresh_pointer_after_layout_moves() {
         use egui::{Event, Modifiers, PointerButton};
-        let model=FriendsModel{compact:false,friends:Vec::new()};
+        let model=FriendsModel{owner_epoch:(1,1),compact:false,friends:Vec::new()};
         let ctx=egui::Context::default();
         ui::install_fonts(&ctx);
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(1000.0,700.0));
@@ -1901,7 +1963,7 @@ mod tests {
         for s in [1.0, 1.5] {
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
             let span = Rangef::new(80.0, 380.0);
-            let model = FriendsModel { compact: false, friends: (0..3).map(|i| FriendRowItem {
+            let model = FriendsModel { owner_epoch: (1, 1), compact: false, friends: (0..3).map(|i| FriendRowItem {
                 steam_id: MOCK_FRIEND + i, display_name: format!("Friend {i}"),
                 status_text: "Online".into(), status_color: SpPalette::BLUE_8, unread: 0,
             }).collect() };
@@ -1938,7 +2000,7 @@ mod tests {
         let pane = Rect::from_min_max(pos2(60.0, 80.0), pos2(420.0, 410.0));
         let sliced = Rect::from_min_max(pane.min, pos2(310.0, pane.bottom()));
         let span = Rangef::new(80.0, 400.0);
-        let model = FriendsModel { compact: false, friends: (0..48).map(|i| FriendRowItem {
+        let model = FriendsModel { owner_epoch: (1, 1), compact: false, friends: (0..48).map(|i| FriendRowItem {
             steam_id: MOCK_FRIEND + i,
             display_name: format!("Long fixture friend {i}"),
             status_text: "Online".into(),
@@ -2494,7 +2556,7 @@ mod tests {
         let full = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let style = super::super::Gap12::for_surface(full, full, 1.0, 1.495, true).unwrap();
         let pane = Rect::from_min_max(pos2(1350.0, 76.0), pos2(1920.0, 1006.0));
-        let model = FriendsModel { compact: false, friends: [MOCK_FRIEND, MOCK_FRIEND + 1].into_iter()
+        let model = FriendsModel { owner_epoch: (1, 1), compact: false, friends: [MOCK_FRIEND, MOCK_FRIEND + 1].into_iter()
             .map(|steam_id| FriendRowItem { steam_id, display_name: "Long synthetic name".repeat(6),
                 status_text: "Online".into(), status_color: SpPalette::BLUE_8, unread: 3 }).collect() };
         let ctx = egui::Context::default();
@@ -2527,7 +2589,7 @@ mod tests {
         let away = Color32::from_rgb(28, 163, 248);
         let names = ["First real fixture", "Second real fixture"];
         let states = ["In game", "Away"];
-        let model = FriendsModel { compact: false, friends: [playing, away].into_iter().enumerate().map(|(i, status_color)| FriendRowItem {
+        let model = FriendsModel { owner_epoch: (1, 1), compact: false, friends: [playing, away].into_iter().enumerate().map(|(i, status_color)| FriendRowItem {
                 steam_id: MOCK_FRIEND + i as u64,
                 display_name: names[i].into(),
                 status_text: states[i].into(),
@@ -2586,7 +2648,7 @@ mod tests {
             steam_id, display_name: "A very long synthetic label".repeat(5),
             status_text: "Online".into(), status_color: SpPalette::BLUE_8, unread: 3,
         }).collect();
-        let new_fixture = |compact| FriendsModel { compact, friends: friends.clone() };
+        let new_fixture = |compact| FriendsModel { owner_epoch: (1, 1), compact, friends: friends.clone() };
         for s in [1.0, 1.25, 1.5] {
             for (compact, css) in [(false, 56.0), (true, 46.0)] {
                 let model = new_fixture(compact);
@@ -2634,7 +2696,7 @@ mod tests {
 
     #[test]
     fn m4_activity_friends_open_only_the_selected_existing_fixture() {
-        let model = FriendsModel { compact: false, friends: vec![FriendRowItem {
+        let model = FriendsModel { owner_epoch: (1, 1), compact: false, friends: vec![FriendRowItem {
                 steam_id: MOCK_FRIEND,
                 display_name: "Offline fixture".into(),
                 status_text: "In game".into(),
