@@ -5977,6 +5977,18 @@ mod w20_panel_mode_readback_tests {
     }
 }
 
+// Shared by the native-performance and half-rate tests on every test target.
+#[cfg(test)]
+fn w18_ticket(context: NativePerfContext, output: u64, request: u64) -> NativePerfTicket {
+    NativePerfTicket {
+        context,
+        connection_generation: 1,
+        output_generation: output,
+        resource_generation: 2,
+        request_id: request,
+    }
+}
+
 #[cfg(test)]
 mod uiw07_native_performance_tests {
     use super::*;
@@ -6067,13 +6079,6 @@ mod uiw07_native_performance_tests {
         assert!(!gpu_observed_matches(600, Some((true, 590))));
         assert!(!gpu_observed_matches(600, None));
         assert!(gpu_observed_matches(600, Some((true, 600))));
-    }
-
-    fn w18_ticket(context: NativePerfContext, output: u64, request: u64) -> NativePerfTicket {
-        NativePerfTicket {
-            context, connection_generation: 1, output_generation: output,
-            resource_generation: 2, request_id: request,
-        }
     }
 
     #[test]
@@ -8711,6 +8716,26 @@ mod tests {
         assert_eq!(lane.proof_observed_at, Some(at));
         assert_eq!(lane.view_at(false, at + NATIVE_RENDER_FRESH), (false, NativePerfPhase::Unavailable));
         assert!(!native_phase_uses_receipt_clock(NativePerfPhase::Restored, false));
+    }
+
+    #[test]
+    fn w52_half_rate_fixture_preserves_ticket_identity() {
+        let scope = NativePerfContext {
+            owner: 17,
+            app: 41,
+            playing_revision: 3,
+        };
+        let new_scope = NativePerfContext {
+            playing_revision: 4,
+            ..scope
+        };
+
+        for (context, output, request) in [(scope, 1, 5), (scope, 1, 6), (new_scope, 3, 1), (new_scope, 2, 9)] {
+            let ticket = w18_ticket(context, output, request);
+            assert_eq!(ticket.context, context);
+            assert_eq!((ticket.connection_generation, ticket.resource_generation), (1, 2));
+            assert_eq!((ticket.output_generation, ticket.request_id), (output, request));
+        }
     }
 
     #[test]
