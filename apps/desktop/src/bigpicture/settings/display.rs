@@ -2179,6 +2179,52 @@ mod w09_st04_scale_tests {
     }
 
     #[test]
+    fn w52_display_first_left_preserves_auto_to_manual_draft_before_column_routing() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        let mut bp = BigPicture::default();
+        bp.settings.section = DISPLAY;
+        bp.page_focus_epoch = 7;
+        let slider = ScaleFocusOwner::ManualView.row(DISPLAY);
+        let rail = nav_id(DISPLAY);
+        let auto = ViewScalePreference::Auto { restore: 1.0 };
+        let manual = auto.request_auto(false).unwrap();
+        bp.focus.current = Some(slider);
+        bp.settings.last_focus = Some(slider);
+        bp.settings.choice_ids.insert(slider);
+        bp.settings.choice_can_step_left.insert(slider);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+        for dir in [None, Some(Dir::Left)] {
+            let mut out = ctx.run_ui(egui::RawInput {
+                focused: true, screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                bp.focus.begin(ui, dir, false);
+                if dir.is_none() {
+                    for (id, x, w) in [(rail, 0.0, 384.0), (slider, 438.0, 1428.0)] {
+                        let rect = egui::Rect::from_min_size(egui::pos2(x, 854.0), egui::vec2(w, 132.0));
+                        let _ = bp.focus.item(ui, id, rect, screen, Place::Page);
+                    }
+                    sc_scale_01_seed_preview(&ctx, DISPLAY, ScaleFocusOwner::Auto,
+                        ScaleEdit::View { expected: auto, next: manual });
+                    return;
+                }
+                assert_eq!(bp.focus.current, Some(rail), "tentative geometry precedes column routing");
+                let draft = refresh_scale_preview(&ctx, DISPLAY, 7, scale_preview_in_body(&bp))
+                    .expect("Left must not restore Auto and hide the manual slider");
+                assert_eq!(draft.view(), Some((auto, ViewScalePreference::Manual(1.0))));
+                assert_eq!(manual.request_manual(0.85), Some(ViewScalePreference::Manual(0.85)));
+                bp.settings.choice_can_step_left.remove(&slider);
+                assert!(!scale_preview_in_body(&bp), "at 85% Left belongs to the rail");
+                bp.settings.choice_can_step_left.insert(slider);
+                focus_current_section_rail(&mut bp);
+                assert!(!scale_preview_in_body(&bp), "explicit Back overrides the direction source");
+                assert!(refresh_scale_preview(&ctx, DISPLAY, 7, scale_preview_in_body(&bp)).is_none());
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn w52_expiry_consumes_old_slider_step_and_recovers_disappearing_review_focus() {
         let ctx = egui::Context::default();
         let mut bp = BigPicture::default();
@@ -3709,6 +3755,28 @@ fn take_retired_display_scale_focus(ctx: &egui::Context) -> Option<RetiredDispla
         let retired = d.get_temp::<RetiredDisplayScaleFocus>(id);
         d.remove::<RetiredDisplayScaleFocus>(id);
         retired
+    })
+}
+
+pub(super) fn scale_preview_in_body(bp: &BigPicture) -> bool {
+    let Some(current) = bp.focus.current.or(bp.settings.last_focus) else { return false; };
+    if !crate::bigpicture::is_bar_id(current) && !(0..=VOICE_READOUT).any(|i| current == nav_id(i)) {
+        return true;
+    }
+    // Focus::begin already moved geometrically to the rail. The column
+    // router will return this Left to the registered slider, but only after
+    // layout. Retiring Auto's manual draft here would remove that very row.
+    if bp.settings.section != DISPLAY || bp.focus.last_dir != Some(Dir::Left)
+        || bp.focus.by_pointer || settings_dropdown_open(bp)
+    {
+        return false;
+    }
+    bp.focus.direction_source().is_some_and(|(source, _)| {
+        bp.settings.last_focus == Some(source)
+            && [ScaleFocusOwner::ManualView, ScaleFocusOwner::Text].into_iter()
+                .any(|owner| owner.row(DISPLAY) == source)
+            && bp.settings.choice_ids.contains(&source)
+            && bp.settings.choice_can_step_left.contains(&source)
     })
 }
 

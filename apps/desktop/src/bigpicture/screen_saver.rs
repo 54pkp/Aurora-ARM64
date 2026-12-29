@@ -15,6 +15,7 @@ enum Kind { Automatic, Preview }
 struct Scope {
     owner: model::SteamId,
     login: u64,
+    playing_revision: u64,
     visit: u64,
     apps: u64,
     local: u64,
@@ -39,17 +40,50 @@ struct Saver {
 #[derive(Clone, Copy, Debug, Default)]
 struct WakeFence {
     active: bool,
-    neutral_seen: bool,
+    neutral_frame: Option<u64>,
+    busy_frame: Option<u64>,
 }
+
 impl WakeFence {
-    fn begin(&mut self) { self.active = true; self.neutral_seen = false; }
-    // Hold the first neutral frame as well: a release can still be a click.
-    fn swallow(&mut self, busy: bool) -> bool {
+    fn begin(&mut self) { self.active = true; self.neutral_frame = None; self.busy_frame = None; }
+    // A release can be a click. A discarded egui pass is not another
+    // neutral frame: keep the returned UI disabled for the entire frame.
+    fn swallow(&mut self, frame: u64, busy: bool) -> bool {
         if !self.active { return false; }
-        if busy { self.neutral_seen = false; return true; }
-        if !self.neutral_seen { self.neutral_seen = true; return true; }
-        self.active = false;
-        false
+        if busy {
+            self.neutral_frame = None;
+            self.busy_frame = Some(frame);
+            return true;
+        }
+        // The wake pass already consumed edges; a re-layout pass of that
+        // same frame may see no events, but that is not neutral evidence.
+        if self.busy_frame == Some(frame) { return true; }
+        match self.neutral_frame {
+            None => { self.neutral_frame = Some(frame); true }
+            Some(previous) if previous == frame => true,
+            Some(_) => { self.active = false; self.neutral_frame = None; self.busy_frame = None; false }
+        }
+    }
+}
+
+impl Saver {
+    fn scope_lost(&self, current: Option<Scope>) -> bool {
+        current.is_none() || self.scope != current
+            || current.is_some_and(|s| s.kind == Kind::Automatic && s.minutes == 0)
+    }
+
+    fn start_scope(&mut self, current: Option<Scope>, now: Instant) {
+        *self = Self { scope: current, eligible_since: Some(now), ..Self::default() };
+    }
+
+    fn drain_wake(&mut self, frame: u64, now: Instant, busy: bool) -> bool {
+        debug_assert!(self.fence.active);
+        // Held/repeated wake and the neutral release interval are activity,
+        // even if the platform input clock only saw the first down edge.
+        self.eligible_since = Some(now);
+        self.exhausted = false;
+        self.wake = false;
+        self.fence.swallow(frame, busy)
     }
 }
 
@@ -88,6 +122,15 @@ pub(super) fn consume_pad_wake(ctx: &Context, press: Press) -> bool {
 fn automatic_due(minutes: u16, idle: u64, stable: Duration) -> bool {
     let needed = u64::from(minutes) * 60;
     minutes != 0 && idle >= needed && stable.as_secs() >= needed
+}
+
+// The cached AC/battery preference expires after 15s, while a configured
+// idle interval can last minutes. Keep a quiet launcher sampling the real
+// readback; the normal async worker still owns all preference IO.
+fn automatic_recheck(minutes: u16, idle: u64, stable: Duration) -> Duration {
+    let needed = u64::from(minutes) * 60;
+    let left = needed.saturating_sub(idle.min(stable.as_secs()));
+    if left == 0 { SAFETY_RECHECK } else { Duration::from_secs(left).min(SAFETY_RECHECK) }
 }
 
 fn inputs(ctx: &Context) -> (bool, bool) {
@@ -153,7 +196,10 @@ fn scope(app: &crate::app::SteamApp, ctx: &Context, kind: Kind) -> Option<Scope>
         _ => {}
     }
     let on_ac = bp.sys_status.on_ac_power()?;
-    Some(Scope { owner, login: app.state.launch_epoch, visit: bp.page_focus_epoch,
+    // A game can start and end between launcher draws. The actor's actual
+    // play revision prevents an old eligible_since from spanning that gap.
+    Some(Scope { owner, login: app.state.launch_epoch, playing_revision: app.state.playing_revision,
+        visit: bp.page_focus_epoch,
         apps: app.apps_rev, local: app.local_rev, library: bp.library_cache_rev, on_ac,
         minutes: super::system::display_ergonomics::saver_minutes(ctx, on_ac), kind })
 }
@@ -229,8 +275,7 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
     let interaction = edge || held || queued || saver.wake;
     let timeout = saver.started.is_some_and(|t| kind == Kind::Preview
         && now.saturating_duration_since(t) >= PREVIEW_LIMIT);
-    let scope_lost = current.is_none() || saver.scope != current
-        || current.is_some_and(|s| s.kind == Kind::Automatic && s.minutes == 0);
+    let scope_lost = saver.scope_lost(current);
 
     if was_active && (scope_lost || interaction || timeout ||
         (kind == Kind::Automatic && current.is_some_and(|s| idle < u64::from(s.minutes)*60))) {
@@ -245,8 +290,8 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
         saver.wake = false;
     }
     if saver.fence.active {
-        let swallow = saver.fence.swallow(edge || held || queued || saver.wake);
-        saver.wake = false;
+        let busy = edge || held || queued || saver.wake;
+        let swallow = saver.drain_wake(frame, now, busy);
         if swallow {
             clear_wake_edges(&mut app.bigpicture, ui, false);
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -255,7 +300,7 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
         return false;
     }
     if scope_lost {
-        saver = Saver { scope: current, eligible_since: Some(now), ..Saver::default() };
+        saver.start_scope(current, now);
     }
     let Some(current) = current else {
         ctx.data_mut(|d| d.insert_temp(state_id(), Saver::default()));
@@ -279,11 +324,12 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
         Kind::Automatic => automatic_due(current.minutes, idle, stable) && !interaction,
         Kind::Preview => (saver.preview_armed.is_some() || saver.slides.is_some()) && !interaction,
     };
+    // A visible but quiet ROOT must not let its confirmed preference expire
+    // before the long idle deadline. Zero/unknown still stays off.
+    if current.kind == Kind::Automatic {
+        ctx.request_repaint_after(automatic_recheck(current.minutes, idle, stable));
+    }
     if saver.started.is_none() && saver.slides.is_none() && !ready {
-        if current.kind == Kind::Automatic && current.minutes > 0 {
-            let wait = u64::from(current.minutes)*60 - idle.min(stable.as_secs()).min(u64::from(current.minutes)*60);
-            ctx.request_repaint_after(Duration::from_secs(wait.max(1)));
-        }
         if saver.preview_armed.is_some() { ctx.request_repaint_after(Duration::from_millis(50)); }
         ctx.data_mut(|d| d.insert_temp(state_id(), saver));
         return false;
@@ -344,10 +390,12 @@ mod tests {
     }
     #[test]
     fn w49_saver_scope_changes_revoke_previous_session_and_policy() {
-        let a = Scope { owner: 42, login: 1, visit: 1, apps: 1, local: 1, library: 1,
+        let a = Scope { owner: 42, login: 1, playing_revision: 10, visit: 1, apps: 1, local: 1, library: 1,
             on_ac: true, minutes: 5, kind: Kind::Automatic };
         assert_ne!(a, Scope { owner: 43, ..a });
         assert_ne!(a, Scope { login: 2, ..a });
+        // GameStarted followed by GameStopped even if no in-game UI drew.
+        assert_ne!(a, Scope { playing_revision: 12, ..a });
         assert_ne!(a, Scope { visit: 2, ..a });
         assert_ne!(a, Scope { apps: 2, ..a });
         assert_ne!(a, Scope { library: 2, ..a });
@@ -355,15 +403,111 @@ mod tests {
         assert_ne!(a, Scope { minutes: 0, ..a });
         assert_ne!(a, Scope { kind: Kind::Preview, ..a });
     }
+
+    #[test]
+    fn w52_saver_game_roundtrip_before_next_draw_restarts_real_eligible_window() {
+        let now = Instant::now();
+        let a = Scope { owner: 42, login: 1, playing_revision: 10, visit: 1,
+            apps: 1, local: 1, library: 1, on_ac: true, minutes: 5, kind: Kind::Automatic };
+        let mut saver = Saver::default();
+        saver.start_scope(Some(a), now);
+        let returned = now + Duration::from_secs(600);
+        assert!(automatic_due(a.minutes, 600, returned.duration_since(saver.eligible_since.unwrap())));
+        assert!(saver.scope_lost(None), "game currently running");
+        let after_game = Scope { playing_revision: 12, ..a };
+        assert!(saver.scope_lost(Some(after_game)), "game ended between draws");
+        saver.start_scope(Some(after_game), returned);
+        assert!(!saver.scope_lost(Some(after_game)));
+        assert_eq!(saver.eligible_since, Some(returned));
+        assert!(!automatic_due(after_game.minutes, 600, returned.duration_since(saver.eligible_since.unwrap())));
+    }
+
+    #[test]
+    fn w52_saver_touch_release_never_activates_returned_row() {
+        use egui::{Modifiers, PointerButton, TouchPhase};
+        let ctx = Context::default();
+        let now = Instant::now();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let row = egui::Rect::from_min_size(egui::pos2(24.0, 32.0), egui::vec2(180.0, 56.0));
+        let point = row.center();
+        let pointer = |pressed| Event::PointerButton {
+            pos: point, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let touch = |phase| Event::Touch {
+            device_id: egui::TouchDeviceId(7), id: egui::TouchId(1), phase, pos: point, force: None,
+        };
+        let mut saver = Saver::default();
+        saver.fence.begin();
+        let mut time = 0u64;
+        let mut frame = |events: Vec<Event>, blocked: bool, clicked: bool| {
+            time += 50;
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, time: Some(time as f64 / 1000.0),
+                events, ..Default::default()
+            }, |ui| {
+                let (edge, held) = inputs(ui.ctx());
+                let disabled = saver.fence.active && saver.drain_wake(
+                    ui.ctx().cumulative_frame_nr(), now + Duration::from_millis(time), edge || held);
+                assert_eq!(disabled, blocked);
+                if disabled { ui.disable(); }
+                let response = ui.interact(row, Id::new("w52-saver-return-row"), egui::Sense::click());
+                assert_eq!(response.clicked(), clicked);
+            }).textures_delta.clear();
+        };
+        frame(vec![Event::PointerMoved(point), touch(TouchPhase::Start), pointer(true)], true, false);
+        frame(vec![], true, false);
+        frame(vec![touch(TouchPhase::End), pointer(false)], true, false);
+        frame(vec![], true, false);
+        frame(vec![], false, false);
+        // A genuinely new touch after the neutral fence still activates.
+        frame(vec![touch(TouchPhase::Start), pointer(true)], false, false);
+        frame(vec![touch(TouchPhase::End), pointer(false)], false, true);
+    }
+
+    #[test]
+    fn w52_saver_wake_drain_keeps_last_visible_activity_and_real_frame_boundary() {
+        let now = Instant::now();
+        let mut saver = Saver { eligible_since: Some(now), exhausted: true, ..Saver::default() };
+        saver.fence.begin();
+        assert!(saver.drain_wake(7, now, true));
+        let held = now + Duration::from_secs(300);
+        assert!(saver.drain_wake(8, held, true));
+        assert!(saver.drain_wake(8, held, false));
+        assert!(saver.fence.neutral_frame.is_none(), "consumed-edge pass cannot prove release");
+        assert!(saver.drain_wake(9, held, false));
+        assert!(saver.drain_wake(9, held, false));
+        let restored = held + Duration::from_millis(50);
+        assert!(!saver.drain_wake(10, restored, false));
+        assert!(!saver.fence.active && !saver.exhausted);
+        assert_eq!(saver.eligible_since, Some(restored));
+        // Even if only the first raw press reset the app clock, the next
+        // automatic saver still needs a full new stable idle interval.
+        let before = restored + Duration::from_secs(299);
+        assert!(!automatic_due(5, 600, before.duration_since(saver.eligible_since.unwrap())));
+        assert!(automatic_due(5, 600, Duration::from_secs(300)));
+    }
+
+    #[test]
+    fn w52_saver_long_deadline_preserves_async_preference_refresh_without_arming_off() {
+        assert_eq!(automatic_recheck(0, 999, Duration::from_secs(999)), SAFETY_RECHECK);
+        assert!(!automatic_due(0, 999, Duration::from_secs(999)));
+        assert_eq!(automatic_recheck(60, 0, Duration::ZERO), SAFETY_RECHECK);
+        assert_eq!(automatic_recheck(5, 299, Duration::from_secs(300)), Duration::from_secs(1));
+        assert_eq!(automatic_recheck(5, 300, Duration::from_secs(298)), Duration::from_secs(2));
+        assert_eq!(automatic_recheck(5, 300, Duration::from_secs(300)), SAFETY_RECHECK);
+        assert!(automatic_due(5, 300, Duration::from_secs(300)));
+    }
+
     #[test]
     fn w49_wake_swallows_hold_and_release_but_never_system_buttons() {
         let mut f = WakeFence::default();
         f.begin();
-        assert!(f.swallow(true));
-        assert!(f.swallow(false));
-        assert!(f.swallow(true));
-        assert!(f.swallow(false));
-        assert!(!f.swallow(false));
+        assert!(f.swallow(1, true));
+        assert!(f.swallow(2, false));
+        assert!(f.swallow(2, false), "discarded pass is not a second frame");
+        assert!(f.swallow(3, true));
+        assert!(f.swallow(4, false));
+        assert!(!f.swallow(5, false));
         assert!(ordinary(Press::A));
         assert!(ordinary(Press::B));
         assert!(!ordinary(Press::Guide));

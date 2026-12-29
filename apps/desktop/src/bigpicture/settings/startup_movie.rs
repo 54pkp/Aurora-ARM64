@@ -206,6 +206,15 @@ struct Selection {
     resume: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaunchMode {
+    Default,
+    Fixed(u64),
+    Shuffle,
+    Pending,
+    Fallback,
+}
+
 impl Selection {
     fn read(f: &Frame<'_>) -> Self {
         Self {
@@ -238,6 +247,22 @@ impl Selection {
         }
     }
 
+    fn launch_mode(self, current: Self, verified: bool) -> LaunchMode {
+        // Playback gives shuffle priority over a remembered fixed choice.
+        // A missing owned receipt does not turn a saved preference into Default.
+        if current.shuffle {
+            LaunchMode::Shuffle
+        } else if current.id != 0 {
+            LaunchMode::Fixed(current.id)
+        } else if self.owner != current.owner || (self.id == 0 && !self.shuffle) {
+            LaunchMode::Default
+        } else if verified {
+            LaunchMode::Fallback
+        } else {
+            LaunchMode::Pending
+        }
+    }
+
     fn next(self, owner: u64, catalog: &Catalog, intent: &Change) -> Option<Self> {
         if owner == 0 {
             return None;
@@ -259,6 +284,11 @@ impl Selection {
         }
         if next.id == 0 && !next.shuffle {
             next.resume = false;
+        } else if self.owner == owner && !matches!(intent, Change::Resume(_)) {
+            // A playable explicit choice may replace a temporary fallback:
+            // do not lose this owner's wake setting just because the old
+            // movie was not playable when the row was drawn.
+            next.resume = self.resume;
         }
         // A temporary inventory gap invalidates playback, not the owner's
         // stored choice. Only an explicit card selection may replace it.
@@ -395,17 +425,18 @@ fn append_movie_cards(
     out: &mut Vec<Row>, scope: Scope, stamp: Id, observed: Selection, current: Selection,
     catalog: &Catalog,
 ) {
+    let mode = observed.launch_mode(current, catalog.available);
     for row in &catalog.rows {
         if let Some(item) = &row.playable {
             out.push(row_button(
                 scope.key(stamp, &format!("select-{}", row.id)),
                 icons::PLAY,
                 row.name.clone(),
-                current.id == row.id,
+                mode == LaunchMode::Fixed(row.id),
                 change_act(scope, stamp, observed, Change::Choose(Some(item.clone()))),
             ));
-            // Keep the explicit preview one navigation step from its card,
-            // even with a large inventory or a larger text scale.
+            // Preview is authorized by the still-owned remembered ID even in
+            // Shuffle mode; it does not change what the next launch will play.
             if current.id == row.id {
                 let item = item.clone();
                 out.push(row_button(
@@ -475,6 +506,7 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>) -> Vec<Row> {
     let stamp = catalog.stamp();
     let observed = Selection::read(f);
     let current = observed.effective(scope.owner, &catalog);
+    let mode = observed.launch_mode(current, catalog.available);
 
     let shuffle_title = loc(
         "#Settings_Customization_StartupVideo_Shuffle",
@@ -524,9 +556,15 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>) -> Vec<Row> {
         scope.key(stamp, "default"),
         icons::PLAY,
         loc("#Settings_Customization_StartupVideo_Default", "Startup"),
-        current.id == 0,
+        mode == LaunchMode::Default,
         change_act(scope, stamp, observed, Change::Choose(None)),
     ));
+    if mode == LaunchMode::Fallback {
+        out.push(info(
+            t!("Startup movie"),
+            t!("Your saved startup movie is unavailable. Using the default for now."),
+        ));
+    }
     if !catalog.available {
         let can_retry = LOAD.with(|slot| slot.get().may_retry(f.now));
         out.push(info(
@@ -669,6 +707,56 @@ mod tests {
         assert_eq!(keys(&catalog), vec![
             (scope.key(catalog.stamp(), "unavailable-9"), false),
             (scope.key(catalog.stamp(), "select-10"), false),
+        ]);
+    }
+
+    #[test]
+    fn w52_startup_mode_distinguishes_default_shuffle_and_unavailable_receipts() {
+        let verified = synthetic_catalog();
+        let pending = Catalog::default();
+        let empty = Catalog::from_inventory(Some(&[]));
+        let fixed = Selection { owner: 11, id: 9, shuffle: false, resume: true };
+        let shuffled = Selection { shuffle: true, ..fixed };
+        let missing = Selection { id: 8, ..fixed };
+        let default = Selection { owner: 11, ..Selection::default() };
+        let mode = |saved: Selection, owner, catalog: &Catalog| {
+            saved.launch_mode(saved.effective(owner, catalog), catalog.available)
+        };
+        assert_eq!(mode(fixed, 11, &verified), LaunchMode::Fixed(9));
+        assert_eq!(mode(shuffled, 11, &verified), LaunchMode::Shuffle);
+        assert_eq!(mode(Selection { id: 0, ..shuffled }, 11, &verified), LaunchMode::Shuffle);
+        assert_eq!(mode(missing, 11, &verified), LaunchMode::Fallback);
+        assert_eq!(mode(fixed, 11, &empty), LaunchMode::Fallback);
+        assert_eq!(mode(shuffled, 11, &empty), LaunchMode::Fallback);
+        assert_eq!(mode(fixed, 11, &pending), LaunchMode::Pending);
+        assert_eq!(mode(default, 11, &pending), LaunchMode::Default);
+        assert_eq!(mode(fixed, 12, &verified), LaunchMode::Default);
+        assert_eq!(mode(fixed, 11, &verified), LaunchMode::Fixed(9));
+
+        // Replacing an unavailable choice does not erase this owner's wake
+        // preference. A change of owner or choosing Default never restores it.
+        let choose = Change::Choose(verified.identity(9).cloned());
+        assert!(missing.next(11, &verified, &choose).unwrap().resume);
+        assert!(missing.next(11, &verified, &Change::Shuffle(true)).unwrap().resume);
+        assert!(!missing.next(12, &verified, &choose).unwrap().resume);
+        assert!(!missing.next(11, &verified, &Change::Choose(None)).unwrap().resume);
+    }
+
+    #[test]
+    fn w52_shuffle_keeps_only_the_valid_remembered_preview_without_a_fixed_check() {
+        let scope = Scope { owner: 11, epoch: 1, visit: 5, since: 0 };
+        let saved = Selection { owner: 11, id: 9, shuffle: true, resume: true };
+        let catalog = synthetic_catalog();
+        let stamp = catalog.stamp();
+        let mut out = Vec::new();
+        append_movie_cards(&mut out, scope, stamp, saved, saved.effective(11, &catalog), &catalog);
+        let keys = out.into_iter().map(|row| match row {
+            Row::Button { key, checked, .. } => (key, checked),
+            _ => panic!("unexpected movie row"),
+        }).collect::<Vec<_>>();
+        assert_eq!(keys, [
+            (scope.key(stamp, "select-9"), false),
+            (scope.key(stamp, "preview-9"), false),
         ]);
     }
 
