@@ -52,7 +52,11 @@ pub(crate) mod desktop_frame_pacer;
 #[path = "../../../apps/desktop/src/bigpicture/perf_hud_layout/level.rs"]
 pub(crate) mod desktop_perf_hud_level;
 #[cfg(test)]
+#[path = "../../../apps/desktop/src/bigpicture/test_ui.rs"]
+pub(crate) mod test_ui;
+#[cfg(test)]
 mod bigpicture {
+    pub(crate) use crate::test_ui;
     pub(crate) use crate::desktop_frame_pacer as frame_pacer;
     pub(crate) use crate::desktop_perf_hud_level as perf_hud_layout;
     pub(crate) use crate::steam_skin;
@@ -643,6 +647,7 @@ fn raster_triangle(
 
 #[cfg(test)]
 mod tests {
+    use crate::bigpicture::test_ui::TestUi;
     use super::*;
     use egui::Color32;
     use std::{
@@ -766,13 +771,12 @@ mod tests {
     fn fixture_numeric_status_font_has_digits_percent_and_clock() {
         let ctx = egui::Context::default();
         ctx.set_fonts(scene::fixture_fonts(false, None));
-        let mut out = ctx.run_ui(Default::default(), |ui| {
+        ctx.run_unrendered(Default::default(), |ui| {
             ui.ctx().fonts_mut(|fonts| {
                 let font = egui::FontId::monospace(18.0);
                 assert!(fonts.has_glyphs(&font, "0123456789%:"));
             });
         });
-        out.textures_delta.clear();
     }
 
     #[test]
@@ -856,7 +860,7 @@ mod tests {
     fn cjk_capture_uses_real_han_glyphs_and_all_scene_names_round_trip() {
         let ctx = egui::Context::default();
         ctx.set_fonts(scene::fixture_fonts(true, None));
-        let mut out = ctx.run_ui(Default::default(), |ui| {
+        ctx.run_unrendered(Default::default(), |ui| {
             ui.ctx().fonts_mut(|fonts| {
                 let font = egui::FontId::new(18.0, egui::FontFamily::Name("fixture-cjk".into()));
                 for title in scene::CJK_TITLES {
@@ -864,7 +868,6 @@ mod tests {
                 }
             });
         });
-        out.textures_delta.clear();
         let gate = RenderOnly::from_flag(Some(OsStr::new("1"))).unwrap();
         let cjk = gate.capture(Scene::HomeRecentsCjk).unwrap();
         let english = gate.capture(Scene::HomeRecents).unwrap();
@@ -957,10 +960,9 @@ mod tests {
             .entry(egui::ViewportId::ROOT)
             .or_default()
             .native_pixels_per_point = Some(canvas.dpr);
-        let mut out = ctx.run_ui(input, |ui| {
+        let out = ctx.run_unrendered(input, |ui| {
             Scene::HomeFooter.paint(ui.painter(), screen, canvas, Lang::SimplifiedChinese, &[], Default::default(), None);
         });
-        out.textures_delta.clear();
         assert_eq!(out.pixels_per_point, canvas.dpr);
         for key in scene::LOCALIZED_KEYS {
             let label = tr_for_language(Lang::SimplifiedChinese, key);
@@ -1038,10 +1040,9 @@ mod tests {
                 .entry(egui::ViewportId::ROOT)
                 .or_default()
                 .native_pixels_per_point = Some(canvas.dpr);
-            let mut out = ctx.run_ui(input, |ui| {
+            let out = ctx.run_unrendered(input, |ui| {
                 scene.paint(ui.painter(), screen, canvas, fixture_lang, &[], Default::default(), None);
             });
-            out.textures_delta.clear();
             assert_eq!(out.pixels_per_point, 1.42);
             let bottom = screen.bottom() - canvas.footer_css.unwrap();
             let text: Vec<_> = out

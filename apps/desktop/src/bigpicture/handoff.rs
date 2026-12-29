@@ -459,14 +459,15 @@ impl Consent {
 
 #[cfg(test)]
 mod tests {
+    use crate::bigpicture::test_ui::TestUi;
     use super::*;
 
     fn frame(ctx: &Context, gate: &mut Consent, mut input: Input, raw: egui::RawInput) -> Option<bool> {
         let mut decision = None;
-        ctx.run_ui(raw, |_| {
+        ctx.run_unrendered(raw, |_| {
             let modal = egui::Modal::new(egui::Id::unique("switch")).show(ctx, |ui| (ui.button("cancel"), ui.button("open")));
             decision = decision.or_else(|| gate.decide(std::mem::take(&mut input), &modal, Color32::WHITE));
-        }).textures_delta.clear();
+        });
         decision
     }
 
@@ -524,7 +525,7 @@ mod tests {
             let (ctx, mut gate) = shown();
             let event = Event::Key { key, physical_key: Some(key), pressed: true, repeat, modifiers };
             // Feed the normalized repeat bit at the consumer boundary.
-            let _ = ctx.run_ui(Default::default(), |_| {
+            ctx.run_unrendered(Default::default(), |_| {
                 ctx.input_mut(|i| i.events.push(event.clone()));
                 let modal = egui::Modal::new(egui::Id::unique("switch")).show(&ctx, |ui| (ui.button("cancel"), ui.button("open")));
                 let _ = gate.decide(Input::default(), &modal, Color32::WHITE);
@@ -536,7 +537,7 @@ mod tests {
         let tap = Instant::now();
         let _ = frame(&ctx, &mut gate, Input { down: Some(Button::Pad), ..Default::default() }, Default::default());
         assert!(gate.selected.is_some() && gate.held.is_some());
-        let _ = ctx.run_ui(Default::default(), |_| {});
+        ctx.run_unrendered(Default::default(), |_| {});
         assert_eq!(frame(&ctx, &mut gate, Input { tap: Some(tap), ..Default::default() }, Default::default()), None);
         assert!(gate.selected.is_none() && gate.held.is_none());
     }
@@ -554,7 +555,7 @@ mod tests {
                 time += 0.025;
                 let mut input = input;
                 let mut result = None;
-                let mut out = ctx.run_ui(raw, |_| {
+                ctx.run_unrendered(raw, |_| {
                     let mut modal = egui::Modal::new(egui::Id::unique("layout-bound-handoff"))
                         .show(&ctx, |ui| (ui.button("Cancel"), ui.button("Open Steam")));
                     if clip {
@@ -575,7 +576,6 @@ mod tests {
                     }
                     result = result.or_else(|| gate.decide(std::mem::take(&mut input), &modal, Color32::WHITE));
                 });
-                out.textures_delta.clear();
                 result
             };
             for _ in 0..5 {
@@ -620,15 +620,13 @@ mod tests {
         let mut run = |request_id: u64, input: Input| {
             let mut decision = None;
             let mut input = input;
-            ctx.run_ui(Default::default(), |_| {
+            ctx.run_unrendered(Default::default(), |_| {
                 let modal = egui::Modal::new(egui::Id::unique(("switch-req", request_id)))
                     .show(&ctx, |ui| (ui.button("cancel"), ui.button("open")));
                 decision = decision.or_else(|| {
                     gate.decide_for_request(request_id, std::mem::take(&mut input), &modal, Color32::WHITE)
                 });
-            })
-            .textures_delta
-            .clear();
+            });
             decision
         };
 
@@ -659,14 +657,13 @@ mod tests {
         ctx: &Context, gate: &mut Consent, id: u64, mut input: Input, now: Instant,
     ) -> Option<bool> {
         let mut decision = None;
-        let mut out = ctx.run_ui(Default::default(), |_| {
+        ctx.run_unrendered(Default::default(), |_| {
             let modal = egui::Modal::new(egui::Id::unique(("receipt", id)))
                 .show(ctx, |ui| (ui.button("cancel"), ui.button("open")));
             decision = decision.or_else(|| gate.decide_for_request_at(
                 id, std::mem::take(&mut input), &modal, Color32::WHITE, now,
             ));
         });
-        out.textures_delta.clear();
         decision
     }
 
@@ -761,7 +758,7 @@ mod tests {
         let run = |gate: &mut Consent, request_id: u64, input: Input| {
             let mut decision = None;
             let mut input = input;
-            ctx.run_ui(Default::default(), |_| {
+            ctx.run_unrendered(Default::default(), |_| {
                 let modal = egui::Modal::new(egui::Id::unique(("switch-steam-skin", request_id)))
                     .show(&ctx, |ui| (ui.button("cancel"), ui.button("open")));
                 decision = decision.or_else(|| {
@@ -772,9 +769,7 @@ mod tests {
                         Color32::WHITE,
                     )
                 });
-            })
-            .textures_delta
-            .clear();
+            });
             decision
         };
 

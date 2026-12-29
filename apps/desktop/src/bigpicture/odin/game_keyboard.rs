@@ -1654,6 +1654,7 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
+    use crate::bigpicture::test_ui::TestUi;
     use super::*;
 
     #[test]
@@ -1673,12 +1674,12 @@ mod tests {
             let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default() };
             raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
             let mut focus = (None, None);
-            ctx.run_ui(raw, |ui| {
+            ctx.run_unrendered(raw, |ui| {
                 editor.frame(ui, screen, 1.0, &Theme::default(), now, &mut keys);
                 let fields = editor.qa_public_keys().then(|| (editor.qa_language(), editor.qa_preedit_len()));
                 let view = qa_state::DrawerView::Keyboard(editor.qa_trigger(), fields);
                 focus = qa_state::drawer_frame(view, &bp, &state, ui.ctx()).unwrap().keyboard_focus_for_test();
-            }).textures_delta.clear();
+            });
             focus
         };
         let _ = render(&mut editor, 1.0, vec![]);
@@ -1732,13 +1733,12 @@ mod tests {
         viewport.native_pixels_per_point = Some(1.5);
         viewport.focused = Some(true);
         let mut mixed = false;
-        let mut out = ctx.run_ui(raw, |ui| {
+        let out = ctx.run_unrendered(raw, |ui| {
             // Observe the same InputState the actual editor consumes, even
             // if egui performs more than one pass of layout.
             mixed |= ui.input(|i| i.pointer.primary_pressed() && i.pointer.primary_released() && i.pointer.primary_down());
             editor.frame(ui, screen, 1.0, &Theme::default(), now, &mut keys);
         });
-        out.textures_delta.clear();
         (out, mixed)
     }
 
@@ -2981,7 +2981,7 @@ mod tests {
                 events: old_raw, ..Default::default()
             };
             input.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
-            let _ = ctx.run_ui(input, |ui| {
+            ctx.run_unrendered(input, |ui| {
                 let mut old_pad = old_pad.clone();
                 editor.frame(ui, screen, 1.0, &Theme::default(), 1.4, &mut old_pad);
                 assert!(old_pad.is_empty());
@@ -3026,7 +3026,7 @@ mod tests {
                 ..Default::default()
             };
             raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
-            let _ = ctx.run_ui(raw, |ui| {
+            ctx.run_unrendered(raw, |ui| {
                 let mut stale = vec![Press::B, Press::Rt];
                 editor.frame(ui, screen, 1.0, &Theme::default(), 1.4, &mut stale);
                 assert!(stale.is_empty() && editor.native_blurred);
@@ -3056,7 +3056,7 @@ mod tests {
                 ..Default::default()
             };
             raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
-            let _ = ctx.run_ui(raw, |ui| {
+            ctx.run_unrendered(raw, |ui| {
                 let mut stale = vec![Press::Rt, Press::B];
                 editor.frame(ui, screen, 1.0, &Theme::default(), 1.6, &mut stale);
                 assert!(stale.is_empty() && !editor.native_blurred);
@@ -3115,7 +3115,7 @@ mod tests {
             events: vec![w47_enter(true)], ..Default::default()
         };
         input.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
-        let _ = ctx.run_ui(input, |ui| {
+        ctx.run_unrendered(input, |ui| {
             let mut old = vec![Press::Rt];
             editor.frame(ui, Rect::NOTHING, 1.0, &Theme::default(), 1.4, &mut old);
             assert!(old.is_empty());
@@ -3215,9 +3215,7 @@ mod tests {
                 let viewport = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
                 viewport.native_pixels_per_point = Some(1.5);
                 viewport.focused = Some(true);
-                let mut out = ctx.run_ui(raw, |ui| editor.frame(ui, screen, 0.72, &theme, now, &mut vec![]));
-                out.textures_delta.clear();
-                out
+                ctx.run_unrendered(raw, |ui| editor.frame(ui, screen, 0.72, &theme, now, &mut vec![]))
             };
             let _ = draw(1.0);
             let shown = draw(2.0);
@@ -3440,13 +3438,13 @@ mod tests {
                 screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default()
             };
             raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
-            ctx.run_ui(raw, |ui| {
+            ctx.run_unrendered(raw, |ui| {
                 if let Some(input) = pending.take() {
                     let spelling = e.osk.draft_spelling();
                     let actions = osk::draw_overlay(&mut e.osk, ui, &theme, 0.72, screen, now, "Insert text", input);
                     changed = e.finish_frame(spelling, &actions);
                 }
-            }).textures_delta.clear();
+            });
             changed
         };
 
@@ -3572,9 +3570,9 @@ mod tests {
         let mut e = Editor::new();
         e.change(Status::Protected);
         let mut keys = vec![Press::B];
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        ctx.run_unrendered(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             e.frame(ui, screen, 0.72, &theme, 1.0, &mut keys);
-        }).textures_delta.clear();
+        });
         assert!(keys.is_empty() && e.closed && e.label().is_none() && e.take_submission().is_none());
 
         for dismiss in [Press::ToggleOsk, Press::Guide, Press::QuickAccess] {
@@ -3583,9 +3581,9 @@ mod tests {
             e.draft = "原稿，".into();
             e.osk.caret = 3;
             let mut keys = vec![dismiss];
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            ctx.run_unrendered(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 e.frame(ui, screen, 0.72, &theme, 1.0, &mut keys);
-            }).textures_delta.clear();
+            });
             assert!(keys.is_empty() && e.closed && e.label().is_none());
             assert!(e.draft.is_empty() && e.take_submission().is_none());
         }
@@ -3877,7 +3875,7 @@ mod tests {
                 let raw = egui::RawInput {
                     screen_rect: Some(screen), time: Some(time), focused: true, ..Default::default()
                 };
-                let _ = ctx.run_ui(raw, |ui| {
+                ctx.run_unrendered(raw, |ui| {
                     editor.frame(ui, screen, 1.0, &Theme::default(), time, keys);
                 });
             };
@@ -3984,12 +3982,12 @@ mod tests {
                         let vp = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
                         vp.focused = Some(true);
                         vp.native_pixels_per_point = Some(1.5);
-                        ctx.run_ui(raw, |ui| {
+                        ctx.run_unrendered(raw, |ui| {
                             // This is the real paint path. No live host,
                             // environment change, system input or IPC.
                             e.frame_with_wait(ui, screen, 1.0, &Theme::default(), 1.0, keys,
                                 |_| (FALLBACK_WAIT_SECS, true));
-                        }).textures_delta.clear();
+                        });
                     };
                     paint(&mut e, &mut keys, events, 1.0);
                     assert!(keys.is_empty());
@@ -4192,9 +4190,9 @@ mod tests {
         let theme = Theme::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
         let mut keys = Vec::new();
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        ctx.run_unrendered(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             e.frame(ui, screen, 0.72, &theme, 1.0, &mut keys);
-        }).textures_delta.clear();
+        });
 
         // Plain Submit commits the full multiline text.
         assert!(e.apply_actions(&[Submit]));
@@ -4335,9 +4333,9 @@ mod tests {
         let mut e = Editor::new();
         e.change(Status::Protected);
         let mut keys = Vec::new();
-        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        ctx.run_unrendered(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             e.frame(ui, screen, 0.72, &theme, 1.0, &mut keys);
-        }).textures_delta.clear();
+        });
 
         assert!(!e.closed);
         assert_eq!(e.osk.theme_preset, OskThemePreset::HighContrast);
@@ -4748,11 +4746,9 @@ mod tests {
             let vp = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
             vp.native_pixels_per_point = Some(ppp);
             vp.focused = Some(true);
-            let mut out = ctx.run_ui(raw, |ui| {
+            ctx.run_unrendered(raw, |ui| {
                 editor.frame(ui, screen, s, &Theme::default(), now, &mut keys);
-            });
-            out.textures_delta.clear();
-            out
+            })
         };
 
         // 1. Verify compact shrunk-bar metrics never collapse the text field or multiline inner rect.
