@@ -2227,6 +2227,8 @@ fn read_accessibility_from_path(path: &std::path::Path) -> std::io::Result<acces
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
+// Compatibility snapshot for existing layout. Its fallback is not evidence that
+// native Accessibility appearance preferences were read successfully.
 pub(super) fn load_accessibility_from_disk() -> accessibility::AccessibilityConfig {
     display_ergonomics::with_accessibility_root(|root, qa| {
         let path = root.join(ACCESSIBILITY_FILENAME);
@@ -4307,11 +4309,21 @@ pub(super) fn auto_view_scale_status(effective: Option<f32>, restore: f32) -> St
 
 pub(super) fn scale_preview_actions(bp: &BigPicture, ctx: &egui::Context) -> Vec<Row> {
     let Some(preview) = scale_preview(ctx, bp.settings.section) else { return Vec::new(); };
+    let native_text = preview.text().is_some() && bp.settings.section == ACCESSIBILITY
+        && bp.is_steam_skin() && bp.page() == Page::Settings;
+    let appearance = native_text.then(|| {
+        let visit = AppearanceVisit::capture(bp, ctx)?;
+        let frame = ctx.cumulative_frame_nr();
+        appearance_readback(ctx).filter(|p| p.current(visit, frame) && p.can_edit(frame))
+            .map(|p| p.ticket)
+    }).flatten();
+    if native_text && appearance.is_none() { return Vec::new(); }
     let preview_label = if preview.text().is_some() { t!("Previewing text size") } else { t!("Previewing interface size") };
     vec![
         Row::Info { label: preview_label.into(), value: t!("Not saved").into() },
         action_row("disp-scale-save", icons::CHECK, t!("Save scale"), act(move |bp, f, ctx| {
-            if !scale_changes_allowed(bp, f, ctx) { return; }
+            if !scale_changes_allowed(bp, f, ctx)
+                || (native_text && !appearance_edit_allowed(bp, f, ctx, appearance)) { return; }
             let Some(preview) = take_scale_preview(ctx, bp.settings.section, bp.page_focus_epoch, preview) else { return; };
             match preview.edit {
                 ScaleEdit::Text { expected, next } => {
@@ -4330,7 +4342,11 @@ pub(super) fn scale_preview_actions(bp: &BigPicture, ctx: &egui::Context) -> Vec
                             let _ = crate::bigpicture::publish_decky_live_accessibility_keys(ctx, &f.app.prefs, cfg);
                         }
                         Err(error) => {
-                            reload_scale_after_failed_save(bp, f, ctx);
+                            if native_text {
+                                recheck_appearance_after_failed_save(bp, f, ctx, appearance);
+                            } else {
+                                reload_scale_after_failed_save(bp, f, ctx);
+                            }
                             display_save_error(f.actions, t!("Could not save accessibility settings."), error);
                         }
                     }
@@ -4441,11 +4457,201 @@ fn toggle_accessibility_motion(
     Ok(())
 }
 
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AppearanceVisit {
+    viewport: egui::ViewportId,
+    epoch: u64,
+    since: u64,
+    in_game: bool,
+    wake: u64,
+}
+
+impl AppearanceVisit {
+    fn capture(bp: &BigPicture, ctx: &egui::Context) -> Option<Self> {
+        let viewport = ctx.viewport_id();
+        (viewport == egui::ViewportId::ROOT && bp.active && bp.settings.section == ACCESSIBILITY
+            && listed_dropdown_root(bp) && !bp.is_lock_screen_active() && !bp.launch_modal_owns_input()
+            && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings))
+            .then(|| Self { viewport, epoch: bp.page_focus_epoch, since: bp.page_since.to_bits(),
+                in_game: bp.in_game(), wake: accessibility::reader::live_wake_epoch() })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AppearanceTicket { visit: AppearanceVisit, sequence: u64 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppearancePhase { Confirmed, Unavailable, Restored }
+
+#[derive(Clone, Copy)]
+struct AppearanceReadback {
+    ticket: AppearanceTicket,
+    frame: u64,
+    sampled_at: u64,
+    phase: AppearancePhase,
+}
+
+#[derive(Clone, Copy)]
+enum AppearanceRead { Paint, Retry(AppearanceTicket), Recheck(AppearanceTicket) }
+
+impl AppearanceReadback {
+    fn current(self, visit: AppearanceVisit, frame: u64) -> bool {
+        self.ticket.visit == visit && frame.checked_sub(self.frame).is_some_and(|gap| gap <= 1)
+    }
+
+    fn can_edit(self, frame: u64) -> bool {
+        self.phase != AppearancePhase::Unavailable
+            && (self.phase != AppearancePhase::Restored || frame > self.sampled_at)
+    }
+}
+
+fn sample_accessibility_appearance(
+    prior: Option<AppearanceReadback>, visit: AppearanceVisit, frame: u64, intent: AppearanceRead,
+    read: impl FnOnce() -> std::io::Result<accessibility::AccessibilityConfig>,
+) -> Option<(AppearanceReadback, Option<accessibility::AccessibilityConfig>)> {
+    let current = prior.filter(|p| p.current(visit, frame));
+    match intent {
+        AppearanceRead::Paint => {
+            if let Some(old) = current {
+                return Some((AppearanceReadback { frame, ..old }, None));
+            }
+        }
+        AppearanceRead::Retry(ticket) => {
+            current.filter(|p| p.ticket == ticket && p.phase == AppearancePhase::Unavailable)?;
+        }
+        AppearanceRead::Recheck(ticket) => {
+            current.filter(|p| p.ticket == ticket && p.can_edit(frame))?;
+        }
+    }
+    // Only NotFound handled by the established provider can be a real
+    // first-run default. Parse, permission and other failures lack a value.
+    let config = read().ok();
+    let phase = match (&config, intent) {
+        (None, _) => AppearancePhase::Unavailable,
+        (Some(_), AppearanceRead::Retry(_)) => AppearancePhase::Restored,
+        (Some(_), _) => AppearancePhase::Confirmed,
+    };
+    let sequence = prior.map_or(1, |p| p.ticket.sequence.wrapping_add(1).max(1));
+    Some((AppearanceReadback { ticket: AppearanceTicket { visit, sequence },
+        frame, sampled_at: frame, phase }, config))
+}
+
+fn appearance_readback_id(ctx: &egui::Context) -> Id {
+    Id::new(("aurora-accessibility-appearance-readback", ctx.viewport_id()))
+}
+
+fn appearance_readback(ctx: &egui::Context) -> Option<AppearanceReadback> {
+    let id = appearance_readback_id(ctx);
+    ctx.data(|data| data.get_temp::<AppearanceReadback>(id))
+}
+
+fn refresh_appearance(
+    bp: &mut BigPicture, ctx: &egui::Context, visit: AppearanceVisit, intent: AppearanceRead,
+) -> Option<AppearanceReadback> {
+    let (current, config) = sample_accessibility_appearance(
+        appearance_readback(ctx), visit, ctx.cumulative_frame_nr(), intent,
+        display_ergonomics::read_scale_preferences,
+    )?;
+    if let Some(confirmed) = config {
+        let changed = bp.settings.accessibility_cfg != confirmed;
+        bp.settings.publish_view_scale_config(confirmed);
+        if changed { ctx.request_repaint(); }
+    }
+    let id = appearance_readback_id(ctx);
+    ctx.data_mut(|data| data.insert_temp(id, current));
+    Some(current)
+}
+
+fn appearance_input_scope(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<AppearanceVisit> {
+    AppearanceVisit::capture(bp, ctx).filter(|_| {
+        !ctx.will_discard() && ctx.current_pass_index() == 0 && !f.app.demo && !f.app.exiting
+            && !f.app.overlay.is_visible() && f.app.launch_popup.is_none()
+            && crate::bigpicture::handoff::focused(ctx)
+    })
+}
+
+fn appearance_edit_allowed(
+    bp: &BigPicture, f: &Frame, ctx: &egui::Context, ticket: Option<AppearanceTicket>,
+) -> bool {
+    let Some(ticket) = ticket else {
+        // Legacy Display and the independent Display text control retain their
+        // existing path; an unconfirmed native Accessibility row cannot edit.
+        return bp.settings.section != ACCESSIBILITY || !bp.is_steam_skin();
+    };
+    let frame = ctx.cumulative_frame_nr();
+    appearance_input_scope(bp, f, ctx) == Some(ticket.visit)
+        && appearance_readback(ctx).is_some_and(|p| p.ticket == ticket
+            && p.current(ticket.visit, frame) && p.can_edit(frame))
+}
+
+fn recheck_appearance_after_failed_save(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, ticket: Option<AppearanceTicket>) {
+    if let Some(ticket) = ticket && appearance_input_scope(bp, f, ctx) == Some(ticket.visit) {
+        refresh_appearance(bp, ctx, ticket.visit, AppearanceRead::Recheck(ticket));
+        ctx.request_repaint();
+    }
+}
+
+
+fn unavailable_appearance_rows(rows: &mut [Row]) {
+    for row in rows {
+        match row {
+            Row::Toggle { key, note, enabled, act: action, .. }
+                if matches!(key.as_str(), "disp-acc-high-contrast" | "disp-acc-reduced-motion") =>
+            {
+                *note = t!("Unavailable").into();
+                *enabled = false;
+                *action = act(|_, _, _| {});
+            }
+            Row::Choice { key, note, value, at_start, at_end, slider_fraction, wide_slider, step, .. }
+                if matches!(key.as_str(), "disp-acc-text-scale" | "disp-acc-colorblind") =>
+            {
+                *note = t!("Unavailable").into();
+                *value = t!("Unknown").into();
+                *at_start = true;
+                *at_end = true;
+                *slider_fraction = None;
+                if let Some(slider) = wide_slider { slider.enabled = false; }
+                *step = step_act(|_, _, _, _| {});
+            }
+            _ => {}
+        }
+    }
+}
+
+fn retire_accessibility_text_preview(bp: &mut BigPicture, ctx: &egui::Context) {
+    if !scale_preview(ctx, ACCESSIBILITY).is_some_and(|p| p.text().is_some()) { return; }
+    clear_scale_preview(ctx);
+    super::super::steam_ui::settings_paint::publish_settings_text_preview(ctx, None);
+    // Move only the controls from the vanished preview, never the category
+    // rail or an unrelated editor. A retained click cannot choose another row.
+    let focus = bp.focus.current.or(bp.settings.last_focus);
+    if ["disp-scale-save", "disp-scale-cancel"].into_iter()
+        .any(|key| focus == Some(Id::unique(("bp-set-row", ACCESSIBILITY, key))))
+    {
+        bp.focus.take_press();
+        focus_scale_row(bp, ACCESSIBILITY, ScaleFocusOwner::Text);
+    }
+}
+
 pub(super) fn accessibility_rows(bp: &mut BigPicture, instant_menus: bool, steam_ui: bool, ctx: Option<&egui::Context>) -> Vec<Row> {
     let _ = bp.settings.ensure_accessibility_loaded();
+    let native_appearance = steam_ui && bp.page() == Page::Settings && bp.settings.section == ACCESSIBILITY;
     if steam_ui && bp.settings.section == ACCESSIBILITY && let Some(ctx) = ctx {
-        reader_panel::prepare(bp,ctx);
+        reader_panel::prepare(bp, ctx);
     }
+    let appearance = ctx.filter(|_| native_appearance).and_then(|ctx| {
+        let visit = AppearanceVisit::capture(bp, ctx)?;
+        let before = appearance_readback(ctx).map(|p| p.ticket);
+        let sampled = refresh_appearance(bp, ctx, visit, AppearanceRead::Paint)?;
+        if before != Some(sampled.ticket) {
+            retire_accessibility_text_preview(bp, ctx);
+        }
+        Some(sampled)
+    });
+    let ticket = appearance.map(|p| p.ticket);
+    let unavailable = native_appearance && appearance.is_none_or(|p| p.phase == AppearancePhase::Unavailable);
+    let high_contrast = bp.settings.accessibility_cfg.high_contrast;
     // Match the ROOT motion policy after any panel refresh. A restored
     // accessibility preference can still be active with instant menus off.
     let motion_sources = (instant_menus, bp.settings.accessibility_cfg.reduced_motion);
@@ -4472,6 +4678,8 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, instant_menus: bool, steam
             TEXT_SCALE_STEPS.map(|pct| format!("{pct}%")),
             TEXT_SCALE_STEPS.iter().position(|pct| *pct == txt_pct),
             move |bp, f, ctx, change| {
+                if !appearance_edit_allowed(bp, f, ctx, ticket)
+                    || (ticket.is_some() && bp.settings.accessibility_cfg.ui_text_scale_pct != observed) { return; }
                 if scoped {
                     if let Some(next) = next_text_scale_pct(txt_pct, change) {
                         stage_scale(bp, f, ctx, ScaleEdit::Text { expected: observed, next }, ScaleFocusOwner::Text);
@@ -4494,9 +4702,10 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, instant_menus: bool, steam
                         ctx.request_repaint();
                     }
                     Ok(false) => {}
-                    Err(error) => display_save_error(
-                        f.actions, t!("Could not save accessibility settings."), error,
-                    ),
+                    Err(error) => {
+                        recheck_appearance_after_failed_save(bp, f, ctx, ticket);
+                        display_save_error(f.actions, t!("Could not save accessibility settings."), error);
+                    }
                 }
             },
         ),
@@ -4517,11 +4726,14 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, instant_menus: bool, steam
             t!("High Contrast"),
             if steam_ui { t!("Makes text and controls easier to distinguish.") }
             else { t!("Accessibility") },
-            bp.settings.accessibility_cfg.high_contrast,
-            act(|bp, f, ctx| {
+            high_contrast,
+            act(move |bp, f, ctx| {
+                if !appearance_edit_allowed(bp, f, ctx, ticket)
+                    || (ticket.is_some() && bp.settings.accessibility_cfg.high_contrast != high_contrast) { return; }
                 if let Err(error) = edit_accessibility_appearance(&mut bp.settings.accessibility_cfg, |candidate| {
                     candidate.high_contrast = !candidate.high_contrast;
                 }) {
+                    recheck_appearance_after_failed_save(bp, f, ctx, ticket);
                     display_save_error(f.actions, t!("Could not save accessibility settings."), error);
                     return;
                 }
@@ -4539,10 +4751,12 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, instant_menus: bool, steam
             else { t!("Accessibility") },
             reduced_motion,
             act(move |bp, f, ctx| {
+                if !appearance_edit_allowed(bp, f, ctx, ticket) { return; }
                 if let Err(error) = toggle_accessibility_motion(
                     &mut bp.settings.accessibility_cfg, &mut f.app.prefs.bigpicture_instant_menus,
                     motion_sources, display_ergonomics::commit_accessibility_appearance,
                 ) {
+                    recheck_appearance_after_failed_save(bp, f, ctx, ticket);
                     display_save_error(f.actions, t!("Could not save accessibility settings."), error);
                     return;
                 }
@@ -4561,7 +4775,9 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, instant_menus: bool, steam
             cb_mode.label(i18n::language()).to_string(),
             cb_idx == 0,
             cb_idx + 1 >= accessibility::ColorblindFilterMode::ALL.len(),
-            menu_step(accessibility::ColorblindFilterMode::ALL.map(|mode| mode.label(i18n::language())), Some(cb_idx), |bp, f, ctx, change| {
+            menu_step(accessibility::ColorblindFilterMode::ALL.map(|mode| mode.label(i18n::language())), Some(cb_idx), move |bp, f, ctx, change| {
+                if !appearance_edit_allowed(bp, f, ctx, ticket)
+                    || (ticket.is_some() && bp.settings.accessibility_cfg.colorblind_mode != cb_mode) { return; }
                 let cur = bp.settings.accessibility_cfg.colorblind_mode;
                 let idx = accessibility::ColorblindFilterMode::ALL
                     .iter()
@@ -4572,6 +4788,7 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, instant_menus: bool, steam
                 if let Err(error) = edit_accessibility_appearance(&mut bp.settings.accessibility_cfg, |candidate| {
                     candidate.colorblind_mode = next;
                 }) {
+                    recheck_appearance_after_failed_save(bp, f, ctx, ticket);
                     display_save_error(f.actions, t!("Could not save accessibility settings."), error);
                     return;
                 }
@@ -4584,14 +4801,160 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, instant_menus: bool, steam
         ),
     ];
     if let Some(ctx) = ctx && bp.settings.section == ACCESSIBILITY {
-        rows.splice(1..1, scale_preview_actions(bp, ctx));
+        if unavailable {
+            retire_accessibility_text_preview(bp, ctx);
+            bp.settings.listed_dropdown.retire_row(ACCESSIBILITY, Id::unique(("bp-set-row", ACCESSIBILITY, "disp-acc-colorblind")));
+            unavailable_appearance_rows(&mut rows);
+            if let Some(ticket) = ticket {
+                rows.push(action_row("disp-acc-appearance-retry", icons::REFRESH, t!("Retry"), act(move |bp, f, ctx| {
+                    if appearance_input_scope(bp, f, ctx) != Some(ticket.visit)
+                        || settings_dropdown_open(bp) { return; }
+                    if refresh_appearance(bp, ctx, ticket.visit, AppearanceRead::Retry(ticket))
+                        .is_some_and(|p| p.phase == AppearancePhase::Restored) {
+                        bp.focus.take_press();
+                        focus_scale_row(bp, ACCESSIBILITY, ScaleFocusOwner::Text);
+                    }
+                    ctx.request_repaint();
+                })));
+            }
+        } else {
+            rows.splice(1..1, scale_preview_actions(bp, ctx));
+            if appearance.is_some_and(|p| p.phase == AppearancePhase::Restored) {
+                rows.push(Row::Info { label: t!("Accessibility").into(), value: t!("Ready").into() });
+            }
+        }
         if steam_ui {
+            let companion_rows = rows.len();
             rows.push(mono_audio::row(bp, ctx));
             rows.extend(reader_panel::rows(bp,ctx));
-            reader_panel::publish_public_labels(bp,ctx,&rows,reduced_motion,txt_pct);
+            // Reader's independent valid rows retain their public labels.
+            // Disabled appearance placeholders do not announce dummy values.
+            let labels = if unavailable { &rows[companion_rows..] } else { &rows[..] };
+            reader_panel::publish_public_labels(bp, ctx, labels, reduced_motion, txt_pct);
         }
     }
     rows
+}
+
+
+#[cfg(test)]
+mod w52_accessibility_appearance_readback_tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    fn visit(epoch: u64) -> AppearanceVisit {
+        AppearanceVisit { viewport: egui::ViewportId::ROOT, epoch, since: 9, in_game: false, wake: 4 }
+    }
+
+    #[test]
+    fn faults_do_not_create_a_value_or_retry_on_every_paint() {
+        for kind in [ErrorKind::InvalidData, ErrorKind::PermissionDenied, ErrorKind::TimedOut] {
+            let (failed, cfg) = sample_accessibility_appearance(None, visit(5), 10,
+                AppearanceRead::Paint, || Err(kind.into())).unwrap();
+            assert!(cfg.is_none());
+            assert_eq!(failed.phase, AppearancePhase::Unavailable);
+            assert!(!failed.can_edit(10));
+            let (cached, cfg) = sample_accessibility_appearance(Some(failed), visit(5), 11,
+                AppearanceRead::Paint, || panic!("contiguous paint must not read again")).unwrap();
+            assert_eq!(cached.ticket, failed.ticket);
+            assert_eq!(cached.frame, 11);
+            assert!(cfg.is_none());
+        }
+    }
+
+    #[test]
+    fn explicit_retry_is_single_use_and_retires_old_visit_wake_and_stale_inputs() {
+        let (failed, _) = sample_accessibility_appearance(None, visit(5), 10,
+            AppearanceRead::Paint, || Err(ErrorKind::PermissionDenied.into())).unwrap();
+        let mut wrong = visit(5);
+        wrong.wake += 1;
+        for (scope, frame) in [(visit(6), 10), (wrong, 10), (visit(5), 13), (visit(5), 9)] {
+            assert!(sample_accessibility_appearance(Some(failed), scope, frame,
+                AppearanceRead::Retry(failed.ticket), || panic!("retired Retry reached provider")).is_none());
+        }
+        let mut expected = accessibility::AccessibilityConfig::default();
+        expected.set_ui_text_scale_pct(135);
+        expected.high_contrast = true;
+        let (recovered, cfg) = sample_accessibility_appearance(Some(failed), visit(5), 11,
+            AppearanceRead::Retry(failed.ticket), || Ok(expected.clone())).unwrap();
+        assert_eq!(recovered.phase, AppearancePhase::Restored);
+        assert_ne!(recovered.ticket, failed.ticket);
+        assert_eq!(cfg, Some(expected));
+        assert!(!recovered.can_edit(11), "the recovery gesture is not an edit");
+        assert!(recovered.can_edit(12));
+        assert!(sample_accessibility_appearance(Some(recovered), visit(5), 12,
+            AppearanceRead::Retry(failed.ticket), || panic!("one Retry consumed twice")).is_none());
+        let (new, _) = sample_accessibility_appearance(Some(recovered), visit(6), 12,
+            AppearanceRead::Paint, || Ok(Default::default())).unwrap();
+        assert_eq!(new.phase, AppearancePhase::Confirmed);
+        assert!(!new.current(visit(5), 12));
+    }
+
+    #[test]
+    fn isolated_invalid_bytes_are_left_intact_and_missing_is_a_real_first_run_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("accessibility.json");
+        let read = || display_ergonomics::read_accessibility_preferences_at(&p, true, false);
+        let (absent, defaults) = sample_accessibility_appearance(None, visit(1), 2, AppearanceRead::Paint, read).unwrap();
+        assert_eq!(absent.phase, AppearancePhase::Confirmed);
+        assert_eq!(defaults, Some(Default::default()));
+        assert!(!p.exists(), "a successful missing-file read must not create anything");
+        let invalid = b"{not valid JSON";
+        std::fs::write(&p, invalid).unwrap();
+        let (failed, cfg) = sample_accessibility_appearance(Some(absent), visit(2), 3, AppearanceRead::Paint, read).unwrap();
+        assert!(cfg.is_none());
+        assert_eq!(failed.phase, AppearancePhase::Unavailable);
+        assert_eq!(std::fs::read(&p).unwrap().as_slice(), &invalid[..]);
+        let (still_failed, cfg) = sample_accessibility_appearance(Some(failed), visit(2), 4,
+            AppearanceRead::Retry(failed.ticket), read).unwrap();
+        assert_eq!(still_failed.phase, AppearancePhase::Unavailable);
+        assert!(cfg.is_none());
+        assert_eq!(std::fs::read(&p).unwrap().as_slice(), &invalid[..]);
+        let mut supplied = accessibility::AccessibilityConfig::default();
+        supplied.set_ui_text_scale_pct(145);
+        std::fs::write(&p, supplied.to_json_pretty().unwrap()).unwrap();
+        let fixed_bytes = std::fs::read(&p).unwrap();
+        let (ok, cfg) = sample_accessibility_appearance(Some(still_failed), visit(2), 5,
+            AppearanceRead::Retry(still_failed.ticket), read).unwrap();
+        assert_eq!(ok.phase, AppearancePhase::Restored);
+        assert_eq!(cfg, Some(supplied));
+        assert_eq!(std::fs::read(&p).unwrap(), fixed_bytes);
+    }
+
+    #[test]
+    fn unavailable_controls_preserve_four_cards_without_edit_metadata() {
+        let mut bp = BigPicture::default();
+        let mut real = accessibility::AccessibilityConfig::default();
+        real.set_ui_text_scale_pct(125);
+        real.high_contrast = true;
+        bp.settings.set_accessibility_for_test(real.clone());
+        let mut rows = accessibility_rows(&mut bp, false, true, None);
+        unavailable_appearance_rows(&mut rows);
+        assert!(matches!(rows.as_slice(), [
+            Row::Choice { key:a, note:sn, value:sv, at_start:true, at_end:true, slider_fraction:None,
+                wide_slider:Some(WideSlider { kind:WideSliderKind::TextScale, enabled:false, .. }), step:ss, .. },
+            Row::Toggle { key:b, enabled:false, note:bn, .. },
+            Row::Toggle { key:c, enabled:false, note:cn, .. },
+            Row::Choice { key:d, note:dn, value:dv, at_start:true, at_end:true, step:ds, .. },
+        ] if a=="disp-acc-text-scale" && b=="disp-acc-high-contrast" && c=="disp-acc-reduced-motion"
+          && d=="disp-acc-colorblind" && sn==t!("Unavailable") && bn==sn && cn==sn && dn==sn
+          && sv==t!("Unknown") && dv==sv && ss.menu.is_none() && ds.menu.is_none()));
+        assert_eq!(bp.settings.accessibility_cfg, real);
+    }
+
+    #[test]
+    fn failed_cas_recheck_revokes_the_old_lease_without_a_second_write() {
+        let (good, _) = sample_accessibility_appearance(None, visit(5), 10,
+            AppearanceRead::Paint, || Ok(Default::default())).unwrap();
+        let (failed, cfg) = sample_accessibility_appearance(Some(good), visit(5), 10,
+            AppearanceRead::Recheck(good.ticket), || Err(ErrorKind::InvalidData.into())).unwrap();
+        assert!(cfg.is_none());
+        assert_eq!(failed.phase, AppearancePhase::Unavailable);
+        assert_ne!(good.ticket, failed.ticket);
+        assert!(!failed.can_edit(10));
+        assert!(sample_accessibility_appearance(Some(failed), visit(5), 10,
+            AppearanceRead::Recheck(good.ticket), || panic!("old CAS lease must not retry")).is_none());
+    }
 }
 
 #[cfg(test)]
