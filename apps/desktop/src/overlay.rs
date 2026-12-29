@@ -3512,29 +3512,22 @@ fn post_game_error_is_logged_but_not_announced() {
     assert_eq!(failed_shot_disposition(false, false, true), (true, true));
 }
 
-/// Pick up games that draw the overlay themselves and read what they sent.
-fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    publish_screenshot_authority(app, ctx);
-    if app.overlay.achievement_cues.take(app.overlay.game, Instant::now())
-        && app.state.phase == client::state::Phase::LoggedIn && !app.demo
-        && app.refresh_popups().steam
-    {
-        play_local_event_sound(app, crate::bigpicture::system::notif_rules::NotificationCategory::AchievementUnlocked);
-    }
-    if !client::ingame::parent_screenshot_allowed() {
-        app.overlay.discard_private_screenshots();
-    }
-    #[cfg(target_os = "linux")]
-    if app.overlay.sway_retired.swap(false, Ordering::AcqRel) {
-        app.overlay.renderer_boundary();
-    }
-    // Always drain completed background screenshot saves even if the game has
-    // already disconnected, associating gallery invalidation with the originating game.
+/// Public captures may only retire after this tick's live renderer and ROOT
+/// validation; ordinary completed saves retain their existing end-game route.
+fn poll_screenshot_saves(app: &mut SteamApp, ctx: &egui::Context, public: bool) {
     let now = ctx.input(|i| i.time);
     let mut completed_saves = Vec::new();
     let poll_now = Instant::now();
     app.overlay.screenshot_saves.retain_mut(|(job, source)| {
+        if source.is_public() != public { return true; }
+        if let ShotOrigin::PublicPerformanceHud { ticket, proof } = *source {
+            if !client::ingame::parent_screenshot_allowed()
+                || !shot_route::public_receipt_live(ticket, proof, poll_now)
+            {
+                shot_route::finish(ticket);
+                return false; // Drop the receiver; never publish a revoked result.
+            }
+        }
         if let Some(result) = job.poll(poll_now) {
             completed_saves.push((job.key, *source, result));
             false
@@ -3545,6 +3538,12 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     });
     let current_account = model::account_id(app.state.steam_id);
     for (key, source, saved) in completed_saves {
+        if let ShotOrigin::PublicPerformanceHud { ticket, proof } = source {
+            let allowed = client::ingame::parent_screenshot_allowed()
+                && key.is_current(current_account, app.overlay.game)
+                && shot_route::consume_public_receipt(ticket, proof, Instant::now());
+            if !allowed { shot_route::finish(ticket); continue; }
+        }
         if !client::ingame::parent_screenshot_allowed() {continue;}
         let screenshot_receipts::CaptureKey { game: origin_app, owner: origin_account, launch } = key;
         let same_account = origin_account != 0 && origin_account == current_account;
@@ -3600,6 +3599,28 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
             }
         }
     }
+}
+
+/// Pick up games that draw the overlay themselves and read what they sent.
+fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    publish_screenshot_authority(app, ctx);
+    if app.overlay.achievement_cues.take(app.overlay.game, Instant::now())
+        && app.state.phase == client::state::Phase::LoggedIn && !app.demo
+        && app.refresh_popups().steam
+    {
+        play_local_event_sound(app, crate::bigpicture::system::notif_rules::NotificationCategory::AchievementUnlocked);
+    }
+    if !client::ingame::parent_screenshot_allowed() {
+        app.overlay.discard_private_screenshots();
+    }
+    #[cfg(target_os = "linux")]
+    if app.overlay.sway_retired.swap(false, Ordering::AcqRel) {
+        app.overlay.renderer_boundary();
+    }
+    // Preserve the ordinary and native game-only post-game receipt drain.
+    // Public screenshot results have a stricter active-only scope, below.
+    poll_screenshot_saves(app, ctx, false);
     let current = app.overlay.game.map(|(id, _)| id);
     if current.is_some_and(|id| app.overlay.ingame.as_ref().is_some_and(|s| s.conn.app_id != id)) {
         // GameStarted already reset A's UI. A request for B may have opened it again.
@@ -3671,6 +3692,7 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         }
         app.overlay.request_screenshot();
     }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     process_screenshot_request(app, ctx, current);
     let wanted = current_render_intent(ctx).filter(|(login, i)| {
         is_steam_skin(app, ctx)
@@ -3690,11 +3712,21 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         tearing.lock().unwrap_or_else(|e| e.into_inner()).record(None, None, Instant::now());
         app.overlay.present_history.clear();
         write_render_status(ctx, wanted, None);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            // Game-only native capture needs no hook; a public shot does.
+            process_screenshot_request(app, ctx, current, None);
+            poll_screenshot_saves(app, ctx, true);
+        }
         return;
     };
     let origin_app = s.conn.app_id;
     let res = s.poll();
     let feedback = s.sync_render(wanted.map(|(_, intent)| intent));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let public_render = wanted.zip(feedback).filter(|((_, intent), (scope, _))|
+        res.alive && origin_app == scope.app_id && intent.scope == *scope)
+        .map(|(wanted, (_, status))| (wanted, status));
     // C30 binds its tearing lane to the already-authenticated scope of this
     // very sync_render tick. A still-cached intent cannot stand in for it.
     let tearing_wanted = after_render_proof(tearing_wanted, origin_app, res.alive, feedback.as_ref().map(|(scope, _)| *scope));
@@ -3787,6 +3819,14 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     }
     if close_owned_renderer {
         app.overlay.close();
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        // A just-opened private renderer or a closed/replaced/retired game can
+        // invalidate the proof above. Do not consume or dispatch until after
+        // the real toggle, FPS and current ROOT state have been reconciled.
+        process_screenshot_request(app, ctx, current, public_render);
+        poll_screenshot_saves(app, ctx, true);
     }
     deliver_capture(app, ctx, origin_app, res);
 }
@@ -4098,8 +4138,176 @@ fn shot_unavailable(app: &mut SteamApp, ctx: &egui::Context) {
     }
 }
 
+type PublicRenderProof = (HostedRenderIntent, ManagedRenderStatus);
+
+fn public_shot_proof(
+    identity: shot_route::Identity, synced: Option<PublicRenderProof>, hud: &ManagedGameHud,
+    uncovered_hook: bool,
+) -> Option<shot_route::PublicProof> {
+    let ((login, intent), status) = synced?;
+    let scope = intent.scope;
+    if !uncovered_hook || !identity.include_ui || login != identity.login
+        || scope.owner != identity.owner || scope.app_id != identity.app
+        || scope.playing_revision != identity.revision || scope.output_generation == 0
+        || intent.foreground_lease.0 == 0 || intent.foreground_lease.1 == 0
+    { return None; }
+    let connection = status.half_rate.connection_generation;
+    let chain = status.half_rate.resource_generation;
+    if connection == 0 || chain == 0
+        || status.frame_pacing.connection_generation != connection
+        || status.frame_pacing.resource_generation != chain
+    { return None; }
+    let key = ManagedGameHudKey { app_id:scope.app_id, launch_revision:scope.playing_revision,
+        output_generation:scope.output_generation };
+    let (level, ManagedGameHudPath::Hook) = hud.selection(key, true)? else { return None; };
+    Some(shot_route::PublicProof { scope, foreground_lease:intent.foreground_lease, connection, chain, level })
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_game: Option<AppId>) {
+fn current_public_shot_proof(app: &SteamApp, identity: shot_route::Identity, synced: Option<PublicRenderProof>)
+    -> Option<shot_route::PublicProof>
+{
+    let synced = synced.filter(|((login,intent),_)|
+        crate::odin_sway::game_scaling::render_owner_is_live(*login,*intent,Instant::now()));
+    let uncovered_hook = client::ingame::parent_screenshot_allowed()
+        && !app.demo && app.overlay.enabled && app.prefs.overlay_enabled
+        && !app.overlay.open && !app.overlay.suspended && !app.overlay.any_pinned()
+        && app.overlay.ingame.as_ref().is_some_and(|s| s.is_active_for(Some(identity.app)));
+    public_shot_proof(identity, synced, &app.overlay.managed_game_hud, uncovered_hook)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn submit_public_shot(app: &mut SteamApp, ctx: &egui::Context, ticket: shot_route::Ticket,
+    proof: shot_route::PublicProof) -> bool {
+    use crate::bigpicture::{perf_hud_layout::{self, HudCorner}, quick_access::framegen_status};
+    let key = ManagedGameHudKey { app_id:proof.scope.app_id, launch_revision:proof.scope.playing_revision,
+        output_generation:proof.scope.output_generation };
+    let launch = (key.app_id,key.launch_revision);
+    let history = if app.overlay.present_history.scope == Some(proof.scope) {
+        app.overlay.present_history.frames.clone()
+    } else { Default::default() };
+    let fps = app.overlay.managed_game_hud.hook_fps(key,Instant::now()).map(|(fps,_)|fps);
+    let battery = app.bigpicture.sys_status.battery_percent.map(f32::from);
+    let corner = HudCorner::from_fps_corner(app.prefs.fps_counter).unwrap_or(HudCorner::TopLeft);
+    let scope = standalone_scope(proof.level,true,Some(launch),Some(key.app_id));
+    let rt = &app._rt;
+    let allowed=|| client::ingame::parent_screenshot_allowed()
+        && shot_route::public_awaiting_allowed(ticket,proof,Instant::now());
+    if !allowed() { return false; }
+    let Some(session) = app.overlay.ingame.as_mut() else { return false; };
+    let sampler = &mut app.overlay.standalone_sample;
+    let submitted=session.run_public_shot(ctx,ticket.request_id(),|ui| {
+        if !allowed() { return; }
+        // Just the standalone public telemetry and paint-only HUD in the
+        // Session's fresh context. No ordinary content(), toasts, notifications,
+        // texture IDs, private state, QAM draw or old Frame enter this closure.
+        let measured = sampler.sample_for_output(scope,key.output_generation,rt,ui.ctx());
+        let snapshot = with_visible_host_temperatures(
+            perf_hud_snapshot_for_overlay(fps,&history,battery,true,measured),
+            proof.level.is_visible(), crate::bigpicture::system::SystemStatus::cached_host_temperatures);
+        if !allowed() { return; }
+        framegen_status::with_standalone_snapshot(ui.ctx(),|| {
+            let _ = perf_hud_layout::paint_perf_hud_for_managed_game(
+                ui.ctx(),proof.level,&snapshot,corner,launch);
+        });
+    });
+    if !submitted || !allowed() {
+        session.cancel_public_shot();
+        return false;
+    }
+    true
+}
+
+fn public_shot_rgb_valid(w:u32,h:u32,rgb:&[u8])->bool {
+    w != 0 && h != 0 && w <= 3840 && h <= 2160
+        && u64::from(w)*u64::from(h)*3 == rgb.len() as u64
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn start_public_shot_save(app: &mut SteamApp,ctx:&egui::Context,ticket:shot_route::Ticket,
+    proof:shot_route::PublicProof,key:screenshot_receipts::CaptureKey,
+    (w,h,rgb):(u32,u32,Vec<u8>),now:Instant) {
+    let app_id=key.game;
+    let account_id=key.owner;
+    let steam_root=app.local.steam_root.clone();
+    let wake=LinuxWake::new(ctx);
+    let (job,tx)=screenshot_receipts::CaptureWorker::new(key,now);
+    let deadline=job.deadline;
+    app.overlay.screenshot_saves.push((job,ShotOrigin::PublicPerformanceHud {ticket,proof}));
+    ctx.request_repaint_after_for(shot_route::ROOT_TICK,egui::ViewportId::ROOT);
+    app._rt.spawn_blocking(move || {
+        let allowed=|| !tx.is_closed() && Instant::now()<deadline
+            && client::ingame::parent_screenshot_allowed()
+            && shot_route::public_saving_allowed(ticket,proof,Instant::now());
+        let result=(|| {
+            if !allowed() || !public_shot_rgb_valid(w,h,&rgb) {
+                return Err(t!("Screenshot save worker stopped.").into());
+            }
+            // JPEG and thumbnail are entirely memory-only, outside Route.
+            // A revoked scope during CPU work cannot create a gallery file.
+            let prepared=client::ingame::prepare_public_shot_rgb(w,h,rgb)?;
+            if !allowed(){return Err(t!("Screenshot save worker stopped.").into());}
+            let expected=screenshot_receipts::validate_local_target(&steam_root,account_id,app_id,true,false)
+                .map_err(|e|e.detail())?;
+            if !allowed(){return Err(t!("Screenshot save worker stopped.").into());}
+            shot_route::commit_public_save(ticket,proof,|scope_allowed|{
+                // Route is now linearized by a nonblocking same-ticket guard.
+                // No UI data reads, no encoding and no re-lock of Route.
+                let final_allowed=||!tx.is_closed()&&Instant::now()<deadline&&scope_allowed()
+                    &&client::ingame::parent_screenshot_allowed();
+                if !final_allowed(){return Err(t!("Screenshot save worker stopped.").into());}
+                let target=screenshot_receipts::validate_local_target(&steam_root,account_id,app_id,true,false)
+                    .map_err(|e|e.detail())?;
+                if target!=expected||!final_allowed(){return Err(t!("Screenshot save worker stopped.").into());}
+                client::ingame::publish_prepared_public_shot_rgb(&target,prepared,&final_allowed)
+            })
+        })();
+        // The active proof lives through delivery, not just until the worker
+        // sends a result. ROOT consumes once after its next real sync.
+        let _=tx.send(result);
+        wake.request();
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn w50_public_shot_requires_same_current_offer_lease_and_actual_hud() {
+    let id=shot_route::Identity {owner:8,login:3,app:9,revision:11,login_generation:2,
+        game_instance:4,include_ui:true};
+    let scope=ManagedRenderScope {owner:8,app_id:9,playing_revision:11,output_generation:12,
+        peer_pid:14,peer_start_ticks:15};
+    let intent=ManagedRenderIntent {scope,foreground_lease:(16,17),half_rate:false,target_fps:None,
+        no_frame_generation:true,no_external_limiter:true};
+    let lane=ManagedRenderLane {connection_generation:18,resource_generation:19,..Default::default()};
+    let status=ManagedRenderStatus {half_rate:lane,frame_pacing:lane};
+    let key=ManagedGameHudKey {app_id:9,launch_revision:11,output_generation:12};
+    let hud=ManagedGameHud {key:Some(key),path:Some(ManagedGameHudPath::Hook),
+        level:Some(PerfOverlayLevel::FpsOnly),permitted:true,..Default::default()};
+    let live=Some(((id.login,intent),status));
+    assert!(public_shot_proof(id,live,&hud,true).is_some());
+    assert!(public_shot_proof(id,None,&hud,true).is_none());
+    assert!(public_shot_proof(id,live,&hud,false).is_none());
+    assert!(public_shot_proof(shot_route::Identity {include_ui:false,..id},live,&hud,true).is_none());
+    assert!(public_shot_proof(id,Some(((4,intent),status)),&hud,true).is_none());
+    assert!(public_shot_proof(id,Some(((3,ManagedRenderIntent {foreground_lease:(0,17),..intent}),status)),&hud,true).is_none());
+    assert!(public_shot_proof(id,Some(((3,intent),ManagedRenderStatus {
+        frame_pacing:ManagedRenderLane {resource_generation:20,..lane},..status})),&hud,true).is_none());
+    assert!(public_shot_proof(id,live,&ManagedGameHud {path:Some(ManagedGameHudPath::NativeLayer),..hud},true).is_none());
+    assert!(public_shot_rgb_valid(1,2,&[1;6]));
+    assert!(!public_shot_rgb_valid(1,2,&[1;5]));
+    assert!(!public_shot_rgb_valid(3841,1,&[1;3841*3]));
+    assert!(!public_shot_rgb_valid(1,2161,&[1;2161*3]));
+    assert!(!public_shot_rgb_valid(u32::MAX,u32::MAX,&[]));
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn cancel_public_shot(app:&mut SteamApp) {
+    if let Some(s)=app.overlay.ingame.as_mut() { s.cancel_public_shot(); }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_game: Option<AppId>,
+    synced: Option<PublicRenderProof>) {
     let requested = std::mem::take(&mut app.overlay.take_shot_requested);
     let now = Instant::now();
     // Re-evaluate after all renderer/session transitions above this call.
@@ -4107,17 +4315,24 @@ fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_ga
     if shot_route::expire(now) { shot_unavailable(app, ctx); }
     let pending = shot_route::pending(now);
     let active = shot_route::active();
+    if !active.as_ref().is_some_and(|(_,_,path)|
+        matches!(path,shot_route::ActivePath::Public {saving:false,..}))
+    {
+        cancel_public_shot(app);
+    }
     if pending.is_none() && active.is_none() {
         if requested { shot_unavailable(app, ctx); }
         return;
     }
     let Some(identity) = crate::bigpicture::screenshot_route_identity(app, ctx) else {
         revoke_pending_screenshot();
+        cancel_public_shot(app);
         if requested { shot_unavailable(app, ctx); }
         return;
     };
     if active_game != Some(identity.app) {
         revoke_pending_screenshot();
+        cancel_public_shot(app);
         if requested { shot_unavailable(app, ctx); }
         return;
     }
@@ -4125,16 +4340,56 @@ fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_ga
     // worker independently attests the exact current exclusive scene; this
     // metadata alone is never the authorization.
     let scope = crate::bigpicture::screenshot_route_scope(app, ctx, identity);
-    if let Some((ticket, original)) = active {
+    if let Some((ticket, original, path)) = active {
         if ticket.identity != identity || scope.as_ref() != Some(&original) {
             shot_route::finish(ticket);
+            cancel_public_shot(app);
             shot_unavailable(app, ctx);
-        } else {
-            ctx.request_repaint_after_for(shot_route::ROOT_TICK, egui::ViewportId::ROOT);
+            return;
         }
+        if let shot_route::ActivePath::Public {proof,saving,..}=path {
+            if current_public_shot_proof(app,identity,synced) != Some(proof)
+                || !shot_route::refresh_public(ticket,&original,proof,now)
+            {
+                shot_route::finish(ticket);
+                cancel_public_shot(app);
+                shot_unavailable(app,ctx);
+                return;
+            }
+            if !saving {
+                let payload=app.overlay.ingame.as_mut().and_then(|s|s.take_public_shot(ticket.request_id()));
+                if let Some(payload)=payload {
+                    let key=screenshot_receipts::CaptureKey::for_game(identity.app,
+                        model::account_id(identity.owner),app.overlay.game);
+                    match (payload,key) {
+                        (Ok((w,h,rgb)),Some(key)) if public_shot_rgb_valid(w,h,&rgb)
+                            && shot_route::accept_public(ticket,&original,proof,Instant::now()) =>
+                        {
+                            start_public_shot_save(app,ctx,ticket,proof,key,(w,h,rgb),Instant::now());
+                        }
+                        _ => {
+                            shot_route::finish(ticket);
+                            cancel_public_shot(app);
+                            shot_unavailable(app,ctx);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        ctx.request_repaint_after_for(shot_route::ROOT_TICK, egui::ViewportId::ROOT);
         return;
     }
     let Some(ticket) = pending.filter(|t| t.identity == identity) else { return; };
+    let proof = if identity.include_ui {
+        let Some(proof)=current_public_shot_proof(app,identity,synced) else {
+            shot_route::finish(ticket);
+            cancel_public_shot(app);
+            shot_unavailable(app,ctx);
+            return;
+        };
+        Some(proof)
+    } else { None };
     let Some(scope) = scope else {
         // Wait only within the original request deadline; never retarget/repost.
         ctx.request_repaint_after_for(shot_route::ROOT_TICK, egui::ViewportId::ROOT);
@@ -4147,6 +4402,18 @@ fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_ga
     if !app.overlay.claim_capture(key, now) {
         shot_route::finish(ticket);
         return;
+    }
+    if let Some(proof)=proof {
+        if !shot_route::begin_public(ticket,scope,proof,now)
+            || !submit_public_shot(app,ctx,ticket,proof)
+        {
+            shot_route::finish(ticket);
+            cancel_public_shot(app);
+            shot_unavailable(app,ctx);
+        } else {
+            ctx.request_repaint_after_for(shot_route::ROOT_TICK,egui::ViewportId::ROOT);
+        }
+        return; // No old renderer response/native/compositor fallback.
     }
     if !shot_route::begin(ticket, scope.clone(), now) {
         shot_route::finish(ticket);
@@ -6771,13 +7038,19 @@ fn notes_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
 /// Describes the backend of a *completed* save, not a preference or a claim
 /// that the renderer excluded every UI layer. Never show source from a prior launch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ShotOrigin { RendererReceipt, RendererFrame, ComposedOutput, NativeGameFrame }
+enum ShotOrigin {
+    RendererReceipt, RendererFrame, ComposedOutput, NativeGameFrame,
+    PublicPerformanceHud { ticket: shot_route::Ticket, proof: shot_route::PublicProof },
+}
 
 impl ShotOrigin {
+    fn is_public(self) -> bool { matches!(self, Self::PublicPerformanceHud { .. }) }
+
     fn label(self) -> &'static str {
         match self {
             Self::ComposedOutput => t!("Display capture: visible interface elements may be included."),
             Self::NativeGameFrame => t!("Game-only screenshot."),
+            Self::PublicPerformanceHud { .. } => t!("Game frame with public performance overlay."),
             Self::RendererFrame => t!("Game renderer frame: overlay inclusion was not reported."),
             Self::RendererReceipt => t!("Game renderer confirmed a save; included layers were not reported."),
         }

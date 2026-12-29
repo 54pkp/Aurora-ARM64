@@ -785,6 +785,7 @@ fn row_key(row: &Row) -> Option<&str> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LauncherDisplayGroup {
     External,
+    BuiltInScaling,
     GameLimit,
     Interface,
     Night,
@@ -794,6 +795,7 @@ impl LauncherDisplayGroup {
     fn title(self) -> &'static str {
         match self {
             Self::External => t!("External display mode"),
+            Self::BuiltInScaling => t!("Built-in display scaling"),
             Self::GameLimit => t!("Games"),
             Self::Interface => t!("Interface scale"),
             Self::Night => t!("Night mode"),
@@ -801,12 +803,17 @@ impl LauncherDisplayGroup {
     }
 }
 
-fn launcher_display_group(row: &Row) -> Option<LauncherDisplayGroup> {
+fn launcher_display_group(row: &Row, scope: host::display::LauncherOutputScope) -> Option<LauncherDisplayGroup> {
     use LauncherDisplayGroup::*;
+    use host::display::LauncherOutputScope as Scope;
     match row_key(row)? {
-        "disp-auto-resolution" | "disp-resolution" | "disp-auto-image-scale" => Some(External),
+        "disp-auto-resolution" | "disp-resolution" | "disp-auto-image-scale" if scope == Scope::External => Some(External),
+        // The real game cap and launcher-wide view/text settings form the
+        // built-in scaling group only when the active DSI-only topology is
+        // positively known. They do not become physical panel mode writes.
+        "disp-max-game-resolution" | "disp-auto-ui-scale" | "disp-acc-text-scale" | "gen-scale"
+            if scope == Scope::InternalOnly => Some(BuiltInScaling),
         "disp-max-game-resolution" => Some(GameLimit),
-        // These store launcher-wide view or text preferences, not a panel mode.
         "disp-auto-ui-scale" | "disp-acc-text-scale" | "gen-scale" => Some(Interface),
         "disp-night-use-schedule" | "disp-night-mode" => Some(Night),
         _ => None,
@@ -821,7 +828,8 @@ fn group_launcher_display_image_scale(rows: &mut [Row]) {
         return;
     };
     if let Some(next_group) = rows[..image].iter().position(|row| {
-        matches!(launcher_display_group(row), Some(LauncherDisplayGroup::GameLimit | LauncherDisplayGroup::Interface))
+        matches!(launcher_display_group(row, host::display::LauncherOutputScope::External),
+            Some(LauncherDisplayGroup::GameLimit | LauncherDisplayGroup::Interface))
     }) {
         rows[next_group..=image].rotate_right(1);
     }
@@ -914,7 +922,7 @@ mod tests {
                 "disp-auto-image-scale", "disp-max-game-resolution", "disp-auto-ui-scale",
                 "disp-acc-text-scale", "gen-scale", "disp-night-use-schedule",
             ]);
-            assert_eq!(rows.iter().map(launcher_display_group).collect::<Vec<_>>(), [
+            assert_eq!(rows.iter().map(|row| launcher_display_group(row, host::display::LauncherOutputScope::External)).collect::<Vec<_>>(), [
                 None, Some(External), Some(External), Some(External), Some(GameLimit),
                 Some(Interface), Some(Interface), Some(Interface), Some(Night),
             ]);
@@ -936,9 +944,13 @@ mod tests {
         group_launcher_display_image_scale(&mut rows);
         assert_eq!(keys(&rows).len(), 5);
         // Without a mode group, the cap still starts its own group.
-        assert_eq!(launcher_display_group(&rows[0]), Some(GameLimit));
-        assert_eq!(launcher_display_group(&rows[1]), Some(Interface));
-        assert!(!rows.iter().any(|row| launcher_display_group(row) == Some(External)));
+        assert_eq!(launcher_display_group(&rows[0], host::display::LauncherOutputScope::Unknown), Some(GameLimit));
+        assert_eq!(launcher_display_group(&rows[1], host::display::LauncherOutputScope::Unknown), Some(Interface));
+        assert!(!rows.iter().any(|row| launcher_display_group(row, host::display::LauncherOutputScope::Unknown) == Some(External)));
+        // The same real rows occupy one contiguous built-in heading for
+        // a positively observed internal-only display, with Night separate.
+        assert_eq!(rows.iter().map(|row| launcher_display_group(row, host::display::LauncherOutputScope::InternalOnly)).collect::<Vec<_>>(),
+            [Some(BuiltInScaling), Some(BuiltInScaling), Some(BuiltInScaling), Some(BuiltInScaling), Some(Night)]);
         for s in [1.0, 1.42, 1.5] {
             let x = 438.0;
             let width = 1100.0;
@@ -2597,6 +2609,11 @@ mod row_renderer {
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
             let mut update_card_remaining: u8 = 0;
             let mut display_subheader = None;
+            let display_output_scope = if steam_skin && steam_launcher && section == DISPLAY {
+                display::launcher_output_scope(child.ctx())
+            } else {
+                display::LauncherOutputScope::Unknown
+            };
             let mut audio_voice_header_painted = false;
             let mut audio_general_header_painted = false;
             let mut audio_advanced_header_painted = false;
@@ -2918,7 +2935,7 @@ mod row_renderer {
                 // Scope headings are paint-only. Within the launcher Display list the
                 // existing row clip and scroll extent also contain their full height.
                 if steam_skin && steam_launcher && section == DISPLAY
-                    && let Some(group) = super::launcher_display_group(&row)
+                    && let Some(group) = super::launcher_display_group(&row, display_output_scope)
                     && display_subheader != Some(group)
                 {
                     display_subheader = Some(group);
@@ -5879,8 +5896,10 @@ mod columns {
                 if let Some(fallback_id)=fallback
                     && let Some(idx) = rendered_rows.iter().position(|(id, _, _)| *id == fallback_id)
                 {
-                    if (controller_focus.is_some() || storage_focus.is_some())
+                    if (controller_focus.is_some() || storage_focus.is_some() || display_pane)
                         && bp.focus.current!=Some(fallback_id) {
+                        // A retired external row cannot carry its old press
+                        // into the surviving internal/launcher scale row.
                         bp.focus.take_press();
                         bp.focus.redirect_direction(fallback_id);
                         bp.settings.rows_paused=None;

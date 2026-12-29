@@ -93,6 +93,11 @@ pub enum FromGame {
     ScreenshotChunk(Vec<u8>),
     /// Finish streaming a captured RGB screenshot.
     ScreenshotEnd,
+    /// A separate, generation-bound RGB reply for one explicit public-HUD shot.
+    PublicShotStart { connection: u64, chain: u64, request: u64, width: u32, height: u32 },
+    PublicShotChunk { connection: u64, chain: u64, request: u64, offset: u32, bytes: Vec<u8> },
+    PublicShotEnd { connection: u64, chain: u64, request: u64, ok: bool },
+    PublicShotReady { connection: u64, chain: u64 },
 }
 
 /// One texture change, in egui's terms (`TexturesDelta`).
@@ -138,6 +143,9 @@ pub enum ToGame {
     /// What to draw from now on. Textures are applied in order, before the
     /// meshes; an empty mesh list draws nothing.
     Frame { pixels_per_point: f32, cursor: u8, set: Vec<TexSet>, free: Vec<u64>, meshes: Vec<Mesh> },
+    /// Self-contained public HUD only, not an ordinary overlay-frame update.
+    PublicShotFrame { connection: u64, chain: u64, request: u64, pixels_per_point: f32, cursor: u8,
+        set: Vec<TexSet>, free: Vec<u64>, meshes: Vec<Mesh> },
     /// Open or close the overlay (its close button, Esc, the game asking).
     SetOpen(bool),
     /// Live hotkey configuration (modifiers bitmask MOD_* + Windows VK code).
@@ -258,8 +266,19 @@ const RENDER_WELCOME: u8 = 14;
 const RENDER_OFFER: u8 = 15;
 const RENDER_REQUEST: u8 = 16;
 const RENDER_REPLY: u8 = 17;
+const PUBLIC_SHOT_FRAME: u8 = 19;
+const PUBLIC_SHOT_START: u8 = 20;
+const PUBLIC_SHOT_CHUNK: u8 = 21;
+const PUBLIC_SHOT_END: u8 = 22;
+const PUBLIC_SHOT_READY: u8 = 23;
+pub const PUBLIC_SHOT_MAX_FRAME: usize = 64 << 20;
+pub const PUBLIC_SHOT_MAX_RGB: usize = 3840 * 2160 * 3;
+// Length prefix + kind + three u64 + offset + byte length; wire total <64KiB.
+pub const PUBLIC_SHOT_MAX_CHUNK_BYTES: usize = (64 << 10) - 38;
+const PUBLIC_SHOT_MAX_TEXTURES: usize = 1024;
+const PUBLIC_SHOT_MAX_MESHES: usize = 16_384;
 pub fn is_managed_to_game(kind: u8) -> bool {
-    matches!(kind, RENDER_REQUEST | RENDER_WELCOME | RENDER_CHALLENGE)
+    matches!(kind, RENDER_REQUEST | RENDER_WELCOME | RENDER_CHALLENGE | PUBLIC_SHOT_FRAME)
 }
 const HELLO: u8 = 1;
 const RESIZE: u8 = 2;
@@ -274,6 +293,45 @@ const FRAME: u8 = 10;
 const SET_OPEN: u8 = 11;
 const CONFIG: u8 = 12;
 const TAKE_SCREENSHOT: u8 = 13;
+const PUBLIC_SHOT_CONFIG_V1:&[u8;4]=b"APS\x01";
+const NORMAL_CONFIG_BYTES:usize=11;
+const PUBLIC_SHOT_CONFIG_BYTES:usize=NORMAL_CONFIG_BYTES+4+24;
+
+/// A version marker is only a protocol feature, never an authorization or
+/// user action. Old Config decoders apply the same four hotkeys and ignore it.
+pub fn public_shot_config(body:&[u8])->Option<(u64,u64,u64)>{
+    if body.len()!=PUBLIC_SHOT_CONFIG_BYTES||body[0]!=CONFIG
+        || &body[NORMAL_CONFIG_BYTES..NORMAL_CONFIG_BYTES+4]!=PUBLIC_SHOT_CONFIG_V1
+        || !real_public_shot_hotkeys(&body[..NORMAL_CONFIG_BYTES]){return None;}
+    let mut r=R(&body[NORMAL_CONFIG_BYTES+4..]);
+    let connection=r.nonzero().ok()?;
+    let chain=r.nonzero().ok()?;
+    let cancel=r.u64().ok()?;
+    r.end().ok()?;
+    Some((connection,chain,cancel))
+}
+
+pub fn is_config_message(kind:u8)->bool{kind==CONFIG}
+
+pub(crate) fn real_public_shot_hotkeys(body:&[u8])->bool{
+    if body.len()!=NORMAL_CONFIG_BYTES||body[0]!=CONFIG{return false;}
+    // Both zero VKs are an ignored/probe configuration, not a real key
+    // update. Never use such a packet as a public-shot capability probe.
+    let overlay=u32::from_le_bytes(body[2..6].try_into().unwrap());
+    let shot=u32::from_le_bytes(body[7..11].try_into().unwrap());
+    overlay!=0||shot!=0
+}
+
+pub fn encode_public_shot_config(base:&[u8],connection:u64,chain:u64,cancel_request:u64)->Option<Vec<u8>>{
+    if !real_public_shot_hotkeys(base)||connection==0||chain==0{return None;}
+    let mut out=Vec::with_capacity(PUBLIC_SHOT_CONFIG_BYTES);
+    out.extend_from_slice(base);
+    out.extend_from_slice(PUBLIC_SHOT_CONFIG_V1);
+    out.extend_from_slice(&connection.to_le_bytes());
+    out.extend_from_slice(&chain.to_le_bytes());
+    out.extend_from_slice(&cancel_request.to_le_bytes());
+    Some(out)
+}
 
 struct W(Vec<u8>);
 
@@ -361,8 +419,41 @@ impl<'a> R<'a> {
     }
 }
 
+fn shot_ticket(connection:u64,chain:u64,request:u64)->bool {
+    connection!=0 && chain!=0 && request!=0
+}
+fn shot_rgb_size(width:u32,height:u32)->Option<usize>{
+    if width==0||height==0||width>3840||height>2160{return None;}
+    (width as usize).checked_mul(height as usize)?.checked_mul(3).filter(|n|*n<=PUBLIC_SHOT_MAX_RGB)
+}
+fn shot_chunk_valid(offset:u32,len:usize)->bool{
+    len!=0 && len<=PUBLIC_SHOT_MAX_CHUNK_BYTES
+        && (offset as usize).checked_add(len).is_some_and(|end|end<=PUBLIC_SHOT_MAX_RGB)
+}
+fn write_shot_ticket(w:&mut W,connection:u64,chain:u64,request:u64){
+    w.u64(connection);w.u64(chain);w.u64(request);
+}
+fn read_shot_ticket(r:&mut R<'_>)->io::Result<(u64,u64,u64)>{
+    Ok((r.nonzero()?,r.nonzero()?,r.nonzero()?))
+}
+fn shot_reply_bound(b:&[u8])->io::Result<()>{
+    if b.len().checked_add(4).is_some_and(|n|n<(64<<10)){Ok(())}else{Err(bad())}
+}
+
 impl FromGame {
     pub fn encode(&self) -> Vec<u8> {
+        // Keep the established infallible signature. Empty is an invalid wire body,
+        // never a fallback to the old screenshot family.
+        match self {
+            Self::PublicShotStart{connection,chain,request,width,height}
+                if !shot_ticket(*connection,*chain,*request)||shot_rgb_size(*width,*height).is_none()=>return Vec::new(),
+            Self::PublicShotChunk{connection,chain,request,offset,bytes}
+                if !shot_ticket(*connection,*chain,*request)||!shot_chunk_valid(*offset,bytes.len())=>return Vec::new(),
+            Self::PublicShotEnd{connection,chain,request,..}
+                if !shot_ticket(*connection,*chain,*request)=>return Vec::new(),
+            Self::PublicShotReady{connection,chain} if *connection==0||*chain==0=>return Vec::new(),
+            _=>{}
+        }
         let mut w = W(Vec::new());
         match self {
             FromGame::RenderOffer {
@@ -527,6 +618,21 @@ impl FromGame {
             FromGame::ScreenshotEnd => {
                 w.u8(SCREENSHOT_END);
             }
+            FromGame::PublicShotStart{connection,chain,request,width,height}=>{
+                w.u8(PUBLIC_SHOT_START);write_shot_ticket(&mut w,*connection,*chain,*request);
+                w.u32(*width);w.u32(*height);
+            }
+            FromGame::PublicShotChunk{connection,chain,request,offset,bytes}=>{
+                w.u8(PUBLIC_SHOT_CHUNK);write_shot_ticket(&mut w,*connection,*chain,*request);
+                w.u32(*offset);w.bytes(bytes);
+            }
+            FromGame::PublicShotEnd{connection,chain,request,ok}=>{
+                w.u8(PUBLIC_SHOT_END);write_shot_ticket(&mut w,*connection,*chain,*request);
+                w.u8(*ok as u8);
+            }
+            FromGame::PublicShotReady{connection,chain}=>{
+                w.u8(PUBLIC_SHOT_READY);w.u64(*connection);w.u64(*chain);
+            }
         }
         w.0
     }
@@ -679,9 +785,167 @@ impl FromGame {
             }
             SCREENSHOT_CHUNK => FromGame::ScreenshotChunk(r.bytes()?.to_vec()),
             SCREENSHOT_END => FromGame::ScreenshotEnd,
+            PUBLIC_SHOT_START=>{
+                shot_reply_bound(b)?;
+                let (connection,chain,request)=read_shot_ticket(&mut r)?;
+                let (width,height)=(r.u32()?,r.u32()?);
+                r.end()?;
+                if shot_rgb_size(width,height).is_none(){return Err(bad());}
+                FromGame::PublicShotStart{connection,chain,request,width,height}
+            }
+            PUBLIC_SHOT_CHUNK=>{
+                shot_reply_bound(b)?;
+                let (connection,chain,request)=read_shot_ticket(&mut r)?;
+                let offset=r.u32()?;
+                let bytes=r.bytes()?;
+                r.end()?;
+                if !shot_chunk_valid(offset,bytes.len()){return Err(bad());}
+                FromGame::PublicShotChunk{connection,chain,request,offset,bytes:bytes.to_vec()}
+            }
+            PUBLIC_SHOT_END=>{
+                shot_reply_bound(b)?;
+                let (connection,chain,request)=read_shot_ticket(&mut r)?;
+                let ok=r.bool()?;r.end()?;
+                FromGame::PublicShotEnd{connection,chain,request,ok}
+            }
+            PUBLIC_SHOT_READY=>{
+                shot_reply_bound(b)?;
+                let (connection,chain)=(r.nonzero()?,r.nonzero()?);r.end()?;
+                FromGame::PublicShotReady{connection,chain}
+            }
             _ => return Err(bad()),
         })
     }
+}
+
+fn write_frame(w:&mut W,pixels_per_point:f32,cursor:u8,set:&[TexSet],free:&[u64],meshes:&[Mesh]){
+    w.f32(pixels_per_point);
+    w.u8(cursor);
+    w.u32(set.len() as u32);
+    for t in set {
+        w.u64(t.id);
+        match t.pos {
+            Some([x, y]) => {
+                w.u8(1);
+                w.u32(x);
+                w.u32(y);
+            }
+            None => w.u8(0),
+        }
+        w.u32(t.size[0]);
+        w.u32(t.size[1]);
+        w.u8(t.linear as u8);
+        w.bytes(&t.rgba);
+    }
+    w.u32(free.len() as u32);
+    for f in free {
+        w.u64(*f);
+    }
+    w.u32(meshes.len() as u32);
+    for m in meshes {
+        for c in m.clip {
+            w.f32(c);
+        }
+        w.u64(m.texture);
+        w.bytes(&m.vertices);
+        w.u32(m.indices.len() as u32);
+        for i in &m.indices {
+            w.u32(*i);
+        }
+    }
+}
+
+fn read_frame(r:&mut R<'_>,strict:bool)->io::Result<(f32,u8,Vec<TexSet>,Vec<u64>,Vec<Mesh>)>{
+    let pixels_per_point = r.f32()?;
+    let cursor = r.u8()?;
+    let n = r.count(8 + 1 + 8 + 1 + 4)?;
+    if strict && n>PUBLIC_SHOT_MAX_TEXTURES{return Err(bad());}
+    let mut set = Vec::with_capacity(n);
+    for _ in 0..n {
+        let id = r.u64()?;
+        let has_pos=if strict{r.bool()?}else{r.u8()?!=0};
+        if strict&&has_pos{return Err(bad());}
+        let pos=if has_pos{Some([r.u32()?,r.u32()?])}else{None};
+        let size = [r.u32()?, r.u32()?];
+        let linear=if strict{r.bool()?}else{r.u8()?!=0};
+        let rgba = r.bytes()?.to_vec();
+        let expected = (size[0] as u64)
+            .checked_mul(size[1] as u64)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(bad)?;
+        if rgba.len() as u64 != expected {
+            return Err(bad());
+        }
+        set.push(TexSet { id, pos, size, linear, rgba });
+    }
+    let n = r.count(8)?;
+    if strict&&n>PUBLIC_SHOT_MAX_TEXTURES{return Err(bad());}
+    let mut free = Vec::with_capacity(n);
+    for _ in 0..n {
+        free.push(r.u64()?);
+    }
+    let n = r.count(16 + 8 + 8)?;
+    if strict&&n>PUBLIC_SHOT_MAX_MESHES{return Err(bad());}
+    let mut meshes = Vec::with_capacity(n);
+    for _ in 0..n {
+        let clip = [r.f32()?, r.f32()?, r.f32()?, r.f32()?];
+        let texture = r.u64()?;
+        let vertices = r.bytes()?.to_vec();
+        if vertices.len() % VERTEX_SIZE != 0 {
+            return Err(bad());
+        }
+        let k = r.count(4)?;
+        let raw = r.take(k * 4)?;
+        let indices = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        meshes.push(Mesh { clip, texture, vertices, indices });
+    }
+    Ok((pixels_per_point,cursor,set,free,meshes))
+}
+
+// For the public shot there is one self-contained full namespace: no offset,
+// old atlas, ambiguous texture definition, used-id Free or empty draw. Validate
+// before allocation/encode and again on decode; ordinary Frame stays unchanged.
+fn public_shot_frame_size(pixels_per_point:f32,cursor:u8,set:&[TexSet],free:&[u64],meshes:&[Mesh])->Option<usize>{
+    use std::collections::HashSet;
+    if !pixels_per_point.is_finite()||pixels_per_point<=0.0||cursor>self::cursor::NOT_ALLOWED
+        ||set.is_empty()||set.len()>PUBLIC_SHOT_MAX_TEXTURES
+        ||free.len()>PUBLIC_SHOT_MAX_TEXTURES||meshes.is_empty()||meshes.len()>PUBLIC_SHOT_MAX_MESHES{return None;}
+    let mut total=42usize;
+    let mut defined=HashSet::with_capacity(set.len());
+    for t in set{
+        if t.pos.is_some()||t.size.contains(&0)||!defined.insert(t.id){return None;}
+        let rgba=(t.size[0] as usize).checked_mul(t.size[1] as usize)?.checked_mul(4)?;
+        if rgba!=t.rgba.len(){return None;}
+        total=total.checked_add(22)?.checked_add(rgba)?;
+        if total>PUBLIC_SHOT_MAX_FRAME{return None;}
+    }
+    total=total.checked_add(free.len().checked_mul(8)?)?;
+    let mut freed=HashSet::with_capacity(free.len());
+    for id in free{
+        if !defined.contains(id)||!freed.insert(*id){return None;}
+    }
+    for m in meshes{
+        if !defined.contains(&m.texture)||freed.contains(&m.texture)
+            ||!m.clip.iter().all(|v|v.is_finite())||m.clip[0]>=m.clip[2]||m.clip[1]>=m.clip[3]
+            ||m.vertices.is_empty()||m.vertices.len()%VERTEX_SIZE!=0
+            ||m.indices.is_empty()||m.indices.len()%3!=0{return None;}
+        let count=m.vertices.len()/VERTEX_SIZE;
+        if m.indices.iter().any(|i|*i as usize>=count){return None;}
+        total=total.checked_add(32)?.checked_add(m.vertices.len())?.checked_add(m.indices.len().checked_mul(4)?)?;
+        if total>PUBLIC_SHOT_MAX_FRAME{return None;}
+        for vertex in m.vertices.chunks_exact(VERTEX_SIZE){
+            if !vertex[..16].chunks_exact(4).all(|b|f32::from_le_bytes(b.try_into().unwrap()).is_finite()){return None;}
+        }
+        let point=|i:u32|{
+            let v=&m.vertices[i as usize*VERTEX_SIZE..][..8];
+            (f32::from_le_bytes(v[..4].try_into().unwrap()) as f64,f32::from_le_bytes(v[4..8].try_into().unwrap()) as f64)
+        };
+        if !m.indices.chunks_exact(3).any(|t|{
+            let (a,b,c)=(point(t[0]),point(t[1]),point(t[2]));
+            (b.0-a.0)*(c.1-a.1)-(b.1-a.1)*(c.0-a.0)!=0.0
+        }){return None;}
+    }
+    Some(total)
 }
 
 impl ToGame {
@@ -691,6 +955,11 @@ impl ToGame {
                 let textures: usize = set.iter().map(|t| 22 + 8 * usize::from(t.pos.is_some()) + t.rgba.len()).sum();
                 let geometry: usize = meshes.iter().map(|m| 32 + m.vertices.len() + 4 * m.indices.len()).sum();
                 18 + textures + free.len() * 8 + geometry
+            }
+            ToGame::PublicShotFrame{connection,chain,request,pixels_per_point,cursor,set,free,meshes}=>{
+                if !shot_ticket(*connection,*chain,*request){return Vec::new();}
+                let Some(n)=public_shot_frame_size(*pixels_per_point,*cursor,set,free,meshes)else{return Vec::new();};
+                n
             }
             ToGame::SetOpen(_) => 2,
             ToGame::Config { .. } => 11,
@@ -704,40 +973,11 @@ impl ToGame {
         match self {
             ToGame::Frame { pixels_per_point, cursor, set, free, meshes } => {
                 w.u8(FRAME);
-                w.f32(*pixels_per_point);
-                w.u8(*cursor);
-                w.u32(set.len() as u32);
-                for t in set {
-                    w.u64(t.id);
-                    match t.pos {
-                        Some([x, y]) => {
-                            w.u8(1);
-                            w.u32(x);
-                            w.u32(y);
-                        }
-                        None => w.u8(0),
-                    }
-                    w.u32(t.size[0]);
-                    w.u32(t.size[1]);
-                    w.u8(t.linear as u8);
-                    w.bytes(&t.rgba);
-                }
-                w.u32(free.len() as u32);
-                for f in free {
-                    w.u64(*f);
-                }
-                w.u32(meshes.len() as u32);
-                for m in meshes {
-                    for c in m.clip {
-                        w.f32(c);
-                    }
-                    w.u64(m.texture);
-                    w.bytes(&m.vertices);
-                    w.u32(m.indices.len() as u32);
-                    for i in &m.indices {
-                        w.u32(*i);
-                    }
-                }
+                write_frame(&mut w,*pixels_per_point,*cursor,set,free,meshes);
+            }
+            ToGame::PublicShotFrame{connection,chain,request,pixels_per_point,cursor,set,free,meshes}=>{
+                w.u8(PUBLIC_SHOT_FRAME);write_shot_ticket(&mut w,*connection,*chain,*request);
+                write_frame(&mut w,*pixels_per_point,*cursor,set,free,meshes);
             }
             ToGame::SetOpen(open) => {
                 w.u8(SET_OPEN);
@@ -791,45 +1031,16 @@ impl ToGame {
         let mut r = R(b);
         Ok(match r.u8()? {
             FRAME => {
-                let pixels_per_point = r.f32()?;
-                let cursor = r.u8()?;
-                let n = r.count(8 + 1 + 8 + 1 + 4)?;
-                let mut set = Vec::with_capacity(n);
-                for _ in 0..n {
-                    let id = r.u64()?;
-                    let pos = if r.u8()? != 0 { Some([r.u32()?, r.u32()?]) } else { None };
-                    let size = [r.u32()?, r.u32()?];
-                    let linear = r.u8()? != 0;
-                    let rgba = r.bytes()?.to_vec();
-                    let expected = (size[0] as u64)
-                        .checked_mul(size[1] as u64)
-                        .and_then(|px| px.checked_mul(4))
-                        .ok_or_else(bad)?;
-                    if rgba.len() as u64 != expected {
-                        return Err(bad());
-                    }
-                    set.push(TexSet { id, pos, size, linear, rgba });
-                }
-                let n = r.count(8)?;
-                let mut free = Vec::with_capacity(n);
-                for _ in 0..n {
-                    free.push(r.u64()?);
-                }
-                let n = r.count(16 + 8 + 8)?;
-                let mut meshes = Vec::with_capacity(n);
-                for _ in 0..n {
-                    let clip = [r.f32()?, r.f32()?, r.f32()?, r.f32()?];
-                    let texture = r.u64()?;
-                    let vertices = r.bytes()?.to_vec();
-                    if vertices.len() % VERTEX_SIZE != 0 {
-                        return Err(bad());
-                    }
-                    let k = r.count(4)?;
-                    let raw = r.take(k * 4)?;
-                    let indices = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-                    meshes.push(Mesh { clip, texture, vertices, indices });
-                }
+                let (pixels_per_point,cursor,set,free,meshes)=read_frame(&mut r,false)?;
                 ToGame::Frame { pixels_per_point, cursor, set, free, meshes }
+            }
+            PUBLIC_SHOT_FRAME=>{
+                if b.len()>PUBLIC_SHOT_MAX_FRAME{return Err(bad());}
+                let (connection,chain,request)=read_shot_ticket(&mut r)?;
+                let (pixels_per_point,cursor,set,free,meshes)=read_frame(&mut r,true)?;
+                r.end()?;
+                if public_shot_frame_size(pixels_per_point,cursor,&set,&free,&meshes)!=Some(b.len()){return Err(bad());}
+                ToGame::PublicShotFrame{connection,chain,request,pixels_per_point,cursor,set,free,meshes}
             }
             SET_OPEN => ToGame::SetOpen(r.u8()? != 0),
             CONFIG => {
@@ -882,6 +1093,7 @@ impl ToGame {
 
 /// Write one message (length prefix + body).
 pub fn write_message(w: &mut impl Write, body: &[u8]) -> io::Result<()> {
+    if body.is_empty()||body.len()>MAX_MESSAGE{return Err(bad());}
     let mut buf = Vec::with_capacity(body.len() + 4);
     buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
     buf.extend_from_slice(body);
@@ -904,6 +1116,167 @@ pub fn read_message(r: &mut impl Read) -> io::Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn public_fixture() -> (Vec<TexSet>,Vec<Mesh>) {
+        // Synthetic RGBA and the three actual vertices of one triangle only.
+        // Managed texture zero is a legitimate local texture id.
+        let texture=TexSet{id:0,pos:None,size:[1,1],linear:true,rgba:vec![255;4]};
+        let mut vertices=Vec::new();
+        for [x,y] in [[1.0f32,1.0],[5.0,1.0],[1.0,5.0]] {
+            for f in [x,y,0.0,0.0] {vertices.extend_from_slice(&f.to_le_bytes());}
+            vertices.extend_from_slice(&[255;4]);
+        }
+        (vec![texture],vec![Mesh{clip:[0.0,0.0,10.0,10.0],texture:0,vertices,indices:vec![0,1,2]}])
+    }
+    fn raw_public(connection:u64,chain:u64,request:u64,ppp:f32,cursor:u8,
+        set:&[TexSet],free:&[u64],meshes:&[Mesh])->Vec<u8>{
+        let mut w=W(vec![19]);write_shot_ticket(&mut w,connection,chain,request);
+        write_frame(&mut w,ppp,cursor,set,free,meshes);w.0
+    }
+
+    #[test]
+    fn public_shot_config_extension_strict_and_old_hotkeys_unchanged(){
+        let cfg=ToGame::Config{overlay_mods:MOD_SHIFT,overlay_vk:9,shot_mods:MOD_CTRL,shot_vk:0x7b};
+        let base=cfg.encode();
+        assert_eq!(base.len(),11);
+        assert!(public_shot_config(&base).is_none());
+        for request in [0,7,u64::MAX]{
+            let b=encode_public_shot_config(&base,19,3,request).unwrap();
+            assert_eq!(b.len(),39);assert_eq!(&b[..11],&base);
+            assert_eq!(&b[11..15],b"APS\x01");
+            assert_eq!(public_shot_config(&b),Some((19,3,request)));
+            assert_eq!(ToGame::decode(&b).unwrap(),cfg);
+            for cut in 0..b.len(){assert!(public_shot_config(&b[..cut]).is_none());}
+            let mut tail=b.clone();tail.push(0);assert!(public_shot_config(&tail).is_none());
+            let mut version=b.clone();version[14]=2;assert!(public_shot_config(&version).is_none());
+            for start in [15,23]{
+                let mut zero=b.clone();zero[start..start+8].fill(0);assert!(public_shot_config(&zero).is_none());
+            }
+        }
+        assert!(encode_public_shot_config(&base,0,3,0).is_none());
+        assert!(encode_public_shot_config(&base,19,0,0).is_none());
+        let zeros=ToGame::Config{overlay_mods:0,overlay_vk:0,shot_mods:0,shot_vk:0}.encode();
+        assert!(encode_public_shot_config(&zeros,19,3,0).is_none());
+        let mut spoof=zeros.clone();spoof.extend_from_slice(PUBLIC_SHOT_CONFIG_V1);
+        spoof.extend_from_slice(&19u64.to_le_bytes());spoof.extend_from_slice(&3u64.to_le_bytes());spoof.extend_from_slice(&0u64.to_le_bytes());
+        assert!(public_shot_config(&spoof).is_none());
+        let ticket=RenderTicket{connection_generation:1,launch_generation:2,output_generation:3,chain_generation:4,request_id:5};
+        let probe=ToGame::RenderRequest{ticket,lane:RenderLane::PresentIntervals,target:0};
+        assert!(public_shot_config(&probe.encode()).is_none());
+        assert_eq!(ToGame::decode(&probe.encode()).unwrap(),probe);
+    }
+
+    #[test]
+    fn public_shot_frame_roundtrip_is_separate_and_legacy_payload_is_unchanged(){
+        let(set,meshes)=public_fixture();
+        let frame=ToGame::PublicShotFrame{connection:3,chain:4,request:5,pixels_per_point:1.5,
+            cursor:0,set:set.clone(),free:vec![],meshes:meshes.clone()};
+        let legacy=ToGame::Frame{pixels_per_point:1.5,cursor:0,set,free:vec![],meshes};
+        let b=frame.encode();let old=legacy.encode();
+        assert_eq!(b[0],19);
+        assert_eq!(old[0],10);
+        assert_eq!(&b[25..],&old[1..]);
+        assert_eq!(ToGame::decode(&b).unwrap(),frame);
+        assert_eq!(ToGame::decode(&old).unwrap(),legacy);
+        assert!(is_managed_to_game(19));
+        for kind in [1,6,7,8,9,10,11,12,13,20,21,22,23] {assert!(!is_managed_to_game(kind));}
+        assert_eq!(ToGame::TakeScreenshot.encode(),vec![13]);
+        assert_eq!(ToGame::SetOpen(true).encode(),vec![11,1]);
+        assert_eq!(FromGame::Screenshot(true).encode(),vec![6,1]);
+        assert_eq!(FromGame::ScreenshotEnd.encode(),vec![9]);
+        assert_eq!(FromGame::ScreenshotStart{width:1,height:2}.encode(),vec![7,1,0,0,0,2,0,0,0]);
+        assert_eq!(FromGame::ScreenshotChunk(vec![7]).encode(),vec![8,1,0,0,0,7]);
+        let empty=ToGame::Frame{pixels_per_point:1.0,cursor:0,set:vec![],free:vec![],meshes:vec![]};
+        assert_eq!(empty.encode(),vec![10,0,0,128,63,0,0,0,0,0,0,0,0,0,0,0,0,0]);
+        for n in 0..b.len(){assert!(ToGame::decode(&b[..n]).is_err(),"truncation {n}");}
+        let mut tail=b.clone();tail.push(0);assert!(ToGame::decode(&tail).is_err());
+        for start in [1,9,17] {
+            let mut invalid=b.clone();invalid[start..start+8].fill(0);
+            assert!(ToGame::decode(&invalid).is_err());
+        }
+        // Strict bool encoding for public textures only; legacy still tolerates
+        // its historical nonzero linear flag.
+        let mut invalid=b.clone();invalid[51]=2;assert!(ToGame::decode(&invalid).is_err());
+        let mut old_flag=old.clone();old_flag[27]=2;assert_eq!(ToGame::decode(&old_flag).unwrap(),legacy);
+        let mut oversized_count=b.clone();oversized_count[30..34].fill(255);
+        assert!(ToGame::decode(&oversized_count).is_err());
+    }
+
+    #[test]
+    fn public_shot_frame_requires_one_current_full_texture_namespace_and_draw(){
+        let(set,meshes)=public_fixture();
+        let invalid=|s:&[TexSet],f:&[u64],m:&[Mesh]| {
+            // Bypass typed validation, exercise the actual untrusted decoder.
+            assert!(ToGame::decode(&raw_public(3,4,5,1.0,0,s,f,m)).is_err());
+            assert!(ToGame::PublicShotFrame{connection:3,chain:4,request:5,pixels_per_point:1.0,
+                cursor:0,set:s.to_vec(),free:f.to_vec(),meshes:m.to_vec()}.encode().is_empty());
+        };
+        invalid(&[],&[],&meshes); // no old atlas/cache fallback
+        invalid(&[set[0].clone(),set[0].clone()],&[],&meshes);
+        let mut patch=set.clone();patch[0].pos=Some([0,0]);invalid(&patch,&[],&meshes);
+        let mut bad_size=set.clone();bad_size[0].size=[u32::MAX,u32::MAX];invalid(&bad_size,&[],&meshes);
+        let mut missing=set.clone();missing[0].rgba.pop();invalid(&missing,&[],&meshes);
+        invalid(&set,&[0],&meshes); // used-id Free
+        invalid(&set,&[1],&meshes); // not defined on this ticket
+        invalid(&set,&[],&[]);
+        let mut bad_mesh=meshes.clone();bad_mesh[0].texture=1;invalid(&set,&[],&bad_mesh);
+        let mut bad_mesh=meshes.clone();bad_mesh[0].indices=vec![0,1,3];invalid(&set,&[],&bad_mesh);
+        let mut bad_mesh=meshes.clone();bad_mesh[0].indices=vec![0,1,1];invalid(&set,&[],&bad_mesh);
+        let mut bad_mesh=meshes.clone();bad_mesh[0].vertices[..4].copy_from_slice(&f32::NAN.to_le_bytes());invalid(&set,&[],&bad_mesh);
+        let mut bad_mesh=meshes.clone();bad_mesh[0].clip=[0.0,0.0,0.0,4.0];invalid(&set,&[],&bad_mesh);
+        assert!(ToGame::decode(&raw_public(3,4,5,f32::INFINITY,0,&set,&[],&meshes)).is_err());
+        assert!(ToGame::decode(&raw_public(3,4,5,1.0,255,&set,&[],&meshes)).is_err());
+        // A second, unused, fully defined texture may be retired; ordinary
+        // legacy frames still support their delta/empty draw semantics.
+        let mut complete=set.clone();let mut other=set[0].clone();other.id=7;complete.push(other);
+        assert!(ToGame::decode(&raw_public(3,4,5,1.0,0,&complete,&[7],&meshes)).is_ok());
+        invalid(&complete,&[7,7],&meshes);
+        let old=ToGame::Frame{pixels_per_point:1.0,cursor:0,set:patch,free:vec![0],meshes:vec![]};
+        assert_eq!(ToGame::decode(&old.encode()).unwrap(),old);
+    }
+
+    #[test]
+    fn public_shot_replies_are_strict_bounded_and_never_legacy(){
+        let max=PUBLIC_SHOT_MAX_CHUNK_BYTES;
+        for (message,kind) in [
+            (FromGame::PublicShotStart{connection:1,chain:2,request:3,width:3840,height:2160},20),
+            (FromGame::PublicShotChunk{connection:1,chain:2,request:3,offset:(PUBLIC_SHOT_MAX_RGB-max) as u32,bytes:vec![0;max]},21),
+            (FromGame::PublicShotEnd{connection:1,chain:2,request:3,ok:false},22),
+            (FromGame::PublicShotEnd{connection:1,chain:2,request:3,ok:true},22),
+            (FromGame::PublicShotReady{connection:1,chain:2},23),
+        ] {
+            let b=message.encode();
+            assert_eq!(b[0],kind);
+            assert!(b.len()+4<65536);
+            assert_eq!(FromGame::decode(&b).unwrap(),message);
+            assert!(FromGame::decode(&b[..b.len()-1]).is_err());
+            let mut tail=b.clone();tail.push(0);assert!(FromGame::decode(&tail).is_err());
+            for start in if kind==23{vec![1,9]}else{vec![1,9,17]}{
+                let mut zero=b.clone();zero[start..start+8].fill(0);assert!(FromGame::decode(&zero).is_err());
+            }
+        }
+        for (width,height) in [(0,1),(1,0),(3841,2160),(3840,2161),(u32::MAX,u32::MAX)]{
+            let msg=FromGame::PublicShotStart{connection:1,chain:2,request:3,width,height};
+            assert!(msg.encode().is_empty());
+            let mut w=W(vec![20]);write_shot_ticket(&mut w,1,2,3);w.u32(width);w.u32(height);
+            assert!(FromGame::decode(&w.0).is_err());
+        }
+        for (offset,len) in [(0,0),(0,max+1),(PUBLIC_SHOT_MAX_RGB as u32,1),(u32::MAX,4)]{
+            let bytes=vec![0;len];
+            assert!(FromGame::PublicShotChunk{connection:1,chain:2,request:3,offset,bytes:bytes.clone()}.encode().is_empty());
+            let mut w=W(vec![21]);write_shot_ticket(&mut w,1,2,3);w.u32(offset);w.bytes(&bytes);
+            assert!(FromGame::decode(&w.0).is_err());
+        }
+        let mut bad_end=FromGame::PublicShotEnd{connection:1,chain:2,request:3,ok:true}.encode();
+        *bad_end.last_mut().unwrap()=2;assert!(FromGame::decode(&bad_end).is_err());
+        let mut buffered=Vec::new();
+        assert!(write_message(&mut buffered,&[]).is_err());assert!(buffered.is_empty());
+        let good=FromGame::PublicShotReady{connection:1,chain:2}.encode();
+        write_message(&mut buffered,&good).unwrap();
+        assert_eq!(read_message(&mut buffered.as_slice()).unwrap(),good);
+    }
+
     #[test]
     fn uiw35_present_extension_is_optional_bounded_and_keeps_legacy_fps() {
         use super::*;

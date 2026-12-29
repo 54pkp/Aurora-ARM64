@@ -111,6 +111,16 @@ pub(super) fn copy_access_scope(state: &State, app: AppId) -> Option<family::Fam
     projection(state, app).copy_access_scope()
 }
 
+/// A read-only review witness, not a copy grant. Reuse the existing
+/// actor-backed ScopedValue so a family catalogue revision or replacement
+/// connection cannot inherit an old press, even for the same viewer/AppID.
+pub(super) fn copy_review_witness(state: &State, app: AppId) -> Option<family::ScopedValue<AppId>> {
+    if app == 0 || state.launch_epoch == 0 { return None; }
+    copy_access_scope(state, app)?;
+    let witness = family::ScopedValue::new(state, app)?;
+    witness.scope().family_id.is_some().then_some(witness)
+}
+
 fn generic_family_source() -> String {
     i18n::steam_loc_or("#FamilyGroup_GameAvailable", "From your Steam Family library")
 }
@@ -437,6 +447,39 @@ mod tests {
         s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 1, apps: vec![
             FamilyRunningApp { app_id: 10, playing_members: players },
         ] });
+    }
+
+    #[test]
+    fn w50_detail_copy_review_witness_requires_same_live_app_and_catalogue() {
+        let mut s = State::default();
+        s.apply(&login(7));
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch: 21 });
+        s.apply(&Event::Link(Link::Online));
+        connect(&mut s);
+        let mut status = family();
+        let group = status.family.as_mut().unwrap();
+        group.members.push(FamilyMember { steam_id: 9, role: FamilyRole::Adult, ..Default::default() });
+        group.shared[0].owners = vec![8, 9];
+        s.apply(&Event::Family { steam_id: 7, result: Ok(status.clone()) });
+        let witness = copy_review_witness(&s, 10).expect("verified multiple-copy review");
+        assert_eq!(witness.get(&s), Some(&10));
+        assert!(copy_review_witness(&s, 11).is_none());
+        assert_eq!(copy_review_witness(&s, 10), Some(witness.clone()));
+        // A same-owner catalogue change retires the original review even
+        // when the replacement is still a valid multiple/preferred-copy row.
+        status.family.as_mut().unwrap().preferred.push((10, 8));
+        s.apply(&Event::Family { steam_id: 7, result: Ok(status.clone()) });
+        assert!(witness.get(&s).is_none());
+        let current = copy_review_witness(&s, 10).expect("new verified review");
+        assert_ne!(current, witness);
+        s.apply(&Event::Link(Link::Offline));
+        assert!(copy_review_witness(&s, 10).is_none());
+        assert!(current.get(&s).is_none());
+        s.apply(&login(8));
+        s.apply(&Event::LaunchEpoch { owner: 8, epoch: 22 });
+        s.apply(&Event::Link(Link::Online));
+        assert!(copy_review_witness(&s, 10).is_none());
+        assert!(current.get(&s).is_none());
     }
 
     #[test]

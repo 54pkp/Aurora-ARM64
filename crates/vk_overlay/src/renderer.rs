@@ -6,7 +6,7 @@ use crate::net::{Frame, TexOp};
 use crate::spv::{FS_SPV, VS_SPV};
 use crate::vk_abi::*;
 use crate::wire::VERTEX_SIZE;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::Arc;
@@ -180,6 +180,115 @@ fn visible_scissor(clip: [f32; 4], scale: f32, width: u32, height: u32) -> Optio
 fn frame_visible(frame: &Frame, width: u32, height: u32, has_texture: impl Fn(u64) -> bool) -> bool {
     frame.meshes.iter().any(|mesh| mesh.vertices.len() >= VERTEX_SIZE * 3 && mesh.indices.len() >= 3
         && has_texture(mesh.texture) && visible_scissor(mesh.clip, frame.pixels_per_point, width, height).is_some())
+}
+
+const PUBLIC_SHOT_MAX_PIXELS: usize = 3840 * 2160;
+
+fn public_shot_bytes(kind: PixelKind, width: u32, height: u32) -> Option<usize> {
+    let pixels = (width as usize).checked_mul(height as usize)?;
+    if pixels == 0 || pixels > PUBLIC_SHOT_MAX_PIXELS { return None; }
+    pixels.checked_mul(if kind == PixelKind::Half { 8 } else { 4 })
+}
+
+// The public request is a full, singular HUD frame, never a texture-delta
+// replay over an ordinary (potentially private) overlay atlas.
+fn public_frame_complete(
+    frame: &Frame, width: u32, height: u32, has_texture: impl Fn(u64) -> bool,
+) -> bool {
+    if !frame.pixels_per_point.is_finite() || frame.pixels_per_point <= 0.0 { return false; }
+    let mut visible = false;
+    for mesh in &frame.meshes {
+        if mesh.vertices.is_empty() && mesh.indices.is_empty() { continue; }
+        if mesh.vertices.len() % VERTEX_SIZE != 0 || mesh.vertices.len() < VERTEX_SIZE * 3
+            || mesh.indices.len() < 3 || mesh.indices.len() % 3 != 0
+            || !mesh.clip.iter().all(|v| v.is_finite())
+            || mesh.clip[0] >= mesh.clip[2] || mesh.clip[1] >= mesh.clip[3]
+        { return false; }
+        let Ok(vertices) = u32::try_from(mesh.vertices.len() / VERTEX_SIZE) else { return false; };
+        if mesh.indices.iter().any(|&i| i >= vertices) { return false; }
+        if visible_scissor(mesh.clip, frame.pixels_per_point, width, height).is_some() {
+            if !has_texture(mesh.texture) { return false; }
+            visible = true;
+        }
+    }
+    visible
+}
+
+fn public_full_sets(ops: &[TexOp]) -> Option<HashSet<u64>> {
+    let mut ids = HashSet::new();
+    for op in ops {
+        match op {
+            TexOp::Set(set) => {
+                let expected = (set.size[0] as usize).checked_mul(set.size[1] as usize)?.checked_mul(4)?;
+                if set.pos.is_some() || expected == 0 || set.rgba.len() != expected
+                    || !ids.insert(set.id) { return None; }
+            }
+            // An egui free is after use. The entire isolated namespace is
+            // retired after this request, so no Free may erase its draw inputs.
+            TexOp::Free(_) => {}
+            TexOp::ClearAll => return None,
+        }
+    }
+    Some(ids)
+}
+
+// Vulkan 1.0 ABI of VkBufferMemoryBarrier, local because the shared dispatch
+// already accepts an opaque buffer-barrier pointer. Host coherent memory
+// still needs the TRANSFER_WRITE -> HOST_READ memory dependency before
+// waiting on the submission fence and reading the buffer.
+const VK_STRUCTURE_TYPE_PUBLIC_SHOT_BUFFER_BARRIER: i32 = 44; // VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER
+const VK_PIPELINE_STAGE_PUBLIC_SHOT_HOST_BIT: VkFlags = 0x0000_4000;
+const VK_ACCESS_PUBLIC_SHOT_HOST_READ_BIT: VkFlags = 0x0000_2000;
+#[repr(C)]
+struct PublicShotBufferBarrier {
+    sType: i32,
+    pNext: *const c_void,
+    srcAccessMask: VkFlags,
+    dstAccessMask: VkFlags,
+    srcQueueFamilyIndex: u32,
+    dstQueueFamilyIndex: u32,
+    buffer: VkBuffer,
+    offset: VkDeviceSize,
+    size: VkDeviceSize,
+}
+
+// Restore the ordinary namespace even if recording unwinds. Only completed
+// GPU submissions may retain public textures, with the same image's submit
+// generation fenced by the existing retirement machinery.
+struct PublicTextureScope<'a> {
+    renderer: &'a mut OverlayRenderer,
+    ordinary: HashMap<u64, Texture>,
+    start_gen: u64,
+    slot: usize,
+}
+
+impl<'a> PublicTextureScope<'a> {
+    fn new(renderer: &'a mut OverlayRenderer, slot: usize) -> Self {
+        let ordinary = std::mem::take(&mut renderer.textures);
+        let start_gen = renderer.submit_gen;
+        renderer.slots[slot].uploaded = None;
+        Self { renderer, ordinary, start_gen, slot }
+    }
+}
+impl Drop for PublicTextureScope<'_> {
+    fn drop(&mut self) {
+        let temporary = std::mem::replace(&mut self.renderer.textures, std::mem::take(&mut self.ordinary));
+        self.renderer.slots[self.slot].uploaded = None;
+        if self.renderer.submit_gen != self.start_gen {
+            let generation = self.renderer.submit_gen;
+            self.renderer.retired_tex.extend(temporary.into_values().map(|tex| (generation, tex)));
+        } else {
+            // No new submission consumed these resources. Retire the recorded
+            // but unsubmitted textures/staging; never touch an older pending slot.
+            for tex in temporary.into_values() {
+                unsafe { self.renderer.destroy_tex(tex) };
+            }
+            if !self.renderer.slots[self.slot].fence_pending {
+                let staging = std::mem::take(&mut self.renderer.slots[self.slot].staging);
+                for buffer in staging { unsafe { self.renderer.destroy_buf(buffer) }; }
+            }
+        }
+    }
 }
 
 /// Render-pass subpass dependencies for blending the overlay onto a swapchain
@@ -950,6 +1059,104 @@ impl OverlayRenderer {
         tex_ops: Vec<TexOp>,
         take_shot: bool,
     ) -> (Option<VkSemaphore>, Option<Result<(u32, u32, Vec<u8>), ()>>) {
+        unsafe { self.process_present_inner(queue, image_index, wait_sems, frame, tex_ops, take_shot, None) }
+    }
+
+    /// ONLY for a caller that has already verified the live managed game and
+    /// parent_screenshot_allowed(), consumed a fresh explicit single-use
+    /// request and authenticated its independent public-performance-HUD frame.
+    /// Never pass the ordinary Frame/atlas, desktop or private overlay, or
+    /// retry with the pre-overlay capture. This method grants no authorization.
+    /// A returned semaphore is authoritative even when readback fails: present
+    /// must wait on it rather than consume the original wait_sems a second time.
+    pub unsafe fn process_public_shot_present(
+        &mut self,
+        queue: VkQueue,
+        image_index: u32,
+        wait_sems: &[VkSemaphore],
+        frame: Option<&Arc<Frame>>,
+        tex_ops: Vec<TexOp>,
+    ) -> (Option<VkSemaphore>, Option<Result<(u32, u32, Vec<u8>), ()>>) {
+        self.submitted_overlay_draw = false;
+        let slot = image_index as usize;
+        if slot >= self.slots.len() || !self.can_copy_src || self.dd.cmd_copy_image_to_buffer.is_none() {
+            return (None, Some(Err(())));
+        }
+        let Some(kind) = vk_pixel_kind(self.format) else { return (None, Some(Err(()))); };
+        let Some(byte_len) = public_shot_bytes(kind, self.width, self.height) else { return (None, Some(Err(()))); };
+        let Some(frame) = frame else { return (None, Some(Err(()))); };
+        let Some(ids) = public_full_sets(&tex_ops) else { return (None, Some(Err(()))); };
+        if !public_frame_complete(frame, self.width, self.height, |id| ids.contains(&id)) {
+            return (None, Some(Err(())));
+        }
+        // Full sets only, never a shared atlas. All of this ticket's frees
+        // are handled together after the same image's fence.
+        let full_sets = tex_ops.into_iter().filter(|op| matches!(op, TexOp::Set(_))).collect();
+        let scope = PublicTextureScope::new(self, slot);
+        unsafe {
+            scope.renderer.process_present_inner(
+                queue, image_index, wait_sems, Some(frame), full_sets, true, Some((kind, byte_len)),
+            )
+        }
+    }
+
+    // Only after the actual public render pass is closed (its finalLayout is
+    // PRESENT_SRC_KHR), copy the same swapchain image, return to PRESENT, and
+    // publish the actual written readback buffer to the host. No second submit.
+    unsafe fn record_public_shot_copy(
+        &self, cmd: VkCommandBuffer, image: VkImage, bytes: usize,
+    ) -> Option<GpuBuf> {
+        let copy = self.dd.cmd_copy_image_to_buffer?;
+        let buf = unsafe { self.create_host_buf(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT) }?;
+        let subrange = VkImageSubresourceRange {
+            aspectMask: VK_IMAGE_ASPECT_COLOR_BIT, baseMipLevel: 0, levelCount: 1,
+            baseArrayLayer: 0, layerCount: 1,
+        };
+        let to_src = screenshot_to_src_barrier(image, subrange);
+        unsafe {
+            (self.dd.cmd_pipeline_barrier)(cmd, SCREENSHOT_TO_SRC_SRC_STAGE, SCREENSHOT_TO_SRC_DST_STAGE,
+                0, 0, ptr::null(), 0, ptr::null(), 1, &to_src);
+        }
+        let region = VkBufferImageCopy {
+            bufferOffset: 0, bufferRowLength: 0, bufferImageHeight: 0,
+            imageSubresource: VkImageSubresourceLayers {
+                aspectMask: VK_IMAGE_ASPECT_COLOR_BIT, mipLevel: 0, baseArrayLayer: 0, layerCount: 1,
+            },
+            imageOffset: VkOffset3D { x: 0, y: 0, z: 0 },
+            imageExtent: VkExtent3D { width: self.width, height: self.height, depth: 1 },
+        };
+        unsafe { copy(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf.buf, 1, &region) };
+        let to_present = VkImageMemoryBarrier {
+            sType: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, pNext: ptr::null(),
+            srcAccessMask: VK_ACCESS_TRANSFER_READ_BIT, dstAccessMask: 0,
+            oldLayout: VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, newLayout: VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            srcQueueFamilyIndex: VK_QUEUE_FAMILY_IGNORED, dstQueueFamilyIndex: VK_QUEUE_FAMILY_IGNORED,
+            image, subresourceRange: subrange,
+        };
+        let host = PublicShotBufferBarrier {
+            sType: VK_STRUCTURE_TYPE_PUBLIC_SHOT_BUFFER_BARRIER, pNext: ptr::null(),
+            srcAccessMask: VK_ACCESS_TRANSFER_WRITE_BIT, dstAccessMask: VK_ACCESS_PUBLIC_SHOT_HOST_READ_BIT,
+            srcQueueFamilyIndex: VK_QUEUE_FAMILY_IGNORED, dstQueueFamilyIndex: VK_QUEUE_FAMILY_IGNORED,
+            buffer: buf.buf, offset: 0, size: bytes as VkDeviceSize,
+        };
+        unsafe {
+            (self.dd.cmd_pipeline_barrier)(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT | VK_PIPELINE_STAGE_PUBLIC_SHOT_HOST_BIT,
+                0, 0, ptr::null(), 1, ptr::from_ref(&host).cast(), 1, &to_present);
+        }
+        Some(buf)
+    }
+
+    unsafe fn process_present_inner(
+        &mut self,
+        queue: VkQueue,
+        image_index: u32,
+        wait_sems: &[VkSemaphore],
+        frame: Option<&Arc<Frame>>,
+        tex_ops: Vec<TexOp>,
+        take_shot: bool,
+        public_after: Option<(PixelKind, usize)>,
+    ) -> (Option<VkSemaphore>, Option<Result<(u32, u32, Vec<u8>), ()>>) {
         self.submitted_overlay_draw = false;
         let mut recorded_overlay_draw = false;
         let idx = image_index as usize;
@@ -1024,7 +1231,7 @@ impl OverlayRenderer {
         // 0. Capture swapchain image BEFORE drawing the overlay if requested.
         let mut capture: Option<(GpuBuf, PixelKind)> = None;
         let mut shot_early_err = false;
-        if take_shot {
+        if take_shot && public_after.is_none() {
             if let (true, Some(copy_fn), Some(kind)) = (self.can_copy_src, self.dd.cmd_copy_image_to_buffer, vk_pixel_kind(self.format)) {
                 let bpp = if kind == PixelKind::Half { 8usize } else { 4usize };
                 let byte_len = (self.width as usize).saturating_mul(self.height as usize).saturating_mul(bpp);
@@ -1150,7 +1357,9 @@ impl OverlayRenderer {
                         continue;
                     };
                     let mut mapped: *mut c_void = ptr::null_mut();
-                    if unsafe { (self.dd.map_memory)(self.device, stg.mem, 0, ts.rgba.len() as VkDeviceSize, 0, &mut mapped) } != VK_SUCCESS {
+                    let mapped_ok = unsafe { (self.dd.map_memory)(self.device, stg.mem, 0, ts.rgba.len() as VkDeviceSize, 0, &mut mapped) } == VK_SUCCESS;
+                    if !mapped_ok || mapped.is_null() {
+                        if mapped_ok { unsafe { (self.dd.unmap_memory)(self.device, stg.mem) }; }
                         unsafe { self.destroy_buf(stg) };
                         continue;
                     }
@@ -1280,7 +1489,16 @@ impl OverlayRenderer {
         self.slots[idx].staging = new_staging;
 
         // 2. Upload (only when frame changed) & draw meshes
-        if let Some(frame) = frame.filter(|f| frame_visible(f, self.width, self.height, |id| self.textures.contains_key(&id))) {
+        if let Some(frame) = frame.filter(|f| {
+            let has = |id| self.textures.contains_key(&id);
+            if public_after.is_some() {
+                // A failed staging/texture allocation cannot silently capture
+                // a subset of the requested public HUD.
+                public_frame_complete(f, self.width, self.height, has)
+            } else {
+                frame_visible(f, self.width, self.height, has)
+            }
+        }) {
             let mesh_totals = (|| -> Option<(usize, usize)> {
                 let mut tv = 0usize;
                 let mut ti = 0usize;
@@ -1342,11 +1560,11 @@ impl OverlayRenderer {
                     if !same {
                         let mut vmap: *mut c_void = ptr::null_mut();
                         let mut imap: *mut c_void = ptr::null_mut();
-                        let mapped_ok = unsafe {
-                            (self.dd.map_memory)(self.device, vb.mem, 0, total_vbytes as VkDeviceSize, 0, &mut vmap) == VK_SUCCESS
-                                && (self.dd.map_memory)(self.device, ib.mem, 0, total_ibytes as VkDeviceSize, 0, &mut imap) == VK_SUCCESS
+                        let v_ok = unsafe { (self.dd.map_memory)(self.device, vb.mem, 0, total_vbytes as VkDeviceSize, 0, &mut vmap) } == VK_SUCCESS;
+                        let i_ok = v_ok && !vmap.is_null() && unsafe {
+                            (self.dd.map_memory)(self.device, ib.mem, 0, total_ibytes as VkDeviceSize, 0, &mut imap) == VK_SUCCESS
                         };
-                        if mapped_ok {
+                        if v_ok && i_ok && !vmap.is_null() && !imap.is_null() {
                             let mut voff = 0usize;
                             let mut ioff = 0usize;
                             for m in &frame.meshes {
@@ -1367,9 +1585,8 @@ impl OverlayRenderer {
                             self.slots[idx].uploaded = Some(Arc::clone(frame));
                             ready = true;
                         } else {
-                            if !vmap.is_null() {
-                                unsafe { (self.dd.unmap_memory)(self.device, vb.mem) };
-                            }
+                            if v_ok { unsafe { (self.dd.unmap_memory)(self.device, vb.mem) }; }
+                            if i_ok { unsafe { (self.dd.unmap_memory)(self.device, ib.mem) }; }
                             self.slots[idx].uploaded = None;
                         }
                     }
@@ -1456,6 +1673,22 @@ impl OverlayRenderer {
             }
         }
 
+        if let Some((kind, bytes)) = public_after {
+            if !recorded_overlay_draw {
+                // Texture work or a begun-but-empty render pass is not a
+                // public HUD draw. Discard this unsubmitted command buffer.
+                let _ = unsafe { (self.dd.end_command_buffer)(cmd) };
+                return (None, Some(Err(())));
+            }
+            if let Some(buf) = unsafe { self.record_public_shot_copy(cmd, sw_image, bytes) } {
+                capture = Some((buf, kind));
+            } else {
+                // A real draw is still presented with a chained semaphore,
+                // but there is no capture or fallback success.
+                shot_early_err = true;
+            }
+        }
+
         if unsafe { (self.dd.end_command_buffer)(cmd) } != VK_SUCCESS {
             if let Some((buf, _)) = capture {
                 unsafe { self.destroy_buf(buf) };
@@ -1502,12 +1735,20 @@ impl OverlayRenderer {
             let mut rgb_res = Err(());
             if unsafe { (self.dd.wait_for_fences)(self.device, 1, &fence, VK_TRUE, 2_000_000_000) } == VK_SUCCESS {
                 let mut mapped: *mut c_void = ptr::null_mut();
-                if unsafe { (self.dd.map_memory)(self.device, buf.mem, 0, buf.cap as VkDeviceSize, 0, &mut mapped) } == VK_SUCCESS {
-                    let slice = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), buf.cap) };
+                let read_len = public_after.map_or(buf.cap, |(_, bytes)| bytes);
+                let map_ok = read_len <= buf.cap && unsafe {
+                    (self.dd.map_memory)(self.device, buf.mem, 0, read_len as VkDeviceSize, 0, &mut mapped) == VK_SUCCESS
+                };
+                if map_ok && !mapped.is_null() {
+                    let slice = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), read_len) };
                     let rgb = vk_pixels_to_rgb(kind, slice, self.width, self.height);
-                    unsafe { (self.dd.unmap_memory)(self.device, buf.mem) };
-                    rgb_res = Ok((self.width, self.height, rgb));
+                    if public_after.is_none() || (recorded_overlay_draw &&
+                        (self.width as usize).checked_mul(self.height as usize).and_then(|n| n.checked_mul(3)) == Some(rgb.len()))
+                    {
+                        rgb_res = Ok((self.width, self.height, rgb));
+                    }
                 }
+                if map_ok { unsafe { (self.dd.unmap_memory)(self.device, buf.mem) }; }
                 unsafe { self.destroy_buf(buf) };
             } else {
                 // Fence timed out or failed: GPU copy may still be in flight,
@@ -2353,6 +2594,255 @@ pub(crate) mod tests {
             assert_eq!(submits.len(), 1);
             assert_eq!(submits[0], vec![VK_PIPELINE_STAGE_ALL_COMMANDS_BIT; wait_sems.len()]);
         }
+        r.destroy();
+    }
+
+    #[test]
+    fn w50_public_shot_one_submit_post_draw_full_atlas_and_fail_closed_edges() {
+        use std::cell::{Cell, RefCell};
+        use crate::wire::{Mesh, TexSet};
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum Call {
+            Begin(VkFramebuffer),
+            Bind(VkDescriptorSet),
+            Draw(u32),
+            End,
+            ToSrc(VkImage, VkFlags, VkFlags, VkFlags),
+            Copy(VkImage, i32, u32, u32),
+            ToPresent(VkImage, VkFlags, VkFlags, VkFlags, Option<(i32, VkFlags, VkFlags, VkDeviceSize)>),
+            Submit(u32, Vec<VkSemaphore>, Vec<VkFlags>, Vec<VkSemaphore>),
+            Read(VkDeviceSize),
+        }
+        thread_local! {
+            static CALLS: RefCell<Vec<Call>> = const { RefCell::new(Vec::new()) };
+            static HANDLE: Cell<u64> = const { Cell::new(500) };
+            static MEM: RefCell<HashMap<u64, Box<[u8; 256]>>> = RefCell::new(HashMap::new());
+            static FAIL_IMAGE: Cell<bool> = const { Cell::new(false) };
+            static FAIL_CAPTURE_ALLOC: Cell<bool> = const { Cell::new(false) };
+            static FAIL_READ: Cell<bool> = const { Cell::new(false) };
+            static FAIL_SUBMIT: Cell<bool> = const { Cell::new(false) };
+        }
+        fn event(call: Call) { CALLS.with(|events| events.borrow_mut().push(call)); }
+        fn calls() -> Vec<Call> { CALLS.with(|events| events.borrow().clone()) }
+        fn clear_calls() { CALLS.with(|events| events.borrow_mut().clear()); }
+        unsafe fn handle(out: *mut u64) {
+            HANDLE.with(|next| { let h = next.get(); next.set(h + 1); unsafe { *out = h }; });
+        }
+        unsafe extern "C" fn create_buf(_: VkDevice, ci: *const VkBufferCreateInfo, _: *const c_void, out: *mut u64) -> VkResult {
+            if unsafe { (*ci).usage } == VK_BUFFER_USAGE_TRANSFER_DST_BIT && FAIL_CAPTURE_ALLOC.with(Cell::get) {
+                return VK_ERROR_DEVICE_LOST;
+            }
+            unsafe { handle(out) }; VK_SUCCESS
+        }
+        unsafe extern "C" fn create_img(_: VkDevice, _: *const VkImageCreateInfo, _: *const c_void, out: *mut u64) -> VkResult {
+            if FAIL_IMAGE.with(Cell::get) { return VK_ERROR_DEVICE_LOST; }
+            unsafe { handle(out) }; VK_SUCCESS
+        }
+        unsafe extern "C" fn mem_req(_: VkDevice, _: u64, req: *mut VkMemoryRequirements) {
+            unsafe { (*req).size = 256; (*req).alignment = 16; (*req).memoryTypeBits = 1; }
+        }
+        unsafe extern "C" fn alloc(_: VkDevice, _: *const VkMemoryAllocateInfo, _: *const c_void, out: *mut u64) -> VkResult {
+            unsafe { handle(out) }; VK_SUCCESS
+        }
+        unsafe extern "C" fn create_view(_: VkDevice, _: *const VkImageViewCreateInfo, _: *const c_void, out: *mut u64) -> VkResult {
+            unsafe { handle(out) }; VK_SUCCESS
+        }
+        unsafe extern "C" fn alloc_ds(_: VkDevice, _: *const VkDescriptorSetAllocateInfo, out: *mut u64) -> VkResult {
+            unsafe { handle(out) }; VK_SUCCESS
+        }
+        unsafe extern "C" fn map(_: VkDevice, mem: VkDeviceMemory, _: VkDeviceSize, size: VkDeviceSize, _: VkFlags, out: *mut *mut c_void) -> VkResult {
+            if size == 16 {
+                event(Call::Read(size)); // exact public 2x2 RGBA byte count, not padded capacity
+                if FAIL_READ.with(Cell::get) { return VK_ERROR_DEVICE_LOST; }
+            }
+            if size > 256 { return VK_ERROR_DEVICE_LOST; }
+            MEM.with(|all| {
+                let mut all = all.borrow_mut();
+                let bytes = all.entry(mem).or_insert_with(|| Box::new([0; 256]));
+                if size == 16 || size == 256 {
+                    for px in bytes.chunks_exact_mut(4) { px.copy_from_slice(&[10, 20, 30, 255]); }
+                }
+                unsafe { *out = bytes.as_mut_ptr().cast() };
+            });
+            VK_SUCCESS
+        }
+        unsafe extern "C" fn begin(_: VkCommandBuffer, info: *const VkRenderPassBeginInfo, _: i32) {
+            event(Call::Begin(unsafe { (*info).framebuffer }));
+        }
+        unsafe extern "C" fn bind(_: VkCommandBuffer, _: i32, _: VkPipelineLayout, _: u32, _: u32, set: *const VkDescriptorSet, _: u32, _: *const u32) {
+            event(Call::Bind(unsafe { *set }));
+        }
+        unsafe extern "C" fn draw(_: VkCommandBuffer, count: u32, _: u32, _: u32, _: i32, _: u32) { event(Call::Draw(count)); }
+        unsafe extern "C" fn end(_: VkCommandBuffer) { event(Call::End); }
+        unsafe extern "C" fn copy(_: VkCommandBuffer, img: VkImage, layout: i32, _: VkBuffer, _: u32, region: *const VkBufferImageCopy) {
+            let extent = unsafe { (*region).imageExtent };
+            event(Call::Copy(img, layout, extent.width, extent.height));
+        }
+        unsafe extern "C" fn barrier(_: VkCommandBuffer, src: VkFlags, dst: VkFlags, _: VkFlags, _: u32, _: *const c_void,
+            buffer_count: u32, buffer_barriers: *const c_void, n: u32, images: *const VkImageMemoryBarrier)
+        {
+            if n == 0 || images.is_null() { return; }
+            for img in unsafe { std::slice::from_raw_parts(images, n as usize) } {
+                if img.image != 20 { continue; }
+                if img.newLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL {
+                    event(Call::ToSrc(img.image, src, dst, img.srcAccessMask));
+                } else if img.newLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR {
+                    let host = if buffer_count == 1 && !buffer_barriers.is_null() {
+                        let host = unsafe { &*buffer_barriers.cast::<PublicShotBufferBarrier>() };
+                        Some((host.sType, host.srcAccessMask, host.dstAccessMask, host.size))
+                    } else { None };
+                    event(Call::ToPresent(img.image, src, dst, img.dstAccessMask, host));
+                }
+            }
+        }
+        unsafe extern "C" fn submit(_: VkQueue, count: u32, info: *const VkSubmitInfo, _: VkFence) -> VkResult {
+            if count != 1 || info.is_null() { return VK_ERROR_DEVICE_LOST; }
+            let s = unsafe { &*info };
+            let n = s.waitSemaphoreCount as usize;
+            let waits = if n == 0 { vec![] } else { unsafe { std::slice::from_raw_parts(s.pWaitSemaphores, n).to_vec() } };
+            let stages = if n == 0 { vec![] } else { unsafe { std::slice::from_raw_parts(s.pWaitDstStageMask, n).to_vec() } };
+            let signals = if s.signalSemaphoreCount == 0 { vec![] } else {
+                unsafe { std::slice::from_raw_parts(s.pSignalSemaphores, s.signalSemaphoreCount as usize).to_vec() }
+            };
+            event(Call::Submit(s.commandBufferCount, waits, stages, signals));
+            if FAIL_SUBMIT.with(Cell::get) { VK_ERROR_DEVICE_LOST } else { VK_SUCCESS }
+        }
+        fn renderer(c: &MockCounters) -> OverlayRenderer {
+            let mut r = mock_renderer(c);
+            r.width = 2; r.height = 2; r.format = VK_FORMAT_R8G8B8A8_UNORM;
+            r.slots[0].fence_pending = false;
+            r.mem_props.memoryTypeCount = 1;
+            r.mem_props.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+            r.dd.create_buffer = create_buf; r.dd.get_buffer_memory_requirements = mem_req;
+            r.dd.create_image = create_img; r.dd.get_image_memory_requirements = mem_req;
+            r.dd.allocate_memory = alloc; r.dd.create_image_view = create_view;
+            r.dd.allocate_descriptor_sets = alloc_ds; r.dd.map_memory = map;
+            r.dd.cmd_begin_render_pass = begin; r.dd.cmd_bind_descriptor_sets = bind;
+            r.dd.cmd_draw_indexed = draw; r.dd.cmd_end_render_pass = end;
+            r.dd.cmd_copy_image_to_buffer = Some(copy); r.dd.cmd_pipeline_barrier = barrier;
+            r.dd.queue_submit = submit;
+            r
+        }
+        fn frame(clip: [f32; 4]) -> Arc<Frame> {
+            let mut vertices = Vec::new();
+            for (x, y) in [(0.0_f32, 0.0_f32), (1.0, 0.0), (0.0, 1.0)] {
+                for value in [x, y, x, y] { vertices.extend_from_slice(&value.to_le_bytes()); }
+                vertices.extend_from_slice(&[255; 4]);
+            }
+            Arc::new(Frame { pixels_per_point: 1.0, meshes: vec![Mesh {
+                clip, texture: 0, vertices, indices: vec![0, 1, 2],
+            }] })
+        }
+        fn set(pos: Option<[u32; 2]>) -> TexOp {
+            TexOp::Set(TexSet { id: 0, pos, size: [1, 1], linear: true, rgba: vec![255; 4] })
+        }
+        fn full() -> Vec<TexOp> { vec![set(None), TexOp::Free(0)] }
+
+        let c = MockCounters::new(VK_SUCCESS);
+        let q = (&c as *const MockCounters) as VkQueue;
+        let mut r = renderer(&c);
+        let f = frame([0.0, 0.0, 2.0, 2.0]);
+        let off = frame([4.0, 4.0, 5.0, 5.0]);
+        let error = (None, Some(Err(())));
+        // Same ID exists in the ordinary namespace, but missing/full-delta/
+        // ambiguous public sets, no frame, offscreen frame and copy veto all
+        // reject without consuming even one present wait.
+        for (candidate, ops) in [
+            (Some(&f), vec![]), (Some(&f), vec![set(Some([0, 0]))]),
+            (Some(&f), vec![set(None), set(None)]), (None, full()), (Some(&off), full()),
+        ] {
+            assert_eq!(unsafe { r.process_public_shot_present(q, 0, &[11, 12], candidate, ops) }, error);
+        }
+        r.can_copy_src = false;
+        assert_eq!(unsafe { r.process_public_shot_present(q, 0, &[11], Some(&f), full()) }, error);
+        r.can_copy_src = true;
+        r.format = -1;
+        assert_eq!(unsafe { r.process_public_shot_present(q, 0, &[11], Some(&f), full()) }, error);
+        r.format = VK_FORMAT_R8G8B8A8_UNORM;
+        r.width = 3841; r.height = 2160;
+        assert_eq!(unsafe { r.process_public_shot_present(q, 0, &[11], Some(&f), full()) }, error);
+        assert!(calls().is_empty());
+        assert_eq!(r.textures[&0].set, 104);
+        assert_eq!(public_shot_bytes(PixelKind::Half, 3840, 2160), Some(3840 * 2160 * 8));
+        assert!(public_shot_bytes(PixelKind::Rgba8, 0, 5).is_none());
+        r.width = 2; r.height = 2;
+
+        // Failed public texture allocation must not draw with the old ordinary
+        // descriptor or emit the game-only capture as a public success.
+        FAIL_IMAGE.with(|v| v.set(true));
+        assert_eq!(unsafe { r.process_public_shot_present(q, 0, &[11], Some(&f), full()) }, error);
+        FAIL_IMAGE.with(|v| v.set(false));
+        assert!(calls().is_empty());
+        assert_eq!(r.textures[&0].set, 104);
+
+        let (done, result) = unsafe { r.process_public_shot_present(q, 0, &[11, 12], Some(&f), full()) };
+        assert_eq!(done, Some(24));
+        assert_eq!(result, Some(Ok((2, 2, vec![10, 20, 30].repeat(4)))));
+        assert!(r.submitted_overlay_draw());
+        let trace = calls();
+        let Call::Bind(public_set) = trace[1] else { panic!("public descriptor"); };
+        assert_ne!(public_set, 104);
+        assert_eq!(trace, vec![
+            Call::Begin(22), Call::Bind(public_set), Call::Draw(3), Call::End,
+            Call::ToSrc(20, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT),
+            Call::Copy(20, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 2, 2),
+            Call::ToPresent(20, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT | VK_PIPELINE_STAGE_PUBLIC_SHOT_HOST_BIT, 0,
+                Some((44, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_PUBLIC_SHOT_HOST_READ_BIT, 16))),
+            Call::Submit(1, vec![11, 12], vec![VK_PIPELINE_STAGE_ALL_COMMANDS_BIT; 2], vec![24]), Call::Read(16),
+        ]);
+        assert_eq!(r.textures[&0].set, 104);
+        assert!(r.slots[0].uploaded.is_none());
+        assert!(r.retired_tex.iter().any(|(gen, tex)| *gen == r.submit_gen && tex.set == public_set));
+
+        // Original F12 and ordinary overlay draw still use the real old
+        // descriptor, and copy BEFORE the actual render pass.
+        clear_calls();
+        let (done, result) = unsafe { r.process_present(q, 0, &[11], Some(&f), vec![], true) };
+        assert_eq!(done, Some(24)); assert!(matches!(result, Some(Ok(_))));
+        let trace = calls();
+        assert!(matches!(trace[0], Call::ToSrc(..)));
+        assert!(matches!(trace[1], Call::Copy(..)));
+        assert!(trace.contains(&Call::Bind(104)));
+        assert_eq!(trace.iter().filter(|c| matches!(c, Call::Submit(..))).count(), 1);
+
+        // Actual submit rejection never reads back; capture allocation or
+        // post-submit mapping failure cannot discard an already-consumed wait.
+        clear_calls();
+        FAIL_SUBMIT.with(|v| v.set(true));
+        assert_eq!(unsafe { r.process_public_shot_present(q, 0, &[11], Some(&f), full()) }, error);
+        FAIL_SUBMIT.with(|v| v.set(false));
+        assert!(!r.submitted_overlay_draw());
+        assert!(!calls().iter().any(|c| matches!(c, Call::Read(..))));
+        assert_eq!(calls().iter().filter(|c| matches!(c, Call::Submit(..))).count(), 1);
+        clear_calls();
+        FAIL_CAPTURE_ALLOC.with(|v| v.set(true));
+        assert_eq!(unsafe { r.process_public_shot_present(q, 0, &[11], Some(&f), full()) }, (Some(24), Some(Err(()))));
+        FAIL_CAPTURE_ALLOC.with(|v| v.set(false));
+        assert!(r.submitted_overlay_draw());
+        assert!(!calls().iter().any(|c| matches!(c, Call::Copy(..) | Call::Read(..))));
+        assert_eq!(calls().iter().filter(|c| matches!(c, Call::Submit(..))).count(), 1);
+        clear_calls();
+        FAIL_READ.with(|v| v.set(true));
+        assert_eq!(unsafe { r.process_public_shot_present(q, 0, &[11], Some(&f), full()) }, (Some(24), Some(Err(()))));
+        FAIL_READ.with(|v| v.set(false));
+        assert_eq!(calls().iter().filter(|c| matches!(c, Call::Submit(..))).count(), 1);
+        assert_eq!(r.textures[&0].set, 104);
+        r.destroy();
+
+        // The copy may still be in flight on a fence timeout. Keep both
+        // its staging and the public textures alive; forward the semaphore.
+        clear_calls();
+        let c = MockCounters::new(VK_TIMEOUT);
+        let q = (&c as *const MockCounters) as VkQueue;
+        let mut r = renderer(&c);
+        assert_eq!(unsafe { r.process_public_shot_present(q, 0, &[11], Some(&f), full()) }, (Some(24), Some(Err(()))));
+        assert!(r.slots[0].fence_pending && r.slots[0].staging.len() >= 2);
+        assert!(r.retired_tex.iter().any(|(gen, tex)| *gen == r.submit_gen && tex.set != 104));
+        assert_eq!(r.textures[&0].set, 104);
+        assert!(!calls().iter().any(|c| matches!(c, Call::Read(..))));
         r.destroy();
     }
 }

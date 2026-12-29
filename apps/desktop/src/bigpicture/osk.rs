@@ -664,6 +664,39 @@ mod w33_launcher_caret_tests {
     }
 
     #[test]
+    fn w50_long_draft_caret_stroke_respects_clipped_field_at_common_scales() {
+        let ctx = egui::Context::default();
+        let text = "synthetic long draft repeated synthetic long draft repeated";
+        let theme = Theme::default();
+        for scale in [1.0_f32, 1.42, 1.5] {
+            let inner = Rect::from_min_size(pos2(36.0, 44.0), vec2(108.0, 9.0) * scale);
+            // The real shared painter can receive a short clipped row,
+            // and an enclosing parent permits ink beyond that row.
+            let (x, span, width) = single_line_caret_stroke(inner, inner.right()).unwrap();
+            assert!(x + width * 0.5 <= inner.right() + 0.001);
+            assert!(*span.start() - width * 0.5 >= inner.top() - 0.001);
+            assert!(*span.end() + width * 0.5 <= inner.bottom() + 0.001);
+            let outer = inner.expand(20.0);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let p = ui.painter().with_clip_rect(outer);
+                let font = FontId::proportional(18.0 * scale);
+                let (_, origin, _) = single_line_ink(&p, inner, text, font.clone(), theme.text, text.chars().count());
+                assert!(origin.x < inner.left(), "fixture must scroll the long draft");
+                paint_single_line_selection(&p, inner, text, "", font, &theme,
+                    0.0, true, text.chars().count(), None);
+            });
+            let line = out.shapes.iter().find(|shape| matches!(&shape.shape,
+                egui::Shape::LineSegment { stroke, .. } if stroke.width == 2.5 && stroke.color == theme.accent))
+                .expect("real active caret line");
+            assert_eq!(line.clip_rect, inner, "actual line clip must be the field, not the parent");
+            if let egui::Shape::LineSegment { points, stroke } = &line.shape {
+                assert!(points.iter().all(|point| inner.shrink(stroke.width * 0.5).expand(0.001).contains(*point)));
+            }
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn w33_launcher_caret_uses_shaped_scrolled_text_and_keeps_preedit() {
         let ctx = egui::Context::default();
         let mut state = OskState::default();
@@ -2259,8 +2292,8 @@ pub(super) fn insert_text_at_caret_with_linebreaks(
     }
     let cur_chars = if state.selected_all { 0 } else { text.chars().count() };
     let room = max_chars.map_or(usize::MAX, |m| m.saturating_sub(cur_chars));
-    let added = osk_cluster_spans(&cleaned).into_iter()
-        .take_while(|&(_, end)| end <= room).last().map_or(0, |(_, end)| end);
+    let caret = if state.selected_all { 0 } else { osk_snap_caret(text, state.caret) };
+    let added = fitting_insert_prefix(text, caret, state.selected_all, &cleaned, room);
     // Do not erase a selection if even the first complete cluster cannot fit.
     if added == 0 {
         return false;
@@ -2270,11 +2303,35 @@ pub(super) fn insert_text_at_caret_with_linebreaks(
         state.caret = 0;
         state.selected_all = false;
     }
-    state.caret = osk_snap_caret(text, state.caret);
+    state.caret = caret;
     let byte = char_to_byte(text, state.caret);
     text.insert_str(byte, &cleaned[..char_to_byte(&cleaned, added)]);
     state.caret = osk_snap_caret(text, state.caret + added);
     true
+}
+
+/// On truncation, respect both the literal chunk's whole clusters and the
+/// actual insertion boundary. A leading ZWJ/mark/RI can join a cluster already
+/// in the draft; segmenting only the new chunk could admit an orphan suffix.
+///
+/// Examine only the preceding cluster and the transient literal. No editor
+/// contents are retained, logged, sent or used for a new permission.
+fn fitting_insert_prefix(text: &str, caret: usize, selected_all: bool, literal: &str, room: usize) -> usize {
+    let len = literal.chars().count();
+    if len <= room { return len; }
+    let prior = (!selected_all).then(|| osk_cluster(text, caret, true)).flatten()
+        .filter(|&(_, end)| end == caret);
+    let candidates = osk_cluster_spans(literal).into_iter().map(|(_, end)| end)
+        .take_while(|&end| end <= room);
+    let Some((start, _)) = prior else { return candidates.last().unwrap_or(0); };
+    let preceding = &text[char_to_byte(text, start)..char_to_byte(text, caret)];
+    let prefix_len = caret - start;
+    let mut contextual = String::with_capacity(preceding.len() + literal.len());
+    contextual.push_str(preceding);
+    contextual.push_str(literal);
+    let spans = osk_cluster_spans(&contextual);
+    candidates.filter(|&end| spans.binary_search_by_key(&(prefix_len + end), |&(_, end)| end).is_ok())
+        .last().unwrap_or(0)
 }
 
 /// A single validated chat emoticon, never a submit or generic text event.
@@ -2776,13 +2833,29 @@ pub(super) fn paint_single_line_selection(
     };
     if active {
         let blink = if ((now * 2.0) as u64).is_multiple_of(2) { 1.0 } else { 0.25 };
-        let half = (inner.height() * 0.36).max(8.0);
-        p.vline(
-            caret_x + 1.0,
-            (inner.center().y - half)..=(inner.center().y + half),
-            Stroke::new(2.5, t.accent.gamma_multiply(blink)),
-        );
+        // The field may be a very short, clipped preview inside a larger
+        // parent (e.g. Decky drawer or scaled game draft). Never paint the
+        // caret into a neighbouring row, even at a right/left edge.
+        let field_clip = p.clip_rect().intersect(inner);
+        if field_clip.is_positive()
+            && let Some((x, y, width)) = single_line_caret_stroke(inner, caret_x)
+        {
+            p.with_clip_rect(field_clip).vline(x, y, Stroke::new(width, t.accent.gamma_multiply(blink)));
+        }
     }
+}
+
+/// Bound the actual caret stroke (including its width) to the owner field.
+/// Preserve the original minimum height whenever its local geometry permits.
+fn single_line_caret_stroke(inner: Rect, caret_x: f32) -> Option<(f32, std::ops::RangeInclusive<f32>, f32)> {
+    if !inner.is_finite() || inner.width() < 4.0 || inner.height() < 4.0 || !caret_x.is_finite() {
+        return None;
+    }
+    let width = 2.5_f32;
+    let radius = width * 0.5;
+    let x = (caret_x + 1.0).clamp(inner.left() + radius, inner.right() - radius);
+    let half = (inner.height() * 0.36).max(8.0).min(inner.height() * 0.5 - radius);
+    Some((x, (inner.center().y - half)..=(inner.center().y + half), width))
 }
 
 fn apply_trackpad_sensitivity(coord: f32, sensitivity: f32) -> f32 {
@@ -11005,6 +11078,40 @@ mod tests {
         apply_overlay_action(&mut state, &mut value, OverlayAction::Backspace, None, false);
         assert_eq!(value, "xy");
         assert_eq!(state.caret, 1);
+    }
+
+    #[test]
+    fn w50_contextual_emoji_suffix_cannot_be_truncated_to_a_dangling_joiner() {
+        let mut state = OskState::default();
+        let mut text = String::from("x\u{1f469}");
+        state.caret = 2;
+        let suffix = "\u{200d}\u{1f4bb}";
+        // In isolation, a leading joiner is an independent first cluster;
+        // in this draft it is a continuation of the previous pictograph.
+        assert_eq!(osk_cluster_spans(suffix), [(0, 1), (1, 2)]);
+        assert_eq!(osk_cluster_spans(&format!("{text}{suffix}")), [(0, 1), (1, 4)]);
+        assert!(!insert_text_at_caret(&mut state, &mut text, suffix, Some(3), false));
+        assert_eq!((text.as_str(), state.caret), ("x\u{1f469}", 2));
+        assert!(insert_text_at_caret(&mut state, &mut text, suffix, Some(4), false));
+        assert_eq!((text.as_str(), state.caret), ("x\u{1f469}\u{200d}\u{1f4bb}", 4));
+        assert!(delete_before_caret(&mut state, &mut text, false));
+        assert_eq!((text.as_str(), state.caret), ("x", 1));
+
+        // Ordinary literal prefix truncation still works, and a complete
+        // incoming isolated cluster is never cut merely to fit a limit.
+        assert!(insert_text_at_caret(&mut state, &mut text, "ABC", Some(3), false));
+        assert_eq!(text, "xAB");
+        state.selected_all = true;
+        assert!(!insert_text_at_caret(&mut state, &mut text, "\u{1f469}\u{200d}\u{1f4bb}", Some(2), false));
+        assert!(state.selected_all);
+        assert_eq!(text, "xAB");
+
+        // The preceding regional scalar can also change the join boundary.
+        state.selected_all = false;
+        text = "x\u{1f1fa}".into();
+        state.caret = 2;
+        assert!(!insert_text_at_caret(&mut state, &mut text, "\u{1f1f8}\u{1f1ec}", Some(3), false));
+        assert_eq!((text.as_str(), state.caret), ("x\u{1f1fa}", 2));
     }
 
     #[test]

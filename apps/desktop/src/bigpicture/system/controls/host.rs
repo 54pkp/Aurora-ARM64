@@ -2221,9 +2221,9 @@ impl<E: Executor> Backend for Host<E> {
 // Prefer the driver's single uevent sample. Some kernels return an error
 // for the whole uevent when a single property is temporarily unavailable.
 // Keep fallback reads to a fixed set of single-line sysfs attributes.
-fn read_supply<E: Executor>(exec: &mut E, name: &str) -> Option<String> {
+fn read_supply<E: Executor>(exec: &mut E, name: &str, allowed: &dyn Fn() -> bool) -> Option<String> {
     use crate::bigpicture::perf_hud_layout::ExternalInput;
-    let mut read = |field: &str| exec.read_power_supply_field(name, field);
+    let mut read = |field: &str| allowed().then(|| exec.read_power_supply_field(name, field)).flatten();
     if let Some(row) = read("uevent")
         && row.lines().any(|l| l.starts_with("POWER_SUPPLY_TYPE="))
     {
@@ -2259,11 +2259,10 @@ fn read_supply<E: Executor>(exec: &mut E, name: &str) -> Option<String> {
     Some(row)
 }
 
-/// Read-only S02 telemetry collection behind the bounded process executor on
-/// `bp-sys-ctrl`. Never scans Wi-Fi, never writes sysfs/radios, and never cuts
-/// or reconfigures any active network interface.
-pub(super) fn collect<E: Executor>(exec: &mut E) -> Health {
-    let names = exec.list_power_supplies();
+/// The original battery provider, independently schedulable before slow
+/// network work. Reuse the same bounded sysfs/firmware parsers and name guard.
+pub(super) fn collect_battery<E: Executor>(exec: &mut E, allowed: &dyn Fn() -> bool) -> telemetry::Battery {
+    let names = allowed().then(|| exec.list_power_supplies()).flatten();
     let mut samples = Vec::new();
     if let Some(names) = names {
         for name in names {
@@ -2271,13 +2270,19 @@ pub(super) fn collect<E: Executor>(exec: &mut E) -> Health {
                 samples.push(None);
                 continue;
             }
-            samples.push(read_supply(exec, &name));
+            samples.push(read_supply(exec, &name, allowed));
         }
     } else {
         samples.push(None);
     }
-    let battery = telemetry::supplies(samples.iter().map(Option::as_deref));
+    if !allowed() { return telemetry::Battery::Unknown; }
+    telemetry::sample_battery(samples.iter().map(Option::as_deref))
+}
 
+/// Read-only legacy S02 telemetry collection. Kept as the single-worker
+/// fallback; the normal independent lanes do not execute this combined read.
+pub(super) fn collect<E: Executor>(exec: &mut E) -> Health {
+    let battery = collect_battery(exec, &|| true);
     let nm_status = exec.command(
         "/usr/bin/nmcli",
         &["--wait", "1", "--colors", "no", "-t", "-f", "TYPE,STATE", "device", "status"],
@@ -2324,6 +2329,34 @@ pub(super) fn collect<E: Executor>(exec: &mut E) -> Health {
     Health { battery, wifi, wifi_details, bluetooth }
 }
 
+
+#[cfg(test)]
+#[test]
+fn w50_collect_battery_passive_reads_only_supply_and_refuses_revoked_source() {
+    struct Fixture { calls: Vec<&'static str> }
+    impl Executor for Fixture {
+        fn command(&mut self, _: &str, _: &[&str]) -> Option<String> {
+            panic!("battery must never call a radio or system command");
+        }
+        fn list_power_supplies(&mut self) -> Option<Vec<String>> {
+            self.calls.push("list");
+            Some(vec!["BAT0".into()])
+        }
+        fn read_power_supply_field(&mut self, name: &str, field: &str) -> Option<String> {
+            assert_eq!(name, "BAT0");
+            assert_eq!(field, "uevent");
+            self.calls.push("uevent");
+            Some("POWER_SUPPLY_TYPE=Battery\nPOWER_SUPPLY_SCOPE=System\nPOWER_SUPPLY_PRESENT=1\nPOWER_SUPPLY_CAPACITY=63\nPOWER_SUPPLY_STATUS=Charging\n".into())
+        }
+    }
+    let mut backend = Fixture { calls: Vec::new() };
+    assert!(matches!(collect_battery(&mut backend, &|| true),
+        telemetry::Battery::Present { percent: Some(63), charge: telemetry::Charge::Charging, .. }));
+    assert_eq!(backend.calls, ["list", "uevent"]);
+    backend.calls.clear();
+    assert_eq!(collect_battery(&mut backend, &|| false), telemetry::Battery::Unknown);
+    assert!(backend.calls.is_empty());
+}
 
 #[cfg(test)]
 mod w41_bound_wifi_tests {

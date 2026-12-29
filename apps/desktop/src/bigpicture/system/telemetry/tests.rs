@@ -721,3 +721,46 @@ fn full_charge_sets_green_charging_state_unless_vpower_ac_is_offline() {
     assert!(!off_ac.battery_charging);
     assert_eq!(off_ac.battery_badge("!").as_deref(), Some("100%"));
 }
+
+
+#[test]
+fn w50_wifi_live_uses_only_existing_read_only_status_and_cached_signal() {
+    let mut calls = Vec::new();
+    let (link, details) = read_live_wifi(|tool, args| {
+        calls.push((tool.to_owned(), args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>()));
+        match args.last().copied() {
+            Some("status") => Some("wifi:connected".to_owned()),
+            Some("no") => Some("yes:synthetic-ap:73".to_owned()),
+            _ => panic!("unexpected read"),
+        }
+    });
+    assert_eq!(link, Wifi::Connected);
+    assert_eq!(details.signal, Some(73));
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|(tool, _)| tool == "/usr/bin/nmcli"));
+    assert_eq!(&calls[1].1[7..], ["dev", "wifi", "list", "--rescan", "no"]);
+    let (unknown, details) = read_live_wifi(|_, _| None);
+    assert_eq!(unknown, Wifi::Unknown);
+    assert_eq!(details, WifiDetails::default());
+}
+
+
+#[test]
+fn w50_bluetooth_live_only_reads_existing_rf_and_bluez_sources() {
+    let mut calls = Vec::new();
+    let bt = read_live_bluetooth(|tool, args| {
+        calls.push((tool.to_owned(), args.join(" ")));
+        match (tool, args) {
+            ("bluetoothctl", ["show"]) => Some("Powered: yes".into()),
+            ("rfkill", ["-n", "-o", "TYPE,SOFT,HARD"]) => Some("bluetooth unblocked unblocked".into()),
+            ("bluetoothctl", ["devices", "Connected"]) => Some("Device 00:11:22:33:44:55 synthetic-pad".into()),
+            _ => panic!("not a passive read"),
+        }
+    });
+    assert_eq!(bt.power, BluetoothPower::On);
+    assert_eq!(bt.connected_count(), 1);
+    assert_eq!(calls.len(), 3);
+    let bt = read_live_bluetooth(|_, _| None);
+    assert_eq!(bt.power, BluetoothPower::Unknown);
+    assert_eq!(bt.connected_count(), 0);
+}

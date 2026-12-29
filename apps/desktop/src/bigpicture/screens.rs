@@ -9065,6 +9065,79 @@ fn format_developer_publisher(details: &store::Details) -> String {
     }
 }
 
+/// Derive all three detail Cloud fields from a single current app readout.
+/// Offline/soundtrack/unknown remain distinct; status text never determines
+/// a transfer direction, conflict admission or launch behavior.
+fn detail_cloud_readout(
+    state: &client::State, app: AppId, soundtrack: bool, installed: bool,
+) -> (String, bool, bool) {
+    use client::state::CurrentCloudPresentation::*;
+    if soundtrack {
+        return ("—".to_string(), false, false);
+    }
+    let online = state.online();
+    let presentation = state.current_cloud_presentation(app);
+    let syncing = presentation == Some(Syncing);
+    let problem = matches!(presentation, Some(Conflict | Failed));
+    let status = match presentation {
+        Some(Syncing) => t!("Syncing…").to_string(),
+        Some(Conflict) => i18n::steam_loc_or("#AppDetails_CloudStatus_Conflict", t!("Cloud conflict")),
+        Some(Failed) => i18n::steam_loc_or("#AppDetails_CloudStatus_SyncFailed", t!("Unable to sync")),
+        Some(Synchronized) => i18n::steam_loc_or("#AppDetails_CloudStatus_Synchronized", t!("Up to date")),
+        None if !online => t!("Offline").to_string(),
+        None if !installed => t!("Not installed").to_string(),
+        None => "—".to_string(),
+    };
+    (status, syncing, super::steam_ui::detail::detail_cloud_needs_attention(syncing, problem, online))
+}
+
+#[cfg(test)]
+#[test]
+fn w50_detail_cloud_readout_uses_current_app_and_keeps_offline_soundtrack_unknown() {
+    use client::{Event, Link, State};
+    let mut state = State::default();
+    state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+    state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+    state.apply(&Event::Link(Link::Online));
+    let app = 42;
+    let report = model::CloudReport { app_id: app, finished: 10, up_to_date: 1, ..Default::default() };
+    state.cloud.insert(app, report.clone());
+    assert_eq!(detail_cloud_readout(&state, app, false, true), ("—".to_string(), false, false));
+    assert_eq!(detail_cloud_readout(&state, app, false, false), (t!("Not installed").to_string(), false, false));
+    state.apply(&Event::CloudSyncing { app_id: app });
+    assert_eq!(detail_cloud_readout(&state, app, false, true), (t!("Syncing…").to_string(), true, true));
+    assert_eq!(detail_cloud_readout(&state, app + 1, false, true), ("—".to_string(), false, false));
+    assert_eq!(detail_cloud_readout(&state, app, false, true), (t!("Syncing…").to_string(), true, true));
+    assert_eq!(detail_cloud_readout(&state, app, true, true), ("—".to_string(), false, false));
+    state.apply(&Event::CloudReport { report: report.clone(), held_launch: None });
+    assert_eq!(detail_cloud_readout(&state, app, false, true),
+        (i18n::steam_loc_or("#AppDetails_CloudStatus_Synchronized", t!("Up to date")), false, false));
+    state.apply(&Event::CloudSyncing { app_id: app });
+    let mut failed = report.clone();
+    failed.errors.push((String::new(), "Cloud read failed.".into()));
+    state.apply(&Event::CloudReport { report: failed, held_launch: None });
+    assert_eq!(detail_cloud_readout(&state, app, false, true),
+        (i18n::steam_loc_or("#AppDetails_CloudStatus_SyncFailed", t!("Unable to sync")), false, true));
+    state.apply(&Event::CloudSyncing { app_id: app });
+    let mut conflict = report.clone();
+    conflict.conflicts.push(model::CloudConflict { name: "fixture".into(), local_size: 4,
+        local_time: 1, cloud_time: 2, cloud_size: 8 });
+    state.apply(&Event::CloudReport { report: conflict, held_launch: None });
+    assert_eq!(detail_cloud_readout(&state, app, false, true),
+        (i18n::steam_loc_or("#AppDetails_CloudStatus_Conflict", t!("Cloud conflict")), false, true));
+    state.apply(&Event::CloudSyncing { app_id: app });
+    let mut cancelled = report.clone();
+    cancelled.errors.push((String::new(), "Cloud operation was cancelled before I/O".into()));
+    state.apply(&Event::CloudReport { report: cancelled, held_launch: None });
+    assert_eq!(detail_cloud_readout(&state, app, false, true), ("—".to_string(), false, false));
+    state.apply(&Event::Link(Link::Offline));
+    assert_eq!(detail_cloud_readout(&state, app, false, true), (t!("Offline").to_string(), false, true));
+    assert_eq!(detail_cloud_readout(&state, app, true, true), ("—".to_string(), false, false));
+    state.apply(&Event::Link(Link::Online));
+    state.apply(&Event::CloudReport { report, held_launch: None });
+    assert_eq!(detail_cloud_readout(&state, app, false, true), ("—".to_string(), false, false));
+}
+
 pub(crate) fn build_game_detail_model(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -9073,7 +9146,7 @@ pub(crate) fn build_game_detail_model(
 ) -> super::steam_ui::detail::GameDetailModel {
     use super::steam_ui::detail::{
         DetailAchievementItem, DetailActivityItem, DetailFriendPlaying, GameDetailModel,
-        PrimaryCtaKind, detail_category_badges, detail_cloud_needs_attention,
+        PrimaryCtaKind, detail_category_badges,
     };
 
     let soundtrack = is_soundtrack_app(&f.app.state, &f.app.local, id);
@@ -9163,31 +9236,8 @@ pub(crate) fn build_game_detail_model(
     };
 
     let online = f.app.state.online();
-    let cloud_syncing = !soundtrack && online && f.app.state.cloud_syncing.contains(&id);
-    let cloud_report = f.app.state.cloud.get(&id).filter(|r| r.app_id == id);
-    let cloud_conflict = cloud_report.is_some_and(|r| !r.conflicts.is_empty());
-    let cloud_failed = cloud_report.is_some_and(|r| !r.errors.is_empty());
-    // CloudSyncing carries only AppID, not current operation direction. Never
-    // substitute the previous report's uploaded/downloaded counters for a
-    // live transfer. Only completed report evidence earns Synchronized.
-    let cloud_status = if soundtrack {
-        "—".to_string()
-    } else if cloud_syncing {
-        t!("Syncing…").to_string()
-    } else if cloud_conflict {
-        i18n::steam_loc_or("#AppDetails_CloudStatus_Conflict", t!("Cloud conflict"))
-    } else if !online {
-        t!("Offline").to_string()
-    } else if cloud_failed {
-        i18n::steam_loc_or("#AppDetails_CloudStatus_SyncFailed", t!("Unable to sync"))
-    } else if cloud_report.is_some_and(|r| r.finished > 0
-        && (r.up_to_date > 0 || r.downloaded > 0 || r.uploaded > 0)) {
-        i18n::steam_loc_or("#AppDetails_CloudStatus_Synchronized", t!("Up to date"))
-    } else if installed.is_none() {
-        t!("Not installed").to_string()
-    } else {
-        "—".to_string()
-    };
+    let (cloud_status, cloud_syncing, cloud_requires_attention) =
+        detail_cloud_readout(&f.app.state, id, soundtrack, installed.is_some());
 
     let history = crate::offline_ui::play_history(
         &f.app.state,
@@ -9407,8 +9457,7 @@ pub(crate) fn build_game_detail_model(
         primary_cta,
         cloud_status,
         cloud_syncing,
-        cloud_requires_attention: !soundtrack
-            && detail_cloud_needs_attention(cloud_syncing, cloud_conflict || cloud_failed, online),
+        cloud_requires_attention,
         last_played,
         last_played_unix: history.last,
         play_time,
