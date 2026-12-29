@@ -717,7 +717,7 @@ mod tests {
         bp.focus.current = cancel;
         assert!(!restore_unlatched_review(&mut bp, review, scope, 13, false, true));
         assert!(!restore_unlatched_review(&mut bp, review, scope, 14, true, true));
-        assert!(!restore_unlatched_review(&mut bp, review, (8, None), 13, true));
+        assert!(!restore_unlatched_review(&mut bp, review, (8, None), 13, true, true));
         assert_eq!(bp.focus.current, cancel);
         bp.back(2.0);
         bp.open(Page::Support(scope.0, scope.1), 3.0);
