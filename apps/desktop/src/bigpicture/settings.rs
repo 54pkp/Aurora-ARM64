@@ -127,6 +127,7 @@ mod mono_audio;
 mod power;
 mod controller;
 mod downloads;
+pub(super) use downloads::current_install_root_preference;
 mod security;
 // Keep the existing crate-level stepping API; implementation belongs to each page.
 pub(crate) use power::step_charge_limit_pct;

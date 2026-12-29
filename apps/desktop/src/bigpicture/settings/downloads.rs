@@ -1,7 +1,7 @@
 //! Download and storage settings.
 use super::*;
 use super::super::Tab;
-use super::system::{report_settings_save, save_settings_json};
+use super::system::save_settings_json;
 use crate::bigpicture::steam_skin::SpPalette;
 use crate::builtin::downloads::RegionProbeStatus;
 
@@ -2333,12 +2333,8 @@ pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     clear_storage_cards(ctx);
     clear_storage_first_cards(ctx);
     storage_details::clear_root_capacity(ctx);
-    if !bp.settings.storage_prefs_loaded {
-        bp.settings.storage_prefs_loaded = true;
-        if !f.app.demo {
-            bp.settings.storage_prefs = load_storage_prefs_from_disk();
-        }
-    }
+    let _ = current_install_root_preference(bp, f, ctx);
+    poll_install_drive_edit(bp, f, ctx);
     let now = Instant::now();
     let state = update_storage_probe(bp, f, ctx, now);
     let mut out = Vec::new();
@@ -2356,7 +2352,10 @@ pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             } else {
                 out.push(Row::Info { label: t!("Library folders").into(), value: t!("Scanning…").into() });
             }
-            out.push(unavailable_install_drive(t!("Scanning…"), t!("Scanning…").into()));
+            let value = if bp.settings.storage_prefs_loaded {
+                install_drive_value::<InstallDriveIdentity>(&[], bp.settings.storage_prefs.default_library_path.as_deref(), &[], &[])
+            } else { t!("Scanning…").into() };
+            out.push(unavailable_install_drive(t!("Scanning…"), value));
             None
         }
         RootStorageState::Refreshing => {
@@ -2367,6 +2366,11 @@ pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                 append_storage_volume(&mut out, bp, f, ctx, retained.receipt,
                     &retained.entries, Some(&retained));
                 out.push(Row::Info { label: t!("Library folders").into(), value: t!("Scanning…").into() });
+            } else {
+                let value = if bp.settings.storage_prefs_loaded {
+                    install_drive_value::<InstallDriveIdentity>(&[], bp.settings.storage_prefs.default_library_path.as_deref(), &[], &[])
+                } else { t!("Scanning…").into() };
+                out.push(unavailable_install_drive(t!("Scanning…"), value));
             }
             None
         }
@@ -2385,9 +2389,11 @@ pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             } else {
                 default_install_drive_unavailable_note()
             };
-            let value = if other == RootStorageState::Scanning { t!("Scanning…").into() }
-                else { install_drive_value::<InstallDriveIdentity>(&[],
-                    bp.settings.storage_prefs.default_library_path.as_deref(), &[]) };
+            let value = if bp.settings.storage_prefs_loaded {
+                install_drive_value::<InstallDriveIdentity>(&[],
+                    bp.settings.storage_prefs.default_library_path.as_deref(), &[], &[])
+            } else if other == RootStorageState::Scanning { t!("Scanning…").into() }
+            else { t!("Unavailable").into() };
             out.push(unavailable_install_drive(&note, value));
             None
         }
@@ -2468,7 +2474,7 @@ fn install_drive_catalog<T: Clone>(
     admitted: &std::collections::BTreeMap<PathBuf, T>,
 ) -> Vec<InstallDriveChoice<T>> {
     entries.iter().zip(labels).filter_map(|(entry, (_, label))| {
-        if !storage_details::entry_is_observed(entry)
+        if !storage_details::entry_is_observed(entry) || entry.path.to_str().is_none()
             || entries.iter().filter(|other| other.path == entry.path).count() != 1 { return None; }
         Some(InstallDriveChoice { root: entry.path.clone(), label: label.clone(),
             identity: admitted.get(&entry.path)?.clone(), receipt })
@@ -2476,20 +2482,24 @@ fn install_drive_catalog<T: Clone>(
 }
 
 fn install_drive_selected<T>(catalog: &[InstallDriveChoice<T>], saved: Option<&str>) -> Option<usize> {
-    saved.and_then(|saved| catalog.iter().position(|choice| choice.root.display().to_string() == saved))
+    let saved = saved?;
+    let mut found = catalog.iter().enumerate().filter(|(_, choice)| choice.root.to_str() == Some(saved));
+    let (index, _) = found.next()?;
+    found.next().is_none().then_some(index)
 }
 
 fn install_drive_value<T>(catalog: &[InstallDriveChoice<T>], saved: Option<&str>,
-    labels: &[(String, String)]) -> String {
+    entries: &[StorageEntry], labels: &[(String, String)]) -> String {
     if let Some(selected) = install_drive_selected(catalog, saved) {
         return catalog[selected].label.clone();
     }
     match saved {
         Some(saved) => {
-            let label = labels.iter().find(|(path, _)| path == saved).map(|(_, label)| label.as_str()).unwrap_or(saved);
-            format!("{label} · {}", t!("Drive unavailable"))
+            let label = exact_storage_preference(entries, Some(saved))
+                .and_then(|i| labels.get(i)).map(|(_, label)| label.as_str());
+            label.map_or_else(|| t!("Drive unavailable").to_owned(),
+                |label| format!("{label} · {}", t!("Drive unavailable")))
         }
-        None if catalog.is_empty() => t!("Drive unavailable").into(),
         None => t!("Automatic").into(),
     }
 }
@@ -2499,10 +2509,25 @@ fn install_drive_receipt_matches<T: PartialEq>(choice: &InstallDriveChoice<T>, r
     choice.receipt == receipt && admitted.get(&choice.root) == Some(&choice.identity)
 }
 
+fn install_drive_edit_allowed(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool {
+    let own_picker = bp.settings.listed_dropdown.opened.as_ref().is_some_and(|(origin, _)|
+        origin.section == STORAGE && origin.row == Id::unique(("bp-set-row", STORAGE, DEFAULT_INSTALL_DRIVE_ROW)));
+    !f.app.demo && !f.app.exiting && !bp.in_game()
+        && (!settings_dropdown_visible(bp) || own_picker)
+        && bp.settings.storage_detail_parent.is_none()
+        && bp.page() == Page::Settings && bp.settings.section == STORAGE
+        && bp.settings.storage_prefs_loaded && !bp.settings.cache_clearing
+        && !bp.pin_modal_open() && !bp.is_lock_screen_active() && !bp.cloud_conflict.is_open()
+        && !bp.launch_dialog && bp.menu.is_none() && bp.quick_access.is_none()
+        && bp.game_gear_menu.is_none()
+        && !storage_job_active(ctx, EJECT_JOB) && !storage_job_active(ctx, CACHE_JOB)
+        && crate::bigpicture::handoff::focused(ctx)
+        && ctx.current_pass_index() == 0 && !ctx.will_discard()
+}
+
 fn install_drive_current(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
     choice: &InstallDriveChoice<InstallDriveIdentity>) -> bool {
-    if f.app.exiting || bp.in_game() || storage_job_active(ctx, EJECT_JOB)
-        || !crate::bigpicture::handoff::focused(ctx)
+    if !install_drive_edit_allowed(bp, f, ctx)
         || !live_storage_receipt(bp, f, ctx, choice.receipt, &choice.root) { return false; }
     let Some(state) = storage_probe_state(ctx) else { return false };
     let scan = state.lock().unwrap_or_else(|err| err.into_inner());
@@ -2525,10 +2550,11 @@ fn resolve_install_drive_pick<T>(
     // actions cannot silently choose another disk.
     let ChoiceChange::Pick(index) = change else { return InstallDrivePick::Ignore };
     let Some(target) = catalog.get(index) else { return InstallDrivePick::Reject };
+    let Some(root) = target.root.to_str() else { return InstallDrivePick::Reject };
     if !current(target) { return InstallDrivePick::Reject; }
     if selected == Some(index) { return InstallDrivePick::Ignore; }
     if !recheck(target) || !current(target) { return InstallDrivePick::Reject; }
-    InstallDrivePick::Save(StorageUiPrefs { default_library_path: Some(target.root.display().to_string()) })
+    InstallDrivePick::Save(StorageUiPrefs { default_library_path: Some(root.to_owned()) })
 }
 
 fn default_drive_rejected(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) {
@@ -2542,8 +2568,81 @@ fn default_drive_rejected(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
     }
 }
 
+#[derive(Clone)]
+struct InstallDriveEdit {
+    scope: (model::SteamId, u64, u64),
+    receipt: Instant,
+    expected: StorageUiPrefs,
+    desired: StorageUiPrefs,
+    target: Option<InstallDriveChoice<InstallDriveIdentity>>,
+    checked: Arc<std::sync::OnceLock<bool>>,
+    revoked: Arc<AtomicBool>,
+}
+fn install_drive_edit_key(ctx: &egui::Context) -> Id {
+    Id::unique(("bp-storage-preference-edit", ctx.viewport_id()))
+}
+fn install_drive_edit_scope(bp: &BigPicture, f: &Frame) -> (model::SteamId, u64, u64) {
+    (f.app.state.steam_id, f.app.state.launch_epoch, bp.page_since.to_bits())
+}
+fn preference_edit_matches<T: PartialEq>(scope: T, expected_scope: T, expected: &StorageUiPrefs,
+    current: &StorageUiPrefs, revoked: bool) -> bool {
+    !revoked && scope == expected_scope && expected == current
+}
+
+fn install_drive_edit_current(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
+    edit: &InstallDriveEdit) -> bool {
+    install_drive_edit_allowed(bp, f, ctx)
+        && preference_edit_matches(edit.scope, install_drive_edit_scope(bp, f), &edit.expected,
+            &bp.settings.storage_prefs, edit.revoked.load(Ordering::Acquire))
+        && storage_receipt_current(bp, f, ctx, edit.receipt, None, STORAGE_DETAILS_MAX_AGE)
+        && edit.target.as_ref().is_none_or(|target| install_drive_current(bp, f, ctx, target))
+}
+
+fn poll_install_drive_edit(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) {
+    let key = install_drive_edit_key(ctx);
+    let Some(edit) = ctx.data(|data| data.get_temp::<InstallDriveEdit>(key)) else { return; };
+    if ctx.current_pass_index() != 0 || ctx.will_discard() { return; }
+    let current = install_drive_edit_current(bp, f, ctx, &edit);
+    // An observed loss of scope/permission remains revoked even if the same
+    // value/drive returns before the preflight worker finishes.
+    if !current { edit.revoked.store(true, Ordering::Release); }
+    let Some(&checked) = edit.checked.get() else {
+        if !edit.revoked.load(Ordering::Acquire) {
+            ctx.request_repaint_after(MOUNT_CHECK_INTERVAL);
+        }
+        return;
+    };
+    ctx.data_mut(|data| data.remove::<InstallDriveEdit>(key));
+    // No worker writes. The retained current UI boundary is the final,
+    // existing atomic-save step; stale/failed results cannot change disk.
+    if !checked || !current || edit.revoked.load(Ordering::Acquire) {
+        f.actions.push(Action::Toast(default_install_drive_unavailable_note()));
+        return;
+    }
+    let admitted = if let Some(target) = edit.target.as_ref() {
+        // Reuse the receipt/selection decision at the actual commit point.
+        matches!(resolve_install_drive_pick(std::slice::from_ref(target), None, ChoiceChange::Pick(0),
+            |target| install_drive_current(bp, f, ctx, target), |_| checked),
+            InstallDrivePick::Save(prefs) if prefs == edit.desired)
+    } else { edit.desired.default_library_path.is_none() };
+    if !admitted { f.actions.push(Action::Toast(default_install_drive_unavailable_note())); return; }
+    match save_storage_prefs_to_disk(&edit.desired) {
+        Ok(()) => bp.settings.storage_prefs = edit.desired,
+        Err(_) => f.actions.push(Action::Toast(t!("Could not save settings.").into())),
+    }
+    ctx.request_repaint();
+}
+
+fn install_drive_menu_target<T: Clone>(catalog: &[InstallDriveChoice<T>], index: usize)
+    -> Option<(Option<InstallDriveChoice<T>>, StorageUiPrefs)> {
+    if index == 0 { return Some((None, StorageUiPrefs::default())); }
+    let target = catalog.get(index - 1)?.clone();
+    let path = target.root.to_str()?.to_owned();
+    Some((Some(target), StorageUiPrefs { default_library_path: Some(path) }))
+}
+
 fn append_default_install_drive(
-    out: &mut Vec<Row>, bp: &BigPicture, ctx: &egui::Context, receipt: Instant,
+    out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, ctx: &egui::Context, receipt: Instant,
     entries: &[StorageEntry], labels: &[(String, String)],
 ) {
     let admitted = storage_probe_state(ctx).and_then(|state| {
@@ -2553,42 +2652,53 @@ fn append_default_install_drive(
             _ => None,
         }
     }).unwrap_or_default();
-    let catalog = if bp.in_game() || storage_job_active(ctx, EJECT_JOB) {
-        Vec::new()
-    } else {
-        install_drive_catalog(receipt, entries, labels, &admitted)
-    };
+    // Readout remains independent from temporary write permission.
+    let catalog = install_drive_catalog(receipt, entries, labels, &admitted);
     let expected = bp.settings.storage_prefs.clone();
     let saved = expected.default_library_path.as_deref();
-    let selected = install_drive_selected(&catalog, saved);
-    let value = install_drive_value(&catalog, saved, labels);
+    let selected = if saved.is_none() { Some(0) } else { install_drive_selected(&catalog, saved).map(|i| i + 1) };
+    let value = if bp.settings.storage_prefs_loaded {
+        install_drive_value(&catalog, saved, entries, labels)
+    } else { t!("Unavailable").into() };
     let title = t!("Default install drive");
-    let note = if catalog.is_empty() || saved.is_some() && selected.is_none() {
+    let edit_key = install_drive_edit_key(ctx);
+    let busy = ctx.data(|data| data.get_temp::<InstallDriveEdit>(edit_key)).is_some();
+    let note = if !install_drive_edit_allowed(bp, f, ctx) || busy
+        || saved.is_some() && selected.is_none() {
         default_install_drive_unavailable_note()
     } else { t!("Preferred Aurora library folder for new game installations.").to_owned() };
-    if catalog.is_empty() || (catalog.len() == 1 && selected == Some(0)) {
+    if !install_drive_edit_allowed(bp, f, ctx) || busy || (catalog.is_empty() && saved.is_none()) {
         out.push(unavailable_install_drive(&note, value));
         return;
     }
-    let choices = catalog.iter().map(|choice| (
-        format!("{receipt:?}:{saved:?}:{}", storage_details::entry_key(&choice.root)), choice.label.clone(),
-    )).collect::<Vec<_>>();
+    let menu_scope = Id::new(("storage-default", receipt, saved));
+    let mut choices = vec![(format!("{menu_scope:?}:automatic"), t!("Automatic").to_owned())];
+    choices.extend(catalog.iter().map(|choice| (
+        format!("{:?}", menu_scope.with(&choice.root)), choice.label.clone(),
+    )));
+    let scope = install_drive_edit_scope(bp, f);
     out.push(choice(DEFAULT_INSTALL_DRIVE_ROW, title, &note, value,
-        selected == Some(0), selected == Some(catalog.len() - 1),
+        selected == Some(0), selected == Some(choices.len() - 1),
         keyed_menu_step(choices, selected, move |bp, f, ctx, change| {
-            let prefs = match resolve_install_drive_pick(&catalog, selected, change,
-                |target| install_drive_current(bp, f, ctx, target) && bp.settings.storage_prefs == expected,
-                // Native read-only preflight only on explicit user action, never
-                // on the renderer's candidate projection.
-                |target| recheck_install_drive(&target.root, &target.identity),
-            ) {
-                InstallDrivePick::Ignore => return,
-                InstallDrivePick::Reject => { default_drive_rejected(bp, f, ctx); return; }
-                InstallDrivePick::Save(prefs) => prefs,
+            let ChoiceChange::Pick(index) = change else { return; };
+            let Some((target, desired)) = install_drive_menu_target(&catalog, index) else {
+                default_drive_rejected(bp, f, ctx); return;
             };
-            let result = save_storage_prefs_to_disk(&prefs);
-            if result.is_ok() { bp.settings.storage_prefs = prefs; }
-            report_settings_save("storage", result, |action| f.actions.push(action));
+            let edit = InstallDriveEdit { scope, receipt, expected, desired,
+                target, checked: Arc::new(std::sync::OnceLock::new()),
+                revoked: Arc::new(AtomicBool::new(false)) };
+            if !install_drive_edit_current(bp, f, ctx, &edit) {
+                default_drive_rejected(bp, f, ctx); return;
+            }
+            let key = install_drive_edit_key(ctx);
+            if edit.expected == edit.desired || ctx.data(|data| data.get_temp::<InstallDriveEdit>(key)).is_some() { return; }
+            ctx.data_mut(|data| data.insert_temp(key, edit.clone()));
+            let wake = ctx.clone();
+            f.app._rt.spawn_blocking(move || {
+                let ok = edit.target.as_ref().is_none_or(|target| recheck_install_drive(&target.root, &target.identity));
+                let _ = edit.checked.set(ok);
+                wake.request_repaint();
+            });
         })));
 }
 
@@ -2607,8 +2717,8 @@ fn order_steam_volume_keys(
 
 fn exact_storage_preference(entries: &[StorageEntry], saved: Option<&str>) -> Option<usize> {
     // A visible or first drive is not evidence of a configured install target.
-    let saved = std::path::Path::new(saved?);
-    let mut matches = entries.iter().enumerate().filter(|(_, entry)| entry.path == saved);
+    let saved = saved?;
+    let mut matches = entries.iter().enumerate().filter(|(_, entry)| entry.path.to_str() == Some(saved));
     let (index, _) = matches.next()?;
     matches.next().is_none().then_some(index)
 }
@@ -2705,7 +2815,7 @@ fn append_storage_volume(
                 if retained.is_some() { t!("Scanning…").into() } else { t!("Drive unavailable").into() } });
             if retained.is_some() {
                 out.push(unavailable_install_drive(t!("Scanning…"), t!("Scanning…").into()));
-            } else { append_default_install_drive(out, bp, ctx, receipt, entries, &options); }
+            } else { append_default_install_drive(out, bp, f, ctx, receipt, entries, &options); }
             return None;
         };
         let tabs = indexed.iter().map(|(i, key)| {
@@ -2774,7 +2884,7 @@ fn append_storage_volume(
     };
     if !valid {
         if retained.is_some() { out.push(unavailable_install_drive(t!("Scanning…"), t!("Scanning…").into())); }
-        else { append_default_install_drive(out, bp, ctx, receipt, entries, &options); }
+        else { append_default_install_drive(out, bp, f, ctx, receipt, entries, &options); }
         return None;
     }
     let drive_label = entry.mount_summary.kind.label(locale);
@@ -2790,10 +2900,11 @@ fn append_storage_volume(
     }
     out.push(storage_details_entry_row_for(selected, entry, drive_label));
     if retained.is_some() {
-        let value = default.and_then(|i| options.get(i)).map(|(_,label)| label.clone())
-            .unwrap_or_else(|| t!("Scanning…").into());
+        let value = if bp.settings.storage_prefs_loaded {
+            install_drive_value::<InstallDriveIdentity>(&[], def, entries, &options)
+        } else { t!("Scanning…").into() };
         out.push(unavailable_install_drive(t!("Scanning…"), value));
-    } else { append_default_install_drive(out, bp, ctx, receipt, entries, &options); }
+    } else { append_default_install_drive(out, bp, f, ctx, receipt, entries, &options); }
 
     if storage_job_active(ctx, EJECT_JOB) {
         out.push(Row::Info { label: t!("Eject removable drive").into(), value: t!("Ejecting…").into() });
@@ -3003,8 +3114,7 @@ fn activate_storage_media(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
         let Some((receipt, entries)) = usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now())
             else { return false; };
         let keys = volume_keys(ctx, receipt, entries);
-        let default = bp.settings.storage_prefs.default_library_path.as_deref()
-            .and_then(|pref| entries.iter().position(|entry| entry.path.display().to_string() == pref));
+        let default = exact_storage_preference(entries, bp.settings.storage_prefs.default_library_path.as_deref());
         if parent.is_some() || choose_volume(&keys, bp.settings.storage_volume_view.as_ref(), default)
             .is_none_or(|(_, key)| *key != volume) { return false; }
     }
@@ -3607,12 +3717,55 @@ pub(super) fn with_downloads<R>(f: &mut Frame, g: impl FnOnce(&mut Downloads, &m
     app.registry.with_ext::<Downloads, R>("downloads", env, g)
 }
 
-pub(super) fn load_storage_prefs_from_disk() -> StorageUiPrefs {
-    let path = client::store::config_dir().join(STORAGE_PREFS_FILENAME);
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<StorageUiPrefs>(&raw).ok())
-        .unwrap_or_default()
+// Share a bounded, read-only preference lookup between Storage and Install.
+// Failed or stale reads are unknown, not proof of Automatic.
+#[derive(Clone)]
+struct StoragePrefsLoad {
+    scope: (model::SteamId, u64, u64),
+    result: Arc<std::sync::OnceLock<std::io::Result<StorageUiPrefs>>>,
+}
+
+fn read_storage_prefs() -> std::io::Result<StorageUiPrefs> {
+    let path = client::store::config_dir_for_read().join(STORAGE_PREFS_FILENAME);
+    match std::fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw).map_err(std::io::Error::other),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(StorageUiPrefs::default()),
+        Err(err) => Err(err),
+    }
+}
+
+pub(in crate::bigpicture) fn current_install_root_preference(
+    bp: &mut BigPicture, f: &Frame, ctx: &egui::Context,
+) -> Option<Option<String>> {
+    if f.app.demo || f.app.exiting { return None; }
+    if bp.settings.storage_prefs_loaded {
+        return Some(bp.settings.storage_prefs.default_library_path.clone());
+    }
+    if ctx.current_pass_index() != 0 || ctx.will_discard() { return None; }
+    let key = Id::unique(("bp-storage-preference-load", ctx.viewport_id()));
+    let scope = (f.app.state.steam_id, f.app.state.launch_epoch, bp.page_since.to_bits());
+    if let Some(job) = ctx.data(|data| data.get_temp::<StoragePrefsLoad>(key)) {
+        if let Some(result) = job.result.get() {
+            if job.scope == scope {
+                if let Ok(prefs) = result {
+                    bp.settings.storage_prefs = prefs.clone();
+                    bp.settings.storage_prefs_loaded = true;
+                    ctx.data_mut(|data| data.remove::<StoragePrefsLoad>(key));
+                    return Some(prefs.default_library_path.clone());
+                }
+                return None; // retry on a new visit, not every frame
+            }
+            ctx.data_mut(|data| data.remove::<StoragePrefsLoad>(key));
+        } else { return None; } // one outstanding read, even across visits
+    }
+    let result = Arc::new(std::sync::OnceLock::new());
+    ctx.data_mut(|data| data.insert_temp(key, StoragePrefsLoad { scope, result: result.clone() }));
+    let wake = ctx.clone();
+    f.app._rt.spawn_blocking(move || {
+        let _ = result.set(read_storage_prefs());
+        wake.request_repaint();
+    });
+    None
 }
 
 fn save_storage_prefs_to_path(path: &std::path::Path, prefs: &StorageUiPrefs) -> std::io::Result<()> {
@@ -5536,8 +5689,7 @@ fn storage_shortcut_source(
     let (receipt, entries) = usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now())?;
     if !observed_storage_copy(copy, receipt, entries) { return None; }
     let keys = volume_keys(ctx, receipt, entries);
-    let preferred = bp.settings.storage_prefs.default_library_path.as_deref()
-        .and_then(|path| entries.iter().position(|entry| entry.path.display().to_string() == path));
+    let preferred = exact_storage_preference(entries, bp.settings.storage_prefs.default_library_path.as_deref());
     let selected = &choose_volume(&keys, bp.settings.storage_volume_view.as_ref(), preferred)?.1;
     if copy.volume.volume() != Some(selected) { return None; }
     let game = bp.installation(f.app, copy.app_id)?.clone();
@@ -5785,8 +5937,44 @@ mod volume_snapshot_tests {
         assert_eq!(catalog.iter().map(|choice| &choice.root).collect::<Vec<_>>(), vec![&a]);
         let saved = b.display().to_string();
         assert_eq!(install_drive_selected(&catalog, Some(&saved)), None);
-        let value = install_drive_value(&catalog, Some(&saved), &labels);
+        let value = install_drive_value(&catalog, Some(&saved), &entries, &labels);
         assert!(value.starts_with("Removed") && value.contains(t!("Drive unavailable")));
+    }
+
+    #[test]
+    fn w52_default_install_drive_old_preflight_cannot_restore_a_revoked_edit() {
+        let expected = StorageUiPrefs { default_library_path: Some("/fixture/old".to_owned()) };
+        let replacement = StorageUiPrefs { default_library_path: Some("/fixture/new".to_owned()) };
+        let initial = (1u64, 2u64, 3u64);
+        assert!(preference_edit_matches(initial, initial, &expected, &expected, false));
+        assert!(!preference_edit_matches(initial, initial, &expected, &replacement, false));
+        assert!(!preference_edit_matches(initial, (1, 4, 3), &expected, &expected, false));
+        assert!(!preference_edit_matches(initial, (1, 2, 4), &expected, &expected, false));
+        assert!(!preference_edit_matches(initial, initial, &expected, &expected, true));
+    }
+
+    #[test]
+    fn w52_default_install_drive_automatic_is_independent_of_one_volume_and_exact_path() {
+        let root = PathBuf::from("/fixture/single");
+        let receipt = Instant::now();
+        let one = InstallDriveChoice { root: root.clone(), label: "Fixture".into(), identity: 1, receipt };
+        let (target, automatic) = install_drive_menu_target(std::slice::from_ref(&one), 0).unwrap();
+        assert!(target.is_none() && automatic.default_library_path.is_none());
+        let (target, explicit) = install_drive_menu_target(std::slice::from_ref(&one), 1).unwrap();
+        assert_eq!(target.unwrap().root, root);
+        assert_eq!(explicit.default_library_path.as_deref(), root.to_str());
+        assert!(install_drive_menu_target(std::slice::from_ref(&one), 2).is_none());
+        assert_eq!(install_drive_selected(&[one.clone(), one.clone()], root.to_str()), None);
+        assert!(install_drive_menu_target::<i32>(&[], 0).unwrap().1.default_library_path.is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let invalid = PathBuf::from(std::ffi::OsString::from_vec(b"/fixture/\xff".to_vec()));
+            let lossy = invalid.to_string_lossy().into_owned();
+            let bad = InstallDriveChoice { root: invalid, ..one };
+            assert_eq!(install_drive_selected(std::slice::from_ref(&bad), Some(&lossy)), None);
+            assert!(install_drive_menu_target(std::slice::from_ref(&bad), 1).is_none());
+        }
     }
 
     #[test]
