@@ -235,6 +235,24 @@ impl ReviewControl {
     }
 }
 
+type ReviewTarget = (ReviewControl, Rect);
+
+enum ReviewPresentation<'a> {
+    #[cfg(test)]
+    Logical(Option<&'a [ReviewControl]>),
+    Painted(&'a [ReviewTarget]),
+}
+
+impl ReviewPresentation<'_> {
+    fn contains(&self, control: ReviewControl) -> bool {
+        match self {
+            #[cfg(test)]
+            Self::Logical(controls) => controls.is_none_or(|controls| controls.contains(&control)),
+            Self::Painted(targets) => targets.iter().any(|&(target, _)| target == control),
+        }
+    }
+}
+
 fn is_source(action: ConflictAction) -> bool {
     matches!(action, ConflictAction::UseCloudWithBackup | ConflictAction::KeepLocalUpload)
 }
@@ -1099,6 +1117,51 @@ impl ReviewSession {
         }
     }
 
+    fn move_painted_focus(&mut self, dir: Dir, targets: &[ReviewTarget]) {
+        use ConflictAction::*;
+        use ReviewControl::*;
+
+        let enabled = |target| self.control_enabled(target);
+        let current = self.focused_control();
+        let Some(&(_, rect)) = targets.iter().find(|&&(target, _)| target == current) else {
+            if current != Action(Cancel) {
+                self.reset_focus();
+            }
+            return;
+        };
+        let source = |control| matches!(control, Action(action) if is_source(action));
+        let shown = |control| enabled(control) && targets.iter().any(|&(target, _)| target == control);
+        let target = if source(current) && matches!(dir, Dir::Down) {
+            // Preserve the deliberate source-to-Continue step (or safe Cancel
+            // when not staged), even if that button wraps to a separate row.
+            Some(if self.selected_source().is_some() { Continue } else { Action(Cancel) })
+        } else {
+            // Navigate only targets painted and enabled in this pass. A
+            // wrapped footer is not a single horizontal sequence: take the
+            // nearest physical row first, then align with the current column.
+            let center = rect.center();
+            targets.iter()
+                .filter(|&&(candidate, _)| candidate != current && enabled(candidate))
+                .filter_map(|&(candidate, bounds)| {
+                    let delta = bounds.center() - center;
+                    let same_row = bounds.top() == rect.top();
+                    let score = match dir {
+                        Dir::Left if same_row && delta.x < 0.0 => (-delta.x, 0.0),
+                        Dir::Right if same_row && delta.x > 0.0 => (delta.x, 0.0),
+                        Dir::Up if !same_row && delta.y < 0.0 => (-delta.y, delta.x.abs()),
+                        Dir::Down if !same_row && delta.y > 0.0 => (delta.y, delta.x.abs()),
+                        _ => return None,
+                    };
+                    Some((candidate, score))
+                })
+                .min_by(|(_, a), (_, b)| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)))
+                .map(|(candidate, _)| candidate)
+        };
+        if let Some(target) = target.filter(|&target| shown(target)) {
+            self.set_focus(target);
+        }
+    }
+
     /// Report invalidation must retire a staged source even while confirm is
     /// latched. Otherwise a stale choice can survive repeated A, pointer
     /// activation or navigation and become armed again without a new review.
@@ -1141,9 +1204,17 @@ impl ReviewSession {
         self.activate_control(control, frame)
     }
 
+    #[cfg(test)]
     fn choose_presented_frame_press(
         &mut self, presses: &[(Press, bool)], frame: u64,
-        ready: bool, visible: Option<&[ReviewControl]>, mut focus_moved: impl FnMut(),
+        ready: bool, visible: Option<&[ReviewControl]>, focus_moved: impl FnMut(),
+    ) -> Option<ConflictAction> {
+        self.route_review_press(presses, frame, ready, ReviewPresentation::Logical(visible), focus_moved)
+    }
+
+    fn route_review_press(
+        &mut self, presses: &[(Press, bool)], frame: u64,
+        ready: bool, presentation: ReviewPresentation<'_>, mut focus_moved: impl FnMut(),
     ) -> Option<ConflictAction> {
         // Back vetoes A even when it is an inherited/repeated event. Only a
         // fresh Back on an already-owned review may cancel; an animation on
@@ -1161,11 +1232,17 @@ impl ReviewSession {
             // direction first by dropping every A in that batch; never confirm
             // the old or the not-yet-presented focus (including offline Play).
             if press == Press::A && (repeated || scrolled || moved
-                || visible.is_some_and(|controls| !controls.contains(&self.focused_control()))) {
+                || !presentation.contains(self.focused_control())) {
                 continue;
             }
             let before = self.focused_control();
-            if let Some(action) = self.handle_press(press, frame) { return Some(action); }
+            if let (Press::Move(dir), ReviewPresentation::Painted(targets)) = (press, &presentation) {
+                if !self.retire_stale_source(frame) && self.armed(frame) {
+                    self.move_painted_focus(dir, targets);
+                }
+            } else if let Some(action) = self.handle_press(press, frame) {
+                return Some(action);
+            }
             if matches!(press, Press::Move(_)) && before != self.focused_control() { focus_moved(); }
         }
         None
@@ -1895,7 +1972,7 @@ pub(crate) fn show(
     let pointer_focus = window_focused && input_pass && armed && !hardware_activation
         && ui.input(|i| i.pointer.delta().length_sq() > 0.0);
     let mut clicked = None;
-    let mut visible_controls = Vec::new();
+    let mut visible_targets = Vec::new();
     let summary = session.summary();
     let app_id = session.app_id;
     let game_name = f
@@ -2238,7 +2315,7 @@ pub(crate) fn show(
             paint_meta_card(p, t, s, steam_skin, rect, icon, title, rows, accent);
         }
         let visible = can_show_choice && review_fully_visible(rect, source_clip);
-        if enabled && visible { visible_controls.push(control); }
+        if enabled && visible { visible_targets.push((control, rect)); }
         if ready && enabled && visible {
             let response = ui.interact(rect, session.pointer_control_id(control_identity, control, rect), Sense::click());
             if pointer_focus && response.hovered() {
@@ -2290,7 +2367,7 @@ pub(crate) fn show(
         let enabled = session.control_enabled(control) && (cancel || can_show_choice);
         let rect = Rect::from_min_size(pos2(inner.left(), buttons_top) + offset, vec2(bw, btn_h));
         if !review_fully_visible(rect, modal_clip) { continue; }
-        if enabled { visible_controls.push(control); }
+        if enabled { visible_targets.push((control, rect)); }
         let response = (ready && enabled).then(|| {
             ui.interact(rect, session.pointer_control_id(control_identity, control, rect), Sense::click())
         });
@@ -2344,8 +2421,8 @@ pub(crate) fn show(
     if discarded { session.reset_controls(frame); }
     let ready = ready && !discarded;
     let hardware = if input_visible && input_pass && !discarded {
-        session.choose_presented_frame_press(presses, frame, ready && page == 0,
-            Some(visible_controls.as_slice()), || {
+        session.route_review_press(presses, frame, ready && page == 0,
+            ReviewPresentation::Painted(&visible_targets), || {
                 nav_sound::play_with_policy(Cue::FocusMove, nav_sounds);
             })
     } else { None };
@@ -4991,6 +5068,75 @@ mod tests {
         assert_eq!(local_only.cloud_file_count, 0);
         assert!(!local_only.can_use_cloud);
         assert_eq!(local_only.cloud_size_label(), "\u{2014}");
+    }
+
+    #[test]
+    fn w52_cloud_wrapped_footer_follows_painted_rows_without_spending_confirm() {
+        use ConflictAction::*;
+        use ReviewControl::*;
+
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let card = |x, y, w, h| Rect::from_min_size(pos2(x * scale, y * scale), vec2(w, h) * scale);
+            let mut modal = inert_launch_review();
+            let session = modal.session.as_mut().unwrap();
+            session.login_epoch = 7;
+            session.origin = Some(client::LaunchScope {
+                owner: session.owner, login_epoch: 7, app_id: session.app_id,
+                turn: 9, phase: client::LaunchPhase::Cloud,
+            });
+            let cancel = Action(Cancel);
+            let offline = Action(PlayWithoutSyncing);
+            let cloud = Action(UseCloudWithBackup);
+            let local = Action(KeepLocalUpload);
+            assert!(session.control_enabled(offline));
+            assert_eq!(session.focused_control(), cancel);
+
+            // Long localized actions can occupy their own footer row.
+            // Continue is disabled and is not a navigation target.
+            let targets = [
+                (cloud, card(0.0, 0.0, 150.0, 140.0)),
+                (local, card(160.0, 0.0, 150.0, 140.0)),
+                (cancel, card(145.0, 176.0, 82.0, 44.0)),
+                (offline, card(0.0, 230.0, 250.0, 44.0)),
+            ];
+            let mut cue_count = 0;
+            let mut press = |s: &mut ReviewSession, frame, inputs: &[(Press, bool)]| {
+                s.route_review_press(inputs, frame, true, ReviewPresentation::Painted(&targets),
+                    || cue_count += 1)
+            };
+            assert_eq!(press(session, 11, &[(Press::Move(Dir::Right), false)]), None);
+            assert_eq!(session.focused_control(), cancel, "Right must not wrap into the next row");
+            assert_eq!(press(session, 12, &[(Press::A, false), (Press::Move(Dir::Down), false)]), None);
+            assert_eq!(session.focused_control(), offline);
+            assert_eq!(press(session, 13, &[(Press::Move(Dir::Up), false), (Press::A, false)]), None);
+            assert_eq!(session.focused_control(), cancel, "the preceding footer row is reached before source cards");
+            assert_eq!(press(session, 14, &[(Press::Move(Dir::Up), false)]), None);
+            assert_eq!(session.focused_control(), local);
+            assert_eq!(press(session, 15, &[(Press::Move(Dir::Down), false)]), None);
+            assert_eq!(session.focused_control(), cancel, "an unstaged source returns to safe Cancel");
+            let clipped = &targets[..3];
+            assert_eq!(session.route_review_press(&[(Press::Move(Dir::Down), false)], 16, true,
+                ReviewPresentation::Painted(clipped), || {}), None);
+            assert_eq!(session.focused_control(), cancel, "an unpainted action cannot hold focus");
+            assert_eq!(session.route_review_press(&[(Press::A, false), (Press::B, false)], 17, true,
+                ReviewPresentation::Painted(clipped), || {}), Some(Cancel));
+            assert_eq!(cue_count, 4);
+            assert!(session.selected_source().is_none());
+
+            session.set_focus(local);
+            assert_eq!(session.route_review_press(&[(Press::A, false)], 18, true,
+                ReviewPresentation::Painted(&targets), || {}), None);
+            assert_eq!(session.selected_source(), Some(KeepLocalUpload));
+            let mut with_continue = targets.to_vec();
+            with_continue.push((Continue, card(0.0, 176.0, 135.0, 44.0)));
+            assert_eq!(session.route_review_press(&[(Press::Move(Dir::Down), false), (Press::A, false)],
+                19, true, ReviewPresentation::Painted(&with_continue), || {}), None);
+            assert_eq!(session.focused_control(), Continue);
+            assert_eq!(session.route_review_press(&[(Press::A, true)], 20, true,
+                ReviewPresentation::Painted(&with_continue), || {}), None);
+            assert_eq!(session.route_review_press(&[(Press::A, false)], 21, true,
+                ReviewPresentation::Painted(&with_continue), || {}), Some(KeepLocalUpload));
+        }
     }
 
     #[test]
