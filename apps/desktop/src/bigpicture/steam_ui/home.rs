@@ -240,8 +240,8 @@ pub(crate) enum HomeActivityTarget {
 
 impl HomeActivityTarget {
     pub(crate) fn openable(self) -> bool {
-        matches!(self, Self::Game(_) | Self::Post) || (cfg!(all(target_os = "linux", target_arch = "aarch64"))
-            && matches!(self, Self::Workshop(_, _)))
+        matches!(self, Self::Game(_)) || (cfg!(all(target_os = "linux", target_arch = "aarch64"))
+            && matches!(self, Self::Post | Self::Workshop(_, _)))
     }
 }
 
