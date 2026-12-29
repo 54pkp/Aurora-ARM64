@@ -511,6 +511,41 @@ pub(crate) const fn clamp_color_temp_kelvin(kelvin: u16) -> u16 {
     }
 }
 
+/// Stored as one compare-and-replace tuple so two surfaces cannot silently
+/// combine different tint curves. No entry means the legacy Kelvin path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "[i16; 3]", into = "[i16; 3]")]
+pub(crate) struct NightTint {
+    pub hue_deg: u8,
+    pub peak_pct: u8,
+    pub shadow_pct: i8,
+}
+
+impl Default for NightTint {
+    fn default() -> Self {
+        // Amber at the legacy 3400 K setting, no additional shadow bias.
+        Self { hue_deg: 27, peak_pct: 77, shadow_pct: 0 }
+    }
+}
+
+impl TryFrom<[i16; 3]> for NightTint {
+    type Error = &'static str;
+
+    fn try_from([hue, peak, shadow]: [i16; 3]) -> Result<Self, Self::Error> {
+        if !(0..=60).contains(&hue) || !(50..=100).contains(&peak)
+            || !(-100..=100).contains(&shadow) {
+            return Err("night tint outside supported range");
+        }
+        Ok(Self { hue_deg: hue as u8, peak_pct: peak as u8, shadow_pct: shadow as i8 })
+    }
+}
+
+impl From<NightTint> for [i16; 3] {
+    fn from(tint: NightTint) -> Self {
+        [tint.hue_deg.into(), tint.peak_pct.into(), tint.shadow_pct.into()]
+    }
+}
+
 /// Persistent Night Mode user configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct NightModeConfig {
@@ -523,6 +558,8 @@ pub(crate) struct NightModeConfig {
     pub schedule: NightModeSchedule,
     /// Target color temperature in Kelvin (clamped to `2700..=6500 K`).
     pub color_temp_kelvin: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advanced: Option<NightTint>,
 }
 
 impl Default for NightModeConfig {
@@ -532,6 +569,7 @@ impl Default for NightModeConfig {
             use_schedule: true,
             schedule: NightModeSchedule::default(),
             color_temp_kelvin: DEFAULT_COLOR_TEMP_KELVIN,
+            advanced: None,
         }
     }
 }
@@ -754,7 +792,7 @@ mod w40_until_morning {
     fn at(t: i64, minute: u16) -> NightWallTime { NightWallTime { unix_seconds: t, minute } }
     fn config(scheduled: bool) -> NightModeConfig {
         NightModeConfig { enabled: scheduled, use_schedule: scheduled,
-            schedule: NightModeSchedule::from_hm(21, 0, 5, 0), color_temp_kelvin: 3700 }
+            schedule: NightModeSchedule::from_hm(21, 0, 5, 0), color_temp_kelvin: 3700, advanced: None }
     }
 
     #[test]
@@ -1690,6 +1728,7 @@ mod tests {
             use_schedule: true,
             schedule: NightModeSchedule::from_hm(22, 0, 7, 0),
             color_temp_kelvin: 3200,
+            advanced: None,
         };
         let sdr = cfg.evaluate_with_output(90, false, false);
         assert_eq!(sdr.status, NightModeStatus::Active);
@@ -1709,12 +1748,33 @@ mod tests {
     }
 
     #[test]
+    fn w52_night_tint_is_optional_bounded_and_atomically_replaced() {
+        let old = NightModeConfig::default();
+        let mut raw = serde_json::to_value(old).unwrap();
+        assert!(raw.get("advanced").is_none());
+        assert_eq!(serde_json::from_value::<NightModeConfig>(raw.clone()).unwrap(), old);
+        for bad in [[-1, 50, 0], [61, 90, 0], [0, 49, 0], [0, 101, 0], [0, 50, -101], [0, 50, 101]] {
+            assert!(serde_json::from_value::<NightTint>(serde_json::json!(bad)).is_err());
+        }
+        raw["future"] = serde_json::json!(42);
+        let low = NightModeConfig { advanced: Some(NightTint::try_from([0, 50, -100]).unwrap()), ..old };
+        let high = NightModeConfig { advanced: Some(NightTint::try_from([60, 100, 100]).unwrap()), ..old };
+        assert_eq!(merge_preference_fields(&old, &low, &old, &mut raw).unwrap(), low);
+        assert!(merge_preference_fields(&old, &high, &low, &mut raw).is_err());
+        assert_eq!(merge_preference_fields(&low, &high, &low, &mut raw).unwrap(), high);
+        assert_eq!(merge_preference_fields(&high, &old, &high, &mut raw).unwrap(), old);
+        assert!(raw.get("advanced").is_none());
+        assert_eq!(raw["future"], 42);
+    }
+
+    #[test]
     fn night_mode_config_serde_round_trip() {
         let cfg = NightModeConfig {
             enabled: true,
             use_schedule: true,
             schedule: NightModeSchedule::from_hm(21, 30, 6, 45),
             color_temp_kelvin: 3600,
+            advanced: None,
         };
         let json = serde_json::to_string(&cfg).expect("serialize NightModeConfig");
         let decoded: NightModeConfig =

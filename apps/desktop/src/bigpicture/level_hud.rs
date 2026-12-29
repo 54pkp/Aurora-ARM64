@@ -28,15 +28,19 @@ fn level_routes(s: &SystemStatus) -> (bool, bool) {
     { let _ = s; (true, true) }
 }
 
+fn measured_percent(value: Option<u8>) -> Option<u8> {
+    value.filter(|&pct| pct <= 100)
+}
+
 impl Kind {
     pub(super) fn volume(s: &SystemStatus) -> Self {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let pending = s.controls.pending_audio && s.controls.current.is_some() && s.volume_percent.is_some();
+        let pending = s.controls.pending_audio && s.controls.current.is_some() && measured_percent(s.volume_percent).is_some();
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let pending = false;
         let (route, _) = level_routes(s);
         Self::Volume {
-            percent: route.then_some(s.volume_percent).flatten(),
+            percent: route.then_some(measured_percent(s.volume_percent)).flatten(),
             muted: route && s.volume_muted,
             available: route && (s.can_set_volume || pending),
         }
@@ -48,8 +52,8 @@ impl Kind {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let pending = false;
         let (_, route) = level_routes(s);
-        Self::Brightness { percent: route.then_some(s.brightness_percent).flatten(),
-            available: route && (s.can_set_brightness || (pending && s.brightness_percent.is_some())) }
+        Self::Brightness { percent: route.then_some(measured_percent(s.brightness_percent)).flatten(),
+            available: route && (s.can_set_brightness || (pending && measured_percent(s.brightness_percent).is_some())) }
     }
 
     fn display(self) -> (&'static str, String, Option<u8>) {
@@ -64,11 +68,14 @@ impl Kind {
             };
             return (label, why.into(), None);
         }
+        // A malformed/sentinel level is unknown, not a real 100% or
+        // audible zero. Even a cached mute needs current valid evidence.
+        let percent = measured_percent(percent);
         // volume_muted is a nonoptional cached bool. It is only a
         // current audible-zero witness together with a known volume readout.
         if muted && percent.is_some() { return (label, t!("Muted").into(), Some(0)); }
         match percent {
-            Some(p) => (label, format!("{}%", p.min(100)), Some(p.min(100))),
+            Some(p) => (label, format!("{p}%"), Some(p)),
             None => (label, t!("Unavailable").into(), None),
         }
     }
@@ -132,8 +139,13 @@ fn level_rect(screen: Rect, toast_anchor: Align2) -> Option<Rect> {
     level_rect_scaled(screen, toast_anchor, 1.0)
 }
 
+fn bounded_text_factor(factor: f32) -> f32 {
+    if factor.is_finite() { factor.clamp(1.0, 1.5) } else { 1.0 }
+}
+
 fn level_rect_scaled(screen: Rect, toast_anchor: Align2, text_factor: f32) -> Option<Rect> {
     use super::steam_skin_overlay::compute_toast_rect_in_corner;
+    let text_factor = bounded_text_factor(text_factor);
     let height = 44.0 + 18.0 * (text_factor - 1.0);
     if !screen.is_finite() || screen.width() < 108.0 || screen.height() < height + 4.0 { return None; }
     let card = compute_toast_rect_in_corner(screen, toast_anchor, 0.0);
@@ -144,7 +156,8 @@ fn level_rect_scaled(screen: Rect, toast_anchor: Align2, text_factor: f32) -> Op
     } else {
         (left, (card.left() - 8.0).min(right))
     };
-    let inset = (screen.height() * 0.05).clamp(4.0, 36.0).min(screen.height() - height);
+    let inset = (screen.height() * 0.05).clamp(4.0, 36.0)
+        .min((screen.height() - height) * 0.5);
     let (lo, hi, y) = if hi - lo >= 84.0 {
         (lo, hi, screen.top() + inset)
     } else {
@@ -322,19 +335,19 @@ impl LevelHud {
         if level_target(s, entry.kind).as_ref() != Some(target) { return false; }
         let (key, value, muted) = match entry.kind {
             Kind::Volume { percent: Some(value), muted, available: true }
-                if s.volume_percent == Some(value) && s.volume_muted == muted => ("volume", value, muted),
+                if measured_percent(s.volume_percent) == Some(value) && s.volume_muted == muted => ("volume", value, muted),
             Kind::Brightness { percent: Some(value), available: true }
-                if s.brightness_percent == Some(value) => ("brightness", value, false),
+                if measured_percent(s.brightness_percent) == Some(value) => ("brightness", value, false),
             _ => return false,
         };
-        qam.is_some_and(|drawer| drawer.painted_hud_level(ctx, s, key, value.min(100), muted, page_visit))
+        qam.is_some_and(|drawer| drawer.painted_hud_level(ctx, s, key, value, muted, page_visit))
     }
 
     pub(super) fn show(&mut self, kind: Kind, now: f64) {
         // Hardware-key handlers can present the queued value before the
         // worker confirms it. Keep what was shown separate from the baseline.
         if let Kind::Brightness { percent, available: true } = kind {
-            self.shown_light = percent;
+            self.shown_light = measured_percent(percent);
         }
         self.publish(kind, now);
     }
@@ -387,8 +400,8 @@ impl LevelHud {
         // card. The next genuine sample seeds a new baseline. A fresh key
         // can still show the appropriate unavailable feedback.
         let (audio_route, light_route) = level_routes(s);
-        let audio_readable = audio_route && s.volume_percent.is_some();
-        let light_readable = light_route && s.brightness_percent.is_some();
+        let audio_readable = audio_route && measured_percent(s.volume_percent).is_some();
+        let light_readable = light_route && measured_percent(s.brightness_percent).is_some();
         if !audio_readable {
             self.volume = None;
             if self.entry.is_some_and(|e| matches!(e.kind,
@@ -409,7 +422,7 @@ impl LevelHud {
         let mut change = None;
         let mut correction = false;
         if !light_pending {
-            let observed = light_route.then_some(s.brightness_percent).flatten();
+            let observed = light_route.then_some(measured_percent(s.brightness_percent)).flatten();
             let announced = self.shown_light.take();
             correction = announced.zip(observed).is_some_and(|(shown, actual)| shown != actual);
             if correction || (announced.is_none()
@@ -423,7 +436,7 @@ impl LevelHud {
             self.light = observed;
         }
         if !audio_pending {
-            let value = audio_route.then_some(s.volume_percent).flatten()
+            let value = audio_route.then_some(measured_percent(s.volume_percent)).flatten()
                 .map(|p| (p, s.volume_muted));
             if !correction && self.volume.zip(value).is_some_and(|(a, b)| a != b) {
                 change = Some(Kind::volume(s));
@@ -465,7 +478,7 @@ impl LevelHud {
             let corner = super::system::notif_rules::live_policy().corner;
             let anchor = super::steam_skin_overlay::policy_toast_anchor(corner);
             let mut screen = ctx.content_rect();
-            let text_factor = if steam { crate::shell::steam_notice_text_factor(ctx) } else { 1.0 };
+            let text_factor = bounded_text_factor(if steam { crate::shell::steam_notice_text_factor(ctx) } else { 1.0 });
             if steam && let Some(footer) = crate::shell::steam_footer_safe_rect(ctx) {
                 screen.max.y = screen.bottom().min(footer.top());
             }
@@ -483,7 +496,7 @@ impl LevelHud {
         let alpha = if slide { 1.0 } else { self.alpha(now, reduced, qam).unwrap() };
         let (label, value, percent) = e.kind.display();
         let mut screen = ctx.content_rect();
-        let text_factor = if steam { crate::shell::steam_notice_text_factor(ctx) } else { 1.0 };
+        let text_factor = bounded_text_factor(if steam { crate::shell::steam_notice_text_factor(ctx) } else { 1.0 });
         if steam && let Some(footer) = crate::shell::steam_footer_safe_rect(ctx) {
             screen.max.y = screen.bottom().min(footer.top());
         }
@@ -492,31 +505,33 @@ impl LevelHud {
         let toward_edge = if bounds.center().y <= screen.center().y { -1.0 } else { 1.0 };
         let dy = if slide && !reduced { toward_edge * VOLUME_TRAVEL * e.volume_hidden(now) } else { 0.0 };
         let size = bounds.size();
-        let top = bounds.min;
-        let (bg, fg, rail, fill) = if steam {
+         let (bg, fg, rail, fill) = if steam {
             (SpPalette::GREYNEUTRAL_2, SpPalette::HIGH_EMPHASIS, SpPalette::GREYNEUTRAL_6, SpPalette::BLUE_8)
         } else { (theme.raised, theme.text, theme.border, theme.accent) };
-        egui::Area::new(Id::unique("bp-hardware-level-hud")).order(Order::Foreground)
-            .interactable(false).movable(false).fade_in(false).default_size(size).fixed_pos(top).show(ctx, |ui| {
-                ui.set_min_size(size);
-                // Keep the passive surface and its input/notice exclusion fixed. Only ink slides.
-                let slot = Rect::from_min_size(ui.min_rect().min, size);
-                let r = slot.translate(vec2(0.0, dy));
-                let p = ui.painter().with_clip_rect(slot);
-                p.rect_filled(r, 22, bg.gamma_multiply(alpha));
-                let fg = fg.gamma_multiply(alpha);
-                let font = FontId::proportional(14.0 * text_factor);
-                let extra = size.y - 44.0;
-                let text_rect = Rect::from_min_max(r.min + vec2(16.0, 0.0),
-                    pos2(r.right() - 16.0, r.top() + 26.0 + extra));
-                paint_level_text(&p, text_rect, r.top() + 14.0 + extra * 0.5,
-                    label, &value, font, fg, percent.is_some() && value.ends_with('%'));
-                let bar = Rect::from_min_max(r.min + vec2(16.0, 29.0 + extra), pos2(r.right() - 16.0, r.top() + 33.0 + extra));
-                p.rect_filled(bar, 2, rail.gamma_multiply(alpha));
-                if let Some(pct) = percent.filter(|&p| p > 0) {
-                    p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * f32::from(pct) / 100.0, bar.height())), 2, fill.gamma_multiply(alpha));
-                }
-            });
+        // The same-pass exclusion is the actual absolute paint slot.
+        // An Area can perform an invisible sizing pass or inherit an old
+        // size/position when text scale and viewport change. Passive feedback
+        // needs neither an Area nor an input/focus registration.
+        let slot = bounds;
+        let r = slot.translate(vec2(0.0, dy));
+        let p = ctx.layer_painter(egui::LayerId::new(Order::Foreground,
+            Id::unique("bp-hardware-level-hud"))).with_clip_rect(slot);
+        p.rect_filled(r, 22, bg.gamma_multiply(alpha));
+        let fg = fg.gamma_multiply(alpha);
+        let font = FontId::proportional(14.0 * text_factor);
+        let extra = size.y - 44.0;
+        let text_rect = Rect::from_min_max(r.min + vec2(16.0, 0.0),
+            pos2(r.right() - 16.0, r.top() + 26.0 + extra));
+        paint_level_text(&p, text_rect, r.top() + 14.0 + extra * 0.5,
+            label, &value, font, fg, percent.is_some() && value.ends_with('%'));
+        let bar = Rect::from_min_max(r.min + vec2(16.0, 29.0 + extra),
+            pos2(r.right() - 16.0, r.top() + 33.0 + extra));
+        p.rect_filled(bar, 2, rail.gamma_multiply(alpha));
+        if let Some(pct) = percent.filter(|&p| p > 0) {
+            p.rect_filled(Rect::from_min_size(bar.min,
+                vec2(bar.width() * f32::from(pct) / 100.0, bar.height())),
+                2, fill.gamma_multiply(alpha));
+        }
     }
 
     // Animate only transitions. A static card has one deadline, to fade or disappear.
@@ -799,7 +814,7 @@ mod tests {
                 _ => None,
             })
         };
-        let _ = frame(0.0, false, false); // First egui Area pass measures its surface.
+        let _ = frame(0.0, false, false); // Initial entrance can be fully outside its clip.
         let (rest, clip) = frame(0.5, false, false).unwrap();
         for passive in [false, true] {
             let mid = VOLUME_SLIDE * 0.305;
@@ -836,6 +851,66 @@ mod tests {
         s.brightness_percent = Some(50);
         h.observe(&s, 1.0, false);
         assert_eq!(h.entry.unwrap().kind, Kind::brightness(&s));
+    }
+
+    #[test]
+    fn w52_invalid_level_is_unknown_and_recovery_reseeds_current_target() {
+        assert_eq!(Kind::Volume { percent: Some(255), muted: true, available: true }.display().2, None);
+        assert_eq!(Kind::Brightness { percent: Some(101), available: true }.display().2, None);
+        for is_volume in [true,false] {
+            let mut h=LevelHud::default();
+            let mut s=SystemStatus { volume_percent:Some(34),brightness_percent:Some(40),
+                can_set_volume:true,can_set_brightness:true,..Default::default() };
+            let kind=|s: &SystemStatus| if is_volume { Kind::volume(s) } else { Kind::brightness(s) };
+            h.observe(&s,0.0,false);
+            h.show_for(&s,kind(&s),0.1);
+            assert!(h.alive(0.1));
+            if is_volume { s.volume_percent=Some(255); s.volume_muted=true; }
+            else { s.brightness_percent=Some(101); }
+            assert_eq!(kind(&s).display().2,None);
+            h.observe(&s,0.2,false);
+            assert!(h.entry.is_none());
+            if is_volume { s.volume_percent=Some(100); s.volume_muted=false; }
+            else { s.brightness_percent=Some(100); }
+            h.observe(&s,0.25,false);
+            assert!(h.entry.is_none(),"valid recovery must seed, not replay invalid baseline");
+            if is_volume { s.volume_percent=Some(0); } else { s.brightness_percent=Some(0); }
+            h.observe(&s,0.3,false);
+            assert_eq!(h.entry.unwrap().kind.display().2,Some(0));
+        }
+    }
+
+    #[test]
+    fn w52_first_scaled_hardware_pass_paints_its_exact_current_safe_slot() {
+        let ctx=Context::default();
+        let theme=ui::Theme::default();
+        let mut h=LevelHud::default();
+        h.show(volume(100),0.0);
+        for (scale,origin,size) in [
+            (1.0,pos2(17.0,8.0),vec2(640.0,420.0)),
+            (1.5,pos2(31.0,21.0),vec2(420.0,380.0)),
+        ] {
+            let screen=Rect::from_min_size(origin,size);
+            let mut reserved=None;
+            let mut out=ctx.run_ui(egui::RawInput { screen_rect:Some(screen),..Default::default() },|ui| {
+                let viewport=ui.ctx().content_rect();
+                let footer=Rect::from_min_max(pos2(viewport.left(),viewport.bottom()-22.0),viewport.max);
+                crate::shell::set_steam_chrome_footprint(ui.ctx(),footer,scale,None,false);
+                reserved=h.publish_exclusion(ui.ctx(),0.25,false,true);
+                let slot=reserved.unwrap();
+                assert!(viewport.contains_rect(slot) && slot.bottom()<=footer.top());
+                assert!((slot.height()-(44.0+18.0*(scale-1.0))).abs()<0.01);
+                h.paint_frame(ui.ctx(),&theme,0.25,true,false,true);
+            });
+            let slot=reserved.unwrap();
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Rect(r)
+                if r.fill==SpPalette::GREYNEUTRAL_2 && r.rect==slot && shape.clip_rect==slot)),
+                "no delayed sizing pass or stale prior geometry");
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Text(t)
+                if t.galley.text()=="100%" && !t.galley.elided
+                && slot.expand(0.5).contains_rect(t.visual_bounding_rect()))));
+            out.textures_delta.clear();
+        }
     }
 
     #[test]
@@ -878,6 +953,32 @@ mod tests {
             assert_eq!(h.entry.unwrap().kind, kind(&s));
             assert!(timer.poll(&h, 0.4, true, true, true).0);
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w52_replaced_output_serial_retires_old_card_even_when_level_matches() {
+        use super::super::system::{Output,Target};
+        let output=|serial|Output { target:Target::Wire{id:7,serial,name:"fixture-sink".into()},
+            label:"Fixture speakers".into() };
+        let mut h=LevelHud::default();
+        let mut timer=LayerHudTimer::default();
+        let mut s=SystemStatus{volume_percent:Some(48),can_set_volume:true,..Default::default()};
+        s.controls.current=Some(output(10));
+        h.observe(&s,0.0,false);
+        h.show_for(&s,Kind::volume(&s),0.1);
+        assert!(timer.poll(&h,0.1,true,true,true).0);
+        // Even identical node/name/percentage cannot reuse the old output serial.
+        s.controls.current=Some(output(11));
+        h.observe(&s,0.2,false);
+        assert!(h.entry.is_none());
+        assert_eq!(timer.poll(&h,0.2,true,true,true),(true,None));
+        h.observe(&s,0.3,false);
+        assert!(h.entry.is_none());
+        s.volume_percent=Some(52);
+        h.observe(&s,0.4,false);
+        assert_eq!(h.entry.unwrap().kind.display().2,Some(52));
+        assert_eq!(h.target.as_ref(),Some(&LevelTarget::Volume(output(11))));
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

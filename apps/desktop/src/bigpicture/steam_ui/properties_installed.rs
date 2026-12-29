@@ -31,6 +31,83 @@
         fn installed_panel_available(base_enabled: bool, copy_live: bool, busy: bool) -> bool {
             base_enabled && copy_live && !busy
         }
+        fn installed_root_retired(row: Id, availability: [(Id, bool); 4]) -> bool {
+            availability.into_iter().any(|(id, available)| id == row && !available)
+        }
+        // The stock warning painter deliberately truncates at three lines.
+        // A review is different: the actual safety text must have room before
+        // either action is presented, even with unbroken translated words.
+        fn installed_warning_text(p: &egui::Painter, detail: &str, width: f32, s: f32)
+            -> (f32, std::sync::Arc<egui::Galley>) {
+            let icon_w = paint::text_width(p, icons::WARNING, w::font(16.0 * s));
+            let inset = 24.0 * s + icon_w;
+            let mut job = egui::text::LayoutJob::simple(detail.to_owned(),
+                w::font(SpTypography::ACTIVITY_META * s), SpPalette::HIGH_EMPHASIS,
+                (width - inset - 12.0 * s).max(1.0));
+            job.wrap.break_anywhere = true;
+            (inset, p.layout_job(job))
+        }
+        fn installed_review_required_width(p: &egui::Painter, icon: &str, label: &str, s: f32) -> f32 {
+            paint::text_width(p, icon, w::font(16.0 * s))
+                + paint::text_width(p, label, w::font_bold(SpTypography::FIELD_LABEL * s))
+                + 36.0 * s
+        }
+        // Use the ordinary two-button geometry whenever the real painted
+        // labels fit. Otherwise stack the actions, not their targets. Extremely
+        // narrow buttons get a measured full label instead of an ellipsis.
+        fn installed_review_controls(p: &egui::Painter, x: f32, y: f32, width: f32,
+            s: f32, cancel: &str, confirm: &str)
+            -> (Rect, Rect, Option<std::sync::Arc<egui::Galley>>, Option<std::sync::Arc<egui::Galley>>) {
+            let gap = 12.0 * s;
+            let compact = ((width - gap) * 0.5).min(240.0 * s);
+            let cancel_need = installed_review_required_width(p, icons::X, cancel, s);
+            let confirm_need = installed_review_required_width(p, icons::TRASH, confirm, s);
+            let stacked = compact < cancel_need.max(confirm_need)
+                || compact < paint::MIN_HIT_TARGET_PX;
+            let button_w = if stacked { width } else { compact };
+            let wrap = |label: &str, need: f32| {
+                (need > button_w).then(|| {
+                    let pad = (14.0 * s).min(button_w * 0.12);
+                    let mut job = egui::text::LayoutJob::simple(label.to_owned(),
+                        w::font_bold(SpTypography::FIELD_LABEL * s), Color32::PLACEHOLDER,
+                        (button_w - 2.0 * pad).max(1.0));
+                    job.wrap.break_anywhere = true;
+                    p.layout_job(job)
+                })
+            };
+            let cancel_text = wrap(cancel, cancel_need);
+            let confirm_text = wrap(confirm, confirm_need);
+            let button_height = |text: Option<&std::sync::Arc<egui::Galley>>| {
+                paint::row_height(48.0, s).max(text.map_or(0.0, |g| g.size().y + 16.0 * s))
+            };
+            let a = Rect::from_min_size(pos2(x, y), vec2(button_w, button_height(cancel_text.as_ref())));
+            let b = Rect::from_min_size(
+                if stacked { pos2(x, a.bottom() + gap) } else { pos2(a.right() + gap, y) },
+                vec2(button_w, button_height(confirm_text.as_ref())));
+            (a, b, cancel_text, confirm_text)
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn installed_review_button(ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
+            icon: &str, label: &str, kind: SpButtonKind, wrapped: Option<&std::sync::Arc<egui::Galley>>, s: f32) -> bool {
+            let neutral = kind == SpButtonKind::Neutral;
+            let hit = primitives::sp_button(ui, focus, id, rect, clip,
+                wrapped.is_none().then_some(icon), if wrapped.is_some() { "" } else { label },
+                kind, None, s);
+            if let Some(galley) = wrapped {
+                let p = ui.painter().with_clip_rect(rect.intersect(clip));
+                let ink = if hit.focused && neutral { SpPalette::FOCUS_INK } else { SpPalette::HIGH_EMPHASIS };
+                paint::line_galley(&p, rect.center(), Align2::CENTER_CENTER, label, galley.clone(), ink);
+                paint::qa_record_control(&p, rect.intersect(clip), label);
+                record_qa_focus_label(id, rect, clip, hit.focused, label);
+            }
+            // Use the stock button's complete expanded hit target, not just
+            // its visual bounds. Clipped input may only reveal the control.
+            let target = Rect::from_center_size(rect.center(), vec2(
+                rect.width().max(paint::MIN_HIT_TARGET_PX),
+                rect.height().max(paint::MIN_HIT_TARGET_PX)));
+            hit.activated && complete_row_clip(target, clip)
+                && complete_row_clip(target, ui.clip_rect())
+        }
         fn installed_move_input(copy: Id, viewing_picker: bool, locale: &str, game_language: &str) -> Id {
             copy.with((viewing_picker, locale, game_language))
         }
@@ -68,6 +145,36 @@
             assert!(!installed_panel_available(true, true, true));
             assert!(!installed_panel_available(false, true, false));
             assert!(!installed_panel_available(true, false, false));
+            let before = [(move_id, false), (verify_id, true), (manage_id, true), (scan, true)];
+            let after = [(move_id, true), (verify_id, true), (manage_id, true), (scan, false)];
+            assert!(!installed_root_retired(scan, before));
+            assert!(installed_root_retired(scan, after));
+            assert!(!installed_root_retired(move_id, after));
+            assert!(!installed_root_retired(Id::new("unrelated"), after));
+            assert_eq!(installed_return_target(Some(scan),move_id,verify_id,manage_id,true,true,true,None),move_id);
+            // Use actual measured galleys, not guessed character counts.
+            static REVIEW_FIXTURES: std::sync::Once = std::sync::Once::new();
+            REVIEW_FIXTURES.call_once(|| {
+                let p = ui.painter();
+                let warning = "Confirmer le nettoyage · Keine gespeicherten Spiele entfernen · ".repeat(8);
+                let long = "Confirmer le nettoyage des fichiers de compatibilité";
+                for scale in [1.0, 1.42, 1.5] {
+                    let width = 160.0 * scale;
+                    let (inset, g) = installed_warning_text(p, &warning, width, scale);
+                    assert!(g.rows.len() > 3);
+                    assert!(!g.elided);
+                    assert!(g.size().x <= (width - inset - 12.0 * scale).max(1.0) + 1.0);
+                    let (a, b, _, text) = installed_review_controls(p, 20.0, 30.0, width, scale, "Annuler", long);
+                    assert!(b.top() > a.bottom());
+                    assert!(a.right() <= 20.0 + width + 0.01 && b.right() <= 20.0 + width + 0.01);
+                    let g = text.expect("long translated action must wrap in narrow pane");
+                    assert!(!g.elided);
+                    assert!(b.height() >= g.size().y + 16.0 * scale - 0.01);
+                    let (a, b, ca, cb) = installed_review_controls(p, 0.0, 0.0, 800.0 * scale, scale, "Cancel", "Confirm");
+                    assert_eq!(a.top(), b.top());
+                    assert!(a.right() < b.left() && ca.is_none() && cb.is_none());
+                }
+            });
         }
         let clip = clip.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
         let back_key = installed_back_key(ui.ctx());
@@ -518,9 +625,10 @@
             let return_to=|opener:Option<Id>|installed_return_target(opener,move_id,verify_id,manage_id,
                 move_block.is_none(),verify_ready,manage_ready,can_rescan.then_some(scan_id));
             let stale_root=if panel.is_none(){
-                [pending_focus,bp.focus.current].into_iter().flatten().find(|row|
-                    (*row==move_id&&move_block.is_some())||(*row==verify_id&&!verify_ready)
-                    ||(*row==manage_id&&!manage_ready))
+                let availability = [(move_id, move_block.is_none()), (verify_id, verify_ready),
+                    (manage_id, manage_ready), (scan_id, can_rescan)];
+                [pending_focus,bp.focus.current].into_iter().flatten()
+                    .find(|row| installed_root_retired(*row, availability))
             }else{None};
             let closing=closing||stale_root.is_some();
             let fresh=fresh&&!closing;
@@ -975,8 +1083,14 @@
                                 t!("Cancel touches zero files. Never touches saves, shared runtimes, or other games.")
                             )
                         };
-                        let callout = Rect::from_min_size(pos2(left, y), vec2(width, 68.0 * s));
-                        primitives::sp_warning_callout(ui.painter(), callout, &detail, true, s);
+                        let p = ui.painter().with_clip_rect(clip);
+                        let (inset, warning) = installed_warning_text(&p, &detail, width, s);
+                        let callout = Rect::from_min_size(pos2(left, y),
+                            vec2(width, (68.0 * s).max(warning.size().y + 20.0 * s)));
+                        primitives::sp_warning_callout(&p, callout, "", true, s);
+                        paint::line_galley(&p.with_clip_rect(callout.intersect(clip)),
+                            pos2(left + inset, callout.center().y), Align2::LEFT_CENTER,
+                            &detail, warning, SpPalette::HIGH_EMPHASIS);
                         y = callout.bottom() + 10.0 * s;
 
                         let cancel_id = Id::unique(("bp-manage-clean-cancel", id));
@@ -987,49 +1101,28 @@
                             &mut bp.preferred,
                             &mut bp.focus.current,
                         );
-                        let btn_w = ((width - 12.0 * s) * 0.5).min(240.0 * s);
-                        let btn_h = paint::row_height(48.0, s);
-                        let cancel_rect = Rect::from_min_size(pos2(left, y), vec2(btn_w, btn_h));
-                        let confirm_rect = Rect::from_min_size(
-                            pos2(cancel_rect.right() + 12.0 * s, y),
-                            vec2(btn_w, btn_h),
-                        );
-                        let cancel_hit = primitives::sp_button(
-                            ui,
-                            &mut bp.focus,
-                            cancel_id,
-                            cancel_rect,
-                            clip,
-                            Some(icons::X),
-                            t!("Cancel"),
-                            SpButtonKind::Neutral,
-                            None,
-                            s,
-                        );
-                        let confirm_hit = primitives::sp_button(
-                            ui,
-                            &mut bp.focus,
-                            Id::unique(("bp-manage-clean-confirm", id)),
-                            confirm_rect,
-                            clip,
-                            Some(icons::TRASH),
-                            t!("Confirm cleanup"),
-                            if cleanup_locked || plan.targets.is_empty() {
+                        let cancel_label = t!("Cancel");
+                        let confirm_label = t!("Confirm cleanup");
+                        let (cancel_rect, confirm_rect, cancel_text, confirm_text) =
+                            installed_review_controls(ui.painter(), left, y, width, s, cancel_label, confirm_label);
+                        let cancel_hit = installed_review_button(ui, &mut bp.focus, cancel_id,
+                            cancel_rect, clip, icons::X, cancel_label, SpButtonKind::Neutral,
+                            cancel_text.as_ref(), s);
+                        let confirm_hit = installed_review_button(ui, &mut bp.focus,
+                            Id::unique(("bp-manage-clean-confirm", id)), confirm_rect, clip,
+                            icons::TRASH, confirm_label, if cleanup_locked || plan.targets.is_empty() {
                                 SpButtonKind::Neutral
                             } else {
                                 SpButtonKind::Danger
-                            },
-                            None,
-                            s,
-                        );
-                        if cancel_hit.activated && fresh {
+                            }, confirm_text.as_ref(), s);
+                        if cancel_hit && fresh {
                             bp.manage.cancel_inline_confirm(&mut bp.focus);
                             pending_focus = Some(match plan.scope {
                                 local::manage::CleanupScope::ShaderCache => shader_id,
                                 local::manage::CleanupScope::CompatPrefix => compat_id,
                             });
                             ui.ctx().request_repaint();
-                        } else if confirm_hit.activated && fresh {
+                        } else if confirm_hit && fresh {
                             if cleanup_locked {
                                 manage::notify_locked(
                                     bp,

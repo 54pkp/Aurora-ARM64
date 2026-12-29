@@ -6411,13 +6411,34 @@ fn armada_power_choice(rows: &mut DrawerRows<'_>, step: Step, value: &str) -> (i
 
 // egui's nearby-widget click radius may select a button outside its face.
 // This mode switch requires the real primary-button origin and release in
-// the clipped face, still owned by the same mode/geometry. Keep controller
-// activation independent, and never replay the same input in a second pass.
+// the clipped face, still owned by the same mode/geometry and current QAM
+// account/game/visit/profile scope. Keep controller activation independent,
+// and never replay the same input in a second pass.
+#[derive(Clone, Copy, PartialEq)]
+struct ViewModePointerScope {
+    owner: egui::Id,
+    profile: Option<(Option<AppId>, bool, bool)>,
+    viewport: egui::Rect,
+}
+
+fn view_mode_pointer_scope(gate: &super::QamPerfEditGate, number: u64) -> Option<ViewModePointerScope> {
+    let frame = gate.current.as_ref()?;
+    if frame.number != number || !frame.input.eligible || !frame.input.touch
+        || !frame.viewport.is_finite() || !frame.viewport.is_positive()
+        || gate.used_frame == Some(number)
+    { return None; }
+    // A genuinely loading profile has profile=None. It may still expand or
+    // collapse this presentation, but cannot donate a gesture to a loaded
+    // profile or another owner, even when the physical face is unchanged.
+    Some(ViewModePointerScope { owner: frame.owner, profile: frame.profile, viewport: frame.viewport })
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct ViewModePointerBinding {
     face: egui::Rect,
     visible: egui::Rect,
     mode: egui::Id,
+    scope: ViewModePointerScope,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -6535,15 +6556,28 @@ fn view_mode_button(rows: &mut DrawerRows<'_>, label: &str) -> bool {
     let transform = ctx.layer_transform_to_global(rows.ui.layer_id()).unwrap_or_default();
     let face = transform * face;
     let visible = transform * visible;
-    let binding = (active && rows.ui.is_visible() && hit.response.is_some()
+    let scope = ctx.data(|data| data.get_temp::<super::QamPerfEditGate>(super::qam_perf_edit_key())
+        .and_then(|gate| view_mode_pointer_scope(&gate, frame)));
+    let binding = if active && rows.ui.is_visible() && hit.response.is_some()
         && super::super::handoff::focused(ctx) && face.is_finite()
-        && visible.is_finite() && visible.is_positive())
-        .then_some(ViewModePointerBinding { face, visible, mode });
+        && visible.is_finite() && visible.is_positive()
+    {
+        scope.map(|scope| ViewModePointerBinding { face, visible, mode, scope })
+    } else { None };
     let mut gesture = ctx.data(|d| d.get_temp::<ViewModeActivation>(key)).unwrap_or_default();
     let accepted = rows.ui.input(|i| gesture.observe(frame, binding, &i.events,
         i.pointer.primary_down(), pointer_click, non_pointer));
-    ctx.data_mut(|d| d.insert_temp(key, gesture));
-    accepted
+    ctx.data_mut(|d| {
+        d.insert_temp(key, gesture);
+        if !accepted || non_pointer { return accepted; }
+        let Some(binding) = binding else { return false; };
+        let gate = d.get_temp_mut_or_default::<super::QamPerfEditGate>(super::qam_perf_edit_key());
+        // A pointer release must consume only its own current, eligible
+        // presentation. Retire another row's edit or a new scope this pass.
+        if view_mode_pointer_scope(gate, frame) != Some(binding.scope) { return false; }
+        gate.used_frame = Some(frame);
+        true
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -6983,6 +7017,7 @@ fn w17_view_mode_pointer_witness_is_single_use_and_mode_scoped() {
     let face = egui::Rect::from_min_max(pos2(10., 10.), pos2(60., 50.));
     let binding = ViewModePointerBinding {
         face, visible: face, mode: egui::Id::unique("basic"),
+        scope: ViewModePointerScope { owner: egui::Id::unique("game-a"), profile: Some((None, false, false)), viewport: face },
     };
     let other = ViewModePointerBinding { mode: egui::Id::unique("advanced"), ..binding };
     let primary = |pressed| egui::Event::PointerButton {
@@ -7003,6 +7038,91 @@ fn w17_view_mode_pointer_witness_is_single_use_and_mode_scoped() {
     assert!(!g.observe(11, Some(other), &[primary(true)], true, false, false));
     let moved = ViewModePointerBinding { face: other.face.translate(vec2(0., 1.)), ..other };
     assert!(!g.observe(12, Some(moved), &[primary(false)], false, true, false));
+    // Same visible coordinates and mode, but a different game/account/login,
+    // current profile, or viewport cannot inherit the held pointer.
+    for (i, scope) in [
+        ViewModePointerScope { owner: egui::Id::unique("game-b"), ..binding.scope },
+        ViewModePointerScope { profile: Some((Some(42), false, false)), ..binding.scope },
+        ViewModePointerScope { viewport: face.translate(vec2(1., 0.)), ..binding.scope },
+        ViewModePointerScope { profile: None, ..binding.scope },
+    ].into_iter().enumerate() {
+        let start = 20 + 4 * i as u64;
+        let replacement = ViewModePointerBinding { scope, ..binding };
+        assert!(!g.observe(start, Some(binding), &[primary(true)], true, false, false));
+        assert!(!g.observe(start + 1, Some(replacement), &[primary(false)], false, true, false));
+        assert!(!g.observe(start + 2, Some(replacement), &[primary(true)], true, false, false));
+        assert!(g.observe(start + 3, Some(replacement), &[primary(false)], false, true, false));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_view_mode_real_pointer_releases_only_current_profile_owner_and_viewport() {
+    use super::super::focus::Place;
+    use super::super::steam_ui::qam::performance;
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    paint::set_reduced_motion_ctx(&ctx, true);
+    let screen = egui::Rect::from_min_size(pos2(0., 0.), vec2(800., 600.));
+    let row = egui::Rect::from_min_size(pos2(400., 140.), vec2(260., 60.));
+    let face = performance::view_mode_button_face(row, 1.).unwrap();
+    let theme = ui::Theme::daylight();
+    let id = qa_id("perf-advanced-view");
+    let mut focus = Focus::default();
+    focus.current = Some(id);
+    let mut time = 0.0;
+    let click = |pressed| vec![egui::Event::PointerMoved(face.center()), egui::Event::PointerButton {
+        pos: face.center(), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE
+    }];
+    let mut frame = |owner: u8, profile: Option<ProfileScope>, viewport: egui::Rect,
+        eligible: bool, events: Vec<egui::Event>| {
+        time += 0.05;
+        let mut accepted = false;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time),
+            focused: true, events, ..Default::default() }, |ui| {
+            let prior = focus.current;
+            focus.begin(ui, None, false);
+            let input = super::PendingInput::default();
+            super::begin_qam_perf_edits(ui.ctx(), egui::Id::new(owner), viewport,
+                super::QamPerfEditInput::from_pending(&input, eligible, prior, false));
+            if let Some(profile) = profile {
+                super::qam_perf_edit_profile(ui.ctx(), profile, false, false);
+            }
+            let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: screen,
+                span: egui::Rangef::new(row.left(), row.right()), y: row.top(), s: 1.,
+                active: true, place: Place::Page, open_style: true };
+            let activation = view_mode_button(&mut rows, t!("Basic View"));
+            assert!(!accepted || !activation, "one real pass may consume the gesture");
+            accepted |= activation;
+            let number = ui.ctx().cumulative_frame_nr();
+            let used = ui.ctx().data(|d| d.get_temp::<super::QamPerfEditGate>(super::qam_perf_edit_key())
+                .and_then(|g| g.used_frame));
+            if activation { assert_eq!(used, Some(number)); }
+            assert_eq!(rows.focus.focused(), Some((face, Place::Page)));
+            assert!(super::end_qam_perf_edits(ui.ctx()).is_none());
+        });
+        out.textures_delta.clear();
+        accepted
+    };
+    let global = Some(ProfileScope::Global);
+    let local = Some(ProfileScope::PerGame(42));
+    let alternate = screen.translate(vec2(0., 1.));
+    assert!(!frame(1, global, screen, true, vec![]));
+    assert!(!frame(1, global, screen, true, click(true)));
+    assert!(!frame(2, global, screen, true, click(false)));
+    assert!(!frame(2, global, screen, true, click(true)));
+    assert!(!frame(2, local, screen, true, click(false)));
+    assert!(!frame(2, local, screen, true, click(true)));
+    assert!(!frame(2, local, alternate, true, click(false)));
+    assert!(!frame(2, local, alternate, true, click(true)));
+    assert!(!frame(2, local, alternate, false, click(false)));
+    assert!(!frame(2, None, alternate, true, click(true)));
+    assert!(!frame(2, local, alternate, true, click(false)));
+    assert!(!frame(2, local, alternate, true, click(true)));
+    assert!(frame(2, local, alternate, true, click(false)));
+    assert!(!frame(2, local, alternate, true, vec![]));
+    assert!(!frame(2, None, alternate, true, click(true)));
+    assert!(frame(2, None, alternate, true, click(false)));
 }
 
 #[cfg(test)]

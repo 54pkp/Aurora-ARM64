@@ -8,30 +8,51 @@ type Scene = Arc<[ClippedPrimitive]>;
 
 const MAX_RETAINED_BYTES: usize = 2 * 1024 * 1024;
 
-// Match the native egui_glow scissor conversion (round in physical pixels,
-// then clamp to the framebuffer). The lower bound is always zero; apply
-// that clamp before comparing, even without knowing the upper bounds.
-// Equal lower-clamped bounds remain equal at every framebuffer size.
-// A non-positive span (including a clip fully left/above the origin) is
-// empty after the remaining clamp too. Never infer visibility from vertex
-// alpha, UVs or callbacks. Invalid/nonfinite coordinates use exact comparison.
-fn raster_clip(item: &ClippedPrimitive, ppp: f32) -> Option<[i32; 4]> {
-    if !ppp.is_finite() || ppp <= 0.0 { return None; }
+// Match the native egui_glow scissor conversion: round in physical pixels,
+// then clamp to the *same configured framebuffer* as the renderer. A clip
+// going fully out of any edge can no longer keep an idle layer committing.
+// Never infer visibility from vertex alpha, UVs or callbacks. Nonfinite
+// coordinates use the existing exact-comparison fallback.
+fn viewport_raster_clip(
+    item: &ClippedPrimitive,
+    ppp: f32,
+    [w, h]: [i32; 2],
+) -> Option<[i32; 4]> {
+    if !ppp.is_finite() || ppp <= 0.0 {
+        return None;
+    }
     let r = item.clip_rect;
     let physical = [r.min.x, r.min.y, r.max.x, r.max.y].map(|v| v * ppp);
-    physical.iter().all(|v| v.is_finite())
-        .then(|| physical.map(|v| (v.round() as i32).max(0)))
+    if !physical.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let [x0, y0, x1, y1] = physical.map(|v| v.round() as i32);
+    let x0 = x0.clamp(0, w);
+    let y0 = y0.clamp(0, h);
+    Some([x0, y0, x1.clamp(x0, w), y1.clamp(y0, h)])
 }
 
-fn empty_mesh_scissor(item: &ClippedPrimitive, ppp: f32) -> bool {
+fn viewport_empty_mesh_scissor(item: &ClippedPrimitive, ppp: f32, bounds: [i32; 2]) -> bool {
     matches!(&item.primitive, Primitive::Mesh(_))
-        && raster_clip(item, ppp).is_some_and(|[x0, y0, x1, y1]| x1 <= x0 || y1 <= y0)
+        && viewport_raster_clip(item, ppp, bounds)
+            .is_some_and(|[x0, y0, x1, y1]| x1 == x0 || y1 == y0)
+}
+
+#[cfg(test)]
+fn raster_clip(item: &ClippedPrimitive, ppp: f32) -> Option<[i32; 4]> {
+    viewport_raster_clip(item, ppp, [1920, 1080])
+}
+
+#[cfg(test)]
+fn empty_mesh_scissor(item: &ClippedPrimitive, ppp: f32) -> bool {
+    viewport_empty_mesh_scissor(item, ppp, [1920, 1080])
 }
 
 
 struct LastScene {
     scene: Scene,
     scale_bits: u32,
+    bounds: [i32; 2],
     label: Option<&'static str>,
 }
 
@@ -75,14 +96,20 @@ fn same_point(a: egui::Pos2, b: egui::Pos2) -> bool {
 
 // Compare only meshes that can cover physical pixels. Keep the prior
 // bit-exact vertex/UV/index/color proof and fail closed for callbacks.
-fn equal(a: &[ClippedPrimitive], b: &[ClippedPrimitive], ppp: f32) -> bool {
-    let mut a = a.iter().filter(|item| !empty_mesh_scissor(item, ppp));
-    let mut b = b.iter().filter(|item| !empty_mesh_scissor(item, ppp));
+fn equal(
+    a: &[ClippedPrimitive],
+    b: &[ClippedPrimitive],
+    ppp: f32,
+    bounds: [i32; 2],
+) -> bool {
+    let in_view = |item: &&ClippedPrimitive| !viewport_empty_mesh_scissor(item, ppp, bounds);
+    let mut a = a.iter().filter(in_view);
+    let mut b = b.iter().filter(in_view);
     loop {
         match (a.next(), b.next()) {
             (None, None) => return true,
             (Some(a), Some(b)) => {
-                let same_clip = match (raster_clip(a, ppp), raster_clip(b, ppp)) {
+                let same_clip = match (viewport_raster_clip(a, ppp, bounds), viewport_raster_clip(b, ppp, bounds)) {
                     (Some(x), Some(y)) => x == y,
                     (None, None) => same_point(a.clip_rect.min, b.clip_rect.min)
                         && same_point(a.clip_rect.max, b.clip_rect.max),
@@ -115,7 +142,8 @@ impl Damage {
         *dirty = true;
     }
 
-    pub(super) fn prepare(
+    #[cfg(test)]
+    fn prepare(
         &mut self,
         primitives: Vec<ClippedPrimitive>,
         ppp: f32,
@@ -123,29 +151,53 @@ impl Damage {
         label: Option<&'static str>,
         idle: bool,
     ) -> Option<Scene> {
-        // Only idle, texture-free candidates can be discarded. The prior
-        // retained scene bounds an exact comparison. Active candidates never
-        // scan vertex/index data here; idle ones can exit at first difference.
+        self.prepare_sized(primitives, ppp, [1920, 1080], textures, label, idle)
+    }
+
+    pub(super) fn prepare_sized(
+        &mut self,
+        primitives: Vec<ClippedPrimitive>,
+        ppp: f32,
+        size: [u32; 2],
+        textures: &TexturesDelta,
+        label: Option<&'static str>,
+        idle: bool,
+    ) -> Option<Scene> {
+        let bounds = match size.map(i32::try_from) {
+            [Ok(w), Ok(h)] if w > 0 && h > 0 => Some([w, h]),
+            _ => None,
+        };
+        // Retention and comparison have different budgets. An oversized
+        // mesh clipped to zero pixels cannot affect an idle buffer and need
+        // not fit the retention budget. The primitive table is still capped
+        // before walking it, and exact mesh comparisons are bounded by the
+        // already-retained scene. Active frames bypass this proof.
         let scale_bits = ppp.to_bits();
-        let retain = ppp.is_finite() && ppp > 0.0 && textures.free.is_empty() && comparable(&primitives);
+        let valid_scale = ppp.is_finite() && ppp > 0.0;
         if idle
-            && retain
+            && valid_scale
+            && std::mem::size_of_val(primitives.as_slice()) <= MAX_RETAINED_BYTES
             && textures.is_empty()
+            && let Some(bounds) = bounds
             && let Some(last) = &self.last
             && last.scale_bits == scale_bits
+            && last.bounds == bounds
             && last.label == label
-            && equal(&last.scene, &primitives, ppp)
+            && equal(&last.scene, &primitives, ppp, bounds)
         {
             #[cfg(test)]
             { self.suppressed_frames = self.suppressed_frames.saturating_add(1); }
             return None;
         }
+        let retain_bounds =
+            bounds.filter(|_| valid_scale && textures.free.is_empty() && comparable(&primitives));
         let scene: Scene = primitives.into();
         #[cfg(test)]
         { self.committed_frames = self.committed_frames.saturating_add(1); }
-        self.last = retain.then(|| LastScene {
+        self.last = retain_bounds.map(|bounds| LastScene {
             scene: Arc::clone(&scene),
             scale_bits,
+            bounds,
             label,
         });
         Some(scene)
@@ -275,6 +327,126 @@ mod tests {
         assert!(damage.last.is_none());
         assert!(damage.prepare(square(), 1., &textures, None, true).is_some());
         assert!(damage.prepare(square(), 1., &textures, None, true).is_none());
+    }
+
+    #[test]
+    fn w52_large_zero_pixel_overlay_keeps_idle_slot_and_visible_tail() {
+        let mut damage = Damage::default();
+        let textures = TexturesDelta::default();
+        let ppp = 1.5;
+        let layer = Some("guide");
+        let frame = |edge: f32, step: u8| {
+            let mut scene = square();
+            let mut overlay = square().pop().unwrap();
+            overlay.clip_rect.max.x = edge / ppp;
+            let Primitive::Mesh(mesh) = &mut overlay.primitive else {
+                unreachable!();
+            };
+            // A valid mesh beyond the retention budget. Geometry remains
+            // subject to the native physical-pixel scissor.
+            mesh.indices.resize(600_000, 0);
+            mesh.indices[..6].copy_from_slice(&[0, 1, 2, 2, 1, 3]);
+            mesh.vertices[0].color = Color32::from_rgb(step, 64, 128);
+            scene.push(overlay);
+            scene
+        };
+
+        assert!(damage.prepare(square(), ppp, &textures, layer, true).is_some());
+        for tick in 1..=3 {
+            let invisible = frame(0.49, tick);
+            assert!(empty_mesh_scissor(&invisible[1], ppp));
+            assert!(!comparable(&invisible));
+            assert!(damage.prepare(invisible, ppp, &textures, layer, true).is_none());
+        }
+        assert!(damage.last.is_some());
+
+        // Do not suppress the first or last covered pixel, even if this
+        // is the final turn of the animation and it no longer wakes itself.
+        let visible = frame(0.51, 4);
+        assert!(!empty_mesh_scissor(&visible[1], ppp));
+        assert!(damage.prepare(visible, ppp, &textures, layer, true).is_some());
+        assert!(damage.last.is_none());
+        assert!(damage.prepare(square(), ppp, &textures, layer, true).is_some());
+        assert!(damage.prepare(square(), ppp, &textures, layer, true).is_none());
+
+        // An active frame is never elided, and a worker rejection still
+        // clears the retained proof and forces the identical retry.
+        assert!(damage.prepare(frame(0.49, 5), ppp, &textures, layer, false).is_some());
+        let (mut slot, mut dirty) = (false, false);
+        damage.retry_rejected(&mut slot, &mut dirty);
+        assert!(slot && dirty);
+        assert!(damage.prepare(square(), ppp, &textures, layer, true).is_some());
+        assert_eq!((damage.committed_frames, damage.suppressed_frames), (5, 4));
+    }
+
+    #[test]
+    fn w52_right_and_bottom_scissor_wakes_keep_the_previous_visible_tail() {
+        let textures = TexturesDelta::default();
+        let size = [32, 16];
+        let layer = Some("guide");
+        for ppp in [1.0_f32, 1.25, 1.42, 1.5] {
+            for axis in 0..2 {
+                let mut damage = Damage::default();
+                let frame = |delta: f32, color: u8| {
+                    let mut scene = square();
+                    let clip = Rect::from_min_max(Pos2::ZERO, Pos2::new(64.0, 64.0));
+                    let mut mesh = Mesh::default();
+                    mesh.add_colored_rect(clip, Color32::from_rgb(color, 64, 128));
+                    let mut overlay = ClippedPrimitive {
+                        clip_rect: clip,
+                        primitive: Primitive::Mesh(mesh),
+                    };
+                    let edge = (size[axis] as f32 + delta) / ppp;
+                    if axis == 0 {
+                        overlay.clip_rect.min.x = edge;
+                    } else {
+                        overlay.clip_rect.min.y = edge;
+                    }
+                    scene.push(overlay);
+                    scene
+                };
+                let now = frame(0.10, 0);
+                assert!(viewport_empty_mesh_scissor(&now[1], ppp, [32, 16]));
+                assert!(damage.prepare_sized(now, ppp, size, &textures, layer, true).is_some());
+                for tick in 1..=120_u8 {
+                    let outside = frame(f32::from(tick % 4) + 0.10, tick);
+                    assert!(
+                        damage.prepare_sized(outside, ppp, size, &textures, layer, true).is_none(),
+                        "axis {axis}, scale {ppp}, synthetic tick {} ns",
+                        u64::from(tick) * 8_333_333,
+                    );
+                }
+
+                // Show precisely one physical row/column, then remove it:
+                // the disappearance must repaint even without another wake.
+                let visible = frame(-0.51, 121);
+                assert!(!viewport_empty_mesh_scissor(&visible[1], ppp, [32, 16]));
+                assert!(damage.prepare_sized(visible, ppp, size, &textures, layer, true).is_some());
+                let tail = frame(-0.49, 122);
+                assert!(viewport_empty_mesh_scissor(&tail[1], ppp, [32, 16]));
+                assert!(damage.prepare_sized(tail.clone(), ppp, size, &textures, layer, true).is_some());
+                assert!(damage.prepare_sized(tail.clone(), ppp, size, &textures, layer, true).is_none());
+
+                // Same logical scene but updated configured size. The
+                // cached old clipping proof cannot suppress the new buffer.
+                let mut bigger = size;
+                bigger[axis] += 1;
+                assert!(!viewport_empty_mesh_scissor(&tail[1], ppp, bigger.map(|v| v as i32)));
+                assert!(damage.prepare_sized(tail.clone(), ppp, bigger, &textures, layer, true).is_some());
+                assert!(damage.prepare_sized(tail, ppp, bigger, &textures, layer, true).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn w52_unrepresentable_framebuffer_never_supplies_an_idle_proof() {
+        let mut damage = Damage::default();
+        let textures = TexturesDelta::default();
+        for size in [[0, 16], [32, 0], [u32::MAX, 16]] {
+            assert!(damage.prepare_sized(square(), 1.0, size, &textures, None, true).is_some());
+            assert!(damage.prepare_sized(square(), 1.0, size, &textures, None, true).is_some());
+            assert!(damage.last.is_none());
+        }
     }
 
     #[test]

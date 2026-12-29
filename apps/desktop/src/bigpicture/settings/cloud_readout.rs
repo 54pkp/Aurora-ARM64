@@ -56,6 +56,17 @@ impl Receipts {
         }
     }
 
+    fn active_games(
+        &self, online: bool, actor_active: impl IntoIterator<Item = AppId>,
+    ) -> std::collections::BTreeSet<AppId> {
+        if !online { return Default::default(); }
+        // An admitted actor can already be busy before its begin event has
+        // reached this observer. Count the same unique positive busy evidence
+        // used to suppress check/review controls, not only our local turns.
+        self.working.keys().copied().chain(actor_active)
+            .filter(|id| *id != 0).collect()
+    }
+
     fn observe(&mut self, state: &State, event: &Event) {
         match event {
             Event::CloudSyncing { app_id } => {
@@ -187,18 +198,16 @@ pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
         return rows;
     };
     let (online, receipts) = receipts.for_display(visit.online, s.online);
+    let active = receipts.active_games(online, s.active.iter().copied());
     rows.push(info(t!("Cloud connection"), if online { t!("Online") } else { t!("Offline") }));
     if online {
-        rows.push(info(t!("Games syncing"), receipts.working.len()));
+        rows.push(info(t!("Games syncing"), active.len()));
         rows.push(info(t!("Games with conflicts"), receipts.conflicts.len()));
     } else {
         rows.push(info(t!("Cloud activity"), t!("Reconnect to review")));
     }
     // K's admitted receipts remain the authority for account readouts. E's
     // live busy guard also keeps a check or review from being offered mid-sync.
-    let active = receipts.working.keys().copied()
-        .chain(s.active.iter().copied().filter(|_| online))
-        .collect();
     let (pending_count, check_rows) = pending_readout(online, &receipts.pending, &active, |key, id| {
         game_action(&visit, id, GameAction::Check(key))
     });
@@ -206,7 +215,7 @@ pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
     let wall_now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let known_time = |stamp| crate::builtin::library::Library::cloud_time_is_known(stamp, wall_now);
-    let last = receipts.last.map(|(id, stamp, result)| {
+    let last = if !online { t!("Reconnect to review").to_string() } else { receipts.last.map(|(id, stamp, result)| {
         let outcome = match result {
             CloudRunResult::Checked => t!("Checked; no transfer"),
             CloudRunResult::Transferred => t!("Files transferred"),
@@ -220,11 +229,13 @@ pub(super) fn rows(allowed: bool, after_exit: bool) -> Vec<Row> {
         } else {
             t!("{result} · App {id} · {when}", result = outcome, id = id, when = ui::ago(stamp))
         }
-    }).unwrap_or_else(|| t!("No result in this session").into());
+    }).unwrap_or_else(|| t!("No result in this session").into()) };
     rows.push(info(t!("Last cloud operation"), last));
-    let transferred = receipts.last_transfer.map(|(id, stamp)| if !known_time(stamp) { t!("App {id}", id = id) }
-        else { t!("App {id} · {when}", id = id, when = ui::ago(stamp)) })
-        .unwrap_or_else(|| t!("No verified transfer in this session").into());
+    let transferred = if !online { t!("Reconnect to review").to_string() } else {
+        receipts.last_transfer.map(|(id, stamp)| if !known_time(stamp) { t!("App {id}", id = id) }
+            else { t!("App {id} · {when}", id = id, when = ui::ago(stamp)) })
+            .unwrap_or_else(|| t!("No verified transfer in this session").into())
+    };
     rows.push(info(t!("Last successful file transfer"), transferred));
     rows.push(info(t!("Account cloud quota"), t!("Steam reports usage and limits per game; no account total is available here.")));
     let inventory = match s.backups {
@@ -524,6 +535,32 @@ mod tests {
     fn apply(page: &mut Receipts, state: &mut State, event: Event) {
         state.apply(&event);
         page.observe(state, &event);
+    }
+
+    #[test]
+    fn w52_cloud_actor_busy_before_ui_begin_counts_same_union_as_locked_rows() {
+        let key = CloudPendingKey { owner: 7, login_epoch: 8, connection: 3, read: 1 };
+        let pending = CloudPendingReadout::Ready { key, apps: [41, 73, 99].into_iter().collect() };
+        let page = Receipts {
+            working: [(41, 1)].into_iter().collect(),
+            pending: pending.clone(),
+            ..Default::default()
+        };
+        // 73 is genuinely busy in the current actor, before its observer begin.
+        // Coincident actor/UI evidence for 41 is not counted twice.
+        let active = page.active_games(true, [41, 73, 73, 0]);
+        assert_eq!(active, [41, 73].into_iter().collect());
+        let mut built = Vec::new();
+        let (_, rows) = pending_readout(true, &pending, &active, |_, id| {
+            built.push(id);
+            act(|_, _, _| panic!("rendering is read-only"))
+        });
+        assert_eq!(built, vec![99]);
+        assert_eq!(rows.iter().filter(|row| matches!(row, Row::Info { value, .. } if value == t!("Syncing…"))).count(), 2);
+        assert!(page.active_games(false, [41, 73]).is_empty());
+        let (_, offline) = pending_readout(false, &pending, &page.active_games(false, [41,73]), |_, _| panic!("offline never constructs check"));
+        assert!(offline.is_empty());
+        assert_eq!(Receipts::default().active_games(true, [73]).len(), 1);
     }
 
     #[test]

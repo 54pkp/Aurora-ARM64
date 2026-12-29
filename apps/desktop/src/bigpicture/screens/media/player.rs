@@ -2008,6 +2008,30 @@ mod tests{
     }
 
     #[test]
+    fn w52_first_tail_scrub_displays_actual_decoder_pts_before_eof_readback() {
+        let verified=Version(1,2,3,4,5);
+        let replacement=Version(1,2,3,4,6);
+        let mut witness=None;
+        let nominal=8.0;
+        let screen=Rect::from_min_max(pos2(8.0,4.0),pos2(1032.0,44.0));
+        let initial=ProvedPlaybackTail::timeline(&mut witness,verified,0.037,nominal,None).unwrap();
+        let asked=initial.seek_position(initial.pointer_target(screen,screen.right()).unwrap());
+        assert_eq!((asked*1e6).round() as i64,7_999_999);
+        // Table and codec worker may safely retreat to a real picture
+        // before the nominal boundary. The rail is a submitted frame
+        // readback, not another place to repeat the requested seek clock.
+        let decoded=ProvedPlaybackTail::timeline(&mut witness,verified,7.2,nominal,None).unwrap();
+        assert_eq!(decoded.position,7.2);
+        assert!(decoded.position<asked && witness.is_none());
+        let end=ProvedPlaybackTail::timeline(&mut witness,verified,7.2,nominal,Some(7.23)).unwrap();
+        assert_eq!(end.position,7.23);
+        assert_eq!((end.seek_position(end.duration)*1e6).round() as i64,7_229_999);
+        let other=ProvedPlaybackTail::timeline(&mut witness,replacement,0.037,nominal,None).unwrap();
+        assert_eq!(other.duration,nominal);
+        assert!(witness.is_none());
+    }
+
+    #[test]
     fn w52_proved_local_tail_bounds_seek_without_fabricating_picture_time() {
         let mut witness = None;
         let verified = Version(1, 2, 3, 4, 5);

@@ -260,6 +260,9 @@ fn copy_output(kind: u32, out: ffi::Output) -> Result<Frame, Error> {
     }
 }
 
+#[cfg(all(test,aurora_codec_fixture))]
+pub(crate) use tests::real::synthetic_gray_au;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,7 +280,7 @@ mod tests {
     // This test is only built when CI compiled the pinned source libraries.
     // It fails, rather than skipping, on missing libs or mismatched ABI.
     #[cfg(aurora_codec_fixture)]
-    mod real {
+    pub(super) mod real {
         use super::*;
 
         struct Bits { bytes: Vec<u8>, used: usize }
@@ -313,7 +316,7 @@ mod tests {
             }
         }
 
-        fn synthetic_gray_au() -> Vec<u8> {
+        pub(crate) fn synthetic_gray_au() -> Vec<u8> {
             // Original baseline 16x16 mono-colour IDR, I_PCM macroblock.
             // No media input, encoder binary, file or third-party footage.
             let mut out=Vec::new();

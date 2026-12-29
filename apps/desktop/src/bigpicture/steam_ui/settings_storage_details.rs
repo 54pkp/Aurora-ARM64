@@ -352,6 +352,12 @@ impl StorageRootFocusRows {
         if requested.is_some() && requested==self.selected_tab() {return requested;}
         if let Some(old)=old {
             if let Some(id)=requested {
+                // A preferred volume can become visible only in the full scan.
+                // If focus followed the old selected tab, take it to the new
+                // selection, not the same now-inactive fallback at a new receipt.
+                if old.selected_tab() == Some(id) && !self.same_selected_mount(old) {
+                    return self.selected_tab();
+                }
                 let mut old_tabs=old.tabs.iter().filter(|v|v.tab_id()==id);
                 if let Some(volume)=old_tabs.next().filter(|_|old_tabs.next().is_none()) {
                     let mut tabs=self.tabs.iter().filter(|v|v.same_instance(volume));
@@ -1972,6 +1978,25 @@ mod tests {
         let (prior, _, _) = StorageRootFocusVisit::advance(None, 10, scope, before, false, false);
         let (_, blocked, changed) = StorageRootFocusVisit::advance(Some(&prior), 11, scope, after, true, true);
         assert!(blocked && changed, "first-readout press cannot become a mature copy action");
+    }
+
+    #[test]
+    fn w52_storage_preferred_tab_handoff_does_not_restore_old_volume_focus() {
+        let at = Instant::now();
+        let fallback = root_focus_volume("/fixture/internal", 12, at);
+        let unrelated = root_focus_volume("/fixture/other", 14, at);
+        let old = root_focus_rows(&fallback, &[fallback.clone(), unrelated.clone()], &[]);
+        let ready = at + Duration::from_millis(1);
+        let refreshed = VolumeKey { receipt: ready, ..fallback.clone() };
+        let other = VolumeKey { receipt: ready, ..unrelated.clone() };
+        let preferred = root_focus_volume("/fixture/preferred", 17, ready);
+        let next = root_focus_rows(&preferred, &[refreshed, other.clone(), preferred.clone()], &[]);
+
+        assert_eq!(next.focus_after_change(Some(&old), Some(fallback.tab_id())), Some(preferred.tab_id()));
+        assert_eq!(next.focus_after_change(Some(&old), Some(unrelated.tab_id())), Some(other.tab_id()));
+        assert_eq!(next.focus_after_change(Some(&old), None), Some(preferred.tab_id()));
+        assert_eq!(next.rendered_focus(Some(fallback.tab_id()), &[other.tab_id(), preferred.tab_id()]),
+            Some(preferred.tab_id()));
     }
 
     #[test]

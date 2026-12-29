@@ -847,6 +847,26 @@ impl RecordingUiLifecycle {
         self.pending_recent = Some((scope, job_id));
     }
 
+    // Transfer presentation eligibility only. Never move a worker fence,
+    // capture grant, review, or sealed tail across a game boundary.
+    pub(crate) fn take_stop_notice(&mut self, launch: RecordingIdentity, generation: u64)
+        -> Option<(RecordingScope, u64)>
+    {
+        if launch.0 == 0 || launch.1 == 0 || launch.2 == 0
+            || !self.matches_session(launch.0, generation, Some(launch)) || !self.pending_visible {
+            return None;
+        }
+        let (scope, job) = self.pending_recent.as_ref()?;
+        if *job == 0 || scope.output.is_empty() || identity(scope) != launch
+            || self.target.as_ref() != Some(scope) { return None; }
+        self.pending_visible = false;
+        Some((scope.clone(), *job))
+    }
+
+    pub(crate) fn retire_pending_notice(&mut self) {
+        self.pending_visible = false;
+    }
+
     /// Only the exact admitted current job may publish a UI terminal notice.
     /// Clear the genuine worker busy fence even if its presentation retired.
     pub(crate) fn record_recent_terminal(&mut self, scope: &RecordingScope, job_id: u64,

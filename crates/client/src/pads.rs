@@ -133,6 +133,17 @@ pub fn native_edit_endpoint(pad:&DetectedController)->Option<NativeEndpoint>{
     let one=unique_native_endpoint(&guard.1,&pad.id,None)?;
     (one.vendor==pad.vendor_id && one.product==pad.product_id).then(||one.clone())
 }
+/// Match a scoped saved endpoint against both current producer rosters.
+pub(crate) fn native_action_generation(device: &serde_json::Value) -> Option<(u32, ActionDeviceInstant)> {
+    let id = device.get("id")?.as_str()?;
+    let roster = ACTION_INPUT_DEVICES.get()?.try_lock().ok()?;
+    let (generation, since) = roster.continuous_route(id, ActionDeviceInstant::now())?;
+    let snapshot = NATIVE_ENDPOINTS.get()?.try_lock().ok()?;
+    if snapshot.0.elapsed() > ActionDeviceDuration::from_millis(250) { return None; }
+    let endpoint = unique_native_endpoint(&snapshot.1, id, Some(generation))?;
+    (endpoint.identity() == *device).then_some((generation, since))
+}
+
 /// Build a persisted route identity only against the same fresh exact endpoint.
 /// The editor additionally verifies current authenticated owner/copy/document.
 pub fn scoped_native_editor_scope(owner:u64,login:u64,app:AppId,choice:&crate::BindingChoice,
@@ -207,21 +218,77 @@ use std::time::{Duration as ActionDeviceDuration, Instant as ActionDeviceInstant
 // Linux reports the virtual output's physical source generation, never a
 // native SDK receipt. Anonymous XInput slots have no such correlation.
 type ActionInputDevice = (u32, String, Option<(u8, u32)>);
-type ActionDeviceSnapshot = (ActionDeviceInstant, Vec<ActionInputDevice>);
+struct ActionDeviceSnapshot {
+    at: ActionDeviceInstant,
+    devices: Vec<ActionInputDevice>,
+    // A recreated virtual route can use the same still-connected physical
+    // handle. Do not revive a receipt across the missing output interval.
+    since: Vec<ActionDeviceInstant>,
+}
+
+impl ActionDeviceSnapshot {
+    fn publish(&mut self, devices: Vec<ActionInputDevice>, now: ActionDeviceInstant) {
+        let gap = now.saturating_duration_since(self.at) > ActionDeviceDuration::from_millis(250);
+        if self.devices != devices || gap {
+            self.since = devices.iter().map(|device| {
+                if gap { return now; }
+                self.devices.iter().position(|old| old == device)
+                    .filter(|_| self.devices.iter().filter(|old| old.0 == device.0 || old.1 == device.1).count() == 1)
+                    .and_then(|idx| self.since.get(idx).copied()).unwrap_or(now)
+            }).collect();
+            self.devices = devices;
+        }
+        self.at = now;
+    }
+
+    fn continuous_route(&self, id: &str, now: ActionDeviceInstant) -> Option<(u32, ActionDeviceInstant)> {
+        if now.checked_duration_since(self.at)? > ActionDeviceDuration::from_millis(250) { return None; }
+        let index = self.devices.iter().position(|entry| entry.1 == id)?;
+        let generation = self.devices[index].0;
+        (generation != 0 && self.devices.iter().filter(|e| e.0 == generation || e.1 == id).count() == 1)
+            .then_some((generation, *self.since.get(index)?))
+    }
+}
+#[test]
+fn w52_native_route_lifetime_is_per_device_and_ends_on_gap_or_ambiguity() {
+    let start = ActionDeviceInstant::now();
+    let at = |ms| start + ActionDeviceDuration::from_millis(ms);
+    let mut snapshot = ActionDeviceSnapshot { at: start, devices: vec![], since: vec![] };
+    let a: ActionInputDevice = (1, "one".into(), None);
+    let b: ActionInputDevice = (2, "two".into(), None);
+    snapshot.publish(vec![a.clone(), b.clone()], start);
+    snapshot.publish(vec![b.clone(), a.clone()], at(50));
+    assert_eq!(snapshot.continuous_route("one", at(70)), Some((1, start)));
+    snapshot.publish(vec![b.clone()], at(80));
+    assert_eq!(snapshot.continuous_route("one", at(80)), None);
+    snapshot.publish(vec![a.clone(), b.clone()], at(90));
+    assert_eq!(snapshot.continuous_route("one", at(90)), Some((1, at(90))));
+    assert_eq!(snapshot.continuous_route("two", at(90)), Some((2, start)));
+    snapshot.publish(vec![a.clone(), (1, "duplicate".into(), None)], at(100));
+    assert_eq!(snapshot.continuous_route("one", at(100)), None);
+    snapshot.publish(vec![a.clone()], at(110));
+    assert_eq!(snapshot.continuous_route("one", at(110)), Some((1, at(110))));
+    assert_eq!(snapshot.continuous_route("one", at(361)), None);
+    snapshot.publish(vec![a], at(362));
+    assert_eq!(snapshot.continuous_route("one", at(362)), Some((1, at(362))));
+}
+
 static ACTION_INPUT_DEVICES: OnceLock<Mutex<ActionDeviceSnapshot>> = OnceLock::new();
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 fn publish_action_input_devices(devices: Vec<ActionInputDevice>) {
     let now = ActionDeviceInstant::now();
-    let cell = ACTION_INPUT_DEVICES.get_or_init(|| Mutex::new((now, Vec::new())));
-    *cell.lock().unwrap_or_else(|e| e.into_inner()) = (now, devices);
+    let cell = ACTION_INPUT_DEVICES.get_or_init(|| Mutex::new(ActionDeviceSnapshot {
+        at: now, devices: Vec::new(), since: Vec::new(),
+    }));
+    cell.lock().unwrap_or_else(|e| e.into_inner()).publish(devices, now);
 }
 
 fn current_action_input_device(test: impl Fn(&ActionInputDevice) -> bool,
     route: impl Fn(&ActionInputDevice) -> bool) -> Option<u32> {
     let snapshot = ACTION_INPUT_DEVICES.get()?.lock().ok()?;
-    if snapshot.0.elapsed() > ActionDeviceDuration::from_millis(250) { return None; }
-    let mut matches = snapshot.1.iter().filter(|entry| test(entry));
+    if snapshot.at.elapsed() > ActionDeviceDuration::from_millis(250) { return None; }
+    let mut matches = snapshot.devices.iter().filter(|entry| test(entry));
     let entry = matches.next()?;
     (entry.0 != 0 && matches.next().is_none() && route(entry)).then_some(entry.0)
 }

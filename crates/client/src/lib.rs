@@ -100,7 +100,7 @@ pub mod store;
 pub use auth::Guard;
 pub use input_config::{
     ActionSetSummary, BindingChoice, BindingOption, BindingOrigin, BuiltInTemplate, CommunityCursor, CommunityLayout,
-    CommunityPage, Control, InputConfigReport, LayoutDocument, LayoutId, LayoutRequest, Output, TemplateChoice,
+    CommunityDownload, CommunityPage, Control, InputConfigReport, LayoutDocument, LayoutId, LayoutRequest, Output, TemplateChoice,
     TemplateFileName, app_binding, app_bindings, binding_document, controller_key_name,
     inspect_local as inspect_input_config_local,
     managed_bindings_dir, managed_options, parse_vdf_summary, player_config_dir, read_layout, save_custom_layout,
@@ -1564,7 +1564,7 @@ pub enum Command {
     /// Inspect Steam Input controller configurations (local + Workshop + official) for a game.
     InspectInputConfig { key: LayoutRequest, install_dir: PathBuf },
     QueryControllerLayouts { key: LayoutRequest, cursor: Option<CommunityCursor> },
-    DownloadControllerLayout { key: LayoutRequest, id: u64 },
+    DownloadControllerLayout { ticket: CommunityDownload },
     /// The game's own Workshop tag groups (for filters).
     LoadWorkshopTags { app_id: AppId, language: String, request_id: u64 },
     LoadWishlist { ticket: Arc<()> },
@@ -1977,7 +1977,7 @@ impl std::fmt::Debug for Command {
             Command::SyncWorkshop { app_id } => f.debug_struct("SyncWorkshop").field("app_id", app_id).finish(),
             Command::InspectInputConfig { key, .. } => f.debug_tuple("InspectInputConfig").field(key).finish(),
             Command::QueryControllerLayouts { key, .. } => f.debug_tuple("QueryControllerLayouts").field(key).finish(),
-            Command::DownloadControllerLayout { key, id } => f.debug_tuple("DownloadControllerLayout").field(key).field(id).finish(),
+            Command::DownloadControllerLayout { ticket } => f.debug_tuple("DownloadControllerLayout").field(&ticket.key()).finish(),
             Command::LoadWorkshopTags { app_id, language, .. } => f.debug_struct("LoadWorkshopTags").field("app_id", app_id).field("language", language).finish(),
             Command::LoadWishlist { .. } => f.write_str("LoadWishlist"),
             Command::WishlistAdd { app_id, .. } => f.debug_struct("WishlistAdd").field("app_id", app_id).finish(),
@@ -3457,6 +3457,19 @@ impl Client {
         -> Option<model::voice::VoiceRoomTicket> {
         self.voice_rooms.ticket(expected, group, room)
     }
+    /// Submit this exact call generation. None means the command was not
+    /// queued. A returned receipt observes only this submission, never a
+    /// generic voice diagnostic or the outcome of a subsequent retry.
+    pub fn try_leave_voice_call(&self, call: model::voice::VoiceCallScope) -> Option<voice::LeaveReceipt> {
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return None; };
+        if call.session.account == 0 || call.session.epoch == 0 || call.generation == 0 { return None; }
+        let (delivery, receipt) = voice::LeaveDelivery::new(call);
+        let mut item = session::Queued::new(Command::VoiceScoped(call, model::voice::VoiceOp::Leave), inbox);
+        item.voice_leave = Some(delivery);
+        tx.send(item).ok()?;
+        Some(receipt)
+    }
+
     pub fn try_join_voice_room(&self, ticket: model::voice::VoiceRoomTicket) -> bool {
         matches!(&self.tx, ClientTx::Engine(..)) && self.voice_rooms.matches(ticket)
             && self.send_with_review(Command::VoiceRoomJoinScoped(ticket), None)

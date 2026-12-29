@@ -2168,6 +2168,7 @@ pub(super) struct Queued {
     social_order: Option<u64>,
     community_order: Option<u64>,
     voice_order: Option<u64>,
+    pub(super) voice_leave: Option<crate::voice::LeaveDelivery>,
     legacy_link: Option<LegacyLinkStamp>,
     pub(super) cloud_review: Option<std::sync::Arc<()>>,
     #[cfg(target_os = "linux")]
@@ -2525,12 +2526,24 @@ impl VoiceTransport {
         self.actor.as_ref().is_some_and(|(_, actor, _)| actor.route(name, packet, may_ring))
     }
 
-    fn dispatch(&self, command: Command, stamp: Option<u64>, owner: SteamId, live: bool, sink: &Sink) {
+    fn dispatch(&self, command: Command, stamp: Option<u64>, owner: SteamId, live: bool,
+        sink: &Sink, leave: Option<crate::voice::LeaveDelivery>) {
         if !voice_fresh(stamp, self.floor, owner) {
             return; // Old commands cannot even report errors into the new account.
         }
         if matches!(&command, Command::VoiceSessionScoped(scope, VoiceOp::Accept(ticket) | VoiceOp::Decline(ticket))
             if !self.current_invite(*scope, *ticket)) { return; }
+        // A tracked Leave has a private result channel. Do not broadcast
+        // an unscoped rejection into a later call or account.
+        if let Some(request) = leave {
+            if let Command::VoiceScoped(scope, VoiceOp::Leave) = command
+                && request.call == scope && voice_call_allowed(scope, owner, &VoiceOp::Leave)
+                && let Some((_, actor, _)) = self.actor.as_ref().filter(|_| live)
+            {
+                actor.op_scoped_with_leave(scope, VoiceOp::Leave, Some(request));
+            }
+            return;
+        }
         let Some((_, actor, groups)) = self.actor.as_ref().filter(|_| live) else {
             match command {
                 Command::Voice(op) => {
@@ -2599,6 +2612,33 @@ fn ui_w18_session_voice_projection_checks_original_invite_and_revoke() {
 mod j1_voice_routing_tests {
     use super::*;
     use model::voice::CallTarget;
+
+    #[test]
+    fn w52_leave_queue_and_session_refusals_are_private_and_scoped() {
+        use crate::voice::LeaveStatus;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = crate::Client {
+            tx: crate::ClientTx::Engine(tx, CloudInbox::default()),
+            transfer_origin: Default::default(), legacy_link_origin: Default::default(),
+            generations: Default::default(), voice_rooms: Default::default(),
+        };
+        let session = VoiceSessionScope { account: 7, epoch: 2 };
+        let call = VoiceCallScope { session, generation: 3, target: CallTarget::Room { group: 4, room: 5 } };
+        let sink: Sink = std::sync::Arc::new(|_| panic!("no unscoped leave diagnostics"));
+        let mut voice = VoiceTransport::new(&sink, Default::default());
+        assert!(client.try_leave_voice_call(VoiceCallScope { generation: 0, ..call }).is_none());
+        for stale in [false, true] {
+            let receipt = client.try_leave_voice_call(call).unwrap();
+            let item = rx.try_recv().unwrap();
+            assert!(matches!(&item.command, Command::VoiceScoped(scope, VoiceOp::Leave) if *scope == call));
+            assert_eq!(receipt.status_for(call), Some(LeaveStatus::Queued));
+            if stale { voice.retire(); }
+            voice.dispatch(item.command, item.voice_order, session.account, false, &sink, item.voice_leave);
+            assert_eq!(receipt.status_for(call), Some(LeaveStatus::Rejected));
+        }
+        drop(rx);
+        assert!(client.try_leave_voice_call(call).is_none());
+    }
 
     #[test]
     fn ui_w08_j1_voice_queue_precedes_new_transport_and_cannot_replay() {
@@ -2703,6 +2743,7 @@ impl Queued {
             transaction_review: None,
             social_order: crate::chat_delivery::stamp(&command),
             community_order: community_target(&command).is_some().then(community_order),
+            voice_leave: None,
             voice_order: matches!(&command, Command::Voice(_) | Command::VoiceScoped(..) | Command::VoiceSessionScoped(..)
                 | Command::VoiceRoomJoinScoped(_)).then(voice_order),
             command,
@@ -6030,24 +6071,24 @@ impl ActiveFrozenDlc {
 
 #[derive(Default)]
 struct InspectionEpoch {
-    live: std::sync::Arc<std::sync::Mutex<Option<(SteamId, u64)>>>,
+    live: std::sync::Arc<std::sync::Mutex<Option<(SteamId, u64, u64)>>>,
 }
 
 impl InspectionEpoch {
-    fn activate(&self, owner: SteamId, epoch: u64) {
+    fn activate(&self, owner: SteamId, epoch: u64, generation: u64) {
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
-        if *live != Some((owner, epoch)) {
-            if let Some((old_owner, old_epoch)) = live.take() {
-                crate::input_config::retire_inspections(old_owner, old_epoch);
+        if *live != Some((owner, epoch, generation)) {
+            if let Some((old_owner, old_epoch, old_generation)) = live.take() {
+                crate::input_config::retire_inspections(old_owner, old_epoch, old_generation);
             }
-            *live = Some((owner, epoch));
+            *live = Some((owner, epoch, generation));
         }
     }
 
     fn retire(&self) {
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((owner, epoch)) = live.take() {
-            crate::input_config::retire_inspections(owner, epoch);
+        if let Some((owner, epoch, generation)) = live.take() {
+            crate::input_config::retire_inspections(owner, epoch, generation);
         }
     }
 }
@@ -6061,14 +6102,16 @@ impl Drop for InspectionEpoch {
 fn ui_w18_inspection_scope_retirement_rejects_old_worker_after_same_owner_relogin() {
     let guard = InspectionEpoch::default();
     let fixture_owner = u64::MAX - 21;
-    guard.activate(fixture_owner, 7);
+    guard.activate(fixture_owner, 7, 0);
     let old_worker = guard.live.clone();
-    assert_eq!(*old_worker.lock().unwrap(), Some((fixture_owner, 7)));
+    assert_eq!(*old_worker.lock().unwrap(), Some((fixture_owner, 7, 0)));
     guard.retire();
     assert_eq!(*old_worker.lock().unwrap(), None);
-    guard.activate(fixture_owner, 8);
-    assert_ne!(*old_worker.lock().unwrap(), Some((fixture_owner, 7)));
-    assert_eq!(*old_worker.lock().unwrap(), Some((fixture_owner, 8)));
+    guard.activate(fixture_owner, 7, 1);
+    assert_eq!(*old_worker.lock().unwrap(), Some((fixture_owner, 7, 1)));
+    guard.activate(fixture_owner, 8, 2);
+    assert_ne!(*old_worker.lock().unwrap(), Some((fixture_owner, 7, 0)));
+    assert_eq!(*old_worker.lock().unwrap(), Some((fixture_owner, 8, 2)));
     drop(guard);
     assert_eq!(*old_worker.lock().unwrap(), None);
 }
@@ -9314,6 +9357,7 @@ async fn online(
         let mut community_stamp = None;
         let mut legacy_link = None;
         let mut voice_stamp = None;
+        let mut voice_leave = None;
         // drop_connection / reconnected retire these sinks. Late HTTP or chat
         // replies cannot repopulate the next transport's private caches.
         let transport_events = st.profile_events.chat.clone();
@@ -9365,6 +9409,7 @@ async fn online(
                 community_stamp = item.community_order;
                 legacy_link = item.legacy_link;
                 voice_stamp = item.voice_order;
+                voice_leave = item.voice_leave;
                 cloud_review = item.cloud_review;
                 #[cfg(target_os = "linux")]
                 { issued = item.issued; join_scope = item.friend_join; }
@@ -9555,7 +9600,7 @@ async fn online(
                             continue;
                         }
                     }
-                    st.voice.dispatch(cmd, voice_stamp, st.me, live, sink);
+                    st.voice.dispatch(cmd, voice_stamp, st.me, live, sink, voice_leave);
                 }
                 Some(Command::SetPersonaState(s)) => {
                     st.persona_state = s;
@@ -9924,8 +9969,8 @@ async fn online(
                         .clone()
                         .or_else(|| launch::reg_string("Software\\Valve\\Steam", "SteamPath").map(|p| std::path::PathBuf::from(p.replace('/', "\\"))))
                         .unwrap_or_default();
-                    let (owner, login_epoch) = (st.me, st.launch_epoch);
-                    st.inspection_epoch.activate(owner, login_epoch);
+                    let (owner, login_epoch, generation) = (st.me, st.launch_epoch, st.generation);
+                    st.inspection_epoch.activate(owner, login_epoch, generation);
                     let Some(ticket) = crate::input_config::begin_inspect(owner, login_epoch, key.request_id,
                         key.app_id, &root, &install_dir) else { continue; };
                     let (conn, sink, live) = (st.conn.clone(), sink.clone(), st.inspection_epoch.live.clone());
@@ -9934,7 +9979,7 @@ async fn online(
                         // Bind publication to the originating connection and
                         // login, not whatever account is current after await.
                         let scope = live.lock().unwrap_or_else(|e| e.into_inner());
-                        if *scope == Some((owner, login_epoch))
+                        if *scope == Some((owner, login_epoch, generation))
                             && crate::input_config::inspection_is_current(&ticket) {
                             sink(Event::InputConfigInspected { key, report });
                         }
@@ -9953,17 +9998,29 @@ async fn online(
                         sink(Event::ControllerLayouts { key, result });
                     });
                 }
-                Some(Command::DownloadControllerLayout { key, id }) => {
-                    if key.account != model::account_id(st.me) {
+                Some(Command::DownloadControllerLayout { ticket }) => {
+                    let key = ticket.key();
+                    if key.account != model::account_id(st.me) { continue; }
+                    if st.link != Link::Online {
+                        sink(Event::ControllerLayoutDownloaded { key, result: Err("Steam is offline".into()) });
                         continue;
                     }
-                    let (conn, sink) = (st.conn.clone(), sink.clone());
-                    let online = st.link == Link::Online;
+                    let scope = (st.me, st.launch_epoch, st.generation);
+                    st.inspection_epoch.activate(scope.0, scope.1, scope.2);
+                    let lease = match ticket.reserve(scope) {
+                        Ok(lease) => lease,
+                        Err(err) => {
+                            sink(Event::ControllerLayoutDownloaded { key, result: Err(err) });
+                            continue;
+                        }
+                    };
+                    let (conn, sink, live) = (st.conn.clone(), sink.clone(), st.inspection_epoch.live.clone());
                     tokio::spawn(async move {
-                        let result = if online {
-                            crate::input_config::community::download(&conn, key, id).await
-                        } else { Err("Steam is offline".into()) };
-                        sink(Event::ControllerLayoutDownloaded { key, result });
+                        let result = crate::input_config::community::download(&conn, ticket, lease).await;
+                        let current = live.lock().unwrap_or_else(|e| e.into_inner());
+                        if *current == Some(scope) {
+                            sink(Event::ControllerLayoutDownloaded { key, result });
+                        }
                     });
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -16720,6 +16777,7 @@ impl Online {
     /// Signed in again on a new connection: same session for the UI.
     fn reconnected(&mut self, conn: Connection, info: Logon, sink: &Sink) {
         tracing::info!("reconnected to Steam");
+        self.inspection_epoch.retire();
         self.conn = conn;
         let _ = self.conn_tx.send(self.conn.clone());
         self.generation += 1;
@@ -16754,7 +16812,6 @@ impl Online {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.move_scope.retire();
         sink(Event::LoggedIn { steam_id: self.me, account: self.account.clone() });
-        self.inspection_epoch.retire();
         for work in self.integrity_verifies.values() { work.cancel(); }
         self.launch_epoch = next_launch_epoch();
         let live = self.live_social() && self.account != "demo";

@@ -980,6 +980,14 @@ impl FreshSdlRates {
             MotionClock::SdlDevice => 1,
             MotionClock::Evdev(_) => return false,
         };
+        if sample.ns == 0 {
+            // Neither the device nor the SDL event stamped this sample.
+            // It cannot be classified as a harmless older report from the
+            // other clock: retire held output without advancing either lane.
+            self.discontinuity = true;
+            self.discard();
+            return false;
+        }
         let prior = self.high_water[lane];
         if sample.ns <= prior {
             // Exact replay cannot refresh age. A duplicate timestamp with
@@ -1652,6 +1660,62 @@ mod tests {
         assert!(!rates.accept(malformed, later));
         assert!(rates.take_discontinuity());
         assert!(rates.current(later).is_none());
+    }
+
+    #[test]
+    fn w52_unstamped_sdl_fallback_retires_held_stick_and_mouse_fraction() {
+        use std::time::{Duration, Instant};
+        let epoch = Instant::now();
+        let held = GyroTriggerState { button_hold: true, ..Default::default() };
+        let rate = [0., -8., 0.];
+        let sample = |ms: u64| motion(ms * 1_000_000, MotionClock::SdlDevice, rate);
+        let at = |ms| epoch + Duration::from_millis(ms);
+
+        for behavior in [GyroBehavior::AsRightStick, GyroBehavior::AsMouse] {
+            let mut reports = FreshSdlRates::default();
+            let mut aim = AimStream::default();
+            let cfg = GyroConfig {
+                behavior,
+                activation: GyroActivation::ButtonHold,
+                activation_button_mask: 0x1000,
+                ..mouse_cfg()
+            };
+            aim.configure(42, Some(cfg), GyroBias::default());
+            assert!(reports.accept(sample(1), at(0)));
+            assert!(!aim.admit_scoped_live(true, false, true, held));
+            assert!(reports.accept(sample(9), at(8)));
+            assert!(aim.admit_scoped_live(true, true, true, held));
+            assert!(reports.accept(sample(59), at(58)));
+            if behavior == GyroBehavior::AsMouse {
+                assert!(aim.relative_batch([sample(9), sample(59)].into_iter(), held).is_empty());
+                assert!(aim.remainder[0] > 0.0); // 0.4 count before the bad event
+            } else {
+                assert!(matches!(aim.gamepad(reports.current(at(58)), held),
+                    Some(GyroOutput::RightStick { x, .. }) if x > 0.0));
+            }
+
+            // The production reader uses the SDL event clock when the
+            // device clock is absent. Here neither supplied a timestamp.
+            assert!(!reports.accept(motion(0, MotionClock::Sdl, rate), at(59)));
+            assert!(reports.current_report(at(59)).is_none());
+            assert!(reports.take_discontinuity());
+            aim.retire_live(); // same transition as the SDL producer
+            assert_eq!(aim.remainder, [0.0; 2]);
+            assert!(!reports.accept(sample(59), at(60))); // watermark survived
+            assert!(!aim.admit_scoped_live(false, false, false, held));
+            assert!(reports.accept(sample(69), at(68)));
+            assert!(!aim.admit_scoped_live(true, false, true, held)); // new anchor only
+            assert!(reports.accept(sample(79), at(78)));
+            assert!(aim.admit_scoped_live(true, true, true, held));
+            if behavior == GyroBehavior::AsMouse {
+                assert!(aim.relative(sample(79), held).is_empty());
+                assert!(aim.relative(sample(129), held).is_empty()); // no stale 0.4 carried
+                assert_eq!(aim.relative(sample(179), held).dx, 1); // subcounts still accumulate
+            } else {
+                assert!(matches!(aim.gamepad(reports.current(at(78)), held),
+                    Some(GyroOutput::RightStick { x, .. }) if x > 0.0));
+            }
+        }
     }
 
     #[test]

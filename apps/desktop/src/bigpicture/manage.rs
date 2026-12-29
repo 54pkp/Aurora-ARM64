@@ -565,6 +565,7 @@ enum ManualCloudPhase {
     Requested,
     Observed(u64, u64), // actor turn, monotonic read
     CopyUpdated(u64),
+    CopyReadUnverified(u64), // exact terminal read, but not a positive verification
     Unverified,
 }
 
@@ -579,7 +580,7 @@ impl ManualCloudSync {
         pending: Option<(u64, u64)>, terminal: Option<(u64, u64)>,
     ) {
         use ManualCloudPhase::*;
-        if let CopyUpdated(read) = self.phase {
+        if let CopyUpdated(read) | CopyReadUnverified(read) = self.phase {
             if interrupted || busy || terminal.is_none_or(|(_, current)| current != read) {
                 self.phase = Unverified;
             }
@@ -609,6 +610,21 @@ impl ManualCloudSync {
             _ => {}
         }
     }
+
+    // The exact terminal read is still available for error/conflict readout.
+    // It must not, however, become positive verification merely because it
+    // was paired with a begin. Once unverified, a later repaint cannot promote it.
+    fn qualify_terminal(&mut self, report: Option<&model::CloudReport>) {
+        if let ManualCloudPhase::CopyUpdated(read) = self.phase
+            && !report.is_some_and(cloud_copy_verified)
+        {
+            self.phase = ManualCloudPhase::CopyReadUnverified(read);
+        }
+    }
+}
+
+fn cloud_copy_verified(report: &model::CloudReport) -> bool {
+    report.errors.is_empty() && !report.review_changed && report.conflicts.is_empty()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -694,8 +710,10 @@ impl PropertiesCloudRead {
     pub(crate) fn report<'a>(&self, state: &'a client::State) -> Option<(u64, &'a model::CloudReport)> {
         let source = self.source()?;
         let read = if let Some(manual) = &self.manual_sync {
-            let ManualCloudPhase::CopyUpdated(read) = manual.phase else { return None; };
-            read
+            match manual.phase {
+                ManualCloudPhase::CopyUpdated(read) | ManualCloudPhase::CopyReadUnverified(read) => read,
+                _ => return None,
+            }
         } else {
             self.request.and_then(|(request, _)| state.cloud_read_for_request(source, request))?
         };
@@ -760,15 +778,35 @@ impl PropertiesCloudRead {
             manual.observe(
                 Instant::now(), interrupted || app != source.app_id(), busy, pending, terminal,
             );
+            if let ManualCloudPhase::CopyUpdated(read) = manual.phase {
+                let applied = crate::builtin::library::Library::current_cloud_property_report(
+                    state, app, state.cloud_report_for(source, read),
+                );
+                manual.qualify_terminal(applied);
+            }
             manual.phase
         });
         if busy { return AppSyncing; }
         match phase {
             Some(ManualCloudPhase::Requested | ManualCloudPhase::Observed(_, _)) => ManualRequested,
             Some(ManualCloudPhase::CopyUpdated(_)) => CopyUpdated,
-            Some(ManualCloudPhase::Unverified) => ManualUnverified,
+            Some(ManualCloudPhase::CopyReadUnverified(_) | ManualCloudPhase::Unverified) => ManualUnverified,
             None => Idle,
         }
+    }
+}
+
+/// Capacity text is display-only and requires the caller's current applied
+/// report. A missing/zero quota is unknown, never an invented account limit.
+fn cloud_display_summary(report: Option<&model::CloudReport>, wall_now: u64) -> String {
+    let Some(r) = report.filter(|r| cloud_copy_verified(r)) else {
+        return t!("Not verified").to_string();
+    };
+    let summary = crate::builtin::library::Library::cloud_property_summary(r, wall_now);
+    if r.uploaded == 0 && r.downloaded == 0 && r.quota_bytes > 0 {
+        format!("{} / {} · {summary}", ui::bytes(r.cloud_bytes), ui::bytes(r.quota_bytes))
+    } else {
+        summary
     }
 }
 
@@ -820,6 +858,60 @@ mod w27_manual_cloud_tests {
             stale.observe(at, interrupted, false, None, Some((3, 42)));
             assert_eq!(stale.phase, Unverified);
         }
+    }
+
+    #[test]
+    fn w52_cloud_exact_failed_or_unconfirmed_terminal_read_never_becomes_verified_copy() {
+        use ManualCloudPhase::*;
+        let now = Instant::now();
+        let good = model::CloudReport { app_id: 41, finished: 100, ..Default::default() };
+        let failed = model::CloudReport {
+            app_id: 41, errors: vec![("fixture".into(), "synthetic failed read".into())],
+            ..good.clone()
+        };
+        let changed = model::CloudReport { review_changed: true, ..good.clone() };
+        let conflict = model::CloudReport {
+            conflicts: vec![model::CloudConflict { name: "fixture".into(), ..Default::default() }],
+            ..good.clone()
+        };
+        for report in [None, Some(&failed), Some(&changed), Some(&conflict)] {
+            let mut manual = requested(now);
+            manual.observe(now, false, true, Some((3,42)), None);
+            manual.observe(now, false, false, None, Some((3,42)));
+            assert_eq!(manual.phase, CopyUpdated(42));
+            manual.qualify_terminal(report);
+            assert_eq!(manual.phase, CopyReadUnverified(42), "keep terminal identity, not a success claim");
+            manual.qualify_terminal(Some(&good));
+            assert_eq!(manual.phase, CopyReadUnverified(42), "a later repaint cannot promote the failed read");
+            manual.observe(now, false, false, None, Some((4,43)));
+            assert_eq!(manual.phase, Unverified, "new same-app read cannot replace the old intent");
+        }
+        let mut manual = requested(now);
+        manual.observe(now, false, true, Some((3,42)), None);
+        manual.observe(now, false, false, None, Some((3,42)));
+        manual.qualify_terminal(Some(&good));
+        assert_eq!(manual.phase, CopyUpdated(42));
+    }
+
+    #[test]
+    fn w52_cloud_copy_quota_display_requires_current_success_and_never_invents_zero_limit() {
+        let report = model::CloudReport { app_id: 41, finished: 0, cloud_files: 2,
+            cloud_bytes: 1024, quota_bytes: 0, ..Default::default() };
+        assert_eq!(cloud_display_summary(None, 100), t!("Not verified"));
+        let expected = crate::builtin::library::Library::cloud_property_summary(&report, 100);
+        assert_eq!(cloud_display_summary(Some(&report), 100), expected, "missing quota is not zero capacity");
+        let actual = model::CloudReport { quota_bytes: 4096, ..report.clone() };
+        assert_eq!(cloud_display_summary(Some(&actual), 100),
+            format!("{} / {} · {}", ui::bytes(1024), ui::bytes(4096), expected));
+        let failed = model::CloudReport { quota_bytes: 4096, errors: vec![("fixture".into(), "synthetic failed read".into())], ..report.clone() };
+        assert_eq!(cloud_display_summary(Some(&failed), 100), t!("Not verified"));
+        let moved = model::CloudReport { quota_bytes: 8192, app_id: 73, ..report };
+        // The current caller chooses this exact applied report, not a saved quota
+        // string from the previous app or visit.
+        let next = crate::builtin::library::Library::cloud_property_summary(&moved, 100);
+        assert_eq!(cloud_display_summary(Some(&moved), 100),
+            format!("{} / {} · {}", ui::bytes(1024), ui::bytes(8192), next));
+        assert_eq!(cloud_display_summary(None, 100), t!("Not verified"));
     }
 
     #[test]
@@ -2141,7 +2233,7 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             w::font(19.0 * s), c_dim, width, usize::MAX).bottom() + 16.0 * s;
     }
     if (!secondary || (client::STANDALONE_ARM && !f.app.demo))
-        && let Some(cloud_cfg) = owned.as_ref().and_then(|o| o.cloud.as_ref()) {
+        && owned.as_ref().and_then(|o| o.cloud.as_ref()).is_some() {
         y += 14.0 * s;
         heading(ui, f, &mut y, t!("Steam Cloud"));
         let live = (!f.app.demo || crate::demo::mock_cloud_active()) && crate::offline_ui::cloud_live(&f.app.state);
@@ -2205,10 +2297,17 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         }
         y += row_step;
 
-        let quota = report.as_ref().map(|r| r.quota_bytes).filter(|q| *q > 0).unwrap_or(cloud_cfg.quota);
-        let used = report.as_ref().map(|r| ui::bytes(r.cloud_bytes)).unwrap_or_else(|| "—".into());
-        let notice = crate::offline_ui::cloud_notice(live, if scoped_copy { checking } else { syncing }, pending, report.as_ref())
-            .or_else(|| activity.message().map(str::to_owned));
+        // Use the same post-reducer display evidence as the Steam Properties
+        // form. A cached app report or configured quota is not a measured
+        // cloud capacity, and unknown timestamps must not become "just now".
+        let wall_now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let displayed = crate::builtin::library::Library::current_cloud_property_report(
+            &f.app.state, id, report.as_ref(),
+        );
+        let notice = crate::builtin::library::Library::cloud_property_notice(
+            live, checking || syncing, pending, displayed, wall_now,
+        ).or_else(|| activity.message().map(str::to_owned));
         let attention = notice.is_some() || retry_failed;
         let summary = if let Some(reason) = activity.message().filter(|_| activity.locks_actions()) {
             reason.to_owned()
@@ -2222,14 +2321,8 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             summary
         } else if !global_on {
             t!("Automatic Steam Cloud sync is off in Settings.").to_string()
-        } else if let Some(r) = &report {
-            if r.uploaded > 0 || r.downloaded > 0 {
-                t!("Synced {when}: {up} up, {down} down", when = ui::ago(r.finished), up = r.uploaded, down = r.downloaded)
-            } else {
-                format!("{used} / {} · {}", ui::bytes(quota), t!("{n} files in the cloud · checked {when}", n = r.cloud_files, when = ui::ago(r.finished)))
-            }
         } else {
-            format!("{used} / {}", ui::bytes(quota))
+            cloud_display_summary(displayed, wall_now)
         };
         paint::line(
             ui.painter(),
