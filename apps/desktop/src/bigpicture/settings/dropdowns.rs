@@ -2740,6 +2740,18 @@ fn layout_recording_radio_text(
     RecordingRadioLayout { title, description, retention, description_top, retention_top, height }
 }
 
+// Only an oversized recording card uses this bounded header target: the
+// real radio and the first wrapped title line remain one activation surface.
+// Do not enable a partially clipped piece of it or the body description.
+fn recording_radio_header_target(card: Rect, clip: Rect, unit: f32, first_line_height: f32) -> Rect {
+    let inset = 14.0 * unit;
+    let content_height = (20.0 * unit).max(first_line_height);
+    let desired = content_height.max(paint::MIN_HIT_TARGET_PX.min(clip.height()));
+    let top = (card.top() + inset - (desired - content_height) * 0.5).max(card.top());
+    Rect::from_min_max(pos2(card.left(), top),
+        pos2(card.right(), (top + desired).min(card.bottom())))
+}
+
 #[cfg(test)]
 #[test]
 fn w52_recording_radios_keep_the_retention_preference_separate_and_wrapped() {
@@ -2992,6 +3004,143 @@ impl W21BodyInput {
 }
 
 
+// The recording header is painted through this exact additional row/UI clip.
+// Keep every other shared body activation and its original geometry unchanged.
+fn recording_radio_activation(body: &W21BodyInput, ui: &Ui, id: Id, hit: &Hit,
+    row: Rect, target: Rect, paint_clip: Rect) -> W21BodyActivation {
+    let local = W21BodyInput { native: body.native, active: body.active,
+        scrolling: body.scrolling, direction: body.direction,
+        clip: body.clip.intersect(paint_clip).intersect(ui.clip_rect()),
+        reveal: std::cell::Cell::new(None) };
+    let activation = local.activate(ui, id, hit, row, Some(target));
+    if let Some(reveal) = local.reveal.get() {
+        body.reveal.set(Some(reveal));
+    }
+    activation
+}
+
+fn controller_preview_chips(band: Rect, unit: f32) -> [Rect; 2] {
+    let chip_w = (band.width() * 0.42).min(334.0 * unit);
+    [0, 1].map(|i| {
+        let start = band.center().x + (i as f32 - 1.0) * (chip_w + 10.0 * unit) + 5.0 * unit;
+        Rect::from_min_size(pos2(start, band.top() + 6.0 * unit),
+            vec2(chip_w, band.height() - 12.0 * unit))
+    })
+}
+
+#[derive(Clone, Copy)]
+struct PreviewTileLease {
+    tile: usize,
+    rect: Rect,
+    clip: Rect,
+    scale: f32,
+    selected: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PreviewTilePointer {
+    frame: Option<u64>,
+    visit: Option<u64>,
+    lease: Option<PreviewTileLease>,
+}
+
+impl PreviewTilePointer {
+    fn advance(&mut self, frame: u64, chips: [Rect; 2], clip: Rect, scale: f32,
+        selected: usize, active: bool, press_on_row: bool, clicked: bool,
+        down: bool, pos: Option<egui::Pos2>, events: &[egui::Event]) -> Option<usize> {
+        let tile_at = |p| chips.iter().position(|chip|
+            chip.is_positive() && clip.contains_rect(*chip) && chip.contains(p));
+        let current = |lease: PreviewTileLease| active && lease.scale == scale
+            && lease.selected == selected && chips[lease.tile] == lease.rect
+            && lease.clip == clip && clip.contains_rect(lease.rect);
+        if self.lease.is_some_and(|lease| !current(lease)) {
+            self.lease = None;
+        }
+        // Repeated egui passes see the same raw event batch. Never create a
+        // fresh lease from a previously rejected or already consumed down.
+        if self.frame == Some(frame) { return None; }
+        if self.frame.replace(frame).is_none_or(|old| frame.wrapping_sub(old) != 1) {
+            self.lease = None;
+        }
+        if !active {
+            self.lease = None;
+            return None;
+        }
+        let edges = |pressed| events.iter().filter(|event| matches!(event,
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: p, .. }
+                if *p == pressed)).count();
+        if edges(true) > 1 || edges(false) > 1 {
+            self.lease = None;
+            return None;
+        }
+        let mut accepted = None;
+        for event in events {
+            match event {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } => {
+                    if *pressed {
+                        // The exact raw down, not interact_pos (which may
+                        // already be the later up in this same event batch).
+                        self.lease = tile_at(*pos).filter(|_| press_on_row).map(|tile|
+                            PreviewTileLease { tile, rect: chips[tile], clip, scale, selected });
+                    } else {
+                        accepted = self.lease.take().filter(|lease|
+                            clicked && current(*lease) && tile_at(*pos) == Some(lease.tile))
+                            .map(|lease| lease.tile);
+                    }
+                }
+                egui::Event::PointerMoved(pos) => {
+                    if self.lease.is_some_and(|lease| tile_at(*pos) != Some(lease.tile)) {
+                        self.lease = None;
+                    }
+                }
+                egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
+                    self.lease = None;
+                    accepted = None;
+                }
+                _ => {}
+            }
+        }
+        if !down || self.lease.is_some_and(|lease| pos.is_none_or(|p| tile_at(p) != Some(lease.tile))) {
+            self.lease = None;
+        }
+        accepted
+    }
+}
+
+// One logical controller focus item, two actual pointer faces. Do not arm
+// the shared whole-row activation lease for this preview-only split control.
+fn controller_preview_pointer(body: &W21BodyInput, ui: &Ui, id: Id, visit: u64,
+    hit: &Hit, band: Rect, chips: [Rect; 2], clip: Rect, scale: f32,
+    selected: usize, enabled: bool) -> Option<usize> {
+    let ctx = ui.ctx();
+    let frame = ctx.cumulative_frame_nr();
+    let key = Id::unique(("w52-controller-preview-pointer", ctx.viewport_id(), id));
+    let (down, pos, events) = ui.input(|i| (i.pointer.primary_down(),
+        i.pointer.interact_pos(), i.events.iter().filter(|event| matches!(event,
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, .. }
+            | egui::Event::PointerMoved(_) | egui::Event::PointerGone | egui::Event::WindowFocused(false)))
+            .cloned().collect::<Vec<_>>()));
+    let clip = body.clip.intersect(clip).intersect(ui.clip_rect());
+    let response = hit.response.as_ref();
+    let active = enabled && body.active && !body.scrolling && ui.is_enabled()
+        && response.is_some() && body.visible(band, None);
+    let press_on_row = response.is_some_and(|r| r.contains_pointer());
+    let clicked = response.is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+    let picked = ctx.data_mut(|data| {
+        let mut state = data.get_temp::<PreviewTilePointer>(key).unwrap_or_default();
+        // Retire the old visit without accumulating one temp object per visit.
+        // Keep its frame stamp so a reused pass cannot replay the old down.
+        if state.visit.replace(visit).is_some_and(|old| old != visit) {
+            state.lease = None;
+        }
+        let picked = state.advance(frame, chips, clip, scale, selected, active, press_on_row,
+            clicked, down, pos, &events);
+        data.insert_temp(key, state);
+        picked
+    });
+    picked.filter(|_| !body.native || body.first_edge(ctx))
+}
+
 #[cfg(test)]
 mod w21_settings_body_tests {
     use super::*;
@@ -3006,6 +3155,158 @@ mod w21_settings_body_tests {
 
     fn confirm_hit() -> Hit {
         Hit { focused: true, activated: true, glow: 1.0, response: None }
+    }
+
+    #[test]
+    fn w52_recording_oversized_header_contains_radio_and_first_wrapped_title_and_reveals_first() {
+        let ctx = egui::Context::default();
+        let mut checked = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                for width in [175.0, 280.0] {
+                    let clip = r(0., 0., width, 90.);
+                    let card_text = layout_recording_radio_text(ui.painter(),
+                        ("An unusually long localized recording title",
+                         "An extended description with multiple lines for the background recording mode.",
+                         Some("An extended retention note whose extra height must not turn the text into a tiny radio-only target.")),
+                        (&egui::FontId::proportional(18.*scale), &egui::FontId::proportional(16.*scale)),
+                        width, scale);
+                    let card = r(0., 0., width, card_text.height);
+                    let first = card_text.title.rows.first().map_or(0.0,
+                        |row| row.size.y.max(row.visuals.mesh_bounds.bottom()));
+                    let header = recording_radio_header_target(card, clip, scale, first);
+                    let radio = r(14.*scale, 14.*scale, 20.*scale, 20.*scale);
+                    let title = r(52.*scale, 14.*scale, (width-66.*scale).max(1.), first);
+                    let aligned = clip.translate(vec2(0., header.top()));
+                    checked.push((card, header, radio, title, aligned));
+                }
+            }
+        });
+        out.textures_delta.clear();
+        for (card, header, radio, title, aligned) in checked {
+            assert!(card.height() > aligned.height());
+            assert!(card.contains_rect(header) && header.contains_rect(radio)
+                && header.contains_rect(title));
+            assert!(header.height() >= paint::MIN_HIT_TARGET_PX && header.height() < card.height());
+            assert!(w21_body_visible(card, Some(header), aligned));
+            assert!(!w21_body_visible(card, Some(header), aligned.translate(vec2(0., 1.))));
+            let short = r(0., aligned.top(), aligned.width(), 60.);
+            assert_eq!(w21_body_target(short, Some(header), aligned), Some(short));
+        }
+        let id = Id::new("oversized-recording-fixture");
+        let clip = r(0., 0., 200., 90.);
+        let card = r(0., -40., 200., 400.);
+        let target = recording_radio_header_target(card, clip, 1.5, 28.);
+        let shift = vec2(0., -target.top());
+        let visible_card = card.translate(shift);
+        let visible_target = target.translate(shift);
+        let mut result = None;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let body = input(clip, false, None);
+            let first = body.activate(ui, id, &confirm_hit(), card, Some(target));
+            let reveal = body.reveal.get();
+            let repeated = body.activate(ui, id, &confirm_hit(), visible_card, Some(visible_target));
+            result = Some((first, reveal, repeated));
+        }).textures_delta.clear();
+        let (first, reveal, repeated) = result.unwrap();
+        assert!(first == W21BodyActivation::None && repeated == W21BodyActivation::None);
+        assert_eq!(reveal, Some((id,target)));
+        let mut activated = W21BodyActivation::None;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            activated = input(clip, false, None).activate(ui, id, &confirm_hit(), visible_card, Some(visible_target));
+        }).textures_delta.clear();
+        assert!(activated == W21BodyActivation::Confirm);
+    }
+
+    #[test]
+    fn w52_recording_header_old_scroll_release_cannot_activate_and_fresh_tap_can() {
+        let clip = r(0., 0., 240., 150.);
+        let first = r(0., 25., 240., 350.);
+        let second = first.translate(vec2(0., 8.));
+        let header_a = recording_radio_header_target(first, clip, 1.25, 23.);
+        let header_b = recording_radio_header_target(second, clip, 1.25, 23.);
+        let pos = header_a.intersect(header_b).center();
+        assert!(header_a.contains(pos) && header_b.contains(pos) && header_a != header_b);
+        let button = |pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        let ctx = egui::Context::default();
+        let id = Id::new("overheight-radio-title");
+        let mut focus = Focus::default();
+        let mut observed = Vec::new();
+        for (row, header, events) in [
+            (first,header_a,vec![egui::Event::PointerMoved(pos)]),
+            (first,header_a,vec![button(true)]),
+            (second,header_b,vec![]),
+            (second,header_b,vec![button(false)]),
+            (second,header_b,vec![]),
+            (second,header_b,vec![button(true)]),
+            (second,header_b,vec![button(false)]),
+        ] {
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(clip), events, ..Default::default() },
+                |ui| {
+                    let body = input(clip, false, None);
+                    focus.begin(ui,None,false);
+                    let hit = body.focus_item(&mut focus,ui,id,row,clip);
+                    observed.push(recording_radio_activation(&body,ui,id,&hit,row,header,clip)
+                        == W21BodyActivation::Pointer);
+                    focus.end(&[id],id);
+                });
+            out.textures_delta.clear();
+        }
+        assert_eq!(observed, [false,false,false,false,false,false,true]);
+    }
+
+    #[test]
+    fn w52_controller_preview_requires_same_tile_raw_down_up_and_current_geometry() {
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let band = r(0., 20., 400., 74.*scale);
+            let chips = controller_preview_chips(band, scale);
+            let clip = r(0., 0., 400., 200.);
+            let a = pos2(chips[0].right()-0.5, chips[0].center().y);
+            let b = pos2(chips[1].left()+0.5, chips[1].center().y);
+            let gap = pos2(chips[1].left()-0.5, chips[1].center().y);
+            let press = |state: &mut PreviewTilePointer, p| state.advance(1, chips, clip, scale,
+                0, true, true, false, true, Some(p), &[button(p,true)]);
+            let release = |state: &mut PreviewTilePointer, p| state.advance(2, chips, clip, scale,
+                0, true, true, true, false, Some(p), &[button(p,false)]);
+            for (start, end, expected) in [(gap,b,None), (a,b,None), (a,a,Some(0)), (b,b,Some(1))] {
+                let mut state = PreviewTilePointer::default();
+                assert_eq!(press(&mut state,start), None);
+                assert_eq!(release(&mut state,end), expected);
+                assert_eq!(release(&mut state,end), None, "same raw release is not twice");
+            }
+            // The actual two-event batch must use the raw initial press,
+            // not the final pointer position after a subpixel movement.
+            let mut state = PreviewTilePointer::default();
+            assert_eq!(state.advance(1,chips,clip,scale,0,true,true,true,false,Some(b),
+                &[button(gap,true),button(b,false)]), None);
+            assert_eq!(state.advance(1,chips,clip,scale,0,true,true,true,false,Some(b),
+                &[button(b,true),button(b,false)]), None, "repeated pass cannot invent a new down");
+            assert_eq!(state.advance(2,chips,clip,scale,0,true,true,true,false,Some(b),
+                &[button(b,true),button(b,false)]), Some(1));
+            for (next, next_scale, next_selected, active) in [
+                (chips.map(|tile| tile.translate(vec2(0.,1.))),scale,0,true),
+                (chips,scale+0.01,0,true), (chips,scale,1,true), (chips,scale,0,false),
+            ] {
+                let mut state = PreviewTilePointer::default();
+                assert_eq!(press(&mut state,b), None);
+                assert_eq!(state.advance(2,next,clip,next_scale,next_selected,active,true,true,false,
+                    Some(b), &[button(b,false)]), None);
+            }
+            let mut state = PreviewTilePointer::default();
+            assert_eq!(press(&mut state,a),None);
+            assert_eq!(state.advance(2,chips,clip,scale,0,true,true,true,false,Some(a),
+                &[egui::Event::PointerMoved(gap),egui::Event::PointerMoved(a),button(a,false)]),None);
+            let mut state = PreviewTilePointer::default();
+            assert_eq!(press(&mut state,b),None);
+            assert_eq!(state.advance(2,chips,clip.translate(vec2(0.,1.)),scale,0,true,true,true,false,
+                Some(b), &[button(b,false)]), None, "old clip receipt cannot select");
+        }
     }
 
     #[test]
@@ -3413,6 +3714,10 @@ pub(super) fn draw_choice(
             p.circle_filled(center, 10.0*u, if selected { Color32::from_rgb(26,159,255) } else { Color32::from_rgb(103,112,123) });
             if selected { p.circle_stroke(center, 10.0*u, egui::Stroke::new(2.0*u, Color32::WHITE)); }
             let tx = shown.left()+inset+38.0*u;
+            let first_line_height = text.title.rows.first().map_or(0.0,
+                |row| row.size.y.max(row.visuals.mesh_bounds.bottom()));
+            let header = recording_radio_header_target(shown,
+                body_input.clip.intersect(row_clip).intersect(child.clip_rect()), u, first_line_height);
             p.galley(pos2(tx, shown.top()+inset), text.title, SpPalette::HIGH_EMPHASIS);
             p.galley(pos2(tx, shown.top()+text.description_top), text.description, SpPalette::GREYNEUTRAL_12);
             if let Some(retention) = text.retention {
@@ -3420,8 +3725,7 @@ pub(super) fn draw_choice(
             }
             if hit.focused { bp.focus.ring_around_clipped(shown, 2.0*u, row_clip); }
             paint::qa_record_control(&p, shown.intersect(row_clip), title);
-            let radio = Rect::from_center_size(center, vec2(20.0*u, 20.0*u));
-            let activation = body_input.activate(child, id, &hit, rect, Some(radio));
+            let activation = recording_radio_activation(body_input, child, id, &hit, rect, header, row_clip);
             if activation != Activation::None && !selected && !skin_overlay && child.is_enabled()
                 && shown.intersects(row_clip) && !bp.focus.moved && chosen.is_none() {
                 chosen = Some(index);
@@ -3460,12 +3764,21 @@ pub(super) fn draw_choice(
         let band = Rect::from_min_size(pos2(x, y), vec2(width, 74.0*u));
         let (id, hit, _) = register_row(bp, &key, band);
         let selected = menu.selected.unwrap_or(0).min(1);
-        let activation = body_input.activate(child, id, &hit, band, None);
-        let mut pick = None;
-        let chip_w = (band.width()*0.42).min(334.0*u);
+        let chips = controller_preview_chips(band, u);
+        let pointer_pick = controller_preview_pointer(body_input, child, id, bp.page_focus_epoch,
+            &hit, band, chips, row_clip, u, selected, !skin_overlay);
+        let pointer_event = child.input(|i| i.pointer.primary_pressed()
+            || i.pointer.primary_down() || i.pointer.primary_released());
+        let activation = if pointer_pick.is_some() {
+            Activation::Pointer
+        } else if pointer_event {
+            Activation::None
+        } else {
+            body_input.activate(child, id, &hit, band, None)
+        };
+        let mut pick = pointer_pick;
         for (i, (_, label)) in menu.entries.iter().enumerate() {
-            let start = band.center().x + (i as f32-1.0)*(chip_w+10.0*u) + 5.0*u;
-            let chip = Rect::from_min_size(pos2(start, band.top()+6.0*u), vec2(chip_w, band.height()-12.0*u));
+            let chip = chips[i];
             let chosen = i == selected;
             let fill = if chosen && hit.focused { Color32::WHITE } else if chosen { Color32::from_rgb(61,68,80) }
                 else { Color32::from_rgb(27,31,39) };
@@ -3473,9 +3786,6 @@ pub(super) fn draw_choice(
             q.rect_filled(chip, paint::radius(chip.height()*0.5), fill);
             paint::line(&q.with_clip_rect(chip.intersect(row_clip)), chip.center(), Align2::CENTER_CENTER,
                 label, w::font_semibold(27.0*u), ink, (chip.width()-20.0*u).max(1.0));
-            if let Some(pos) = child.input(|input| input.pointer.primary_released()
-                .then(|| input.pointer.interact_pos()).flatten())
-                && chip.intersect(row_clip).contains(pos) && activation == Activation::Pointer { pick = Some(i); }
         }
         if !skin_overlay {
             bp.settings.choice_ids.insert(id);
