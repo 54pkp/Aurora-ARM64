@@ -5761,6 +5761,15 @@ fn replay_concat_duration_us(span_ms:u64,here:i64,next:i64)->Option<u64>{
 #[cfg(any(target_os="linux",test))]
 fn replay_microseconds_text(us:u64)->String{format!("{}.{:06}",us/1_000_000,us%1_000_000)}
 
+#[cfg(any(target_os="linux",test))]
+const REPLAY_MP4_VIDEO_ARGS: [&str; 10] = [
+    "-pix_fmt", "yuv420p", "-fps_mode", "vfr", "-enc_time_base", "1:1000",
+    // Keep the re-encoded decode and presentation timelines in the same
+    // order. MOV demuxers can omit sample durations with reordered VFR
+    // pictures, including the final picture we require for publication.
+    "-bf", "0", "-movflags", "+faststart",
+];
+
 #[cfg(target_os="linux")]
 fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,mut read:ReplayReadLease,
     directory:Arc<tempfile::TempDir>,root:&Path,target:&Path,permit:&PublicationPermit,scope:&RecordingScope,job_id:u64,
@@ -5872,8 +5881,8 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,mut read:Repla
         cmd.args(["-nostdin","-n","-v","error","-xerror","-protocol_whitelist","file","-f","concat","-safe","1","-i"]).arg(&list)
             // Keep the native millisecond PTS grid, not the TS header's nominal
             // rate, so distinct VFR presentations do not quantize to one tick.
-            .args(["-ss",&offset,"-t",&duration,"-map","0:v:0","-map","0:a:0?","-c:a","aac","-c:v",export_encoder.name(),"-pix_fmt","yuv420p",
-                "-fps_mode","vfr","-enc_time_base","1:1000","-movflags","+faststart"]).arg(&stage);
+            .args(["-ss",&offset,"-t",&duration,"-map","0:v:0","-map","0:a:0?","-c:a","aac","-c:v",export_encoder.name()])
+            .args(REPLAY_MP4_VIDEO_ARGS).arg(&stage);
         bounded_media_output_while(&mut cmd,Duration::from_secs((length/1000).saturating_mul(4).clamp(30,240)),&current).ok_or("Failed to export actual replay interval")?;
         if !current(){return Err("Recording publication authorization revoked");}
         let stamp=TrimSourceStamp::read(&stage)?;
@@ -8695,6 +8704,38 @@ mod ui_w10_rolling_replay_tests{
         assert!(replay_aac_coverage(&audio,good).is_some());
         assert!(replay_aac_coverage(&audio,skew).is_some());
         assert!(!replay_output_matches_source(&bad,&source,15));
+    }
+
+    #[test]
+    fn w52_ring_duration_requires_final_sample_without_reordering_output() {
+        assert!(REPLAY_MP4_VIDEO_ARGS.windows(2).any(|p| p == ["-bf","0"]));
+        assert!(REPLAY_MP4_VIDEO_ARGS.windows(2).any(|p| p == ["-fps_mode","vfr"]));
+        assert!(REPLAY_MP4_VIDEO_ARGS.windows(2).any(|p| p == ["-enc_time_base","1:1000"]));
+        let reordered = concat!(
+            "packet|pts_time=0.000000|duration_time=N/A|flags=K__\n",
+            "packet|pts_time=0.100000|duration_time=N/A|flags=___\n",
+            "packet|pts_time=0.033000|duration_time=N/A|flags=___\n",
+            "packet|pts_time=0.066000|duration_time=N/A|flags=___\n",
+            "format|start_time=0.000000\n",
+        );
+        // FFmpeg 7.1.1: all four pictures decode, but VFR x264 with its
+        // default B frames leaves no terminal packet-duration witness.
+        assert!(replay_output_video_timeline(reordered,132,4).is_none());
+        let playable = concat!(
+            "packet|pts_time=0.000000|duration_time=0.033000|flags=K__\n",
+            "packet|pts_time=0.033000|duration_time=0.033000|flags=___\n",
+            "packet|pts_time=0.066000|duration_time=0.034000|flags=___\n",
+            "packet|pts_time=0.100000|duration_time=0.033000|flags=___\n",
+            "format|start_time=0.000000\n",
+        );
+        let (video,pts)=replay_output_video_timeline(playable,132,4).unwrap();
+        let source=ReplaySourceCoverage{pts_ms:Box::new([0,33,66,100])};
+        assert_eq!((video.duration_ms,video.end_us),(133,133_000));
+        assert!(replay_output_matches_source(&pts,&source,1));
+        assert!(replay_output_video_timeline(playable,132,3).is_none());
+        assert!(replay_output_video_timeline(&playable.replacen("flags=K__","flags=___",1),132,4).is_none());
+        let too_long=playable.replace("pts_time=0.100000|duration_time=0.033000","pts_time=0.100000|duration_time=0.251000");
+        assert!(replay_output_video_timeline(&too_long,132,4).is_none());
     }
 
     #[test]
