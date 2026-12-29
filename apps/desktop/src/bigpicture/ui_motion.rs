@@ -485,6 +485,10 @@ pub struct SteamFocusRingAnim {
     elapsed_secs: f64,
     animating: bool,
     reduced_motion: bool,
+    // The trigger paint receives stable/predicted dt; it must not charge
+    // the preceding idle gap to this new focus. Later paints use real
+    // elapsed time, including late frames, not a physics integration cap.
+    entrance_sample: bool,
 }
 
 impl Default for SteamFocusRingAnim {
@@ -500,6 +504,7 @@ impl SteamFocusRingAnim {
             elapsed_secs: FOCUS_RING_TOTAL_SECS,
             animating: false,
             reduced_motion: false,
+            entrance_sample: false,
         }
     }
 
@@ -509,6 +514,7 @@ impl SteamFocusRingAnim {
     /// (`2.0px`, `0.6` alpha, `0.0` flash, `animating == false`).
     pub fn trigger(&mut self, reduced_motion: bool) {
         self.reduced_motion = reduced_motion;
+        self.entrance_sample = !reduced_motion;
         if reduced_motion {
             self.elapsed_secs = FOCUS_RING_TOTAL_SECS;
             self.animating = false;
@@ -518,12 +524,15 @@ impl SteamFocusRingAnim {
         }
     }
 
-    /// Advance the focus ring timeline by `dt_secs` (clamped to `0.0..=MAX_DT_SECS`).
+    /// First sample bounds the trigger's predicted frame; subsequent samples
+    /// consume actual finite nonnegative elapsed time. This CSS timeline is
+    /// not a physics spring: lost wall time must not postpone its deadline.
     pub fn advance(&mut self, dt_secs: f32, reduced_motion: bool) -> SteamFocusRingSample {
         if reduced_motion {
             self.reduced_motion = true;
             self.elapsed_secs = FOCUS_RING_TOTAL_SECS;
             self.animating = false;
+            self.entrance_sample = false;
             return self.sample();
         }
         self.reduced_motion = false;
@@ -533,9 +542,16 @@ impl SteamFocusRingAnim {
         if !self.elapsed_secs.is_finite() || self.elapsed_secs < 0.0 {
             self.elapsed_secs = 0.0;
         }
-        let dt = clamp_dt(dt_secs);
+        let entrance = std::mem::take(&mut self.entrance_sample);
+        let dt = if entrance {
+            f64::from(clamp_dt(dt_secs))
+        } else if dt_secs.is_finite() && dt_secs > 0.0 {
+            f64::from(dt_secs)
+        } else {
+            0.0
+        };
         if dt > 0.0 {
-            self.elapsed_secs += f64::from(dt);
+            self.elapsed_secs = (self.elapsed_secs + dt).min(FOCUS_RING_TOTAL_SECS);
             if focus_ring_finished(self.elapsed_secs) {
                 self.elapsed_secs = FOCUS_RING_TOTAL_SECS;
                 self.animating = false;
@@ -551,6 +567,7 @@ impl SteamFocusRingAnim {
             elapsed_secs,
             animating: elapsed_secs.is_finite() && !focus_ring_finished(elapsed_secs),
             reduced_motion,
+            entrance_sample: false,
         }.sample()
     }
 
@@ -1081,6 +1098,76 @@ mod tests {
         }
         assert!(SteamFocusRingAnim::at_elapsed(2.799_99, false).animating);
         assert!(!SteamFocusRingAnim::at_elapsed(2.8, false).animating);
+    }
+
+    #[test]
+    fn w52_steam_ring_late_output_frames_use_real_elapsed_without_expired_tail() {
+        use std::time::Duration;
+        // Integer boundaries come from exact synthetic mHz observations,
+        // not rounded nominal Hz or a requested FPS. No hardware probe.
+        // Late frames actually span multiple presentation periods.
+        for (first_mhz, second_mhz) in [
+            (59_940_u64,119_880_u64),(119_880,90_000),(89_910,60_000),
+            (60_000,90_000),(90_000,120_000),(120_000,60_000),
+        ] {
+            let mut ring=SteamFocusRingAnim::new();
+            ring.trigger(false);
+            let mut previous=0_u64;
+            let mut absolute=0_u64;
+            let mut settled=false;
+            for (segment,mhz) in [(0,first_mhz),(1,second_mhz)] {
+                let base=absolute;
+                let mut ticks=0_u64;
+                while ticks<300 {
+                    ticks+=if ticks%13==7 {9}else{1};
+                    absolute=base+(ticks*1_000_000_000_000)/mhz;
+                    let elapsed=Duration::from_nanos(absolute-previous);
+                    previous=absolute;
+                    let sample=ring.advance(elapsed.as_secs_f32(),false);
+                    let expected=SteamFocusRingAnim::at_elapsed(absolute as f32 / 1e9,false);
+                    // The existing sub-microsecond terminal tolerance also
+                    // covers fractional boundaries just below nominal 2.8s.
+                    if absolute >= 2_800_000_000 || !expected.animating {
+                        assert!(!sample.animating,"late terminal {first_mhz}->{second_mhz}");
+                        assert_eq!(ring.next_repaint_delay(),None);
+                        settled=true;
+                        break;
+                    }
+                    assert!(sample.animating);
+                    assert!((sample.outline_alpha-expected.outline_alpha).abs()<0.000_01);
+                    assert!((sample.flash_alpha-expected.flash_alpha).abs()<0.000_01);
+                    assert!(ring.next_repaint_delay().is_some());
+                    if segment==0 && absolute>=1_100_000_000 { break; }
+                }
+                if settled {break;}
+            }
+            assert!(settled,"continuous native-clock sequence terminates");
+            assert_eq!(ring.advance(1.0,false),SteamFocusRingAnim::new().sample());
+        }
+    }
+
+    #[test]
+    fn w52_steam_ring_resume_and_clock_rollback_never_reopen_terminal() {
+        let mut ring=SteamFocusRingAnim::new();
+        ring.trigger(false);
+        // The preceding idle gap is not the new focus's first paint.
+        assert!(ring.advance(3600.0,false).animating);
+        let entry=ring.sample();
+        for invalid in [f32::NAN,f32::INFINITY,-1.0,0.0] {
+            assert_eq!(ring.advance(invalid,false),entry);
+        }
+        assert!(!ring.advance(3600.0,false).animating);
+        assert_eq!(ring.next_repaint_delay(),None);
+        assert_eq!(ring.advance(-20.0,false),SteamFocusRingAnim::new().sample());
+        ring.trigger(false);
+        // A zero-time first sample is consumed; the next late actual
+        // callback must expire, not be mistaken for the preceding idle.
+        assert!(ring.advance(0.0,false).animating);
+        assert!(!ring.advance(3.2,false).animating);
+        assert_eq!(ring.next_repaint_delay(),None);
+        ring.trigger(false);
+        assert!(!ring.advance(0.01,true).animating);
+        assert_eq!(ring.next_repaint_delay(),None);
     }
 
     #[test]
