@@ -354,19 +354,139 @@ class Contract(unittest.TestCase):
                     self.assertTrue(m.acquire(True))
                     self.assertEqual(m.complete(True)[1], new_bytes)
                     self.assertEqual((m.delivered_commit, m.frames), (2, [old_bytes, new_bytes]))
+    def rust_region(self, source, start, end):
+        _, begin, rest = source.partition(start)
+        region, finish, _ = rest.partition(end)
+        self.assertTrue(begin and finish, f"missing Rust contract region: {start} … {end}")
+        return "".join("".join(line.split()) for line in region.splitlines()
+                       if not line.lstrip().startswith("//"))
+
+    def assert_steps_in_order(self, code, *steps):
+        offset = 0
+        for step in steps:
+            found = code.find(step, offset)
+            self.assertGreaterEqual(found, 0, f"missing or out-of-order contract step: {step}")
+            offset = found + len(step)
+
+    def assert_cover_does_not_publish(self, code):
+        for forbidden in ("persist_stage_noclobber", "publish_closed_manual(",
+                          "finalize_manual_recording_with_permit(", "publish_finished_clip(",
+                          ".publish(", "enqueue_replay(", "record_scoped_save_receipt",
+                          "save_sealed_manual(", "save_covered_replay_scoped("):
+            self.assertNotIn(forbidden, code, f"automatic publication path: {forbidden}")
+
+    def manual_cover_regions(self, source):
+        return {
+            "stop": self.rust_region(source, "fn seal_manual_for_cover(", "fn sealed_manual_ticket("),
+            "close": self.rust_region(source, "fn close_manual(", "fn finish("),
+            "save": self.rust_region(source, "fn save_sealed_manual(", "fn clear_sealed_replay("),
+        }
+
+    def assert_manual_cover_contract(self, stop, close, save):
+        self.assert_cover_does_not_publish(stop)
+        self.assert_cover_does_not_publish(close)
+        self.assertNotIn("child.finish(", stop)
+        self.assertEqual(stop.count("child.close_manual("), 1)
+        before, spawned, worker_and_tail = stop.partition(".spawn(move||{")
+        self.assertTrue(spawned, "cover must close the private encoder off the UI thread")
+        worker, closed, after = worker_and_tail.partition("}).map_err(")
+        self.assertTrue(closed, "cover close worker startup must return a result")
+        self.assertRegex(before, r"if!self\.consent\.as_ref\(\)\.is_some_and\(CaptureGrant::fence_ordinary_cover\)"
+                                 r"\{self\.observe_running_scope\(None\);returnErr\([^;]*\);\}")
+        self.assert_steps_in_order(
+            before, "CaptureGrant::fence_ordinary_cover", "self.revoke_save_permits();",
+            "self.revoke_capture();", "self.observed=None;", "self.state=RecordingState::Idle;",
+            "letmutchild=self.child.lock()", ".take()", "letclosed=std::thread::Builder::new()",
+        )
+        self.assert_steps_in_order(
+            worker, "let_guard=guard;", "letreceipt=child.close_manual()?;",
+            "letstamp=TrimSourceStamp::read(&part)?;",
+            'ifstamp.len==0||stamp.len>remaining{returnErr(', "Ok((stamp,receipt))",
+        )
+        self.assert_steps_in_order(
+            close, "if!self.finish(){returnErr(", "worker.finalized_frames()",
+            ".ok_or(", "Ok(ManualCaptureReceipt{audio,frames})",
+        )
+        self.assertRegex(after, r'^\|_\|"[^"]*"\)\?;')
+        self.assert_steps_in_order(
+            after, "letticket=next_recording_save_job();", "letexpires=Instant::now()+Duration::from_secs(20);",
+            "self.sealed_manual=Some(SealedManual{scope:scope.clone(),ticket,expires,",
+            "remaining,closed});", "Ok(ticket)",
+        )
+        self.assertRegex(save, r"ifself\.sealed_manual_ticket\(scope\)!=Some\(ticket\)"
+                              r"\{returnErr\([^;]*\);\}")
+        self.assertRegex(save, r"let\(stamp,receipt\)=frozen\.closed\.join\(\)\.map_err\([^;]*\)\?\?;")
+        self.assert_steps_in_order(
+            save, "sealed_manual_ticket(scope)!=Some(ticket)", "self.sealed_manual.take()",
+            "PublicationPermit::through(Some(frozen.expires))", "st.save_permits.insert(ticket,permit.clone())",
+            ".spawn(move||{", "frozen.closed.join()", "ifstamp!=TrimSourceStamp::read(&frozen.staging)?"
+            "||stamp.len>frozen.remaining{returnErr(", "publish_closed_manual(receipt,",
+            "ffmpeg,&permit,Some(&save_scope),ticket,Some(stamp),Some(quota))",
+            "record_scoped_save_receipt(",
+        )
+        self.assertEqual(save.count("publish_closed_manual("), 1)
+
     def test_cover_api_has_no_automatic_publication_path(self):
         source = (ROOT / "apps/desktop/src/bigpicture/system/recording.rs").read_text(encoding="utf-8")
-        stop = source.split("pub(crate) fn seal_manual_for_cover(", 1)[1].split("pub(crate) fn sealed_manual_ticket", 1)[0]
-        self.assertLess(stop.index("fence_ordinary_cover"), stop.index("child.finish()"))
-        for forbidden in ("persist_stage_noclobber", "publish_closed_manual(", "enqueue_replay(", "record_scoped_save_receipt"):
-            self.assertNotIn(forbidden, stop)
-        save = source.split("pub(crate) fn save_sealed_manual(", 1)[1].split("pub(crate) fn clear_sealed_replay", 1)[0]
-        self.assertLess(save.index("sealed_manual_ticket(scope)!=Some(ticket)"), save.index("self.sealed_manual.take()"))
-        self.assertLess(save.index("frozen.closed.join()"), save.index("publish_closed_manual("))
-        self.assertIn("PublicationPermit::through(Some(frozen.expires))", save)
+        self.assert_manual_cover_contract(**self.manual_cover_regions(source))
+
+        fence = self.rust_region(source, "fn fence_ordinary_cover(", "fn fence_manual_stop(")
+        self.assert_steps_in_order(fence, "self.seen.lock()", "CAPTURE_LEASE_MS", "returnfalse;}",
+                                   "self.ordinary_cover.store(true,Ordering::Release);", "*seen=None;",
+                                   "self.clock.1.store(0,Ordering::Release);")
+        revoke = self.rust_region(source, "fn revoke_capture(", "fn sync_async_state(")
+        self.assert_steps_in_order(revoke, "self.consent.take()", "g.revoke();", "self.capture_scope=None;")
+        ticket = self.rust_region(source, "fn sealed_manual_ticket(", "fn discard_sealed_manual(")
+        self.assertIn(".filter(|s|&s.scope==scope&&Instant::now()<s.expires).map(|s|s.ticket)", ticket)
+        self.assert_cover_does_not_publish(self.rust_region(
+            source, "fn fence_replay_for_cover(", "fn covered_replay_offer_ms("))
+
+        ui = (ROOT / "apps/desktop/src/bigpicture/mod.rs").read_text(encoding="utf-8")
+        cover = self.rust_region(ui, "fn seal_recording_tail(", "fn covered_replay_for_launch(")
+        self.assert_cover_does_not_publish(cover)
+        self.assert_steps_in_order(cover, "manager.seal_manual_for_cover(&scope)",
+                                   "ui.remember_manual_seal(scope,ticket,now)")
+        explicit = self.rust_region(ui, "RecordingUiAction::SaveManual(ticket) | RecordingUiAction::DiscardManual(ticket)",
+                                    "RecordingUiAction::SaveCoveredReplay(ticket)")
+        self.assert_steps_in_order(
+            explicit, "ifexpected!=ticket||manager.sealed_manual_ticket(&scope)!=Some(ticket)",
+            "ifmatches!(action,RecordingUiAction::DiscardManual(_))",
+            "manager.discard_sealed_manual(&scope,ticket)", "}else{",
+            "manager.save_sealed_manual(&scope,ticket)?;",
+        )
         self.assertIn("if next.is_none() || self.covered", source)
         self.assertIn("g.valid() && g.budget()>0 && Arc::ptr_eq", source)
         self.assertIn("self.max_bytes.fetch_min(bytes", source)
+
+    def test_manual_cover_contract_rejects_protection_regressions(self):
+        source = (ROOT / "apps/desktop/src/bigpicture/system/recording.rs").read_text(encoding="utf-8")
+        good = self.manual_cover_regions(source)
+        self.assert_manual_cover_contract(**good)
+        # Mutate only in-memory source text. No Rust code, recorder or media is run.
+        cases = (
+            ("late revocation", "stop", "self.revoke_capture();", "", "revoke_capture"),
+            ("ignored close result", "stop", "letreceipt=child.close_manual()?;",
+             "letreceipt=child.close_manual();", "close_manual"),
+            ("automatic publication", "stop", "Ok((stamp,receipt))",
+             "publish_closed_manual(receipt);Ok((stamp,receipt))", "automatic publication"),
+            ("ignored encoder finish failure", "close", "if!self.finish(){returnErr(",
+             "if!self.finish(){Ok(", "self.finish"),
+            ("missing expiry-bound permission", "save", "PublicationPermit::through(Some(frozen.expires))",
+             "PublicationPermit::new()", "PublicationPermit"),
+            ("unchecked worker result", "save", ")??;", ")?;", "frozen"),
+            ("missing explicit ticket check", "save", "sealed_manual_ticket(scope)!=Some(ticket)",
+             "sealed_manual_ticket(scope).is_none()", "sealed_manual_ticket"),
+        )
+        for label, region, original, replacement, reason in cases:
+            with self.subTest(regression=label):
+                self.assertEqual(good[region].count(original), 1)
+                changed = {**good, region: good[region].replace(original, replacement, 1)}
+                if label == "late revocation":
+                    changed["stop"] = changed["stop"].replace(
+                        ".spawn(move||{", ".spawn(move||{self.revoke_capture();", 1)
+                self.assertNotEqual(changed[region], good[region])
+                with self.assertRaisesRegex(AssertionError, reason):
+                    self.assert_manual_cover_contract(**changed)
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "offline fixture needs FFmpeg")
     def test_silent_synthetic_mkv_is_an_actual_decodable_path(self):
