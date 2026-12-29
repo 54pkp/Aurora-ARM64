@@ -167,12 +167,20 @@ STUB_CLIENT_TOML = """\
 name = "client"
 version = "0.0.0"
 edition = "2024"
+
+# Already used by the parent offline probe; no additional crate or tool.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
 """
 
 STUB_CLIENT_LIB = """\
 pub mod store {
     pub fn config_dir() -> std::path::PathBuf {
-        std::env::temp_dir().join("odin3-resume-probe-config")
+        // This stub crate is created under the probe's unique TempDir.
+        // Never reuse a process-global temp name or the actual user profile.
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config")
     }
 
     pub fn preview_root() -> Option<std::path::PathBuf> {
@@ -186,57 +194,70 @@ pub mod pads {
     }
 }
 
-pub mod perf_profile {
-    use std::collections::BTreeMap;
-    use std::path::{Path, PathBuf};
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum PowerProfilePreset {
-        Eco,
-        Balanced,
-        Performance,
-    }
-
-    #[derive(Clone, Default)]
-    pub struct PerformanceProfile {
-        pub manual_gpu_clock_mhz: Option<u16>,
-        pub cpu_lavd: Option<bool>,
-        pub armada_power_profile: Option<PowerProfilePreset>,
-    }
-
-    #[derive(Clone, Default)]
-    pub struct PerGameEntry {
-        pub enabled: bool,
-        pub profile: PerformanceProfile,
-    }
-
-    #[derive(Clone, Default)]
-    pub struct ProfileStore {
-        pub global: PerformanceProfile,
-        pub per_game: BTreeMap<u32, PerGameEntry>,
-    }
-
-    impl ProfileStore {
-        pub fn active_profile(&self, app_id: Option<u32>) -> PerformanceProfile {
-            if let Some(id) = app_id
-                && let Some(e) = self.per_game.get(&id)
-                && e.enabled
-            {
-                return e.profile.clone();
-            }
-            self.global.clone()
-        }
-    }
-
-    pub fn default_profiles_path() -> PathBuf {
-        crate::store::config_dir().join("perf-profiles.json")
-    }
-
-    pub fn load_from_path(_path: &Path) -> (ProfileStore, bool) {
-        (ProfileStore::default(), false)
-    }
-}
+__RESUME_PERF_PROFILE__
 """
+
+def _resume_client_stub() -> str:
+    # Follow the same exact production-span mechanism as the other isolated
+    # policies below. Compile the real data, active-scope edits and passive
+    # reader, but not the launch/environment/hardware routines surrounding
+    # them. Every boundary is unique or the fixture fails closed.
+    source = ROOT / "crates" / "client" / "src" / "perf_profile.rs"
+    model = ROOT / "crates" / "model" / "src" / "lib.rs"
+    app_id = "pub type AppId = u32;"
+    if model.read_text(encoding="utf-8").splitlines().count(app_id) != 1:
+        raise ValueError("resume probe AppId identity changed")
+    spans = (
+        ("pub const SCHEMA_VERSION:", "pub const SCALING_MODE_HINT:"),
+        (
+            '#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]\n'
+            '#[serde(rename_all = "snake_case")]\npub enum FpsLimit {',
+            "/// Sway v3 per-root texture choices.",
+        ),
+        (
+            "/// Portable power profile preset mapped 1:1",
+            "/// Identity of the running game owning a native performance operation.",
+        ),
+        ("fn default_version() -> u32 {", "// ---- Atomic JSON persistence ----"),
+        (
+            "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub enum LoadStatus {",
+            "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub enum ProfilePersistenceStatus",
+        ),
+        (
+            "pub fn default_profiles_path() -> PathBuf {",
+            "/// Read the very same persisted profiles as QAM",
+        ),
+        (
+            "/// Passive readers never create a user's configuration directory.",
+            "/// The editor is ready after this completes",
+        ),
+        (
+            "fn read_profiles(path: &Path, editing: bool)",
+            "fn open_unique_temp(",
+        ),
+    )
+    parts = [_policy_span(source, first, last).rstrip() for first, last in spans]
+    policy = "\n\n".join(parts)
+    # No production launch hooks, subprocess, or write/persistence routine
+    # may silently enter the standalone client's copied data/reader subset.
+    if any(mark in policy for mark in (
+        "crate::launch", "std::process", "Command::", "save_to_path(",
+        "std::fs::write(", "std::fs::rename(", "OpenOptions::",
+    )):
+        raise ValueError("resume probe profile span crossed its passive policy boundary")
+    header = (
+        "pub mod perf_profile {\n"
+        "    use serde::{Deserialize, Serialize};\n"
+        "    use std::collections::BTreeMap;\n"
+        "    use std::io::Read;\n"
+        "    use std::path::{Path, PathBuf};\n"
+        f"    {app_id}\n"
+    )
+    # Preserve the old fixture spelling as an exact alias of production's
+    # real GameProfileEntry, not a divergent test-only structure.
+    module = header + policy + "\n    pub type PerGameEntry = GameProfileEntry;\n}\n"
+    return STUB_CLIENT_LIB.replace("__RESUME_PERF_PROFILE__", module, 1)
+
 
 PROBE = r"""
 #![allow(dead_code)]
@@ -268,6 +289,53 @@ __RESUME_SYSTEM_STATUS__
     }
 }
 mod odin_resume;
+
+// Real production profile types and methods in the isolated stub client.
+// No launch/tuning work or profile from the user is used by this test.
+#[test]
+fn w52_resume_profile_fixture_uses_real_scope_and_passive_load_status() {
+    use client::perf_profile::{FpsLimit, LoadStatus, PerGameEntry, ProfileStore, load_from_path};
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("profile.json");
+    assert_eq!(load_from_path(&path), (ProfileStore::default(), LoadStatus::Missing));
+    assert!(!path.exists());
+    std::fs::write(&path, b"").unwrap();
+    assert_eq!(load_from_path(&path), (ProfileStore::default(), LoadStatus::CorruptFallback));
+    std::fs::write(&path, b"{bad").unwrap();
+    assert_eq!(load_from_path(&path), (ProfileStore::default(), LoadStatus::CorruptFallback));
+    assert_eq!(load_from_path(tmp.path()), (ProfileStore::default(), LoadStatus::CorruptFallback));
+
+    let mut store = ProfileStore::default();
+    assert!(!store.set_per_game_enabled(0, true));
+    assert!(!store.set_per_game_enabled(42, false));
+    assert!(store.update_active(None, |p| { p.manual_gpu_clock_mhz = Some(501); p.cpu_lavd = Some(true); p.fps_limit = FpsLimit::Fps60; }));
+    assert!(store.update_active(None, |p| p.fps_limit = FpsLimit::Off));
+    assert_eq!(store.remembered_fps(None), Some(FpsLimit::Fps60));
+    let global = store.global;
+    assert!(store.set_per_game_enabled(42, true));
+    assert!(!store.set_per_game_enabled(42, true));
+    assert_eq!(store.per_game.get(&42), Some(&PerGameEntry { enabled: true, profile: global }));
+    assert_eq!(store.remembered_fps(Some(42)), Some(FpsLimit::Fps60));
+    assert!(store.update_active(Some(42), |p| { p.manual_gpu_clock_mhz = Some(616); p.cpu_lavd = Some(false); }));
+    assert_eq!(store.global, global);
+    assert_eq!(store.active_profile(Some(43)), global);
+    assert!(!store.update_active(Some(42), |p| p.manual_gpu_clock_mhz = Some(616)));
+    assert!(store.set_per_game_enabled(42, false));
+    assert!(!store.set_per_game_enabled(42, false));
+    assert_eq!(store.active_profile(Some(42)), global);
+    assert!(store.update_active(Some(42), |p| p.manual_gpu_clock_mhz = Some(0)));
+    assert_eq!(store.global.manual_gpu_clock_mhz, None); // production sanitizer
+    assert!(store.set_per_game_enabled(42, true));
+    assert_eq!(store.active_profile(Some(42)).manual_gpu_clock_mhz, Some(616));
+    assert_eq!(store.active_profile(Some(0)), store.global);
+
+    std::fs::write(&path, serde_json::to_vec(&store).unwrap()).unwrap();
+    assert_eq!(load_from_path(&path), (store, LoadStatus::Loaded));
+    // The default path is inside this generated crate, not a shared user
+    // directory. Do not write it; the explicit TempDir above owns the test.
+    assert!(client::perf_profile::default_profiles_path().starts_with(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("stubs/client/config")));
+}
 
 use bigpicture::system::display_ergonomics::KeepAliveWhat;
 use futures_util::StreamExt;
@@ -960,7 +1028,7 @@ def _write_resume_project(project: Path) -> None:
     _write_resume_snapshot_fixture(system_src, system_dst)
     for stub_name, toml_text, lib_text in (
         ("i18n", STUB_I18N_TOML, _resume_i18n_stub()),
-        ("client", STUB_CLIENT_TOML, STUB_CLIENT_LIB),
+        ("client", STUB_CLIENT_TOML, _resume_client_stub()),
     ):
         stub_src = project / "stubs" / stub_name / "src"
         stub_src.mkdir(parents=True)
