@@ -1019,7 +1019,8 @@ pub(super) fn steam_display_rows(mut rows: Vec<Row>, brightness: Row) -> Vec<Row
 
 fn responsive_ui_row(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Row {
     let observed = bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale);
-    let draft = scale_preview(ctx, bp.settings.section).and_then(|p| p.view());
+    let paint = ScaleRowPaint::capture(bp, ctx);
+    let draft = paint.preview.and_then(|p| p.view());
     let visible = draft.map(|(_, next)| next).or(observed);
     let active = visible.is_some_and(|value| value.is_auto());
     let note = match visible {
@@ -1035,7 +1036,7 @@ fn responsive_ui_row(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Row {
             let Some(expected) = observed else { return; };
             let Some(current) = visible else { return; };
             if let Some(next) = current.request_auto(!current.is_auto()) {
-                stage_view_scale_from(bp, f, ctx, expected, next, ScaleFocusOwner::Auto);
+                stage_view_scale_from(bp, f, ctx, expected, next, ScaleFocusOwner::Auto, paint);
             }
         }))
 }
@@ -2175,6 +2176,84 @@ mod w09_st04_scale_tests {
         sc_scale_01_seed_preview(&ctx, DISPLAY, ScaleFocusOwner::Text, edit);
         assert!(refresh_scale_preview(&ctx, DISPLAY, 7, false).is_none());
         assert!(take_retired_display_scale_focus(&ctx).is_none());
+    }
+
+    #[test]
+    fn w52_expiry_consumes_old_slider_step_and_recovers_disappearing_review_focus() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.settings.section = DISPLAY;
+        bp.page_focus_epoch = 7;
+        let manual = ScaleFocusOwner::ManualView;
+        let slider = manual.row(DISPLAY);
+        let edit = ScaleEdit::View {
+            expected: ViewScalePreference::Manual(1.0), next: ViewScalePreference::Manual(1.25),
+        };
+        let expire = || {
+            let draft = sc_scale_01_seed_preview(&ctx, DISPLAY, manual, edit);
+            let id = scale_preview_id(&ctx);
+            ctx.data_mut(|d| d.insert_temp(id, SettingsScalePreview { deadline: Some(Instant::now()), ..draft }));
+            assert!(refresh_scale_preview(&ctx, DISPLAY, 7, true).is_none());
+            take_retired_display_scale_focus(&ctx).unwrap()
+        };
+        for (dir, delta) in [(Dir::Left, -1), (Dir::Right, 1)] {
+            bp.focus.current = Some(slider);
+            bp.focus.last_dir = Some(dir);
+            bp.settings.pending_step = Some((slider, delta));
+            apply_retired_scale_focus(&mut bp, &ctx, expire());
+            assert_eq!(bp.focus.current, Some(slider));
+            assert_eq!(bp.settings.pending_step, None);
+            assert!(scale_preview(&ctx, DISPLAY).is_none());
+        }
+        bp.focus.last_dir = None;
+        for key in ["disp-scale-save", "disp-scale-cancel"] {
+            bp.focus.current = Some(Id::unique(("bp-set-row", DISPLAY, key)));
+            bp.focus.by_pointer = true;
+            bp.settings.last_row_index = Some(8);
+            apply_retired_scale_focus(&mut bp, &ctx, expire());
+            assert_eq!(bp.focus.current, Some(slider));
+            assert_eq!(bp.settings.last_focus, Some(slider));
+            assert!(!bp.focus.by_pointer);
+            assert_eq!(bp.settings.last_row_index, None);
+        }
+        let unrelated = ScaleFocusOwner::Text.row(DISPLAY);
+        bp.focus.current = Some(unrelated);
+        bp.focus.last_dir = Some(Dir::Right);
+        bp.settings.pending_step = Some((unrelated, 1));
+        apply_retired_scale_focus(&mut bp, &ctx, expire());
+        assert_eq!(bp.focus.current, Some(unrelated));
+        assert_eq!(bp.settings.pending_step, Some((unrelated, 1)));
+    }
+
+    #[test]
+    fn w52_display_step_cannot_reopen_a_retired_or_replaced_preview() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.settings.section = DISPLAY;
+        bp.page_focus_epoch = 7;
+        let auto = ViewScalePreference::Auto { restore: 1.0 };
+        let edit = ScaleEdit::View { expected: auto, next: ViewScalePreference::Manual(1.25) };
+        let plain = ScaleRowPaint::capture(&bp, &ctx);
+        assert!(plain.current(&bp, &ctx));
+        let draft = sc_scale_01_seed_preview(&ctx, DISPLAY, ScaleFocusOwner::ManualView, edit);
+        let held = ScaleRowPaint::capture(&bp, &ctx);
+        assert!(!plain.current(&bp, &ctx));
+        assert!(held.current(&bp, &ctx));
+        bp.page_focus_epoch += 1;
+        assert!(!held.current(&bp, &ctx));
+        bp.page_focus_epoch -= 1;
+        bp.settings.section = INTERFACE;
+        assert!(!held.current(&bp, &ctx));
+        bp.settings.section = DISPLAY;
+        assert_eq!(take_scale_preview(&ctx, DISPLAY, 7, draft), Some(draft));
+        assert!(!held.current(&bp, &ctx));
+        let id = scale_preview_id(&ctx);
+        let expired = SettingsScalePreview { deadline: Some(Instant::now()), ..draft };
+        ctx.data_mut(|d| d.insert_temp(id, expired));
+        assert!(!ScaleRowPaint { preview: Some(expired), ..held }.current(&bp, &ctx));
+        assert!(!ScaleRowPaint::capture(&bp, &ctx).current(&bp, &ctx));
+        assert!(refresh_scale_preview(&ctx, DISPLAY, 7, true).is_none());
+        assert!(ScaleRowPaint::capture(&bp, &ctx).current(&bp, &ctx));
     }
 
     #[test]
@@ -3553,6 +3632,36 @@ pub(super) fn scale_preview(ctx: &egui::Context, section: usize) -> Option<Setti
         .filter(|p| p.is_current(section, frame, now))
 }
 
+// Row actions run after layout. The saved preference alone cannot tell
+// whether the temporary value used to calculate a step is still current.
+#[derive(Clone, Copy)]
+pub(super) struct ScaleRowPaint {
+    section: usize,
+    visit: u64,
+    viewport: egui::ViewportId,
+    pub(super) preview: Option<SettingsScalePreview>,
+}
+
+impl ScaleRowPaint {
+    pub(super) fn capture(bp: &BigPicture, ctx: &egui::Context) -> Self {
+        let section = bp.settings.section;
+        Self { section, visit: bp.page_focus_epoch, viewport: ctx.viewport_id(), preview: scale_preview(ctx, section) }
+    }
+
+    fn current(self, bp: &BigPicture, ctx: &egui::Context) -> bool {
+        if self.section != bp.settings.section || self.visit != bp.page_focus_epoch
+            || self.viewport != ctx.viewport_id() { return false; }
+        let id = scale_preview_id(ctx);
+        let stored = ctx.data(|d| d.get_temp::<SettingsScalePreview>(id));
+        match (self.preview, stored) {
+            (None, None) => true,
+            (Some(shown), Some(live)) => live.matches_review(self.visit, shown)
+                && live.is_current(self.section, ctx.cumulative_frame_nr(), Instant::now()),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RetiredDisplayScaleFocus {
     visit: u64,
@@ -3676,9 +3785,25 @@ fn restore_retired_display_scale_focus(bp: &mut BigPicture, f: &Frame, ctx: &egu
     let Some(return_focus) = take_retired_display_scale_focus(ctx) else { return; };
     if !scale_changes_allowed(bp, f, ctx) || bp.settings.section != DISPLAY
         || !listed_dropdown_root(bp) || settings_dropdown_open(bp)
-        || settings_dropdown_closed_this_frame(bp, ctx) || directional_or_pointer
+        || settings_dropdown_closed_this_frame(bp, ctx)
         || bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale).is_none()
     {
+        return;
+    }
+    apply_retired_scale_focus(bp, ctx, return_focus);
+}
+
+fn apply_retired_scale_focus(bp: &mut BigPicture, ctx: &egui::Context, return_focus: RetiredDisplayScaleFocus) {
+    let rail = nav_id(DISPLAY);
+    let current = bp.focus.current.or(bp.settings.last_focus);
+    let owner_row = return_focus.owner.row(DISPLAY);
+    // Left/right came from the old slider before its preview expired.
+    // A hovered Save/Cancel is also about to disappear. Do not allow an
+    // old numeric row index to select an unrelated control in its place.
+    let queued_step = bp.settings.pending_step.is_some_and(|(id, _)| id == owner_row && current == Some(id));
+    let retired_action = current != Some(owner_row) && return_focus.owner.owns_display_preview_focus(current);
+    if (bp.focus.last_dir.is_some() || bp.focus.by_pointer)
+        && !(return_focus.expired_in_body && (queued_step || retired_action)) {
         return;
     }
     // Settings Back redirects both focus fields to this rail and clears the
@@ -3718,16 +3843,21 @@ fn stage_scale(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, edit: Sc
 
 fn stage_view_scale_from(
     bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, expected: ViewScalePreference,
-    next: ViewScalePreference, owner: ScaleFocusOwner,
+    next: ViewScalePreference, owner: ScaleFocusOwner, paint: ScaleRowPaint,
 ) {
+    if !paint.current(bp, ctx) {
+        ctx.request_repaint();
+        return;
+    }
     if bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale) != Some(expected) { return; }
     stage_scale(bp, f, ctx, ScaleEdit::View { expected, next }, owner);
 }
 
 pub(super) fn stage_view_scale(
     bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, expected: ViewScalePreference, next: ViewScalePreference,
+    paint: ScaleRowPaint,
 ) {
-    stage_view_scale_from(bp, f, ctx, expected, next, ScaleFocusOwner::ManualView);
+    stage_view_scale_from(bp, f, ctx, expected, next, ScaleFocusOwner::ManualView, paint);
 }
 
 use super::super::steam_ui::settings_paint::SettingsPaintPass;
