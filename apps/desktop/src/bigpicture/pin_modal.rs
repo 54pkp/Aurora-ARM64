@@ -328,6 +328,11 @@ impl PinFamilyView {
 struct PinDraftScope {
     family: Option<PinFamilyView>,
     connection: Option<client::family::FamilyGuardScope>,
+    // Family discovery may be absent on both sides of a transport change.
+    // This is an independent negative-only observation, never an unlock grant.
+    online: bool,
+    connection_attempt: Option<u64>,
+    connection_attempt_floor: u64,
     roster: Vec<(model::SteamId, i32, u64)>,
     visit: u64,
     playing: Option<model::AppId>,
@@ -353,6 +358,9 @@ impl PinDraftScope {
         Self {
             family,
             connection: client::family::family_guard_scope(state),
+            online: state.online(),
+            connection_attempt: state.connection_attempt,
+            connection_attempt_floor: state.connection_attempt_floor,
             roster,
             visit,
             playing: state.playing,
@@ -389,6 +397,39 @@ impl PinReturnOrigin {
     }
 }
 
+/// Display-only identity for the currently explained error/attempt. The
+/// cooldown countdown text can tick without repositioning a user's reading.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PinFeedbackPresentation {
+    ready: bool,
+    kind: Option<std::mem::Discriminant<PinFeedback>>,
+    error_started_at: Option<std::time::Instant>,
+}
+
+impl PinFeedbackPresentation {
+    fn new(ready: bool, feedback: Option<PinFeedback>, error_started_at: Option<std::time::Instant>) -> Self {
+        Self {
+            ready,
+            kind: feedback.map(|value| std::mem::discriminant(&value)),
+            error_started_at,
+        }
+    }
+
+    // The Steam feedback painter owns this layer-local scroll cache. Its
+    // geometry identity intentionally excludes the text and attempt. Reset
+    // that presentation cache when the host retires or replaces an error,
+    // rather than re-keying the keypad or granting any input.
+    fn reset_if_replaced(
+        self, previous: &mut Option<Self>, ctx: &egui::Context, layer: egui::LayerId,
+    ) {
+        if *previous != Some(self) {
+            let key = Id::new(("bp-pin-feedback-offset", layer));
+            ctx.data_mut(|data| data.remove::<(Id, f32)>(key));
+            *previous = Some(self);
+        }
+    }
+}
+
 /// Native fullscreen gamepad PIN entry modal for Family View / Lock Screen.
 pub(crate) struct PinLockModal {
     purpose: PinModalPurpose,
@@ -404,6 +445,7 @@ pub(crate) struct PinLockModal {
     clear_batch: PinClearBatch,
     cooldown_reentry: PinCooldownReentry,
     feedback: Option<PinFeedback>,
+    feedback_presentation: Option<PinFeedbackPresentation>,
     /// Display-only monotonic clock. Never used for PIN verification or cooldown.
     error_started_at: Option<std::time::Instant>,
     persist_to_disk: bool,
@@ -465,6 +507,7 @@ impl PinLockModal {
             clear_batch: PinClearBatch::default(),
             cooldown_reentry: PinCooldownReentry::default(),
             feedback: None,
+            feedback_presentation: None,
             error_started_at: None,
             persist_to_disk: !cfg!(test),
             persist_path: None,
@@ -494,6 +537,7 @@ impl PinLockModal {
 
     pub(crate) fn retire_entry(&mut self) {
         self.wipe_draft();
+        self.feedback_presentation = None;
         // Attempt copy belongs to the retired draft. Keep policy feedback:
         // cooldown expiry still needs its prior witness after a skipped paint.
         self.feedback = self.feedback.filter(|&feedback| {
@@ -1547,6 +1591,10 @@ impl PinLockModal {
         } else { 0.0 };
         let steam_view = if steam {
             use super::steam_ui::modals::{PinHostEntrance, PinModalViewSpec, draw_pin_modal};
+            // The next actual error starts at its beginning, even if the
+            // modal has exactly the same geometry as the preceding attempt.
+            PinFeedbackPresentation::new(entry_ready, self.feedback, self.error_started_at)
+                .reset_if_replaced(&mut self.feedback_presentation, &ctx, ui.layer_id());
             let feedback = if entry_ready {
                 self.display_steam_feedback(palette.destructive_accent, palette.accent_blue, palette.body_text)
             } else {
@@ -3259,6 +3307,76 @@ mod tests {
             assert!(modal.replace_draft_scope(moved));
             assert!(modal.digits.is_empty() && modal.mandatory_input_fenced);
         }
+    }
+
+    #[test]
+    fn w52_pin_no_roster_still_retires_draft_at_transport_boundary() {
+        let ctrl = PinLockController::unconfigured();
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 9;
+        state.account = "synthetic".into();
+        state.launch_epoch = 17;
+        state.link = client::Link::Online;
+        let original = PinDraftScope::current(&state, 3, &ctrl);
+        assert!(original.family.is_none() && original.connection.is_none());
+        let mut modal = PinLockModal::open(PinModalPurpose::ConfigureNew, 1);
+        assert!(!modal.replace_draft_scope(original.clone()));
+        // Exercise the empty confirmation stage without any actual PIN.
+        modal.stage = ConfigureStage::ConfirmSecond { first_digits: Vec::new() };
+        modal.feedback = Some(PinFeedback::ConfirmStepPrompt);
+        modal.pending_presses.push((Press::A, false));
+        modal.mandatory_input_fenced = false;
+        state.link = client::Link::Offline;
+        let offline = PinDraftScope::current(&state, 3, &ctrl);
+        assert!(offline.family == original.family);
+        assert!(offline.connection == original.connection);
+        assert!(modal.replace_draft_scope(offline.clone()));
+        assert!(matches!(modal.stage, ConfigureStage::EnterFirst));
+        assert!(modal.pending_presses.is_empty() && modal.digits.is_empty());
+        assert!(modal.feedback.is_none() && modal.mandatory_input_fenced);
+        // An already offline, locally authorized presentation remains stable.
+        assert!(!modal.replace_draft_scope(offline));
+        state.link = client::Link::Online;
+        state.connection_attempt_floor += 1;
+        assert!(modal.replace_draft_scope(PinDraftScope::current(&state, 3, &ctrl)));
+        // Even if no offline frame was painted, a new observed connection
+        // attempt is not the old presentation with the same owner/epoch.
+        state.connection_attempt = Some(23);
+        assert!(modal.replace_draft_scope(PinDraftScope::current(&state, 3, &ctrl)));
+        assert!(modal.mandatory_input_fenced);
+    }
+
+    #[test]
+    fn w52_pin_feedback_scroll_is_attempt_owned_not_keypad_owned() {
+        let ctx = egui::Context::default();
+        let layer = egui::LayerId::new(egui::Order::Middle, Id::new("synthetic-feedback"));
+        let key = Id::new(("bp-pin-feedback-offset", layer));
+        let identity = Id::new("same-card-geometry");
+        let seed = || ctx.data_mut(|d| d.insert_temp(key, (identity, 75.0_f32)));
+        let read = || ctx.data(|d| d.get_temp::<(Id, f32)>(key));
+        let now = std::time::Instant::now();
+        let mut prior = None;
+        let first = PinFeedbackPresentation::new(true, Some(PinFeedback::WrongAttempts { remaining: 3 }), Some(now));
+        seed();
+        first.reset_if_replaced(&mut prior, &ctx, layer);
+        assert!(read().is_none(), "new modal must start at first error line");
+        seed();
+        first.reset_if_replaced(&mut prior, &ctx, layer);
+        assert_eq!(read(), Some((identity, 75.0)));
+        let next = PinFeedbackPresentation::new(true, Some(PinFeedback::WrongAttempts { remaining: 2 }),
+            Some(now + std::time::Duration::from_millis(1)));
+        next.reset_if_replaced(&mut prior, &ctx, layer);
+        assert!(read().is_none());
+        PinFeedbackPresentation::new(true, Some(PinFeedback::Cooldown { remaining_secs: 10 }), None)
+            .reset_if_replaced(&mut prior, &ctx, layer);
+        seed();
+        PinFeedbackPresentation::new(true, Some(PinFeedback::Cooldown { remaining_secs: 9 }), None)
+            .reset_if_replaced(&mut prior, &ctx, layer);
+        assert_eq!(read(), Some((identity, 75.0)), "countdown tick must not reset a long message");
+        PinFeedbackPresentation::new(false, Some(PinFeedback::Cooldown { remaining_secs: 9 }), None)
+            .reset_if_replaced(&mut prior, &ctx, layer);
+        assert!(read().is_none(), "release/retry prompt cannot inherit old scroll");
     }
 
     #[test]
