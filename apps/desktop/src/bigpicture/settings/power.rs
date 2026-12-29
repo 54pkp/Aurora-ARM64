@@ -37,8 +37,6 @@ fn step_power_preset<T: Copy + Ord>(presets: &[T], current: T, delta: i32) -> T 
 
 const BATTERY_TEXT_SAVE_ERROR: &str = "aurora_battery_percentage_display_save_error";
 const SLEEP_SAVE_ERROR: &str = "aurora_power_sleep_save_error";
-#[cfg(target_os = "linux")]
-const POWER_SENSOR_KEY: &str = "aurora_power_sensor_readback";
 static CHARGE_PREFERENCE_SAVED: std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(true);
 static CHARGE_REQUEST:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 static CHARGE_PREF_SERIAL:std::sync::Mutex<()>=std::sync::Mutex::new(());
@@ -684,6 +682,175 @@ fn idle_minute_change(presets: &[u16], shown: &[u16], change: ChoiceChange) -> O
     }
 }
 
+// Fan tachometers have their own read-only refresh and request lifetime.
+#[cfg(any(test, target_os = "linux"))]
+const FAN_READBACK_PERIOD: Duration = Duration::from_secs(15);
+#[cfg(any(test, target_os = "linux"))]
+const FAN_READBACK_MAX_AGE: Duration = Duration::from_secs(30);
+
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FanVisit {
+    page: u64,
+    wake: u64,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FanProbeTicket {
+    visit: FanVisit,
+    serial: u64,
+    requested_at: Instant,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl FanProbeTicket {
+    fn is_fresh(self, now: Instant) -> bool {
+        now.checked_duration_since(self.requested_at)
+            .is_some_and(|age| age < FAN_READBACK_MAX_AGE)
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Default)]
+struct FanProbeMemo {
+    active: Option<(FanVisit, u64)>,
+    last_request: Option<FanProbeTicket>,
+    reading: Option<(FanProbeTicket, Vec<u32>)>,
+    serial: u64,
+    // One current read and at most one retired blocking read. Changing
+    // sections repeatedly or a hung sensor must not queue unlimited workers.
+    workers: [Option<FanProbeTicket>; 2],
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl FanProbeMemo {
+    fn period_for(&self, ticket: FanProbeTicket) -> Duration {
+        if self.workers.contains(&Some(ticket)) {
+            FAN_READBACK_MAX_AGE
+        } else {
+            FAN_READBACK_PERIOD
+        }
+    }
+
+    fn advance(
+        &mut self,
+        visit: Option<FanVisit>,
+        frame: u64,
+        now: Instant,
+    ) -> Option<FanProbeTicket> {
+        // Changing rail sections can leave the Settings page epoch unchanged.
+        // A frame in which Power was not painted still ends that visit.
+        let continuous = self.active.is_some_and(|(old_visit, old_frame)| {
+            Some(old_visit) == visit && frame.wrapping_sub(old_frame) <= 1
+        });
+        if !continuous {
+            self.last_request = None;
+            self.reading = None;
+        }
+        self.active = visit.map(|visit| (visit, frame));
+        let visit = visit?;
+
+        if self.last_request.is_some_and(|ticket| {
+            now.checked_duration_since(ticket.requested_at)
+                .is_none_or(|age| age < self.period_for(ticket))
+        }) {
+            return None;
+        }
+        let slot = self.workers.iter_mut().find(|slot| slot.is_none())?;
+        self.serial = self.serial.wrapping_add(1);
+        let ticket = FanProbeTicket { visit, serial: self.serial, requested_at: now };
+        *slot = Some(ticket);
+        self.last_request = Some(ticket);
+        Some(ticket)
+    }
+
+    fn finish(
+        &mut self,
+        ticket: FanProbeTicket,
+        wake: u64,
+        now: Instant,
+        rpms: Vec<u32>,
+    ) -> bool {
+        let Some(slot) = self.workers.iter_mut().find(|slot| **slot == Some(ticket)) else {
+            return false;
+        };
+        *slot = None;
+        if self.last_request != Some(ticket) || ticket.visit.wake != wake {
+            return false;
+        }
+        let accepted = ticket.is_fresh(now);
+        // No tachometer is unknown. A readable, stationary fan is Some(0).
+        self.reading = (accepted && !rpms.is_empty()).then_some((ticket, rpms));
+        accepted
+    }
+
+    fn rpms(&self, now: Instant) -> Option<&[u32]> {
+        self.reading.as_ref().and_then(|(ticket, rpms)| {
+            (self.active.is_some_and(|(visit, _)| visit == ticket.visit) && ticket.is_fresh(now))
+                .then_some(rpms.as_slice())
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn next_repaint(&self, now: Instant) -> Option<Duration> {
+        self.active?;
+        let refresh = self.last_request.filter(|_| self.workers.contains(&None)).and_then(|ticket| {
+            now.checked_duration_since(ticket.requested_at)
+                .and_then(|age| self.period_for(ticket).checked_sub(age))
+        });
+        let expiry = self.reading.as_ref().and_then(|(ticket, _)| {
+            now.checked_duration_since(ticket.requested_at)
+                .and_then(|age| FAN_READBACK_MAX_AGE.checked_sub(age))
+        });
+        refresh.into_iter().chain(expiry).filter(|delay| !delay.is_zero()).min()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn poll_power_fans(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<Vec<u32>> {
+    let key = Id::unique(("w52-power-fan-readback", ctx.viewport_id()));
+    let scope = (!f.app.demo && !f.app.exiting && bp.page() == Page::Settings
+        && bp.settings.section == super::POWER && super::super::handoff::focused(ctx))
+        .then(|| FanVisit { page: bp.page_focus_epoch, wake: super::system::current_wake_epoch() });
+    let now = Instant::now();
+    let frame = ctx.cumulative_frame_nr();
+    let (request, rpms, repaint) = ctx.data_mut(|d| {
+        let mut memo = d.get_temp::<FanProbeMemo>(key).unwrap_or_default();
+        let request = memo.advance(scope, frame, now);
+        let rpms = memo.rpms(now).map(|rpms| rpms.to_vec());
+        let repaint = memo.next_repaint(now);
+        d.insert_temp(key, memo);
+        (request, rpms, repaint)
+    });
+    if let Some(delay) = repaint {
+        ctx.request_repaint_after(delay);
+    }
+    if let Some(ticket) = request {
+        let ctx = ctx.clone();
+        f.app._rt.spawn_blocking(move || {
+            // The worker can wait for a blocking thread; scheduling delay
+            // cannot make an expired request new at publication time.
+            let rpms = if ticket.is_fresh(Instant::now())
+                && ticket.visit.wake == super::system::current_wake_epoch()
+            {
+                hardware_info::fan_sensor_readback().rpms
+            } else {
+                Vec::new()
+            };
+            ctx.data_mut(|d| {
+                if let Some(mut memo) = d.get_temp::<FanProbeMemo>(key) {
+                    memo.finish(ticket, super::system::current_wake_epoch(), Instant::now(), rpms);
+                    d.insert_temp(key, memo);
+                }
+            });
+            // Also wake the page when a retired worker releases a slot.
+            ctx.request_repaint();
+        });
+    }
+    rpms
+}
+
 pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     let prefs = observe_power_preferences(bp, ctx, f.app.demo);
     let visit = prefs.visit;
@@ -707,15 +874,6 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         && bp.settings.hw_probe.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(15))
     {
         bp.settings.hw_rx = Some(start_hardware_probe(f, ctx.clone()));
-        #[cfg(target_os = "linux")]
-        {
-            let ctx = ctx.clone();
-            f.app._rt.spawn_blocking(move || {
-                let measured = hardware_info::power_sensor_readback();
-                ctx.data_mut(|d| d.insert_temp(Id::unique(POWER_SENSOR_KEY), measured));
-                ctx.request_repaint();
-            });
-        }
     }
     let locale = hardware_info::DisplayLocale::current();
     let mut out = Vec::new();
@@ -978,9 +1136,10 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         out.push(Row::Info{label:t!("Battery charge limit").into(),value:t!("Charge limit preference write not confirmed").into()});
     }
     #[cfg(target_os = "linux")]
-    if let Some(readback) = ctx.data(|d| d.get_temp::<hardware_info::PowerSensorReadback>(Id::unique(POWER_SENSOR_KEY))) {
-        let fans = if readback.fan_rpms.is_empty() { t!("Unknown").to_owned() }
-            else { readback.fan_rpms.iter().map(u32::to_string).collect::<Vec<_>>().join(" / ") };
+    {
+        let fans = poll_power_fans(bp, f, ctx).map_or_else(|| t!("Unknown").to_owned(), |rpms| {
+            rpms.iter().map(u32::to_string).collect::<Vec<_>>().join(" / ")
+        });
         out.push(Row::Info { label: t!("Cooling fans (RPM, read-only)").into(), value: fans });
     }
     if let Some((at, hw)) = &bp.settings.hw_probe {
@@ -1634,6 +1793,78 @@ mod w16_charge_pref_tests{
         let sample = Instant::now();
         assert!(battery_health_readback_current(sample, sample + Duration::from_secs(29)));
         assert!(!battery_health_readback_current(sample, sample + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn w52_fan_out_of_order_cannot_replace_current_zero_or_republish() {
+        let at = Instant::now();
+        let mut memo = FanProbeMemo::default();
+        let first = FanVisit { page: 4, wake: 8 };
+        let next = FanVisit { page: 5, ..first };
+        let stale = memo.advance(Some(first), 10, at).unwrap();
+        let current = memo.advance(Some(next), 11, at).unwrap();
+        assert_eq!(stale.requested_at, current.requested_at);
+        assert_ne!(stale.serial, current.serial);
+        assert_eq!(memo.rpms(at), None);
+        let completed = at + Duration::from_millis(1);
+        assert!(memo.finish(current, next.wake, completed, vec![0, 1240]));
+        assert!(!memo.finish(stale, first.wake, completed, vec![3500]));
+        assert!(!memo.finish(current, next.wake, completed, vec![90]));
+        assert_eq!(memo.rpms(completed), Some(&[0, 1240][..]));
+    }
+
+    #[test]
+    fn w52_fan_freshness_comes_from_request_and_failure_is_unknown() {
+        let at = Instant::now();
+        let visit = FanVisit { page: 1, wake: 2 };
+        let mut memo = FanProbeMemo::default();
+        let first = memo.advance(Some(visit), 20, at).unwrap();
+        let edge = at + FAN_READBACK_MAX_AGE;
+        let near_edge = edge - Duration::from_millis(1);
+        assert!(memo.advance(Some(visit), 21, near_edge).is_none());
+        assert!(memo.finish(first, visit.wake, near_edge, vec![0]));
+        assert_eq!(memo.rpms(near_edge), Some(&[0][..]));
+        assert_eq!(memo.rpms(edge), None);
+        assert_eq!(memo.rpms(at - Duration::from_millis(1)), None);
+        let timeout = memo.advance(Some(visit), 22, edge).unwrap();
+        assert!(!memo.finish(timeout, visit.wake, edge + FAN_READBACK_MAX_AGE, vec![900]));
+        assert_eq!(memo.rpms(edge + FAN_READBACK_MAX_AGE), None);
+
+        let mut memo = FanProbeMemo::default();
+        let first = memo.advance(Some(visit), 1, at).unwrap();
+        assert!(memo.finish(first, visit.wake, at, vec![0]));
+        let due = at + FAN_READBACK_PERIOD;
+        assert!(memo.advance(Some(visit), 1, due - Duration::from_millis(1)).is_none());
+        let retry = memo.advance(Some(visit), 2, due).unwrap();
+        assert_eq!(memo.rpms(due), Some(&[0][..]));
+        assert!(memo.finish(retry, visit.wake, due, vec![]));
+        assert_eq!(memo.rpms(due), None);
+    }
+
+    #[test]
+    fn w52_fan_wake_and_rail_reentry_retire_readings_and_bound_inflight() {
+        let at = Instant::now();
+        let awake = FanVisit { page: 7, wake: 1 };
+        let resumed = FanVisit { wake: 2, ..awake };
+        let mut memo = FanProbeMemo::default();
+        let before = memo.advance(Some(awake), 1, at).unwrap();
+        assert!(!memo.finish(before, resumed.wake, at, vec![1550]));
+        let resumed_request = memo.advance(Some(resumed), 2, at).unwrap();
+        assert!(memo.finish(resumed_request, resumed.wake, at, vec![0]));
+        assert_eq!(memo.rpms(at), Some(&[0][..]));
+
+        // Frame 3 painted a different section under the same Settings epoch.
+        let entered = memo.advance(Some(resumed), 4, at).unwrap();
+        assert_eq!(memo.rpms(at), None);
+        assert!(memo.advance(None, 5, at).is_none());
+        let focused = memo.advance(Some(resumed), 6, at).unwrap();
+        assert!(memo.advance(None, 7, at).is_none());
+        assert!(memo.advance(Some(resumed), 8, at).is_none());
+        assert!(!memo.finish(entered, resumed.wake, at, vec![990]));
+        let fresh = memo.advance(Some(resumed), 9, at).unwrap();
+        assert!(!memo.finish(focused, resumed.wake, at, vec![995]));
+        assert!(memo.finish(fresh, resumed.wake, at, vec![0]));
+        assert_eq!(memo.rpms(at), Some(&[0][..]));
     }
 
     #[test]
