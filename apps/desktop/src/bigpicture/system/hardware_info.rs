@@ -887,26 +887,60 @@ pub(crate) fn power_sensor_readback() -> PowerSensorReadback {
     }
     // An ambiguous two-pack readback is not evidence for a particular charger.
     if let [only] = limits.as_slice() { readback.charge_limit_pct = Some(*only); }
+    readback.fan_rpms = fan_sensor_readback().rpms;
+    readback
+}
+
+/// Power settings preserve the bounded list of readable tachometers. Scalar
+/// consumers also need to distinguish a complete unique channel from the only
+/// readable channel in a partial or ambiguous scan.
+#[cfg(target_os = "linux")]
+pub(crate) struct FanSensorReadback {
+    pub(crate) rpms: Vec<u32>,
+    pub(crate) candidates: usize,
+    pub(crate) complete: bool,
+}
+
+/// Reuse the existing fixed read-only hwmon scope without reading charge state.
+#[cfg(target_os = "linux")]
+pub(crate) fn fan_sensor_readback() -> FanSensorReadback {
     let mut samples = Vec::new();
+    let mut candidates = 0;
+    let incomplete = std::cell::Cell::new(false);
     if let Ok(entries) = std::fs::read_dir("/sys/class/hwmon") {
-        for entry in entries.flatten().take(64) {
+        let entries = entries.filter_map(|entry| entry.map_err(|_| incomplete.set(true)).ok());
+        for (entry_index, entry) in entries.take(64).enumerate() {
+            // At the existing cap there is no proof the scan was exhaustive;
+            // do not look beyond the cap to get that proof for a scalar.
+            if entry_index == 63 { incomplete.set(true); }
             let name = entry.file_name();
             let Some(device) = name.to_str().and_then(|n| n.strip_prefix("hwmon")).and_then(|n| n.parse::<u16>().ok()) else { continue };
-            let Ok(channels) = std::fs::read_dir(entry.path()) else { continue };
-            for channel in channels.flatten().take(128) {
+            let Ok(channels) = std::fs::read_dir(entry.path()) else {
+                incomplete.set(true);
+                continue;
+            };
+            let channels = channels.filter_map(|entry| entry.map_err(|_| incomplete.set(true)).ok());
+            for (channel_index, channel) in channels.take(128).enumerate() {
+                if channel_index == 127 { incomplete.set(true); }
                 let name = channel.file_name();
                 let Some(index) = name.to_str().and_then(|n| n.strip_prefix("fan"))
                     .and_then(|n| n.strip_suffix("_input")).and_then(|n| n.parse::<u16>().ok())
                     .filter(|n| *n > 0) else { continue };
+                candidates += 1;
                 if let Some(rpm) = sensor_text(&channel.path()).and_then(|s| parse_fan_rpm(&s)) {
                     samples.push((device, index, rpm));
                 }
             }
         }
+    } else {
+        incomplete.set(true);
     }
     samples.sort_unstable();
-    readback.fan_rpms = samples.into_iter().take(8).map(|(_, _, rpm)| rpm).collect();
-    readback
+    FanSensorReadback {
+        rpms: samples.into_iter().take(8).map(|(_, _, rpm)| rpm).collect(),
+        candidates,
+        complete: !incomplete.get(),
+    }
 }
 
 #[cfg(test)]
