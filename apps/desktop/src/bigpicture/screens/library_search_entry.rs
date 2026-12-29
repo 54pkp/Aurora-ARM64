@@ -343,6 +343,7 @@ struct SearchTabExt {
     ime: SearchIme,
     transition_frame: Option<u64>,
     keyboard_return_pending: bool,
+    scroll_repaint: Option<(u32, u32)>,
     library_games_count: Option<usize>,
     friends_count: Option<usize>,
     tools_count: Option<usize>,
@@ -369,6 +370,28 @@ impl SearchTabExt {
         } else {
             false
         }
+    }
+
+    /// The root captures the page's top before preparing this visit, and
+    /// clamps scroll after painting. A snap can leave a settled scroller but
+    /// stale painted geometry when no input or animation requests another
+    /// frame. Request the actual next pose once, never a busy wake loop
+    /// while a cover prevents the root from consuming the clamp.
+    fn scroll_pose_changed(&mut self, painted_top: f32, view: Rect, height: f32,
+                           pos: f32, target: f32) -> bool {
+        let painted = view.top() - painted_top;
+        let max = if height.is_finite() && view.height().is_finite() {
+            (height - view.height().max(0.0)).max(0.0)
+        } else {
+            0.0
+        };
+        let target = if target.is_finite() { target.clamp(0.0, max) } else { 0.0 };
+        let next = if pos.is_finite() { pos.clamp(0.0, max) } else { target };
+        let mismatch = (painted.is_finite() && (painted - next).abs() > 0.01)
+            .then_some((painted.to_bits(), next.to_bits()));
+        let wake = mismatch.is_some() && self.scroll_repaint != mismatch;
+        self.scroll_repaint = mismatch;
+        wake
     }
 
     fn clear_counts(&mut self) {
@@ -585,6 +608,10 @@ fn ext_key() -> Id {
 
 fn tab_focus_id(tab: SearchTab) -> Id {
     Id::unique(("bp-search-tab", tab))
+}
+
+fn search_has_foreground(ui: &Ui) -> bool {
+    ui.is_enabled() && ui.is_visible() && crate::bigpicture::handoff::focused(ui.ctx())
 }
 
 /// A shoulder edge owns this frame's tab action; an old pill cannot consume
@@ -1374,7 +1401,7 @@ impl SearchCardActivation {
             ctx.request_repaint();
         }
         Self {
-            previous, current, active: active && ui.is_visible(), settled, controller_owner: bp.focus.current,
+            previous, current, active: active && search_has_foreground(ui), settled, controller_owner: bp.focus.current,
             repeated_confirm, pad_release, sampled_at: std::time::Instant::now(),
         }
     }
@@ -1392,7 +1419,7 @@ impl SearchCardActivation {
         let response = hit.response.as_ref();
         let pointer_click = response.is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
         let ambiguous_click = response.is_some_and(egui::Response::clicked) && !pointer_click;
-        if !self.active || ui.ctx().will_discard() {
+        if !self.active || ui.ctx().will_discard() || (hit.activated && !search_has_foreground(ui)) {
             return false;
         }
 
@@ -1647,6 +1674,43 @@ mod card_activation_tests {
                     pad_release:None,sampled_at:now+std::time::Duration::from_millis(tick as u64)};
                 assert_eq!(gate.accept(&mut bp,ui,anchor,rect,&hit),profile,"profile tick {tick}");
                 assert_eq!(gate.focused_shortcut_ready(anchor,rect,&hit),chat,"Y tick {tick}");
+                previous=Some(gate.current);
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_search_card_loses_foreground_receipt_and_needs_fresh_visible_frame() {
+        let mut bp = BigPicture::default();
+        let ctx = egui::Context::default();
+        let anchor = FocusAnchor::Row(visit().key(Source::Library, 42));
+        let id = focus_id(anchor);
+        let clip = Rect::from_min_size(pos2(0.0,0.0), vec2(300.0,200.0));
+        let rect = Rect::from_min_size(pos2(40.0,40.0), vec2(90.0,55.0));
+        let now = std::time::Instant::now();
+        let mut previous: Option<SearchCardPaint> = None;
+        for (tick,(foreground,press,expected,recorded)) in [
+            (true,false,false,true),
+            (false,true,false,false),
+            (true,true,false,true),
+            (true,true,true,true),
+        ].into_iter().enumerate() {
+            ctx.run_ui(egui::RawInput {screen_rect:Some(clip), focused:foreground,..Default::default()},|ui| {
+                bp.focus.current = Some(id);
+                bp.focus.begin(ui,None,press);
+                let hit=bp.focus.item(ui,id,rect,clip,Place::Page);
+                assert_eq!(search_has_foreground(ui), foreground);
+                let current=SearchCardPaint {frame:tick as u64,visit:1,tab:SearchTab::All,clip,
+                    pad_tap:None,cards:Vec::new()};
+                // The real pass samples foreground before registering
+                // card input; no old admitted paint survives focus loss.
+                let mut gate=SearchCardActivation {
+                    previous:previous.take().filter(|p| p.continuous_with(&current)),
+                    current,active:search_has_foreground(ui),settled:true,controller_owner:Some(id),
+                    repeated_confirm:false,pad_release:None,sampled_at:now,
+                };
+                assert_eq!(gate.accept(&mut bp,ui,anchor,rect,&hit),expected,"frame {tick}");
+                assert_eq!(gate.current.shown(anchor,rect).is_some(),recorded);
                 previous=Some(gate.current);
             }).textures_delta.clear();
         }
@@ -2066,7 +2130,7 @@ impl Entry {
             bp.focus.moved = true;
             ui.ctx().request_repaint();
         }
-        let browse = browse && !forced_switch && !self.editor_fenced;
+        let browse = browse && !forced_switch && !self.editor_fenced && search_has_foreground(ui);
         let epoch = bp.query_changed.to_bits();
         let active_search = bp.page() == Page::Search;
         let live_owner = owner(bp, f);
@@ -2945,8 +3009,15 @@ impl Entry {
         if let Some(transition) = transition {
             transition.finish(ui, bp.page() != Page::Search || bp.search_osk_open);
         }
+        let height = y - top + 20.0 * s;
+        if bp.page() == Page::Search {
+            let sc = bp.scroller("page");
+            if self.ext.scroll_pose_changed(top, f.view, height, sc.pos, sc.target) {
+                ui.ctx().request_repaint();
+            }
+        }
         self.save(ui);
-        y - top + 20.0 * s
+        height
     }
 
     fn save_exit(&self, ui: &Ui, f: &mut Frame) {
@@ -3522,6 +3593,39 @@ mod tests {
         assert_eq!(rows.iter().map(|r|r.key).collect::<Vec<_>>(),vec![Id::new(3),Id::new(2),Id::new(1)]);
         assert_eq!(matching_shortcut_rows(list()," ").len(),4);
         assert!(matching_shortcut_rows(list(),"no-match").is_empty());
+    }
+
+    #[test]
+    fn w52_search_empty_clamp_and_prepared_reset_wake_the_real_next_pose_once() {
+        let mut bp = BigPicture::default();
+        let view = Rect::from_min_size(pos2(15.0, 64.0), vec2(900.0, 500.0));
+        let mut ext = SearchTabExt::default();
+        // A same-count or unavailable response can remove the old deep grid
+        // and leave a short empty state. The root clamps after the old paint.
+        let sc = bp.scroller("page");
+        sc.pos = 680.0; sc.target = 680.0;
+        let top = view.top() - sc.pos;
+        assert!(ext.scroll_pose_changed(top, view, 150.0, sc.pos, sc.target));
+        // A covered frame cannot keep asking for that unchanged stale pose.
+        assert!(!ext.scroll_pose_changed(top, view, 150.0, sc.pos, sc.target));
+        sc.clamp(150.0, view.height());
+        assert_eq!((sc.pos, sc.target), (0.0, 0.0));
+        assert!(!ext.scroll_pose_changed(view.top(), view, 150.0, sc.pos, sc.target));
+
+        // Query preparation can reset the real scroller after the root
+        // captured top, even if the replacement grid itself is still large.
+        sc.pos = 420.0; sc.target = 420.0;
+        let captured = view.top() - sc.pos;
+        *sc = Default::default();
+        assert!(ext.scroll_pose_changed(captured, view, 2000.0, sc.pos, sc.target));
+        assert!(!ext.scroll_pose_changed(view.top(), view, 2000.0, sc.pos, sc.target));
+        // Clamp to a nonzero last scroll position when a long list shrinks.
+        sc.pos = 800.0; sc.target = 800.0;
+        let captured = view.top() - sc.pos;
+        assert!(ext.scroll_pose_changed(captured, view, 700.0, sc.pos, sc.target));
+        sc.clamp(700.0, view.height());
+        assert_eq!((sc.pos, sc.target), (200.0, 200.0));
+        assert!(!ext.scroll_pose_changed(view.top() - sc.pos, view, 700.0, sc.pos, sc.target));
     }
 
     #[test]
