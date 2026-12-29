@@ -85,6 +85,26 @@ impl PinInputMode {
     }
 }
 
+/// Shared presentation only. Describe the actual purpose, stage and input
+/// mode; never derive permission or PIN validity from this text.
+pub(crate) fn pin_purpose_prompt(
+    purpose: PinModalPurpose, confirm_second_stage: bool, mode: PinInputMode,
+) -> &'static str {
+    use PinInputMode::{Numeric, QuickPin};
+    use PinModalPurpose::{ConfigureNew, Unlock, VerifyToDisable};
+
+    match (purpose, confirm_second_stage, mode) {
+        (ConfigureNew, false, Numeric) => t!("Choose a 4-6 digit PIN"),
+        (ConfigureNew, false, QuickPin) => t!("Choose 4-6 controller buttons for your PIN"),
+        (ConfigureNew, true, Numeric) => t!("Repeat the same digits to confirm"),
+        (ConfigureNew, true, QuickPin) => t!("Repeat the same controller buttons to confirm"),
+        (Unlock, _, Numeric) => t!("Enter your 4-6 digit PIN to unlock"),
+        (Unlock, _, QuickPin) => t!("Enter your controller-button PIN to unlock"),
+        (VerifyToDisable, _, Numeric) => t!("Enter your 4-6 digit PIN to remove it"),
+        (VerifyToDisable, _, QuickPin) => t!("Enter your controller-button PIN to remove it"),
+    }
+}
+
 /// Focusable cell in the 3x4 numeric keypad + mode switch + Confirm row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KeypadCell {
@@ -1974,20 +1994,11 @@ impl PinLockModal {
         y += 34.0 * s;
 
         // Subtitle prompt.
-        let subtitle = match (self.purpose, &self.stage) {
-            (PinModalPurpose::ConfigureNew, ConfigureStage::ConfirmSecond { .. }) => {
-                t!("Confirm")
-            }
-            _ => t!("Enter your 4-6 digit PIN to unlock"),
-        };
-        paint::line(
-            &p,
-            pos2(inner.center().x, y + 10.0 * s),
-            Align2::CENTER_CENTER,
-            subtitle,
-            w::font(15.0 * s),
-            body_fg,
-            inner.width(),
+        let subtitle = pin_purpose_prompt(self.purpose,
+            matches!(&self.stage, ConfigureStage::ConfirmSecond { .. }), self.input_mode);
+        super::steam_ui::modals::paint_pin_label(
+            &p, Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), 26.0 * s)),
+            subtitle, w::font(15.0 * s), body_fg,
         );
         y += 28.0 * s;
 
@@ -4346,7 +4357,7 @@ mod tests {
             out.textures_delta.clear();
             assert_eq!(retired, should_retire);
             let expected = if should_retire { t!("Choose a 4-6 digit PIN") }
-                else { t!("Enter the same PIN again to confirm") };
+                else { t!("Repeat the same digits to confirm") };
             assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
                 if text.galley.job.text == expected)));
         };

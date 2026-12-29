@@ -293,7 +293,7 @@ impl FamilyReadout {
             ctx.request_repaint_after(left);
         }
         let status = if active_account(state).is_none() {
-            t!("Connect to Steam to manage your family.")
+            family_unavailable_reason(state)
         } else if state.family.as_ref().is_some_and(Result::is_err) {
             t!("Could not verify your Steam Family.")
         } else if self.expired_receipt.is_some() {
@@ -342,6 +342,22 @@ impl FamilyReadout {
             self.receipt = None;
         }
         Some((&self.receipt.as_ref()?.snapshot, fresh?))
+    }
+}
+
+// Presentation only: never infer an actionable login from retained account
+// details. The caller still requires its existing visit and session scope.
+pub(super) fn family_unavailable_reason(state: &State) -> &'static str {
+    if state.account == "demo" {
+        t!("Unavailable in Demo mode")
+    } else if viewer(state).is_none() {
+        t!("Sign in to view your Steam Family.")
+    } else {
+        match state.link {
+            client::Link::Offline => t!("Connect to Steam to manage your family."),
+            client::Link::Reconnecting { .. } => t!("Reconnecting…"),
+            client::Link::Online => t!("Not verified for this session"),
+        }
     }
 }
 
@@ -628,6 +644,23 @@ mod tests {
 
     fn advance(now: FamilyReceiptStamp, delta: Duration) -> FamilyReceiptStamp {
         FamilyReceiptStamp { monotonic: now.monotonic + delta, wall: now.wall + delta }
+    }
+
+    #[test]
+    fn family_unavailable_reason_distinguishes_login_connection_and_scope() {
+        crate::builtin::with_language(i18n::Lang::English, || {
+            let mut state = State::default();
+            assert_eq!(family_unavailable_reason(&state), "Sign in to view your Steam Family.");
+            state.apply(&login(7));
+            state.apply(&Event::Link(Link::Offline));
+            assert_eq!(family_unavailable_reason(&state), "Connect to Steam to manage your family.");
+            state.apply(&Event::Link(Link::Reconnecting { attempt: 1, retry_in: 3 }));
+            assert_eq!(family_unavailable_reason(&state), "Reconnecting…");
+            state.apply(&Event::Link(Link::Online));
+            assert_eq!(family_unavailable_reason(&state), "Not verified for this session");
+            state.account = "demo".into();
+            assert_eq!(family_unavailable_reason(&state), "Unavailable in Demo mode");
+        });
     }
 
     #[test]

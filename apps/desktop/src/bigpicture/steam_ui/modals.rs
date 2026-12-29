@@ -2143,7 +2143,7 @@ fn pin_text_galley(
     galley
 }
 
-fn paint_pin_label(p: &Painter, rect: Rect, text: &str, font: FontId, ink: Color32) {
+pub(crate) fn paint_pin_label(p: &Painter, rect: Rect, text: &str, font: FontId, ink: Color32) {
     let inset = rect.shrink2(vec2(3.0, 1.0));
     let galley = pin_text_galley(p, inset, text, font, ink);
     p.with_clip_rect(p.clip_rect().intersect(rect))
@@ -2239,16 +2239,7 @@ fn pin_cell_ink(focused: bool, enabled: bool) -> Color32 {
 fn pin_modal_prompt(
     purpose: PinModalPurpose, confirm_second_stage: bool, input_mode: PinInputMode,
 ) -> &'static str {
-    match (purpose, confirm_second_stage, input_mode) {
-        (PinModalPurpose::ConfigureNew, true, _) => t!("Enter the same PIN again to confirm"),
-        (PinModalPurpose::ConfigureNew, false, PinInputMode::QuickPin) => {
-            t!("Choose 4-6 controller buttons for your PIN")
-        }
-        (PinModalPurpose::ConfigureNew, false, PinInputMode::Numeric) => {
-            t!("Choose a 4-6 digit PIN")
-        }
-        _ => t!("Enter your 4-6 digit PIN to unlock"),
-    }
+    crate::bigpicture::pin_modal::pin_purpose_prompt(purpose, confirm_second_stage, input_mode)
 }
 
 /// Render SteamOS-styled Family View / Lock Screen PIN modal (`mod 4251`):
@@ -2333,7 +2324,8 @@ pub(crate) fn draw_pin_modal(
     let prompt_rect = Rect::from_min_size(pos2(key_x, y), vec2(inner_w, prompt_h));
     let prompt_ink = SpPalette::GREYNEUTRAL_12;
     let galley = pin_text_galley(&p, prompt_rect, prompt, w::font((SpTypography::ACTIVITY_META * s).max(9.0)), prompt_ink);
-    p.galley(pos2(key_x, (prompt_rect.center().y - galley.size().y * 0.5 - 2.0 * s).max(y)), galley, prompt_ink);
+    p.with_clip_rect(clip.intersect(prompt_rect)).galley(
+        pos2(key_x, (prompt_rect.center().y - galley.size().y * 0.5 - 2.0 * s).max(y)), galley, prompt_ink);
     y += prompt_h;
 
     // Fixed Steam geometry; an overflow count keeps existing five- and
@@ -7670,12 +7662,68 @@ mod tests {
 
         assert_eq!(pin_modal_prompt(ConfigureNew, false, Numeric), t!("Choose a 4-6 digit PIN"));
         assert_eq!(pin_modal_prompt(ConfigureNew, false, QuickPin), t!("Choose 4-6 controller buttons for your PIN"));
-        for mode in [Numeric, QuickPin] {
-            assert_eq!(pin_modal_prompt(ConfigureNew, true, mode), t!("Enter the same PIN again to confirm"));
+        assert_eq!(pin_modal_prompt(ConfigureNew, true, Numeric), t!("Repeat the same digits to confirm"));
+        assert_eq!(pin_modal_prompt(ConfigureNew, true, QuickPin), t!("Repeat the same controller buttons to confirm"));
+        for confirmation in [false, true] {
+            assert_eq!(pin_modal_prompt(Unlock, confirmation, Numeric), t!("Enter your 4-6 digit PIN to unlock"));
+            assert_eq!(pin_modal_prompt(Unlock, confirmation, QuickPin), t!("Enter your controller-button PIN to unlock"));
+            assert_eq!(pin_modal_prompt(VerifyToDisable, confirmation, Numeric), t!("Enter your 4-6 digit PIN to remove it"));
+            assert_eq!(pin_modal_prompt(VerifyToDisable, confirmation, QuickPin), t!("Enter your controller-button PIN to remove it"));
         }
-        for purpose in [Unlock, VerifyToDisable] {
-            assert_eq!(pin_modal_prompt(purpose, false, Numeric), t!("Enter your 4-6 digit PIN to unlock"));
-        }
+    }
+
+    #[test]
+    fn family_pin_prompt_paints_each_context_without_owning_input_or_feedback() {
+        use PinInputMode::{Numeric, QuickPin};
+        use PinModalPurpose::{ConfigureNew, Unlock, VerifyToDisable};
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
+        crate::builtin::with_language(i18n::Lang::English, || {
+            for (purpose, stage, mode) in [
+                (ConfigureNew, false, Numeric), (ConfigureNew, false, QuickPin),
+                (ConfigureNew, true, Numeric), (ConfigureNew, true, QuickPin),
+                (Unlock, false, Numeric), (Unlock, false, QuickPin),
+                (VerifyToDisable, false, Numeric), (VerifyToDisable, false, QuickPin),
+            ] {
+                for scale in [1.0, 1.25, 1.5] {
+                    let ctx = egui::Context::default();
+                    let expected = pin_modal_prompt(purpose, stage, mode);
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), focused: true, ..Default::default()
+                    }, |ui| {
+                        let spec = PinModalViewSpec {
+                            purpose, confirm_second_stage: stage, input_mode: mode,
+                            entered_len: 0, focused_cell: KeypadCell::Cancel, locked_out: false,
+                            feedback: None, error_shake_elapsed_secs: None, family: GlyphFamily::SteamDeck,
+                        };
+                        let (events, _) = draw_pin_modal(ui, screen, scale, false, &spec,
+                            PinHostEntrance { opened_frame: 0, active: true, allow_motion: false, feedback_scroll: 0.0 });
+                        assert_eq!(events, Default::default());
+                    });
+                    out.textures_delta.clear();
+                    let (prompt, clip) = out.shapes.iter().find_map(|shape| {
+                        let egui::Shape::Text(text) = &shape.shape else { return None };
+                        (text.galley.job.text == expected).then_some((text, shape.clip_rect))
+                    }).expect("the chosen purpose and mode must be painted");
+                    assert!(!prompt.galley.elided);
+                    assert!(clip.expand(0.5).contains_rect(prompt.galley.rect.translate(prompt.pos.to_vec2())));
+
+                    let alternate_band = Rect::from_min_size(pos2(24.0, 36.0), vec2(392.0 * scale, 26.0 * scale));
+                    let alt = egui::Context::default();
+                    let mut painted = alt.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), focused: true, ..Default::default()
+                    }, |ui| {
+                        paint_pin_label(ui.painter(), alternate_band, expected, w::font(15.0 * scale), Color32::WHITE);
+                    });
+                    painted.textures_delta.clear();
+                    let (label, band_clip) = painted.shapes.iter().find_map(|shape| {
+                        let egui::Shape::Text(text) = &shape.shape else { return None };
+                        (text.galley.job.text == expected).then_some((text, shape.clip_rect))
+                    }).expect("alternate prompt band must paint the same context");
+                    assert!(!label.galley.elided);
+                    assert!(band_clip.expand(0.5).contains_rect(label.galley.rect.translate(label.pos.to_vec2())));
+                }
+            }
+        });
     }
 
     #[test]
