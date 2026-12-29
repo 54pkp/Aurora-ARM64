@@ -178,6 +178,44 @@ fn blotter_block(block: &str, when: &str) -> Option<Post> {
                 .and_then(|thread| div_inner(thread, "blotter_viewallcomments_container"))
                 .or_else(|| div_inner(block, "blotter_author_block"));
             p.url = source.and_then(unique_status_link).unwrap_or_default();
+            // Keep an independent source witness only for the sole comment
+            // control after this status's own body, never the header fallback
+            // or a mimic inside user text. Do not alter display URL/count.
+            p.status_thread_source = (|| {
+                let status = div_inner(block, "blotter_userstatus")?;
+                if class_slices(status, "blotter_author_block").len() != 1
+                    || class_slices(status, "blotter_userstatus_content").len() != 1
+                    || class_slices(status, "blotter_comment_thread").len() != 1
+                {
+                    return None;
+                }
+                let author = div_inner(status, "blotter_author_block")?;
+                let mut accounts = author.split("data-miniprofile=\"").skip(1).map(|s| {
+                    let account = super::positive_id(s.split_once('"')?.0)?;
+                    u32::try_from(account).ok()
+                });
+                let account = accounts.next()??;
+                if accounts.any(|id| id != Some(account))
+                    || model::account_to_steam_id(account) != p.author
+                {
+                    return None;
+                }
+                let tail = after_div(status, "blotter_userstatus_content");
+                let thread = div_inner(tail, "blotter_comment_thread")?;
+                if class_slices(thread, "blotter_viewallcomments_container").len() != 1 {
+                    return None;
+                }
+                let control = div_inner(thread, "blotter_viewallcomments_container")?;
+                let mut anchors = control.split("<a ").skip(1);
+                let tag = anchors.next()?.split_once('>')?.0;
+                let href_count = tag.match_indices("href=\"")
+                    .filter(|(at, _)| *at == 0 || tag[..*at].ends_with(char::is_whitespace))
+                    .count();
+                if anchors.next().is_some() || href_count != 1 {
+                    return None;
+                }
+                super::StatusThreadSource::from_control(p.author, p.app_id, &attr(tag, "href")?)
+            })();
         }
         _ => {
             let item = div_inner(block, "blotter_workshopitem").or_else(|| div_inner(block, "blotter_screenshot")).unwrap_or(block);
@@ -727,4 +765,52 @@ fn same_rollup_source_keeps_distinct_real_day_and_app() {
     assert_eq!(first.url, second.url);
     assert_ne!(first.when, second.when);
     assert_eq!(first.time, 0);
+}
+
+#[test]
+fn w52_friend_thread_locator_uses_only_the_unique_same_author_status_control() {
+    fn fixture(header: &str, body: &str, tail: &str) -> Post {
+        let html = format!(r#"<div class="blotter_block">
+          <div class="blotter_userstatus">
+            <div class="blotter_author_block">{header} posted a status</div>
+            <div class="blotter_userstatus_content">{body}</div>{tail}
+          </div></div>"#);
+        blotter_block(&html, "fixture").unwrap()
+    }
+    fn thread(anchors: &str) -> String {
+        format!(r#"<div class="blotter_comment_thread"><div class="blotter_viewallcomments_container">{anchors}</div></div>"#)
+    }
+
+    let actor = model::account_to_steam_id(22);
+    let url = format!("https://steamcommunity.com/profiles/{actor}/status/101");
+    let header = format!(r#"<a data-miniprofile="22" href="{url}">fixture</a>"#);
+    let exact = format!(r#"<a href="{url}">View all 2 comments</a>"#);
+    let quoted = format!(r#"<a href="https://steamcommunity.com/profiles/{actor}/status/999">quote</a>"#);
+
+    let matched = fixture(&header, &quoted, &thread(&exact));
+    assert_eq!(matched.url, url);
+    assert_eq!(matched.comment_count(), Some(2));
+    assert!(matched.status_thread_source.is_some());
+
+    let header_only = fixture(&header, "fixture body", "");
+    assert_eq!(header_only.url, url);
+    assert!(header_only.status_thread_source.is_none());
+
+    for invalid in [
+        "View all 2 comments".to_owned(),
+        format!("{exact}{exact}"),
+        format!(r#"<a href="https://other.invalid/profiles/{actor}/status/101">other site</a>"#),
+        format!(r#"<a href="https://steamcommunity.com/profiles/{}/status/101">other owner</a>"#, model::account_to_steam_id(23)),
+        format!(r#"<a href="https://steamcommunity.com/id/{actor}/status/101">vanity</a>"#),
+        format!(r#"<a href="https://steamcommunity.com/profiles/{actor}/status/4294967296">overflow</a>"#),
+        format!(r#"<a href="{url}?id=102">unproved query</a>"#),
+        format!(r#"<a href="{url}" href="{url}">ambiguous attribute</a>"#),
+    ] {
+        assert!(fixture(&header, "fixture body", &thread(&invalid)).status_thread_source.is_none(), "{invalid}");
+    }
+
+    let conflict = format!(r#"{header}<a data-miniprofile="23">other author</a>"#);
+    assert!(fixture(&conflict, "fixture body", &thread(&exact)).status_thread_source.is_none());
+    assert!(fixture(&header, &thread(&exact), "").status_thread_source.is_none());
+    assert!(fixture(&header, "fixture body", &format!("{}{}", thread(&exact), thread(&exact))).status_thread_source.is_none());
 }
