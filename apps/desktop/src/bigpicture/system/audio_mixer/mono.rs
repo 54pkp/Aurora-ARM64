@@ -6,11 +6,22 @@ use std::time::{Duration, Instant};
 #[cfg(any(target_os = "linux", test))]
 mod route;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MonoFailure {
+    Activation,
+    Readback,
+    Cleanup,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MonoSnapshot {
     pub(crate) enabled: bool,
     pub(crate) pending: bool,
-    pub(crate) failed: bool,
+    pub(crate) failure: Option<MonoFailure>,
+    // Changes on request or loss of continuity, not on routine confirmations
+    // of the same exact route. Two equal-looking On states are not the same
+    // action receipt if there was an unverified interval between them.
+    pub(crate) input_epoch: u64,
 }
 
 const RECEIPT_AGE: Duration = Duration::from_millis(1800);
@@ -20,30 +31,44 @@ struct State {
     desired: bool,
     revision: u64,
     closed: bool,
-    receipt: Option<Instant>,
+    receipt: Option<(u64, Instant)>,
     pending: bool,
-    failed: bool,
+    failure: Option<MonoFailure>,
+    input_epoch: u64,
 }
 impl State {
     fn snapshot(&self, now: Instant) -> MonoSnapshot {
-        let enabled = self.receipt.is_some_and(|at| {
-            now.checked_duration_since(at).is_some_and(|age| age <= RECEIPT_AGE)
+        let enabled = self.receipt.is_some_and(|(owner, at)| {
+            // A pending explicit Off may show the still-confirmed On state
+            // until its own route is released, but never authorize an action.
+            (owner == self.revision || (self.pending && !self.desired))
+                && now.checked_duration_since(at).is_some_and(|age| age < RECEIPT_AGE)
         });
+        // Until the worker has retired the expired lease, an unchecked switch
+        // is not proof that a new enable is admissible.
+        let pending = self.pending || (self.receipt.is_some() && !enabled);
         MonoSnapshot {
             enabled,
-            pending: self.pending,
-            failed: self.failed || (self.receipt.is_some() && !enabled),
+            pending,
+            failure: if pending { None } else { self.failure },
+            input_epoch: self.input_epoch,
         }
     }
     fn request(&mut self, value: bool) -> bool {
-        if self.closed || (self.desired == value && (self.pending || !self.failed)) {
+        if self.closed || (self.desired == value && (self.pending || self.failure.is_none())) {
             return false;
         }
         self.revision = self.revision.wrapping_add(1);
+        self.input_epoch = self.input_epoch.wrapping_add(1);
         self.desired = value;
         self.pending = true;
-        self.failed = false;
+        self.failure = None;
         true
+    }
+
+    fn request_if_current(&mut self, observed: MonoSnapshot, value: bool, now: Instant) -> bool {
+        !observed.pending && value != observed.enabled && self.snapshot(now) == observed
+            && self.request(value)
     }
     fn current(&self, revision: u64) -> bool {
         !self.closed && self.desired && self.revision == revision
@@ -53,20 +78,47 @@ impl State {
         if !self.current(revision) {
             return false;
         }
-        self.receipt = None;
+        self.retire_receipt(revision);
         self.pending = true;
         true
     }
 
-    fn finish(&mut self, revision: u64, failed: bool) {
+    #[cfg(any(target_os = "linux", test))]
+    fn confirm(&mut self, revision: u64, at: Instant) -> bool {
+        if !self.current(revision) {
+            return false;
+        }
+        self.receipt = Some((revision, at));
+        self.pending = false;
+        self.failure = None;
+        true
+    }
+
+    fn retire_receipt(&mut self, revision: u64) {
+        if self.receipt.is_some_and(|(owner, _)| owner == revision) {
+            self.receipt = None;
+            self.input_epoch = self.input_epoch.wrapping_add(1);
+        }
+    }
+
+    fn finish(&mut self, revision: u64, failure: Option<MonoFailure>) {
+        self.retire_receipt(revision);
         if self.revision == revision {
             self.desired = false;
             self.pending = false;
-            self.failed = failed;
+            self.failure = failure;
         }
-        // Only one worker owns the resource. No other generation may have
-        // published an enabled receipt while this worker was releasing it.
-        self.receipt = None;
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn finish_release(&mut self, revision: u64, failure: Option<MonoFailure>) {
+        self.finish(revision, failure);
+        // The explicit Off may arrive while its old worker still owns the
+        // resource. It gets that cleanup outcome, not the retired activation
+        // or readback failure. A newer enable gets neither.
+        if self.pending && !self.desired && self.revision == revision.wrapping_add(1) {
+            self.finish(self.revision, failure.filter(|reason| *reason == MonoFailure::Cleanup));
+        }
     }
 }
 
@@ -88,11 +140,25 @@ pub(crate) struct MonoController {
 impl MonoController {
     pub(crate) fn snapshot(&self) -> MonoSnapshot {
         self.shared.state.lock().map(|s| s.snapshot(Instant::now()))
-            .unwrap_or(MonoSnapshot { failed: true, ..Default::default() })
+            .unwrap_or(MonoSnapshot { failure: Some(MonoFailure::Readback), ..Default::default() })
     }
-    pub(crate) fn request(&mut self, enabled: bool) {
+
+    pub(crate) fn request_if_current(&mut self, observed: MonoSnapshot, enabled: bool) {
+        self.request_inner(enabled, Some(observed));
+    }
+
+    #[cfg(test)]
+    fn request(&mut self, enabled: bool) {
+        self.request_inner(enabled, None);
+    }
+
+    fn request_inner(&mut self, enabled: bool, observed: Option<MonoSnapshot>) {
         let Ok(mut state) = self.shared.state.lock() else { return };
-        if !state.request(enabled) { return; }
+        let accepted = match observed {
+            Some(observed) => state.request_if_current(observed, enabled, Instant::now()),
+            None => state.request(enabled),
+        };
+        if !accepted { return; }
         #[cfg(target_os = "linux")]
         {
             // No thread even for an initial explicit Off. After a failure a
@@ -103,21 +169,21 @@ impl MonoController {
             if self.worker.is_none() {
                 if !enabled {
                     let revision = state.revision;
-                    state.finish(revision, false);
+                    state.finish(revision, None);
                     return;
                 }
                 let shared = self.shared.clone();
                 match std::thread::Builder::new().name("aurora-mono-route".into())
                     .spawn(move || worker(shared)) {
                     Ok(handle) => self.worker = Some(handle),
-                    Err(_) => { let revision = state.revision; state.finish(revision, true); }
+                    Err(_) => { let revision = state.revision; state.finish(revision, Some(MonoFailure::Activation)); }
                 }
             }
         }
         #[cfg(not(target_os = "linux"))]
         {
             let revision = state.revision;
-            state.finish(revision, enabled);
+            state.finish(revision, enabled.then_some(MonoFailure::Activation));
         }
         self.shared.change.notify_all();
     }
@@ -144,7 +210,7 @@ fn worker(shared: Arc<Shared>) {
             while !s.closed && !s.desired {
                 if s.pending {
                     let rev = s.revision;
-                    s.finish(rev, false);
+                    s.finish(rev, None);
                 }
                 s = match shared.change.wait(s) { Ok(s) => s, Err(_) => return };
             }
@@ -152,9 +218,10 @@ fn worker(shared: Arc<Shared>) {
             s.revision
         };
         let current = || shared.state.lock().is_ok_and(|s| s.current(revision));
-        let (mut lease, mut failed) = match route::Lease::activate(&current) {
-            Ok(lease) => (Some(lease), false),
-            Err(cleanup_failed) => (None, cleanup_failed || current()),
+        let (mut lease, mut failure) = match route::Lease::activate(&current) {
+            Ok(lease) => (Some(lease), None),
+            Err(true) => (None, Some(MonoFailure::Cleanup)),
+            Err(false) => (None, current().then_some(MonoFailure::Activation)),
         };
         if let Some(active) = lease.as_mut() {
             use route::Readback;
@@ -167,12 +234,10 @@ fn worker(shared: Arc<Shared>) {
                     if !s.current(revision) { break; }
                     if Instant::now() >= deadline {
                         s.suspend_receipt(revision);
-                        failed = true;
+                        failure = Some(MonoFailure::Readback);
                         break;
                     }
-                    s.receipt = Some(confirmed_at);
-                    s.pending = false;
-                    s.failed = false;
+                    if !s.confirm(revision, confirmed_at) { break; }
                     let Ok((s, _)) = shared.change.wait_timeout(s, Duration::from_millis(400)) else { break };
                     if !s.current(revision) { break; }
                 }
@@ -196,24 +261,17 @@ fn worker(shared: Arc<Shared>) {
                     continue;
                 }
 
-                failed = current();
+                failure = current().then_some(MonoFailure::Readback);
                 if let Ok(mut s) = shared.state.lock() { s.suspend_receipt(revision); }
                 break;
             }
-            if !active.release() { failed = true; }
+            // Don't continue painting an enabled receipt while its owner's
+            // teardown is underway, including an explicit Off generation.
+            if let Ok(mut s) = shared.state.lock() { s.retire_receipt(revision); }
+            if !active.release() { failure = Some(MonoFailure::Cleanup); }
         }
         let Ok(mut s) = shared.state.lock() else { return };
-        // A different explicit request can have arrived during cleanup.
-        // Never publish a failure/success of an older enable over it.
-        if s.revision == revision {
-            s.finish(revision, failed);
-        } else {
-            s.receipt = None;
-            if !s.desired {
-                let rev = s.revision;
-                s.finish(rev, failed);
-            }
-        }
+        s.finish_release(revision, failure);
         if s.closed { return; }
     }
 }
@@ -234,8 +292,7 @@ mod tests {
         let first = s.revision;
         assert!(!s.request(true));
         assert!(s.snapshot(t).pending && !s.snapshot(t).enabled);
-        s.receipt = Some(t);
-        s.pending = false;
+        assert!(s.confirm(first, t));
         assert!(s.snapshot(t).enabled);
         assert!(!s.snapshot(t + RECEIPT_AGE + Duration::from_millis(1)).enabled);
         assert!(s.request(false));
@@ -243,10 +300,10 @@ mod tests {
         assert!(s.snapshot(t).pending);
         assert!(s.request(true));
         let fresh = s.revision;
-        s.finish(first, true);
-        assert!(s.current(fresh) && s.pending && !s.failed);
-        s.finish(fresh, true);
-        assert!(s.failed && !s.desired && !s.snapshot(t).enabled);
+        s.finish(first, Some(MonoFailure::Activation));
+        assert!(s.current(fresh) && s.pending && s.failure.is_none());
+        s.finish(fresh, Some(MonoFailure::Activation));
+        assert!(s.failure.is_some() && !s.desired && !s.snapshot(t).enabled);
         assert!(s.request(true)); // only an explicit retry
     }
 
@@ -256,18 +313,73 @@ mod tests {
         let t = Instant::now();
         assert!(s.request(true));
         let original = s.revision;
-        s.receipt = Some(t);
-        s.pending = false;
+        assert!(s.confirm(original, t));
 
         assert!(s.suspend_receipt(original));
-        assert_eq!(s.snapshot(t), MonoSnapshot { enabled: false, pending: true, failed: false });
+        assert_eq!(s.snapshot(t), MonoSnapshot { enabled: false, pending: true, failure: None, input_epoch: 2 });
         assert!(s.current(original));
         assert!(!s.request(true));
 
         assert!(s.request(false));
         assert!(!s.suspend_receipt(original));
         assert!(!s.current(original));
-        assert_eq!(s.snapshot(t), MonoSnapshot { enabled: false, pending: true, failed: false });
+        assert_eq!(s.snapshot(t), MonoSnapshot { enabled: false, pending: true, failure: None, input_epoch: 3 });
+    }
+
+    #[test]
+    fn w52_mono_action_proof_retires_on_readback_gap_or_deadline() {
+        let mut s = State::default();
+        let t = Instant::now();
+        assert!(s.request(true));
+        let revision = s.revision;
+        assert!(s.confirm(revision, t));
+        let displayed = s.snapshot(t);
+        assert!(displayed.enabled && !displayed.pending);
+        assert!(s.confirm(revision, t + Duration::from_millis(300)));
+        assert_eq!(s.snapshot(t + Duration::from_millis(300)), displayed);
+
+        let expired_at = t + Duration::from_millis(300) + RECEIPT_AGE;
+        let expired = s.snapshot(expired_at);
+        assert!(!expired.enabled && expired.pending && expired.failure.is_none());
+        assert!(!s.request_if_current(displayed, false, expired_at));
+        assert!(!s.request_if_current(expired, true, expired_at));
+
+        assert!(s.suspend_receipt(revision));
+        let recovered_at = expired_at + Duration::from_millis(10);
+        assert!(s.confirm(revision, recovered_at));
+        let recovered = s.snapshot(recovered_at);
+        assert!(recovered.enabled);
+        assert_ne!(displayed.input_epoch, recovered.input_epoch);
+        assert!(!s.request_if_current(displayed, false, recovered_at));
+        assert!(s.request_if_current(recovered, false, recovered_at));
+    }
+
+    #[test]
+    fn w52_mono_old_cleanup_cannot_clear_new_receipt_or_report_old_readback_failure() {
+        let t = Instant::now();
+        let mut s = State::default();
+        assert!(s.request(true));
+        let old = s.revision;
+        assert!(s.confirm(old, t));
+
+        assert!(s.request(false));
+        s.finish_release(old, Some(MonoFailure::Readback));
+        assert!(!s.snapshot(t).pending && s.snapshot(t).failure.is_none());
+
+        assert!(s.request(true));
+        let next = s.revision;
+        assert!(s.confirm(next, t));
+        let shown = s.snapshot(t);
+        s.finish_release(old, Some(MonoFailure::Cleanup));
+        assert_eq!(s.snapshot(t), shown);
+
+        assert!(s.request(false));
+        let pending_off = s.snapshot(t);
+        s.finish_release(old, Some(MonoFailure::Cleanup));
+        assert_eq!(s.snapshot(t), pending_off);
+        s.finish_release(next, Some(MonoFailure::Cleanup));
+        assert_eq!(s.snapshot(t).failure, Some(MonoFailure::Cleanup));
+        assert!(!s.snapshot(t).enabled && !s.snapshot(t).pending);
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -275,8 +387,10 @@ mod tests {
     fn w50_mono_unsupported_host_reports_failure_without_side_effects() {
         let mut c = MonoController::default();
         c.request(true);
-        assert_eq!(c.snapshot(), MonoSnapshot { enabled: false, pending: false, failed: true });
+        assert_eq!(c.snapshot(), MonoSnapshot {
+            enabled: false, pending: false, failure: Some(MonoFailure::Activation), input_epoch: 1,
+        });
         c.request(false);
-        assert_eq!(c.snapshot(), MonoSnapshot::default());
+        assert_eq!(c.snapshot(), MonoSnapshot { input_epoch: 2, ..MonoSnapshot::default() });
     }
 }
