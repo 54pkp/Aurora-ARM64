@@ -29,12 +29,29 @@ impl NotifRead {
 
 thread_local! {
     // Keep the read result independent of a subsequent failed save.
-    static NOTIF_FILE_STATE: std::cell::Cell<(NotifRead, bool)> = const {
-        std::cell::Cell::new((NotifRead::Saved, false))
+    static NOTIF_FILE_STATE: std::cell::Cell<(NotifRead, Option<notif_rules::PolicyWriteError>)> = const {
+        std::cell::Cell::new((NotifRead::Saved, None))
     };
-    static NOTIF_VIEW_PATH: std::cell::RefCell<Option<std::path::PathBuf>> = const {
-        std::cell::RefCell::new(None)
-    };
+}
+
+#[derive(Clone)]
+struct NotifVisit {
+    path: std::path::PathBuf,
+    epoch: u64,
+    frame: u64,
+}
+
+fn observe_notif_visit(ctx: &egui::Context, path: std::path::PathBuf, epoch: u64) -> bool {
+    let current = NotifVisit { path, epoch, frame: ctx.cumulative_frame_nr() };
+    let id = Id::new(("notif-policy-visit", ctx.viewport_id()));
+    ctx.data_mut(|data| {
+        let continuous = data.get_temp::<NotifVisit>(id).is_some_and(|prior| {
+            prior.path == current.path && prior.epoch == current.epoch
+                && (prior.frame == current.frame || prior.frame.checked_add(1) == Some(current.frame))
+        });
+        data.insert_temp(id, current);
+        !continuous
+    })
 }
 
 fn load_notif_policy_from_path(path: &std::path::Path) -> std::io::Result<notif_rules::NotificationPolicy> {
@@ -77,22 +94,40 @@ fn apply_live_notif_change(
                 Err(notif_rules::PolicyWriteError::ScopeChanged)
             } else { Ok(readback) }
         });
-    // The dispatcher now has verified readback before repaint. Wake the
-    // existing display path even when the edited setting is used in-game.
+    if result.is_err() {
+        // Reload the actual policy. An error can occur *after* a storage write;
+        // do not replay the edit or optimistically install the intended value.
+        notif_rules::invalidate_live_policy_readback();
+    }
+    let feedback = finish_notif_change(current, result);
+    // On success the dispatcher already has verified readback.
     ctx.request_repaint();
-    match result
-    {
-        Ok(observed) => {
-            *current = observed;
-            NOTIF_FILE_STATE.set((NotifRead::Saved, false));
+    feedback
+}
+
+fn notif_write_problem(error: notif_rules::PolicyWriteError) -> &'static str {
+    use notif_rules::PolicyWriteError::*;
+    match error {
+        ScopeChanged => t!("The notification settings source changed. Review the current settings."),
+        Conflict => t!("Notification settings changed before confirmation. Review the current values."),
+        Invalid => t!("Could not verify the notification settings. Review the current values."),
+        Failed => t!("Could not confirm the notification change. Check the current settings before retrying."),
+    }
+}
+
+fn finish_notif_change(
+    current: &mut notif_rules::NotificationPolicy,
+    result: Result<notif_rules::NotificationPolicy, notif_rules::PolicyWriteError>,
+) -> Option<Action> {
+    match result {
+        Ok(readback) => {
+            *current = readback;
+            NOTIF_FILE_STATE.set((NotifRead::Saved, None));
             None
         }
-        Err(_) => {
-            // Retain the last effective row/focus. A changed or invalid disk
-            // source is refreshed for explicit re-review, not automatically retried.
-            notif_rules::invalidate_live_policy_readback();
-            NOTIF_FILE_STATE.set((NOTIF_FILE_STATE.get().0, true));
-            Some(Action::Toast(t!("Could not save notification settings. The change was not applied.").into()))
+        Err(error) => {
+            NOTIF_FILE_STATE.set((NOTIF_FILE_STATE.get().0, Some(error)));
+            Some(Action::Toast(notif_write_problem(error).into()))
         }
     }
 }
@@ -120,13 +155,8 @@ fn apply_notif_change(
     change(&mut next);
     // Toast rendering and filtering read the disk-backed live policy. Do not
     // display an uncommitted choice or promise a session override they cannot see.
-    if save(&next).is_err() {
-        NOTIF_FILE_STATE.set((NOTIF_FILE_STATE.get().0, true));
-        return Some(Action::Toast(t!("Could not save notification settings. The change was not applied.").into()));
-    }
-    *current = next;
-    NOTIF_FILE_STATE.set((NotifRead::Saved, false));
-    None
+    finish_notif_change(current, save(&next).map(|()| next)
+        .map_err(|_| notif_rules::PolicyWriteError::Failed))
 }
 
 pub(super) const OSK_PREFS_CTX_KEY: &str = "aurora_osk_prefs";
@@ -922,11 +952,33 @@ const NOTIFICATION_PREVIEW_EVENTS: [(EventCategory, &str, fn() -> &'static str);
     (EventCategory::FriendInGame, "friend-ingame", || t!("Friend game start")),
 ];
 
+fn notification_preview_channels(
+    policy: &notif_rules::NotificationPolicy, category: EventCategory, flags: AppFlags, in_game: bool,
+) -> (bool, bool) {
+    // Use the dispatcher's shared policy gates. This is eligibility, not
+    // a promise that an event, visible overlay, or audio device exists.
+    let popup = crate::app::PopupPolicy::from_flags_and_rules(
+        flags.do_not_disturb, flags.toast_messages, flags.toast_notifications,
+        flags.hide_chat_previews, in_game, policy,
+    );
+    let local_popup = policy.allows_category(category, in_game);
+    let local_sound = policy.allows_sound(category, in_game);
+    match category {
+        EventCategory::ScreenshotSaved => (popup.screenshots, !flags.do_not_disturb && local_sound),
+        EventCategory::AchievementUnlocked => (in_game && popup.achievements, in_game && popup.steam && local_sound),
+        EventCategory::ChatMessage => (
+            flags.toast_messages && !flags.do_not_disturb && local_popup,
+            flags.toast_messages && popup.steam && local_sound,
+        ),
+        _ => (popup.steam && local_popup, popup.steam && local_sound),
+    }
+}
+
 fn notification_rule_preview(
-    policy: Option<&notif_rules::NotificationPolicy>, category: EventCategory, in_game: bool,
+    policy: Option<&notif_rules::NotificationPolicy>, category: EventCategory, flags: AppFlags, in_game: bool,
 ) -> &'static str {
     let Some(policy) = policy else { return t!("Unavailable"); };
-    match (policy.allows_category(category, in_game), policy.allows_sound(category, in_game)) {
+    match notification_preview_channels(policy, category, flags, in_game) {
         (true, true) => t!("Pop-ups and sound"),
         (true, false) => t!("Pop-ups only"),
         (false, true) => t!("Sound only"),
@@ -986,7 +1038,7 @@ fn notification_playing_override_row(
 fn notification_preview_rows(
     ctx: &egui::Context,
     policy: Option<&notif_rules::NotificationPolicy>,
-    shared_hide: bool,
+    flags: AppFlags,
 ) -> Vec<Row> {
     let (state, selected) = notification_preview_selection(ctx);
     let (category, _, label) = NOTIFICATION_PREVIEW_EVENTS[selected];
@@ -1010,7 +1062,7 @@ fn notification_preview_rows(
         choice(
             "notif-preview-category", t!("Notification preview"),
             if available {
-                t!("Local rules only. Shared and account settings may also apply.")
+                t!("Reflects saved and shared notification settings. Display and system audio can still limit delivery.")
             } else {
                 t!("Notifications unavailable")
             },
@@ -1021,14 +1073,14 @@ fn notification_preview_rows(
     for (label, in_game) in [(t!("Outside games"), false), (t!("While playing"), true)] {
         rows.push(Row::Info {
             label: label.into(),
-            value: notification_rule_preview(policy, category, in_game).into(),
+            value: notification_rule_preview(policy, category, flags, in_game).into(),
         });
     }
     if category == EventCategory::ChatMessage {
         rows.push(Row::Info {
             label: t!("Chat previews").into(),
             value: match policy {
-                Some(policy) if shared_hide || policy.hide_chat_previews => t!("Hidden"),
+                Some(policy) if flags.hide_chat_previews || policy.hide_chat_previews => t!("Hidden"),
                 Some(_) => t!("Visible"),
                 None => t!("Unavailable"),
             }.into(),
@@ -1099,12 +1151,10 @@ fn shared_chat_privacy_row(requested: bool, policy_locked: bool, read: NotifRead
 pub(super) fn notification_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
     flags: AppFlags, download_scanout_unreachable: bool) -> Vec<Row> {
     let path = client::store::config_dir().join(NOTIF_RULES_FILENAME);
-    let path_changed = NOTIF_VIEW_PATH.with(|prior| {
-        let changed = prior.borrow().as_ref() != Some(&path);
-        if changed { *prior.borrow_mut() = Some(path); }
-        changed
-    });
-    let reset = !bp.settings.notif_policy_loaded || path_changed;
+    // Leaving this section and returning, or pressing B out of Settings
+    // before reopening it, must not inherit a recent cached read.
+    let new_visit = observe_notif_visit(ctx, path, bp.page_focus_epoch);
+    let reset = !bp.settings.notif_policy_loaded || new_visit;
     bp.settings.notif_policy_loaded = true;
     if reset { notif_rules::invalidate_live_policy_readback(); }
     // A last-good protected projection is not an edit authorization receipt.
@@ -1119,7 +1169,7 @@ pub(super) fn notification_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::
         Invalid => NotifRead::Corrupt,
         Unreadable => NotifRead::Unreadable,
     };
-    NOTIF_FILE_STATE.set((read, !reset && NOTIF_FILE_STATE.get().1));
+    NOTIF_FILE_STATE.set((read, if reset { None } else { NOTIF_FILE_STATE.get().1 }));
     let policy = &bp.settings.notif_policy;
     let [schedule, sound, corner] = persisted_notif_rows(policy, observation.as_ref());
     let launcher = bp.is_steam_skin() && !bp.in_game();
@@ -1166,7 +1216,7 @@ pub(super) fn notification_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::
     rows.push(local_chat_preview_privacy_row(policy, observation.as_ref(), flags.hide_chat_previews));
     if bp.is_steam_skin() {
         rows.extend(notification_preview_rows(ctx, observation.as_ref().map(|receipt| &receipt.policy),
-            flags.hide_chat_previews));
+            flags));
         rows.push(notification_playing_override_row(ctx, observation.as_ref()));
     }
     rows.push(Row::Button {
@@ -1186,14 +1236,14 @@ pub(super) fn notification_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::
             value: t!("The saved notification policy also hides previews.").into(),
         });
     }
-    let (read, write_failed) = NOTIF_FILE_STATE.get();
+    let (read, write_problem) = NOTIF_FILE_STATE.get();
     if let Some(message) = read.message() {
         rows.push(Row::Info { label: t!("Notifications").into(), value: message.into() });
     }
-    if write_failed {
+    if let Some(error) = write_problem {
         rows.push(Row::Info {
             label: t!("Notifications").into(),
-            value: t!("Not saved. The previous notification settings are still active for this session.").into(),
+            value: notif_write_problem(error).into(),
         });
     }
     rows
@@ -2068,15 +2118,18 @@ mod notif_persist_tests {
         let category = EventCategory::DownloadComplete;
         assert!(policy.toggle_cell(category, Channel::Popup));
         policy.set_popup_schedule(PopupSchedule::OutsideGames);
-        assert_eq!(notification_rule_preview(Some(&policy), category, false), t!("Sound only"));
-        assert_eq!(notification_rule_preview(Some(&policy), category, true), t!("Off"));
+        let flags = AppFlags { toast_notifications: true, toast_messages: true, ..Default::default() };
+        assert_eq!(notification_rule_preview(Some(&policy), category, flags, false), t!("Sound only"));
+        assert_eq!(notification_rule_preview(Some(&policy), category, flags, true), t!("Off"));
         policy.play_popup_sounds = false;
-        assert_eq!(notification_rule_preview(Some(&policy), category, false), t!("Off"));
+        assert_eq!(notification_rule_preview(Some(&policy), category, flags, false), t!("Off"));
 
-        let chat = NOTIFICATION_PREVIEW_EVENTS.iter().position(|entry| entry.0 == EventCategory::ChatMessage).unwrap();
+        let chat = NOTIFICATION_PREVIEW_EVENTS.iter()
+            .position(|entry| entry.0 == EventCategory::ChatMessage).unwrap();
         ctx.data_mut(|data| data.insert_temp(state, chat));
         let before = policy.clone();
-        let mut rows = notification_preview_rows(&ctx, Some(&policy), true);
+        let hidden = AppFlags { hide_chat_previews: true, ..flags };
+        let mut rows = notification_preview_rows(&ctx, Some(&policy), hidden);
         assert!(matches!(&rows[0], Row::Choice { key, step, .. }
             if key == "notif-preview-category" && step.menu.as_ref().is_some_and(|menu|
                 menu.selected == Some(chat) && menu.entries[chat].0 == "chat")));
@@ -2095,18 +2148,114 @@ mod notif_persist_tests {
         assert!(picker.is_open());
         assert_eq!(picker.close(&ctx), Some((NOTIFICATIONS, origin)));
         assert_eq!(notification_preview_selection(&ctx).1, chat);
-        let unavailable = notification_preview_rows(&ctx, None, true);
+        let unavailable = notification_preview_rows(&ctx, None, hidden);
         assert!(matches!(&unavailable[0], Row::Choice { key, at_start: true, at_end: true, step, .. }
             if key == "notif-preview-category" && step.menu.is_none()));
         assert!(unavailable[1..].iter().all(|row|
             matches!(row, Row::Info { value, .. } if value == t!("Unavailable"))));
         // Losing a receipt disables the picker, not its origin or viewed
         // category. A new receipt restores that exact selected event.
-        let recovered = notification_preview_rows(&ctx, Some(&policy), false);
+        let recovered = notification_preview_rows(&ctx, Some(&policy), flags);
         assert!(matches!(&recovered[0], Row::Choice { step, .. } if step.menu.as_ref()
             .is_some_and(|menu| menu.selected == Some(chat) && menu.entries[chat].0 == "chat")));
         assert!(matches!(&recovered[3], Row::Info { value, .. } if value == t!("Visible")));
         assert_eq!(policy, before);
+    }
+
+    #[test]
+    fn w52_notification_policy_rechecks_on_return_but_not_during_a_continuous_paint() {
+        let ctx = egui::Context::default();
+        let path = std::path::PathBuf::from("fixture-policy.json");
+        let frame = |epoch, source: Option<&std::path::Path>| {
+            let mut fresh = None;
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                ui.label("Notification settings fixture");
+                if let Some(source) = source {
+                    let result = observe_notif_visit(ui.ctx(), source.to_owned(), epoch);
+                    if fresh.is_none() {
+                        fresh = Some(result);
+                    } else {
+                        assert!(!result, "an extra paint pass is not another visit");
+                    }
+                }
+            });
+            output.textures_delta.clear();
+            assert!(!output.shapes.is_empty());
+            fresh
+        };
+        assert_eq!(frame(7, Some(&path)), Some(true));
+        assert_eq!(frame(7, Some(&path)), Some(false));
+        assert_eq!(frame(7, None), None); // another section; same parent page
+        assert_eq!(frame(7, Some(&path)), Some(true));
+        assert_eq!(frame(8, Some(&path)), Some(true)); // B out and back with a new page epoch
+        assert_eq!(frame(8, Some(&path)), Some(false));
+        assert_eq!(frame(8, Some(std::path::Path::new("other-fixture.json"))), Some(true));
+    }
+
+    #[test]
+    fn w52_notification_preview_follows_shared_mute_without_rewriting_channel_values() {
+        use EventCategory::*;
+
+        let mut policy = notif_rules::NotificationPolicy::default();
+        for event in [FriendOnline, FriendInGame] {
+            assert!(policy.toggle_cell(event, Channel::Sound));
+        }
+        let saved = policy.clone();
+        let mut flags = AppFlags { toast_notifications: true, toast_messages: true, ..Default::default() };
+        let preview = |policy: &notif_rules::NotificationPolicy, event, flags| {
+            notification_preview_channels(policy, event, flags, true)
+        };
+        let routine = [FriendOnline, FriendInGame, AchievementUnlocked, DownloadComplete];
+        for event in routine {
+            assert_eq!(preview(&policy, event, flags), (true, true));
+        }
+        assert!(SharedNoticeFlag::Quiet.apply(&mut flags, false, false));
+        for event in routine {
+            assert_eq!(preview(&policy, event, flags), (false, false));
+        }
+        assert_eq!(preview(&policy, ScreenshotSaved, flags), (true, false));
+        assert_eq!(policy, saved);
+        assert!(SharedNoticeFlag::Quiet.apply(&mut flags, true, false));
+        assert!(SharedNoticeFlag::SteamPopup.apply(&mut flags, true, false));
+        for event in routine {
+            assert_eq!(preview(&policy, event, flags), (false, false));
+        }
+        assert_eq!(preview(&policy, ChatMessage, flags), (true, false));
+        assert_eq!(preview(&policy, ScreenshotSaved, flags), (true, true));
+
+        assert!(SharedNoticeFlag::SteamPopup.apply(&mut flags, false, false));
+        policy.play_popup_sounds = false;
+        for event in routine.into_iter().chain([ScreenshotSaved]) {
+            assert_eq!(preview(&policy, event, flags), (true, false));
+        }
+        assert_eq!(policy.rules, saved.rules);
+        policy.play_popup_sounds = true;
+        assert!(policy.toggle_cell(ScreenshotSaved, Channel::Popup));
+        assert!(policy.toggle_cell(ScreenshotSaved, Channel::Sound));
+        assert_eq!(preview(&policy, ScreenshotSaved, flags), (false, false));
+        assert_eq!(preview(&policy, DownloadComplete, flags), (true, true));
+        assert!(!notification_preview_channels(&policy, AchievementUnlocked, flags, false).0);
+    }
+
+    #[test]
+    fn w52_notification_unconfirmed_edit_reports_reason_and_keeps_confirmed_values() {
+        use notif_rules::PolicyWriteError::*;
+        let mut policy = notif_rules::NotificationPolicy::default();
+        let before = policy.clone();
+        NOTIF_FILE_STATE.set((NotifRead::Saved, None));
+        for error in [ScopeChanged, Conflict, Invalid, Failed] {
+            assert!(matches!(finish_notif_change(&mut policy, Err(error)), Some(Action::Toast(message))
+                if message == notif_write_problem(error)));
+            assert_eq!(NOTIF_FILE_STATE.get(), (NotifRead::Saved, Some(error)));
+            assert_eq!(policy, before);
+        }
+        let mut confirmed = before.clone();
+        assert!(confirmed.toggle_cell(EventCategory::FriendOnline, Channel::Popup));
+        assert!(finish_notif_change(&mut policy, Ok(confirmed.clone())).is_none());
+        assert_eq!(policy, confirmed);
+        assert_eq!(NOTIF_FILE_STATE.get(), (NotifRead::Saved, None));
+        assert_eq!(policy.cell_value(EventCategory::FriendInGame, Channel::Popup), Some(true));
+        assert_eq!(policy.cell_value(EventCategory::FriendOnline, Channel::Sound), Some(false));
     }
 
     #[test]
