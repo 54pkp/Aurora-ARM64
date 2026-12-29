@@ -994,6 +994,35 @@ impl Rows<'_> {
     }
 }
 
+/// The live inbox count is a localized caption, not an uppercase section title.
+fn paint_notice_unread(p: &egui::Painter, rect: Rect, text: &str, scale: f32) {
+    use egui::text::{LayoutJob, TextFormat};
+
+    if !primitives::rect_is_finite(rect) || text.is_empty() {
+        return;
+    }
+    let mut job = LayoutJob::default();
+    job.append(
+        text,
+        0.0,
+        TextFormat {
+            font_id: w::font_bold(SpTypography::FIELD_DESC * scale),
+            extra_letter_spacing: 0.5 * scale,
+            color: SpPalette::LABEL_SUBTEXT,
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = rect.width().max(1.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('\u{2026}');
+    let galley = p.layout_job(job);
+    let pos = Align2::LEFT_CENTER
+        .anchor_size(pos2(rect.left(), rect.center().y), galley.size())
+        .min;
+    p.galley(pos, galley, SpPalette::LABEL_SUBTEXT);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_notifications(
     ui: &Ui,
@@ -1059,7 +1088,12 @@ pub(crate) fn draw_notifications(
     if let Some((key, _, label, kind)) = first_summary {
         record(&mut action, rows.button_at(key, &label, Some(&unread), None, lead), A::OpenSummary(kind));
     } else if let Some(clip) = super::rail::visible_row(lead, rows.viewport, ui.clip_rect()) {
-        primitives::sp_section_header(&ui.painter().with_clip_rect(clip), lead, &unread, s);
+        let p = ui.painter().with_clip_rect(clip);
+        if model.service_available {
+            paint_notice_unread(&p, lead, &unread, s);
+        } else {
+            primitives::sp_section_header(&p, lead, &unread, s);
+        }
     }
     record(
         &mut action,
@@ -1573,6 +1607,88 @@ mod tests {
         let (_, settled, _) = notices_with_preferences(&model, target, true, false);
         assert!(settled.shapes.iter().any(|entry| has_text(&entry.shape, t!("You're all caught up."))));
         assert!(!settled.shapes.iter().any(|entry| has_text(&entry.shape, t!("Readback unavailable"))));
+    }
+
+    #[test]
+    fn w52_qam_count_caption_survives_cached_disconnect_and_tracks_the_new_snapshot() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
+        let pane = Rect::from_min_max(pos2(420.0, 60.0), pos2(880.0, 640.0));
+        let span = Rangef::new(440.0, 860.0);
+        let mut focus = Focus::default();
+        let mut frame = |model: &NotificationsModel| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_clip_rect(pane);
+                    focus.begin(ui, None, false);
+                    let (_, action) = draw_notifications(
+                        ui, &mut focus, pane, span, 80.0, 1.0, true, Place::Page,
+                        model, true, |_, _, _, _| panic!("an empty inbox has no artwork"),
+                    );
+                    assert_eq!(action, None);
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let visible = |out: &egui::FullOutput, expected: &str| {
+            out.shapes.iter().any(|entry| match &entry.shape {
+                Shape::Text(text) if text.galley.job.text == expected && !text.galley.elided => {
+                    let bounds = text.galley.rect.translate(text.pos.to_vec2());
+                    bounds.is_positive() && entry.clip_rect.expand(0.01).contains_rect(bounds)
+                }
+                _ => false,
+            })
+        };
+        let painted = |out: &egui::FullOutput, text: &str| {
+            out.shapes.iter().any(|entry| has_text(&entry.shape, text))
+        };
+        let seven = t!("{n} unread", n = 7);
+        let two = t!("{n} unread", n = 2);
+        let mut model = fixture();
+        model.items.clear();
+        model.pending_gifts = 0;
+        model.pending_friends = 0;
+        model.confirmations = 0;
+        model.unread = 7;
+        let live = frame(&model);
+        assert!(visible(&live, &seven));
+        assert!(visible(&live, t!("Mark all as read")));
+
+        // Same-account disconnect leaves the host's cache, but loses live permission.
+        model.refresh = 0;
+        model.can_mark_all = false;
+        let cached = frame(&model);
+        assert!(visible(&cached, &seven));
+        assert!(visible(&cached, t!("Settings")));
+        assert!(visible(&cached, t!("Readback unavailable")));
+        assert!(!painted(&cached, t!("Mark all as read")));
+        assert!(!painted(&cached, t!("You're all caught up.")));
+
+        // The next accepted snapshot changes the count, even before cards arrive.
+        model.refresh = 2;
+        model.unread = 2;
+        let refreshed = frame(&model);
+        assert!(visible(&refreshed, &two));
+        assert!(!painted(&refreshed, &seven));
+        assert!(visible(&refreshed, t!("Readback unavailable")));
+
+        // With no scoped snapshot, neither the old count nor a fabricated zero is shown.
+        model.owner_epoch = None;
+        model.refresh = 0;
+        model.unread = 0;
+        model.service_available = false;
+        let absent = frame(&model);
+        assert!(visible(&absent, t!("Settings")));
+        assert!(visible(&absent, t!("Notifications unavailable")));
+        assert!(!painted(&absent, &two));
+        assert!(!painted(&absent, &t!("{n} unread", n = 0)));
+        assert!(!painted(&absent, t!("You're all caught up.")));
     }
 
     #[test]
