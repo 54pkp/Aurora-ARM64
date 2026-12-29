@@ -70,49 +70,124 @@ pub(super) enum Request {
 #[derive(Serialize, Deserialize)]
 pub(super) struct Reply { pub(super) internal: Readback }
 
+/// UI-side transport/readback state. It is not a serialized guardian
+/// receipt, a display mode, or a permission to start a review.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GuardAccess {
+    NoChannel,
+    Disconnected,
+    Busy,
+    Waiting,
+    ReadbackUnavailable,
+    Observed,
+}
+
+impl GuardAccess {
+    pub(crate) fn repaint_after(self) -> Option<Duration> {
+        matches!(self, Self::Busy | Self::Waiting).then_some(Duration::from_millis(200))
+    }
+}
+
+pub(crate) struct GuardView {
+    pub(crate) access: GuardAccess,
+    pub(crate) readback: Readback,
+}
+impl GuardView {
+    fn unavailable(access: GuardAccess, detail: &str) -> Self {
+        Self { access, readback: Readback::unavailable(detail) }
+    }
+}
+
 pub(super) struct ClientState {
     pub(super) state: Readback,
     awaiting: Option<u64>,
     seen: Option<Instant>,
+    waiting_since: Option<Instant>,
+    // This inherited authenticated channel is never re-created in the same
+    // client. Parent identity change or socket failure permanently retires it.
+    disconnected: bool,
     poll_at: Instant,
     lease: Option<crate::bigpicture::system::panel_refresh::InternalResolutionLease>,
 }
 impl ClientState {
     pub(super) fn new() -> Self {
         Self { state: Readback::unavailable("Checking internal mode"), awaiting: None,
-            seen: None, poll_at: Instant::now(), lease: None }
+            seen: None, waiting_since: None, disconnected: false, poll_at: Instant::now(), lease: None }
     }
     pub(super) fn disconnect(&mut self) {
         self.state = Readback::unavailable("Internal mode guardian disconnected");
         self.awaiting = None;
         self.seen = None;
+        self.waiting_since = None;
+        self.disconnected = true;
         self.lease = None;
     }
     pub(super) fn accept(&mut self, state: Readback) {
-        // An old uncorrelated idle Poll may not clear a pending Begin.
-        if self.awaiting.is_some() && state.ticket != self.awaiting { return; }
+        // An old uncorrelated idle Poll may not clear a pending Begin, and
+        // a disconnected inherited channel cannot renew its authority.
+        if self.disconnected || (self.awaiting.is_some() && state.ticket != self.awaiting) { return; }
         self.awaiting = None;
         self.seen = Some(Instant::now());
+        self.waiting_since = None;
         self.state = state;
         if !self.state.armed() { self.lease = None; }
     }
     pub(super) fn busy(&self) -> bool {
         self.awaiting.is_some() || self.state.armed() || self.lease.is_some()
     }
-    fn fresh(&self) -> bool { self.seen.is_some_and(|t| t.elapsed() < FRESH) }
+    fn fresh_at(&self, now: Instant) -> bool { self.seen.is_some_and(|t| now.saturating_duration_since(t) < FRESH) }
+    fn fresh(&self) -> bool { self.fresh_at(Instant::now()) }
+
+    fn view_access(&mut self, now: Instant, competing_review: bool) -> GuardAccess {
+        if self.disconnected { return GuardAccess::Disconnected; }
+        if self.busy() || competing_review { return GuardAccess::Busy; }
+        if self.fresh_at(now) {
+            self.waiting_since = None;
+            return if self.state.ready() { GuardAccess::Observed } else { GuardAccess::ReadbackUnavailable };
+        }
+        // Bounded awaiting readback; an open but silent channel must not
+        // cause endless scheduled redraws. A later ordinary paint can poll
+        // again and accept a genuine reply, never synthesizing one.
+        let since = *self.waiting_since.get_or_insert(now);
+        if now.saturating_duration_since(since) < FRESH { GuardAccess::Waiting }
+        else { GuardAccess::ReadbackUnavailable }
+    }
 }
 
-pub(crate) fn snapshot() -> Readback {
-    let Ok(mut lock) = super::client().try_lock() else { return Readback::unavailable("Output guardian busy"); };
-    let Some(c) = lock.as_mut() else { return Readback::unavailable("No managed internal mode guardian"); };
-    c.update();
-    if Instant::now() >= c.internal.poll_at {
-        let _ = c.submit(super::Request::Internal(Request::Poll));
-        c.internal.poll_at = Instant::now() + Duration::from_millis(200);
+pub(crate) fn guard_view() -> GuardView {
+    use std::sync::TryLockError;
+    let mut lock = match super::client().try_lock() {
+        Ok(lock) => lock,
+        Err(TryLockError::WouldBlock) => return GuardView::unavailable(GuardAccess::Busy, "Output guardian busy"),
+        Err(TryLockError::Poisoned(_)) => return GuardView::unavailable(GuardAccess::NoChannel, "Output guardian unavailable in this process"),
+    };
+    // super::client() initializes OnceLock<Option<Client>> once. No FD in
+    // single-attempt/probe, invalid inherited FD or failed setup is terminal
+    // for this process, not a pending readback.
+    let Some(c) = lock.as_mut() else {
+        return GuardView::unavailable(GuardAccess::NoChannel, "No managed internal mode guardian");
+    };
+    if c.internal.disconnected {
+        return GuardView::unavailable(GuardAccess::Disconnected, "Internal mode guardian disconnected");
     }
-    if c.internal.fresh() || c.internal.busy() { c.internal.state.clone() }
-    else { Readback::unavailable("Waiting for fresh internal mode readback") }
+    c.update();
+    if c.internal.disconnected {
+        return GuardView::unavailable(GuardAccess::Disconnected, "Internal mode guardian disconnected");
+    }
+    let now = Instant::now();
+    if now >= c.internal.poll_at {
+        let _ = c.submit(super::Request::Internal(Request::Poll));
+        c.internal.poll_at = now + Duration::from_millis(200);
+    }
+    // Preserve the raw current guardian receipt used by begin/Confirm/Cancel
+    // and the review owner. Only the idle projection consumes the access tag.
+    let access = c.internal.view_access(now, c.state.armed() || c.awaiting.is_some());
+    let readback = if c.internal.fresh_at(now) || c.internal.busy() { c.internal.state.clone() }
+        else { Readback::unavailable("Waiting for fresh internal mode readback") };
+    GuardView { access, readback }
 }
+
+pub(crate) fn snapshot() -> Readback { guard_view().readback }
 
 pub(crate) fn begin(source: &Readback, choice: Choice) -> Result<u64, String> {
     let mut lock = super::client().try_lock().map_err(|_| "Output guardian busy")?;
@@ -591,6 +666,40 @@ impl InternalGuard {
 mod tests {
     use super::*;
     fn mode(w:u32,h:u32,mhz:u32)->Mode { Mode{width:w,height:h,mhz} }
+    #[test]
+    fn w52_internal_guard_access_distinguishes_terminal_transport_and_bounded_wait() {
+        let start = Instant::now();
+        let mut state = ClientState::new();
+        assert_eq!(state.view_access(start, false), GuardAccess::Waiting);
+        assert_eq!(GuardAccess::Waiting.repaint_after(), Some(Duration::from_millis(200)));
+        assert_eq!(state.view_access(start + Duration::from_millis(199), false), GuardAccess::Waiting);
+        assert_eq!(state.view_access(start + FRESH, false), GuardAccess::ReadbackUnavailable);
+        assert_eq!(state.view_access(start + FRESH * 3, false), GuardAccess::ReadbackUnavailable);
+        assert_eq!(GuardAccess::ReadbackUnavailable.repaint_after(), None);
+        assert_eq!(GuardAccess::NoChannel.repaint_after(), None);
+        assert_eq!(GuardAccess::Disconnected.repaint_after(), None);
+        assert_eq!(GuardAccess::Busy.repaint_after(), Some(Duration::from_millis(200)));
+        let m = mode(1080,1920,120000);
+        let actual = Readback { generation:7, connector:PANEL.into(), current:Some(m), rotation:"90".into(),
+            identity:Some([3;32]), resolutions:vec![m.into()], preferred:Some(m.into()), choice:None,
+            ticket:None, phase:Phase::Idle, remaining_ms:0, detail:String::new() };
+        state.accept(actual.clone()); // pure receipt fixture, no channel access
+        let seen = state.seen.unwrap();
+        assert_eq!(state.view_access(seen, false), GuardAccess::Observed);
+        assert_eq!(state.state.choice, None);
+        assert_eq!(state.view_access(seen, true), GuardAccess::Busy);
+        let mut preview = actual.clone(); preview.ticket=Some(9); preview.phase=Phase::Preview;
+        state.accept(preview);
+        assert_eq!(state.view_access(state.seen.unwrap(), false), GuardAccess::Busy);
+        assert!(state.state.armed());
+        state.disconnect();
+        assert_eq!(state.view_access(start + FRESH * 4, false), GuardAccess::Disconnected);
+        assert!(!state.busy());
+        state.accept(actual); // stale receipt cannot renew disconnected authority
+        assert_eq!(state.view_access(start + FRESH * 5, false), GuardAccess::Disconnected);
+        assert!(!state.state.ready());
+    }
+
     #[test]
     fn w52_internal_mode_geometry_not_refresh_and_no_invented_auto() {
         let m60=mode(1080,1920,60000); let m120=mode(1080,1920,120000);

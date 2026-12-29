@@ -1,7 +1,7 @@
 //! Native SteamGameMode internal resolution rows. The authenticated guardian
 //! owns the actual modes and reversible transaction; no local mode command.
 use super::*;
-use crate::odin_sway::output_mode::{Mode, Phase, internal::{self as backend, Choice as ModeChoice, Readback, Resolution}};
+use crate::odin_sway::output_mode::{Mode, Phase, internal::{self as backend, Choice as ModeChoice, GuardAccess, GuardView, Readback, Resolution}};
 
 mod preference;
 
@@ -111,12 +111,32 @@ fn step(s: &Readback, scope: Scope, include_auto: bool) -> StepAct {
         }
     })
 }
-fn dormant() -> Vec<Row> {
-    vec![Row::Info { label:t!("Automatically Set Resolution").into(),value:t!("Unknown").into() }]
+fn dormant(reason: &str) -> Vec<Row> {
+    vec![Row::Info { label:t!("Automatically Set Resolution").into(),value:reason.into() }]
+}
+fn unavailable_reason(access: GuardAccess) -> &'static str {
+    match access {
+        GuardAccess::NoChannel => t!("No managed display control"),
+        GuardAccess::Disconnected => t!("Display control disconnected"),
+        GuardAccess::Busy => t!("Busy, try again"),
+        GuardAccess::Waiting => t!("Waiting for output guardian"),
+        GuardAccess::ReadbackUnavailable | GuardAccess::Observed => t!("Readback unavailable"),
+    }
+}
+fn guarded_rows(view: &GuardView, scope: Scope) -> Vec<Row> {
+    if view.access == GuardAccess::Observed { return idle_rows(&view.readback, scope); }
+    let s = &view.readback;
+    let mut rows = dormant(unavailable_reason(view.access));
+    // Only exact, active native DSI geometry may remain visible while its
+    // policy is not actionable. Never turn missing authority into a choice.
+    if s.connector=="DSI-1" && s.generation!=0 && s.current.is_some() && known_rotation(&s.rotation).is_some() {
+        rows.push(choice(MODE,t!("Resolution"),t!("Unavailable"),current_label(s),true,true,step_act(|_,_,_,_|{})));
+    }
+    rows
 }
 fn idle_rows(s: &Readback, scope: Scope) -> Vec<Row> {
     if !s.ready() {
-        let mut rows=dormant();
+        let mut rows=dormant(t!("Readback unavailable"));
         if s.connector=="DSI-1" && s.generation!=0 && s.current.is_some() && known_rotation(&s.rotation).is_some() {
             rows.push(choice(MODE,t!("Resolution"),t!("Unavailable"),current_label(s),true,true,step_act(|_,_,_,_|{})));
         }
@@ -141,7 +161,7 @@ fn idle_rows(s: &Readback, scope: Scope) -> Vec<Row> {
         }
         // The genuine owner has not observed an explicit policy yet. Do not
         // translate unknown into an Off switch. Offer explicit native choices.
-        None => choice(AUTO,t!("Automatically Set Resolution"),note,t!("Unknown").into(),
+        None => choice(AUTO,t!("Automatically Set Resolution"),note,t!("Not selected").into(),
             false,false,step(s,scope,true)),
     };
     let resolution = choice(MODE,t!("Resolution"),note,current_label(s),
@@ -234,11 +254,11 @@ pub(super) fn rows(bp: &mut BigPicture,f: &mut Frame,ctx: &egui::Context,output:
         }
     }
     if output!=LauncherOutputScope::InternalOnly {return Vec::new();}
-    let Some(scope)=scope else{return dormant();};
+    let Some(scope)=scope else{return dormant(t!("Not verified for this session"));};
     if !crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ctx) {return Vec::new();}
-    let s=backend::snapshot();
-    if !s.ready() {ctx.request_repaint_after(std::time::Duration::from_millis(200));}
-    idle_rows(&s,scope)
+    let view=backend::guard_view();
+    if let Some(delay)=view.access.repaint_after() {ctx.request_repaint_after(delay);}
+    guarded_rows(&view,scope)
 }
 
 #[cfg(test)]
@@ -265,6 +285,43 @@ mod tests {
         s.connector="HDMI-A-1".into();
         assert!(matches!(&idle_rows(&s,scope())[..],[Row::Info{..}]));
     }
+    #[test]
+    fn w52_internal_resolution_guard_rows_are_truthful_and_only_transients_repaint() {
+        let s=fixture();
+        for (access, reason, polls) in [
+            (GuardAccess::NoChannel, t!("No managed display control"), false),
+            (GuardAccess::Disconnected, t!("Display control disconnected"), false),
+            (GuardAccess::Busy, t!("Busy, try again"), true),
+            (GuardAccess::Waiting, t!("Waiting for output guardian"), true),
+            (GuardAccess::ReadbackUnavailable, t!("Readback unavailable"), false),
+        ] {
+            let view=GuardView { access, readback:Readback::unavailable("synthetic") };
+            let rows=guarded_rows(&view,scope());
+            assert!(matches!(&rows[..],[Row::Info{value,..}] if value==reason));
+            assert_eq!(view.access.repaint_after(), polls.then_some(std::time::Duration::from_millis(200)));
+        }
+        let view=GuardView { access:GuardAccess::Observed, readback:s.clone() };
+        let rows=guarded_rows(&view,scope());
+        assert!(matches!(&rows[0],Row::Choice{key,value,..} if key==AUTO && value==t!("Not selected")));
+        assert_eq!(view.readback.choice,None);
+        assert!(view.access.repaint_after().is_none());
+        let mut known=s;
+        known.choice=Some(ModeChoice::Auto);
+        let view=GuardView { access:GuardAccess::Observed, readback:known.clone() };
+        assert!(matches!(&guarded_rows(&view,scope())[0],Row::Toggle{key,on:true,..} if key==AUTO));
+        let mut overridden=known.clone();
+        overridden.choice=Some(ModeChoice::Override(overridden.current.unwrap().into()));
+        let view=GuardView { access:GuardAccess::Observed, readback:overridden };
+        assert!(matches!(&guarded_rows(&view,scope())[0],Row::Toggle{key,on:false,..} if key==AUTO));
+        // A real competing/preview receipt may retain actual geometry, but no
+        // Auto toggle or Confirm action is manufactured for the idle view.
+        known.ticket=Some(12);known.phase=Phase::Preview;
+        let view=GuardView { access:GuardAccess::Busy, readback:known };
+        let rows=guarded_rows(&view,scope());
+        assert!(matches!(&rows[..],[Row::Info{..},Row::Choice{key,..}] if key==MODE));
+        assert_eq!(view.access.repaint_after(),Some(std::time::Duration::from_millis(200)));
+    }
+
     #[test]
     fn w52_internal_resolution_cancel_first_and_exact_later_frame() {
         let mut s=fixture();s.ticket=Some(11);s.phase=Phase::Preview;s.remaining_ms=9000;
