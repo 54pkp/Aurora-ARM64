@@ -272,6 +272,7 @@ pub(super) struct Local {
     preview_input: PreviewInput,
     preview_visit: Option<PreviewVisit>,
     preview_return: Option<PreviewReturn>,
+    preview_recovery: Option<ManagerPreviewFrame>,
     create_editor: Option<AccountCreateEditor>,
     rule_editor: Option<RuleEditor>,
     rename_editor: Option<RenameEditor>,
@@ -291,6 +292,7 @@ impl Local {
         // Only the page transition retiring a real visit gets a one-shot
         // return marker. Any later navigation discards an unconsumed marker.
         self.preview_return = self.preview_visit.take().map(PreviewReturn::from_visit);
+        self.preview_recovery = None;
         self.reveal_group = None;
         self.recovered_group_frame = None;
         self.mode = Mode::Browse;
@@ -377,8 +379,11 @@ impl Local {
     }
 
     fn finish_confirmed_rename(&mut self, key: u64) {
+        // A verified rename keeps its durable key. If a newer shelf removes it
+        // before the browse paint, use only neighbors from this readback.
+        let target = GroupReturn::from_observed_shelf(key, self.shelf.as_ref());
         self.discard_editor();
-        self.reveal_group = Some(GroupReturn::Group(key));
+        self.reveal_group = Some(target);
     }
 
     fn rename_pending(&self) -> bool {
@@ -2218,9 +2223,9 @@ fn restore_device_manager_selection(
     true
 }
 
-fn open_device_group(bp: &mut BigPicture, owner: SteamId, index: usize, row: Id, now: f64) {
+fn open_device_group(bp: &mut BigPicture, owner: SteamId, index: usize, row: Id, now: f64, login: PreviewLogin) {
     if matches!(index, ACCOUNT_HIDDEN_DETAIL | ACCOUNT_CREATE_PREVIEW) {
-        if let Some(visit) = PreviewVisit::new(owner, index, PreviewParent::Manager)
+        if let Some(visit) = PreviewVisit::new(owner, index, PreviewParent::Manager, login)
             && row == visit.opener()
         {
             open_bound_preview(bp, visit, now);
@@ -2294,6 +2299,24 @@ fn root_preview_entry(kind: usize) -> Id {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreviewParent { Manager, LibraryRoot }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreviewLogin {
+    launch: u64,
+    ui: u64,
+}
+
+fn preview_login(f: &Frame) -> PreviewLogin {
+    PreviewLogin { launch: f.app.state.launch_epoch, ui: f.app.qam_identity_epochs().0 }
+}
+
+#[derive(Clone, Copy)]
+struct ManagerPreviewFrame {
+    owner: SteamId,
+    login: PreviewLogin,
+    frame: u64,
+    target: Id,
+}
+
 // A remembered focus coordinate by itself does not prove that this visit
 // opened the corresponding preview. Bind the exact owner, route, and source
 // after Stack::open's arrive/discard pass; Back and account reset retire it.
@@ -2302,12 +2325,13 @@ struct PreviewVisit {
     owner: SteamId,
     kind: usize,
     parent: PreviewParent,
+    login: PreviewLogin,
 }
 
 impl PreviewVisit {
-    fn new(owner: SteamId, kind: usize, parent: PreviewParent) -> Option<Self> {
+    fn new(owner: SteamId, kind: usize, parent: PreviewParent, login: PreviewLogin) -> Option<Self> {
         (owner != 0 && matches!(kind, ACCOUNT_HIDDEN_DETAIL | ACCOUNT_CREATE_PREVIEW))
-            .then_some(Self { owner, kind, parent })
+            .then_some(Self { owner, kind, parent, login })
     }
 
     fn parent_page(self) -> Page {
@@ -2338,15 +2362,16 @@ struct PreviewReturn {
     owner: SteamId,
     parent: PreviewParent,
     opener_kind: Option<usize>,
+    login: PreviewLogin,
 }
 
 impl PreviewReturn {
     fn from_visit(visit: PreviewVisit) -> Self {
-        Self { owner: visit.owner, parent: visit.parent, opener_kind: Some(visit.kind) }
+        Self { owner: visit.owner, parent: visit.parent, opener_kind: Some(visit.kind), login: visit.login }
     }
 
-    fn safe(owner: SteamId, parent: PreviewParent) -> Self {
-        Self { owner, parent, opener_kind: None }
+    fn safe(owner: SteamId, parent: PreviewParent, login: PreviewLogin) -> Self {
+        Self { owner, parent, opener_kind: None, login }
     }
 
     fn parent_page(self) -> Page {
@@ -2364,7 +2389,7 @@ impl PreviewReturn {
     }
 
     fn target(self) -> Id {
-        self.opener_kind.and_then(|kind| PreviewVisit::new(self.owner, kind, self.parent))
+        self.opener_kind.and_then(|kind| PreviewVisit::new(self.owner, kind, self.parent, self.login))
             .map(PreviewVisit::opener).unwrap_or_else(|| self.fallback())
     }
 }
@@ -2376,22 +2401,37 @@ fn remove_preview_return_anchor(bp: &mut BigPicture, marker: PreviewReturn) {
     }
 }
 
-fn discard_preview_return(bp: &mut BigPicture) {
-    if let Some(marker) = bp.local_groups.preview_return.take() {
-        remove_preview_return_anchor(bp, marker);
+fn retire_preview_return(bp: &mut BigPicture, marker: PreviewReturn) {
+    remove_preview_return_anchor(bp, marker);
+    if bp.page() == marker.parent_page() {
+        let target = marker.target();
+        // Back can already have seeded current from the parent memory.
+        // Retire only that logical ID, never an unrelated overlay's focus.
+        if bp.focus.current == Some(target) {
+            bp.focus.pause_frame();
+            bp.focus.current = None;
+            bp.focus.by_pointer = false;
+        }
+        if bp.preferred == Some(target) { bp.preferred = None; }
     }
 }
 
-fn preview_return_scope(bp: &BigPicture, marker: PreviewReturn, owner: SteamId, parent: PreviewParent) -> bool {
-    owner != 0 && marker.owner == owner && marker.parent == parent
+fn discard_preview_return(bp: &mut BigPicture) {
+    if let Some(marker) = bp.local_groups.preview_return.take() {
+        retire_preview_return(bp, marker);
+    }
+}
+
+fn preview_return_scope(bp: &BigPicture, marker: PreviewReturn, owner: SteamId, parent: PreviewParent, login: PreviewLogin) -> bool {
+    owner != 0 && marker.owner == owner && marker.parent == parent && marker.login == login
         && bp.page() == marker.parent_page()
         && (parent != PreviewParent::LibraryRoot || collection_root(bp))
 }
 
-fn take_preview_return(bp: &mut BigPicture, owner: SteamId, parent: PreviewParent) -> Option<Id> {
+fn take_preview_return(bp: &mut BigPicture, owner: SteamId, parent: PreviewParent, login: PreviewLogin) -> Option<Id> {
     let marker = bp.local_groups.preview_return.take()?;
-    if !preview_return_scope(bp, marker, owner, parent) {
-        remove_preview_return_anchor(bp, marker);
+    if !preview_return_scope(bp, marker, owner, parent, login) {
+        retire_preview_return(bp, marker);
         return None;
     }
     let remembered = bp.memory.remove(&marker.parent_page().key());
@@ -2414,11 +2454,9 @@ fn open_bound_preview(bp: &mut BigPicture, visit: PreviewVisit, now: f64) -> boo
     {
         return false;
     }
-    // A first background Shelf load must not retire the new account editor.
-    // Bind the genuine signed-in opener before creating the visit.
-    if visit.kind == ACCOUNT_CREATE_PREVIEW {
-        bp.local_groups.rebind_shelf_owner(visit.owner);
-    }
+    // A lazy Shelf bind must not retire either genuine account preview.
+    // Bind the owner before the visit; this does not load or write a Shelf.
+    bp.local_groups.rebind_shelf_owner(visit.owner);
     bp.open(visit.child_page(), now);
     if bp.page() != visit.child_page() {
         return false;
@@ -2443,14 +2481,19 @@ fn preview_has_parent(bp: &BigPicture, owner: SteamId, kind: usize) -> bool {
     }
 }
 
+fn preview_has_login_parent(bp: &BigPicture, owner: SteamId, kind: usize, login: PreviewLogin) -> bool {
+    bp.local_groups.preview_visit.is_some_and(|visit| visit.login == login)
+        && preview_has_parent(bp, owner, kind)
+}
+
 // A stale route should not reveal an unrelated remembered row. Use a real
 // safe control in the actual parent, not whichever ID survived in memory.
-fn invalid_preview_back(bp: &mut BigPicture, owner: SteamId, now: f64) {
+fn invalid_preview_back(bp: &mut BigPicture, owner: SteamId, now: f64, login: PreviewLogin) {
     let parent = bp.stack.iter().rev().nth(1).cloned().unwrap_or(Page::Tab(bp.tab));
     let marker = if parent == Page::DeviceCollections(owner, None) {
-        Some(PreviewReturn::safe(owner, PreviewParent::Manager))
+        Some(PreviewReturn::safe(owner, PreviewParent::Manager, login))
     } else if parent == Page::Tab(super::Tab::Library) && collection_root(bp) {
-        Some(PreviewReturn::safe(owner, PreviewParent::LibraryRoot))
+        Some(PreviewReturn::safe(owner, PreviewParent::LibraryRoot, login))
     } else { None };
     if let Some(marker) = marker {
         bp.memory.insert(parent.key(), marker.target());
@@ -2467,7 +2510,7 @@ fn invalid_preview_back(bp: &mut BigPicture, owner: SteamId, now: f64) {
 // Integration hook for #3: no shared Library painter/dispatcher changes in this lane.
 fn open_library_preview(bp: &mut BigPicture, ui: &Ui, f: &Frame, kind: usize) -> bool {
     let Some(owner) = super::identity::viewer(&f.app.state) else { return false; };
-    let Some(visit) = PreviewVisit::new(owner, kind, PreviewParent::LibraryRoot) else { return false; };
+    let Some(visit) = PreviewVisit::new(owner, kind, PreviewParent::LibraryRoot, preview_login(f)) else { return false; };
     if f.app.demo || !hidden_preview_allowed(bp, f) || !preview_ui_active(ui) {
         return false;
     }
@@ -2484,18 +2527,45 @@ pub(super) fn open_create_preview_from_library(bp: &mut BigPicture, ui: &Ui, f: 
 
 // #3 calls before building/drawing the Library root, then validates the
 // registered row after drawing. No new dependency on the shared painter here.
-fn take_visible_preview_return(bp: &mut BigPicture, ui: &Ui, owner: SteamId, parent: PreviewParent) -> Option<Id> {
-    // Retire a wrong account/parent even while another surface owns input;
-    // only a still-scoped return may wait for foreground.
+fn preview_return_active(ui: &Ui) -> bool {
+    preview_ui_active(ui) && ui.is_visible() && !ui.ctx().will_discard()
+}
+
+fn take_visible_preview_return(bp: &mut BigPicture, ui: &Ui, owner: SteamId, parent: PreviewParent, login: PreviewLogin) -> Option<Id> {
+    // Retire a wrong account, login or parent even while an overlay owns input.
     let marker = bp.local_groups.preview_return?;
-    if !preview_return_scope(bp, marker, owner, parent) {
+    if !preview_return_scope(bp, marker, owner, parent, login) {
         discard_preview_return(bp);
         return None;
     }
-    // Disabled background paint must not spend the valid return marker or
-    // move focus while a real overlay/window owns it.
-    if !preview_ui_active(ui) { return None; }
-    take_preview_return(bp, owner, parent)
+    // Covered/discarded paint cannot spend a valid return or move focus.
+    if !preview_return_active(ui) { return None; }
+    take_preview_return(bp, owner, parent, login)
+}
+
+fn take_manager_preview_return(bp: &mut BigPicture, ui: &Ui, owner: SteamId, login: PreviewLogin) -> Option<Id> {
+    let frame = ui.ctx().cumulative_frame_nr();
+    if let Some(target) = take_visible_preview_return(bp, ui, owner, PreviewParent::Manager, login) {
+        bp.local_groups.preview_recovery = Some(ManagerPreviewFrame { owner, login, frame, target });
+    }
+    // A second layout pass must not reopen recovery's input in the same frame.
+    bp.local_groups.preview_recovery = bp.local_groups.preview_recovery.filter(|r|
+        r.owner == owner && r.login == login && r.frame == frame);
+    let recovery = bp.local_groups.preview_recovery?;
+    (preview_return_active(ui) && bp.page() == Page::DeviceCollections(owner, None))
+        .then_some(recovery.target)
+}
+
+fn manager_preview_target(owner: SteamId, target: Id, steam_skin: bool, hidden: bool, create: bool) -> Id {
+    if (hidden && target == account_hidden_entry(owner)) || (create && target == account_create_entry(owner)) {
+        target
+    } else if steam_skin {
+        // SteamGameMode has a real Collections rail control on the next live
+        // paint, but no inline manager Back item.
+        super::steam_ui::library::LibraryTab::Collections.id()
+    } else {
+        Id::unique(("device-back", owner, None::<usize>))
+    }
 }
 
 pub(super) fn restore_library_preview_focus(bp: &mut BigPicture, ui: &Ui, f: &Frame) -> Option<Id> {
@@ -2509,7 +2579,7 @@ pub(super) fn restore_library_preview_focus(bp: &mut BigPicture, ui: &Ui, f: &Fr
         discard_preview_return(bp);
         return None;
     }
-    let target = take_visible_preview_return(bp, ui, owner, PreviewParent::LibraryRoot)?;
+    let target = take_visible_preview_return(bp, ui, owner, PreviewParent::LibraryRoot, preview_login(f))?;
     let target = if hidden_preview_allowed(bp, f) {
         target
     } else {
@@ -2586,8 +2656,10 @@ fn hidden_preview_status(rows: Option<&[(AppId, String)]>) -> Option<&'static st
 
 fn account_hidden_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: SteamId) -> f32 {
     // Do not accept a stale or out-of-context detail as an account entry point.
-    if !hidden_preview_surface(bp, f) || !preview_has_parent(bp, owner, ACCOUNT_HIDDEN_DETAIL) {
-        invalid_preview_back(bp, owner, f.now);
+    let login = preview_login(f);
+    if !hidden_preview_surface(bp, f) || !preview_has_login_parent(bp, owner, ACCOUNT_HIDDEN_DETAIL, login) {
+        // Do not display stale rows or make the covered parent take focus.
+        if preview_return_active(ui) { invalid_preview_back(bp, owner, f.now, login); }
         return 0.0;
     }
     let rows = if hidden_preview_allowed(bp, f) {
@@ -2598,7 +2670,10 @@ fn account_hidden_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32
     let width = (f.view.width() - 2.0 * f.pad).max(1.0);
     let h = (58.0 * s).max(44.0);
     let rect = |y| Rect::from_min_size(pos2(left, y), vec2(width, h));
-    let back = Id::unique(("bp-hidden-preview-back", owner));
+    let back = Id::unique(("bp-hidden-preview-back", owner, login.launch, login.ui));
+    let epoch = bp.page_focus_epoch;
+    let active = preview_ui_active(ui);
+    let ready = preview_input_ready(&mut bp.local_groups.preview_input, &mut bp.focus, ui, back);
     let mut y = top + 20.0 * s;
     if f.is_steam_skin() {
         let vs = super::screens::steam_views_scale(bp, ui, f);
@@ -2608,16 +2683,18 @@ fn account_hidden_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32
         );
         ui.painter().rect_filled(vp_fill, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
         let tab_bottom = super::screens::draw_steam_library_collections_tab_bar(
-            bp, ui, f, top, preview_ui_active(ui), vs,
+            bp, ui, f, top, ready, vs,
         );
+        if !bp.page_focus_frame_current(&Page::DeviceCollections(owner, Some(ACCOUNT_HIDDEN_DETAIL)), epoch) {
+            // A tab edge owns this frame; do not register the retired Back row.
+            return 0.0;
+        }
         y = tab_bottom + 24.0 * vs;
         zoo::paint_zoo_section_heading(ui.painter(), left, &mut y, width, t!("Hidden Games"), true, vs);
     } else {
         heading(ui, f, &mut y, t!("Hidden Games"));
     }
-    let active = preview_ui_active(ui);
     if active { bp.preferred = Some(back); }
-    let ready = preview_input_ready(&mut bp.local_groups.preview_input, &mut bp.focus, ui, back);
     let activated = if active {
         if f.is_steam_skin() {
             zoo::zoo_action_row(ui, &mut bp.focus, back, rect(y), ui.clip_rect(), Some(icons::CARET_LEFT), t!("Collections"), t!("Back"), false, false, s).activated
@@ -3406,7 +3483,7 @@ fn draw_account_create_editor(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, e
             editor.attempted_frame = Some(frame);
             // Only this explicit positive edge can write. Re-check current
             // route, owner and generation, and retain all inputs on failure.
-            if preview_has_parent(bp, editor.owner, ACCOUNT_CREATE_PREVIEW) && hidden_preview_allowed(bp, f) {
+            if preview_has_login_parent(bp, editor.owner, ACCOUNT_CREATE_PREVIEW, preview_login(f)) && hidden_preview_allowed(bp, f) {
                 let owner = editor.owner;
                 match editor.submit(f, owner, bp.page_focus_epoch) {
                     Ok(receipt) => {
@@ -3428,8 +3505,9 @@ fn draw_account_create_editor(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, e
 
 
 fn account_create_preview(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, owner: SteamId) -> f32 {
-    if !hidden_preview_surface(bp, f) || !preview_has_parent(bp, owner, ACCOUNT_CREATE_PREVIEW) {
-        invalid_preview_back(bp, owner, f.now);
+    let login = preview_login(f);
+    if !hidden_preview_surface(bp, f) || !preview_has_login_parent(bp, owner, ACCOUNT_CREATE_PREVIEW, login) {
+        invalid_preview_back(bp, owner, f.now, login);
         return 0.0;
     }
     if !hidden_preview_allowed(bp, f) {
@@ -3455,13 +3533,13 @@ fn account_create_preview(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, owner
         return f.view.height();
     };
     if !editor.bound(owner, epoch) || super::identity::viewer(&f.app.state) != Some(owner) {
-        invalid_preview_back(bp, owner, f.now);
+        invalid_preview_back(bp, owner, f.now, login);
         return 0.0;
     }
     // The editor is put back only on the current bound visit. Cancel/back
     // discards it; a positive receipt refreshes local projections before Back.
     let finished = draw_account_create_editor(bp, ui, f, &mut editor, screen);
-    if !finished && preview_has_parent(bp, owner, ACCOUNT_CREATE_PREVIEW)
+    if !finished && preview_has_login_parent(bp, owner, ACCOUNT_CREATE_PREVIEW, login)
         && bp.page_focus_epoch == epoch && super::identity::viewer(&f.app.state) == Some(owner)
     {
         bp.local_groups.create_editor = Some(editor);
@@ -3494,6 +3572,7 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     if group == Some(ACCOUNT_CREATE_PREVIEW) {
         return account_create_preview(bp, ui, f, owner);
     }
+    let login = preview_login(f);
     let show_hidden = group.is_none() && hidden_preview_surface(bp, f);
     let create_available = show_hidden && hidden_preview_allowed(bp, f);
     let hidden_available = create_available && with_account_hidden(f, owner, |_, _| ()).is_some();
@@ -3527,13 +3606,12 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             ui.ctx().request_repaint();
             return 0.0;
         }
-    } else if bp.local_groups.preview_return.is_some_and(|marker| preview_return_scope(bp, marker, owner, PreviewParent::Manager))
-        && !preview_ui_active(ui) {
+    } else if bp.local_groups.preview_return.is_some_and(|marker| preview_return_scope(bp, marker, owner, PreviewParent::Manager, login))
+        && !preview_return_active(ui) {
         // Defer both marker consumption and generic memory restoration until
         // the parent actually owns input again.
-    } else if let Some(id) = take_visible_preview_return(bp, ui, owner, PreviewParent::Manager) {
-        let target = if (id == hidden_entry && !hidden_available)
-            || (id == create_entry && !create_available) { back } else { id };
+    } else if let Some(id) = take_manager_preview_return(bp, ui, owner, login) {
+        let target = manager_preview_target(owner, id, steam_skin, hidden_available, create_available);
         restore_preview_focus(bp, target);
         recovering = true;
         // The retiring child's pointer release/A must not activate a parent
@@ -3630,7 +3708,7 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
                 collection_row(bp, ui, f, hidden_entry, rect(y), icons::EYE, t!("Hidden Games"), t!("Read only")).activated
             };
             if hit {
-                open_device_group(bp, owner, ACCOUNT_HIDDEN_DETAIL, hidden_entry, f.now);
+                open_device_group(bp, owner, ACCOUNT_HIDDEN_DETAIL, hidden_entry, f.now, login);
                 return y - top + row_step;
             }
         } else {
@@ -3645,7 +3723,7 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
                 collection_row(bp, ui, f, create_entry, rect(y), icons::TAG, t!("New collection"), t!("Local")).activated
             };
             if hit {
-                open_device_group(bp, owner, ACCOUNT_CREATE_PREVIEW, create_entry, f.now);
+                open_device_group(bp, owner, ACCOUNT_CREATE_PREVIEW, create_entry, f.now, login);
                 bp.focus.pause_frame();
                 return y - top + row_step;
             }
@@ -3754,7 +3832,7 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             }
             let collage: Vec<AppId> = row.games.iter().copied().take(4).collect();
             if paint_steam_collection_tile(bp, ui, id, tr, &numbered_title(i, &row.title()), &format!("({})", row.games.len()), &collage, false, false, true, vs).activated {
-                open_device_group(bp, owner, i, id, f.now);
+                open_device_group(bp, owner, i, id, f.now, login);
                 return y - top + tile_side + gap;
             }
         }
@@ -3807,7 +3885,7 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         for (i, row) in groups.iter().enumerate() {
             let id = Id::unique(("device-row", owner, row.ui_scope_id()));
             if collection_row(bp, ui, f, id, rect(y), icons::TAG, &numbered_title(i, &row.title()), &row.games.len().to_string()).activated {
-                open_device_group(bp, owner, i, id, f.now);
+                open_device_group(bp, owner, i, id, f.now, login);
                 return y - top + row_step;
             }
             y += row_step;
@@ -3887,6 +3965,8 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PREVIEW_LOGIN: PreviewLogin = PreviewLogin { launch: 4, ui: 12 };
 
     fn member_card(key: u64) -> MembershipCard {
         MembershipCard {
@@ -4112,7 +4192,7 @@ mod tests {
         let b = Id::unique("second");
         bp.open(list.clone(), 1.0);
         bp.focus.current = Some(a);
-        open_device_group(&mut bp, 41, 1, b, 2.0);
+        open_device_group(&mut bp, 41, 1, b, 2.0, PREVIEW_LOGIN);
         let saved = bp.memory.get(&list.key()).copied();
         assert_eq!(device_position(saved, [b].into_iter()), Some(0));
         assert_eq!(device_position(saved, [a].into_iter()), None);
@@ -4130,7 +4210,7 @@ mod tests {
         let opener = Id::unique("last");
         bp.open(list.clone(), 1.0);
         bp.focus.current = Some(fallback);
-        open_device_group(&mut bp, owner, 8, opener, 2.0);
+        open_device_group(&mut bp, owner, 8, opener, 2.0, PREVIEW_LOGIN);
         bp.back(3.0);
         assert!(!restore_device_manager_selection(&mut bp, owner, false, [opener, fallback]));
         assert_eq!(bp.memory.get(&list.key()), Some(&opener));
@@ -4154,7 +4234,7 @@ mod tests {
             let mut bp = BigPicture::default();
             let list = Page::DeviceCollections(owner, None);
             bp.open(list.clone(), 1.0);
-            open_device_group(&mut bp, owner, 0, opener, 2.0);
+            open_device_group(&mut bp, owner, 0, opener, 2.0, PREVIEW_LOGIN);
             bp.back(3.0);
             bp.preferred = Some(opener);
             assert!(restore_device_manager_selection(&mut bp, owner, true, rows));
@@ -4558,7 +4638,7 @@ mod tests {
 
     #[test]
     fn w09_cancel_discards_local_create_draft_and_preserves_return_anchor() {
-        let visit = PreviewVisit::new(41, ACCOUNT_CREATE_PREVIEW, PreviewParent::LibraryRoot).unwrap();
+        let visit = PreviewVisit::new(41, ACCOUNT_CREATE_PREVIEW, PreviewParent::LibraryRoot, PREVIEW_LOGIN).unwrap();
         let mut editor = AccountCreateEditor::new(41, 99);
         editor.name = "Do not write".into();
         editor.selected.insert(Member::Steam(7));
@@ -4571,7 +4651,7 @@ mod tests {
 
     #[test]
     fn lazy_shelf_owner_bind_keeps_only_matching_retired_preview_marker() {
-        let visit = PreviewVisit::new(41, ACCOUNT_CREATE_PREVIEW, PreviewParent::LibraryRoot).unwrap();
+        let visit = PreviewVisit::new(41, ACCOUNT_CREATE_PREVIEW, PreviewParent::LibraryRoot, PREVIEW_LOGIN).unwrap();
         let marker = PreviewReturn::from_visit(visit);
         let shelf: Shelf = serde_json::from_str(r#"{"owner":7,"ids":[1],"groups":[{"name":"Old","games":[8]}]}"#).unwrap();
         let mut local = Local { shelf: Some(shelf), draft: "old draft".into(),
@@ -4591,7 +4671,7 @@ mod tests {
         assert!(local.preview_return.is_none() && local.shelf.is_none());
 
         let next = PreviewReturn::from_visit(PreviewVisit::new(42, ACCOUNT_HIDDEN_DETAIL,
-            PreviewParent::LibraryRoot).unwrap());
+            PreviewParent::LibraryRoot, PREVIEW_LOGIN).unwrap());
         let mut wrong = Local { owner: 41, preview_return: Some(next), ..Default::default() };
         wrong.rebind_shelf_owner(42);
         assert!(wrong.preview_return.is_none(), "a nonzero cache-owner change cannot carry a return");
@@ -4608,7 +4688,7 @@ mod tests {
         let mut bp = BigPicture::default();
         bp.tab = super::super::Tab::Library;
         bp.steam_library_tab = super::super::steam_ui::library::LibraryTab::Collections;
-        let visit = PreviewVisit::new(41, ACCOUNT_HIDDEN_DETAIL, PreviewParent::LibraryRoot).unwrap();
+        let visit = PreviewVisit::new(41, ACCOUNT_HIDDEN_DETAIL, PreviewParent::LibraryRoot, PREVIEW_LOGIN).unwrap();
         let parent = visit.parent_page();
         let overlay = Id::unique("owner-of-disabled-background");
         let ctx = egui::Context::default();
@@ -4624,7 +4704,7 @@ mod tests {
                 screen_rect: Some(screen), time: Some(n as f64 + 1.0), focused: true, ..Default::default()
             }, |ui| {
                 ui.disable();
-                assert_eq!(take_visible_preview_return(&mut bp, ui, owner, source), None);
+                assert_eq!(take_visible_preview_return(&mut bp, ui, owner, source, PREVIEW_LOGIN), None);
             });
             out.textures_delta.clear();
             assert!(bp.local_groups.preview_return.is_none());
@@ -4638,7 +4718,7 @@ mod tests {
         let mut bp = BigPicture::default();
         bp.tab = super::super::Tab::Library;
         bp.steam_library_tab = super::super::steam_ui::library::LibraryTab::Collections;
-        let visit = PreviewVisit::new(41, ACCOUNT_CREATE_PREVIEW, PreviewParent::LibraryRoot).unwrap();
+        let visit = PreviewVisit::new(41, ACCOUNT_CREATE_PREVIEW, PreviewParent::LibraryRoot, PREVIEW_LOGIN).unwrap();
         assert!(open_bound_preview(&mut bp, visit, 1.0));
         bp.back(2.0);
         assert_eq!(bp.local_groups.owner, 41, "creation binds the genuine opener owner without storage I/O");
@@ -4649,7 +4729,7 @@ mod tests {
             screen_rect: Some(screen), time: Some(3.0), focused: true, ..Default::default()
         }, |ui| {
             ui.disable();
-            assert_eq!(take_visible_preview_return(&mut bp, ui, 41, PreviewParent::LibraryRoot), None);
+            assert_eq!(take_visible_preview_return(&mut bp, ui, 41, PreviewParent::LibraryRoot, PREVIEW_LOGIN), None);
             // The root subsequently binds its read cache in a background frame.
             // Exercise only the pure owner-binding operation, never Shelf::load.
             bp.local_groups.rebind_shelf_owner(41);
@@ -4661,7 +4741,7 @@ mod tests {
             screen_rect: Some(screen), time: Some(4.0), focused: true, ..Default::default()
         }, |ui| {
             if target.is_none() {
-                target = take_visible_preview_return(&mut bp, ui, 41, PreviewParent::LibraryRoot);
+                target = take_visible_preview_return(&mut bp, ui, 41, PreviewParent::LibraryRoot, PREVIEW_LOGIN);
             }
         });
         out.textures_delta.clear();
@@ -4714,7 +4794,7 @@ mod tests {
     #[test]
     fn collection_return_waits_for_real_foreground_without_spending_opener() {
         let mut bp = BigPicture::default();
-        let visit = PreviewVisit::new(41, ACCOUNT_CREATE_PREVIEW, PreviewParent::Manager).unwrap();
+        let visit = PreviewVisit::new(41, ACCOUNT_CREATE_PREVIEW, PreviewParent::Manager, PREVIEW_LOGIN).unwrap();
         bp.open(visit.parent_page(), 1.0);
         assert!(open_bound_preview(&mut bp, visit, 2.0));
         bp.back(3.0);
@@ -4727,7 +4807,7 @@ mod tests {
             screen_rect: Some(screen), focused: true, ..Default::default()
         }, |ui| {
             ui.disable();
-            assert_eq!(take_visible_preview_return(&mut bp, ui, 41, PreviewParent::Manager), None);
+            assert_eq!(take_visible_preview_return(&mut bp, ui, 41, PreviewParent::Manager, PREVIEW_LOGIN), None);
         });
         out.textures_delta.clear();
         assert_eq!(bp.local_groups.preview_return, marker);
@@ -4735,7 +4815,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput {
             screen_rect: Some(screen), focused: false, ..Default::default()
         }, |ui| {
-            assert_eq!(take_visible_preview_return(&mut bp, ui, 41, PreviewParent::Manager), None);
+            assert_eq!(take_visible_preview_return(&mut bp, ui, 41, PreviewParent::Manager, PREVIEW_LOGIN), None);
         });
         out.textures_delta.clear();
         assert_eq!(bp.local_groups.preview_return, marker);
@@ -4744,7 +4824,7 @@ mod tests {
             screen_rect: Some(screen), focused: true, ..Default::default()
         }, |ui| {
             if target.is_none() {
-                target = take_visible_preview_return(&mut bp, ui, 41, PreviewParent::Manager);
+                target = take_visible_preview_return(&mut bp, ui, 41, PreviewParent::Manager, PREVIEW_LOGIN);
             }
         });
         out.textures_delta.clear();
@@ -4894,7 +4974,7 @@ mod tests {
         bp.local_groups = Local { owner: 41, shelf: Some(shelf), ..Default::default() };
         bp.open(parent.clone(), 1.0);
         bp.focus.current = Some(account_hidden_entry(41));
-        open_device_group(&mut bp, 41, ACCOUNT_CREATE_PREVIEW, opener, 2.0);
+        open_device_group(&mut bp, 41, ACCOUNT_CREATE_PREVIEW, opener, 2.0, PREVIEW_LOGIN);
         assert_eq!(bp.page(), Page::DeviceCollections(41, Some(ACCOUNT_CREATE_PREVIEW)));
         assert!(preview_has_parent(&bp, 41, ACCOUNT_CREATE_PREVIEW));
         assert!(!preview_has_parent(&bp, 42, ACCOUNT_CREATE_PREVIEW));
@@ -4910,7 +4990,7 @@ mod tests {
     #[test]
     fn collection_return_survives_retired_child_focus_and_consumes_once() {
         let mut bp = BigPicture::default();
-        let visit = PreviewVisit::new(41, ACCOUNT_CREATE_PREVIEW, PreviewParent::Manager).unwrap();
+        let visit = PreviewVisit::new(41, ACCOUNT_CREATE_PREVIEW, PreviewParent::Manager, PREVIEW_LOGIN).unwrap();
         bp.open(visit.parent_page(), 1.0);
         assert!(open_bound_preview(&mut bp, visit, 2.0));
         let snapshot = serde_json::to_string(&bp.local_groups.shelf).unwrap();
@@ -4941,7 +5021,7 @@ mod tests {
             bp.focus.begin(ui, None, true);
             // A repeated headless paint of this frame reuses the observed
             // result; the first pass must actually consume the marker.
-            let target = *restored.get_or_insert_with(|| take_preview_return(&mut bp, 41, PreviewParent::Manager)
+            let target = *restored.get_or_insert_with(|| take_preview_return(&mut bp, 41, PreviewParent::Manager, PREVIEW_LOGIN)
                 .expect("one-shot marker survives retired paint"));
             assert_eq!(target, visit.opener());
             restore_preview_focus(&mut bp, target);
@@ -4960,7 +5040,7 @@ mod tests {
         assert_eq!(bp.focus.current, Some(visit.opener()));
         assert!(bp.focus.moved);
         assert_eq!(restored, Some(visit.opener()));
-        assert_eq!(take_preview_return(&mut bp, 41, PreviewParent::Manager), None);
+        assert_eq!(take_preview_return(&mut bp, 41, PreviewParent::Manager, PREVIEW_LOGIN), None);
         assert_eq!(serde_json::to_string(&bp.local_groups.shelf).unwrap(), snapshot);
     }
 
@@ -4996,7 +5076,7 @@ mod tests {
         let mut bp = BigPicture::default();
         bp.tab = super::super::Tab::Library;
         bp.steam_library_tab = super::super::steam_ui::library::LibraryTab::Collections;
-        let visit = PreviewVisit::new(41, ACCOUNT_HIDDEN_DETAIL, PreviewParent::LibraryRoot).unwrap();
+        let visit = PreviewVisit::new(41, ACCOUNT_HIDDEN_DETAIL, PreviewParent::LibraryRoot, PREVIEW_LOGIN).unwrap();
         let tab = super::super::steam_ui::library::LibraryTab::Collections.id();
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 480.0));
@@ -5016,20 +5096,20 @@ mod tests {
         assert!(open_bound_preview(&mut bp, visit, 1.0));
         bp.back(2.0);
         bp.memory.insert(visit.parent_page().key(), Id::unique("unrelated-card"));
-        assert_eq!(take_preview_return(&mut bp, 41, PreviewParent::LibraryRoot), Some(tab));
-        assert_eq!(take_preview_return(&mut bp, 41, PreviewParent::LibraryRoot), None);
+        assert_eq!(take_preview_return(&mut bp, 41, PreviewParent::LibraryRoot, PREVIEW_LOGIN), Some(tab));
+        assert_eq!(take_preview_return(&mut bp, 41, PreviewParent::LibraryRoot, PREVIEW_LOGIN), None);
         assert!(open_bound_preview(&mut bp, visit, 3.0));
         bp.back(4.0);
-        assert_eq!(take_preview_return(&mut bp, 42, PreviewParent::LibraryRoot), None);
+        assert_eq!(take_preview_return(&mut bp, 42, PreviewParent::LibraryRoot, PREVIEW_LOGIN), None);
         assert!(!bp.memory.contains_key(&visit.parent_page().key()));
-        assert_eq!(take_preview_return(&mut bp, 41, PreviewParent::LibraryRoot), None,
+        assert_eq!(take_preview_return(&mut bp, 41, PreviewParent::LibraryRoot, PREVIEW_LOGIN), None,
             "another account must not retain the old return");
     }
 
     #[test]
     fn collection_return_is_retired_by_later_navigation_and_reset() {
         let mut bp = BigPicture::default();
-        let visit = PreviewVisit::new(41, ACCOUNT_HIDDEN_DETAIL, PreviewParent::Manager).unwrap();
+        let visit = PreviewVisit::new(41, ACCOUNT_HIDDEN_DETAIL, PreviewParent::Manager, PREVIEW_LOGIN).unwrap();
         bp.open(visit.parent_page(), 1.0);
         assert!(open_bound_preview(&mut bp, visit, 2.0));
         bp.back(3.0);
@@ -5037,7 +5117,7 @@ mod tests {
         bp.open(Page::Notifications, 4.0);
         assert!(bp.local_groups.preview_return.is_none());
         bp.back(5.0);
-        assert_eq!(take_preview_return(&mut bp, 41, PreviewParent::Manager), None);
+        assert_eq!(take_preview_return(&mut bp, 41, PreviewParent::Manager, PREVIEW_LOGIN), None);
         assert!(open_bound_preview(&mut bp, visit, 6.0));
         bp.back(7.0);
         assert!(bp.local_groups.preview_return.is_some());
@@ -5054,35 +5134,35 @@ mod tests {
         let fallback = Id::unique(("device-back", 41u64, None::<usize>));
         bp.open(parent.clone(), 1.0);
         for kind in [ACCOUNT_HIDDEN_DETAIL, ACCOUNT_CREATE_PREVIEW] {
-            let visit = PreviewVisit::new(41, kind, PreviewParent::Manager).unwrap();
-            let wrong = PreviewVisit::new(42, kind, PreviewParent::Manager).unwrap();
+            let visit = PreviewVisit::new(41, kind, PreviewParent::Manager, PREVIEW_LOGIN).unwrap();
+            let wrong = PreviewVisit::new(42, kind, PreviewParent::Manager, PREVIEW_LOGIN).unwrap();
             assert!(!open_bound_preview(&mut bp, wrong, 2.0));
-            open_device_group(&mut bp, 41, kind, wrong.opener(), 2.0);
+            open_device_group(&mut bp, 41, kind, wrong.opener(), 2.0, PREVIEW_LOGIN);
             assert_eq!(bp.page(), parent, "another account's opener cannot navigate");
-            open_device_group(&mut bp, 41, kind, visit.opener(), 3.0);
+            open_device_group(&mut bp, 41, kind, visit.opener(), 3.0, PREVIEW_LOGIN);
             assert!(preview_has_parent(&bp, 41, kind));
             bp.memory.insert(parent.key(), wrong.opener());
             assert!(!preview_has_parent(&bp, 41, kind));
-            invalid_preview_back(&mut bp, 41, 4.0);
+            invalid_preview_back(&mut bp, 41, 4.0, PREVIEW_LOGIN);
             assert_eq!(bp.page(), parent);
             assert_eq!(bp.focus.current, Some(fallback));
             assert!(bp.local_groups.preview_visit.is_none());
             bp.open(visit.child_page(), 5.0);
             bp.memory.insert(parent.key(), visit.opener());
             assert!(!preview_has_parent(&bp, 41, kind), "no bound visit after return");
-            invalid_preview_back(&mut bp, 41, 6.0);
+            invalid_preview_back(&mut bp, 41, 6.0, PREVIEW_LOGIN);
             assert_eq!(bp.focus.current, Some(fallback));
         }
-        assert!(PreviewVisit::new(0, ACCOUNT_HIDDEN_DETAIL, PreviewParent::Manager).is_none());
-        open_device_group(&mut bp, 0, ACCOUNT_CREATE_PREVIEW, account_create_entry(0), 7.0);
+        assert!(PreviewVisit::new(0, ACCOUNT_HIDDEN_DETAIL, PreviewParent::Manager, PREVIEW_LOGIN).is_none());
+        open_device_group(&mut bp, 0, ACCOUNT_CREATE_PREVIEW, account_create_entry(0), 7.0, PREVIEW_LOGIN);
         assert_eq!(bp.page(), parent, "reserved invalid owner must not fall through to archive");
-        assert!(PreviewVisit::new(41, 0, PreviewParent::Manager).is_none());
+        assert!(PreviewVisit::new(41, 0, PreviewParent::Manager, PREVIEW_LOGIN).is_none());
     }
 
     #[test]
     fn collection_preview_reset_removes_only_the_active_visit_openers() {
         let mut bp = BigPicture::default();
-        let visit = PreviewVisit::new(41, ACCOUNT_CREATE_PREVIEW, PreviewParent::Manager).unwrap();
+        let visit = PreviewVisit::new(41, ACCOUNT_CREATE_PREVIEW, PreviewParent::Manager, PREVIEW_LOGIN).unwrap();
         let parent = visit.parent_page();
         let child = visit.child_page();
         let other = Page::Tab(super::super::Tab::Home).key();
@@ -5111,12 +5191,12 @@ mod tests {
         bp.steam_library_tab = super::super::steam_ui::library::LibraryTab::Collections;
         let root = Page::Tab(super::super::Tab::Library);
         for kind in [ACCOUNT_HIDDEN_DETAIL, ACCOUNT_CREATE_PREVIEW] {
-            let visit = PreviewVisit::new(41, kind, PreviewParent::LibraryRoot).unwrap();
+            let visit = PreviewVisit::new(41, kind, PreviewParent::LibraryRoot, PREVIEW_LOGIN).unwrap();
             let opener = visit.opener();
             bp.open(visit.child_page(), 1.0);
             bp.memory.insert(root.key(), opener);
             assert!(!preview_has_parent(&bp, 41, kind), "memory alone cannot start a visit");
-            invalid_preview_back(&mut bp, 41, 2.0);
+            invalid_preview_back(&mut bp, 41, 2.0, PREVIEW_LOGIN);
             assert_eq!(bp.page(), root);
             assert_eq!(bp.focus.current, Some(super::super::steam_ui::library::LibraryTab::Collections.id()));
             assert!(open_bound_preview(&mut bp, visit, 3.0));
@@ -5128,7 +5208,7 @@ mod tests {
             assert!(bp.local_groups.preview_visit.is_none(), "Back retires visit");
             bp.open(visit.child_page(), 5.0);
             assert!(!preview_has_parent(&bp, 41, kind), "replay cannot borrow the earlier opener");
-            invalid_preview_back(&mut bp, 41, 6.0);
+            invalid_preview_back(&mut bp, 41, 6.0, PREVIEW_LOGIN);
             bp.memory.remove(&root.key());
             bp.focus.current = None;
         }
@@ -5139,7 +5219,7 @@ mod tests {
         let mut bp = BigPicture::default();
         bp.tab = super::super::Tab::Library;
         bp.steam_library_tab = super::super::steam_ui::library::LibraryTab::Collections;
-        let visit = PreviewVisit::new(41, ACCOUNT_CREATE_PREVIEW, PreviewParent::LibraryRoot).unwrap();
+        let visit = PreviewVisit::new(41, ACCOUNT_CREATE_PREVIEW, PreviewParent::LibraryRoot, PREVIEW_LOGIN).unwrap();
         assert!(open_bound_preview(&mut bp, visit, 1.0));
         let mut editor = AccountCreateEditor::new(41, bp.page_focus_epoch);
         editor.keyboard = Some(CreateField::Filter);
@@ -5205,13 +5285,106 @@ mod tests {
     }
 
     #[test]
+    fn w52_hidden_cold_bind_and_same_account_relogin_cannot_reuse_the_opener() {
+        let mut bp = BigPicture::default();
+        let owner = 41;
+        let visit = PreviewVisit::new(owner, ACCOUNT_HIDDEN_DETAIL, PreviewParent::Manager, PREVIEW_LOGIN).unwrap();
+        let new_login = PreviewLogin { launch: PREVIEW_LOGIN.launch + 1, ..PREVIEW_LOGIN };
+        let new_ui_login = PreviewLogin { ui: PREVIEW_LOGIN.ui + 1, ..PREVIEW_LOGIN };
+        let parent = visit.parent_page();
+        bp.open(parent.clone(), 1.0);
+        assert_eq!(bp.local_groups.owner, 0);
+        assert!(open_bound_preview(&mut bp, visit, 2.0));
+        assert_eq!(bp.local_groups.owner, owner);
+        bp.local_groups.rebind_shelf_owner(owner); // lazy cache bind, not a shelf read
+        assert!(bp.local_groups.shelf.is_none());
+        assert!(preview_has_login_parent(&bp, owner, ACCOUNT_HIDDEN_DETAIL, PREVIEW_LOGIN));
+        assert!(!preview_has_login_parent(&bp, owner, ACCOUNT_HIDDEN_DETAIL, new_login));
+        assert!(!preview_has_login_parent(&bp, owner, ACCOUNT_HIDDEN_DETAIL, new_ui_login));
+        bp.back(3.0);
+        assert_eq!(bp.page(), parent);
+        assert_eq!(bp.focus.current, Some(visit.opener()));
+        bp.preferred = Some(visit.opener());
+        assert_eq!(take_preview_return(&mut bp, owner, PreviewParent::Manager, new_login), None);
+        assert!(bp.focus.current.is_none() && bp.preferred.is_none());
+        assert!(!bp.memory.contains_key(&parent.key()));
+        assert_eq!(take_preview_return(&mut bp, owner, PreviewParent::Manager, PREVIEW_LOGIN), None);
+    }
+
+    #[test]
+    fn w52_manager_hidden_unavailable_returns_to_live_rail_without_replaying_input() {
+        let mut bp = BigPicture::default();
+        let owner = 41;
+        let visit = PreviewVisit::new(owner, ACCOUNT_HIDDEN_DETAIL, PreviewParent::Manager, PREVIEW_LOGIN).unwrap();
+        bp.open(visit.parent_page(), 1.0);
+        assert!(open_bound_preview(&mut bp, visit, 2.0));
+        bp.back(3.0);
+        let tab = super::super::steam_ui::library::LibraryTab::Collections.id();
+        let old_inline = Id::unique(("device-back", owner, None::<usize>));
+        assert_eq!(manager_preview_target(owner, visit.opener(), true, true, true), visit.opener());
+        assert_eq!(manager_preview_target(owner, visit.opener(), false, false, true), old_inline);
+        assert_eq!(manager_preview_target(owner, old_inline, true, true, true), tab);
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 600.0));
+        let rail = Rect::from_min_size(pos2(400.0, 50.0), vec2(100.0, 44.0));
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), time: Some(4.0), focused: true, ..Default::default()
+        }, |ui| {
+            let target = take_manager_preview_return(&mut bp, ui, owner, PREVIEW_LOGIN).unwrap();
+            assert_eq!(target, visit.opener());
+            // A second layout pass must take the same recovery path, not
+            // make the archive/tabs interactive again on the child's edge.
+            assert_eq!(take_manager_preview_return(&mut bp, ui, owner, PREVIEW_LOGIN), Some(target));
+            let safe = manager_preview_target(owner, target, true, false, true);
+            assert_eq!(safe, tab);
+            restore_preview_focus(&mut bp, safe);
+            assert!(!bp.focus.end(&[account_create_entry(owner)], tab));
+        });
+        out.textures_delta.clear();
+        assert!(bp.local_groups.preview_return.is_none());
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), time: Some(5.0), focused: true, ..Default::default()
+        }, |ui| {
+            assert_eq!(take_manager_preview_return(&mut bp, ui, owner, PREVIEW_LOGIN), None);
+            bp.focus.begin(ui, None, true);
+            let hit = bp.focus.item(ui, tab, rail, screen, super::super::focus::Place::Page);
+            assert!(hit.focused && !hit.activated);
+            assert!(bp.focus.exists(tab));
+            assert!(!bp.focus.exists(old_inline));
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_confirmed_rename_removal_returns_only_to_the_observed_neighbor() {
+        let after_rename: Shelf = serde_json::from_str(
+            r#"{"owner":41,"generation":5,"ids":[11,73,14],"groups":[{"name":"Left","games":[]},{"name":"Renamed","games":[]},{"name":"Weekend set","games":[]}]}"#,
+        ).unwrap();
+        let mut local = Local {
+            owner: 41, mode: Mode::Rename(73), shelf: Some(after_rename), ..Default::default()
+        };
+        local.finish_confirmed_rename(73);
+        assert_eq!(local.mode, Mode::Browse);
+        assert_eq!(local.take_group_return(false, [11, 93, 14]), None);
+        // The concurrent update replaced the position by a new group. The
+        // following observed key wins even though it moved to another slot.
+        assert_eq!(local.take_group_return(true, [14, 93, 11]), Some(Some(14)));
+        assert_eq!(local.take_group_return(true, [93]), None);
+        local.finish_confirmed_rename(73);
+        assert_eq!(local.take_group_return(true, [93]), Some(None));
+        let shelf = local.shelf.as_ref().unwrap();
+        assert_eq!(matching_shelf(shelf, "  wEeKeNd   set  "), Ok(Some(2)));
+    }
+
+    #[test]
     fn hidden_preview_back_restores_the_clicked_owner_scoped_entry() {
         let mut bp = BigPicture::default();
         let parent = Page::DeviceCollections(41, None);
         let opener = account_hidden_entry(41);
         bp.open(parent.clone(), 1.0);
         bp.focus.current = Some(Id::unique("another row"));
-        open_device_group(&mut bp, 41, ACCOUNT_HIDDEN_DETAIL, opener, 2.0);
+        open_device_group(&mut bp, 41, ACCOUNT_HIDDEN_DETAIL, opener, 2.0, PREVIEW_LOGIN);
         assert_eq!(bp.page(), Page::DeviceCollections(41, Some(ACCOUNT_HIDDEN_DETAIL)));
         assert_ne!(bp.page(), Page::DeviceCollections(41, Some(0)));
         assert_ne!(opener, account_hidden_entry(42));
