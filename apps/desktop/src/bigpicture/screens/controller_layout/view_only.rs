@@ -1144,8 +1144,7 @@ fn pill(
         && ui.clip_rect().contains_rect(rect) && !focus.moved && hit.activated
 }
 
-/// Existing isolated fixture entry keeps the default surface.
-#[cfg(test)]
+/// Shared by the production surface pills and the isolated shortcut fixture.
 fn surface_hint(pad: bool, groups: usize, next: bool) -> Option<&'static str> {
     if !pad { Some(if next { "F7" } else { "F6" }) }
     else if groups <= 1 { Some(if next { "RB" } else { "LB" }) }
@@ -2529,6 +2528,12 @@ mod tests {
         assert_eq!(surface_hint(true, 1, true), Some("RB"));
         assert_eq!(surface_hint(true, 2, false), None);
         assert_eq!(surface_hint(true, 2, true), None);
+        // Additional groups must never advertise the shoulders as surface
+        // shortcuts; the real keyboard shortcuts remain available.
+        for next in [false, true] {
+            assert_eq!(surface_hint(true, usize::MAX, next), None);
+            assert_eq!(surface_hint(false, usize::MAX, next), Some(if next { "F7" } else { "F6" }));
+        }
         let mut snapshot = ViewLayoutSnapshot::from_snapshot(visit(), "Fixture", &BindingChoice::Auto,
             None, None, None, "en").unwrap();
         assert!(!snapshot.pad_input);
