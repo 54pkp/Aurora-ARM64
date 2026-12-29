@@ -6767,9 +6767,17 @@ fn launch_control_help(control: LaunchHelpControl, lang: i18n::Lang) -> &'static
             "Ограничение кадров сохраняется как настройка запуска. Нужна поддержка рендерера; фактическое ограничение в игре подтверждается отдельно.",
         (Tearing, i18n::Lang::Russian) =>
             "Разрешение разрывов сохраняется как настройка запуска. Нужна поддержка рендерера; положение переключателя не подтверждает применение.",
-        (FrameLimit, _) =>
+        (FrameLimit, i18n::Lang::French) =>
+            "La limite d’images par seconde est enregistrée comme préférence de lancement et nécessite un moteur de rendu compatible. La limite effective dans le jeu doit être vérifiée séparément.",
+        (Tearing, i18n::Lang::French) =>
+            "L’autorisation du déchirement d’image est enregistrée comme préférence de lancement et nécessite un moteur de rendu compatible. Le réglage ne confirme pas son application dans le jeu en cours.",
+        (FrameLimit, i18n::Lang::Spanish) =>
+            "El límite de FPS se guarda como preferencia de inicio y requiere un renderizador compatible. El límite efectivo en el juego se debe verificar por separado.",
+        (Tearing, i18n::Lang::Spanish) =>
+            "La opción de permitir el desgarro de imagen se guarda como preferencia de inicio y requiere un renderizador compatible. El ajuste no confirma que se esté aplicando en el juego actual.",
+        (FrameLimit, i18n::Lang::English) =>
             "The frame limit is saved as a launch preference and requires renderer support. The actual in-game limit is confirmed separately.",
-        (Tearing, _) =>
+        (Tearing, i18n::Lang::English) =>
             "Allow tearing is saved as a launch preference and requires renderer support. The switch alone does not confirm a current effect.",
     }
 }
@@ -6804,9 +6812,17 @@ fn launch_help_reader_label(open: bool, lang: i18n::Lang) -> &'static str {
             "性能设置：启动条件帮助按钮，已展开。帧率限制和允许撕裂是启动偏好，需要渲染器支持，当前开关或设置不代表已经生效。",
         (false, i18n::Lang::Russian) => "Настройки производительности: кнопка справки об условиях запуска, свёрнута.",
         (true, i18n::Lang::Russian) =>
-            "Настройки производительности: кнопка справки об условиях запуска, развёрнута. Ограничение кадров и разрывы экрана зависят от поддержки рендерера; настройки не подтверждают текущий эффект.",
-        (false, _) => "Performance settings, launch conditions help button, collapsed.",
-        (true, _) =>
+            "Настройки производительности: кнопка справки об условиях запуска, развёрнута. Ограничение кадров и разрешение разрывов экрана — настройки запуска, требующие поддержки рендерера. Эти настройки не подтверждают, что они действуют в текущей игре.",
+        (false, i18n::Lang::French) =>
+            "Réglages de performances : bouton d’aide sur les conditions de lancement, replié.",
+        (true, i18n::Lang::French) =>
+            "Réglages de performances : bouton d’aide sur les conditions de lancement, déplié. La limite d’images par seconde et l’autorisation du déchirement d’image sont des préférences de lancement qui nécessitent un moteur de rendu compatible. Ces réglages ne confirment pas leur application dans le jeu en cours.",
+        (false, i18n::Lang::Spanish) =>
+            "Ajustes de rendimiento: botón de ayuda sobre las condiciones de inicio, contraído.",
+        (true, i18n::Lang::Spanish) =>
+            "Ajustes de rendimiento: botón de ayuda sobre las condiciones de inicio, expandido. El límite de FPS y la opción de permitir el desgarro de imagen son preferencias de inicio que requieren un renderizador compatible. Estos ajustes no confirman que se estén aplicando en el juego actual.",
+        (false, i18n::Lang::English) => "Performance settings, launch conditions help button, collapsed.",
+        (true, i18n::Lang::English) =>
             "Performance settings, launch conditions help button, expanded. Frame limit and tearing are launch preferences that require renderer support. These settings do not confirm an effect in the current game.",
     }
 }
@@ -6901,8 +6917,8 @@ fn performance_settings_info(rows: &mut DrawerRows<'_>, help: &mut PerfLaunchHel
     if hit.focused {
         rows.focus.ring_around_clipped(rect, (2.0 * rows.s).max(1.0), clip);
     }
+    let lang = i18n::language();
     if let Some(response) = hit.response {
-        let lang = i18n::language();
         let mut detail = format!("{}: {}\n{}: {}", t!("FPS limit"),
             launch_control_help(LaunchHelpControl::FrameLimit, lang), t!("Allow tearing"),
             launch_control_help(LaunchHelpControl::Tearing, lang));
@@ -6917,7 +6933,7 @@ fn performance_settings_info(rows: &mut DrawerRows<'_>, help: &mut PerfLaunchHel
         rows.ui.ctx().request_repaint();
     }
     if hit.focused {
-        super::offer_qam_reader(rows, item, launch_help_reader_label(help.open, i18n::language()));
+        super::offer_qam_reader(rows, item, launch_help_reader_label(help.open, lang));
     }
 }
 
@@ -6994,7 +7010,7 @@ fn w30_perf_launch_help_is_explicit_complete_and_scope_bound() {
                 compact_perf_note(&mut rows, t!("Using the per-game profile"));
                 if help.open { performance_launch_help_body(&mut rows, true); }
                 height = rows.y - before;
-                for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese, i18n::Lang::Russian] {
+                for lang in i18n::Lang::ALL {
                     for control in [LaunchHelpControl::FrameLimit, LaunchHelpControl::Tearing] {
                         let text = launch_control_help(control, lang);
                         let galley = perf_note_galley(ui.painter(), width - 8. * s, s, text);
@@ -7082,7 +7098,7 @@ fn w52_perf_info_reader_uses_presented_help_state_and_back_returns_focus() {
         effect
     };
 
-    for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese, i18n::Lang::Russian] {
+    for lang in i18n::Lang::ALL {
         let closed = launch_help_reader_label(false, lang);
         let expanded = launch_help_reader_label(true, lang);
         assert_ne!(closed, expanded);
@@ -7091,7 +7107,8 @@ fn w52_perf_info_reader_uses_presented_help_state_and_back_returns_focus() {
             assert!(!label.chars().any(char::is_control));
         }
     }
-    let speak_help = |open| Effect::Speak(launch_help_reader_label(open, i18n::language()).into());
+    let speak_help_in = |open, lang| Effect::Speak(launch_help_reader_label(open, lang).into());
+    let speak_help = |open| speak_help_in(open, i18n::language());
     drawer.sections[section].focus.current = Some(help_id);
     assert_eq!(paint(&mut drawer, screen, false, false), Effect::None);
     assert_eq!(paint(&mut drawer, screen, true, false), speak_help(false));
@@ -7118,8 +7135,53 @@ fn w52_perf_info_reader_uses_presented_help_state_and_back_returns_focus() {
     assert_eq!(paint(&mut drawer, clipped, true, true), Effect::Cancel);
     assert_eq!(paint(&mut drawer, screen, true, true), speak_help(false));
 
+    // One retained presentation per step; changing language on the same
+    // visible row is not a focus transition and must not need a new click.
+    use i18n::Lang::{French, Spanish};
+    let paint_in = |drawer: &mut super::QuickAccess, lang, enabled| {
+        crate::builtin::with_language(lang, || paint(drawer, screen, enabled, false))
+    };
+    assert_eq!(paint_in(&mut drawer, French, false), Effect::Cancel);
+    assert_eq!(paint_in(&mut drawer, Spanish, false), Effect::None);
+    assert_eq!(paint_in(&mut drawer, French, true), speak_help_in(false, French));
+    assert_eq!(paint_in(&mut drawer, French, true), Effect::None);
+    assert_eq!(paint_in(&mut drawer, Spanish, true), speak_help_in(false, Spanish));
+    assert_eq!(paint_in(&mut drawer, Spanish, true), Effect::None);
+
+    drawer.input(&[(Press::A, false)], 0.23);
+    assert_eq!(paint_in(&mut drawer, Spanish, true), speak_help_in(true, Spanish));
+    assert!(drawer.perf_profile.launch_help.open);
+    assert_eq!(paint_in(&mut drawer, French, true), speak_help_in(true, French));
+    assert_eq!(paint_in(&mut drawer, French, true), Effect::None);
+    drawer.input(&[(Press::B, false)], 0.26);
+    assert_eq!(paint_in(&mut drawer, French, true), speak_help_in(false, French));
+    assert!(!drawer.perf_profile.launch_help.open && drawer.closing.is_none());
+
     drawer.input(&[(Press::B, false)], 0.30);
     assert!(drawer.closing.is_some(), "ordinary Back still closes collapsed QAM");
+}
+
+#[cfg(test)]
+#[test]
+fn w52_m13_launch_help_localizes_disclosure_and_non_effect_in_french_and_spanish() {
+    use i18n::Lang::{English, French, Spanish};
+    use LaunchHelpControl::{FrameLimit, Tearing};
+    for (lang, closed, open, launch, preference, separate, spoken_unconfirmed, inline_unconfirmed) in [
+        (French, "replié.", "déplié.", "préférences de lancement",
+            "préférence de lancement", "vérifiée séparément", "ne confirment pas", "ne confirme pas"),
+        (Spanish, "contraído.", "expandido.", "preferencias de inicio",
+            "preferencia de inicio", "verificar por separado", "no confirman", "no confirma"),
+    ] {
+        assert!(launch_help_reader_label(false, lang).ends_with(closed));
+        let spoken = launch_help_reader_label(true, lang);
+        assert!(spoken.contains(open) && spoken.contains(launch) && spoken.contains(spoken_unconfirmed));
+        for control in [FrameLimit, Tearing] {
+            let inline = launch_control_help(control, lang);
+            assert_ne!(inline, launch_control_help(control, English));
+            assert!(inline.contains(preference));
+            assert!(inline.contains(if control == FrameLimit { separate } else { inline_unconfirmed }));
+        }
+    }
 }
 
 #[cfg(test)]
