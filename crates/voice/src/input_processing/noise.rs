@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MIT
+//! Short-block cosine subbands: estimate the spectrum of stationary background
+//! and shrink noisy bands. No sample gate, inter-frame PCM, allocations or delay.
+use crate::codec::FRAME;
+use std::sync::OnceLock;
+
+const N: usize = 32;
+type Basis = [[f32; N]; N];
+fn basis() -> &'static Basis {
+    static TABLE: OnceLock<Basis> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|k| {
+            std::array::from_fn(|i| {
+                let norm = if k == 0 {
+                    (1.0 / N as f32).sqrt()
+                } else {
+                    (2.0 / N as f32).sqrt()
+                };
+                norm * (std::f32::consts::PI / N as f32 * (i as f32 + 0.5) * k as f32).cos()
+            })
+        })
+    })
+}
+pub(crate) struct Noise {
+    floor: [f32; N],
+    gain: [f32; N],
+    learned: bool,
+    priming: u8,
+    last_power: f32,
+}
+impl Default for Noise {
+    fn default() -> Self {
+        Self {
+            floor: [0.0; N],
+            gain: [1.0; N],
+            learned: false,
+            priming: 0,
+            last_power: 0.0,
+        }
+    }
+}
+impl Noise {
+    pub(super) fn prepare() {
+        let _ = basis();
+    }
+    pub(super) fn process(&mut self, mic: &mut [f32; FRAME]) -> bool {
+        if !mic.iter().all(|x| x.is_finite() && x.abs() <= 1.0) {
+            *self = Self::default();
+            return false;
+        }
+        const _: () = assert!(FRAME % N == 0);
+        let table = basis();
+        let mut bands = [0.0; FRAME];
+        let mut power = [0.0; N];
+        let mut peak2 = 0f32;
+        for (input, output) in mic.chunks_exact(N).zip(bands.chunks_exact_mut(N)) {
+            for &v in input {
+                peak2 = peak2.max(v * v);
+            }
+            for (k, row) in table.iter().enumerate() {
+                let c: f32 = row.iter().zip(input).map(|(a, b)| a * b).sum();
+                output[k] = c;
+                power[k] += c * c;
+            }
+        }
+        let total: f32 = power.iter().sum();
+        if total <= 1e-9 {
+            self.priming = 0;
+            return false;
+        }
+        // Isolated transients must survive; never use them to prime the floor.
+        if peak2 * FRAME as f32 > 28.0 * total {
+            self.priming = 0;
+            return false;
+        }
+        let mean = total / N as f32;
+        let widespread = power.iter().filter(|&&v| v > mean * 0.22).count() >= 3 * N / 4;
+        let max_band = power.iter().copied().fold(0f32, f32::max);
+        let broad = widespread && max_band < mean * 3.1;
+        if !self.learned {
+            if !broad {
+                self.priming = 0;
+                return false;
+            }
+            if self.priming != 0 && !(0.55..1.8).contains(&(total / self.last_power)) {
+                self.priming = 0;
+            }
+            self.priming += 1;
+            self.last_power = total;
+            if self.priming < 4 {
+                return false;
+            }
+        }
+        let background = broad && (!self.learned || total < 2.5 * self.floor.iter().sum::<f32>());
+        for k in 0..N {
+            let p = power[k];
+            if !self.learned {
+                self.floor[k] = p;
+            } else if background {
+                let speed = if p < self.floor[k] { 0.12 } else { 0.028 };
+                self.floor[k] += speed * (p - self.floor[k]);
+            }
+            let target = (1.0 - 1.20 * self.floor[k] / p.max(1e-10))
+                .clamp(0.0784, 1.0)
+                .sqrt();
+            let step = if target > self.gain[k] { 0.88 } else { 0.58 };
+            self.gain[k] += step * (target - self.gain[k]);
+        }
+        self.learned = true;
+        let mut change = 0.0;
+        for (out, coeffs) in mic.chunks_exact_mut(N).zip(bands.chunks_exact(N)) {
+            out.fill(0.0);
+            for (k, row) in table.iter().enumerate() {
+                let c = coeffs[k] * self.gain[k];
+                change += (coeffs[k] - c) * (coeffs[k] - c);
+                for (v, b) in out.iter_mut().zip(row) {
+                    *v += c * b;
+                }
+            }
+            for x in out {
+                *x = x.clamp(-1.0, 1.0);
+            }
+        }
+        change > 1e-12
+    }
+}

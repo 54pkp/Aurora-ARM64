@@ -32,7 +32,8 @@
 
 use crate::audio::{Backend, DeviceRoute, OutputRetirement, PcmTime, Pull, Stream, System, input_cancelled};
 use crate::codec::{Encoder, FRAME};
-use crate::input_processing::{InputProcessingConfig, InputProcessor};
+use crate::input_processing::{DuplexFilters, InputProcessingConfig, InputProcessor, PLAYED_WINDOW};
+pub use crate::input_processing::DuplexConfig;
 use crate::link::{Link, LinkEvent};
 use crate::mix::{Mixer, TALKING_HOLD};
 use crate::ptt;
@@ -149,6 +150,257 @@ struct Permit {
     key_epoch: u64,
 }
 
+/// Backend-only contract, never exposed to the client or network decoder.
+/// Only a presentation monitor tied to this sink activation may implement
+/// this. try_copy must be bounded, nonblocking and use only a previously
+/// recorded, contiguous post-fader 48 kHz mono window acknowledged by the
+/// actual sink with a playback timebase (no acoustic instrumentation required),
+/// aligned to the acquisition time. Pull, pipe write, pulse and route liveness
+/// are not presentation receipts. No callback may retain the microphone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PresentedScope {
+    pub(crate) capture: InputCaptureContext,
+    pub(crate) permission: u64,
+    pub(crate) key_epoch: u64,
+    pub(crate) input_device: (u64, u64),
+    pub(crate) output_device: (u64, u64),
+    pub(crate) output_generation: u64,
+    pub(crate) receive_revision: u64,
+    pub(crate) tap_generation: u64,
+    pub(crate) selection: u64,
+}
+#[derive(Clone, Copy)]
+pub(crate) struct Presentation {
+    // Origin as recorded by the presenting backend, not a stamp created from
+    // the request at read time. sequence is strictly increasing per origin.
+    pub(crate) origin: PresentedScope,
+    pub(crate) sequence: u64,
+    pub(crate) window_ended: PcmTime,
+}
+pub(crate) trait PresentedReference: Send + Sync {
+    /// Nonblocking, idempotent cutoff: clear transient windows; no I/O, waits
+    /// or engine reentry. Old in-flight windows cannot be published thereafter.
+    fn discard(&self);
+    fn try_copy(
+        &self,
+        origin: PresentedScope,
+        captured: PcmTime,
+        into: &mut [f32; PLAYED_WINDOW],
+    ) -> Option<Presentation>;
+}
+
+const MATCH_AGE: Duration = Duration::from_millis(60);
+const RECEIPT_AGE: Duration = Duration::from_millis(100);
+
+fn timely(later: PcmTime, earlier: PcmTime, max: Duration) -> bool {
+    let Some(a) = later.monotonic.checked_duration_since(earlier.monotonic) else {
+        return false;
+    };
+    let Ok(b) = later.wall.duration_since(earlier.wall) else {
+        return false;
+    };
+    a < max && b < max && a.abs_diff(b) < Duration::from_millis(5)
+}
+
+/// A revalidated, recent *capture-frame* result, not an output-device claim.
+/// False means that effect cannot be attested for the current frame/route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DuplexReadback {
+    pub selected: DuplexConfig,
+    pub echo_applied: bool,
+    pub noise_applied: bool,
+}
+
+#[derive(Default)]
+struct LiveDuplex {
+    config: DuplexConfig,
+    selection: u64,
+    filters: DuplexFilters,
+    // Only the sink's nonblocking discard hook, not its lifetime or PCM.
+    observer: Option<std::sync::Weak<dyn PresentedReference>>,
+    last_capture: Option<(Permit, PcmTime)>,
+    reference: Option<(PresentedScope, u64, PcmTime)>,
+    noise_applied: bool,
+    echo_applied: bool,
+}
+
+impl LiveDuplex {
+    fn clear_history(&mut self) {
+        if let Some(source) = self.observer.take().and_then(|x| x.upgrade()) {
+            source.discard();
+        }
+        // Keep the scalar replay watermark across temporary holes; never PCM.
+        self.echo_applied = false;
+        self.filters = DuplexFilters::default();
+        self.last_capture = None;
+        self.noise_applied = false;
+    }
+    fn configure(&mut self, config: DuplexConfig) -> bool {
+        if self.config == config {
+            return true;
+        }
+        let Some(next) = self.selection.checked_add(1) else {
+            self.config = DuplexConfig::default();
+            self.clear_history();
+            return false;
+        };
+        self.selection = next;
+        self.reference = None;
+        self.clear_history();
+        self.config = config;
+        true
+    }
+}
+
+fn with_presented_source<R>(
+    shared: &Shared,
+    input: &InputCaptureProof,
+    selection: u64,
+    use_source: impl FnOnce(PresentedScope, &Arc<dyn PresentedReference>) -> R,
+) -> Option<R> {
+    // Audio callback order stays output -> receive. Never wait for the
+    // callback/roster just to obtain an optional echo reference.
+    let output = shared.output.try_lock().ok()?;
+    let rx = shared.receive.try_lock().ok()?;
+    let generation = member_output(shared, &output, &rx, input.context.call)?;
+    let active = output.active.as_ref()?;
+    let source = active.presented.as_ref()?;
+    let scope = PresentedScope {
+        capture: input.context,
+        permission: input.permission_generation,
+        key_epoch: input.key_epoch,
+        input_device: (input.route.serial, input.route.instance),
+        output_device: (active.route.serial, active.route.instance),
+        output_generation: generation,
+        receive_revision: rx.version,
+        tap_generation: active.tap_generation,
+        selection,
+    };
+    Some(use_source(scope, source))
+}
+
+fn process_duplex(shared: &Shared, gate: &Gate, c: &Capture, frame: &mut CapturedFrame, gain: f32) {
+    let mut dsp = gate.duplex.borrow_mut();
+    if dsp.config == DuplexConfig::default() {
+        return;
+    }
+    // Caller already holds gate + lifetime + physical key and rechecked
+    // capture_fault/permit. No generic grant or unpinned microphone may enter.
+    let Some(input) = c.proof.as_ref().filter(|p| {
+        p.permit() == c.permit
+            && gate.duplex_call == Some(p.context.call)
+            && gate.capture_context == Some(p.context)
+            && gate.input_route.as_ref() == Some(&p.route)
+            && gate
+                .live_capture
+                .as_ref()
+                .is_some_and(|live| live.proof == **p)
+    }) else {
+        dsp.clear_history();
+        return;
+    };
+    process_bound_frame(shared, input, &mut dsp, frame, gain, PcmTime::now);
+}
+
+fn process_bound_frame(
+    shared: &Shared,
+    input: &InputCaptureProof,
+    dsp: &mut LiveDuplex,
+    frame: &mut CapturedFrame,
+    gain: f32,
+    clock: impl Fn() -> PcmTime,
+) {
+    let now = clock();
+    if gain <= 0.0
+        || !timely(now, frame.captured_at, RECEIPT_AGE)
+        || !frame.pcm.iter().all(|v| v.is_finite() && v.abs() <= 1.0)
+    {
+        dsp.clear_history();
+        return;
+    }
+    if dsp.last_capture.is_some_and(|(permit, at)| {
+        permit == input.permit() && frame.captured_at.monotonic <= at.monotonic
+    }) {
+        dsp.echo_applied = false;
+        dsp.noise_applied = false;
+        return;
+    }
+    let mut original = frame.pcm;
+    if dsp.last_capture.is_some_and(|(permit, at)| {
+        permit != input.permit() || !timely(frame.captured_at, at, RECEIPT_AGE)
+    }) {
+        dsp.clear_history();
+    }
+    dsp.last_capture = Some((input.permit(), frame.captured_at));
+    dsp.echo_applied = false;
+    if dsp.config.echo_cancellation {
+        // Scratch lives for this call only. A backend without observed
+        // presentation has no reader, no sample handoff and cannot report AEC.
+        let selected = dsp.selection;
+        // Unwritten samples must not become invented digital silence.
+        let mut played = [f32::NAN; PLAYED_WINDOW];
+        let receipt = with_presented_source(shared, input, selected, |scope, source| {
+            source
+                .try_copy(scope, frame.captured_at, &mut played)
+                .filter(|r| {
+                    r.origin == scope
+                        && r.sequence != 0
+                        && timely(frame.captured_at, r.window_ended, MATCH_AGE)
+                })
+        })
+        .flatten();
+        if let Some(r) = receipt {
+            let discontinuous = dsp.reference.is_some_and(|(old, seq, t)| {
+                old != r.origin
+                    || seq.checked_add(1) != Some(r.sequence)
+                    || !timely(r.window_ended, t, MATCH_AGE)
+            });
+            let replay = dsp.reference.is_some_and(|(old, seq, t)| {
+                old == r.origin && (r.sequence <= seq || r.window_ended.monotonic <= t.monotonic)
+            });
+            if discontinuous {
+                dsp.filters.clear_echo();
+            }
+            if !replay && played.iter().all(|v| v.is_finite() && v.abs() <= 1.0) {
+                let mut trial = frame.pcm;
+                let applied = dsp.filters.echo(&mut trial, &played);
+                // Don't hold speaker/mixer locks through FIR work, but do fence
+                // the commit against a replaced stream or changed mix.
+                let current = with_presented_source(shared, input, selected, |scope, _| {
+                    if scope != r.origin {
+                        return false;
+                    }
+                    if applied {
+                        frame.pcm = trial;
+                    }
+                    true
+                })
+                .unwrap_or(false);
+                if current {
+                    dsp.reference = Some((r.origin, r.sequence, r.window_ended));
+                    dsp.echo_applied = applied;
+                } else {
+                    dsp.filters.clear_echo();
+                }
+                trial.fill(0.0);
+            } else {
+                dsp.filters.clear_echo();
+            }
+        } else {
+            // Clear path coefficients immediately on a gap. Keep the scalar
+            // anti-replay watermark until a different origin and sequence arrive.
+            dsp.filters.clear_echo();
+        }
+        played.fill(0.0);
+    }
+    dsp.noise_applied = dsp.config.noise_suppression && dsp.filters.noise(&mut frame.pcm);
+    if !timely(clock(), frame.captured_at, RECEIPT_AGE) {
+        frame.pcm = original;
+        dsp.clear_history();
+    }
+    original.fill(0.0);
+}
+
 struct Gate {
     stop: bool,
     consent: bool,
@@ -168,6 +420,8 @@ struct Gate {
     input_pending: bool,
     capture_context: Option<InputCaptureContext>,
     live_capture: Option<LiveCapture>,
+    duplex: std::cell::RefCell<LiveDuplex>,
+    duplex_call: Option<ptt::PadCall>,
 }
 impl Gate {
     fn new(config: &EngineConfig) -> Self {
@@ -175,9 +429,13 @@ impl Gate {
             muted: config.muted, generation: 1, consent_generation: 0,
             key: config.push_to_talk.clone(), input: config.input.clone(),
             input_route: None, input_checked: false, input_selection: 0, input_pending: false,
-            capture_context: None, live_capture: None }
+            capture_context: None, live_capture: None, duplex: Default::default(), duplex_call: None }
     }
     fn cut(&mut self) {
+        let dsp = self.duplex.get_mut();
+        dsp.reference=None;
+        dsp.clear_history();
+        dsp.configure(DuplexConfig::default());
         self.generation = self.generation.wrapping_add(1);
         self.live_capture = None;
     }
@@ -570,7 +828,7 @@ impl Shared {
         let before = rx.version;
         let result = edit(&output, &mut rx);
         if rx.version != before || before == u64::MAX {
-            if let Some(active) = &output.active { active.retirement.discard_pcm(); }
+            if let Some(active) = &output.active { active.retirement.discard_pcm(); if let Some(s)=&active.presented {s.discard();} }
         }
         result
     }
@@ -644,7 +902,9 @@ impl Engine {
     fn start_bound(transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn Backend>, scope: Option<ptt::PadCall>, on_event: OnEvent, changed: Option<OnOutputChanged>) -> Self {
         let mut mixer = Mixer::new(config.output_gain);
         mixer.set_deaf(config.deaf);
-        let shared = Arc::new(Shared { gate: Mutex::new(Gate::new(&config)), receive: Mutex::new(ReceivePolicy { scope, version: 0, receive_epochs: HashMap::new(), members: Vec::new(), output_ready: false, mix: mixer }), output: Mutex::new(OutputGate::default()), retired: AtomicBool::new(false), life: Mutex::new(()) });
+        let mut initial_gate=Gate::new(&config);
+        initial_gate.duplex_call=scope;
+        let shared = Arc::new(Shared { gate: Mutex::new(initial_gate), receive: Mutex::new(ReceivePolicy { scope, version: 0, receive_epochs: HashMap::new(), members: Vec::new(), output_ready: false, mix: mixer }), output: Mutex::new(OutputGate::default()), retired: AtomicBool::new(false), life: Mutex::new(()) });
         Shared::claim_keys(&shared);
         let (control, controls) = mpsc::channel();
         let state = Arc::clone(&shared);
@@ -691,12 +951,16 @@ impl Engine {
     /// Linearize a small, pure actor state update against the exact permit.
     /// The closure must not perform I/O, take external locks or call Engine.
     pub fn with_current_input_capture<R>(&self, proof: &InputCaptureProof, accept: impl FnOnce() -> R) -> Option<R> {
+        self.with_duplex_gate(proof, |_| accept())
+    }
+
+    fn with_duplex_gate<R>(&self, proof: &InputCaptureProof, accept: impl FnOnce(&Gate) -> R) -> Option<R> {
         let gate = self.shared.gate.lock().unwrap_or_else(|p| p.into_inner());
         if self.shared.retired.load(Ordering::Acquire) || gate.capture_context != Some(proof.context)
             || gate.input_route.as_ref() != Some(&proof.route)
             || !gate.live_capture.as_ref().is_some_and(|live| live.confirms(proof)) { return None; }
         ptt::with_key(gate.key.as_deref(), |key|
-            (gate.permit(key) == Some(proof.permit())).then(accept))
+            (gate.permit(key) == Some(proof.permit())).then(||accept(&gate)))
     }
 
     /// Apply only a pure in-memory activity update. No I/O, external locks
@@ -781,6 +1045,115 @@ impl Engine {
             // Do not return from a hard zero with audible PCM staged in transport.
             self.barrier();
         }
+    }
+
+    /// Install the two independent preferences only for a live, permit-checked
+    /// capture. This does not open input, select a device or attest processing.
+    pub fn set_duplex_processing(&self, proof: &InputCaptureProof, selected: DuplexConfig) -> bool {
+        if selected.noise_suppression {
+            DuplexFilters::prepare();
+        }
+        self.with_duplex_gate(proof, |gate| {
+            gate.duplex_call == Some(proof.context.call)
+                && gate.duplex.borrow_mut().configure(selected)
+        })
+        .unwrap_or(false)
+    }
+
+    /// Read only fresh observations; an unconfirmed or replaced output, stale
+    /// frame, PTT edge, capture cut or retired engine cannot report applied AEC.
+    pub fn duplex_readback(&self, proof: &InputCaptureProof) -> Option<DuplexReadback> {
+        self.duplex_readback_clock(proof, PcmTime::now)
+    }
+    fn duplex_readback_clock(
+        &self,
+        proof: &InputCaptureProof,
+        clock: impl FnOnce() -> PcmTime,
+    ) -> Option<DuplexReadback> {
+        self.with_duplex_gate(proof, |gate| {
+            if gate.duplex_call != Some(proof.context.call) {
+                return None;
+            }
+            let d = gate.duplex.borrow();
+            let now = clock();
+            let fresh = d
+                .last_capture
+                .is_some_and(|(p, t)| p == proof.permit() && timely(now, t, RECEIPT_AGE));
+            let echo_applied = fresh
+                && d.echo_applied
+                && d.reference.is_some_and(|(origin, _, t)| {
+                    timely(now, t, RECEIPT_AGE)
+                        && with_presented_source(&self.shared, proof, d.selection, |s, _| {
+                            s == origin
+                        }) == Some(true)
+                });
+            Some(DuplexReadback {
+                selected: d.config,
+                echo_applied,
+                noise_applied: fresh && d.noise_applied,
+            })
+        })
+        .flatten()
+    }
+
+    /// Internal integration seam for a future sink **presentation** monitor.
+    /// Never install an RTP decoder, mixer Pull, pipe writer or UI callback.
+    /// The activation belongs to exactly one validated output and one engine.
+    pub(crate) fn bind_presented_source(
+        &self,
+        generation: u64,
+        route: &DeviceRoute,
+        source: Arc<dyn PresentedReference>,
+    ) -> bool {
+        let Ok(mut out) = self.shared.output.try_lock() else {
+            return false;
+        };
+        if self.shared.retired.load(Ordering::Acquire) || out.stopped || !out.media_online {
+            return false;
+        }
+        let Some(active) = out
+            .active
+            .as_mut()
+            .filter(|a| a.generation == generation && a.route == *route && a.retirement.is_live())
+        else {
+            return false;
+        };
+        // A reader may outlive an engine. Never reuse a tap identity even
+        // across simultaneous engines with identical route/request counters.
+        static NEXT_TAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let Ok(next) = NEXT_TAP.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1)) else {
+            return false;
+        };
+        active.tap_generation = next;
+        if let Some(old) = active.presented.replace(source) {
+            old.discard();
+        }
+        true
+    }
+
+    /// Establish an origin on the backend control thread *before* collecting
+    /// a sink window. Never block an RT callback on this control call or
+    /// retroactively label old PCM. A missing/contended route grants nothing.
+    pub(crate) fn presented_scope_at_render(
+        &self,
+        proof: &InputCaptureProof,
+        generation: u64,
+    ) -> Option<PresentedScope> {
+        self.with_duplex_gate(proof, |g| {
+            let mut dsp = g.duplex.borrow_mut();
+            if !dsp.config.echo_cancellation {
+                return None;
+            }
+            with_presented_source(&self.shared, proof, dsp.selection, |s, source| {
+                if s.output_generation != generation {
+                    return None;
+                }
+                dsp.observer = Some(Arc::downgrade(source));
+                Some(s)
+            })
+            .flatten()
+        })
+        .flatten()
     }
 
     /// Configure the outgoing PCM path only. Does not open or authorize input,
@@ -1139,6 +1512,9 @@ impl Drop for OpeningInput {
 /// A single current speaker generation and its exact nonblocking backend
 /// write-admission handle. They cannot be published or revoked separately.
 struct ActiveOutput {
+    // No source until this exact activation binds a real presentation monitor.
+    presented: Option<Arc<dyn PresentedReference>>,
+    tap_generation: u64,
     generation:u64,
     request:Option<u64>,
     route:DeviceRoute,
@@ -1156,7 +1532,7 @@ struct OutputGate {
 impl OutputGate {
     fn active_generation(&self)->Option<u64>{self.active.as_ref().map(|a|a.generation)}
     fn retire_active(&mut self){
-        if let Some(old)=self.active.take(){old.retirement.retire();}
+        if let Some(old)=self.active.take(){old.retirement.retire(); if let Some(source)=old.presented {source.discard();}}
     }
     fn retire_generation(&mut self,generation:u64)->bool{
         if self.active_generation()!=Some(generation){return false;}
@@ -1170,7 +1546,7 @@ impl OutputGate {
         }
         // Seal the outgoing pipe before the replacement can consume a frame.
         self.retire_active();
-        self.active=Some(ActiveOutput{generation,request,route,retirement});
+        self.active=Some(ActiveOutput{generation,request,route,retirement,presented:None,tap_generation:0});
         true
     }
     fn stop(&mut self){
@@ -1619,7 +1995,8 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                         // Drop queued PCM and the Opus lookahead at both ends of
                         // hard silence. Keep the authorized stream and RTP clock;
                         // never replay audio captured while the fader was zero.
-                        let _gate = shared.gate.lock().unwrap_or_else(|p| p.into_inner());
+                        let gate = shared.gate.lock().unwrap_or_else(|p| p.into_inner());
+                        gate.duplex.borrow_mut().clear_history();
                         if let Some(c) = &capture {
                             while c.frames.try_recv().is_ok() {}
                         }
@@ -1675,6 +2052,7 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
             let permit = gate.current();
             if capture.as_ref().map(|c: &Capture| c.permit) != permit || transport_epoch.is_some_and(|e| Some(e) != permit) {
                 gate.live_capture = None;
+                gate.duplex.get_mut().clear_history();
                 match clear_capture(&mut capture, &mut sender, &mut transport_epoch, transport.as_mut()) {
                     Ok(Some(proof)) => capture_events.push(EngineEvent::InputCaptureClosed(proof)),
                     Ok(None) => {}
@@ -1870,9 +2248,10 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                         return Ok(());
                     }
                     if Some(c.permit) == permitted
-                        && let Some(frame) = next_fresh_capture(&c.frames, PcmTime::now())
+                        && let Some(mut frame) = next_fresh_capture(&c.frames, PcmTime::now())
                     {
                         transport_epoch = permitted;
+                        process_duplex(&shared,&gate,c,&mut frame,sender.gain);
                         sender.frame(&frame, transport.as_mut())?;
                     }
                 }
@@ -2370,6 +2749,209 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    // Synthetic sink monitor only. It intentionally returns its originally
+    // stamped observation (even on a different query) to exercise rejection.
+    struct DuplexTestTap {
+        stamp: Mutex<Option<Presentation>>,
+        short: AtomicBool,
+        discards: AtomicUsize,
+    }
+    impl PresentedReference for DuplexTestTap {
+        fn discard(&self) {
+            self.discards.fetch_add(1, Ordering::SeqCst);
+            self.stamp
+                .try_lock()
+                .expect("no competing synthetic writer")
+                .take();
+        }
+        fn try_copy(
+            &self,
+            _: PresentedScope,
+            _: PcmTime,
+            into: &mut [f32; PLAYED_WINDOW],
+        ) -> Option<Presentation> {
+            let stamp = (*self.stamp.try_lock().ok()?)?;
+            let window = duplex_window();
+            let n = PLAYED_WINDOW - (self.short.load(Ordering::SeqCst) as usize);
+            into[..n].copy_from_slice(&window[..n]);
+            Some(stamp)
+        }
+    }
+    fn duplex_window() -> [f32; PLAYED_WINDOW] {
+        let mut s = 64213u32;
+        std::array::from_fn(|_| {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((s >> 8) as f32 / 16777216.0 * 2.0 - 1.0) * 0.23
+        })
+    }
+    #[test]
+    fn w52_duplex_sink_receipt_is_distinct_from_pull_and_scoped_to_live_permit() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let ctx = proof_context(816);
+        let (e, f, events) = engine_bound(EngineConfig::default(), Some(ctx.call));
+        f.input_serial.store(77, Ordering::SeqCst);
+        e.set_input_device_scoped(815, Some("fake-choice".into()));
+        loop {
+            match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                EngineEvent::InputDeviceApplied {
+                    request: 815,
+                    result: Ok(Some(_)),
+                    ..
+                } => break,
+                EngineEvent::InputCaptureOpened(_) => {
+                    panic!("device selection must not authorize input")
+                }
+                _ => {}
+            }
+        }
+        authorize_proof(&e, ctx);
+        let proof = next_opened(&events);
+        wait_for(|| e.with_active_output(|_, _| ()).is_some());
+        let resume = pause_voice_worker(&f);
+        let (generation, route) = {
+            let out = e.shared.output.lock().unwrap();
+            let a = out.active.as_ref().unwrap();
+            (a.generation, a.route.clone())
+        };
+        let base = PcmTime::now();
+        let at = |ms: u64| PcmTime {
+            monotonic: base.monotonic + Duration::from_millis(ms),
+            wall: base.wall + Duration::from_millis(ms),
+        };
+        let cfg = DuplexConfig {
+            echo_cancellation: true,
+            noise_suppression: false,
+        };
+        assert!(e.set_duplex_processing(&proof, cfg));
+        let apply = |t: PcmTime, samples: [f32; FRAME]| {
+            let mut frame = CapturedFrame {
+                captured_at: t,
+                pcm: samples,
+            };
+            e.with_duplex_gate(&proof, |g| {
+                process_bound_frame(
+                    &e.shared,
+                    &proof,
+                    &mut g.duplex.borrow_mut(),
+                    &mut frame,
+                    1.0,
+                    || t,
+                )
+            })
+            .unwrap();
+            frame.pcm
+        };
+        let read = |t: PcmTime| e.duplex_readback_clock(&proof, || t).unwrap();
+        let ref_pcm = duplex_window();
+        let mic = std::array::from_fn(|i| 0.6 * ref_pcm[i + PLAYED_WINDOW - FRAME - 7]);
+        // Even an actual pull on the current synthetic route has no receipt.
+        let mut scratch = [1.0; FRAME];
+        f.pulls.lock().unwrap()[0](&mut scratch);
+        assert_eq!(apply(at(0), mic), mic);
+        assert!(!read(at(0)).echo_applied);
+        let tap = Arc::new(DuplexTestTap {
+            stamp: Mutex::new(None),
+            short: AtomicBool::new(false),
+            discards: AtomicUsize::new(0),
+        });
+        let mut wrong = route.clone();
+        wrong.instance += 1;
+        assert!(!e.bind_presented_source(generation, &wrong, tap.clone()));
+        assert!(e.bind_presented_source(generation, &route, tap.clone()));
+        let scope = e.presented_scope_at_render(&proof, generation).unwrap();
+        let stamp = Presentation {
+            origin: scope,
+            sequence: 1,
+            window_ended: at(20),
+        };
+        *tap.stamp.lock().unwrap() = Some(stamp);
+        let cleaned = apply(at(20), mic);
+        assert_ne!(cleaned, mic);
+        assert!(read(at(20)).echo_applied);
+        assert!(!read(at(120)).echo_applied); // exact expiry
+        assert_eq!(apply(at(40), mic), mic);
+        assert!(!read(at(40)).echo_applied); // replay
+        tap.short.store(true, Ordering::SeqCst);
+        *tap.stamp.lock().unwrap() = Some(Presentation { sequence: 2, window_ended: at(55), ..stamp });
+        assert_eq!(apply(at(55), mic), mic);
+        assert!(!read(at(55)).echo_applied);
+        tap.short.store(false, Ordering::SeqCst);
+        for bad in 0..5 {
+            let t = 80 + 3 * bad;
+            let mut x = Presentation {
+                sequence: 2,
+                window_ended: at(60),
+                ..stamp
+            };
+            match bad {
+                0 => x.origin.input_device.1 += 1,
+                1 => x.origin.capture.capture_revision += 1,
+                2 => x.origin.output_device.0 += 1,
+                3 => x.window_ended = at(t + 1), // future, no timing proof
+                _ => x.window_ended = at(0),     // outside inclusive age limit
+            }
+            *tap.stamp.lock().unwrap() = Some(x);
+            assert_eq!(apply(at(t), mic), mic);
+            assert!(!read(at(t)).echo_applied);
+        }
+        assert!(e.bind_presented_source(generation, &route, tap.clone()));
+        let rebound = e.presented_scope_at_render(&proof, generation).unwrap();
+        assert_ne!(rebound.tap_generation, scope.tap_generation);
+        *tap.stamp.lock().unwrap() = Some(Presentation { sequence: 3, window_ended: at(95), ..stamp });
+        assert_eq!(apply(at(95), mic), mic);
+        assert!(!read(at(95)).echo_applied);
+        e.set_deaf(true);
+        assert!(tap.stamp.lock().unwrap().is_none());
+        assert!(e.presented_scope_at_render(&proof, generation).is_none());
+        // NS still works on the authorized stream with no audible output.
+        assert!(e.set_duplex_processing(
+            &proof,
+            DuplexConfig {
+                echo_cancellation: false,
+                noise_suppression: true
+            }
+        ));
+        let broadband = std::array::from_fn(|i| ref_pcm[i] * 0.12);
+        let mut attenuated = broadband;
+        for k in 0..8 {
+            attenuated = apply(at(100 + 20 * k), broadband);
+        }
+        assert!(read(at(240)).noise_applied && !read(at(240)).echo_applied);
+        let power = |s: &[f32]| s.iter().map(|x| x * x).sum::<f32>();
+        assert!(power(&attenuated) > 0.0 && power(&attenuated) < 0.55 * power(&broadband));
+        e.set_deaf(false);
+        assert!(e.set_duplex_processing(&proof, cfg));
+        let fresh = e.presented_scope_at_render(&proof, generation).unwrap();
+        assert_ne!(fresh, scope);
+        *tap.stamp.lock().unwrap() = Some(Presentation {
+            sequence: 3,
+            window_ended: at(260),
+            ..stamp
+        });
+        assert_eq!(apply(at(260), mic), mic);
+        assert!(!read(at(260)).echo_applied);
+        resume.send(()).unwrap();
+        e.revoke_microphone();
+        assert!(tap.stamp.lock().unwrap().is_none());
+        assert!(tap.discards.load(Ordering::SeqCst) > 0);
+        assert!(e.duplex_readback(&proof).is_none());
+        assert!(!e.set_duplex_processing(&proof, cfg));
+    }
+
+    #[test]
+    fn w52_duplex_timebase_rejects_backward_future_and_suspend() {
+        let t = PcmTime::now();
+        let later = |mono, wall| PcmTime {
+            monotonic: t.monotonic + Duration::from_millis(mono),
+            wall: t.wall + Duration::from_millis(wall),
+        };
+        assert!(timely(later(15, 15), t, MATCH_AGE));
+        assert!(!timely(t, later(1, 1), MATCH_AGE));
+        assert!(!timely(later(20, 0), t, MATCH_AGE));
+        assert!(!timely(later(20, 150), t, MATCH_AGE));
+        assert!(!timely(later(60, 60), t, MATCH_AGE));
     }
 
     #[test]
