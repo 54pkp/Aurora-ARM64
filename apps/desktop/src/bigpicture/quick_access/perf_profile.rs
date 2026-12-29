@@ -463,23 +463,27 @@ fn remember_fps_rail_edit(ctx: &egui::Context, selected: FpsLimit) {
     });
 }
 
-fn fps_rail_step_base_current(ctx: &egui::Context, selected: u32) -> bool {
+// None is a first/unrelated paint, not a change to an already owned value.
+// Some(false) retires the existing relative-input lease even on a frame
+// without a directional repeat; otherwise a held key/pad can cross the change.
+fn fps_rail_step_base_current(ctx: &egui::Context, selected: u32) -> Option<bool> {
     ctx.data(|data| {
-        let Some(gate) = data.get_temp::<super::QamPerfEditGate>(super::qam_perf_edit_key())
-            else { return false; };
-        let (Some(before), Some(frame)) = (gate.previous, gate.current) else { return false; };
+        let gate = data.get_temp::<super::QamPerfEditGate>(super::qam_perf_edit_key())?;
+        let (before, frame) = (gate.previous?, gate.current?);
+        if before.number.checked_add(1) != Some(frame.number)
+            || before.owner != frame.owner || before.profile != frame.profile {
+            return None;
+        }
         // Compare against what this drawer actually painted. A successful
         // edit of that rail can explain the next value, but an external or
         // late change must settle before a relative step can use it.
-        before.number.checked_add(1) == Some(frame.number)
-            && before.owner == frame.owner && before.profile == frame.profile
-            && before.fps.is_some_and(|paint| {
-                paint.selected == selected
-                    || data.get_temp::<FpsRailEditEcho>(fps_rail_edit_echo_id()).is_some_and(|echo| {
-                        echo.frame == before.number && echo.owner == before.owner
-                            && echo.selected == selected
-                    })
-            })
+        before.fps.map(|paint| {
+            paint.selected == selected
+                || data.get_temp::<FpsRailEditEcho>(fps_rail_edit_echo_id()).is_some_and(|echo| {
+                    echo.frame == before.number && echo.owner == before.owner
+                        && echo.selected == selected
+                })
+        })
     })
 }
 
@@ -557,8 +561,8 @@ fn paired_fps_slider(rows: &mut DrawerRows<'_>, step: Step, limits: &[FpsLimit],
     );
     if !interactive || !visible.is_positive() { return None; }
     let paint = super::QamPerfFpsPaint { item, bar, visible, selected: current };
-    let stale_relative_step = step.for_item(item, false) != 0
-        && !fps_rail_step_base_current(rows.ui.ctx(), current);
+    let base = fps_rail_step_base_current(rows.ui.ctx(), current);
+    let stale_relative_step = step.for_item(item, false) != 0 && base != Some(true);
     let step = if stale_relative_step { Step { delta: 0, ..step } } else { step };
     let edit = super::qam_perf_fps_edit(rows, step, paint, focused, |edit| {
         let next = match edit {
@@ -572,8 +576,10 @@ fn paired_fps_slider(rows: &mut DrawerRows<'_>, step: Step, limits: &[FpsLimit],
         let center = (next.as_u32()?.checked_sub(min)? as f32) / (max - min) as f32;
         Some((next, center))
     });
-    if stale_relative_step {
-        // An external readback change retires either relative-input lease.
+    if stale_relative_step || base == Some(false) {
+        // Retire both relative-input leases on the actual change frame, not
+        // merely its next repeat. Keep first paint registration without a
+        // step, so a new rail still admits a fresh controller/keyboard edge.
         let ctx = rows.ui.ctx();
         ctx.data_mut(|data| {
             let gate = data.get_temp_mut_or_default::<super::QamPerfEditGate>(super::qam_perf_edit_key());
@@ -8538,6 +8544,14 @@ mod tests {
         assert_eq!(frame(1, game, false, FpsLimit::Fps90, 1, vec![key(true, true)], true),
             Some(FpsLimit::Fps120), "a confirmed own step still allows same-rail repeats");
 
+        // The external value can arrive between repeats, while the physical
+        // key is held but no new event/step is delivered in this frame.
+        assert_eq!(frame(1, game, false, FpsLimit::Fps45, 0, vec![], false), None);
+        assert_eq!(frame(1, game, false, FpsLimit::Fps45, 1, vec![key(true, true)], false), None,
+            "a silent value change must retire the old held-key lease");
+        assert_eq!(frame(1, game, false, FpsLimit::Fps45, 0, vec![key(false, false)], false), None);
+        assert_eq!(frame(1, game, false, FpsLimit::Fps45, 1, vec![key(true, false)], true), Some(FpsLimit::Fps60));
+
         assert_eq!(frame(2, other, true, f, 0, vec![key(true, true)], false), None);
         assert_eq!(frame(2, other, false, f, 1, vec![key(true, true)], false), None);
         assert_eq!(frame(2, other, false, f, 1, vec![key(true, true)], false), None);
@@ -8599,6 +8613,15 @@ mod tests {
         assert_eq!(draw(101, false, true, forty, 1, true, vec![]), Some(forty_five));
         pad(&right, true);
         assert_eq!(draw(101, false, true, forty_five, 1, true, vec![]), Some(FpsLimit::Fps60));
+        assert_eq!(draw(101, false, true, forty, 0, false, vec![]), None);
+        pad(&right, true);
+        assert_eq!(draw(101, false, true, forty, 1, true, vec![]), None,
+            "a value change between pad repeats cannot renew the old physical hold");
+        // Re-establish a real current rail receipt and fresh physical edge.
+        assert_eq!(draw(101, false, true, forty, 0, false, vec![]), None);
+        pad(&neutral, false);
+        pad(&right, true);
+        assert_eq!(draw(101, false, true, forty, 1, true, vec![]), Some(forty_five));
         pad(&right, true);
         assert_eq!(draw(101, false, true, forty, 1, true, vec![]), None,
             "a late external readback must retire the held gesture");
