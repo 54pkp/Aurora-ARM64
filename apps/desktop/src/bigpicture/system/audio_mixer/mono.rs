@@ -48,6 +48,16 @@ impl State {
     fn current(&self, revision: u64) -> bool {
         !self.closed && self.desired && self.revision == revision
     }
+    #[cfg(any(target_os = "linux", test))]
+    fn suspend_receipt(&mut self, revision: u64) -> bool {
+        if !self.current(revision) {
+            return false;
+        }
+        self.receipt = None;
+        self.pending = true;
+        true
+    }
+
     fn finish(&mut self, revision: u64, failed: bool) {
         if self.revision == revision {
             self.desired = false;
@@ -147,24 +157,48 @@ fn worker(shared: Arc<Shared>) {
             Err(cleanup_failed) => (None, cleanup_failed || current()),
         };
         if let Some(active) = lease.as_mut() {
-            // The activation routine returns only after exact graph/default
-            // readback. Subsequent samples never reassert a default.
+            use route::Readback;
+            // Activation already obtained exact graph/default readback.
+            let mut confirmed_at = Instant::now();
             loop {
+                let deadline = confirmed_at + RECEIPT_AGE;
                 {
                     let Ok(mut s) = shared.state.lock() else { break };
                     if !s.current(revision) { break; }
-                    s.receipt = Some(Instant::now());
+                    if Instant::now() >= deadline {
+                        s.suspend_receipt(revision);
+                        failed = true;
+                        break;
+                    }
+                    s.receipt = Some(confirmed_at);
                     s.pending = false;
                     s.failed = false;
                     let Ok((s, _)) = shared.change.wait_timeout(s, Duration::from_millis(400)) else { break };
                     if !s.current(revision) { break; }
                 }
-                if !active.confirmed(&current) {
-                    failed = current();
-                    // Unknown or revoked current receipt is not "enabled".
-                    if let Ok(mut s) = shared.state.lock() { s.receipt = None; }
-                    break;
+
+                let fresh = || current() && Instant::now() < deadline;
+                let mut readback = active.readback(&fresh);
+                if readback == Readback::Unavailable && fresh() {
+                    {
+                        let Ok(mut s) = shared.state.lock() else { break };
+                        if !s.suspend_receipt(revision) { break; }
+                    }
+                    // A torn/unavailable sample warrants at most one read-only
+                    // resample inside the original receipt's lifetime. Never
+                    // reactivate, select a target, or reassert the default.
+                    readback = active.readback(&fresh);
                 }
+
+                let observed_at = Instant::now();
+                if readback == Readback::Confirmed && observed_at < deadline {
+                    confirmed_at = observed_at;
+                    continue;
+                }
+
+                failed = current();
+                if let Ok(mut s) = shared.state.lock() { s.suspend_receipt(revision); }
+                break;
             }
             if !active.release() { failed = true; }
         }
@@ -214,6 +248,26 @@ mod tests {
         s.finish(fresh, true);
         assert!(s.failed && !s.desired && !s.snapshot(t).enabled);
         assert!(s.request(true)); // only an explicit retry
+    }
+
+    #[test]
+    fn w52_mono_readback_recovery_is_pending_without_old_receipt_or_new_request() {
+        let mut s = State::default();
+        let t = Instant::now();
+        assert!(s.request(true));
+        let original = s.revision;
+        s.receipt = Some(t);
+        s.pending = false;
+
+        assert!(s.suspend_receipt(original));
+        assert_eq!(s.snapshot(t), MonoSnapshot { enabled: false, pending: true, failed: false });
+        assert!(s.current(original));
+        assert!(!s.request(true));
+
+        assert!(s.request(false));
+        assert!(!s.suspend_receipt(original));
+        assert!(!s.current(original));
+        assert_eq!(s.snapshot(t), MonoSnapshot { enabled: false, pending: true, failed: false });
     }
 
     #[cfg(not(target_os = "linux"))]
