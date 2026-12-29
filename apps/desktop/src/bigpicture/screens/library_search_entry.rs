@@ -1090,16 +1090,20 @@ fn read_idle_counts(owner: &Owner, ui: &Ui, f: &mut Frame, shortcuts: Option<usi
 }
 
 fn matching_shortcut_rows(mut rows: Vec<ShortcutRow>, raw: &str) -> Vec<ShortcutRow> {
-    let query = library_search::Query::new(raw);
     let mut seen = HashSet::new();
     let duplicates: HashSet<_> = rows.iter()
         .filter_map(|row| (!seen.insert(row.key)).then_some(row.key))
         .collect();
-    rows.retain(|row| !duplicates.contains(&row.key) && library_search::usable_title(&row.name)
-        && (query.is_empty() || query.matches(&row.name)));
+    rows.retain(|row| !duplicates.contains(&row.key) && library_search::usable_title(&row.name));
+    // Keep deterministic identity order for blank queries and rank equal
+    // names by stable key; typed queries use the shared Library/Pinyin tiers.
     rows.sort_by(|a, b| crate::bigpicture::search_rank::cmp_normalized(&a.name, &b.name)
         .then_with(|| a.key.value().cmp(&b.key.value())));
-    rows
+    if raw.trim().is_empty(){return rows;}
+    let ordered=crate::bigpicture::search_rank::ranked_shortcut_indices(raw,
+        rows.iter().enumerate().map(|(i,row)|(i,row.name.as_str(),"")));
+    let mut rows:Vec<_>=rows.into_iter().map(Some).collect();
+    ordered.into_iter().filter_map(|index|rows.get_mut(index).and_then(Option::take)).collect()
 }
 
 fn current_shortcut_rows(owner: &Owner, f: &mut Frame, query: &str) -> Option<Vec<ShortcutRow>> {
@@ -1984,6 +1988,97 @@ impl Entry {
         // unavailable owner/provider is unknown, not a confirmed zero.
         let shortcut_count = if self.owner.demo { Some(0) }
             else { shortcut_rows.as_ref().map(Vec::len) };
+        // The header and card grid must describe the same admitted paint.
+        // Reuse the one existing source poll and current cached Library
+        // partition, before pill measurement, not last frame's totals.
+        let mut counts_changed=false;
+        // 1. Evaluate verified Library & Tools partition (in-memory, fast).
+        let visibility_ready = visibility.is_some();
+        let catalog_complete = f.app.state.apps.is_some();
+        let lib_rows: Projection<LibraryHits> = library_projection(
+            visibility_ready,
+            catalog_complete,
+            self.owner.online,
+            || visibility.clone().and_then(|proof| if query_empty {
+                cached_idle_rows(&self.owner, ui, f, proof)
+            } else { global_library_hits_verified(bp, ui, f, &query, proof) }),
+            |hits| hits.is_empty(),
+        );
+        let lib_partial = lib_rows.partial_status();
+        let lib_unavailable = matches!(&lib_rows, Projection::Unavailable);
+        let partition_key = LibraryPartitionKey::new(
+            &self.visit, self.owner.account, f.app.state.launch_epoch,
+            f.app.apps_rev, catalog_complete,
+        );
+        let lib_partition = LibraryPartition::current(
+            &mut self.ext.library_partition, partition_key, &lib_rows,
+            |id, title| is_tool_app(&f.app.state, id, title),
+        );
+        let (lib_count, game_count, tool_count) = if let Some(p) = &lib_partition {
+            (Some(p.hits.len()), Some(p.games.len()), Some(p.tools.len()))
+        } else if matches!(&lib_rows, Projection::Empty) {
+            (Some(0), Some(0), Some(0))
+        } else {
+            (None, None, None)
+        };
+        counts_changed |= self.visit.set_source_count(Source::Library, lib_count);
+        let games_with_shortcuts = merge_library_count(game_count, shortcut_count);
+        if self.ext.library_games_count != games_with_shortcuts || self.ext.tools_count != tool_count {
+            self.ext.library_games_count = games_with_shortcuts;
+            self.ext.tools_count = tool_count;
+            counts_changed = true;
+        }
+
+        // 2. Evaluate real Friends matches from `f.app.state.friends` / `personas`.
+        let friend_ready = !self.owner.demo && self.owner.account == f.app.state.steam_id
+            && count_idle_friends(&f.app.state).is_some();
+        let friend_hits = if friend_ready {
+            if query_empty { search_friend_rows(&f.app.state, &query, true) }
+            else { search_friends(&f.app.state, &query) }
+        } else { Vec::new() };
+        let friend_count = friend_ready.then_some(friend_hits.len());
+        if self.ext.friends_count != friend_count {
+            self.ext.friends_count = friend_count;
+            counts_changed = true;
+        }
+
+        // 3. Poll the exact typed Store query for live counts on every tab.
+        let store_rows: Option<Projection<Vec<store::Item>>> =
+            if !query_empty {
+                let live_owner = owner(bp, f);
+                let session = search_session(f);
+                let poll = self.visit.store_poll(
+                    &live_owner, session, &query, epoch, &bp.submitted, self.editor_fenced,
+                );
+                // Observe the existing provider poll; never dispatch a second QA request.
+                use crate::bigpicture::qa_state::{self, SearchStoreStage as Stage};
+                let mut stage = Stage::Unavailable;
+                let mut total = None;
+                let (polled, rows) = store_source(self.owner.can_read_store()
+                    && self.visit.session_current(session) && self.owner == live_owner, || {
+                    with_store(f.app, f.actions, |st, cx| {
+                        let Some(fresh) = poll else {
+                            // Neither an editor-owned edge nor an old submission
+                            // can advance the Store slot. Short explicit queries
+                            // are still issued once their live submission matches.
+                            if super::store_auto_query(&query) { stage = Stage::Debounce; }
+                            return (false, store_before_poll(&query, self.editor_fenced));
+                        };
+                        let result = search_store(st, cx, &query, fresh);
+                        let waiting_for_locale = result.is_none() && self.owner.country.is_none();
+                        let (rows, server_total) = counted_store_projection(result, |id| st.shown(id));
+                        stage = projected_store_stage(waiting_for_locale, &rows);
+                        total = server_total;
+                        (true, rows)
+                    })
+                });
+                qa_state::record_search_store(bp, stage, total);
+                counts_changed |= self.visit.update_store_response(polled, &rows, total);
+                Some(rows)
+            } else {
+                None
+            };
+
         let pill_counts = search_pill_counts(
             query_empty,
             || read_idle_counts(&self.owner, ui, f, shortcut_count),
@@ -2122,101 +2217,13 @@ impl Entry {
         let activate = browse && self.accepts_inputs();
         let previous_anchor = self.visit.focus_anchor();
         let mut focus_candidates: [Option<FocusAnchor>; 3] = [None, None, None];
-        let mut counts_changed = false;
         let mut y = origin_y + 104.0 * s;
 
         {
-            // 1. Evaluate verified Library & Tools partition (in-memory, fast).
-            let visibility_ready = visibility.is_some();
-            let catalog_complete = f.app.state.apps.is_some();
-            let lib_rows: Projection<LibraryHits> = library_projection(
-                visibility_ready,
-                catalog_complete,
-                self.owner.online,
-                || visibility.and_then(|proof| if query_empty {
-                    cached_idle_rows(&self.owner, ui, f, proof)
-                } else { global_library_hits_verified(bp, ui, f, &query, proof) }),
-                |hits| hits.is_empty(),
-            );
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
             if let Some(q) = &mut qa_tool {
                 q.partition(owned_visible && matches!(&lib_rows, Projection::Ready(_) | Projection::Empty));
             }
-            let lib_partial = lib_rows.partial_status();
-            let lib_unavailable = matches!(&lib_rows, Projection::Unavailable);
-            let partition_key = LibraryPartitionKey::new(
-                &self.visit, self.owner.account, f.app.state.launch_epoch,
-                f.app.apps_rev, catalog_complete,
-            );
-            let lib_partition = LibraryPartition::current(
-                &mut self.ext.library_partition, partition_key, &lib_rows,
-                |id, title| is_tool_app(&f.app.state, id, title),
-            );
-            let (lib_count, game_count, tool_count) = if let Some(p) = &lib_partition {
-                (Some(p.hits.len()), Some(p.games.len()), Some(p.tools.len()))
-            } else if matches!(&lib_rows, Projection::Empty) {
-                (Some(0), Some(0), Some(0))
-            } else {
-                (None, None, None)
-            };
-            counts_changed |= self.visit.set_source_count(Source::Library, lib_count);
-            let games_with_shortcuts = merge_library_count(game_count, shortcut_count);
-            if self.ext.library_games_count != games_with_shortcuts || self.ext.tools_count != tool_count {
-                self.ext.library_games_count = games_with_shortcuts;
-                self.ext.tools_count = tool_count;
-                counts_changed = true;
-            }
-
-            // 2. Evaluate real Friends matches from `f.app.state.friends` / `personas`.
-            let friend_ready = !self.owner.demo && self.owner.account == f.app.state.steam_id
-                && count_idle_friends(&f.app.state).is_some();
-            let friend_hits = if friend_ready {
-                if query_empty { search_friend_rows(&f.app.state, &query, true) }
-                else { search_friends(&f.app.state, &query) }
-            } else { Vec::new() };
-            let friend_count = friend_ready.then_some(friend_hits.len());
-            if self.ext.friends_count != friend_count {
-                self.ext.friends_count = friend_count;
-                counts_changed = true;
-            }
-
-            // 3. Poll the exact typed Store query for live counts on every tab.
-            let store_rows: Option<Projection<Vec<store::Item>>> =
-                if !query_empty {
-                    let live_owner = owner(bp, f);
-                    let session = search_session(f);
-                    let poll = self.visit.store_poll(
-                        &live_owner, session, &query, epoch, &bp.submitted, self.editor_fenced,
-                    );
-                    // Observe the existing provider poll; never dispatch a second QA request.
-                    use crate::bigpicture::qa_state::{self, SearchStoreStage as Stage};
-                    let mut stage = Stage::Unavailable;
-                    let mut total = None;
-                    let (polled, rows) = store_source(self.owner.can_read_store()
-                        && self.visit.session_current(session) && self.owner == live_owner, || {
-                        with_store(f.app, f.actions, |st, cx| {
-                            let Some(fresh) = poll else {
-                                // Neither an editor-owned edge nor an old submission
-                                // can advance the Store slot. Short explicit queries
-                                // are still issued once their live submission matches.
-                                if super::store_auto_query(&query) { stage = Stage::Debounce; }
-                                return (false, store_before_poll(&query, self.editor_fenced));
-                            };
-                            let result = search_store(st, cx, &query, fresh);
-                            let waiting_for_locale = result.is_none() && self.owner.country.is_none();
-                            let (rows, server_total) = counted_store_projection(result, |id| st.shown(id));
-                            stage = projected_store_stage(waiting_for_locale, &rows);
-                            total = server_total;
-                            (true, rows)
-                        })
-                    });
-                    qa_state::record_search_store(bp, stage, total);
-                    counts_changed |= self.visit.update_store_response(polled, &rows, total);
-                    Some(rows)
-                } else {
-                    None
-                };
-
             // Store is not requested for the idle projection. For an active
             // query a missing answer is unknown, never an empty response.
             use projection::AllSourceState as All;
@@ -3406,6 +3413,16 @@ mod tests {
     }
 
     #[test]
+    fn w52_shortcut_query_uses_literal_before_pinyin_and_empty_keeps_deterministic_keys(){
+        let row=|id,name:&str|ShortcutRow{key:Id::new(id),name:name.into(),running:false,custom_cover:None};
+        let list=||vec![row(1,"夜晚星河"),row(2,"星河冒险"),row(3,"XH Classic"),row(4,"Other"),row(9,"XH"),row(9,"Duplicate")];
+        let rows=matching_shortcut_rows(list(),"xH");
+        assert_eq!(rows.iter().map(|r|r.key).collect::<Vec<_>>(),vec![Id::new(3),Id::new(2),Id::new(1)]);
+        assert_eq!(matching_shortcut_rows(list()," ").len(),4);
+        assert!(matching_shortcut_rows(list(),"no-match").is_empty());
+    }
+
+    #[test]
     fn w52_blank_bundle_value_keeps_current_locale_control_label() {
         for value in ["", " \t", "\u{3000}\u{a0}"] {
             assert_eq!(nonblank_search_label(value.into(), "Biblioth\u{e8}que"), "Biblioth\u{e8}que");
@@ -3721,6 +3738,32 @@ mod search_idle_count_tests {
             [Some(3), Some(1), None, Some(2), Some(0)]);
         let unknown = search_pill_counts(true, || SearchCounts::idle(None, None, None), filtered);
         assert_eq!(unknown, [None, None, None, Some(0), None]);
+    }
+
+    #[test]
+    fn w52_current_store_withdrawal_replaces_pill_count_before_paint() {
+        let (mut visit, who)=super::tests::w19_friend_visit(42);
+        let session=(9,11);
+        visit.sync_session(session);
+        visit.sync(who.clone(),"fixture",1,1,false);
+        let mut ext=SearchTabExt::default();
+        ext.library_games_count=Some(2);
+        ext.friends_count=Some(1);
+        ext.tools_count=Some(0);
+        for tab in SearchTab::ALL {
+            visit.scope=tab.projection_scope();
+            let current=visit.store_poll(&who,session,"fixture",1,"fixture",false).is_some();
+            assert!(current);
+            assert!(visit.update_store_response(true,&Projection::Ready(vec![1u8]),Some(19)));
+            assert_eq!(search_pill_counts(false,||panic!("idle during active query"),
+                ||ext.filtered_counts(&visit,current)),[Some(22),Some(2),Some(1),Some(19),Some(0)]);
+            assert!(visit.update_store_response(false,&Projection::<Vec<u8>>::Unavailable,None));
+            // The same pass must display the remaining verified positive
+            // subtotal, not carry the retired Store answer to the header.
+            assert_eq!(search_pill_counts(false,||panic!("idle during active query"),
+                ||ext.filtered_counts(&visit,current)),[Some(3),Some(2),Some(1),None,Some(0)]);
+            assert!(visit.fresh_store_slot());
+        }
     }
 
     #[test]

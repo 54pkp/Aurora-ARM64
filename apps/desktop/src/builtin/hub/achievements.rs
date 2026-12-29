@@ -76,6 +76,8 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         old != friend
     });
     let lang = io.lang();
+    let refresh = refresh || (detail_page
+        && hv.ach_page.scope.as_ref().is_some_and(|old| old.language != lang));
     let have = io.state.achievement_list.contains_key(&app);
     // On an exact visit change, give an existing same-owner record a fresh
     // read when online, while keeping it visible. An old request key cannot
@@ -94,6 +96,10 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
     let name = io.state.app_name(app).unwrap_or_default().to_string();
     let state = io.state;
     let view = resolve_achievement_view(state, app);
+    let presentation = RowPresentation {
+        detail_page,
+        show_rarity: rarity_is_current(online, state.achievement_refresh_failed.contains(&app)),
+    };
     if detail_page {
         if hv.ach_page.bind(AchievementPageScope {
             owner, epoch: scope.epoch, app, friend, online, language: lang.clone(),
@@ -240,6 +246,10 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
     ui.add_space(10.0);
     }
 
+    let detail_anchor = detail_page.then(|| Rect::from_min_size(ui.cursor().min, vec2(1.0, 1.0)));
+    let previous_projection = detail_page.then(|| (
+        hv.ach_page.global, hv.ach_page.query.clone(), hv.ach_filter, hv.ach_sort,
+    ));
     if detail_page {
         ui.vertical_centered(|ui| {
             ui.horizontal_wrapped(|ui| {
@@ -374,9 +384,18 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
     }
     ui.add_space(10.0);
 
-    let mut list = filtered_achievements(&mine, &matched, hv.ach_filter, hv.ach_sort);
+    if let Some((global, query, filter, sort)) = previous_projection {
+        if (global, query.as_str(), filter, sort)
+            != (hv.ach_page.global, hv.ach_page.query.as_str(), hv.ach_filter, hv.ach_sort)
+        {
+            // A new projection cannot inherit the old row selection or scroll.
+            ui.ctx().data_mut(|d| { d.remove::<AchievementSelection>(selection_id); });
+            scroll_to_filters(ui, detail_anchor);
+        }
+    }
+    let mut list = filtered_achievements(&mine, &matched, hv.ach_filter, hv.ach_sort, presentation.show_rarity);
     if detail_page {
-        apply_detail_projection(&mut list, &matched, &hv.ach_page, hv.ach_sort);
+        apply_detail_projection(&mut list, &matched, &hv.ach_page, hv.ach_sort, presentation.show_rarity);
     }
     if hv.ach_filter != 0 || (detail_page && !hv.ach_page.query.is_empty()) {
         // The bar above is the whole game's completion, not a falsely perfect
@@ -391,7 +410,13 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
                 let response=w::button(ui,t,None,t!("All"),w::Kind::Secondary,w::Size::Sm);
                 let accepted=if running.is_some(){bp::running_achievement_control(ui,&response,AchControl::Clear)}
                 else if launcher.is_some(){bp::launcher_achievement_control(ui,&response,PadControl::Clear)}else{response.clicked()};
-                if accepted{hv.ach_filter=0;if detail_page { hv.ach_page.clear_search(); }}
+                if accepted {
+                    hv.ach_filter = 0;
+                    if detail_page {
+                        hv.ach_page.clear_search();
+                        scroll_to_filters(ui, detail_anchor);
+                    }
+                }
             });
         }
         return;
@@ -416,13 +441,14 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         }
     });
 
+    let friend_name = friend.map(|f| state.persona(f).name);
     for (idx, a) in list {
         let expanded = selected == Some(idx);
-        if w::skip_offscreen_row(ui, 72.0) {
+        if w::skip_offscreen_row(ui, presentation.height()) {
             if expanded {
-                achievement_detail(ui, t, a, matched[idx]);
+                achievement_detail(ui, t, a, matched[idx], friend_name.as_deref(), presentation);
             }
-            ui.add_space(4.0);
+            ui.add_space(presentation.gap());
             continue;
         }
         let other = matched[idx];
@@ -436,7 +462,7 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
                 &hv.ach_page.scope, hv.ach_page.global, &hv.ach_page.query, hv.ach_filter, hv.ach_sort,
             ))) } else { id }
         });
-        if row(ui, t, a, other, friend.is_some(), button_id, expanded, launcher.is_some()) {
+        if row(ui, t, a, other, friend.is_some(), button_id, expanded, launcher.is_some(), presentation) {
             if let Some((name, icon)) = key {
                 ui.ctx().data_mut(|d| {
                     if expanded {
@@ -452,9 +478,15 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
             }
         }
         if expanded {
-            achievement_detail(ui, t, a, other);
+            achievement_detail(ui, t, a, other, friend_name.as_deref(), presentation);
         }
-        ui.add_space(4.0);
+        ui.add_space(presentation.gap());
+    }
+}
+
+fn scroll_to_filters(ui: &mut Ui, anchor: Option<Rect>) {
+    if let Some(anchor) = anchor.filter(|_| !ui.ctx().will_discard()) {
+        ui.scroll_to_rect(anchor, Some(Align::Min));
     }
 }
 
@@ -651,7 +683,7 @@ fn detail_header(ui: &mut Ui, t: &Theme, app: AppId, name: &str,
 }
 
 fn apply_detail_projection(rows: &mut Vec<(usize, &Achievement)>, matched: &[Option<&Achievement>],
-    page: &AchievementPage, sort: u8)
+    page: &AchievementPage, sort: u8, show_rarity: bool)
 {
     let query = page.query.to_lowercase();
     if !query.is_empty() {
@@ -663,10 +695,10 @@ fn apply_detail_projection(rows: &mut Vec<(usize, &Achievement)>, matched: &[Opt
             name.to_lowercase().contains(&query) || desc.to_lowercase().contains(&query)
         });
     }
-    if page.global && sort == 0 {
+    if page.global && sort == 0 && show_rarity {
         rows.sort_by(|(ai,a),(bi,b)| {
-            let left = visible_rarity(a,matched.get(*ai).copied().flatten());
-            let right = visible_rarity(b,matched.get(*bi).copied().flatten());
+            let left = visible_rarity(a, matched.get(*ai).copied().flatten(), show_rarity);
+            let right = visible_rarity(b, matched.get(*bi).copied().flatten(), show_rarity);
             match (left,right) {
                 (Some(a),Some(b)) => b.total_cmp(&a),
                 (Some(_),None) => std::cmp::Ordering::Less,
@@ -891,6 +923,7 @@ fn summary_only(ui: &mut Ui, t: &Theme, state: &client::State, done: usize, tota
 
 fn filtered_achievements<'a>(
     mine: &'a [Achievement], matched: &[Option<&Achievement>], filter: u8, sort: u8,
+    show_rarity: bool,
 ) -> Vec<(usize, &'a Achievement)> {
     let mut rows: Vec<_> = mine.iter().enumerate().filter(|(_, a)| match filter {
         1 => a.unlocked,
@@ -898,11 +931,13 @@ fn filtered_achievements<'a>(
         _ => true,
     }).collect();
     match sort {
-        1 => rows.sort_by(|(_, a), (_, b)| b.unlocked.cmp(&a.unlocked).then(b.unlock_time.cmp(&a.unlock_time))),
-        2 => rows.sort_by(|(ai, a), (bi, b)| {
+        1 => rows.sort_by(|(_, a), (_, b)| {
+            b.unlocked.cmp(&a.unlocked).then(unlock_date(b).cmp(&unlock_date(a)))
+        }),
+        2 if show_rarity => rows.sort_by(|(ai, a), (bi, b)| {
             rarity_order(
-                visible_rarity(a, matched.get(*ai).copied().flatten()),
-                visible_rarity(b, matched.get(*bi).copied().flatten()),
+                visible_rarity(a, matched.get(*ai).copied().flatten(), show_rarity),
+                visible_rarity(b, matched.get(*bi).copied().flatten(), show_rarity),
             )
         }),
         _ => {}
@@ -910,8 +945,25 @@ fn filtered_achievements<'a>(
     rows
 }
 
-fn visible_rarity(row: &Achievement, friend: Option<&Achievement>) -> Option<f32> {
-    if is_hidden_for_viewer(row, friend) { None } else { model_global_percent(row.global_percent) }
+fn rarity_is_current(online: bool, refresh_failed: bool) -> bool {
+    online && !refresh_failed
+}
+
+fn visible_rarity(row: &Achievement, friend: Option<&Achievement>, show_rarity: bool) -> Option<f32> {
+    if !show_rarity || is_hidden_for_viewer(row, friend) { None } else { model_global_percent(row.global_percent) }
+}
+
+/// The wire supplies seconds and uses 0 when there is no timestamp.
+fn unlock_date(row: &Achievement) -> Option<u64> {
+    (row.unlocked && row.unlock_time != 0).then_some(row.unlock_time)
+}
+
+fn status_label(row: &Achievement) -> String {
+    match unlock_date(row) {
+        Some(ts) => t!("Unlocked {date}", date = ui::date(ts)),
+        None if row.unlocked => t!("Unlocked").to_string(),
+        None => t!("Locked").to_string(),
+    }
 }
 
 fn rarity_order(left: Option<f32>, right: Option<f32>) -> std::cmp::Ordering {
@@ -951,6 +1003,17 @@ fn clean_single_line(s: &str) -> String {
         .join(" ")
 }
 
+#[derive(Clone, Copy)]
+struct RowPresentation {
+    detail_page: bool,
+    show_rarity: bool,
+}
+
+impl RowPresentation {
+    fn height(self) -> f32 { if self.detail_page { 80.0 } else { 72.0 } }
+    fn gap(self) -> f32 { if self.detail_page { 8.0 } else { 4.0 } }
+}
+
 #[derive(Debug, PartialEq)]
 struct RowLayout {
     text_w: f32,
@@ -959,13 +1022,14 @@ struct RowLayout {
     divider_offset: f32,
 }
 
-fn row_layout(width: f32, compare: bool) -> RowLayout {
+fn row_layout(width: f32, compare: bool, detail_page: bool) -> RowLayout {
     let width = width.max(0.0);
+    let leading = if detail_page { 88.0 } else { 80.0 };
     let cols = if compare { 2.0 } else { 1.0 };
-    let remaining = (width - 80.0 - 60.0 - if compare { 20.0 } else { 12.0 }).max(0.0);
-    let col_w = ((width - 80.0) * if compare { 0.25 } else { 0.34 }).clamp(108.0, 160.0).min(remaining / cols);
-    let right_w = col_w * cols + if compare { 20.0 } else { 12.0 };
-    let text_w = (width - 80.0 - right_w).max(0.0);
+    let gap = if compare { 20.0 } else { 12.0 };
+    let remaining = (width - leading - 60.0 - gap).max(0.0);
+    let col_w = ((width - leading) * if compare { 0.25 } else { 0.34 }).clamp(108.0, 160.0).min(remaining / cols);
+    let text_w = (width - leading - (col_w * cols + gap)).max(0.0);
     let pct_reserve = 96.0;
     let bar_w = if text_w >= pct_reserve + 32.0 {
         (text_w - pct_reserve - 8.0).min(200.0)
@@ -980,6 +1044,19 @@ fn truncated_galley(ui: &Ui, text: String, font: egui::FontId, color: egui::Colo
     let mut job = egui::text::LayoutJob::simple_singleline(text, font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(1.0));
     ui.painter().layout_job(job)
+}
+
+fn two_line_galley(
+    ui: &Ui, text: String, font: egui::FontId, color: egui::Color32, max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text, font, color, max_width.max(1.0));
+    job.wrap.max_rows = 2;
+    ui.painter().layout_job(job)
+}
+
+fn rarity_bar_width(max_bar: f32, text_w: f32, label_w: f32) -> f32 {
+    let fit = max_bar.min(text_w - label_w - 8.0);
+    if fit >= 32.0 { fit } else { 0.0 }
 }
 
 fn summary(ui: &mut Ui, t: &Theme, avatar: &str, who: &str, done: usize, all: usize) {
@@ -1002,7 +1079,10 @@ fn summary(ui: &mut Ui, t: &Theme, avatar: &str, who: &str, done: usize, all: us
     });
 }
 
-fn achievement_detail(ui: &mut Ui, t: &Theme, row: &Achievement, friend: Option<&Achievement>) {
+fn achievement_detail(
+    ui: &mut Ui, t: &Theme, row: &Achievement, friend: Option<&Achievement>,
+    friend_name: Option<&str>, presentation: RowPresentation,
+) {
     let (name, description, masked) = display_achievement_copy(row, friend, false);
     if masked {
         return;
@@ -1013,19 +1093,29 @@ fn achievement_detail(ui: &mut Ui, t: &Theme, row: &Achievement, friend: Option<
         if !description.is_empty() {
             ui.add(egui::Label::new(w::text(description, 13.0, t.text_dim)).wrap());
         }
-        if let Some(percent) = visible_rarity(row, friend) {
-            ui.add(egui::Label::new(w::text(rarity_label(percent), 11.5, t.text_faint)).wrap());
+        let mine = status_label(row);
+        let status = if friend_name.is_some() { format!("{}: {mine}", t!("You")) } else { mine };
+        ui.add(egui::Label::new(w::text(status, 12.0, t.text_dim)).wrap());
+        if let Some((friend, name)) = friend.zip(friend_name) {
+            let label = format!("{}: {}", clean_single_line(name), status_label(friend));
+            ui.add(egui::Label::new(w::text(label, 12.0, t.text_dim)).wrap());
+        }
+        let rarity = visible_rarity(row, friend, presentation.show_rarity);
+        if rarity.is_some() || presentation.detail_page {
+            let label = rarity.map_or_else(|| t!("Global unlock rate unavailable").to_owned(), rarity_label);
+            ui.add(egui::Label::new(w::text(label, 11.5, t.text_faint)).wrap());
         }
     });
 }
 
 fn row(
     ui: &mut Ui, t: &Theme, a: &Achievement, other: Option<&Achievement>,
-    compare: bool, button_id: Option<egui::Id>, expanded: bool, launcher:bool,
+    compare: bool, button_id: Option<egui::Id>, expanded: bool, launcher: bool,
+    presentation: RowPresentation,
 ) -> bool {
     let width = ui.available_width().max(0.0);
-    let layout = row_layout(width, compare);
-    let (auto_id, r) = ui.allocate_space(vec2(width, 72.0));
+    let layout = row_layout(width, compare, presentation.detail_page);
+    let (auto_id, r) = ui.allocate_space(vec2(width, presentation.height()));
     let (id, sense) = button_id.map_or((auto_id, Sense::hover()), |id| (id, Sense::click()));
     let resp = ui.interact(r, id, sense);
     let launcher_response=button_id.filter(|_|launcher).map(|id|(id,resp.clone()));
@@ -1037,7 +1127,8 @@ fn row(
         ui.painter().rect_stroke(r, t.corner_small(), egui::Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
     }
     let resp = if button_id.is_some() { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
-    let icon_rect = Rect::from_min_size(r.min + vec2(8.0, 8.0), vec2(56.0, 56.0));
+    let tile = presentation.height() - 16.0;
+    let icon_rect = Rect::from_min_size(r.min + vec2(8.0, 8.0), vec2(tile, tile));
     let (name, desc, secret) = display_achievement_copy(a, other, false);
     if secret {
         ui.painter().text(icon_rect.center(), Align2::CENTER_CENTER, icons::LOCK_SIMPLE, w::font(22.0), t.text_faint);
@@ -1053,16 +1144,27 @@ fn row(
     let text_rect = Rect::from_min_size(egui::pos2(x, r.top()), vec2(layout.text_w, r.height()));
     let clip = ui.painter().with_clip_rect(text_rect.intersect(r));
     let title_color = if a.unlocked { t.text } else { t.text_dim };
-    let title_g = truncated_galley(ui, name, w::font_semibold(14.0), title_color, layout.text_w);
-    clip.galley(egui::pos2(x, r.top() + 11.0), title_g, title_color);
+    let (title_g, title_offset, desc_offset) = if presentation.detail_page {
+        let title = two_line_galley(ui, name, w::font_semibold(16.0), title_color, layout.text_w);
+        let desc_offset = 11.0 + title.size().y;
+        (title, 8.0, desc_offset)
+    } else {
+        (truncated_galley(ui, name, w::font_semibold(14.0), title_color, layout.text_w), 11.0, 31.0)
+    };
+    clip.galley(egui::pos2(x, r.top() + title_offset), title_g, title_color);
     let desc_g = truncated_galley(ui, desc, w::font(12.0), t.text_faint, layout.text_w);
-    clip.galley(egui::pos2(x, r.top() + 31.0), desc_g, t.text_faint);
+    clip.galley(egui::pos2(x, r.top() + desc_offset), desc_g, t.text_faint);
     // Unknown or masked rarity supplies neither a bar nor a fabricated
     // rarity number. Masked rows never reveal the rarity via sort order.
     if !is_hidden_for_viewer(a, other) && layout.text_w > 0.0 {
-        let percent = visible_rarity(a, other);
-        let label_x = if let Some(percent) = percent.filter(|_| layout.bar_w > 0.0) {
-            let bar = Rect::from_min_size(egui::pos2(x, r.bottom() - 12.0), vec2(layout.bar_w, 4.0));
+        let percent = visible_rarity(a, other, presentation.show_rarity);
+        let label = percent.map_or_else(|| t!("Global unlock rate unavailable").to_owned(), rarity_label);
+        let bar_w = if presentation.detail_page && percent.is_some() && layout.bar_w > 0.0 {
+            let full = ui.painter().layout_no_wrap(label.clone(), w::font(11.0), t.text_faint);
+            rarity_bar_width(layout.bar_w, layout.text_w, full.size().x)
+        } else { layout.bar_w };
+        let label_x = if let Some(percent) = percent.filter(|_| bar_w > 0.0) {
+            let bar = Rect::from_min_size(egui::pos2(x, r.bottom() - 12.0), vec2(bar_w, 4.0));
             clip.rect_filled(bar, CornerRadius::same(2), t.raised);
             clip.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * (percent / 100.0), 4.0)), CornerRadius::same(2), t.accent.gamma_multiply(0.7));
             bar.right() + 8.0
@@ -1070,27 +1172,31 @@ fn row(
             x
         };
         let pct_w = (x + layout.text_w - label_x).max(1.0);
-        let label = percent.map_or_else(|| t!("Global unlock rate unavailable").to_owned(), rarity_label);
         let pct_g = truncated_galley(ui, label, w::font(11.0), t.text_faint, pct_w);
         clip.galley(egui::pos2(label_x, r.bottom() - 16.0), pct_g, t.text_faint);
     }
     // Your column (and the friend's).
-    let status = |unlocked: bool, time: u64| -> (String, egui::Color32) {
-        if unlocked {
-            (if time > 0 { t!("Unlocked {date}", date = ui::date(time)) } else { t!("Unlocked").to_string() }, t.in_game)
-        } else {
-            (t!("Locked").to_string(), t.text_faint)
-        }
+    let status = |row: &Achievement| {
+        (status_label(row), if row.unlocked { t.in_game } else { t.text_faint })
     };
-    let (mine, c) = status(a.unlocked, a.unlock_time);
+    let (mine, c) = status(a);
     let col = if compare { r.right() - layout.divider_offset - 10.0 } else { r.right() - 12.0 };
     let mine_clip = ui.painter().with_clip_rect(Rect::from_min_max(egui::pos2(col - layout.col_w, r.top()), egui::pos2(col, r.bottom())));
     mine_clip.text(egui::pos2(col, r.center().y - 8.0), Align2::RIGHT_CENTER, if a.unlocked { icons::CHECK } else { icons::LOCK_SIMPLE }, w::font(15.0), c);
-    let mine_g = truncated_galley(ui, mine, w::font(11.5), c, layout.col_w);
+    let status_galley = |label: String, color| {
+        if presentation.detail_page {
+            two_line_galley(ui, label, w::font(11.5), color, layout.col_w)
+        } else {
+            truncated_galley(ui, label, w::font(11.5), color, layout.col_w)
+        }
+    };
+    let mine_g = status_galley(mine, c);
     mine_clip.galley(egui::pos2(col - mine_g.size().x, r.center().y + 3.0), mine_g, c);
     if compare {
+        // A friend's date or badge can identify a row still hidden to the viewer.
+        let other = other.filter(|_| !presentation.detail_page || !secret);
         let (theirs, c) = match other {
-            Some(o) => status(o.unlocked, o.unlock_time),
+            Some(o) => status(o),
             None => ("—".to_string(), t.text_faint),
         };
         let x = r.right() - 12.0;
@@ -1103,7 +1209,7 @@ fn row(
         if let Some(glyph) = badge {
             their_clip.text(egui::pos2(x, r.center().y - 8.0), Align2::RIGHT_CENTER, glyph, w::font(15.0), c);
         }
-        let their_g = truncated_galley(ui, theirs, w::font(11.5), c, layout.col_w);
+        let their_g = status_galley(theirs, c);
         their_clip.galley(egui::pos2(x - their_g.size().x, r.center().y + 3.0), their_g, c);
         if layout.col_w > 0.0 {
             ui.painter().vline(r.right() - layout.divider_offset, (r.top() + 10.0)..=(r.bottom() - 10.0), egui::Stroke::new(1.0, t.border));
@@ -1152,14 +1258,14 @@ mod tests {
         rows[1].global_percent=99.0;
         rows[2].global_percent=80.0;
         let matched=vec![None;3];
-        let mut list=filtered_achievements(&rows,&matched,0,0);
+        let mut list=filtered_achievements(&rows,&matched,0,0,true);
         page.global=true;
-        apply_detail_projection(&mut list,&matched,&page,0);
+        apply_detail_projection(&mut list,&matched,&page,0,true);
         assert_eq!(list.iter().map(|(i,_)| *i).collect::<Vec<_>>(), vec![2,0]);
         page.draft="private secret".into();
         page.submit_search();
-        let mut list=filtered_achievements(&rows,&matched,0,0);
-        apply_detail_projection(&mut list,&matched,&page,0);
+        let mut list=filtered_achievements(&rows,&matched,0,0,true);
+        apply_detail_projection(&mut list,&matched,&page,0,true);
         assert!(list.is_empty());
         page.bind(AchievementPageScope { online:false, ..scope });
         assert!(!page.global && !page.editing && page.query.is_empty() && page.draft.is_empty());
@@ -1186,14 +1292,14 @@ mod tests {
     fn row_layout_keeps_rarity_bar_inside_text_column_on_small_screens_and_cleans_labels() {
         for compare in [false, true] {
             for width in [320.0, 480.0, 720.0, 1080.0] {
-                let l = row_layout(width, compare);
+                let l = row_layout(width, compare, false);
                 assert!(l.text_w >= 60.0 && l.col_w >= 80.0);
                 let status = if compare { 2.0 * l.col_w + 20.0 } else { l.col_w + 12.0 };
                 assert!(80.0 + l.text_w + status <= width + 0.01);
                 assert!(l.bar_w == 0.0 || l.bar_w + 8.0 + 96.0 <= l.text_w + 0.01);
             }
         }
-        let tiny = row_layout(340.0, true);
+        let tiny = row_layout(340.0, true, false);
         assert_eq!(tiny.bar_w, 0.0);
         assert_eq!(clean_single_line("  Long\n\tTitle  Here "), "Long Title Here");
     }
@@ -1250,9 +1356,48 @@ mod tests {
         assert!(rarity_order(Some(42.0), None).is_lt());
         let mut hidden = ach("Hidden", "hide.png", "", false, true);
         hidden.global_percent = 2.5;
-        assert_eq!(visible_rarity(&hidden, None), None);
+        assert_eq!(visible_rarity(&hidden, None, true), None);
         hidden.unlocked = true;
-        assert_eq!(visible_rarity(&hidden, None), Some(2.5));
+        assert_eq!(visible_rarity(&hidden, None, true), Some(2.5));
+    }
+
+    #[test]
+    fn stale_rate_preserves_schema_order_and_dates_require_an_actual_unlock() {
+        let mut rows = [
+            ach("First", "a", "", false, false),
+            ach("Second", "b", "", false, false),
+            ach("Third", "c", "", true, false),
+        ];
+        rows[0].global_percent = 45.0;
+        rows[1].global_percent = 20.0;
+        rows[2].global_percent = 70.0;
+        rows[1].unlock_time = 1_582_934_400;
+        assert_eq!(unlock_date(&rows[1]), None);
+        assert_eq!(unlock_date(&rows[2]), None);
+        rows[2].unlock_time = 1_767_225_600;
+        assert_eq!(unlock_date(&rows[2]), Some(1_767_225_600));
+        assert!(status_label(&rows[2]).contains(&ui::date(1_767_225_600)));
+
+        let order = |rows: &[(usize, &Achievement)]| rows.iter().map(|(idx, _)| *idx).collect::<Vec<_>>();
+        for show_rarity in [rarity_is_current(false, false), rarity_is_current(true, true)] {
+            assert!(!show_rarity);
+            assert_eq!(visible_rarity(&rows[0], None, show_rarity), None);
+            assert_eq!(order(&filtered_achievements(&rows, &[], 0, 2, show_rarity)), [0, 1, 2]);
+            let mut global = filtered_achievements(&rows, &[], 0, 0, show_rarity);
+            let page = AchievementPage { global: true, ..Default::default() };
+            apply_detail_projection(&mut global, &[], &page, 0, show_rarity);
+            assert_eq!(order(&global), [0, 1, 2]);
+        }
+        assert!(rarity_is_current(true, false));
+        assert_eq!(order(&filtered_achievements(&rows, &[], 0, 1, true)), [2, 0, 1]);
+        let compact = RowPresentation { detail_page: true, show_rarity: true };
+        assert_eq!((compact.height(), compact.height() - 16.0, compact.gap()), (80.0, 64.0, 8.0));
+        assert_eq!(rarity_bar_width(120.0, 230.0, 160.0), 62.0);
+        assert_eq!(rarity_bar_width(120.0, 230.0, 205.0), 0.0);
+        for width in [300.0, 420.0, 700.0] {
+            let layout = row_layout(width, true, true);
+            assert!(88.0 + layout.text_w + layout.col_w * 2.0 + 20.0 <= width + 0.01);
+        }
     }
 
     fn owned_fixture() -> client::State {
@@ -1354,10 +1499,10 @@ mod tests {
         rows[1].global_percent = 90.0;
         rows[2].global_percent = 1.2;
         rows[3].global_percent = f32::NAN;
-        let all = filtered_achievements(&rows, &[], 0, 2);
+        let all = filtered_achievements(&rows, &[], 0, 2, true);
         assert_eq!(all.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [2, 1, 0, 3]);
-        assert_eq!(filtered_achievements(&rows, &[], 1, 2).len(), 2);
-        assert_eq!(filtered_achievements(&rows, &[], 2, 2).len(), 2);
+        assert_eq!(filtered_achievements(&rows, &[], 1, 2, true).len(), 2);
+        assert_eq!(filtered_achievements(&rows, &[], 2, 2, true).len(), 2);
         let done = rows.iter().filter(|a| a.unlocked).count();
         assert_eq!(completion_stats(done, rows.len()), (2, 4, 50, 0.5));
     }
@@ -1418,7 +1563,7 @@ mod tests {
         mine[0].global_percent = 0.01;
         mine[1].global_percent = 30.0;
         let other = Achievement { hidden: true, ..mine[0].clone() };
-        let rows = filtered_achievements(&mine, &[Some(&other), None], 0, 2);
+        let rows = filtered_achievements(&mine, &[Some(&other), None], 0, 2, true);
         assert_eq!(rows.iter().map(|(idx, _)| *idx).collect::<Vec<_>>(), [1, 0]);
     }
 

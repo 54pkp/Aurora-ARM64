@@ -168,6 +168,11 @@ struct DeviceDetailVisit {
 }
 
 impl DeviceDetailVisit {
+    fn can_start_test(&self, native_reader_required: bool) -> bool {
+        !self.lost
+            && (!native_reader_required || self.source.generation.is_some_and(|generation| generation != 0))
+    }
+
     fn resolve_current<'a>(&self, pads: &'a [client::DetectedController]) -> Option<&'a client::DetectedController> {
         let pad = self.endpoint.resolve(pads)?;
         (!self.lost && self.source.current(pad)).then_some(pad)
@@ -1051,6 +1056,13 @@ pub(super) fn draw_alias_keyboard(bp: &mut BigPicture, ui: &egui::Ui, f: &mut Fr
 const DEVICE_BACK: &str = "ctrl-w13-device-back";
 const DEVICE_CALIBRATION: &str = "ctrl-w13-device-calibration";
 
+fn details_calibration_entry_supported(visit: Option<&DeviceDetailVisit>, native_reader_required: bool) -> bool {
+    // A native endpoint alone is enough for Details, not for the selected
+    // calibration test's generation-bound reader. A legacy non-native visit
+    // can continue to use its existing selected controller route.
+    visit.map_or(!native_reader_required, |owner| owner.can_start_test(native_reader_required))
+}
+
 fn begin_device_details(
     bp: &mut BigPicture,
     instance: pad_details::ControllerInstance,
@@ -1288,8 +1300,8 @@ fn device_detail_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -
         rows.extend(device_calibration_preference_rows(owner, pad, &snapshot.controllers, &cfg));
         let input = owner.endpoint.input_key();
         if controller_calibration_scope(bp)
-            && owner.resolve_current(&snapshot.controllers).is_some_and(|resolved| std::ptr::eq(resolved, pad))
-            && (!native_source_required() || owner.source.generation.is_some()) {
+            && owner.can_start_test(native_source_required())
+            && owner.resolve_current(&snapshot.controllers).is_some_and(|resolved| std::ptr::eq(resolved, pad)) {
             let owner = owner.clone();
             let request = pad_test::TestRequest::for_detail(pad, DeviceDetailTestVisit {
                 owner: owner.clone(),
@@ -1305,12 +1317,15 @@ fn device_detail_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -
             rows.push(Row::Info { label: t!("Test Device Inputs").into(), value: t!("Input unavailable").into() });
         }
     }
-    rows.push(panel_button(DEVICE_CALIBRATION, icons::CONTROLLER, controller_calibration_title(),
-        {
+    if !details_calibration_entry_supported(visit.as_ref(), native_source_required()) {
+        rows.push(Row::Info { label: controller_calibration_title().into(), value: t!("Input unavailable").into() });
+    } else {
+        rows.push(panel_button(DEVICE_CALIBRATION, icons::CONTROLLER, controller_calibration_title(), {
             let calibration_instance = bp.settings.controller_hub.as_ref().and_then(|hub| hub.device.clone());
             act(move |bp, f, ctx| {
                 if !controller_calibration_scope(bp) || bp.settings.input_test.is_some()
-                    || preference_scope(f) != scope { return; }
+                    || preference_scope(f) != scope
+                    || !details_calibration_entry_supported(visit.as_ref(), native_source_required()) { return; }
                 let live = client::poll_controllers();
                 let Some(captured) = calibration_instance.as_ref() else { return; };
                 let Some(current) = bp.settings.controller_hub.as_mut().filter(|hub| hub.pane == HubPane::Details)
@@ -1331,6 +1346,7 @@ fn device_detail_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -
                 ctx.request_repaint();
             })
         }));
+    }
     ctx.request_repaint_after(std::time::Duration::from_millis(250));
     rows
 }
@@ -1644,8 +1660,13 @@ pub(super) fn controller_panel_rows(bp: &mut BigPicture, ctx: &egui::Context, pa
                 .and_then(|hub| hub.device.as_mut());
             if let Some(device) = selected {
                 let mut owner = device_detail_visit(ctx);
-                let observed = device.observe(&devices.controllers).is_some()
-                    && owner.as_ref().map_or(!native_source_required(), |visit| visit.resolve_current(&devices.controllers).is_some());
+                let native_reader_required = native_source_required();
+                let selected_pad = device.observe(&devices.controllers).map(|index| &devices.controllers[index]);
+                let observed = selected_pad.is_some_and(|pad| {
+                    owner.as_ref().map_or(!native_reader_required, |visit| {
+                        visit.resolve_current(&devices.controllers).is_some_and(|resolved| std::ptr::eq(resolved, pad))
+                    })
+                });
                 let valid = observe_device_return(ctx, &devices.controllers, observed);
                 if !valid {
                     device.retire();
@@ -1654,19 +1675,24 @@ pub(super) fn controller_panel_rows(bp: &mut BigPicture, ctx: &egui::Context, pa
                         ctx.data_mut(|data| data.insert_temp(device_detail_visit_id(), visit.clone()));
                     }
                 }
-                let key = valid.then(|| device.input_key());
+                let key = device.input_key();
                 // Build the exact real input actions from the entire roster;
                 // reducing the roster first would hide ambiguity/capabilities.
-                let mut tests = key.map(|key| selected_calibration_inputs(pad_test::device_rows(
-                    bp, &devices, pad_test::TestOrigin::CalibrationReadOnly), &key)).unwrap_or_default();
-                if native_source_required() {
-                    // Give the existing reader the original Details visit so
-                    // it never uses the generic composite substitution path.
-                    let exact = owner.as_ref().and_then(|visit| {
-                        let generation = visit.source.generation?;
-                        let pad = visit.resolve_current(&devices.controllers)?;
-                        Some((pad, DeviceDetailTestVisit { owner: visit.clone(), generation: Some(generation) }))
-                    });
+                let mut tests = if valid {
+                    selected_calibration_inputs(pad_test::device_rows(
+                        bp, &devices, pad_test::TestOrigin::CalibrationReadOnly), &key)
+                } else {
+                    Vec::new()
+                };
+                if native_reader_required {
+                    // Give the existing reader the original Details visit on
+                    // the very row proved above, not an independent selection.
+                    let exact = owner.as_ref().filter(|visit| valid && visit.can_start_test(true))
+                        .zip(selected_pad)
+                        .map(|(visit, pad)| (pad, DeviceDetailTestVisit {
+                            owner: visit.clone(),
+                            generation: visit.source.generation,
+                        }));
                     tests = match exact {
                         Some((pad, visit)) => tests.into_iter().map(|row| match row {
                             Row::Button { key, icon, label, danger, checked, .. } =>
@@ -1677,6 +1703,7 @@ pub(super) fn controller_panel_rows(bp: &mut BigPicture, ctx: &egui::Context, pa
                         None => Vec::new(),
                     };
                 }
+                keep_selected_calibration_focus(bp, &key, !tests.is_empty());
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
                 return calibration_rows_with_inputs(tests);
             }
@@ -2043,6 +2070,14 @@ pub(super) fn controller_calibration_rows(bp: &BigPicture, snapshot: &client::De
     calibration_rows_with_inputs(pad_test::device_rows(bp, snapshot, pad_test::TestOrigin::CalibrationReadOnly))
 }
 
+fn keep_selected_calibration_focus(bp: &mut BigPicture, key: &str, has_input: bool) {
+    // The selected target disappeared under focus. Land on Back, not another
+    // controller or Refresh. Leave independently focused controls untouched.
+    if !has_input && bp.focus.current == Some(controller_calibration_row_id(key)) {
+        focus_device_detail(bp, CONTROLLER_CALIBRATION_BACK, Some(0));
+    }
+}
+
 fn calibration_rows_with_inputs(tests: Vec<Row>) -> Vec<Row> {
     let mut rows = vec![
         Row::Button {
@@ -2111,6 +2146,45 @@ mod ui_w06_settings_controller {
         assert!(!pulse_belongs_to_visit(Some(10), Some(11)));
         assert!(!pulse_belongs_to_visit(None, None));
         assert!(pulse_belongs_to_visit(Some(11), Some(11)));
+    }
+
+    #[test]
+    fn w52_details_calibration_entry_requires_the_original_native_reader() {
+        let ctx = egui::Context::default();
+        let mut bp = fixture_page();
+        let snapshot = client::DetectionSnapshot { controllers: vec![fixture_pad("a")],
+            ..Default::default() };
+        let (_, mut visit) = detail_test_fixture(&mut bp, &ctx, &snapshot, &snapshot.controllers[0], None);
+
+        assert!(!details_calibration_entry_supported(None, true));
+        assert!(!details_calibration_entry_supported(Some(&visit.owner), true));
+        assert!(details_calibration_entry_supported(Some(&visit.owner), false));
+        visit.owner.source.generation = Some(0);
+        assert!(!details_calibration_entry_supported(Some(&visit.owner), true));
+        visit.owner.source.generation = Some(17);
+        assert!(details_calibration_entry_supported(Some(&visit.owner), true));
+        visit.owner.lost = true;
+        assert!(!details_calibration_entry_supported(Some(&visit.owner), true));
+        assert!(!details_calibration_entry_supported(Some(&visit.owner), false));
+    }
+
+    #[test]
+    fn w52_selected_calibration_loss_retargets_only_the_disappearing_input() {
+        let mut bp = fixture_page();
+        let selected = pad_details::controller_test_row_key(&fixture_pad("selected"));
+        let other = controller_calibration_row_id(&pad_details::controller_test_row_key(&fixture_pad("other")));
+        let selected_row = controller_calibration_row_id(&selected);
+        let back = controller_calibration_row_id(CONTROLLER_CALIBRATION_BACK);
+        bp.focus.current = Some(other);
+        keep_selected_calibration_focus(&mut bp, &selected, false);
+        assert_eq!(bp.focus.current, Some(other));
+        bp.focus.current = Some(selected_row);
+        keep_selected_calibration_focus(&mut bp, &selected, true);
+        assert_eq!(bp.focus.current, Some(selected_row));
+        keep_selected_calibration_focus(&mut bp, &selected, false);
+        assert_eq!(bp.focus.current, Some(back));
+        assert_eq!(bp.settings.rows_paused, Some(back));
+        assert_eq!(bp.settings.last_row_index, Some(0));
     }
 
     #[test]
