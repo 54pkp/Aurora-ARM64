@@ -1033,6 +1033,7 @@ mod login_events;
 pub(super) mod notifications;
 mod discovery_preferences;
 mod store_preferences;
+mod workshop_search;
 pub use store_preferences::compat_feedback as compatibility_feedback;
 mod cart_scope;
 pub use cart_scope::{Decision, TransactionKind};
@@ -14738,6 +14739,34 @@ impl Online {
 
     #[allow(clippy::too_many_arguments)]
     fn workshop_query(&self, caller: WorkshopQueryCaller, request_id: u64, language: String, app_id: AppId, query_type: u32, page: u32, search: String, days: u32, tags: Vec<String>, sink: &Sink) {
+        // Only native subscribed nonblank search needs the complete raw scan.
+        // Do not change legacy search, normal Browse or blank server paging.
+        if workshop_search::selected(caller, query_type, &search) {
+            use crate::workshop::subscribed_search::SubscribedSearchRequest;
+            let (owner, launch_epoch) = (self.me, self.launch_epoch);
+            // Keep the same existing source and unconditional scoped sink;
+            // never hold a strong LoginEvents reference in the worker.
+            let source = std::sync::Arc::downgrade(&self.workshop_events);
+            let output = self.workshop_events.chat.clone();
+            let request = SubscribedSearchRequest {
+                owner, launch_epoch, request_id, app_id, language: &language, page, search: &search,
+            };
+            if let Err(error) = workshop_search::admit(
+                request, self.link, self.account != "demo", self.conn.steam_id(),
+                self.conn.is_logged_on() && !self.conn.is_closed(),
+            ) {
+                output(caller.failure(request_id, error.to_string()));
+                return;
+            }
+            let conn = self.conn.clone();
+            tokio::spawn(async move {
+                let request = SubscribedSearchRequest {
+                    owner, launch_epoch, request_id, app_id, language: &language, page, search: &search,
+                };
+                workshop_search::read(&conn, request, source, output).await;
+            });
+            return;
+        }
         let (conn, sink, me) = (self.conn.clone(), sink.clone(), self.me);
         tokio::spawn(async move {
             if crate::workshop::is_subscribed_query(query_type) {
