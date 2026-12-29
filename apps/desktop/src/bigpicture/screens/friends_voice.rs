@@ -1109,6 +1109,17 @@ fn voice_review_galleys(ui: &Ui, width: f32, view_height: f32, s: f32,
     (title, description)
 }
 
+// The channel is measured before its optional group context. On a short
+// aperture the secondary line can elide or yield, never the channel,
+// full consent disclosure, or either minimum-size decision.
+fn voice_review_group_line(ui: &Ui, width: f32, height: f32, s: f32,
+    title: &VoiceGalley, disclosure: &VoiceGalley, group: Option<&str>) -> Option<VoiceGalley> {
+    let group = voice_wrapped_text(ui, group?, w::font_medium(17.0 * s), width, 1);
+    let controls = 2.0 * (56.0 * s).max(paint::MIN_HIT_TARGET_PX) + 5.0 * s;
+    (title.size().y + group.size().y + disclosure.size().y + controls + 47.0 * s <= height)
+        .then_some(group)
+}
+
 // Keep the full disclosure and both controls at minimum hit height. Only
 // compact an otherwise physically unreachable review, never omit the
 // disclaimer or allow a clipped confirmation. The ordinary scale remains
@@ -1336,6 +1347,57 @@ fn leave_row_id(scope: VoiceCallScope, visit: u64) -> Id {
     voice_id((scope, visit, "leave"))
 }
 
+fn room_row_id(session: Option<VoiceSessionScope>, group: u64, room: u64, ticket: Option<VoiceRoomTicket>) -> Id {
+    voice_id((session, group, room, ticket, "room"))
+}
+
+type RoomLeaveBookmark = (RoomLeaveFocus, LeaveReceipt);
+
+// Presentation only. The request latch still owns dispatch and receipt
+// handling. This holds the same private delivery, never a generic end.
+#[derive(Clone, Copy)]
+struct RoomLeaveFocus {
+    place: FeedbackPlace,
+    call: VoiceCallScope,
+    ticket: VoiceRoomTicket,
+    step: RoomLeaveStep,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RoomLeaveStep { Wait, EmptyFence, Return }
+
+impl RoomLeaveFocus {
+    fn observe(self, place: FeedbackPlace, state: &State, ticket: Option<VoiceRoomTicket>,
+        status: LeaveStatus, focus: Option<Id>) -> Option<RoomLeaveStep> {
+        let origin = leave_row_id(self.call, place.visit);
+        let destination = room_row_id(Some(place.session), self.ticket.group, self.ticket.room, ticket);
+        let same_frame = place.frame == self.place.frame;
+        if !place.follows(self.place) || session_scope(state) != Some(place.session)
+            || self.call.session != place.session || place.view != View::Group(self.ticket.group)
+            || !self.ticket.identifies(place.session) || self.ticket.target() != self.call.target
+            || ticket != Some(self.ticket)
+            || !target_allowed(state, self.ticket.target())
+            || focus != Some(if self.step == RoomLeaveStep::Return { destination } else { origin })
+            || self.step == RoomLeaveStep::Return && !same_frame
+            || state.voice_call_scope.is_some_and(|now| now != self.call)
+            || state.voice.call.as_ref().is_some_and(|raw| raw.target != self.call.target)
+        {
+            return None;
+        }
+        match (status, call_slot_empty(state)) {
+            (LeaveStatus::ProcessedLocally, true) => Some(RoomLeaveStep::Return),
+            // State and Scope publication can get to the UI before the private
+            // delivery is marked. Carry only across that fenced real frame.
+            (LeaveStatus::Queued | LeaveStatus::Processing, true)
+                if self.step == RoomLeaveStep::Wait || self.step == RoomLeaveStep::EmptyFence && same_frame
+                => Some(RoomLeaveStep::EmptyFence),
+            (LeaveStatus::Queued | LeaveStatus::Processing | LeaveStatus::ProcessedLocally, false)
+                if self.step == RoomLeaveStep::Wait => Some(RoomLeaveStep::Wait),
+            _ => None,
+        }
+    }
+}
+
 struct Panel {
     left: f32,
     width: f32,
@@ -1497,19 +1559,27 @@ impl Panel {
         self.guard_hit(bp, ui, witness_id, bounds, hit, None).is_some()
     }
 
-    fn review_content(&mut self, ui: &Ui, title: &str, description: &str) -> Rect {
+    fn review_content(&mut self, ui: &Ui, title: &str, description: &str, group: Option<&str>) -> Rect {
         let (title, description) = voice_review_galleys(ui, self.width, self.clip.height(),
             self.scale, title, description);
+        let group = voice_review_group_line(ui, self.width, self.clip.height(), self.scale,
+            &title, &description, group);
         let painter = ui.painter().with_clip_rect(self.clip);
         let title_pos = pos2(self.left, self.y + 7.0 * self.scale);
-        let title_bounds = Rect::from_min_size(title_pos, title.size());
-        self.y += title_bounds.height() + 22.0 * self.scale;
+        let mut review = Rect::from_min_size(title_pos, title.size());
+        self.y += title.size().y + 22.0 * self.scale;
         painter.galley(title_pos, title, SpPalette::HIGH_EMPHASIS);
+        if let Some(group) = group {
+            let group_pos = review.left_bottom() + vec2(0.0, 3.0 * self.scale);
+            review = review.union(Rect::from_min_size(group_pos, group.size()));
+            self.y += group.size().y + 3.0 * self.scale;
+            painter.galley(group_pos, group, SpPalette::GREYNEUTRAL_11);
+        }
         let desc_pos = pos2(self.left, self.y + 7.0 * self.scale);
         let desc_bounds = Rect::from_min_size(desc_pos, description.size());
         self.y += desc_bounds.height() + 22.0 * self.scale;
         painter.galley(desc_pos, description, SpPalette::GREYNEUTRAL_11);
-        title_bounds.union(desc_bounds)
+        review.union(desc_bounds)
     }
 
     /// Pointer uses the actual full rail; controller gets independent focusable
@@ -1670,16 +1740,19 @@ impl Panel {
     }
 }
 
+fn room_voice_names(state: &State, group: u64, room: u64) -> (String, Option<String>) {
+    let channel = super::group_voice::current_room(state, group, room)
+        .map(super::group_voice::room_display_name)
+        .unwrap_or_else(|| t!("Voice channel").to_string());
+    (channel, super::group_voice::current_group_display_name(state, group))
+}
+
 fn target_name(state: &State, target: CallTarget) -> String {
     match target {
         CallTarget::Friend(id) if is_friend(state, id) => state.persona(id).display_name(),
         CallTarget::Room { group, room } => {
-            let name = super::group_voice::current_room(state, group, room)
-                .map(super::group_voice::room_display_name)
-                .unwrap_or_else(|| t!("Voice channel").to_string());
-            // The group is part of the actual target, not the same-name
-            // room label. Keep its context in reviews and active call links.
-            match super::group_voice::current_group_display_name(state, group) {
+            let (name, group_name) = room_voice_names(state, group, room);
+            match group_name {
                 Some(group_name) => format!("{group_name} · {name}"),
                 None => name,
             }
@@ -2023,19 +2096,19 @@ impl Controls {
 
     fn confirmation(&mut self, panel: &mut Panel, bp: &mut BigPicture, ui: &Ui, f: &Frame) {
         let Some(p) = self.pending else { return };
-        let (title, description) = match p.action {
-            Confirm::Start(target) => (target_name(&f.app.state, target),
+        let ((title, group), description) = match p.action {
+            Confirm::Start(target) => ((target_name(&f.app.state, target), None),
                 t!("Start voice in listening mode? Your microphone stays off.")),
-            Confirm::JoinRoom(ticket) => (target_name(&f.app.state, ticket.target()),
+            Confirm::JoinRoom(ticket) => (room_voice_names(&f.app.state, ticket.group, ticket.room),
                 t!("Start voice in listening mode? Your microphone stays off.")),
-            Confirm::Accept(ticket) => (target_name(&f.app.state, CallTarget::Friend(ticket.peer)),
+            Confirm::Accept(ticket) => ((target_name(&f.app.state, CallTarget::Friend(ticket.peer)), None),
                 t!("Answer in listening mode? Your microphone stays off.")),
-            Confirm::Microphone(..) => (t!("Microphone permission").to_owned(),
+            Confirm::Microphone(..) => ((t!("Microphone permission").to_owned(), None),
                 t!("Allow others in this call to hear your microphone?")),
         };
         let normal_scale = panel.scale;
         panel.scale = voice_review_fit_scale(ui, panel.width, panel.clip.height(), normal_scale, &title, description);
-        let review = panel.review_content(ui, &title, description);
+        let review = panel.review_content(ui, &title, description, group.as_deref());
         let cancel = panel.row(bp, ui, confirmation_id(p.action, "confirm-cancel"), t!("Cancel"), None, None, false, true);
         let label = match p.action {
             Confirm::Start(_) | Confirm::JoinRoom(_) => t!("Confirm and start listening"),
@@ -2128,8 +2201,17 @@ impl Controls {
                     match cmd {
                         Command::VoiceScoped(scope, VoiceOp::Leave) => {
                             let receipt = f.app.client.try_leave_voice_call(scope);
+                            let room_focus = place.zip(receipt.as_ref()).and_then(|(place, receipt)| {
+                                let CallTarget::Room { group, room } = scope.target else { return None };
+                                let ticket = f.app.client.voice_room_ticket(scope.session, group, room)
+                                    .filter(|ticket| current_room_ticket(&f.app.state, &f.app.client, *ticket))?;
+                                Some((RoomLeaveFocus { place, call: scope, ticket, step: RoomLeaveStep::Wait }, receipt.clone()))
+                            });
                             requests.submit_leave(scope, f.now, receipt);
                             ui.ctx().data_mut(|d| {
+                                let key = voice_id("room-leave-focus");
+                                if let Some(focus) = room_focus { d.insert_temp(key, focus); }
+                                else { d.remove::<RoomLeaveBookmark>(key); }
                                 d.insert_temp(request_key, requests);
                                 if let Some(requested) = requested {
                                     d.insert_temp(voice_id("call-feedback"), requested);
@@ -2963,6 +3045,7 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         if expanded {
             // Stay exclusive for admission, microphone grants and edits.
             // The separately scoped safety actions above never grant access.
+            ui.ctx().data_mut(|d| d.remove::<RoomLeaveBookmark>(voice_id("room-leave-focus")));
             controls.finish(&mut panel, ui, f);
             return (panel.y-top+24.0*panel.scale).max(f.view.height());
         }
@@ -3050,28 +3133,66 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         }
         View::Group(group) => {
             let rooms = super::group_voice::rooms(state, group);
+            let focus_key = voice_id("room-leave-focus");
+            let previous = ui.ctx().data(|d| d.get_temp::<RoomLeaveBookmark>(focus_key));
+            let mut next = None;
             if rooms.is_empty() { panel.text(ui, t!("No voice channels available"), false); }
             for room in rooms {
                 let ticket = controls.session.and_then(|session|
                     f.app.client.voice_room_ticket(session, group, room.id))
                     .filter(|ticket| current_room_ticket(state, &f.app.client, *ticket));
-                let key = voice_id((controls.session, group, room.id, ticket, "room"));
+                let key = room_row_id(controls.session, group, room.id, ticket);
                 // A cached group roster without the current unique room lease
                 // is not current membership (including after reconnect).
                 let members = room_member_caption(room.members, ticket.is_some());
                 let target = CallTarget::Room { group, room: room.id };
+                let ready = call_slot_empty(state) && ticket.is_some() && controls.requests.ordinary_ready();
+                let handoff = previous.as_ref().and_then(|(focus, receipt)| {
+                    if focus.ticket.target() != target || panel.width < paint::MIN_HIT_TARGET_PX {
+                        return None;
+                    }
+                    let place = controls.feedback_place()?;
+                    let step = focus.observe(place, state, ticket, receipt.status_for(focus.call)?, bp.focus.current)?;
+                    if step == RoomLeaveStep::Return && !ready
+                        || step == RoomLeaveStep::EmptyFence && !controls.block_panel { return None; }
+                    next = Some((RoomLeaveFocus { place, step, ..*focus }, receipt.clone()));
+                    Some((*focus, step))
+                });
                 if call_scope(state).is_some_and(|call| call.target == target) { continue; }
                 let action = visible_admission.filter(|a| a.target() == target)
                     .map_or(t!("Join voice"), |a| request_label(f.now, a.since));
-                if panel.card(bp, ui, key, &room.name, members.as_deref(), Some(action), false,
-                    call_slot_empty(state) && ticket.is_some() && controls.requests.ordinary_ready()) {
-                    if let Some(ticket) = ticket {
-                        controls.activate(bp, key, Confirm::JoinRoom(ticket));
+                match handoff {
+                    Some((focus, step @ (RoomLeaveStep::Wait | RoomLeaveStep::EmptyFence))) => {
+                        // State and Scope can retire one at a time. Keep only
+                        // a passive navigation anchor for the old Leave row.
+                        panel.card_with_readout_focus(bp, ui, leave_row_id(focus.call, controls.visit),
+                            &room.name, members.as_deref(), Some(t!("Pending")), false, false, true);
+                        if step == RoomLeaveStep::EmptyFence { ui.ctx().request_repaint(); }
+                    }
+                    Some((focus, RoomLeaveStep::Return)) => {
+                        if focus.step != RoomLeaveStep::Return { restore_dismissed_origin(bp, key); }
+                        // All passes of this transfer frame are navigation
+                        // only. The returning Join must earn a fresh witness.
+                        panel.card_with_readout_focus(bp, ui, key, &room.name, members.as_deref(),
+                            Some(action), false, false, true);
+                        ui.ctx().request_repaint();
+                    }
+                    None => {
+                        if panel.card(bp, ui, key, &room.name, members.as_deref(), Some(action), false, ready)
+                            && let Some(ticket) = ticket {
+                            controls.activate(bp, key, Confirm::JoinRoom(ticket));
+                        }
                     }
                 }
                 if ticket.is_none() {
                     panel.stage_text(ui, t!("Voice session is not ready. Please reconnect."), false);
                 }
+            }
+            if previous.is_some() {
+                ui.ctx().data_mut(|d| {
+                    if let Some(focus) = next { d.insert_temp(focus_key, focus); }
+                    else { d.remove::<RoomLeaveBookmark>(focus_key); }
+                });
             }
         }
     }
@@ -3156,6 +3277,37 @@ mod tests {
                 assert!(!disclosure.elided && total <= measured_height && button >= paint::MIN_HIT_TARGET_PX);
                 if measured_height == 480.0 { assert_eq!(fitted, requested); }
                 if measured_height == 220.0 { assert!(fitted < requested); }
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_room_review_group_cannot_consume_channel_or_controls() {
+        let ctx = egui::Context::default();
+        let channel = "Squad 08";
+        let group = "SyntheticUnbrokenGroupName".repeat(40);
+        let description = "Start voice in listening mode? Your microphone stays off.";
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for width in [200.0, 254.0, 480.0] {
+                for height in [220.0, 360.0, 480.0] {
+                    for scale in [1.0, 1.25, 1.42, 1.5] {
+                        let s = voice_review_fit_scale(ui, width, height, scale, channel, description);
+                        let (title, disclosure) = voice_review_galleys(ui, width, height, s, channel, description);
+                        let group = voice_review_group_line(ui, width, height, s, &title, &disclosure, Some(&group));
+                        let button = (56.0 * s).max(paint::MIN_HIT_TARGET_PX);
+                        let usable = title.size().y + disclosure.size().y + 2.0 * button + 49.0 * s;
+                        assert_eq!(title.text(), channel);
+                        assert!(!title.elided && !disclosure.elided && usable <= height);
+                        assert!(button >= paint::MIN_HIT_TARGET_PX);
+                        if height == 480.0 { assert!(group.is_some()); }
+                        if let Some(group) = group {
+                            assert_eq!(group.rows.len(), 1);
+                            assert!(group.elided);
+                            assert!(usable + group.size().y + 3.0 * s <= height + 0.01);
+                        }
+                    }
+                }
             }
         });
         output.textures_delta.clear();
@@ -3667,6 +3819,8 @@ mod tests {
         }
         assert_eq!(target_name(&state, CallTarget::Room { group: 22, room: 8 }), "Group A · Same name");
         assert_eq!(target_name(&state, CallTarget::Room { group: 23, room: 8 }), "Group B · Same name");
+        assert_eq!(room_voice_names(&state, 22, 8), ("Same name".to_owned(), Some("Group A".to_owned())));
+        assert_eq!(room_voice_names(&state, 23, 8), ("Same name".to_owned(), Some("Group B".to_owned())));
         let room = state.chat_groups.get_mut(&23).unwrap().rooms.first_mut().unwrap();
         room.name = "  ".into();
         assert_eq!(target_name(&state, CallTarget::Room { group: 23, room: 8 }),
@@ -3684,7 +3838,7 @@ mod tests {
         let refreshed = VoiceRoomTicket { lease: 5, ..old };
         let view = View::Group(22);
         let surface = VoiceSurface { view, session: Some(session), call: None, call_presentation: None, ..w26_surface() };
-        let row = |ticket: VoiceRoomTicket| voice_id((Some(session), ticket.group, ticket.room, Some(ticket), "room"))
+        let row = |ticket: VoiceRoomTicket| room_row_id(Some(session), ticket.group, ticket.room, Some(ticket))
             .with(("Same name", Some(t!("Join voice"))));
         let paint = w26_paint();
         let center = paint.rect.center();
@@ -4992,7 +5146,7 @@ mod tests {
         let replacement = leave_row_id(VoiceCallScope { generation: 10, ..call }, 11);
         let fallback = Id::new("voice-fallback");
         let mut focus = Focus::default();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             focus.begin(ui, None, true);
             focus.current = Some(leave);
             let rect = Rect::from_min_size(ui.min_rect().min, vec2(260.0, 70.0));
@@ -5007,6 +5161,7 @@ mod tests {
             assert_eq!(focus.current, Some(leave));
             assert!(!focus.controller_press_on(leave));
         });
+        output.textures_delta.clear();
 
         let surface = VoiceSurface { visit: 11, call: Some(call), ..w26_surface() };
         let waiting = VoiceGate::new(None, surface, 20, true, false);
@@ -5017,6 +5172,58 @@ mod tests {
         let mut settled = VoiceGate::new(Some(receipt.next), surface, 22, true, false);
         let proof = settled.observe(leave, w26_paint(), &[], false);
         assert!(settled.permit(&proof, false, false));
+    }
+
+    #[test]
+    fn w52_group_leave_focus_needs_processed_exact_receipt_and_empty_slot() {
+        let (mut state, session, call) = w17_state(w36_room());
+        w52_current_rooms(&mut state);
+        let ticket = VoiceRoomTicket { session, group: 22, room: 8, lease: 4 };
+        let place = FeedbackPlace { view: View::Group(22), session, visit: 11, frame: 30 };
+        let first = RoomLeaveFocus { place, call, ticket, step: RoomLeaveStep::Wait };
+        let next = FeedbackPlace { frame: 31, ..place };
+        let leave = Some(leave_row_id(call, place.visit));
+        let join = Some(room_row_id(Some(session), ticket.group, ticket.room, Some(ticket)));
+        assert_eq!(first.observe(next, &state, Some(ticket), LeaveStatus::Queued, leave), Some(RoomLeaveStep::Wait));
+
+        // Either half alone keeps the presentation inert, not a restored Join.
+        let raw = state.voice.call.take().unwrap();
+        assert_eq!(first.observe(next, &state, Some(ticket), LeaveStatus::ProcessedLocally, leave), Some(RoomLeaveStep::Wait));
+        state.voice.call = Some(raw);
+        state.voice_call_scope = None;
+        assert_eq!(first.observe(next, &state, Some(ticket), LeaveStatus::ProcessedLocally, leave), Some(RoomLeaveStep::Wait));
+        state.voice_call_scope = Some(VoiceCallScope { generation: call.generation + 1, ..call });
+        assert_eq!(first.observe(next, &state, Some(ticket), LeaveStatus::ProcessedLocally, leave), None);
+        state.voice.call = None;
+        state.voice_call_scope = None;
+
+        for status in [LeaveStatus::Rejected, LeaveStatus::Unconfirmed] {
+            assert_eq!(first.observe(next, &state, Some(ticket), status, leave), None);
+        }
+        let settled = FeedbackPlace { frame: 32, ..next };
+        let fenced = RoomLeaveFocus { place: next, step: RoomLeaveStep::EmptyFence, ..first };
+        for pending in [LeaveStatus::Queued, LeaveStatus::Processing] {
+            assert_eq!(first.observe(next, &state, Some(ticket), pending, leave), Some(RoomLeaveStep::EmptyFence));
+            assert_eq!(fenced.observe(next, &state, Some(ticket), pending, leave), Some(RoomLeaveStep::EmptyFence));
+            assert_eq!(fenced.observe(settled, &state, Some(ticket), pending, leave), None);
+        }
+        assert_eq!(fenced.observe(settled, &state, Some(ticket), LeaveStatus::ProcessedLocally, leave),
+            Some(RoomLeaveStep::Return));
+        for unsafe_ticket in [None, Some(VoiceRoomTicket { room: 9, ..ticket }), Some(VoiceRoomTicket { lease: 5, ..ticket })] {
+            assert_eq!(first.observe(next, &state, unsafe_ticket, LeaveStatus::ProcessedLocally, leave), None);
+        }
+        for elsewhere in [FeedbackPlace { visit: 12, ..next }, FeedbackPlace { view: View::Group(23), ..next },
+            FeedbackPlace { frame: 32, ..next }] {
+            assert_eq!(first.observe(elsewhere, &state, Some(ticket), LeaveStatus::ProcessedLocally, leave), None);
+        }
+        assert_eq!(first.observe(next, &state, Some(ticket), LeaveStatus::ProcessedLocally, join), None);
+        assert_eq!(first.observe(next, &state, Some(ticket), LeaveStatus::ProcessedLocally, leave), Some(RoomLeaveStep::Return));
+        let returned = RoomLeaveFocus { place: next, step: RoomLeaveStep::Return, ..first };
+        assert_eq!(returned.observe(next, &state, Some(ticket), LeaveStatus::ProcessedLocally, join), Some(RoomLeaveStep::Return));
+        assert_eq!(returned.observe(FeedbackPlace { frame: 32, ..next },
+            &state, Some(ticket), LeaveStatus::ProcessedLocally, join), None);
+        state.chat_groups.remove(&ticket.group);
+        assert_eq!(first.observe(next, &state, Some(ticket), LeaveStatus::ProcessedLocally, leave), None);
     }
 
     #[test]
