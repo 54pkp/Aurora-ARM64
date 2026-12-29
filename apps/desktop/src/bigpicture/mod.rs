@@ -5875,11 +5875,15 @@ fn recording_game_cover(app: &SteamApp, bp: &BigPicture, app_id: u32) -> bool {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn recording_uncovered(app: &SteamApp, bp: &BigPicture, app_id: u32, now: f64) -> bool {
+    !bp.guide_chord_sheet && game_scene_clear_except_guide_sheet(app, bp, app_id, now)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn game_scene_clear_except_guide_sheet(app: &SteamApp, bp: &BigPicture, app_id: u32, now: f64) -> bool {
     bp.active && bp.playback == Playback::Steam(app_id)
         && bp.focus_arbitrator.active_game_for_focus_restore() == Some(app_id)
         && !recording_game_cover(app, bp, app_id)
         && !recording_private_cover(app, bp)
-        && !bp.guide_chord_sheet
         && bp.game_gear_menu.is_none()
         && bp.library_filter_drawer.is_none()
         && !bp.level_hud.alive(bp.level_hud.presentation_time(now))
@@ -5887,40 +5891,89 @@ fn recording_uncovered(app: &SteamApp, bp: &BigPicture, app_id: u32, now: f64) -
         && !bp.queued.iter().any(|p| matches!(p, Press::ToggleOsk))
 }
 
+/// Common read-only conditions. A candidate here is not admission: the real
+/// route also rejects an open Guide sheet and independently verifies its source.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn screenshot_route_precheck(
+    app: &SteamApp,
+    bp: &BigPicture,
+    ctx: &egui::Context,
+) -> Option<RecordingIdentity> {
+    let launch @ (_, app_id, _) = recording_identity(app)?;
+    let now = ctx.input(|i| i.time);
+    (client::ingame::parent_screenshot_allowed()
+        && ctx.viewport_id() == egui::ViewportId::ROOT
+        && !settings::quick_chat_host::private_surface(bp, ctx)
+        && !input::menu_chords::modal_fenced(ctx)
+        && game_scene_clear_except_guide_sheet(app, bp, app_id, now)
+        && !app.recording_ui.has_review()
+        && !app.recording_ui.awaiting_return())
+        .then_some(launch)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn screenshot_recording_idle(manager: &RecordingManager, launch: RecordingIdentity) -> bool {
+    // Never compete with a capture intention, pending recording startup or
+    // save. Unknown policy/cache is not authorization.
+    matches!(manager.state(), RecordingState::Idle)
+        && !manager.is_saving()
+        && manager.active_scope().is_none()
+        && matches!(
+            try_effective_recording_mode(Some(launch), manager.config().mode),
+            Some(RecordingMode::Off | RecordingMode::Manual)
+        )
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn screenshot_includes_ui(app: &SteamApp, owner: u64) -> bool {
+    app.prefs.bp_screenshot_include_ui && app.prefs.bp_screenshot_include_ui_owner == owner
+}
+
 /// Screenshot authorization is the actual current public game scene, never
 /// just an AppID or cached recording metadata. No desktop or guest fallback.
 pub(crate) fn screenshot_route_identity(app: &SteamApp, ctx: &egui::Context) -> Option<crate::overlay::shot_route::Identity> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
-        let (owner, app_id, revision) = recording_identity(app)?;
-        let now = ctx.input(|i|i.time);
-        if !client::ingame::parent_screenshot_allowed()
-            || ctx.viewport_id()!=egui::ViewportId::ROOT
-            || settings::quick_chat_host::private_surface(&app.bigpicture,ctx)
-            || input::menu_chords::modal_fenced(ctx)
-            || !recording_uncovered(app, &app.bigpicture, app_id, now)
-            || app.recording_ui.has_review()
-            || app.recording_ui.awaiting_return()
-        { return None; }
+        let bp = &app.bigpicture;
+        if bp.guide_chord_sheet { return None; }
+        let launch @ (owner, app_id, revision) = screenshot_route_precheck(app, bp, ctx)?;
         let manager = RecordingManager::global().try_lock().ok()?;
-        // Never compete with a capture intention, pending recording startup or
-        // save. Unknown policy/cache is not authorization.
-        if !matches!(manager.state(), RecordingState::Idle)
-            || manager.is_saving() || manager.active_scope().is_some()
-            || !matches!(try_effective_recording_mode(Some((owner, app_id, revision)), manager.config().mode),
-                Some(RecordingMode::Off | RecordingMode::Manual))
-        { return None; }
+        if !screenshot_recording_idle(&manager, launch) { return None; }
         drop(manager);
         let (login_generation, game_instance) = app.qam_identity_epochs();
         Some(crate::overlay::shot_route::Identity {
             owner, app: app_id, revision, login: app.state.launch_epoch,
             login_generation, game_instance,
-            include_ui: app.prefs.bp_screenshot_include_ui
-                && app.prefs.bp_screenshot_include_ui_owner == owner,
+            include_ui: screenshot_includes_ui(app, owner),
         })
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     { let _ = (app, ctx); None }
+}
+
+/// Guide paint cannot acquire or refresh capture proof. At most explain that
+/// the game-only chord belongs in uncovered play, with a fresh press there.
+/// In particular, the UI-inclusive path has a separate public Hook witness.
+fn guide_screenshot_hint(
+    app: &SteamApp,
+    bp: &BigPicture,
+    ctx: &egui::Context,
+) -> steam_skin_overlay::GuideScreenshotHint {
+    use steam_skin_overlay::GuideScreenshotHint;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        if bp.guide_chord_sheet
+            && let Some(launch @ (owner, _, _)) = screenshot_route_precheck(app, bp, ctx)
+            && !screenshot_includes_ui(app, owner)
+            && let Some(manager) = RecordingManager::try_global().and_then(|manager| manager.try_lock().ok())
+            && screenshot_recording_idle(&manager, launch)
+        {
+            return GuideScreenshotHint::ReturnToGame;
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let _ = (app, bp, ctx);
+    GuideScreenshotHint::Unavailable
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -11830,6 +11883,7 @@ impl BigPicture {
                 1.0,
                 self.active_glyph_family(pad_mode),
                 show_save30_shortcut(f.app, self, now),
+                guide_screenshot_hint(f.app, self, &ctx),
             );
         }
         let intro_reduced_motion=paint::is_reduced_motion_ctx(ui.ctx());

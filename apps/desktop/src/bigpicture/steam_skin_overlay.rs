@@ -1215,6 +1215,17 @@ pub(crate) fn paint_steam_toast_at(
 // 3. Hold-Guide Shortcut Chord Cheat-Sheet Overlay
 // ---------------------------------------------------------------------------
 
+/// Screenshot disclosure on a covered cheat sheet. Neither variant admits a
+/// capture; only ROOT's normal input and capture route can do that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GuideScreenshotHint {
+    Unavailable,
+    #[cfg_attr(not(any(test, all(target_os = "linux", target_arch = "aarch64"))), allow(dead_code))]
+    ReturnToGame,
+}
+
+const SCREENSHOT_CHORD_INDEX: usize = 2;
+
 /// A single SteamOS Guide-chord shortcut entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ChordEntry {
@@ -1486,8 +1497,15 @@ fn paint_chord_glyph(
     rect
 }
 
-fn displayed_guide_chords(family: paint::GlyphFamily, save30_available: bool) -> [ChordEntry; 8] {
+fn displayed_guide_chords(
+    family: paint::GlyphFamily,
+    save30_available: bool,
+    screenshot_hint: GuideScreenshotHint,
+) -> [ChordEntry; 8] {
     let mut entries = guide_chords_for_family(family);
+    if screenshot_hint == GuideScreenshotHint::Unavailable {
+        entries[SCREENSHOT_CHORD_INDEX].key_glyph = "";
+    }
     if !save30_available && let Some(replay) = entries.iter_mut().find(|entry| entry.action_label == "Save 30s clip") {
         *replay = ChordEntry { key_glyph: "", round_glyph: false, action_label: "" };
     }
@@ -1499,11 +1517,11 @@ pub(crate) fn paint_chord_sheet(
     painter: &Painter,
     viewport: Rect,
     opacity: f32,
+    screenshot_hint: GuideScreenshotHint,
 ) -> ChordSheetLayout {
     let family = paint::GlyphFamily::from_pad_mode(true, super::input::swapped_ab());
-    // This caller draws in the already-open in-game overlay and supplies no
-    // live ROOT admission witness. Keep the shortcut explanatory, not enabled.
-    paint_chord_sheet_for_family(painter, viewport, opacity, family, false)
+    // The overlay has no live ROOT replay admission witness.
+    paint_chord_sheet_for_family(painter, viewport, opacity, family, false, screenshot_hint)
 }
 
 /// Paint the centered hold-Guide shortcut chord cheat-sheet overlay adapted to `family`.
@@ -1513,9 +1531,10 @@ pub(crate) fn paint_chord_sheet_for_family(
     opacity: f32,
     family: paint::GlyphFamily,
     save30_available: bool,
+    screenshot_hint: GuideScreenshotHint,
 ) -> ChordSheetLayout {
     let viewport = sanitize_viewport(viewport);
-    let entries = displayed_guide_chords(family, save30_available);
+    let entries = displayed_guide_chords(family, save30_available, screenshot_hint);
     let layout = compute_chord_sheet_layout_with_entries(viewport, &entries);
     let guide_label = family.guide_glyph();
     let alpha = if opacity.is_finite() {
@@ -1599,7 +1618,7 @@ pub(crate) fn paint_chord_sheet_for_family(
     }
 
     // Chord cells.
-    for cell in &layout.cells {
+    for (index, cell) in layout.cells.iter().enumerate() {
         if !cell.rect.is_positive() {
             continue;
         }
@@ -1623,6 +1642,17 @@ pub(crate) fn paint_chord_sheet_for_family(
 
         let cell_painter = modal_painter.with_clip_rect(cell.rect.intersect(modal_painter.clip_rect()));
         let pad = (12.0_f32).min(cell.rect.width() * 0.05);
+        let screenshot = index == SCREENSHOT_CHORD_INDEX;
+        if screenshot && screenshot_hint == GuideScreenshotHint::Unavailable {
+            let band = cell.rect.shrink2(vec2(pad, 0.0));
+            let caption = format!("{}: {}", i18n::t!("Screenshot"), i18n::t!("Unavailable"));
+            super::steam_skin_views::fit_label(
+                &cell_painter, band, Align2::CENTER_CENTER, &caption,
+                w::font_medium((14.0_f32).min((cell.rect.height() * 0.36).max(9.0))),
+                COLOR_TEXT_SECONDARY.gamma_multiply(alpha),
+            );
+            continue;
+        }
         if cell.entry.key_glyph.is_empty() {
             // Retain this cell's geometry, but do not paint a chord or invite
             // input when the current replay admission cannot be confirmed.
@@ -1637,6 +1667,17 @@ pub(crate) fn paint_chord_sheet_for_family(
         }
         let glyph_h = (28.0_f32).min(cell.rect.height() * 0.62);
         let (key_glyph, action_label) = localized_chord_copy(&cell.entry);
+        // Put the condition first so that even narrow layouts never present
+        // the reference chord as an action available through this sheet.
+        let reference_caption;
+        let action_label = if screenshot {
+            reference_caption = format!("{}: {}", i18n::t!("Return to game"), action_label);
+            reference_caption.as_str()
+        } else {
+            action_label
+        };
+        let glyph_alpha = if screenshot { alpha * 0.72 } else { alpha };
+        let action_ink = if screenshot { COLOR_TEXT_SECONDARY } else { COLOR_TEXT_PRIMARY };
         let action_font = w::font_medium((14.0_f32).min((cell.rect.height() * 0.36).max(9.0)));
         let cap_font = w::font_bold((glyph_h * 0.48).clamp(8.0, 15.0));
         let guide_width = (paint::text_width(&cell_painter, guide_label, cap_font.clone())
@@ -1660,7 +1701,7 @@ pub(crate) fn paint_chord_sheet_for_family(
             guide_label,
             false,
             glyph_h,
-            alpha,
+            glyph_alpha,
             true,
         );
 
@@ -1670,7 +1711,7 @@ pub(crate) fn paint_chord_sheet_for_family(
             Align2::CENTER_CENTER,
             "+",
             w::font_bold((14.0_f32).min(glyph_h * 0.55).max(8.0)),
-            COLOR_TEXT_SECONDARY.gamma_multiply(alpha),
+            COLOR_TEXT_SECONDARY.gamma_multiply(glyph_alpha),
         );
 
         let key_rect = paint_chord_glyph(
@@ -1680,7 +1721,7 @@ pub(crate) fn paint_chord_sheet_for_family(
             key_glyph,
             cell.entry.round_glyph,
             glyph_h,
-            alpha,
+            glyph_alpha,
             false,
         );
 
@@ -1694,7 +1735,7 @@ pub(crate) fn paint_chord_sheet_for_family(
         );
         super::steam_skin_views::fit_label(
             &cell_painter, band, Align2::LEFT_CENTER, action_label,
-            action_font, COLOR_TEXT_PRIMARY.gamma_multiply(alpha),
+            action_font, action_ink.gamma_multiply(alpha),
         );
     }
 
@@ -2403,14 +2444,92 @@ mod tests {
     #[test]
     fn w40_chord_sheet_without_live_replay_has_no_save_key() {
         let family = paint::GlyphFamily::Xbox;
-        let unavailable = displayed_guide_chords(family, false);
-        let available = displayed_guide_chords(family, true);
+        let unavailable = displayed_guide_chords(family, false, GuideScreenshotHint::Unavailable);
+        let available = displayed_guide_chords(family, true, GuideScreenshotHint::Unavailable);
         assert!(unavailable.iter().all(|entry| entry.action_label != "Save 30s clip"));
         assert_eq!(unavailable[3].key_glyph, "");
         assert_eq!(available[3].key_glyph, family.select_glyph());
         assert_eq!(available[3].action_label, "Save 30s clip");
         for i in [0, 1, 2, 4, 5, 6, 7] {
             assert_eq!(unavailable[i], available[i]);
+        }
+    }
+
+    #[test]
+    fn w52_screenshot_disclosure_keeps_replay_independent_and_preserves_geometry() {
+        for family in [
+            paint::GlyphFamily::Xbox,
+            paint::GlyphFamily::Nintendo,
+            paint::GlyphFamily::PlayStation,
+            paint::GlyphFamily::SteamDeck,
+            paint::GlyphFamily::Keyboard,
+        ] {
+            let original = guide_chords_for_family(family);
+            for replay in [false, true] {
+                let blocked = displayed_guide_chords(family, replay, GuideScreenshotHint::Unavailable);
+                let reference = displayed_guide_chords(family, replay, GuideScreenshotHint::ReturnToGame);
+                assert_eq!(blocked[SCREENSHOT_CHORD_INDEX].key_glyph, "");
+                assert_eq!(blocked[SCREENSHOT_CHORD_INDEX].action_label, "Screenshot");
+                assert_eq!(reference[SCREENSHOT_CHORD_INDEX], original[SCREENSHOT_CHORD_INDEX]);
+                assert_eq!(reference[3].key_glyph.is_empty(), !replay);
+                for index in [0, 1, 3, 4, 5, 6, 7] {
+                    assert_eq!(blocked[index], reference[index]);
+                }
+                for (width, height) in [(1280.0, 800.0), (800.0, 450.0), (640.0, 360.0)] {
+                    for scale in [1.0, 1.25, 1.42, 1.5] {
+                        let view = viewport(width / scale, height / scale);
+                        let a = compute_chord_sheet_layout_with_entries(view, &blocked);
+                        let b = compute_chord_sheet_layout_with_entries(view, &reference);
+                        assert_eq!(a.cells.len(), b.cells.len());
+                        for (hidden, shown) in a.cells.iter().zip(&b.cells) {
+                            assert_eq!(hidden.rect, shown.rect);
+                            assert!(view.contains_rect(hidden.rect));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_screenshot_painter_only_draws_a_chord_with_the_return_caption() {
+        let ctx = egui::Context::default();
+        // Register the painter's named weights without probing installed fonts.
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&egui::FontFamily::Proportional].clone();
+        for family in [ui::theme::medium(), ui::theme::bold()] {
+            fonts.families.insert(family, proportional.clone());
+        }
+        ctx.set_fonts(fonts);
+        let view = viewport(1280.0, 800.0);
+        for hint in [GuideScreenshotHint::Unavailable, GuideScreenshotHint::ReturnToGame] {
+            let mut rect = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                let focused = ui.ctx().memory(|m| m.focused());
+                let layout = paint_chord_sheet_for_family(
+                    ui.painter(), view, 1.0, paint::GlyphFamily::Xbox, true, hint,
+                );
+                rect = Some(layout.cells[SCREENSHOT_CHORD_INDEX].rect);
+                assert_eq!(ui.ctx().memory(|m| m.focused()), focused);
+            });
+            let rect = rect.expect("screenshot row painted");
+            let texts: Vec<&str> = out.shapes.iter()
+                .filter(|shape| rect.contains_rect(shape.clip_rect) && shape.clip_rect.is_positive())
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text()),
+                    _ => None,
+                }).collect();
+            let (caption, glyph) = match hint {
+                GuideScreenshotHint::Unavailable =>
+                    (format!("{}: {}", i18n::t!("Screenshot"), i18n::t!("Unavailable")), false),
+                GuideScreenshotHint::ReturnToGame =>
+                    (format!("{}: {}", i18n::t!("Return to game"), i18n::t!("Screenshot")), true),
+            };
+            assert!(texts.contains(&caption.as_str()), "{texts:?}");
+            assert_eq!(texts.contains(&paint::GlyphFamily::Xbox.shoulder_glyphs().1), glyph);
+            assert_eq!(texts.contains(&"+"), glyph);
+            assert!(!texts.contains(&i18n::t!("Screenshot")));
+            out.textures_delta.clear();
         }
     }
 
