@@ -5296,7 +5296,9 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
         bp.dock_worker = None;
     }
     if !app.demo && (!focused || playing || !signed_in) {
-        bp.settings.stop_input_test();
+        if !bp.finish_input_test_boundary(ctx) {
+            bp.settings.stop_input_test();
+        }
     }
     if !focused || !bp.active || bp.in_game() {
         bp.guide_chord_sheet = false;
@@ -5318,7 +5320,8 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     let horizontal = |press: &Press| matches!(press, Press::Move(Dir::Left | Dir::Right));
     input::begin_qam_fps_pad_drain(ctx,
         bp.queued.iter().any(horizontal) || bp.pointer_hint.as_ref().is_some_and(horizontal));
-    let events: Vec<_> = rx.try_iter().collect();
+    let events: Vec<_> = rx.try_iter()
+        .filter_map(|event| input::quicktest_current_event(ctx, event)).collect();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut replay_requests = Vec::new();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5516,7 +5519,8 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 }
                 show_window |= bp.handle_pad_press(ctx, press, focused, playing);
             }
-            PadEvent::Press(_) | PadEvent::OskHeldXPress | PadEvent::QamFpsMove(..) => {}
+            PadEvent::Press(_) | PadEvent::OskHeldXPress | PadEvent::QamFpsMove(..)
+            | PadEvent::QuickTestStamped(..) => {}
         }
     }
     bp.pad = Some(rx);
@@ -5592,7 +5596,7 @@ fn pad_event_counts_as_user_activity(event: &PadEvent) -> bool {
         | PadEvent::Connected(_)
         | PadEvent::ForceQuitWitness(_)
         | PadEvent::CancelTouchpads
-        | PadEvent::CancelOskXHold => false,
+        | PadEvent::CancelOskXHold | PadEvent::QuickTestStamped(..) => false,
     }
 }
 
@@ -10350,6 +10354,12 @@ impl BigPicture {
         let _skin_frame_guard = SteamSkinFrameGuard::enter(self.is_steam_skin());
         cloud_conflict::sync_state(self, app, actions, ctx.cumulative_frame_nr());
         self.sync_modal_focus_arbitration();
+        // The actual winning modal must paint this frame; the old tester
+        // cannot early-return before PIN/Cloud/Activation/Launch arbitration.
+        self.preempt_input_test_for_modal(&ctx);
+        if input::quicktest_boundary_frame(&ctx) {
+            input::clear_quicktest_frame_input(self, &ctx);
+        }
         client::voice::local_monitor::retain_scope(self.local_mic_test_scope(app, &ctx).as_ref());
         steam_ui::compat_feedback::reconcile(self, app, &ctx);
         let quick_chat_owned = settings::quick_chat_host::prepare_root(self,&app.state,app.demo,app.exiting,&ctx);
@@ -10938,6 +10948,11 @@ impl BigPicture {
             // A closing/switching drawer's entire batch is one edge.
             presses.clear();
             presses.push(edge);
+        }
+        self.preempt_input_test_for_modal(&ctx);
+        if input::quicktest_boundary_frame(&ctx) {
+            presses.clear();
+            input::clear_quicktest_frame_input(self, &ctx);
         }
         if settings::input_test(self, ui, &t, s, &presses, app.prefs.bigpicture_swap_ab) {
             dispatch_accessibility_reader(focus::reader::revoke_frame(&ctx));

@@ -808,6 +808,9 @@ pub enum ForceQuitEvent {
 }
 
 pub enum PadEvent {
+    // Actual producer batch generation, not a new action. A tester exit
+    // retires events already in transit even if the old sender races ROOT.
+    QuickTestStamped(u64, Box<PadEvent>),
     Press(Press),
     /// Horizontal SDL navigation still becomes the ordinary Move at routing,
     /// but ROOT FPS editing gets only the proof carried by this exact event.
@@ -855,11 +858,122 @@ const BTN_B: u16 = 0x2000;
 const BTN_X: u16 = 0x4000;
 const BTN_Y: u16 = 0x8000;
 
+#[derive(Default)]
+struct QuickTestReleaseState {
+    epoch: u64,
+    // Only exact native launcher generations of retired passive testers.
+    // De-duplicate repeated teardown before the sole producer wakes.
+    pending: std::collections::BTreeSet<u32>,
+}
+
+impl QuickTestReleaseState {
+    fn retire(&mut self, source: Option<u32>) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if let Some(source) = source.filter(|id| *id != 0) {
+            self.pending.insert(source);
+        }
+    }
+
+    fn begin_batch(&mut self) -> (u64, std::collections::BTreeSet<u32>) {
+        (self.epoch, std::mem::take(&mut self.pending))
+    }
+}
+
+#[derive(Clone, Default)]
+struct QuickTestRelease(std::sync::Arc<std::sync::Mutex<QuickTestReleaseState>>);
+
+impl QuickTestRelease {
+    fn lock(&self) -> std::sync::MutexGuard<'_, QuickTestReleaseState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn quicktest_release_key() -> egui::Id { egui::Id::unique("w52-quicktest-release") }
+
+fn quicktest_release(ctx: &egui::Context) -> Option<QuickTestRelease> {
+    ctx.data(|data| data.get_temp(quicktest_release_key()))
+}
+
+fn quicktest_boundary_key(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new(("w52-quicktest-release-frame", ctx.viewport_id()))
+}
+
+pub(super) fn quicktest_boundary_frame(ctx: &egui::Context) -> bool {
+    let key = quicktest_boundary_key(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|data| data.get_temp::<u64>(key)) == Some(frame)
+}
+
+/// Only the old tester-owned batch is retired here. Never reset the global
+/// launcher focus/watch or another controller's physical source state.
+pub(super) fn retire_quicktest_batch(bp: &mut super::BigPicture, ctx: &egui::Context, source: Option<u32>) {
+    if let Some(release) = quicktest_release(ctx) { release.lock().retire(source); }
+    let key = quicktest_boundary_key(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|data| data.insert_temp(key, frame));
+    clear_quicktest_frame_input(bp, ctx);
+    ctx.request_repaint();
+}
+
+pub(super) fn clear_quicktest_frame_input(bp: &mut super::BigPicture, ctx: &egui::Context) {
+    bp.queued.clear();
+    bp.pointer_hint = None;
+    bp.flash = None;
+    bp.modal_keys.clear();
+    bp.handoff_tap = None;
+    bp.guide_chord_sheet = false;
+    bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
+    bp.osk.cancel_confirm();
+    bp.osk.set_launcher_osk_x_down(false);
+    bp.osk.update_touchpads(Default::default(), false);
+    ctx.stop_dragging();
+    ctx.input_mut(|i| {
+        i.events.retain(|e| matches!(e, egui::Event::WindowFocused(_)));
+        i.raw.events.retain(|e| matches!(e, egui::Event::WindowFocused(_)));
+        i.pointer = Default::default();
+    });
+}
+
+pub(super) fn quicktest_current_event(ctx: &egui::Context, event: PadEvent) -> Option<PadEvent> {
+    match event {
+        PadEvent::QuickTestStamped(epoch, inner) => {
+            let gate = quicktest_release(ctx)?;
+            let current = gate.lock().epoch == epoch;
+            // Only actual producer envelopes can arrive here; never interpret
+            // a nested envelope or convert an old event into a new action.
+            (current && !matches!(&*inner, PadEvent::QuickTestStamped(..))).then_some(*inner)
+        }
+        other => Some(other),
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn rebaseline_quicktest_sources(
+    held: &mut HashMap<u32, HeldDirections>,
+    pending: &std::collections::BTreeSet<u32>,
+    raw: Option<&client::LauncherPadFrame>,
+) {
+    for &source in pending {
+        let sample = raw.and_then(|frame| frame.pads.iter().find(|p| p.id == source).copied());
+        if let Some(state) = held.get_mut(&source) {
+            if raw.is_none() || sample.is_some() {
+                state.rebaseline(sample.unwrap_or(state.last_raw));
+            }
+        }
+        // Absent sources are left for the existing inventory transition.
+        // Its first-sample admission below baselines only a matching id.
+    }
+}
+
 /// Start reading controllers from Aurora's unified SDL3 host service.
 /// Each press wakes the UI.
 pub fn spawn(ctx: egui::Context) -> mpsc::Receiver<PadEvent> {
     let (tx, rx) = mpsc::channel();
-    ctx.data_mut(|data| data.insert_temp(qam_fps_pad_key(), QamFpsPadInput::default()));
+    ctx.data_mut(|data| {
+        data.insert_temp(qam_fps_pad_key(), QamFpsPadInput::default());
+        data.insert_temp(quicktest_release_key(), QuickTestRelease::default());
+    });
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let frames = {
         ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, PadFocus::default()));
@@ -2291,6 +2405,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
     let mut seen_focus = 0;
     let mut held = HashMap::<u32, HeldDirections>::new();
     let fps_pad_input = qam_fps_pad_input(&ctx);
+    let quicktest_release = quicktest_release(&ctx);
     let mut fps_pad_generation = 0;
     let mut connected: Option<usize> = None;
     let mut glyph_owner = None;
@@ -2376,6 +2491,28 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
         };
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let active = true;
+        // Snapshot before translating any physical edges. A newer ROOT
+        // retirement can overtake this entire batch; the old epoch stays on
+        // its events and is rejected at the real drain.
+        let quicktest_batch = quicktest_release.as_ref().map(|release| release.lock().begin_batch());
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some((_, pending)) = &quicktest_batch {
+            if !pending.is_empty() {
+                rebaseline_quicktest_sources(&mut held, pending, frame.as_ref().ok());
+                if confirm.owner.is_some_and(|(id, _, _)| pending.contains(&id)) {
+                    confirm = ConfirmHold::default();
+                }
+                if touches.owner.is_some_and(|id| pending.contains(&id)) {
+                    touches = PadTouches::default();
+                }
+                if osk_x_hold.owner.is_some_and(|id| pending.contains(&id)) {
+                    revoked_osk_x |= osk_x_hold.cancel();
+                }
+                if force_quit.active.as_ref().is_some_and(|(ticket, _, _, _)| pending.contains(&ticket.source)) {
+                    revoked_force_quit = force_quit.revoke().or(revoked_force_quit);
+                }
+            }
+        }
         let send_event = |e: PadEvent, fps_tick: Option<QamFpsPadTick>| {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let e = match e {
@@ -2389,15 +2526,20 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
             };
             let is_press = matches!(e, PadEvent::Press(_) | PadEvent::OskHeldXPress | PadEvent::ForceQuitWitness(ForceQuitEvent::Prompt(_)));
             let deliver = |tx: &mpsc::Sender<PadEvent>, e: PadEvent| {
-                if let PadEvent::Press(Press::Move(dir @ (Dir::Left | Dir::Right))) = &e
+                let e = if let PadEvent::Press(Press::Move(dir @ (Dir::Left | Dir::Right))) = &e
                     && let Some(input) = &fps_pad_input
                 {
                     // The sender must NOT write the consumable proof. A later
                     // edge can be sent after ROOT has drained an old Move.
                     // Carry exactly this event's ticket through the channel.
                     let receipt = input.lock().packet(fps_tick);
-                    return tx.send(PadEvent::QamFpsMove(*dir, receipt)).is_ok();
-                }
+                    PadEvent::QamFpsMove(*dir, receipt)
+                } else { e };
+                let e = if let Some((epoch, _)) = &quicktest_batch
+                    && !matches!(e, PadEvent::Connected(_))
+                {
+                    PadEvent::QuickTestStamped(*epoch, Box::new(e))
+                } else { e };
                 tx.send(e).is_ok()
             };
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2499,7 +2641,9 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                             // An empty inventory breaks continuity, including
                             // when SDL reuses an id. Only a newly attached
                             // pad needs to establish its first raw baseline.
-                            if initial {
+                            if initial && !quicktest_batch.as_ref().is_some_and(|(_, pending)|
+                                pending.contains(&sample.id))
+                            {
                                 HeldDirections::default()
                             } else {
                                 HeldDirections::baseline(*sample)
@@ -2686,6 +2830,95 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_quicktest_epoch_rejects_retired_delayed_actions_and_keeps_fresh_batch() {
+    let ctx = egui::Context::default();
+    let gate = QuickTestRelease::default();
+    ctx.data_mut(|d| d.insert_temp(quicktest_release_key(), gate.clone()));
+    let (old, pending) = gate.lock().begin_batch();
+    assert!(pending.is_empty());
+    let envelope = |epoch, press| PadEvent::QuickTestStamped(epoch, Box::new(PadEvent::Press(press)));
+    assert!(matches!(quicktest_current_event(&ctx, envelope(old, Press::B)), Some(PadEvent::Press(Press::B))));
+    gate.lock().retire(Some(11));
+    // Both a just-drained old edge and a late producer deadline are fenced.
+    for press in [Press::B, Press::A, Press::Move(Dir::Down), Press::Scroll(1)] {
+        assert!(quicktest_current_event(&ctx, envelope(old, press)).is_none());
+    }
+    assert!(matches!(quicktest_current_event(&ctx, PadEvent::Connected(2)), Some(PadEvent::Connected(2))));
+    let (next, sources) = gate.lock().begin_batch();
+    assert_ne!(old, next);
+    assert_eq!(sources, [11].into_iter().collect::<std::collections::BTreeSet<_>>());
+    assert!(matches!(quicktest_current_event(&ctx, envelope(next, Press::Move(Dir::Right))),
+        Some(PadEvent::Press(Press::Move(Dir::Right)))));
+    assert!(quicktest_current_event(&ctx, PadEvent::QuickTestStamped(next,
+        Box::new(envelope(next, Press::A)))).is_none());
+    gate.lock().retire(Some(11));
+    gate.lock().retire(Some(11));
+    gate.lock().retire(Some(0));
+    let (newer, sources) = gate.lock().begin_batch();
+    assert_ne!(next, newer);
+    assert_eq!(sources, [11].into_iter().collect::<std::collections::BTreeSet<_>>());
+    assert!(gate.lock().begin_batch().1.is_empty());
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn w52_quicktest_touch_exit_retires_only_selected_physical_hold_until_release() {
+    let sample = |id, buttons, lx| client::LauncherPadSample { id, buttons, lx, ..Default::default() };
+    for repeat_level in [0, 1, 2] {
+        let (first, repeat) = repeat_times(repeat_level);
+        let now = Instant::now();
+        let mut selected = HeldDirections::baseline(sample(11, 0, 0.0));
+        let mut peer = HeldDirections::baseline(sample(22, 0, 0.0));
+        let mut down = sample(11, BTN_DPAD_DOWN, 0.0);
+        selected.suppress_held(&mut down);
+        Navigation::default().update(&mut selected, &down, &mut Vec::new());
+        assert_eq!(selected.due(now, first, repeat).collect::<Vec<_>>(), [Dir::Down]);
+        let mut other = sample(22, BTN_DPAD_RIGHT, 0.0);
+        peer.suppress_held(&mut other);
+        Navigation::default().update(&mut peer, &other, &mut Vec::new());
+        assert_eq!(peer.due(now, first, repeat).collect::<Vec<_>>(), [Dir::Right]);
+        let peer_timer = peer.next;
+        let mut held = HashMap::from([(11, selected), (22, peer)]);
+        let sources = [11].into_iter().collect();
+        // Touch return is not a physical B. The same source remains held
+        // across the tester's 140ms quiet period and every repeat deadline.
+        let raw = client::LauncherPadFrame { connected: 2, pads: vec![
+            sample(11, BTN_DPAD_DOWN, 0.95), sample(22, BTN_DPAD_RIGHT, 0.0)] };
+        rebaseline_quicktest_sources(&mut held, &sources, Some(&raw));
+        assert_eq!(held[&22].next, peer_timer, "nonselected device not rebaselined");
+        let selected = held.get_mut(&11).unwrap();
+        for ms in [140, 260, 350, 480, 900] {
+            let mut raw = sample(11, BTN_DPAD_DOWN, 0.95);
+            selected.suppress_held(&mut raw);
+            assert_eq!(raw.buttons & BTN_DPAD_DOWN, 0);
+            Navigation::default().update(selected, &raw, &mut Vec::new());
+            assert!(selected.due(now + Duration::from_millis(ms), first, repeat).next().is_none());
+        }
+        // Real digital release does not require an anomalous stick to go
+        // exactly to zero; the old analog level remains independently masked.
+        let mut release = sample(11, 0, 0.95);
+        selected.suppress_held(&mut release);
+        Navigation::default().update(selected, &release, &mut Vec::new());
+        assert_eq!(release.lx, 0.0);
+        let mut new_edge = sample(11, BTN_DPAD_DOWN, 0.95);
+        selected.suppress_held(&mut new_edge);
+        assert_eq!(new_edge.buttons & BTN_DPAD_DOWN, BTN_DPAD_DOWN);
+        assert_eq!(new_edge.lx, 0.0);
+        Navigation::default().update(selected, &new_edge, &mut Vec::new());
+        assert_eq!(selected.due(now + Duration::from_secs(1), first, repeat).collect::<Vec<_>>(), [Dir::Down]);
+        assert_eq!(held.get_mut(&22).unwrap().due(now + first, first, repeat).collect::<Vec<_>>(), [Dir::Right]);
+        // Hotplug with a different native generation cannot inherit 11's
+        // fence, nor can a late release request create a missing source.
+        held.remove(&11);
+        let replacement = client::LauncherPadFrame { connected: 2, pads: vec![
+            sample(33, BTN_DPAD_DOWN, 0.0), sample(22, BTN_DPAD_RIGHT, 0.0)] };
+        rebaseline_quicktest_sources(&mut held, &sources, Some(&replacement));
+        assert!(!held.contains_key(&11) && !held.contains_key(&33));
     }
 }
 

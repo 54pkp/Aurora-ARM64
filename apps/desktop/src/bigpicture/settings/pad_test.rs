@@ -3035,12 +3035,37 @@ fn gyro_test_receipt(
     display::GyroCalUi { state, progress, bias, can_calibrate, failure }
 }
 
+impl BigPicture {
+    /// Retire the exact old overlay before another surface may consume input.
+    /// The observer's generation is the ARM launcher's actual producer id,
+    /// not a name or slot. An unidentified or exclusive inspector never
+    /// lends a guessed device to the passive release fence.
+    pub(in crate::bigpicture) fn finish_input_test_boundary(&mut self, ctx: &Context) -> bool {
+        let Some(test) = self.settings.input_test.as_ref() else { return false; };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let source = if test.read_only && test.pad.backend == "SDL3" {
+            test.shared.lock().unwrap_or_else(|e| e.into_inner()).generation
+                .filter(|g| *g != 0)
+        } else { None };
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let source = { let _ = test; None };
+        // The shared observer lock is no longer held before retiring the
+        // producer batch or dropping the original subscription.
+        super::super::input::retire_quicktest_batch(self, ctx, source);
+        self.settings.controller_cache = None;
+        self.settings.stop_input_test();
+        true
+    }
+
+    pub(in crate::bigpicture) fn preempt_input_test_for_modal(&mut self, ctx: &Context) -> bool {
+        (self.pin_modal_open() || self.cloud_conflict.is_open()
+            || self.activate_product.is_open() || self.launch_dialog)
+            && self.finish_input_test_boundary(ctx)
+    }
+}
+
 fn finish_input_test(bp: &mut BigPicture, ui: &Ui) {
-    bp.settings.controller_cache = None;
-    bp.settings.stop_input_test();
-    bp.pointer_hint = None;
-    bp.flash = None;
-    ui.ctx().request_repaint();
+    bp.finish_input_test_boundary(ui.ctx());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3804,6 +3829,74 @@ mod selection_tests {
         assert!(bp.settings.input_test.is_none() && shared.lock().unwrap().retired);
         let refresh = Id::unique(("bp-set-row", CONTROLLER, "ctrl-refresh".to_string()));
         assert_eq!(bp.focus.current, Some(refresh));
+    }
+
+    #[test]
+    fn w52_quicktest_higher_modal_preempts_observer_and_retires_old_frame_once() {
+        use crate::bigpicture::{cloud_conflict::DriveLocation, focus_arbitrator::ForegroundLayer,
+            pin_modal::PinModalPurpose};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct ObserverDrop(Arc<AtomicUsize>);
+        impl Drop for ObserverDrop {
+            fn drop(&mut self) { self.0.fetch_add(1, Ordering::Relaxed); }
+        }
+        for kind in 0..4 {
+            let ctx = Context::default();
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(CONTROLLER, 0.0);
+            let mut test = example();
+            test.read_only = true;
+            let reader = test.shared.clone();
+            {
+                let mut view = reader.lock().unwrap();
+                view.host = Some(TestOrigin::CalibrationReadOnly);
+                view.generation = Some(11);
+            }
+            let drops = Arc::new(AtomicUsize::new(0));
+            test._subscription = Some(Box::new(ObserverDrop(drops.clone())));
+            bp.settings.input_test = Some(test);
+            assert!(!bp.preempt_input_test_for_modal(&ctx));
+            match kind {
+                0 => bp.open_pin_modal(PinModalPurpose::Unlock, 500),
+                1 => bp.cloud_conflict.open_manual(42, 440, std::path::PathBuf::from("synthetic-only"),
+                    model::CloudReport {
+                        app_id: 440, finished: 200,
+                        conflicts: vec![model::CloudConflict {
+                            name: "synthetic.dat".into(), local_time: 100, local_size: 1024,
+                            cloud_time: 0, cloud_size: 0,
+                        }],
+                        review: Some(Arc::new(())), ..Default::default()
+                    }, DriveLocation::Internal, ctx.cumulative_frame_nr()),
+                2 => bp.activate_product.open(42, ctx.cumulative_frame_nr()),
+                _ => bp.launch_dialog = true,
+            }
+            bp.sync_modal_focus_arbitration();
+            assert_eq!(bp.focus_arbitrator.active_layer(), ForegroundLayer::ModalDialog);
+            let mut out = ctx.run_ui(egui::RawInput {
+                events: vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None,
+                    pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+                ..Default::default()
+            }, |ui| {
+                bp.queued.extend([Press::A, Press::B, Press::Move(Dir::Down)]);
+                bp.pointer_hint = Some(Press::A);
+                assert!(bp.preempt_input_test_for_modal(&ctx));
+                assert!(bp.settings.input_test.is_none() && reader.lock().unwrap().retired);
+                assert_eq!(drops.load(Ordering::Relaxed), 1);
+                assert!(bp.queued.is_empty() && bp.pointer_hint.is_none());
+                assert!(!ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { .. }))));
+                assert!(crate::bigpicture::input::quicktest_boundary_frame(&ctx));
+                assert!(!input_test_at(&mut bp, ui, &Theme::default(), 1.0, &[], false, Instant::now()));
+                assert!(!bp.preempt_input_test_for_modal(&ctx));
+            });
+            out.textures_delta.clear();
+            assert_eq!(bp.focus_arbitrator.active_layer(), ForegroundLayer::ModalDialog);
+            assert_eq!(drops.load(Ordering::Relaxed), 1);
+            let mut next = ctx.run_ui(egui::RawInput::default(), |_| {
+                assert!(!crate::bigpicture::input::quicktest_boundary_frame(&ctx));
+                assert!(!bp.preempt_input_test_for_modal(&ctx));
+            });
+            next.textures_delta.clear();
+        }
     }
 
     #[test]
