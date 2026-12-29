@@ -9061,6 +9061,12 @@ impl BigPicture {
         let physical_note_back = self.queued.iter().any(|p| *p == Press::B);
         let raw_recording_a = raw_a_count == 1 && self.pointer_hint.is_none()
             && !typing && !private_beta_fenced && !embedded_typing && !family_owns_input && !menu_fenced;
+        // Revalidate the actual host immediately before keyboard routing:
+        // a private Settings row alone is not a live editor, and a cover or
+        // ROOT return pass must not inherit an old draft's Home edge.
+        let quick_chat_home = input::route_quick_chat_home(&ctx,
+            quick_chat_owned && settings::quick_chat::is_editing(self, &ctx)
+                && !root_return_replay && !restoring_running_controller && menu_web_normal);
         let mut presses = if pin_open {
             // A new mandatory challenge covers the old launch/editor as well:
             // its keyboard confirm and Back are routed solely to the PIN.
@@ -9097,11 +9103,13 @@ impl BigPicture {
                     p
                 }
                 quick_access::web_input_guard::KeyboardRouteMode::Normal => {
-                    self.drain_pad_and_keys(&ctx, typing || local_keyboard || private_beta_owned || quick_chat_owned)
+                    self.drain_presses(input::keyboard_root(
+                        &ctx, typing || local_keyboard || private_beta_owned || quick_chat_owned, quick_chat_home), now)
                 }
             };
             #[cfg(not(target_os = "linux"))]
-            let presses = self.drain_pad_and_keys(&ctx, typing || local_keyboard || private_beta_owned || quick_chat_owned);
+            let presses = self.drain_presses(input::keyboard_root(
+                &ctx, typing || local_keyboard || private_beta_owned || quick_chat_owned, quick_chat_home), now);
             presses
         };
         if let Some(shortcut)=menu_shortcut {
@@ -9116,6 +9124,13 @@ impl BigPicture {
             retire_root_return_events(&ctx);
         }
         settings::quick_chat_host::route_root(self,&ctx,&mut presses);
+        if quick_chat_home && (!settings::quick_chat::is_editing(self, &ctx)
+            || settings::quick_chat::preedit_back_this_frame(self, &ctx))
+        {
+            // Guide/F1/F2 or Back may have revoked the editor in this batch.
+            // Do not leave a raw Home for the newly exposed surface.
+            input::route_quick_chat_home(&ctx, false);
+        }
         if settings::quick_chat_host::private_surface(self,&ctx) {
             presses.retain(|(press,_)|!matches!(press,Press::Screenshot|Press::SaveClip));
         }
@@ -11890,6 +11905,97 @@ fn isolate_root_return_batch(
         presses.push(edge);
         true
     } else { false }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_quick_chat_home_keeps_root_event_order_and_other_keyboard_edges() {
+    use egui::{Event, ImeEvent, Key, Modifiers};
+    let down = |key| Event::Key {
+        key, physical_key: Some(key), pressed: true, repeat: false, modifiers: Modifiers::NONE,
+    };
+    for (events, expected) in [
+        (vec![down(Key::Home), Event::Text("\u{5408}".into())], "\u{5408}ab"),
+        (vec![Event::Text("\u{5408}".into()), down(Key::Home)], "ab\u{5408}"),
+    ] {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let mut osk = osk::OskState::local_draft();
+        let mut text = "ab".to_owned();
+        osk.sync_target(Id::unique("quick-chat-home-root-fixture"), &text);
+        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            let ctx = ui.ctx();
+            let home = input::route_quick_chat_home(ctx, true);
+            assert!(home);
+            let keys = input::keyboard_root(ctx, true, home);
+            assert!(bp.drain_presses(keys, 1.0).is_empty());
+            osk::edit_template_search_physical(&mut osk, &mut text, ctx, false);
+            assert_eq!(text, expected);
+            assert!(!ctx.input(|i| i.events.iter().any(|e| matches!(e,
+                Event::Key { key: Key::Home, pressed: true, .. }))));
+        });
+        output.textures_delta.clear();
+    }
+
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(egui::RawInput {
+        events: vec![down(Key::Home), down(Key::Enter), down(Key::F1), down(Key::F2),
+            Event::Ime(ImeEvent::Preedit { text: "ni".into(), active_range_chars: None })],
+        ..Default::default()
+    }, |ui| {
+        let ctx = ui.ctx();
+        let home = input::route_quick_chat_home(ctx, true);
+        assert_eq!(input::keyboard_root(ctx, true, home), vec![Press::A, Press::Start, Press::QuickAccess]);
+        assert!(ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Ime(_)))));
+    });
+    output.textures_delta.clear();
+}
+
+#[cfg(test)]
+#[test]
+fn w52_quick_chat_home_retires_on_cover_and_restores_only_fresh_root_press() {
+    use egui::{Event, Key, Modifiers};
+    let home_key = |pressed, repeat| Event::Key {
+        key: Key::Home, physical_key: Some(Key::Home), pressed, repeat, modifiers: Modifiers::NONE,
+    };
+    let contains_home = |ctx: &egui::Context| ctx.input(|i| i.events.iter().any(|e| {
+        matches!(e, Event::Key { key: Key::Home, .. })
+    }));
+    let ctx = egui::Context::default();
+    let mut bp = BigPicture::default();
+    bp.queued.push(Press::Guide);
+    let mut output = ctx.run_ui(egui::RawInput {
+        events: vec![home_key(true, false)], ..Default::default()
+    }, |ui| {
+        let ctx = ui.ctx();
+        let home = input::route_quick_chat_home(ctx, true);
+        let keys = input::keyboard_root(ctx, true, home);
+        // The real Guide is unchanged and reaches the host's forced-close
+        // route with pad provenance, even alongside a retained editor Home.
+        assert_eq!(bp.drain_presses(keys, 1.0), vec![(Press::Guide, false)]);
+        assert!(contains_home(ctx));
+        // Represent the same-frame revocation after that forced close, or
+        // after another overlay wins. There must be no synthetic Guide.
+        let home = input::route_quick_chat_home(ctx, false);
+        assert!(!contains_home(ctx));
+        assert!(input::keyboard_root(ctx, false, home).is_empty());
+    });
+    output.textures_delta.clear();
+
+    for (event, expected) in [
+        (home_key(true, true), vec![]), // held in the retired editor
+        (home_key(false, false), vec![]),
+        (home_key(true, false), vec![Press::Guide]), // fresh outside the editor
+    ] {
+        let mut output = ctx.run_ui(egui::RawInput {
+            events: vec![event], ..Default::default()
+        }, |ui| {
+            let ctx = ui.ctx();
+            let home = input::route_quick_chat_home(ctx, false);
+            assert_eq!(input::keyboard_root(ctx, false, home), expected);
+        });
+        output.textures_delta.clear();
+    }
 }
 
 fn retire_root_return_events(ctx: &egui::Context) {
