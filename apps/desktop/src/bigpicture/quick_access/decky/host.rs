@@ -526,6 +526,8 @@ pub(super) struct Host {
     // Presentation only: no RPC is approved, sent, or removed by this timer.
     session_sweep: Option<(Instant, Vec<u64>)>,
     failure: Option<Fault>,
+    renderer_recovery_focus_pending: bool,
+    renderer_reconnect_sent: bool,
     size: [u32; 2],
     socket_warning: bool,
     warning: bool,
@@ -1043,6 +1045,8 @@ impl Host {
             focused_review: None,
             session_sweep: None,
             failure: None,
+            renderer_recovery_focus_pending: false,
+            renderer_reconnect_sent: false,
             size,
             socket_warning: false,
             warning: false,
@@ -1224,12 +1228,35 @@ impl Host {
     }
     pub(super) fn recoverable_focus(&self) -> Option<&'static str> {
         match self.failure {
+            Some(Fault::Renderer) if !self.renderer_reconnect_sent =>
+                Some(super::HOST_RECONNECT_FOCUS),
             Some(Fault::Loader(reason)) if super::is_recoverable_failure(reason) =>
                 Some(super::HOST_RECONNECT_FOCUS),
             _ => None,
         }
     }
+    fn take_renderer_recovery_focus(&mut self) -> Option<Navigation> {
+        // The first confirmed isolated renderer failure owns one native focus
+        // handoff, including a send-side failure observed before update().
+        if std::mem::take(&mut self.renderer_recovery_focus_pending) {
+            self.recoverable_focus().map(Navigation::Focus)
+        } else { None }
+    }
+    fn explicit_reconnect(&mut self, activated: bool) -> Option<Navigation> {
+        if !activated || self.recoverable_focus().is_none() { return None; }
+        if self.failure == Some(Fault::Renderer) {
+            self.renderer_reconnect_sent = true;
+            self.renderer_recovery_focus_pending = false;
+        }
+        // Panel owns the existing choice: drop this host and its old native
+        // approval state, re-probe, and return to the plugin list. No replay.
+        Some(Navigation::Reconnect)
+    }
     fn fail(&mut self, fault: Fault) {
+        if self.failure.is_none() && fault == Fault::Renderer {
+            self.renderer_recovery_focus_pending = true;
+            self.ctx.request_repaint();
+        }
         self.failure.get_or_insert(fault);
         self.teardown();
     }
@@ -1536,7 +1563,7 @@ impl Host {
     }
     fn update(&mut self, ctx: &egui::Context) -> Option<Navigation> {
         if self.failure.is_some() {
-            return None;
+            return self.take_renderer_recovery_focus();
         }
         while let Some(event) = self.pending_notices.pop_front().or_else(|| self.events.try_recv().ok()) {
             match event {
@@ -1546,7 +1573,9 @@ impl Host {
                 }
                 Notice::Failure(f) => {
                     self.fail(f);
-                    return self.recoverable_focus().map(Navigation::Focus);
+                    return if f == Fault::Renderer {
+                        self.take_renderer_recovery_focus()
+                    } else { self.recoverable_focus().map(Navigation::Focus) };
                 }
                 Notice::Ask(r) => {
                     self.reviews.push_back(r);
@@ -1572,7 +1601,7 @@ impl Host {
         }
         if self.events.is_closed() && self.events.is_empty() && self.pending_notices.is_empty() {
             self.fail(Fault::Renderer);
-            return None;
+            return self.take_renderer_recovery_focus();
         }
         let next = match self.frames.try_lock() {
             Ok(mut frame) => frame.take(),
@@ -2309,10 +2338,9 @@ impl Host {
                         Fault::Renderer => t!("The isolated plugin view stopped. Reopen the plugin to try again."),
                         Fault::Loader(failure) => error_text(failure),
                     });
-                    if let Some(target) = self.recoverable_focus()
-                        && super::reconnect_button(body, qa_id(target))
-                    {
-                        return Some(Navigation::Reconnect);
+                    if let Some(target) = self.recoverable_focus() {
+                        let activated = super::reconnect_button(body, qa_id(target));
+                        return self.explicit_reconnect(activated);
                     }
                     return None;
                 }
@@ -2389,10 +2417,9 @@ impl Host {
                 Fault::Renderer => t!("The isolated plugin view stopped. Reopen the plugin to try again."),
                 Fault::Loader(failure) => error_text(failure),
             });
-            if let Some(target) = self.recoverable_focus()
-                && super::reconnect_button(rows, qa_id(target))
-            {
-                return Some(Navigation::Reconnect);
+            if let Some(target) = self.recoverable_focus() {
+                let activated = super::reconnect_button(rows, qa_id(target));
+                return self.explicit_reconnect(activated);
             }
             return None;
         }
@@ -2654,6 +2681,8 @@ mod tests {
             focused_review: None,
             session_sweep: None,
             failure: None,
+            renderer_recovery_focus_pending: false,
+            renderer_reconnect_sent: false,
             size: [400, 320],
             socket_warning: false,
             warning: false,
@@ -3599,7 +3628,8 @@ mod tests {
         assert!(matches!(h.update(&ctx), Some(Navigation::Focus("decky-deny"))));
         assert_eq!(h.reviews.len(), 3);
         assert!(events.try_send(Notice::Failure(Fault::Renderer)).is_ok());
-        assert!(h.update(&ctx).is_none());
+        assert!(matches!(h.update(&ctx), Some(Navigation::Focus("decky-host-reconnect"))));
+        assert!(h.update(&ctx).is_none(), "renderer failure focus is handed off exactly once");
         assert!(h.failure.is_some());
         assert!(h.reviews.is_empty());
         assert!(events.is_closed());
@@ -4127,6 +4157,9 @@ mod tests {
         assert_eq!(h.failure, Some(Fault::Renderer));
         assert!(events.is_closed());
         assert!(h.actions.is_none());
+        assert!(matches!(h.update(&h.ctx.clone()), Some(Navigation::Focus("decky-host-reconnect"))));
+        assert!(h.update(&h.ctx.clone()).is_none());
+        assert!(!h.input(Press::A));
     }
 
     #[test]
@@ -4412,6 +4445,110 @@ mod tests {
             assert!(matches!(actions.try_recv(), Ok(Action::Page(v)) if v["data"]["kind"] == kind));
         }
         assert!(actions.try_recv().is_err());
+    }
+
+    #[test]
+    fn w52_renderer_closed_channel_native_reconnect_is_explicit_one_shot() {
+        use crate::bigpicture::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+        use super::super::inventory::Status;
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+
+        for skin in [ActiveSkin::SteamGameMode, ActiveSkin::LegacyCompatibility] {
+            for pad in [true, false] {
+                let ctx = egui::Context::default();
+                let mut fonts = egui::FontDefinitions::default();
+                let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+                for font in [w::font(17.5), w::font(18.0), w::font(23.0),
+                    w::font_medium(13.5), w::font_medium(17.5), w::font_medium(18.0),
+                    w::font_semibold(18.0), w::font_semibold(20.5), w::font_bold(20.0),
+                    w::font_bold(24.0)] {
+                    fonts.families.insert(font.family, fallback.clone());
+                }
+                ctx.set_fonts(fonts);
+                ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), skin));
+                let (mut host, notices, mut old_actions) = harness();
+                host.ctx = ctx.clone();
+                let plugin = Plugin { name:"Fixture".into(), version:Some("1.0".into()),
+                    api_version:Some(1), root:false, status:Status::Loaded, loaded_version:Some("1.0".into()) };
+                host.plugin_name.clone_from(&plugin.name);
+                host.plugin_version.clone_from(&plugin.version);
+                host.pointer = Some(touch::Contact::new([42, 20], Rect::EVERYTHING));
+                host.gesture = Some(Instant::now());
+                host.gesture_origin = Some(GestureOrigin::Touch);
+                drop(notices);
+                let reconnect = qa_id(super::super::HOST_RECONNECT_FOCUS);
+                let back = qa_id("decky-back");
+                let mut focus = Focus::default();
+                focus.current = Some(back);
+                let viewport = Rect::from_min_size(pos2(0.,0.),vec2(420.,720.));
+
+                let draw = |host: &mut Host, focus: &mut Focus, events: Vec<Event>, press: bool| {
+                    let mut nav = None;
+                    let mut rect = None;
+                    let mut out = ctx.run_ui(RawInput {screen_rect:Some(viewport),focused:true,
+                        events,..Default::default()}, |ui| {
+                        focus.begin_drawer(ui,None,press, |_| false,false);
+                        let mut rows = DrawerRows {ui,theme:&Theme::default(),focus,clip:viewport,
+                            span:viewport.x_range().shrink(16.),y:8.,s:1.,active:true,place:Place::Page,
+                            open_style:true};
+                        nav = host.show(&mut rows,&plugin);
+                        rect = ui.ctx().read_response(reconnect).map(|r|r.interact_rect.intersect(viewport));
+                        if nav.is_none() { focus.end(&[back,reconnect],back); }
+                    });
+                    out.textures_delta.clear();
+                    (nav,rect)
+                };
+
+                // The same old confirm/contact is retired by the actual
+                // closed-channel update, not treated as permission to retry.
+                let (nav, _)=draw(&mut host,&mut focus,vec![],true);
+                assert!(matches!(nav,Some(Navigation::Focus("decky-host-reconnect"))));
+                assert_eq!(host.failure,Some(Fault::Renderer));
+                assert!(host.actions.is_none() && host.pointer.is_none() && host.gesture.is_none());
+                assert!(host.reviews.is_empty() && !host.input(Press::A));
+                assert!(old_actions.try_recv().is_err());
+                focus.current=Some(reconnect); // same native handoff as the parent
+                let (nav,rect)=draw(&mut host,&mut focus,vec![],false);
+                assert!(nav.is_none());
+                let rect=rect.expect("actual native reconnect response");
+                assert!(rect.is_positive() && viewport.contains_rect(rect));
+                let activated=if pad {
+                    draw(&mut host,&mut focus,vec![],true).0
+                } else {
+                    let pos=rect.center();
+                    let button=|pressed| Event::PointerButton {pos,button:PointerButton::Primary,
+                        pressed,modifiers:Modifiers::NONE};
+                    assert!(draw(&mut host,&mut focus,vec![Event::PointerMoved(pos),button(true)],false).0.is_none());
+                    draw(&mut host,&mut focus,vec![button(false)],false).0
+                };
+                assert!(matches!(activated,Some(Navigation::Reconnect)));
+                // The real Panel drops the host immediately; even if a test
+                // paints the retired host, no repeated gesture is delivered.
+                assert!(host.recoverable_focus().is_none());
+                assert!(draw(&mut host,&mut focus,vec![],true).0.is_none());
+                assert!(old_actions.try_recv().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn w52_renderer_recovery_never_reclassifies_source_version_or_session() {
+        use super::super::loader::Failure;
+        for fault in [Fault::Source,Fault::Loader(Failure::Version),Fault::Loader(Failure::Session),
+            Fault::Loader(Failure::Steam),Fault::Loader(Failure::Rejected),Fault::Loader(Failure::Invalid)] {
+            let (mut host, events, mut actions)=harness();
+            assert!(events.try_send(Notice::Failure(fault)).is_ok());
+            assert!(host.update(&host.ctx.clone()).is_none());
+            assert_eq!(host.failure,Some(fault));
+            assert!(host.recoverable_focus().is_none());
+            // A later renderer failure must never override the earlier,
+            // authoritative source/identity/session refusal.
+            host.fail(Fault::Renderer);
+            assert!(host.update(&host.ctx.clone()).is_none());
+            assert_eq!(host.failure,Some(fault));
+            assert!(host.explicit_reconnect(true).is_none());
+            assert!(!host.input(Press::A) && actions.try_recv().is_err());
+        }
     }
 
     #[test]
