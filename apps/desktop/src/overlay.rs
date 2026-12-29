@@ -5919,6 +5919,7 @@ fn content(
 ) -> bool {
     let first_action = actions.len();
     let ctx = ui.ctx().clone();
+    crate::builtin::chat_render::sync_inline_policy(&ctx, app.prefs.chat_inline_policy());
     // Popups may observe Escape without consuming it. Remember their state
     // before drawing, as the menu may already be gone by the end of the pass.
     let popup = active && egui::Popup::is_any_open(&ctx);

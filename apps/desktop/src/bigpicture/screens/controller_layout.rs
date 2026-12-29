@@ -4,6 +4,7 @@ mod gap10_press;
 mod gyro_scope;
 mod community_browse;
 mod action_set_editor;
+mod personal_save;
 #[path = "gap11_r5.rs"]
 mod gap11;
 use super::{BigPicture, Frame, Page, heading, paint, summary_caption, template_mode_label};
@@ -869,123 +870,7 @@ enum PrivateSetResult {
     Unconfirmed,
     Saved { key: String, selected: bool },
     AuthorSaved,
-}
-
-fn private_set_apply(edit: &PrivateSetEdit, bp: &BigPicture, ui: &Ui, f: &Frame,
-    scope: Visit, saved: &BindingChoice, endpoint: Option<&NativeEndpoint>) -> PrivateSetResult {
-    if !private_set_surface(bp, ui, f, scope)
-        || ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard()
-        || display_key(bp, f, scope, saved, endpoint).as_ref() != Some(&edit.proof)
-        || !private_set_draft_valid(&edit.source,&edit.op,&edit.draft)
-    { return PrivateSetResult::Rejected; }
-    let Some(current) = ActionSetContext::read_for(bp, f, scope, saved, endpoint) else {
-        return PrivateSetResult::Rejected;
-    };
-    if !private_set_same_source(&current, &edit.source)
-        || display_key(bp, f, scope, saved, endpoint).as_ref() != Some(&edit.proof)
-    { return PrivateSetResult::Rejected; }
-    // Capture and read the old native bank before the title CAS. A planned
-    // new scope is not a receipt: it must match the later independent read.
-    let author_before=matches!(&edit.op,PrivateSetOperation::Author(_)).then(||controller_config(scope.game));
-    let author_selected=author_before.as_ref().and_then(|cfg|current.selected(cfg))
-        .and_then(|i|current.sets.get(i)).map(|set|set.name.clone());
-    let author_plan=if let PrivateSetOperation::Author(author)=&edit.op{
-        let mut draft=current.document.clone();
-        let Ok(key)=author.edit(&mut draft,&edit.draft) else {return PrivateSetResult::Rejected;};
-        Some((draft,key))
-    }else{None};
-    let rename_key=match &edit.op{
-        PrivateSetOperation::Rename(key)=>Some(key.as_str()),
-        PrivateSetOperation::Author(author)=>author.rename_key(),
-        _=>None,
-    };
-    let title_handoff = if let Some(key)=rename_key {
-        use sha2::{Digest, Sha256};
-        let draft=if let Some((draft,_))=&author_plan{draft.clone()}else{
-            let mut draft=current.document.clone();
-            if draft.rename_action_set(key,&edit.draft).is_err(){return PrivateSetResult::Rejected;}
-            draft
-        };
-        let mut prospective = current.scope.clone();
-        prospective["layout_sha256"] = format!("{:x}", Sha256::digest(draft.write().as_bytes())).into();
-        let store = controller_config_store().lock().unwrap_or_else(|e| e.into_inner());
-        let path = controller_config_path();
-        if read_controller_config_strict(&path).ok().as_ref() != Some(&*store) { return PrivateSetResult::Rejected; }
-        let cfg = store.get(scope.game);
-        if !cfg.native_bindings.is_empty() && !NativeBindingGroup::readback(&path,scope.game,&cfg.native_bindings) {
-            return PrivateSetResult::Rejected;
-        }
-        let Ok(groups) = client::ActionSetSummary::title_rename_native_groups(scope.game,key,&edit.draft,
-            &current.document,&draft,&current.scope,&prospective,&cfg.native_bindings) else {
-            return PrivateSetResult::Rejected;
-        };
-        Some((cfg, draft, prospective, groups))
-    } else { None };
-    let account = model::account_id(scope.owner);
-    let result = match &edit.op {
-        PrivateSetOperation::Add => client::ActionSetSummary::add_custom_set(account, scope.game,
-            current.revision, &current.choice, &current.digest, &edit.draft),
-        PrivateSetOperation::Rename(key) => client::ActionSetSummary::rename_custom_set(account, scope.game,
-            current.revision, &current.choice, &current.digest, key, &edit.draft),
-        PrivateSetOperation::LegacyStartup => return PrivateSetResult::Rejected,
-        PrivateSetOperation::Author(author)=>author.commit(&current,account,scope.game,&edit.draft),
-    };
-    let Ok((revision, digest, key)) = result else { return PrivateSetResult::Rejected; };
-    // The transaction has returned, so never silently resubmit after a missing
-    // readback. A revision/digest receipt alone does not claim the selected set.
-    if rename_key.is_some_and(|expected|expected!=key.as_str())
-        || !private_set_surface(bp, ui, f, scope)
-        || !display_key(bp, f, scope, saved, endpoint).as_ref()
-            .is_some_and(|now| private_set_same_domain(&edit.proof, now) && now.revision == revision)
-    { return PrivateSetResult::Unconfirmed; }
-    let Some(readback) = ActionSetContext::read_for(bp, f, scope, saved, endpoint) else {
-        return PrivateSetResult::Unconfirmed;
-    };
-    let base_index=if let Some((draft,planned_key))=author_plan{
-        if readback.document!=draft || readback.revision!=revision || readback.digest!=digest || planned_key!=key{
-            return PrivateSetResult::Unconfirmed;
-        }
-        None
-    }else{
-        let Some(index)=private_set_receipt_index(&readback,revision,&digest,&key,&edit.draft) else {return PrivateSetResult::Unconfirmed;};
-        Some(index)
-    };
-    if !display_key(bp, f, scope, saved, endpoint).as_ref()
-        .is_some_and(|now| private_set_same_domain(&edit.proof, now) && now.revision == revision)
-    { return PrivateSetResult::Unconfirmed; }
-    if let Some((before, draft, prospective, groups)) = title_handoff {
-        let Some(renamed)=rename_key else {return PrivateSetResult::Unconfirmed;};
-        if readback.document != draft || readback.scope != prospective
-            || client::ActionSetSummary::title_rename_native_groups(scope.game,renamed,&edit.draft,
-                &current.document,&readback.document,&current.scope,&readback.scope,
-                &before.native_bindings).ok().as_ref() != Some(&groups)
-            || !private_set_surface(bp, ui, f, scope)
-            || !display_key(bp, f, scope, saved, endpoint).as_ref()
-                .is_some_and(|now| private_set_same_domain(&edit.proof, now) && now.revision == revision)
-        { return PrivateSetResult::Unconfirmed; }
-        if groups != before.native_bindings &&
-            !save_native_edit(scope.game,&before,|bank| { *bank = groups; true })
-        { return PrivateSetResult::Unconfirmed; }
-    }
-    let Some(index)=base_index else{
-        // A document digest change must not silently make a selected
-        // non-default base fall back to Default. Rebind only the previously
-        // selected exact stable key, never activate the authored layer.
-        if let Some(name)=author_selected{
-            let Some(before)=author_before else{return PrivateSetResult::Unconfirmed;};
-            let now=controller_config(scope.game);
-            if now.action_set_scope!=before.action_set_scope || now.action_set_history!=before.action_set_history
-                || now.active_action_set!=before.active_action_set{return PrivateSetResult::Unconfirmed;}
-            let mut indices=readback.sets.iter().enumerate().filter(|(i,s)|s.name==name&&readback.selectable(*i));
-            let Some((index,_))=indices.next() else{return PrivateSetResult::Unconfirmed;};
-            if indices.next().is_some() || !private_set_surface(bp,ui,f,scope)
-                || !save_real_action_set(bp,f,scope,saved,&readback,index){return PrivateSetResult::Unconfirmed;}
-        }
-        return PrivateSetResult::AuthorSaved;
-    };
-    let selected = private_set_surface(bp, ui, f, scope)
-        && save_real_action_set(bp, f, scope, saved, &readback, index);
-    PrivateSetResult::Saved { key, selected }
+    StartupSaved,
 }
 
 // A per-document legacy startup mapping is not the selected runtime action set,
@@ -1032,42 +917,6 @@ fn private_startup_receipt(ctx: &ActionSetContext, revision: u64, digest: &str,
     ctx.revision == revision && ctx.digest == digest
         && private_startup_valid(ctx, desired)
         && ctx.document.custom_legacy_startup_set() == desired
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum PrivateStartupResult { Rejected, Unconfirmed, Saved }
-
-fn private_startup_apply(edit: &PrivateSetEdit, bp: &BigPicture, ui: &Ui, f: &Frame,
-    scope: Visit, saved: &BindingChoice, endpoint: Option<&NativeEndpoint>) -> PrivateStartupResult {
-    let desired = edit.startup_choice.as_deref();
-    if edit.op != PrivateSetOperation::LegacyStartup
-        || !private_set_surface(bp, ui, f, scope)
-        || ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard()
-        || display_key(bp, f, scope, saved, endpoint).as_ref() != Some(&edit.proof)
-        || !private_startup_valid(&edit.source, desired)
-    { return PrivateStartupResult::Rejected; }
-    let Some(current) = ActionSetContext::read_for(bp, f, scope, saved, endpoint) else {
-        return PrivateStartupResult::Rejected;
-    };
-    if !private_set_same_source(&current, &edit.source)
-        || display_key(bp, f, scope, saved, endpoint).as_ref() != Some(&edit.proof)
-    { return PrivateStartupResult::Rejected; }
-    let result = private_startup_commit(&current, desired, |revision, digest, key|
-        client::ActionSetSummary::set_custom_legacy_startup_set(model::account_id(scope.owner),
-            scope.game, revision, &current.choice, digest, key));
-    let Ok((revision, digest)) = result else { return PrivateStartupResult::Rejected; };
-    // Never replay an unconfirmed write or activate a different selected set.
-    let receipt_current = || private_set_surface(bp, ui, f, scope)
-        && display_key(bp, f, scope, saved, endpoint).as_ref().is_some_and(|now|
-            private_set_same_domain(&edit.proof, now) && now.revision == revision);
-    if !receipt_current() { return PrivateStartupResult::Unconfirmed; }
-    let Some(readback) = ActionSetContext::read_for(bp, f, scope, saved, endpoint) else {
-        return PrivateStartupResult::Unconfirmed;
-    };
-    if !private_startup_receipt(&readback, revision, &digest, desired)
-        || !receipt_current()
-    { return PrivateStartupResult::Unconfirmed; }
-    PrivateStartupResult::Saved
 }
 
 // One context-owned single flight. The key is built from observed identities, not the
@@ -1512,6 +1361,11 @@ fn save_controller_config_to_path(
     path: &Path,
     store: &GameControllerConfigStore,
 ) -> std::io::Result<()> {
+    save_controller_config_staged(path,store,||Ok(()))
+}
+
+fn save_controller_config_staged(path:&Path,store:&GameControllerConfigStore,
+    publish:impl FnOnce()->std::io::Result<()>) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -1541,6 +1395,7 @@ fn save_controller_config_to_path(
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
     tmp.write_all(&json)?;
     tmp.as_file().sync_all()?;
+    publish()?;
     tmp.persist(path).map_err(|err| err.error)?;
     #[cfg(unix)]
     std::fs::File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()?;
@@ -1553,6 +1408,21 @@ fn commit_controller_config_at(path:&Path,expected:&GameControllerConfigStore,ne
     }
     save_controller_config_to_path(path,next)?;
     if read_controller_config_strict(path)?!=*next {
+        return Err(std::io::Error::other("Controller settings readback differs"));
+    }
+    Ok(())
+}
+
+// Worker-only variant: recheck the original again after staging, then the
+// retained lease immediately before persist. No Input/UI lock around I/O.
+fn commit_controller_config_guarded_at(path:&Path,expected:&GameControllerConfigStore,
+    next:&GameControllerConfigStore,current:impl Fn()->bool)->std::io::Result<()>{
+    let changed=||std::io::Error::other("Controller settings changed");
+    if !current() || read_controller_config_strict(path)?!=*expected{return Err(changed());}
+    save_controller_config_staged(path,next,||{
+        if read_controller_config_strict(path)?!=*expected || !current(){Err(changed())}else{Ok(())}
+    })?;
+    if read_controller_config_strict(path)?!=*next{
         return Err(std::io::Error::other("Controller settings readback differs"));
     }
     Ok(())
@@ -4088,6 +3958,7 @@ pub(in crate::bigpicture) struct Picker {
     // None anchor deliberately resolves to the safe rail/chooser.
     action_set_focus_return: Option<(bool, Option<Id>)>,
     private_set_edit: Option<PrivateSetEdit>,
+    private_save: Option<personal_save::Pending>,
     private_set_return: Option<PrivateSetOperation>,
     private_set_status: Option<&'static str>,
 }
@@ -4281,8 +4152,14 @@ impl Picker {
         if self.view != View::Browse || !private_set_surface(bp, ui, f, scope)
             || ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard() { return; }
         let Some(proof) = display_key(bp, f, scope, saved, self.native_endpoint.as_ref()) else { return; };
-        let Some(source) = ActionSetContext::read_for(bp, f, scope, saved, self.native_endpoint.as_ref()) else { return; };
-        if !private_set_same_source(&source, observed)
+        // The displayed worker's immutable snapshot is the original CAS
+        // witness. Do not reopen a disk file in the confirmation UI; the
+        // write worker independently reads and compares this exact document.
+        let source=observed.clone();
+        if source.choice!=proof.choice || source.revision!=proof.revision || source.root!=proof.root
+            || source.install!=proof.copy || source.preferences!=proof.preferences
+            || source.actor_login!=proof.actor_login || source.ui_login!=proof.ui_login
+            || source.endpoint!=proof.endpoint
             || display_key(bp, f, scope, saved, self.native_endpoint.as_ref()).as_ref() != Some(&proof)
         { self.private_set_status = Some(t!("Settings changed or could not be saved. Go back and reopen.")); return; }
         let Some(rows) = private_set_rows(&source) else { return; };
@@ -4700,7 +4577,7 @@ impl Picker {
         if view != View::Templates {
             self.catalog_search.finish(false);
         }
-        if view != View::PrivateActionSetEdit { self.private_set_edit = None; }
+        if view != View::PrivateActionSetEdit { self.private_set_edit = None; self.private_save = None; }
         if view == View::Closed {
             self.editor_catalog_origin = None;
             self.private_set_return = None;
@@ -9323,6 +9200,68 @@ fn with_settings<R>(
 
 pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: AppId) -> Option<f32> {
     let mut picker = std::mem::take(&mut bp.settings.layout);
+    // A worker may own the original bindings/config CAS lock during slow
+    // disk staging. Resolve/paint this one private pending view before any
+    // app_binding, config, display or native selection read on the UI.
+    if picker.private_save.is_some() {
+        let pending=picker.private_save.take().expect("pending private action");
+        let input=ui.ctx().data(|d|d.get_temp::<Input>(Id::NULL));
+        let wake=input.as_ref().map(Input::stamp);
+        let active=visit(bp,f,id).is_some_and(|scope|pending.current(bp,ui,f,scope,&picker))
+            && picker.continuous(&f.app.local.steam_root,ui.ctx().cumulative_frame_nr(),wake)
+            && !ui.input(|i|i.key_pressed(egui::Key::Escape));
+        let mut saving=false;
+        if !active {
+            drop(pending);
+            picker=Picker::retire_to_entry();
+        }else if let Some(receipt)=pending.poll(ui.ctx()){
+            let result=if matches!(receipt.result,PrivateSetResult::Rejected|PrivateSetResult::Unconfirmed)
+                || pending.receipt_current(&receipt){receipt.result}else{PrivateSetResult::Unconfirmed};
+            drop(pending);
+            if let Some(mut edit)=picker.private_set_edit.take(){
+                let mut finish=true;
+                match result{
+                    PrivateSetResult::Rejected=>{
+                        edit.failure=Some(t!("Settings changed or could not be saved. Go back and reopen."));
+                        edit.confirm_after=ui.ctx().cumulative_frame_nr();finish=false;
+                    }
+                    PrivateSetResult::Unconfirmed=>picker.private_set_status=Some(t!("Action set change not confirmed.")),
+                    PrivateSetResult::AuthorSaved=>picker.private_set_status=Some(t!("Saved")),
+                    PrivateSetResult::StartupSaved=>picker.private_set_status=Some(t!("Saved")),
+                    PrivateSetResult::Saved{key,selected}=>{
+                        picker.private_set_status=Some(if selected{t!("Action set saved.")}else{t!("Action set saved; selection unavailable.")});
+                        edit.op=PrivateSetOperation::Rename(key);
+                    }
+                }
+                if finish{
+                    let opener=match edit.op{
+                        PrivateSetOperation::Author(action_set_editor::Operation::DeleteLayer{parent,..})=>
+                            PrivateSetOperation::Author(action_set_editor::Operation::AddLayer{parent}),
+                        op=>op,
+                    };
+                    picker.switch(View::Browse);picker.private_set_return=Some(opener);
+                }else{picker.private_set_edit=Some(edit);}
+            }else{picker.switch(View::Browse);}
+        }else{
+            picker.private_save=Some(pending);saving=true;
+        }
+        bp.focus.take_press();bp.focus.moved=true;
+        let mut y=top+12.0*f.s;
+        if saving{
+            heading(ui,f,&mut y,t!("Saving…"));
+        }else{ui.ctx().request_repaint();}
+        bp.bg_want=Some(id);bp.settings.layout=picker;
+        return Some(f.view.height());
+    }
+    // A retired job may still be inside an already-entered system call.
+    // Do not re-enter the same controller read while it holds the old CAS,
+    // and do not claim that it saved or can be repeated.
+    if personal_save::busy(){
+        let mut y=top+12.0*f.s;heading(ui,f,&mut y,t!("Checking layout"));
+        bp.focus.take_press();bp.focus.moved=true;
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        bp.bg_want=Some(id);bp.settings.layout=picker;return Some(f.view.height());
+    }
     if picker.view == View::Closed {
         if let Some(origin) = picker.overview_catalog_origin.take() {
             let input = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL));
@@ -9613,21 +9552,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     edit.startup_choice = choice;
                     edit.failure = None;
                 }
-                Some(Intent::Save) => match personal_guard(input.as_ref(), wake, || Some(
-                    private_startup_apply(&edit, bp, ui, f, scope, &saved, picker.native_endpoint.as_ref())))
-                    .unwrap_or(PrivateStartupResult::Rejected) {
-                    PrivateStartupResult::Rejected => {
-                        edit.failure = Some(t!("Settings changed or could not be saved. Go back and reopen."));
+                Some(Intent::Save) => {
+                    picker.private_save=personal_save::Pending::begin(&edit,bp,ui,f,scope,&saved,
+                        picker.native_endpoint.as_ref(),picker.epoch,picker.input_roster.as_ref().and_then(Option::as_ref),input.as_ref(),wake);
+                    if picker.private_save.is_none(){
+                        edit.failure=Some(t!("Settings changed or could not be saved. Go back and reopen."));
                     }
-                    PrivateStartupResult::Unconfirmed => {
-                        picker.private_set_status = Some(t!("Action set change not confirmed."));
-                        finish = true;
-                    }
-                    PrivateStartupResult::Saved => {
-                        picker.private_set_status = Some(t!("Saved"));
-                        finish = true;
-                    }
-                },
+                }
                 None => {}
             }
             if acted {
@@ -9678,26 +9609,20 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             let action=if ui.input(|i|i.key_pressed(egui::Key::Escape)){Some(Intent::Cancel)}else{intent.unique()};
             let acted=action.is_some();
             let mut finish=false;
-            let mut deletion_may_have_committed=false;
             match action{
                 Some(Intent::Choose(choice))=>{edit.draft=choice;edit.failure=None;}
                 Some(Intent::Cancel)=>finish=true,
-                Some(Intent::Save)=>match personal_guard(input.as_ref(),wake,||Some(private_set_apply(
-                    &edit,bp,ui,f,scope,&saved,picker.native_endpoint.as_ref()))).unwrap_or(PrivateSetResult::Rejected){
-                    PrivateSetResult::AuthorSaved=>{picker.private_set_status=Some(t!("Saved"));finish=true;deletion_may_have_committed=true;}
-                    PrivateSetResult::Unconfirmed=>{picker.private_set_status=Some(t!("Action set change not confirmed."));finish=true;deletion_may_have_committed=true;}
-                    _=>edit.failure=Some(t!("Settings changed or could not be saved. Go back and reopen.")),
-                },
+                Some(Intent::Save)=>{
+                    picker.private_save=personal_save::Pending::begin(&edit,bp,ui,f,scope,&saved,
+                        picker.native_endpoint.as_ref(),picker.epoch,picker.input_roster.as_ref().and_then(Option::as_ref),input.as_ref(),wake);
+                    if picker.private_save.is_none(){edit.failure=Some(t!("Settings changed or could not be saved. Go back and reopen."));}
+                }
                 None=>{}
             }
             if acted{edit.confirm_after=ui.ctx().cumulative_frame_nr();bp.focus.take_press();bp.focus.moved=true;ui.ctx().request_repaint();}
             if finish{
                 picker.switch(View::Browse);
-                picker.private_set_return=Some(match edit.op{
-                    PrivateSetOperation::Author(action_set_editor::Operation::DeleteLayer{parent,..}) if deletion_may_have_committed=>
-                        PrivateSetOperation::Author(action_set_editor::Operation::AddLayer{parent}),
-                    op=>op,
-                });
+                picker.private_set_return=Some(edit.op);
             }else{picker.private_set_edit=Some(edit);}
             bp.bg_want=Some(id);bp.settings.layout=picker;
             return Some((y-top+24.0*s).max(f.view.height()));
@@ -9781,27 +9706,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 if !private_set_draft_valid(&edit.source,&edit.op,&edit.draft) {
                     edit.failure = Some(t!("Invalid or duplicate action-set title"));
                 } else {
-                    let result = personal_guard(input.as_ref(), wake, || Some(private_set_apply(
-                        &edit, bp, ui, f, scope, &saved, picker.native_endpoint.as_ref())))
-                        .unwrap_or(PrivateSetResult::Rejected);
-                    match result {
-                        PrivateSetResult::Rejected => {
-                            edit.failure = Some(t!("Settings changed or could not be saved. Go back and reopen."));
-                        }
-                        PrivateSetResult::Unconfirmed => {
-                            picker.private_set_status = Some(t!("Action set change not confirmed."));
-                            finish = Some(true);
-                        }
-                        PrivateSetResult::AuthorSaved => {
-                            picker.private_set_status=Some(t!("Saved"));
-                            finish=Some(true);
-                        }
-                        PrivateSetResult::Saved { key, selected } => {
-                            picker.private_set_status = Some(if selected { t!("Action set saved.") }
-                                else { t!("Action set saved; selection unavailable.") });
-                            edit.op = PrivateSetOperation::Rename(key);
-                            finish = Some(true);
-                        }
+                    picker.private_save=personal_save::Pending::begin(&edit,bp,ui,f,scope,&saved,
+                        picker.native_endpoint.as_ref(),picker.epoch,picker.input_roster.as_ref().and_then(Option::as_ref),input.as_ref(),wake);
+                    if picker.private_save.is_none(){
+                        edit.failure=Some(t!("Settings changed or could not be saved. Go back and reopen."));
                     }
                 }
                 edit.confirm_after = ui.ctx().cumulative_frame_nr();
