@@ -1900,7 +1900,7 @@ fn draw_inner_with_open_scope(
         }
         let tab_top = top + 288.0 * s + (44.0 * s).max(paint::MIN_HIT_TARGET_PX) * 0.5;
         return draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, None,
-            calibrated_css, portrait_art, other_pad_input, account, fresh_confirm);
+            calibrated_css, portrait_art, other_pad_input, account, fresh_confirm, friend_online);
     }
 
 
@@ -2332,7 +2332,7 @@ fn draw_inner_with_open_scope(
         layout.label_band_rect.bottom() + LOWER_TABS_GAP * s
     };
     let result = draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, news_unit,
-        calibrated_css, portrait_art, other_pad_input, account, fresh_confirm);
+        calibrated_css, portrait_art, other_pad_input, account, fresh_confirm, friend_online);
     // The lower strip may steal focus in this very pass. Both the neighbor
     // prefetch and Hero must use the final card focus (not registration order).
     let focused_index = bp.focus.current.and_then(|focus|
@@ -3156,6 +3156,7 @@ fn draw_lower_tabs(
     other_pad_input: bool,
     account: Option<(SteamId, u64)>,
     fresh_confirm: bool,
+    friend_online: bool,
 ) -> (f32, Option<HomeAction>) {
     let view = input.view;
     let top = input.top;
@@ -6565,7 +6566,7 @@ mod tests {
             activated
         };
         let mut bp = BigPicture::default();
-        bp.tab = Tab::Home;
+        bp.tab = crate::bigpicture::Tab::Home;
         sync_news_focus(&mut bp, &ctx, &model, Some(&live));
         assert!(!draw(&mut bp, true), "first Retry paint cannot inherit a press");
         assert!(!draw(&mut bp, false));
@@ -6611,7 +6612,7 @@ mod tests {
             action
         };
         let mut bp = BigPicture::default();
-        bp.tab = Tab::Home;
+        bp.tab = crate::bigpicture::Tab::Home;
         let waiting = HomeNewsLive { pending: true, articles: vec![], ..live.clone() };
         assert_eq!(draw(&mut bp, &loading, waiting, id, true, true), None);
         assert_eq!(draw(&mut bp, &ready, live.clone(), id, true, true), None, "arrival has no previously painted target");
@@ -6623,6 +6624,54 @@ mod tests {
         let new_id = news_card_id(Some(&new_live), &ready.news[0]);
         assert_ne!(new_id, id);
         assert_eq!(draw(&mut bp, &ready, new_live, new_id, true, true), None);
+    }
+
+    #[test]
+    fn w52_home_friends_notice_follows_link_without_exposing_unavailable_activity() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 1250.0));
+        for empty_recents in [false, true] {
+            for online in [false, true] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let mut bp = BigPicture::default();
+                bp.tab = crate::bigpicture::Tab::Home;
+                let mut model = sample_home_model(HomeTab::Friends);
+                model.friend_activity = HomeFriendActivity::Offline;
+                model.friends[0].name = "withheld-home-friend".into();
+                model.online_friends_count = 0;
+                if empty_recents {
+                    model.carousel.clear();
+                }
+                let friend_id = home_friend_row_id(&model.friends[0]);
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(view), ..Default::default()
+                }, |ui| {
+                    bp.focus.current = Some(friend_id);
+                    bp.focus.begin(ui, None, true);
+                    let input = HomeDrawInput {
+                        view, top: 0.0, scale: 1.0, now: 0.0, lb: false, rb: false, start: false,
+                        glyph_family: GlyphFamily::Keyboard, reduced_motion: true, odin_recents: false,
+                    };
+                    let (_, action) = draw_inner_with_open_scope(
+                        &mut bp, ui, input, &model, HomeBackdropStyle::Off, None, None,
+                        None, &[], false, None, true, online,
+                    );
+                    assert_eq!(action, None);
+                    assert!(!bp.focus.exists(friend_id));
+                });
+                out.textures_delta.clear();
+                let shapes = flatten_clipped_shapes(&out.shapes);
+                let has_text = |expected: &str| shapes.iter().any(|shape|
+                    matches!(shape, Shape::Text(text) if text.galley.job.text == expected));
+                assert!(has_text(t!("Activity")));
+                assert!(has_text(if online { t!("Unavailable") } else { t!("Offline") }));
+                assert!(!has_text("withheld-home-friend"));
+                assert!(!has_text(t!("Refresh")));
+                if online {
+                    assert!(!has_text(t!("Offline")));
+                }
+            }
+        }
     }
 
     #[test]
@@ -10595,7 +10644,7 @@ mod tests {
                 bp.focus.current = Some(id);
                 bp.focus.begin(ui, None, true);
                 let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &model, -500.0, 1400.0,
-                    None, Some(1.0), None, None, false, None, true);
+                    None, Some(1.0), None, None, false, None, true, false);
                 assert_eq!(ui.clip_rect(), original, "leaking the sticky body clip hides the page chrome");
                 assert_eq!(got, Some(action));
                 assert!(bp.focus.exists(news_store_id()));
@@ -10629,7 +10678,7 @@ mod tests {
                             ui.set_clip_rect(outer);
                             bp.focus.current = Some(id);
                             bp.focus.begin(ui, None, true);
-                            let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, -1000.0, 1400.0, None, Some(1.0), None, None, false, None, true);
+                            let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, -1000.0, 1400.0, None, Some(1.0), None, None, false, None, true, false);
                             assert_eq!(got, None, "offscreen or missing row cannot open");
                             if expected.is_some() {
                                 let (rect, _) = bp.focus.focused().expect("hidden live row is still registered");
@@ -10646,7 +10695,7 @@ mod tests {
                                 let original = ui.clip_rect();
                                 bp.focus.current = Some(id);
                                 bp.focus.begin(ui, None, active);
-                                let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, -150.0, 1400.0, None, Some(1.0), None, None, false, None, active);
+                                let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, -150.0, 1400.0, None, Some(1.0), None, None, false, None, active, false);
                                 assert_eq!(ui.clip_rect(), original);
                                 if expected.is_some() {
                                     let (rect, _) = bp.focus.focused().expect("visible live row");
