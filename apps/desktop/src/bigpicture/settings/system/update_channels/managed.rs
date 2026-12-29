@@ -109,6 +109,12 @@ impl Default for Lane {
 }
 
 impl Lane {
+    fn can_recheck(&self, discovery_pending: bool) -> bool {
+        !discovery_pending && self.pending.is_none() && matches!(self.lookup,
+            Lookup::Ready | Lookup::NoOsAdapter | Lookup::ManualArchive | Lookup::MissingTrust
+            | Lookup::ProviderGone | Lookup::Refused | Lookup::TimedOut | Lookup::Invalid | Lookup::Expired)
+    }
+
     fn clear_visit(&mut self) {
         self.pending = None;
         self.accepted = None;
@@ -265,10 +271,7 @@ impl Readbacks {
     }
 
     pub(super) fn can_recheck(&self, port: &NativePort, target: Target) -> bool {
-        let lane = &self.lanes[target.index()];
-        !port.discovery_pending(target) && lane.pending.is_none() && matches!(lane.lookup,
-            Lookup::Ready | Lookup::NoOsAdapter | Lookup::ManualArchive | Lookup::MissingTrust
-            | Lookup::ProviderGone | Lookup::Refused | Lookup::TimedOut | Lookup::Invalid | Lookup::Expired)
+        self.lanes[target.index()].can_recheck(port.discovery_pending(target))
     }
 
     pub(super) fn recheck_native(&mut self, port: &mut NativePort, target: Target, now: Instant) {
@@ -362,6 +365,32 @@ mod tests {
 
     fn reply(port: &mut FakePort, ticket: &Ticket, status: ManagedStatus) {
         port.replies[ticket.target.index()].push_back(Readback::Snapshot { ticket: ticket.clone(), status });
+    }
+
+    #[test]
+    fn w50_managed_primary_read_admission_rejects_busy_and_keeps_independent_lanes() {
+        let mut reads = Readbacks::default();
+        let mut port = FakePort::default();
+        let now = Instant::now();
+        assert!(!reads.lanes[Target::Os.index()].can_recheck(false));
+        reads.drive(&mut port, now);
+        let os = port.reads[0].clone();
+        let client = port.reads[1].clone();
+        assert!(!reads.lanes[Target::Os.index()].can_recheck(false));
+        assert!(!reads.lanes[Target::Client.index()].can_recheck(false));
+        reply(&mut port, &os, status(&os, 3, now));
+        reads.drive(&mut port, now);
+        assert!(reads.lanes[Target::Os.index()].can_recheck(false));
+        assert!(!reads.lanes[Target::Os.index()].can_recheck(true));
+        assert!(!reads.lanes[Target::Client.index()].can_recheck(false));
+        reply(&mut port, &client, status(&client, 1, now));
+        reads.drive(&mut port, now);
+        assert!(reads.lanes[Target::Client.index()].can_recheck(false));
+        reads.lanes[Target::Os.index()].clear_visit();
+        assert!(!reads.lanes[Target::Os.index()].can_recheck(false));
+        assert!(reads.status(Target::Os).is_none());
+        assert!(reads.status(Target::Client).is_some());
+        assert!(reads.lanes[Target::Client.index()].can_recheck(false));
     }
 
     #[test]
