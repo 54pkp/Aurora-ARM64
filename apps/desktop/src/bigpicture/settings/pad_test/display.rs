@@ -1,4 +1,4 @@
-use super::{Buttons, Device, MotionReason, View, details::{Sample, Section}};
+use super::{Buttons, Device, MotionReason, View, details::{Sample, Section, Side}};
 use crate::bigpicture::paint;
 use crate::bigpicture::steam_skin_settings;
 #[cfg(test)]
@@ -171,6 +171,30 @@ fn format_trigger_pair(raw: f32, cal: f32) -> String {
         (sanitize_trigger(raw) * 100.0).round() as u32,
         (sanitize_trigger(cal) * 100.0).round() as u32,
     )
+}
+
+/// The read-only Sample carries validity per axis, not per side. Preserve a
+/// known coordinate or trigger reading without manufacturing its missing peer.
+fn format_observed_stick_axes(xy: [Option<f32>; 2]) -> String {
+    match xy {
+        [Some(x), Some(y)] => format_stick_axes([x, y]),
+        [None, None] => t!("Unavailable").into(),
+        [x, y] => {
+            let number = |v: Option<f32>| v.map_or_else(|| "—".into(), |v| format!("{v:+.2}"));
+            format!("X {}    Y {}", number(x), number(y))
+        }
+    }
+}
+
+fn format_observed_trigger_pair(trigger: [Option<f32>; 2]) -> String {
+    match trigger {
+        [Some(raw), Some(cal)] => format_trigger_pair(raw, cal),
+        [None, None] => t!("Unavailable").into(),
+        [raw, cal] => {
+            let percent = |v: Option<f32>| v.map_or_else(|| "—".into(), |v| format!("{:.0}%", v * 100.0));
+            format!("{}  →  {}", percent(raw), percent(cal))
+        }
+    }
 }
 
 fn format_motion_axis(v: f32) -> String {
@@ -422,32 +446,30 @@ impl Canvas<'_> {
     }
 
     fn side(&self, cx: f32, left: bool, live: &LiveInput, c: PadCalibration) {
-        let t = self.t;
-        let (label, trigger, raw, stick, rz, cal, deadzone) = if left {
-            (
-                t!("Left stick"),
-                "LT",
-                [live.raw_lx, live.raw_ly],
-                [live.lx, live.ly],
-                live.raw_lt,
-                live.lt,
-                c.left_deadzone,
-            )
+        // The ordinary tester already uses a rounded, finite display snapshot.
+        // Do not invent a missing-axis signal for that older call path.
+        let (raw, calibrated, trigger) = if left {
+            ([live.raw_lx, live.raw_ly], [live.lx, live.ly], [live.raw_lt, live.lt])
         } else {
-            (
-                t!("Right stick"),
-                "RT",
-                [live.raw_rx, live.raw_ry],
-                [live.rx, live.ry],
-                live.raw_rt,
-                live.rt,
-                c.right_deadzone,
-            )
+            ([live.raw_rx, live.raw_ry], [live.rx, live.ry], [live.raw_rt, live.rt])
+        };
+        self.side_readings(cx, left, Side {
+            raw: raw.map(|v| Some(sanitize_axis(v))),
+            calibrated: calibrated.map(|v| Some(sanitize_axis(v))),
+            trigger: trigger.map(|v| Some(sanitize_trigger(v))),
+        }, c);
+    }
+
+    fn side_readings(&self, cx: f32, left: bool, readings: Side, c: PadCalibration) {
+        let t = self.t;
+        let (label, trigger, deadzone) = if left {
+            (t!("Left stick"), "LT", c.left_deadzone)
+        } else {
+            (t!("Right stick"), "RT", c.right_deadzone)
         };
         let deadzone = sanitize_calibration_fraction(deadzone);
         let threshold = sanitize_calibration_fraction(c.trigger_threshold);
-        let rz = sanitize_trigger(rz);
-        let cal = sanitize_trigger(cal);
+        let [rz, cal] = readings.trigger;
         self.label_box(self.box_at(cx - 68.0, 156., 162., 46.), Align2::LEFT_CENTER, label, t.text, 23.);
         self.label_box(
             self.box_at(cx + 82.0, 156., 134., 46.),
@@ -469,38 +491,40 @@ impl Canvas<'_> {
                 Stroke::new(self.s, t.border),
             );
         }
-        let marker = |values: [f32; 2]| center + stick_offset(values) * radius;
-        let active = marker(stick);
-        self.p.line_segment([center, active], Stroke::new(3. * self.s, t.accent));
-        self.p.circle_filled(active, 7.5 * self.s, t.accent);
-        self.p
-            .circle_stroke(marker(raw), 12. * self.s, Stroke::new(2.4 * self.s, t.text));
+        let marker = |[x, y]: [Option<f32>; 2]| Some(center + stick_offset([x?, y?]) * radius);
+        if let Some(active) = marker(readings.calibrated) {
+            self.p.line_segment([center, active], Stroke::new(3. * self.s, t.accent));
+            self.p.circle_filled(active, 7.5 * self.s, t.accent);
+        }
+        if let Some(raw) = marker(readings.raw) {
+            self.p.circle_stroke(raw, 12. * self.s, Stroke::new(2.4 * self.s, t.text));
+        }
         self.p
             .circle_stroke(self.point(cx - 135., 427.), 6. * self.s, Stroke::new(2. * self.s, t.text));
         self.p.circle_filled(self.point(cx - 135., 455.), 6. * self.s, t.accent);
-        self.center(cx + 5., 427., 250., &format_stick_axes(raw), t.text_dim, 18.);
-        self.center(cx + 5., 455., 250., &format_stick_axes(stick), t.text, 19.);
+        self.center(cx + 5., 427., 250., &format_observed_stick_axes(readings.raw), t.text_dim, 18.);
+        self.center(cx + 5., 455., 250., &format_observed_stick_axes(readings.calibrated), t.text, 19.);
         self.text(cx - 149., 501., 54., Align2::LEFT_CENTER, trigger, t.text, 22.);
         self.text(
             cx + 149.,
             501.,
             235.,
             Align2::RIGHT_CENTER,
-            &format_trigger_pair(rz, cal),
+            &format_observed_trigger_pair(readings.trigger),
             t.text,
             20.,
         );
         let track = self.box_at(cx, 536., 297., 16.);
         let round = paint::radius(5. * self.s);
         self.p.rect_filled(track, round, t.bg);
-        if rz > 0.0 {
+        if let Some(rz) = rz.filter(|v| *v > 0.0) {
             self.p.rect_filled(
                 Rect::from_min_size(track.min, vec2(track.width() * rz, track.height())),
                 round,
                 t.text_dim,
             );
         }
-        if cal > 0.0 {
+        if let Some(cal) = cal.filter(|v| *v > 0.0) {
             self.p.rect_filled(
                 Rect::from_min_size(track.min, vec2(track.width() * cal, track.height())),
                 round,
@@ -819,18 +843,19 @@ fn draw(
         d.card(1058., 362., 360., 484.);
         d.card(640., 362., 436., 484.);
         if let Some((_, Some(sample), capable, _)) = detail {
-            // Do not draw the original visualizer's sanitized zero markers
-            // for a missing axis. The individual valid values remain in the
-            // side tab; ordinary (non-read-only) testing is unchanged.
+            // Use the current validity projection for both the markers and
+            // numbers. A missing trigger doesn't erase a live stick, and a
+            // missing coordinate can't be drawn as a zero (or an old dot).
             for (center, left, side, label) in [
                 (222.0, true, sample.left, t!("Left stick")),
                 (1058.0, false, sample.right, t!("Right stick")),
             ] {
-                if side.complete() {
-                    d.side(center, left, live, c);
-                } else {
+                if !side.complete() && side.raw.iter().chain(&side.calibrated)
+                    .chain(&side.trigger).all(Option::is_none) {
                     d.center(center, 156.0, 306.0, label, text_col, 23.0);
                     d.center(center, 362.0, 306.0, t!("Unavailable"), dim_col, 18.0);
+                } else {
+                    d.side_readings(center, left, side, c);
                 }
             }
             d.buttons(view);
@@ -1145,7 +1170,61 @@ mod tests {
             assert!(ctx.read_response(Id::unique("calibrate-gyro-drift")).is_none());
             assert!(ctx.read_response(Id::unique("close-controller-test")).is_some());
             assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(text)
-                if text.galley.job.text == t!("Unavailable"))));
+                if text.galley.job.text == "X —    Y +0.00")));
+        }
+    }
+
+    #[test]
+    fn w52_read_only_invalid_channels_do_not_erase_independent_markers_or_readings() {
+        let ctx = test_context();
+        let pad = Device { id: "fixture".into(), name: "Pad".into(), backend: "SDL3",
+            vendor: 1, product: 2, has_gyro: false };
+        let mut reading = LiveInput {
+            raw_lx: 0.46, raw_ly: -0.31, lx: 0.22, ly: -0.13, raw_lt: 0.79, lt: 0.37,
+            raw_rx: -0.57, raw_ry: 0.63, rx: -0.35, ry: 0.48, raw_rt: 0.81, rt: 0.58,
+            ..Default::default()
+        };
+        let mut tracking = super::super::details::Tracking::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 440.0));
+        let mut now = std::time::Instant::now();
+        for invalid in [false, true] {
+            if invalid {
+                reading.raw_lt = f32::NAN;
+                reading.raw_rx = f32::INFINITY;
+                reading.ry = 2.0;
+                now += std::time::Duration::from_millis(16);
+            }
+            tracking.ingest(&reading, None, now, false);
+            let sample = tracking.sample(now).map(|(sample, _)| sample);
+            // The ordinary finite display snapshot alone cannot prove a zero.
+            let view = View { live: Some(super::super::visible(&reading)), ..Default::default() };
+            let mut scale = 0.0;
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                scale = visual_canvas(ui.max_rect(), ui.clip_rect()).unwrap().2;
+                assert_eq!(draw_read_only(ui, &Theme::default(), 1.5, &pad, &view,
+                    PadCalibration::default(), false, false, Section::General,
+                    sample, false, true), (false, None));
+            });
+            out.textures_delta.clear();
+            let has_text = |expected| out.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(text) if text.galley.job.text == expected));
+            let plotted = |radius: f32| out.shapes.iter().filter(|s| matches!(&s.shape,
+                egui::Shape::Circle(circle) if (circle.radius - radius * scale).abs() < 0.01)).count();
+            let count = if invalid { 1 } else { 2 };
+            assert_eq!(plotted(12.0), count);
+            assert_eq!(plotted(7.5), count);
+            assert!(has_text("X +0.46    Y -0.31"));
+            assert!(has_text("X +0.22    Y -0.13"));
+            assert!(has_text("81%  →  58%"));
+            assert_eq!(has_text("79%  →  37%"), !invalid);
+            assert_eq!(has_text("X -0.57    Y +0.63"), !invalid);
+            assert_eq!(has_text("X -0.35    Y +0.48"), !invalid);
+            if invalid {
+                assert!(has_text("—  →  37%"));
+                assert!(has_text("X —    Y +0.63"));
+                assert!(has_text("X -0.35    Y —"));
+                assert!(!has_text("0%  →  37%"));
+            }
         }
     }
 
