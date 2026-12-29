@@ -6011,6 +6011,29 @@ mod row_renderer {
                         if next_step.is_some() { picked_step = next_step; }
                     }
                     Row::Button { key, icon, label, danger, checked, act } => {
+                        if steam_skin && steam_launcher && section==FRIENDS_CHAT
+                            && key==account::chat_filter::MANAGE
+                        {
+                            let note=account::chat_filter::manage_note(bp,f,child.ctx());
+                            let caption=account::chat_filter::manage_caption();
+                            let face=account::chat_filter::ManageCard::measure(&q,width,control_scale,
+                                &label,&note,&caption,field_label_font.clone(),field_note_font.clone());
+                            let r=column.next(&mut y,face.height,row_gap);
+                            let (id,hit,shown)=register_row(bp,&child,&mut rendered_rows,
+                                &mut first_row,&mut reveal,&key,r,&label);
+                            if let Some(response)=&hit.response{
+                                response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,
+                                    child.is_enabled()&&!skin_overlay,format!("{label} · {caption}")));
+                            }
+                            steam_skin_settings::paint_settings_field_card(&q,shown,hit.focused,row_scale);
+                            let p=q.with_clip_rect(shown.intersect(row_clip));
+                            let button=face.paint(&p,shown,hit.focused&&!skin_overlay,control_scale);
+                            // Exact painted action core, not any surrounding
+                            // row text or an old button at another scroll position.
+                            dispatch_body(&child,&mut picked,f.actions,id,&hit,button,Some(button),
+                                !skin_overlay&&child.is_enabled()&&row_clip.contains_rect(button),None,act);
+                            continue;
+                        }
                         if section == DISPLAY && key == display::LOCKED_COLOR_RESET {
                             let u=control_scale;
                             let ink=SpPalette::GREYNEUTRAL_11;
@@ -6913,7 +6936,7 @@ mod categories {
                 DOWNLOADS => downloads::downloads_rows(f, flags, steam_launcher),
                 STORAGE => downloads::storage_rows(bp, f, ctx),
                 LIBRARY => account::library_rows(bp, f, flags),
-                FRIENDS_CHAT => account::friends_chat_rows(&f.app.prefs, flags),
+                FRIENDS_CHAT => account::native_friends_chat_rows(bp,f,ctx,flags,steam_launcher),
                 SETTINGS_HOME => account::home_rows(bp, f, flags),
                 INTERFACE => account::interface_rows(bp, f, ctx, flags, steam_launcher),
                 CLOUD_READOUT => cloud_readout::rows(flags.cloud, f.app.prefs.bp_manage_screenshots_after_game),
@@ -8181,6 +8204,11 @@ mod columns {
             quick_chat::prepare(bp,f,ctx);
             // Read section *after* processing the rail hit, so drawing and input agree on the same frame.
             if bp.settings.section != section {
+                // Section changes revoke the old policy visit before any new
+                // Settings row can be picked, even in the mixed rail frame.
+                if section==FRIENDS_CHAT || bp.settings.section==FRIENDS_CHAT {
+                    bp.settings.retire_chat_filter_visit();
+                }
                 retire_saver_power_on_section_change(bp);
                 let ctx = ui.ctx();
                 mixed_section = true;
@@ -8940,6 +8968,7 @@ mod page_session {
 
         /// Open on this section (previews, Quick Access shortcuts).
         pub fn open_at(&mut self, section: usize) {
+            self.retire_chat_filter_visit();
             self.section_initialized = true;
             self.reset_themes_navigation();
             self.stop_input_test();
@@ -8983,6 +9012,7 @@ mod page_session {
         /// A new Settings visit starts on the selected rail, not the previous visit's body.
         /// The per-frame skin fallback must not call this visit-boundary reset.
         pub(in crate::bigpicture) fn reset_for_reopen(&mut self) {
+            self.retire_chat_filter_visit();
             self.cancel_bt_pair();
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
             {

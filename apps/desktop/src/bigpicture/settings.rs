@@ -383,6 +383,8 @@ fn gap2_system_card_height(measured: f32, control_scale: f32, time_zone: bool) -
 #[derive(Default)]
 pub struct SettingsState {
     family_readout: family_readout::FamilyReadout,
+    // Current read-only actor visit, never a persisted filtering preference.
+    chat_filter: account::chat_filter::UiState,
     /// Transient disclosure UI; contains no account, device or preference data.
     gap1a_fold_toggled: [bool; 4],
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -552,6 +554,17 @@ pub struct SettingsState {
 
 
 impl SettingsState {
+    pub(super) fn retire_chat_filter_visit(&mut self) {
+        if self.chat_filter.retire() {
+            // A hidden policy row must not become the next underlying action.
+            self.root_rendered=false;
+            self.root_row_ids.clear();
+            self.pending_step=None;
+            self.last_row_index=None;
+            self.last_focus=None;
+        }
+    }
+
     /// Synchronous visit retirement, not a menu dismiss or a device change.
     pub(super) fn retire_audio_visit(&mut self) {
         self.audio_readback.retire();
@@ -997,6 +1010,12 @@ fn w52_saver_power_return_requires_exact_live_origin_and_fresh_back() {
     assert_eq!(armed.scroll, (40.0, 50.0));
 }
 
+pub(super) fn prepare_chat_filter_root(bp:&mut BigPicture,state:&client::State,
+    demo:bool,exiting:bool,ctx:&egui::Context)
+{
+    account::chat_filter::prepare(bp,state,demo,exiting,ctx);
+}
+
 pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
     // Context-free callers cannot act on the private draft. Defer only the
     // already-owned Back to its next real root pass, never pop the parent.
@@ -1020,6 +1039,7 @@ pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
     (listed_dropdown_root(bp) && consume_listed_back(bp))
         || consume_osk_position_back(bp) || consume_osk_theme_back(bp)
         || close_storage_details(bp)
+        || account::chat_filter::back(bp)
         || SettingsPageLayout::close_display_color_readout(bp)
         || close_network_details(bp) || close_bluetooth_overview(bp)
         || gap18_inventory::back_add(bp)
@@ -1200,6 +1220,7 @@ fn w48_account_matrix_traversal_stays_same_axis_and_checks_scope() {
 }
 
 pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
+    prepare_chat_filter_root(bp,&f.app.state,f.app.demo,f.app.exiting,ui.ctx());
     if bp.settings.section != AUDIO || f.app.demo { bp.settings.retire_audio_visit(); }
     // The same ROOT counters can recur in another egui context. The proof
     // must be present in this context's own memory as well as this visit.
@@ -1259,6 +1280,7 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     if bp.page() != Page::Settings || bp.settings.section != AUDIO || f.app.demo {
         bp.settings.retire_audio_visit();
     }
+    prepare_chat_filter_root(bp,&f.app.state,f.app.demo,f.app.exiting,ui.ctx());
     height
 }
 
