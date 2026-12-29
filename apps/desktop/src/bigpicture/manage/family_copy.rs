@@ -2013,6 +2013,14 @@ mod tests {
         let mut panel = Panel {
             fresh_for: Some(key.0), catalog: Catalog::read(&state, key), ..Default::default()
         };
+        panel.select(7, 9, None);
+        assert!(panel.review.is_none() && panel.pending.is_none(),
+            "a proven busy personal copy must not open a preference review");
+
+        // Arm the original rejoin check only after a current report releases the personal copy.
+        w47_copy_running(&mut state, key.1, use_copy(8));
+        assert!(panel.refresh_occupancy(&state));
+        assert_eq!(panel.catalog.as_ref().unwrap().copy_use(7), CopyUse::NotInUseByOther);
         panel.select(7, 10, None);
         assert!(panel.review.is_some());
         family.members.iter_mut().find(|m| m.steam_id == 9).unwrap().joined += 1;
@@ -2021,6 +2029,32 @@ mod tests {
         let new = Catalog::read(&state, key).expect("new roster is valid but not previously reviewed");
         assert!(panel.confirm(Some(&new), 11, None).is_none());
         assert!(panel.pending.is_none());
+
+        // Restore all visible inputs for the same game under a new connection; the old
+        // review must still fail, then a fresh deliberate review can confirm that copy.
+        w47_copy_running(&mut state, key.1, use_copy(8));
+        assert!(panel.refresh_roster(&state));
+        let before_reconnect = panel.catalog.as_ref().unwrap().clone();
+        panel.select(7, 12, None);
+        assert!(panel.review.is_some());
+        state.apply(&Event::Link(client::Link::Offline));
+        assert!(Catalog::read(&state, key).is_none());
+        state.apply(&Event::Link(client::Link::Online));
+        assert!(Catalog::read(&state, key).is_none());
+        state.apply(&Event::InventoryAccess { owner: key.0, key: std::sync::Arc::new(()) });
+        w47_copy_catalogue(&mut state, &family);
+        w47_copy_running(&mut state, key.1, use_copy(8));
+        let reconnected = Catalog::read(&state, key).expect("same game has fresh connection and catalogue");
+        assert!(reconnected.scope != before_reconnect.scope
+            && reconnected.copies == before_reconnect.copies
+            && reconnected.roster == before_reconnect.roster);
+        assert!(panel.confirm(Some(&reconnected), 13, None).is_none());
+        assert!(panel.pending.is_none());
+        assert!(panel.refresh_roster(&state));
+        panel.select(7, 14, None);
+        let (_, target) = panel.confirm(Some(&reconnected), 15, None).expect("fresh review");
+        assert_eq!((target.key, target.family, target.lender), (key, family.id, 7));
+        assert!(panel.confirm(Some(&reconnected), 16, None).is_none());
     }
 
     #[test]
