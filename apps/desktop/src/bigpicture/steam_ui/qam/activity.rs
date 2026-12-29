@@ -525,11 +525,13 @@ impl NoticeContact {
     fn from_events(events: &[egui::Event], rect: Rect) -> Self {
         use egui::{Event, PointerButton, TouchPhase};
         let mut input = Self::default();
-        let mut gone = false;
         for event in events {
             match *event {
                 Event::WindowFocused(false) => input.invalid = true,
-                Event::PointerGone => gone = true,
+                // Touch-up emits a primary release before PointerGone.
+                // Loss before that edge cancels the contact even when a
+                // delayed release is delivered in this same frame.
+                Event::PointerGone => input.invalid |= input.release.is_none(),
                 Event::PointerButton { pos, button: PointerButton::Primary, pressed, .. } => {
                     input.invalid |= pressed && input.release.is_some();
                     let point = if pressed { &mut input.press } else { &mut input.release };
@@ -554,8 +556,6 @@ impl NoticeContact {
                 _ => {}
             }
         }
-        // Touch release is normally followed by PointerGone in the same batch.
-        input.invalid |= gone && input.release.is_none();
         input
     }
 }
@@ -1176,6 +1176,51 @@ pub(crate) fn draw_friends(
 mod tests {
     use super::*;
     use egui::{Pos2, Shape};
+
+    #[test]
+    fn w52_activity_pointer_loss_retires_contact_before_release() {
+        use egui::{Event, Modifiers, PointerButton, TouchPhase};
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let row = Rect::from_min_size(pos2(44.0, 129.0), vec2(200.0, 46.0) * scale);
+            let pos = row.center();
+            let release = || Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            };
+            let touch = |phase| Event::Touch {
+                device_id: egui::TouchDeviceId(7),
+                id: egui::TouchId(1),
+                phase,
+                pos,
+                force: None,
+            };
+
+            let cancelled = NoticeContact::from_events(
+                &[Event::PointerGone, release(), touch(TouchPhase::End)],
+                row,
+            );
+            assert!(cancelled.invalid, "a delayed release cannot undo pointer loss");
+            assert_eq!(cancelled.release, Some(pos));
+            assert!(cancelled.touch_end);
+
+            let settled = NoticeContact::from_events(
+                &[release(), Event::PointerGone, touch(TouchPhase::End)],
+                row,
+            );
+            assert!(!settled.invalid, "ordinary touch-up must remain valid");
+            assert_eq!(settled.release, Some(pos));
+            assert_eq!(settled.touch, Some((egui::TouchDeviceId(7), egui::TouchId(1))));
+            assert!(settled.touch_end);
+
+            let cancelled = NoticeContact::from_events(
+                &[release(), Event::PointerGone, touch(TouchPhase::Cancel)],
+                row,
+            );
+            assert!(cancelled.invalid, "an explicit touch cancellation still wins");
+        }
+    }
 
     #[test]
     fn w51_compact_timeline_keeps_the_whole_image_at_fractional_left_edge() {
