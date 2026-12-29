@@ -6452,7 +6452,8 @@ fn view_mode_button(rows: &mut DrawerRows<'_>, label: &str) -> bool {
     let hit_clip = if active { visible_clip } else { egui::Rect::NOTHING };
     let controller = rows.focus.controller_press_on(id);
     let hit = rows.focus.item(rows.ui, id, face, hit_clip, rows.place);
-    performance::draw_view_mode_button(rows.ui, face, visible_clip, rows.s, hit.focused, label);
+    performance::draw_view_mode_button(rows.ui, row, face, visible_clip, rows.s, hit.focused, label,
+        label == t!("Basic View"));
     let pointer_click = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
     let mode = egui::Id::unique(label);
     let non_pointer = view_mode_controller_activation(rows, id, mode, face, hit_clip, controller);
@@ -6582,16 +6583,23 @@ fn performance_launch_help_body(rows: &mut DrawerRows<'_>, live_scope: bool) {
 // visit retires the disclosure, without preference/runtime side-effects.
 fn performance_settings_info(rows: &mut DrawerRows<'_>, help: &mut PerfLaunchHelp,
     scope: PerfLaunchHelpScope, live_scope: bool) {
+    use super::super::steam_ui::qam::performance;
     rows.gap(PERFORMANCE_SETTINGS_SECTION_GAP);
-    let rect = rows.next_rect(26.0);
+    let rect = rows.next_rect(performance::PERFORMANCE_SETTINGS_HEADER_HEIGHT);
+    rows.y = rect.bottom() + performance::PERFORMANCE_SETTINGS_SCOPE_GAP * rows.s;
     let frame = rows.ui.ctx().cumulative_frame_nr();
     let active = rows.active && rows.ui.is_enabled() && rows.ui.is_visible() && !rows.ui.ctx().will_discard();
     help.observe(scope, frame, active);
     super::super::steam_ui::qam::performance::draw_performance_settings_title(
         rows.ui, rect, rows.clip, rows.s, t!("Performance settings"));
     let clip = rows.clip.intersect(rows.ui.clip_rect());
-    if !active || !clip.contains_rect(rect) || !rect.is_positive() { return; }
-    let hit = rows.focus.item(rows.ui, qa_id("perf-launch-conditions-info"), rect, clip, rows.place);
+    if !active || !rect.is_finite() || !rect.is_positive() { return; }
+    let full = clip.contains_rect(rect);
+    // Keep clipped logical rows navigable/revealable. An A or tap that
+    // merely reveals this header cannot activate the disclosure.
+    let hit = rows.focus.item(rows.ui, qa_id("perf-launch-conditions-info"), rect,
+        if full { clip } else { egui::Rect::NOTHING }, rows.place);
+    if !full { return; }
     if hit.focused {
         rows.focus.ring_around_clipped(rect, (2.0 * rows.s).max(1.0), clip);
     }
@@ -6614,9 +6622,11 @@ fn performance_settings_info(rows: &mut DrawerRows<'_>, help: &mut PerfLaunchHel
 
 /// Retain the passive reference heading for unread/profile-loading surfaces.
 fn performance_settings_title(rows: &mut DrawerRows<'_>) {
+    use super::super::steam_ui::qam::performance;
     rows.gap(PERFORMANCE_SETTINGS_SECTION_GAP);
-    let rect = rows.next_rect(26.0);
-    super::super::steam_ui::qam::performance::draw_performance_settings_title(
+    let rect = rows.next_rect(performance::PERFORMANCE_SETTINGS_HEADER_HEIGHT);
+    rows.y = rect.bottom() + performance::PERFORMANCE_SETTINGS_SCOPE_GAP * rows.s;
+    performance::draw_performance_settings_title(
         rows.ui, rect, rows.clip, rows.s, t!("Performance settings"));
 }
 
@@ -6677,8 +6687,9 @@ fn w30_perf_launch_help_is_explicit_complete_and_scope_bound() {
                 };
                 let before = rows.y;
                 performance_settings_info(&mut rows, &mut help, scope, true);
-                // Native section: 24 points of spacing, 26 for the title, 10 after it.
-                assert!((rows.y - before - (24. + 26. + 10.) * s).abs() < 0.01);
+                // Reference DOM: 24 before, 22 for the title, 22 after.
+                // Verify the actual host allocation rather than only its painter.
+                assert!((rows.y - before - (24. + 22. + 22.) * s).abs() < 0.01);
                 compact_perf_note(&mut rows, t!("Using the per-game profile"));
                 if help.open { performance_launch_help_body(&mut rows, true); }
                 height = rows.y - before;
@@ -6701,7 +6712,7 @@ fn w30_perf_launch_help_is_explicit_complete_and_scope_bound() {
         assert_eq!(place, Place::Page);
         assert!(screen.contains_rect(header));
         assert!((header.top() - origin.y - 24. * s).abs() < 0.01);
-        assert!((header.height() - 26. * s).abs() < 0.01);
+        assert!((header.height() - 22. * s).abs() < 0.01);
         let (open, expanded, _) = frame(true, screen, vec![]);
         assert!(open && expanded > baseline);
         let _ = frame(false, screen, vec![]);
@@ -6713,7 +6724,8 @@ fn w30_perf_launch_help_is_explicit_complete_and_scope_bound() {
         assert!(!closed && (collapsed - baseline).abs() < 0.01);
         let clip = egui::Rect::from_min_max(screen.min, pos2(screen.right(), header.center().y));
         let (_, _, target) = frame(false, clip, vec![]);
-        assert!(target.is_none());
+        assert_eq!(target, Some((header, Place::Page)),
+            "clipped header retains logical focus for reveal, not a visible input hit");
         assert!(!frame(true, clip, vec![]).0);
         assert!(!frame(false, clip, click(true)).0);
         assert!(!frame(false, clip, click(false)).0);

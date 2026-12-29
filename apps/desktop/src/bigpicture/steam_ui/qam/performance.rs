@@ -13,7 +13,8 @@ use super::super::super::{
 };
 use super::panel_paint::{
     BatterySummary, PERFORMANCE_MODE_ROW_HEIGHT_CSS, PerformanceToggleColumns, QamPalette,
-    SECTION_GAP_CSS, paint_battery_summary, performance_toggle_columns,
+    SECTION_GAP_CSS, SECTION_HEADER_HEIGHT_CSS, paint_battery_summary, performance_toggle_columns,
+    paint_qam_section_header_tinted, paint_row_separator,
 };
 use super::super::primitives;
 
@@ -202,6 +203,10 @@ pub(crate) fn draw_battery_hero(
 pub(crate) const VIEW_MODE_ROW_HEIGHT: f32 = PERFORMANCE_MODE_ROW_HEIGHT_CSS;
 /// Layout space before the advanced section, shared with the QAM reference painter.
 pub(crate) const PERFORMANCE_SETTINGS_SECTION_GAP: f32 = SECTION_GAP_CSS;
+/// The public reference heading is 22 CSS, then a distinct 22 CSS gap
+/// before the current profile caption. Do not reuse generic DrawerRows gaps.
+pub(crate) const PERFORMANCE_SETTINGS_HEADER_HEIGHT: f32 = SECTION_HEADER_HEIGHT_CSS;
+pub(crate) const PERFORMANCE_SETTINGS_SCOPE_GAP: f32 = 22.0;
 const VIEW_MODE_FACE_HEIGHT: f32 = 40.0;
 
 /// The same rect is used for focus, pointer/touch clipping and painting.
@@ -215,10 +220,26 @@ pub(crate) fn view_mode_button_face(row: Rect, scale: f32) -> Option<Rect> {
 
 /// The mode switch owns no state; the host retains the stable focus item.
 /// The caller passes the actual face, not the allocated layout rectangle.
-pub(crate) fn draw_view_mode_button(ui: &Ui, face: Rect, clip: Rect, scale: f32, focused: bool, label: &str) {
-    let visible = face.intersect(clip).intersect(ui.clip_rect());
-    if !primitives::rect_is_finite(face) || !visible.is_positive() { return; }
+pub(crate) fn draw_view_mode_button(
+    ui: &Ui, row: Rect, face: Rect, clip: Rect, scale: f32, focused: bool,
+    label: &str, advanced_body: bool,
+) {
+    let ancestor = clip.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
+    if !primitives::rect_is_finite(row) || !row.is_positive()
+        || !primitives::rect_is_finite(face) || !row.contains_rect(face)
+        || !ancestor.is_positive()
+    { return; }
     let s = primitives::sanitize_scale(scale);
+    // The face alone is the interactive target. These separator strokes
+    // belong to the allocated outer row and do not enlarge its hit region.
+    let border = ui.painter().with_clip_rect(ancestor);
+    let span = Rangef::new(row.left(), row.right());
+    paint_row_separator(&border, span, row.top(), s);
+    if advanced_body && !focused {
+        paint_row_separator(&border, span, row.bottom(), s);
+    }
+    let visible = face.intersect(ancestor);
+    if !visible.is_positive() { return; }
     let p = ui.painter().with_clip_rect(visible);
     let palette = SteamSkinPalette::steam_deck_dark();
     p.rect_filled(face, paint::radius(2.0 * s), if focused { palette.focus_fill } else { palette.value_pill_bg });
@@ -835,12 +856,12 @@ pub(crate) fn draw_performance_settings_title(ui: &Ui, rect: Rect, clip: Rect, s
     let s = primitives::sanitize_scale(scale);
     let p = ui.painter().with_clip_rect(visible);
     let (title_rect, badge) = performance_title_parts(rect, s);
-    primitives::sp_section_header(&p, title_rect, title, s);
-    let hairline_y = (rect.bottom() - s).max(rect.top());
-    p.line_segment([pos2(rect.left(), hairline_y), pos2(rect.right(), hairline_y)],
-        egui::Stroke::new(s, SpPalette::FIELD_SEPARATOR));
+    // Match the measured reference's 16pt semibold, normal case, subdued
+    // heading. The section divider belongs to the preceding mode row, not
+    // under this heading or across its information action.
+    paint_qam_section_header_tinted(&p, title_rect, title, QamPalette::RAIL_ICON_IDLE, s);
     if let Some(badge) = badge {
-        let center = badge.center();
+        let center = badge.center() + egui::vec2(0.0, (2.0*s).min((badge.height()*0.5-8.75*s).max(0.0)));
         let radius = 8.75 * s;
         let dark = Color32::from_rgb(17, 23, 30);
         let badge_clip = badge.intersect(visible);
@@ -1464,6 +1485,42 @@ mod tests {
             assert!(!visible.contains(pos2(face.center().x, face.bottom() - s)));
         }
         assert!(view_mode_button_face(Rect::NOTHING, 1.0).is_none());
+    }
+
+    #[test]
+    fn w50_performance_mode_row_dividers_do_not_expand_face_or_underline_heading() {
+        for s in [1.0_f32, 1.42, 1.5] {
+            for advanced in [false, true] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 750.0));
+                let row = Rect::from_min_size(pos2(60.0, 60.0), vec2(268.0*s, VIEW_MODE_ROW_HEIGHT*s));
+                let face = view_mode_button_face(row, s).unwrap();
+                let heading = Rect::from_min_size(
+                    pos2(row.left(), row.bottom() + PERFORMANCE_SETTINGS_SECTION_GAP*s),
+                    vec2(row.width(), PERFORMANCE_SETTINGS_HEADER_HEIGHT*s));
+                let frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    draw_view_mode_button(ui, row, face, screen, s, false,
+                        if advanced { "Basic View" } else { "Advanced View" }, advanced);
+                    if advanced { draw_performance_settings_title(ui, heading, screen, s, "Performance settings"); }
+                });
+                let mut frame = frame;
+                frame.textures_delta.clear();
+                let separators: Vec<_> = frame.shapes.iter().filter_map(|shape| match &shape.shape {
+                    Shape::Rect(r) if r.fill == QamPalette::HAIRLINE => Some(r.rect),
+                    _ => None,
+                }).collect();
+                assert_eq!(separators.len(), if advanced { 2 } else { 1 });
+                assert!(separators.iter().any(|sep| (sep.center().y - row.top()).abs() < 2.0*s));
+                if advanced {
+                    assert!(separators.iter().any(|sep| (sep.center().y - row.bottom()).abs() < 2.0*s));
+                    assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape,
+                        Shape::Text(t) if t.galley.text() == "Performance settings")));
+                }
+                assert!((face.height() - 40.0*s).abs() < 0.01);
+                assert!(separators.iter().all(|sep| !sep.intersects(face)));
+            }
+        }
     }
 
     #[test]
