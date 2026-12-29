@@ -32,6 +32,7 @@ use steam_osk::layout_candidate_bar;
 use egui::{Align2, Color32, FontId, Id, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 
 mod trigger_click;
+mod direct_layouts;
 #[cfg(test)]
 mod draft_integration_tests;
 
@@ -1138,6 +1139,9 @@ struct LauncherPaste {
 /// Keyboard mode, caret, focus, and touchpad state shared across Big Picture screens.
 pub struct OskState {
     pub cyrillic: bool,
+    // None preserves the established EN/Pinyin/RU flags and fixtures.
+    direct_layout: Option<OskInputLanguage>,
+    native_layout_revision: u64,
     chinese_layout: bool,
     pinyin_enabled: bool,
     local_draft: bool,
@@ -1266,6 +1270,8 @@ impl Default for OskState {
     fn default() -> Self {
         Self {
             cyrillic: false,
+            direct_layout: None,
+            native_layout_revision: 0,
             chinese_layout: false,
             pinyin_enabled: false,
             local_draft: false,
@@ -1864,7 +1870,7 @@ impl OskState {
         } else if self.cyrillic {
             OskInputLanguage::RuRu
         } else {
-            OskInputLanguage::EnUsQwerty
+            self.direct_layout.unwrap_or(OskInputLanguage::EnUsQwerty)
         }
     }
 
@@ -1874,6 +1880,9 @@ impl OskState {
             OskInputLanguage::EnUsQwerty => "EnUsQwerty",
             OskInputLanguage::ZhCnPinyin => "ZhCnPinyin",
             OskInputLanguage::RuRu => "RuRu",
+            OskInputLanguage::DeDeQwertz => "DeDeQwertz",
+            OskInputLanguage::FrFrAzerty => "FrFrAzerty",
+            OskInputLanguage::EsEsQwerty => "EsEsQwerty",
         }
     }
 
@@ -1885,6 +1894,8 @@ impl OskState {
     }
 
     fn set_active_layout(&mut self, lang: OskInputLanguage) {
+        let prior = self.current_language();
+        self.direct_layout = direct_layouts::matrix(lang).map(|_| lang);
         match lang {
             OskInputLanguage::ZhCnPinyin if self.chinese_layout => {
                 self.pinyin_enabled = true;
@@ -1895,11 +1906,16 @@ impl OskState {
                 self.pinyin_enabled = false;
                 self.cyrillic = true;
             }
-            OskInputLanguage::EnUsQwerty | OskInputLanguage::ZhCnPinyin => {
+            OskInputLanguage::EnUsQwerty | OskInputLanguage::ZhCnPinyin
+            | OskInputLanguage::DeDeQwertz | OskInputLanguage::FrFrAzerty
+            | OskInputLanguage::EsEsQwerty => {
                 // Sensitive fields (`chinese_layout == false`) strictly block Pinyin.
                 self.pinyin_enabled = false;
                 self.cyrillic = false;
             }
+        }
+        if prior != self.current_language() {
+            self.native_layout_revision = self.native_layout_revision.wrapping_add(1);
         }
     }
 
@@ -1960,6 +1976,9 @@ impl OskState {
             if allowed && prefer_pinyin && pinyin_in_prefs {
                 self.pinyin_enabled = true;
                 self.cyrillic = false;
+                if self.direct_layout.take().is_some() {
+                    self.native_layout_revision = self.native_layout_revision.wrapping_add(1);
+                }
             } else {
                 self.pinyin_enabled = false;
                 if self.prefs_initialized {
@@ -2015,8 +2034,13 @@ impl OskState {
         self.reanchor_layout_navigation(anchor);
     }
 
-    pub fn rows(&self) -> [&'static str; 4] {
-        if self.symbols {
+    pub fn rows(&self) -> [std::borrow::Cow<'static, str>; 4] {
+        use std::borrow::Cow;
+        if let Some(matrix) = direct_layouts::matrix(self.current_language()) {
+            return if self.symbols { direct_layouts::compact_symbols() }
+                else { matrix.compact_rows(self.shift, self.caps) }.map(Cow::Owned);
+        }
+        let rows = if self.symbols {
             KEYS_SYM
         } else if self.cyrillic {
             if self.shift { KEYS_RU_SHIFT } else { KEYS_RU }
@@ -2024,6 +2048,31 @@ impl OskState {
             KEYS_EN_SHIFT
         } else {
             KEYS_EN
+        };
+        rows.map(Cow::Borrowed)
+    }
+
+    // The legacy sign-in keyboard has a literal EN/RU switch, independent
+    // of the overlay's composition admission. Only when a new native layout
+    // is explicitly enabled, cycle the saved direct-only choices.
+    fn compact_native_next(&self) -> Option<OskInputLanguage> {
+        let cycle = self.prefs.languages_for_field(false);
+        if !cycle.iter().any(|lang| direct_layouts::matrix(*lang).is_some()) {
+            return None;
+        }
+        Some(match cycle.iter().position(|lang| *lang == self.current_language()) {
+            Some(index) => cycle[(index + 1) % cycle.len()],
+            None => cycle[0],
+        })
+    }
+
+    fn compact_cap_id(&self, row: usize, col: usize) -> Id {
+        let lang = self.current_language();
+        if direct_layouts::matrix(lang).is_some() {
+            Id::unique(("desk-osk-native-key", lang, self.native_layout_revision,
+                self.shift, self.caps, self.symbols, row, col))
+        } else {
+            Id::unique(("desk-osk-key", row, col))
         }
     }
 
@@ -3494,7 +3543,7 @@ pub fn draw_desktop(ui: &mut Ui, state: &mut OskState, t: &Theme, go_label: &str
             let right = if ci + 1 == cols { panel_rect.right() } else { x + key_w };
             let r = Rect::from_min_max(pos2(x, y), pos2(right, y + key_h));
             let label = ch.to_string();
-            if desktop_key_cap(ui, t, &osk_colors, Id::unique(("desk-osk-key", ri, ci)), r, &label, false, false, false) {
+            if desktop_key_cap(ui, t, &osk_colors, state.compact_cap_id(ri, ci), r, &label, false, false, false, true) {
                 play_osk_cue(state, ui, super::nav_sound::Cue::Confirm);
                 out = Some(Key::Char(ch));
             }
@@ -3504,11 +3553,14 @@ pub fn draw_desktop(ui: &mut Ui, state: &mut OskState, t: &Theme, go_label: &str
 
     let shift_label = if state.shift { "SHIFT" } else { "Shift" };
     let sym_label = if state.symbols { "ABC" } else { "!@#" };
-    let lang_label = if state.cyrillic { "ABC" } else { "АБВ" };
+    let next_native = state.compact_native_next();
+    let lang_label = next_native.map(OskInputLanguage::short_label)
+        .unwrap_or(if state.cyrillic { "ABC" } else { "АБВ" });
     let specials: [(f32, &str, &str, bool, bool); 7] = [
         (1.4, "shift", shift_label, false, state.shift),
         (1.3, "sym", sym_label, false, state.symbols),
-        (1.3, "lang", lang_label, false, state.cyrillic && !state.symbols),
+        (1.3, "lang", lang_label, false,
+            (state.cyrillic || state.direct_layout.is_some()) && !state.symbols),
         (2.4, " ", t!("Space"), false, false),
         (1.4, "del", t!("Delete"), false, false),
         (1.2, "clear", t!("Clear"), false, false),
@@ -3521,7 +3573,9 @@ pub fn draw_desktop(ui: &mut Ui, state: &mut OskState, t: &Theme, go_label: &str
         let right = if i + 1 == specials.len() { panel_rect.right() } else { x + avail * weight / weight_sum };
         let r = Rect::from_min_max(pos2(x, y), pos2(right, y + key_h));
         let is_modifier = *what != " ";
-        if desktop_key_cap(ui, t, &osk_colors, Id::unique(("desk-osk-special", i)), r, label, *accent, *active, is_modifier) {
+        let enabled = *what != "lang" || next_native != Some(state.current_language());
+        if desktop_key_cap(ui, t, &osk_colors, Id::unique(("desk-osk-special", i)), r, label,
+            *accent, *active && enabled, is_modifier, enabled) {
             play_osk_cue(state, ui, super::nav_sound::Cue::Confirm);
             match *what {
                 " " => out = Some(Key::Char(' ')),
@@ -3534,7 +3588,17 @@ pub fn draw_desktop(ui: &mut Ui, state: &mut OskState, t: &Theme, go_label: &str
                 "sym" => state.symbols = !state.symbols,
                 "lang" => {
                     state.symbols = false;
-                    state.cyrillic = !state.cyrillic;
+                    if let Some(next) = next_native {
+                        if next != state.current_language() {
+                            state.reset_preedit_keys();
+                            state.cancel_confirm();
+                            state.discard_presses();
+                            state.set_active_layout(next);
+                            state.reanchor_layout_navigation(None);
+                        }
+                    } else {
+                        state.cyrillic = !state.cyrillic;
+                    }
                 }
                 _ => out = Some(Key::Go),
             }
@@ -3555,12 +3619,14 @@ fn desktop_key_cap(
     accent: bool,
     active: bool,
     modifier: bool,
+    enabled: bool,
 ) -> bool {
-    let resp = ui.interact(r, id, egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = ui.interact(r, id, if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+    let resp = if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
     if ui.is_rect_visible(r) {
         let steam_skin = is_steam_skin(ui.ctx());
-        let hover = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.1);
-        let pressed = resp.is_pointer_button_down_on();
+        let hover = ui.ctx().animate_bool_with_time(id.with("h"), enabled && resp.hovered(), 0.1);
+        let pressed = enabled && resp.is_pointer_button_down_on();
         let (fill, border, text_color, radius) = if steam_skin {
             let base = if accent || active {
                 osk_colors.key_accent
@@ -3628,9 +3694,10 @@ fn desktop_key_cap(
             }
         }
         let font = if is_single { w::font_semibold(font_size) } else { w::font_medium(font_size) };
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, label, font, text_color);
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, label, font,
+            if enabled { text_color } else { text_color.gamma_multiply(0.55) });
     }
-    resp.clicked()
+    enabled && resp.clicked()
 }
 
 /// Paint single-line text inside `inner`, scrolling horizontally to keep `caret` visible
@@ -5529,6 +5596,12 @@ fn draw_panel(
     let screen_shift_cycle = state.steam_shift_cycle(ui.ctx());
     let shift_visual = state.steam_shift_visual();
     let OskState { cyrillic, caps: caps_lock, shift, master_bar, .. } = *state;
+    let language = state.current_language();
+    let native_matrix = direct_layouts::matrix(language);
+    let legends = |lo: &'static str, hi: &'static str| {
+        if native_matrix.is_some() { direct_layouts::legends(lo, hi, shift, caps_lock) }
+        else { key_legends(lo, hi, shift, caps_lock) }
+    };
     let extra_page = state.steam_extra_page;
     let in_steam_extra = extra_page != SteamExtraPage::Keyboard;
     let emoji_mode = state.emoji_mode && !steam_extra_pages;
@@ -5786,7 +5859,8 @@ fn draw_panel(
                             KeyOp::EmojiItem(item), tint, tint.map(|_| "Tone"));
                     }
                 } else {
-                    let ch = STEAM_SYMBOL_KEYS[ri][ci];
+                    let ch = if native_matrix.is_some() { direct_layouts::SYMBOLS[ri][ci] }
+                        else { STEAM_SYMBOL_KEYS[ri][ci] };
                     let mut utf8 = [0; 4];
                     push_cap(extra_page.key_id(ri, ci), rect, ch.encode_utf8(&mut utf8), None, None,
                         CapStyle::ExtraCharacter(None), KeyOp::Action(OverlayAction::Char(ch)), None, None);
@@ -5818,7 +5892,7 @@ fn draw_panel(
         Id::unique(("bp-osk-emoji", 1usize, 3usize))
     } else {
         // Row 0: 13 dual-legend number/symbol keys + X Backspace (weight 2.2)
-        let r0 = if cyrillic { &RU_ROW0 } else { &EN_ROW0 };
+        let r0 = native_matrix.map(|m| &m.row0).unwrap_or(if cyrillic { &RU_ROW0 } else { &EN_ROW0 });
         let w0: Vec<f32> = std::iter::repeat_n(1.0, 13).chain(std::iter::once(2.2)).collect();
         // Golden first number row begins with the 3.3%-width half key.
         // Keep its full hit-target floor and leave the Aurora grid untouched.
@@ -5827,7 +5901,7 @@ fn draw_panel(
         } else { &[(13, 0.117)] };
         let x0 = row(y, key_h, &w0, first_row_fixed);
         for (ci, (lo, hi)) in r0.iter().enumerate() {
-            let (prim, sec) = key_legends(lo, hi, shift, caps_lock);
+            let (prim, sec) = legends(lo, hi);
             let op = KeyOp::Action(OverlayAction::Char(first_char(prim)));
             let sec_op = (first_char(sec) != first_char(prim)).then(|| KeyOp::Action(OverlayAction::Char(first_char(sec))));
             push_cap(Id::unique(("bp-osk-k", 0usize, ci)), x0[ci], prim, Some(sec), None, CapStyle::Char, op, sec_op, Some(sec));
@@ -5846,7 +5920,7 @@ fn draw_panel(
         y += key_h + gap;
 
         // Row 1: Tab (1.5) + 12 keys (1.0) + backslash (1.7)
-        let r1 = if cyrillic { &RU_ROW1 } else { &EN_ROW1 };
+        let r1 = native_matrix.map(|m| &m.row1).unwrap_or(if cyrillic { &RU_ROW1 } else { &EN_ROW1 });
         let mut w1 = Vec::with_capacity(14);
         w1.push(1.5);
         w1.extend(r1.iter().map(|k| k.2));
@@ -5866,7 +5940,7 @@ fn draw_panel(
             let (lo, hi) = if steam_skin && pinyin_enabled {
                 match ci { 10 => ("「", "『"), 11 => ("」", "』"), 12 => ("、", "、"), _ => (*lo, *hi) }
             } else { (*lo, *hi) };
-            let (prim, sec) = key_legends(lo, hi, shift, caps_lock);
+            let (prim, sec) = legends(lo, hi);
             let show_sec = lo.chars().next().is_some_and(|c| !c.is_alphabetic());
             let op = KeyOp::Action(OverlayAction::Char(first_char(prim)));
             let sec_op = (first_char(sec) != first_char(prim)).then(|| KeyOp::Action(OverlayAction::Char(first_char(sec))));
@@ -5875,7 +5949,7 @@ fn draw_panel(
         y += key_h + gap;
 
         // Row 2: Caps (1.8, L3) + 11 keys (a..l ; ') + Go/Submit (2.4, R2) -> home key ('g'/'п') is col 5
-        let r2 = if cyrillic { &RU_ROW2 } else { &EN_ROW2 };
+        let r2 = native_matrix.map(|m| &m.row2).unwrap_or(if cyrillic { &RU_ROW2 } else { &EN_ROW2 });
         let mut w2 = Vec::with_capacity(13);
         w2.push(1.8);
         w2.extend(std::iter::repeat_n(1.0, 11));
@@ -5893,7 +5967,7 @@ fn draw_panel(
             None,
         );
         for (ci, (lo, hi)) in r2.iter().enumerate() {
-            let (prim, sec) = key_legends(lo, hi, shift, caps_lock);
+            let (prim, sec) = legends(lo, hi);
             let show_sec = lo.chars().next().is_some_and(|c| !c.is_alphabetic());
             let op = KeyOp::Action(OverlayAction::Char(first_char(prim)));
             let sec_op = (first_char(sec) != first_char(prim)).then(|| KeyOp::Action(OverlayAction::Char(first_char(sec))));
@@ -5924,7 +5998,7 @@ fn draw_panel(
         y += key_h + gap;
 
         // Row 3: Shift (2.6, L2) + 10 keys + Shift (2.6, L2)
-        let r3 = if cyrillic { &RU_ROW3 } else { &EN_ROW3 };
+        let r3 = native_matrix.map(|m| &m.row3).unwrap_or(if cyrillic { &RU_ROW3 } else { &EN_ROW3 });
         let mut w3 = Vec::with_capacity(12);
         w3.push(2.6);
         w3.extend(std::iter::repeat_n(1.0, 10));
@@ -5948,7 +6022,7 @@ fn draw_panel(
             let (lo, hi) = if steam_skin && pinyin_enabled {
                 match ci { 7 => ("，", "<"), 8 => ("。", ">"), 9 => ("/", "?"), _ => (*lo, *hi) }
             } else { (*lo, *hi) };
-            let (prim, sec) = key_legends(lo, hi, shift, caps_lock);
+            let (prim, sec) = legends(lo, hi);
             let show_sec = lo.chars().next().is_some_and(|c| !c.is_alphabetic());
             // Valve's Pinyin key face uses ASCII "?", even though this IME's
             // shifted punctuation must insert the Chinese fullwidth form.
@@ -6012,10 +6086,10 @@ fn draw_panel(
     push_cap(
         Id::unique(("bp-osk-k", 4usize, 1usize)),
         x4[1],
-        if pinyin_enabled { t!("Pinyin") } else if cyrillic { "RU" } else { "EN" },
+        if pinyin_enabled { t!("Pinyin") } else { language.short_label() },
         next_lang_hint,
         None,
-        if (cyrillic || pinyin_enabled) && !emoji_mode && !in_steam_extra { CapStyle::ActiveModifier } else { CapStyle::Modifier },
+        if (cyrillic || pinyin_enabled || native_matrix.is_some()) && !emoji_mode && !in_steam_extra { CapStyle::ActiveModifier } else { CapStyle::Modifier },
         KeyOp::ToggleLang,
         None,
         None,
@@ -6540,7 +6614,7 @@ fn draw_panel(
     let native_view = state.active_target.filter(|_| default_steam && !state.cancel_owner
         && !state.game_layer_back_cancels()).map(|owner| NativeExtendedView {
         owner, viewport: ui.ctx().viewport_id(),
-        layout: Id::new(((state.cyrillic, state.pinyin_enabled, state.pinyin.revision()),
+        layout: Id::new(((state.current_language(), state.native_layout_revision, state.pinyin.revision()),
             (state.shift, state.shift_locked, state.caps, state.symbols),
             (state.master_bar, state.fn_keys_page, state.steam_extra_page as u8),
             state.opened_at.map(f64::to_bits))),
@@ -15009,6 +15083,144 @@ mod tests {
         assert_eq!(state.extended_popup().unwrap().base_char, 'a');
         assert!(state.native_extended_touch.as_ref().unwrap().strip.is_some());
         state
+    }
+
+    #[test]
+    fn w52_native_catalog_real_overlay_and_compact_faces_emit_the_visible_scalar() {
+        use OskInputLanguage::*;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let id = |row, col| Id::unique(("bp-osk-k", row, col));
+        for (lang, row, compact_col, overlay_col, plain, shifted) in [
+            (DeDeQwertz, 1usize, 5usize, 6usize, 'z', 'Z'),
+            (DeDeQwertz, 2, 9, 10, 'ö', 'Ö'),
+            (FrFrAzerty, 0, 2, 2, 'é', '2'),
+            (FrFrAzerty, 1, 0, 1, 'a', 'A'),
+            (EsEsQwerty, 2, 9, 10, 'ñ', 'Ñ'),
+            (EsEsQwerty, 0, 12, 12, '¡', '¿'),
+        ] {
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                for (shift, expected) in [(false, plain), (true, shifted)] {
+                    let prefs = OskPreferences { enabled_languages: vec![lang], current_layout: Some(lang), ..Default::default() };
+                    let ctx = m5_steam_context();
+                    let mut state = w41_steam_fixture();
+                    state.allow_pinyin(false);
+                    state.apply_preferences(prefs.clone());
+                    state.sync_target(Id::unique("native-catalog-anonymous"), "");
+                    let frame = |state: &mut OskState, at, events| {
+                        w41_steam_synthetic_frame(&ctx, state, scale, at, events, OskInput::default())
+                    };
+                    frame(&mut state, 1.0, vec![]);
+                    frame(&mut state, 1.1, vec![]);
+                    if shift {
+                        let cap = w41_cap_rect(&state, id(3usize, 0usize)).center();
+                        assert!(frame(&mut state, 1.2, w18_osk_pointer_edge(cap, true)).0.is_empty());
+                        assert!(frame(&mut state, 1.3, w18_osk_pointer_edge(cap, false)).0.is_empty());
+                        assert!(state.shift);
+                    }
+                    let (_, shapes) = frame(&mut state, 1.4, vec![]);
+                    assert_eq!(state.rows()[row].chars().nth(compact_col), Some(expected));
+                    let hit = w41_cap_rect(&state, id(row, overlay_col));
+                    assert!(screen.contains_rect(hit) && hit.is_positive());
+                    assert!(state.last_caps.iter().all(|(_, r)| screen.contains_rect(*r) && r.is_positive()));
+                    assert!(shapes.iter().any(|painted| matches!(&painted.shape,
+                        egui::Shape::Text(text) if text.galley.job.text == expected.to_string()
+                            && hit.contains(text.pos + text.galley.size() * 0.5))),
+                        "{lang:?} {scale} real key {expected} must paint inside its hit");
+                    assert!(frame(&mut state, 1.5, w18_osk_pointer_edge(hit.center(), true)).0.is_empty());
+                    assert_eq!(frame(&mut state, 1.6, w18_osk_pointer_edge(hit.center(), false)).0,
+                        [OverlayAction::Char(expected)]);
+                    assert!(!state.composing());
+                    assert!(frame(&mut state, 1.7, vec![]).0.is_empty());
+
+                    // Actual compact native cap uses the same face matrix and
+                    // click identity; the legacy sign-in style is unchanged.
+                    let compact_ctx = egui::Context::default();
+                    let mut compact = OskState::default();
+                    compact.apply_preferences(prefs);
+                    compact.shift = shift;
+                    compact.nav_sounds = false;
+                    let compact_screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 260.0));
+                    let cap_id = compact.compact_cap_id(row, compact_col);
+                    let mut draw = |at, events| {
+                        let mut key = None;
+                        let mut output = compact_ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(compact_screen), time: Some(at), events, ..Default::default()
+                        }, |ui| key = draw_desktop(ui, &mut compact, &Theme::default(), "Done"));
+                        output.textures_delta.clear();
+                        key
+                    };
+                    assert!(draw(2.0, vec![]).is_none());
+                    let rect = compact_ctx.read_response(cap_id).unwrap().rect;
+                    assert!(compact_screen.contains_rect(rect) && rect.is_positive());
+                    assert!(draw(2.1, w18_osk_pointer_edge(rect.center(), true)).is_none());
+                    assert_eq!(draw(2.2, w18_osk_pointer_edge(rect.center(), false)), Some(Key::Char(expected)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_native_catalog_symbol_page_emits_shared_bracket_and_currency() {
+        use OskInputLanguage::*;
+        for lang in [DeDeQwertz, FrFrAzerty, EsEsQwerty] {
+            let ctx = m5_steam_context();
+            let mut state = w41_steam_fixture();
+            state.apply_preferences(OskPreferences {
+                enabled_languages: vec![lang], current_layout: Some(lang), ..Default::default()
+            });
+            state.symbols = true;
+            assert!(state.rows().iter().any(|row| row.contains('[')));
+            assert!(state.rows().iter().any(|row| row.contains('€')));
+            state.symbols = false;
+            state.set_steam_extra_page(SteamExtraPage::Symbols);
+            let frame = |state: &mut OskState, at, events| {
+                w41_steam_synthetic_frame(&ctx, state, 1.42, at, events, OskInput::default()).0
+            };
+            frame(&mut state, 1.0, vec![]);
+            frame(&mut state, 1.1, vec![]);
+            for (i, (row, col, expected)) in [(0, 6, '['), (2, 6, '€')].into_iter().enumerate() {
+                let at = 1.2 + i as f64 * 0.2;
+                let hit = w41_cap_rect(&state, SteamExtraPage::Symbols.key_id(row, col)).center();
+                assert!(frame(&mut state, at, w18_osk_pointer_edge(hit, true)).is_empty());
+                assert_eq!(frame(&mut state, at + 0.1, w18_osk_pointer_edge(hit, false)), [OverlayAction::Char(expected)]);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_native_catalog_layout_change_retires_old_touch_and_reopens_saved_default() {
+        use OskInputLanguage::*;
+        let ctx = m5_steam_context();
+        let mut state = w41_steam_fixture();
+        let prefs = OskPreferences {
+            enabled_languages: vec![DeDeQwertz, FrFrAzerty, EsEsQwerty],
+            current_layout: Some(DeDeQwertz), ..Default::default()
+        };
+        state.apply_preferences(prefs.clone());
+        state.sync_target(Id::unique("native-catalog-original-owner"), "");
+        let frame = |state: &mut OskState, time, events| {
+            w41_steam_synthetic_frame(&ctx, state, 1.42, time, events, OskInput::default()).0
+        };
+        frame(&mut state, 1.0, vec![]);
+        frame(&mut state, 1.1, vec![]);
+        let id = Id::unique(("bp-osk-k", 1usize, 1usize));
+        let old = w41_cap_rect(&state, id);
+        assert!(frame(&mut state, 1.2, w18_osk_pointer_edge(old.center(), true)).is_empty());
+        state.switch_layout();
+        assert_eq!(state.current_language(), FrFrAzerty);
+        frame(&mut state, 1.3, vec![]);
+        assert_eq!(old, w41_cap_rect(&state, id));
+        assert!(frame(&mut state, 1.4, w18_osk_pointer_edge(old.center(), false)).is_empty());
+        assert!(frame(&mut state, 1.5, w18_osk_pointer_edge(old.center(), true)).is_empty());
+        assert_eq!(frame(&mut state, 1.6, w18_osk_pointer_edge(old.center(), false)), [OverlayAction::Char('a')]);
+        state.switch_layout();
+        assert_eq!(state.current_language(), EsEsQwerty);
+        state.apply_preferences(prefs.clone());
+        assert_eq!(state.current_language(), EsEsQwerty);
+        state.reset_focus();
+        state.sync_target(Id::unique("native-catalog-replacement-owner"), "");
+        assert_eq!(state.current_language(), DeDeQwertz);
+        assert_eq!(state.prefs.current_layout, Some(DeDeQwertz));
     }
 
     #[test]

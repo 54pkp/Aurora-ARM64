@@ -4270,6 +4270,42 @@ mod tests {
     }
 
     #[test]
+    fn w52_native_catalog_game_editor_reads_saved_layout_and_emits_exact_unicode() {
+        use OskInputLanguage::*;
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        for (lang, tag, row, col, expected) in [
+            (DeDeQwertz, "DeDeQwertz", 2usize, 10usize, "ö"),
+            (FrFrAzerty, "FrFrAzerty", 0, 2, "é"),
+            (EsEsQwerty, "EsEsQwerty", 2, 10, "ñ"),
+        ] {
+            let ctx = egui::Context::default();
+            let prefs = OskPreferences { enabled_languages: vec![lang], current_layout: Some(lang),
+                key_hover_haptics: false, ..Default::default() };
+            ctx.data_mut(|data| {
+                data.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+                data.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), prefs);
+            });
+            let req = SteamworksTextInputRequest {
+                app_id: 25, token: "native-layout-synthetic".into(), pid: 67, request_id: 615,
+                floating: false, password: false, multiline: false,
+                description: "Synthetic field".into(), char_max: 32, existing_text: String::new(), rect: None,
+            };
+            let mut editor = Editor::for_steamworks(req);
+            editor.osk.instant_menus = true;
+            editor.osk.nav_sounds = false;
+            w07_g11_draw(&ctx, &mut editor, screen, 1.0, vec![]);
+            assert_eq!(editor.qa_language(), tag);
+            let key = Id::unique(("bp-osk-k", row, col));
+            assert!(editor.osk.focus.exists(key));
+            editor.osk.focus.current = Some(key);
+            w07_g11_draw(&ctx, &mut editor, screen, 1.2, vec![Press::A]);
+            assert_eq!(editor.draft, expected);
+            assert!(!editor.osk.composing() && !editor.closed && editor.take_submission().is_none());
+        }
+    }
+
+    #[test]
     fn w52_new_game_visit_uses_its_overlay_preference_and_retires_old_position_input() {
         use crate::bigpicture::osk_prefs::OskPositionMode::{DockBottom, DockTop};
         let isolated = egui::Context::default();
