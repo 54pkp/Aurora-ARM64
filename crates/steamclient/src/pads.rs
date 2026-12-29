@@ -13,7 +13,7 @@
 
 use crate::legacy::{self, Sample};
 use crate::pads_shm::{self, GUIDE, MappedShm, Shared, State};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use vdf::controller::LegacyMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -318,19 +318,27 @@ fn shared_pads(s: &Shared) -> Vec<usize> {
 struct Real {
     connected: [bool; 4],
     asked: [Option<Instant>; 4],
+    connections: [u64; 4],
 }
 
-static REAL: Mutex<Real> = Mutex::new(Real { connected: [false; 4], asked: [None; 4] });
+static REAL: Mutex<Real> = Mutex::new(Real { connected: [false; 4], asked: [None; 4], connections: [0; 4] });
 
-fn note(i: usize, connected: bool) {
-    if i < 4 {
-        let mut r = REAL.lock().unwrap_or_else(|e| e.into_inner());
-        r.connected[i] = connected;
-        r.asked[i] = Some(Instant::now());
+fn note(i: usize, connected: bool) -> u64 {
+    if i >= 4 { return 0; }
+    let mut r = REAL.lock().unwrap_or_else(|e| e.into_inner());
+    if r.connected[i] != connected {
+        r.connections[i] = r.connections[i].wrapping_add(1).max(1);
     }
+    r.connected[i] = connected;
+    r.asked[i] = Some(Instant::now());
+    r.connections[i]
 }
 
 fn real_state(x: &XInput, i: usize) -> Option<Pad> {
+    real_sample(x, i).map(|(pad, _)| pad)
+}
+
+fn real_sample(x: &XInput, i: usize) -> Option<(Pad, u64)> {
     {
         let r = REAL.lock().unwrap_or_else(|e| e.into_inner());
         if !r.connected[i] && r.asked[i].is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
@@ -339,8 +347,8 @@ fn real_state(x: &XInput, i: usize) -> Option<Pad> {
     }
     let mut p = Pad::default();
     let ok = call_primary_get(x, i as u32, &mut p, false) == ERROR_SUCCESS;
-    note(i, ok);
-    ok.then_some(p)
+    let connection = note(i, ok);
+    ok.then_some((p, connection))
 }
 
 /// Refresh any real XInput slots that have never been probed (or whose cached
@@ -397,6 +405,7 @@ pub struct SteamInputPad {
     pub calibrated: bool,
     pub family: u8,
     pub paddles: u8,
+    pub(crate) legacy_seat: Option<LegacySeat>,
 }
 
 impl SteamInputPad {
@@ -430,7 +439,7 @@ pub fn steam_input_pads() -> [Option<SteamInputPad>; 4] {
     steam_input_pads_with(
         steam_input_enabled(),
         family_mask(),
-        std::array::from_fn(|i| XINPUT.as_ref().and_then(|x| real_state(x, i))),
+        std::array::from_fn(|i| XINPUT.as_ref().and_then(|x| real_sample(x, i))),
         shared(),
     )
 }
@@ -438,16 +447,17 @@ pub fn steam_input_pads() -> [Option<SteamInputPad>; 4] {
 fn steam_input_pads_with(
     enabled: bool,
     mask: u32,
-    real: [Option<Pad>; 4],
+    real: [Option<(Pad, u64)>; 4],
     shm: Option<&Shared>,
 ) -> [Option<SteamInputPad>; 4] {
     if !enabled {
         return [None; 4];
     }
     let xbox_on = mask & pads_shm::FAMILY_XBOX != 0;
-    let mut out: [Option<SteamInputPad>; 4] = real.map(|p| {
-        p.filter(|_| xbox_on)
-            .map(|pad| SteamInputPad { device_id: 0, pad, calibrated: false, family: pads_shm::SLOT_FAMILY_XBOX, paddles: 0 })
+    let mut out: [Option<SteamInputPad>; 4] = std::array::from_fn(|slot| {
+        let (pad, connection) = real[slot].filter(|_| xbox_on)?;
+        Some(SteamInputPad { device_id: 0, pad, calibrated: false, family: pads_shm::SLOT_FAMILY_XBOX, paddles: 0,
+            legacy_seat: Some(LegacySeat::NativeXInput { slot, connection }) })
     });
     if let Some(s) = shm {
         let active_shared: Vec<usize> = (0..pads_shm::SLOTS)
@@ -455,10 +465,13 @@ fn steam_input_pads_with(
             .collect();
         let seats = pads_shm::seats(real.map(|p| p.is_some()), &active_shared);
         for (i, k) in seats.iter().enumerate() {
-            if let Some(k) = k
-                && let Some(st) = s.slots[*k].read()
-            {
-                out[i] = Some(SteamInputPad { device_id: st.device_id, pad: Pad::from(st), calibrated: st.calibrated, family: st.family, paddles: st.paddles });
+            if let Some(&slot) = k.as_ref() {
+                let connection = s.slots[slot].rumble_generation();
+                let Some(st) = s.slots[slot].read() else { continue };
+                if s.slots[slot].rumble_generation() != connection { continue; }
+                let legacy_seat = (st.device_id != 0 && connection != 0)
+                    .then_some(LegacySeat::Shared { slot, device_id: st.device_id, connection });
+                out[i] = Some(SteamInputPad { device_id: st.device_id, pad: Pad::from(st), calibrated: st.calibrated, family: st.family, paddles: st.paddles, legacy_seat });
             }
         }
     }
@@ -607,12 +620,110 @@ static KEYSTROKES: LazyLock<Mutex<KeystrokeTracker>> = LazyLock::new(|| Mutex::n
 
 // ------------------------------------------------------- the game's XInput
 
+#[derive(Clone, Default)]
+struct LegacyRoute {
+    map: std::sync::Arc<LegacyMap>,
+    generation: u64,
+    has_keyboard: bool,
+}
+
+impl LegacyRoute {
+    fn new(map: LegacyMap, generation: u64) -> Self {
+        use vdf::controller::Output::*;
+        let has_keyboard = map.0.values().flatten().any(|output|
+            matches!(output, Key(_) | MouseButton(_) | Wheel(_) | MouseMove));
+        Self { map: map.into(), generation, has_keyboard }
+    }
+}
+
 #[derive(Default)]
 struct LegacyState {
-    map: LegacyMap,
+    default_route: LegacyRoute,
+    routes: BTreeMap<LegacySeat, LegacyRoute>,
+    gates: [LegacyHoldGate; 4],
     packets: [Option<PacketHistory>; 4],
     revision: u64,
+    next_route_generation: u64,
     observations: [Option<LegacyPadObservation>; 4],
+}
+
+impl LegacyState {
+    fn route(&self, seat: LegacySeat) -> &LegacyRoute {
+        self.routes.get(&seat).unwrap_or(&self.default_route)
+    }
+}
+
+/// The route is tied to the physical connection, not a gamepad index or
+/// interned Steam Input handle that can be reused after an unplug.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum LegacySeat {
+    NativeXInput { slot: usize, connection: u64 },
+    Shared { slot: usize, device_id: u32, connection: u32 },
+}
+
+pub(crate) type LegacyScope = (LegacySeat, u64, usize);
+
+#[derive(Default)]
+pub(crate) struct LegacyHoldGate {
+    scope: Option<LegacyScope>,
+    mapped: BTreeSet<vdf::controller::Control>,
+    waiting: BTreeSet<vdf::controller::Control>,
+}
+
+impl LegacyHoldGate {
+    pub(crate) fn revoke(&mut self) {
+        // Preserve the old controls until the next scope proves neutral.
+        self.scope = None;
+    }
+
+    pub(crate) fn filter(&mut self, scope: Option<LegacyScope>, map: &LegacyMap, raw: Sample) -> Sample {
+        if scope.is_none() || self.scope != scope {
+            self.waiting.extend(self.mapped.iter().copied());
+            self.mapped.clear();
+            self.mapped.extend(map.0.keys().copied());
+            self.waiting.extend(self.mapped.iter().copied());
+            self.scope = scope;
+        }
+        let mut output = raw;
+        self.waiting.retain(|&control| {
+            mask_legacy_control(&mut output, control);
+            if scope.is_none() { return true; }
+            let [x, y] = raw.value(control);
+            if control.vector() {
+                let deadzone = if control == vdf::controller::Control::Gyro { 0.02 } else { 0.15 };
+                x.abs().max(y.abs()) > deadzone
+            } else {
+                raw.pressed(control)
+            }
+        });
+        output
+    }
+}
+
+fn mask_legacy_control(sample: &mut Sample, control: vdf::controller::Control) {
+    use vdf::controller::Control::*;
+    let p = &mut sample.pad;
+    p.buttons &= !control.button();
+    match control {
+        LT => p.lt = 0,
+        RT => p.rt = 0,
+        LeftStick => { p.lx = 0; p.ly = 0; }
+        RightStick => { p.rx = 0; p.ry = 0; }
+        LeftStickUp if p.ly > 0 => p.ly = 0,
+        LeftStickDown if p.ly < 0 => p.ly = 0,
+        LeftStickLeft if p.lx < 0 => p.lx = 0,
+        LeftStickRight if p.lx > 0 => p.lx = 0,
+        RightStickUp if p.ry > 0 => p.ry = 0,
+        RightStickDown if p.ry < 0 => p.ry = 0,
+        RightStickLeft if p.rx < 0 => p.rx = 0,
+        RightStickRight if p.rx > 0 => p.rx = 0,
+        R4 => sample.paddles &= !1,
+        L4 => sample.paddles &= !2,
+        R5 => sample.paddles &= !4,
+        L5 => sample.paddles &= !8,
+        Gyro => sample.gyro = [0.0; 3],
+        _ => {}
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -626,12 +737,33 @@ pub(crate) struct LegacyPadObservation {
 
 static LEGACY: LazyLock<Mutex<LegacyState>> = LazyLock::new(|| Mutex::new(LegacyState::default()));
 
-pub(crate) fn set_legacy_map(map: LegacyMap) -> u64 {
-    let mut legacy = LEGACY.lock().unwrap_or_else(|e| e.into_inner());
-    legacy.map = map;
-    legacy.revision = legacy.revision.wrapping_add(1);
-    legacy.observations = [None; 4];
-    legacy.revision
+pub(crate) fn publish_legacy_maps(default: LegacyMap, maps: BTreeMap<LegacySeat, LegacyMap>, layout_changed: bool) -> Option<u64> {
+    let mut state = LEGACY.lock().unwrap_or_else(|e| e.into_inner());
+    let unchanged = *state.default_route.map == default && state.routes.len() == maps.len()
+        && maps.iter().all(|(seat, map)| state.routes.get(seat).is_some_and(|r| r.map.as_ref() == map));
+    if layout_changed || !unchanged {
+        state.revision = state.revision.wrapping_add(1);
+        state.observations = [None; 4];
+        // Publication receipts use one layout revision, but each route
+        // needs a distinct epoch, including default versus a seat override.
+        let mut next = state.next_route_generation;
+        let mut allocate = |map| {
+            next = next.wrapping_add(1).max(1);
+            LegacyRoute::new(map, next)
+        };
+        if layout_changed || *state.default_route.map != default {
+            state.default_route = allocate(default);
+        }
+        let mut old = std::mem::take(&mut state.routes);
+        state.routes = maps.into_iter().map(|(seat, map)| {
+            let route = old.remove(&seat).filter(|r| !layout_changed && *r.map == map)
+                .unwrap_or_else(|| allocate(map));
+            (seat, route)
+        }).collect();
+        state.next_route_generation = next;
+    }
+    (!state.default_route.map.0.is_empty() || state.routes.values().any(|r| !r.map.0.is_empty()))
+        .then_some(state.revision)
 }
 
 pub(crate) fn take_legacy_observations(map_generation: u64) -> [Option<LegacyPadObservation>; 4] {
@@ -641,67 +773,83 @@ pub(crate) fn take_legacy_observations(map_generation: u64) -> [Option<LegacyPad
 }
 
 #[cfg(windows)]
-pub(crate) fn synthetic_layout() -> (u64, LegacyMap) {
+pub(crate) fn synthetic_sample() -> Option<(LegacySeat, u64, std::sync::Arc<LegacyMap>, Sample)> {
+    if !XINPUT_ENABLED.load(Ordering::Acquire) { return None; }
+    {
+        let state = LEGACY.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.default_route.has_keyboard && !state.routes.values().any(|r| r.has_keyboard) {
+            return None;
+        }
+    }
+    let pads = steam_input_pads();
+    let (index, entry) = pads.iter().enumerate().find_map(|(i, entry)| Some((i, (*entry)?)))?;
+    let seat = entry.legacy_seat?;
+    let sample = Sample { pad: entry.pad, paddles: entry.paddles,
+        gyro: motion(index).map(|(_, gyro)| gyro).unwrap_or_default() };
     let state = LEGACY.lock().unwrap_or_else(|e| e.into_inner());
-    (state.revision, state.map.clone())
+    let route = state.route(seat);
+    route.has_keyboard.then(|| (seat, route.generation, route.map.clone(), sample))
 }
 
 #[cfg(windows)]
-pub(crate) fn synthetic_revision() -> u64 {
-    LEGACY.lock().unwrap_or_else(|e| e.into_inner()).revision
-}
-
-#[cfg(windows)]
-pub(crate) fn synthetic_pad() -> Option<Sample> {
-    steam_input_pads().iter().enumerate().find_map(|(index, entry)| {
-        let entry = (*entry)?;
-        Some(Sample {
-            pad: entry.pad, paddles: entry.paddles,
-            gyro: motion(index).map(|(_, gyro)| gyro).unwrap_or_default(),
-        })
-    })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PacketSource {
-    NativeXInput,
-    Shared {
-        slot: usize,
-        device_id: u32,
-        connection: u32,
-    },
+pub(crate) fn send_if_legacy_current(seat: LegacySeat, generation: u64, send: impl FnOnce() -> bool) -> bool {
+    if !steam_input_enabled() || !XINPUT_ENABLED.load(Ordering::Acquire) { return false; }
+    let connected = match seat {
+        LegacySeat::NativeXInput { slot, connection } => {
+            let r = REAL.lock().unwrap_or_else(|e| e.into_inner());
+            r.connected[slot] && r.connections[slot] == connection
+        }
+        LegacySeat::Shared { slot, device_id, connection } =>
+            shared().and_then(|s| s.slots.get(slot)).is_some_and(|s|
+                s.rumble_generation() == connection
+                    && s.read().is_some_and(|st| st.device_id == device_id
+                        && pads_shm::family_allowed(family_mask(), st.family))
+                    && s.rumble_generation() == connection),
+    };
+    let state = LEGACY.lock().unwrap_or_else(|e| e.into_inner());
+    connected && state.route(seat).generation == generation && send()
 }
 
 #[derive(Clone, Copy)]
 struct PacketHistory {
-    source: PacketSource,
+    source: LegacySeat,
     reported: Pad,
     remapped: bool,
 }
 
 fn forget_translated_packet(index: usize) {
     if index < 4 {
-        LEGACY.lock().unwrap_or_else(|e| e.into_inner()).packets[index] = None;
+        let mut state = LEGACY.lock().unwrap_or_else(|e| e.into_inner());
+        state.packets[index] = None;
+        state.observations[index] = None;
+        state.gates[index].revoke();
     }
 }
 
-fn translated(index: usize, sample: Sample, family: u8, source: PacketSource) -> (Pad, Option<u64>) {
+// A remapped packet may not be returned after publishing a newer route.
+// Keep the short selection/projection guard through the caller's output write.
+fn translated(index: usize, sample: Sample, family: u8, source: LegacySeat, focus: Option<usize>)
+    -> (Pad, Option<u64>, Option<std::sync::MutexGuard<'static, LegacyState>>)
+{
     if index >= 4 {
-        return (sample.pad, None);
+        return (sample.pad, None, None);
     }
     if !steam_input_enabled() || !pads_shm::family_allowed(family_mask(), family) {
         forget_translated_packet(index);
-        return (sample.pad, None);
+        return (sample.pad, None, None);
     }
     let mut state = LEGACY.lock().unwrap_or_else(|e| e.into_inner());
     let previous = state.packets[index].filter(|entry| entry.source == source);
-    let raw = sample.pad;
-    let mut reported = if state.map.0.is_empty() {
-        raw
+    let route = state.route(source).clone();
+    let scope = focus.map(|w| (source, route.generation, w));
+    let filtered = state.gates[index].filter(scope, &route.map, sample);
+    let mut reported = if focus.is_some() && !route.map.0.is_empty() {
+        legacy::remap(filtered, &route.map)
     } else {
-        legacy::remap(sample, &state.map)
+        filtered.pad
     };
-    let changes_raw_state = reported != raw;
+    let mapped = focus.is_some() && reported != filtered.pad;
+    let changes_raw_state = reported != sample.pad;
     // Remember what was actually returned even while the map is empty. Until
     // the first real remap, preserve the controller's packet unchanged.
     // With no previous poll on this connection, the first reported state
@@ -719,12 +867,12 @@ fn translated(index: usize, sample: Sample, family: u8, source: PacketSource) ->
         reported,
         remapped,
     });
-    (reported, changes_raw_state.then_some(state.revision))
+    (reported, mapped.then_some(state.revision), Some(state))
 }
 
-fn prepare_legacy_observation(source: PacketSource, map_generation: Option<u64>, mut raw: Pad,
+fn prepare_legacy_observation(source: LegacySeat, map_generation: Option<u64>, mut raw: Pad,
     delivered: Pad, ex: bool, neutral: bool) -> Option<LegacyPadObservation> {
-    let PacketSource::Shared { slot, device_id, connection } = source else { return None; };
+    let LegacySeat::Shared { slot, device_id, connection } = source else { return None; };
     if slot >= 4 || device_id == 0 || connection == 0 || neutral { return None; }
     // XInputGetState suppresses Guide even without a remap. Normalization and
     // a synthetic packet increment by themselves are not mapped output.
@@ -741,10 +889,10 @@ fn prepare_legacy_observation(source: PacketSource, map_generation: Option<u64>,
 fn legacy_delivery_requires_changed_payload_and_known_route() {
     let raw = Pad { buttons: GUIDE, ..Default::default() };
     let delivered = Pad { packet: 7, ..Default::default() };
-    let source = PacketSource::Shared { slot: 2, device_id: 42, connection: 8 };
+    let source = LegacySeat::Shared { slot: 2, device_id: 42, connection: 8 };
     assert!(prepare_legacy_observation(source, Some(5), raw, delivered, false, false).is_none());
     assert!(prepare_legacy_observation(source, Some(5), raw, delivered, true, true).is_none());
-    assert!(prepare_legacy_observation(PacketSource::NativeXInput, Some(5), raw, delivered, true, false).is_none());
+    assert!(prepare_legacy_observation(LegacySeat::NativeXInput { slot: 0, connection: 1 }, Some(5), raw, delivered, true, false).is_none());
     assert!(prepare_legacy_observation(source, None, raw, delivered, true, false).is_none());
     let observed = prepare_legacy_observation(source, Some(5), raw, delivered, true, false).unwrap();
     assert_eq!((observed.slot, observed.device, observed.connection, observed.map_generation), (2, 42, 8, 5));
@@ -814,6 +962,12 @@ fn serve_get_state(i: u32, out: *mut Pad, ex: bool, real_fn: Option<GetState>, b
         ex,
         real_fn,
         bypass_shared,
+        || {
+            #[cfg(windows)]
+            { crate::synthetic_input::focused_window() }
+            #[cfg(not(windows))]
+            { Some(1) }
+        },
         |index| shared_at_after_probe(index).map(|(s, k)| (&s.slots[k], k)),
         |index| motion(index).map(|(_, gyro)| gyro).unwrap_or_default(),
     )
@@ -825,6 +979,7 @@ fn serve_get_state_with_shared<'slot>(
     ex: bool,
     real_fn: Option<GetState>,
     bypass_shared: bool,
+    legacy_focus: impl Fn() -> Option<usize>,
     shared_slot: impl FnOnce(usize) -> Option<(&'slot pads_shm::Slot, usize)>,
     shared_gyro: impl FnOnce(usize) -> [f32; 3],
 ) -> u32 {
@@ -835,19 +990,26 @@ fn serve_get_state_with_shared<'slot>(
             None => NOT_CONNECTED,
         },
     };
-    note(i as usize, r == ERROR_SUCCESS);
+    let connection = note(i as usize, r == ERROR_SUCCESS);
     if r == ERROR_SUCCESS {
         if !out.is_null() {
             let raw = unsafe { out.read_unaligned() };
-            let (mut p, _) = translated(
+            let focus = XINPUT_ENABLED.load(Ordering::Acquire).then(&legacy_focus).flatten();
+            let (mut p, _, mut route_guard) = translated(
                 i as usize, Sample { pad: raw, ..Default::default() },
-                pads_shm::SLOT_FAMILY_XBOX, PacketSource::NativeXInput,
+                pads_shm::SLOT_FAMILY_XBOX, LegacySeat::NativeXInput { slot: i as usize, connection }, focus,
             );
             if !ex {
                 p.buttons &= !GUIDE;
             }
-            apply_neutral_and_packet(i as usize, &mut p, crate::overlay::is_open());
+            let lost_focus = focus.is_some() && legacy_focus() != focus;
+            let neutral = crate::overlay::is_open() || lost_focus;
+            if neutral && let Some(state) = route_guard.as_mut() {
+                state.gates[i as usize].revoke();
+            }
+            apply_neutral_and_packet(i as usize, &mut p, neutral);
             unsafe { out.write_unaligned(p) };
+            drop(route_guard);
         }
         return ERROR_SUCCESS;
     }
@@ -865,7 +1027,7 @@ fn serve_get_state_with_shared<'slot>(
         if slot.rumble_generation() != connection {
             return None;
         }
-        Some((st, PacketSource::Shared { slot: k, device_id: st.device_id, connection }, slot))
+        Some((st, LegacySeat::Shared { slot: k, device_id: st.device_id, connection }, slot))
     }) {
         Some((st, source, slot)) => {
             if !LOGGED_SERVED[i as usize].swap(true, Ordering::Relaxed) {
@@ -876,13 +1038,25 @@ fn serve_get_state_with_shared<'slot>(
                 paddles: st.paddles,
                 gyro: shared_gyro(i as usize),
             };
-            let (mut p, map_generation) = translated(i as usize, sample, st.family, source);
+            let enabled = XINPUT_ENABLED.load(Ordering::Acquire);
+            let focus = (enabled && st.device_id != 0 && slot.rumble_generation() != 0)
+                .then(&legacy_focus).flatten();
+            let (mut p, map_generation, mut route_guard) = translated(i as usize, sample, st.family, source, focus);
             if !ex {
                 p.buttons &= !GUIDE;
             }
-            let neutral = !XINPUT_ENABLED.load(Ordering::Acquire) || crate::overlay::is_open();
+            let stale_connection = match source {
+                LegacySeat::Shared { connection, .. } => slot.rumble_generation() != connection,
+                _ => true,
+            };
+            let neutral = !XINPUT_ENABLED.load(Ordering::Acquire) || crate::overlay::is_open()
+                || stale_connection || (focus.is_some() && legacy_focus() != focus);
+            if neutral && let Some(state) = route_guard.as_mut() {
+                state.gates[i as usize].revoke();
+            }
             apply_neutral_and_packet(i as usize, &mut p, neutral);
             unsafe { out.write_unaligned(p) };
+            drop(route_guard);
             if let Some(observation) = prepare_legacy_observation(source, map_generation, sample.pad, p, ex, neutral) {
                 record_legacy_delivery(slot, observation);
             }
@@ -1598,7 +1772,7 @@ mod unit_tests {
             family: pads_shm::SLOT_FAMILY_SWITCH_PRO,
             ..Default::default()
         }));
-        let real = [Some(Pad { buttons: 0x4000, ..Default::default() }), None, None, None];
+        let real = [Some((Pad { buttons: 0x4000, ..Default::default() }, 1)), None, None, None];
 
         assert_eq!(steam_input_pads_with(false, pads_shm::FAMILY_ALL, real, Some(&shm)), [None; 4]);
 
@@ -1707,7 +1881,7 @@ mod unit_tests {
         let poll = |slot| {
             let mut received = Pad::default();
             assert_eq!(
-                serve_get_state(slot, &mut received, true, Some(state), true),
+                serve_get_state_with_shared(slot, &mut received, true, Some(state), true, || Some(1), |_| None, |_| [0.0; 3]),
                 ERROR_SUCCESS
             );
             received
@@ -1722,7 +1896,7 @@ mod unit_tests {
                     FACE_BITS.store(u32::from(bits), Ordering::Relaxed);
                     let mut received = Pad::default();
                     assert_eq!(
-                        serve_get_state(0, &mut received, true, Some(state), true),
+                        serve_get_state_with_shared(0, &mut received, true, Some(state), true, || Some(1), |_| None, |_| [0.0; 3]),
                         ERROR_SUCCESS
                     );
                     assert_eq!(
@@ -1791,18 +1965,16 @@ mod unit_tests {
                 wire_layout(base + 1, swapped.write()),
                 Some(base + 1),
             );
+            let released = poll(0);
+            assert_eq!(released.buttons, BASE, "hot-rebind releases the old A, never presses B yet");
+            assert_eq!(released.packet, base_held.packet.wrapping_add(1));
+            assert_eq!(poll(0), released, "continued hold emits no new packets or presses");
+            FACE_BITS.store(0, Ordering::Relaxed);
+            assert_eq!(poll(0), released, "neutral arms the next edge but is not a press");
+            FACE_BITS.store(0x1000, Ordering::Relaxed);
             let first_mapped = poll(0);
-            assert_eq!(first_mapped.buttons, BASE | 0x2000);
-            assert_eq!(
-                first_mapped.packet,
-                base_held.packet.wrapping_add(1),
-                "a game comparing packets must observe the first applied swap"
-            );
-            assert_eq!(
-                poll(0),
-                first_mapped,
-                "unchanged held mapped state is stable"
-            );
+            assert_eq!((first_mapped.packet, first_mapped.buttons), (released.packet.wrapping_add(1), BASE | 0x2000));
+            assert_eq!(poll(0), first_mapped);
             capture(remapped);
             transact(Some(base + 1), Reply::Ok, Some(base + 1));
             capture(remapped);
@@ -1815,14 +1987,15 @@ mod unit_tests {
                 wire_layout(base + 2, plain.write()),
                 Some(base + 2),
             );
+            let undo_release = poll(0);
+            assert_eq!(undo_release.buttons, BASE);
+            assert_eq!(undo_release.packet, held_before_undo.packet.wrapping_add(1));
+            assert_eq!(poll(0), undo_release);
+            FACE_BITS.store(0, Ordering::Relaxed);
+            assert_eq!(poll(0), undo_release);
+            FACE_BITS.store(0x1000, Ordering::Relaxed);
             let restored = poll(0);
-            assert_eq!(restored.buttons, BASE | 0x1000);
-            assert_eq!(restored.packet, held_before_undo.packet.wrapping_add(1));
-            assert_eq!(
-                poll(0),
-                restored,
-                "the undo does not jump back to raw 17 next poll"
-            );
+            assert_eq!((restored.packet, restored.buttons), (undo_release.packet.wrapping_add(1), BASE | 0x1000));
             assert_eq!(
                 poll(1).packet,
                 17,
@@ -1865,15 +2038,17 @@ mod unit_tests {
                 Some(base + 4),
             );
             let wrapped = poll(0);
-            assert_eq!((wrapped.packet, wrapped.buttons), (0, BASE | 0x2000));
+            assert_eq!((wrapped.packet, wrapped.buttons), (0, BASE));
             assert_eq!(poll(0), wrapped);
             let cold_native = poll(3);
-            assert_eq!(
-                (cold_native.packet, cold_native.buttons),
-                (u32::MAX, BASE | 0x2000),
-                "the first poll of an already-mapped native connection seeds its raw packet"
-            );
+            assert_eq!((cold_native.packet, cold_native.buttons), (u32::MAX, BASE));
+            assert_eq!(poll(3), cold_native, "a cold connection does not inherit a held A");
+            FACE_BITS.store(0, Ordering::Relaxed);
             assert_eq!(poll(3), cold_native);
+            FACE_BITS.store(0x1000, Ordering::Relaxed);
+            let fresh = poll(3);
+            assert_eq!((fresh.packet, fresh.buttons), (0, BASE | 0x2000));
+            assert_eq!(poll(3), fresh);
 
             // Same GetState dispatch as production; supply real Slot atomics
             // in ordinary process memory, not an OS file mapping or hardware.
@@ -1900,6 +2075,7 @@ mod unit_tests {
                         true,
                         Some(absent),
                         false,
+                        || Some(1),
                         |index| {
                             assert_eq!(index, 2);
                             Some((&slots[slot], slot))
@@ -1910,25 +2086,29 @@ mod unit_tests {
                 );
                 (received.packet, received.buttons)
             };
-            assert_eq!(poll_shared(0), (17, 0x2000));
-            assert_eq!(poll_shared(0), (17, 0x2000), "cold baseline stays stable");
+            assert_eq!(poll_shared(0), (17, 0));
+            assert_eq!(poll_shared(0), (17, 0), "cold held sample stays neutral");
+            slots[0].write(Some(pads_shm::State { buttons: 0, ..sample }));
+            assert_eq!(poll_shared(0), (17, 0));
+            slots[0].write(Some(sample));
+            assert_eq!(poll_shared(0), (18, 0x2000));
             transact(
                 Some(base + 4),
                 wire_layout(base + 5, plain.write()),
                 Some(base + 5),
             );
-            assert_eq!(poll_shared(0), (18, 0x1000));
-            assert_eq!(
-                poll_shared(1),
-                (17, 0x1000),
-                "a seat backed by another shared slot cannot inherit the old counter"
-            );
+            assert_eq!(poll_shared(0), (19, 0), "Undo releases the old mapping without a raw A press");
+            assert_eq!(poll_shared(1), (17, 0), "another shared slot starts with its own counter");
+            slots[1].write(Some(pads_shm::State { buttons: 0, ..sample }));
+            assert_eq!(poll_shared(1), (17, 0));
+            slots[1].write(Some(sample));
+            assert_eq!(poll_shared(1), (18, 0x1000));
             transact(
                 Some(base + 5),
                 wire_layout(base + 6, swapped.write()),
                 Some(base + 6),
             );
-            assert_eq!(poll_shared(1), (18, 0x2000));
+            assert_eq!(poll_shared(1), (19, 0));
 
             // A rapid reconnect can fit between two game polls. The same
             // slot, device ID and sample are now paired with a new generation.
@@ -1938,21 +2118,27 @@ mod unit_tests {
             slots[1].write(Some(sample));
             assert_eq!(slots[1].read(), Some(sample));
             assert_ne!(before, slots[1].rumble_generation());
-            assert_eq!(poll_shared(1), (17, 0x2000));
+            assert_eq!(poll_shared(1), (17, 0), "a held sample on a new connection is not a new press");
+            assert_eq!(poll_shared(1), (17, 0));
+            slots[1].write(Some(pads_shm::State { buttons: 0, ..sample }));
+            assert_eq!(poll_shared(1), (17, 0));
+            slots[1].write(Some(sample));
+            assert_eq!(poll_shared(1), (18, 0x2000));
             transact(
                 Some(base + 6),
                 wire_layout(base + 7, plain.write()),
                 Some(base + 7),
             );
-            assert_eq!(poll_shared(1), (18, 0x1000));
+            assert_eq!(poll_shared(1), (19, 0));
 
-            slots[1].write(Some(pads_shm::State { device_id: 88, ..sample }));
+            let replacement = pads_shm::State { device_id: 88, ..sample };
+            slots[1].write(Some(replacement));
             assert_eq!(slots[1].read().unwrap().device_id, 88);
-            assert_eq!(
-                poll_shared(1),
-                (17, 0x1000),
-                "a replacement device starts from its own packet without an observed absence"
-            );
+            assert_eq!(poll_shared(1), (17, 0), "a replacement device starts neutral without an observed absence");
+            slots[1].write(Some(pads_shm::State { buttons: 0, ..replacement }));
+            assert_eq!(poll_shared(1), (17, 0));
+            slots[1].write(Some(replacement));
+            assert_eq!(poll_shared(1), (18, 0x1000));
         } else if disabled {
             transact(
                 Some(base),
