@@ -925,9 +925,10 @@ def measure_file_pin(path, *, require_executable=False, allow_empty=False, allow
     min_size = 0 if allow_empty else 1
     require(min_size <= s.st_size <= max_size, "artifact.size_out_of_bounds")
     h = hashlib.sha256()
+    before_stamp = file_stamp(s, path=p)
     with p.open("rb") as f:
         opened = os.fstat(f.fileno())
-        require(file_stamp(opened) == file_stamp(s), "artifact.changed_before_read")
+        require(file_stamp(opened) == before_stamp, "artifact.changed_before_read")
         total = 0
         while True:
             chunk = f.read(1024 * 1024)
@@ -936,9 +937,9 @@ def measure_file_pin(path, *, require_executable=False, allow_empty=False, allow
             total += len(chunk)
             require(total <= max_size, "artifact.size_out_of_bounds")
             h.update(chunk)
-        require(total == s.st_size and file_stamp(os.fstat(f.fileno())) == file_stamp(s), "artifact.changed_during_read")
+        require(total == s.st_size and file_stamp(os.fstat(f.fileno())) == before_stamp, "artifact.changed_during_read")
     after = p.lstat() if allow_hardlinks else backup_path(p, False)
-    require(file_stamp(after) == file_stamp(s), "artifact.changed_after_read")
+    require(file_stamp(after, path=p) == before_stamp, "artifact.changed_after_read")
     mode_bits = stat.S_IMODE(s.st_mode)
     if require_executable and os.name != "nt":
         require(bool(mode_bits & 0o100) and not (mode_bits & 0o022), "artifact.unsafe_exec_mode")
@@ -1762,24 +1763,90 @@ def verified_backup_mount(path, observed):
         os.close(fd)
 
 
-def file_stamp(s):
-    return (s.st_dev, s.st_ino, s.st_mode, s.st_nlink, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+def _windows_stat_identity(s):
+    # Python 3.12 path stat still exposes creation time in st_ctime;
+    # descriptor stat exposes the actual NTFS ChangeTime. Keep both clocks.
+    birth = getattr(s, "st_birthtime_ns", None)
+    attrs = getattr(s, "st_file_attributes", None)
+    tag = getattr(s, "st_reparse_tag", None)
+    require(
+        s.st_ino != 0 and type(birth) is int and type(attrs) is int and tag == 0
+        and not (attrs & 0x400)
+        and (stat.S_ISREG(s.st_mode) or stat.S_ISDIR(s.st_mode)),
+        "artifact.stamp_identity_unavailable",
+    )
+    return (s.st_dev, s.st_ino, s.st_mode, s.st_nlink, s.st_size, s.st_mtime_ns,
+            birth, attrs, tag)
+
+
+def _windows_path_fstat(path):
+    # Open only attributes, not file contents, and never traverse a reparse
+    # leaf. The original ancestor/path and permission gates remain callers'
+    # responsibility. The handle is needed for comparable real ChangeTime.
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                       wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    file_read_attributes = 0x80
+    share_read_write_delete = 0x7
+    open_existing = 3
+    open_reparse_point = 0x00200000
+    backup_semantics = 0x02000000  # Allows an attribute-only directory handle.
+    handle = create(str(path), file_read_attributes, share_read_write_delete, None,
+                    open_existing, open_reparse_point | backup_semantics, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        close(handle)
+        raise
+    try:
+        return os.fstat(fd)
+    finally:
+        os.close(fd)  # CRT descriptor owns the original handle.
+
+
+def file_stamp(s, *, path=None):
+    if os.name != "nt":
+        return (s.st_dev, s.st_ino, s.st_mode, s.st_nlink, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+    shared = _windows_stat_identity(s)
+    if path is not None:
+        observed = _windows_path_fstat(path)
+        # Do not accept a substituted object, changed attributes, size,
+        # permissions, links, birth or write time while obtaining ChangeTime.
+        require(_windows_stat_identity(observed) == shared,
+                "artifact.stamp_identity_changed")
+        # A platform which already reports ChangeTime through the path stat
+        # must agree, too; only the proven creation-time alias is different.
+        require(s.st_ctime_ns in (s.st_birthtime_ns, observed.st_ctime_ns),
+                "artifact.stamp_time_changed")
+        s = observed
+    return (*shared, s.st_ctime_ns)
 
 
 def pinned_read(path, size):
     s = backup_path(path, False)
     require(s.st_size == size, "backup.byte_size")
+    before = file_stamp(s, path=path)
     fd = os.open(
         path,
         os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
     )
     f = os.fdopen(fd, "rb")
     try:
-        require(file_stamp(os.fstat(fd)) == file_stamp(s), "backup.file_changed")
+        require(file_stamp(os.fstat(fd)) == before, "backup.file_changed")
     except BaseException:
         f.close()
         raise
-    return f, s
+    return f, before
 
 
 def private_store_path(path, directory):
@@ -1834,20 +1901,20 @@ def reread_pin(path, row, *, copy_to=None, equal_to=None):
                 require(data == other.read(len(data)), "backup.original_bytes_mismatch")
         require(not f.read(1) and h.hexdigest() == row["sha256"], "backup.original_sha_mismatch")
         require(
-            file_stamp(os.fstat(f.fileno())) == file_stamp(before) == file_stamp(backup_path(path, False)),
+            file_stamp(os.fstat(f.fileno())) == before == file_stamp(backup_path(path, False), path=path),
             "backup.file_changed",
         )
         if equal_to is not None:
             require(
                 not other.read(1)
-                and file_stamp(os.fstat(other.fileno())) == file_stamp(other_before)
-                == file_stamp(backup_path(equal_to, False)),
+                and file_stamp(os.fstat(other.fileno())) == other_before
+                == file_stamp(backup_path(equal_to, False), path=equal_to),
                 "backup.copy_changed",
             )
         if copy_to is not None:
             out.flush()
             os.fsync(out.fileno())
-    return file_stamp(before), file_stamp(other_before) if equal_to is not None else None
+    return before, other_before if equal_to is not None else None
 
 
 class ByteBackup:
@@ -1899,7 +1966,7 @@ class ByteBackup:
     def _readback(self, compare_source, *, ready=False):
         require(self._roots() == self.roots, "backup.root_changed")
         run_id = directory_identity(self.run, private=True)
-        run_stamp = file_stamp(private_store_path(self.run, True))
+        run_stamp = file_stamp(private_store_path(self.run, True), path=self.run)
         stamps = []
         if ready:
             private_store_path(self.ready, False)
@@ -1922,10 +1989,10 @@ class ByteBackup:
         require(not expected, "backup.incomplete_store")
         for path, previous, private in stamps:
             s = private_store_path(path, False) if private else backup_path(path, False)
-            require(file_stamp(s) == previous, "backup.file_changed_during_audit")
+            require(file_stamp(s, path=path) == previous, "backup.file_changed_during_audit")
         require(
             self._roots() == self.roots and directory_identity(self.run, private=True) == run_id
-            and file_stamp(private_store_path(self.run, True)) == run_stamp,
+            and file_stamp(private_store_path(self.run, True), path=self.run) == run_stamp,
             "backup.root_changed",
         )
 
@@ -2864,17 +2931,18 @@ def _resolve_non_symlink_regular_file(path, *, must_exist=True):
 def _read_pinned_regular_bytes(target, st, *, max_size=MAX_APP_RON_BYTES):
     """Read bounded regular file bytes without following symlinks and verify stat stability."""
     require(0 < st.st_size <= max_size, "artifact.size_out_of_bounds")
+    before_stamp = file_stamp(st, path=target)
     fd = os.open(
         target,
         os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
     )
     with os.fdopen(fd, "rb") as f:
         opened = os.fstat(fd)
-        require(file_stamp(opened) == file_stamp(st), "artifact.changed_before_read")
+        require(file_stamp(opened) == before_stamp, "artifact.changed_before_read")
         data = f.read(max_size + 1)
-        require(len(data) == st.st_size and file_stamp(os.fstat(fd)) == file_stamp(st), "artifact.changed_during_read")
+        require(len(data) == st.st_size and file_stamp(os.fstat(fd)) == before_stamp, "artifact.changed_during_read")
     after = target.lstat()
-    require(file_stamp(after) == file_stamp(st), "artifact.changed_after_read")
+    require(file_stamp(after, path=target) == before_stamp, "artifact.changed_after_read")
     return data, hashlib.sha256(data).hexdigest(), st
 
 
