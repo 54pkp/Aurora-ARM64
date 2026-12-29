@@ -5,6 +5,7 @@ use model::SteamId;
 use net::{Connection, Packet, eresult};
 use proto::webui::{
     CSteamNotificationGetPreferencesRequest, CSteamNotificationGetPreferencesResponse,
+    CSteamNotificationNotificationsReceivedNotification,
     CSteamNotificationPreferencesUpdatedNotification, CSteamNotificationSetPreferencesRequest,
     CSteamNotificationSetPreferencesResponse, SteamNotificationPreference,
 };
@@ -321,6 +322,9 @@ pub(super) struct Gate {
     dirty: bool,
     /// A push can arrive after preflight but before the actor first polls SET.
     unsent_write: Option<Arc<AtomicBool>>,
+    // Same authenticated account, independently of any preferences watch
+    // and independently of the transport's read/write revocation.
+    previews: crate::notify::PreviewHistory,
 }
 
 impl Gate {
@@ -472,6 +476,26 @@ impl Gate {
         }
     }
 
+    /// A push is a preview on the actor's currently authenticated CM only.
+    /// Returning true asks the caller to fetch the authoritative inbox even
+    /// when every push row was a duplicate or already read.
+    pub(super) fn receive_push(
+        &mut self, packet: &Packet, live: Option<Scope>, conn: &Connection, sink: &crate::Sink,
+    ) -> Result<bool, crate::Error> {
+        let Some(scope) = live.filter(|scope| scope.uses(conn) && scope.accepts_sender(packet)) else {
+            return Ok(false);
+        };
+        if packet.header.eresult.is_some_and(|r| r != eresult::OK) {
+            return Ok(false);
+        }
+        let push: CSteamNotificationNotificationsReceivedNotification = packet.body()?;
+        let rows = self.previews.previews(scope.owner, &push.notifications);
+        if !rows.is_empty() {
+            sink(crate::Event::NotificationsArrived(rows));
+        }
+        Ok(true)
+    }
+
     pub(super) fn preferences_updated(&mut self, packet: &Packet, live: Option<Scope>, conn: &Connection) {
         let Some(scope) = live.filter(|scope| self.scope == Some(*scope) && scope.uses(conn)) else {
             return;
@@ -565,6 +589,27 @@ mod tests {
 
     fn wire(kind: Option<i32>, targets: Option<u32>) -> SteamNotificationPreference {
         SteamNotificationPreference { notification_type: kind, notification_targets: targets }
+    }
+
+    #[test]
+    fn w52_retired_transport_cannot_deliver_an_achievement_poll_with_the_same_since() {
+        use super::super::{achievement_reads, login_events::LoginEvents};
+        use crate::{Event, Sink};
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink: Sink = Arc::new(move |event| { let _ = tx.send(event); });
+        let mut reads = achievement_reads::Reads::default();
+        let first = LoginEvents::new(&sink);
+        let stale = reads.begin(42, "english", true, &first.chat);
+        drop(first);
+        let second = LoginEvents::new(&sink);
+        let live = reads.begin(42, "english", true, &second.chat);
+        let receipt = || Event::AchievementUnlocks { app_id: 42, since: 18, achievements: Vec::new() };
+
+        stale(receipt());
+        assert!(rx.try_recv().is_err());
+        live(receipt());
+        assert!(matches!(rx.try_recv(), Ok(Event::AchievementUnlocks { app_id: 42, since: 18, .. })));
     }
 
     #[test]

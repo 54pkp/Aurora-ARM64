@@ -391,6 +391,7 @@ struct FriendPresenceSample {
     app_id: Option<model::AppId>,
     unresolved_game: bool,
     last_logoff: Option<u64>,
+    confirmed_offline_since: Option<u64>,
     online_edge: Option<u64>,
     game_edge: Option<u64>,
 }
@@ -400,6 +401,10 @@ pub(crate) struct FriendPresenceFeed {
     scope: Option<FriendPresenceScope>,
     roster_observed: bool,
     seen: BTreeMap<model::SteamId, FriendPresenceSample>,
+    // Keep only observed, emitted offline-to-online cycles. A reconnect
+    // clears transient presence, not evidence that this owner got the edge.
+    receipt_owner: Option<model::SteamId>,
+    online_receipts: BTreeMap<model::SteamId, u64>,
     // Keep advancing across roster removals and same-login reconnects. A
     // later return to the same game must not reauthorize an earlier toast.
     last_edge: u64,
@@ -424,6 +429,12 @@ impl FriendPresenceFeed {
         use client::Event;
         use model::PersonaState::{Invisible, Offline};
 
+        let owner = (state.phase == client::state::Phase::LoggedIn
+            && state.steam_id != 0 && state.account != "demo").then_some(state.steam_id);
+        if self.receipt_owner != owner {
+            self.online_receipts.clear();
+            self.receipt_owner = owner;
+        }
         let scope = session_permits.then(|| FriendPresenceScope::current(state)).flatten();
         let boundary = matches!(event, Event::Connecting | Event::LoggedIn { .. }
             | Event::LoggedOut { .. } | Event::LoginCancelled | Event::LoginFailed(_)
@@ -440,6 +451,7 @@ impl FriendPresenceFeed {
             // the cache populated by an earlier login of the same account.
             self.roster_observed = true;
             self.seen.retain(|&friend, _| scope.accepts_friend(state, friend));
+            self.online_receipts.retain(|&friend, _| scope.accepts_friend(state, friend));
             return Vec::new();
         }
         let Event::Personas(batch) = event else { return Vec::new(); };
@@ -462,7 +474,9 @@ impl FriendPresenceFeed {
             // an old logoff on a named partial row cannot unseat a live one.
             if persona.state == Offline
                 && (last_logoff.is_none() || before.is_some_and(|sample|
-                    sample.visible_online && last_logoff <= sample.last_logoff))
+                    sample.visible_online && last_logoff <= sample.last_logoff)
+                    || last_logoff.zip(self.online_receipts.get(&friend).copied())
+                        .is_some_and(|(reported, delivered)| reported <= delivered))
             { continue; }
             if let Some((next, old)) = last_logoff.zip(before.and_then(|sample| sample.last_logoff))
                 && next < old { continue; }
@@ -482,6 +496,7 @@ impl FriendPresenceFeed {
             let mut after = FriendPresenceSample {
                 visible_online, app_id, unresolved_game,
                 last_logoff: last_logoff.or(before.and_then(|sample| sample.last_logoff)),
+                confirmed_offline_since: (persona.state == Offline).then_some(last_logoff).flatten(),
                 online_edge: None, game_edge: None,
             };
             // Initial snapshots seed state silently. An online edge survives
@@ -491,7 +506,11 @@ impl FriendPresenceFeed {
                 after.online_edge = if before.visible_online {
                     before.online_edge
                 } else {
-                    self.issue(scope, friend, FriendPresenceKind::Online, &mut notices)
+                    let edge = self.issue(scope, friend, FriendPresenceKind::Online, &mut notices);
+                    if edge.is_some() && let Some(logoff) = before.confirmed_offline_since {
+                        self.online_receipts.insert(friend, logoff);
+                    }
+                    edge
                 };
                 if !before.unresolved_game && !unresolved_game && let Some(app) = app_id {
                     after.game_edge = if Some(app) == before.app_id {
@@ -1366,7 +1385,10 @@ mod tests {
         w41_apply_presence(&mut feed, &mut state, roster());
         w41_apply_presence(&mut feed, &mut state, Event::Personas(vec![w41_persona(9, Offline, None)]));
         let mut old = w41_apply_presence(&mut feed, &mut state, live());
-        for boundary in [Event::Link(Link::Offline), Event::Friends(vec![(9, Relationship::Blocked)])] {
+        for (next_logoff, boundary) in [
+            (51, Event::Link(Link::Offline)),
+            (52, Event::Friends(vec![(9, Relationship::Blocked)])),
+        ] {
             assert_eq!(old.len(), 2);
             assert!(old.iter().all(|&n| feed.keeps_visible(&state, n)));
             w41_apply_presence(&mut feed, &mut state, boundary);
@@ -1378,13 +1400,52 @@ mod tests {
             w41_apply_presence(&mut feed, &mut state, roster());
             assert!(w41_apply_presence(&mut feed, &mut state, live()).is_empty());
             assert!(old.iter().all(|&n| !feed.keeps_visible(&state, n)));
-            w41_apply_presence(&mut feed, &mut state, Event::Personas(vec![w41_persona(9, Offline, None)]));
+            let new_cycle = model::Persona {
+                last_logoff: Some(next_logoff),
+                ..w41_persona(9, Offline, None)
+            };
+            w41_apply_presence(&mut feed, &mut state, Event::Personas(vec![new_cycle]));
             let next = w41_apply_presence(&mut feed, &mut state, live());
             assert_eq!(next.len(), 2);
             assert!(next.iter().all(|&n| feed.keeps_visible(&state, n)));
             assert!(old.iter().all(|&n| !feed.keeps_visible(&state, n)));
             old = next;
         }
+    }
+
+    #[test]
+    fn w52_same_owner_rejoin_never_arms_a_replayed_friend_logoff() {
+        use client::{Event, Link};
+        use model::{PersonaState::{Offline, Online}, Relationship};
+        let mut state = client::State::default();
+        let mut feed = FriendPresenceFeed::default();
+        let roster = || Event::Friends(vec![(9, Relationship::Friend)]);
+        let offline = |stamp| Event::Personas(vec![model::Persona {
+            last_logoff: Some(stamp), ..w41_persona(9, Offline, None)
+        }]);
+        let online = || Event::Personas(vec![w41_persona(9, Online, None)]);
+        w41_log_in(&mut feed, &mut state, 7, 1);
+        w41_apply_presence(&mut feed, &mut state, roster());
+        assert!(w41_apply_presence(&mut feed, &mut state, offline(50)).is_empty());
+        let first = w41_apply_presence(&mut feed, &mut state, online());
+        assert_eq!(first.len(), 1);
+        for epoch in 2..=4 {
+            w41_apply_presence(&mut feed, &mut state, Event::Link(Link::Reconnecting { attempt: 1, retry_in: 0 }));
+            assert!(w41_apply_presence(&mut feed, &mut state, offline(50)).is_empty());
+            assert!(w41_apply_presence(&mut feed, &mut state, online()).is_empty());
+            w41_log_in(&mut feed, &mut state, 7, epoch);
+            w41_apply_presence(&mut feed, &mut state, roster());
+            assert!(w41_apply_presence(&mut feed, &mut state, offline(49)).is_empty());
+            assert!(w41_apply_presence(&mut feed, &mut state, offline(50)).is_empty());
+            assert!(w41_apply_presence(&mut feed, &mut state, online()).is_empty());
+            assert!(!feed.keeps_visible(&state, first[0]));
+        }
+        assert!(w41_apply_presence(&mut feed, &mut state, offline(51)).is_empty());
+        assert_eq!(w41_apply_presence(&mut feed, &mut state, online()).len(), 1);
+        w41_log_in(&mut feed, &mut state, 8, 5);
+        w41_apply_presence(&mut feed, &mut state, roster());
+        assert!(w41_apply_presence(&mut feed, &mut state, offline(50)).is_empty());
+        assert_eq!(w41_apply_presence(&mut feed, &mut state, online()).len(), 1);
     }
 
     #[test]
