@@ -1,6 +1,7 @@
 //! Notification, overlay, appearance, compatibility and keyboard settings.
 
 use super::*;
+use super::super::osk;
 use osk_prefs::OskPositionSurface;
 
 #[path = "notification_provider.rs"]
@@ -352,7 +353,7 @@ fn defer_osk_dropdown_feedback(action: Action) {
     }
 }
 
-fn publish_osk_prefs(ctx: &egui::Context, prefs: &OskPreferences) {
+pub(super) fn publish_osk_prefs(ctx: &egui::Context, prefs: &OskPreferences) {
     let warning = OSK_DROPDOWN_FEEDBACK.take();
     ctx.data_mut(|d| {
         d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), prefs.clone());
@@ -2109,8 +2110,6 @@ fn save_trigger_clicks_confirmed(next: &OskPreferences) -> std::io::Result<()> {
 enum NativeKeyboardChoice {
     OverlayPosition(OskPositionMode),
     Current(OskInputLanguage),
-    Toggle(OskInputLanguage),
-    MoveEarlier(OskInputLanguage),
 }
 
 impl NativeKeyboardChoice {
@@ -2118,8 +2117,6 @@ impl NativeKeyboardChoice {
         match self {
             Self::OverlayPosition(mode) => prefs.set_position_for(OskPositionSurface::GameOverlay, mode),
             Self::Current(lang) => prefs.select_layout(lang),
-            Self::Toggle(lang) => prefs.toggle_language(lang),
-            Self::MoveEarlier(lang) => prefs.move_layout_earlier(lang),
         }
     }
 }
@@ -2135,6 +2132,55 @@ fn commit_native_keyboard_choice(
     save(&next)?;
     *prefs = next;
     Ok(true)
+}
+
+impl SettingsState {
+    // Only a live ordinary host calls this. Share the already loaded root
+    // preference with an isolated editor context; no new unowned disk read.
+    pub(in crate::bigpicture) fn sync_globe_context(&self, root: &egui::Context, surface: &egui::Context) {
+        let known = root.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY)));
+        if self.osk_prefs_loaded && known.as_ref().is_some_and(|p| p != &self.osk_prefs) { return; }
+        if let Some(prefs) = known.or_else(|| self.osk_prefs_loaded.then(|| self.osk_prefs.clone())) {
+            surface.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), prefs));
+        }
+    }
+
+    pub(in crate::bigpicture) fn commit_globe_layout<T: Eq>(
+        &mut self, root: &egui::Context, surface: &egui::Context,
+        origin: Option<&T>, current: Option<&T>, receipt: &osk::GlobeLayoutSwitch,
+    ) -> std::io::Result<Option<OskPreferences>> {
+        self.commit_globe_layout_with(root, surface, origin, current, receipt, OskPreferences::save_globe_layout_confirmed)
+    }
+
+    fn commit_globe_layout_with<T: Eq>(
+        &mut self, root: &egui::Context, surface: &egui::Context,
+        origin: Option<&T>, current: Option<&T>, receipt: &osk::GlobeLayoutSwitch,
+        save: impl FnOnce(&OskPreferences, OskInputLanguage) -> std::io::Result<OskPreferences>,
+    ) -> std::io::Result<Option<OskPreferences>> {
+        use std::io::ErrorKind;
+        if origin.is_none() || origin != current { return Ok(None); }
+        let before = &receipt.before;
+        let cycle = &before.enabled_languages;
+        let exact_next = cycle.len() > 1 && cycle.iter().position(|&l| l == receipt.from)
+            .is_some_and(|i| cycle[(i+1) % cycle.len()] == receipt.to);
+        if !exact_next || receipt.from == receipt.to { return Ok(None); }
+        if self.osk_prefs_loaded && &self.osk_prefs != before { return Err(ErrorKind::WouldBlock.into()); }
+        for ctx in [root, surface] {
+            if ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY)))
+                .is_some_and(|p| &p != before) { return Err(ErrorKind::WouldBlock.into()); }
+        }
+        let mut expected = before.clone();
+        if !expected.select_layout(receipt.to) { return Ok(None); }
+        let saved = save(before, receipt.to)?;
+        if saved != expected { return Err(ErrorKind::InvalidData.into()); }
+        // One confirmed preference object, shared by Settings and both
+        // window contexts. Failed/retired/local switches never publish it.
+        self.osk_prefs_loaded = true;
+        self.osk_prefs = saved.clone();
+        publish_osk_prefs(root, &saved);
+        surface.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), saved.clone()));
+        Ok(Some(saved))
+    }
 }
 
 fn apply_native_keyboard_choice(
@@ -2176,50 +2222,26 @@ fn osk_overlay_location_row(
 fn osk_layout_rows(
     prefs: &OskPreferences, lang: i18n::Lang, visit: osk_position_dropdown::KeyboardPrefsVisit,
 ) -> Vec<Row> {
-    let mut actions = Vec::new();
-    let mut entries = Vec::new();
-    for input in OskInputLanguage::ALL {
-        let enabled = prefs.enabled_languages.contains(&input);
-        if enabled && prefs.enabled_languages.len() == 1 { continue; }
-        let name = input.display_name(lang);
-        let label = if enabled { t!("Disable {layout}", layout=name) } else { t!("Enable {layout}", layout=name) };
-        entries.push((visit.option_key(&format!("toggle:{}", input.bcp47())), label.to_owned()));
-        actions.push(NativeKeyboardChoice::Toggle(input));
-    }
-    for &input in prefs.enabled_languages.iter().skip(1) {
-        let name = input.display_name(lang);
-        entries.push((visit.option_key(&format!("earlier:{}", input.bcp47())),
-            t!("Move {layout} earlier", layout=name).to_owned()));
-        actions.push(NativeKeyboardChoice::MoveEarlier(input));
-    }
     let before = prefs.clone();
     let mut rows = vec![
         Row::Info {
             label: i18n::steam_loc_or("#Settings_Keyboard_ActiveKeyboards", t!("Active Keyboards")).into(),
             value: String::new(),
         },
-        choice("osk-edit-layouts",
-            &i18n::steam_loc_or("#Settings_Keyboard_SelectKeyboards", t!("Select Available Keyboards")),
-            t!("Use the Globe key to switch among active keyboards."),
-            i18n::steam_loc_or("#Settings_Keyboard_ActiveKeyboards_Edit", t!("Edit")).into(), false, false,
-            keyed_menu_step(entries, None, move |bp, f, ctx, change| {
-                let ChoiceChange::Pick(index) = change else { return; };
-                if let Some(&action) = actions.get(index) {
-                    apply_native_keyboard_choice(bp, f, ctx, visit, &before, action);
-                }
-            })),
+        Row::Button {
+            key: dropdowns::keyboard_layout_picker::EDIT_KEY.into(),
+            icon: icons::KEYBOARD,
+            label: i18n::steam_loc_or("#Settings_Keyboard_SelectKeyboards", t!("Select Available Keyboards")).into(),
+            danger: false, checked: false,
+            act: act(move |bp,f,ctx| dropdowns::keyboard_layout_picker::open(bp,f,ctx,visit,&before)),
+        },
     ];
     for &input in &prefs.enabled_languages {
         let selected = prefs.current_layout == Some(input);
-        let name = input.display_name(lang);
-        let label = if selected {
-            let current = i18n::steam_loc_or("#Settings_Keyboard_CurrentLayout", t!("Current Layout"));
-            format!("{name} · {current}")
-        } else { name.to_owned() };
         let before = prefs.clone();
         rows.push(Row::Button {
             key: visit.option_key(&format!("osk-current:{}", input.bcp47())),
-            icon: icons::KEYBOARD, label, danger: false, checked: selected,
+            icon: icons::KEYBOARD, label: input.display_name(lang).to_owned(), danger: false, checked: selected,
             act: act(move |bp, f, ctx| apply_native_keyboard_choice(
                 bp, f, ctx, visit, &before, NativeKeyboardChoice::Current(input))),
         });
@@ -3671,6 +3693,48 @@ mod notif_persist_tests {
 #[cfg(test)]
 mod w52_osk_position_settings_tests {
     use super::*;
+
+    #[test]
+    fn w52_globe_root_commit_requires_same_owner_and_exact_confirmed_delta() {
+        use OskInputLanguage::{EnUsQwerty as En, RuRu as Ru, ZhCnPinyin as Zh};
+        let root = egui::Context::default();
+        let game = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let saved = OskPreferences { enabled_languages: vec![Ru, Zh, En],
+            current_layout: Some(Ru), opacity_pct:88, ..Default::default() };
+        bp.settings.osk_prefs_loaded = true;
+        bp.settings.osk_prefs = saved.clone();
+        publish_osk_prefs(&root, &saved);
+        bp.settings.sync_globe_context(&root, &game);
+        let receipt = osk::GlobeLayoutSwitch::fixture(saved.clone(), Ru, Zh);
+        let a = (5u64, 19u64, 3u64); let b=(5u64,20u64,3u64);
+        for (origin, current) in [(None, Some(&a)), (Some(&a),None), (Some(&a),Some(&b))] {
+            assert!(bp.settings.commit_globe_layout_with(&root,&game,origin,current,&receipt,
+                |_,_| panic!("unowned or retired receipt must not access preferences")).unwrap().is_none());
+        }
+        bp.settings.osk_prefs.opacity_pct = 89;
+        assert!(bp.settings.commit_globe_layout_with(&root,&game,Some(&a),Some(&a),&receipt,
+            |_,_| panic!("newer settings cannot be overwritten")).is_err());
+        bp.settings.osk_prefs = saved.clone();
+        assert!(bp.settings.commit_globe_layout_with(&root,&game,Some(&a),Some(&a),&receipt,
+            |_,_| Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
+        assert!(bp.settings.commit_globe_layout_with(&root,&game,Some(&a),Some(&a),&receipt,
+            |before,_| Ok(before.clone())).is_err());
+        assert_eq!(bp.settings.osk_prefs,saved);
+        for ctx in [&root,&game] {
+            assert_eq!(ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))),Some(saved.clone()));
+        }
+        let verified = bp.settings.commit_globe_layout_with(&root,&game,Some(&a),Some(&a),&receipt,
+            |before,to| { let mut next=before.clone(); assert!(next.select_layout(to)); Ok(next) }).unwrap().unwrap();
+        assert_eq!(verified.current_layout,Some(Zh));
+        assert_eq!(verified.opacity_pct,88);
+        assert_eq!(bp.settings.osk_prefs,verified);
+        for ctx in [&root,&game] {
+            assert_eq!(ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))),Some(verified.clone()));
+        }
+        assert!(bp.settings.commit_globe_layout_with(&root,&game,Some(&a),Some(&a),&receipt,
+            |_,_| panic!("old duplicate receipt cannot write again")).is_err());
+    }
 
     #[test]
     fn w52_osk_choice_requires_current_before_image_and_verified_write() {

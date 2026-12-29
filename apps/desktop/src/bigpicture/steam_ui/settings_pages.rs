@@ -6289,6 +6289,75 @@ mod row_renderer {
                             }
                             continue;
                         }
+                        if steam_skin && steam_launcher && section == KEYBOARD
+                            && key == dropdowns::keyboard_layout_picker::EDIT_KEY
+                        {
+                            let u=control_scale;
+                            let allowed=dropdowns::keyboard_layout_picker::can_edit(bp,f,child.ctx());
+                            let note=if !allowed { Some(t!("Unavailable")) }
+                                else if bp.settings.osk_prefs.enabled_languages.len()>1 {
+                                    Some(t!("Use the Globe key to switch among active keyboards."))
+                                } else { None };
+                            let pad=(12.0*u).min(width*0.08);
+                            let bw=(160.0*u).min(width*0.38);
+                            let tw=(width-3.0*pad-bw).max(1.0);
+                            let lg=q.layout(label.clone(),field_label_font.clone(),Color32::PLACEHOLDER,tw);
+                            let ng=note.map(|text|q.layout(text.to_owned(),field_note_font.clone(),Color32::PLACEHOLDER,tw));
+                            let th=lg.size().y+ng.as_ref().map_or(0.0,|g|g.size().y+3.0*u);
+                            let bh=(40.0*u).max(1.0);
+                            let h=(th+2.0*pad).max(bh+2.0*pad);
+                            let r=column.next(&mut y,h,row_gap);
+                            let (id,hit,shown)=register_row(bp,&child,&mut rendered_rows,&mut first_row,&mut reveal,&key,r,&label);
+                            let button=Rect::from_min_size(pos2(shown.right()-pad-bw,shown.center().y-bh*0.5),vec2(bw,bh));
+                            let p=q.with_clip_rect(shown.intersect(row_clip));
+                            let text=Rect::from_min_size(pos2(shown.left()+pad,shown.center().y-th*0.5),vec2(tw,th));
+                            let lp=p.with_clip_rect(text.intersect(row_clip));
+                            let ink=if hit.focused {SpPalette::HIGH_EMPHASIS}else{steam_skin_settings::COLOR_SETTING_LABEL};
+                            lp.galley(text.min,lg.clone(),ink);
+                            if let Some(g)=ng {lp.galley(text.min+vec2(0.0,lg.size().y+3.0*u),g,steam_skin_settings::COLOR_SETTING_SECONDARY);}
+                            let button_ink=settings_paint::paint_action_button_face(&p,button,hit.focused&&allowed&&!skin_overlay,u);
+                            let edit=i18n::steam_loc_or("#Settings_Keyboard_ActiveKeyboards_Edit",t!("Edit"));
+                            paint::line(&p.with_clip_rect(button.intersect(row_clip)),button.center(),Align2::CENTER_CENTER,
+                                &edit,field_label_font.clone(),if allowed {button_ink}else{SpPalette::GREYNEUTRAL_11},
+                                (button.width()-2.0*pad).max(1.0));
+                            if let Some(response)=&hit.response {
+                                response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,allowed,&label));
+                            }
+                            dispatch_body(&child,&mut picked,f.actions,id,&hit,shown,Some(button),
+                                allowed&&!skin_overlay&&child.is_enabled()&&row_clip.contains_rect(button),None,act);
+                            continue;
+                        }
+                        if steam_skin && steam_launcher && section==KEYBOARD
+                            && dropdowns::keyboard_layout_picker::is_current_key(bp,child.ctx(),&key)
+                        {
+                            let u=control_scale;
+                            let pad=(12.0*u).min(width*0.08);
+                            let current=i18n::steam_loc_or("#Settings_Keyboard_CurrentLayout",t!("Current Layout"));
+                            let vw=if checked {(width*0.42).max(1.0)}else{0.0};
+                            let room=(width-2.0*pad-vw-if checked {pad}else{0.0}).max(1.0);
+                            let lg=q.layout(label.clone(),field_label_font.clone(),Color32::PLACEHOLDER,room);
+                            let vg=checked.then(||q.layout(current.to_string(),field_label_font.clone(),Color32::PLACEHOLDER,vw));
+                            let h=(lg.size().y.max(vg.as_ref().map_or(0.0,|g|g.size().y))+2.0*pad).max(48.0*u);
+                            let r=column.next(&mut y,h,row_gap);
+                            let (id,hit,shown)=register_row(bp,&child,&mut rendered_rows,&mut first_row,&mut reveal,&key,r,&label);
+                            let p=q.with_clip_rect(shown.intersect(row_clip));
+                            let left=Rect::from_min_size(pos2(shown.left()+pad,shown.top()),vec2(room,shown.height()));
+                            p.with_clip_rect(left.intersect(row_clip)).galley(pos2(left.left(),left.center().y-lg.size().y*0.5),lg,
+                                if hit.focused {SpPalette::HIGH_EMPHASIS}else{steam_skin_settings::COLOR_SETTING_LABEL});
+                            if let Some(g)=vg {
+                                let right=Rect::from_min_size(pos2(shown.right()-pad-vw,shown.top()),vec2(vw,shown.height()));
+                                p.with_clip_rect(right.intersect(row_clip)).galley(
+                                    pos2(right.right()-g.size().x,right.center().y-g.size().y*0.5),g,
+                                    steam_skin_settings::COLOR_SETTING_VALUE);
+                            }
+                            if let Some(response)=&hit.response {
+                                response.widget_info(||egui::WidgetInfo::selected(egui::WidgetType::RadioButton,true,checked,&label));
+                            }
+                            dispatch_body(&child,&mut picked,f.actions,id,&hit,shown,None,
+                                !skin_overlay&&child.is_enabled()&&row_clip.contains_rect(shown),None,act);
+                            continue;
+                        }
+
                         if steam_skin && steam_launcher && section==KEYBOARD && quick_chat::is_field_key(&key) {
                             let h=quick_chat_host::row_height(control_scale,field_label_font.size);
                             let r=column.next(&mut y,h,row_gap);

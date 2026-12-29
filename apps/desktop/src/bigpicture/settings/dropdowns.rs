@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::bigpicture::steam_skin::{SpPalette, SpTypography};
+#[path = "keyboard_layout_picker.rs"]
+pub(super) mod keyboard_layout_picker;
 
 #[cfg(test)]
 pub(super) use crate::bigpicture::steam_skin_switch::ACTIVE_SKIN_CTX_KEY;
@@ -1139,6 +1141,7 @@ pub(super) fn picker_pointer_active(ui: &Ui) -> bool {
 #[derive(Default)]
 pub(super) struct ListedDropdown {
     pub(super) opened: Option<(ListedChoiceOrigin, u64)>,
+    keyboard_layout: Option<keyboard_layout_picker::LayoutDraft>,
     pub(super) fresh: Option<(u64, StepAct)>,
     pub(super) context: Option<egui::Context>,
     pub(super) closed_frame: Option<u64>,
@@ -1187,7 +1190,7 @@ fn game_cap_visible_indices(origin:&ListedChoiceOrigin, expanded:bool) -> Option
 }
 
 impl ListedDropdown {
-    pub(super) fn is_open(&self) -> bool { self.opened.is_some() || self.mode_preview.as_ref().is_some_and(|p| !p.detached) }
+    pub(super) fn is_open(&self) -> bool { self.keyboard_layout.is_some() || self.opened.is_some() || self.mode_preview.as_ref().is_some_and(|p| !p.detached) }
 
     pub(super) fn closed_this_frame(&self, ctx: &egui::Context) -> bool {
         self.closed_frame == Some(ctx.cumulative_frame_nr())
@@ -1226,7 +1229,9 @@ impl ListedDropdown {
     }
 
     pub(super) fn close(&mut self, ctx: &egui::Context) -> Option<(usize, Id)> {
-        let (origin, _) = self.opened.take()?;
+        let (section, row) = if self.keyboard_layout.take().is_some() {
+            (KEYBOARD, Id::unique(("bp-set-row", KEYBOARD, keyboard_layout_picker::EDIT_KEY)))
+        } else { let (origin, _) = self.opened.take()?; (origin.section, origin.row) };
         self.context = None;
         self.fresh = None;
         self.resolution_more=false;
@@ -1236,7 +1241,7 @@ impl ListedDropdown {
         self.geometry = SettingsPickerGeometry::default();
         self.closed_frame = Some(ctx.cumulative_frame_nr());
         ctx.request_repaint();
-        Some((origin.section, origin.row))
+        Some((section, row))
     }
 
     // More is an explicit child opened from the compact list, not a saved
@@ -1439,6 +1444,11 @@ pub(super) fn consume_listed_back(bp: &mut BigPicture) -> bool {
     if let Some(preview)=bp.settings.listed_dropdown.mode_preview.as_mut().filter(|p|!p.detached) {
         preview.request_cancel(&dock_profile::mode_snapshot(),std::time::Instant::now());
         ctx.request_repaint(); return true;
+    }
+    if let Some(draft) = bp.settings.listed_dropdown.keyboard_layout.as_mut() {
+        draft.request_back(ctx.cumulative_frame_nr());
+        ctx.request_repaint();
+        return true;
     }
     if bp.settings.listed_dropdown.back_from_resolution_more(&ctx) {
         return true;
@@ -2721,6 +2731,7 @@ fn w52_closed_selector_values_use_settings_text_scale_and_keep_the_caret_clear()
     }
 }
 
+pub(super) fn layout_checklist_visible(bp: &BigPicture) -> bool { listed_dropdown_root(bp) && bp.settings.listed_dropdown.keyboard_layout.is_some() }
 pub(super) fn settings_dropdown_open(bp: &BigPicture) -> bool {
     bp.settings.osk_position_dropdown.is_open()
         || bp.settings.osk_theme_dropdown.is_open() || bp.settings.listed_dropdown.is_open()
@@ -2807,6 +2818,20 @@ pub(in crate::bigpicture) fn capture_settings_dropdown(
         bp.settings.listed_dropdown=ListedDropdown::default();
         bp.settings.listed_dropdown.mode_preview=preview;
         return SettingsDropdownFrame::default();
+    }
+    if let Some(draft) = bp.settings.listed_dropdown.keyboard_layout.as_ref() {
+        let live = listed_dropdown_root(bp) && focused && draft.visit_matches(bp, ctx);
+        if !live {
+            if let Some((section,row)) = bp.settings.listed_dropdown.close(ctx) {
+                restore_listed_choice(bp,section,row);
+            }
+            presses.clear();
+            return SettingsDropdownFrame { blocks_background: true, ..Default::default() };
+        }
+        let frame = keyboard_layout_picker::capture(
+            bp.settings.listed_dropdown.keyboard_layout.as_mut().expect("live checklist"),ctx,presses);
+        presses.clear();
+        return frame;
     }
     let mut frame = SettingsDropdownFrame { blocks_background: true, ..SettingsDropdownFrame::default() };
     let is_theme = bp.settings.osk_theme_dropdown.is_open();
@@ -2922,6 +2947,11 @@ pub(in crate::bigpicture) fn draw_settings_dropdown(
         && bp.settings.listed_dropdown.mode_preview.as_ref().is_some_and(|p|!p.detached) {
         draw_cancel_footer(bp);
         draw_mode_preview(bp,ui,screen,f.s,input);
+        return true;
+    }
+    if listed_dropdown_root(bp) && bp.settings.listed_dropdown.keyboard_layout.is_some() {
+        if keyboard_layout_picker::current_valid(bp,ui,f) { draw_cancel_footer(bp); }
+        keyboard_layout_picker::draw(bp,ui,f,screen,input);
         return true;
     }
     if listed_dropdown_root(bp) && bp.settings.listed_dropdown.is_open() {

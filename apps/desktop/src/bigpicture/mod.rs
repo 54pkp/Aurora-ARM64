@@ -12689,9 +12689,23 @@ impl BigPicture {
                 .then(|| self.chat_osk_asset_scope(&f.app.state, &ctx, &page, input_page_epoch))
                 .flatten()
                 .map(|scope| osk::ChatOskAssets { scope, inventory: f.app.state.owned_osk_assets() });
+            let globe_owner = launcher_globe_scope(self, f.app, &page, &ctx, input_page_epoch,
+                !local_keyboard && ui.is_enabled() && ui.is_visible());
+            if globe_owner.is_some() { self.settings.sync_globe_context(&ctx, &ctx); }
             let (key_actions, owned_emoticon) = osk::draw_overlay_for_chat(
                 &mut self.osk, ui, &t, s, screen, now, go_label, osk_input, chat_assets,
             );
+            if let Some(receipt) = self.osk.take_globe_switch(&ctx) {
+                let current = launcher_globe_scope(self, f.app, &page, &ctx, input_page_epoch,
+                    !local_keyboard && ui.is_enabled() && ui.is_visible());
+                if globe_owner.as_ref().is_some_and(|(scope, _)| scope.target == receipt.target) {
+                    match self.settings.commit_globe_layout(&ctx, &ctx, globe_owner.as_ref(), current.as_ref(), &receipt) {
+                        Ok(Some(prefs)) => self.osk.accept_globe_confirmation(prefs),
+                        Ok(None) => {},
+                        Err(_) => f.actions.push(Action::Toast(t!("Keyboard setting save could not be confirmed.").into())),
+                    }
+                }
+            }
             if let (Some(assets), Some(name)) = (chat_assets, owned_emoticon)
                 && ctx.current_pass_index() == 0 && !ctx.will_discard()
                 && self.chat_osk_asset_scope(&f.app.state, &ctx, &page, input_page_epoch) == Some(assets.scope)
@@ -12804,8 +12818,11 @@ impl BigPicture {
                 self, ui, &mut f, drawer_screen, &settings_dropdown_frame,
                 |bp| {
                     let pad_mode = bp.effective_pad_mode(hints);
+                    let items = if settings::layout_checklist_visible(bp) {
+                        vec![(Press::A, t!("Select").into()),(Press::B, t!("Done").into())]
+                    } else { vec![(Press::B, t!("Cancel").into())] };
                     steam_ui::chrome::draw_footer_items(
-                        bp, &mut hint_ui, s, screen, pad_mode, now, &[(Press::B, t!("Cancel").into())],
+                        bp, &mut hint_ui, s, screen, pad_mode, now, &items,
                     );
                 },
             ) {
@@ -14615,6 +14632,25 @@ fn launcher_paste_scope(
         visit: bp.page_focus_epoch, target: typing_target_id(bp, page)?,
         viewport: ctx.viewport_id(),
     })
+}
+
+// Reuse the existing real ordinary field/visit witness, but require a
+// current signed user and no sensitive/private cover for durable layout.
+fn launcher_globe_scope(
+    bp: &BigPicture, app: &SteamApp, page: &Page, ctx: &egui::Context, visit: u64, ordinary: bool,
+) -> Option<(osk::LauncherPasteScope, u64)> {
+    // Reader's privacy cover deliberately includes the ordinary keyboard
+    // itself. Reuse the real field-scoped guards, not that aggregate veto.
+    if app.demo || app.exiting || app.launch_popup.is_some() || bp.activate_product.is_open()
+        || bp.launch_modal_owns_input() || bp.chat_emoticon_picker || settings::settings_dropdown_visible(bp)
+        || settings::quick_chat_host::private_surface(bp, ctx) || input::menu_chords::modal_fenced(ctx)
+        || bp.is_surface_pin_restricted(system::family_pin::RestrictedSurface::Settings)
+        || bp.in_game() || !bp.is_steam_skin() || qa_state::ui_enabled(ctx) { return None; }
+    let scope = launcher_paste_scope_for_action(bp, page, &app.state, ctx, visit, ordinary)?;
+    let login = app.qam_identity_epochs().0;
+    (scope.logged_in && scope.online && signed_recording_owner(app) == Some(scope.owner)
+        && scope.owner != 0 && scope.login != 0 && login != 0)
+        .then_some((scope, login))
 }
 
 fn launcher_paste_scope_for_action(
