@@ -366,6 +366,22 @@ jobs:
                   self.assertNotIn('$history', self.workflow.split('./presentation-history-test', 1)[1])
                   self.assertNotIn('strict_patch "$sway" "$live_patch"', self.workflow)
 
+              def test_native_menu_glass_exact_raw_patch_pins(self):
+                  # Both independent pins authenticate the exact Git blob bytes,
+                  # not line-normalized or dynamically accepted candidate content.
+                  pins = {
+                      "wlroots-0.20.2-dsi-hdr.patch": ("75696892755f2e99742f5eedadd52801d2aef11911bb0eb097584b73dae011a9", "627aba731b4c21f8d82887d80d3ed46ca3928400209d0dac7e7f2be9b641d2dd", "hdr"),
+                      "sway-1.12-odin-native-color.patch": ("0a0ce018bbc8e198283caf41ede900fd7add7ec178a220978256fc087a064192", "d2ab68fb1234b00eed4e5cd9cba2da66cec1b25cf61e58229ddde641fd7334cc", "native_patch"),
+                  }
+                  for name, (expected, predecessor, variable) in pins.items():
+                      raw = (PATCH.parent / name).read_bytes()
+                      self.assertEqual(hashlib.sha256(raw).hexdigest(), expected, name)
+                      self.assertNotEqual(expected, predecessor, name)
+                      self.assertNotEqual(hashlib.sha256(raw + b"\n").hexdigest(), expected, name)
+                      gate = 'echo "' + expected + '  $' + variable + '" | sha256sum -c -'
+                      self.assertEqual(self.workflow.count(gate), 1)
+                      self.assertNotIn(predecessor, self.workflow)
+
               def test_g22_paired_abi(self):
                   sway = (PATCH.parent / "sway-1.12-odin-native-color.patch").read_text()
                   owner = (ROOT / "apps/desktop/src/odin_sway/ipc.rs").read_text().split("fn w52_g22_")[0]
@@ -413,7 +429,7 @@ jobs:
           patches="$repo/packaging/odin3/experiments"
           rotation="$patches/wlroots-0.20.2-rotation.patch"
           hdr="$patches/wlroots-0.20.2-dsi-hdr.patch"
-          echo "627aba731b4c21f8d82887d80d3ed46ca3928400209d0dac7e7f2be9b641d2dd  $hdr" | sha256sum -c -
+          echo "75696892755f2e99742f5eedadd52801d2aef11911bb0eb097584b73dae011a9  $hdr" | sha256sum -c -
           strict_patch "$wlr" "$rotation" --forward --dry-run
           strict_patch "$wlr" "$rotation" --forward
           tree_manifest "$wlr" > rotation-only.manifest
@@ -552,7 +568,7 @@ jobs:
           apply_menu
           tree_manifest "$sway" > sway-menu.manifest
           native_patch="$patches/sway-1.12-odin-native-color.patch"
-          echo "d2ab68fb1234b00eed4e5cd9cba2da66cec1b25cf61e58229ddde641fd7334cc  $native_patch" | sha256sum -c -
+          echo "0a0ce018bbc8e198283caf41ede900fd7add7ec178a220978256fc087a064192  $native_patch" | sha256sum -c -
           strict_patch "$sway" "$native_patch" --forward --dry-run
           strict_patch "$sway" "$native_patch" --forward
           tree_manifest "$sway" > sway-native.manifest
