@@ -485,6 +485,127 @@ class Dsi650Pq(unittest.TestCase):
             self.assertFalse(bad.stdout)
 
 
+class AppliedDsiPatch(unittest.TestCase):
+    """Apply the real isolated sources in memory: no DRM, output, or filesystem writes."""
+
+    root = ROOT / "packaging/odin3/experiments"
+
+    def layer(self, files, filename, read):
+        import re
+        lines = (self.root / filename).read_text(encoding="utf8").splitlines(keepends=True)
+        i = 0
+        while i < len(lines):
+            if not lines[i].startswith("--- "):
+                i += 1
+                continue
+            old = lines[i][4:].strip()
+            path = lines[i + 1][4:].strip().removeprefix("b/")
+            i += 2
+            if path not in files:
+                files[path] = [] if old == "/dev/null" else read(path).splitlines(keepends=True)
+            src, out, pos = files[path], [], 0
+            while i < len(lines) and lines[i].startswith("@@ "):
+                h = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", lines[i])
+                self.assertIsNotNone(h, (filename, path))
+                a, n, b, m = (int(h[1]), int(h[2] or 1), int(h[3]), int(h[4] or 1))
+                start, dest = a - bool(n), b - bool(m)
+                i += 1
+                remove, add = [], []
+                while len(remove) < n or len(add) < m:
+                    l = lines[i]
+                    self.assertIn(l[0], " +-")
+                    i += 1
+                    if l[0] != "+":
+                        remove.append(l[1:])
+                    if l[0] != "-":
+                        add.append(l[1:])
+                self.assertGreaterEqual(start, pos)
+                self.assertEqual(src[start:start+n], remove, (filename, path, a))
+                out.extend(src[pos:start])
+                self.assertEqual(len(out), dest, (filename, path, b))
+                out.extend(add)
+                pos = start + n
+            files[path] = out + src[pos:]
+
+    def test_pinned_wlroots_successful_buffer_completion_is_only_publisher(self):
+        import tarfile
+        archive = self.root / "vendor/wlroots-0.20.2.tar.gz"
+        self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(),
+                         "972c7ac44b17828f4702bfae7cd8347346a3fb5b2c1076cfa2c3fcedac5ec343")
+        with tarfile.open(archive) as tar:
+            read = lambda p: tar.extractfile("wlroots-0.20.2/" + p).read().decode("utf8")
+            fs = {}
+            self.layer(fs, "wlroots-0.20.2-rotation.patch", read)
+            self.assertNotIn("odin_dsi_mapping", "".join(fs["backend/drm/drm.c"]))
+            self.layer(fs, "wlroots-0.20.2-dsi-hdr.patch", read)
+        drm = "".join(fs["backend/drm/drm.c"])
+        submit = drm.split("static void odin_dsi_record_submit", 1)[1].split("static enum", 1)[0]
+        complete = drm.split("static enum wlr_odin_dsi_mapping odin_dsi_completed_map", 1)[1].split("static void", 1)[0]
+        for identity in ("flip->connectors_len != 1", 'strcmp(c->name, "DSI-1")', "WLR_OUTPUT_STATE_BUFFER",
+                         "state->primary_fb->id", "state->hdr_output_metadata", "state->base->odin_dsi_auto_source"):
+            self.assertIn(identity, submit)
+        for guard in ("!current", "!presented", "fd != c->backend->fd", "!c->backend->session->active",
+                      "c->id != s->connector", "c->output.commit_seq != s->seq", "p->id != s->plane",
+                      "p->current_fb->id != s->fb", "c->hdr_output_metadata != s->metadata",
+                      "p->odin_native_verified_kind == kind", "!c->backend->odin_native_failed"):
+            self.assertIn(guard, complete)
+        self.assertNotIn("drmMode", submit + complete)
+        self.assertEqual(drm.count("odin_dsi_record_submit(state, page_flip);"), 1)
+        self.assertIn("if (ok && !test_only)", drm)
+        event = drm[drm.index("present_event.odin_native_transition ="):]
+        self.assertLess(event.index("drm_odin_native_complete("), event.index("present_event.odin_dsi_mapping ="))
+        scene = "".join(fs["types/scene/wlr_scene.c"])
+        self.assertIn("data->odin_scanout_source == ODIN_NATIVE_G22_709 &&\n"
+                      "\t\tdata->odin_native_flag == OUTPUT_ODIN_NATIVE_UNIFORM", scene)
+        state = "".join(fs["types/output/state.c"])
+        self.assertIn("state->odin_dsi_auto_source = false", state)
+        self.assertIn("copy.odin_dsi_auto_source = src->odin_dsi_auto_source", state)
+
+    def test_pinned_sway_old_flip_and_additive_native_epoch(self):
+        import os
+        import tarfile
+        src = os.environ.get("AURORA_QA_SWAY_SOURCE_DIR")
+        archive = os.environ.get("AURORA_QA_SWAY_ARCHIVE")
+        if not src and not archive:
+            self.skipTest("set an already-local pinned Sway source directory or archive")
+        manifest = {}
+        def exercise(raw):
+            def read(name):
+                data = raw(name).replace(b"\r\n", b"\n")
+                manifest[name] = hashlib.sha256(data).hexdigest()
+                return data.decode("utf8")
+            fs = {}
+            for suffix in ("text-input", "presentation", "titleless-stack", "odin-menu"):
+                self.layer(fs, "sway-1.12-" + suffix + ".patch", read)
+            old = "".join(fs["sway/ipc-json.c"])
+            self.assertIn('"aurora_drm_output_flip"', old)
+            self.assertNotIn('"dsi_color"', old)
+            self.layer(fs, "sway-1.12-odin-native-color.patch", read)
+            native = "".join(fs["sway/ipc-json.c"])
+            for key in ('"native-pq"', '"standard-pq"', '"auto"', '"output_id"', '"activation"', '"dsi_color"'):
+                self.assertIn(key, native)
+            self.assertIn("flip.seq != output->wlr_output->commit_seq", native)
+            self.assertIn("ns > output->odin_map_epoch", native)
+            self.assertIn('"aurora_drm_output_flip", sample', native)
+            out = "".join(fs["sway/desktop/output.c"])
+            for key in ("server->session->events.active", "server->session->events.destroy",
+                        "output->odin_map = WLR_ODIN_DSI_UNKNOWN", "wlr_output->events.commit",
+                        "WLR_OUTPUT_PRESENT_HW_CLOCK | WLR_OUTPUT_PRESENT_HW_COMPLETION"):
+                self.assertIn(key, out)
+        if archive:
+            archive = Path(archive)
+            self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(),
+                             "ce99acaba09282e565313699636f767a62c4d6aa772c036b3dd26762be8e0676")
+            with tarfile.open(archive) as tar:
+                exercise(lambda p: tar.extractfile("sway-88869399f421d9180dd8b6ed0b5a1f4a3585d252/" + p).read())
+        else:
+            exercise(lambda p: (Path(src) / p).read_bytes())
+        # Pins the exact 24 original (not generated or patched) files consumed.
+        identity = "".join(n + " " + manifest[n] + "\n" for n in sorted(manifest)).encode()
+        self.assertEqual(hashlib.sha256(identity).hexdigest(),
+                         "79419770a0f3ff753a7b0e4bf2028f6a5bf265ae70e2bea441baa1d71a363335")
+
+
 class InputSafety(unittest.TestCase):
     def test_duplicate_keys_nonfinite_and_size_limit(self):
         for raw in (b'{"a":1,"a":2}', b'{"n":NaN}', b'{"n":1e400}', b'{}' + b' ' * 262144):
