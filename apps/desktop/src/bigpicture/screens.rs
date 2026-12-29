@@ -5466,7 +5466,7 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         let start = y;
         y = news_image(ui, &f.t, s, left, y, width, &url, steam_skin);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        flow.extent(flow_scope.with(("header", &url)), start - top, y - top);
+        flow.image_extent(flow_scope.with(("header", &url)), start - top, y - top - 26.0 * s);
     }
 
     if event.body.is_empty() && !event.summary.is_empty() {
@@ -5506,7 +5506,7 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
                         let start = y;
                         y = news_image(ui, &f.t, s, left, y, width, &url, steam_skin);
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        flow.extent(flow_scope.with(("image", ordinal, &url)), start - top, y - top);
+                        flow.image_extent(flow_scope.with(("image", ordinal, &url)), start - top, y - top - 26.0 * s);
                     }
                 }
                 store::html::Block::Video(id) => {
