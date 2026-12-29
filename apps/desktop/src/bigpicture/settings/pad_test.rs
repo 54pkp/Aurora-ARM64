@@ -1513,11 +1513,39 @@ impl ProbeReceipt {
     }
 }
 
-fn backend_feedback(id: &str) -> Option<client::pads::haptics::PulseFeedback> {
-    #[cfg(not(windows))]
-    { client::pads::diagnostic_pulse_feedback(id) }
-    #[cfg(windows)]
-    { let _ = id; None } // The Windows API enqueues without a delivery receipt.
+// Settings identify and the full input-test visit never borrow each
+// other's receipt. Cloning a view copies the ticket, not queue ownership.
+#[derive(Clone, PartialEq, Eq)]
+enum ProbeTicket {
+    Reader(Arc<client::pads::haptics::DiagnosticPulseTicket>),
+    #[cfg(test)]
+    Recorded,
+}
+
+impl ProbeTicket {
+    fn requested_at(&self, _fallback: Instant) -> Instant {
+        match self {
+            Self::Reader(ticket) => ticket.requested_at(),
+            #[cfg(test)]
+            Self::Recorded => _fallback,
+        }
+    }
+
+    fn feedback(&self, now: Instant) -> Option<client::pads::haptics::PulseFeedback> {
+        match self {
+            Self::Reader(ticket) => ticket.feedback(now),
+            #[cfg(test)]
+            Self::Recorded => None,
+        }
+    }
+
+    fn retire(&self) {
+        match self {
+            Self::Reader(ticket) => ticket.retire(),
+            #[cfg(test)]
+            Self::Recorded => {},
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -1573,67 +1601,113 @@ impl ProbeAddress {
             && self.generation == reader_generation(&p.id)
     }
 
-    fn dispatch(&self, pads: &[DetectedController], enabled: bool, send: impl FnOnce(&str)) -> bool {
-        if enabled && pads.iter().any(|p| self.matches(p)
-            && p.has_rumble && addressable(pads, p)
+    fn selected<'a>(&self, pads: &'a [DetectedController]) -> Option<&'a DetectedController> {
+        pads.iter().find(|p| self.matches(p) && p.has_rumble && addressable(pads, p)
             && owned_target(&self.pad).is_none_or(profile_allows_probe))
-        {
-            send(&self.pad.id);
-            true
-        } else { false }
     }
 
-    // Only retain the most recent endpoint epoch, in this UI context (never in preferences).
+    fn dispatch<T>(&self, pads: &[DetectedController], enabled: bool,
+                   send: impl FnOnce(&DetectedController) -> Option<T>) -> Option<T> {
+        if !enabled { return None; }
+        self.selected(pads).and_then(send)
+    }
+
+    fn queue(&self, pad: &DetectedController) -> Option<ProbeTicket> {
+        client::pads::haptics::request_diagnostic_pulse(pad, self.generation)
+            .map(|ticket| ProbeTicket::Reader(Arc::new(ticket)))
+    }
+
+    // Only retain the most recent Settings card ticket in this UI context,
+    // never in preferences and never in the full input test.
     fn receipt_id() -> Id { Id::unique("controller-test-dispatch-sequence") }
 
     fn tally(&self, ctx: &Context) -> ProbeTally {
         ctx.data(|d| d.get_temp::<(Self, ProbeTally)>(Self::receipt_id()))
-            .filter(|(bound, _)| bound == self && self.generation == reader_generation(&self.pad.id)).map(|(_, tally)| tally).unwrap_or_default()
+            .filter(|(bound, _)| bound == self && self.generation == reader_generation(&self.pad.id))
+            .map(|(_, tally)| tally).unwrap_or_default()
     }
 
     fn request_with(&self, ctx: &Context, now: Instant, pads: &[DetectedController],
-        enabled: bool, send: impl FnOnce(&str)) -> Option<ProbeTally>
-    {
-        Self::reconcile(ctx, pads);
+        enabled: bool, send: impl FnOnce(&DetectedController) -> Option<ProbeTicket>,
+    ) -> Option<ProbeTally> {
         let mut tally = self.tally(ctx);
-        if !probe_ready(false, false, true, enabled, tally.last, now)
-            || !self.dispatch(pads, enabled, send) { return None; }
+        if !probe_ready(false, false, true, enabled, tally.last, now) { return None; }
+        let ticket = self.dispatch(pads, enabled, send)?;
+        let now = ticket.requested_at(now);
         tally.interval_ms = tally.last.map(|prev| now.saturating_duration_since(prev).as_millis());
         tally.count = tally.count.saturating_add(1);
         tally.last = Some(now);
-        ctx.data_mut(|d| d.insert_temp(Self::receipt_id(), (self.clone(), tally)));
+        tally.ticket = Some(ticket);
+        Self::clear(ctx); // retire exactly the earlier Settings-card ticket only
+        ctx.data_mut(|d| d.insert_temp(Self::receipt_id(), (self.clone(), tally.clone())));
         ctx.request_repaint();
         Some(tally)
     }
 
-    fn request_at(&self, ctx: &Context, now: Instant) -> Option<ProbeTally> {
+    fn request_test(&self) -> Option<ProbeTicket> {
         let snapshot = client::poll_controllers();
-        self.request_with(ctx, now, &snapshot.controllers,
-            client::controller_settings().calibration.rumble_enabled, client::trigger_test_rumble)
+        self.dispatch(&snapshot.controllers, true, |pad| self.queue(pad))
     }
 
-    pub(super) fn request(&self, ctx: &Context) { let _ = self.request_at(ctx, Instant::now()); }
+    pub(super) fn request(&self, ctx: &Context) -> bool {
+        let snapshot = client::poll_controllers();
+        self.request_with(ctx, Instant::now(), &snapshot.controllers, true, |pad| self.queue(pad)).is_some()
+    }
 
     pub(super) fn annotate(&self, ctx: &Context, label: String) -> String {
         let tally = self.tally(ctx);
         probe_label(label, tally.count, tally.interval_ms)
     }
 
-    pub(super) fn reconcile(ctx: &Context, pads: &[DetectedController]) {
-        ctx.data_mut(|d| {
+    pub(super) fn feedback(&self, ctx: &Context) -> Option<client::pads::haptics::PulseFeedback> {
+        let now = Instant::now();
+        let tally = self.tally(ctx);
+        let age = tally.last.map(|at| now.saturating_duration_since(at));
+        let feedback = tally.ticket.as_ref().and_then(|ticket| ticket.feedback(now));
+        if feedback.is_none() && age.is_some_and(|age| age < PROBE_RECEIPT_TTL)
+            && let Some(ticket) = &tally.ticket
+        {
+            Self::clear_matching(ctx, |address, current| address == self && current.ticket.as_ref() == Some(ticket));
+        }
+        if let Some(delay) = probe_repaint_after(age, feedback) {
+            ctx.request_repaint_after(delay);
+        }
+        feedback
+    }
+
+    pub(super) fn clear(ctx: &Context) {
+        Self::clear_matching(ctx, |_, _| true);
+    }
+
+    fn clear_matching(ctx: &Context, matches: impl FnOnce(&Self, &ProbeTally) -> bool) {
+        let previous = ctx.data_mut(|d| {
             let id = Self::receipt_id();
-            if let Some((bound, _)) = d.get_temp::<(Self, ProbeTally)>(id)
-                && !pads.iter().any(|p| bound.matches(p) && p.has_rumble && addressable(pads, p))
-            { d.remove::<(Self, ProbeTally)>(id); }
+            let previous = d.get_temp::<(Self, ProbeTally)>(id)
+                .filter(|(address, tally)| matches(address, tally))?;
+            d.remove::<(Self, ProbeTally)>(id);
+            Some(previous)
         });
+        if let Some((_, tally)) = previous && let Some(ticket) = tally.ticket {
+            ticket.retire();
+        }
+    }
+
+    pub(super) fn reconcile(ctx: &Context, pads: &[DetectedController]) {
+        let previous = ctx.data(|d| d.get_temp::<(Self, ProbeTally)>(Self::receipt_id()));
+        if let Some((bound, tally)) = previous
+            && !bound.selected(pads).is_some_and(client::pads::haptics::diagnostic_pulse_allowed)
+        {
+            Self::clear_matching(ctx, |address, current| address == &bound && current.ticket == tally.ticket);
+        }
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct ProbeTally {
     count: u32,
     last: Option<Instant>,
     interval_ms: Option<u128>,
+    ticket: Option<ProbeTicket>,
 }
 
 fn probe_label(label: String, count: u32, interval_ms: Option<u128>) -> String {
@@ -1656,6 +1730,7 @@ struct View {
     probe_count: u32,
     probe_interval_ms: Option<u128>,
     last_probe: Option<Instant>,
+    probe_ticket: Option<ProbeTicket>,
     probe_key_edge: bool,
     motion_capture: super::controller_wizard::MotionCapture,
     gyro_scope: Option<GyroCalibrationScope>,
@@ -1707,15 +1782,25 @@ const PROBE_RECEIPT_TTL: Duration = Duration::from_secs(8);
 const PROBE_REQUEST_TTL: Duration = Duration::from_secs(2);
 const PROBE_Y: u32 = 0x8000;
 
-// A dispatch attempt is not evidence of motor motion. In particular, Windows
-// provides no driver receipt: show Requested briefly, then return to Unverified.
+// A denied enqueue is a failed attempt; a missing receipt from an
+// admitted request is unverified, never another endpoint's result.
 fn recent_probe_feedback(age: Option<Duration>, requested: bool,
     measured: impl FnOnce() -> Option<client::pads::haptics::PulseFeedback>,
 ) -> Option<client::pads::haptics::PulseFeedback> {
     use client::pads::haptics::PulseFeedback;
-    let age = age.filter(|age| *age < PROBE_RECEIPT_TTL)?;
+    age.filter(|age| *age < PROBE_RECEIPT_TTL)?;
     if !requested { return Some(PulseFeedback::NotDelivered); }
-    measured().or_else(|| (age < PROBE_REQUEST_TTL).then_some(PulseFeedback::Requested))
+    measured()
+}
+
+fn probe_repaint_after(age: Option<Duration>, feedback: Option<client::pads::haptics::PulseFeedback>) -> Option<Duration> {
+    let age = age.filter(|age| *age < PROBE_RECEIPT_TTL)?;
+    let mut delay = PROBE_RECEIPT_TTL - age;
+    if age < PROBE_COOLDOWN { delay = delay.min(PROBE_COOLDOWN - age); }
+    if age < PROBE_REQUEST_TTL && feedback == Some(client::pads::haptics::PulseFeedback::Requested) {
+        delay = delay.min(Duration::from_millis(150)).min(PROBE_REQUEST_TTL - age);
+    }
+    Some(delay)
 }
 
 fn probe_ready(read_only: bool, leaving: bool, endpoint: bool, enabled: bool,
@@ -1740,13 +1825,31 @@ impl View {
         None
     }
 
-    fn record_probe_attempt(&mut self, now: Instant, dispatched: Option<ProbeTally>) {
+    fn record_probe_attempt(&mut self, now: Instant, dispatched: Option<ProbeTicket>) {
+        let now = dispatched.as_ref().map_or(now, |ticket| ticket.requested_at(now));
+        if let Some(previous) = self.probe_ticket.take() { previous.retire(); }
+        if dispatched.is_some() {
+            self.probe_count = self.probe_count.saturating_add(1);
+            self.probe_interval_ms = self.last_probe.filter(|_| self.pulse_requested)
+                .map(|previous| now.saturating_duration_since(previous).as_millis());
+        }
         self.last_probe = Some(now);
         self.pulse_requested = dispatched.is_some();
-        if let Some(tally) = dispatched {
-            self.probe_count = tally.count;
-            self.probe_interval_ms = tally.interval_ms;
-        }
+        self.probe_ticket = dispatched;
+    }
+
+    fn retire_probe(&mut self) {
+        if let Some(ticket) = self.probe_ticket.take() { ticket.retire(); }
+        self.last_probe = None;
+        self.pulse_requested = false;
+        self.probe_count = 0;
+        self.probe_interval_ms = None;
+        self.probe_key_edge = false;
+    }
+
+    fn can_consume_probe(&self, presented: &View) -> bool {
+        !self.retired && !self.exit && self.held.is_none() && !self.motion_back
+            && self.has_rumble && self.live.is_some() && same_gyro_controller(presented, self)
     }
 
     fn resolve<'a>(&self, initial: &Device, pads: &'a [DetectedController]) -> Option<(&'a DetectedController, bool)> {
@@ -1781,6 +1884,7 @@ impl View {
         // The subscription is dropped only after releasing this lock. A late
         // callback may still hold an Arc, but cannot republish or stage samples.
         self.retired = true;
+        self.retire_probe();
         self.details = None;
         self.bound = None;
         self.live = None;
@@ -1820,6 +1924,7 @@ impl View {
         };
         if let Some((pad, rebound)) = self.resolve(chosen, pads) {
             if rebound {
+                self.retire_probe();
                 *self = Self { selected_back_only: self.selected_back_only, host: self.host,
                     rebound_focus: Some(Id::unique(("bp-set-row", CONTROLLER, controller_test_row_key(pad)))),
                     details: self.details.is_some().then(details::Tracking::default), ..Self::default() };
@@ -1838,11 +1943,7 @@ impl View {
             self.transport = Some(pad.connection);
             self.has_rumble = pad.has_rumble;
             if !pad.has_rumble {
-                self.pulse_requested = false;
-                self.probe_count = 0;
-                self.probe_interval_ms = None;
-                self.last_probe = None;
-                self.probe_key_edge = false;
+                self.retire_probe();
             } else {
                 let bits = Buttons::from_live(&pad.live).0;
                 if self.selected_back_only || bits & !PROBE_Y != 0 {
@@ -1915,11 +2016,7 @@ impl View {
             self.rebound_focus = None;
             self.transport = None;
             self.has_rumble = false;
-            self.probe_count = 0;
-            self.probe_interval_ms = None;
-            self.pulse_requested = false;
-            self.last_probe = None;
-            self.probe_key_edge = false;
+            self.retire_probe();
             self.live = None;
             if let Some(details) = &mut self.details { *details = details::Tracking::default(); }
             if wizard_attempt_lost { self.motion_capture.retire(MotionFailure::Lost); }
@@ -1968,6 +2065,9 @@ impl View {
             }
             _ => self.held = None,
         }
+        if self.held.is_some() || self.exit || self.motion_back {
+            self.retire_probe();
+        }
         if (self.held != previous.held || self.exit != previous.exit)
             && let Some(details) = &mut self.details {
             details.invalidate_selection();
@@ -2007,18 +2107,10 @@ impl Test {
     ) -> Self {
         let TestRequest { mut pad, transport, generation, display_name: label, origin, detail_visit, .. } = request;
         let read_only = origin.read_only();
-        let address = ProbeAddress { pad: pad.clone(), transport, generation };
-        let tally = address.tally(ctx);
-        // Starting inspection of another controller ends the previous selection epoch.
-        if tally.last.is_none() {
-            ctx.data_mut(|d| d.remove::<(ProbeAddress, ProbeTally)>(ProbeAddress::receipt_id()));
-        }
         let shared = Arc::new(Mutex::new(View { transport: Some(transport), selected_back_only: read_only,
             host: Some(origin), generation,
             details: (origin == TestOrigin::CalibrationReadOnly).then(details::Tracking::default),
-            detail_visit,
-            last_probe: tally.last, pulse_requested: tally.last.is_some(), probe_count: tally.count,
-            probe_interval_ms: tally.interval_ms, ..View::default() }));
+            detail_visit, ..View::default() }));
         let data = shared.clone();
         let watch = pad.clone();
         // Match against the exact observed name. Only the display copy is sanitized.
@@ -2047,13 +2139,10 @@ impl Test {
         #[cfg(not(target_os = "linux"))]
         let _ = rt;
         let observe = move |next: &DetectionSnapshot| {
-            let (changed, lost_epoch) = {
+            let changed = {
                 let mut view = data.lock().unwrap_or_else(|e| e.into_inner());
-                let had_probes = view.probe_count != 0;
-                let changed = view.ingest(&watch, next, swap, Instant::now());
-                (changed, had_probes && view.probe_count == 0)
+                view.ingest(&watch, next, swap, Instant::now())
             };
-            if lost_epoch { ProbeAddress::reconcile(&wake, &next.controllers); }
             if changed {
                 wake.request_repaint_after_for(Duration::from_millis(16), egui::ViewportId::ROOT);
             }
@@ -2812,24 +2901,36 @@ fn input_test_at_with_clock(
         && view.gyro_report.is_some_and(|stamp| stamp.is_fresh_at(observation_now));
     let gyro_ui = (!test.read_only).then(||
         gyro_test_receipt(&test.gyro_calibrator, actual_bias, can_calibrate, failure));
-    // Never authorize a pulse from the calibration snapshot captured on entry.
-    let enabled = current_calibration.rumble_enabled;
+    // Never derive device feedback from game/UI rumble or from the entry
+    // calibration snapshot. Permission loss also clears the old timer.
+    let enabled = current_calibration.rumble_enabled && view.bound.as_ref().is_none_or(|pad|
+        client::pads::haptics::diagnostic_rumble_enabled(pad.vendor, pad.product, &pad.name));
     let endpoint = !view.disconnected && view.has_rumble && view.live.is_some()
         && view.transport.is_some() && test._subscription.is_some()
         && view.bound.as_ref().is_some_and(|p| owned_target(p).is_none_or(profile_allows_probe));
-    let age = view.last_probe.map(|at| now.saturating_duration_since(at));
+    if !enabled || !endpoint || test.leaving || pad_back || view.held.is_some() {
+        test.shared.lock().unwrap_or_else(|e| e.into_inner()).retire_probe();
+        view.retire_probe();
+    }
+    let age = view.last_probe.map(|at| observation_now.saturating_duration_since(at));
     let feedback = view.details.is_none().then(|| recent_probe_feedback(age, view.pulse_requested, ||
-        view.bound.as_ref().and_then(|pad| backend_feedback(&pad.id)))).flatten();
-    if let Some(age) = age.filter(|age| *age < PROBE_RECEIPT_TTL) {
-        let mut delay = PROBE_RECEIPT_TTL - age;
-        if age < PROBE_COOLDOWN { delay = delay.min(PROBE_COOLDOWN - age); }
-        if age < PROBE_REQUEST_TTL && feedback == Some(client::pads::haptics::PulseFeedback::Requested) {
-            delay = delay.min(Duration::from_millis(150)).min(PROBE_REQUEST_TTL - age);
-        }
+        view.probe_ticket.as_ref().and_then(|ticket| ticket.feedback(observation_now)))).flatten();
+    if feedback.is_none() && age.is_some_and(|age| age < PROBE_RECEIPT_TTL)
+        && let Some(ticket) = &view.probe_ticket
+    {
+        // A ticket can be revoked after an already-painted snapshot. Retire
+        // the counter only if the reader still owns this same request.
+        let mut current = test.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if current.probe_ticket.as_ref() == Some(ticket) { current.retire_probe(); }
+        drop(current);
+        view.retire_probe();
+    } else if let Some(delay) = probe_repaint_after(age, feedback) {
         ui.ctx().request_repaint_after(delay);
     }
-    let can_probe = probe_ready(test.read_only, test.leaving || view.held.is_some(),
-        endpoint, enabled, view.last_probe, now);
+    let pending = feedback == Some(client::pads::haptics::PulseFeedback::Requested);
+    let can_probe = !pending && probe_ready(test.read_only, test.leaving || view.held.is_some(),
+        endpoint, enabled, view.last_probe, observation_now);
+
     let actions = display::TestControls {
         gyro: gyro_ui,
         can_probe,
@@ -2861,21 +2962,26 @@ fn input_test_at_with_clock(
         && ui.input(|input| input.modifiers.is_none());
     if can_probe && !pad_back && !clicked && !calibrate_clicked && (probe_clicked || pad_probe || keyboard_probe)
         && let (Some(bound), Some(transport)) = (&view.bound, view.transport) {
-        // Never hold the reader mutex across a backend call. request() repolls
-        // the actual endpoint, transport, target capability and rumble switch.
-        let address = ProbeAddress { pad: (**bound).clone(), transport, generation: view.generation };
-        let dispatched = address.request_at(ui.ctx(), now);
-        let mut current = test.shared.lock().unwrap_or_else(|e| e.into_inner());
-        if !current.disconnected && current.has_rumble && current.bound.as_ref().is_some_and(|b| Arc::ptr_eq(b, bound))
-            && current.transport == Some(transport) && current.generation == view.generation {
-            current.record_probe_attempt(now, dispatched);
-        } else if dispatched.is_some() {
-            // The reader may have observed an unplug between polling and dispatch return.
-            ui.ctx().data_mut(|d| d.remove::<(ProbeAddress, ProbeTally)>(ProbeAddress::receipt_id()));
+        let allowed = test.shared.lock().unwrap_or_else(|e| e.into_inner()).can_consume_probe(&view);
+        if allowed {
+            let address = ProbeAddress { pad: (**bound).clone(), transport, generation: view.generation };
+            // Repoll without holding the observer lock. If publication overtook
+            // admission, retire only the just-admitted request, not the successor.
+            let dispatched = address.request_test();
+            let mut current = test.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if current.can_consume_probe(&view) {
+                current.record_probe_attempt(observation_clock(), dispatched);
+            } else if let Some(ticket) = dispatched {
+                ticket.retire();
+            }
+            ui.ctx().request_repaint();
         }
-        ui.ctx().request_repaint();
     }
-    test.leaving |= clicked;
+    if clicked {
+        test.shared.lock().unwrap_or_else(|e| e.into_inner()).retire_probe();
+        test.leaving = true;
+    }
+
     if !test.read_only {
         let mut reader = test.shared.lock().unwrap_or_else(|e| e.into_inner());
         let now = observation_clock();
@@ -3195,7 +3301,7 @@ mod selection_tests {
             let sends = Cell::new(0);
             let dispatch = |elapsed, enabled| address.request_with(
                 &ctx, at + Duration::from_millis(elapsed), pads, enabled,
-                |id| { assert_eq!(id, pad.id.as_str()); sends.set(sends.get() + 1); },
+                |p| { assert_eq!(p.id, pad.id); sends.set(sends.get() + 1); Some(ProbeTicket::Recorded) },
             );
             let first = dispatch(0, true).unwrap();
             assert_eq!((first.count, first.interval_ms), (1, None));
@@ -3211,9 +3317,9 @@ mod selection_tests {
             assert!(rows.iter().any(|r| matches!(r, Row::Button { label, .. } if label.ends_with("(#2) · 600 ms"))));
             let mut view = View::default();
             view.ingest_pads(&address.pad, pads, false, at);
-            view.record_probe_attempt(at, Some(first));
+            view.record_probe_attempt(at, first.ticket);
             assert_eq!(view.probe_count, 1);
-            view.record_probe_attempt(at + PROBE_COOLDOWN, Some(second));
+            view.record_probe_attempt(at + PROBE_COOLDOWN, second.ticket);
             assert_eq!((view.probe_count, view.probe_interval_ms), (2, Some(600)));
             let mut unplugged = view.clone();
             unplugged.ingest_pads(&address.pad, &[], false, at + PROBE_COOLDOWN);
@@ -3237,12 +3343,13 @@ mod selection_tests {
         let pad = odin_deck("old#ip=odin-0");
         let address = ProbeAddress::from(&pad);
         ctx.data_mut(|d| d.insert_temp(ProbeAddress::receipt_id(), (address.clone(),
-            ProbeTally { count: u32::MAX, last: Some(at), interval_ms: None })));
+            ProbeTally { count: u32::MAX, last: Some(at), ..ProbeTally::default() })));
         assert_eq!(address.request_with(&ctx, at + PROBE_COOLDOWN, std::slice::from_ref(&pad),
-            true, |_| {}).unwrap().count, u32::MAX);
+            true, |_| Some(ProbeTicket::Recorded)).unwrap().count, u32::MAX);
         let other = odin_deck("new#ip=odin-0");
         let next = ProbeAddress::from(&other);
-        let tally = next.request_with(&ctx, at + PROBE_COOLDOWN, &[pad, other], true, |_| {}).unwrap();
+        let tally = next.request_with(&ctx, at + PROBE_COOLDOWN, &[pad, other], true,
+            |_| Some(ProbeTicket::Recorded)).unwrap();
         assert_eq!((tally.count, tally.interval_ms, address.tally(&ctx).count), (1, None, 0));
     }
 
@@ -3252,7 +3359,7 @@ mod selection_tests {
         assert_eq!(recent_probe_feedback(None, true, || panic!("no attempt")), None);
         assert_eq!(recent_probe_feedback(Some(PROBE_RECEIPT_TTL), true, || panic!("expired")), None);
         assert_eq!(recent_probe_feedback(Some(Duration::ZERO), false, || panic!("not queued")), Some(NotDelivered));
-        assert_eq!(recent_probe_feedback(Some(Duration::ZERO), true, || None), Some(Requested));
+        assert_eq!(recent_probe_feedback(Some(Duration::ZERO), true, || None), None);
         assert_eq!(recent_probe_feedback(Some(PROBE_REQUEST_TTL), true, || None), None);
         for result in [Requested, DriverAccepted, NotDelivered] {
             assert_eq!(recent_probe_feedback(Some(PROBE_COOLDOWN), true, || Some(result)), Some(result));
@@ -3298,9 +3405,9 @@ mod selection_tests {
         let address = ProbeAddress { generation: Some(71), ..ProbeAddress::from(&pad) };
         let ctx = Context::default();
         ctx.data_mut(|d| d.insert_temp(ProbeAddress::receipt_id(),
-            (address.clone(), ProbeTally { count: 2, last: Some(now), interval_ms: None })));
+            (address.clone(), ProbeTally { count: 2, last: Some(now), ..ProbeTally::default() })));
         assert_eq!(address.tally(&ctx).count, 0);
-        assert!(!address.dispatch(pads, true, |_| panic!("expired connection")));
+        assert_eq!(address.dispatch::<()>(pads, true, |_| panic!("expired connection")), None);
         let choice = LayoutGyroChoice {
             device: chosen, generation: Some(71), transport: pad.connection,
             label: "Pad".into(), unavailable: None,
@@ -3395,6 +3502,54 @@ mod selection_tests {
         let next_visit = gyro_test_receipt(&reentered, readback.get(), true, None);
         assert_eq!((next_visit.state, next_visit.progress), (CalibrationState::Idle, 0.0));
         assert_eq!(next_visit.bias, candidate);
+    }
+
+    #[test]
+    fn w52_retired_pulse_loses_its_timer_and_back_returns_to_refresh_not_to_a_twin() {
+        let ctx = Context::default();
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(CONTROLLER, 0.0);
+        let now = Instant::now();
+        let mut original = detected("w52-pulse-a", "Twin", "SDL3", 0);
+        original.has_rumble = true;
+        let mut replacement = original.clone();
+        replacement.id = "w52-pulse-b".into();
+        let chosen = Device::from(&original);
+        let mut test = example();
+        test.pad = chosen.clone();
+        {
+            let mut reader = test.shared.lock().unwrap();
+            reader.ingest_pads(&chosen, std::slice::from_ref(&original), false, now);
+            reader.record_probe_attempt(now, Some(ProbeTicket::Recorded));
+            let painted = reader.clone();
+            assert!(reader.can_consume_probe(&painted));
+
+            original.live.raw_buttons = 0x2000;
+            reader.ingest_pads(&chosen, &[original], false, now + Duration::from_millis(5));
+            assert!(reader.last_probe.is_none() && reader.probe_ticket.is_none());
+            assert!(!reader.can_consume_probe(&painted));
+
+            reader.ingest_pads(&chosen, &[replacement], false, now + Duration::from_millis(10));
+            assert!(reader.disconnected && reader.held.is_none());
+            assert!(!reader.can_consume_probe(&painted));
+            assert_eq!(reader.probe_count, 0);
+        }
+        let shared = test.shared.clone();
+        bp.settings.input_test = Some(test);
+        let theme = Theme::default();
+        let mut step = |at, presses: &[(Press, bool)]| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert!(input_test_at(&mut bp, ui, &theme, 1.0, presses, false, at));
+            });
+            output.textures_delta.clear();
+        };
+        let back = now + Duration::from_millis(12);
+        step(back, &[(Press::B, true)]);
+        step(back + Duration::from_millis(1), &[]);
+        step(back + Duration::from_millis(1) + QUIET, &[]);
+        assert!(bp.settings.input_test.is_none() && shared.lock().unwrap().retired);
+        let refresh = Id::unique(("bp-set-row", CONTROLLER, "ctrl-refresh".to_string()));
+        assert_eq!(bp.focus.current, Some(refresh));
     }
 
     #[test]
@@ -3616,7 +3771,11 @@ mod selection_tests {
             (vec![], true, false), (vec![missing], true, false), (vec![a.clone(), a.clone()], true, false),
             (vec![wireless], true, false), (vec![changed], true, false)] {
             let mut calls = 0;
-            assert_eq!(address.dispatch(&items, enabled, |id| { assert_eq!(id, a.id.as_str()); calls += 1; }), expected);
+            assert_eq!(address.dispatch(&items, enabled, |p| {
+                assert_eq!(p.id, a.id);
+                calls += 1;
+                Some(())
+            }).is_some(), expected);
             assert_eq!(calls, expected as usize);
         }
         for result in [None, Some(Requested), Some(DriverAccepted), Some(NotDelivered)] {

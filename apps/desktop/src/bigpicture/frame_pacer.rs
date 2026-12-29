@@ -5,7 +5,7 @@
 //! minute boundary <= 60_000 ms) with zero spin-loops and coalesced background
 //! telemetry wakeups.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Native 120 Hz presentation budget, only for a visible changing surface.
 /// Resident HUDs and a parked ROOT keep their independent sparse deadlines.
@@ -119,12 +119,30 @@ pub enum RepaintPlan {
     WaitForEvent,
 }
 
+// Ceil the fractional 60 Hz period by less than one nanosecond so an
+// explicit maximum never requests earlier than its minimum interval.
+const CAP_60FPS_INTERVAL: Duration = Duration::from_nanos(16_666_667);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrameCapBudget {
+    started: Instant,
+    interval: Duration,
+}
+impl FrameCapBudget {
+    fn remaining_at(self, now: Instant) -> Option<Duration> {
+        // On a clock rollback use at most one full interval, never an
+        // obsolete future deadline. The budget belongs to this frame only.
+        let elapsed = now.saturating_duration_since(self.started);
+        self.interval.checked_sub(elapsed).filter(|d| !d.is_zero())
+    }
+}
+
 std::thread_local! {
-    static FRAME_CAP_WAIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+    static FRAME_CAP_WAIT: std::cell::Cell<Option<FrameCapBudget>> = const { std::cell::Cell::new(None) };
 }
 
 /// Restores any enclosing frame-cap budget on drop (including early returns).
-pub(crate) struct FrameCapGuard(Option<Duration>);
+pub(crate) struct FrameCapGuard(Option<FrameCapBudget>);
 
 impl Drop for FrameCapGuard {
     fn drop(&mut self) {
@@ -132,23 +150,23 @@ impl Drop for FrameCapGuard {
     }
 }
 
-/// Compute remaining wait for the optional 60 fps cap (`Settings > Accessibility`).
-/// Returns `None` when disabled or when >= 16.667 ms have already elapsed.
-pub(crate) fn cap_fps_wait(cap_fps: bool, elapsed: Option<Duration>) -> Option<Duration> {
-    const MIN_FRAME: Duration = Duration::from_micros(16_667);
-    if !cap_fps {
-        return None;
-    }
-    elapsed
-        .and_then(|e| MIN_FRAME.checked_sub(e))
-        .filter(|d| !d.is_zero())
+/// Full interval for the optional 60 fps cap (Settings > Accessibility).
+/// The previous-frame elapsed argument is retained for the existing caller
+/// during migration, but it is not the time spent drawing this new frame.
+pub(crate) fn cap_fps_wait(cap_fps: bool, _previous_elapsed: Option<Duration>) -> Option<Duration> {
+    cap_fps.then_some(CAP_60FPS_INTERVAL)
 }
 
 /// Scope a non-blocking minimum-frame-interval budget for `RepaintPlan::apply`.
 /// Only paces `ImmediateNextFrame`; never shortens `AfterDurationMs` or wakes
 /// an idle `WaitForEvent` frame.
 pub(crate) fn enter_frame_cap_wait(wait: Option<Duration>) -> FrameCapGuard {
-    FrameCapGuard(FRAME_CAP_WAIT.replace(wait.filter(|d| !d.is_zero())))
+    enter_frame_cap_wait_at(wait, Instant::now())
+}
+
+fn enter_frame_cap_wait_at(wait: Option<Duration>, started: Instant) -> FrameCapGuard {
+    FrameCapGuard(FRAME_CAP_WAIT.replace(wait.filter(|d| !d.is_zero())
+        .map(|interval| FrameCapBudget { started, interval })))
 }
 
 impl RepaintPlan {
@@ -162,7 +180,13 @@ impl RepaintPlan {
 
     /// Apply this repaint plan to an `egui::Context`.
     pub fn apply(self, ctx: &egui::Context) {
-        match self.effective_delay(FRAME_CAP_WAIT.get()) {
+        // Rendering time counts towards the current frame's cap. After a
+        // late finish yield to the compositor callback immediately; never
+        // append a full wait or wake a parked root to maintain a phase.
+        let remaining = if self == Self::ImmediateNextFrame {
+            FRAME_CAP_WAIT.get().and_then(|budget| budget.remaining_at(Instant::now()))
+        } else { None };
+        match self.effective_delay(remaining) {
             Some(d) if d.is_zero() => ctx.request_repaint(),
             Some(d) => ctx.request_repaint_after(d),
             None => {}
@@ -677,12 +701,18 @@ mod tests {
     #[test]
     fn cap_fps_paces_active_frames_without_waking_idle_or_shortening_timers() {
         assert_eq!(cap_fps_wait(false, Some(Duration::from_millis(4))), None);
-        assert_eq!(cap_fps_wait(true, None), None);
-        assert_eq!(cap_fps_wait(true, Some(Duration::from_millis(17))), None);
-        assert_eq!(
-            cap_fps_wait(true, Some(Duration::from_micros(6_667))),
-            Some(Duration::from_millis(10))
-        );
+        // The old assertions for none/17ms/6.667ms now describe elapsed
+        // rendering from THIS frame's guard, not the previous frame's
+        // interval. Every enabled frame starts with its full exact budget.
+        for previous in [None,Some(Duration::from_millis(17)),Some(Duration::from_micros(6_667))] {
+            assert_eq!(cap_fps_wait(true,previous),Some(CAP_60FPS_INTERVAL));
+        }
+        let start=Instant::now();
+        let budget=FrameCapBudget {started:start,interval:CAP_60FPS_INTERVAL};
+        assert_eq!(budget.remaining_at(start),Some(CAP_60FPS_INTERVAL));
+        assert_eq!(budget.remaining_at(start+Duration::from_millis(17)),None);
+        assert_eq!(budget.remaining_at(start+Duration::from_micros(6_667)),
+            Some(Duration::from_nanos(9_999_667)));
 
         let cap = Some(Duration::from_millis(10));
         assert_eq!(RepaintPlan::ImmediateNextFrame.effective_delay(None), Some(Duration::ZERO));
@@ -701,15 +731,79 @@ mod tests {
         // Guard restores previous thread-local budget on nested scopes and drop.
         assert_eq!(FRAME_CAP_WAIT.get(), None);
         {
-            let _outer = enter_frame_cap_wait(cap);
-            assert_eq!(FRAME_CAP_WAIT.get(), cap);
+            let _outer = enter_frame_cap_wait_at(cap,start);
+            let original=Some(FrameCapBudget {started:start,interval:cap.unwrap()});
+            assert_eq!(FRAME_CAP_WAIT.get(), original);
             {
-                let _inner = enter_frame_cap_wait(Some(Duration::ZERO));
+                let _inner = enter_frame_cap_wait_at(Some(Duration::ZERO),start+Duration::from_millis(1));
                 assert_eq!(FRAME_CAP_WAIT.get(), None);
             }
-            assert_eq!(FRAME_CAP_WAIT.get(), cap);
+            assert_eq!(FRAME_CAP_WAIT.get(), original);
+            {
+                let later=start+Duration::from_millis(5);
+                let _inner=enter_frame_cap_wait_at(Some(CAP_60FPS_INTERVAL),later);
+                assert_eq!(FRAME_CAP_WAIT.get(),Some(FrameCapBudget {started:later,interval:CAP_60FPS_INTERVAL}));
+            }
+            assert_eq!(FRAME_CAP_WAIT.get(), original);
         }
         assert_eq!(FRAME_CAP_WAIT.get(), None);
+        // The unchanged production entry really samples a current start,
+        // not an old frame timestamp or just a duration stored in TLS.
+        {
+            let before=Instant::now();
+            let _live=enter_frame_cap_wait(Some(CAP_60FPS_INTERVAL));
+            let after=Instant::now();
+            let observed=FRAME_CAP_WAIT.get().unwrap();
+            assert!(before<=observed.started && observed.started<=after);
+            assert_eq!(observed.interval,CAP_60FPS_INTERVAL);
+        }
+        assert_eq!(FRAME_CAP_WAIT.get(), None);
+    }
+
+    #[test]
+    fn w52_cap_deadline_uses_current_frame_not_prior_output_interval_or_paint_cost() {
+        let anchor=Instant::now()+Duration::from_secs(1);
+        let mut previous=None;
+        let mut count=0_u64;
+        let mut segment_start=anchor;
+        let mut pacer=FramePacerState::new();
+        for mhz in [59_940_u64,89_910,120_000,60_000,90_000,119_880] {
+            let mut tick=0_u64;
+            while tick<140 {
+                tick+=if tick%17==9 {7}else{1};
+                let start=segment_start+Duration::from_nanos(tick*1_000_000_000_000/mhz);
+                let preceding=previous.map(|at|start.saturating_duration_since(at));
+                previous=Some(start);
+                let paint=match count%4 {0=>Duration::from_millis(2),1=>Duration::from_millis(7),
+                    2=>Duration::from_millis(16),_=>Duration::from_millis(35)};
+                count+=1;
+                let now=start+paint;
+                let capped=cap_fps_wait(true,preceding);
+                let _scope=enter_frame_cap_wait_at(capped,start);
+                let remaining=FRAME_CAP_WAIT.get().unwrap().remaining_at(now);
+                let desired=CAP_60FPS_INTERVAL.checked_sub(paint).filter(|d|!d.is_zero());
+                assert_eq!(remaining,desired);
+                let plan=pacer.plan_repaint_for(&[RepaintReason::UserInput,RepaintReason::ActiveAnimation],count);
+                assert_eq!(plan.effective_delay(remaining),Some(desired.unwrap_or(Duration::ZERO)));
+                // Paint + sleep reaches the current frame's deadline, or
+                // yields immediately at an already late finish.
+                assert_eq!(paint+desired.unwrap_or(Duration::ZERO),paint.max(CAP_60FPS_INTERVAL));
+                assert_eq!(pacer.plan_repaint_for(&[],count).effective_delay(remaining),None);
+                pacer.begin_frame();
+                pacer.set_clock_boundary_ms(45_000);
+                assert_eq!(pacer.plan_repaint(count).effective_delay(remaining),Some(Duration::from_millis(45_000)));
+                // Uncapped actual output callbacks, including 90Hz external,
+                // are never replaced by a local nominal 120/60Hz sleep.
+                let _uncapped=enter_frame_cap_wait_at(cap_fps_wait(false,preceding),start);
+                assert_eq!(FRAME_CAP_WAIT.get(),None);
+                assert_eq!(RepaintPlan::ImmediateNextFrame.effective_delay(None),Some(Duration::ZERO));
+            }
+            segment_start=previous.unwrap()+Duration::from_secs(1);
+        }
+        assert_eq!(FRAME_CAP_WAIT.get(),None);
+        let clock=FrameCapBudget{started:anchor,interval:CAP_60FPS_INTERVAL};
+        assert_eq!(clock.remaining_at(anchor-Duration::from_secs(1)),Some(CAP_60FPS_INTERVAL));
+        assert_eq!(clock.remaining_at(anchor+Duration::from_secs(3600)),None);
     }
 }
 

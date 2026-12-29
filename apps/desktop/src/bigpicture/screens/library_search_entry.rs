@@ -247,8 +247,10 @@ impl SearchImeScope {
 struct SearchIme {
     scope: Option<SearchImeScope>,
     frame: Option<u64>,
+    owned: bool,
     preediting: bool,
     retired: bool,
+    retired_boundary: bool,
     fenced: bool,
     draining: bool,
 }
@@ -267,7 +269,10 @@ impl SearchIme {
             // The physical frame still belongs to the same edit, not to a new
             // result/card/submit edge. Retire a preedit on a real scope change.
             if self.scope != Some(scope) {
-                self.retired |= self.preediting;
+                if self.preediting {
+                    self.retired = true;
+                    self.retired_boundary = false;
+                }
                 self.fenced |= self.preediting;
                 self.preediting = false;
                 self.scope = Some(scope);
@@ -291,14 +296,18 @@ impl SearchIme {
             && self.frame.and_then(|old| old.checked_add(1)) == Some(frame);
         let focused = owns_editor
             && !events.iter().any(|event| matches!(event, Event::WindowFocused(false)));
-        let current = focused && self.scope == Some(scope);
+        let current = focused && self.owned && self.scope == Some(scope);
         let mut fenced = self.preediting;
-        if !current {
-            self.retired |= self.preediting;
+        if !current && self.preediting {
+            self.retired = true;
+            self.retired_boundary = false;
             self.preediting = false;
         }
 
+        let can_start_fresh = self.retired_boundary && current;
         let mut committed = String::new();
+        let mut retire_boundary = false;
+        let mut rearm_after_frame = false;
         events.retain(|event| {
             let Event::Ime(event) = event else { return true };
             fenced = true;
@@ -306,8 +315,11 @@ impl SearchIme {
                 ImeEvent::Preedit { text, .. } => {
                     if !text.is_empty() && !focused {
                         self.retired = true;
+                        self.retired_boundary = false;
                     }
-                    self.preediting = focused && !text.is_empty() && !self.retired;
+                    self.preediting = focused && !text.is_empty() && (!self.retired || can_start_fresh);
+                    rearm_after_frame |= self.preediting && can_start_fresh;
+                    retire_boundary |= focused && text.is_empty();
                 }
                 ImeEvent::Commit(text) => {
                     if current && !self.retired {
@@ -316,28 +328,54 @@ impl SearchIme {
                         }));
                     }
                     self.preediting = false;
-                    self.retired = false;
+                    rearm_after_frame |= focused;
                 }
                 ImeEvent::DeleteSurrounding { .. } => {}
                 _ => {
-                    // An explicit platform disable/enable ends the old
-                    // preedit. It is not a candidate selection or submit.
                     self.preediting = false;
-                    self.retired = false;
+                    retire_boundary |= focused;
                 }
             }
             false
         });
+        // A disable followed by a stale commit is not new composition,
+        // even when the platform splits them across frames. After retirement
+        // drain the old terminal batch, or see fresh preedit after a marker.
+        if rearm_after_frame {
+            self.retired = false;
+            self.retired_boundary = false;
+        } else if self.retired {
+            self.retired_boundary |= retire_boundary;
+        }
         self.scope = Some(scope);
         self.frame = Some(frame);
+        self.owned = focused;
         self.fenced = fenced;
         (committed, fenced || self.draining)
+    }
+}
+
+/// The host submits before Search can fence the IME-owned Enter edge.
+/// Keep a prior vetted submission for this exact field and edit, but do
+/// not let preedit, terminal or drain frames promote a short query.
+fn fence_search_submission(
+    last: &mut Option<SearchImeScope>, current: SearchImeScope, fenced: bool,
+    query: &str, submitted: &mut String,
+) {
+    if fenced {
+        if *last != Some(current) && query == submitted.as_str() {
+            submitted.clear();
+        }
+    } else {
+        *last = (!query.is_empty() && query == submitted.as_str()).then_some(current);
     }
 }
 
 #[derive(Clone, Default)]
 struct SearchTabExt {
     library_partition: Option<Arc<LibraryPartition>>,
+    library_paint_generation: u64,
+    submitted_scope: Option<SearchImeScope>,
     tab: SearchTab,
     grid_focus: Option<GridFocusStamp>,
     ime: SearchIme,
@@ -402,6 +440,23 @@ impl SearchTabExt {
         self.library_games_count = None;
         self.friends_count = None;
         self.tools_count = None;
+    }
+
+    fn current_library_partition(
+        &mut self, key: LibraryPartitionKey, rows: &Projection<LibraryHits>,
+        is_tool: impl FnMut(AppId, &str) -> bool,
+    ) -> Option<Arc<LibraryPartition>> {
+        let previous = self.library_partition.clone();
+        let current = LibraryPartition::current(&mut self.library_partition, key, rows, is_tool);
+        let same = match (&previous, &current) {
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.library_paint_generation = self.library_paint_generation.wrapping_add(1);
+        }
+        current
     }
 
     fn filtered_counts(&self, visit: &Visit, store_poll_current: bool) -> SearchCounts {
@@ -1218,6 +1273,19 @@ fn store_motion_witness<T>(
     stamp.finish()
 }
 
+// Cover snapshots are leases over ordered live source identities, not
+// their counts. The Library partition has an exact Arc-backed generation;
+// only the shorter already-projected auxiliary identities are hashed here.
+fn ordered_motion_witness<T: std::hash::Hash>(rows: impl ExactSizeIterator<Item = T>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut stamp = std::collections::hash_map::DefaultHasher::new();
+    rows.len().hash(&mut stamp);
+    for row in rows {
+        row.hash(&mut stamp);
+    }
+    stamp.finish()
+}
+
 fn search_friends(state: &client::State, raw_query: &str) -> Vec<FriendSearchHit> {
     search_friend_rows(state, raw_query, false)
 }
@@ -1608,6 +1676,36 @@ mod card_activation_tests {
         }
     }
 
+
+    #[test]
+    fn w52_search_ime_retired_terminal_cannot_write_into_paste_or_back_visit() {
+        use egui::{Event, ImeEvent};
+        let old = SearchImeScope { visit: 9, account: 42, session: (1, 2), language: "schinese", edit_epoch: 7 };
+        let preedit = || Event::Ime(ImeEvent::Preedit { text: "ni hao".into(), active_range_chars: None });
+        for next in [
+            SearchImeScope { edit_epoch: 8, ..old }, // paste, history selection or clear
+            SearchImeScope { visit: 10, ..old }, // return from a different page
+        ] {
+            let mut ime = SearchIme::default();
+            assert_eq!(ime.take(old, 1, true, &mut vec![preedit()]), (String::new(), true));
+            assert!(ime.take(next, 2, true, &mut vec![]).1);
+            assert_eq!(ime.take(next, 3, true, &mut vec![Event::Ime(ImeEvent::Disabled)]),
+                (String::new(), true));
+            let mut stale = vec![
+                Event::Ime(ImeEvent::Enabled),
+                Event::Ime(ImeEvent::Commit("stale A".into())),
+                Event::Ime(ImeEvent::Commit("stale B".into())),
+            ];
+            assert_eq!(ime.take(next, 4, true, &mut stale), (String::new(), true));
+            assert!(stale.is_empty());
+            assert_eq!(ime.take(next, 4, true, &mut vec![Event::Ime(ImeEvent::Commit("replay".into()))]),
+                (String::new(), true));
+            assert_eq!(ime.take(next, 5, true, &mut vec![preedit()]), (String::new(), true));
+            let candidate = "\u{4f60}\u{597d}e\u{301}";
+            assert_eq!(ime.take(next, 6, true, &mut vec![Event::Ime(ImeEvent::Commit(candidate.into()))]),
+                (candidate.into(), true));
+        }
+    }
 
     fn visit() -> Visit {
         let mut visit = Visit::default();
@@ -2025,6 +2123,7 @@ pub(in crate::bigpicture::screens) struct Entry {
     transitioned: bool,
     editor_fenced: bool,
     store_scope_changed: bool,
+    return_from_result: bool,
     prepared_edit_epoch: u64,
 }
 
@@ -2061,9 +2160,18 @@ impl Entry {
             edit_epoch: bp.query_changed.to_bits(),
         };
         let frame = ctx.cumulative_frame_nr();
+        let replacement = owns_editor
+            && BigPicture::native_search_replacement_frame(ctx, bp.page_focus_epoch);
+        if replacement && ext.ime.frame != Some(frame) {
+            // The physical editor already applied the explicit replacement;
+            // a late candidate from the previous field must not amend it.
+            ext.ime.retired = true;
+            ext.ime.retired_boundary = false;
+        }
         let (committed, ime_fenced) = ctx.input_mut(|input| {
             ext.ime.take(ime_scope, frame, owns_editor, &mut input.events)
         });
+        let ime_fenced = ime_fenced || replacement;
         if !committed.is_empty()
             && crate::bigpicture::osk::insert_text_at_caret(
                 &mut bp.osk, &mut bp.query, &committed, None, false,
@@ -2079,6 +2187,11 @@ impl Entry {
             ctx.request_repaint();
         }
         let editor_fenced = composing || ime_fenced;
+        let prepared_edit_epoch = bp.query_changed.to_bits();
+        fence_search_submission(
+            &mut ext.submitted_scope, SearchImeScope { edit_epoch: prepared_edit_epoch, ..ime_scope },
+            editor_fenced, bp.query.trim(), &mut bp.submitted,
+        );
         let focused_grid = ext.grid_focus.filter(|stamp| {
             ui.is_enabled()
                 && !bp.search_osk_open
@@ -2086,7 +2199,12 @@ impl Entry {
                 && stamp.tab == ext.tab
                 && bp.focus.current == Some(focus_id(stamp.anchor))
         });
-        let prepared_edit_epoch = bp.query_changed.to_bits();
+        // An independently selected header belongs to the unchanged Search
+        // visit, not to the Store response whose authority just changed.
+        let retain_header = owns_editor && !editor_fenced && bp.focus.current == Some(top_search_id())
+            && visit.only_store_authority_changed(
+                &owner, bp.query.trim(), prepared_edit_epoch, bp.page_since.to_bits(),
+            );
         let (changed, return_from_result, retained_local) = visit.sync_with_local_focus(
             owner.clone(),
             bp.query.trim(),
@@ -2112,7 +2230,7 @@ impl Entry {
             if ext.grid_focus.is_none() {
                 *bp.scroller("page") = Default::default();
             }
-            bp.focus.current = Some(if bp.search_osk_open {
+            bp.focus.current = Some(if bp.search_osk_open || retain_header {
                 top_search_id()
             } else if let Some(stamp) = ext.grid_focus {
                 focus_id(stamp.anchor)
@@ -2122,6 +2240,10 @@ impl Entry {
             bp.focus.moved = true;
         } else if return_from_result {
             bp.search_osk_open = false;
+            // Keep exact base-result focus, not an unpublished continuation's
+            // right to redirect a later selection across the departed page.
+            ext.continuation_focus = None;
+            visit.cancel_native_store_next();
             restore_search_result_focus(bp, &visit);
         }
         let keyboard_closed = ext.observe_keyboard(bp.search_osk_open,
@@ -2144,6 +2266,7 @@ impl Entry {
             transitioned,
             editor_fenced,
             store_scope_changed: changed,
+            return_from_result,
             prepared_edit_epoch,
         }
     }
@@ -2209,6 +2332,11 @@ impl Entry {
             // to blank. A first admitted response must never recover old A on
             // an A → B → A edit for which no B was dispatched.
             with_store(f.app, f.actions, |st, _| st.retire_native_search());
+        } else if active_search && self.return_from_result {
+            // The page exit can miss a provider frame boundary. Revoke any
+            // response never published in Search and any pending extension
+            // before Back polls again, but retain an already drawn base.
+            with_store(f.app, f.actions, |st, _| st.retire_unpublished_native_search());
         }
         let poll = self.visit.store_poll(
             &live_owner, session, &query, epoch, &bp.submitted, self.editor_fenced,
@@ -2241,8 +2369,8 @@ impl Entry {
             &self.visit, self.owner.account, f.app.state.launch_epoch,
             f.app.apps_rev, catalog_complete,
         );
-        let lib_partition = LibraryPartition::current(
-            &mut self.ext.library_partition, partition_key, &lib_rows,
+        let lib_partition = self.ext.current_library_partition(
+            partition_key, &lib_rows,
             |id, title| is_tool_app(&f.app.state, id, title),
         );
         let (lib_count, game_count, tool_count) = if let Some(p) = &lib_partition {
@@ -2424,7 +2552,11 @@ impl Entry {
             self.owner.store_allowed, bp.page_since.to_bits(), epoch, &query,
             (visibility.as_ref().map(|v| (v.owner, v.revision)),
                 self.visit.key(Source::Store, 0), self.visit.store_continue(),
-                store_motion_witness(store_rows.as_ref(), self.visit.pill_count(Scope::Store), |item| item.app_id)))));
+                store_motion_witness(store_rows.as_ref(), self.visit.pill_count(Scope::Store), |item| item.app_id),
+                self.ext.library_paint_generation,
+                ordered_motion_witness(friend_hits.iter().map(|friend| friend.steam_id)),
+                shortcut_rows.as_deref().map(|rows| ordered_motion_witness(rows.iter().map(|row| row.key))),
+                ordered_motion_witness(hidden_hits.iter().map(|(id, _, _)| *id))))));
         let interrupt = bp.focus.moved
             || bp.focus.current.is_some_and(|id| bp.focus.controller_press_on(id))
             || content_transition::pointer_or_key(ui.ctx())
@@ -4644,6 +4776,83 @@ mod re5_search_geometry_tests {
         }
     }
 
+    #[test]
+    fn w52_search_ime_no_accidental_short_query_submission_or_offline_loss() {
+        let (mut visit, owner) = w19_friend_visit(42);
+        let session = (3, 7);
+        visit.sync_session(session);
+        let scope = SearchImeScope { visit: 1, account: 42, session, language: "schinese", edit_epoch: 2 };
+        let raw = "  ab  ".to_owned();
+        let query = raw.trim();
+        visit.sync(owner.clone(), query, scope.edit_epoch, 1, false);
+        let mut established = None;
+        let mut submitted = query.to_owned(); // host Enter during uncommitted preedit
+        fence_search_submission(&mut established, scope, true, query, &mut submitted);
+        assert!(submitted.is_empty());
+        assert_eq!(visit.store_poll(&owner, session, query, scope.edit_epoch, &submitted, false), None);
+        assert_eq!(raw, "  ab  ");
+
+        // A fresh user submit may still authorize this exact short query.
+        submitted = query.to_owned();
+        fence_search_submission(&mut established, scope, false, query, &mut submitted);
+        fence_search_submission(&mut established, scope, true, query, &mut submitted);
+        assert_eq!(&submitted, query);
+        assert_eq!(visit.store_poll(&owner, session, query, scope.edit_epoch, &submitted, true), None);
+        assert_eq!(visit.store_poll(&owner, session, query, scope.edit_epoch, &submitted, false), Some(true));
+
+        // The same trimmed text after a new edit (A -> clear -> A or
+        // an explicit pasting of A) has no authority from that old submit.
+        let changed = SearchImeScope { edit_epoch: 3, ..scope };
+        fence_search_submission(&mut established, changed, true, query, &mut submitted);
+        assert!(submitted.is_empty());
+        let old = visit.key(Source::Store, 7);
+        let offline = Owner { online: false, ..owner };
+        visit.sync(offline.clone(), query, changed.edit_epoch, 2, true);
+        assert!(!visit.current(old, &offline, query, changed.edit_epoch));
+        assert_eq!(visit.store_poll(&offline, session, query, changed.edit_epoch, query, false), None);
+        let local = library_projection(true, false, false, || Some(vec![7]), Vec::is_empty);
+        assert!(matches!(local, Projection::Partial(rows, _) if rows == vec![7]));
+    }
+
+    #[test]
+    fn w52_search_ime_static_capture_retires_same_count_replaced_local_cover() {
+        let (visit, _) = w19_friend_visit(42);
+        let key = LibraryPartitionKey::new(&visit, 42, 1, 1, true);
+        let mut ext = SearchTabExt::default();
+        let old_rows: LibraryHits = Arc::new(vec![(7, "old cover".into(), true)]);
+        let old = Projection::Ready(Arc::clone(&old_rows));
+        let same = Projection::Ready(old_rows);
+        let replacement = Projection::Ready(Arc::new(vec![(8, "new cover".into(), true)]));
+        ext.current_library_partition(key, &old, |_, _| false);
+        let original = ext.library_paint_generation;
+        ext.current_library_partition(key, &same, |_, _| false);
+        assert_eq!(ext.library_paint_generation, original);
+        ext.current_library_partition(key, &replacement, |_, _| false);
+        let current = ext.library_paint_generation;
+        assert_ne!(original, current);
+        assert_ne!(ordered_motion_witness([1_u64, 2].into_iter()), ordered_motion_witness([1_u64, 3].into_iter()));
+        assert_ne!(ordered_motion_witness([1_u64, 2].into_iter()), ordered_motion_witness([2_u64, 1].into_iter()));
+
+        let ctx = egui::Context::default();
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        for (now, tab, next, witness, kept) in [
+            (1.0, SearchTab::All, Some((SearchTab::Library as u32, 1.0)), original, true),
+            (1.03, SearchTab::Library, None, original, true),
+            (1.05, SearchTab::Library, None, current, false),
+        ] {
+            let frame = egui::RawInput { screen_rect: Some(area), time: Some(now), ..Default::default() };
+            ctx.run_ui(frame, |ui| {
+                let (motion, _) = BodyPaint::begin(ui, Id::new("w52-ime-live-cover"), Some(Id::new(witness)),
+                    None, area, area, now, tab as u32, next, false);
+                assert_eq!(motion.is_some(), kept);
+                ui.painter().rect_filled(area.shrink(30.0), 0.0, Color32::GREEN);
+                if let Some(motion) = motion {
+                    motion.finish(ui, false);
+                }
+            }).textures_delta.clear();
+        }
+    }
+
     fn search_paint_context() -> egui::Context {
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
@@ -4704,6 +4913,51 @@ mod re5_search_geometry_tests {
             let inner = art.shrink(8.0*s);
             assert_eq!(clip, inner);
             assert!(inner.expand(1.0).contains_rect(paint.visual_bounding_rect()));
+        }
+    }
+
+    #[test]
+    fn w52_search_ime_long_literal_and_empty_pills_across_five_scales() {
+        let ctx = search_paint_context();
+        let literal = format!(" \u{661f}\u{6cb3}{}e\u{301} ", " Very long English search text".repeat(30));
+        let scope = SearchImeScope { visit: 1, account: 42, session: (3, 7), language: "schinese", edit_epoch: 1 };
+        for pct in [100, 115, 125, 142, 150] {
+            let s = pct as f32 / 100.0;
+            let mut ime = SearchIme::default();
+            let mut bp = BigPicture::default();
+            let mut frame = vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: "xing he".into(), active_range_chars: None,
+            })];
+            let (text, fenced) = ime.take(scope, 1, true, &mut frame);
+            assert!(text.is_empty() && fenced && bp.query.is_empty());
+            frame.push(egui::Event::Ime(egui::ImeEvent::Commit(literal.clone())));
+            let (text, fenced) = ime.take(scope, 2, true, &mut frame);
+            assert!(fenced);
+            assert!(crate::bigpicture::osk::insert_text_at_caret(&mut bp.osk, &mut bp.query, &text, None, false));
+            assert_eq!(bp.query, literal);
+            assert!(!library_search::Query::new(bp.query.trim()).matches("Unrelated game"));
+            let tabs = SearchTab::visible(bp.query.trim(), 0);
+            assert_eq!(tabs, &SearchTab::ALL);
+            assert_eq!(SearchTab::All.shoulder(false, true, tabs), Some(SearchTab::Library));
+            assert_eq!(SearchTab::Library.shoulder(true, false, tabs), Some(SearchTab::All));
+
+            let bounds = Rect::from_min_size(pos2(38.23 * s, 52.0 * s), vec2(630.0 * s, 34.0 * s));
+            let labels = ["All", "Library", "Friends", "Store", "Tools"];
+            let pills = re5_pill_layout(bounds, [290.25 * s, 451.9 * s, 510.32 * s, 318.08 * s, 202.82 * s], s);
+            let counts = re5_count_text([Some(0); 5]);
+            assert!(pills.iter().all(|rect| rect.is_positive() && bounds.contains_rect(*rect)));
+            assert!(pills.windows(2).all(|pair| pair[0].right() < pair[1].left()));
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                for (i, rect) in pills.iter().copied().enumerate() {
+                    re5_paint_pill(ui.painter(), rect, labels[i], &counts[i], i == 0, i == 0, s);
+                }
+                let text = empty_store_results_label();
+                paint_search_notice(ui.painter(), bounds.left(), bounds.right(), s, bounds.bottom() + 18.0 * s, &text, false);
+            });
+            output.textures_delta.clear();
+            assert!(output.shapes.iter().any(|shape|
+                matches!(&shape.shape, egui::Shape::Text(t) if t.galley.job.text == empty_store_results_label())
+                    && shape.clip_rect.right() <= bounds.right()));
         }
     }
 

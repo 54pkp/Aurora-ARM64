@@ -56,6 +56,7 @@ pub(super) struct Navigation {
     pub(super) suppress_input: bool,
     pub(super) reveal: Option<Id>,
     anchors: [Option<Id>; 6],
+    choice_order: [Vec<Id>; 6],
     layout_anchor: Option<(Id, f32)>,
     steamos_taps: [SteamosRadioTap; 3],
     live_scope: Option<FilterDrawerScope>,
@@ -249,12 +250,23 @@ impl Navigation {
         self.live_input.painted.get(&id).map(|(paint,_,_)|(paint.rect,paint.clip))
     }
 
+    fn observed_neighbor(&self, group: Group, wanted: Id, rows: &[Choice]) -> Option<Id> {
+        crate::bigpicture::screens::library_search::Gap16Facets::retained_neighbor(&self.choice_order[group as usize],
+            wanted, rows.iter().filter(|row| row.action.is_some()).map(|row| row.id))
+    }
+
+    fn remember_choices(&mut self, groups: &[(Group, Vec<Choice>)]) {
+        for (group, rows) in groups {
+            let order = &mut self.choice_order[*group as usize];
+            order.clear();
+            order.extend(rows.iter().filter(|row| row.action.is_some()).map(|row| row.id));
+        }
+    }
+
     fn choice_anchor(&self, group: Group, rows: &[Choice]) -> Option<Id> {
-        let remembered = self.anchors[group as usize];
-        rows.iter().find(|row| Some(row.id) == remembered && row.action.is_some())
-            .or_else(|| rows.iter().find(|row| row.checked && row.action.is_some()))
-            .or_else(|| rows.iter().find(|row| row.action.is_some()))
-            .map(|row| row.id)
+        self.anchors[group as usize].and_then(|id| self.observed_neighbor(group, id, rows))
+            .or_else(|| rows.iter().find(|row| row.checked && row.action.is_some()).map(|row| row.id))
+            .or_else(|| rows.iter().find(|row| row.action.is_some()).map(|row| row.id))
     }
 
     /// Compare content coordinates, not screen coordinates: scroll animation
@@ -1724,16 +1736,20 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
 
     let groups = centered_groups(m, &selection);
 
-    // An unselected dynamic option can disappear on refresh. Never use a
-    // stale ordinal or let Focus::end fall through to the Apply button.
-    if let Some(group)=state.gap16.edit {
+    // A dynamic option can disappear on refresh. Recover only a stable
+    // surviving neighbor from the preceding observed choice order, not a new
+    // occupant of its position. A recovered focus never claims this pass's A.
+    if first_pass && active && let Some(group)=state.gap16.edit {
         let current=state.focus.current;
         if !groups.iter().any(|(g, rows)| *g==group && rows.iter()
             .any(|row| row.action.is_some() && Some(row.id)==current)) {
+            let target = groups.iter().find(|(g, _)| *g == group)
+                .and_then(|(_, rows)| current.and_then(|id| state.gap16.observed_neighbor(group, id, rows)))
+                .unwrap_or_else(|| group.id());
             state.gap16.edit=None;
-            state.focus.current=Some(group.id());
+            state.focus.current=Some(target);
             state.focus.by_pointer=false;
-            state.gap16.reveal=Some(group.id());
+            state.gap16.reveal=Some(target);
             blocked=true;
         }
     }
@@ -2004,6 +2020,7 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         state.gap16.anchors[group as usize]=Some(id);
         group
     });
+    if first_pass && active { state.gap16.remember_choices(&groups); }
     let focused_content=state.focus.focused().and_then(|(r,_)|
         current.map(|id|(id,r.top()-viewport.top()+scroll)));
     let shift=state.gap16.anchor_shift(focused_content);
@@ -2988,6 +3005,28 @@ mod w34_steamos_status_tests {
 #[cfg(test)]
 mod w16_anchor_tests {
     use super::*;
+
+    #[test]
+    fn w52_filter_disappeared_choice_recovers_prior_key_not_new_ordinal() {
+        let mut navigation = Navigation::default();
+        let group = Group::Genre;
+        let row = |name: &str, enabled: bool| Choice {
+            id: drawer_tag_id(name), label: name.to_owned(), checked: false,
+            action: enabled.then(|| LibraryAction::ToggleTag(Some(name.to_owned()))),
+        };
+        let prior = vec![row("冒険", true), row("旧组", true), row("全角Ａ", true), row("Русский", true)];
+        let wanted = prior[1].id;
+        let old_next = prior[2].id;
+        navigation.anchors[group as usize] = Some(wanted);
+        navigation.remember_choices(&[(group, prior)]);
+        let reordered = vec![row("Русский", true), row("全角Ａ", true), row("新组", true), row("冒険", true)];
+        assert_eq!(navigation.observed_neighbor(group, wanted, &reordered), Some(old_next));
+        assert_eq!(navigation.choice_anchor(group, &reordered), Some(old_next));
+        let disabled_next = vec![row("全角Ａ", false), row("新组", true), row("冒険", true)];
+        assert_eq!(navigation.observed_neighbor(group, wanted, &disabled_next), Some(drawer_tag_id("冒険")));
+        assert_eq!(navigation.observed_neighbor(group, wanted, &[row("新组", true)]), None);
+        assert_eq!(navigation.observed_neighbor(group, wanted, &[]), None);
+    }
 
     #[test]
     fn w16_filter_anchor_is_keyed_not_ordinal_and_reflow_retains_baseline() {

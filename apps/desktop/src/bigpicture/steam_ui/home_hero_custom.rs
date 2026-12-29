@@ -1,5 +1,5 @@
 //! A bounded, owner-scoped lookup. Don't enumerate userdata or allow file:
-//! input from the network. Off the UI thread, probe only the two fixed names
+//! input from the network. Off the UI thread, probe only fixed Hero names
 //! under the active Steam account. Cached misses also avoid per-frame I/O.
 use super::gap15;
 use egui::{Context, Id};
@@ -14,6 +14,9 @@ use std::{
 };
 
 const MAX_SOURCE: u64 = 8 * 1024 * 1024;
+// Check a visible resident opportunistically on existing paint passes only.
+const VISIBLE_RECHECK: Duration = Duration::from_secs(15);
+const REVISIT_RECHECK: Duration = Duration::from_secs(2);
 const CACHE_ENTRIES: usize = 3; // active, inactive, hidden next
 static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 type Key = (std::path::PathBuf, u32, model::AppId);
@@ -126,6 +129,7 @@ struct Entry {
     key: Key,
     stamp: Instant,
     playback: bool,
+    working: Arc<std::sync::atomic::AtomicBool>,
     state: Arc<Mutex<State>>,
 }
 type CacheCell = Arc<Mutex<Cache>>;
@@ -134,11 +138,12 @@ type ResultWitness = Weak<Mutex<State>>;
 struct Cache {
     entries: VecDeque<Entry>,
     foreground: Option<(ResultWitness, egui::ViewportId)>,
+    last_focus: Option<Key>,
     wake_allowed: bool,
 }
 
 impl Default for Cache {
-    fn default() -> Self { Self { entries: VecDeque::new(), foreground: None, wake_allowed: true } }
+    fn default() -> Self { Self { entries: VecDeque::new(), foreground: None, last_focus: None, wake_allowed: true } }
 }
 
 impl Cache {
@@ -167,7 +172,7 @@ pub(super) fn set_wake_allowed(ctx: &Context, allowed: bool) {
     let cache = ctx.data_mut(|d| d.get_temp_mut_or_insert_with(cache_id(), || Arc::new(Mutex::new(Cache::default()))).clone());
     if let Ok(mut cache) = cache.lock() {
         cache.wake_allowed = allowed;
-        if !allowed { cache.foreground = None; }
+        if !allowed { cache.foreground = None; cache.last_focus = None; }
     };
 }
 
@@ -199,7 +204,7 @@ pub(super) fn frame(
         }
         return Ok(None);
     };
-    frame_with_staged_decoder(
+    frame_with_refresh(
         ctx,
         (root.to_owned(), uid, app),
         paint,
@@ -208,7 +213,7 @@ pub(super) fn frame(
         |job| {
             rt.spawn_blocking(job);
         },
-        |key, animated, live, poster| read(&key.0, key.1, key.2, animated, live, poster),
+        |key, animated, live, poster, prior| read_version(&key.0, key.1, key.2, animated, live, poster, prior),
     )
 }
 
@@ -242,14 +247,28 @@ fn frame_with_decoder_mode(
     })
 }
 
+#[cfg(test)]
 fn frame_with_staged_decoder(
+    ctx: &Context, key: Key, paint: Paint, keep: [Option<model::AppId>; 2],
+    workers: &'static tokio::sync::Semaphore, spawn: impl FnOnce(Box<dyn FnOnce() + Send>),
+    load: impl FnOnce(&Key, bool, &dyn Fn() -> bool, &dyn Fn(Asset)) -> Option<Asset> + Send + 'static,
+) -> Result<Option<(String, egui::TextureHandle)>, ()> {
+    frame_with_refresh(ctx, key, paint, keep, workers, spawn, move |k, play, live, poster, _| {
+        load(k, play, live, poster).map(Load::New)
+    })
+}
+
+type Version = (String, [u8; 32]);
+enum Load { New(Asset), Unchanged }
+
+fn frame_with_refresh(
     ctx: &Context,
     key: Key,
     paint: Paint,
     keep: [Option<model::AppId>; 2],
     workers: &'static tokio::sync::Semaphore,
     spawn: impl FnOnce(Box<dyn FnOnce() + Send>),
-    load: impl FnOnce(&Key, bool, &dyn Fn() -> bool, &dyn Fn(Asset)) -> Option<Asset> + Send + 'static,
+    load: impl FnOnce(&Key, bool, &dyn Fn() -> bool, &dyn Fn(Asset), Option<&Version>) -> Option<Load> + Send + 'static,
 ) -> Result<Option<(String, egui::TextureHandle)>, ()> {
     let viewport = ctx.viewport_id();
     let cache = ctx.data_mut(|d| {
@@ -258,16 +277,27 @@ fn frame_with_staged_decoder(
     });
     let mut c = cache.lock().map_err(|_| ())?;
     let animate = paint.wants_animation();
+    let selected = c.wake_allowed && !paint.is_preload();
+    let returning = selected && c.last_focus.as_ref() != Some(&key);
+    if returning { c.last_focus = Some(key.clone()); }
     let mut job: Option<Box<dyn FnOnce() + Send>> = None;
     let mut previous = None;
     let mut state = None;
     let mut keep_poster_on_failed_upgrade = false;
+    let mut playback_upgrade = false;
+    let mut prior_version = None;
     if let Some(pos) = c.entries.iter().position(|e| e.key == key) {
         let entry = c.entries.remove(pos).ok_or(())?;
-        let valid = entry.stamp.elapsed() < Duration::from_secs(180);
+        // A visible selection can observe a new file/version without waiting
+        // three minutes. Never install a repeating timer, re-decode identical
+        // bytes, or replace a result cell during its progressive decode.
+        let interval = if returning { REVISIT_RECHECK }
+            else if selected { VISIBLE_RECHECK } else { Duration::from_secs(180) };
+        let working = entry.working.load(std::sync::atomic::Ordering::Acquire);
+        let valid = working || entry.stamp.elapsed() < interval;
         // Upgrade a static probe on the first visible frame only when it
         // actually found custom art. Cache misses remain valid.
-        let needs_upgrade = animate
+        let needs_upgrade = !working && animate
             && !entry.playback
             && entry
                 .state
@@ -278,7 +308,13 @@ fn frame_with_staged_decoder(
             state = Some(entry.state.clone());
             c.entries.push_back(entry);
         } else {
-            keep_poster_on_failed_upgrade = valid && needs_upgrade;
+            playback_upgrade = needs_upgrade;
+            keep_poster_on_failed_upgrade = needs_upgrade && valid;
+            if !needs_upgrade && let Ok(slot) = entry.state.lock()
+                && let State::Ready(Some(a)) = &*slot
+            {
+                prior_version = Some((a.uri.clone(), a.source_digest));
+            }
             previous = Some(entry);
         }
     }
@@ -289,6 +325,9 @@ fn frame_with_staged_decoder(
         if permit.is_err() {
             // A saturated playback upgrade is transient, not a cached miss. Keep the exact
             // same-key poster, retry after capacity returns and never mark it upgraded here.
+            // Revalidation is opportunistic: a perfectly drawable resident
+            // must not restart the signed repaint clock just to check its bytes.
+            let retry = previous.is_none() || playback_upgrade;
             let resident = previous.as_ref().map(|e| e.state.clone());
             if let Some(previous) = previous { c.entries.push_back(previous); }
             if !paint.is_preload() {
@@ -296,7 +335,7 @@ fn frame_with_staged_decoder(
             }
             let wake = c.wake_allowed;
             drop(c);
-            if wake && !paint.is_preload() {
+            if retry && wake && !paint.is_preload() {
                 ctx.request_repaint_after(Duration::from_millis(50));
             }
             if let Some(state) = resident { return render_state(ctx, &state, paint); }
@@ -321,7 +360,9 @@ fn frame_with_staged_decoder(
             }) else { return Err(()); };
             c.entries.remove(victim);
         }
+        let working = Arc::new(std::sync::atomic::AtomicBool::new(true));
         c.entries.push_back(Entry {
+            working: Arc::clone(&working),
             key: key.clone(),
             stamp: Instant::now(),
             playback: animate,
@@ -343,12 +384,15 @@ fn frame_with_staged_decoder(
                     repaint_ctx.request_repaint_of(view);
                 }
             };
-            let poster = |asset| {
+            let poster = |asset: Asset| {
                 let published = weak.upgrade().is_some_and(|cell| {
                     let Ok(mut slot) = cell.lock() else { return false };
-                    // A warm/refresh job already displaying the same or
-                    // previous art should not regress to frame zero.
-                    if matches!(&*slot, State::Ready(Some(_))) {
+                    // Only the identical version may keep its currently drawn
+                    // sample. A replaced same-path file presents its new first
+                    // frame without waiting for the entire tail or mutating
+                    // an outgoing layer's GPU handle.
+                    if matches!(&*slot, State::Ready(Some(old))
+                        if old.uri == asset.uri && old.source_digest == asset.source_digest) {
                         return false;
                     }
                     *slot = State::Ready(Some(asset));
@@ -360,19 +404,28 @@ fn frame_with_staged_decoder(
             };
             let mut published = false;
             if live() {
-                let found = load(&key, animate, &live, &poster);
-                if (found.is_some() || !keep_poster_on_failed_upgrade)
+                let change = match load(&key, animate, &live, &poster, prior_version.as_ref()) {
+                    Some(Load::Unchanged) => None,
+                    Some(Load::New(asset)) => Some(Some(asset)),
+                    None if keep_poster_on_failed_upgrade => None,
+                    None => Some(None),
+                };
+                if let Some(found) = change
                     && let Some(cell) = weak.upgrade()
                 {
                     // Drop a displaced clip/texture outside the shared lock.
                     let replaced = cell
                         .lock()
                         .ok()
-                        .map(|mut slot| replace_ready(&mut slot, found));
+                        .and_then(|mut slot| {
+                            if found.is_none() && matches!(&*slot, State::Ready(None)) { None }
+                            else { Some(replace_ready(&mut slot, found)) }
+                        });
                     published = replaced.is_some();
                     drop(replaced);
                 }
             }
+            working.store(false, std::sync::atomic::Ordering::Release);
             drop(permit);
             // The visible selection can adopt a pending warm job, or leave
             // before its own job completes. Match the result cell at delivery,
@@ -446,14 +499,25 @@ fn plain_dir(p: &Path) -> bool {
         .ok()
         .is_some_and(|m| m.is_dir() && !local::is_symlink_or_reparse(&m))
 }
+#[cfg(test)]
 fn read(
+    root: &Path, uid: u32, app: u32, animated: bool,
+    live: &dyn Fn() -> bool, poster: &dyn Fn(Asset),
+) -> Option<Asset> {
+    match read_version(root, uid, app, animated, live, poster, None)? {
+        Load::New(a) => Some(a), Load::Unchanged => None,
+    }
+}
+
+fn read_version(
     root: &Path,
     uid: u32,
     app: u32,
     animated: bool,
     live: &dyn Fn() -> bool,
     poster: &dyn Fn(Asset),
-) -> Option<Asset> {
+    prior: Option<&Version>,
+) -> Option<Load> {
     if !live() || app == 0 || uid == 0 || !root.is_absolute() || !plain_dir(root) {
         return None;
     }
@@ -464,7 +528,7 @@ fn read(
             return None;
         }
     }
-    for ext in ["png", "webp"] {
+    for ext in ["png", "webp", "gif"] {
         if !live() {
             return None;
         }
@@ -502,6 +566,9 @@ fn read(
         let uri = reqwest::Url::from_file_path(&path).ok()?.to_string();
         let digest = std::cell::OnceCell::<[u8; 32]>::new();
         let source_digest = || *digest.get_or_init(|| Sha256::digest(&bytes).into());
+        if prior.is_some_and(|(name, digest)| name == &uri && digest == &source_digest()) {
+            return Some(Load::Unchanged);
+        }
         if let Some(clip) = decode_staged(&bytes, animated, live, &|clip| {
             poster(Asset {
                 uri: uri.clone(),
@@ -511,13 +578,13 @@ fn read(
                 gpu: None,
             });
         }) {
-            return Some(Asset {
+            return Some(Load::New(Asset {
                 uri,
                 source_digest: source_digest(),
                 clip,
                 phase: Phase::default(),
                 gpu: None,
-            });
+            }));
         }
     }
     None
@@ -603,6 +670,14 @@ fn decode_staged(
         }
         return collect_staged(decoder.apng().ok()?.into_frames(), w, h, n, play, live, poster);
     }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        let (w, h, frames) = gif_layout(bytes, live)?;
+        limits.check_dimensions(w, h).ok()?;
+        let mut decoder = image::codecs::gif::GifDecoder::new(input).ok()?;
+        decoder.set_limits(limits).ok()?;
+        if decoder.dimensions() != (w, h) || !live() { return None; }
+        return collect_staged(decoder.into_frames(), w, h, frames, play, live, poster);
+    }
     if bytes.get(..4) != Some(b"RIFF") || bytes.get(8..12) != Some(b"WEBP") {
         return None;
     }
@@ -623,6 +698,43 @@ fn decode_staged(
         collect_staged(decoder.into_frames(), w, h, n, play, live, poster)
     }
 }
+// Read only lengths and frame rectangles before entering the decoder. GIF
+// has no declared frame count; compressed sub-blocks are skipped, not decoded
+// twice. Count is used by the same canvas/work/retained-pixel budgets as APNG.
+fn gif_layout(bytes: &[u8], live: &dyn Fn() -> bool) -> Option<(u32, u32, usize)> {
+    fn word(s: &[u8], i: usize) -> Option<u32> {
+        Some(u32::from(u16::from_le_bytes(s.get(i..i + 2)?.try_into().ok()?)))
+    }
+    fn palette(flags: u8) -> usize {
+        if flags & 0x80 == 0 { 0 } else { 3usize << (1 + (flags & 7)) }
+    }
+    let (w, h) = (word(bytes, 6)?, word(bytes, 8)?);
+    if w <= h || h == 0 { return None; }
+    let mut blocks = bytes.get(13 + palette(*bytes.get(10)?)..)?;
+    let mut n = 0usize;
+    while live() {
+        let (&tag, rest) = blocks.split_first()?;
+        blocks = match tag {
+            0x3b => return (n > 0).then_some((w, h, n)),
+            0x21 => rest.get(1..)?, // extension label; then length-prefixed data
+            0x2c => {
+                let (x, y, fw, fh) = (word(rest, 0)?, word(rest, 2)?, word(rest, 4)?, word(rest, 6)?);
+                if fw == 0 || fh == 0 || x + fw > w || y + fh > h { return None; }
+                n = n.checked_add(1)?;
+                rest.get(10 + palette(*rest.get(8)?)..)? // descriptor, palette, LZW size
+            }
+            _ => return None,
+        };
+        loop {
+            if !live() { return None; }
+            let (&length, tail) = blocks.split_first()?;
+            blocks = tail.get(usize::from(length)..)?;
+            if length == 0 { break; }
+        }
+    }
+    None
+}
+
 fn png_count(mut s: &[u8], live: &dyn Fn() -> bool) -> Option<usize> {
     s = s.get(8..)?;
     while live() && s.len() >= 12 {
@@ -738,7 +850,11 @@ fn collect_staged(
             return None;
         }
         let (num, den) = frame.delay().numer_denom_ms();
-        let delay = (num / den.max(1)).clamp(1, 60_000);
+        // A zero-duration frame has no usable PTS. At a normal paint
+        // cadence a succession of 1ms placeholders can forever sample the
+        // same frame. Give unspecified durations a visible dwell; preserve
+        // positive file timings independently of the Hero zoom clock.
+        let delay = if num == 0 { 100 } else { (num / den.max(1)).clamp(1, 60_000) };
         let img = frame.into_buffer();
         if img.dimensions() != (w, h) {
             break;
@@ -812,6 +928,118 @@ mod tests {
         0, 0, 7, 0, 0, 3, 0, 0, 100, 0, 0, 0, 86, 80, 56, 76, 15, 0, 0, 0, 47, 7, 192, 0, 0, 7, 16,
         209, 255, 254, 7, 34, 162, 255, 1, 0,
     ];
+    // Two local synthetic 4×2 frames, red then blue; neither specifies a dwell.
+    const GIF_ZERO: &[u8] = &[
+        71,73,70,56,57,97,4,0,2,0,129,0,0,255,0,0,0,0,0,0,0,0,0,0,0,33,255,
+        11,78,69,84,83,67,65,80,69,50,46,48,3,1,0,0,0,44,0,0,0,0,4,0,2,0,0,8,7,
+        0,1,8,28,40,48,32,0,33,249,4,1,0,0,1,0,44,0,0,0,0,4,0,2,0,129,0,0,255,
+        0,0,0,0,0,0,0,0,0,8,7,0,1,8,28,40,48,32,0,59,
+    ];
+
+    #[test]
+    fn w52_hero_zero_delay_real_containers_and_oversize_canvas() {
+        // Change only the timing fields on the known synthetic two-frame files.
+        let mut png = APNG.to_vec();
+        let mut p = 8;
+        while p + 12 <= png.len() {
+            let n = u32::from_be_bytes(png[p..p+4].try_into().unwrap()) as usize;
+            if &png[p+4..p+8] == b"fcTL" {
+                png[p+28..p+30].fill(0);
+                let mut crc = u32::MAX;
+                for &b in &png[p+4..p+8+n] {
+                    crc ^= u32::from(b);
+                    for _ in 0..8 { crc = (crc >> 1) ^ ((0u32.wrapping_sub(crc & 1)) & 0xedb8_8320); }
+                }
+                png[p+8+n..p+12+n].copy_from_slice(&(!crc).to_be_bytes());
+            }
+            p += 12 + n;
+        }
+        let mut webp = WEBP.to_vec();
+        let mut p = 12;
+        while p + 8 <= webp.len() {
+            let n = u32::from_le_bytes(webp[p+4..p+8].try_into().unwrap()) as usize;
+            if &webp[p..p+4] == b"ANMF" { webp[p+20..p+23].fill(0); }
+            p += 8 + n + n % 2;
+        }
+        for bytes in [GIF_ZERO, png.as_slice(), webp.as_slice()] {
+            let clip = decode(bytes, true, &|| true).expect("bounded two-frame Hero");
+            assert_eq!((clip.samples.len(), clip.total), (2, 200));
+            assert!(clip.samples[clip.at(0.033)].image.pixels[0].r() > 225);
+            assert!(clip.samples[clip.at(0.132)].image.pixels[0].b() > 225);
+            assert_eq!(clip.at(0.202), 0);
+            let still = decode(bytes, false, &|| true).unwrap();
+            assert_eq!(still.samples.len(), 1);
+            assert!(still.can_play);
+        }
+        let mut wide = GIF_ZERO.to_vec();
+        wide[6..8].copy_from_slice(&4097u16.to_le_bytes());
+        assert_eq!(gif_layout(&wide, &|| true), Some((4097, 2, 2)));
+        assert!(decode_staged(&wide, true, &|| true, &|_| panic!("over-limit canvas published")).is_none());
+        assert!(gif_layout(GIF_ZERO, &|| false).is_none());
+    }
+
+    #[test]
+    fn w52_hero_refresh_skips_decode_for_same_bytes_and_replaces_same_path() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let root = tempfile::tempdir().unwrap();
+        let grid = root.path().join("userdata/7/config/grid");
+        std::fs::create_dir_all(&grid).unwrap();
+        let path = grid.join("42_hero.gif");
+        std::fs::write(&path, GIF_ZERO).unwrap();
+        let ctx = Context::default();
+        let key = (root.path().to_owned(), 7, 42);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let posters = Arc::new(AtomicUsize::new(0));
+        let render = |elapsed| {
+            let (reads, posters) = (reads.clone(), posters.clone());
+            let observer = ctx.clone();
+            frame_with_refresh(&ctx, key.clone(), Paint::Follow { elapsed, continuing: true },
+                [None; 2], &POOL, |job| job(), move |k, play, live, post, prior| {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    read_version(&k.0, k.1, k.2, play, live, &|a| {
+                        posters.fetch_add(1, Ordering::SeqCst);
+                        let version = a.source_digest;
+                        post(a);
+                        let cache = observer.data(|d| d.get_temp::<CacheCell>(cache_id())).unwrap();
+                        let state = cache.lock().unwrap().entries.iter().find(|e| &e.key == k).unwrap().state.clone();
+                        let slot = state.lock().unwrap();
+                        let State::Ready(Some(poster)) = &*slot else { panic!("poster was not published") };
+                        assert_eq!(poster.source_digest, version, "new same-path poster is visible before the tail finishes");
+                        assert_eq!(poster.clip.samples.len(), 1);
+                    }, prior)
+                }).unwrap().unwrap().1
+        };
+        let expire = || {
+            let c = ctx.data(|d| d.get_temp::<CacheCell>(cache_id())).unwrap();
+            let mut cache = c.lock().unwrap();
+            cache.entries.iter_mut().find(|e| e.key == key).unwrap().stamp =
+                Instant::now() - VISIBLE_RECHECK - Duration::from_secs(1);
+        };
+        let original = render(0.0);
+        assert_eq!(render(0.132).id(), original.id());
+        assert_eq!(uploaded_frame(&ctx, &key), Some(1));
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        expire();
+        assert_eq!(render(0.165).id(), original.id());
+        assert_eq!(uploaded_frame(&ctx, &key), Some(1));
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        assert_eq!(posters.load(Ordering::SeqCst), 1, "same bytes did not enter the GIF decoder again");
+        let mut next = GIF_ZERO.to_vec();
+        next[13..16].copy_from_slice(&[0, 255, 0]); // equal-length replacement, same URI
+        std::fs::write(&path, next).unwrap();
+        expire();
+        assert_ne!(render(3.0).id(), original.id(), "old outgoing handle cannot be overwritten");
+        assert_eq!(uploaded_frame(&ctx, &key), Some(0));
+        assert_eq!(posters.load(Ordering::SeqCst), 2);
+        let c = ctx.data(|d| d.get_temp::<CacheCell>(cache_id())).unwrap();
+        let state = c.lock().unwrap().entries.iter().find(|e| e.key == key).unwrap().state.clone();
+        let s = state.lock().unwrap();
+        let State::Ready(Some(a)) = &*s else { panic!("replacement not ready") };
+        assert_eq!(a.phase.played, 0.0, "the old version's PTS was not inherited");
+        assert_eq!(a.clip.samples[0].image.pixels[0], egui::Color32::GREEN);
+    }
+
     #[test]
     fn w112_hero_actual_apng_webp_frames_and_static_policy() {
         for b in [APNG, WEBP] {
