@@ -4514,31 +4514,49 @@ impl Picker {
                 && item.matches_header(preview.document.title(), preview.document.mappings().str("controller_type")))
     }
 
+    fn cached_community_preview(&self, visit: Visit, login: (u64, u64)) -> Option<(&Item, &Preview)> {
+        let item = self.selection.preview.as_ref()?;
+        let preview = self.document.as_ref()?;
+        (self.view == View::CachedCommunity
+            && matches!(item.choice, BindingChoice::Community(id) if id != 0)
+            && self.preview_origin.as_ref().is_some_and(|origin| origin.current(visit, login, Some(item)))
+            && exact_catalog_index(&self.selection.items, item).is_some()
+            && item.matches_header(preview.document.title(), preview.document.mappings().str("controller_type")))
+            .then_some((item, preview))
+    }
+
     /// Only a still-open, identity-bound cached snapshot can be rechecked.
     /// This uses the existing managed local read, never Workshop networking.
     fn refresh_cached_preview(&mut self, ui: &Ui, f: &Frame, visit: Visit) -> bool {
         if self.view != View::CachedCommunity || self.document.is_none() { return false; }
         let interval = std::time::Duration::from_secs(1);
         let now = std::time::Instant::now();
-        if self.cached_source_checked.is_none_or(|checked| now.saturating_duration_since(checked) >= interval) {
+        let current = self.cached_community_preview(visit, catalog_login(f)).map(|(item, _)| item.choice.clone());
+        if current.is_none() || self.cached_source_checked.is_none_or(|checked| now.saturating_duration_since(checked) >= interval) {
             self.cached_source_checked = Some(now);
-            let actual = self.selection.preview.as_ref().filter(|item|
-                self.preview_origin.as_ref().is_some_and(|origin| origin.current(visit, catalog_login(f), Some(item)))
-                    && exact_catalog_index(&self.selection.items, item).is_some())
-                .and_then(|item| client::binding_document(&item.choice, &f.app.local.steam_root,
-                    model::account_id(visit.owner), visit.game));
-            if !self.cached_preview_matches(actual.as_ref()) {
-                // Never replace the reviewed snapshot with unseen contents.
-                // Refresh/Back returns to the original catalog for a new review.
-                self.document = None;
-                self.community_review = None;
-                self.displayed = None;
+            let actual = current.and_then(|choice| client::binding_document(&choice, &f.app.local.steam_root,
+                model::account_id(visit.owner), visit.game));
+            if self.retire_changed_cached_preview(actual.as_ref()) {
                 ui.ctx().request_repaint();
                 return true;
             }
         }
         ui.ctx().request_repaint_after(interval);
         false
+    }
+
+    fn retire_changed_cached_preview(&mut self, actual: Option<&LayoutDocument>) -> bool {
+        if self.cached_preview_matches(actual) {
+            return false;
+        }
+        // Never replace the reviewed snapshot with unseen contents. Preserve
+        // only the opener: Refresh/Back returns to its tab for a new review.
+        self.document = None;
+        self.preview_origin = None;
+        self.selection.preview = None;
+        self.community_review = None;
+        self.displayed = None;
+        true
     }
 
     fn verified_target_matches(&self, actual: Option<&LayoutDocument>) -> bool {
@@ -7125,6 +7143,42 @@ fn draw_steam_summary_preview(
     summary_preview_extent(top, tail, f.view.height(), footer_h, 4.0 * cs)
 }
 
+fn paint_cached_community_provenance(
+    ui: &Ui, focus: &mut crate::bigpicture::focus::Focus, preview: &Preview, column: Rect,
+    scale: f32, color: egui::Color32, key: impl Fn(usize) -> Id,
+) -> f32 {
+    let title = preview.document.title().map(summary_caption)
+        .filter(|title| !title.trim().is_empty()).unwrap_or_else(|| t!("Untitled").to_owned());
+    let labels = [
+        format!("{} · {}", t!("Community"), title.trim()),
+        t!("Preview only. Apply a layout in the game's controller settings.").to_owned(),
+    ];
+    let sets = preview.action_sets.iter().filter_map(|set| {
+        let title = summary_caption(&set.title);
+        let name = summary_caption(&set.name);
+        let title = if title.trim().is_empty() { name.trim() } else { title.trim() };
+        if title.is_empty() { return None; }
+        let kind = if set.is_layer { t!("Action layer") } else { t!("Action set") };
+        Some(format!("{kind}: {title}"))
+    });
+    let mut y = column.top();
+    let p = ui.painter();
+    let pad = 6.0 * scale;
+    for (index, label) in labels.into_iter().chain(sets).enumerate() {
+        let size = (if index == 0 { 24.0 } else { 18.0 }) * scale;
+        let galley = cfg_paint::summary_text(p, &label, (column.width() - 2.0 * pad).max(1.0), size, color);
+        let height = (galley.size().y + 2.0 * pad).max(paint::MIN_HIT_TARGET_PX);
+        let row = Rect::from_min_size(pos2(column.left(), y), vec2(column.width(), height));
+        if index >= 2 && focus.item(ui, key(index), row, ui.clip_rect(), Place::Page).focused {
+            // These rows can be focused to scroll, but have no activation path.
+            focus.ring_around(row, 4.0 * scale);
+        }
+        paint::line_galley(p, pos2(row.left() + pad, row.top() + pad), egui::Align2::LEFT_TOP, &label, galley, color);
+        y = row.bottom();
+    }
+    y + pad
+}
+
 fn show_document(
     doc: &Preview,
     bp: &mut BigPicture,
@@ -9301,8 +9355,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 let retired = picker.refresh_cached_preview(ui, f, scope);
                 if retired { bp.focus.take_press(); }
                 heading(ui, f, &mut y, t!("Cached community layout (read-only)"));
-                if let Some(item) = picker.selection.preview.as_ref() { note(ui, f, &mut y, &item.label()); }
-                if let Some(preview) = picker.document.as_ref() {
+                if let Some((_, preview)) = picker.cached_community_preview(scope, catalog_login(f)) {
+                    let column = Rect::from_min_size(pos2(left, y), vec2(width, 0.0));
+                    y = paint_cached_community_provenance(ui, &mut bp.focus, preview, column, f.s,
+                        f.t.text_dim, |index| key(19_700 + index));
                     show_document(preview, bp, ui, f, &mut y, |index| key(20_000 + index), ready, key(0));
                     if preview.rows.is_empty() { note(ui, f, &mut y, t!("No legacy button mappings in this layout.")); }
                     let action_current = picker.community_action_current(scope, f);
@@ -13040,6 +13096,83 @@ mod tests {
         assert!(p.back() && p.view == View::Templates && p.catalog_refresh_pending);
         assert!(p.document.is_none() && p.preview_origin.is_none());
         assert_eq!(p.return_catalog.map(|opener| opener.choice), Some(choice));
+    }
+
+    #[test]
+    fn w52_cached_community_preview_paints_real_sets_and_retires_to_same_tab() {
+        use crate::bigpicture::focus::Focus;
+
+        let choice = BindingChoice::Community(17);
+        let saved = BindingChoice::Auto;
+        let visit = Visit { owner: 7, game: 42, opened: 3 };
+        let login = (8, 9);
+        let full_title = format!("Community layout {} FINAL", "continued ".repeat(8));
+        let mut doc = LayoutDocument::parse(r#""controller_mappings" {
+            "controller_type" "controller_neptune"
+            "actions" {
+                "rescue" { "title" "Rescue operations" }
+                "orphan" { "title" "Not a preset" }
+            }
+            "action_layers" { "inspection" { "title" "Inspection layer" } }
+            "preset" { "name" "rescue" "group_source_bindings" {} }
+            "preset" { "name" "inspection" "group_source_bindings" {} }
+        }"#).unwrap();
+        doc.set_title(&full_title);
+        let original = doc.write();
+        let item = Item {
+            choice: choice.clone(), title: full_title.chars().take(80).collect::<String>().trim_end().to_owned(),
+            kind: "controller_neptune".into(),
+        };
+        assert!(item.matches_header(doc.title(), doc.mappings().str("controller_type")));
+        assert!(!item.title.ends_with(" FINAL"));
+        let mut p = Picker { view: View::CachedCommunity, choose_tab: 3,
+            catalog_opener: Some(CatalogOpener { tab: 3, ..test_catalog_opener(choice.clone()) }),
+            preview_origin: Some(CatalogPreviewOrigin { visit, login, item: item.clone() }),
+            document: Some(Preview::new(doc.clone())), ..Default::default() };
+        p.selection.bind(visit, &saved);
+        p.selection.items = vec![item.clone()];
+        assert!(p.selection.select(0));
+        assert!(p.cached_community_preview(Visit { game: 43, ..visit }, login).is_none());
+        assert!(p.cached_community_preview(Visit { opened: 4, ..visit }, login).is_none());
+        assert!(p.cached_community_preview(visit, (8, 10)).is_none());
+        p.selection.items.push(Item { choice: BindingChoice::Community(18), ..item.clone() });
+        assert!(p.cached_community_preview(visit, login).is_some());
+        p.selection.items.push(item);
+        assert!(p.cached_community_preview(visit, login).is_none());
+        p.selection.items.pop();
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 760.0));
+        let key = |index| Id::unique(("cached-community-fixture", index));
+        let mut focus = Focus::default();
+        focus.current = Some(key(2));
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, true);
+            let (_, preview) = p.cached_community_preview(visit, login).unwrap();
+            let column = Rect::from_min_size(pos2(12.0, 10.0), vec2(408.0, 0.0));
+            let bottom = paint_cached_community_provenance(ui, &mut focus, preview, column, 1.5, egui::Color32::WHITE, key);
+            assert!(bottom > column.top() && bottom < screen.bottom());
+            assert!(focus.exists(key(2)));
+        });
+        output.textures_delta.clear();
+        let painted = |label: &str| output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.text().contains(label)));
+        assert!(painted(&format!("{} · {full_title}", t!("Community"))));
+        assert!(painted(t!("Preview only. Apply a layout in the game's controller settings.")));
+        assert!(painted(&format!("{}: Rescue operations", t!("Action set"))));
+        assert!(painted(&format!("{}: Inspection layer", t!("Action layer"))));
+        assert!(!painted("Not a preset") && !painted(t!("Apply Layout")));
+        assert_eq!(doc.write(), original);
+
+        assert!(!p.retire_changed_cached_preview(Some(&doc)));
+        let mut changed = doc.clone();
+        changed.set_binding(client::Control::A, &client::Output::Key(0x20));
+        assert!(p.retire_changed_cached_preview(Some(&changed)));
+        assert!(p.cached_community_preview(visit, login).is_none() && p.selection.preview.is_none());
+        assert!(p.back() && p.view == View::Templates && p.catalog_refresh_pending);
+        let opener = p.return_catalog.as_ref().unwrap();
+        assert_eq!((&opener.choice, opener.tab, opener.scroll), (&choice, 3, 240.0));
+        assert!(opener.current(visit, login) && !opener.current(Visit { game: 43, ..visit }, login));
     }
 
     #[test]
