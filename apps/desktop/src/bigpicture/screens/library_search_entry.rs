@@ -981,42 +981,186 @@ struct IdleRowsKey {
 #[derive(Clone)]
 struct CachedIdleRows {
     key: IdleRowsKey,
-    steam_sort: CachedSteamSort,
+    steam_names: Arc<SortOverrides>,
     rows: LibraryHits,
 }
 
 type SortOverrides = std::collections::HashMap<AppId, String>;
 type SortStamp = (u64, std::time::SystemTime);
+type SortReceiver = std::sync::mpsc::Receiver<SortObservation>;
 const SORT_CACHE_LIMIT: u64 = 4 * 1024 * 1024;
 const SORT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+const SORT_RECEIPT_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SortIdentity {
+    account: SteamId,
+    session: (u64, u64),
+    path: std::path::PathBuf,
+}
 
 #[derive(Clone)]
+struct SortTicket {
+    identity: SortIdentity,
+    visit_generation: u64,
+    request_generation: u64,
+}
+
+struct SortRequest {
+    ticket: SortTicket,
+    reuse_stamp: Option<SortStamp>,
+}
+
+#[derive(Debug)]
+enum SortObservation {
+    Unchanged,
+    // A valid empty map is successful; it replaces the last good contents.
+    Ready(SortStamp, SortOverrides),
+    Missing,
+    Failed,
+}
+
+#[derive(Clone)]
+struct SortFlight {
+    ticket: SortTicket,
+    receipt: Arc<std::sync::Mutex<SortReceiver>>,
+}
+
+impl SortFlight {
+    fn try_observe(&self) -> Option<SortObservation> {
+        use std::sync::mpsc::TryRecvError;
+        match self.receipt.try_lock().ok()?.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(SortObservation::Failed),
+        }
+    }
+}
+
+// One context-owned slot survives query/page/account changes so a retired slow
+// read cannot overlap a replacement. It carries no UI handle into the worker.
+#[derive(Clone, Default)]
 struct CachedSteamSort {
-    path: Option<std::path::PathBuf>,
+    identity: Option<SortIdentity>,
+    visit: Option<(u64, u64)>,
+    visit_generation: u64,
+    request_generation: u64,
     stamp: Option<SortStamp>,
-    checked: std::time::Instant,
     overrides: Arc<SortOverrides>,
+    failures: u32,
+    next_probe: Option<std::time::Instant>,
+    in_flight: Option<SortFlight>,
 }
 
 impl CachedSteamSort {
-    fn refresh(previous: Option<&Self>, path: Option<std::path::PathBuf>,
-        now: std::time::Instant, mut stamp_of: impl FnMut(&std::path::Path) -> Option<SortStamp>,
-        mut read: impl FnMut(&std::path::Path) -> Option<SortOverrides>) -> Self
-    {
-        let previous = previous.filter(|old| old.path == path);
-        if let Some(old) = previous
-            && now.saturating_duration_since(old.checked) < SORT_POLL_INTERVAL
-        {
-            return old.clone();
+    fn select(&mut self, identity: Option<SortIdentity>, visit: Option<(u64, u64)>) {
+        let identity_changed = self.identity != identity;
+        if identity_changed {
+            self.identity = identity;
+            self.stamp = None;
+            self.replace_overrides(SortOverrides::new());
+            self.failures = 0;
+            self.next_probe = None;
         }
-        let stamp = path.as_deref().and_then(&mut stamp_of);
-        let overrides = if let Some(old) = previous.filter(|old| old.stamp == stamp) {
-            Arc::clone(&old.overrides)
-        } else {
-            Arc::new(stamp.and(path.as_deref()).and_then(&mut read).unwrap_or_default())
-        };
-        Self { path, stamp, checked: now, overrides }
+        let visit = self.identity.as_ref().and(visit);
+        if identity_changed || self.visit != visit {
+            self.visit = visit;
+            self.visit_generation = self.visit_generation.wrapping_add(1);
+        }
     }
+
+    fn replace_overrides(&mut self, names: SortOverrides) {
+        if !self.overrides.is_empty() || !names.is_empty() {
+            self.overrides = Arc::new(names);
+        }
+    }
+
+    fn accept(&mut self, ticket: &SortTicket, result: SortObservation, now: std::time::Instant) {
+        if self.visit.is_none()
+            || self.identity.as_ref() != Some(&ticket.identity)
+            || self.visit_generation != ticket.visit_generation
+            || self.request_generation != ticket.request_generation
+        {
+            return;
+        }
+        let delay = match result {
+            SortObservation::Failed => {
+                // Stat must not suppress a retry after a failed read, even
+                // if the file copied its previous size and timestamp.
+                self.failures = (self.failures + 1).min(4);
+                SORT_POLL_INTERVAL * (1 << (self.failures - 1))
+            }
+            observed => {
+                self.failures = 0;
+                match observed {
+                    SortObservation::Ready(stamp, names) => {
+                        self.stamp = Some(stamp);
+                        self.replace_overrides(names);
+                    }
+                    SortObservation::Missing => {
+                        self.stamp = None;
+                        self.replace_overrides(SortOverrides::new());
+                    }
+                    SortObservation::Unchanged | SortObservation::Failed => {}
+                }
+                SORT_POLL_INTERVAL
+            }
+        };
+        self.next_probe = Some(now + delay);
+    }
+
+    fn tick(
+        &mut self,
+        now: std::time::Instant,
+        launch: impl FnOnce(SortRequest) -> std::io::Result<SortReceiver>,
+    ) -> Option<std::time::Duration> {
+        if let Some(result) = self.in_flight.as_ref().and_then(SortFlight::try_observe)
+            && let Some(flight) = self.in_flight.take()
+        {
+            self.accept(&flight.ticket, result, now);
+        }
+        self.visit?;
+        if self.in_flight.is_some() {
+            return Some(SORT_RECEIPT_POLL);
+        }
+        if let Some(next) = self.next_probe && next > now {
+            return Some(next - now);
+        }
+        self.request_generation = self.request_generation.wrapping_add(1);
+        let ticket = SortTicket {
+            identity: self.identity.clone()?,
+            visit_generation: self.visit_generation,
+            request_generation: self.request_generation,
+        };
+        let reuse_stamp = if self.failures == 0 { self.stamp } else { None };
+        match launch(SortRequest { ticket: ticket.clone(), reuse_stamp }) {
+            Ok(receipt) => {
+                self.in_flight = Some(SortFlight {
+                    ticket, receipt: Arc::new(std::sync::Mutex::new(receipt)),
+                });
+                Some(SORT_RECEIPT_POLL)
+            }
+            Err(_) => {
+                self.accept(&ticket, SortObservation::Failed, now);
+                self.next_probe.map(|next| next - now)
+            }
+        }
+    }
+}
+
+fn idle_steam_names(
+    ctx: &egui::Context, identity: Option<SortIdentity>, visit: Option<(u64, u64)>,
+) -> Arc<SortOverrides> {
+    let (names, wake) = ctx.data_mut(|data| {
+        let sort = data.get_temp_mut_or_default::<CachedSteamSort>(Id::unique("re5-search-sort-io"));
+        sort.select(identity, visit);
+        let wake = sort.tick(std::time::Instant::now(), start_sort_reader);
+        (Arc::clone(&sort.overrides), wake)
+    });
+    // Timed, non-blocking receipt collection only while an eligible blank
+    // Search owns the result. The worker cannot repaint a departed visit.
+    if let Some(delay) = wake { ctx.request_repaint_after(delay); }
+    names
 }
 
 impl CachedIdleRows {
@@ -1024,17 +1168,17 @@ impl CachedIdleRows {
         self.key.visibility.owner == key.visibility.owner && self.key.session == key.session
     }
 
-    fn reconcile(previous: Option<&Self>, key: IdleRowsKey, steam_sort: CachedSteamSort,
+    fn reconcile(previous: Option<&Self>, key: IdleRowsKey, steam_names: Arc<SortOverrides>,
         rebuild: impl FnOnce(&SortOverrides) -> Option<LibraryHits>) -> Option<Self>
     {
         let rows = if let Some(old) = previous.filter(|old| old.key == key
-            && Arc::ptr_eq(&old.steam_sort.overrides, &steam_sort.overrides))
+            && Arc::ptr_eq(&old.steam_names, &steam_names))
         {
             Arc::clone(&old.rows)
         } else {
-            rebuild(&steam_sort.overrides)?
+            rebuild(&steam_names)?
         };
-        Some(Self { key, steam_sort, rows })
+        Some(Self { key, steam_names, rows })
     }
 }
 
@@ -1046,9 +1190,11 @@ fn sort_cache_path(root: &std::path::Path, owner: SteamId) -> Option<std::path::
         .join(model::account_id(owner).to_string()).join("config/cloud-storage-namespace-3.json"))
 }
 
-fn parse_sort_overrides(bytes: &[u8]) -> SortOverrides {
+fn parse_sort_overrides(bytes: &[u8]) -> Option<SortOverrides> {
     let mut out = SortOverrides::new();
-    let Ok(serde_json::Value::Array(entries)) = serde_json::from_slice(bytes) else { return out; };
+    let serde_json::Value::Array(entries) = serde_json::from_slice(bytes).ok()? else {
+        return None;
+    };
     for pair in entries {
         let Some([key, entry]) = pair.as_array().map(Vec::as_slice) else { continue; };
         let Some(key) = key.as_str() else { continue; };
@@ -1057,25 +1203,53 @@ fn parse_sort_overrides(bytes: &[u8]) -> SortOverrides {
         out.remove(&id);
         if entry.get("is_deleted").is_some_and(|v| v.as_bool() != Some(false)) { continue; }
         let Some(raw) = entry.get("value").and_then(|v| v.as_str()) else { continue; };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else { continue; };
+        let value = serde_json::from_str::<serde_json::Value>(raw).ok()?;
         if let Some(sort_as) = value.get("sa").and_then(|v| v.as_str()).map(str::trim).filter(|v| !v.is_empty()) {
             out.insert(id, sort_as.to_owned());
         }
     }
-    out
+    Some(out)
 }
 
-fn sort_stamp(path: &std::path::Path) -> Option<SortStamp> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
+fn sort_stamp(meta: &std::fs::Metadata) -> Option<SortStamp> {
     (meta.is_file() && meta.len() <= SORT_CACHE_LIMIT).then_some((meta.len(), meta.modified().ok()?))
 }
 
-fn read_sort_overrides(path: &std::path::Path) -> Option<SortOverrides> {
-    use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
+fn observe_sort_file(path: &std::path::Path, reuse_stamp: Option<SortStamp>) -> SortObservation {
+    use std::io::{ErrorKind, Read};
+    let before = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return SortObservation::Missing,
+        Err(_) => return SortObservation::Failed,
+    };
+    let Some(stamp) = sort_stamp(&before) else { return SortObservation::Failed; };
+    if reuse_stamp == Some(stamp) {
+        return SortObservation::Unchanged;
+    }
+    let Ok(file) = std::fs::File::open(path) else { return SortObservation::Failed; };
+    if file.metadata().ok().as_ref().and_then(sort_stamp) != Some(stamp) {
+        return SortObservation::Failed;
+    }
     let mut bytes = Vec::new();
-    file.take(SORT_CACHE_LIMIT + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 <= SORT_CACHE_LIMIT).then(|| parse_sort_overrides(&bytes))
+    if file.take(SORT_CACHE_LIMIT + 1).read_to_end(&mut bytes).is_err()
+        || bytes.len() as u64 != stamp.0
+        || std::fs::symlink_metadata(path).ok().as_ref().and_then(sort_stamp) != Some(stamp)
+    {
+        return SortObservation::Failed;
+    }
+    match parse_sort_overrides(&bytes) {
+        Some(overrides) => SortObservation::Ready(stamp, overrides),
+        None => SortObservation::Failed,
+    }
+}
+
+fn start_sort_reader(request: SortRequest) -> std::io::Result<SortReceiver> {
+    let (reply, receipt) = std::sync::mpsc::sync_channel(1);
+    let _ = std::thread::Builder::new().name("search-sort-read".into()).spawn(move || {
+        let result = observe_sort_file(&request.ticket.identity.path, request.reuse_stamp);
+        let _ = reply.send(result);
+    })?;
+    Ok(receipt)
 }
 
 fn idle_sort_key<'a>(app: AppId, display: &'a str, local_names: Option<&'a BTreeMap<AppId, String>>,
@@ -1111,7 +1285,9 @@ fn idle_sort_authority(state: &client::State, demo: bool, exiting: bool, request
     super::library_sort_name_owner(state, demo, exiting).filter(|owner| *owner == requested)
 }
 
-fn cached_idle_rows(owner: &Owner, ui: &Ui, f: &Frame, visibility: LibraryVisibility) -> Option<LibraryHits> {
+fn cached_idle_rows(owner: &Owner, ui: &Ui, f: &Frame, visibility: LibraryVisibility,
+    sort_owner: Option<SteamId>, steam_names: Arc<SortOverrides>,
+) -> Option<LibraryHits> {
     let id = Id::unique("re5-search-owned-idle");
     if owner.demo || owner.account == 0 || owner.account != f.app.state.steam_id
         || owner.account != visibility.owner || f.app.state.apps.is_none()
@@ -1119,7 +1295,6 @@ fn cached_idle_rows(owner: &Owner, ui: &Ui, f: &Frame, visibility: LibraryVisibi
         ui.ctx().data_mut(|d| d.remove::<CachedIdleRows>(id));
         return None;
     }
-    let sort_owner = idle_sort_authority(&f.app.state, f.app.demo, f.app.exiting, owner.account);
     let key = IdleRowsKey {
         visibility,
         revisions: (f.app.apps_rev, f.app.local_rev, f.app.player_games_rev),
@@ -1130,19 +1305,9 @@ fn cached_idle_rows(owner: &Owner, ui: &Ui, f: &Frame, visibility: LibraryVisibi
         // No map cloning/equality/hash in a hot frame.
         local_sort_revision: sort_owner.map(|owner| f.app.prefs.bp_library_sort_revision(owner)),
     };
-    let path = sort_owner.and_then(|owner| sort_cache_path(&f.app.local.steam_root, owner));
     let cached = ui.ctx().data(|d| d.get_temp::<CachedIdleRows>(id))
         .filter(|old| old.matching_session(&key));
-    let now = std::time::Instant::now();
-    if let Some(old) = cached.as_ref()
-        && old.key == key && old.steam_sort.path == path
-        && now.saturating_duration_since(old.steam_sort.checked) < SORT_POLL_INTERVAL
-    {
-        return Some(Arc::clone(&old.rows));
-    }
-    let steam_sort = CachedSteamSort::refresh(cached.as_ref().map(|old| &old.steam_sort),
-        path, now, sort_stamp, read_sort_overrides);
-    let current = CachedIdleRows::reconcile(cached.as_ref(), key.clone(), steam_sort, |overrides| {
+    let current = CachedIdleRows::reconcile(cached.as_ref(), key.clone(), steam_names, |overrides| {
         idle_rows(&f.app.state, &f.app.local, &key.visibility,
             sort_owner.and_then(|owner| f.app.prefs.bp_library_sort_names(owner)), overrides)
     })?;
@@ -2454,12 +2619,21 @@ impl Entry {
         // 1. Evaluate verified Library & Tools partition (in-memory, fast).
         let visibility_ready = visibility.is_some();
         let catalog_complete = f.app.state.apps.is_some();
+        let sort_owner = idle_sort_authority(&f.app.state, f.app.demo, f.app.exiting, self.owner.account);
+        let sort_identity = sort_owner.and_then(|account| {
+            sort_cache_path(&f.app.local.steam_root, account)
+                .map(|path| SortIdentity { account, session, path })
+        });
+        let sort_visit = (active_search && query_empty && visibility_ready && catalog_complete
+            && self.owner == live_owner && self.visit.session_current(session))
+            .then_some((bp.page_focus_epoch, epoch));
+        let steam_names = idle_steam_names(ui.ctx(), sort_identity, sort_visit);
         let lib_rows: Projection<LibraryHits> = library_projection(
             visibility_ready,
             catalog_complete,
             self.owner.online,
             || visibility.clone().and_then(|proof| if query_empty {
-                cached_idle_rows(&self.owner, ui, f, proof)
+                cached_idle_rows(&self.owner, ui, f, proof, sort_owner, Arc::clone(&steam_names))
             } else { global_library_hits_verified(bp, ui, f, &query, proof) }),
             |hits| hits.is_empty(),
         );
@@ -4548,7 +4722,7 @@ mod search_idle_count_tests {
             ["13", {"key":"13","timestamp":1,"is_deleted":true,"value":"{\"sa\":\"Z\"}"}],
             ["22", {"key":"23","timestamp":1,"value":"{\"sa\":\"not ours\"}"}]
         ]);
-        let overrides = parse_sort_overrides(&serde_json::to_vec(&envelope).unwrap());
+        let overrides = parse_sort_overrides(&serde_json::to_vec(&envelope).unwrap()).unwrap();
         assert_eq!(overrides.len(), 3);
         let local = local::LocalState::default();
         let proof = LibraryVisibility::new(7, 1, [17].into_iter().collect());
@@ -4561,6 +4735,144 @@ mod search_idle_count_tests {
         assert_eq!(typed[0].0, 8, "typed exact match beats the idle override");
         let cache = sort_cache_path(&std::env::temp_dir(), 7).unwrap();
         assert!(cache.ends_with("userdata/7/config/cloud-storage-namespace-3.json"));
+    }
+
+    #[test]
+    fn w52_sort_failed_same_stamp_backs_off_keeps_last_good_and_recovers() {
+        use std::{cell::RefCell, collections::VecDeque, sync::mpsc, time::{Duration, Instant, SystemTime}};
+
+        let identity = SortIdentity {
+            account: 7, session: (4, 9), path: "synthetic-sort".into(),
+        };
+        let start = Instant::now();
+        let t = |sec| start + Duration::from_secs(sec);
+        let good = (11, SystemTime::UNIX_EPOCH);
+        let changed = (7, SystemTime::UNIX_EPOCH);
+        let jobs = RefCell::new(VecDeque::new());
+        let launch = |request: SortRequest| {
+            let (tx, rx) = mpsc::channel();
+            jobs.borrow_mut().push_back((request, tx));
+            Ok(rx)
+        };
+        let take = || jobs.borrow_mut().pop_front().expect("one new sort job");
+        let mut cache = CachedSteamSort::default();
+        cache.select(Some(identity), Some((1, 1)));
+
+        assert!(parse_sort_overrides(b"[]").unwrap().is_empty());
+        assert!(parse_sort_overrides(b"[").is_none());
+        assert!(parse_sort_overrides(b"{}").is_none());
+        assert!(parse_sort_overrides(br#"[["8",{"key":"8","value":"{"}]]"#).is_none());
+        cache.tick(t(0), &launch);
+        let (req, reply) = take();
+        assert_eq!(req.reuse_stamp, None);
+        reply.send(SortObservation::Ready(good, SortOverrides::from([(8, "ZZ".into())]))).unwrap();
+        cache.tick(t(0), &launch);
+        assert_eq!(cache.stamp, Some(good));
+        let last_good = Arc::clone(&cache.overrides);
+        assert_eq!(idle_sort_key(8, "Display", None, &last_good), "ZZ");
+
+        cache.tick(t(2), &launch);
+        let (req, reply) = take();
+        assert_eq!(req.reuse_stamp, Some(good));
+        // The changed stamped file was unreadable or truncated; don't cache it as empty.
+        reply.send(SortObservation::Failed).unwrap();
+        assert_eq!(cache.tick(t(2), &launch), Some(Duration::from_secs(2)));
+        assert!(Arc::ptr_eq(&cache.overrides, &last_good));
+        cache.tick(t(3), &launch);
+        assert!(jobs.borrow().is_empty());
+
+        cache.tick(t(4), &launch);
+        let (req, reply) = take();
+        assert_eq!(req.reuse_stamp, None, "a failure must not permit a stamp-only hit");
+        reply.send(SortObservation::Failed).unwrap();
+        assert_eq!(cache.tick(t(4), &launch), Some(Duration::from_secs(4)));
+        cache.tick(t(7), &launch);
+        assert!(jobs.borrow().is_empty());
+        assert!(Arc::ptr_eq(&cache.overrides, &last_good));
+
+        cache.tick(t(8), &launch);
+        let (req, reply) = take();
+        assert_eq!(req.reuse_stamp, None);
+        // A successful retry may have the exact stamp observed on the failed attempt.
+        reply.send(SortObservation::Ready(changed, parse_sort_overrides(b"[]").unwrap())).unwrap();
+        assert_eq!(cache.tick(t(8), &launch), Some(SORT_POLL_INTERVAL));
+        assert_eq!(cache.stamp, Some(changed));
+        assert!(cache.overrides.is_empty());
+        cache.tick(t(10), &launch);
+        let (req, reply) = take();
+        assert_eq!(req.reuse_stamp, Some(changed), "valid empty behaves like a success");
+        reply.send(SortObservation::Missing).unwrap();
+        cache.tick(t(10), &launch);
+        assert_eq!(cache.stamp, None, "missing isn't a stamped empty file");
+        cache.tick(t(12), &launch);
+        let (req, _) = take();
+        assert_eq!(req.reuse_stamp, None, "reappearance at the old stamp must be read");
+    }
+
+    #[test]
+    fn w52_sort_single_flight_discards_late_visit_and_scope_receipts() {
+        use std::{cell::RefCell, collections::VecDeque, sync::mpsc, time::{Duration, Instant, SystemTime}};
+
+        let a = SortIdentity { account: 7, session: (4, 9), path: "synthetic-a".into() };
+        let b = SortIdentity { account: 8, session: (5, 9), path: "synthetic-b".into() };
+        let jobs = RefCell::new(VecDeque::new());
+        let start = Instant::now();
+        let launch = |request: SortRequest| {
+            let (tx, rx) = mpsc::channel();
+            jobs.borrow_mut().push_back((request, tx));
+            Ok(rx)
+        };
+        let take = || jobs.borrow_mut().pop_front().expect("one new sort job");
+        let stamp = (9, SystemTime::UNIX_EPOCH);
+        let mut cache = CachedSteamSort::default();
+        cache.select(Some(a.clone()), Some((1, 4)));
+        cache.tick(start, &launch);
+        let (old, delayed) = take();
+
+        // Simulate a slow disk without sleeping: nothing arrives for 120 draws.
+        // A typed visit, Back, and A -> B -> A cannot create a second reader.
+        for frame in 1..=120 {
+            assert_eq!(cache.tick(start + Duration::from_millis(frame), &launch), Some(SORT_RECEIPT_POLL));
+            assert_eq!(idle_sort_key(8, "Display", None, &cache.overrides), "Display");
+        }
+        cache.select(Some(a.clone()), None);
+        assert_eq!(cache.tick(start, &launch), None, "departed visit does not schedule repaint");
+        cache.select(Some(b), Some((2, 1)));
+        cache.tick(start, &launch);
+        cache.select(Some(a.clone()), Some((1, 4)));
+        cache.tick(start, &launch);
+        assert!(jobs.borrow().is_empty(), "one outstanding read across all scopes");
+
+        delayed.send(SortObservation::Ready(stamp, SortOverrides::from([(8, "Old".into())]))).unwrap();
+        cache.tick(start, &launch);
+        assert!(cache.overrides.is_empty(), "old A cannot overwrite new A");
+        let (fresh, reply) = take();
+        assert_eq!(fresh.ticket.identity, a);
+        assert_ne!(fresh.ticket.visit_generation, old.ticket.visit_generation);
+        assert_ne!(fresh.ticket.request_generation, old.ticket.request_generation);
+        reply.send(SortObservation::Ready(stamp, SortOverrides::from([(8, "New".into())]))).unwrap();
+        cache.tick(start, &launch);
+        assert_eq!(idle_sort_key(8, "Display", None, &cache.overrides), "New");
+
+        cache.select(Some(a.clone()), Some((3, 2)));
+        assert_eq!(idle_sort_key(8, "Display", None, &cache.overrides), "New",
+            "last accepted same-account/session/path order remains usable during a new visit");
+        for identity in [
+            SortIdentity { account: 8, ..a.clone() },
+            SortIdentity { session: (4, 10), ..a.clone() },
+            SortIdentity { path: "synthetic-other-root".into(), ..a.clone() },
+        ] {
+            cache.select(Some(identity), Some((3, 2)));
+            assert!(cache.overrides.is_empty(), "no reuse across account, session or path");
+            cache.select(Some(a.clone()), Some((3, 2)));
+            cache.tick(start, &launch);
+            let (_, reply) = take();
+            reply.send(SortObservation::Ready(stamp, SortOverrides::from([(8, "New".into())]))).unwrap();
+            cache.tick(start, &launch);
+        }
+        cache.select(None, None);
+        assert!(cache.overrides.is_empty(), "revoked authority retires previously accepted names");
+        assert_eq!(cache.tick(start, &launch), None);
     }
 
     #[test]
@@ -4584,6 +4896,7 @@ mod search_idle_count_tests {
         let stats = Cell::new(0);
         let reads = Cell::new(0);
         let builds = Cell::new(0);
+        let sort_cache = std::cell::RefCell::new(CachedSteamSort::default());
         let mut prefs = crate::app::Prefs::default();
         let start = Instant::now();
         let observed_stamp = (42, SystemTime::UNIX_EPOCH);
@@ -4593,12 +4906,27 @@ mod search_idle_count_tests {
             let key = IdleRowsKey { visibility: visibility.clone(), revisions: (1, 1, 1),
                 session, local_sort_revision: authority.map(|owner| prefs.bp_library_sort_revision(owner)) };
             let previous = previous.filter(|old| old.matching_session(&key));
-            let steam = CachedSteamSort::refresh(previous.map(|old| &old.steam_sort),
-                authority.map(|_| path.clone()), now,
-                |p| { assert_eq!(p, path.as_path()); stats.set(stats.get()+1);
-                    present.then_some(observed_stamp) },
-                |p| { assert_eq!(p, path.as_path()); reads.set(reads.get()+1);
-                    Some(synthetic_names.clone()) });
+            let identity = authority.map(|account| SortIdentity { account, session, path: path.clone() });
+            let mut cache = sort_cache.borrow_mut();
+            cache.select(identity, authority.map(|_| (1, 1)));
+            let launch = |request: SortRequest| {
+                assert_eq!(request.ticket.identity.path, path);
+                stats.set(stats.get() + 1);
+                let observed = if !present {
+                    SortObservation::Missing
+                } else if request.reuse_stamp == Some(observed_stamp) {
+                    SortObservation::Unchanged
+                } else {
+                    reads.set(reads.get() + 1);
+                    SortObservation::Ready(observed_stamp, synthetic_names.clone())
+                };
+                let (tx, rx) = std::sync::mpsc::channel();
+                tx.send(observed).unwrap();
+                Ok(rx)
+            };
+            cache.tick(now, &launch);
+            cache.tick(now, &launch);
+            let steam = Arc::clone(&cache.overrides);
             CachedIdleRows::reconcile(previous, key.clone(), steam, |steam_names| {
                 builds.set(builds.get()+1);
                 idle_rows(&state, &local, &key.visibility,
@@ -4626,7 +4954,7 @@ mod search_idle_count_tests {
         assert_eq!(ids(&edited), [8, 3, 5]);
         assert_eq!(edited.rows[0].1, "Portal");
         assert!(!Arc::ptr_eq(&edited.rows, &cold.rows));
-        assert!(Arc::ptr_eq(&edited.steam_sort.overrides, &cold.steam_sort.overrides));
+        assert!(Arc::ptr_eq(&edited.steam_names, &cold.steam_names));
         assert_eq!((stats.get(), reads.get(), builds.get()), (1, 1, 2));
         assert!(!prefs.set_bp_library_sort_as(owner, 8, "AA"));
         let unchanged = project(Some(&edited), &prefs, session, start+Duration::from_millis(150), true, Some(owner));
@@ -4642,7 +4970,7 @@ mod search_idle_count_tests {
         let cleared = project(Some(&renamed), &prefs, session, start+Duration::from_millis(170), true, Some(owner));
         assert_eq!(ids(&cleared), ids(&cold));
         assert_eq!(idle_sort_key(8, "Portal", prefs.bp_library_sort_names(owner),
-            &cleared.steam_sort.overrides), "ZZ");
+            &cleared.steam_names), "ZZ");
         assert!(!Arc::ptr_eq(&cleared.rows, &renamed.rows));
         assert_eq!((stats.get(), reads.get(), builds.get()), (1, 1, 4));
 
@@ -4651,9 +4979,9 @@ mod search_idle_count_tests {
         let poll = project(Some(&cleared), &prefs, session, start+Duration::from_secs(2), false, Some(owner));
         assert_eq!(ids(&poll), [3, 5, 8]);
         assert!(!Arc::ptr_eq(&poll.rows, &cleared.rows));
-        assert!(poll.steam_sort.overrides.is_empty());
+        assert!(poll.steam_names.is_empty());
         assert_eq!(idle_sort_key(8, "Portal", prefs.bp_library_sort_names(owner),
-            &poll.steam_sort.overrides), "Portal");
+            &poll.steam_names), "Portal");
         assert_eq!((stats.get(), reads.get(), builds.get()), (2, 1, 5));
 
         let other_session = project(Some(&poll), &prefs, (11, 20), start+Duration::from_secs(2), false, Some(owner));
@@ -4695,7 +5023,7 @@ mod search_idle_count_tests {
         let fallback = project(Some(&signed), &prefs, session, start, true, revoked);
         assert_eq!(ids(&fallback), [3, 5, 8]);
         assert_eq!(fallback.key.local_sort_revision, None);
-        assert!(fallback.steam_sort.path.is_none() && fallback.steam_sort.overrides.is_empty());
+        assert!(sort_cache.borrow().identity.is_none() && fallback.steam_names.is_empty());
         assert!(!Arc::ptr_eq(&fallback.rows, &signed.rows));
         assert_eq!((stats.get(), reads.get()), before_io);
         // No new authority is fabricated; after an actual LoggedIn event,
