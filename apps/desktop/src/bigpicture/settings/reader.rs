@@ -61,12 +61,19 @@ fn choose_language(mut current:ReaderSettings,change:ChoiceChange)->Option<Reade
     Some(current)
 }
 
-fn revoke_reader(ctx:&egui::Context) {
-    // Clear the arbiter's last label as well as the audio ticket. A later
-    // retained pass must establish fresh visible focus, including when a
-    // change selects a voice with the same current resolved language.
-    let _=crate::bigpicture::focus::reader::retire(ctx);
-    reader::cancel();
+fn revoke_reader_frame(ctx: &egui::Context, cancel: impl FnOnce()) {
+    if ctx.viewport_id() != egui::ViewportId::ROOT {
+        return;
+    }
+    // A preference/readback boundary owns the whole paint frame. A discarded
+    // pass must not replace the revoked ticket using pre-edit labels, even
+    // when the new settings happen to resolve to the same language.
+    let _ = crate::bigpicture::focus::reader::revoke_frame(ctx);
+    cancel();
+}
+
+fn revoke_reader(ctx: &egui::Context) {
+    revoke_reader_frame(ctx, reader::cancel);
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -469,6 +476,54 @@ mod tests{
         assert_eq!(raw["high_contrast"],serde_json::json!(true));
         assert_eq!(raw["ui_text_scale_pct"],serde_json::json!(125));
     }
+    #[test]
+    fn w52_reader_preference_boundary_retires_old_output_and_all_same_frame_offers() {
+        use crate::bigpicture::focus::reader as arb;
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+        let scope = arb::Scope { owner: 1, login: 2, visit: 3, layer: arb::Layer::Page };
+        let id = Id::new("reader-public-control-fixture");
+        let stage = |ctx: &egui::Context| {
+            arb::begin(ctx, true);
+            arb::begin_layer(ctx, Some(scope));
+            arb::offer_reader_label(ctx, id, true, "Public control");
+            arb::select_with_scope(ctx, Some(scope), Some(id));
+        };
+        let mut pending = None;
+        let current = || arb::Effect::Speak("Public control".to_owned());
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            stage(ctx);
+            let effect = arb::end(ctx, true);
+            assert_eq!(effect, current());
+            pending = Some(effect);
+        }).textures_delta.clear();
+        let mut passes = 0;
+        let mut revoked = 0;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            passes += 1;
+            stage(ctx);
+            if ctx.current_pass_index() == 0 {
+                revoke_reader_frame(ctx, || {
+                    revoked += 1;
+                    assert_eq!(pending.take(), Some(current()));
+                });
+                ctx.request_discard("synthetic reader preference change");
+            }
+            assert_eq!(arb::end(ctx, true), arb::Effect::None);
+        }).textures_delta.clear();
+        assert_eq!((passes, revoked), (2, 1));
+        assert!(pending.is_none());
+        for expected in [current(), arb::Effect::None] {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ctx = ui.ctx();
+                stage(ctx);
+                assert_eq!(arb::end(ctx, true), expected);
+            }).textures_delta.clear();
+        }
+    }
+
     #[test]
     fn w52_access_speech_drain_panel_known_read_cannot_cross_wake_or_missing_frames(){
         let ctx=egui::Context::default();
