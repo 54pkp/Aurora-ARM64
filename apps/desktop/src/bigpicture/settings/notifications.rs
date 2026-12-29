@@ -459,6 +459,16 @@ impl DownloadPlayingPopupReason {
     }
 }
 
+fn save_while_playing_note(category: EventCategory) -> &'static str {
+    if matches!(category, EventCategory::ScreenshotSaved | EventCategory::RecordingSaved) {
+        // The real show_in_game bit applies to both independently selected
+        // delivery channels, not only the visual card.
+        t!("Allow the selected pop-up and sound during games.")
+    } else {
+        t!("The pop-up and quiet-mode settings still apply.")
+    }
+}
+
 // Every retained row is paired to a channel consumed by the live dispatcher.
 // Its ID and order do not depend on focus, DND, current event data or save outcome.
 fn local_notification_cell(
@@ -631,18 +641,19 @@ fn local_notification_event_rows_observed(policy: &notif_rules::NotificationPoli
             &download_playing_reason.note()),
         local_notification_cell(policy, observation, readable, "notif-screenshot",
             t!("Screenshot saved pop-ups"), EventCategory::ScreenshotSaved, Channel::Popup,
-            t!("Show confirmation when a screenshot is saved.")),
+            t!("Screenshot confirmation can remain visible during Do Not Disturb.")),
         local_notification_cell(policy, observation, readable, "notif-screenshot-sound",
             t!("Screenshot saved sound"), EventCategory::ScreenshotSaved, Channel::Sound,
             t!("Play a sound for a confirmed save, even when its pop-up is off.")),
         local_notification_cell(policy, observation, readable, "notif-screenshot-ingame",
-            t!("Screenshot pop-ups while playing"), EventCategory::ScreenshotSaved, Channel::WhilePlaying,
-            t!("Screenshot confirmation can remain visible during Do Not Disturb.")),
+            &format!("{} · {}", event_matrix_title(5), t!("While playing")),
+            EventCategory::ScreenshotSaved, Channel::WhilePlaying,
+            save_while_playing_note(EventCategory::ScreenshotSaved)),
     ]);
     for (key, (channel, suffix, note)) in NOTIFICATION_PAIR_KEYS[6].into_iter().zip([
         (Channel::Popup, t!("Pop-ups"), t!("Show a save confirmation even during Do Not Disturb.")),
         (Channel::Sound, t!("Play sound"), t!("Play a sound for a confirmed save, even when its pop-up is off.")),
-        (Channel::WhilePlaying, t!("While playing"), t!("Allow the selected pop-up and sound during games.")),
+        (Channel::WhilePlaying, t!("While playing"), save_while_playing_note(EventCategory::RecordingSaved)),
     ]) {
         rows.push(local_notification_cell(policy, observation, readable, key,
             &format!("{} · {suffix}", event_matrix_title(6)), EventCategory::RecordingSaved, channel, note));
@@ -1042,8 +1053,7 @@ fn notification_playing_override_row(
     choice(
         "notif-preview-playing", t!("Allow this category while playing"),
         if current.is_none() { t!("Notifications unavailable") }
-        else if category == EventCategory::RecordingSaved { t!("Allow the selected pop-up and sound during games.") }
-        else { t!("The pop-up and quiet-mode settings still apply.") },
+        else { save_while_playing_note(category) },
         current.map_or(t!("Unavailable"), |on| if on { t!("On") } else { t!("Off") }).into(),
         current != Some(true), current != Some(false), step,
     )
@@ -2204,6 +2214,70 @@ mod notif_persist_tests {
         assert_eq!(frame(8, Some(&path)), Some(true)); // B out and back with a new page epoch
         assert_eq!(frame(8, Some(&path)), Some(false));
         assert_eq!(frame(8, Some(std::path::Path::new("other-fixture.json"))), Some(true));
+    }
+
+    #[test]
+    fn w52_save_while_playing_rows_explain_both_channels_and_preview_the_actual_intersection() {
+        use EventCategory::{RecordingSaved, ScreenshotSaved};
+        let mut policy = notif_rules::NotificationPolicy::default();
+        policy.play_popup_sounds = true;
+        let rows = local_notification_event_rows_observed(&policy, None, true,
+            DownloadPlayingPopupReason::PolicyApplies, true);
+        let (layout, paired) = notification_matrix_layout(rows, true);
+        assert!(paired);
+        for (index, category) in [(5, ScreenshotSaved), (6, RecordingSaved)] {
+            let key = NOTIFICATION_PAIR_KEYS[index][2];
+            let expected_label = format!("{} · {}", event_matrix_title(index), t!("While playing"));
+            assert!(layout.iter().any(|r| matches!(r,
+                NotificationLayoutRow::Ordinary(Row::Toggle {key: actual, label, note, on:true, enabled:true, ..})
+                if actual == key && label == &expected_label
+                    && note == t!("Allow the selected pop-up and sound during games."))));
+            assert_eq!(save_while_playing_note(category),
+                t!("Allow the selected pop-up and sound during games."));
+            assert!(notification_provider::matrix_position(key).is_none(),
+                "local media setting must not be interpreted as an account delivery target");
+        }
+
+        // Exercise independent per-event bits on both saved categories. The
+        // visual DND exception is distinct from the real shared audio gates;
+        // simulator preview computes eligibility, never performs an effect.
+        for bits in 0u8..64 {
+            let mut policy = notif_rules::NotificationPolicy::default();
+            policy.play_popup_sounds = true;
+            for (index, category) in [ScreenshotSaved, RecordingSaved].into_iter().enumerate() {
+                for (offset, channel) in [Channel::Popup, Channel::Sound, Channel::WhilePlaying].into_iter().enumerate() {
+                    let on = bits & (1 << (3 * index + offset)) != 0;
+                    if !on { assert!(policy.toggle_cell(category, channel)); }
+                    assert_eq!(policy.cell_value(category, channel), Some(on));
+                }
+            }
+            for master_sound in [false, true] {
+                policy.play_popup_sounds = master_sound;
+                for (local_quiet, auto_quiet) in [(false, false), (true, false), (false, true)] {
+                    policy.do_not_disturb = local_quiet;
+                    policy.auto_dnd_in_game = auto_quiet;
+                    for shared_quiet in [false, true] {
+                        for steam in [false, true] {
+                            let flags = AppFlags { do_not_disturb: shared_quiet,
+                                toast_notifications: steam, ..Default::default() };
+                            for in_game in [false, true] {
+                                for (index, category) in [ScreenshotSaved, RecordingSaved].into_iter().enumerate() {
+                                    let show = bits & (1 << (3 * index)) != 0;
+                                    let sound = bits & (1 << (3 * index + 1)) != 0;
+                                    let playing = bits & (1 << (3 * index + 2)) != 0;
+                                    let allowed = !in_game || playing;
+                                    let quiet = shared_quiet || local_quiet || (in_game && auto_quiet);
+                                    assert_eq!(policy.allows_category(category, in_game), show && allowed);
+                                    assert_eq!(notification_preview_channels(&policy, category, flags, in_game),
+                                        (show && allowed, sound && allowed && master_sound && !quiet
+                                            && (category == ScreenshotSaved || steam)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
