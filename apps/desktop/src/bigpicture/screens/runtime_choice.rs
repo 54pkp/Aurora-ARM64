@@ -139,11 +139,92 @@ fn container_script_issue(script: std::io::Result<bool>, missing: Issue) -> Opti
     }
 }
 
+// These observations are captured only at the existing open/refresh/review
+// boundaries. They identify the exact registered executable and runtime
+// being reviewed, not a claim that a game was successfully launched.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct FileStamp {
+    device: u64, inode: u64, mode: u32, len: u64,
+    modified: (i64,i64), changed: (i64,i64),
+}
+
+impl FileStamp {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self { device:meta.dev(), inode:meta.ino(), mode:meta.mode(), len:meta.len(),
+            modified:(meta.mtime(),meta.mtime_nsec()), changed:(meta.ctime(),meta.ctime_nsec()) }
+    }
+
+    fn read(path:&Path) -> Option<Self> {
+        path.metadata().ok().map(|m|Self::of(&m))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ToolWitness {
+    key: String,
+    app: Option<AppId>,
+    directory: PathBuf,
+    display: String,
+    arm64: bool,
+    runtime_app: Option<AppId>,
+    script: Option<(PathBuf,FileStamp)>,
+    command_args: Vec<String>,
+    entry: Option<(PathBuf,FileStamp)>,
+    directory_stamp: Option<FileStamp>,
+    version_stamp: Option<FileStamp>,
+    manifest_stamp: Option<FileStamp>,
+}
+
+fn inspect_tool(root:&Path,tool:&CompatTool,missing:Issue) -> (Option<PathBuf>,ToolWitness,Option<Issue>) {
+    use std::os::unix::fs::PermissionsExt;
+    let runtime_app=tool.runtime_app.filter(|&app|app!=0);
+    let runtime=runtime_app.and_then(|app|compat::app_dir(root,app)).map(|p|p.join("_v2-entry-point"));
+    // Do not accept the legacy fallback script if the actual tool's
+    // declared commandline failed executable confinement validation.
+    let command=tool.commandline();
+    let script_path=command.as_ref().map(|(p,_)|p.clone());
+    let script_meta=script_path.as_ref().map(|p|p.metadata());
+    let runtime_meta=runtime.as_ref().map(|p|p.metadata());
+    let mode=|meta:&std::io::Result<std::fs::Metadata>|match meta {
+        Ok(m)=>Ok(m.is_file().then(||m.permissions().mode())),
+        Err(e)=>Err(std::io::Error::from(e.kind())),
+    };
+    let mut issue=if script_path.is_none() {
+        Some(missing)
+    } else if runtime_app.is_some() {
+        let entry_issue=runtime_meta.as_ref().map_or(Some(Issue::Runtime),|m|problem(mode(m),true));
+        entry_issue.or_else(||container_script_issue(match script_meta.as_ref() {
+            Some(Ok(m))=>Ok(m.is_file()),
+            Some(Err(e))=>Err(std::io::Error::from(e.kind())),
+            None=>Ok(false),
+        },missing))
+    } else {
+        script_meta.as_ref().map_or(Some(missing),|m|problem(mode(m),false))
+    };
+    let witnessed=|path:Option<&PathBuf>,meta:Option<&std::io::Result<std::fs::Metadata>>|
+        path.zip(meta.and_then(|m|m.as_ref().ok())).filter(|(_,m)|m.is_file())
+            .map(|(p,m)|(p.clone(),FileStamp::of(m)));
+    let witness=ToolWitness {
+        key:tool.name.clone(),app:tool.app_id,directory:tool.dir.clone(),display:tool.display.clone(),
+        arm64:tool.is_arm64(),runtime_app,
+        script:witnessed(script_path.as_ref(),script_meta.as_ref()),
+        command_args:command.map(|(_,args)|args).unwrap_or_default(),
+        entry:witnessed(runtime.as_ref(),runtime_meta.as_ref()),
+        directory_stamp:FileStamp::read(&tool.dir),version_stamp:FileStamp::read(&tool.dir.join("version")),
+        manifest_stamp:FileStamp::read(&tool.dir.join("toolmanifest.vdf")),
+    };
+    if issue.is_none() && (witness.script.is_none() || witness.directory_stamp.is_none()
+        || (runtime_app.is_some()&&witness.entry.is_none())) {issue=Some(Issue::Missing);}
+    (runtime,witness,issue)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Check {
     choice: Option<String>,
     tool: Option<CompatTool>,
     runtime: Option<PathBuf>,
+    witness: Option<ToolWitness>,
     linux: bool,
     issue: Option<Issue>,
     source: Option<Source>,
@@ -151,8 +232,7 @@ struct Check {
 
 impl Check {
     fn read(id: AppId, source: Result<Source, Issue>, choice: Option<String>) -> Self {
-        use std::os::unix::fs::PermissionsExt;
-        let mut result = Self { choice, tool: None, runtime: None, linux: false, issue: None, source: None };
+        let mut result = Self { choice, tool: None, runtime: None, witness:None, linux: false, issue: None, source: None };
         let source = match source {
             Ok(source) => source,
             Err(error) => {
@@ -177,18 +257,12 @@ impl Check {
                     Some(name) => compat::named_tool(root, name),
                     None => compat::tool_for(root, id),
                 });
-                if let Some(tool) = tool {
-                    let runtime = tool.runtime_app.filter(|&app| app != 0);
-                    result.runtime = runtime.and_then(|app| compat::app_dir(root.as_ref()?, app)).map(|p| p.join("_v2-entry-point"));
-                    let path = if runtime.is_some() { result.runtime.clone() } else { Some(tool.script()) };
-                    result.issue = match path {
-                        Some(path) => problem(path.metadata().map(|m| m.is_file().then(|| m.permissions().mode())), runtime.is_some()),
-                        None => Some(Issue::Runtime),
-                    };
-                    if runtime.is_some() && result.issue.is_none() {
-                        result.issue = container_script_issue(tool.script().metadata().map(|m| m.is_file()), missing);
-                    }
-                    result.tool = Some(tool);
+                if let (Some(tool),Some(root)) = (tool,root.as_deref()) {
+                    let (runtime,witness,issue)=inspect_tool(root,&tool,missing);
+                    result.runtime=runtime;
+                    result.witness=Some(witness);
+                    result.issue=issue;
+                    result.tool=Some(tool);
                 } else {
                     result.issue = Some(missing);
                 }
@@ -267,6 +341,62 @@ fn review_secondary(
 }
 
 #[derive(Clone)]
+struct CatalogChoice {
+    check:Check,
+    label:String,
+}
+
+fn safe_tool_label(raw:&str)->Option<String>{
+    let diagnostic=client::format_missing_compat_tool(raw);
+    client::missing_compat_tool_name(&diagnostic).map(str::to_owned)
+}
+
+// Catalog keys are not labels. A known x86 registration never acquires the
+// ARM64 name of another version. Unknown architecture is not guessed.
+fn catalog_label(tool:&CompatTool,arm64:bool)->String {
+    let key=safe_tool_label(&tool.name).unwrap_or_else(||t!("Unavailable").into());
+    let mut label=safe_tool_label(&tool.display).unwrap_or_else(||key.clone());
+    let marker=|s:&str|{let s=s.to_ascii_lowercase();s.contains("arm64")||s.contains("aarch64")};
+    if matches!(tool.app_id,Some(1_493_710|4_628_710)) {
+        if marker(&label){label=key.clone();}
+        label.push_str(" (x86-64)");
+    } else if arm64 && !marker(&label) {
+        label.push_str(" (ARM64)");
+    }
+    label
+}
+
+fn catalog_rows(root:&Path,source:&Source,tools:Vec<CompatTool>)->Vec<CatalogChoice>{
+    let mut seen=std::collections::HashSet::new();
+    let rows:Vec<_>=tools.into_iter().filter(|tool|
+        !matches!(tool.name.as_str(),""|client::NATIVE|client::DEFAULT_PROTON)
+        && safe_tool_label(&tool.name).is_some() && seen.insert(tool.name.to_ascii_lowercase()))
+        .map(|tool|{
+            let (runtime,witness,issue)=inspect_tool(root,&tool,Issue::Missing);
+            let label=catalog_label(&tool,witness.arm64);
+            CatalogChoice{check:Check{choice:Some(tool.name.clone()),tool:Some(tool),runtime,
+                witness:Some(witness),linux:false,issue,source:Some(source.clone())},label}
+        }).collect();
+    finish_catalog_rows(rows)
+}
+
+fn finish_catalog_rows(mut rows:Vec<CatalogChoice>)->Vec<CatalogChoice>{
+    let mut counts=std::collections::HashMap::new();
+    for row in &rows {*counts.entry(row.label.clone()).or_insert(0usize)+=1;}
+    for row in &mut rows {
+        if counts.get(&row.label).copied().unwrap_or(0)>1 {
+            if let Some(key)=row.check.choice.as_deref(){row.label.push_str(&format!(" ({key})"));}
+        }
+    }
+    rows.sort_by_key(|r|(r.check.issue.is_some(),!r.check.witness.as_ref().is_some_and(|w|w.arm64)));
+    rows
+}
+
+fn catalog_focus_id(visit:Id,choice:Option<&str>,witness:Option<&ToolWitness>)->Id {
+    visit.with(("choice",choice,witness))
+}
+
+#[derive(Clone)]
 struct Picker {
     visit: Id,
     first_frame: u64,
@@ -275,6 +405,8 @@ struct Picker {
     opener: Option<Id>,
     review_scroll: f32,
     saved: Check,
+    catalog: Vec<CatalogChoice>,
+    default_check: Option<Check>,
     draft: Option<Check>,
     changed: bool,
     save_failed: bool,
@@ -366,13 +498,17 @@ fn description(check: &Check) -> String {
         None => t!("Automatic").to_string(),
         Some(client::NATIVE) => t!("Native (Linux)").to_string(),
         Some(client::DEFAULT_PROTON) => t!("Default Proton").to_string(),
-        Some(name) => pinned_label(name).unwrap_or_else(||
+        Some(name) => safe_tool_label(name).unwrap_or_else(||
             t!("Saved compatibility tool unavailable. Choose Automatic or an installed tool, then refresh.").to_owned()),
     };
     let label = if check.linux {
         t!("Linux games built for x86 may need FEX and guest libraries.").to_string()
     } else if let Some(tool) = &check.tool {
-        clean(&tool.display)
+        let mut label=catalog_label(tool,check.witness.as_ref().is_some_and(|w|w.arm64));
+        if let Some(key)=safe_tool_label(&tool.name) && key!=name && key!=label {
+            label.push_str(&format!(" ({key})"));
+        }
+        label
     } else {
         String::new()
     };
@@ -568,7 +704,7 @@ fn row(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32, key: Id, icon: &str
         suppress_outer_ring_if_steam(bp, true, hit.focused);
         let p = ui.painter();
         let r = zoo::scale_radius(zoo::CARD_RADIUS_CSS, f.s);
-        let is_selected = !status.is_empty();
+        let is_selected = !status.is_empty() && status != t!("Unavailable");
         let (fill, ink, sub_ink, border, icon_color) = steam_row_colors(hit.focused, is_selected);
         if hit.focused {
             zoo::paint_button_focus_shadow(p, rect, f.s);
@@ -714,32 +850,21 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
             let checked = source(bp, f, id, dir);
             let native = checked.as_ref().ok().and_then(|s| s.native);
             let saved = Check::read(id, checked.clone(), current);
-            let default = if native.is_some_and(|(_, win)| win) {
-                // The generic menu cache may still describe a removed tool.
-                let default = Check::read(id, checked.clone(), Some(client::DEFAULT_PROTON.into()));
-                default.tool.as_ref().filter(|_| default.issue.is_none()).map(|t| clean(&t.display))
-            } else {
-                None
-            };
-            let mut builds = Vec::new();
-            if checked.is_ok() && !matches!(native, Some((_, false)))
-                && let Some(root) = local::find_steam_root()
-            {
-                // Keep the first matching registration, just like named_tool.
-                let mut seen = std::collections::HashSet::new();
-                for tool in compat::compat_tools(&root) {
-                    if !matches!(tool.name.as_str(), "" | client::NATIVE | client::DEFAULT_PROTON)
-                        && seen.insert(tool.name.to_ascii_lowercase())
-                    {
-                        builds.push((tool.name, clean(&tool.display)));
-                    }
-                }
-            }
-            bp.compat_cache = Some((id, native, default, builds));
+            let default_check=native.is_some_and(|(_,win)|win).then(||
+                Check::read(id,checked.clone(),Some(client::DEFAULT_PROTON.into())))
+                .filter(|check|check.issue.is_none()&&check.tool.is_some());
+            let default=default_check.as_ref().and_then(|check|check.tool.as_ref().map(|tool|
+                catalog_label(tool,check.witness.as_ref().is_some_and(|w|w.arm64))));
+            let catalog=if let Ok(current_source)=&checked
+                && !matches!(native,Some((_,false))) && let Some(root)=local::find_steam_root() {
+                catalog_rows(&root,current_source,compat::compat_tools(&root))
+            } else {Vec::new()};
+            let builds=catalog.iter().filter_map(|r|r.check.choice.clone().map(|name|(name,r.label.clone()))).collect();
+            bp.compat_cache=Some((id,native,default,builds));
             let emulation = load_emulation_preset_at(&device_emulation::store_path(), id);
             Picker {
                 visit, first_frame: frame, seen_frame: frame, review_opened: frame,
-                opener, review_scroll: 0.0, saved, draft: None, changed: false,
+                opener, review_scroll: 0.0, saved, catalog, default_check, draft: None, changed: false,
                 save_failed: false, emulation,
             }
         });
@@ -981,19 +1106,20 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
                 installed_group = true;
             }
             let selected = picker.saved.matches(choice);
-            let item = visit.with(("choice", choice));
+            let shown=if choice==Some(client::DEFAULT_PROTON){picker.default_check.as_ref()}
+                else {picker.catalog.iter().find(|r|r.check.choice.as_deref()==choice).map(|r|&r.check)};
+            let item=catalog_focus_id(visit,choice,shown.and_then(|r|r.witness.as_ref()));
             if picker.saved.prefer_choice(choice) {
                 bp.preferred = Some(item);
             }
-            let icon = match (selected, picker.saved.issue.is_some()) {
-                (true, true) => icons::WARNING,
-                (true, false) => icons::CHECK,
-                _ => icons::GEAR,
-            };
-            if row(bp, ui, f, y, item, icon, &label, if selected { t!("Selected") } else { "" }, input_ready)
+            let unavailable=shown.is_some_and(|r|r.issue.is_some());
+            let icon = if unavailable || (selected && picker.saved.issue.is_some()) {icons::WARNING}
+                else if selected {icons::CHECK} else {icons::GEAR};
+            let status=if selected {t!("Selected")}else if unavailable {t!("Unavailable")}else{""};
+            if row(bp, ui, f, y, item, icon, &label, status, input_ready)
                 && !selected {
                 let fresh = Check::read(id, source(bp, f, id, dir), choice.map(String::from));
-                picker.changed = fresh.source != picker.saved.source;
+                picker.changed = fresh.source != picker.saved.source || shown.is_some_and(|r|r!=&fresh);
                 picker.save_failed = false;
                 picker.review_scroll = 0.0;
                 picker.review_opened = frame;
@@ -1108,6 +1234,95 @@ mod tests {
         output.textures_delta.clear();
     }
 
+    fn synthetic_registration(key:&str,app:AppId,arm64:bool,version:u64,issue:Option<Issue>)->CatalogChoice {
+        let tool=CompatTool{app_id:Some(app),name:key.into(),display:"Same runtime label".into(),
+            dir:PathBuf::from("/synthetic/tool"),runtime_app:None};
+        let stamp=FileStamp{device:1,inode:version,mode:0o755,len:120,modified:(17,0),changed:(17,0)};
+        let witness=ToolWitness{key:key.into(),app:Some(app),directory:tool.dir.clone(),display:tool.display.clone(),
+            arm64,runtime_app:None,script:Some((tool.dir.join("entry"),stamp.clone())),
+            command_args:vec![],entry:None,directory_stamp:Some(stamp.clone()),version_stamp:Some(stamp),
+            manifest_stamp:None};
+        let label=catalog_label(&tool,arm64);
+        CatalogChoice{check:Check{choice:Some(key.into()),tool:Some(tool),runtime:None,witness:Some(witness),
+            linux:false,issue,source:None},label}
+    }
+
+    #[test]
+    fn w52_runtime_catalog_sorts_usable_and_disambiguates_version_not_label() {
+        let prefix="Synthetic-Proton-long-registration-".repeat(3);
+        let arm=synthetic_registration(&format!("{prefix}arm"),4628740,true,2,None);
+        let x86=synthetic_registration(&format!("{prefix}x86"),4628710,false,3,None);
+        let missing=synthetic_registration(&format!("{prefix}missing"),42,true,4,Some(Issue::Runtime));
+        let second=synthetic_registration(&format!("{prefix}second"),43,true,5,None);
+        let rows=finish_catalog_rows(vec![missing,x86,arm,second]);
+        assert_eq!(rows.len(),4);
+        assert!(rows[0].check.issue.is_none()&&rows[1].check.issue.is_none());
+        assert!(rows[0].check.witness.as_ref().unwrap().arm64&&rows[1].check.witness.as_ref().unwrap().arm64);
+        assert!(rows[2].label.contains("x86-64")&&!rows[2].label.contains("ARM64"));
+        assert_eq!(rows[3].check.issue,Some(Issue::Runtime));
+        assert_ne!(rows[0].label,rows[1].label);
+        assert!(rows[0].label.contains(rows[0].check.choice.as_ref().unwrap().as_str()));
+        let ctx=egui::Context::default();
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(Rect::from_min_size(pos2(0.0,0.0),vec2(800.0,720.0))),
+            ..Default::default()},|ui|{
+            for s in [1.0,1.25,1.42,1.5] {
+                for row in &rows{
+                    let layout=runtime_row_text(ui.painter(),360.0,s,&row.label,t!("Unavailable"));
+                    assert!(!layout.normal.elided&&!layout.emphasized.elided);
+                    assert_eq!(layout.normal.text(),row.label.as_str());
+                    assert!(layout.height>=layout.block_height+16.0*s);
+                }
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_runtime_inspects_declared_entry_not_unvalidated_proton_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture=tempfile::tempdir().unwrap();
+        let root=fixture.path();
+        let dir=root.join("tool");
+        std::fs::create_dir(&dir).unwrap();
+        let script=dir.join("proton");
+        std::fs::write(&script,b"fixture only").unwrap();
+        std::fs::set_permissions(&script,std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tool=CompatTool{app_id:Some(4628740),name:"synthetic-arm64".into(),display:"Fixture".into(),
+            dir:dir.clone(),runtime_app:None};
+        let (_,original,issue)=inspect_tool(root,&tool,Issue::Missing);
+        assert_eq!(issue,None);
+        assert!(original.script.is_some());
+        std::fs::write(dir.join("version"),b"second").unwrap();
+        let (_,updated,issue)=inspect_tool(root,&tool,Issue::Missing);
+        assert_eq!(issue,None);
+        assert_ne!(original,updated);
+        let manifest=dir.join("toolmanifest.vdf");
+        std::fs::write(&manifest,r#""manifest" { "commandline" "../../outside" }"#).unwrap();
+        let (_,invalid,issue)=inspect_tool(root,&tool,Issue::Missing);
+        assert_eq!(issue,Some(Issue::Missing));
+        assert!(invalid.script.is_none());
+    }
+
+    #[test]
+    fn w52_runtime_same_key_replacement_retires_old_review_and_return_identity() {
+        let old=synthetic_registration("proton_same",4628740,true,2,None).check;
+        let new=synthetic_registration("proton_same",4628740,true,3,None).check;
+        let visit=Id::new("same-account-visit");
+        let opener=catalog_focus_id(visit,old.choice.as_deref(),old.witness.as_ref());
+        let replacement=catalog_focus_id(visit,new.choice.as_deref(),new.witness.as_ref());
+        let refresh=visit.with("refresh");
+        assert_ne!(opener,replacement);
+        assert_eq!(apply_review(&old,&new,&None,&None,||panic!("stale version may not apply")),ApplyReview::Changed);
+        assert_eq!(review_return_row(opener,refresh,|id|id==replacement||id==refresh),Some(refresh));
+        assert_eq!(review_return_row(opener,refresh,|id|id==opener),Some(opener));
+        assert_eq!(apply_review(&new,&new,&None,&None,||true),ApplyReview::Saved);
+        let mut wrong=old.tool.clone().unwrap();
+        wrong.app_id=Some(4628710);
+        wrong.display="Misleading Proton (ARM64)".into();
+        let label=catalog_label(&wrong,false);
+        assert!(label.contains("x86-64")&&!label.contains("ARM64"));
+    }
+
     #[test]
     fn w37_runtime_review_keeps_cancel_and_apply_inside_small_scaled_view() {
         let view = Rect::from_min_size(pos2(18.0, 36.0), vec2(644.0, 264.0));
@@ -1174,7 +1389,7 @@ mod tests {
 
     #[test]
     fn w37_runtime_apply_never_saves_a_stale_choice_or_closes_on_write_failure() {
-        let draft = Check { choice: Some("name".into()), tool: None, runtime: None,
+        let draft = Check { choice: Some("name".into()), tool: None, runtime: None, witness:None,
             linux: false, issue: None, source: None };
         let stale = Check { issue: Some(Issue::Library), ..draft.clone() };
         assert_eq!(apply_review(&draft, &stale, &None, &None, || panic!("stale: no write")),
@@ -1215,7 +1430,7 @@ mod tests {
     #[test]
     fn removed_card_disallows_a_reset_from_an_old_missing_tool_banner() {
         let pin = Some("GE-On-Card".to_owned());
-        let saved = Check { choice: pin.clone(), tool: None, runtime: None,
+        let saved = Check { choice: pin.clone(), tool: None, runtime: None, witness:None,
             linux: false, issue: Some(Issue::Missing), source: None };
         let detached = Check::read(17, Err(storage_issue(StorageError::Unavailable)), pin.clone());
         assert!(saved.can_reset_pin());
@@ -1249,6 +1464,7 @@ mod tests {
                 runtime_app: Some(4_185_400),
             }),
             runtime: Some("/card/runtime/_v2-entry-point".into()),
+            witness:None,
             linux: false,
             issue: None,
             source: None,
@@ -1401,7 +1617,7 @@ mod tests {
 
     #[test]
     fn runtime_or_storage_failure_keeps_pin_and_never_steals_repair_focus() {
-        let mut saved = Check { choice: Some("GE-fixture".into()), tool: None, runtime: None,
+        let mut saved = Check { choice: Some("GE-fixture".into()), tool: None, runtime: None, witness:None,
             linux: false, issue: Some(Issue::Missing), source: None };
         assert!(saved.can_reset_pin());
         assert!(!saved.prefer_choice(None));
@@ -1435,6 +1651,7 @@ mod tests {
             choice: Some("GE-Proton9-99".to_owned()),
             tool: None,
             runtime: None,
+            witness:None,
             linux: false,
             issue: Some(Issue::Missing),
             source: None,
