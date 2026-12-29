@@ -5333,7 +5333,7 @@ fn trigger_scoped_replay(app: &mut SteamApp, now: f64, uncovered: bool, queued: 
         // Existing real authorization, active manager scope and 30s save
         // admission are still the sole authority. A stamp is not a grant.
         if let Err(reason) = request_recording_control_inner(app, RecordingSurface::Hotkey,
-            RecordingUiAction::SaveRecent, Some(&queued.target.scope)) {
+            RecordingUiAction::SaveRecent, Some(&queued.target.scope), false) {
             app.toast(now, t!("Recording"), i18n::tr(reason));
         }
     }
@@ -5529,7 +5529,16 @@ pub(crate) fn fence_recording_cover(app: &mut SteamApp, ordinary_menu: bool) {
             owner, app.state.launch_epoch, launch))
     {
         let now = Instant::now();
-        seal_recording_tail(&mut manager, &mut app.recording_ui, launch, now, true);
+        // Only the synchronous new cover can mint an offer. ROOT's last
+        // actual uncovered observation must still be fresh and agree with
+        // the current capture lease and exact output -- no late poll proof.
+        let witness = app.bigpicture.save30_witness.take();
+        let offer = witness.as_ref().is_some_and(|proof| {
+            proof.matches_cover(launch, app.state.launch_epoch, now,
+                app.recording_ui.target(launch), manager.active_scope().as_ref())
+                && recording_uncovered(app, &app.bigpicture, proof.scope.app_id, proof.frame_time)
+        });
+        seal_recording_tail(&mut manager, &mut app.recording_ui, launch, now, true, offer);
         observe_recording_cover(&mut manager, &app.recording_ui, launch, now, true);
     } else {
         clear_property_recording_review();
@@ -5545,11 +5554,20 @@ fn seal_recording_tail(
     launch: Option<RecordingIdentity>,
     now: Instant,
     precover: bool,
+    offer: bool,
 ) {
     let Some(scope) = manager.active_scope().filter(|s| Some(recording_scope_identity(s)) == launch) else {
         return;
     };
     match effective_recording_mode(launch, manager.config().mode) {
+        RecordingMode::Background if precover && offer && ui.target(launch) == Some(&scope)
+            && !ui.has_review() && !ui.recent_busy(launch) =>
+        {
+            manager.fence_replay_offer_for_cover(&scope);
+            if manager.covered_replay_offer_ms(&scope).is_some_and(|ms| ms > 0) {
+                ui.remember_seal(scope, now);
+            }
+        }
         RecordingMode::Background if precover => manager.fence_replay_for_cover(&scope),
         // A poll can observe an already-visible cover but cannot prove that
         // it arrived before the overlay. Never preserve a new job in that path.
@@ -5630,8 +5648,16 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
     let (notices, mode, saving_before_drain) = {
         let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
         let mode = effective_recording_mode(launch, manager.config().mode);
-        let timed_out = app.recording_ui.expire(instant, mode);
+        // Leaving the ordinary menu, expiry or a mode change burns only an
+        // unspent offer. Previously admitted workers keep the old drain rules.
         let hard = boundary || private || launch.is_none() || mode == RecordingMode::Off || (!uncovered && !covered);
+        if !hard && (mode != RecordingMode::Background || !covered || !ordinary_menu
+            || app.recording_ui.sealed(launch, instant).is_none())
+            && app.recording_ui.retire_replay_offer()
+        {
+            manager.clear_sealed_replay();
+        }
+        let timed_out = app.recording_ui.expire(instant, mode);
         let revoke_publication = hard_recording_boundary(current_owner, launch, hard);
         if timed_out || !app.recording_ui.has_review() || hard {
             clear_property_recording_review();
@@ -5652,7 +5678,7 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
             if revoke_publication { manager.clear_sealed_replay(); }
             manager.observe_running_scope(None);
         } else if covered {
-            seal_recording_tail(&mut manager, &mut app.recording_ui, launch, instant, false);
+            seal_recording_tail(&mut manager, &mut app.recording_ui, launch, instant, false, false);
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let observed = {
@@ -5778,7 +5804,7 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
                     && evidence.sealed_replay_ms.is_some_and(|ms| ms > 0))
         {
             app.bigpicture.save30_witness = Some(Save30Witness {
-                scope, frame_time: now, login_generation: app.state.launch_epoch,
+                scope, frame_time: now, login_generation: app.state.launch_epoch, observed_at: instant,
             });
         }
         (notices, mode, saving_before_drain)
@@ -5868,7 +5894,8 @@ fn publication_matches(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RecordingUiAction {
-    Review, Confirm, Cancel, Revoke, SaveRecent, SaveManual(u64), DiscardManual(u64),
+    Review, Confirm, Cancel, Revoke, SaveRecent, SaveCoveredReplay(Instant),
+    SaveManual(u64), DiscardManual(u64),
 }
 
 pub(crate) struct RecordingControlSnapshot {
@@ -5996,6 +6023,21 @@ fn project_recording_controls(
         active, review_ready, elapsed))
 }
 
+fn covered_replay_control_offer(
+    ui: &crate::app::client_lifecycle::RecordingUiLifecycle,
+    launch: Option<RecordingIdentity>, mode: RecordingMode, surface: RecordingSurface,
+    public_scene: bool, now: Instant,
+    trusted_duration: impl FnOnce(&RecordingScope) -> Option<u64>,
+) -> Option<(Instant, u64)> {
+    if !public_scene || surface != RecordingSurface::QuickAccess || mode != RecordingMode::Background {
+        return None;
+    }
+    let scope = ui.sealed_for_save(launch, now)?;
+    let ticket = ui.sealed_ticket(launch, now)?;
+    let ms = trusted_duration(scope).filter(|ms| *ms > 0)?;
+    Some((ticket, ms))
+}
+
 fn recording_controls_snapshot(
     app: &SteamApp, surface: RecordingSurface, manager: &RecordingManager,
     launch: Option<RecordingIdentity>, mode: RecordingMode, state: Option<RecordingState>,
@@ -6006,6 +6048,9 @@ fn recording_controls_snapshot(
     let sealed = app.recording_ui.sealed(launch, now);
     let pending_replay = mode == RecordingMode::Background && app.recording_ui.recent_busy(launch)
         && covered_replay_for_launch(manager, launch).is_some();
+    let covered_offer = covered_replay_control_offer(&app.recording_ui, launch, mode, surface,
+        !app.recording_private_surface() && !app.demo && !app.exiting, now,
+        |scope| manager.covered_replay_offer_ms(scope));
     let manual_ticket = if mode == RecordingMode::Manual && !app.recording_ui.recent_busy(launch) {
         app.recording_ui.sealed_manual(launch, now)
             .and_then(|(scope, ticket)| (manager.sealed_manual_ticket(scope) == Some(ticket)).then_some(ticket))
@@ -6021,12 +6066,12 @@ fn recording_controls_snapshot(
         review_elsewhere,
         can_review: review_ready && mode != RecordingMode::Off && !active && sealed.is_none()
             && !app.recording_ui.recent_busy(launch) && target.is_some(),
-        can_save: false, // an ordinary cover never issues a new background save ticket
-        sealed_ticket: None,
+        can_save: covered_offer.is_some(),
+        sealed_ticket: covered_offer.map(|(ticket, _)| ticket),
         manual_ticket,
-        savable_ms: None,
+        savable_ms: covered_offer.map(|(_, ms)| ms),
         recent: app.recording_ui.recent_state_at(launch, now),
-        can_revoke: active || pending_replay,
+        can_revoke: active || pending_replay || covered_offer.is_some(),
         elapsed,
         app_id: target.map(|scope| scope.app_id),
     }
@@ -6039,11 +6084,41 @@ pub(crate) fn recording_game_status(app: &SteamApp) -> (bool, u64) {
 
 pub(crate) fn request_recording_control(app: &mut SteamApp, surface: RecordingSurface,
     action: RecordingUiAction) -> Result<(), &'static str> {
-    request_recording_control_inner(app, surface, action, None)
+    request_recording_control_inner(app, surface, action, None, false)
+}
+
+/// The native drawer temporarily takes both ROOT and QuickAccess out of
+/// app.bigpicture. Only the live, focused QAM painter can pass its real
+/// sheet and context after its own fresh contact/row admission.
+pub(super) fn request_qam_covered_replay(app: &mut SteamApp, bp: &BigPicture,
+    ctx: &egui::Context, ticket: Instant) -> Result<(), &'static str>
+{
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let (_, app_id, _) = recording_identity(app).ok_or("Recording scope changed or expired")?;
+        if !bp.active || !bp.in_game_normal_play() || bp.playback != Playback::Steam(app_id)
+            || !bp.is_steam_skin() || bp.menu.is_some() || bp.chat_input_blocked
+            || bp.focus_arbitrator.active_layer() != focus_arbitrator::ForegroundLayer::RightQam
+            || bp.recording_drawer_blocked() || recording_private_cover(app, bp)
+            || app.overlay.recording_covers_game() || app.demo || app.exiting
+            || !crate::odin_session::is_drm_session()
+            || qam_visible_configure_generation(ctx, true).is_none_or(|generation| generation == 0)
+            || !handoff::focused(ctx) || ctx.will_discard() || ctx.current_pass_index() != 0
+            || settings::quick_chat_host::private_surface(bp, ctx)
+        {
+            return Err("Recording scope changed or expired");
+        }
+        request_recording_control_inner(app, RecordingSurface::QuickAccess,
+            RecordingUiAction::SaveCoveredReplay(ticket), None, true)
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = (app, bp, ctx, ticket); Err("No authorized saved replay is available") }
 }
 
 fn request_recording_control_inner(app: &mut SteamApp, surface: RecordingSurface,
-    action: RecordingUiAction, replay_scope: Option<&RecordingScope>) -> Result<(), &'static str> {
+    action: RecordingUiAction, replay_scope: Option<&RecordingScope>,
+    admitted_qam_scene: bool) -> Result<(), &'static str>
+{
     if surface == RecordingSurface::RunningMenu && action != RecordingUiAction::SaveRecent {
         // This surface has no consent rows; opening it cannot issue a grant.
         return Err("Recording state changed");
@@ -6051,6 +6126,10 @@ fn request_recording_control_inner(app: &mut SteamApp, surface: RecordingSurface
     if action == RecordingUiAction::Cancel {
         clear_property_recording_review();
         app.recording_ui.cancel();
+        if app.recording_ui.retire_replay_offer() {
+            let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+            manager.clear_sealed_replay();
+        }
         return Ok(());
     }
     let property_pending = property_recording_review().lock().unwrap_or_else(|e| e.into_inner()).is_some();
@@ -6102,14 +6181,30 @@ fn request_recording_control_inner(app: &mut SteamApp, surface: RecordingSurface
             app.recording_ui.cancel();
             Ok(())
         }
+        RecordingUiAction::SaveCoveredReplay(ticket) if mode == RecordingMode::Background
+            && surface == RecordingSurface::QuickAccess && admitted_qam_scene && replay_scope.is_none()
+            && !property_pending && !app.recording_private_surface() =>
+        {
+            let scope = app.recording_ui.replay_scope_for_ticket(launch, ticket, instant)
+                .ok_or("Recording scope changed or expired")?.clone();
+            if manager.covered_replay_offer_ms(&scope).is_none_or(|ms| ms == 0) {
+                return Err("No authorized saved replay is available");
+            }
+            let admission = manager.save_covered_replay_scoped(&scope, 30)?;
+            app.recording_ui.record_recent_admission(admission.scope, admission.job_id, true);
+            Ok(())
+        }
         RecordingUiAction::Revoke => {
             let active = manager.active_scope().filter(|scope| Some(recording_scope_identity(scope)) == launch);
+            let unspent_replay = mode == RecordingMode::Background
+                && app.recording_ui.sealed_for_save(launch, instant).is_some_and(|scope|
+                    manager.covered_replay_offer_ms(scope).is_some_and(|ms| ms > 0));
             // A sealed manual tail has its own exact UI ticket. A stale generic
             // Stop cannot publish or erase a different pending recording.
             if mode == RecordingMode::Manual && active.is_none() {
                 return Err("No active recording; use the current saved recording review");
             }
-            if active.is_none() && covered_replay_for_launch(&manager, launch).is_none() {
+            if active.is_none() && !unspent_replay && covered_replay_for_launch(&manager, launch).is_none() {
                 return Err("No active recording");
             }
             clear_property_recording_review();
@@ -6181,11 +6276,25 @@ fn live_replay_scope(
     active.filter(|scope| Some(recording_scope_identity(scope)) == launch && observed == Some(scope))
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 struct Save30Witness {
     scope: RecordingScope,
     frame_time: f64,
     login_generation: u64,
+    observed_at: Instant,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl Save30Witness {
+    fn matches_cover(&self, launch: Option<RecordingIdentity>, generation: u64, now: Instant,
+        target: Option<&RecordingScope>, active: Option<&RecordingScope>) -> bool
+    {
+        generation != 0 && self.login_generation == generation && self.frame_time.is_finite()
+            && Some(recording_scope_identity(&self.scope)) == launch
+            && now.checked_duration_since(self.observed_at).is_some_and(|age|
+                age <= std::time::Duration::from_millis(750))
+            && target == Some(&self.scope) && active == Some(&self.scope)
+    }
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -6388,6 +6497,60 @@ mod w20_recording_wake_tests {
         assert_eq!(&seen[..], &[17, 5]);
         assert!(!fifo.poll(&mut seen));
         assert_eq!(&seen[..], &[17, 5]);
+    }
+
+    #[test]
+    fn w50_precover_witness_requires_fresh_exact_owner_login_launch_and_output() {
+        let now = Instant::now();
+        let game = RecordingScope { account: 11, app_id: 42, session: 3, output: "fixture".into() };
+        let launch = Some(recording_scope_identity(&game));
+        let proof = Save30Witness { scope: game.clone(), observed_at: now, frame_time: 1.0, login_generation: 4 };
+        let changed = RecordingScope { output: "other".into(), ..game.clone() };
+        assert!(proof.matches_cover(launch, 4, now, Some(&game), Some(&game)));
+        assert!(!proof.matches_cover(launch, 5, now, Some(&game), Some(&game)));
+        assert!(!proof.matches_cover(Some((11, 42, 4)), 4, now, Some(&game), Some(&game)));
+        assert!(!proof.matches_cover(Some((12, 42, 3)), 4, now, Some(&game), Some(&game)));
+        assert!(!proof.matches_cover(launch, 4, now, Some(&changed), Some(&game)));
+        assert!(!proof.matches_cover(launch, 4, now, Some(&game), Some(&changed)));
+        assert!(!proof.matches_cover(launch, 4, now, Some(&game), None));
+        assert!(!proof.matches_cover(launch, 4, now + std::time::Duration::from_millis(751),
+            Some(&game), Some(&game)));
+    }
+
+    #[test]
+    fn w50_covered_replay_projection_never_substitutes_an_unavailable_manager_or_scene() {
+        use crate::app::client_lifecycle::RecordingUiLifecycle;
+
+        let now = Instant::now();
+        let game = RecordingScope { account: 11, app_id: 42, session: 3, output: "fixture".into() };
+        let launch = Some(recording_scope_identity(&game));
+        let mut ui = RecordingUiLifecycle::default();
+        ui.bind_session(Some(11), 1, launch);
+        ui.observe(&game);
+        let available = |scope: &RecordingScope| (scope == &game).then_some(12345);
+        let project = |u: &RecordingUiLifecycle| covered_replay_control_offer(
+            u, launch, RecordingMode::Background, RecordingSurface::QuickAccess, true, now, available);
+        assert!(project(&ui).is_none()); // a late poll alone is never the edge
+        ui.remember_seal(game.clone(), now);
+        let ticket = ui.sealed_ticket(launch, now).unwrap();
+        assert_eq!(project(&ui), Some((ticket, 12345)));
+        for surface in [RecordingSurface::Settings, RecordingSurface::RunningMenu,
+            RecordingSurface::Media, RecordingSurface::Hotkey] {
+            assert!(covered_replay_control_offer(&ui, launch, RecordingMode::Background,
+                surface, true, now, available).is_none());
+        }
+        for mode in [RecordingMode::Manual, RecordingMode::Off] {
+            assert!(covered_replay_control_offer(&ui, launch, mode, RecordingSurface::QuickAccess,
+                true, now, available).is_none());
+        }
+        assert!(covered_replay_control_offer(&ui, launch, RecordingMode::Background,
+            RecordingSurface::QuickAccess, false, now, available).is_none());
+        for ms in [None, Some(0)] {
+            assert!(covered_replay_control_offer(&ui, launch, RecordingMode::Background,
+                RecordingSurface::QuickAccess, true, now, |_| ms).is_none());
+        }
+        ui.record_recent_admission(game.clone(), 8, true);
+        assert!(project(&ui).is_none());
     }
 
     #[test]
