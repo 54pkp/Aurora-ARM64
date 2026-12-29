@@ -931,6 +931,8 @@ pub(crate) struct ManagedRenderLane {
     /// Ingress time of the authenticated observed or release reply. A later
     /// ROOT poll, reopen, or another view must not extend its lifetime.
     pub received_at: Option<Instant>,
+    /// Scoped VRS diagnostic, never a submission sequence or authority.
+    pub half_rate_reason: Option<(client::ingame::wire::HalfRateReason, Instant)>,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ManagedRenderStatus {
@@ -985,7 +987,7 @@ impl RenderFeedback {
 }
 use crate::bigpicture::quick_access::perf_profile::{
     NATIVE_RENDER_FRESH, native_perf_selection_for_login, publish_native_frame_limit_scope,
-    publish_native_half_rate_at, retire_native_frame_limit_scope,
+    publish_native_half_rate_at, publish_native_half_rate_observation_at, retire_native_frame_limit_scope,
 };
 use client::perf_profile::{
     FpsLimit, NativePerfContext, NativePerfFeedback, NativePerfPhase, NativePerfTicket,
@@ -1331,7 +1333,7 @@ mod w36_tearing_host_tests {
             connection_generation: 5, resource_generation: 9, request_id: if allow { 12 } else { 13 },
             target: u32::from(allow), sequence: seq,
             evidence: Some(client::ingame::wire::RenderReply::TearingHintSent { submit_sequence: seq, allow }),
-            received_at: None }
+            received_at: None, half_rate_reason: None }
     }
 
     #[test]
@@ -1418,7 +1420,7 @@ mod w36_tearing_host_tests {
         for desired in [false, true] {
             for phase in [ManagedRenderPhase::Observed, ManagedRenderPhase::Released] {
                 let lane = ManagedRenderLane { phase, connection_generation: 7, request_id: 2,
-                    resource_generation: 4, target: u32::from(desired), sequence: 3, evidence: None, received_at: Some(now) };
+                    resource_generation: 4, target: u32::from(desired), sequence: 3, evidence: None, received_at: Some(now), half_rate_reason: None };
                 assert_eq!(tearing_view_for(desired, RenderLaneSample { lane, observed_at: now }, now), TearingView::Unconfirmed);
             }
         }
@@ -1527,7 +1529,7 @@ pub(crate) fn publish_managed_render_feedback(
         ).map(|f| (f, lane.observed_at));
         // The consumer suppresses an expired sequence without retiring its
         // whole live ticket, so a genuinely later sequence can still be shown.
-        let _ = publish_native_half_rate_at(target, context, value);
+        let _ = publish_native_half_rate_observation_at(target, context, value, lane.lane.half_rate_reason);
     }
 
     let pacing = if view.fps_limit.as_u32() == selected.target_fps
@@ -1629,7 +1631,7 @@ mod w20_native_render_delivery_tests {
         let now = Instant::now();
         let shade = ManagedRenderLane {
             connection_generation: 7, resource_generation: 8, request_id: 9,
-            phase: ManagedRenderPhase::Observed, target: 1, sequence: 20, received_at: Some(now),
+            phase: ManagedRenderPhase::Observed, target: 1, sequence: 20, received_at: Some(now), half_rate_reason: None,
             evidence: Some(RenderReply::Shaded {
                 submit_sequence: 20, image_index: 0, fragment_width: 1,
                 fragment_height: 2, covered_draws: 2,

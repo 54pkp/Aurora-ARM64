@@ -79,6 +79,8 @@ pub enum FromGame {
         tearing: bool,
     },
     RenderReply(RenderTicket, RenderReply),
+    /// Negotiated, read-only VRS observation. Never a grant or submission receipt.
+    HalfRateReadback { connection: u64, chain: u64, ticket: Option<RenderTicket>, reason: HalfRateReason },
     Resize { width: u32, height: u32 },
     /// Shift+Tab (or the game) opened or closed the overlay.
     Opened(bool),
@@ -215,6 +217,26 @@ pub enum RenderReply {
         per_chain_result: Option<i32>,
     },
 }
+/// V1 reasons deliberately contain no driver handles, arbitrary strings or grants.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum HalfRateReason {
+    Unknown, FeatureNotEnabled, RateUnavailable, TargetUnknown, ApplicationOwned,
+    NoObservedOpportunity, PrebuiltWithoutGrant, VariantFailed, WaitingForDraw, WaitingForSubmit,
+}
+impl HalfRateReason {
+    fn read(n: u8) -> io::Result<Self> {
+        use HalfRateReason::*;
+        Ok(match n {
+            0 => Unknown, 1 => FeatureNotEnabled, 2 => RateUnavailable, 3 => TargetUnknown,
+            4 => ApplicationOwned, 5 => NoObservedOpportunity, 6 => PrebuiltWithoutGrant,
+            7 => VariantFailed, 8 => WaitingForDraw, 9 => WaitingForSubmit, _ => return Err(bad()),
+        })
+    }
+    pub fn requires_ticket(self) -> bool {
+        matches!(self, Self::VariantFailed | Self::WaitingForDraw | Self::WaitingForSubmit)
+    }
+}
 impl RenderTicket {
     fn write(self, w: &mut W) {
         for v in [
@@ -271,6 +293,8 @@ const PUBLIC_SHOT_START: u8 = 20;
 const PUBLIC_SHOT_CHUNK: u8 = 21;
 const PUBLIC_SHOT_END: u8 = 22;
 const PUBLIC_SHOT_READY: u8 = 23;
+const HALF_RATE_READBACK: u8 = 24;
+const HALF_RATE_OBSERVER_V1: &[u8;4] = b"AVR\x01";
 pub const PUBLIC_SHOT_MAX_FRAME: usize = 64 << 20;
 pub const PUBLIC_SHOT_MAX_RGB: usize = 3840 * 2160 * 3;
 // Length prefix + kind + three u64 + offset + byte length; wire total <64KiB.
@@ -309,6 +333,21 @@ pub fn public_shot_config(body:&[u8])->Option<(u64,u64,u64)>{
     let cancel=r.u64().ok()?;
     r.end().ok()?;
     Some((connection,chain,cancel))
+}
+
+/// Append-only zero-hotkey feature negotiation; a previous layer simply
+/// ignores the unknown suffix and changes no hotkeys. Send only after Welcome.
+pub fn half_rate_observer_config(connection: u64) -> Vec<u8> {
+    let mut body = vec![CONFIG];
+    body.extend_from_slice(&[0; 10]);
+    body.extend_from_slice(HALF_RATE_OBSERVER_V1);
+    body.extend_from_slice(&connection.to_le_bytes());
+    body
+}
+pub fn half_rate_observer_opt_in(body: &[u8]) -> Option<u64> {
+    if body.len() != 23 || body[0] != CONFIG || body[1..11] != [0; 10]
+        || &body[11..15] != HALF_RATE_OBSERVER_V1 { return None; }
+    R(&body[15..]).nonzero().ok()
 }
 
 pub fn is_config_message(kind:u8)->bool{kind==CONFIG}
@@ -469,6 +508,14 @@ impl FromGame {
                 w.u8(*half_rate as u8);
                 w.u8(*pacing as u8);
                 w.u8(*tearing as u8);
+            }
+            FromGame::HalfRateReadback { connection, chain, ticket, reason } => {
+                w.u8(HALF_RATE_READBACK);
+                w.u8(1); // readback schema, independent of the existing offers/replies
+                w.u64(*connection); w.u64(*chain);
+                w.u8(ticket.is_some() as u8);
+                if let Some(t) = ticket { t.write(&mut w); }
+                w.u8(*reason as u8);
             }
             FromGame::RenderReply(ticket, reply) => {
                 w.u8(RENDER_REPLY);
@@ -668,6 +715,16 @@ impl FromGame {
                 };
                 r.end()?;
                 m
+            }
+            HALF_RATE_READBACK => {
+                if r.u8()? != 1 { return Err(bad()); }
+                let (connection, chain) = (r.nonzero()?, r.nonzero()?);
+                let ticket = if r.bool()? { Some(RenderTicket::read(&mut r)?) } else { None };
+                let reason = HalfRateReason::read(r.u8()?)?;
+                r.end()?;
+                if ticket.is_some_and(|t| t.connection_generation != connection || t.chain_generation != chain)
+                    || (reason.requires_ticket() && ticket.is_none()) { return Err(bad()); }
+                FromGame::HalfRateReadback { connection, chain, ticket, reason }
             }
             RENDER_REPLY => {
                 let t = RenderTicket::read(&mut r)?;
@@ -1298,6 +1355,35 @@ mod tests {
         assert!(FromGame::decode(&zero).is_err());
         assert!(FromGame::decode(&good[..good.len()-1]).is_err());
     }
+    #[test]
+    fn w52_half_rate_observer_is_opt_in_and_strictly_scoped() {
+        let cfg = half_rate_observer_config(7);
+        assert_eq!(half_rate_observer_opt_in(&cfg), Some(7));
+        assert!(matches!(ToGame::decode(&cfg).unwrap(), ToGame::Config {
+            overlay_vk: 0, shot_vk: 0, .. }));
+        for i in [1, 11, 14] {
+            let mut wrong = cfg.clone(); wrong[i] ^= 1;
+            assert!(half_rate_observer_opt_in(&wrong).is_none());
+        }
+        let t = RenderTicket { connection_generation: 7, launch_generation: 8,
+            output_generation: 9, chain_generation: 10, request_id: 11 };
+        let message = FromGame::HalfRateReadback { connection: 7, chain: 10,
+            ticket: Some(t), reason: HalfRateReason::VariantFailed };
+        let body = message.encode();
+        assert_eq!(FromGame::decode(&body).unwrap(), message);
+        for i in 0..body.len() { assert!(FromGame::decode(&body[..i]).is_err()); }
+        let mut wrong = body.clone(); wrong[1] = 2;
+        assert!(FromGame::decode(&wrong).is_err());
+        let mut wrong = body.clone(); wrong.push(0);
+        assert!(FromGame::decode(&wrong).is_err());
+        let invalid = FromGame::HalfRateReadback { connection: 7, chain: 11,
+            ticket: Some(t), reason: HalfRateReason::VariantFailed };
+        assert!(FromGame::decode(&invalid.encode()).is_err());
+        let invalid = FromGame::HalfRateReadback { connection: 7, chain: 10,
+            ticket: None, reason: HalfRateReason::WaitingForSubmit };
+        assert!(FromGame::decode(&invalid.encode()).is_err());
+    }
+
     #[test]
     fn versioned_layer_preserves_legacy_hello_and_never_upgrades_unknown_versions() {
         use super::*;
