@@ -199,13 +199,27 @@ fn sort_name_enter(enter: bool, before: bool, after: bool, inhibited: bool) -> S
     }
 }
 
-fn has_physical_sort_edit(ctx: &egui::Context) -> bool {
+fn is_physical_sort_mutation(event: &egui::Event) -> bool {
     use egui::{Event, Key};
-    ctx.input(|input| input.events.iter().any(|event| matches!(event,
-        Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut
+    matches!(event,
+        Event::Text(_) | Event::Paste(_)
         | Event::Key { key: Key::Backspace | Key::Delete | Key::Home | Key::End
             | Key::ArrowLeft | Key::ArrowRight, pressed: true, .. }
-    ) || matches!(event, Event::Key { key: Key::A, pressed: true, modifiers, .. } if modifiers.command)))
+    ) || matches!(event, Event::Key { key: Key::A, pressed: true, modifiers, .. } if modifiers.command)
+}
+
+fn has_physical_sort_edit(ctx: &egui::Context) -> bool {
+    ctx.input(|input| input.events.iter().any(|event| {
+        is_physical_sort_mutation(event) || matches!(event, egui::Event::Copy | egui::Event::Cut)
+    }))
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+enum SortNamePreedit {
+    #[default]
+    None,
+    Live,
+    Cleared,
 }
 
 /// Another Properties visit cannot consume the final event of a composition
@@ -214,31 +228,47 @@ fn has_physical_sort_edit(ctx: &egui::Context) -> bool {
 #[derive(Default)]
 struct SortNameNativeIme {
     offered: Option<u64>,
-    owns_preedit: bool,
+    preedit: SortNamePreedit,
     preview: String,
 }
 
 impl SortNameNativeIme {
+    fn retire_cleared(&mut self) -> bool {
+        if self.preedit != SortNamePreedit::Cleared {
+            return false;
+        }
+        // Leave the viewport's owed latch intact until the platform drains
+        // its final event. A different visit must not acquire this word.
+        self.preedit = SortNamePreedit::None;
+        true
+    }
+
     fn take(&mut self, ctx: &egui::Context, armed: bool) -> (String, bool) {
         use egui::{Event, ImeEvent};
         let key = Id::new(("w52-sort-name-ime-owed", ctx.viewport_id()));
         let mut owed = ctx.data(|d| d.get_temp::<bool>(key).unwrap_or(false));
         let frame = ctx.cumulative_frame_nr();
         let allowed = armed && self.offered.is_some_and(|f| f.checked_add(1) == Some(frame));
-        let mut claimed = !self.preview.is_empty();
+        let mut claimed = self.preedit == SortNamePreedit::Live;
         if !allowed {
-            self.owns_preedit = false;
+            self.preedit = SortNamePreedit::None;
             self.preview.clear();
         }
         let mut committed = String::new();
         ctx.input_mut(|input| {
+            let physical = allowed && input.events.iter().any(is_physical_sort_mutation);
+            // If an earlier batch already cleared the preview, independent
+            // physical editing wins even when the stale Commit arrives first
+            // in this batch. Enter is reserved separately and is not an edit.
+            let mut prefer_physical = physical && self.retire_cleared();
+            let mut accepted_commit = false;
             input.events.retain(|event| {
                 let Event::Ime(ime) = event else { return true };
                 claimed = true;
                 match ime {
                     ImeEvent::Preedit { text, .. } if !text.is_empty() => {
-                        if allowed && (!owed || self.owns_preedit) {
-                            self.owns_preedit = true;
+                        if allowed && (!owed || self.preedit != SortNamePreedit::None) {
+                            self.preedit = SortNamePreedit::Live;
                             self.preview = text.chars()
                                 .filter(|ch| !ch.is_control() && !matches!(*ch, '\u{2028}' | '\u{2029}'))
                                 .take(MAX_CHARS)
@@ -246,19 +276,27 @@ impl SortNameNativeIme {
                         }
                         owed = true;
                     }
-                    ImeEvent::Preedit { .. } => self.preview.clear(),
-                    ImeEvent::Commit(text) => {
-                        // The same owner must have witnessed a live preedit.
-                        // A bare or delayed Commit never becomes a new edit.
-                        if allowed && self.owns_preedit {
-                            committed.push_str(text);
+                    ImeEvent::Preedit { .. } => {
+                        self.preview.clear();
+                        if self.preedit != SortNamePreedit::None {
+                            self.preedit = SortNamePreedit::Cleared;
                         }
-                        self.owns_preedit = false;
+                    }
+                    ImeEvent::Commit(text) => {
+                        // A current word may legitimately clear its preview just
+                        // before Commit. A bare or retired tail has no owner.
+                        if allowed && self.preedit != SortNamePreedit::None {
+                            accepted_commit = true;
+                            committed.push_str(text);
+                        } else {
+                            prefer_physical |= physical;
+                        }
+                        self.preedit = SortNamePreedit::None;
                         self.preview.clear();
                         owed = false;
                     }
                     ImeEvent::Enabled | ImeEvent::Disabled => {
-                        self.owns_preedit = false;
+                        self.preedit = SortNamePreedit::None;
                         self.preview.clear();
                         owed = false;
                     }
@@ -267,6 +305,14 @@ impl SortNameNativeIme {
                 }
                 false
             });
+            if physical && !accepted_commit {
+                // A clear without a matching Commit also permits independent
+                // edits in its own batch. Do not swallow keys with a stale tail.
+                prefer_physical |= self.retire_cleared();
+                if prefer_physical && self.preedit == SortNamePreedit::None {
+                    claimed = false;
+                }
+            }
             if claimed {
                 input.events.retain(|event| !matches!(event, Event::Text(_) | Event::Paste(_)
                     | Event::Copy | Event::Cut | Event::Key { .. }));
@@ -338,7 +384,28 @@ impl Editor {
         let caret = osk::library_launcher_caret_at(
             painter, inner, &self.draft, w::font(16.0 * s), ink, self.keyboard.caret, at,
         );
+        let before = (self.keyboard.caret, self.keyboard.selected_all);
         self.keyboard.apply_launcher_caret(ui.ctx(), caret);
+        if before != (self.keyboard.caret, self.keyboard.selected_all) {
+            self.native_ime.retire_cleared();
+        }
+    }
+
+    fn edit_physical_draft(&mut self, ctx: &egui::Context, chinese_ui: bool) -> bool {
+        let physical_batch = has_physical_sort_edit(ctx);
+        let before = self.draft.clone();
+        let before_caret = (self.keyboard.caret, self.keyboard.selected_all);
+        osk::edit_template_search_physical(&mut self.keyboard, &mut self.draft, ctx, chinese_ui);
+        if normalized(&self.draft).is_none() {
+            self.draft = before.clone();
+            (self.keyboard.caret, self.keyboard.selected_all) = before_caret;
+            self.keyboard.discard_presses();
+            self.invalid = true;
+        } else if self.draft != before {
+            self.invalid = false;
+        }
+        physical_batch || self.draft != before
+            || (self.keyboard.caret, self.keyboard.selected_all) != before_caret
     }
 
     fn native_commit_draft(&mut self, text: &str) {
@@ -763,31 +830,11 @@ pub(super) fn draw(
             false
         };
         if armed {
-            let physical_batch = has_physical_sort_edit(&ctx);
-            let before = ed.draft.clone();
             let was_composing = ed.keyboard.composing();
-            let before_caret = (ed.keyboard.caret, ed.keyboard.selected_all);
-            if !native {
-                osk::edit_template_search_physical(
-                    &mut ed.keyboard,
-                    &mut ed.draft,
-                    &ctx,
-                    i18n::language() == i18n::Lang::SimplifiedChinese,
-                );
-                if normalized(&ed.draft).is_none() {
-                    ed.draft = before.clone();
-                    (ed.keyboard.caret, ed.keyboard.selected_all) = before_caret;
-                    ed.keyboard.discard_presses();
-                    ed.invalid = true;
-                } else if ed.draft != before {
-                    ed.invalid = false;
-                }
-            }
-            let physical_changed =
-                ed.draft != before || (ed.keyboard.caret, ed.keyboard.selected_all) != before_caret;
+            let edit_frame = native
+                || ed.edit_physical_draft(&ctx, i18n::language() == i18n::Lang::SimplifiedChinese);
             let composing = ed.keyboard.composing();
             let had_popup = ed.keyboard.has_extended_popup();
-            let edit_frame = native || physical_batch || physical_changed;
             let enter_action = sort_name_enter(enter, was_composing, composing,
                 edit_frame || had_popup || dir.is_some() || confirm || touching);
             apply = enter_action == SortNameEnter::Apply && !ed.invalid;
@@ -856,6 +903,9 @@ pub(super) fn draw(
                         ed.invalid = true;
                     } else if ed.draft != before {
                         ed.invalid = false;
+                    }
+                    if ed.draft != before || (ed.keyboard.caret, ed.keyboard.selected_all) != cursor {
+                        ed.native_ime.retire_cleared();
                     }
                     if out.hide {
                         close = true;
@@ -1231,7 +1281,8 @@ mod tests {
             let enter = take_enter(ui.ctx());
             let (text, native) = ed.native_ime.take(ui.ctx(), true);
             ed.native_commit_draft(&text);
-            result = (sort_name_enter(enter, false, false, native), enter);
+            let edit_frame = native || ed.edit_physical_draft(ui.ctx(), false);
+            result = (sort_name_enter(enter, false, false, edit_frame), enter);
             ed.native_ime.offered = Some(ui.ctx().cumulative_frame_nr());
         });
         output.textures_delta.clear();
@@ -1353,6 +1404,72 @@ mod tests {
         sort_ime_frame(&ctx, &mut next, vec![sort_preedit("xin")]);
         sort_ime_frame(&ctx, &mut next, vec![egui::Event::Ime(egui::ImeEvent::Commit("新".into()))]);
         assert_eq!(next.draft, "原名称新");
+    }
+
+    #[test]
+    fn w52_sort_name_cleared_preedit_retires_on_ordinary_edit() {
+        use egui::{Event, ImeEvent, Key, Modifiers};
+        for clear_in_edit_batch in [false, true] {
+            let ctx = egui::Context::default();
+            let mut ed = ime_editor((7, 3, 42, 1, 0), "甲乙");
+            sort_ime_frame(&ctx, &mut ed, vec![]);
+            sort_ime_frame(&ctx, &mut ed, vec![sort_preedit("jiu")]);
+            let mut edit = Vec::new();
+            if clear_in_edit_batch {
+                edit.push(sort_preedit(""));
+            } else {
+                sort_ime_frame(&ctx, &mut ed, vec![sort_preedit("")]);
+                assert_eq!(ed.native_ime.preedit, SortNamePreedit::Cleared);
+            }
+            edit.push(Event::Key {
+                key: Key::ArrowLeft,
+                physical_key: Some(Key::ArrowLeft),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+            sort_ime_frame(&ctx, &mut ed, edit);
+            assert_eq!(ed.keyboard.caret, 1);
+            assert_eq!(ed.native_ime.preedit, SortNamePreedit::None);
+            assert_eq!(sort_ime_frame(&ctx, &mut ed, vec![
+                Event::Ime(ImeEvent::Commit("旧".into())),
+                Event::Text("X".into()),
+                sort_enter(true),
+            ]), SortNameEnter::None);
+            assert_eq!(ed.draft, "甲X乙");
+            sort_ime_frame(&ctx, &mut ed, vec![sort_preedit("xin")]);
+            sort_ime_frame(&ctx, &mut ed, vec![
+                sort_preedit(""), Event::Ime(ImeEvent::Commit("新".into())),
+                Event::Text("duplicate".into()),
+            ]);
+            assert_eq!(ed.draft, "甲X新乙");
+        }
+    }
+
+    #[test]
+    fn w52_sort_name_late_tail_and_typing_share_a_batch_without_crossing_games() {
+        use egui::{Event, ImeEvent};
+        for switch_app in [false, true] {
+            for commit_first in [false, true] {
+                let ctx = egui::Context::default();
+                let mut ed = ime_editor((7, 3, 42, 1, 0), "甲");
+                sort_ime_frame(&ctx, &mut ed, vec![]);
+                sort_ime_frame(&ctx, &mut ed, vec![sort_preedit("jiu")]);
+                sort_ime_frame(&ctx, &mut ed, vec![sort_preedit("")]);
+                if switch_app {
+                    ed = ime_editor((7, 3, 43, 2, 1), "乙");
+                    sort_ime_frame(&ctx, &mut ed, vec![]);
+                }
+                let mut events = vec![
+                    Event::Ime(ImeEvent::Commit("旧".into())), Event::Text("X".into()),
+                ];
+                if !commit_first {
+                    events.reverse();
+                }
+                assert_eq!(sort_ime_frame(&ctx, &mut ed, events), SortNameEnter::None);
+                assert_eq!(ed.draft, if switch_app { "乙X" } else { "甲X" });
+            }
+        }
     }
 
     #[test]
