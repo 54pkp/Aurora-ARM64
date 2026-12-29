@@ -7033,3 +7033,5 @@
 "Limited Internet access" = "互联网访问受限"
 "Recording directory changed" = "录制目录已更改"
 "Move status pending. Check both libraries." = "移动结果待确认。请检查两个库。"
+"Measured CPU frequency" = "CPU 实测频率"
+"Game mouse calibration unavailable. Input test only." = "暂不支持校准游戏中的鼠标控制。仅可测试输入。"
