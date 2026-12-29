@@ -67,6 +67,7 @@ pub struct Server {
 /// One running launch: its game and the events waiting for its next Poll.
 struct Slot {
     app_id: AppId,
+    invite_lobby: crate::invite_receipt::LobbySeat,
     events: std::collections::VecDeque<(u128, GameEvent)>,
     text: TextRequests<(u128, GameEvent)>,
     next_event: u128,
@@ -79,7 +80,7 @@ struct Slot {
 impl Slot {
     fn new(app_id: AppId) -> Self {
         Self {
-            app_id, events: Default::default(), text: Default::default(), next_event: 0,
+            app_id, invite_lobby: Default::default(), events: Default::default(), text: Default::default(), next_event: 0,
             notify: tokio::sync::watch::channel(()).0,
             lifetime: tokio::sync::watch::channel(()).0,
         }
@@ -273,6 +274,39 @@ impl Server {
         let Ok(mut tokens) = self.tokens.lock() else { return false };
         let Some(slot) = tokens.get_mut(token) else { return false };
         slot.app_id == app && slot.push_launch_event(event)
+    }
+
+    // Private observation only. A newly registered launch always owns a
+    // separate volatile lobby seat, regardless of the same AppId/PID/lobby.
+    pub(crate) fn begin_invite_lobby_change(&self, token: &str, context: crate::invite_receipt::LobbyContext)
+        -> Option<crate::invite_receipt::LobbyChange> {
+        let slots = self.tokens.lock().ok()?;
+        let slot = slots.get(token).filter(|s| s.app_id == context.app)?;
+        slot.invite_lobby.begin(context)
+    }
+
+    pub(crate) fn revoke_invite_lobby(&self, token: &str, app: AppId) {
+        if let Ok(slots) = self.tokens.lock() {
+            if let Some(slot) = slots.get(token).filter(|s| s.app_id == app) {
+                slot.invite_lobby.revoke();
+            }
+        }
+    }
+
+    pub(crate) fn revoke_matching_invite_lobby(&self, token: &str,
+        context: crate::invite_receipt::LobbyContext, lobby: u64) {
+        if let Ok(slots) = self.tokens.lock() {
+            if let Some(slot) = slots.get(token).filter(|s| s.app_id == context.app) {
+                slot.invite_lobby.revoke_matching(context, lobby);
+            }
+        }
+    }
+
+    pub(crate) fn invite_lobby_witness(&self, token: &str, context: crate::invite_receipt::LobbyContext,
+        lobby: u64) -> Option<crate::invite_receipt::LobbyWitness> {
+        let slots = self.tokens.lock().ok()?;
+        let slot = slots.get(token).filter(|s| s.app_id == context.app)?;
+        slot.invite_lobby.witness(context, lobby)
     }
 
     /// Games running right now (for routing Steam's pushes).
@@ -1213,8 +1247,9 @@ pub fn lobby_set_owner(conn: &Connection, app_id: AppId, lobby: u64, owner: u64)
     let _ = mms_send(conn, app_id, EMSG_MMS_SET_LOBBY_OWNER, &CMsgClientMmsSetLobbyOwner { app_id: Some(app_id), steam_id_lobby: Some(lobby), steam_id_new_owner: Some(owner) });
 }
 
-pub fn lobby_invite(conn: &Connection, app_id: AppId, lobby: u64, user: u64) {
-    let _ = mms_send(conn, app_id, EMSG_MMS_INVITE_TO_LOBBY, &CMsgClientMmsInviteToLobby { app_id: Some(app_id), steam_id_lobby: Some(lobby), steam_id_user_invited: Some(user) });
+/// Successful local CM transport submission only, not remote delivery.
+pub fn lobby_invite(conn: &Connection, app_id: AppId, lobby: u64, user: u64) -> net::Result<()> {
+    mms_send(conn, app_id, EMSG_MMS_INVITE_TO_LOBBY, &CMsgClientMmsInviteToLobby { app_id: Some(app_id), steam_id_lobby: Some(lobby), steam_id_user_invited: Some(user) })
 }
 
 /// A P2P signalling message for another player, carried by Steam
