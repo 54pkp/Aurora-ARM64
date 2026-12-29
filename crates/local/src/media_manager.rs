@@ -633,8 +633,22 @@ pub fn clip_trim_limit_ms<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option
     measured_clip_bounds(r).map(|(limit, _)| limit)
 }
 
+/// Strict, bounded MP4 metadata check for our *newly produced* replay file.
+/// A sole, nonfragmented video's own presentation/media clock must be
+/// present; unlike generic imported-clip metadata, the movie/audio duration
+/// alone cannot stand in for its video end. This is not decoder proof.
+pub fn clip_mp4_video_limit_ms<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option<u64> {
+    measured_clip_bounds_mode(r, true).map(|(limit, _)| limit)
+}
+
 // (last whole millisecond, display seconds rounded up) from one bounded metadata read.
 fn measured_clip_bounds<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option<(u64, u32)> {
+    measured_clip_bounds_mode(r, false)
+}
+
+fn measured_clip_bounds_mode<R: std::io::Read + std::io::Seek>(
+    r: &mut R, require_mp4_video: bool,
+) -> Option<(u64, u32)> {
     use std::io::{Read, Seek, SeekFrom};
     fn bytes<const N: usize>(r: &mut impl Read) -> Option<[u8; N]> {
         let mut b = [0u8; N]; r.read_exact(&mut b).ok()?; Some(b)
@@ -908,10 +922,11 @@ fn measured_clip_bounds<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option<(
     let len = r.seek(SeekFrom::End(0)).ok()?;
     r.seek(SeekFrom::Start(0)).ok()?;
     if bytes::<4>(r)? == [0x1a, 0x45, 0xdf, 0xa3] {
-        ebml(r, len)
+        if require_mp4_video { None } else { ebml(r, len) }
     } else {
         let movie = mp4(r, 0, len)?;
         let video = mp4_video_bounds(r, len);
+        if require_mp4_video && video.is_none() { return None; }
         Some(video.map_or(movie, |video| (movie.0.min(video.0), movie.1.min(video.1))))
     }
 }
@@ -2373,6 +2388,7 @@ mod tests {
         assert_eq!(clip_duration_secs(&mut Cursor::new(&mp4)), Some(10));
         assert_eq!(clip_trim_limit_secs(&mut Cursor::new(&mp4)), Some(9));
         assert_eq!(clip_trim_limit_ms(&mut Cursor::new(&mp4)), Some(9401));
+        assert_eq!(clip_mp4_video_limit_ms(&mut Cursor::new(&mp4)), None); // movie only is not a newly proven replay
         mp4.pop();
         assert_eq!(clip_duration_secs(&mut Cursor::new(&mp4)), None);
         let mut webm = vec![0x1a,0x45,0xdf,0xa3,0x80,0x18,0x53,0x80,0x67,0xff,
@@ -2381,6 +2397,7 @@ mod tests {
         assert_eq!(clip_duration_secs(&mut Cursor::new(&webm)), Some(2));
         assert_eq!(clip_trim_limit_secs(&mut Cursor::new(&webm)), Some(1));
         assert_eq!(clip_trim_limit_ms(&mut Cursor::new(&webm)), Some(1500));
+        assert_eq!(clip_mp4_video_limit_ms(&mut Cursor::new(&webm)), None);
         assert_eq!(clip_duration_secs(&mut Cursor::new([0u8;256])), None);
     }
 
@@ -2438,18 +2455,26 @@ mod tests {
         };
         let mixed = movie(90_000, 900_000, 423_001, false, false, 480_000);
         assert_eq!(clip_trim_limit_ms(&mut Cursor::new(&mixed)), Some(4700));
+        assert_eq!(clip_mp4_video_limit_ms(&mut Cursor::new(&mixed)), Some(4700));
         assert_eq!(clip_duration_secs(&mut Cursor::new(&mixed)), Some(5));
         let short = movie(1000, 2000, 499, false, false, 480_000);
         assert_eq!(clip_trim_limit_ms(&mut Cursor::new(&short)), Some(499));
+        assert_eq!(clip_mp4_video_limit_ms(&mut Cursor::new(&short)), Some(499));
         assert_eq!(clip_duration_secs(&mut Cursor::new(&short)), Some(1));
         // A longer edited presentation must not extend beyond the decoder's
         // media-clock guard (4.50002083s, 4500 whole ms).
         let decoder_short = movie(90_000, 900_000, 630_000, false, false, 216_001);
         assert_eq!(clip_trim_limit_ms(&mut Cursor::new(&decoder_short)), Some(4500));
+        assert_eq!(clip_mp4_video_limit_ms(&mut Cursor::new(&decoder_short)), Some(4500));
+        // Full 30s real video vs longer movie/audio tail; newly produced replay
+        // must use the measured sole video bound rather than 30.150s movie.
+        let full = movie(1000, 30_150, 30_000, false, false, 1_440_000);
+        assert_eq!(clip_mp4_video_limit_ms(&mut Cursor::new(&full)), Some(30_000));
         for uncertain in [movie(90_000, 900_000, 0, false, false, 0),
             movie(90_000, 900_000, 423_001, true, false, 480_000),
             movie(90_000, 900_000, 423_001, false, true, 480_000)] {
             assert_eq!(clip_trim_limit_ms(&mut Cursor::new(&uncertain)), Some(10_000));
+            assert_eq!(clip_mp4_video_limit_ms(&mut Cursor::new(&uncertain)), None);
         }
     }
 

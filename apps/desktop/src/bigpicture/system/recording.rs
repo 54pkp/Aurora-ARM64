@@ -847,6 +847,19 @@ impl AsyncSaveStatus {
         })
     }
 
+    fn revoke_replays_for_scope(&self, scope: &RecordingScope) {
+        // An explicit stop may arrive after ordinary cover already fenced the
+        // capture source. Retire only that scope's admitted replay readers,
+        // never an unrelated manual finalizer or another session.
+        for job in self.replay_reads.keys() {
+            if self.scoped_pending.get(job) == Some(scope)
+                && let Some(permit) = self.save_permits.get(job)
+            {
+                permit.revoke();
+            }
+        }
+    }
+
     fn carry_precover_replays(&self, scope: &RecordingScope, ledger: &Arc<ReplayLedger>,
         frozen: &ReplayLedgerState, cutoff: Instant) -> Option<Instant>
     {
@@ -3408,7 +3421,19 @@ impl RecordingManager {
     /// Explicit stop or a hard boundary also cancels pending publication.
     pub(crate) fn stop_background_capture(&mut self) {
         #[cfg(target_os="linux")]
-        self.cancel_cover_offer();
+        {
+            let carried = self.covered.as_ref().filter(|cover| cover.background_replay)
+                .map(|cover| cover.scope.clone());
+            self.cancel_cover_offer();
+            if let Some(scope) = carried {
+                // background_armed is already false after the ordinary cover
+                // path. An explicit Stop is a hard boundary, not a second
+                // covered edge; cancel any still-unclaimed same-scope replay.
+                self.async_save.lock().unwrap_or_else(|e| e.into_inner())
+                    .revoke_replays_for_scope(&scope);
+                self.covered = None;
+            }
+        }
         if self.background_armed { self.revoke_save_permits(); }
         self.stop_background_capture_source();
     }
@@ -4664,6 +4689,40 @@ fn record_scoped_save_receipt(
 ) {
     let mut guard = async_save.lock().unwrap_or_else(|e| e.into_inner());
     if guard.completed.contains_key(&job_id){return;}
+    // A terminal callback cannot consume another job's admission, even if
+    // the game and output path happen to be identical. The true original
+    // worker may finish later with its own exact session.
+    match (guard.scoped_pending.get(&job_id), scope.as_ref()) {
+        (Some(admitted), Some(actual)) if admitted == actual && actual.valid()
+            && requested_app_id == Some(actual.app_id) && job_id != 0 => {}
+        (None, None) => {} // historical unscoped fixture
+        _ => return,
+    }
+    #[cfg(any(target_os="linux",test))]
+    let replay = guard.replay_reads.get(&job_id);
+    // The production worker already verifies the asset before reporting.
+    // This final in-memory boundary also refuses a scoped success lacking a
+    // measured duration, or a replay inconsistent with its frozen interval.
+    let (result, duration_ms, recovery_path) = match result {
+        Ok(Some(path)) if scope.is_some() => {
+            let duration_ok = duration_ms.is_some_and(|ms| ms > 0);
+            #[cfg(any(target_os="linux",test))]
+            let bounded = replay.is_none_or(|read| duration_ms.is_some_and(|ms|
+                replay_receipt_duration_valid(read.begin, read.end, ms))
+                && expected_path.as_ref() == Some(&path));
+            #[cfg(not(any(target_os="linux",test)))]
+            let bounded = true;
+            if duration_ok && bounded { (Ok(Some(path)), duration_ms, recovery_path) }
+            else {
+                // Never publish a suspect path as a successful or foreign
+                // asset. Existing verified recovery provenance is retained.
+                let retained = recovery_path.or_else(||
+                    (expected_path.as_ref() == Some(&path)).then_some(path));
+                (Err("Recording result duration disagrees with admitted interval"), None, retained)
+            }
+        }
+        result => (result, duration_ms, recovery_path),
+    };
     guard.scoped_pending.remove(&job_id);guard.save_permits.remove(&job_id);
     #[cfg(any(target_os="linux",test))]
     guard.replay_reads.remove(&job_id);
@@ -5593,16 +5652,60 @@ fn replay_output_matches_source(output_us:&[i64],source:&ReplaySourceCoverage,se
         ok
     })
 }
+// Native accepted PTS are stored in whole milliseconds; export uses the
+// native 1ms timebase and ffprobe prints microseconds. Permit only the two
+// timestamp rounding steps (plus its two-microsecond formatting quantum),
+// not the capture discontinuity budget, for the final sample's exposure.
+#[cfg(any(target_os="linux",test))]
+const REPLAY_TERMINAL_ROUNDING_US: u64 = 2_002;
+
+#[cfg(any(target_os="linux",test))]
+fn replay_receipt_duration_valid(begin: u64, end: u64, measured_ms: u64) -> bool {
+    let Some(requested) = end.checked_sub(begin) else { return false; };
+    let max = u64::from(DEFAULT_CLIP_DURATION_SECS)*1000;
+    requested > 0 && requested <= max && measured_ms > 0
+        && measured_ms <= requested.saturating_add(REPLAY_TERMINAL_ROUNDING_US/1000).min(max)
+}
+
+#[cfg(any(target_os="linux",test))]
+fn replay_metadata_duration_valid(begin:u64,end:u64,decoded_ms:u64,metadata_ms:u64)->bool {
+    replay_receipt_duration_valid(begin,end,decoded_ms)
+        && replay_receipt_duration_valid(begin,end,metadata_ms)
+        && decoded_ms.abs_diff(metadata_ms) <= REPLAY_TERMINAL_ROUNDING_US/1000
+}
+
+#[cfg(any(target_os="linux",test))]
+fn replay_output_tail_matches_source(video: ReplayVideoCoverage, source: &ReplaySourceCoverage,
+    begin: u64, end: u64) -> bool {
+    let (Some(&first), Some(&last)) = (source.pts_ms.first(), source.pts_ms.last()) else { return false; };
+    if first < begin || last >= end || first > last
+        || !replay_receipt_duration_valid(begin, end, video.duration_ms)
+    { return false; }
+    let Some(expected) = end.checked_sub(last).and_then(|ms| ms.checked_mul(1000)) else { return false; };
+    let Some(actual) = video.end_us.checked_sub(video.last_pts_us)
+        .and_then(|us| u64::try_from(us).ok()).filter(|&us| us > 0) else { return false; };
+    let Some(visible) = video.end_us.checked_sub(video.first_us)
+        .and_then(|us| u64::try_from(us).ok()) else { return false; };
+    let max = u64::from(DEFAULT_CLIP_DURATION_SECS)*1_000_000;
+    // A final packet with the right PTS but a padded/truncated presentation
+    // duration is not the captured half-open tail. Retain the measured
+    // terminal duration, never clamp an oversized artifact to 30s in metadata.
+    actual.abs_diff(expected) <= REPLAY_TERMINAL_ROUNDING_US
+        && visible <= max + 2
+}
+
 #[cfg(target_os="linux")]
-fn probe_replay_video_duration(probe:&Path,stage:&Path,length:u64,decoded_frames:u64,
+fn probe_replay_video_duration(probe:&Path,stage:&Path,begin:u64,end:u64,decoded_frames:u64,
     source:ReplaySourceCoverage,segments:usize,current:&impl Fn()->bool)->Option<ReplayVideoCoverage>{
+    let length = end.checked_sub(begin)?;
     let file=fs::File::open(stage).ok()?;
     let report=bounded_media_output_with_input(media_command(probe).args(["-v","error","-protocol_whitelist","file",
         "-format_whitelist",TRIM_FORMATS,"-select_streams","v:0","-show_packets",
         "-show_entries","packet=pts_time,duration_time,flags:format=start_time","-of","compact=p=1:nk=0",
         "-i","/proc/self/fd/0"]),Duration::from_secs(8),current,file.into(),512*1024)?;
     let (video,pts_us)=replay_output_video_timeline(&report,length,decoded_frames)?;
-    replay_output_matches_source(&pts_us,&source,segments).then_some(video)
+    (replay_output_matches_source(&pts_us,&source,segments)
+        && replay_output_tail_matches_source(video,&source,begin,end)).then_some(video)
 }
 // Audio proof for the finalized replay MP4. Both tracks use the same absolute
 // container clock. Keep exact 48kHz sample ticks; an AAC track label, packet
@@ -5809,7 +5912,8 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,mut read:Repla
         if !current(){return Err("Recording publication authorization revoked");}
         let used=saved_recording_usage(root).map_err(|_|"Recording quota unavailable")?.saved_bytes;
         quota.check(used,1)?; // early worker hint only; final size is authoritative
-        let begin=read.begin;let length=read.end.checked_sub(begin).ok_or("Invalid replay interval")?;
+        let begin=read.begin;let end=read.end;
+        let length=end.checked_sub(begin).ok_or("Invalid replay interval")?;
         let offset=begin.checked_sub(selected.first().ok_or("No closed replay fragments")?.start_ms).ok_or("Invalid replay start")?;
         let mut snapshots=Vec::new();
         for seg in &selected{
@@ -5890,10 +5994,20 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,mut read:Repla
         if !current(){return Err("Recording publication authorization revoked");}
         let (mux_duration,decoded_frames)=decoded.ok_or("Replay output could not be decoded")?;
         if !tail_output_duration_ok(mux_duration,length){return Err("Replay mux duration differs from requested captured interval");}
-        let coverage=probe_replay_video_duration(probe,&stage,length,decoded_frames,coverage,selected.len(),&current);
+        let coverage=probe_replay_video_duration(probe,&stage,begin,end,decoded_frames,coverage,selected.len(),&current);
         if !current(){return Err("Recording publication authorization revoked");}
         let video=coverage.ok_or("Replay video does not cover the requested captured interval")?;
         let measured=video.duration_ms;
+        if !current(){return Err("Recording publication authorization revoked");}
+        // The actual decoded interval and the MP4's own video-track metadata
+        // must agree before the asset can become visible. Otherwise the Media
+        // trim/presentation limit could disagree with the verified save.
+        let metadata_ms=fs::File::open(&stage).ok()
+            .and_then(|mut file|local::media_manager::clip_mp4_video_limit_ms(&mut file))
+            .ok_or("Replay MP4 video presentation bound unavailable")?;
+        if !replay_metadata_duration_valid(begin,end,measured,metadata_ms) {
+            return Err("Replay MP4 video duration differs from decoded interval");
+        }
         if !current(){return Err("Recording publication authorization revoked");}
         let audio_ok=encoded_game_audio(probe,&stage,&current)==Some(expected_audio)
             && (!expected_audio||probe_replay_audio_coverage(probe,&stage,video,&current).is_some());
@@ -8732,10 +8846,47 @@ mod ui_w10_rolling_replay_tests{
         let source=ReplaySourceCoverage{pts_ms:Box::new([0,33,66,100])};
         assert_eq!((video.duration_ms,video.end_us),(133,133_000));
         assert!(replay_output_matches_source(&pts,&source,1));
+        assert!(replay_output_tail_matches_source(video,&source,0,132));
         assert!(replay_output_video_timeline(playable,132,3).is_none());
         assert!(replay_output_video_timeline(&playable.replacen("flags=K__","flags=___",1),132,4).is_none());
         let too_long=playable.replace("pts_time=0.100000|duration_time=0.033000","pts_time=0.100000|duration_time=0.251000");
         assert!(replay_output_video_timeline(&too_long,132,4).is_none());
+    }
+
+    #[test]
+    fn w52_replay_exact_end_rejects_same_pts_padded_or_truncated_final_hold() {
+        // The final source frame at 132ms is the excluded half-open cut,
+        // including a short first save and the exact keyframe boundary.
+        let source=ReplaySourceCoverage {pts_ms:Box::new([0,33,66,99])};
+        let report=|tail:&str| format!(
+            "packet|pts_time=0.000000|duration_time=0.033000|flags=K__\npacket|pts_time=0.033000|duration_time=0.033000|flags=___\npacket|pts_time=0.066000|duration_time=0.033000|flags=___\npacket|pts_time=0.099000|duration_time={tail}|flags=___\nformat|start_time=0.000000\n");
+        for (tail, expected) in [("0.033000",true), ("0.034000",true),
+            ("0.100000",false),("0.010000",false)] {
+            let (video,pts)=replay_output_video_proof(&report(tail),132).unwrap();
+            // The old PTS/count match alone accepts every variant.
+            assert!(replay_output_matches_source(&pts,&source,1));
+            assert_eq!(replay_output_tail_matches_source(video,&source,0,132),expected);
+        }
+        // Source-relative last presentation at a full 30s request, with a
+        // 20ms shared mux-origin offset and exact source cadence.
+        let source=ReplaySourceCoverage {pts_ms: (0..30_000u64).step_by(25)
+            .collect::<Vec<_>>().into_boxed_slice()};
+        let video=ReplayVideoCoverage {first_us:20_000,last_pts_us:29_995_000,
+            end_us:30_020_000,duration_ms:30_000};
+        assert!(replay_output_tail_matches_source(video,&source,0,30_000));
+        assert!(!replay_output_tail_matches_source(ReplayVideoCoverage {
+            end_us:30_021_000,duration_ms:30_001,..video
+        },&source,0,30_000));
+        assert!(!replay_output_tail_matches_source(ReplayVideoCoverage {
+            end_us:30_100_000,duration_ms:30_080,..video
+        },&source,0,30_000));
+        assert!(!replay_output_tail_matches_source(video,&source,0,29_000));
+        assert!(!replay_receipt_duration_valid(0,30_000,30_001));
+        assert!(!replay_receipt_duration_valid(20,20,1));
+        assert!(replay_metadata_duration_valid(0,132,133,132));
+        assert!(replay_metadata_duration_valid(0,30_000,29_999,30_000));
+        assert!(!replay_metadata_duration_valid(0,30_000,29_999,30_001));
+        assert!(!replay_metadata_duration_valid(0,30_000,29_999,29_900));
     }
 
     #[test]
@@ -9036,6 +9187,76 @@ mod w28_prior_window_cover_tests {
         assert!(permit.publish::<()>(|| panic!("duplicate publication")).is_err());
         assert_eq!(status.carry_precover_replays(&owner, &ledger, &frozen(sealed_at), cutoff), None);
         assert_eq!(status.save_permits.len(), 1);
+    }
+
+    #[test]
+    fn w52_replay_terminal_receipt_is_original_scope_and_frozen_duration_only() {
+        let now=Instant::now();
+        let ledger=source();
+        let owner=scope();
+        let (mut status,permit)=admit(&ledger,owner.clone(),30_000,now+Duration::from_secs(6));
+        status.in_flight=1;
+        let mut other=owner.clone();other.session+=1;
+        let path=PathBuf::from("synthetic-replay.mp4");
+        let shared=Mutex::new(status);
+        record_scoped_save_receipt(&shared,JOB,Some(other.app_id),Some(path.clone()),Some(other.clone()),
+            Ok(Some(path.clone())),Some(30_000),None);
+        assert!(shared.lock().unwrap().completed.is_empty());
+        assert_eq!(shared.lock().unwrap().scoped_pending.get(&JOB),Some(&owner));
+        assert_eq!(shared.lock().unwrap().in_flight,1);
+        assert!(permit.valid());
+        record_scoped_save_receipt(&shared,JOB,Some(owner.app_id),Some(path.clone()),Some(owner.clone()),
+            Ok(Some(path.clone())),Some(30_001),None);
+        let status=shared.lock().unwrap();
+        let receipt=&status.completed[&JOB];
+        assert_eq!(receipt.scope.as_ref(),Some(&owner));
+        assert!(receipt.result.is_err() && receipt.duration_ms.is_none());
+        assert!(status.last_completed_clip.is_none() && status.scoped_pending.is_empty());
+        assert_eq!(status.in_flight,0);
+        assert_eq!(status.pending_delivery.len(),1);
+    }
+
+    #[test]
+    fn w52_explicit_stop_of_carried_replay_does_not_revoke_unrelated_save() {
+        let now=Instant::now();
+        let ledger=source();
+        let owner=scope();
+        let (mut status,permit)=admit(&ledger,owner.clone(),30_000,now+Duration::from_secs(6));
+        let manual=PublicationPermit::new();
+        let foreign=PublicationPermit::new();
+        let mut other=owner.clone();other.session+=1;
+        status.scoped_pending.insert(JOB+1,owner.clone());
+        status.save_permits.insert(JOB+1,manual.clone());
+        status.scoped_pending.insert(JOB+2,other.clone());
+        status.save_permits.insert(JOB+2,foreign.clone());
+        status.replay_reads.insert(JOB+2,Arc::new(ReplayReadTicket {
+            source:Arc::downgrade(&ledger),begin:1,end:30_001,
+            deadline:OnceLock::from(now+Duration::from_secs(6)),seal:Mutex::new(None)
+        }));
+        // A carried replay may survive the ordinary cover edge. A subsequent
+        // explicit stop must retire just that exact session's replay permits.
+        status.revoke_replays_for_scope(&owner);
+        assert!(!permit.valid());
+        assert!(manual.valid() && foreign.valid());
+        assert!(permit.publish::<()>(|| panic!("stopped old replay")).is_err());
+        assert_eq!(status.scoped_pending.get(&JOB),Some(&owner));
+        assert!(status.completed.is_empty()); // wait for real terminal worker, no optimistic success
+        #[cfg(target_os="linux")]
+        {
+            let (mut pending,carried)=admit(&ledger,owner.clone(),30_000,now+Duration::from_secs(6));
+            let survivor=PublicationPermit::new();
+            pending.scoped_pending.insert(JOB+1,owner.clone());
+            pending.save_permits.insert(JOB+1,survivor.clone());
+            let mut manager=RecordingManager::in_memory_for_test(RecordingConfig::default(),BackendCaps::default());
+            *manager.async_save.lock().unwrap()=pending;
+            manager.covered=Some(CoveredRecordingScope {scope:owner.clone(),
+                expires:now+Duration::from_secs(6),background_replay:true});
+            assert!(!manager.background_armed && carried.valid());
+            manager.stop_background_capture();
+            assert!(!carried.valid() && survivor.valid());
+            assert!(manager.covered.is_none());
+            assert!(manager.async_save.lock().unwrap().completed.is_empty());
+        }
     }
 
     #[test]
