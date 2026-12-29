@@ -888,6 +888,16 @@ impl AccountSession {
     fn matches(self,state:&client::State)->bool { Self::capture(state)==Some(self) }
 }
 
+pub(super) fn settings_authenticating(phase: &client::state::Phase) -> bool {
+    use client::state::Phase::{Connecting, Guard, Qr};
+    matches!(phase, Connecting | Qr(_) | Guard(_))
+}
+
+fn account_authenticating(f: &Frame) -> bool {
+    f.app.login.cancelling || f.app.login.signing_in.is_some()
+        || settings_authenticating(&f.app.state.phase)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AccountOrigin { session: AccountSession, visit: u64, in_game: bool }
 impl AccountOrigin {
@@ -897,10 +907,15 @@ impl AccountOrigin {
         (receipt.owner == session.owner && receipt.session == session.epoch)
             .then_some(Self{session,visit:bp.page_focus_epoch,in_game:bp.in_game()})
     }
+    // App can be starting/canceling authentication before Link or State
+    // changes. Use this same admission rule for paint and every action.
+    fn actionable(bp: &BigPicture, f: &Frame) -> Option<Self> {
+        if f.app.demo || account_authenticating(f) { return None; }
+        Self::capture(bp, &f.app.state)
+    }
+
     fn current(self,bp:&BigPicture,f:&Frame,ctx:&egui::Context)->bool {
-        account_surface_current(bp,f,ctx) && !f.app.demo
-            && self.visit==bp.page_focus_epoch && self.in_game==bp.in_game()
-            && Self::capture(bp, &f.app.state) == Some(self)
+        account_surface_current(bp,f,ctx) && Self::actionable(bp, f) == Some(self)
     }
 }
 
@@ -1033,19 +1048,38 @@ fn session_offline_mode_row(key: &str, view: transition::View, action: Act) -> R
     )
 }
 
+fn account_offline_view(
+    view: transition::View, confirmed_scope: bool, authenticating: bool, restoring: bool,
+) -> transition::View {
+    if confirmed_scope { return view; }
+    let note = if authenticating {
+        t!("Signing in…")
+    } else if restoring {
+        t!("Loading…")
+    } else if view.note.is_empty() {
+        t!("Unavailable")
+    } else {
+        view.note
+    };
+    // Retire even a previously actionable view of the same account.
+    transition::View { note, ..Default::default() }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct OfflineRowOrigin {
     page: usize,
     visit: u64,
     entered: u64,
     session: Option<AccountSession>,
+    link: client::Link,
     painted: u64,
 }
 
 impl OfflineRowOrigin {
     fn capture(bp: &BigPicture, f: &Frame, page: usize) -> Self {
         Self { page, visit: bp.page_focus_epoch, entered: bp.entered_at.to_bits(),
-            session: AccountSession::capture(&f.app.state), painted: f.now.to_bits() }
+            session: AccountSession::capture(&f.app.state),
+            link: f.app.state.link, painted: f.now.to_bits() }
     }
 
     fn matches(self, current: Self) -> bool {
@@ -1056,7 +1090,7 @@ impl OfflineRowOrigin {
         self.matches(Self::capture(bp, f, self.page))
             && super::security::personal_settings_front(bp, f, ctx, self.page)
             && !f.app.demo && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
-            && (self.page != ACCOUNT || AccountOrigin::capture(bp, &f.app.state).is_some())
+            && (self.page != ACCOUNT || AccountOrigin::actionable(bp, f).is_some())
     }
 }
 
@@ -1076,17 +1110,21 @@ pub(super) fn session_offline_rows(
     if !matches!(bp.focus.current, Some(id) if id == cancel_id || id == confirm_id) {
         transition::cancel_surface(surface);
     }
-    let confirmed_scope = internet || AccountOrigin::capture(bp, &f.app.state).is_some();
+    let confirmed_scope = internet || AccountOrigin::actionable(bp, f).is_some();
     let view = transition::view(bp, f, surface, confirmed_scope);
-    if !confirmed_scope {
-        return vec![Row::Info { label: t!("Offline mode").into(),
-            value: if view.note.is_empty() { t!("Unavailable") } else { view.note }.into() }];
-    }
+    let view = if internet {
+        view
+    } else {
+        account_offline_view(view, confirmed_scope, account_authenticating(f),
+            f.app.state.online() && crate::offline_ui::session_owner(&f.app.state).is_some())
+    };
     let painted = OfflineRowOrigin::capture(bp, f, page);
     let mut rows = vec![session_offline_mode_row(
         origin, view,
         act(move |bp, f, ctx| {
-            if painted.current(bp, f, ctx) && transition::begin(bp, f, ctx, surface, view.offline) {
+            if view.available && view.review.is_none() && painted.current(bp, f, ctx)
+                && transition::begin(bp, f, ctx, surface, view.offline)
+            {
                 bp.focus.redirect_direction(cancel_id);
                 bp.settings.last_focus=Some(cancel_id);
             }
@@ -1127,8 +1165,7 @@ pub(super) fn session_offline_rows(
 pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, steam_launcher: bool) -> Vec<Row> {
     super::security::retire_personal_focus_on_render(bp);
     let demo = f.app.demo;
-    let origin = AccountOrigin::capture(bp, &f.app.state).filter(|_| !demo
-        && !f.app.login.cancelling && f.app.login.signing_in.is_none());
+    let origin = AccountOrigin::actionable(bp, f);
     let owner = origin.map(|origin| origin.session.owner);
     let link = f.app.state.link;
     let visible_owner = owner.filter(|_| !matches!(link, client::Link::Reconnecting { .. }));
@@ -1181,7 +1218,7 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, 
     if steam_launcher {
         // Connection status is not persona presence. Nothing personal or stale
         // is inferred from an offline cache without a current authenticated owner.
-        out.insert(0, account_connection_row(owner, link));
+        out.insert(0, account_connection_row(&f.app.state, owner, account_authenticating(f)));
     }
     if online && let Some(expected_origin) = origin {
         out.push(Row::Button {
@@ -1290,16 +1327,25 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, 
     out
 }
 
-fn account_connection_row(owner: Option<model::SteamId>, link: client::Link) -> Row {
-    Row::Info {
-        label: t!("Account").into(),
-        value: match (owner, link) {
-            (Some(_), client::Link::Online) => t!("Online"),
-            (Some(_), client::Link::Offline) => t!("Offline"),
-            (Some(_), client::Link::Reconnecting { .. }) => t!("Reconnecting…"),
-            (None, _) => t!("Unavailable"),
-        }.into(),
-    }
+fn account_connection_row(
+    state: &client::State, confirmed_owner: Option<model::SteamId>, authenticating: bool,
+) -> Row {
+    let value = if authenticating || settings_authenticating(&state.phase) {
+        t!("Signing in…").into()
+    } else if let Some(owner) = crate::offline_ui::session_owner(state) {
+        // Link::Online can arrive before the same owner's new LaunchEpoch.
+        // It is transport evidence, not permission to use the old account.
+        match state.link {
+            client::Link::Reconnecting { .. } => t!("Reconnecting…").into(),
+            client::Link::Online if confirmed_owner == Some(owner) => t!("Online").into(),
+            client::Link::Online => format!("{} · {}", t!("Online"), t!("Loading…")),
+            client::Link::Offline if confirmed_owner == Some(owner) => t!("Offline").into(),
+            client::Link::Offline => t!("Unavailable").into(),
+        }
+    } else {
+        t!("Unavailable").into()
+    };
+    Row::Info { label: t!("Account").into(), value }
 }
 
 #[cfg(test)]
@@ -1334,14 +1380,65 @@ fn launcher_profile_ignores_offline_sign_in_alias_without_changing_legacy() {
 #[cfg(test)]
 #[test]
 fn launcher_account_connection_distinguishes_reconnecting_and_hides_unauthenticated_state() {
+    let mut anonymous = client::State::default();
+    let mut signed_in = client::State::default();
+    signed_in.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
     for (link, expected) in [
         (client::Link::Offline, t!("Offline")),
         (client::Link::Online, t!("Online")),
         (client::Link::Reconnecting { attempt: 1, retry_in: 3 }, t!("Reconnecting…")),
     ] {
-        assert!(matches!(account_connection_row(Some(7), link), Row::Info { value, .. } if value == expected));
-        assert!(matches!(account_connection_row(None, link), Row::Info { value, .. } if value == t!("Unavailable")));
+        signed_in.apply(&client::Event::Link(link));
+        anonymous.apply(&client::Event::Link(link));
+        assert!(matches!(account_connection_row(&signed_in, Some(7), false),
+            Row::Info { value, .. } if value == expected));
+        assert!(matches!(account_connection_row(&anonymous, None, false),
+            Row::Info { value, .. } if value == t!("Unavailable")));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_account_recovery_does_not_rearm_offline_review_before_new_account_readback() {
+    use client::{Event, Link};
+    let mut state = client::State::default();
+    let login = Event::LoggedIn { steam_id: 7, account: "fixture".into() };
+    state.apply(&login);
+    state.apply(&Event::LaunchEpoch { owner: 7, epoch: 4 });
+    state.apply(&Event::Link(Link::Offline));
+    let old_view = transition::View {
+        offline: Some(true), available: true, note: t!("Sign in again to go online."),
+        ..Default::default()
+    };
+    // The App may be signing in/canceling while State still shows the old
+    // Offline account. Even the old sign-in hint is not current at that point.
+    let auth = account_offline_view(old_view, false, true, false);
+    assert!(matches!(session_offline_mode_row("acct-offline", auth, act(|_, _, _| {})),
+        Row::Info { value, .. } if value == t!("Signing in…")));
+    assert!(matches!(account_connection_row(&state, None, true),
+        Row::Info { value, .. } if value == t!("Signing in…")));
+
+    let old_review = transition::View { review: Some(false), ..old_view };
+    state.apply(&Event::Link(Link::Reconnecting { attempt: 1, retry_in: 3 }));
+    assert!(matches!(account_connection_row(&state, None, false),
+        Row::Info { value, .. } if value == t!("Reconnecting…")));
+    state.apply(&login); // same owner; the previous numeric epoch can still be retained
+    state.apply(&Event::Link(Link::Online));
+    let restoring = account_offline_view(old_review, false, false, true);
+    assert!(restoring.review.is_none() && restoring.offline.is_none() && !restoring.available);
+    assert!(matches!(session_offline_mode_row("acct-offline", restoring, act(|_, _, _| {})),
+        Row::Info { value, .. } if value == t!("Loading…")));
+    let expected = format!("{} · {}", t!("Online"), t!("Loading…"));
+    assert!(matches!(account_connection_row(&state, None, false),
+        Row::Info { value, .. } if value == expected));
+
+    state.apply(&Event::LaunchEpoch { owner: 7, epoch: 5 });
+    assert_eq!(state.launch_epoch, 5);
+    let current = account_offline_view(transition::View {
+        offline: Some(false), available: true, ..Default::default()
+    }, true, false, false);
+    assert!(matches!(session_offline_mode_row("acct-offline", current, act(|_, _, _| {})),
+        Row::Toggle { on: false, enabled: true, .. }));
 }
 
 #[cfg(test)]
@@ -1439,12 +1536,19 @@ fn w52_account_offline_row_requires_exact_painted_visit_session_and_action_frame
     let fixture = OfflineRowOrigin {
         page: ACCOUNT, visit: 12, entered: 1.0_f64.to_bits(), painted: 3.0_f64.to_bits(),
         session: Some(AccountSession { owner: 7, epoch: 4, generation: 2 }),
+        link: client::Link::Offline,
     };
     assert!(fixture.matches(fixture));
     assert!(!fixture.matches(OfflineRowOrigin { page: INTERNET, ..fixture }));
     assert!(!fixture.matches(OfflineRowOrigin { visit: 13, ..fixture }));
     assert!(!fixture.matches(OfflineRowOrigin { entered: 2.0_f64.to_bits(), ..fixture }));
     assert!(!fixture.matches(OfflineRowOrigin { painted: 3.1_f64.to_bits(), ..fixture }));
+    // A cached confirmation painted offline must not target the recovered
+    // connection, even for the same owner/epoch/visit.
+    assert!(!fixture.matches(OfflineRowOrigin { link: client::Link::Online, ..fixture }));
+    assert!(!fixture.matches(OfflineRowOrigin {
+        link: client::Link::Reconnecting { attempt: 1, retry_in: 1 }, ..fixture
+    }));
     for session in [
         None,
         Some(AccountSession { owner: 8, epoch: 4, generation: 2 }),
