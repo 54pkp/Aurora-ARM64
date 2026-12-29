@@ -9113,6 +9113,24 @@ mod reader_boundary_tests {
     }
 }
 
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+fn ambient_frame_key()->Id{Id::unique("ambient-root-foreground-frame")}
+
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+impl BigPicture {
+    pub(crate) fn ambient_owner(&self,app:&SteamApp,ctx:&egui::Context)->Option<(u64,u64,u64,u64)>{
+        let owner=signed_recording_owner(app)?;
+        let login=app.qam_identity_epochs().0;
+        if !app.ambient_root_foreground(ctx) || login==0 || !self.active || !self.is_steam_skin()
+            || self.in_game() || self.playback!=Playback::Idle || app.state.playing.is_some()
+            || app.state.launching.is_some() || self.is_shortcut_running() || self.magnifier_active
+            || self.menu.is_some() || self.quick_access.is_some() || self.reader_private_owner(ctx,app)
+            || app.recording_private_surface() || qa_state::ui_enabled(ctx)
+        {return None;}
+        Some((owner,app.state.launch_epoch,login,crate::odin_resume::recovery::global_wake_epoch()))
+    }
+}
+
 /// Draw Big Picture over the whole window.
 pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     install_accessibility_reader_retained_pass(ui.ctx());
@@ -9132,6 +9150,8 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let saver_pin_scope=system::family_pin::PinSessionScope::new(
         crate::offline_ui::session_owner(&app.state),app.state.launch_epoch);
     if app.bigpicture.pin_session_scope==saver_pin_scope && screen_saver::intercept(app,ui) {
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        app.bigpicture.system.retire_ambient_session();
         client::voice::local_monitor::revoke_all();
         // Do not let an already-open decoder keep playing under another
         // successful full-frame owner. The saver does not own real power.
@@ -9184,6 +9204,8 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     if !night_at_start {
         color_pass::retire_root_night(ui.ctx());
     }
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    ui.ctx().data_mut(|d|d.remove::<(u64,u64)>(ambient_frame_key()));
     bp.frame(app, ui, actions);
     client::voice::local_monitor::retain_scope(bp.local_mic_test_scope(app, ui.ctx()).as_ref());
     bp.observe_reader_privacy(ui.ctx(), app);
@@ -9216,6 +9238,19 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
             app.restore_desktop_page();
         }
         screens::with_store(app, actions, |store, _| store.stop_trailer());
+    }
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    {
+        let ctx=ui.ctx();
+        let stamp=(ctx.cumulative_frame_nr(),ctx.cumulative_pass_nr());
+        let retained=ui.is_visible() && ctx.current_pass_index()==0 && !ctx.will_discard()
+            && ctx.data(|d|d.get_temp::<(u64,u64)>(ambient_frame_key()))==Some(stamp);
+        let owner=if retained {bp.ambient_owner(app,ctx)} else {None};
+        let display_page=matches!(bp.page(),Page::Settings) && bp.settings.is_section(settings::DISPLAY);
+        let (output,refreshing)=if owner.is_some() && (display_page || bp.system.ambient_session_enabled()){
+            bp.ambient_output_status(ctx)
+        }else{(None,false)};
+        bp.system.ambient_frame(owner,output,refreshing,display_page,ctx);
     }
     // Keep anything that arrived meanwhile (it's empty unless Guide re-entered).
     bp.queued.append(&mut app.bigpicture.queued);
@@ -10403,6 +10438,11 @@ impl BigPicture {
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         osk::set_launcher_caret_scope(&ctx, None, screen, s);
         self.sys_status = self.system.snapshot(self.quick_access.is_some() || self.level_hud.needs_audio_refresh(now), Some(&ctx));
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        {
+            let stamp=(ctx.cumulative_frame_nr(),ctx.cumulative_pass_nr());
+            ctx.data_mut(|d|d.insert_temp(ambient_frame_key(),stamp));
+        }
         self.level_hud.observe(&self.sys_status, now, self.quick_access.is_some());
         let signed_private_owner = (app.state.phase == client::state::Phase::LoggedIn
             && app.state.online() && app.state.steam_id != 0 && app.state.launch_epoch != 0)

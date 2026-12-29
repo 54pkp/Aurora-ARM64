@@ -1065,6 +1065,38 @@ pub(crate) fn live_current_output_mode(wake: u64, after: std::time::Instant) -> 
     cache.nominal_status(&scope, after, std::time::Instant::now())
 }
 
+/// Passive joint proof for automatic *internal* backlight only. Mode and
+/// color are resolved from the same accepted authenticated broker sample,
+/// same wake/watch/query/TTL, under one read lock. No device/IPC action and
+/// no equivalence to a game or compositor activation generation.
+pub(crate) fn live_ambient_sdr_generation(wake: u64, after: Option<std::time::Instant>) -> Option<u64> {
+    ambient_sdr_status(wake,after).0
+}
+
+// A serial refresh on the unretired authenticated watch may temporarily
+// pause an existing session, never authorize it. Missing/retired watch,
+// actual incompatible output/HDR, expired channel or cache contention does
+// not have that limited pending classification.
+pub(crate) fn ambient_sdr_status(wake:u64,after:Option<std::time::Instant>)->(Option<u64>,bool){
+    let Some(scope)=display_scope(wake) else{return (None,false);};
+    let Ok(cache)=DISPLAY_FEEDBACK.try_lock() else{return (None,false);};
+    let now=std::time::Instant::now();
+    if let Some(mode)=cache.current_mode_with_watch(&scope,now,cache.watch.as_ref()){
+        if mode.mode.connector!="DSI-1" || after.is_some_and(|at|mode.began<at){return (None,false);}
+        let color=cache.snapshot(&scope,now).color_observation();
+        return ((color.managed && color.hdr==Some(false)
+            && color.mapping==crate::bigpicture::color_pass::OutputColorMapping::Legacy)
+            .then_some(mode.observed_generation),false);
+    }
+    let refreshing=cache.scope.as_ref()==Some(&scope) && scope.connection.is_some()
+        && cache.observed_generation!=0 && cache.failures==0
+        && cache.watch.as_ref().is_some_and(|watch| !*watch.retired.borrow()
+            && cache.pending.as_ref().is_some_and(|p|p.scope==scope
+                && p.watch.as_ref()==Some(watch)
+                && now.checked_duration_since(p.began).is_some_and(|age|age<DISPLAY_PENDING_LIMIT)));
+    (None,refreshing)
+}
+
 /// Current read-only subscription and the private foreground Wayland observer
 /// must have authenticated the exact same managed process birth and endpoints.
 pub(super) fn game_present_ring(wake: u64, peer: &super::recording_scope::ManagedPeer,
