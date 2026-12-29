@@ -353,7 +353,7 @@ fn defer_osk_dropdown_feedback(action: Action) {
     }
 }
 
-fn publish_osk_prefs(ctx: &egui::Context, prefs: &OskPreferences) {
+pub(super) fn publish_osk_prefs(ctx: &egui::Context, prefs: &OskPreferences) {
     let warning = OSK_DROPDOWN_FEEDBACK.take();
     ctx.data_mut(|d| {
         d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), prefs.clone());
@@ -2110,8 +2110,6 @@ fn save_trigger_clicks_confirmed(next: &OskPreferences) -> std::io::Result<()> {
 enum NativeKeyboardChoice {
     OverlayPosition(OskPositionMode),
     Current(OskInputLanguage),
-    Toggle(OskInputLanguage),
-    MoveEarlier(OskInputLanguage),
 }
 
 impl NativeKeyboardChoice {
@@ -2119,8 +2117,6 @@ impl NativeKeyboardChoice {
         match self {
             Self::OverlayPosition(mode) => prefs.set_position_for(OskPositionSurface::GameOverlay, mode),
             Self::Current(lang) => prefs.select_layout(lang),
-            Self::Toggle(lang) => prefs.toggle_language(lang),
-            Self::MoveEarlier(lang) => prefs.move_layout_earlier(lang),
         }
     }
 }
@@ -2226,50 +2222,26 @@ fn osk_overlay_location_row(
 fn osk_layout_rows(
     prefs: &OskPreferences, lang: i18n::Lang, visit: osk_position_dropdown::KeyboardPrefsVisit,
 ) -> Vec<Row> {
-    let mut actions = Vec::new();
-    let mut entries = Vec::new();
-    for input in OskInputLanguage::ALL {
-        let enabled = prefs.enabled_languages.contains(&input);
-        if enabled && prefs.enabled_languages.len() == 1 { continue; }
-        let name = input.display_name(lang);
-        let label = if enabled { t!("Disable {layout}", layout=name) } else { t!("Enable {layout}", layout=name) };
-        entries.push((visit.option_key(&format!("toggle:{}", input.bcp47())), label.to_owned()));
-        actions.push(NativeKeyboardChoice::Toggle(input));
-    }
-    for &input in prefs.enabled_languages.iter().skip(1) {
-        let name = input.display_name(lang);
-        entries.push((visit.option_key(&format!("earlier:{}", input.bcp47())),
-            t!("Move {layout} earlier", layout=name).to_owned()));
-        actions.push(NativeKeyboardChoice::MoveEarlier(input));
-    }
     let before = prefs.clone();
     let mut rows = vec![
         Row::Info {
             label: i18n::steam_loc_or("#Settings_Keyboard_ActiveKeyboards", t!("Active Keyboards")).into(),
             value: String::new(),
         },
-        choice("osk-edit-layouts",
-            &i18n::steam_loc_or("#Settings_Keyboard_SelectKeyboards", t!("Select Available Keyboards")),
-            t!("Use the Globe key to switch among active keyboards."),
-            i18n::steam_loc_or("#Settings_Keyboard_ActiveKeyboards_Edit", t!("Edit")).into(), false, false,
-            keyed_menu_step(entries, None, move |bp, f, ctx, change| {
-                let ChoiceChange::Pick(index) = change else { return; };
-                if let Some(&action) = actions.get(index) {
-                    apply_native_keyboard_choice(bp, f, ctx, visit, &before, action);
-                }
-            })),
+        Row::Button {
+            key: dropdowns::keyboard_layout_picker::EDIT_KEY.into(),
+            icon: icons::KEYBOARD,
+            label: i18n::steam_loc_or("#Settings_Keyboard_SelectKeyboards", t!("Select Available Keyboards")).into(),
+            danger: false, checked: false,
+            act: act(move |bp,f,ctx| dropdowns::keyboard_layout_picker::open(bp,f,ctx,visit,&before)),
+        },
     ];
     for &input in &prefs.enabled_languages {
         let selected = prefs.current_layout == Some(input);
-        let name = input.display_name(lang);
-        let label = if selected {
-            let current = i18n::steam_loc_or("#Settings_Keyboard_CurrentLayout", t!("Current Layout"));
-            format!("{name} · {current}")
-        } else { name.to_owned() };
         let before = prefs.clone();
         rows.push(Row::Button {
             key: visit.option_key(&format!("osk-current:{}", input.bcp47())),
-            icon: icons::KEYBOARD, label, danger: false, checked: selected,
+            icon: icons::KEYBOARD, label: input.display_name(lang).to_owned(), danger: false, checked: selected,
             act: act(move |bp, f, ctx| apply_native_keyboard_choice(
                 bp, f, ctx, visit, &before, NativeKeyboardChoice::Current(input))),
         });

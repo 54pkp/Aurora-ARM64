@@ -13017,8 +13017,11 @@ impl BigPicture {
                 self, ui, &mut f, drawer_screen, &settings_dropdown_frame,
                 |bp| {
                     let pad_mode = bp.effective_pad_mode(hints);
+                    let items = if settings::layout_checklist_visible(bp) {
+                        vec![(Press::A, t!("Select").into()),(Press::B, t!("Done").into())]
+                    } else { vec![(Press::B, t!("Cancel").into())] };
                     steam_ui::chrome::draw_footer_items(
-                        bp, &mut hint_ui, s, screen, pad_mode, now, &[(Press::B, t!("Cancel").into())],
+                        bp, &mut hint_ui, s, screen, pad_mode, now, &items,
                     );
                 },
             ) {
