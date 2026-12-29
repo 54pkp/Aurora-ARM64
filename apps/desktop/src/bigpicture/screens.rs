@@ -6643,6 +6643,8 @@ struct LibrarySortRow {
     achievements: Option<(u32,u32)>,
     item: super::steam_ui::library::LibraryCapsuleItem,
     playtime_mins: u32,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    playtime_known: bool,
     sort_now: Option<u64>,
 }
 
@@ -6742,7 +6744,10 @@ mod w22_library_search_sort {
                 full_controller: false, deck_badge: CapsuleDeckBadge::None,
             },
             meta: model::LibrarySortMetadata { release, review_percent: review, ..Default::default() },
-            friends: None, achievements: None, playtime_mins: 0, sort_now: Some(u64::MAX),
+            friends: None, achievements: None, playtime_mins: 0,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            playtime_known: false,
+            sort_now: Some(u64::MAX),
         }
     }
 
@@ -7230,7 +7235,16 @@ fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame) -> SteamLibrar
         root_revision: f.app.local_rev, imported, import_revision,
     });
     let discovered = observe_shortcut_discovery(ui, f, scope);
-    let (shortcut_rows, shortcut_sort_names) = if imported.is_some() && bp.steam_library_tab == super::steam_ui::library::LibraryTab::NonSteam {
+    // Only a typed, current-owner LocalGroup drill needs the same raw/display
+    // split as NonSteam. Other collection root/collage paths are unchanged.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let typed_drill = matches!(bp.steam_library_collection.as_ref(),
+        Some((super::steam_ui::library::CollectionKey::LocalGroup { owner: current, .. }, _)) if *current == owner);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let typed_drill = false;
+    let (shortcut_rows, shortcut_sort_names) = if imported.is_some()
+        && (bp.steam_library_tab == super::steam_ui::library::LibraryTab::NonSteam
+            || (typed_drill && bp.steam_library_tab == super::steam_ui::library::LibraryTab::Collections)) {
         let (rows, _, names) = super::shortcuts::matching_rows_with_sort_names(bp, f);
         (rows, names)
     } else if imported.is_some() && bp.steam_library_tab == super::steam_ui::library::LibraryTab::Collections {
@@ -8076,12 +8090,14 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
                 },
             },
             playtime_mins: minutes,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            playtime_known: played.minutes.is_some(),
             sort_now,
         });
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let mut typed_members = HashMap::new();
+    let mut typed_members = super::steam_ui::library::MixedMembers::default();
     // This catalogue was captured from the current owner/login and verified
     // hidden visibility in steam_library_inputs, not from raw archived IDs.
     // Unknown game kinds/local-only rows are not proof of a denominator.
@@ -8157,17 +8173,24 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         counts.collections=collections.len();
         if let Some((key, _)) = drilled.as_ref() {
             if let Some(rows) = typed_groups.get(key) {
+                let mut current_shortcuts = HashMap::new();
+                for shortcut in &shortcut_rows {
+                    current_shortcuts.entry(shortcut.key).and_modify(|entry| *entry = None)
+                        .or_insert(Some(shortcut));
+                }
                 for row in rows {
                     match row.route {
                         CollectionMemberRoute::Steam(id) => {
                             typed_members.insert(Id::unique(("bp-lib", id)), row.member.clone());
                         }
                         CollectionMemberRoute::Shortcut(id) if shortcut_allowed(row) => {
-                            let cover = shortcut_rows.iter().find(|r| r.key == id).and_then(|r| r.custom_cover.clone());
+                            let Some(actual) = current_shortcuts.get(&id).copied().flatten() else { continue; };
+                            let Some(raw_name) = shortcut_sort_names.get(&id) else { continue; };
+                            let cover = actual.custom_cover.clone();
                             typed_members.insert(id, row.member.clone());
                             shortcuts.push(LibraryShortcutItem {
                                 index: shortcuts.len(), owner, needs_import:false, import_source:None,
-                                focus_id:id, name:row.title.clone(), sort_name:row.title.clone(), has_custom_cover:cover.is_some(),
+                                focus_id:id, name:actual.name.clone(), sort_name:raw_name.clone(), has_custom_cover:cover.is_some(),
                                 cover_path:cover, stop:None, history:shortcut_history.get(&id).copied(),
                             });
                         }
@@ -8183,8 +8206,90 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         library_sort_name_owner(&f.app.state, f.app.demo, f.app.exiting)
             .and_then(|owner| f.app.prefs.bp_library_sort_names(owner))
     } else { None };
-    order_steam_library_rows(&mut raw_games, raw_query, sort_mode, explicit_search_sort,
-        aliases.as_ref(), sort_names);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mixed_drill = matches!(drilled.as_ref(), Some((CollectionKey::LocalGroup { owner: current, .. }, _)) if *current == owner);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let mixed_drill = false;
+    if mixed_drill {
+        // Search still filters the actual member set; a Steam-only relevance
+        // order is not a comparable shortcut rank. Keep the selected metric.
+        let effective = super::steam_ui::library::effective_sort(explicit_search_sort.unwrap_or(sort_mode));
+        raw_games.sort_by(|a,b| effective.cmp_entries_with_sort_names(&a.sort_key(),&b.sort_key(),sort_names));
+    } else {
+        order_steam_library_rows(&mut raw_games, raw_query, sort_mode, explicit_search_sort, aliases.as_ref(), sort_names);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some((collection, _)) = drilled.as_ref() {
+        use super::steam_ui::library::{MixedCollectionCandidate as Candidate, MixedCollectionRank as Rank,
+            MixedCollectionSource as Source};
+        use super::collections::CollectionMemberRoute;
+        use library_search::LibrarySortMode as Sort;
+        if matches!(collection, CollectionKey::LocalGroup { owner: current, .. } if *current == owner)
+            && super::identity::viewer(&f.app.state) == Some(owner)
+            && let Some(members) = typed_groups.get(collection)
+        {
+            let mode = super::steam_ui::library::effective_sort(explicit_search_sort.unwrap_or(sort_mode));
+            let mut steam_indices = HashMap::new();
+            for (i, row) in raw_games.iter().enumerate() {
+                steam_indices.entry(row.item.app_id).and_modify(|entry| *entry = None).or_insert(Some(i));
+            }
+            let mut shortcut_indices = HashMap::new();
+            for (i, row) in shortcuts.iter().enumerate() {
+                shortcut_indices.entry(row.focus_id).and_modify(|entry| *entry = None).or_insert(Some(i));
+            }
+            let mut candidates = Vec::with_capacity(members.len());
+            for member in members {
+                if !member.member.valid(owner) { continue; }
+                let (source, return_route, sort_name, rank) = match member.route {
+                    CollectionMemberRoute::Steam(id) => {
+                        let Some(i) = steam_indices.get(&id).copied().flatten() else { continue; };
+                        let row = &raw_games[i];
+                        let name = sort_names.and_then(|names|names.get(&id)).filter(|name|!name.trim().is_empty())
+                            .cloned().unwrap_or_else(|| member.title.clone());
+                        let rank = match mode {
+                            Sort::Title if !name.trim().is_empty() => Rank::Title,
+                            Sort::Recent => library_search::validated_past_timestamp(row.item.last_played_unix, row.sort_now)
+                                .map_or(Rank::Unknown, Rank::Recent),
+                            Sort::Playtime if row.playtime_known => Rank::SteamOrder(i),
+                            Sort::Size if matches!(row.item.size_fact, library_search::LibrarySizeFact::Known(_)) => Rank::SteamOrder(i),
+                            Sort::ReleaseDate if row.meta.release.is_some_and(|v| v != 0) => Rank::SteamOrder(i),
+                            Sort::ReviewScore if row.meta.review_percent.is_some() => Rank::SteamOrder(i),
+                            Sort::Metacritic if row.meta.metacritic.is_some() => Rank::SteamOrder(i),
+                            Sort::FriendsPlaying if row.friends.is_some() => Rank::SteamOrder(i),
+                            Sort::AchievementCompletion if row.achievements.is_some_and(|(n,d)| d > 0 && n <= d) => Rank::SteamOrder(i),
+                            Sort::AddedDate if row.sort_key().acquired.is_some() => Rank::SteamOrder(i),
+                            _ => Rank::Unknown,
+                        };
+                        (Source::Steam(i), None, name, rank)
+                    },
+                    CollectionMemberRoute::Shortcut(id) => {
+                        let Some(i) = shortcut_indices.get(&id).copied().flatten() else { continue; };
+                        let row = &shortcuts[i];
+                        if row.owner != owner || row.needs_import { continue; }
+                        let rank = match mode {
+                            Sort::Title if !row.sort_name.trim().is_empty() => Rank::Title,
+                            Sort::Recent => match row.history {
+                                Some(super::shortcuts::NonSteamLaunchHistory::LastLaunch(unix)) =>
+                                    library_search::validated_past_timestamp(Some(unix), sort_now).map_or(Rank::Unknown, Rank::Recent),
+                                _ => Rank::Unknown,
+                            },
+                            // There is no common observed value for these other
+                            // metrics in the shortcut catalogue. Never compare
+                            // a display name, fabricated zero, or local ID.
+                            _ => Rank::Unknown,
+                        };
+                        (Source::Shortcut(i), Some(id), row.sort_name.clone(), rank)
+                    },
+                };
+                candidates.push(Candidate {
+                    key: member.member.clone(), source,
+                    focus: Id::unique(("bp-lib-mixed-catalog-card", collection, &member.member)),
+                    return_route, sort_name, rank,
+                });
+            }
+            typed_members.set_plan(candidates);
+        }
+    }
     let games: Vec<LibraryCapsuleItem> = raw_games.into_iter().map(|r| r.item).collect();
 
     let available_tags = ranked_steam_library_genres(genre_counts, steam_filter.genre_tag.as_deref());
@@ -29217,6 +29322,8 @@ mod steam_skin_screens_tests {
                 full_controller: false,
             },
             playtime_mins: 0,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            playtime_known: false,
             sort_now: Some(u64::MAX),
         };
 
