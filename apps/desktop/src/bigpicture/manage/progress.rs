@@ -466,6 +466,14 @@ fn w47_move_status_keeps_a_long_original_copy_distinct() {
     );
 }
 
+fn transfer_status_galley(p: &egui::Painter, text: &str, font: egui::FontId, width: f32)
+    -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font,
+        egui::Color32::PLACEHOLDER, width.max(1.0));
+    job.wrap.break_anywhere = true;
+    p.layout_job(job)
+}
+
 /// Return true when opening a review or leaving Manage so the old page stops registering actions.
 pub(super) fn show(
     bp: &mut super::BigPicture,
@@ -588,17 +596,12 @@ pub(super) fn show(
     } else {
         f.t.text
     };
-    *y = paint::wrapped(
-        ui.painter(),
-        pos2(left, *y),
-        &text,
-        w::font_medium(21.0 * s),
-        c_text,
-        width,
-        usize::MAX,
-    )
-    .bottom()
-        + 12.0 * s;
+    // Reasons and the original-copy path can be unbroken strings. Lay out
+    // the full text within the actual body width before registering the next
+    // progress/Stop/storage row; no horizontal overflow or clipped suffix.
+    let galley = transfer_status_galley(ui.painter(), &text, w::font_medium(21.0 * s), width);
+    *y = paint::line_galley(ui.painter(), pos2(left, *y), egui::Align2::LEFT_TOP,
+        &text, galley, c_text).bottom() + 12.0 * s;
     if let Some(frac) = fraction {
         let bar = Rect::from_min_size(pos2(left, *y), vec2(width, 9.0 * s));
         if steam_skin {
@@ -988,4 +991,21 @@ fn installed_file_conflicts_follow_real_storage_work_not_download_history() {
     assert!(worker_active(&state, 1));
     assert!(worker_active(&state, 2));
     assert!(!worker_active(&state, 3));
+}
+
+#[cfg(test)]
+#[test]
+fn w50_transfer_failure_unbroken_reason_wraps_before_the_next_action() {
+    let ctx = egui::Context::default();
+    let reason = format!("{}\n{}", "longsyntheticfailure".repeat(25), "exact original copy");
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        for s in [1.0, 1.42, 1.5] {
+            let width = 250.0;
+            let galley = transfer_status_galley(ui.painter(), &reason, egui::FontId::proportional(21.0*s), width);
+            assert!(!galley.elided && galley.rows.len() > 3);
+            assert!(galley.size().x <= width + 0.1);
+            assert!(galley.size().y > 3.0 * 21.0 * s);
+        }
+    });
+    out.textures_delta.clear();
 }
