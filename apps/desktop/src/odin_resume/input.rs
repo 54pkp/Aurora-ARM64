@@ -47,7 +47,11 @@ impl InputStamp {
     }
 
     pub(super) fn blocks_input(self) -> bool {
-        self.clock_settling || self.action.is_some_and(Action::preparing)
+        self.clock_settling() || self.action.is_some_and(Action::preparing)
+    }
+
+    pub(super) fn clock_settling(self) -> bool {
+        self.clock_settling
     }
 
     pub(super) fn sleep_seq(self) -> u64 {
@@ -132,6 +136,7 @@ mod tests {
         let settling = input.stamp();
         assert_ne!(before, settling);
         assert!(settling.blocks_input());
+        assert!(settling.clock_settling());
         assert!(settling.action.is_none());
         assert!(!input.accepts(before));
         assert!(!input.accepts(settling));
@@ -139,6 +144,7 @@ mod tests {
         assert_eq!(input.stamp(), settling);
         tx.send_modify(|s| s.invalidate(Action::Resume));
         let wake = input.stamp();
+        assert!(!wake.clock_settling());
         assert!(input.accepts(wake));
         assert!(!input.accepts(settling));
         assert!(!input.accepts(before));
@@ -148,6 +154,7 @@ mod tests {
         assert!(!tx.send_if_modified(InputStamp::begin_clock_settle));
         assert_eq!(prepare, input.stamp());
         assert_eq!(prepare.action, Some(Action::PrepareForSleep));
+        assert!(!prepare.clock_settling());
         assert!(!input.accepts(prepare));
         tx.send_modify(|s| s.invalidate(Action::MonitorLost));
         assert!(input.accepts(input.stamp()));

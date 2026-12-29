@@ -3930,6 +3930,41 @@ fn retire_old_wake_targets<T>(focus: &mut bool, report: &mut Option<mpsc::Receiv
     *report = None;
 }
 
+/// Input-only clock settle belongs to an observed wake, not a real
+/// prepare/settled action; retire only its stale targets and skip old drive.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn hold_wake_targets_for_clock_settle<T>(clock_settling: bool, focus: &mut bool,
+    report: &mut Option<mpsc::Receiver<T>>) -> bool {
+    if clock_settling {
+        retire_old_wake_targets(focus, report);
+    }
+    clock_settling
+}
+
+#[cfg(test)]
+#[test]
+fn w52_clock_settle_holds_only_stale_wake_targets_until_settled() {
+    let (old_tx, old_rx) = mpsc::channel::<u32>();
+    let mut report = Some(old_rx);
+    let mut focus = true;
+    assert!(!hold_wake_targets_for_clock_settle(false, &mut focus, &mut report));
+    assert!(focus && report.is_some());
+    old_tx.send(10).unwrap();
+    assert!(hold_wake_targets_for_clock_settle(true, &mut focus, &mut report));
+    assert!(!focus && report.is_none());
+    assert!(old_tx.send(11).is_err());
+    assert!(hold_wake_targets_for_clock_settle(true, &mut focus, &mut report));
+    // The existing actual settled action can publish a new current target;
+    // normal drive immediately resumes, with no replay of the old one.
+    let (new_tx, new_rx) = mpsc::channel();
+    report = Some(new_rx);
+    focus = true;
+    assert!(!hold_wake_targets_for_clock_settle(false, &mut focus, &mut report));
+    new_tx.send(12).unwrap();
+    assert_eq!(report.as_ref().unwrap().try_recv(), Ok(12));
+    assert!(focus);
+}
+
 #[cfg(test)]
 #[test]
 fn w52_resume_transition_retires_queued_health_and_one_shot_focus() {
@@ -8848,7 +8883,12 @@ impl SteamApp {
     /// clears every local latch before any queued press can raise a window.
     fn consume_resume(&mut self, ctx: &egui::Context) -> bool {
         let Some(monitor) = &mut self.resume else { return false };
-        let Some(transition) = monitor.take_transition() else { return monitor.preparing() };
+        let Some(transition) = monitor.take_transition() else {
+            let paused = monitor.preparing();
+            let clock_settling = monitor.clock_settling();
+            return hold_wake_targets_for_clock_settle(clock_settling,
+                &mut self.pending_wake_focus_restore, &mut self.wake_display_rx) || paused;
+        };
         let action = transition.action;
         retire_old_wake_targets(&mut self.pending_wake_focus_restore, &mut self.wake_display_rx);
         self.bigpicture.invalidate_input(ctx, action.preparing());
@@ -9518,7 +9558,12 @@ impl eframe::App for SteamApp {
             }
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        self.drive_resume_recovery(ctx, frame);
+        if !hold_wake_targets_for_clock_settle(
+            self.resume.as_ref().is_some_and(|monitor| monitor.clock_settling()),
+            &mut self.pending_wake_focus_restore, &mut self.wake_display_rx,
+        ) {
+            self.drive_resume_recovery(ctx, frame);
+        }
         // Sole recorder consumer after applying runtime events / queued cover.
         if ctx.viewport_id() == egui::ViewportId::ROOT && !self.demo {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {

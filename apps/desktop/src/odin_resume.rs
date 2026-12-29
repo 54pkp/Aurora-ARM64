@@ -339,6 +339,12 @@ mod live {
             self.pending.borrow().blocks_input()
         }
 
+        /// True only for the positively observed clock-only wait, not for
+        /// normal sleep preparation, a disconnected monitor, or settled wake.
+        pub(crate) fn clock_settling(&self) -> bool {
+            self.pending.borrow().clock_settling()
+        }
+
         pub(crate) fn has_pending(&self) -> bool {
             self.pending.has_changed().unwrap_or(false)
         }
