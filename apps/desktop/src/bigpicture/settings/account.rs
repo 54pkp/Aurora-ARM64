@@ -404,14 +404,14 @@ pub(super) fn ensure_library_product_row(rows: &mut Vec<Row>) {
 pub(super) fn view_scale_row(bp: &BigPicture, f: &Frame, scope: Option<&egui::Context>) -> Row {
     use crate::bigpicture::system::display_ergonomics::ViewScalePreference;
     let observed = bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale);
-    let shown = scope.and_then(|ctx| display::scale_preview(ctx, bp.settings.section))
-        .and_then(|draft| draft.view()).map(|(_, candidate)| candidate).or(observed);
+    let paint = scope.map(|ctx| display::ScaleRowPaint::capture(bp, ctx));
+    let shown = paint.and_then(|p| p.preview).and_then(|draft| draft.view())
+        .map(|(_, candidate)| candidate).or(observed);
     let bp_scale = shown.map_or(DEFAULT_BP_SCALE, ViewScalePreference::manual_restore_value);
     let is_auto = shown.is_some_and(ViewScalePreference::is_auto);
     if observed.is_none() || f.app.demo || f.app.exiting {
         return Row::Info { label: t!("Interface size").into(), value: t!("Unavailable").into() };
     }
-    let preview = scope.is_some();
     let run = move |bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, change: ChoiceChange| {
         let Some(expected) = observed else { return; };
         let Some(current) = shown else { return; };
@@ -421,14 +421,14 @@ pub(super) fn view_scale_row(bp: &BigPicture, f: &Frame, scope: Option<&egui::Co
         };
         let Some(manual) = manual else { return; };
         if let Some(next) = current.request_manual(manual) {
-            if preview {
-                display::stage_view_scale(bp, f, ctx, expected, next);
+            if let Some(paint) = paint {
+                display::stage_view_scale(bp, f, ctx, expected, next, paint);
             } else {
                 crate::bigpicture::quick_access::apply_view_scale_preference(bp, f, ctx, expected, next);
             }
         }
     };
-    if preview && bp.settings.section == DISPLAY {
+    if paint.is_some() && bp.settings.section == DISPLAY {
         return display_view_slider(bp_scale, is_auto, StepAct { menu: None, run: Box::new(run) });
     }
     let at_start = step_view_scale(bp_scale, is_auto, -1).is_none();
