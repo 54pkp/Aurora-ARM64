@@ -147,6 +147,17 @@ impl ActiveGroups {
         state.changed(&self.changed);
     }
 
+    // Enqueue while holding the same lock that retires membership. A
+    // completed worker must not check, pause, then restore a departed group.
+    fn publish_snapshot(&self, revision: u64, publish: impl FnOnce()) -> bool {
+        let state = self.state.lock().unwrap();
+        if state.retired || revision != state.revision {
+            return false;
+        }
+        publish();
+        true
+    }
+
     fn snapshot_revision(&self) -> u64 {
         let mut state = self.state.lock().unwrap();
         state.revision += 1;
@@ -200,13 +211,13 @@ fn voice_room_leases(
     next
 }
 
-fn active_snapshot(active: &ActiveGroups, extra: Option<GroupChatId>) -> Vec<GroupChatId> {
+fn active_snapshot(active: &ActiveGroups, extra: Option<GroupChatId>) -> Option<(u64, Vec<GroupChatId>)> {
     let mut guard = active.state.lock().unwrap();
-    if guard.retired { return Vec::new(); }
+    if guard.retired { return None; }
     if let Some(id) = extra.filter(|id| *id != 0) {
         guard.interested.insert(id);
     }
-    guard.interested.iter().copied().collect()
+    Some((guard.revision, guard.interested.iter().copied().collect()))
 }
 
 fn replace_active(active: &ActiveGroups, revision: u64, groups: &[ChatGroup]) -> bool {
@@ -595,7 +606,12 @@ pub fn request_personas(conn: &Connection, me: SteamId, ids: impl IntoIterator<I
     }
 }
 
+fn group_transport_current(conn: &Connection, owner: SteamId) -> bool {
+    owner != 0 && conn.steam_id() == owner && conn.is_logged_on() && !conn.is_closed()
+}
+
 pub fn load_my_groups(conn: Connection, me: SteamId, active: ActiveGroups, sink: Sink) {
+    if !group_transport_current(&conn, me) { return; }
     let revision = active.snapshot_revision();
     tokio::spawn(async move {
         let r: Result<CChatRoomGetMyChatRoomGroupsResponse, _> = conn
@@ -618,14 +634,15 @@ pub fn load_my_groups(conn: Connection, me: SteamId, active: ActiveGroups, sink:
                     groups.push(g);
                 }
                 let ids: Vec<u64> = groups.iter().map(|g| g.id).collect();
-                if !replace_active(&active, revision, &groups) {
+                if !group_transport_current(&conn, me) || !replace_active(&active, revision, &groups)
+                    || !active.publish_snapshot(revision, || sink(Event::ChatGroups(groups)))
+                {
                     return; // A newer membership read or a live revocation superseded this.
                 }
-                sink(Event::ChatGroups(groups));
                 request_personas(&conn, me, need_personas);
                 // Subscribe to live notifications across all joined groups.
                 if !ids.is_empty() {
-                    activate_groups(conn, me, ids, Vec::new(), sink).await;
+                    activate_groups(conn, me, active, revision, ids, Vec::new(), sink).await;
                 }
             }
             Err(e) => tracing::warn!("load chat groups: {e}"),
@@ -633,7 +650,15 @@ pub fn load_my_groups(conn: Connection, me: SteamId, active: ActiveGroups, sink:
     });
 }
 
-pub async fn activate_groups(conn: Connection, me: SteamId, all_ids: Vec<u64>, data_ids: Vec<u64>, sink: Sink) {
+async fn activate_groups(
+    conn: Connection, me: SteamId, active: ActiveGroups, revision: u64,
+    all_ids: Vec<u64>, data_ids: Vec<u64>, sink: Sink,
+) {
+    if !group_transport_current(&conn, me) || !active.publish_snapshot(revision, || {}) {
+        return;
+    }
+    let subscribed: BTreeSet<_> = all_ids.iter().copied().collect();
+    let requested: BTreeSet<_> = data_ids.iter().copied().collect();
     let req = CChatRoomSetSessionActiveChatRoomGroupsRequest {
         chat_group_ids: all_ids,
         chat_groups_data_requested: data_ids,
@@ -643,17 +668,25 @@ pub async fn activate_groups(conn: Connection, me: SteamId, all_ids: Vec<u64>, d
         Ok(resp) => {
             let virtualized: HashSet<u64> = resp.virtualize_members_chat_group_ids.iter().copied().collect();
             let mut need_personas = HashSet::new();
+            let mut updates = Vec::new();
             for st in &resp.chat_states {
                 let gid = st.header_state.as_ref().map(|h| h.chat_group_id()).unwrap_or(0);
-                if gid == 0 {
+                if gid == 0 || !subscribed.contains(&gid)
+                    || (!requested.is_empty() && !requested.contains(&gid))
+                {
                     continue;
                 }
                 let mut g = ChatGroup { id: gid, virtualized_members: virtualized.contains(&gid), ..Default::default() };
                 apply_group_state(&mut g, st, None, me);
                 need_personas.extend(g.members.iter().map(|m| m.steam_id));
-                sink(Event::ChatGroupUpdated(g));
+                updates.push(g);
             }
-            for gid in &resp.virtualize_members_chat_group_ids {
+            if !group_transport_current(&conn, me) || !active.publish_snapshot(revision, || {
+                for group in updates { sink(Event::ChatGroupUpdated(group)); }
+            }) {
+                return;
+            }
+            for gid in resp.virtualize_members_chat_group_ids.iter().filter(|gid| subscribed.contains(*gid)) {
                 // Request the first 100 members of virtualized groups (ranked/online first).
                 // Steam expects `client_changenumber >= 1` for an initial view update.
                 let _ = conn.notify_service(
@@ -675,14 +708,14 @@ pub async fn activate_groups(conn: Connection, me: SteamId, all_ids: Vec<u64>, d
 }
 
 pub fn load_group_state(conn: Connection, me: SteamId, group_id: GroupChatId, active: ActiveGroups, sink: Sink) {
-    tokio::spawn(async move {
-        let all_active = active_snapshot(&active, Some(group_id));
-        activate_groups(conn, me, all_active, vec![group_id], sink).await;
-    });
+    if group_id == 0 || !group_transport_current(&conn, me) { return; }
+    let Some((revision, all_active)) = active_snapshot(&active, Some(group_id)) else { return };
+    tokio::spawn(activate_groups(conn, me, active, revision, all_active, vec![group_id], sink));
 }
 
 pub fn load_history(conn: Connection, me: SteamId, group_id: GroupChatId, chat_id: ChatRoomId, before: Option<(u32, u32)>, sink: Sink) {
     tokio::spawn(async move {
+        if group_id == 0 || chat_id == 0 || !group_transport_current(&conn, me) { return; }
         let req = CChatRoomGetMessageHistoryRequest {
             chat_group_id: Some(group_id),
             chat_id: Some(chat_id),
@@ -693,6 +726,7 @@ pub fn load_history(conn: Connection, me: SteamId, group_id: GroupChatId, chat_i
         };
         match conn.call::<_, CChatRoomGetMessageHistoryResponse>("ChatRoom.GetMessageHistory#1", &req).await {
             Ok(r) => {
+                if !group_transport_current(&conn, me) { return; }
                 let mut messages: Vec<GroupMessage> = r.messages.iter().map(|m| message_from_history(group_id, chat_id, m)).collect();
                 messages.sort_by_key(|m| (m.time, m.ordinal));
                 let senders: Vec<SteamId> = messages.iter().map(|m| m.from).collect();
@@ -712,6 +746,10 @@ pub fn load_history(conn: Connection, me: SteamId, group_id: GroupChatId, chat_i
 
 pub fn send_message(conn: Connection, me: SteamId, group_id: GroupChatId, chat_id: ChatRoomId, text: String, sink: Sink) {
     tokio::spawn(async move {
+        if group_id == 0 || chat_id == 0 || !group_transport_current(&conn, me) {
+            sink(Event::ChatTextUnconfirmed);
+            return;
+        }
         let req = CChatRoomSendChatMessageRequest {
             chat_group_id: Some(group_id),
             chat_id: Some(chat_id),
@@ -1761,7 +1799,14 @@ pub fn handle_notification(conn: &Connection, me: SteamId, active: &ActiveGroups
             // EChatRoomMemberStateChange: 2 Parted, 3 Kicked, 10 Banned.
             if id == me {
                 match n.change() as i32 {
-                    2 | 3 | 10 => remove_active(active, n.chat_group_id()),
+                    2 | 3 | 10 => {
+                        remove_active(active, n.chat_group_id());
+                        // The removal event also clears cached messages, paging,
+                        // and the open composer. A member delta only removes
+                        // the group row from State.
+                        sink(Event::ChatGroupRemoved(n.chat_group_id()));
+                        return Ok(());
+                    }
                     // Joined, rank/role change, or mute. An old lease never
                     // crosses this membership transition even when IDs match.
                     1 | 7 | 9 | 12 => {
@@ -1883,7 +1928,7 @@ mod tests {
         let room = ChatRoomChannel { id: 8, voice_allowed: true, ..Default::default() };
         let group = ChatGroup { id: 7, rooms: vec![room.clone()], ..Default::default() };
 
-        assert_eq!(active_snapshot(&active, Some(7)), [7]);
+        assert_eq!(active_snapshot(&active, Some(7)).unwrap().1, [7]);
         active.update_voice_rooms(7, &[room.clone()]);
         assert!(!active.allows_voice(7, 8));
         let revision = active.snapshot_revision();
@@ -1904,6 +1949,45 @@ mod tests {
         let new = active.snapshot_revision();
         assert!(replace_active(&active, new, &[group]));
         assert_ne!(active.voice_room_lease(7, 8), Some(original_lease));
+    }
+
+    #[tokio::test]
+    async fn w52_closed_group_transport_reports_unconfirmed_not_success_or_retry() {
+        let conn = Connection::closed();
+        conn.set_session(5, 1); // A remembered owner/session does not make a closed transport live.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let output: Sink = Arc::new(move |event| { tx.send(event).unwrap(); });
+        send_message(conn, 5, 7, 8, "synthetic".into(), output);
+
+        assert!(matches!(rx.recv().await, Some(Event::ChatTextUnconfirmed)));
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[test]
+    fn w52_group_detail_never_publishes_across_room_change_leave_or_retire() {
+        let active = ActiveGroups::default();
+        let group = ChatGroup { id: 7, ..Default::default() };
+        assert!(replace_active(&active, active.snapshot_revision(), &[group.clone()]));
+        let (before_rooms, ids) = active_snapshot(&active, Some(7)).unwrap();
+        assert_eq!(ids, [7]);
+        let mut published = Vec::new();
+        assert!(active.publish_snapshot(before_rooms, || published.push(1)));
+
+        active.update_voice_rooms(7, &[]);
+        assert!(!active.publish_snapshot(before_rooms, || published.push(2)));
+        let (before_leave, _) = active_snapshot(&active, Some(7)).unwrap();
+        remove_active(&active, 7);
+        let (before_rejoin, _) = active_snapshot(&active, None).unwrap();
+        assert!(replace_active(&active, active.snapshot_revision(), &[group]));
+        assert!(!active.publish_snapshot(before_leave, || published.push(3)));
+        assert!(!active.publish_snapshot(before_rejoin, || published.push(4)));
+        let (current, _) = active_snapshot(&active, Some(7)).unwrap();
+        assert!(active.publish_snapshot(current, || published.push(5)));
+
+        active.retire();
+        assert!(active_snapshot(&active, Some(7)).is_none());
+        assert!(!active.publish_snapshot(current, || published.push(6)));
+        assert_eq!(published, [1, 5]);
     }
 
     #[test]
@@ -1993,7 +2077,7 @@ mod tests {
         assert!(!late.allows_voice(7, 8));
         assert!(!replace_active(&late, pending, &[group.clone()]));
         assert!(!replace_active(&late, late.snapshot_revision(), &[group.clone()]));
-        assert!(active_snapshot(&late, Some(7)).is_empty());
+        assert!(active_snapshot(&late, Some(7)).is_none());
         late.update_voice_rooms(7, &[room]);
         assert!(!late.allows_voice(7, 8));
         let current = ActiveGroups::default();
