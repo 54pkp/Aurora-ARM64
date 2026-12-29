@@ -475,9 +475,15 @@ pub(super) fn popup_fully_visible(rect: Rect, clip: Rect) -> bool {
 // Focus::item's click can retain a previous pass's widget. Only a fresh
 // physical press and release on the same current, fully visible target/box
 // can authorize that click. Controller/keyboard activation stays separate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TapSource {
+    Pointer,
+    Touch(egui::TouchDeviceId, egui::TouchId),
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct VisibleTap {
-    armed: Option<(Id, Rect)>,
+    armed: Option<(Id, Rect, TapSource)>,
 }
 
 impl VisibleTap {
@@ -494,34 +500,69 @@ impl VisibleTap {
         &mut self, targets: &[(Id, Rect)], events: &[egui::Event],
         local: impl Fn(Pos2) -> Pos2, down: bool, pointer: Option<Pos2>,
     ) -> Option<Id> {
-        if self.armed.is_some_and(|key| !targets.contains(&key)) {
+        use egui::{Event, TouchPhase};
+        if self.armed.is_some_and(|(id, rect, _)| !targets.contains(&(id, rect))) {
             self.armed = None;
         }
+        // The native touch stream and its projected PointerButton events are
+        // not two independent confirmations. Prefer physical identity whenever
+        // present, including later passes of a held contact. Mouse-only input
+        // remains supported on platforms that deliver no native Touch events.
+        let native_touch = self.armed.is_some_and(|(_, _, source)| matches!(source, TapSource::Touch(..)))
+            || events.iter().any(|event| matches!(event, Event::Touch { .. }));
+        if native_touch && self.armed.is_some_and(|(_, _, source)| source == TapSource::Pointer) {
+            self.armed = None;
+            return None;
+        }
+        let target_at = |pos: Pos2, source| {
+            let mut matches = targets.iter().copied().filter(|(_, rect)| rect.contains(pos));
+            let (id, rect) = matches.next()?;
+            matches.next().is_none().then_some((id, rect, source))
+        };
         let mut released = None;
         for event in events {
             match event {
-                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } => {
+                Event::Touch { device_id, id, phase, pos, .. } => {
+                    let source = TapSource::Touch(*device_id, *id);
                     let pos = local(*pos);
-                    if *pressed {
-                        self.armed = targets.iter().copied().find(|(_, rect)| rect.contains(pos));
-                        released = None;
-                    } else {
-                        released = self.armed.take().filter(|(_, rect)| rect.contains(pos)).map(|(id, _)| id);
+                    let same = self.armed.is_some_and(|(_, rect, owner)| owner == source && rect.contains(pos));
+                    match phase {
+                        TouchPhase::Start if self.armed.is_none() && released.is_none() => {
+                            self.armed = target_at(pos, source);
+                            if self.armed.is_none() { return None; }
+                        }
+                        TouchPhase::Move if same => {}
+                        TouchPhase::End if same => {
+                            released = self.armed.take().map(|(id, _, _)| id);
+                        }
+                        // A second finger/device, an out-of-bounds movement,
+                        // cancel or an unrelated release retires the gesture.
+                        _ => { self.armed = None; return None; }
                     }
                 }
-                egui::Event::PointerMoved(pos) if self.armed.is_some_and(|(_, rect)| !rect.contains(local(*pos))) => {
+                Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } if !native_touch => {
+                    let pos = local(*pos);
+                    if *pressed {
+                        if self.armed.is_some() || released.is_some() {
+                            self.armed = None;
+                            return None;
+                        }
+                        self.armed = target_at(pos, TapSource::Pointer);
+                    } else {
+                        released = self.armed.take().filter(|(_, rect, _)| rect.contains(pos)).map(|(id, _, _)| id);
+                    }
+                }
+                Event::PointerMoved(pos) if !native_touch
+                    && self.armed.is_some_and(|(_, rect, _)| !rect.contains(local(*pos))) => {
                     self.armed = None;
                 }
-                egui::Event::PointerGone => self.armed = None,
-                egui::Event::WindowFocused(false)
-                | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. } => {
-                    self.armed = None;
-                    released = None;
-                }
+                Event::PointerGone if !native_touch => self.armed = None,
+                Event::WindowFocused(false) => { self.armed = None; return None; }
                 _ => {}
             }
         }
-        if !down || !pointer.is_some_and(|pos| self.armed.is_some_and(|(_, rect)| rect.contains(local(pos)))) {
+        if !native_touch && (!down || !pointer.is_some_and(|pos|
+            self.armed.is_some_and(|(_, rect, _)| rect.contains(local(pos))))) {
             self.armed = None;
         }
         released
@@ -667,6 +708,14 @@ fn current_tray_cursor(
 ) -> Option<TrayCursor> {
     cached.filter(|c| active && c.scope == scope
         && frame.checked_sub(c.frame).is_some_and(|gap| gap <= 1))
+}
+
+// An explicit host-open sentinel is a new picker visit even when B then
+// reopen happen on adjacent frames of the same conversation/page scope.
+fn opened_tray_cursor(
+    cached: Option<TrayCursor>, scope: Id, frame: u64, active: bool, reopened: bool,
+) -> Option<TrayCursor> {
+    current_tray_cursor(cached, scope, frame, active && !reopened)
 }
 
 fn tray_owns_focus(cursor: &TrayCursor, id: Id) -> bool {
@@ -976,9 +1025,14 @@ pub(super) fn draw_tray(
     let bottom = layout.bounds.bottom();
     let search_id = scope.with("emoticon-search");
     let clear_id = scope.with("emoticon-clear");
+    let reopened = first_pass && active && bp.focus.current == Some(first_item_id());
     if first_pass {
+        if reopened {
+            // Old native query focus must not survive a newly opened tray.
+            ui.ctx().memory_mut(|m| m.surrender_focus(search_id.with("query")));
+            let _ = bp.focus.take_press();
+        }
         if active && layout.search {
-            let reopened = bp.focus.current == Some(first_item_id());
             bp.drafts.emoticon_search.observe(scope, frame, reopened);
         } else {
             if active {
@@ -997,7 +1051,7 @@ pub(super) fn draw_tray(
     let query = if search { bp.drafts.emoticon_search.query.clone() } else { String::new() };
     let mut history = ui.ctx().data(|d| d.get_temp::<TrayHistory>(history_key)).unwrap_or_default();
     history.bind(owner_key);
-    let prior = current_tray_cursor(cached, scope, frame, active);
+    let prior = opened_tray_cursor(cached, scope, frame, active, reopened);
     let inv = owner_inventory(&f.app.state);
     let mut requested_at = prior.as_ref().and_then(|c| c.inventory_requested_at);
     // A missing cache is not an empty inventory. Use the normal read path once
@@ -1753,6 +1807,59 @@ mod tests {
     }
 
     #[test]
+    fn w51_popup_native_touch_identity_beats_projection_and_rejects_contact_switch() {
+        use egui::{Event, TouchPhase::{Start, Move, End, Cancel}};
+        let id = Id::unique("synthetic-cell");
+        let r = Rect::from_min_size(pos2(10.0, 10.0), vec2(90.0, 60.0));
+        let p = r.center();
+        let target = [(id, r)];
+        let touch = |device, finger, phase, pos| Event::Touch {
+            device_id: egui::TouchDeviceId(device), id: egui::TouchId(finger), phase, pos, force: None,
+        };
+        let mouse = |pressed| Event::PointerButton { pos: p, button: egui::PointerButton::Primary,
+            pressed, modifiers: egui::Modifiers::NONE };
+        let mut tap = VisibleTap::default();
+        for end in [touch(1, 2, End, p), touch(2, 1, End, p), touch(1, 1, Cancel, p),
+            touch(1, 1, Move, p + vec2(100.0, 0.0))] {
+            assert_eq!(tap.events(&target, &[touch(1, 1, Start, p), mouse(true)], |p| p, true, Some(p)), None);
+            assert_eq!(tap.events(&target, &[end, mouse(false)], |p| p, false, Some(p)), None);
+            assert_eq!(tap.events(&target, &[touch(1, 1, End, p)], |p| p, false, Some(p)), None);
+        }
+        assert_eq!(tap.events(&target, &[touch(1, 1, Start, p), touch(1, 2, Start, p)], |p| p, true, Some(p)), None);
+        assert_eq!(tap.events(&target, &[mouse(false), touch(1, 2, End, p)], |p| p, false, Some(p)), None);
+        // Same contact can complete over several passes, despite projected
+        // PointerGone or release; only its native End can authorize the click.
+        assert_eq!(tap.events(&target, &[mouse(true), touch(7, 3, Start, p)], |p| p, true, Some(p)), None);
+        assert_eq!(tap.events(&target, &[mouse(false), Event::PointerGone], |p| p, false, None), None);
+        assert_eq!(tap.events(&target, &[touch(7, 3, End, p), mouse(false), Event::PointerGone], |p| p, false, None), Some(id));
+        assert_eq!(tap.events(&target, &[touch(7, 3, End, p)], |p| p, false, None), None);
+        // A real mouse cannot be completed by a new touch device.
+        assert_eq!(tap.events(&target, &[mouse(true)], |p| p, true, Some(p)), None);
+        assert_eq!(tap.events(&target, &[touch(1, 4, End, p), mouse(false)], |p| p, false, Some(p)), None);
+        assert_eq!(tap.events(&target, &[mouse(true)], |p| p, true, Some(p)), None);
+        assert_eq!(tap.events(&target, &[mouse(false), Event::PointerGone], |p| p, false, None), Some(id));
+    }
+
+    #[test]
+    fn w51_adjacent_reopen_discards_old_cell_tap_and_inventory_request() {
+        let scope = Id::unique(("synthetic-chat", 7, 3));
+        let item = PickerItem::Emoticon { name: "steamheart".into() };
+        let id = cell_id(scope, TrayTab::All, &item);
+        let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(60.0, 60.0));
+        let draft = Id::unique("same-draft");
+        let old = TrayCursor { scope, frame: 10, tab: TrayTab::All, item: Some(item),
+            focus: Some(id), painted: vec![(id, rect)], draft,
+            tap: VisibleTap { armed: Some((id, rect, TapSource::Pointer)) }, inventory_requested_at: Some(1.0) };
+        assert!(exact_cell(opened_tray_cursor(Some(old.clone()), scope, 11, true, false).as_ref(),
+            11, draft, id, rect));
+        let reopened = opened_tray_cursor(Some(old.clone()), scope, 11, true, true);
+        assert!(reopened.is_none());
+        assert!(!exact_cell(reopened.as_ref(), 11, draft, id, rect));
+        assert!(opened_tray_cursor(Some(old.clone()), scope.with("new-conversation"), 11, true, false).is_none());
+        assert!(opened_tray_cursor(Some(old), scope, 11, false, false).is_none());
+    }
+
+    #[test]
     fn steam_skin_emoticon_cell_suppresses_outer_ring_only_when_steam_and_focused() {
         let count_ring_shapes = |steam_skin: bool, focused_target: bool| -> usize {
             let ctx = egui::Context::default();
@@ -1850,10 +1957,12 @@ mod tests {
         let before = tray_input_stamp(draft, "a", false, &available, true);
         let changed_query = tray_input_stamp(draft, "aa", false, &available, true);
         let changed_mode = tray_input_stamp(draft, "a", true, &available, true);
+        let removed_inventory = tray_input_stamp(draft, "a", false, &[], true);
         let search_cursor = TrayCursor { draft: before, ..cursor.clone() };
         assert!(exact_cell(Some(&search_cursor), 11, before, id, rect));
         assert!(!exact_cell(Some(&search_cursor), 11, changed_query, id, rect));
         assert!(!exact_cell(Some(&search_cursor), 11, changed_mode, id, rect));
+        assert!(!exact_cell(Some(&search_cursor), 11, removed_inventory, id, rect));
         assert!(!exact_cell(None, 11, draft, id, rect));
         assert!(!exact_cell(Some(&cursor), 11, draft,
             cell_id(Id::new("new visit"), TrayTab::All, &a), rect));
