@@ -1034,6 +1034,9 @@ pub struct Prefs {
     /// Local layout and label options shared by the native friends surfaces.
     pub friends_compact: bool,
     pub friends_sort_status: bool,
+    /// Ignore away/busy rank within the existing native status buckets.
+    /// Older preferences retain their original status ordering.
+    pub friends_ignore_away_sort: bool,
     pub friends_group_by_game: bool,
     pub friends_nickname_parens: bool,
     pub qam_friends_compact: bool,
@@ -2038,6 +2041,7 @@ impl Default for Prefs {
             friends_open: true,
             friends_compact: false,
             friends_sort_status: true,
+            friends_ignore_away_sort: false,
             friends_group_by_game: false,
             friends_nickname_parens: false,
             qam_friends_compact: false,

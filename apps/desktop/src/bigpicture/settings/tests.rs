@@ -2675,13 +2675,19 @@ fn w49_friends_preferences_keep_legacy_defaults_and_roundtrip_independently() {
         p.friends_nickname_parens, p.qam_friends_compact,
     ];
     assert_eq!(values(&legacy), [false, true, false, false, false]);
+    assert!(!legacy.friends_ignore_away_sort);
     let mut changed = legacy;
     changed.friends_compact = true;
     changed.friends_sort_status = false;
+    changed.friends_ignore_away_sort = true;
     changed.friends_group_by_game = true;
     changed.friends_nickname_parens = true;
     let restored: Prefs = serde_json::from_str(&serde_json::to_string(&changed).unwrap()).unwrap();
     assert_eq!(values(&restored), [true, false, true, true, false]);
+    assert!(restored.friends_ignore_away_sort);
+    let independent: Prefs = serde_json::from_str(r#"{"friends_ignore_away_sort":true}"#).unwrap();
+    assert!(independent.friends_sort_status && independent.friends_ignore_away_sort);
+    assert!(!independent.friends_group_by_game);
 }
 
 #[test]
@@ -2690,23 +2696,126 @@ fn w49_friends_settings_rows_project_distinct_controls_and_a_synthetic_name() {
     let initial = Prefs::default();
     let mut changed = Prefs::default();
     changed.friends_nickname_parens = true;
+    changed.friends_ignore_away_sort = true;
     changed.qam_friends_compact = true;
     let first = account::friends_preference_rows(&initial);
     let second = account::friends_preference_rows(&changed);
     let shape = |rows: &[Row]| rows.iter().map(|row| match row {
         Row::Toggle { key, on, enabled: true, .. } => (key.clone(), *on),
-        _ => panic!("the five preferences must remain independently interactive"),
+        _ => panic!("the six preferences must remain independently interactive"),
     }).collect::<Vec<_>>();
     assert_eq!(shape(&first), [
         ("friends-nickname-parens".to_owned(), false), ("friends-group-by-game".to_owned(), false),
-        ("friends-sort-status".to_owned(), true), ("friends-compact".to_owned(), false),
-        ("friends-qam-compact".to_owned(), false),
+        ("friends-sort-status".to_owned(), true), ("friends-ignore-away-sort".to_owned(), false),
+        ("friends-compact".to_owned(), false), ("friends-qam-compact".to_owned(), false),
     ]);
-    assert_eq!(shape(&second)[3..], [
+    assert_eq!(shape(&second)[2..], [
+        ("friends-sort-status".to_owned(), true), ("friends-ignore-away-sort".to_owned(), true),
         ("friends-compact".to_owned(), false), ("friends-qam-compact".to_owned(), true),
     ]);
     assert!(matches!((&first[0], &second[0]),
         (Row::Toggle { note: a, .. }, Row::Toggle { note: b, .. }) if !a.is_empty() && a != b));
+}
+
+#[test]
+fn w52_friends_chat_master_readback_preserves_independent_categories_mute_and_preview() {
+    use crate::app::{Prefs, PopupPolicy};
+    use crate::bigpicture::system::notif_rules::{CategoryNotifRule, NotificationCategory as Category, NotificationPolicy};
+    use crate::builtin::settings::AppFlags;
+
+    let prefs = Prefs::default();
+    let mut rules = NotificationPolicy::default();
+    let direct = CategoryNotifRule { show_toast: false, play_sound: true, show_in_game: true };
+    let room = CategoryNotifRule { show_toast: true, play_sound: false, show_in_game: true };
+    rules.rules.insert(Category::ChatMessage, direct);
+    rules.rules.insert(Category::ChatRoomMessage, room);
+
+    for master in [false, true] {
+        for hide in [false, true] {
+            for quiet in [false, true] {
+                let flags = AppFlags { toast_messages: master, toast_notifications: true,
+                    hide_chat_previews: hide, do_not_disturb: quiet, ..Default::default() };
+                let rows = account::friends_chat_rows(&prefs, flags);
+                let controls: Vec<_> = rows.iter().filter_map(|r| match r {
+                    Row::Toggle { key, label, note, on, enabled, .. } if key == "notif-chat" || key == "notif-hide-chat" =>
+                        Some((key.as_str(), label.as_str(), note.as_str(), *on, *enabled)),
+                    _ => None,
+                }).collect();
+                assert_eq!(controls.len(), 2);
+                assert_eq!(controls[0], ("notif-chat", t!("New chat messages"),
+                    t!("Allow friend and group chat pop-ups and sounds. Category and mute settings still apply; preview privacy is separate."),
+                    master, true));
+                assert_eq!(controls[1].0, "notif-hide-chat");
+                assert_eq!((controls[1].3, controls[1].4), (hide, true));
+                let presentation = PopupPolicy::from_flags_and_rules(quiet, master, true, hide, false, &rules);
+                assert_eq!(presentation.room_notification_channels(), (master && !quiet, false));
+                assert_eq!(presentation.hide_chat_previews, hide);
+                assert_eq!(rules.rule_for(Category::ChatMessage), direct);
+                assert_eq!(rules.rule_for(Category::ChatRoomMessage), room);
+            }
+        }
+    }
+
+    // The independent category still admits sound when its pop-up is off;
+    // global mute/unknown policy does not falsify the local master readback.
+    rules.rules.insert(Category::ChatRoomMessage,
+        CategoryNotifRule { show_toast: false, play_sound: true, show_in_game: true });
+    assert_eq!(PopupPolicy::from_flags_and_rules(false, true, true, false, false, &rules)
+        .room_notification_channels(), (false, true));
+    rules.play_popup_sounds = false;
+    assert_eq!(PopupPolicy::from_flags_and_rules(false, true, true, false, false, &rules)
+        .room_notification_channels(), (false, false));
+    let unknown = NotificationPolicy::protected_default();
+    let actual = PopupPolicy::from_flags_and_rules(false, true, true, false, false, &unknown);
+    assert_eq!(actual.room_notification_channels(), (false, false));
+    assert!(actual.hide_chat_previews);
+    let shown = account::friends_chat_rows(&prefs, AppFlags { toast_messages: true, ..Default::default() });
+    assert!(shown.iter().any(|r| matches!(r, Row::Toggle { key, on: true, enabled: true, .. } if key == "notif-chat")));
+}
+
+#[test]
+fn w52_friends_chat_master_long_note_uses_native_wrapping_and_separate_switch_at_scale() {
+    use crate::app::Prefs;
+    use crate::bigpicture::{steam_skin_settings, steam_ui::settings_paint};
+    let rows = account::friends_chat_rows(&Prefs::default(), crate::builtin::settings::AppFlags::default());
+    let (label, note) = rows.iter().find_map(|r| match r {
+        Row::Toggle { key, label, note, .. } if key == "notif-chat" => Some((label.as_str(), note.as_str())),
+        _ => None,
+    }).unwrap();
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        for scale in [1.25, 1.5] {
+            for pct in [125, 150] {
+                let width = 310.0 * scale;
+                let text = settings_paint::text_scale_factor(pct);
+                let base = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 44.0));
+                let room = steam_skin_settings::settings_toggle_geometry(base, scale, true).label.width();
+                for long in [note.to_owned(), format!("{note} {note}")] {
+                    let label_g = layout_wrapped(ui.painter(), label,
+                        settings_paint::with_text_scale(w::font(16.0 * scale), text),
+                        Color32::WHITE, room, usize::MAX);
+                    let note_g = layout_wrapped(ui.painter(), &long,
+                        settings_paint::with_text_scale(w::font(12.0 * scale), text),
+                        Color32::GRAY, room, usize::MAX);
+                    assert!(!label_g.elided && !note_g.elided);
+                    assert_eq!(note_g.job.text, long);
+                    assert!(note_g.rows.len() > 1);
+                    // The production calibrated field reserves 64 units and
+                    // expands for each measured line, leaving the same track.
+                    let h = (64.0 * scale).max(label_g.size().y + note_g.size().y + 21.0 * scale);
+                    let row = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, h));
+                    let geometry = steam_skin_settings::settings_toggle_geometry(row, scale, true);
+                    assert!(geometry.label.right() < geometry.track.left());
+                    assert!(row.contains_rect(geometry.track));
+                    assert!(geometry.label.height() >= label_g.size().y + note_g.size().y);
+                    steam_skin_settings::paint_settings_toggle_text(ui.painter(), geometry.label,
+                        label_g, Some(note_g), (Color32::WHITE, Color32::GRAY), scale);
+                }
+            }
+        }
+    });
+    out.textures_delta.clear();
 }
 
 #[test]

@@ -24060,6 +24060,7 @@ fn friend_partition(n: usize, mut before: impl FnMut(usize) -> bool) -> usize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct NativeFriendOrder {
     sort_status: bool,
+    ignore_away_sort: bool,
     group_by_game: bool,
     nickname_parens: bool,
 }
@@ -24105,7 +24106,8 @@ fn native_friend_sections(
                 match native_friend_status(p) {
                     FriendGroup::InGame => 0,
                     FriendGroup::Offline => 3,
-                    FriendGroup::Online if matches!(p.state, PersonaState::Away | PersonaState::Snooze | PersonaState::Busy) => 2,
+                    FriendGroup::Online if !options.ignore_away_sort
+                        && matches!(p.state, PersonaState::Away | PersonaState::Snooze | PersonaState::Busy) => 2,
                     FriendGroup::Online => 1,
                 }
             };
@@ -24174,6 +24176,7 @@ fn friend_roster(
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut h = DefaultHasher::new();
     state.steam_id.hash(&mut h);
+    state.launch_epoch.hash(&mut h);
     state.friends.len().hash(&mut h);
     i18n::language().code().hash(&mut h);
     collapsed.hash(&mut h);
@@ -24351,6 +24354,7 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let reduced_motion = f.app.prefs.bigpicture_instant_menus;
     let native_order = steam_skin.then(|| NativeFriendOrder {
         sort_status: f.app.prefs.friends_sort_status,
+        ignore_away_sort: f.app.prefs.friends_ignore_away_sort,
         group_by_game: f.app.prefs.friends_group_by_game,
         nickname_parens: f.app.prefs.friends_nickname_parens,
     });
@@ -27909,7 +27913,7 @@ mod store_price_tests {
         }
         let collapsed = [FriendGroup::InGame.key(), FriendGroup::Offline.key()].into_iter().collect();
         let build = |options| friend_roster(&ctx, &state, &bp.drafts, &collapsed, Some(options));
-        let status = NativeFriendOrder { sort_status: true, group_by_game: true, nickname_parens: false };
+        let status = NativeFriendOrder { sort_status: true, ignore_away_sort: false, group_by_game: true, nickname_parens: false };
         let roster = build(status);
         assert!(std::sync::Arc::ptr_eq(&roster, &build(status)));
         assert_eq!((roster.total, roster.online, roster.first), (5, 4, None));
@@ -27917,7 +27921,7 @@ mod store_price_tests {
         assert_eq!(roster.sections[0].members, [5, 1, 2, 3]);
         assert_eq!(roster.sections[0].game_headings.iter().map(|row| row.0).collect::<Vec<_>>(), [1, 3]);
         assert_eq!(roster.sections[1].members, [4], "hidden presence stays offline");
-        let flat = build(NativeFriendOrder { sort_status: false, group_by_game: false, nickname_parens: true });
+        let flat = build(NativeFriendOrder { sort_status: false, ignore_away_sort: false, group_by_game: false, nickname_parens: true });
         assert!(!std::sync::Arc::ptr_eq(&roster, &flat));
         assert_eq!(flat.sections.len(), 1);
         assert_eq!(flat.sections[0].group, None);
@@ -27928,6 +27932,92 @@ mod store_price_tests {
         assert_eq!(game_only.sections[0].group, None);
         assert_eq!(game_only.sections[0].members, [4, 5, 1, 2, 3]);
         assert_eq!(game_only.sections[0].game_headings.iter().map(|row| row.0).collect::<Vec<_>>(), [2, 4]);
+    }
+
+    #[test]
+    fn w52_ignore_away_sort_changes_only_within_bucket_and_retains_exact_friend_focus() {
+        use super::{FriendGroup, NativeFriendOrder, PersonaState, friend_roster, friend_row_id};
+        let ctx = egui::Context::default();
+        let mut state = client::State::default();
+        state.steam_id = 9001;
+        state.launch_epoch = 11;
+        let bp = super::BigPicture::default();
+        let make = |id, name: &str, presence, game_app_id, game_name: Option<&str>| model::Persona {
+            steam_id: id, name: name.into(), state: presence, game_app_id,
+            game_name: game_name.map(str::to_owned), ..Default::default()
+        };
+        for p in [
+            make(8, "Zeta", PersonaState::Online, None, None),
+            make(1, "Alpha", PersonaState::Away, None, None),
+            make(3, "Alpha", PersonaState::Busy, None, None),
+            make(2, "Beta", PersonaState::Snooze, None, None),
+            make(10, "Playing", PersonaState::Away, Some(70), Some("Fixture game")),
+            make(11, "Offline", PersonaState::Offline, None, None),
+            make(12, "Invisible", PersonaState::Invisible, Some(70), Some("Fixture game")),
+            make(13, "Blocked", PersonaState::Online, None, None),
+        ] {
+            let relationship = if p.steam_id == 13 { model::Relationship::Blocked } else { model::Relationship::Friend };
+            state.friends.insert(p.steam_id, relationship);
+            state.personas.insert(p.steam_id, p);
+        }
+        let collapsed = [FriendGroup::InGame.key(), FriendGroup::Offline.key()].into_iter().collect();
+        let build = |options| friend_roster(&ctx, &state, &bp.drafts, &collapsed, Some(options));
+        let normal = NativeFriendOrder { sort_status: true, ignore_away_sort: false, group_by_game: true, nickname_parens: false };
+        let before = build(normal);
+        let after = build(NativeFriendOrder { ignore_away_sort: true, ..normal });
+        assert!(!std::sync::Arc::ptr_eq(&before, &after));
+        assert!(std::sync::Arc::ptr_eq(&after, &build(NativeFriendOrder { ignore_away_sort: true, ..normal })));
+        assert_eq!((after.total, after.online), (7, 5));
+        assert_eq!(before.sections.iter().map(|s| s.group).collect::<Vec<_>>(),
+            [Some(FriendGroup::InGame), Some(FriendGroup::Online), Some(FriendGroup::Offline)]);
+        assert_eq!(after.sections.iter().map(|s| s.group).collect::<Vec<_>>(),
+            [Some(FriendGroup::InGame), Some(FriendGroup::Online), Some(FriendGroup::Offline)]);
+        assert_eq!(before.sections[0].members, [10]);
+        assert_eq!(after.sections[0].members, [10]);
+        assert_eq!(after.sections[0].game_headings, before.sections[0].game_headings);
+        assert_eq!(after.sections[2].members, before.sections[2].members);
+        assert!(after.sections[2].members.contains(&12), "hidden presence must remain offline");
+        assert_eq!(before.sections[1].members, [8, 1, 3, 2]);
+        assert_eq!(after.sections[1].members, [1, 3, 2, 8]);
+        assert_eq!(before.first, Some(friend_row_id(8)));
+        assert_eq!(after.first, Some(friend_row_id(1)));
+
+        // Stable selected ID, not the previous row index or duplicate name.
+        let selected = friend_row_id(8);
+        let old_index = before.sections[1].row_by_focus[&selected];
+        let new_index = after.sections[1].row_by_focus[&selected];
+        assert_eq!((old_index, new_index), (0, 3));
+        assert_eq!(after.sections[1].members[new_index], 8);
+        assert_ne!(friend_row_id(1), friend_row_id(3));
+        assert_eq!(after.sections[1].row_by_focus[&friend_row_id(1)], 0);
+        assert_eq!(after.sections[1].row_by_focus[&friend_row_id(3)], 1);
+        for scale in [1.25, 1.5] {
+            let height = super::super::steam_skin_views::native_friend_row_height(scale, false);
+            let clip = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0 * scale, height));
+            let visible = after.sections[1].window(0.0, height, height + 2.0 * scale,
+                30.0 * scale, clip, true, Some(new_index));
+            assert!(visible.contains(&new_index));
+        }
+        let returned = build(normal);
+        assert_eq!(returned.sections[1].members, before.sections[1].members);
+        assert_eq!(returned.sections[1].row_by_focus[&selected], old_index);
+
+        // The independently existing explicit flat-sort preference remains a
+        // separate option; ignore-away cannot introduce or delete buckets.
+        let flat = build(NativeFriendOrder { sort_status: false, group_by_game: false, ..normal });
+        let flat_away = build(NativeFriendOrder { sort_status: false, group_by_game: false, ignore_away_sort: true, ..normal });
+        assert_eq!(flat.sections.len(), 1);
+        assert_eq!(flat_away.sections.len(), 1);
+        assert_eq!(flat.sections[0].group, None);
+        assert_eq!(flat.sections[0].members, flat_away.sections[0].members);
+
+        // Same actual account after a new connection/login never reuses
+        // the previous roster cache, even when the visible IDs match.
+        state.launch_epoch += 1;
+        let current = friend_roster(&ctx, &state, &bp.drafts, &collapsed,
+            Some(NativeFriendOrder { sort_status: false, group_by_game: false, ignore_away_sort: true, ..normal }));
+        assert!(!std::sync::Arc::ptr_eq(&flat_away, &current));
+        assert_eq!(current.sections[0].members, flat_away.sections[0].members);
     }
 
     #[test]
