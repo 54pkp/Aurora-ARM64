@@ -346,6 +346,7 @@ pub(super) trait Executor {
     fn begin(&mut self, _deadline: Instant) {}
     fn command(&mut self, tool: &str, args: &[&str]) -> Option<String>;
     fn track_output_policy(&self) -> bool { false } // fast read-only and test executors opt out
+    fn qam_pulse_peer(&self) -> Option<(String, u64, u64)> { None }
     fn invalidate_radio_cache(&mut self) {}
     fn sleep_settle(&mut self, duration: Duration) {
         std::thread::sleep(duration);
@@ -420,6 +421,13 @@ impl Timed {
 
 impl Executor for Timed {
     fn track_output_policy(&self) -> bool { true }
+    fn qam_pulse_peer(&self) -> Option<(String, u64, u64)> {
+        let local = settings_output_peer()?;
+        if std::env::var_os("PULSE_SERVER").is_some_and(|server| server.as_os_str() != std::ffi::OsStr::new(local.0.as_str())) {
+            return None; // a different default frontend namespace is not this route
+        }
+        Some(local)
+    }
     fn begin(&mut self, deadline: Instant) {
         self.deadline = deadline;
     }
@@ -1316,7 +1324,211 @@ fn wire_levels(text: &str) -> Option<(u16, bool)> {
     measured_level::wire(text)
 }
 
+fn qam_pulse_sinks(
+    raw: &str, server: super::super::audio_mixer::SettingsAudioServer,
+) -> Option<Vec<super::QamPulseSink>> {
+    use super::super::audio_mixer::{SettingsAudioKind, SettingsAudioTarget};
+    use serde_json::Value;
+    if raw.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    let rows: Vec<Value> = serde_json::from_str(raw).ok()?;
+    if rows.is_empty() || rows.len() > 128 {
+        return None;
+    }
+    let mut sinks = Vec::new();
+    let (mut names, mut indices, mut serials) = (
+        std::collections::BTreeSet::new(), std::collections::BTreeSet::new(), std::collections::BTreeSet::new(),
+    );
+    for row in &rows {
+        let name = row.get("name")?.as_str()?;
+        let index = u32::try_from(row.get("index")?.as_u64()?).ok()?;
+        if !sane_name(name) || index == u32::MAX || !names.insert(name) || !indices.insert(index) {
+            return None;
+        }
+        let Some(serial) = row.pointer("/properties/object.serial").and_then(|value| {
+            value.as_u64().or_else(|| value.as_str().filter(|s| {
+                !s.is_empty() && s.bytes().all(|byte| byte.is_ascii_digit())
+            }).and_then(|s| s.parse().ok()))
+        }).filter(|serial| *serial != 0) else {
+            continue; // still part of the visible snapshot, not authority
+        };
+        if !serials.insert(serial) {
+            return None;
+        }
+        let active_port = match row.get("active_port") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let name = value.as_str().or_else(|| value.get("name")?.as_str())?;
+                if name.is_empty() { None } else { Some(sane_port(name).then_some(name.to_owned())?) }
+            }
+        };
+        let ports = match row.get("ports") {
+            None | Some(Value::Null) => &[][..],
+            Some(value) => value.as_array()?.as_slice(),
+        };
+        if ports.len() > 64 || (active_port.is_none() && !ports.is_empty()) {
+            return None; // not an explicitly portless endpoint
+        }
+        let mut all = std::collections::BTreeSet::new();
+        let mut selectable_ports = Vec::new();
+        for entry in ports {
+            let port = entry.get("name")?.as_str()?;
+            if !sane_port(port) || !all.insert(port) {
+                return None;
+            }
+            // Unknown jack state is not an absent port. A reported
+            // unavailable port is never a destination, even if active.
+            let availability = entry.get("availability").or_else(|| entry.get("available"));
+            let selectable = match availability {
+                None => true,
+                Some(Value::Bool(value)) => *value,
+                Some(Value::String(value)) => matches!(
+                    value.trim().to_ascii_lowercase().as_str(), "available" | "yes" | "unknown"
+                ),
+                _ => false,
+            };
+            if selectable {
+                selectable_ports.push(port.to_owned());
+            }
+        }
+        selectable_ports.sort_unstable();
+        sinks.push(super::QamPulseSink {
+            identity: SettingsAudioTarget { server, kind: SettingsAudioKind::Output, index, serial, name: name.into() },
+            active_port,
+            selectable_ports,
+        });
+    }
+    sinks.sort_unstable_by_key(|sink| sink.identity.index);
+    Some(sinks)
+}
+
 impl<E: Executor> Host<E> {
+    fn qam_pulse_epoch(&self) -> u64 {
+        if self.exec.track_output_policy() { settings_output_epoch() } else { 0 }
+    }
+
+    fn pinned_qam_pulse(&mut self) -> Option<(Audio, super::QamPulseRoute)> {
+        use super::super::audio_mixer::{self, SettingsAudioServer};
+        let sampled_at = Instant::now();
+        let epoch = self.qam_pulse_epoch();
+        let (peer, dev, ino) = self.exec.qam_pulse_peer()?;
+        let start = self.exec.command("pactl", &["--server", &peer, "info"])?;
+        let (cookie, default, _) = audio_mixer::settings_audio_server_info(&start)?;
+        let default = default.filter(|name| sane_name(name))?;
+        let raw = self.exec.command("pactl", &["--server", &peer, "--format=json", "list", "sinks"])?;
+        let end = self.exec.command("pactl", &["--server", &peer, "info"])?;
+        let (end_cookie, end_default, _) = audio_mixer::settings_audio_server_info(&end)?;
+        if (cookie, Some(default)) != (end_cookie, end_default)
+            || self.exec.qam_pulse_peer().as_ref() != Some(&(peer.clone(), dev, ino))
+            || self.qam_pulse_epoch() != epoch
+        {
+            return None;
+        }
+        let server = SettingsAudioServer { cookie, socket_device: dev, socket_inode: ino };
+        let sinks = qam_pulse_sinks(&raw, server)?;
+        let audio = pulse_snapshot(default, &raw)?;
+        let route = super::QamPulseRoute { peer, server, epoch, sampled_at, current: audio.current.target.clone(), sinks };
+        let source = route.endpoint(&route.current)?;
+        let current_port = match &route.current {
+            Target::PulsePort { port, .. } => Some(port),
+            Target::Pulse { .. } => None,
+            Target::Wire { .. } => return None,
+        };
+        (source.active_port.as_ref() == current_port).then_some((audio, route))
+    }
+
+    fn qam_pulse_peer_is(&self, switch: &super::QamPulseSwitch) -> bool {
+        self.exec.qam_pulse_peer().is_some_and(|(peer, dev, ino)| {
+            peer == switch.peer && dev == switch.server.socket_device && ino == switch.server.socket_inode
+        })
+    }
+
+    fn qam_pulse_readback(&mut self) -> Option<Audio> {
+        self.pinned_qam_pulse().map(|(audio, _)| audio).or_else(|| self.audio())
+    }
+
+    fn qam_port_switch(
+        &mut self, switch: &super::QamPulseSwitch, allowed: &dyn Fn() -> bool,
+    ) -> (Option<Audio>, bool) {
+        if !allowed() || !switch.live(Instant::now()) {
+            return (self.qam_pulse_readback(), false);
+        }
+        let mut write_gate = if self.exec.track_output_policy() {
+            let Ok(guard) = OUTPUT_WRITES.try_lock() else { return (self.qam_pulse_readback(), false) };
+            Some(guard)
+        } else {
+            None
+        };
+        let same_sink = switch.source == switch.destination;
+        let Some((mut actual, mut proof)) = self.pinned_qam_pulse() else { return (self.audio(), false) };
+        let mut epoch = switch.epoch;
+        let identity_matches = |route: &super::QamPulseRoute, epoch: u64, current: &Target,
+            port: &Option<String>| {
+            route.peer == switch.peer && route.server == switch.server && route.epoch == epoch
+                && &route.current == current
+                && route.sinks.iter().any(|s| s.identity == switch.source)
+                && route.endpoint(&switch.to).is_some_and(|sink| {
+                    sink.identity == switch.destination && &sink.active_port == port
+                        && switch.destination_port.as_ref().is_none_or(|name| sink.selectable_ports.contains(name))
+                })
+                && (current != &switch.from || route.endpoint(&switch.from).is_some_and(|s| {
+                    // The initially inactive target's port is separately
+                    // checked. The source must still be the exact default.
+                    s.identity == switch.source
+                }))
+        };
+        if !identity_matches(&proof, epoch, &switch.from, &switch.previous_destination_port)
+            || !allowed() || !switch.live(Instant::now()) || !self.qam_pulse_peer_is(switch)
+        {
+            return (Some(actual), false);
+        }
+
+        let mut wrote_port = false;
+        if switch.previous_destination_port != switch.destination_port {
+            let Some(port) = switch.destination_port.as_deref() else { return (Some(actual), false) };
+            if let Some(gate) = &mut write_gate {
+                epoch = OUTPUT_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                gate.last_mute = None;
+            }
+            let set_port = allowed() && switch.live(Instant::now()) && self.exec.command("pactl", &[
+                "--server", &switch.peer, "set-sink-port", &switch.destination.name, port,
+            ]).is_some();
+            let Some((readback, observed)) = self.pinned_qam_pulse() else { return (self.audio(), false) };
+            actual = readback;
+            proof = observed;
+            let expected_default = if same_sink { &switch.to } else { &switch.from };
+            if !set_port || !identity_matches(&proof, epoch, expected_default, &switch.destination_port)
+                || !allowed() || !switch.live(Instant::now())
+            {
+                // No blind rollback/retry. Report the host's actual route
+                // even when the port command failed or an external actor won.
+                return (Some(actual), false);
+            }
+            wrote_port = true;
+        }
+        if same_sink {
+            return (Some(actual), wrote_port); // never reselect the existing default
+        }
+        if !identity_matches(&proof, epoch, &switch.from, &switch.destination_port)
+            || !allowed() || !switch.live(Instant::now()) || !self.qam_pulse_peer_is(switch)
+        {
+            return (Some(actual), false);
+        }
+        if !wrote_port && let Some(gate) = &mut write_gate {
+            epoch = OUTPUT_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            gate.last_mute = None;
+        }
+        let set_default = allowed() && switch.live(Instant::now()) && self.exec.command("pactl", &[
+            "--server", &switch.peer, "set-default-sink", &switch.destination.name,
+        ]).is_some();
+        let Some((readback, observed)) = self.pinned_qam_pulse() else { return (self.audio(), false) };
+        let confirmed = set_default && allowed() && switch.live(Instant::now())
+            && identity_matches(&observed, epoch, &switch.to, &switch.destination_port)
+            && readback.current.target == switch.to;
+        (Some(readback), confirmed)
+    }
+
     fn pulse_outputs(&mut self) -> Option<Vec<Output>> {
         let mut names = std::collections::HashSet::new();
         let mut indices = std::collections::HashSet::new();
@@ -2809,6 +3021,33 @@ impl<E: Executor> Backend for Host<E> {
         }
         audio
     }
+    fn qam_pulse_read(&mut self) -> (Option<Audio>, Option<super::QamPulseRoute>) {
+        // Join the scoped, pinned graph to the same default daemon used by
+        // ordinary output readback before publishing it to the existing UI.
+        if let Some((audio, proof)) = self.pinned_qam_pulse()
+            && self.exec.command("pactl", &["info"]).as_deref()
+                .and_then(super::super::audio_mixer::settings_audio_server_info)
+                .is_some_and(|(cookie, default, _)| cookie == proof.server.cookie
+                    && proof.endpoint(&proof.current).is_some_and(|sink| default == Some(sink.identity.name.as_str())))
+            && self.qam_pulse_epoch() == proof.epoch
+        {
+            if self.exec.track_output_policy() {
+                OUTPUT_SAMPLE.with(|sample| *sample.borrow_mut() = Some(RouteSample {
+                    active: super::output_to_mixer_device(&audio.current, audio.volume, audio.muted),
+                    target: audio.current.target.clone(), inventory: audio.outputs.clone(), epoch: proof.epoch,
+                }));
+            }
+            return (Some(audio), Some(proof));
+        }
+        (self.audio(), None)
+    }
+
+    fn commit_qam_pulse_switch(
+        &mut self, switch: &super::QamPulseSwitch, allowed: &dyn Fn() -> bool,
+    ) -> (Option<Audio>, bool) {
+        self.qam_port_switch(switch, allowed)
+    }
+
     fn settings_audio_read(&mut self) -> (Option<Audio>,Option<super::SettingsOutputWitness>) {
         if self.exec.track_output_policy() && let Some((audio,proof))=self.pinned_settings_output()
             && settings_output_epoch()==proof.host_epoch

@@ -2605,3 +2605,214 @@ fn w16_same_numeric_track_after_reopen_cannot_confirm_or_inherit_the_previous_ti
     assert!(ticket.report(now, true, Some(&after(PulseStreamReceipt { serial: 81, ..orig }, "11", 0))).is_rejected_stale());
     assert!(ticket.report(now, true, Some(&after(PulseStreamReceipt { track_owner: None, ..orig }, "11", 0))).is_rejected_stale());
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QamPortEdge {
+    None,
+    RejectPort,
+    NoPortReadback,
+    ExternalDefault,
+    ReplaceTarget,
+    ReplaceSource,
+    ReplacePeer,
+    RejectDefault,
+    LoseFinalReadback,
+    CloseAfterPort,
+}
+
+struct QamPortFixture {
+    default: &'static str,
+    port: &'static str,
+    serial_a: u64,
+    serial_b: u64,
+    inode: u64,
+    cookie: u32,
+    edge: QamPortEdge,
+    writes: Vec<&'static str>,
+    live: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl Default for QamPortFixture {
+    fn default() -> Self {
+        Self {
+            default: "bt", port: "speaker", serial_a: 31, serial_b: 41, inode: 12, cookie: 13,
+            edge: QamPortEdge::None, writes: Vec::new(), live: Default::default(),
+        }
+    }
+}
+
+impl host::Executor for QamPortFixture {
+    fn qam_pulse_peer(&self) -> Option<(String, u64, u64)> {
+        Some(("unix:/fixture/pulse/native".into(), 11, self.inode))
+    }
+
+    fn command(&mut self, tool: &str, args: &[&str]) -> Option<String> {
+        assert_eq!(tool, "pactl");
+        let json = || serde_json::json!([
+            {
+                "name": "bt", "index": 1, "description": "Bluetooth",
+                "properties": {"object.serial": self.serial_a},
+                "active_port": "bt_link", "ports": [{"name": "bt_link", "availability": "available"}],
+                "mute": false, "volume": {"mono": {"value_percent": "19%"}},
+            },
+            {
+                "name": "card", "index": 2, "description": "Built-in",
+                "properties": {"object.serial": self.serial_b.to_string()},
+                "active_port": {"name": self.port},
+                "ports": [{"name": "speaker", "availability": "available"},
+                    {"name": "jack", "availability": "unknown"}],
+                "mute": true, "volume": {"mono": {"value_percent": "72%"}},
+            },
+        ]).to_string();
+        match args {
+            ["info"] | ["--server", "unix:/fixture/pulse/native", "info"] =>
+                Some(format!("Server Name: PulseAudio (on PipeWire)\nCookie: {:08x}\nDefault Sink: {}\nDefault Source: fixture_mic\n", self.cookie, self.default)),
+            ["--server", "unix:/fixture/pulse/native", "--format=json", "list", "sinks"] => {
+                if (self.edge == QamPortEdge::NoPortReadback && !self.writes.is_empty())
+                    || (self.edge == QamPortEdge::LoseFinalReadback && self.writes.contains(&"default"))
+                {
+                    return None;
+                }
+                Some(json())
+            }
+            ["get-default-sink"] => Some(self.default.into()), // informational fallback only
+            ["--format=json", "list", "sinks"] => Some(json()),
+            ["--server", "unix:/fixture/pulse/native", "set-sink-port", "card", "jack"] => {
+                self.writes.push("port");
+                if self.edge == QamPortEdge::RejectPort {
+                    return None;
+                }
+                self.port = "jack";
+                match self.edge {
+                    QamPortEdge::ExternalDefault => self.default = "card",
+                    QamPortEdge::ReplaceTarget => self.serial_b += 1,
+                    QamPortEdge::ReplaceSource => self.serial_a += 1,
+                    QamPortEdge::ReplacePeer => self.inode += 1,
+                    QamPortEdge::CloseAfterPort => self.live.set(false),
+                    _ => {}
+                }
+                Some(String::new())
+            }
+            ["--server", "unix:/fixture/pulse/native", "set-default-sink", "card"] => {
+                self.writes.push("default");
+                if self.edge == QamPortEdge::RejectDefault {
+                    return None;
+                }
+                assert_eq!(self.port, "jack", "selector must never precede exact port readback");
+                self.default = "card";
+                Some(String::new())
+            }
+            _ => panic!("unrecognized fixture command {args:?}; no actual backend"),
+        }
+    }
+}
+
+fn qam_test_jack() -> Target {
+    Target::PulsePort { name: "card".into(), index: 2, port: "jack".into() }
+}
+
+fn qam_port_observe(host: &mut host::Host<QamPortFixture>) -> (Audio, QamPulseRoute, QamPulseSwitch) {
+    let (audio, route) = host.qam_pulse_read();
+    let (audio, route) = (audio.unwrap(), route.unwrap());
+    let intent = route.switch(&audio.current.target, &qam_test_jack(), Instant::now()).unwrap();
+    (audio, route, intent)
+}
+
+#[test]
+fn w52_qam_port_switch_orders_same_sink_and_cross_sink() {
+    for (default, port, expected_writes) in [
+        ("card", "speaker", &["port"][..]),
+        ("bt", "speaker", &["port", "default"][..]),
+        ("bt", "jack", &["default"][..]),
+    ] {
+        let mut host = host::Host { exec: QamPortFixture { default, port, ..Default::default() } };
+        let (_, _, intent) = qam_port_observe(&mut host);
+        let (actual, ok) = host.commit_qam_pulse_switch(&intent, &|| true);
+        assert!(ok);
+        assert_eq!(host.exec.writes.as_slice(), expected_writes);
+        let actual = actual.unwrap();
+        assert_eq!(actual.current.target, qam_test_jack());
+        assert_eq!((actual.volume, actual.muted), (72, true));
+    }
+}
+
+#[test]
+fn w52_qam_port_failure_and_revocation_do_not_select_or_retry() {
+    for (edge, expected_writes, final_default) in [
+        (QamPortEdge::RejectPort, &["port"][..], "bt"),
+        (QamPortEdge::NoPortReadback, &["port"][..], "bt"),
+        (QamPortEdge::ExternalDefault, &["port"][..], "card"),
+        (QamPortEdge::ReplaceTarget, &["port"][..], "bt"),
+        (QamPortEdge::ReplaceSource, &["port"][..], "bt"),
+        (QamPortEdge::ReplacePeer, &["port"][..], "bt"),
+        (QamPortEdge::CloseAfterPort, &["port"][..], "bt"),
+        (QamPortEdge::RejectDefault, &["port", "default"][..], "bt"),
+        (QamPortEdge::LoseFinalReadback, &["port", "default"][..], "card"),
+    ] {
+        let mut host = host::Host { exec: QamPortFixture { edge, ..Default::default() } };
+        let live = host.exec.live.clone();
+        live.set(true);
+        let (_, _, intent) = qam_port_observe(&mut host);
+        let (actual, ok) = host.commit_qam_pulse_switch(&intent, &|| live.get());
+        assert!(!ok, "{edge:?}");
+        assert_eq!(host.exec.writes.as_slice(), expected_writes, "{edge:?}");
+        assert_eq!(host.exec.default, final_default, "{edge:?}");
+        let actual = actual.unwrap();
+        assert_eq!((actual.volume, actual.muted), if final_default == "bt" { (19, false) } else { (72, true) });
+    }
+}
+
+#[test]
+fn w52_qam_port_preflight_rejects_peer_cookie_serial_port_and_expiry() {
+    for drift in 0..9 {
+        let mut host = host::Host { exec: QamPortFixture::default() };
+        let (_, _, mut intent) = qam_port_observe(&mut host);
+        match drift {
+            0 => host.exec.serial_a += 1,
+            1 => host.exec.serial_b += 1,
+            2 => host.exec.inode += 1,
+            3 => host.exec.cookie += 1,
+            4 => host.exec.port = "jack",
+            5 => host.exec.default = "card",
+            6 => intent.sampled_at = intent.sampled_at - QAM_PULSE_ROUTE_VALID,
+            7 => host.exec.serial_b = host.exec.serial_a,
+            8 => intent.epoch += 1,
+            _ => unreachable!(),
+        }
+        let (actual, ok) = host.commit_qam_pulse_switch(&intent, &|| true);
+        assert!(!ok && host.exec.writes.is_empty(), "drift {drift}");
+        assert!(actual.is_some(), "readback retained on drift {drift}");
+    }
+}
+
+#[test]
+fn w52_qam_apply_admission_does_not_rebind_a_cached_preview() {
+    let mut host = host::Host { exec: QamPortFixture::default() };
+    let (audio, mut proof, _) = qam_port_observe(&mut host);
+    let mut state = State::default();
+    state.replace_qam_audio_invocation(Some((
+        AudioScope { account: 1, login: 2, playing: Some(3), playing_revision: 4 },
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    )));
+    let from = audio.current.clone();
+    let to = audio.outputs.iter().find(|it| it.target == qam_test_jack()).unwrap().clone();
+    state.report.audio = Some(audio.clone());
+    let preview = state.qam_route_generation;
+    assert_eq!(state.admit_qam_switch(preview, &from, &to, Instant::now()), Err(QamOutputOutcome::Stale));
+    proof.epoch = host::settings_output_epoch();
+    let publication = Job { read_audio: true, qam_pulse_invocation: Some(state.qam_invocation_generation), ..Default::default() };
+    state.complete_job(publication.clone(), Report { audio: Some(audio.clone()), qam_pulse: Some(proof.clone()), ..Default::default() }, None);
+    let generation = state.qam_route_generation;
+    assert_ne!(preview, generation);
+    assert_eq!(state.admit_qam_switch(preview, &from, &to, Instant::now()), Err(QamOutputOutcome::Stale));
+    let key = state.admit_qam_switch(generation, &from, &to, Instant::now()).unwrap();
+    let Some(Request::QamOutput { ticket, .. }) = state.queued.audio.as_ref() else { panic!("scoped apply") };
+    assert_eq!(ticket.pulse_switch.as_ref().unwrap().destination.serial, 41);
+    assert_eq!(state.cached().controls.qam_output_outcome(&key), Some(QamOutputOutcome::Pending));
+    proof.sinks.iter_mut().find(|s| s.identity.name == "card").unwrap().identity.serial += 1;
+    state.complete_job(publication, Report { audio: Some(audio), qam_pulse: Some(proof), ..Default::default() }, None);
+    assert_eq!(state.cached().controls.qam_output_outcome(&key), Some(QamOutputOutcome::Stale));
+    let report = super::execute(&mut host, &state.next_fast(), || true);
+    assert!(report.audio_error);
+    assert!(host.exec.writes.is_empty());
+}
