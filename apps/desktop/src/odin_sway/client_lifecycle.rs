@@ -76,6 +76,16 @@ impl State {
     pub fn pending(&self) -> Option<Request> { self.pending.map(|(req, _)| req) }
     pub fn exit_deadline(&self) -> Option<Instant> { self.pending.map(|(_, at)| at) }
     pub fn take_pending(&mut self) -> Option<Request> { self.pending.take().map(|(req, _)| req) }
+
+    // Consume the ticket exactly once. An expired ticket is returned only to
+    // report EXIT_TIMEOUT, never to authorize an operation after the child exits.
+    fn take_pending_on_exit(&mut self, observed_at: Instant) -> Result<Option<Request>, Request> {
+        match self.pending.take() {
+            Some((req, expires_at)) if observed_at >= expires_at => Err(req),
+            Some((req, _)) => Ok(Some(req)),
+            None => Ok(None),
+        }
+    }
 }
 
 pub(super) async fn deadline(at: Option<Instant>) {
@@ -255,10 +265,20 @@ pub(super) async fn monitor(
         tokio::select! {
             biased;
             result = app.wait() => {
+                // The biased wait can win with the exit timer also ready.
+                // Sample immediately, before any receipt delivery can delay it.
+                let pending = state.take_pending_on_exit(Instant::now());
                 if let Some(req) = restart.take() {
                     receipt(control.as_ref(), req, false, "REPLACEMENT_EXITED_BEFORE_READY").await;
                 }
-                return (result, state.take_pending());
+                let pending = match pending {
+                    Ok(req) => req,
+                    Err(req) => {
+                        receipt(control.as_ref(), req, false, "EXIT_TIMEOUT").await;
+                        None
+                    }
+                };
+                return (result, pending);
             },
             _ = deadline(ready_deadline) => {
                 ready_deadline = None;
@@ -326,6 +346,50 @@ mod tests {
         replacement.accept(quit, Instant::now());
         assert_eq!(replacement.take_pending(), Some(quit)); // fake normal quit
         assert_eq!(replacement.rejection(quit), Some("DUPLICATE"));
+    }
+
+    #[test]
+    fn w52_reaped_child_checks_the_absolute_exit_deadline() {
+        let accepted_at = Instant::now();
+        let at = accepted_at + EXIT_TIMEOUT;
+        let step = Duration::from_millis(1);
+        for action in [Action::Restart, Action::Quit] {
+            let req = Request { action, id: 7 };
+            for (observed_at, expected) in [
+                (at - step, Ok(Some(req))),
+                (at, Err(req)),
+                (at + step, Err(req)),
+            ] {
+                let mut state = State::new(req.id);
+                state.ready = true;
+                state.accept(req, accepted_at);
+                assert_eq!(state.exit_deadline(), Some(at));
+                assert_eq!(state.take_pending_on_exit(observed_at), expected);
+                // Neither a later wait result nor the timer can consume it again.
+                assert_eq!(state.take_pending_on_exit(at + step), Ok(None));
+                assert_eq!(state.take_pending(), None);
+                assert_eq!(state.exit_deadline(), None);
+                assert_eq!(state.next_id, req.id + 1);
+                assert_eq!(state.rejection(req), Some("DUPLICATE"));
+            }
+        }
+    }
+
+    #[test]
+    fn w52_exit_after_timer_consumed_ticket_has_no_second_receipt() {
+        let accepted_at = Instant::now();
+        let req = Request { action: Action::Restart, id: 7 };
+        let mut state = State::new(req.id);
+        state.ready = true;
+        state.accept(req, accepted_at);
+        let at = state.exit_deadline().unwrap();
+        // This is the timer-first select branch's one EXIT_TIMEOUT ticket.
+        assert_eq!(state.take_pending(), Some(req));
+        assert_eq!(state.take_pending_on_exit(at), Ok(None));
+        assert_eq!(state.take_pending_on_exit(at + Duration::from_millis(1)), Ok(None));
+        assert_eq!(state.take_pending(), None);
+        assert_eq!(state.exit_deadline(), None);
+        assert_eq!(state.rejection(req), Some("DUPLICATE"));
     }
 
     #[test]
