@@ -7122,3 +7122,5 @@
 "Odin · Waiting for motion" = "Odin · Ожидание движения"
 "Odin motion · No sample clock" = "Odin · Движение без тактов дискретизации"
 "Odin · Read unavailable" = "Odin · Чтение недоступно"
+"Test Odin gyro" = "Проверить гироскоп Odin"
+"Turn the handheld to move the target. This local test uses host timing and does not change game controls." = "Поворачивайте консоль, чтобы двигать цель. Этот локальный тест использует системные часы и не меняет управление в игре."

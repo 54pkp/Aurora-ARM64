@@ -7005,3 +7005,5 @@
 "Odin · Waiting for motion" = "Odin · En attente de mouvement"
 "Odin motion · No sample clock" = "Odin en mouvement · Sans horloge d’échantillonnage"
 "Odin · Read unavailable" = "Odin · Lecture indisponible"
+"Test Odin gyro" = "Tester le gyroscope Odin"
+"Turn the handheld to move the target. This local test uses host timing and does not change game controls." = "Tournez la console pour déplacer la cible. Ce test local utilise l’horloge du système et ne modifie pas les commandes du jeu."
