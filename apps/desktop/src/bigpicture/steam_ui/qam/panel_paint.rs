@@ -1164,6 +1164,13 @@ impl QuickSliderGeometry {
             .intersect(self.ink_bounds)
     }
 
+    /// Only an already admitted contact may use this wider adjustment lane.
+    /// The original rail/pop still owns the down; the lane excludes the icon,
+    /// other rows and the separate navigation rail, and is never a hit widget.
+    pub(super) fn contains_drag(self, pos: Pos2) -> bool {
+        self.is_adjustable() && pos.x.is_finite() && pos.y.is_finite() && self.ink_bounds.contains(pos)
+    }
+
     pub(super) fn contains(self, pos: Pos2, fraction: f32, knob_scale: f32) -> bool {
         if !self.is_adjustable() || !fraction.is_finite() || !self.ink_bounds.contains(pos) {
             return false;

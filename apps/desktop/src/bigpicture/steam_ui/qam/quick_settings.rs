@@ -1191,6 +1191,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         let prior = may_continue.take_if(|p| p.row == id).filter(|ticket| {
             Some(ticket.endpoint) == endpoint && ticket.geometry == geometry
                 && ticket.volume_mute == volume_mute && writable && response.is_some()
+                && focus.current == Some(id)
         });
         let contact = ui.input(|i| drag_contact(&i.events, prior.map(|p| p.contact), pointer_pressed, contains));
         let began = inside && writable && pointer_pressed && !manual_scroll
@@ -1201,7 +1202,20 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         let dragging = if let (Some(scope), Some(endpoint), Some(contact), Some(pos)) =
             (drag_scope, endpoint, contact, pointer_pos)
         {
-            let admitted = prior.filter(|p| p.contact == contact);
+            // A held contact that started on the real rail can overshoot an
+            // endpoint within its current row's adjustment lane; clamp using
+            // the very same travel geometry. Crossing into the icon, another
+            // row, the navigation rail, or outside the pane retires the hold,
+            // not merely suspends it until the pointer happens to come back.
+            let stayed_in_lane = ui.input(|i| i.events.iter().all(|event| match (contact, event) {
+                (QamContact::Mouse, egui::Event::PointerMoved(pos)) => geometry.contains_drag(*pos),
+                (QamContact::Touch(device, touch), egui::Event::Touch {
+                    device_id, id, phase: egui::TouchPhase::Move, pos, ..
+                }) if *device_id == device && *id == touch => geometry.contains_drag(*pos),
+                _ => true,
+            }));
+            let admitted = prior.filter(|p| p.contact == contact && stayed_in_lane
+                && geometry.contains_drag(pos));
             if began || admitted.is_some() {
                 pointer_changed = began || admitted.is_some_and(|p|
                     ui.input(|i| new_level_motion(&i.events, contact, p.position, pos)));
@@ -1214,7 +1228,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             } else { false }
         } else { false };
         if !writable { return None; }
-        if let Some(pos) = pointer_pos.filter(|_| inside && dragging) {
+        if let Some(pos) = pointer_pos.filter(|_| dragging) {
             if !pointer_changed { return None; }
             let next = ((geometry.fraction_at(pos.x) * 100.0).round() as u8).clamp(min_pct, 100);
             focus.current = Some(id);
@@ -1227,7 +1241,12 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             }
             return (next != pct).then_some(next);
         }
-        let delta = if step_matches && step_item == Some(id) { step_delta } else { 0 };
+        // Rail dispatch computes a step from the previous focus. A same-pass
+        // pointer handoff, tab switch or press/release can retire that focus
+        // before this row actually paints. Never give the old row the step.
+        let delta = if step_matches && step_item == Some(id) && focus.current == Some(id)
+            && !pointer_down && !pointer_pressed && !pointer_released
+        { step_delta } else { 0 };
         if delta == 0 {
             return None;
         }
@@ -2623,6 +2642,99 @@ mod tests {
             frame(vec![press(volume, true)]),
             Some(QuickSettingsSectionIntent::SetVolume(_))
         ));
+    }
+
+    #[test]
+    fn w52_qam_active_touch_clamps_in_its_lane_but_never_reacquires_after_crossing() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        // Compact launcher-equivalent and wide 660px native drawer body.
+        for width in [420.0, 570.0] {
+            let mut h = RevealHarness::new(true, 280.0, width);
+            let id = row_id("volume");
+            h.volume_endpoint = Some(9);
+            h.focus.current = Some(id);
+            assert_eq!(h.frame(0.0, None, false, false).2, None);
+            let control = h.focus.focused().expect("visible actual slider").0;
+            let span = panel_paint::qam_content_span(h.viewport, h.scale);
+            let layout = QuickRowsLayout::new(h.viewport, span, h.viewport.top(), h.scale,
+                &h.model, h.availability);
+            let row = layout.rows[1].unwrap().rect;
+            let g = panel_paint::qam_slider_geometry(row, span, QamRowIcon::VolumeSpeaker, h.scale);
+            let left = egui::pos2(span.min + 24.0 * h.scale, row.center().y);
+            let right = egui::pos2(row.right() - 1.0, row.center().y);
+            let start = egui::pos2(control.left() + 0.78 * control.width(), control.center().y);
+            let elsewhere = egui::pos2(row.left() - 2.0, row.center().y);
+            assert!(h.viewport.contains_rect(row));
+            assert!(g.contains_drag(left) && g.contains_drag(right));
+            assert!(!g.contains(left, 0.52, 1.4) && !g.contains(right, 0.52, 1.4));
+            assert!(!g.contains_drag(elsewhere));
+            let touch = |pos, phase| Event::Touch {
+                device_id: TouchDeviceId(1), id: TouchId(1), phase, pos, force: None,
+            };
+            let button = |pos, pressed| Event::PointerButton {
+                pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+            };
+            let down = |pos| vec![touch(pos, TouchPhase::Start), Event::PointerMoved(pos), button(pos, true)];
+            let movement = |pos| vec![touch(pos, TouchPhase::Move), Event::PointerMoved(pos)];
+            let up = |pos| vec![touch(pos, TouchPhase::End), button(pos, false), Event::PointerGone];
+
+            // The widened lane is deliberately not a fresh hit surface.
+            assert_eq!(h.frame_with_events(0.0, None, false, false, down(right)).2, None);
+            assert_eq!(h.frame_with_events(0.0, None, false, false, movement(start)).2, None);
+            assert_eq!(h.frame_with_events(0.0, None, false, false, up(start)).2, None);
+            assert!(matches!(h.frame_with_events(0.0, None, false, false, down(start)).2,
+                Some(QuickSettingsSectionIntent::SetVolume(_))));
+            assert_eq!(h.frame_with_events(0.0, None, false, false, movement(right)).2,
+                Some(QuickSettingsSectionIntent::SetVolume(100)));
+            h.model.volume_pct = Some(100);
+            assert_eq!(h.frame_with_events(0.0, None, false, false, movement(left)).2,
+                Some(QuickSettingsSectionIntent::SetVolume(0)));
+            h.model.volume_pct = Some(0);
+            // Even if a fast physical move crosses the lane and returns in
+            // one event batch, the old contact was retired, not re-admitted.
+            let crossed_and_returned = [movement(elsewhere), movement(start)].concat();
+            assert_eq!(h.frame_with_events(0.0, None, false, false, crossed_and_returned).2, None);
+            assert_eq!(h.frame_with_events(0.0, None, false, false, movement(right)).2, None);
+            assert_eq!(h.frame_with_events(0.0, None, false, false, up(start)).2, None);
+            assert!(matches!(h.frame_with_events(0.0, None, false, false, down(start)).2,
+                Some(QuickSettingsSectionIntent::SetVolume(_))));
+        }
+    }
+
+    #[test]
+    fn w52_qam_stale_horizontal_step_cannot_follow_a_replaced_focus() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let pane = Rect::from_min_size(egui::pos2(600.0, 0.0), vec2(440.0, 720.0));
+        let model = QuickSettingsSectionsModel {
+            brightness_pct: Some(50), can_set_brightness: true, volume_pct: Some(52),
+            volume_muted: false, can_set_volume: true, microphone_pct: Some(50),
+            airplane_mode: Some(false), wifi_enabled: Some(false), bluetooth_enabled: Some(false),
+            night_mode: Some(false), auto_scale_ui: Some(false),
+        };
+        let volume = row_id("volume");
+        let mut focus = Focus::default();
+        for (current, expected) in [
+            (volume, Some(QuickSettingsSectionIntent::SetVolume(57))),
+            (row_id("brightness"), None),
+            (volume, Some(QuickSettingsSectionIntent::SetVolume(57))),
+        ] {
+            // Real prior row registration and the actual renderer are used;
+            // the host's formerly computed volume step is held fixed to
+            // model transfer to a different focus earlier in the same pass.
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.current = Some(current);
+                focus.begin(ui, None, false);
+                let (_, intent) = draw_quick_settings_sections(
+                    ui, &mut focus, Some(volume), 1, pane, pane, pane.top(), 1.0,
+                    true, false, Place::Page, &model,
+                );
+                assert_eq!(intent, expected);
+                assert_eq!(focus.current, Some(current));
+                assert!(focus.exists(volume));
+            });
+            out.textures_delta.clear();
+        }
     }
 
     #[test]
