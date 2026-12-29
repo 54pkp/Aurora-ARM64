@@ -107,6 +107,11 @@ fn distinct_copies(entry: &StorageEntry) -> Vec<&CachedCopy> {
     by_library_app.into_values().flatten().collect()
 }
 
+/// One projection-local index, not a full inventory scan per card.
+pub(super) fn copy_by_app(entry: &StorageEntry) -> BTreeMap<AppId, &CachedCopy> {
+    distinct_copies(entry).into_iter().map(|copy| (copy.app_id, copy)).collect()
+}
+
 pub(super) fn unambiguous_copy(entry: &StorageEntry, app_id: AppId) -> Option<&CachedCopy> {
     if !super::storage_details::entry_is_observed(entry) {
         return None;
