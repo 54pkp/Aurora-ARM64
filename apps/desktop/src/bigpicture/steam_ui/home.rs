@@ -5611,6 +5611,7 @@ mod tests {
         for s in [1.0, 1.25, 1.42, 1.5] {
             for width in [280.0, 740.0] {
                 let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
                 let mut bp = BigPicture::default();
                 bp.steam_home_tab = HomeTab::Friends;
                 bp.focus.current = Some(event);
@@ -5632,6 +5633,7 @@ mod tests {
                         }],
                     };
                     let activity = HomeFriendActivity::Ready(vec![row.clone()]);
+                    let mut measured = None;
                     let mut out = ctx.run_ui(egui::RawInput {
                         screen_rect: Some(view),
                         time: Some(i as f64 + 1.0),
@@ -5663,10 +5665,16 @@ mod tests {
                         assert_eq!(action, None);
                         bp.focus.end(&[], HomeTab::Friends.id());
                         assert_eq!(bp.focus.current, Some(event));
+                        // egui swaps this_pass and prev_pass at end_pass. Read
+                        // the just-registered hit boxes before that swap, or a
+                        // persistent ID can return the prior count's geometry.
+                        measured = Some((height, ui.ctx().read_response(event), ui.ctx().read_response(object)));
                     });
                     out.textures_delta.clear();
-                    let card = ctx.read_response(event).expect("real activity hit").rect;
-                    let tile = ctx.read_response(object).expect("real associated game hit").rect;
+                    let (height, card, tile) = measured.expect("activity rendered");
+                    let card = card.expect("real activity hit").rect;
+                    let tile = tile.expect("real associated game hit").rect;
+                    assert!((card.height() - height).abs() < 0.001, "same-frame measured height");
                     assert!(card.bottom() < tile.top());
                     if count == Some(0) {
                         previous = Some((card, tile));
@@ -6930,7 +6938,23 @@ mod tests {
         assert!(mid.iter().all(|m|m.vertices.iter().map(|v|v.color.a()).max().is_some_and(|v|v>0 && v<255)));
         let(end,_)=run(1,1.6,true);assert_eq!(end.len(),1);assert_eq!(end[0].texture_id,egui::TextureId::Managed(201));
         let(_,back)=run(0,2.0,true);assert_eq!(back,[urls[0].clone()],"no negative preload index");
-        let(frozen,calls)=run(1,3.0,false);assert_eq!(frozen.len(),1);assert_eq!(frozen[0].texture_id,egui::TextureId::Managed(201));assert_eq!(calls,[urls[1].clone()]);
+        // Switching off motion retires the outgoing layer. Reversing to
+        // that exact still must reuse its validated lease, even when a
+        // redundant lookup could no longer supply a texture.
+        loader.assets.lock().unwrap()[1].1 = HeroTestState::Pending;
+        let (frozen, calls) = run(1, 3.0, false);
+        assert_eq!(frozen.len(), 1);
+        assert_eq!(frozen[0].texture_id, egui::TextureId::Managed(201));
+        assert!(calls.is_empty(), "no duplicate load or hidden neighbor for a leased still");
+
+        // Cold static selection still needs exactly one foreground lookup.
+        // A distinct ID proves the retired texture cannot survive clear.
+        hero_motion::clear(&ctx);
+        loader.assets.lock().unwrap()[1].1 = HeroTestState::Ready(301);
+        let (cold, calls) = run(1, 4.0, false);
+        assert_eq!(cold.len(), 1);
+        assert_eq!(cold[0].texture_id, egui::TextureId::Managed(301));
+        assert_eq!(calls, [urls[1].clone()], "only the selected Hero, no hidden preload");
     }
 
     #[test]
