@@ -174,6 +174,17 @@ pub(crate) fn project_scoped<'a>(
         Some(observed.map_or(HttpProxyState::Unknown, |sample| sample.proxy)))
 }
 
+/// When the producer withdraws its current association evidence, neither a
+/// previously connected link nor an old connecting animation may survive.
+/// Keep explicit non-operating states distinct; a caller can still present
+/// the independently known current user operation as "Wi-Fi operation pending".
+pub(crate) fn visible_link(link: Wifi, unsettled: bool) -> Wifi {
+    match (link, unsettled) {
+        (Wifi::Connected | Wifi::Disconnected | Wifi::Connecting, true) => Wifi::Unknown,
+        (link, _) => link,
+    }
+}
+
 fn project_readback<'a>(
     link: Wifi,
     observed_ssid: Option<&'a str>,
@@ -181,7 +192,8 @@ fn project_readback<'a>(
     details: Option<&'a WifiConnectionDetail>,
     proxy_mode: Option<HttpProxyState>,
 ) -> RootWifiReadout<'a> {
-    let active = link == Wifi::Connected && !unsettled;
+    let link = visible_link(link, unsettled);
+    let active = link == Wifi::Connected;
     let ssid = active.then(|| observed_ssid.and_then(broadcast_name)).flatten();
     // A scoped receipt must still identify an actual interface. This is not
     // a new probe; reject a malformed/empty receipt rather than fabricating
@@ -194,13 +206,7 @@ fn project_readback<'a>(
             (!ip.is_unspecified()).then_some(text)
         }).take(8).collect();
     RootWifiReadout {
-        // A BUSY or temporarily unavailable producer cannot affirm that an
-        // earlier disconnected sample still describes the current interface.
-        link: if unsettled && matches!(link, Wifi::Connected | Wifi::Disconnected) {
-            Wifi::Unknown
-        } else {
-            link
-        },
+        link,
         ssid,
         ipv4: details.and_then(|data| ipv4(&data.ip4_address, true)),
         gateway: details.and_then(|data| ipv4(&data.gateway, false)),
@@ -360,6 +366,24 @@ mod tests {
         let projection = project_scoped(Wifi::Disconnected, None, false, Some(&receipt));
         assert_eq!(projection.link, Wifi::Disconnected);
         assert!(projection.dns.is_empty());
+    }
+
+    #[test]
+    fn w52_wifi_projection_retires_old_connecting_without_claiming_disconnection() {
+        let receipt = WifiNetworkDetails { detail: worker(), proxy: HttpProxyState::Automatic };
+        for (link, unsettled, expected) in [
+            (Wifi::Connecting, false, Wifi::Connecting),
+            (Wifi::Connecting, true, Wifi::Unknown),
+            (Wifi::Unknown, true, Wifi::Unknown),
+            (Wifi::Unavailable, true, Wifi::Unavailable),
+            (Wifi::Blocked, true, Wifi::Blocked),
+        ] {
+            let shown = project_scoped(link, Some("Off-scope broadcast"), unsettled, Some(&receipt));
+            assert_eq!(shown.link, expected);
+            assert_eq!((shown.ssid, shown.ipv4, shown.gateway), (None, None, None));
+            assert!(shown.dns.is_empty());
+            assert_eq!(shown.proxy_mode, Some(HttpProxyState::Unknown));
+        }
     }
 
     #[test]
