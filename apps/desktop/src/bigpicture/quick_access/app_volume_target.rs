@@ -468,6 +468,14 @@ impl Intent {
     }
 
     #[cfg(test)]
+    pub(in crate::bigpicture) fn mixer_probe_fixture(latest: Publication<'_>, change: TrackChange) -> Self {
+        Self {
+            binding: select_stream(None, latest, &latest.streams[0]).unwrap(),
+            visit: Arc::new(AtomicBool::new(true)), owner_lease: None, visible_lease: None, change,
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn receipt_fixture() -> Self {
         let stream = tests::stream("41", "Fixture", Some(42), 26);
         let binding = select(Some(42), tests::pulse(std::slice::from_ref(&stream))).unwrap();
@@ -600,26 +608,76 @@ fn sink_serials(raw: &str) -> BTreeMap<u32, u64> {
     }).collect()
 }
 
+/// A read scheduling hint only. The parser has already retired duplicate
+/// indices/serials across the full inventory. Never carry an old birth into it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) enum PulsePriority {
+    Playing(AudioScope),
+    Confirm { index: u32, original: PulseStreamReceipt },
+}
+
+impl PulsePriority {
+    fn candidate(self, streams: &[AppAudioStream], cookie: u32, sinks: &BTreeMap<u32, u64>) -> Option<u32> {
+        match self {
+            Self::Playing(scope) => {
+                let game = scope.playing.filter(|id| *id != 0)?;
+                if scope.account == 0 || scope.login == 0 || scope.playing_revision == 0 {
+                    return None;
+                }
+                let mut common = None;
+                for row in streams.iter().filter(|row| game_candidate(row, game)) {
+                    let receipt = row.pulse_receipt?;
+                    let pid = receipt.secure_pid.filter(|pid| *pid > 1)?;
+                    if receipt.game != Some(game) || receipt.process_pid != Some(pid)
+                        || row.secure_pid != Some(pid) || !sinks.contains_key(&receipt.sink)
+                        || common.replace(pid).is_some_and(|previous| previous != pid)
+                    {
+                        return None;
+                    }
+                }
+                common
+            }
+            Self::Confirm { index, original } => {
+                let owner = original.track_owner?;
+                let row = streams.iter().find(|row| numeric_id(&row.stream_id) == Some(index))?;
+                let expected = PulseStreamReceipt { track_owner: None, ..original };
+                if cookie != owner.daemon_cookie || sinks.get(&original.sink) != Some(&owner.sink_serial)
+                    || !expected.same_track(row.pulse_receipt?)
+                {
+                    return None;
+                }
+                original.process_pid
+            }
+        }
+    }
+}
+
 /// Capture inventory and proofs; absent proofs leave rows readable but never writable.
 /// Only the selected process is re-probed on the command path. Snapshot process
 /// reads are bounded; older/larger inventories remain visible without write proof.
 pub(in crate::bigpicture) fn observe_pulse_tracks(
     command: &mut impl FnMut(&str, &[&str]) -> Option<String>,
-    only_pid: Option<u32>,
+    priority: Option<PulsePriority>,
 ) -> Option<Vec<AppAudioStream>> {
-    Some(sample_pulse_tracks(command, only_pid, false)?.streams)
+    Some(sample_pulse_tracks(command, None, false, priority)?.streams)
 }
 
 fn sample_pulse_tracks(
     command: &mut impl FnMut(&str, &[&str]) -> Option<String>,
     only_pid: Option<u32>,
     confirm_inventory: bool,
+    priority: Option<PulsePriority>,
 ) -> Option<PulseStreamSample> {
     let before = command("pactl", &["info"]).as_deref().and_then(server_cookie);
     let mut sample = parse_pulse_stream_sample(&command("pactl", &["list", "sink-inputs"])?);
     let Some(cookie) = before else { return Some(sample) };
     let sinks = command("pactl", &["list", "sinks"]).as_deref().map(sink_serials).unwrap_or_default();
     let mut starts = BTreeMap::new();
+    // Reserve one of the same sixteen distinct probes, including failures.
+    // The ordinary pass below shares this entry with every sibling track.
+    if let Some(pid) = priority.and_then(|p| p.candidate(&sample.streams, cookie, &sinks)) {
+        starts.insert(pid, probe_process_start(command, pid));
+    }
     for receipt in sample.streams.iter_mut().filter_map(|s| s.pulse_receipt.as_mut()) {
         let Some(pid) = receipt.process_pid else { continue };
         let Some(&sink_serial) = sinks.get(&receipt.sink) else { continue };
@@ -726,7 +784,7 @@ pub(in crate::bigpicture) fn execute_pulse(
             return command("pactl", &["list", "sink-inputs"])
                 .as_deref().map(parse_pulse_stream_sample);
         }
-        sample_pulse_tracks(command, intent.binding.receipt.process_pid, true)
+        sample_pulse_tracks(command, intent.binding.receipt.process_pid, true, None)
     }
     fn publication(owner: Option<AudioScope>, streams: &[AppAudioStream]) -> Publication<'_> {
         Publication { backend: StreamBackend::ObservedPulseSinkInput, owner, streams }
@@ -3439,6 +3497,51 @@ mod tests {
 
     fn w37_live_game(streams: &[AppAudioStream]) -> Publication<'_> {
         Publication { owner: Some(w15_owner()), streams, backend: StreamBackend::ObservedPulseSinkInput }
+    }
+
+    #[test]
+    fn w52_mixer_game_probe_reserves_one_birth_without_truncating_inventory() {
+        let prefix: String = (100..116).map(|pid| w33_track(pid, Some(u64::from(pid)), pid, Some(pid), 23)).collect();
+        let first = w37_secure_game_track(41, 74, 19, 38);
+        let second = w37_secure_game_track(42, 75, 19, 62);
+        let read = |raw: &str, scope: AudioScope, birth: Option<u64>| {
+            let mut probes = Vec::new();
+            let rows = observe_pulse_tracks(&mut |tool, args| match (tool, args) {
+                ("pactl", ["info"]) => Some(W15_INFO.into()),
+                ("pactl", ["list", "sinks"]) => Some(W15_SINK.into()),
+                ("pactl", ["list", "sink-inputs"]) => Some(raw.to_owned()),
+                ("/usr/bin/cat", [path]) => {
+                    probes.push(path.to_string());
+                    (*path == "/proc/19/stat").then(|| birth.map(|b| w15_start(19, b))).flatten()
+                }
+                _ => panic!("unexpected synthetic probe"),
+            }, Some(PulsePriority::Playing(scope))).unwrap();
+            assert_eq!(probes.len(), 16, "failed probes also consume the budget");
+            assert_eq!(probes.iter().collect::<BTreeSet<_>>().len(), 16);
+            rows
+        };
+        let tail = format!("{prefix}{first}");
+        let single = read(&tail, w15_owner(), Some(732));
+        assert_eq!(single.len(), 17);
+        let binding = select(Some(42), w37_live_game(&single)).unwrap();
+        for raw in [format!("{first}{prefix}{second}"), format!("{prefix}{second}{first}")] {
+            let many = read(&raw, w15_owner(), Some(732));
+            assert_eq!(many.len(), 18);
+            assert_eq!(steam_cohort(42, w37_live_game(&many)).unwrap().len(), 2);
+            assert_eq!(binding.verified_stream(w37_live_game(&many)).unwrap().stream_id, "41");
+            let sibling = many.iter().find(|row| row.stream_id == "42").unwrap();
+            let other = select_stream(Some(42), w37_live_game(&many), sibling).unwrap();
+            assert!(other.verified_stream(w37_live_game(&single)).is_none());
+        }
+        for rows in [
+            read(&tail, w15_owner(), None),
+            read(&tail, w15_owner(), Some(900)),
+            read(&tail, AudioScope { playing_revision: 0, ..w15_owner() }, Some(732)),
+            read(&format!("{tail}{}", w37_secure_game_track(42, 74, 19, 62)), w15_owner(), Some(732)),
+            read(&format!("{tail}{}", w37_secure_game_track(42, 75, 20, 62)), w15_owner(), Some(732)),
+        ] {
+            assert!(binding.verified_stream(w37_live_game(&rows)).is_none());
+        }
     }
 
     struct SyntheticLaunch(Option<SteamLaunch>);

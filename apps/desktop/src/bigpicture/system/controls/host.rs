@@ -15,7 +15,7 @@ use super::super::net_diag::{
     parse_nmcli_wifi_scan, validate_wifi_ssid,
 };
 use super::super::telemetry::{self, Health};
-use crate::bigpicture::quick_access::app_volume_target::{Intent, StreamBackend, execute_pulse, observe_pulse_tracks};
+use crate::bigpicture::quick_access::app_volume_target::{Intent, PulsePriority, StreamBackend, execute_pulse, observe_pulse_tracks};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1543,7 +1543,7 @@ impl<E: Executor> Host<E> {
         (None, None, None)
     }
 
-    fn read_mixer_snapshot(&mut self) -> MixerSnapshot {
+    fn read_mixer_snapshot(&mut self, priority: Option<PulsePriority>) -> MixerSnapshot {
         let wpctl_snap = self
             .exec
             .command("wpctl", &["status"])
@@ -1571,7 +1571,7 @@ impl<E: Executor> Host<E> {
             (source, level, muted, None)
         };
 
-        let mut streams = observe_pulse_tracks(&mut |tool, args| self.exec.command(tool, args), None)
+        let mut streams = observe_pulse_tracks(&mut |tool, args| self.exec.command(tool, args), priority)
             .unwrap_or_default();
 
         let mut stream_backend = (!streams.is_empty()).then_some(StreamBackend::ObservedPulseSinkInput);
@@ -2796,7 +2796,11 @@ impl<E: Executor> Backend for Host<E> {
         self.exec.sleep_settle(duration);
     }
     fn mixer_snapshot(&mut self) -> MixerSnapshot {
-        self.read_mixer_snapshot()
+        self.read_mixer_snapshot(None)
+    }
+
+    fn mixer_snapshot_for(&mut self, priority: Option<PulsePriority>) -> MixerSnapshot {
+        self.read_mixer_snapshot(priority)
     }
     fn set_qam_stream_volume(
         &mut self,
