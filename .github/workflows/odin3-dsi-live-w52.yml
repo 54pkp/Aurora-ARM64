@@ -1,0 +1,443 @@
+name: Odin 3 W52 live-output + DSI native ARM pair
+
+on:
+  push:
+    branches:
+      - exp/odin3-dsi-live-w52m16w
+
+permissions:
+  contents: read
+
+jobs:
+  build-pair:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/exp/odin3-dsi-live-w52m16w'
+    runs-on: ubuntu-24.04-arm
+    container: registry.fedoraproject.org/fedora:44
+    timeout-minutes: 35
+    env:
+      SWAY_REV: 88869399f421d9180dd8b6ed0b5a1f4a3585d252
+      SWAY_SHA: ce99acaba09282e565313699636f767a62c4d6aa772c036b3dd26762be8e0676
+      WLR_SHA: 972c7ac44b17828f4702bfae7cd8347346a3fb5b2c1076cfa2c3fcedac5ec343
+      # The integrator must replace BOTH literals with the signed raw Git-blob SHA-256.
+      # No workflow input, repository variable, download or discovered hash supplies either pin.
+      WLR_DSI_LIVE_HDR_SHA256: 'UNLOCKED'
+      SWAY_DSI_LIVE_COLOR_SHA256: 'UNLOCKED'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Refuse unlocked candidates before checkout or installing build tools
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/exp/odin3-dsi-live-w52m16w
+          test "$(uname -m)" = aarch64
+          . /etc/os-release
+          test "$ID:$VERSION_ID" = fedora:44
+          # Pure, offline regression of the same predicates used for real admission.
+          valid_pin() {
+            local p=$1
+            [[ "$p" =~ ^[0-9a-f]{64}$ ]] || return 1
+            [[ -n "${p//${p:0:1}/}" ]]
+          }
+          admit() {
+            [[ "$1" == push && "$2" == refs/heads/exp/odin3-dsi-live-w52m16w && "$3" == aarch64 ]] || return 1
+            valid_pin "$4" && valid_pin "$5" && [[ "$4" != "$5" ]]
+          }
+          guard_regression() {
+            local a=$SWAY_SHA b=$WLR_SHA ref=refs/heads/exp/odin3-dsi-live-w52m16w
+            admit push "$ref" aarch64 "$a" "$b" || return 1
+            if admit push refs/heads/main aarch64 "$a" "$b" || admit workflow_dispatch "$ref" aarch64 "$a" "$b" ||
+               admit push "$ref-extra" aarch64 "$a" "$b" || admit push "$ref" x86_64 "$a" "$b" ||
+               admit push "$ref" aarch64 UNLOCKED "$b" || admit push "$ref" aarch64 "$a" UNLOCKED ||
+               admit push "$ref" aarch64 "" "$b" || admit push "$ref" aarch64 "${a^^}" "$b" ||
+               admit push "$ref" aarch64 "$(printf '%064d' 0)" "$b" || admit push "$ref" aarch64 "$a" "$a"; then
+              return 1
+            fi
+          }
+          guard_regression
+          admit "$GITHUB_EVENT_NAME" "$GITHUB_REF" "$(uname -m)" "$WLR_DSI_LIVE_HDR_SHA256" "$SWAY_DSI_LIVE_COLOR_SHA256" || {
+            echo 'Both signed W52 patch digests and the exact push ref are required.' >&2; exit 1;
+          }
+          # Ensure checkout uses Git rather than the no-Git archive fallback.
+          dnf -y --setopt=install_weak_deps=False install git-core
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify strict patch stacks, build and audit the private native pair
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/exp/odin3-dsi-live-w52m16w
+          test "$(uname -m)" = aarch64
+          unset WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK DISPLAY WLR_ODIN_DSI_HDR WLR_ODIN_DSI_NATIVE_HDR ARMADA_HDR_NITS
+          repo="$GITHUB_WORKSPACE"
+          test "$(git -C "$repo" rev-parse HEAD)" = "$GITHUB_SHA"
+          scratch="$(mktemp -d "$RUNNER_TEMP/w52-live-dsi.XXXXXX")"
+          prefix="$scratch/private"
+          pack="$repo/packaging/odin3/experiments"
+          cd "$scratch"
+
+          # Exact checked-in bytes, not hashes computed from whichever files happen to be present.
+          cat > inputs.sha256 <<'PINS'
+          729ee5d41de5fbd322ee49a5a0e7b5496e10be1891c288481f05278af55146a1  packaging/odin3/experiments/wlroots-0.20.2-rotation.patch
+          80f831110f11a6a9b1c28ffebb39e46fc6e4c3a437229a1b5f3025bb200e89db  packaging/odin3/experiments/wlroots-0.20.2-game-capture.patch
+          973d98639b51f89ca6b543111fda64addda5208c8a64702d1b66cceed62e2036  packaging/odin3/experiments/sway-1.12-text-input.patch
+          d6b92d7fbd6af0ffe9e7c02e2d18ab1acfa4a1ebf1973a7239f4a1e171376318  packaging/odin3/experiments/sway-1.12-presentation.patch
+          88a8887306ca13f4a07a7ee116a12a276596e4455bc670059f30038026e7ea55  packaging/odin3/experiments/odin-present.h
+          5004e66cf6ece64ea6e85e4d43084d7ed613862f5811d7029a74280b57520e1f  packaging/odin3/experiments/sway-1.12-titleless-stack.patch
+          0d1bc20c5f50eedb858305d1b7f93a1c2ee8e54c033d97df07428f8a8834de33  packaging/odin3/experiments/sway-1.12-odin-menu.patch
+          fc6dbe09f05d71173c6d22c4913da4575555c5a2ee10899bebbb487984135bb3  packaging/odin3/experiments/sway-1.12-game-capture.patch
+          56bf735d16315d7ad96403180cab0198de5464472157a1b72e6ad1f14061b443  packaging/odin3/experiments/sway-1.12-game-input.patch
+          4e98df84be8b70031e31d9e20b541a0713d459c591712ae8038e1bf3237f36f9  packaging/odin3/experiments/sway-1.12-game-scaling.patch
+          1b8c0b392b53b5acf788b52d4fccc3a5881c31262839196760a4547b450769c5  packaging/odin3/experiments/sway-1.12-live-output.patch
+          840b1c9abb207f75db23b08c390cd239179abb1d315b7ffce162bdb7a840778f  packaging/odin3/experiments/aurora-odin-menu-v1.xml
+          518dfe54c386be2289c8baaf4f63088919bd4ac19820eb9bc310d6327a08d10d  packaging/odin3/experiments/aurora-game-capture-v1.xml
+          7fdce651cf51438bf811c3d8b3eb5b39d408f7d1a40f8291223ff27431af3e43  packaging/odin3/experiments/aurora-game-input-v1.xml
+          244ec5ff412901d46f7b7b6b4005348e948f1ca537db1e63d179740b09a3b162  packaging/odin3/experiments/aurora-game-scaling-v1.xml
+          e7c6af4bb591315b802c097dad65dd805811cdc9b24788ce1a863dd1ff9ae8da  apps/desktop/src/odin_sway/color/lut.rs
+          e7445a644678bc5b5e72f1284e06b19be68656abb13f8976218fc815552175e1  apps/desktop/src/odin_sway/color/native.rs
+          1d104d64d3bc6b6d97ce96789913b06b71da6cc263cf34c2038dd5b3bbf6d04c  apps/desktop/src/odin_sway/color/tuning.rs
+          b2ab24ac47d35a0b9b4045921b47168916588310c6e0e8288085aef4435851b5  tools/test-odin3-present-history.c
+          e137023b79c0f02fc80fdc3a3c356fd71526d7737cf6f4b5f2ac42ad6eede8bf  tools/test-odin3-dsi-hdr-policy.c
+          4ffb8f92505c52752d97c80a44049c65211523e2e73ace41c3340f6c2c7931d8  tools/test_odin3_game_capture.py
+          a87d767363e3942052b45852e0e95bab09bb5aa00301a9613174ad9153c70dfc  tools/test_odin3_game_input.py
+          2e310d776d61309fe966bb4852e427d146e141ce0dc6d3157674f39746802aac  tools/test_odin3_game_scaling.py
+          5e5d79a58ade7038d17d25af3447484975c7eb7e0d7a96e150d10f52dd4bf253  tools/test_odin3_present_history.py
+          PINS
+          printf '%s  packaging/odin3/experiments/%s\n' \
+            "$WLR_SHA" vendor/wlroots-0.20.2.tar.gz \
+            "$WLR_DSI_LIVE_HDR_SHA256" wlroots-0.20.2-dsi-live-hdr.patch \
+            "$SWAY_DSI_LIVE_COLOR_SHA256" sway-1.12-dsi-live-color.patch >> inputs.sha256
+          while read -r digest rel; do
+            [[ "$digest" =~ ^[0-9a-f]{64}$ && -f "$repo/$rel" && ! -L "$repo/$rel" ]]
+          done < inputs.sha256
+          (cd "$repo" && sha256sum --strict -c "$scratch/inputs.sha256")
+          dnf -y --setopt=install_weak_deps=False install \
+            gcc diffutils meson ninja-build pkgconf-pkg-config binutils tar gzip patch findutils \
+            python3 rust wayland-devel wayland-protocols-devel 'pkgconfig(wayland-scanner)' \
+            libxkbcommon-devel json-c-devel pcre2-devel cairo-devel pango-devel pixman-devel \
+            libevdev-devel libinput-devel libdrm-devel systemd-devel mesa-libgbm-devel \
+            libglvnd-devel glslang vulkan-loader-devel vulkan-headers \
+            'pkgconfig(libdisplay-info)' 'pkgconfig(libseat)' 'pkgconfig(hwdata)' \
+            'pkgconfig(libliftoff)' 'pkgconfig(lcms2)'
+          curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' \
+            "https://codeload.github.com/swaywm/sway/tar.gz/$SWAY_REV" -o sway.tar.gz
+          printf '%s  sway.tar.gz\n' "$SWAY_SHA" | sha256sum --strict -c -
+          tar -xzf "$pack/vendor/wlroots-0.20.2.tar.gz"
+          tar -xzf sway.tar.gz
+          wlr="$scratch/wlroots-0.20.2"
+          sway="$scratch/sway-$SWAY_REV"
+          mkdir manifests
+
+          # One signed live-output blob contains two successive revisions of output.c and
+          # ipc-json.c. Preserve every byte; reverse the revisions in the opposite order.
+          # Both complete deltas are applied to the real tree (never a header-only fixture).
+          python3 -I -B - "$pack/sway-1.12-live-output.patch" <<'LIVE_PARTS'
+          import hashlib, sys
+          from pathlib import Path
+          raw = Path(sys.argv[1]).read_bytes()
+          boundary = b"diff --git a/include/sway/game_scaling.h b/include/sway/game_scaling.h\n"
+          if raw.count(boundary) != 1:
+              sys.exit("unexpected boundary in pinned live-output stack")
+          first, sep, rest = raw.partition(boundary)
+          for name, data, pin in (
+              ("live-base.diff", first, "94f20533bf588bee96e483165bd8e434fbd90ed430056690016f6b55c1a1df4e"),
+              ("live-series.diff", sep + rest, "8618ef86081a2125e18ebdb872731547889e6786d29b1ccd54b7fd63c7f5b445"),
+          ):
+              if hashlib.sha256(data).hexdigest() != pin:
+                  sys.exit(f"unexpected bytes in {name}")
+              Path(name).write_bytes(data)
+          LIVE_PARTS
+
+          strict_patch() {
+            local tree=$1 delta=$2 direction=$3
+            local -a flags=(--batch --fuzz=0 --no-backup-if-mismatch -p1 -d "$tree" "$direction")
+            local mode
+            for mode in dry actual; do
+              if [[ "$mode" == dry ]]; then
+                patch "${flags[@]}" --dry-run < "$delta" > patch.log 2>&1 || { cat patch.log; return 1; }
+              else
+                patch "${flags[@]}" < "$delta" > patch.log 2>&1 || { cat patch.log; return 1; }
+              fi
+              if grep -Eiq 'offset|fuzz|reversed|failed|skipping|saving rejects|previously applied' patch.log; then
+                cat patch.log; return 1
+              fi
+            done
+          }
+          tree_manifest() (
+            cd "$1"
+            find . -type f -print0 | sort -z | xargs -0 -r sha256sum
+            find . -type l -printf 'L %p -> %l\n' | sort
+            find . -printf 'M %m %y %p\n' | sort
+          )
+          wlr_ops=(wlroots-0.20.2-rotation.patch wlroots-0.20.2-game-capture.patch wlroots-0.20.2-dsi-live-hdr.patch)
+          sway_ops=(sway-1.12-text-input.patch +include/sway/odin-present.h sway-1.12-presentation.patch
+            sway-1.12-titleless-stack.patch sway-1.12-odin-menu.patch +protocols/aurora-odin-menu-v1.xml
+            sway-1.12-game-capture.patch +protocols/aurora-game-capture-v1.xml
+            sway-1.12-game-input.patch +protocols/aurora-game-input-v1.xml
+            sway-1.12-game-scaling.patch +protocols/aurora-game-scaling-v1.xml
+            sway-1.12-live-output.patch sway-1.12-dsi-live-color.patch)
+          apply_op() {
+            local tree=$1 op=$2 direction=$3 dest src part
+            case "$op" in
+              +*) dest="$tree/${op:1}"; src="$pack/${op##*/}"
+                if [[ "$direction" == --forward ]]; then
+                  test ! -e "$dest"; test ! -L "$dest"
+                  cp -- "$src" "$dest"; cmp -- "$src" "$dest"
+                else
+                  test ! -L "$dest"; cmp -- "$src" "$dest"
+                  # Work only inside the fresh extracted source; retain the removed fixture as evidence.
+                  mv -- "$dest" "$scratch/manifests/reversed-${op##*/}"; test ! -e "$dest"
+                fi ;;
+              sway-1.12-live-output.patch)
+                local -a parts=(live-base.diff live-series.diff)
+                if [[ "$direction" == --reverse ]]; then parts=(live-series.diff live-base.diff); fi
+                for part in "${parts[@]}"; do strict_patch "$tree" "$scratch/$part" "$direction"; done ;;
+              *) strict_patch "$tree" "$pack/$op" "$direction" ;;
+            esac
+          }
+          # Before (and after reversing) the final delta, the live/capture contracts remain,
+          # but the DSI contracts must be absent. Hash equality alone is not a feature test.
+          without_dsi() {
+            local tree=$1 name=$2 item xml
+            if [[ "$name" == sway ]]; then
+              grep -Fq '"aurora_live_output"' "$tree/sway/ipc-json.c"
+              grep -Fq '"aurora_game_present_series"' "$tree/sway/ipc-json.c"
+              if grep -Fq '"dsi_color"' "$tree/sway/ipc-json.c"; then return 1; fi
+              for item in odin-menu game-capture game-input game-scaling; do
+                xml="aurora-$item-v1.xml"; cmp "$pack/$xml" "$tree/protocols/$xml"
+              done
+            else
+              grep -Fq wlr_vk_game_frame_begin "$tree/include/wlr/render/vulkan.h"
+              test ! -e "$tree/backend/drm/odin_native_policy.h"
+            fi
+          }
+          # Prove every boundary in both directions, including copied XML/header bytes and mode
+          # inventory. Reapply and verify before any generator, C compiler or Meson can change state.
+          audit_stack() {
+            local tree=$1 name=$2; shift 2
+            local -a ops=("$@"); local i n=${#ops[@]}
+            tree_manifest "$tree" > "manifests/$name.0"
+            for ((i=0;i<n;i++)); do
+              if ((i == n - 1)); then without_dsi "$tree" "$name"; fi
+              apply_op "$tree" "${ops[i]}" --forward
+              tree_manifest "$tree" > "manifests/$name.$((i+1))"
+            done
+            for ((i=n-1;i>=0;i--)); do
+              apply_op "$tree" "${ops[i]}" --reverse
+              if ((i == n - 1)); then without_dsi "$tree" "$name"; fi
+              tree_manifest "$tree" | cmp "manifests/$name.$i" -
+            done
+            for ((i=0;i<n;i++)); do
+              apply_op "$tree" "${ops[i]}" --forward
+              tree_manifest "$tree" | cmp "manifests/$name.$((i+1))" -
+            done
+          }
+          audit_stack "$wlr" wlroots "${wlr_ops[@]}"
+          audit_stack "$sway" sway "${sway_ops[@]}"
+          for item in odin-menu game-capture game-input game-scaling; do
+            xml="aurora-$item-v1.xml"
+            cmp "$pack/$xml" "$sway/protocols/$xml"
+            wayland-scanner --strict private-code "$sway/protocols/$xml" "$scratch/$item-protocol.c"
+            cc -std=c11 -Wall -Wextra -Werror -fsyntax-only $(pkg-config --cflags wayland-server) "$scratch/$item-protocol.c"
+          done
+          for testname in game_capture game_input game_scaling; do
+            python3 -B "$repo/tools/test_odin3_$testname.py"
+          done
+          # Both headers come exclusively from the fully patched main Sway tree.
+          cc -std=c11 -Wall -Wextra -Werror -UNDEBUG -I"$sway/include/sway" \
+            "$repo/tools/test-odin3-present-history.c" -o present-history
+          ./present-history
+          # Reuse the pinned assertions, not the contract script's reconstructed header.
+          python3 -I -B - "$repo/tools/test_odin3_present_history.py" <<'SERIES_ASSERTIONS' > series-test.c
+          import ast, sys
+          from pathlib import Path
+          body = ast.parse(Path(sys.argv[1]).read_text(encoding="utf-8")).body
+          values = [ast.literal_eval(n.value) for n in body if isinstance(n, ast.Assign)
+                    and any(isinstance(t, ast.Name) and t.id == "C_HARNESS" for t in n.targets)]
+          if len(values) != 1 or "int main(void)" not in values[0] or "assert(" not in values[0]:
+              sys.exit("missing native present-series assertions")
+          print('#include "odin-present-series.h"')
+          print(values[0])
+          SERIES_ASSERTIONS
+          cc -std=c11 -Wall -Wextra -Werror -UNDEBUG -I"$sway/include/sway" series-test.c -o present-series
+          ./present-series
+          cc -std=c11 -Wall -Wextra -Werror -UNDEBUG "$wlr/tests/odin-dsi-hdr-policy.c" -o policy-positive
+          ./policy-positive
+          cc -std=c11 -Wall -Wextra -Werror -UNDEBUG -I"$wlr/backend/drm" \
+            "$repo/tools/test-odin3-dsi-hdr-policy.c" -o policy-negative
+          ./policy-negative
+
+          # Build-time, offline tables for this private wlroots only. Never install
+          # a host LUT or rely on the running machine's filesystem for calibration.
+          embed="$scratch/native-luts"
+          mkdir "$embed"
+          model="$repo/apps/desktop/src/odin_sway/color"
+          for src in lut.rs native.rs tuning.rs; do
+            cp "$model/$src" "$embed/$src"
+            cmp "$model/$src" "$embed/$src"
+          done
+          cat > "$embed/main.rs" <<'RS'
+          mod lut;
+          use std::path::PathBuf;
+          fn main() {
+              let out = PathBuf::from(std::env::args_os().nth(1).expect("output directory"));
+              let uniform = lut::Tables::build(100., 650., lut::Method::Uniform).unwrap().bytes();
+              std::fs::write(out.join("uniform.lut"), uniform).unwrap();
+              for stem in ["pq2020-to-native", "srgb-to-native", "g22-709-to-native"] {
+                  let table = lut::native::payload(lut::native::Source::parse(stem).unwrap());
+                  std::fs::write(out.join(format!("{stem}.lut")), table).unwrap();
+              }
+          }
+          RS
+          rustc --edition=2024 -O "$embed/main.rs" -o "$embed/generate-tables"
+          "$embed/generate-tables" "$embed"
+          python3 -I -B - "$embed" <<'PY'
+          from pathlib import Path
+          import hashlib, json, sys
+          out = Path(sys.argv[1])
+          refs = (
+              ("uniform", "43cbac736fbf0758ce8a1c9692dc3ea9db4b7369e789ef2304ba728dd5981db1"),
+              ("pq2020-to-native", "775d1f2f49780f729fe8bd24985c120ae065d907b0f9bd0afe5b5cb885de9d4a"),
+              ("srgb-to-native", "448ac8086ca9110fb4d32b288d98a83e15a9ae86daf671920ac6c8e1ec74e727"),
+              ("g22-709-to-native", "be36f3559dec61e75ddef20e49060f85ae586124544f9d1aec6ec9bfc1563f4f"),
+          )
+          rows, pins = [], {}
+          for stem, expected in refs:
+              data = (out / (stem + ".lut")).read_bytes()
+              observed = hashlib.sha256(data).hexdigest()
+              if len(data) != 82720 or observed != expected:
+                  sys.exit(f"{stem}: invalid embedded LUT ({len(data)} bytes, {observed})")
+              rows.append(data)
+              pins[stem + ".lut"] = observed
+          with (out / "odin_native_embedded.h").open("w", encoding="ascii") as header:
+              header.write("#pragma once\nstatic const unsigned char odin_native_luts[4][82720] = {\n")
+              for data in rows:
+                  header.write("{\n")
+                  for pos in range(0, len(data), 32):
+                      header.write("".join(f"0x{n:02x}," for n in data[pos:pos+32]) + "\n")
+                  header.write("},\n")
+              header.write("};\n")
+          (out / "embedded-sha256.json").write_text(json.dumps(pins), encoding="ascii")
+          PY
+          CFLAGS="${CFLAGS:+$CFLAGS }-DWLR_ODIN_W135_LUTS=1 -I$embed" \
+            meson setup wlr-build "$wlr" --buildtype=release --wrap-mode=nofallback \
+              --prefix="$prefix" --libdir=lib64 -Dexamples=false -Dxwayland=disabled \
+              -Drenderers=vulkan -Dbackends=drm,libinput -Dcolor-management=enabled
+          meson compile -C wlr-build
+          meson install -C wlr-build --no-rebuild
+          export PKG_CONFIG_PATH="$prefix/lib64/pkgconfig" LD_LIBRARY_PATH="$prefix/lib64"
+          test "$(pkg-config --variable=prefix wlroots-0.20)" = "$prefix"
+          test "$(pkg-config --modversion wlroots-0.20)" = 0.20.2
+          cc -std=gnu11 -DWLR_USE_UNSTABLE $(pkg-config --cflags wlroots-0.20) -x c -fsyntax-only - <<'ABI'
+          #include <stdint.h>
+          #include <stdbool.h>
+          #include <wlr/types/wlr_scene.h>
+          #include <wlr/types/wlr_output.h>
+          #define CHECK(T, member, type) _Static_assert(_Generic(((struct T *)0)->member, type: 1, default: 0), #member)
+          CHECK(wlr_scene_output_state_options, odin_native_g22_preset, uint32_t);
+          CHECK(wlr_scene_output_state_options, odin_native_g22_revision, uint64_t);
+          CHECK(wlr_output, WLR_PRIVATE.odin_native_g22_709_supported, bool);
+          CHECK(wlr_output, WLR_PRIVATE.odin_native_g22_applied_preset, uint32_t);
+          CHECK(wlr_output, WLR_PRIVATE.odin_native_g22_applied_seq, uint32_t);
+          CHECK(wlr_output, WLR_PRIVATE.odin_native_g22_applied_revision, uint64_t);
+          ABI
+          meson setup sway-build "$sway" --buildtype=release --wrap-mode=nofallback \
+            --prefix="$prefix" --libdir=lib64 -Dxwayland=disabled -Dman-pages=disabled -Ddefault-wallpaper=false
+          meson compile -C sway-build
+          meson install -C sway-build --no-rebuild
+
+          pkg=Odin3-Sway-DSI-Live-W52-Pair
+          stage="$scratch/$pkg"
+          mkdir -p "$stage/proof"
+          cp -L -- "$prefix/bin/sway" "$prefix/bin/swaymsg" "$prefix/lib64/libwlroots-0.20.so" "$stage/"
+          cp -- "$sway/LICENSE" "$stage/SWAY-LICENSE"
+          cp -- "$wlr/LICENSE" "$stage/WLROOTS-LICENSE"
+          for file in sway swaymsg libwlroots-0.20.so; do
+            test ! -L "$stage/$file"
+            readelf -h "$stage/$file" > "$stage/proof/$file.elf.txt"
+            grep -Eq 'Machine: +AArch64$' "$stage/proof/$file.elf.txt"
+            LD_LIBRARY_PATH="$stage" ldd "$stage/$file" > "$stage/proof/$file.ldd.txt"
+            if grep -Fq 'not found' "$stage/proof/$file.ldd.txt"; then exit 1; fi
+          done
+          cmp "$prefix/bin/sway" "$stage/sway"
+          cmp "$prefix/lib64/libwlroots-0.20.so" "$stage/libwlroots-0.20.so"
+          readelf -d "$stage/sway" > "$stage/proof/sway.dynamic.txt"
+          grep -Fq 'Shared library: [libwlroots-0.20.so]' "$stage/proof/sway.dynamic.txt"
+          private_link() {
+            local binary=$1 root=$2 report=$3
+            LD_LIBRARY_PATH="$root" ldd "$binary" > "$report"
+            if grep -Fq 'not found' "$report"; then return 1; fi
+            awk -v expected="$root/libwlroots-0.20.so" \
+              '$1=="libwlroots-0.20.so"{n++; good+=($2=="=>" && $3==expected)} END{exit !(n==1 && good==1)}' "$report"
+          }
+          private_link "$prefix/bin/sway" "$prefix/lib64" "$stage/proof/private-prefix.ldd.txt"
+          private_link "$stage/sway" "$stage" "$stage/proof/sway.ldd.txt"
+          readelf --dyn-syms --wide "$stage/libwlroots-0.20.so" > "$scratch/wlr-symbols.txt"
+          for symbol in wlr_vk_game_frame_begin wlr_vk_game_frame_poll; do
+            awk -v symbol="$symbol" '$8==symbol && $7!="UND"{ok=1} END{exit !ok}' "$scratch/wlr-symbols.txt"
+          done
+          # All three evidence families must be present in this one shipped compositor.
+          for token in aurora_live_output aurora_game_present_series dsi_color aurora_odin_menu_v1 \
+                       aurora_game_capture_v1 aurora_game_input_v1 aurora_game_scaling_v1 \
+                       AURORA_ODIN_SWAY_TITLELESS_STACKS WLR_ODIN_MENU_NAV AURORA_SWAY_EXECUTABLE \
+                       G22_OFFER1 G22_ACCEPTED1 G22_APPLIED1 WLR_ODIN_DSI_NATIVE_HDR; do
+            grep -aFq "$token" "$stage/sway"
+          done
+          grep -aFq 'WLR_ODIN_DSI_NATIVE_HDR' "$stage/libwlroots-0.20.so"
+          grep -aFq 'WLR_ODIN_DSI_HDR' "$stage/libwlroots-0.20.so"
+          python3 -I -B - "$stage/libwlroots-0.20.so" "$embed" <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+          elf = Path(sys.argv[1]).read_bytes()
+          out = Path(sys.argv[2])
+          pins = json.loads((out / "embedded-sha256.json").read_text(encoding="ascii"))
+          if list(pins) != ["uniform.lut", "pq2020-to-native.lut", "srgb-to-native.lut", "g22-709-to-native.lut"]:
+              sys.exit("Unexpected LUT inventory")
+          for name, sha in pins.items():
+              raw = (out / name).read_bytes()
+              if len(raw) != 82720 or hashlib.sha256(raw).hexdigest() != sha or raw not in elf:
+                  sys.exit(f"{name} not present byte-for-byte in the packaged private wlroots")
+          print("Verified four complete LUT exports in the packaged ARM64 ELF (not a hardware test)")
+          PY
+          cp -- inputs.sha256 "$stage/proof/source-inputs.sha256"
+          cp -- "$embed/embedded-sha256.json" "$stage/proof/four-luts.json"
+          (cd manifests && sha256sum wlroots.* sway.*) > "$stage/proof/stack-boundaries.sha256"
+          (cd "$repo" && sha256sum .github/workflows/odin3-dsi-live-w52.yml) > "$stage/proof/recipe.sha256"
+          python3 -I -B - "$stage" <<'PROVENANCE'
+          import hashlib, json, os, sys
+          from pathlib import Path
+          stage = Path(sys.argv[1])
+          sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+          inputs = {s[66:]: s[:64] for s in (stage / "proof/source-inputs.sha256").read_text().splitlines()}
+          provenance = {
+              "schema": "odin3-dsi-live-w52-build-pair-v1", "git_sha": os.environ["GITHUB_SHA"],
+              "git_ref": os.environ["GITHUB_REF"], "run_id": os.environ["GITHUB_RUN_ID"],
+              "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"], "sway_upstream_rev": os.environ["SWAY_REV"],
+              "sway_archive_sha256": os.environ["SWAY_SHA"], "wlroots_archive_sha256": os.environ["WLR_SHA"],
+              "source_sha256": inputs, "product_sha256": {n: sha(stage / n) for n in ("sway","swaymsg","libwlroots-0.20.so")},
+              "lut_sha256": json.loads((stage / "proof/four-luts.json").read_text()),
+              "private_same_root_ldd": "proof/sway.ldd.txt", "private_prefix_ldd": "proof/private-prefix.ldd.txt",
+              "boundaries": "proof/stack-boundaries.sha256", "native_tests": ["present-history","present-series","policy-positive","policy-negative"],
+              "hardware_scanout_panel": "NOT_RUN", "production_install": "NOT_RUN",
+          }
+          (stage / "BUILD-PROVENANCE.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
+          PROVENANCE
+          (cd "$stage" && sha256sum sway swaymsg libwlroots-0.20.so SWAY-LICENSE WLROOTS-LICENSE \
+            BUILD-PROVENANCE.json proof/* > SHA256SUMS.txt && sha256sum --strict -c SHA256SUMS.txt)
+          mkdir "$repo/dist-w52-dsi-live"
+          tar -C "$scratch" -czf "$repo/dist-w52-dsi-live/$pkg.tar.gz" "$pkg"
+          (cd "$repo/dist-w52-dsi-live" && sha256sum "$pkg.tar.gz" > "$pkg.tar.gz.sha256" \
+            && sha256sum --strict -c "$pkg.tar.gz.sha256")
+          echo 'Isolated native pair and pure policy tests only; hardware, scanout, panel and installation NOT_RUN.'
+      - name: Keep the isolated pair and its digest with this experiment run only
+        uses: actions/upload-artifact@v7
+        with:
+          name: Odin3-Sway-DSI-Live-W52-Pair
+          path: |
+            dist-w52-dsi-live/Odin3-Sway-DSI-Live-W52-Pair.tar.gz
+            dist-w52-dsi-live/Odin3-Sway-DSI-Live-W52-Pair.tar.gz.sha256
+          retention-days: 7
+          if-no-files-found: error
