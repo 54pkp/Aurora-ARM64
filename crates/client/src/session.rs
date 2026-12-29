@@ -1290,6 +1290,7 @@ mod prefix_cleanup_receipt_tests {
 pub(super) mod beta_access;
 pub(super) use cloud_policy::Inbox as CloudInbox;
 mod login_events;
+mod friend_groups;
 mod workshop_sync;
 pub(super) mod notifications;
 pub(super) mod private_apps;
@@ -7170,6 +7171,7 @@ struct Online {
     account: String,
     friends: HashMap<SteamId, Relationship>,
     friend_requests: friend_request::FriendRequestBook,
+    friend_groups: friend_groups::Book,
     personas: HashMap<SteamId, Persona>,
     apps: HashMap<AppId, OwnedApp>,
     playing: Option<AppId>,
@@ -9751,6 +9753,7 @@ async fn online(
         account: account.account_name.clone(),
         friends: HashMap::new(),
         friend_requests: Default::default(),
+        friend_groups: Default::default(),
         personas: HashMap::new(),
         apps: HashMap::new(),
         playing: None,
@@ -14342,8 +14345,26 @@ impl Online {
                     let _ = tx.send(CatalogReceipt { owner, turn, update: CatalogUpdate::Resolved(result) });
                 });
             }
+            emsg::CLIENT_FRIENDS_GROUPS_LIST => {
+                let scope=self.friend_groups_scope();
+                if let Some(receipt)=self.friend_groups.receive(scope,&p) {
+                    sink(Event::FriendGroupsRead(receipt));
+                }
+            }
             emsg::CLIENT_FRIENDS_LIST => {
-                let list: CMsgClientFriendsList = p.body()?;
+                let category_scope=self.friend_groups_scope();
+                let list: CMsgClientFriendsList = match p.body() {
+                    Ok(list)=>list,
+                    Err(error)=>{
+                        // Preserve the old packet error path; only retire this
+                        // dependent category witness, never alter the roster.
+                        if let Some(receipt)=self.friend_groups.observe_roster(category_scope,false,false,
+                            &HashSet::new(),&self.friends) {
+                            sink(Event::FriendGroupsRead(receipt));
+                        }
+                        return Err(error.into());
+                    }
+                };
                 let prior_voice_friends: Vec<_> = self.friends.iter()
                     .filter_map(|(id, rel)| (*rel == Relationship::Friend).then_some(*id)).collect();
                 if !list.bincremental() {
@@ -14395,6 +14416,15 @@ impl Online {
                     }
                 }
                 sink(Event::Friends(self.friends.iter().map(|(k, v)| (*k, *v)).collect()));
+                let category_valid=friend_request_roster_valid
+                    && p.header.steamid.is_none_or(|id|id==0 || id==self.me)
+                    && p.header.eresult.is_none_or(|r|r==1)
+                    && list.friends.iter().filter(|f|is_individual(f.ulfriendid())).all(|f|
+                        f.ulfriendid() as u32!=0 && !matches!(Relationship::from_u32(f.efriendrelationship()),Relationship::Other(_)));
+                if let Some(receipt)=self.friend_groups.observe_roster(category_scope,!list.bincremental(),
+                    category_valid,&friend_request_touched,&self.friends) {
+                    sink(Event::FriendGroupsRead(receipt));
+                }
                 let scope = self.friend_request_scope().filter(|_| friend_request_roster_valid);
                 if let Some(roster) = self.friend_requests.observe(scope, !list.bincremental(),
                     &friend_request_touched, &self.friends, std::time::Instant::now())
@@ -14775,6 +14805,11 @@ impl Online {
 
     fn live_social(&self) -> bool {
         social_transport(self.link, self.me, self.conn.steam_id(), self.conn.is_logged_on() && !self.conn.is_closed())
+    }
+
+    fn friend_groups_scope(&self)->Option<crate::friend_groups::Scope> {
+        crate::friend_groups::Scope::current(self.me,self.launch_epoch,self.generation,
+            self.live_social() && self.account!="demo")
     }
 
     fn friend_request_scope(&self) -> Option<friend_request::FriendRequestScope> {
@@ -18357,6 +18392,7 @@ impl Online {
                 self.legacy_link_floor = legacy_link_order();
             }
             if link!=Link::Online {
+                self.friend_groups.retire();
                 self.home_thread_family.retire();
                 self.friend_requests.retire();
                 self.network_privacy_login.retire();
@@ -18399,6 +18435,7 @@ impl Online {
     /// Games keep running; their time from now on is kept here.
     fn drop_connection(&mut self, sink: &Sink, next_link: Link) -> (mpsc::UnboundedSender<Packet>, net::connection::Events) {
         let offline_mode = next_link == Link::Offline;
+        self.friend_groups.retire();
         self.friend_requests.retire();
         self.private_apps.retire();
         self.inspection_epoch.retire();
@@ -18549,6 +18586,12 @@ impl Online {
     /// and notifications. Steam sends licenses, friends and personas itself.
     fn connected(&mut self, sink: &Sink) {
         let live = self.live_social() && self.account != "demo";
+        // Actual current CM generation after the new login/LaunchEpoch/Online
+        // events. Binding is passive: it neither requests nor assumes a 5553.
+        let category_scope=self.friend_groups_scope();
+        if let Some(receipt)=self.friend_groups.bind(category_scope) {
+            sink(Event::FriendGroupsRead(receipt));
+        }
         let conn = &self.conn;
         self.osk_read.begin(self.me, self.launch_epoch, live, || {
             conn.send(GET_OSK_LIST, &CMsgClientGetEmoticonList::default()).is_ok()
