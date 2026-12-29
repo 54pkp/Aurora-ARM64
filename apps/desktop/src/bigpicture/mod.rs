@@ -3310,8 +3310,25 @@ impl BigPicture {
         self.news_entries.get_mut(&depth).map(|entry| &mut entry.ticket)
     }
 
+    fn page_state_key_at(&self, page: &Page, depth: usize) -> String {
+        let key = page.key();
+        // The original visit keeps its key. A profile reached again within
+        // the same stack must not clear or overwrite that ancestor's opener.
+        if matches!(page, Page::Profile(_) | Page::ProfileGames(_) | Page::ProfileBadges(_)
+            | Page::ProfileCards(..) | Page::ProfileReviews(_) | Page::ProfileGroups(_) | Page::ProfileEdit)
+            && self.stack.iter().take(depth).any(|ancestor| ancestor == page)
+        {
+            format!("{key}/nested-{depth}/visit")
+        } else {
+            key
+        }
+    }
+
     fn page_state_key(&self) -> String {
-        self.news_entry().map_or_else(|| self.page().key(), |entry| entry.key.clone())
+        self.news_entry().map_or_else(
+            || self.page_state_key_at(&self.page(), self.stack.len().saturating_sub(1)),
+            |entry| entry.key.clone(),
+        )
     }
 
     fn retain_news_entries(&mut self, mut keep: impl FnMut(usize, &screens::NewsVisit) -> bool) {
@@ -3836,8 +3853,9 @@ impl BigPicture {
             let key = format!("news-visit/{depth}/{}", self.page_focus_epoch.wrapping_add(1));
             self.news_entries.insert(depth, NewsEntry { ticket, key });
         } else {
-            self.memory.remove(&page.key());
-            self.scroll.retain(|k, _| !k.starts_with(&page.key()));
+            let key = self.page_state_key_at(&page, depth);
+            self.memory.remove(&key);
+            self.scroll.retain(|k, _| !k.starts_with(&key));
         }
         self.stack.push(page);
         self.arrive(now, 1.0);
@@ -3864,8 +3882,9 @@ impl BigPicture {
         if matches!(page, Page::Settings) {
             self.settings.reset_for_reopen();
         }
-        self.memory.remove(&page.key());
-        self.scroll.retain(|k, _| !k.starts_with(&page.key()));
+        let key = self.page_state_key_at(&page, self.stack.len().saturating_sub(1));
+        self.memory.remove(&key);
+        self.scroll.retain(|k, _| !k.starts_with(&key));
         if let Some(top) = self.stack.last_mut() {
             *top = page;
         } else {
@@ -10851,6 +10870,16 @@ impl BigPicture {
         }
     }
 
+    fn profile_backdrop_subject(&self, state: &client::State) -> Option<SteamId> {
+        let raw = match self.page() {
+            Page::Profile(id) | Page::ProfileGames(id) | Page::ProfileBadges(id)
+            | Page::ProfileCards(id, _, _) | Page::ProfileReviews(id) | Page::ProfileGroups(id) => id,
+            Page::ProfileEdit => 0,
+            _ => return None,
+        };
+        self.profile.backdrop_subject(self.page_focus_epoch, state, raw)
+    }
+
     pub(crate) fn paint_backdrop(&self, ui: &mut Ui, t: &Theme, screen: Rect) {
         let p = ui.painter();
         if self.is_steam_skin() {
@@ -10884,17 +10913,7 @@ impl BigPicture {
             }
         }
 
-        let profile_id = match self.page() {
-            Page::Profile(id)
-            | Page::ProfileGames(id)
-            | Page::ProfileBadges(id)
-            | Page::ProfileCards(id, _, _)
-            | Page::ProfileReviews(id)
-            | Page::ProfileGroups(id) => Some(if id == 0 { f.app.state.steam_id } else { id }),
-            Page::ProfileEdit => Some(f.app.state.steam_id),
-            _ => None,
-        };
-        if let Some(pid) = profile_id {
+        if let Some(pid) = self.profile_backdrop_subject(&f.app.state) {
             if let Some(bg_url) = f.app.state.profiles.get(&pid).and_then(|i| i.background.as_deref()) {
                 if w::paint_cover(ui, screen, bg_url, egui::CornerRadius::ZERO) {
                     p.rect_filled(screen, 0.0, t.bg.gamma_multiply(0.58));
@@ -18006,4 +18025,48 @@ mod w11_foreground_tests {
         assert_eq!(bp.take_launch_progress_pad(),(0,false,true));
         assert!(bp.queued.is_empty());
     }
+}
+
+#[cfg(test)]
+mod w52_profile_visit_tests {
+    use super::*;
+
+    #[test]
+    fn profile_reentry_keeps_each_exact_opener_and_scroll() {
+        let mut bp = BigPicture::default();
+        let a = Page::Profile(20);
+        let b = Page::Profile(30);
+        let outer_opener = Id::unique("fixture-outer-opener");
+        let friend_opener = Id::unique("fixture-friend-opener");
+        let inner_other = Id::unique("fixture-inner-other");
+        bp.open(a.clone(), 1.0);
+        bp.focus.current = Some(outer_opener);
+        let outer_key = bp.page_state_key();
+        bp.scroll.entry(format!("{outer_key}/page")).or_default().pos = 63.0;
+        bp.open(b.clone(), 2.0);
+        bp.focus.current = Some(friend_opener);
+        let friend_key = bp.page_state_key();
+        bp.scroll.entry(format!("{friend_key}/page")).or_default().pos = 29.0;
+        bp.open(a.clone(), 3.0);
+        let inner_key = bp.page_state_key();
+        assert_ne!(inner_key, outer_key);
+        assert_eq!(bp.focus.current, None);
+        bp.focus.current = Some(inner_other);
+        bp.scroll.entry(format!("{inner_key}/page")).or_default().pos = 85.0;
+
+        bp.back(4.0);
+        assert_eq!(bp.page(), b);
+        assert_eq!(bp.focus.current, Some(friend_opener));
+        assert_eq!(bp.scroll[&format!("{friend_key}/page")].pos, 29.0);
+        bp.open(a.clone(), 4.5);
+        assert_eq!(bp.page_state_key(), inner_key);
+        assert_eq!(bp.focus.current, None, "fresh re-entry does not inherit a popped visit");
+        assert!(!bp.scroll.contains_key(&format!("{inner_key}/page")));
+        bp.back(4.75);
+        bp.back(5.0);
+        assert_eq!(bp.page(), a);
+        assert_eq!(bp.focus.current, Some(outer_opener));
+        assert_eq!(bp.scroll[&format!("{outer_key}/page")].pos, 63.0);
+    }
+
 }
