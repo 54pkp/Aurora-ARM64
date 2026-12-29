@@ -18,7 +18,7 @@ use super::group_voice::RoomMembership;
 use model::voice::{AudioDevice, Call, CallEnd, CallPhase, CallTarget, VoiceCallScope, VoiceInviteTicket, VoiceOp,
     VoiceRoomTicket, VoiceSessionScope, VoiceSettingsChange, VoiceSettingsOutcome, VoiceSettingsTicket};
 use client::{Command, State};
-use client::voice::{LeaveReceipt, LeaveStatus};
+use client::voice::{LeaveReceipt, LeaveStatus, RoomJoinReceipt, RoomJoinStatus};
 use ui::widgets as w;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -143,6 +143,16 @@ fn call_in_view(state: &State, view: View) -> Option<(&Call, VoiceCallScope)> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EndNotice { Finished, Declined, NoAnswer, Failed }
 
+fn room_left_locally() -> &'static str {
+    match i18n::language() {
+        i18n::Lang::English => "Left voice chat on this device. Server status not verified here.",
+        i18n::Lang::French => "Chat vocal quitté sur cet appareil. État du serveur non vérifié ici.",
+        i18n::Lang::Spanish => "Saliste del chat de voz en este dispositivo. Aquí no se verifica el estado del servidor.",
+        i18n::Lang::Russian => "Вы вышли из голосового чата на этом устройстве. Состояние сервера здесь не проверяется.",
+        i18n::Lang::SimplifiedChinese => "已在此设备退出语音聊天，远端状态未核实。",
+    }
+}
+
 impl EndNotice {
     fn read(state: &State) -> Option<Self> {
         Some(match state.voice_ended.as_ref()? {
@@ -151,6 +161,23 @@ impl EndNotice {
             CallEnd::NoAnswer => Self::NoAnswer,
             CallEnd::Failed(_) => Self::Failed,
         })
+    }
+
+    // Finished is also emitted by the local state machine before the room Leave RPC settles.
+    // Only the private receipt for this call can distinguish a local departure; neither
+    // that receipt nor an empty local call slot is a server acknowledgement.
+    fn label_after_leave(self, call: Option<VoiceCallScope>,
+        status_for: impl FnOnce(VoiceCallScope) -> Option<LeaveStatus>) -> &'static str {
+        if let Some(scope) = call && matches!(scope.target, CallTarget::Room { .. })
+        {
+            match status_for(scope) {
+                Some(LeaveStatus::ProcessedLocally) => return room_left_locally(),
+                Some(LeaveStatus::Queued | LeaveStatus::Processing | LeaveStatus::Unconfirmed) if self == Self::Finished =>
+                    return t!("Not confirmed"),
+                _ => {}
+            }
+        }
+        self.label()
     }
 
     fn label(self) -> &'static str {
@@ -300,6 +327,7 @@ struct AdmissionAwait {
     action: Confirm,
     place: Option<FeedbackPlace>,
     room_members: Option<RoomMembership>,
+    room_receipt: Option<RoomJoinReceipt>,
     since: f64,
     before_end: Option<EndNotice>,
     before_problem: Option<Id>,
@@ -324,13 +352,54 @@ impl AdmissionAwait {
         }
     }
 
-    fn terminal(&self, state: &State) -> bool {
-        // A live scope is authoritative, including a call in another view.
+    fn room_status(&self) -> Option<RoomJoinStatus> {
+        let Confirm::JoinRoom(ticket) = self.action else { return None };
+        self.room_receipt.as_ref()?.status_for(ticket)
+    }
+
+    fn label(&self, now: f64) -> &'static str {
+        if matches!(self.room_status(), Some(RoomJoinStatus::Unconfirmed(_))) {
+            t!("Not confirmed")
+        } else {
+            request_label(now, self.since)
+        }
+    }
+
+    fn owns_room_focus(status: Option<RoomJoinStatus>, call: VoiceCallScope) -> bool {
+        matches!(status, Some(RoomJoinStatus::Preparing(owner) | RoomJoinStatus::Submitted(owner)
+            | RoomJoinStatus::Rejected(Some(owner))) if owner == call)
+    }
+
+    fn needs_room_wake(status: Option<RoomJoinStatus>) -> bool {
+        // The sender may finish after reconciliation but before painting. Even after the
+        // timeout text appeared, a definitive result needs a fresh reconciliation frame.
+        status.is_some() && !matches!(status, Some(RoomJoinStatus::Unconfirmed(_)))
+    }
+
+    fn owns_failure(status: Option<RoomJoinStatus>, call: VoiceCallScope) -> bool {
+        Self::owns_room_focus(status, call) || matches!(status,
+            Some(RoomJoinStatus::Unconfirmed(owner) | RoomJoinStatus::Retired(owner)) if owner == call)
+    }
+
+    fn poll_room(&self) -> bool { Self::needs_room_wake(self.room_status()) }
+
+    fn terminal(&self, state: &State, status: Option<RoomJoinStatus>, left_locally: impl FnOnce(VoiceCallScope) -> bool) -> bool {
+        if let Some(status) = status {
+            // A private sender can settle before the intermediate Connecting frame ever paints.
+            // A registry lease, a generic error or a matching room name is not this attempt.
+            return match status {
+                RoomJoinStatus::Admitted(_) | RoomJoinStatus::Rejected(_) | RoomJoinStatus::Retired(_) => true,
+                RoomJoinStatus::Queued => false,
+                RoomJoinStatus::Preparing(old) | RoomJoinStatus::Submitted(old) | RoomJoinStatus::Unconfirmed(old) =>
+                    call_scope(state).is_some_and(|new| new.session == old.session && new.generation > old.generation)
+                    || call_slot_empty(state) && left_locally(old),
+            };
+        }
+        // A live scope is authoritative for legacy untracked submissions.
         // A raw State-before-Scope publication is not admission or rejection.
         if call_scope(state).is_some() { return true; }
         if !call_slot_empty(state) { return false; }
-        // The room actor has no matching request/generation failure result.
-        // Do not release the global admission latch on an unscoped error.
+        // Without a private result the compatibility path has no matched failure.
         if matches!(self.action, Confirm::JoinRoom(_)) { return false; }
         let end = EndNotice::read(state);
         let problem = voice_problem_stamp(state);
@@ -384,6 +453,7 @@ impl PttAwait {
 struct VoiceRequests {
     session: Option<VoiceSessionScope>,
     admission: Option<AdmissionAwait>,
+    refused_room: Option<AdmissionAwait>,
     leaving: Option<(VoiceCallScope, f64)>,
     leave_receipt: Option<LeaveReceipt>,
     leave_rejected: Option<VoiceCallScope>,
@@ -392,25 +462,38 @@ struct VoiceRequests {
 }
 
 impl VoiceRequests {
+    // Read the current private attempt once, not two independently changing snapshots.
+    fn reconcile_admission(&mut self, state: &State, read: impl FnOnce(&AdmissionAwait) -> Option<RoomJoinStatus>) {
+        let Some(a) = self.admission.as_mut() else { return };
+        let status = read(a);
+        if a.terminal(state, status, |old| self.leave_receipt.as_ref().and_then(|r| r.status_for(old))
+            == Some(LeaveStatus::ProcessedLocally)) {
+            self.refused_room = self.admission.take().filter(|a|
+                a.place.is_some() && matches!(status, Some(RoomJoinStatus::Rejected(_))));
+        } else {
+            if state.voice_ended.is_none() { a.before_end = None; }
+            if state.voice_problem.is_none() { a.before_problem = None; }
+        }
+    }
+
     fn reconcile(&mut self, state: &State) -> bool {
         let previous = self.clone();
         let session = authenticated_scope(state);
         if self.session != session {
             *self = Self { session, ..Default::default() };
         } else if session_scope(state).is_some() {
-            if self.admission.as_ref().is_some_and(|a| a.terminal(state)) {
-                self.admission = None;
-            } else if let Some(a) = self.admission.as_mut() {
-                if state.voice_ended.is_none() { a.before_end = None; }
-                if state.voice_problem.is_none() { a.before_problem = None; }
-            }
+            self.reconcile_admission(state, AdmissionAwait::room_status);
             let current = call_scope(state);
+            // Keep the private local Leave evidence across the two retirement publications.
+            // It carries no dispatch authority and no newer call may inherit it.
+            if current.is_some_and(|call| self.leave_receipt.as_ref().is_some_and(|r| r.status_for(call).is_none())) {
+                self.leave_receipt = None;
+            }
             let retired = |scope| call_slot_empty(state) || current.is_some_and(|now| now != scope);
             if self.leave_rejected.is_some_and(retired) { self.leave_rejected = None; }
             if let Some((scope, _)) = self.leaving {
                 if retired(scope) {
                     self.leaving = None;
-                    self.leave_receipt = None;
                 } else if current == Some(scope)
                     && let Some(status) = self.leave_receipt.as_ref().and_then(|r| r.status_for(scope))
                 {
@@ -432,6 +515,14 @@ impl VoiceRequests {
 
     fn reconcile_presentation(&mut self, state: &State, live_room: impl Fn(VoiceRoomTicket) -> bool) {
         self.reconcile(state);
+        if self.refused_room.as_ref().is_some_and(|a|
+            call_scope(state).is_some_and(|current| a.room_status() != Some(RoomJoinStatus::Rejected(Some(current))))) {
+            self.refused_room = None;
+        } else if let Some(a) = self.refused_room.as_mut() && !a.target_current(state, &live_room) {
+            // Retire the named presentation but keep enough provenance to avoid repeating
+            // this exact room's failure as an anonymous group-wide retry recommendation.
+            a.place = None;
+        }
         if let Some(admission) = self.admission.as_mut()
             && !admission.target_current(state, live_room)
         {
@@ -481,6 +572,14 @@ impl VoiceRequests {
             && admission.target_current(state, live_room)).then(|| admission.clone())
     }
 
+    fn refusal_for(&self, place: FeedbackPlace, state: &State, ticket: VoiceRoomTicket,
+        live_room: impl Fn(VoiceRoomTicket) -> bool) -> Option<&AdmissionAwait> {
+        self.refused_room.as_ref().filter(|a| self.admission.is_none()
+            && self.session == Some(place.session) && a.action == Confirm::JoinRoom(ticket)
+            && a.place.is_some_and(|origin| place.same_visit(origin)) && place.view.includes(ticket.target())
+            && a.target_current(state, live_room))
+    }
+
     fn declining(&self, ticket: VoiceInviteTicket) -> Option<f64> {
         self.declining.iter().find(|(old, _)| *old == ticket).map(|(_, since)| *since)
     }
@@ -511,8 +610,10 @@ impl VoiceRequests {
 
     fn note_admission(&mut self, action: Confirm, place: Option<FeedbackPlace>, state: &State, now: f64) {
         if matches!(action, Confirm::Start(_) | Confirm::JoinRoom(_) | Confirm::Accept(_)) {
+            self.leave_receipt = None;
+            self.refused_room = None;
             self.admission = Some(AdmissionAwait {
-                action, place, since: now, before_end: EndNotice::read(state),
+                action, place, room_receipt: None, since: now, before_end: EndNotice::read(state),
                 before_problem: voice_problem_stamp(state),
                 room_members: match action {
                     Confirm::JoinRoom(ticket) => RoomMembership::read(state, ticket),
@@ -2431,9 +2532,12 @@ impl Controls {
                         Command::VoiceRoomJoinScoped(ticket) => {
                             // The final Client queue check compares the very
                             // same ticket; no fallback to bare JoinRoom.
-                            let queued = f.app.client.try_join_voice_room(ticket);
-                            if queued {
+                            let receipt = f.app.client.try_join_voice_room_tracked(ticket);
+                            let queued = receipt.is_some();
+                            requests.refused_room = None;
+                            if let Some(receipt) = receipt {
                                 requests.note_admission(Confirm::JoinRoom(ticket), place, &f.app.state, f.now);
+                                if let Some(a) = requests.admission.as_mut() { a.room_receipt = Some(receipt); }
                             }
                             ui.ctx().data_mut(|d| {
                                 d.insert_temp(request_key, requests);
@@ -3295,7 +3399,8 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         room_feedback.and_then(|rejection| rejection.visible(place, state,
                 controls.pending.is_some() || controls.requests.admission.is_some(),
                 |ticket| current_room_ticket(state, &f.app.client, ticket))));
-    let local_rejected = matches!(local_notice, Some(super::group_voice::JoinNotice::Rejected));
+    let queue_rejected = room_feedback.filter(|_| matches!(local_notice, Some(super::group_voice::JoinNotice::Rejected)))
+        .map(|r| r.ticket);
     if local_notice.is_none() {
         ui.ctx().data_mut(|d| d.remove::<RoomJoinRejection>(feedback));
     } else {
@@ -3314,32 +3419,43 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         Some(next) => { d.insert_temp(call_feedback, next); }
         None => { d.remove::<VoiceFeedback>(call_feedback); }
     });
-    if rejected || local_rejected {
+    if rejected {
         panel.text(ui, t!("Voice request rejected. Check the current session and retry."), false);
     }
     if let Some(ended) = ended {
-        panel.text(ui, ended.label(), false);
+        let call = prior.and_then(|p| p.call);
+        let leave = |scope| controls.requests.leave_receipt.as_ref()?.status_for(scope);
+        let room_reporting = call.is_some_and(|scope|
+            [controls.requests.admission.as_ref(), controls.requests.refused_room.as_ref()].into_iter().flatten()
+                .any(|a| AdmissionAwait::owns_failure(a.room_status(), scope)));
+        // Do not promote a private denial (or opaque RPC loss) into a generic "try again"
+        // for every room. The original row or the unknown-status readout below owns it.
+        if ended != EndNotice::Failed || !room_reporting || call.and_then(leave) == Some(LeaveStatus::ProcessedLocally) {
+            panel.text(ui, ended.label_after_leave(call, leave), false);
+        }
     }
     let visible_admission = controls.feedback_place().and_then(|place| controls.requests.visible_admission(
         place, state, |ticket| current_room_ticket(state, &f.app.client, ticket)));
     if let Some(admission) = visible_admission.as_ref() {
         panel.stage_text(ui, &target_name(state, admission.target()), true);
-        let label = request_label(f.now, admission.since);
+        let label = admission.label(f.now);
         panel.text(ui, label, false);
         if label == t!("Not confirmed") {
             panel.text(ui, t!("Voice session is not ready. Please reconnect."), false);
-        } else {
+        }
+        if label != t!("Not confirmed") || admission.poll_room() {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
         }
     } else if let Some(admission) = controls.requests.admission.as_ref() {
         // An unresolved session-wide command can block this pane even when
         // its old room lease/visit is gone. Explain the block without
         // attributing its target or result to the newly visible room.
-        let label = request_label(f.now, admission.since);
+        let label = admission.label(f.now);
         panel.text(ui, label, false);
         if label == t!("Not confirmed") {
             panel.text(ui, t!("Voice session is not ready. Please reconnect."), false);
-        } else {
+        }
+        if label != t!("Not confirmed") || admission.poll_room() {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
         }
     }
@@ -3510,10 +3626,22 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                     next = Some((RoomLeaveFocus { place, step, ..*focus }, receipt.clone()));
                     Some((*focus, step))
                 });
-                if call_scope(state).is_some_and(|call| call.target == target) { continue; }
                 let request = visible_admission.as_ref()
                     .filter(|a| ticket.is_some_and(|t| a.action == Confirm::JoinRoom(t)));
-                let action = request.map_or(t!("Join voice"), |a| request_label(f.now, a.since));
+                let action = request.map_or(t!("Join voice"), |a| a.label(f.now));
+                let refused = ticket.and_then(|ticket| controls.requests.refusal_for(controls.feedback_place()?,
+                    state, ticket, |origin| current_room_ticket(state, &f.app.client, origin)));
+                let refused_here = call_slot_empty(state) && ticket.is_some() && (queue_rejected == ticket || refused.is_some());
+                if let Some(active) = call_scope(state).filter(|call| call.target == target) {
+                    if let Some(origin) = request.or(refused).filter(|a| AdmissionAwait::owns_room_focus(a.room_status(), active)) {
+                        // Connecting can paint before the final service reply. Keep only the exact
+                        // original row's navigation anchor, never an actionable second Join.
+                        let held = keep_admission_origin(bp, &controls, key, Some(origin));
+                        panel.card_with_readout_focus(bp, ui, key, &room.name, members.as_deref(),
+                            Some(t!("Pending")), false, false, held);
+                    }
+                    continue;
+                }
                 match handoff {
                     Some((focus, step @ (RoomLeaveStep::Wait | RoomLeaveStep::EmptyFence))) => {
                         // State and Scope can retire one at a time. Keep only
@@ -3531,12 +3659,16 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                         ui.ctx().request_repaint();
                     }
                     None => {
-                        let waiting = keep_admission_origin(bp, &controls, key, request);
+                        let waiting = keep_admission_origin(bp, &controls, key, request.or(
+                            refused.filter(|_| !ready || controls.block_panel)));
                         if panel.card_with_readout_focus(bp, ui, key, &room.name, members.as_deref(),
                             Some(action), false, ready, waiting) && let Some(ticket) = ticket {
                             controls.activate(bp, state, key, Confirm::JoinRoom(ticket));
                         }
                     }
+                }
+                if refused_here {
+                    panel.text(ui, super::group_voice::JoinNotice::Rejected.label(), false);
                 }
                 if ticket.is_none() {
                     panel.stage_text(ui, t!("Voice session is not ready. Please reconnect."), false);
@@ -5882,6 +6014,83 @@ mod tests {
             &state, Some(ticket), LeaveStatus::ProcessedLocally, join), None);
         state.chat_groups.remove(&ticket.group);
         assert_eq!(first.observe(next, &state, Some(ticket), LeaveStatus::ProcessedLocally, leave), None);
+    }
+
+    #[test]
+    fn w52_room_admission_retry_anchor_requires_original_row_lease_and_visit_at_150_percent() {
+        let (mut state, session, original) = w17_state(w36_room());
+        w52_current_rooms(&mut state);
+        let place = w36_place(session);
+        let ticket = VoiceRoomTicket { session, group: 22, room: 8, lease: 4 };
+        let other = VoiceRoomTicket { room: 9, ..ticket };
+        let replacement = VoiceRoomTicket { lease: 5, ..ticket };
+        assert!(AdmissionAwait::owns_room_focus(Some(RoomJoinStatus::Submitted(original)), original));
+        assert!(!AdmissionAwait::owns_room_focus(Some(RoomJoinStatus::Rejected(Some(original))),
+            VoiceCallScope { generation: original.generation + 1, ..original }));
+        assert!(!AdmissionAwait::owns_room_focus(Some(RoomJoinStatus::Unconfirmed(original)), original));
+        assert!(AdmissionAwait::owns_failure(Some(RoomJoinStatus::Unconfirmed(original)), original));
+        assert!(!AdmissionAwait::owns_failure(Some(RoomJoinStatus::Rejected(Some(original))),
+            VoiceCallScope { generation: original.generation + 1, ..original }));
+        assert!(AdmissionAwait::needs_room_wake(Some(RoomJoinStatus::Rejected(None))));
+        assert!(!AdmissionAwait::needs_room_wake(Some(RoomJoinStatus::Unconfirmed(original))));
+        state.voice.call = None;
+        state.voice_call_scope = None;
+        let mut requests = VoiceRequests::default();
+        requests.reconcile(&state);
+        requests.note_admission(Confirm::JoinRoom(ticket), Some(place), &state, 1.0);
+        // The real projection must not unlock on opaque failure/transport loss. Only the
+        // precise receipt is supplied by the caller (queue/actor fixtures exercise its identity).
+        state.voice_problem = Some("unrelated fixture".into());
+        for status in [RoomJoinStatus::Queued, RoomJoinStatus::Submitted(original), RoomJoinStatus::Unconfirmed(original)] {
+            requests.reconcile_admission(&state, |_| Some(status));
+            assert!(!requests.allows_confirm(Confirm::JoinRoom(ticket)));
+        }
+        assert!(!requests.admission.as_ref().unwrap().terminal(&state, Some(RoomJoinStatus::Unconfirmed(original)), |_| false));
+        assert!(requests.admission.as_ref().unwrap().terminal(&state, Some(RoomJoinStatus::Unconfirmed(original)), |call| call == original));
+        requests.reconcile_admission(&state, |_| Some(RoomJoinStatus::Rejected(Some(original))));
+        assert!(requests.allows_confirm(Confirm::JoinRoom(ticket)));
+        let same = |candidate| candidate == ticket;
+        assert!(requests.refusal_for(place, &state, ticket, same).is_some());
+        assert!(requests.refusal_for(place, &state, other, same).is_none());
+        assert!(requests.refusal_for(place, &state, replacement, same).is_none());
+        assert!(requests.refusal_for(FeedbackPlace { visit: place.visit + 1, ..place }, &state, ticket, same).is_none());
+        assert!(requests.refusal_for(place, &state, ticket, |_| false).is_none());
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let name = "Synthetic room name with a very long title ".repeat(8);
+            let id = room_row_id(Some(session), 22, 8, Some(ticket));
+            assert_ne!(id, room_row_id(Some(session), 22, 8, Some(replacement)));
+            let card = VoiceCardLayout::new(ui, 360.0, 384.0, 1.5, &name, None, Some(t!("Join voice")));
+            assert!(card.height <= 384.0 && card.height >= paint::MIN_HIT_TARGET_PX);
+            assert!(!card.value.as_ref().unwrap().elided);
+        });
+        out.textures_delta.clear();
+        requests.note_admission(Confirm::JoinRoom(ticket), Some(place), &state, 2.0);
+        assert!(requests.refusal_for(place, &state, ticket, same).is_none());
+        assert!(!requests.allows_confirm(Confirm::JoinRoom(ticket)));
+    }
+
+    #[test]
+    fn w52_room_admission_local_leave_never_claims_remote_confirmation() {
+        let (mut state, session, original) = w17_state(w36_room());
+        let at = w36_place(session);
+        let (prior, _, _) = VoiceFeedback::observe(at, None, &state);
+        state.voice_call_scope = None;
+        state.voice_ended = Some(CallEnd::Finished);
+        let (next, end, _) = VoiceFeedback::observe(FeedbackPlace { frame: at.frame + 1, ..at }, prior, &state);
+        let ended = end.expect("an observed call retired");
+        let call = next.unwrap().call;
+        for status in [LeaveStatus::Queued, LeaveStatus::Processing, LeaveStatus::Unconfirmed] {
+            assert_eq!(ended.label_after_leave(call, |scope| (scope == original).then_some(status)), t!("Not confirmed"));
+        }
+        let local = |scope| (scope == original).then_some(LeaveStatus::ProcessedLocally);
+        assert_eq!(ended.label_after_leave(call, local), room_left_locally());
+        assert_eq!(EndNotice::Failed.label_after_leave(call, local), room_left_locally());
+        assert_eq!(ended.label_after_leave(Some(VoiceCallScope { generation: original.generation + 1, ..original }), local),
+            ended.label());
+        assert_eq!(ended.label_after_leave(call, |_| Some(LeaveStatus::Rejected)), ended.label());
+        state.link = client::Link::Offline;
+        assert!(VoiceFeedback::observe(FeedbackPlace { frame: at.frame + 2, ..at }, next, &state).1.is_none());
     }
 
     #[test]

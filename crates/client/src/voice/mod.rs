@@ -136,12 +136,94 @@ impl LeaveDelivery {
     }
 }
 
+/// One originating room submission. A room lease alone can be reused by several explicit attempts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoomJoinStatus {
+    Queued,
+    Preparing(VoiceCallScope),
+    Submitted(VoiceCallScope),
+    Admitted(VoiceCallScope),
+    Rejected(Option<VoiceCallScope>),
+    Retired(VoiceCallScope),
+    Unconfirmed(VoiceCallScope),
+}
+
+#[derive(Clone)]
+pub struct RoomJoinReceipt {
+    ticket: VoiceRoomTicket,
+    result: tokio::sync::watch::Receiver<RoomJoinStatus>,
+}
+
+impl PartialEq for RoomJoinReceipt {
+    fn eq(&self, other: &Self) -> bool {
+        self.ticket == other.ticket && self.result.same_channel(&other.result)
+    }
+}
+
+impl RoomJoinReceipt {
+    pub fn status_for(&self, ticket: VoiceRoomTicket) -> Option<RoomJoinStatus> {
+        if self.ticket != ticket { return None; }
+        let closed = self.result.has_changed().is_err();
+        let status = *self.result.borrow();
+        Some(match (closed, status) {
+            // No sender reached the service, including pre-dispatch retirement.
+            (true, RoomJoinStatus::Queued) => RoomJoinStatus::Rejected(None),
+            (true, RoomJoinStatus::Preparing(call)) => RoomJoinStatus::Retired(call),
+            // Lost after dispatch: ambiguity must never authorize a retry.
+            (true, RoomJoinStatus::Submitted(call)) => RoomJoinStatus::Unconfirmed(call),
+            _ => status,
+        })
+    }
+}
+
+pub(crate) struct RoomJoinDelivery {
+    ticket: VoiceRoomTicket,
+    result: tokio::sync::watch::Sender<RoomJoinStatus>,
+}
+
+impl RoomJoinDelivery {
+    pub(crate) fn new(ticket: VoiceRoomTicket) -> (Self, RoomJoinReceipt) {
+        let (result, rx) = tokio::sync::watch::channel(RoomJoinStatus::Queued);
+        (Self { ticket, result }, RoomJoinReceipt { ticket, result: rx })
+    }
+
+    fn bind(self, call: VoiceCallScope) -> Option<Self> {
+        if call.generation == 0 || !self.ticket.identifies(call.session) || self.ticket.target() != call.target {
+            return None;
+        }
+        self.result.send_replace(RoomJoinStatus::Preparing(call));
+        Some(self)
+    }
+
+    fn retire_before_wire(self, call: VoiceCallScope, failed: bool) {
+        if *self.result.borrow() == RoomJoinStatus::Preparing(call) {
+            self.result.send_replace(if failed { RoomJoinStatus::Rejected(Some(call)) } else { RoomJoinStatus::Retired(call) });
+        }
+    }
+
+    fn submit(self, call: VoiceCallScope) -> Option<Self> {
+        if *self.result.borrow() != RoomJoinStatus::Preparing(call) { return None; }
+        self.result.send_replace(RoomJoinStatus::Submitted(call));
+        Some(self)
+    }
+
+    fn settle(self, call: VoiceCallScope, wire: RoomJoinResult, current: bool) {
+        if *self.result.borrow() != RoomJoinStatus::Submitted(call) { return; }
+        self.result.send_replace(match wire {
+            RoomJoinResult::Unknown => RoomJoinStatus::Unconfirmed(call),
+            _ if !current => RoomJoinStatus::Retired(call),
+            RoomJoinResult::NotSent | RoomJoinResult::Rejected => RoomJoinStatus::Rejected(Some(call)),
+            RoomJoinResult::Joined(_) => RoomJoinStatus::Admitted(call),
+        });
+    }
+}
+
 enum Msg {
     Connection(Connection, VoiceSessionScope),
     Disconnected(VoiceSessionScope),
     Groups(VoiceSessionScope, ActiveGroups),
     MembershipChanged(VoiceSessionScope),
-    JoinRoom(VoiceRoomTicket),
+    JoinRoom(VoiceRoomTicket, Option<RoomJoinDelivery>),
     RejoinRoom(VoiceCallScope, u64, u64),
     Op(VoiceSessionScope, VoiceOp),
     CallOp(VoiceCallScope, VoiceOp, u64, Option<LeaveDelivery>),
@@ -156,7 +238,7 @@ enum Msg {
     // settle the room fence, never the currently displayed call.
     FriendOpened(VoiceCallScope, FriendOpen, FriendResult),
     FriendEnded(VoiceCallScope, bool),
-    RoomJoinSettled(VoiceCallScope, RoomJoinResult),
+    RoomJoinSettled(VoiceCallScope, RoomJoinResult, Option<RoomJoinDelivery>),
     RoomLeaveSettled(VoiceCallScope, bool),
     ExpireInvite(VoiceInviteTicket),
     SetupTimeout(VoiceCallScope),
@@ -346,6 +428,11 @@ impl Voice {
     /// may enter the actor. Re-read the same authenticated registry, never
     /// replace an expired ticket with the current lease.
     pub fn join_room_scoped(&self, ticket: VoiceRoomTicket) -> bool {
+        self.join_room_with_delivery(ticket, None)
+    }
+
+    pub(crate) fn join_room_with_delivery(&self, ticket: VoiceRoomTicket, delivery: Option<RoomJoinDelivery>) -> bool {
+        if delivery.as_ref().is_some_and(|d| d.ticket != ticket) { return false; }
         let ingress = self.ingress.lock().unwrap();
         if ingress.session != Some(ticket.session)
             || !ingress.groups.as_ref().is_some_and(|groups|
@@ -353,7 +440,7 @@ impl Voice {
         {
             return false;
         }
-        self.tx.send(Msg::JoinRoom(ticket)).is_ok()
+        self.tx.send(Msg::JoinRoom(ticket, delivery)).is_ok()
     }
 
     /// Capture the scope when presenting an explicit confirmation, never
@@ -1372,6 +1459,9 @@ struct Runner {
     groups: Option<ActiveGroups>,
     room_lease: Option<(u64, u64, u64)>,
     room_wire: RoomWire,
+    // Only while transport setup precedes the service Join. Once sent, the
+    // original RPC owns its private sender even if a new local call starts.
+    preparing_join: Option<(VoiceCallScope, RoomJoinDelivery)>,
     friend_wire: FriendWire,
     visits: RoomVisits,
     watcher: Option<tokio::task::JoinHandle<()>>,
@@ -1404,6 +1494,7 @@ impl Runner {
             groups: None,
             room_lease: None,
             room_wire: RoomWire::default(),
+            preparing_join: None,
             friend_wire: FriendWire::default(),
             visits: RoomVisits::default(),
             watcher: None,
@@ -1581,15 +1672,18 @@ impl Runner {
 
     fn start_room_join(&mut self, call: VoiceCallScope) {
         let Some(key) = RoomKey::of(call) else { return };
+        let preparing = self.preparing_join.take_if(|(owner, _)| *owner == call).map(|(_, d)| d);
         if !self.room_wire.begin(call) {
+            if let Some(d) = preparing { d.retire_before_wire(call, true); }
             let _ = self.tx.send(Msg::ForCall(call, Input::Reply(Reply::Joined(Err(
                 "The previous voice room operation is not confirmed".into(),
             )))));
             return;
         }
+        let delivery = preparing.and_then(|d| d.submit(call));
         let tx = self.tx.clone();
         let Some(conn) = self.conn.clone() else {
-            let _ = tx.send(Msg::RoomJoinSettled(call, RoomJoinResult::NotSent));
+            let _ = tx.send(Msg::RoomJoinSettled(call, RoomJoinResult::NotSent, delivery));
             return;
         };
         let epoch = self.epoch.clone();
@@ -1617,7 +1711,7 @@ impl Runner {
             };
             // Never discard this terminal merely because its local audio call
             // left. The actor processes it under the original room fencing.
-            let _ = tx.send(Msg::RoomJoinSettled(call, result));
+            let _ = tx.send(Msg::RoomJoinSettled(call, result, delivery));
         });
     }
 
@@ -1646,10 +1740,12 @@ impl Runner {
         });
     }
 
-    fn room_join_settled(&mut self, machine: &mut Machine, call: VoiceCallScope, result: RoomJoinResult) {
+    fn room_join_settled(&mut self, machine: &mut Machine, call: VoiceCallScope, result: RoomJoinResult,
+        delivery: Option<RoomJoinDelivery>) {
         // The membership registry can change before its notification arrives.
         self.end_unauthorized_room(machine);
         let Some(leave) = self.room_wire.joined(call, result) else { return };
+        if let Some(d) = delivery { d.settle(call, result, machine.call_scope() == Some(call)); }
         if let Some(original) = leave {
             self.start_room_leave(original);
         }
@@ -1936,6 +2032,10 @@ impl Runner {
     fn actions(&mut self, actions: Vec<Action>, machine: &Machine) {
         let call = machine.call_scope();
         let session = machine.session_scope();
+        if let Some((old, d)) = self.preparing_join.take_if(|(scope, _)| Some(*scope) != call) {
+            let failed = actions.iter().any(|a| matches!(a, Action::Ended(CallEnd::Failed(_) | CallEnd::NoAnswer)));
+            d.retire_before_wire(old, failed);
+        }
         self.generation
             .store(machine.generation(), Ordering::Release);
         if !call.is_some_and(|c| matches!(c.target, CallTarget::Room { .. })) {
@@ -3098,7 +3198,7 @@ async fn run(
             Msg::MembershipChanged(scope) if runner.is_current(&machine, scope) => {
                 runner.end_unauthorized_room(&mut machine);
             }
-            Msg::JoinRoom(ticket) if runner.is_current(&machine, ticket.session) => {
+            Msg::JoinRoom(ticket, delivery) if runner.is_current(&machine, ticket.session) => {
                 runner.end_unauthorized_room(&mut machine);
                 if machine.call_scope().is_none()
                     && !runner.room_conflict(ticket.session, ticket.group, ticket.room)
@@ -3112,6 +3212,11 @@ async fn run(
                         runner.op(&mut machine, ticket.session, VoiceOp::JoinRoom {
                             group: ticket.group, room: ticket.room,
                         });
+                        if let Some(call) = machine.call_scope()
+                            && let Some(d) = delivery.and_then(|d| d.bind(call))
+                        {
+                            runner.preparing_join = Some((call, d));
+                        }
                     } else {
                         runner.room_lease = None;
                         (runner.sink)(Event::VoiceRejected(
@@ -3193,8 +3298,8 @@ async fn run(
                     ));
                 }
             }
-            Msg::RoomJoinSettled(call, result) if runner.is_current(&machine, call.session) => {
-                runner.room_join_settled(&mut machine, call, result);
+            Msg::RoomJoinSettled(call, result, delivery) if runner.is_current(&machine, call.session) => {
+                runner.room_join_settled(&mut machine, call, result, delivery);
             }
             Msg::RoomLeaveSettled(call, confirmed) if runner.is_current(&machine, call.session) => {
                 runner.room_wire.left(call, confirmed);
@@ -3702,6 +3807,79 @@ mod tests {
     }
 
     #[test]
+    fn w52_room_admission_failure_before_wire_and_late_same_room_reply_are_isolated() {
+        let session = VoiceSessionScope { account: 1, epoch: 2 };
+        let (mut runner, mut rx, _seen) = offline_friend_runner(session.epoch);
+        let groups = w52_room_permission(&mut runner);
+        let ticket = VoiceRoomTicket { session, group: 3, room: 4, lease: groups.voice_room_lease(3, 4).unwrap() };
+        let mut machine = Machine::new(session.account, VoiceSettings::default());
+        machine.bind_session(session);
+        let open = |m: &mut Machine| {
+            m.handle_session(session, Input::Op(VoiceOp::JoinRoom { group: 3, room: 4 }));
+            m.call_scope().unwrap()
+        };
+        let first = open(&mut machine);
+        let (d, not_sent) = RoomJoinDelivery::new(ticket);
+        runner.preparing_join = Some((first, d.bind(first).unwrap()));
+        let effects = machine.handle_call(first, Input::Reply(Reply::Offer(Err("synthetic setup failure".into()))));
+        runner.actions(effects, &machine);
+        assert_eq!(not_sent.status_for(ticket), Some(RoomJoinStatus::Rejected(Some(first))));
+        assert!(machine.call_scope().is_none());
+
+        let old = open(&mut machine);
+        let (d, a) = RoomJoinDelivery::new(ticket);
+        let old_reply = d.bind(old).unwrap().submit(old).unwrap();
+        assert!(runner.room_wire.begin(old));
+        // A left/retired old attempt is allowed to settle only its own wire fence.
+        let effects = machine.handle_session(session, Input::Op(VoiceOp::Leave));
+        runner.actions(effects, &machine);
+        assert_eq!(runner.room_wire.joined(old, RoomJoinResult::Rejected), Some(None));
+        let fresh = open(&mut machine);
+        runner.room_lease = Some((ticket.group, ticket.room, ticket.lease));
+        assert!(fresh.generation > old.generation);
+        let (d, b) = RoomJoinDelivery::new(ticket);
+        runner.preparing_join = Some((fresh, d.bind(fresh).unwrap()));
+        // No CM in this runner: exercise the real NotSent mailbox, never network/media.
+        w52_room_await_join(&mut machine, fresh);
+        runner.start_room_join(fresh);
+        assert_eq!(b.status_for(ticket), Some(RoomJoinStatus::Submitted(fresh)));
+        let Msg::RoomJoinSettled(owner, result, delivery) = rx.try_recv().unwrap() else { panic!("expected room settlement"); };
+        assert_eq!(owner, fresh);
+        assert_eq!(result, RoomJoinResult::NotSent);
+        runner.room_join_settled(&mut machine, owner, result, delivery);
+        assert_eq!(b.status_for(ticket), Some(RoomJoinStatus::Rejected(Some(fresh))));
+        // Deliberately deliver the older callback last. The new channel and new generation cannot change.
+        old_reply.settle(old, RoomJoinResult::Rejected, false);
+        assert_eq!(a.status_for(ticket), Some(RoomJoinStatus::Retired(old)));
+        assert_eq!(b.status_for(ticket), Some(RoomJoinStatus::Rejected(Some(fresh))));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(b.status_for(VoiceRoomTicket { room: 5, ..ticket }), None);
+    }
+
+    #[test]
+    fn w52_room_admission_cancel_lost_transport_and_access_denied_remain_distinct() {
+        let session = VoiceSessionScope { account: 1, epoch: 2 };
+        let call = VoiceCallScope { session, generation: 8, target: CallTarget::Room { group: 3, room: 4 } };
+        let ticket = VoiceRoomTicket { session, group: 3, room: 4, lease: 7 };
+        let (d, cancelled) = RoomJoinDelivery::new(ticket);
+        d.bind(call).unwrap().retire_before_wire(call, false);
+        assert_eq!(cancelled.status_for(ticket), Some(RoomJoinStatus::Retired(call)));
+        let (d, lost) = RoomJoinDelivery::new(ticket);
+        drop(d.bind(call).unwrap().submit(call).unwrap());
+        assert_eq!(lost.status_for(ticket), Some(RoomJoinStatus::Unconfirmed(call)));
+        let (d, refused) = RoomJoinDelivery::new(ticket);
+        let exact = d.bind(call).unwrap().submit(call).unwrap();
+        let denied = classify_room_join(Err(net::Error::EResult(net::eresult::ACCESS_DENIED, "fixture".into())));
+        exact.settle(call, denied, true);
+        assert_eq!(refused.status_for(ticket), Some(RoomJoinStatus::Rejected(Some(call))));
+        assert_eq!(lost.status_for(ticket), Some(RoomJoinStatus::Unconfirmed(call)));
+        let (d, stale) = RoomJoinDelivery::new(ticket);
+        d.bind(call).unwrap().submit(call).unwrap().settle(VoiceCallScope { generation: 9, ..call }, denied, true);
+        assert_eq!(stale.status_for(ticket), Some(RoomJoinStatus::Unconfirmed(call)));
+        assert_eq!(stale.status_for(VoiceRoomTicket { lease: 9, ..ticket }), None);
+    }
+
+    #[test]
     fn w52_party_rejoin_current_room_can_move_during_media_loss() {
         let session = VoiceSessionScope { account: 1, epoch: 2 };
         let (mut runner, mut rx, seen) = offline_friend_runner(session.epoch);
@@ -3736,7 +3914,7 @@ mod tests {
 
         w52_room_await_join(&mut machine, next);
         assert!(runner.room_wire.begin(next));
-        runner.room_join_settled(&mut machine, old, joined_room());
+        runner.room_join_settled(&mut machine, old, joined_room(), None);
         runner.deliver(&mut machine, old, Input::Reply(Reply::Reported(Ok(()))));
         runner.deliver(&mut machine, old, Input::Engine(voice::EngineEvent::MediaBack));
         runner.notice(&mut machine, session, Wire::Call(Notice::Ended { voice_chat: 77 }));
@@ -3746,7 +3924,7 @@ mod tests {
         assert_eq!(runner.voice_chat, None);
         assert!(rx.try_recv().is_err(), "old receipt cannot schedule Report");
 
-        runner.room_join_settled(&mut machine, next, RoomJoinResult::Joined(std::num::NonZeroU64::new(78).unwrap()));
+        runner.room_join_settled(&mut machine, next, RoomJoinResult::Joined(std::num::NonZeroU64::new(78).unwrap()), None);
         assert_eq!(runner.voice_chat, Some(78));
         assert_eq!(machine.state().call.unwrap().phase, CallPhase::Connecting);
         assert!(matches!(rx.try_recv(), Ok(Msg::ForCall(call, Input::Reply(Reply::Reported(Err(_))))) if call == next));
@@ -3797,7 +3975,7 @@ mod tests {
         runner.room_lease = Some((3, 4, new_lease));
         w52_room_await_join(&mut machine, next);
         assert!(runner.room_wire.begin(next));
-        runner.room_join_settled(&mut machine, old, joined_room());
+        runner.room_join_settled(&mut machine, old, joined_room(), None);
         runner.room_wire.left(old, true);
         assert!(machine.expects_chat_receipt(next, true));
         assert!(runner.room_wire.blocks(session, 3, 4));
@@ -4504,12 +4682,12 @@ mod tests {
         groups.test_replace_voice_room(9, 8);
         let fresh = VoiceRoomTicket { lease: groups.voice_room_lease(9, 8).unwrap(), ..old };
         assert_ne!(old, fresh);
-        assert!(matches!(queued, Msg::JoinRoom(ticket) if ticket == old &&
+        assert!(matches!(queued, Msg::JoinRoom(ticket, None) if ticket == old &&
             !groups.matches_voice_ticket(scope, ticket)));
         assert!(!voice.join_room_scoped(old));
         assert!(rx.try_recv().is_err());
         assert!(voice.join_room_scoped(fresh));
-        assert!(matches!(rx.try_recv(), Ok(Msg::JoinRoom(ticket)) if ticket == fresh));
+        assert!(matches!(rx.try_recv(), Ok(Msg::JoinRoom(ticket, None)) if ticket == fresh));
         *voice.ingress.lock().unwrap() = Ingress { session: Some(VoiceSessionScope { epoch: 2, ..scope }),
             groups: Some(groups) };
         assert!(!voice.join_room_scoped(fresh));

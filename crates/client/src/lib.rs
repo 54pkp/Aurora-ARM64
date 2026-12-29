@@ -3478,8 +3478,20 @@ impl Client {
     }
 
     pub fn try_join_voice_room(&self, ticket: model::voice::VoiceRoomTicket) -> bool {
-        matches!(&self.tx, ClientTx::Engine(..)) && self.voice_rooms.matches(ticket)
-            && self.send_with_review(Command::VoiceRoomJoinScoped(ticket), None)
+        // Compatibility callers only need queue admission; their click must still
+        // travel with its own identity rather than borrowing another request.
+        self.try_join_voice_room_tracked(ticket).is_some()
+    }
+
+    /// The lease authorizes this room; the private channel identifies this particular submission.
+    pub fn try_join_voice_room_tracked(&self, ticket: model::voice::VoiceRoomTicket) -> Option<voice::RoomJoinReceipt> {
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return None };
+        if !self.voice_rooms.matches(ticket) { return None; }
+        let (delivery, receipt) = voice::RoomJoinDelivery::new(ticket);
+        let mut item = session::Queued::new(Command::VoiceRoomJoinScoped(ticket), inbox);
+        item.voice_join = Some(delivery);
+        tx.send(item).ok()?;
+        Some(receipt)
     }
 
     /// Observe current account notification preference targets on the real engine.
