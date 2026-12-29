@@ -38,6 +38,13 @@ pub(super) mod home_scene_paint;
 
 #[path = "home_hero_motion.rs"]
 mod hero_motion;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[path = "home_status_thread.rs"]
+pub(in crate::bigpicture) mod status_thread;
+
+pub(in crate::bigpicture) fn status_thread_object(event: Id) -> Id {
+    Id::unique((event, "read-status-comments"))
+}
 
 const MAX_BACKDROP_LRU: usize = 6;
 
@@ -236,12 +243,14 @@ pub(crate) enum HomeActivityTarget {
     Image,
     /// Read-only currently scoped ordinary shared post, never an external URL.
     Post,
+    /// Read-only comments belonging to one exact native status.
+    StatusThread,
 }
 
 impl HomeActivityTarget {
     pub(crate) fn openable(self) -> bool {
         matches!(self, Self::Game(_)) || (cfg!(all(target_os = "linux", target_arch = "aarch64"))
-            && matches!(self, Self::Post | Self::Workshop(_, _)))
+            && matches!(self, Self::Post | Self::StatusThread | Self::Workshop(_, _)))
     }
 }
 
@@ -1187,7 +1196,8 @@ impl FriendReaderOrigin {
         let Some(row)=rows.next() else{return false};
         if rows.next().is_some(){return false;}
         let mut objects=row.objects.iter().filter(|object|object.focus_id==self.object);
-        objects.next().is_some_and(|object|object.target==HomeActivityTarget::Post) && objects.next().is_none()
+        objects.next().is_some_and(|object| matches!(object.target,
+            HomeActivityTarget::Post | HomeActivityTarget::StatusThread)) && objects.next().is_none()
     }
     fn offset(&self,rect:Rect,clip:Rect,old:f32)->Option<f32> {
         if !self.gap.is_finite() || !old.is_finite() || !rect.is_finite() || !rect.is_positive()
@@ -5483,7 +5493,7 @@ fn draw_home_friend_activity(
                 }
                 if checked.open && action.is_none() {
                     bp.focus.current = Some(object.focus_id);
-                    if object.target==HomeActivityTarget::Post && pass
+                    if matches!(object.target, HomeActivityTarget::Post | HomeActivityTarget::StatusThread) && pass
                         && let (Some(session),Some(scope))=(session,scope)
                         && owner==Some(session.owner) && scope.account==Some((session.owner,session.launch))
                         && scope.tab==HomeTab::Friends && scope.visit==bp.page_focus_epoch

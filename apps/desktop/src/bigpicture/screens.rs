@@ -6,6 +6,8 @@ mod broadcasts;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) mod community_news;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod feed_thread;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) mod hub_reader;
 pub(super) mod library_search;
 mod library_search_entry;
@@ -107,6 +109,8 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
     chat_invites::retire_group_surfaces(bp, ui, f);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     dynamic_filter_editor::retire_elsewhere(bp, ui, f);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    feed_thread::retire_elsewhere(bp, ui.ctx());
     let top = f.view.top() - pos;
     if !matches!(bp.page(), Page::Game(..)) {
         clear_game_notes(ui.ctx());
@@ -206,6 +210,10 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         },
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::Broadcasts(owner, watch) => broadcasts::page(bp, ui, f, top, owner, watch),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Page::CommunityNews(owner, community_news::View::Feed { event, origin, launch, login, language })
+            if origin == super::steam_ui::home::status_thread_object(event) =>
+            feed_thread::page(bp, ui, f, top, owner, event, origin, launch, login, language),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::CommunityNews(owner, view) => community_news::page(bp, ui, f, top, owner, view),
         Page::Embedded(page, arg) if page == super::shortcuts::DETAIL_ROUTE => super::shortcuts::shortcut_detail_page(bp, ui, f, top, arg.as_deref()),
@@ -2909,12 +2917,16 @@ fn home_friends_activity(
         // never assign order-derived identities that move after deletion.
         let focus_id = home_activity_event_id(owner,language,post);
         if !seen.insert(focus_id) { return None; }
+        let objects = home_activity_objects(focus_id, post,state.launch_epoch!=0&&reader_counts.get(&focus_id)==Some(&1));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let objects = feed_thread::status_object(objects, state, post, language, focus_id,
+            reader_counts.get(&focus_id) == Some(&1));
         Some(HomeFriendActivityRow {
             focus_id, author: post.author, date, name: name.to_owned(),
             action: action.to_owned(), title: title.to_owned(), body: body.to_owned(),
             // Counts are mutable metadata, never part of the event or object IDs.
             comments: post.comment_count(), likes: home_feed_likes(post),
-            objects: home_activity_objects(focus_id, post,state.launch_epoch!=0&&reader_counts.get(&focus_id)==Some(&1)),
+            objects,
         })
     }).collect();
     HomeFriendActivity::Ready(rows)
@@ -3844,6 +3856,12 @@ fn apply_home_action(
                 .and_then(|row| row.objects.iter().find(|o| o.focus_id == object)).map(|o| o.target) else { return; };
             match target {
                 HomeActivityTarget::Game(id) => open_game(bp, f, id),
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                HomeActivityTarget::StatusThread => {
+                    if let Some(owner) = owner {
+                        feed_thread::open(bp, ui, f, owner, event, object);
+                    }
+                }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 HomeActivityTarget::Post => {
                     let Some(owner)=owner else{return;};
