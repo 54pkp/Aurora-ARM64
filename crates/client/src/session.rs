@@ -12122,7 +12122,20 @@ async fn online(
                 let scope = library::StoreOsScope {
                     owner: st.me, generation: st.generation, epoch: st.launch_epoch, turn: license_turn,
                 };
-                st.store_os.start(scope, st.conn.clone(), &apps, store_os_tx.clone());
+                // Use only an already confirmed native local launch from this login.
+                // A path in PICS, a remote activity or a merely pending child is not evidence.
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let priority = st.playing.filter(|&id| {
+                    st.stop_reviews.ready.is_some_and(|ticket| ticket.matches(scope.owner, scope.epoch, id))
+                        && st.stop_routes.get(&id).is_some_and(|gate| gate.normal_exit_ready(id, st.playing))
+                        && st.running.contains_key(&id)
+                        && !st.pending_play.contains(&id)
+                        && st.stop_flags.get(&id).is_some_and(|flag| !flag.load(std::sync::atomic::Ordering::Acquire))
+                        && st.launched_dirs.get(&id).is_some_and(|dir| dir.is_absolute())
+                });
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let priority = None;
+                st.store_os.start(scope, st.conn.clone(), &apps, priority, store_os_tx.clone());
                 sink(Event::Apps(apps));
                 st.language_licenses=None;
                 if let Some(apps) = personal_license_apps {
