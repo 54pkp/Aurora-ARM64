@@ -216,7 +216,7 @@ pub(crate) struct Review {
 
 impl Review {
     fn current(state: &client::State, id: AppId, input: Option<&Input>) -> Option<Self> {
-        if id == 0 || state.steam_id == 0 || state.account == "demo"
+        if id == 0 || state.steam_id == 0 || state.launch_epoch == 0 || state.account == "demo"
             || state.phase != client::state::Phase::LoggedIn || state.download_held(id)
         {
             return None;
@@ -281,7 +281,7 @@ impl Review {
     }
 
     fn send(self, input: Option<&Input>, enqueue: impl FnOnce(Command)) {
-        if self.expired { return; }
+        if self.expired || self.owner==0 || self.login_epoch==0 || self.id==0 { return; }
         let cmd = Command::CancelReviewedDownload {
             owner: self.owner, app_id: self.id, expected: self.target, online: self.online,
         };
@@ -792,7 +792,7 @@ fn active_review_sample(
 fn review_evidence(
     review: Review, frame: Option<&crate::builtin::downloads::NativeQueueFrame>,
 ) -> (bool, Option<TransferReadback>) {
-    if review.expired { return (false, None); }
+    if review.expired || review.owner==0 || review.login_epoch==0 || review.id==0 { return (false, None); }
     match review.target {
         Target::Active { .. } => {
             let sampled = active_review_sample(review, frame);
@@ -924,31 +924,110 @@ fn published_cancel_neighbor(
 ) -> Option<(usize, AppId, usize)> {
     if !published_pending_target(frame, removed) { return None; }
     let (n, id) = queued_cancel_neighbor(&frame.upcoming, removed,
-        |id| frame.worker.is_none_or(|(worker, _)| worker != id))?;
+        |id| published_pending_target(frame,id))?;
     Some((n, id, frame.upcoming.len()))
 }
 
+#[derive(Clone,Copy)]
+struct CancelFocus {
+    owner:SteamId,login:u64,original:AppId,expected:Target,neighbor:Option<AppId>,
+    page_epoch:u64,armed_at:f64,online:bool,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum CancelFocusResult { Wait, Retire, Focus(AppId) }
+
+fn cancel_focus_key(ui:&Ui)->Id{
+    Id::unique(("bp-download-cancel-focus",ui.ctx().viewport_id()))
+}
+fn pending_row_key(owner:SteamId,id:AppId)->Id{
+    Id::unique(("bp-re5-dl-queue",owner,id))
+}
+fn cancel_focus_result(ticket:CancelFocus, current:Option<Target>,
+    raw:&[AppId],held:bool,frame:Option<&crate::builtin::downloads::NativeQueueFrame>)->CancelFocusResult{
+    use CancelFocusResult::*;
+    let Some(frame)=frame.filter(|f|f.queue_published&&f.catalog_ready) else{return Wait;};
+    // A new queue revision alone does not prove removal. Preservation wins
+    // on rejection/reorder, hold or promotion; only actual absence can move.
+    if current==Some(ticket.expected){return Wait;}
+    if !matches!(current,Some(Target::Queued{..})){return Wait;}
+    if raw.contains(&ticket.original)||frame.upcoming.contains(&ticket.original)||held
+        ||frame.worker.is_some_and(|(id,_)|id==ticket.original){return Retire;}
+    ticket.neighbor.filter(|&id|raw.iter().filter(|&&app|app==id).count()==1
+        &&published_pending_target(frame,id)).map_or(Retire,Focus)
+}
+
+pub(super) fn settle_cancel_focus(bp:&mut BigPicture,ui:&Ui,f:&Frame,top:f32,scale:f32,
+    frame:Option<&crate::builtin::downloads::NativeQueueFrame>,active:bool)->bool{
+    if ui.ctx().current_pass_index()!=0 || ui.ctx().will_discard(){return false;}
+    let key=cancel_focus_key(ui);
+    let Some(ticket)=ui.ctx().data(|d|d.get_temp::<CancelFocus>(key))else{return false;};
+    let manual=ui.input(|i|super::re5_download_scroll_active(i)||i.pointer.primary_down()
+        ||i.pointer.primary_pressed()||i.pointer.primary_released()
+        ||i.events.iter().any(|event|matches!(event,egui::Event::Touch{..})));
+    let state=&f.app.state;
+    let result=if !active||manual||bp.focus.last_dir.is_some()||!available(bp,ui,f)
+        ||bp.page()!=Page::Tab(Tab::Downloads)||bp.page_focus_epoch!=ticket.page_epoch
+        ||(state.steam_id,state.launch_epoch,state.online())!=(ticket.owner,ticket.login,ticket.online)
+        ||f.now<ticket.armed_at||f.now-ticket.armed_at>5.0
+        ||bp.focus.current!=Some(pending_row_key(ticket.owner,ticket.original)){
+        CancelFocusResult::Retire
+    }else{
+        cancel_focus_result(ticket,state.held.queued_target(),&state.download_queue,
+            state.download_held(ticket.original),frame)
+    };
+    if result==CancelFocusResult::Wait{return false;}
+    ui.ctx().data_mut(|d|d.remove::<CancelFocus>(key));
+    let CancelFocusResult::Focus(id)=result else{return false;};
+    let target=pending_row_key(ticket.owner,id);
+    if !bp.focus.exists(target){return false;}
+    bp.focus.current=Some(target);
+    bp.focus.by_pointer=false;
+    bp.focus.moved=true;
+    bp.focus.take_press();
+    // The real current row was registered in this paint. Retain the parent's
+    // scroller, reveal that row only, not the neighbor's obsolete ordinal.
+    if let Some((bounds,super::super::focus::Place::Page))=bp.focus.focused(){
+        let clip=f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+        if clip.is_positive()&&bounds.is_positive() {
+            let offset=(clip.top()-f.view.top()).max(0.0);
+            bp.scroller("page").reveal(bounds.top()-top-offset,bounds.bottom()-top-offset,
+                clip.height(),12.0*scale);
+        }
+    }
+    ui.ctx().request_repaint();
+    true
+}
+
 fn stop_and_return(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, review: Review, input: Option<&Input>) {
-    let mut dispatched = false;
-    review.send(input, |command| {
+    // Capture only the exact initially published pending neighbor. This is
+    // navigation intent, never a completion or mutation receipt.
+    let queued=matches!(review.target,Target::Queued{..})&&super::is_steam_skin(ui.ctx());
+    let published=if queued{super::with_downloads(f.app,f.actions,|dl,cx|{
+        let frame=dl.native_queue_frame(cx.state)?;
+        published_pending_target(&frame,review.id).then_some(published_cancel_neighbor(&frame,review.id).map(|(_,id,_)|id))
+    }).flatten()}else{None};
+    let mut dispatched=false;
+    review.send(input,|command|{
         f.app.client.send(command);
-        dispatched = true;
+        dispatched=true;
     });
     bp.back(f.now);
-    // Enqueue does not prove removal. Use the same admitted upcoming rows as
-    // the parent, not the raw queue during handoff/reconnect. A dispatched
-    // review with no painted successor leaves fallback to the parent.
-    if dispatched && matches!(review.target, Target::Queued { .. })
-        && bp.page() == Page::Tab(Tab::Downloads)
-        && f.app.state.steam_id == review.owner && f.app.state.launch_epoch == review.login_epoch
-        && let Some((n, id, len)) = super::with_downloads(f.app, f.actions, |dl, cx| {
-            published_cancel_neighbor(&dl.native_queue_frame(cx.state)?, review.id)
-        }).flatten()
-    {
-        let row = super::re5_download_pending_row(f, id, n, len, n == 0);
-        bp.focus.current = Some(row.key);
-        bp.focus.by_pointer = false;
-        bp.focus.moved = true;
+    let key=cancel_focus_key(ui);
+    ui.ctx().data_mut(|d|d.remove::<CancelFocus>(key));
+    if let Some(neighbor)=published
+        && bp.page()==Page::Tab(Tab::Downloads)
+        && (f.app.state.steam_id,f.app.state.launch_epoch)==(review.owner,review.login_epoch){
+        // The original row remains the selected identity, even if enqueue
+        // was refused. Never preemptively select a different operation.
+        bp.focus.current=Some(pending_row_key(review.owner,review.id));
+        bp.focus.by_pointer=false;
+        bp.focus.moved=true;
+        bp.focus.take_press();
+        if dispatched {
+            ui.ctx().data_mut(|d|d.insert_temp(key,CancelFocus{owner:review.owner,login:review.login_epoch,
+                original:review.id,expected:review.target,neighbor,page_epoch:bp.page_focus_epoch,
+                armed_at:f.now,online:review.online}));
+        }
     }
     ui.ctx().request_repaint();
 }
@@ -1521,6 +1600,31 @@ mod tests {
     }
 
     #[test]
+    fn w52_cancel_return_requires_actual_new_queue_absence_and_same_pending_neighbor() {
+        use crate::builtin::downloads::NativeQueueFrame;
+        use CancelFocusResult::*;
+        let expected=Target::Queued{revision:91};
+        let ticket=CancelFocus{owner:7,login:3,original:17,expected,neighbor:Some(25),
+            page_epoch:2,armed_at:1.,online:true};
+        let before=NativeQueueFrame{worker:Some((42,12)),current:None,upcoming:vec![17,25,99],
+            queue_published:true,catalog_ready:true,last_result:None};
+        assert_eq!(cancel_focus_result(ticket,Some(expected),&[17,25,99],false,Some(&before)),Wait);
+        let next=Some(Target::Queued{revision:92});
+        assert_eq!(cancel_focus_result(ticket,next,&[17,25,99],false,Some(&before)),Retire);
+        let after=NativeQueueFrame{upcoming:vec![99,25],..before.clone()};
+        assert_eq!(cancel_focus_result(ticket,Some(expected),&[99,25],false,Some(&after)),Wait);
+        assert_eq!(cancel_focus_result(ticket,next,&[17,99,25],false,Some(&after)),Retire);
+        assert_eq!(cancel_focus_result(ticket,next,&[99,25],false,Some(&after)),Focus(25));
+        assert_eq!(cancel_focus_result(ticket,next,&[99,25],true,Some(&after)),Retire);
+        let promoted=NativeQueueFrame{worker:Some((17,13)),..after.clone()};
+        assert_eq!(cancel_focus_result(ticket,next,&[99,25],false,Some(&promoted)),Retire);
+        let ambiguous=NativeQueueFrame{upcoming:vec![25,25,99],..after.clone()};
+        assert_eq!(cancel_focus_result(ticket,next,&[25,25,99],false,Some(&ambiguous)),Retire);
+        let unpublished=NativeQueueFrame{queue_published:false,..after};
+        assert_eq!(cancel_focus_result(ticket,next,&[99,25],false,Some(&unpublished)),Wait);
+    }
+
+    #[test]
     fn w52_queued_review_requires_a_current_published_pending_target() {
         use crate::builtin::downloads::NativeQueueFrame;
         const REVIEWED: AppId = 17;
@@ -1536,6 +1640,12 @@ mod tests {
         assert!(!review_evidence(review, None).0);
         assert!(!review_evidence(Review { expired: true, ..review }, Some(&current)).0);
         assert_eq!(published_cancel_neighbor(&current, REVIEWED), Some((2, 99, 3)));
+        let duplicate_neighbor=NativeQueueFrame{upcoming:vec![25,REVIEWED,99,99],..current.clone()};
+        assert_eq!(published_cancel_neighbor(&duplicate_neighbor,REVIEWED),Some((0,25,4)));
+        assert!(!review_evidence(Review{login_epoch:0,..review},Some(&current)).0);
+        let mut dispatched=false;
+        Review{login_epoch:0,..review}.send(None,|_|dispatched=true);
+        assert!(!dispatched);
 
         for unavailable in [
             NativeQueueFrame { queue_published: false, ..current.clone() },

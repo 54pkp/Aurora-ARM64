@@ -19384,6 +19384,12 @@ fn steam_downloads(
         }
         ui.data_mut(|d| d.insert_temp(Id::unique(("bp-download-footer", owner)), (frame, bp.focus.current, footer)));
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if download_queue::settle_cancel_focus(bp,ui,f,top,s,native.as_ref(),
+        browse&&menu.is_none()&&chosen.is_none()){
+        // A recovered successor has no action from the old removed row.
+        chosen=None;
+    }
     if let Some(action) = chosen.filter(|_| re5_download_commands_ready(bp, ui, f)) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if matches!(action, Re5DownloadAction::Pause(_) | Re5DownloadAction::Resume(_)
