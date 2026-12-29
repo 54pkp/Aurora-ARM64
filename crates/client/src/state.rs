@@ -110,6 +110,10 @@ pub struct State {
     cloud_remote_overlap_turns: HashMap<AppId, u64>,
     cloud_source_reads: HashMap<AppId, (crate::CloudReportSource, u64, Option<u64>, model::CloudReport)>,
     cloud_source_rejected: HashMap<AppId, (crate::CloudReportSource, u64, bool)>,
+    // A held Check has a distinct read-only terminal, never a generic
+    // CloudReport or a choice/launch receipt. One latest exact result/app.
+    held_cloud_check: HashMap<AppId, (crate::CloudReportSource, crate::LaunchScope,
+        std::sync::Arc<()>, u64, crate::HeldCloudCheckOutcome)>,
     properties_quota: Option<PropertiesQuotaObservation>,
     properties_quota_epoch: Option<(SteamId, u64)>,
     /// Games whose shaders are compiling before launch: (done, total).
@@ -565,6 +569,7 @@ impl State {
         self.cloud_remote_overlap_turns.clear();
         self.cloud_source_reads.clear();
         self.cloud_source_rejected.clear();
+        self.held_cloud_check.clear();
         self.cloud_review_origins.clear();
         self.cloud_choice_receipts.clear();
         self.cloud_choice_acceptances.clear();
@@ -1332,6 +1337,7 @@ impl State {
                 self.cloud_review_origins.remove(app_id);
                 self.cloud.remove(app_id);
                 self.cloud_source_reads.remove(app_id);
+                self.held_cloud_check.remove(app_id);
                 self.cloud_syncing.insert(*app_id);
                 self.cloud_readout_turn = self.cloud_readout_turn.wrapping_add(1).max(1);
                 self.cloud_readouts.insert(*app_id, CloudReadoutStamp { owner: self.steam_id,
@@ -1383,6 +1389,14 @@ impl State {
                 {
                     if self.cloud_source_rejected.get(&source.app_id()).is_none_or(|(_, old, _)| *old < *request) {
                         self.cloud_source_rejected.insert(source.app_id(), (source.clone(), *request, *busy));
+                    }
+                }
+            }
+            Event::HeldCloudCheckReceipt { source, scope, review, request, outcome } => {
+                if *request != 0 && self.held_cloud_check_current(source, *scope, review) {
+                    let app = source.app_id();
+                    if self.held_cloud_check.get(&app).is_none_or(|(_, _, _, old, _)| *old < *request) {
+                        self.held_cloud_check.insert(app, (source.clone(), *scope, review.clone(), *request, *outcome));
                     }
                 }
             }
@@ -2639,6 +2653,31 @@ impl State {
     pub fn cloud_unrequested_read_after(&self, source: &crate::CloudReportSource, after: u64) -> Option<u64> {
         let (_, read, request, _) = self.cloud_source_reads.get(&source.app_id())?;
         (request.is_none() && *read > after && self.cloud_report_for(source, *read).is_some()).then_some(*read)
+    }
+
+    fn held_cloud_check_current(&self, source: &crate::CloudReportSource,
+        scope: crate::LaunchScope, review: &std::sync::Arc<()>) -> bool {
+        let app = source.app_id();
+        source.is_owner(self.steam_id, self.launch_epoch) && app == scope.app_id && scope.turn != 0
+            && scope.phase == crate::LaunchPhase::Cloud
+            && self.online() && self.phase == Phase::LoggedIn
+            && self.launch_scope == Some(scope)
+            && self.matches_applied_launch_outcome(&scope, &crate::LaunchOutcome::HeldCloudReview)
+            && self.cloud.get(&app).is_some_and(|report|
+                self.current_cloud_launch_review_scope(report) == Some(scope)
+                && report.review.as_ref().is_some_and(|old| std::sync::Arc::ptr_eq(old, review))
+                && self.cloud_source_for_manual_review(app, source.install_dir(), report)
+                    .is_some_and(|(issued, _)| issued == *source))
+    }
+
+    /// Exact held read outcome for presentation only. No caller obtains a
+    /// CloudReport, choice token or launch args from this lookup.
+    pub fn held_cloud_check_outcome(&self, source: &crate::CloudReportSource, scope: crate::LaunchScope,
+        review: &std::sync::Arc<()>, request: u64) -> Option<crate::HeldCloudCheckOutcome> {
+        let (issued, holder, old, seq, outcome) = self.held_cloud_check.get(&source.app_id())?;
+        (request != 0 && request == *seq && source == issued && scope == *holder
+            && std::sync::Arc::ptr_eq(old, review) && self.held_cloud_check_current(source, scope, review))
+            .then_some(*outcome)
     }
 
     pub fn cloud_check_rejected(&self, source: &crate::CloudReportSource, request: u64) -> bool {
@@ -5746,6 +5785,51 @@ mod w20_cloud_source_tests {
         let Event::CloudSourceRead { report, .. } = e else { unreachable!() };
         s.apply(&Event::CloudReport { report: report.clone(), held_launch: None });
         s.apply(e);
+    }
+
+    #[test]
+    fn w52_held_check_terminal_never_supplies_choice_or_generic_report() {
+        use crate::{HeldCloudCheckOutcome as O, LaunchOutcome, LaunchPhase, LaunchScope};
+        let a=fixture("A",10,3);
+        let b=fixture("B",11,3);
+        let scope=LaunchScope{owner:7,login_epoch:3,app_id:42,turn:5,phase:LaunchPhase::Cloud};
+        let token=std::sync::Arc::new(());
+        let report=model::CloudReport{app_id:42,review:Some(token.clone()),
+            conflicts:vec![model::CloudConflict{name:"synthetic".into(),..Default::default()}],..Default::default()};
+        let mut s=State::default();
+        s.apply(&Event::LoggedIn{steam_id:7,account:"fixture".into()});
+        s.apply(&Event::LaunchEpoch{owner:7,epoch:3});
+        s.apply(&Event::Link(crate::Link::Online));
+        s.apply(&Event::LaunchScoped{scope,outcome:LaunchOutcome::Begun});
+        s.apply(&Event::CloudSyncing{app_id:42});
+        s.apply(&Event::CloudQuotaReadStarted{owner:7,epoch:3,app_id:42,read:1});
+        s.apply(&Event::CloudReviewOrigin{owner:7,epoch:3,app_id:42,report:token.clone(),origin:Some(scope)});
+        s.apply(&Event::CloudReport{report:report.clone(),held_launch:Some(crate::LaunchArgs::user(String::new()))});
+        s.apply(&Event::CloudQuotaReadFinished{owner:7,epoch:3,app_id:42,read:1,limit:None});
+        s.apply(&Event::CloudSourceRead{source:a.clone(),read:1,request:None,report:report.clone()});
+        s.apply(&Event::LaunchScoped{scope,outcome:LaunchOutcome::HeldCloudReview});
+        let receipt = |source:CloudReportSource,scope,review:std::sync::Arc<()>,request,outcome|
+            Event::HeldCloudCheckReceipt{source,scope,review,request,outcome};
+        assert!(s.held_cloud_check_current(&a,scope,&token));
+        s.apply(&receipt(b.clone(),scope,token.clone(),101,O::NoConflict));
+        s.apply(&receipt(a.clone(),LaunchScope{turn:6,..scope},token.clone(),101,O::NoConflict));
+        s.apply(&receipt(a.clone(),scope,std::sync::Arc::new(()),101,O::NoConflict));
+        assert!(s.held_cloud_check_outcome(&a,scope,&token,101).is_none());
+        s.apply(&receipt(a.clone(),scope,token.clone(),102,O::NoConflict));
+        assert_eq!(s.held_cloud_check_outcome(&a,scope,&token,102),Some(O::NoConflict));
+        s.apply(&receipt(a.clone(),scope,token.clone(),101,O::ReadFailed));
+        s.apply(&receipt(a.clone(),scope,token.clone(),102,O::ReadFailed));
+        assert_eq!(s.held_cloud_check_outcome(&a,scope,&token,102),Some(O::NoConflict));
+        assert!(s.held_cloud_check_outcome(&a,scope,&token,101).is_none());
+        assert!(s.held_cloud_check_outcome(&b,scope,&token,102).is_none());
+        assert_eq!(s.launch_outcome,Some(LaunchOutcome::HeldCloudReview));
+        assert_eq!(s.cloud.get(&42).unwrap().conflicts.len(),1);
+        assert!(s.cloud_choice_receipts.is_empty());
+        assert!(s.cloud_read_for_request(&a,102).is_none());
+        s.apply(&receipt(a.clone(),scope,token.clone(),103,O::ReadFailed));
+        assert_eq!(s.held_cloud_check_outcome(&a,scope,&token,103),Some(O::ReadFailed));
+        s.apply(&Event::Link(crate::Link::Offline));
+        assert!(s.held_cloud_check_outcome(&a,scope,&token,103).is_none());
     }
 
     #[test]

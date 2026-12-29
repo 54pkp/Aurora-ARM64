@@ -346,6 +346,7 @@ fn account_event(event: &Event) -> bool {
             | CloudSkipped { .. }
             | CloudSyncing { .. }
             | CloudReport { .. }
+            | HeldCloudCheckReceipt { .. }
             | CloudQuotaReadStarted { .. }
             | CloudQuotaReadFinished { .. }
             | PropertiesQuotaResult { .. }
@@ -365,6 +366,29 @@ fn a_retired_activation_result_cannot_complete_a_new_dialog() {
     assert!(rx.try_recv().is_err());
     (live.events)(Event::KeyActivated(Ok(Vec::new())));
     assert!(matches!(rx.try_recv(), Ok(Event::KeyActivated(Ok(_)))));
+}
+
+#[cfg(all(test,not(all(target_os="linux",target_arch="aarch64"))))]
+#[test]
+fn w52_held_check_terminal_retires_with_original_login_sink() {
+    let dir=std::path::PathBuf::from(if cfg!(windows){"X:/synthetic"}else{"/synthetic"});
+    let source=crate::CloudReportSource {
+        owner:7,login_epoch:9,app_id:42,dir:dir.clone(),
+        #[cfg(unix)] directory:(1,2),
+        #[cfg(not(unix))] directory:(dir,std::time::UNIX_EPOCH),
+    };
+    let scope=crate::LaunchScope {owner:7,login_epoch:9,app_id:42,turn:3,phase:crate::LaunchPhase::Cloud};
+    let review=Arc::new(());
+    let receipt=|| Event::HeldCloudCheckReceipt {source:source.clone(),scope,review:review.clone(),
+        request:12,outcome:crate::HeldCloudCheckOutcome::NoConflict};
+    let (tx,rx)=std::sync::mpsc::channel();
+    let output:Sink=Arc::new(move |event|{tx.send(event).unwrap();});
+    let old=LoginEvents::new(&output).events.clone();
+    let live=LoginEvents::new(&output);
+    old(receipt());
+    assert!(rx.try_recv().is_err());
+    (live.events)(receipt());
+    assert!(matches!(rx.try_recv(),Ok(Event::HeldCloudCheckReceipt{request:12,..})));
 }
 
 #[cfg(test)]

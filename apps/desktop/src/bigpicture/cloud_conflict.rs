@@ -562,27 +562,43 @@ struct HeldRefresh {
     request: u64,
     scope: client::LaunchScope,
     began: std::time::Instant,
-    rejected: bool,
+    outcome: Option<client::HeldCloudCheckOutcome>,
 }
 
 impl HeldRefresh {
     fn replacement<'a>(&self, state: &'a client::State, old: &CloudReport,
         scope: client::LaunchScope) -> Option<&'a CloudReport> {
-        if self.rejected || scope != self.scope { return None; }
+        if self.outcome.is_some() || scope != self.scope { return None; }
         let (_, report) = current_manual_retry_report(state, &self.source, self.request)?;
         (!same_live_report(old, report) && report_ready(report)
             && current_held_review(state, scope).is_some_and(|live| same_live_report(live, report)))
             .then_some(report)
     }
-    fn observe_rejection(&mut self, state: &client::State) -> bool {
-        if !self.rejected && state.cloud_check_rejected(&self.source, self.request) {
-            self.rejected = true;
+    fn pending(&self) -> bool { self.outcome.is_none() }
+    fn clean(&self) -> bool { self.outcome == Some(client::HeldCloudCheckOutcome::NoConflict) }
+    fn failed(&self) -> bool { self.outcome.is_some() && !self.clean() }
+    fn observe_outcome(&mut self, state: &client::State, old: &CloudReport) -> bool {
+        let current = old.review.as_ref().and_then(|review|
+            state.held_cloud_check_outcome(&self.source, self.scope, review, self.request));
+        if self.clean() && (current != Some(client::HeldCloudCheckOutcome::NoConflict)
+            || !self.source.still_current()) {
+            self.outcome=Some(client::HeldCloudCheckOutcome::Unavailable);
             return true;
         }
-        false
+        if self.outcome.is_some() { return false; }
+        let Some(outcome) = current else {
+            return false;
+        };
+        // A disappeared/replaced installed source cannot present even a
+        // previously valid no-conflict observation as current.
+        self.outcome = Some(if outcome == client::HeldCloudCheckOutcome::NoConflict
+            && !self.source.still_current() { client::HeldCloudCheckOutcome::Unavailable } else { outcome });
+        true
     }
     fn note_at(&self, now: std::time::Instant) -> &'static str {
-        if self.rejected {
+        if self.clean() {
+            t!("No conflicts found on recheck. The previous comparison is stale; this check did not sync saves. Cancel and start again.")
+        } else if self.failed() {
             recheck_unconfirmed_note()
         } else {
             recheck_wait_note(now.saturating_duration_since(self.began))
@@ -751,8 +767,8 @@ impl ReviewReading {
     fn replace_rows(&mut self, old: &CloudReport, next: &CloudReport) {
         let previous: BTreeMap<_, _> = old.conflicts.iter().map(|c| (c.name.as_str(), c)).collect();
         let current: BTreeSet<_> = next.conflicts.iter().map(|c| c.name.as_str()).collect();
-        let old_cloud: BTreeMap<_, _> = old.files.iter().map(|f| (f.name.as_str(), f.raw.as_str())).collect();
-        let new_cloud: BTreeMap<_, _> = next.files.iter().map(|f| (f.name.as_str(), f.raw.as_str())).collect();
+        let old_cloud: BTreeMap<_, _> = old.files.iter().map(|f| (f.name.as_str(), (f.raw.as_str(),f.size_reported))).collect();
+        let new_cloud: BTreeMap<_, _> = next.files.iter().map(|f| (f.name.as_str(), (f.raw.as_str(),f.size_reported))).collect();
         let changed: BTreeSet<_> = next.conflicts.iter().filter(|c| {
             let key = c.name.as_str();
             previous.get(key).is_none_or(|old| {
@@ -815,6 +831,7 @@ pub(crate) struct ReviewSession {
     manual_retry: Option<(u64, std::time::Instant)>,
     manual_retry_unsent: bool,
     held_retry: Option<HeldRefresh>,
+    family_block: Option<crate::builtin::library::FamilyLaunchBlock>,
 }
 
 impl ReviewSession {
@@ -853,6 +870,7 @@ impl ReviewSession {
             manual_retry: None,
             manual_retry_unsent: false,
             held_retry: None,
+            family_block: None,
         }
     }
 
@@ -894,6 +912,7 @@ impl ReviewSession {
 
     fn cancel_label(&self) -> &'static str {
         if self.hold_cancel.is_some() { t!("Cancelling…") }
+        else if self.active_held_retry().is_some_and(HeldRefresh::clean) { t!("Cancel") }
         else if let Some(watch) = &self.watch {
             if watch.rejected_before_admission() && self.origin.is_none() { t!("Back to review") }
             else if watch.failed() && !watch.admitted() && self.origin.is_some() { t!("Cancel") }
@@ -903,7 +922,7 @@ impl ReviewSession {
     }
     pub(crate) fn actions(&self) -> Vec<ConflictAction> {
         if self.hold_cancel.is_some(){return vec![ConflictAction::Cancel];}
-        if self.active_held_retry().is_some_and(|retry| !retry.rejected) {
+        if self.active_held_retry().is_some_and(|retry| retry.pending() || retry.clean()) {
             return vec![ConflictAction::Cancel];
         }
         if let Some(watch) = &self.watch {
@@ -928,10 +947,34 @@ impl ReviewSession {
         .into_iter()
         .filter(|action| action_allowed(*action, &self.report, held))
         .collect();
+        if self.family_block.is_some() {
+            out.retain(|action| *action==ConflictAction::Cancel || *action==ConflictAction::CheckAgain);
+            if self.origin.is_some() && report_ready(&self.report) && !out.contains(&ConflictAction::CheckAgain) {
+                out.push(ConflictAction::CheckAgain);
+            }
+        }
         if !out.contains(&ConflictAction::Cancel) {
             out.insert(0, ConflictAction::Cancel);
         }
         out
+    }
+
+    fn observe_family_block(&mut self, block: Option<crate::builtin::library::FamilyLaunchBlock>, frame: u64) {
+        if self.family_block != block {
+            self.family_block = block;
+            // Both acquisition and release retire staged choice, old focus,
+            // held confirmation and pointer identity. No automatic action.
+            self.source_revision = self.source_revision.wrapping_add(1);
+            self.reset_controls(frame);
+        }
+    }
+
+    fn family_block_note(&self) -> Option<&'static str> {
+        use crate::builtin::library::FamilyLaunchBlock::*;
+        self.family_block.map(|b| match b {
+            AllCopiesInUse => t!("All family copies in use"),
+            PreferredLenderBusy => t!("Preferred copy in use"),
+        })
     }
 
     pub(crate) fn begin_resolving(&mut self, action: ConflictAction) {
@@ -958,7 +1001,7 @@ impl ReviewSession {
         if self.manual_retry_unsent {
             Some((t!("The request could not be sent. Recheck the saves before submitting again."), true))
         } else if let Some(retry) = self.active_held_retry() {
-            Some((retry.note_at(now), retry.rejected))
+            Some((retry.note_at(now), retry.failed()))
         } else {
             self.manual_retry.map(|(_, began)|
                 (recheck_wait_note(now.saturating_duration_since(began)), false))
@@ -1008,7 +1051,11 @@ impl ReviewSession {
             .with((self.held_launch.is_some(), self.origin, receipt, copy,
                 self.watch.is_some(), self.resolving.is_some(), self.hold_cancel.is_some(),
                 self.manual_retry.as_ref().map(|(read, _)| *read), active))
-            .with(self.active_held_retry().map(|r| (r.request, r.rejected)))
+            .with(self.active_held_retry().map(|r| (r.request, r.pending(), r.clean())))
+            .with(self.family_block.map(|b| match b {
+                crate::builtin::library::FamilyLaunchBlock::AllCopiesInUse => 1u8,
+                crate::builtin::library::FamilyLaunchBlock::PreferredLenderBusy => 2u8,
+            }))
             .with((card.left().to_bits(), card.top().to_bits(), card.width().to_bits(),
                 card.height().to_bits(), scale.to_bits()))
     }
@@ -1041,6 +1088,10 @@ impl ReviewSession {
     /// Whether an explicit action may be applied without silently dropping or
     /// auto-resolving any conflict.
     pub(crate) fn can_apply(&self, action: ConflictAction) -> bool {
+        if self.family_block.is_some() && matches!(action,
+            ConflictAction::KeepLocalUpload | ConflictAction::UseCloudWithBackup | ConflictAction::PlayWithoutSyncing) {
+            return false;
+        }
         // No unscoped legacy launch: only a current holder with exact owner,
         // login epoch, app and Cloud phase may attempt the actor admission.
         if action == ConflictAction::PlayWithoutSyncing && !self.origin.is_some_and(|scope|
@@ -1141,7 +1192,11 @@ impl ReviewSession {
         }
         controls.push(Action(Cancel));
         for action in [PlayWithoutSyncing, CheckAgain] {
-            if available.contains(&action) {
+            if available.contains(&action) || (action == PlayWithoutSyncing && self.family_block.is_some()
+                && self.held_launch.is_some() && self.watch.is_none() && self.resolving.is_none()
+                && self.hold_cancel.is_none() && !self.active_held_retry().is_some_and(HeldRefresh::clean)) {
+                // Preserve the original affirmative shape but register no
+                // focus/hit or dispatch while family availability denies it.
                 controls.push(Action(action));
             }
         }
@@ -1151,6 +1206,7 @@ impl ReviewSession {
     fn control_enabled(&self, control: ReviewControl) -> bool {
         match control {
             ReviewControl::Action(ConflictAction::Cancel) if self.hold_cancel.is_some() => false,
+            ReviewControl::Action(ConflictAction::Cancel) if self.active_held_retry().is_some_and(HeldRefresh::clean) => true,
             ReviewControl::Action(ConflictAction::Cancel) if self.watch.is_some() =>
                 self.watch.as_ref().is_some_and(|w| w.close_only() || w.can_cancel()),
             ReviewControl::Action(action) => self.can_apply(action),
@@ -1733,14 +1789,15 @@ pub(crate) fn sync_state(
         if let Some(watch) = session.watch.as_mut() {
             let before = (watch.cancel_label(), watch.can_cancel(), watch.failed());
             watch.observe(&app.state);
-            let rejected = watch.held_retry.as_mut().is_some_and(|retry| retry.observe_rejection(&app.state));
-            if rejected || before != (watch.cancel_label(), watch.can_cancel(), watch.failed()) {
+            let terminal = watch.held_retry.as_mut().is_some_and(|retry| retry.observe_outcome(&app.state, &session.report));
+            if terminal || before != (watch.cancel_label(), watch.can_cancel(), watch.failed()) {
                 session.reset_controls(frame);
             }
         }
-        if session.held_retry.as_mut().is_some_and(|retry| retry.observe_rejection(&app.state)) {
-            if let Some(res) = session.resolving.as_mut() {
-                res.error = Some(t!("Check the connection, then recheck both saves or cancel. Rechecking does not overwrite either copy.").into());
+        if session.held_retry.as_mut().is_some_and(|retry| retry.observe_outcome(&app.state, &session.report)) {
+            if session.held_retry.as_ref().is_some_and(HeldRefresh::failed)
+                && let Some(res) = session.resolving.as_mut() {
+                res.error = Some(recheck_unconfirmed_note().into());
             }
             session.reset_controls(frame);
         }
@@ -2208,8 +2265,10 @@ pub(crate) fn show(
         ui.ctx().request_repaint();
     }
     session.retire_stale_source(frame);
+    let block=crate::builtin::library::family_cloud_resume_block(&f.app.state,session.origin);
+    session.observe_family_block(block,frame);
     let armed = session.armed(frame);
-    if session.manual_retry.is_some() || session.active_held_retry().is_some_and(|r| !r.rejected) {
+    if session.manual_retry.is_some() || session.active_held_retry().is_some_and(HeldRefresh::pending) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }
     if !armed {
@@ -2332,7 +2391,7 @@ pub(crate) fn show(
     } else {
         0.0
     };
-    let (note_icon, note_text, note_color): (&str, std::borrow::Cow<'_, str>, Color32) =
+    let (mut note_icon, note_text, mut note_color): (&str, std::borrow::Cow<'_, str>, Color32) =
         if session.hold_cancel_failed || session.hold_cancel_rejected || session.hold_cancel.is_some() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
             let msg = if session.hold_cancel_failed {
@@ -2374,7 +2433,12 @@ pub(crate) fn show(
                 t.away,
             )
         };
-    let note_text = if session.held_launch.is_some() && session.watch.is_none() && session.hold_cancel.is_none() {
+    let note_text = if let Some(reason)=session.family_block_note() {
+        note_icon=icons::WARNING;
+        note_color=t.away;
+        if note_text.is_empty(){reason.to_owned()} else {format!("{reason}\n{note_text}")}
+    } else if session.held_launch.is_some() && session.watch.is_none() && session.hold_cancel.is_none()
+        && !session.active_held_retry().is_some_and(HeldRefresh::clean) {
         if note_text.is_empty() { scoped_bypass_reason().to_owned() }
         else { format!("{}\n{}", note_text, scoped_bypass_reason()) }
     } else { note_text.into_owned() };
@@ -2758,7 +2822,8 @@ pub(crate) fn show(
                         session.manual_retry_unsent = false;
                         session.reset_controls(frame);
                     }
-                    else if session.watch.as_ref().is_some_and(ChoiceWatch::rejected_before_admission)&&session.origin.is_some(){
+                    else if session.active_held_retry().is_some_and(HeldRefresh::clean)
+                        || (session.watch.as_ref().is_some_and(ChoiceWatch::rejected_before_admission)&&session.origin.is_some()) {
                         // The actor rejected this ticket before accepting it.
                         // Cancel the original held launch by its own scope, never
                         // silently discard it or send a new launch.
@@ -2806,7 +2871,7 @@ pub(crate) fn show(
                                 session.app_id, &session.install_dir, &session.report)?;
                             let request = f.app.client.try_check_held_cloud_copy(
                                 source.clone(), live_scope, &session.report)?;
-                            Some(HeldRefresh { source, request, scope, began: std::time::Instant::now(), rejected: false })
+                            Some(HeldRefresh { source, request, scope, began: std::time::Instant::now(), outcome: None })
                         });
                         session.record_held_retry(retry, frame);
                         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
@@ -3164,11 +3229,9 @@ mod tests {
         let mut fresh = old.clone();
         fresh.review = Some(Arc::new(()));
         let mut state = client::State::default();
-        state.steam_id = 7;
-        state.account = "fixture".into();
-        state.launch_epoch = 9;
-        state.phase = client::state::Phase::LoggedIn;
-        state.link = client::Link::Online;
+        state.apply(&client::Event::LoggedIn{steam_id:7, account:"fixture".into()});
+        state.apply(&client::Event::LaunchEpoch{owner:7,epoch:9});
+        state.apply(&client::Event::Link(client::Link::Online));
         state.apply(&client::Event::LaunchScoped { scope, outcome: client::LaunchOutcome::Begun });
         state.apply(&client::Event::LaunchScoped { scope, outcome: client::LaunchOutcome::HeldCloudReview });
         let publish = |state: &mut client::State, source: &client::CloudReportSource, read, request| {
@@ -3182,7 +3245,7 @@ mod tests {
             state.apply(&Event::CloudSourceRead { source: source.clone(), read, request: Some(request), report: fresh.clone() });
         };
         let mut retry = HeldRefresh { source: a.clone(), request: 101, scope,
-            began: std::time::Instant::now(), rejected: false };
+            began: std::time::Instant::now(), outcome: None };
         publish(&mut state, &a, 1, 100);
         assert!(retry.replacement(&state, &old, scope).is_none(), "old request");
         publish(&mut state, &b, 2, 101);
@@ -3192,10 +3255,63 @@ mod tests {
         let other = client::LaunchScope { turn: 6, ..scope };
         assert!(retry.replacement(&state, &old, other).is_none(), "wrong turn");
         state.apply(&client::Event::CloudSourceReadRejected { source: b, request: 100, busy: false });
-        assert!(!retry.observe_rejection(&state), "old request and wrong copy");
-        state.apply(&client::Event::CloudSourceReadRejected { source: a, request: 101, busy: false });
-        assert!(retry.observe_rejection(&state));
-        assert!(retry.replacement(&state, &old, scope).is_none(), "rejected read cannot renew consent");
+        assert!(!retry.observe_outcome(&state,&old), "old request and wrong copy");
+        state.apply(&client::Event::CloudSourceReadRejected { source: a.clone(), request: 101, busy: false });
+        assert!(!retry.observe_outcome(&state,&old), "generic receipt is not a held terminal");
+        let token=fresh.review.clone().unwrap();
+        let mut check=HeldRefresh{source:a.clone(),request:102,scope,began:std::time::Instant::now(),outcome:None};
+        state.apply(&client::Event::HeldCloudCheckReceipt{source:a,scope,review:token,request:102,
+            outcome:client::HeldCloudCheckOutcome::NoConflict});
+        assert!(check.observe_outcome(&state,&fresh));
+        assert!(check.clean());
+        let mut session=ReviewSession::open(7,440,a_dir,fresh,Some(client::LaunchArgs::user(String::new())),DriveLocation::Internal,11);
+        session.login_epoch=9;session.origin=Some(scope);session.held_retry=Some(check);
+        assert_eq!(session.actions(),[ConflictAction::Cancel]);
+        assert!(!session.can_apply(ConflictAction::KeepLocalUpload));
+        assert!(!session.can_apply(ConflictAction::PlayWithoutSyncing));
+        assert_eq!(session.held_cancel_scope(&state),Some(scope));
+    }
+
+    #[test]
+    fn w52_held_family_block_retires_staged_source_and_requires_new_press() {
+        use crate::builtin::library::FamilyLaunchBlock::*;
+        use ConflictAction::*;
+        use ReviewControl::*;
+        let mut modal=inert_launch_review();
+        let s=modal.session.as_mut().unwrap();
+        s.login_epoch=9;
+        s.origin=Some(client::LaunchScope {owner:s.owner,login_epoch:9,app_id:s.app_id,turn:4,phase:client::LaunchPhase::Cloud});
+        for block in [AllCopiesInUse,PreferredLenderBusy] {
+            s.pending_source=Some(KeepLocalUpload);
+            s.set_focus(Continue);
+            s.observe_family_block(Some(block),11);
+            assert_eq!(s.focused_control(),Action(Cancel));
+            assert!(s.pending_source.is_none());
+            assert_eq!(s.actions(),[Cancel,CheckAgain]);
+            assert!(!s.control_enabled(Action(KeepLocalUpload)) && !s.control_enabled(Action(UseCloudWithBackup)));
+            assert!(!s.control_enabled(Continue) && !s.can_apply(PlayWithoutSyncing));
+            assert!(s.control_enabled(Action(Cancel)));
+            s.observe_family_block(None,12);
+            assert!(!s.armed(12));
+            assert!(s.pending_source.is_none());
+            assert!(s.armed(13) && s.can_apply(KeepLocalUpload));
+        }
+    }
+
+    #[test]
+    fn w52_held_review_size_presence_changes_highlight_without_raw_content_claim() {
+        let mut old=sample_report(true);
+        let name=old.files[0].name.clone();
+        old.files[0].size=0;
+        old.files[0].size_reported=false;
+        let mut known=old.clone();known.files[0].size_reported=true;
+        let mut reading=ReviewReading::default();
+        reading.replace_rows(&old,&known);
+        assert!(reading.changed.contains(&name));
+        reading.replace_rows(&known,&old);
+        assert!(reading.changed.contains(&name));
+        reading.replace_rows(&known,&known);
+        assert!(!reading.changed.contains(&name));
     }
 
     #[test]
