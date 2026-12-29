@@ -4382,7 +4382,7 @@ mod tests {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for scale in [1.0, 1.42, 1.5] {
                 for width in [220.0, 360.0, 684.0] {
-                    let surface = VoiceSurface { view: View::Friend(9), visit: 1, session: Some(session),
+                    let surface = VoiceSurface { view: View::Friend(Some(9)), visit: 1, session: Some(session),
                         call: Some(call), call_presentation: Some((CallPhase::InCall, false)), review: None };
                     let mut panel = Panel { reader_offer: None, left: 10.0, width, y: 20.0, scale,
                         input_blocked: false, clip: Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0)),
