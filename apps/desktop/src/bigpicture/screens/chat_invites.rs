@@ -281,6 +281,15 @@ enum GroupReviewPhase {
 }
 #[derive(Clone)]
 struct GroupReview { ticket: GroupInviteTicket, at: std::time::Instant, phase: GroupReviewPhase }
+
+#[derive(Clone, Copy)]
+struct GroupPresentation {
+    id: Id,
+    rect: Rect,
+    first: u64,
+    last: u64,
+}
+
 #[derive(Default, Clone)]
 pub(super) struct GroupInviteUi {
     login: Option<GroupInviteLogin>,
@@ -291,7 +300,7 @@ pub(super) struct GroupInviteUi {
     review: Option<GroupReview>,
     view: Option<(ChatTarget, bool, u64)>,
     frame: Option<u64>,
-    presented: Option<(Id, u64)>,
+    presented: Option<GroupPresentation>,
     tap: super::chat_emoticons::VisibleTap,
 }
 const GROUP_INVITE_LOOKUP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -401,19 +410,43 @@ impl GroupInviteUi {
     }
 
     pub(super) fn store(mut self, bp: &BigPicture, ui: &Ui) {
-        if self.presented.is_some_and(|(id, _)| bp.focus.current != Some(id)) {
+        let frame = ui.ctx().cumulative_frame_nr();
+        if self.presented.is_some_and(|p| bp.focus.current != Some(p.id) || p.last != frame) {
             self.presented = None;
             self.tap = super::chat_emoticons::VisibleTap::default();
         }
         ui.ctx().data_mut(|d| d.insert_temp(Self::key(bp.in_game()), self));
     }
 
-    fn new_operation(&mut self, id: Id, frame: u64, focused: bool, hit: bool) -> bool {
-        let stable = self.presented.is_some_and(|(key, first)| key == id && first < frame);
-        if focused && !hit && !stable && self.presented.is_none_or(|(key, _)| key != id) {
-            self.presented = Some((id, frame));
+    fn retire_operation(&mut self, id: Id) {
+        // Other invite rows may be painted before/after the focused one.
+        // They cannot retire that focused row's continuous presentation.
+        if self.presented.is_some_and(|p| p.id == id) {
+            self.presented = None;
+            self.tap = super::chat_emoticons::VisibleTap::default();
         }
-        focused && hit && stable
+    }
+
+    fn new_operation(&mut self, id: Id, rect: Rect, frame: u64, focused: bool, hit: bool) -> bool {
+        if !focused || !rect.is_finite() || !rect.is_positive() {
+            self.retire_operation(id);
+            return false;
+        }
+        // The original neutral frame must still describe the same visible
+        // target. A reflow or absent/clipped frame cannot loan its old consent.
+        if let Some(p) = self.presented.as_mut()
+            && p.id == id && p.rect == rect
+            && (p.last == frame || p.last.checked_add(1) == Some(frame))
+        {
+            p.last = frame;
+            return hit && p.first < frame;
+        }
+        self.presented = None;
+        self.tap = super::chat_emoticons::VisibleTap::default();
+        if !hit {
+            self.presented = Some(GroupPresentation { id, rect, first: frame, last: frame });
+        }
+        false
     }
 
     pub(super) fn ticket(&self, target: ChatTarget, from: SteamId, time: u64,
@@ -484,21 +517,25 @@ impl GroupInviteUi {
         if !active || !focused || ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard()
             || !bp.chat_visible(ticket.target, ui.ctx())
             || !ticket.live(&f.app.state, GroupInviteLogin::from_frame(f))
-            || self.presentation(&f.app.state, ticket, active).0 != phase { return; }
-        // The caller just registered this bubble in this pass. A valid ticket
-        // alone does not prove it stayed beneath the held contact while scrolling.
+            || self.presentation(&f.app.state, ticket, active).0 != phase
+            || bp.focus.moved || bp.osk.composing() {
+            self.retire_operation(id);
+            return;
+        }
+        // The caller just registered this bubble in this pass. Both controller
+        // and pointer need its actual fully visible response, not old geometry.
         let response = ui.ctx().read_response(id);
-        let released = if let Some(r) = response.as_ref().filter(|r| r.enabled()
+        let Some(r) = response.as_ref().filter(|r| r.enabled()
             && r.layer_id == ui.layer_id() && r.rect == r.interact_rect
-            && super::chat_emoticons::popup_fully_visible(r.interact_rect, ui.clip_rect().intersect(f.view))) {
-            self.tap.release(ui, &[(id, r.interact_rect)])
-        } else {
-            self.tap = super::chat_emoticons::VisibleTap::default();
-            None
+            && super::chat_emoticons::popup_fully_visible(r.interact_rect, ui.clip_rect().intersect(f.view)))
+        else {
+            self.retire_operation(id);
+            return;
         };
-        if !self.new_operation(id, frame, focused, hit) || bp.focus.moved
-            || (response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary))
-                && released != Some(id)) { return; }
+        let new_operation = self.new_operation(id, r.interact_rect, frame, focused, hit);
+        let released = self.tap.release(ui, &[(id, r.interact_rect)]);
+        if !new_operation || (r.clicked_by(egui::PointerButton::Primary)
+            && released != Some(id)) { return; }
         match phase {
             1 => {
                 // A fresh explicit Resolve, including after an unknown write,
@@ -1162,6 +1199,12 @@ fn is_expired(invite_time: u64, now_unix: u64) -> bool {
     invite_time == 0 || now_unix.checked_sub(invite_time).is_none_or(|age| age > INVITE_MAX_AGE_SECS)
 }
 
+fn invite_expiry_delay(invite_time: u64, now_unix: u64) -> Option<std::time::Duration> {
+    if is_expired(invite_time, now_unix) { return None; }
+    let remaining = (INVITE_MAX_AGE_SECS + 1).checked_sub(now_unix.checked_sub(invite_time)?)?;
+    Some(std::time::Duration::from_secs(remaining))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GameAccess {
     Ready,
@@ -1322,7 +1365,7 @@ enum InviteDecision {
 struct InviteGuard {
     scope: Option<Id>,
     session_scope: Option<Id>,
-    retired: Option<Id>,
+    retired: [Option<Id>; 16],
     last_online: Option<Id>,
     // A re-ordered tail must not re-offer a previously dismissed lobby.
     // Bounded per-surface state contains only opaque IDs, never connect strings.
@@ -1335,6 +1378,14 @@ struct InviteGuard {
 }
 
 impl InviteGuard {
+    fn retire_tail(&mut self, id: Option<Id>) {
+        let Some(id) = id else { return; };
+        let end = self.retired.iter().position(|entry| *entry == Some(id))
+            .unwrap_or(self.retired.len() - 1);
+        self.retired[..=end].rotate_right(1);
+        self.retired[0] = Some(id);
+    }
+
     fn bind_session(&mut self, logical_scope: Id, session_scope: Id) {
         if self.scope != Some(logical_scope) {
             *self = Self { scope: Some(logical_scope), ..Self::default() };
@@ -1342,7 +1393,7 @@ impl InviteGuard {
         if self.session_scope != Some(session_scope) {
             // A relogin to the same account does not resurrect an old
             // cached invitation, but all old input/presentation is retired.
-            self.retired = self.last_online.or(self.retired);
+            self.retire_tail(self.last_online);
             self.last_online = None;
             self.reset_input();
             self.history_focus = None;
@@ -1356,8 +1407,10 @@ impl InviteGuard {
             *self = Self { scope: Some(scope), ..Self::default() };
         }
         if !online {
-            self.retired = current.or(self.last_online).or(self.retired);
+            self.retire_tail(self.last_online);
+            self.retire_tail(current);
             self.last_online = None;
+            self.reset_input();
             return false;
         }
         let Some(id) = current else {
@@ -1365,13 +1418,14 @@ impl InviteGuard {
             // after that gap is not a new invitation or a new decision.
             return false;
         };
-        if self.retired == Some(id) {
+        if self.retired.contains(&Some(id)) {
             return false;
         }
         if matches!(self.decision(id), InviteDecision::Declined | InviteDecision::Dismissed) {
             return false;
         }
-        self.retired = None;
+        // A newer online invite must not resurrect a disconnected tail if
+        // the transcript later reorders or briefly exposes older rows.
         self.last_online = Some(id);
         true
     }
@@ -1443,6 +1497,10 @@ fn restore_focus_after_invite(bp: &mut BigPicture, has_history: bool, prior: Opt
     } else {
         super::chat_input_id()
     };
+    // The old invite's confirmation/pointer contact belongs to the retired
+    // row, never the restored message/composer or a replacement invite.
+    bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
     bp.focus.current = Some(target);
     bp.focus.by_pointer = false;
     bp.focus.moved = true;
@@ -1567,6 +1625,117 @@ fn invite_buttons(last_row: Rect, s: f32, preferred: f32) -> (Rect, Rect) {
     (main, secondary)
 }
 
+// Measure the exact game invitation action captions. The primary preview may
+// elide its long display title after two lines, but neither decision label
+// can be elided or painted over the other at larger text scales.
+struct InviteRowText {
+    label: std::sync::Arc<egui::Galley>,
+    action: Option<std::sync::Arc<egui::Galley>>,
+    label_at: egui::Vec2,
+    action_at: egui::Vec2,
+    content_h: f32,
+    height: f32,
+    icon_x: f32,
+}
+
+impl InviteRowText {
+    fn bounds(&self, rect: Rect) -> (Rect, Option<Rect>) {
+        let origin = rect.min + vec2(0.0, (rect.height() - self.content_h) * 0.5);
+        (Rect::from_min_size(origin + self.label_at, self.label.size()),
+            self.action.as_ref().map(|g| Rect::from_min_size(origin + self.action_at, g.size())))
+    }
+
+    fn paint(&self, p: &egui::Painter, rect: Rect, label: egui::Color32, action: egui::Color32) {
+        let (label_rect, action_rect) = self.bounds(rect);
+        let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+        p.galley(label_rect.min, self.label.clone(), label);
+        if let (Some(g), Some(at)) = (&self.action, action_rect) {
+            p.galley(at.min, g.clone(), action);
+        }
+    }
+}
+
+fn invite_galley(p: &egui::Painter, text: &str, font: egui::FontId, width: f32,
+    max_rows: usize) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, egui::Color32::PLACEHOLDER, width.max(1.0));
+    job.wrap.max_rows = max_rows;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = (max_rows != usize::MAX).then_some('…');
+    p.layout_job(job)
+}
+
+fn measure_invite_row(p: &egui::Painter, width: f32, s: f32,
+    label: &str, action: &str) -> InviteRowText {
+    let inset = (49.0 * s).min(width * 0.36);
+    let pad = (18.0 * s).min(width * 0.13);
+    let room = (width - inset - pad).max(1.0);
+    let label_font = super::w::font_semibold(20.0 * s);
+    let action_font = super::w::font_semibold(19.0 * s);
+    let action_w = p.layout_no_wrap(action.to_owned(), action_font.clone(), egui::Color32::PLACEHOLDER).size().x;
+    let has_action = !action.is_empty();
+    let gap = 12.0 * s;
+    let inline = has_action && action_w + gap + (88.0 * s).min(room * 0.38) <= room;
+    let label_room = if inline { room - gap - action_w } else { room };
+    let label = invite_galley(p, label, label_font, label_room, if has_action { 2 } else { usize::MAX });
+    let action = has_action.then(|| invite_galley(p, action, action_font,
+        if inline { action_w + 1.0 } else { room }, usize::MAX));
+    let (content_h, label_y, action_y) = if let Some(value) = &action {
+        if inline {
+            let h = label.size().y.max(value.size().y);
+            (h, (h - label.size().y) * 0.5, (h - value.size().y) * 0.5)
+        } else {
+            let action_y = label.size().y + 4.0 * s;
+            (action_y + value.size().y, 0.0, action_y)
+        }
+    } else { (label.size().y, 0.0, 0.0) };
+    let action_x = action.as_ref().map_or(inset, |g| width - pad - g.size().x);
+    InviteRowText { label_at: vec2(inset, label_y), action_at: vec2(action_x, action_y),
+        label, action, content_h, height: (62.0 * s).max(content_h + 16.0 * s),
+        icon_x: (26.0 * s).min(inset * 0.55) }
+}
+
+struct SteamInviteLayout {
+    primary: Rect,
+    secondary: Rect,
+    main_text: InviteRowText,
+    secondary_text: InviteRowText,
+}
+
+fn steam_invite_layout(p: &egui::Painter, area: Rect, s: f32, preview: &str,
+    action: &str, secondary_label: &str) -> Option<SteamInviteLayout> {
+    let width = area.width();
+    let gap = 10.0 * s;
+    let secondary_w = (p.layout_no_wrap(secondary_label.to_owned(), super::w::font_semibold(20.0 * s),
+        egui::Color32::PLACEHOLDER).size().x + 67.0 * s).max(130.0 * s);
+    let side = width >= 360.0 * s && secondary_w <= width * 0.42
+        && width - secondary_w - gap >= 220.0 * s;
+    let main_w = if side { width - secondary_w - gap } else { width };
+    let secondary_w = if side { secondary_w } else { width };
+    let main_text = measure_invite_row(p, main_w, s, preview, action);
+    let secondary_text = measure_invite_row(p, secondary_w, s, secondary_label, "");
+    let (primary, secondary) = if side {
+        let h = main_text.height.max(secondary_text.height);
+        (Rect::from_min_size(area.left_bottom() - vec2(0.0,h), vec2(main_w,h)),
+            Rect::from_min_size(area.right_bottom() - vec2(secondary_w,h), vec2(secondary_w,h)))
+    } else {
+        let secondary = Rect::from_min_size(area.left_bottom() - vec2(0.0,secondary_text.height),
+            vec2(secondary_w,secondary_text.height));
+        let primary = Rect::from_min_size(pos2(area.left(), secondary.top() - gap - main_text.height),
+            vec2(main_w, main_text.height));
+        (primary, secondary)
+    };
+    // Do not overlap the reading surface or authorize a partially-painted
+    // choice at the smallest viewport. Both labels must actually fit.
+    if primary.top() - 12.0 * s < area.top() + 40.0 * s { return None; }
+    let fits = |rect: Rect, text: &InviteRowText| {
+        let (label, action) = text.bounds(rect);
+        rect.contains_rect(label) && action.is_none_or(|g| rect.contains_rect(g)
+            && !label.intersect(g).is_positive())
+    };
+    if !fits(primary, &main_text) || !fits(secondary, &secondary_text) { return None; }
+    Some(SteamInviteLayout { primary, secondary, main_text, secondary_text })
+}
+
 fn invite_action_layout(key: Id, main: Rect, secondary: Rect) -> Id {
     let xy = |r: Rect| [r.min.x.to_bits(), r.min.y.to_bits(), r.max.x.to_bits(), r.max.y.to_bits()];
     Id::unique((key, xy(main), xy(secondary)))
@@ -1607,7 +1776,8 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
             }
         }
     };
-    if !allowed || f.app.demo || f.app.exiting || !uncovered || area.height() < 180.0 * s {
+    let minimum = if steam_skin { 114.0 * s } else { 180.0 * s };
+    if !allowed || f.app.demo || f.app.exiting || !uncovered || area.height() < minimum {
         hide(bp, &mut guard);
         if online && uncovered && !f.app.exiting && !f.app.demo && area.height() >= 80.0 * s
             && let Some((text, remaining)) = guard.local_feedback(tail_id, std::time::Instant::now())
@@ -1627,7 +1797,8 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
         ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
         return false;
     }
-    let Some(card) = latest_at(state, target, Some(super::now_unix())) else {
+    let now = super::now_unix();
+    let Some(card) = latest_at(state, target, Some(now)) else {
         hide(bp, &mut guard);
         ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
         return false;
@@ -1637,6 +1808,9 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
         ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
         return false;
     };
+    if let Some(delay) = invite_expiry_delay(card.time, now) {
+        ui.ctx().request_repaint_after(delay);
+    }
     let decision = guard.decision(id);
     let access = game_access(state, &f.app.local, card.app);
     let status = invite_status(&card, access);
@@ -1654,8 +1828,21 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
         redacted_preview(state, "", Some(invite), f.app.prefs.hide_chat_previews)).unwrap_or_default();
     let action = primary_action_label(status, decision);
     let secondary_label = secondary_action_label(status, decision);
-    let preferred_w = super::paint::text_width(ui.painter(), secondary_label, super::w::font_semibold(21.0 * s)) + 72.0 * s;
-    let (main_rect, secondary_rect) = invite_buttons(row_rect, s, preferred_w);
+    let measured = if steam_skin {
+        let Some(layout) = steam_invite_layout(ui.painter(), *area, s, &preview, action, secondary_label) else {
+            hide(bp, &mut guard);
+            ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
+            return false;
+        };
+        Some(layout)
+    } else { None };
+    let (main_rect, secondary_rect) = if let Some(layout) = &measured {
+        (layout.primary, layout.secondary)
+    } else {
+        let preferred_w = super::paint::text_width(ui.painter(), secondary_label,
+            super::w::font_semibold(21.0 * s)) + 72.0 * s;
+        invite_buttons(row_rect, s, preferred_w)
+    };
     let clip = ui.clip_rect().intersect(f.view).intersect(*area);
     if !super::chat_emoticons::popup_fully_visible(main_rect, clip)
         || !super::chat_emoticons::popup_fully_visible(secondary_rect, clip)
@@ -1665,7 +1852,7 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
         return false;
     }
     area.max.y = (main_rect.top() - 12.0 * s).max(area.top());
-    let (hit, secondary_hit) = if steam_skin {
+    let (hit, secondary_hit) = if let Some(layout) = &measured {
         let accent = match status {
             InviteStatus::Joinable => super::chat_history::STEAM_FRIEND_IN_GAME,
             InviteStatus::NotOwned => super::chat_history::STEAM_FRIEND_ONLINE,
@@ -1675,8 +1862,7 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
                                id: Id,
                                rect: Rect,
                                icon: &str,
-                               label: &str,
-                               value: &str,
+                               text: &InviteRowText,
                                accent_bar: Option<egui::Color32>| {
             let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), super::Place::Page);
             suppress_outer_ring_if_steam(bp, true, hit.focused);
@@ -1698,22 +1884,13 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
                 let bar = Rect::from_min_size(rect.min, vec2(3.0 * s, rect.height()));
                 p.rect_filled(bar, rad, bar_col);
             }
-            let text_x = rect.left() + 49.0 * s;
-            p.text(pos2(rect.left() + 26.0 * s, rect.center().y), egui::Align2::CENTER_CENTER, icon, super::w::font(22.0 * s), icon_col);
-            let val_w = if value.is_empty() {
-                0.0
-            } else {
-                super::paint::text_width(p, value, super::w::font_semibold(19.0 * s)).min(rect.width() * 0.42)
-            };
-            let label_w = (rect.right() - text_x - val_w - if value.is_empty() { 18.0 * s } else { 34.0 * s }).max(1.0);
-            super::paint::line(p, pos2(text_x, rect.center().y), egui::Align2::LEFT_CENTER, label, super::w::font_semibold(20.0 * s), text_col, label_w);
-            if !value.is_empty() {
-                super::paint::line(p, pos2(rect.right() - 18.0 * s, rect.center().y), egui::Align2::RIGHT_CENTER, value, super::w::font_semibold(19.0 * s), val_col, val_w);
-            }
+            p.text(pos2(rect.left() + text.icon_x, rect.center().y), egui::Align2::CENTER_CENTER,
+                icon, super::w::font(22.0 * s), icon_col);
+            text.paint(p, rect, text_col, val_col);
             hit
         };
-        let main_hit = paint_steam_row(bp, key, main_rect, icons::CONTROLLER, &preview, action, Some(accent));
-        let sec_hit = paint_steam_row(bp, secondary_key, secondary_rect, icons::X, secondary_label, "", None);
+        let main_hit = paint_steam_row(bp, key, main_rect, icons::CONTROLLER, &layout.main_text, Some(accent));
+        let sec_hit = paint_steam_row(bp, secondary_key, secondary_rect, icons::X, &layout.secondary_text, None);
         (main_hit, sec_hit)
     } else {
         let main_hit = compact_row(bp, ui, f, key, main_rect, icons::CONTROLLER, &preview, action);
@@ -1909,10 +2086,10 @@ mod tests {
 
         let mut group_ui = GroupInviteUi::default();
         group_ui.bind_view((origin, false, 4));
-        group_ui.presented = Some((via, 1));
+        group_ui.presented = Some(GroupPresentation { id: via, rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(10.0, 10.0)), first: 1, last: 1 });
         group_ui.frame = Some(2);
         group_ui.bind_view((origin, false, 4));
-        assert_eq!(group_ui.presented, Some((via, 1)));
+        assert_eq!(group_ui.presented.map(|p| (p.id, p.first, p.last)), Some((via, 1, 1)));
         group_ui.bind_view((origin, false, 5));
         assert!(group_ui.presented.is_none() && group_ui.frame.is_none());
     }
@@ -2042,18 +2219,39 @@ mod tests {
         assert_eq!(ui.presentation(&state, a, true).0, 1);
         let pre = a.widget_id(1);
         let join = a.widget_id(3);
-        assert!(!ui.new_operation(pre, 1, true, true));
-        assert!(!ui.new_operation(pre, 2, true, false));
-        assert!(!ui.new_operation(pre, 2, true, true));
-        assert!(ui.new_operation(pre, 3, true, true));
-        assert!(!ui.new_operation(join, 4, true, true));
-        assert!(!ui.new_operation(join, 5, true, false));
-        assert!(ui.new_operation(join, 6, true, true));
+        let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(200.0, 70.0));
+        assert!(!ui.new_operation(pre, rect, 1, true, true));
+        assert!(!ui.new_operation(pre, rect, 2, true, false));
+        assert!(!ui.new_operation(pre, rect, 2, true, true));
+        assert!(ui.new_operation(pre, rect, 3, true, true));
+        assert!(!ui.new_operation(join, rect, 4, true, true));
+        assert!(!ui.new_operation(join, rect, 5, true, false));
+        assert!(ui.new_operation(join, rect, 6, true, true));
         ui.uncertain.push(a.ref_id());
         assert_eq!(ui.presentation(&state, a, true).0, 1); // explicit read-only membership recheck, not Join
         assert_eq!(ui.presentation(&state, b, true).0, 1);
         state.group_invite_previews.insert(b.reference.key(), Err("fixture late".into()));
         assert_eq!(ui.presentation(&state, b, true).0, 1); // old cache cannot satisfy or prevent a fresh nonce
+    }
+
+    #[test]
+    fn w51_group_review_reflows_and_absent_frames_retire_neutral_confirmation() {
+        let mut ui = GroupInviteUi::default();
+        let id = Id::unique("synthetic-group-invite");
+        let other = Id::unique("synthetic-other-invite");
+        let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(200.0, 70.0));
+        let shifted = rect.translate(vec2(0.0, 32.0));
+        assert!(!ui.new_operation(id, rect, 1, true, false));
+        assert!(!ui.new_operation(other, rect, 1, false, false));
+        assert!(!ui.new_operation(id, shifted, 2, true, true));
+        assert!(!ui.new_operation(id, shifted, 3, true, false));
+        assert!(ui.new_operation(id, shifted, 4, true, true));
+        ui.retire_operation(id); // current invite became clipped or unavailable
+        assert!(!ui.new_operation(id, shifted, 5, true, true));
+        assert!(!ui.new_operation(id, shifted, 6, true, false));
+        assert!(!ui.new_operation(id, shifted, 8, true, true)); // no presented frame at 7
+        assert!(!ui.new_operation(id, shifted, 9, true, false));
+        assert!(ui.new_operation(id, shifted, 10, true, true));
     }
 
     #[test]
@@ -2384,6 +2582,12 @@ mod tests {
         assert!(!guard.allow(scope_a, true, Some(stale)));
         // A newer invite after reconnect is accepted.
         assert!(guard.allow(scope_a, true, Some(fresh)));
+        assert!(!guard.allow(scope_a, true, Some(stale)), "reordered old tail stays retired");
+        let offline_tail = Id::unique(("invite", 1_u64, 42_u32, 11_u64));
+        assert!(!guard.allow(scope_a, false, Some(offline_tail)));
+        assert!(!guard.allow(scope_a, true, Some(fresh)), "last online is retired even when the cached tail changed");
+        assert!(!guard.allow(scope_a, true, Some(offline_tail)));
+        assert!(guard.allow(scope_b, true, Some(stale)), "another account has its own scope");
 
         // An invite already cached when opening offline is also retired across reconnect.
         let mut offline_open = InviteGuard::default();
@@ -2454,6 +2658,9 @@ mod tests {
         assert!(is_expired(10_000, 0));
         assert!(!is_expired(10_000, 10_000 + INVITE_MAX_AGE_SECS));
         assert!(is_expired(10_000, 10_000 + INVITE_MAX_AGE_SECS + 1));
+        assert_eq!(invite_expiry_delay(10_000, 10_000 + INVITE_MAX_AGE_SECS), Some(std::time::Duration::from_secs(1)));
+        assert!(invite_expiry_delay(10_000, 10_000 + INVITE_MAX_AGE_SECS + 1).is_none());
+        assert!(invite_expiry_delay(10_001, 10_000).is_none());
     }
 
     #[test]
@@ -2521,6 +2728,39 @@ mod tests {
         assert!(!guard.already_presented(shifted, 7));
         guard.reset_input();
         assert!(!guard.already_presented(shifted, 7));
+    }
+
+    #[test]
+    fn w51_steam_invite_measures_both_localized_decisions_at_100_to_150_percent() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let title = "Fixture invitation — very long display title ".repeat(8);
+        let action = "Просмотреть сведения об игре и приглашении";
+        let dismiss = "Отклонить это приглашение на устройстве";
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let wide = Rect::from_min_size(pos2(10.0, 10.0), vec2(880.0, 420.0));
+            let normal = steam_invite_layout(ui.painter(), wide, 1.0, "Invitation", "Accept", "Decline").unwrap();
+            assert!(normal.primary.right() < normal.secondary.left());
+            for (width, s) in [(600.0, 1.0), (440.0, 1.25), (360.0, 1.5)] {
+                let area = Rect::from_min_size(pos2(10.0, 10.0), vec2(width, 580.0));
+                let layout = steam_invite_layout(ui.painter(), area, s, &title, action, dismiss).unwrap();
+                assert!(area.contains_rect(layout.primary) && area.contains_rect(layout.secondary));
+                assert!(!layout.primary.intersect(layout.secondary).is_positive());
+                assert_eq!(layout.main_text.action.as_ref().unwrap().job.text, action);
+                assert!(!layout.main_text.action.as_ref().unwrap().elided);
+                assert_eq!(layout.secondary_text.label.job.text, dismiss);
+                assert!(!layout.secondary_text.label.elided);
+                let (preview, caption) = layout.main_text.bounds(layout.primary);
+                let caption = caption.unwrap();
+                assert!(layout.primary.contains_rect(preview) && layout.primary.contains_rect(caption));
+                assert!(!preview.intersect(caption).is_positive());
+                assert!(layout.secondary.contains_rect(layout.secondary_text.bounds(layout.secondary).0));
+                assert!(layout.primary.top() - 12.0 * s >= area.top() + 40.0 * s);
+            }
+            let tiny = Rect::from_min_size(pos2(10.0, 10.0), vec2(360.0, 80.0));
+            assert!(steam_invite_layout(ui.painter(), tiny, 1.5, &title, action, dismiss).is_none());
+        });
+        out.textures_delta.clear();
     }
 
     #[test]
