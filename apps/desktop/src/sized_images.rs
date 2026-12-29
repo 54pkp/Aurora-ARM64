@@ -30,6 +30,9 @@ const MAX_IMAGE_DIM: u32 = 32768;
 const MAX_IMAGE_ALLOC: u64 = 64 << 20;
 const MAX_QUEUED_JOBS: usize = 32;
 const IDLE_PENDING: Duration = Duration::from_millis(650);
+// An event-driven view may otherwise never poll again while a decode sits in
+// the queue. Renew visible demand before the idle lease, without frame polling.
+const PENDING_REPAINT: Duration = Duration::from_millis(325);
 const DEMAND_SWEEP: Duration = Duration::from_millis(200);
 const SOURCE_RETRY: Duration = Duration::from_millis(96);
 const MAX_SOURCE_RETRIES: usize = 512;
@@ -701,17 +704,24 @@ impl ImageLoader for SizedLoader {
         let (probe, mut reservation) = {
             let now = Instant::now();
             let mut map = self.entries.lock().unwrap();
-            let mut expired_failed = false;
+            let mut retire = false;
             match map.get_mut(uri) {
                 Some(Entry::Probing(_)) => {
                     ctx.request_repaint_after(Duration::from_millis(33));
                     return Ok(ImagePoll::Pending { size: None });
                 }
-                Some(Entry::Pending { waiters, last_demand, .. }) => {
+                Some(Entry::Pending { waiters, last_demand, .. })
+                    if now.saturating_duration_since(*last_demand) < IDLE_PENDING =>
+                {
                     *last_demand = now;
                     push_unique_waiter(waiters, ctx);
+                    drop(map);
+                    ctx.request_repaint_after(PENDING_REPAINT);
                     return Ok(ImagePoll::Pending { size: None });
                 }
+                // A return to this card after the idle cutoff is a new
+                // demand, not permission for an old job to publish.
+                Some(Entry::Pending { .. }) => retire = true,
                 Some(Entry::Ready(image, at)) => {
                     *at = now;
                     return Ok(ImagePoll::Ready { image: image.clone() });
@@ -720,11 +730,11 @@ impl ImageLoader for SizedLoader {
                     if now.saturating_duration_since(*at) < FAILED_TTL {
                         return Err(LoadError::Loading(e.clone()));
                     }
-                    expired_failed = true;
+                    retire = true;
                 }
                 None => {}
             }
-            if expired_failed {
+            if retire {
                 map.remove(uri);
             }
             if let Some(remaining) = self.source_retry.lock().unwrap().remaining(url, now) {
@@ -768,8 +778,12 @@ impl ImageLoader for SizedLoader {
                 map.insert(uri.to_owned(), Entry::Pending {
                     job: request, waiters: Vec::new(), last_demand: Instant::now(),
                 });
-                match self.jobs.lock().unwrap().try_send(job) {
-                    Ok(()) => {}
+                let queued = self.jobs.lock().unwrap().try_send(job);
+                match queued {
+                    Ok(()) => {
+                        drop(map);
+                        ctx.request_repaint_after(PENDING_REPAINT);
+                    }
                     Err(TrySendError::Full(_)) => {
                         // One source has one earliest retry, even across different fit sizes.
                         map.remove(uri);
@@ -778,8 +792,10 @@ impl ImageLoader for SizedLoader {
                     }
                     Err(TrySendError::Disconnected(_)) => {
                         let now = Instant::now();
-                        map.insert(uri.to_string(), Entry::Failed("no decoder".into(), now));
+                        let error = "no decoder".to_owned();
+                        map.insert(uri.to_string(), Entry::Failed(error.clone(), now));
                         evict_sized_entries(&mut map, Some(uri), now, MAX_READY_BYTES, MAX_READY_ENTRIES, MAX_FAILED_ENTRIES);
+                        return Err(LoadError::Loading(error));
                     }
                 }
                 Ok(ImagePoll::Pending { size: None })
@@ -1243,6 +1259,85 @@ mod admission_tests {
         Arc::new(DecodeRequest { reservation: Mutex::new(Reservation::acquire(meter, n).unwrap()), source: String::new(),
             bytes: egui::load::Bytes::Static(&[]), cover:false, blur:Blur::None, w:1,h:1 })
     }
+    const W52_SOURCE: &str = "https://fixture.invalid/cover.png";
+
+    struct W52Bytes;
+    impl egui::load::BytesLoader for W52Bytes {
+        fn id(&self) -> &str { "w52-offline-cover-fixture" }
+        fn load(&self, _: &egui::Context, uri: &str) -> egui::load::BytesLoadResult {
+            assert_eq!(uri, W52_SOURCE);
+            Ok(BytesPoll::Ready {
+                bytes: egui::load::Bytes::Static(b"synthetic queued bytes; no decoder"),
+                size: None,
+                mime: None,
+            })
+        }
+        fn forget(&self, _: &str) {}
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+
+    fn w52_suspended_queue() -> (SizedLoader, Receiver<Job>) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(MAX_QUEUED_JOBS);
+        (SizedLoader {
+            entries: Default::default(),
+            jobs: Mutex::new(tx),
+            meter: Default::default(),
+            swept: Mutex::new(Instant::now()),
+            source_retry: Default::default(),
+        }, rx)
+    }
+
+    #[test]
+    fn w52_visible_queued_cover_keeps_an_idle_view_awake_and_retires_old_generation() {
+        let ctx = egui::Context::default();
+        ctx.add_bytes_loader(Arc::new(W52Bytes));
+        let (loader, rx) = w52_suspended_queue();
+        let uri = ui::widgets::sized_url(W52_SOURCE, egui::vec2(96.0, 96.0), false);
+
+        // Drain initialization repaints; thereafter the only timed repaint
+        // comes from loading the visible cover, with no worker or real I/O.
+        for _ in 0..3 { ctx.run_ui(Default::default(), |_| {}).textures_delta.clear(); }
+        let visible_poll = || {
+            let out = ctx.run_ui(Default::default(), |ui| {
+                assert!(matches!(loader.load(ui.ctx(), &uri, SizeHint::default()),
+                    Ok(ImagePoll::Pending { .. })));
+            });
+            let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            assert!(delay > Duration::ZERO && delay <= PENDING_REPAINT, "pending cover wake: {delay:?}");
+        };
+        visible_poll(); // admission must arm a wake while the worker is stalled
+        let old = rx.try_recv().ok().expect("first decode job");
+        visible_poll(); // a cache hit must rearm it without a second job
+        assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+
+        {
+            let mut entries = loader.entries.lock().unwrap();
+            let Some(Entry::Pending { last_demand, .. }) = entries.get_mut(&uri) else {
+                panic!("cover must still be pending");
+            };
+            *last_demand = Instant::now() - IDLE_PENDING;
+        }
+        visible_poll(); // returning after the cutoff must not revive the old request
+        let replacement = rx.try_recv().ok().expect("one replacement decode job");
+        assert!(old.request.upgrade().is_none());
+        assert!(replacement.request.upgrade().is_some());
+        assert_eq!(loader.meter.lock().unwrap().jobs, 1);
+    }
+
+    #[test]
+    fn w52_decoder_disconnection_reports_terminal_error_without_another_frame() {
+        let ctx = egui::Context::default();
+        ctx.add_bytes_loader(Arc::new(W52Bytes));
+        let (loader, rx) = w52_suspended_queue();
+        drop(rx);
+        let uri = ui::widgets::sized_url(W52_SOURCE, egui::vec2(96.0, 96.0), false);
+        assert!(matches!(loader.load(&ctx, &uri, SizeHint::default()),
+            Err(LoadError::Loading(error)) if error == "no decoder"));
+        assert!(!loader.has_pending());
+        assert_eq!(loader.meter.lock().unwrap().jobs, 0);
+    }
+
     #[test]
     fn reservation_is_bounded_and_generational() {
         let meter = Arc::new(Mutex::new(LimitsUsed::default()));
