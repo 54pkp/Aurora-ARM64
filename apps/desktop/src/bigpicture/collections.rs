@@ -2160,6 +2160,18 @@ fn numbered_title(index: usize, title: &str) -> String {
     format!("{} · {title}", index + 1)
 }
 
+fn dynamic_collection_row_id(owner: SteamId, index: usize,
+    dynamic: &[crate::builtin::library::archive::DynamicCollection]) -> Id {
+    let col = &dynamic[index];
+    if !col.id.is_empty() && dynamic.iter().filter(|entry| entry.id == col.id).count() == 1 {
+        // The archive key survives a display-name change and a change in order.
+        Id::unique(("device-dynamic-key", owner, col.id.as_str()))
+    } else {
+        // An ambiguous/missing key must not alias another read-only disclosure.
+        Id::unique(("device-dynamic-unbound", owner, index, col.id.as_str(), col.name.as_str()))
+    }
+}
+
 fn dynamic_collection_row_label(col: &crate::builtin::library::archive::DynamicCollection) -> String {
     collection_label(&col.title(), col.games.len())
 }
@@ -2976,13 +2988,14 @@ struct AccountCreateEditor {
     filter: String,
     page: usize,
     keyboard: Option<CreateField>,
+    keyboard_return: Option<CreateField>,
     error: Option<&'static str>,
     attempted_frame: Option<u64>,
 }
 impl AccountCreateEditor {
     fn new(owner: SteamId, page_epoch: u64) -> Self {
         Self { owner, page_epoch, shelf: None, candidates: None, selected: Default::default(),
-            name: String::new(), filter: String::new(), page: 0, keyboard: None, error: None, attempted_frame: None }
+            name: String::new(), filter: String::new(), page: 0, keyboard: None, keyboard_return: None, error: None, attempted_frame: None }
     }
     fn bound(&self, owner: SteamId, page_epoch: u64) -> bool {
         owner != 0 && self.owner == owner && self.page_epoch == page_epoch
@@ -3010,6 +3023,19 @@ impl AccountCreateEditor {
         !self.selected.is_empty() && self.selected.len() <= local::MAX_CREATE_MEMBERS
             && self.selected.iter().all(|member| !matches!(member, Member::Legacy(_))
                 && resolve_collection_member(self.owner, member, rows).is_some())
+    }
+    fn field_id(&self, field: CreateField) -> Id {
+        let tag: u8 = if field == CreateField::Name { 1 } else { 2 };
+        Id::unique(("w09-local-collection", self.owner, self.page_epoch, tag, 0u64))
+    }
+    fn rearm_target(&self, cancel: Id) -> Id {
+        self.keyboard_return.map_or(cancel, |field| self.field_id(field))
+    }
+    fn finish_keyboard(&mut self, field: CreateField, query_changed: bool) -> Id {
+        self.keyboard = None;
+        self.keyboard_return = Some(field);
+        if query_changed { self.page = 0; }
+        self.field_id(field)
     }
     fn name_or_filter(&mut self, field: CreateField) -> &mut String {
         match field { CreateField::Name => &mut self.name, CreateField::Filter => &mut self.filter }
@@ -3052,7 +3078,9 @@ fn draw_account_create_editor(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, e
     };
     let clip = card.intersect(ui.clip_rect()).intersect(screen);
     let active = preview_ui_active(ui);
-    let ready = preview_input_ready(&mut bp.local_groups.preview_input, &mut bp.focus, ui, cancel_id);
+    let ready = preview_input_ready(&mut bp.local_groups.preview_input, &mut bp.focus, ui,
+        editor.rearm_target(cancel_id));
+    if ready && editor.keyboard.is_none() { editor.keyboard_return = None; }
     let keyboard = editor.keyboard;
     let allowed = active && ready && keyboard.is_none();
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(card));
@@ -3067,8 +3095,8 @@ fn draw_account_create_editor(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, e
         &format!("{} · {}", t!("New collection"), t!("Local")), ui::widgets::font_semibold(24.0 * s),
         SpPalette::HIGH_EMPHASIS, width);
     let id = |tag: u8, key: u64| Id::unique(("w09-local-collection", editor.owner, editor.page_epoch, tag, key));
-    let name_id = id(1, 0);
-    let filter_id = id(2, 0);
+    let name_id = editor.field_id(CreateField::Name);
+    let filter_id = editor.field_id(CreateField::Filter);
     let name_label = if editor.name.is_empty() { t!("Collection name").to_owned() }
         else { format!("{}: {}", t!("Collection name"), editor.name) };
     let filter_label = if editor.filter.is_empty() { t!("Search").to_owned() }
@@ -3137,6 +3165,7 @@ fn draw_account_create_editor(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, e
             let nav = super::osk::OskInput { dir: bp.focus.last_dir, confirm: ready && bp.focus.take_press(),
                 x: f.x, y: f.y, lt: f.lt, rt: f.rt, lb: f.lb, rb: f.rb, ..Default::default() };
             bp.focus.pause_frame();
+            let previous_query = (field == CreateField::Filter).then(|| editor.filter.clone());
             let text = editor.name_or_filter(field);
             bp.osk.sync_target(field_id, text);
             if ready {
@@ -3148,13 +3177,33 @@ fn draw_account_create_editor(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, e
                     if result.hide || result.submitted { close = true; break; }
                 }
                 if text.chars().count() > 128 { *text = text.chars().take(128).collect(); }
-                if close {
-                    editor.keyboard = None;
-                    bp.osk.reset_focus();
-                    bp.focus.current = Some(field_id);
-                    bp.local_groups.preview_input = PreviewInput::default();
+                let query_changed = previous_query.as_ref().is_some_and(|old| old.as_str() != text.as_str());
+                if !close {
+                    // The underlying field is disabled while typing. Keep the
+                    // actual text and caret visible in the space above the OSK.
+                    let keyboard_top = screen.bottom() - super::osk::overlay_height_for_ctx(ui.ctx(), screen, s, &bp.osk);
+                    let bottom = keyboard_top - gap;
+                    let field = Rect::from_min_max(
+                        pos2(card.left() + pad, (bottom - h).max(screen.top() + gap)),
+                        pos2(card.right() - pad, bottom));
+                    if field.is_positive() && field.height() >= 20.0 * s {
+                        let p = ui.painter().with_clip_rect(field.intersect(screen).intersect(ui.clip_rect()));
+                        p.rect_filled(field, 4.0, SpPalette::GREYNEUTRAL_3);
+                        let inner = field.shrink2(vec2(12.0 * s, 3.0 * s));
+                        let placeholder = if previous_query.is_some() { t!("Search") } else { t!("Collection name") };
+                        super::osk::paint_single_line_field(&p, inner, text, placeholder,
+                            ui::widgets::font_semibold(18.0 * s), &f.t, f.now, true, bp.osk.caret, bp.osk.selected_all);
+                    }
                 }
-                if field == CreateField::Filter { editor.page = 0; }
+                if close {
+                    let returned = editor.finish_keyboard(field, query_changed);
+                    bp.osk.reset_focus();
+                    bp.focus.current = Some(returned);
+                    bp.focus.by_pointer = false;
+                    bp.local_groups.preview_input = PreviewInput::default();
+                } else if query_changed {
+                    editor.page = 0;
+                }
             }
             ui.ctx().request_repaint();
         }
@@ -3162,6 +3211,7 @@ fn draw_account_create_editor(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, e
     }
     if let Some(field) = requested {
         editor.keyboard = Some(field);
+        editor.keyboard_return = None;
         bp.osk.reset_focus();
         bp.local_groups.preview_input = PreviewInput::default();
         bp.focus.pause_frame();
@@ -3546,7 +3596,7 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
                 let col = i % cols;
                 let r_idx = i / cols;
                 let tr = Rect::from_min_size(pos2(left + col as f32 * (tile_side + gap), y + r_idx as f32 * (tile_side + gap)), vec2(tile_side, tile_side));
-                let id = Id::unique(("device-dynamic-row", owner, i, col_entry.id.as_str(), col_entry.name.as_str()));
+                let id = dynamic_collection_row_id(owner, i, &dynamic);
                 let collage: Vec<AppId> = col_entry.games.iter().copied().take(4).collect();
                 if paint_steam_collection_tile(bp, ui, id, tr, &col_entry.title(), &format!("({})", col_entry.games.len()), &collage, false, true, true, vs).activated {
                     clicked_dynamic = Some(dynamic_collection_readonly_toast(col_entry));
@@ -3619,7 +3669,7 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
 
             let mut clicked_dynamic: Option<String> = None;
             for (i, col) in dynamic.iter().enumerate() {
-                let id = Id::unique(("device-dynamic-row", owner, i, col.id.as_str(), col.name.as_str()));
+                let id = dynamic_collection_row_id(owner, i, &dynamic);
                 let label = dynamic_collection_row_label(col);
                 let hint = dynamic_collection_row_hint(col);
                 if collection_row(bp, ui, f, id, rect(y), icons::FUNNEL, &label, &hint).activated {
@@ -4129,6 +4179,30 @@ mod tests {
         insert_create_candidate(&mut map, owned);
         insert_create_candidate(&mut map, shortcut);
         assert!(map[&7].is_none());
+    }
+
+    #[test]
+    fn w50_create_keyboard_rearms_origin_and_only_resets_page_for_changed_query() {
+        let mut editor = AccountCreateEditor::new(41, 99);
+        let cancel = Id::new("cancel");
+        editor.page = 3;
+        editor.name = "Long collection name".into();
+        editor.filter = "party".into();
+        editor.selected.insert(Member::Steam(7));
+        assert_eq!(editor.rearm_target(cancel), cancel);
+        editor.keyboard = Some(CreateField::Filter);
+        let prior = editor.field_id(CreateField::Filter);
+        assert_eq!(editor.finish_keyboard(CreateField::Filter, false), prior);
+        assert_eq!(editor.rearm_target(cancel), prior);
+        assert_eq!(editor.page, 3);
+        assert_eq!(editor.keyboard, None);
+        assert!(editor.selected.contains(&Member::Steam(7)));
+        assert_eq!(editor.name, "Long collection name");
+        editor.keyboard = Some(CreateField::Filter);
+        editor.filter = "other".into();
+        editor.finish_keyboard(CreateField::Filter, true);
+        assert_eq!(editor.page, 0);
+        assert_ne!(editor.rearm_target(cancel), AccountCreateEditor::new(41, 100).field_id(CreateField::Filter));
     }
 
     #[test]
@@ -4835,6 +4909,22 @@ mod tests {
         assert!(local.draft.is_empty());
         assert_eq!(local.revision, 0);
         assert_eq!(local.reveal_group, Some(GroupReturn::Group(12)));
+    }
+
+    #[test]
+    fn w50_dynamic_collection_focus_follows_unique_archive_key() {
+        use crate::builtin::library::archive::DynamicCollection;
+        let entry = |key: &str, name: &str| DynamicCollection {
+            id: key.into(), name: name.into(), games: vec![], rule_spec: None,
+        };
+        let before = vec![entry("a", "first"), entry("b", "second")];
+        let after = vec![entry("b", "second"), entry("a", "renamed")];
+        let key = dynamic_collection_row_id(41, 0, &before);
+        assert_eq!(key, dynamic_collection_row_id(41, 1, &after));
+        assert_ne!(key, dynamic_collection_row_id(42, 1, &after));
+        let duplicate = vec![entry("a", "same"), entry("a", "same")];
+        assert_ne!(dynamic_collection_row_id(41, 0, &duplicate), dynamic_collection_row_id(41, 1, &duplicate));
+        assert_ne!(key, dynamic_collection_row_id(41, 0, &duplicate));
     }
 
     #[test]
