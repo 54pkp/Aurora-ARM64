@@ -67,8 +67,8 @@ fn w15_exit_evidence_separates_signal_stop_no_window_and_unknown() {
 
 /// Minimum observed active runtime before a clean exit (`code == Some(0)`)
 /// without a verified game window is treated as a quiet exit rather than a
-/// launch failure. Immediate wrapper exits and any non-zero/signal exit still
-/// surface an error.
+/// launch failure. An unobserved exit tail cannot satisfy this minimum;
+/// immediate wrapper exits and any non-zero/signal exit still surface an error.
 pub(super) const CLEAN_EXIT_MIN_RUNTIME: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -79,15 +79,19 @@ pub(super) enum Change {
     Stopped,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ActiveWitness {
+    LiveLeader,
+    DetachedScope,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     started: bool,
     done: bool,
     quiet: Option<Duration>,
-    first_active: Option<Duration>,
-    last_active: Option<Duration>,
-    saw_live: bool,
-    first_exit_after_live: Option<Duration>,
+    last_active: Option<(Duration, ActiveWitness)>,
+    sampled_runtime: Duration,
 }
 
 impl State {
@@ -101,16 +105,26 @@ impl State {
     }
 
     fn active_runtime(&self) -> Duration {
-        let Some(first) = self.first_active else {
-            return Duration::ZERO;
+        self.sampled_runtime
+    }
+
+    fn sample_runtime(&mut self, elapsed: Duration, leader: Leader, scope: Scope, cancelled: bool) {
+        // Credit only adjacent positive observations with the same witness.
+        // The first read of an exited leader is not an exit timestamp, even if
+        // a detached member is now alive. Start a separate scope span there.
+        // Unknown/empty evidence and cancellation break the previous span.
+        let witness = match (cancelled, leader, scope) {
+            (false, Leader::Live, _) => Some(ActiveWitness::LiveLeader),
+            (false, Leader::Exited(_), Scope::Active) => Some(ActiveWitness::DetachedScope),
+            _ => None,
         };
-        let last = match (self.last_active, self.first_exit_after_live) {
-            (Some(a), Some(b)) => a.max(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => first,
-        };
-        last.saturating_sub(first)
+        if let Some(witness) = witness
+            && let Some((previous, prior_witness)) = self.last_active
+            && prior_witness == witness
+        {
+            self.sampled_runtime = self.sampled_runtime.saturating_add(elapsed.saturating_sub(previous));
+        }
+        self.last_active = witness.map(|witness| (elapsed, witness));
     }
 
     pub(super) fn observe(&mut self, elapsed: Duration, leader: Leader, scope: Scope, windows: Windows, cancelled: bool) -> Option<Change> {
@@ -124,13 +138,7 @@ impl State {
         if self.done {
             return None;
         }
-        if !cancelled && (leader == Leader::Live || scope == Scope::Active) {
-            self.first_active.get_or_insert(elapsed);
-            self.last_active = Some(elapsed);
-            if leader == Leader::Live {
-                self.saw_live = true;
-            }
-        }
+        self.sample_runtime(elapsed, leader, scope, cancelled);
         if !self.started && (!cancelled || owned_peer) && leader != Leader::Unknown && scope == Scope::Active && windows == Windows::Game {
             self.started = true;
             self.quiet = None;
@@ -140,9 +148,6 @@ impl State {
             self.quiet = None;
             return None;
         };
-        if !cancelled && self.saw_live {
-            self.first_exit_after_live.get_or_insert(elapsed);
-        }
         if scope != Scope::Empty || windows != Windows::Empty {
             self.quiet = None;
             return None;
@@ -264,16 +269,28 @@ fn xwayland_proton_match(node: &Value, app_id: u32) -> Option<ProtonMatch> {
 // Floating alone is not proof. Reject explicit secondary roles and never use titles.
 fn native_toplevel(node: &Value) -> bool {
     if !matches!(node["type"].as_str(), Some("con" | "floating_con"))
-        || node["dialog"] == true || node["popup"] == true
+        || node["dialog"] == true || node["popup"] == true || node["sticky"] == true
+        || matches!(node["scratchpad_state"].as_str(), Some("fresh" | "changed"))
         || !node["transient_for"].is_null() || !node["window_properties"]["transient_for"].is_null()
     {
         return false;
     }
-    [
-        &node["window_role"], &node["window_type"], &node["shell_role"], &node["xdg_role"],
-        &node["window_properties"]["window_role"], &node["window_properties"]["window_type"],
-    ].into_iter().all(|role| !matches!(role.as_str(),
-        Some("dialog" | "popup" | "popup_menu" | "menu" | "tooltip" | "xdg_popup")))
+    // Apply the explicit secondary-role exclusions to direct scope members
+    // as well as the fullscreen bridge. Missing metadata is still allowed;
+    // titles and app labels never imply a splash or a prompt.
+    const SECONDARY_ROLES: [&str; 12] = [
+        "dialog", "splash", "popup", "pop-up", "utility", "notification",
+        "popup_menu", "menu", "tooltip", "xdg_popup", "sticky", "prompt",
+    ];
+    [node, &node["window_properties"]].into_iter().all(|props| {
+        props["override_redirect"] != true
+            && props["override_redirect"].as_u64() != Some(1)
+            && ["window_role", "window_type", "shell_role", "xdg_role"].into_iter().all(|field| {
+                !props[field].as_str().is_some_and(|role| {
+                    SECONDARY_ROLES.iter().any(|secondary| role.trim().eq_ignore_ascii_case(secondary))
+                })
+            })
+    })
 }
 
 const NATIVE_HINT_TTL: Duration = Duration::from_millis(350);
@@ -1006,6 +1023,94 @@ mod tests {
     }
 
     #[test]
+    fn native_explicit_auxiliaries_never_seed_or_consume_game_evidence() {
+        let now = Instant::now();
+        let members = BTreeSet::from([242]);
+        for fields in [
+            json!({"window_role":"sPlAsH"}),
+            json!({"window_properties":{"window_type":"UTILITY"}}),
+            json!({"shell_role":"notification"}),
+            json!({"sticky":true}),
+            json!({"xdg_role":"prompt"}),
+            json!({"window_type":"pop-up"}),
+            json!({"transient_for":15}),
+            json!({"scratchpad_state":"fresh"}),
+            json!({"window_properties":{"override_redirect":1}}),
+        ] {
+            let mut node = view("xdg_shell");
+            node["rect"] = json!({"width":960,"height":540});
+            node["app_id"] = json!("steam_app_42");
+            for (field, value) in fields.as_object().unwrap() {
+                node[field.as_str()] = value.clone();
+            }
+            let mut hints = FullscreenHints::default();
+            hints.record("new", &node, now);
+            hints.record("fullscreen_mode", &node, now);
+            assert!(hints.recent(now).is_empty(), "{fields}");
+
+            let mut views = Views::default();
+            let mut state = State::default();
+            for (ms, visible) in [(0, true), (100, false)] {
+                node["visible"] = json!(visible);
+                if !visible {
+                    node["fullscreen_mode"] = json!(0);
+                }
+                // Even a stale externally supplied hint for the same key
+                // cannot authorize a currently explicit auxiliary.
+                let windows = views.inspect_snapshot(42, &tree(node.clone()), &members, &[(55,242)], |pid| pid == 242);
+                assert_eq!(windows, Windows::Other, "{fields}, visible={visible}");
+                assert!(views.known());
+                assert!(views.direct_games.is_empty());
+                assert_eq!(views.unique_direct_view(), None);
+                assert_eq!(state.observe(Duration::from_millis(ms), Leader::Live, Scope::Active, windows, false), None);
+            }
+            let windows = views.inspect(&json!({"type":"root","nodes":[]}), &BTreeSet::new(), |_| false);
+            assert_eq!(windows, Windows::Empty);
+            assert_eq!(state.observe(Duration::from_millis(200), Leader::Exited(Some(0)), Scope::Empty, windows, false), None);
+            assert_eq!(state.observe(Duration::from_millis(2200), Leader::Exited(Some(0)), Scope::Empty, windows, false), Some(Change::Failed(Some(0))));
+            assert!(!state.started());
+        }
+    }
+
+    #[test]
+    fn same_pid_native_splash_waits_for_main_and_cancel_requires_fresh_peer() {
+        let members = BTreeSet::from([242]);
+        let mut auxiliary = view("xdg_shell");
+        auxiliary["window_type"] = json!("splash");
+        auxiliary["rect"] = json!({"width":960,"height":540});
+        let mut views = Views::default();
+        let mut normal = State::default();
+        let mut cancelled = State::default();
+        let windows = views.inspect_for_app(42, &tree(auxiliary.clone()), &members, |pid| pid == 242);
+        assert_eq!(windows, Windows::Other);
+        assert_eq!(views.unique_direct_view(), None);
+        assert_eq!(normal.observe(Duration::ZERO, Leader::Live, Scope::Active, windows, false), None);
+        assert_eq!(cancelled.observe(Duration::ZERO, Leader::Live, Scope::Active, windows, false), None);
+        assert_eq!(cancelled.observe_scoped(Duration::from_millis(100), Leader::Live, Scope::Active, windows, true, false), None);
+
+        // The real non-fullscreen main window of the same process passes
+        // ordinary tiled/size rules; its title is not role metadata.
+        let mut main = view("xdg_shell");
+        main["id"] = json!(56);
+        main["name"] = json!("Splash Utility");
+        main["fullscreen_mode"] = json!(0);
+        main["rect"] = json!({"width":960,"height":540});
+        main["sticky"] = json!(false);
+        main["scratchpad_state"] = json!("none");
+        let windows = views.inspect_for_app(42, &json!({"type":"root","nodes":[auxiliary,main]}), &members, |pid| pid == 242);
+        assert_eq!(windows, Windows::Game);
+        assert_eq!(views.direct_games, members);
+        assert_eq!(views.unique_direct_view(), Some((56,242)));
+        assert_eq!(normal.observe(Duration::from_millis(200), Leader::Live, Scope::Active, windows, false), Some(Change::Started));
+        assert_eq!(normal.observe(Duration::from_millis(300), Leader::Live, Scope::Active, windows, false), None);
+        assert_eq!(cancelled.observe_scoped(Duration::from_millis(200), Leader::Live, Scope::Active, windows, true, false), None);
+        assert_eq!(cancelled.observe_scoped(Duration::from_millis(300), Leader::Live, Scope::Unknown, windows, true, true), None);
+        assert_eq!(cancelled.observe_scoped(Duration::from_millis(400), Leader::Live, Scope::Active, windows, true, true), Some(Change::Started));
+        assert_eq!(cancelled.observe(Duration::from_millis(500), Leader::Exited(Some(0)), Scope::Empty, Windows::Empty, true), Some(Change::Stopped));
+        assert_eq!(cancelled.observe_scoped(Duration::from_millis(600), Leader::Live, Scope::Active, windows, true, true), None);
+    }
+
+    #[test]
     fn w35_native_flash_survives_early_reads_but_not_expiry_close_or_reuse() {
         let t0 = Instant::now();
         let mut hints = FullscreenHints::default();
@@ -1059,6 +1164,8 @@ mod tests {
         assert!(!s.started());
         assert_eq!(s.observe(Duration::from_secs(35), Leader::Exited(Some(0)), Scope::Empty, Windows::Empty, false), None);
 
+        assert_eq!(s.active_runtime(), Duration::from_secs(15));
+
         // 2. Detached Proton child: wrapper exits 0 at 1s, cgroup stays Active for 30s.
         let mut detached = State::default();
         assert_eq!(detached.observe(Duration::ZERO, Leader::Live, Scope::Active, Windows::Empty, false), None);
@@ -1069,6 +1176,65 @@ mod tests {
             detached.observe(Duration::from_secs(33), Leader::Exited(Some(0)), Scope::Empty, Windows::Empty, false),
             Some(Change::CleanExit)
         );
+        assert_eq!(detached.active_runtime(), Duration::from_secs(29));
+    }
+
+    #[test]
+    fn delayed_observed_exit_does_not_count_unseen_runtime_even_with_detached_member() {
+        for has_detached_member in [false, true] {
+            let mut state = State::default();
+            let read = |state: &mut State, ms, leader, scope, windows| {
+                state.observe(Duration::from_millis(ms), leader, scope, windows, false)
+            };
+            assert_eq!(read(&mut state, 0, Leader::Live, Scope::Active, Windows::Empty), None);
+            assert_eq!(read(&mut state, 500, Leader::Live, Scope::Active, Windows::Other), None);
+            let exit = Leader::Exited(Some(0));
+            let (quiet_at, witnessed_ms) = if has_detached_member {
+                assert_eq!(read(&mut state, 20000, exit, Scope::Active, Windows::Other), None);
+                assert_eq!(read(&mut state, 20100, exit, Scope::Active, Windows::Other), None);
+                (20200, 600)
+            } else {
+                (20000, 500)
+            };
+            assert_eq!(read(&mut state, quiet_at, exit, Scope::Empty, Windows::Empty), None);
+            assert_eq!(state.active_runtime(), Duration::from_millis(witnessed_ms));
+            assert_eq!(read(&mut state, quiet_at+1999, exit, Scope::Empty, Windows::Empty), None);
+            assert_eq!(read(&mut state, quiet_at+2000, exit, Scope::Empty, Windows::Empty), Some(Change::Failed(Some(0))));
+            assert!(!state.started());
+        }
+    }
+
+    #[test]
+    fn witness_handoff_and_unknown_read_break_active_spans() {
+        let mut state = State::default();
+        let exit = Leader::Exited(Some(0));
+        for (ms, leader, scope, windows) in [
+            (0, Leader::Live, Scope::Unknown, Windows::Empty),
+            (1000, Leader::Live, Scope::Unknown, Windows::Other),
+            (10000, exit, Scope::Active, Windows::Other),
+            (11000, exit, Scope::Active, Windows::Other),
+            (12000, exit, Scope::Unknown, Windows::Unknown),
+            (25000, exit, Scope::Active, Windows::Other),
+            (26000, exit, Scope::Active, Windows::Other),
+            (27000, exit, Scope::Empty, Windows::Empty),
+        ] {
+            assert_eq!(state.observe(Duration::from_millis(ms), leader, scope, windows, false), None);
+        }
+        assert_eq!(state.active_runtime(), Duration::from_secs(3));
+        assert_eq!(state.observe(Duration::from_secs(29), exit, Scope::Empty, Windows::Empty, false), Some(Change::Failed(Some(0))));
+    }
+
+    #[test]
+    fn clean_exit_threshold_counts_positive_witness_only_once() {
+        for (ms, expected) in [(7999, Change::Failed(Some(0))), (8000, Change::CleanExit)] {
+            let mut state = State::default();
+            let exit = Leader::Exited(Some(0));
+            assert_eq!(state.observe(Duration::ZERO, Leader::Live, Scope::Active, Windows::Empty, false), None);
+            assert_eq!(state.observe(Duration::from_millis(ms), Leader::Live, Scope::Active, Windows::Other, false), None);
+            assert_eq!(state.observe(Duration::from_secs(20), exit, Scope::Empty, Windows::Empty, false), None);
+            assert_eq!(state.active_runtime(), Duration::from_millis(ms));
+            assert_eq!(state.observe(Duration::from_secs(22), exit, Scope::Empty, Windows::Empty, false), Some(expected));
+        }
     }
 
     #[test]
@@ -1086,7 +1252,9 @@ mod tests {
         for code in [Some(1), Some(42), Some(126), Some(127), Some(255), None] {
             let mut crashed = State::default();
             assert_eq!(crashed.observe(Duration::ZERO, Leader::Live, Scope::Active, Windows::Other, false), None);
+            assert_eq!(crashed.observe(Duration::from_secs(15), Leader::Live, Scope::Active, Windows::Other, false), None);
             assert_eq!(crashed.observe(Duration::from_secs(30), Leader::Exited(code), Scope::Empty, Windows::Empty, false), None);
+            assert_eq!(crashed.active_runtime(), Duration::from_secs(15));
             assert_eq!(
                 crashed.observe(Duration::from_secs(32), Leader::Exited(code), Scope::Empty, Windows::Empty, false),
                 Some(Change::Failed(code))
