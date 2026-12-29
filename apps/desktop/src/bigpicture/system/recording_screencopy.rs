@@ -93,16 +93,47 @@ impl Capture {
         let actual_encoder=Arc::new(AtomicU8::new(0));let report_encoder=actual_encoder.clone();
         let bin=path.to_owned();
         let expects_audio=grant.audio.is_some()||grant.audio_intent.is_some();
+        let ledger = target.replay().cloned();
         let worker=thread::Builder::new().name("aurora-rec-game".into())
-            .spawn(move||record(flag,&bin,video,target,&ack,&report_encoder,&grant,wake))?;
+            .spawn(move || {
+                // Covers early errors before record() enters its common
+                // finalizer, without copying raw io errors or path text.
+                let result = record(flag.clone(), &bin, video, target, &ack, &report_encoder, &grant, wake);
+                if let (Err(error), Some(ledger)) = (&result, ledger)
+                    && !flag.load(Ordering::Acquire) && grant.valid()
+                {
+                    let why = if wake.ensure_current().is_err() {
+                        "Replay source crossed suspend or wake generation"
+                    } else if error.kind() == io::ErrorKind::TimedOut || !ack.load(Ordering::Acquire) {
+                        "No first approved recording frame"
+                    } else {
+                        "Replay capture ended unsuccessfully"
+                    };
+                    ledger.fail(why);
+                }
+                result
+            })?;
         Ok(Self{stop,ready,worker:Some(worker),finalized_frames:None,expects_audio,wake,actual_encoder})
     }
     pub(super) fn start(path:&Path,encoder:VideoEncoder,video:RecordingVideo,target:Target,grant:CaptureGrant)->Result<Self>{
-        let mut worker=Self::start_pending(path,encoder,video,target,grant)?;
+        let ledger = target.replay().cloned();
+        let lease = grant.clone();
+        let mut worker=Self::start_pending(path,encoder,video,target,grant)
+            .inspect_err(|_| {
+                if lease.valid() && let Some(ledger) = &ledger {
+                    ledger.fail("Unable to start replay capture worker");
+                }
+            })?;
         let until=Instant::now()+STARTUP+TICK;
         while worker.running() && Instant::now()<until {
             if worker.ready(){return Ok(worker);}
             thread::sleep(TICK);
+        }
+        if lease.valid() && let Some(ledger) = &ledger {
+            // A startup timeout cannot be reclassified by Stop/join below.
+            ledger.fail(if worker.wake.ensure_current().is_err() {
+                "Replay source crossed suspend or wake generation"
+            } else { "No first approved recording frame" });
         }
         worker.finish();Err(io::Error::other("approved game recording unavailable"))
     }
@@ -1493,11 +1524,28 @@ fn latch_capture_fault(ledger: Option<&ReplayLedger>, ready: &AtomicBool, fault:
     }
 }
 
+// A known failed stage writes only a fixed category to the same ring's
+// ledger before a generic teardown can race it. An explicit revoke is not
+// a new fault, and a manual source has no ring issue to publish.
+fn ring_stage<T>(result: Result<T>, target: &Target, grant: &CaptureGrant,
+    stop: &AtomicBool, wake: WakeFence, reason: &'static str) -> Result<T>
+{
+    if result.is_err() && !stop.load(Ordering::Acquire) && grant.valid()
+        && let Some(ledger) = target.replay()
+    {
+        ledger.fail(if wake.ensure_current().is_err() {
+            "Replay source crossed suspend or wake generation"
+        } else { reason });
+    }
+    result
+}
+
 fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
     ready:&AtomicBool,actual_encoder:&AtomicU8,grant:&CaptureGrant,wake:WakeFence)->Result<u64>{
     if !grant.valid(){return Err(cancelled());}
     wake.ensure_current()?;
-    let frames = grant.claim_game_source(open_game_frames)?;
+    let frames = ring_stage(grant.claim_game_source(open_game_frames), &target, grant, &stop, wake,
+        "Recording source unavailable")?;
     let game = GameStream(Arc::new(Mutex::new(frames)));
     let startup=Instant::now()+STARTUP;
     let mut order=FrameOrder::default();
@@ -1522,7 +1570,9 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
         while !stop.load(Ordering::Acquire)&&grant.valid()&&game.is_live(){
             wake.ensure_current()?;
             if target.replay().is_some_and(|l|!l.healthy()){return Err(io::Error::other("replay close receipt timeline invalid"));}
-            if let Some(error)=audio.as_ref().and_then(PcmFeed::failure){return Err(error);}
+            if let Some(error)=audio.as_ref().and_then(PcmFeed::failure) {
+                return ring_stage(Err(error), &target, grant, &stop, wake, "Game audio recording failed");
+            }
             if let Some(enc)=encoder.as_mut() {
                 let admitted=enc.live_ready()?;
                 if frames!=0&&admitted&&audio.as_ref().is_none_or(PcmFeed::ready){
@@ -1532,9 +1582,14 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
             // A stream of rejected/stale descriptors is not progress. Both
             // absolute deadlines apply even if next_frame never returns None.
             if frame_wait_expired(Instant::now(),ready.load(Ordering::Acquire),startup,last_frame){
-                return Err(io::ErrorKind::TimedOut.into());
+                return ring_stage(Err(io::ErrorKind::TimedOut.into()), &target, grant, &stop, wake,
+                    if ready.load(Ordering::Acquire) { "Replay has no live frame timeline yet" }
+                    else { "No first approved recording frame" });
             }
-            if grant.budget()==0{return Err(io::Error::other("recording quota exhausted"));}
+            if grant.budget()==0 {
+                return ring_stage(Err(io::Error::other("recording quota exhausted")), &target, grant, &stop, wake,
+                    "Recording storage limit reached");
+            }
             if let Target::Manual(p)=&target && std::fs::metadata(p).is_ok_and(|m|m.len()>=grant.budget()){break;}
             let tick=Instant::now();
             let frame=match game.next_frame(){
@@ -1569,7 +1624,8 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
                 admitted=Some(spec);
                 let dir=target.directory().ok_or_else(||io::Error::other("invalid recording directory"))?;
                 let plan = VideoPlan::new(video, spec)?;
-                let verified = target_roundtrip(path,spec,plan,dir,grant,&stop,startup,&game,wake,video.allow_hardware_encoding)?;
+                let verified = ring_stage(target_roundtrip(path,spec,plan,dir,grant,&stop,startup,&game,wake,video.allow_hardware_encoding),
+                    &target, grant, &stop, wake, "Approved game recording backend is unavailable")?;
                 codec = Some((verified, plan));
                 continue;
             }
@@ -1577,23 +1633,29 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
                 let epoch=frame.epoch;
                 input_current(&game,grant,&stop,frame.pts_ns)?;
                 let receipt=if let Some(intent)=grant.audio_intent.as_ref(){
-                    let intent=intent.lock().map_err(|_|cancelled())?.take().ok_or_else(cancelled)?;
+                    let intent=ring_stage(intent.lock().map_err(|_|cancelled()).and_then(|mut slot|slot.take().ok_or_else(cancelled)),
+                        &target, grant, &stop, wake, "Game audio authorization unavailable")?;
                     let mut game=game.0.lock().map_err(|_|cancelled())?;
-                    Some(game.confirm_game_audio(intent,&frame)?)
+                    Some(ring_stage(game.confirm_game_audio(intent,&frame), &target, grant, &stop, wake,
+                        "Game audio authorization unavailable")?)
                 }else{grant.audio.clone()};
-                let audio_src=receipt.as_ref().map(|r|recording_audio::open(&grant.scope,epoch,r)).transpose()?;
+                let audio_src=ring_stage(receipt.as_ref().map(|r|recording_audio::open(&grant.scope,epoch,r)).transpose(),
+                    &target, grant, &stop, wake, "Game audio authorization unavailable")?;
                 let (checked, plan)=codec.as_ref().ok_or_else(cancelled)?;
                 wake.ensure_current()?;
                 if stop.load(Ordering::Acquire)||!grant.valid()||!game.is_live(){return Err(cancelled());}
-                let (enc,pcm)=Encoder::start(path,spec,checked.encode,*plan,&target,audio_src.is_some())?;
+                let (enc,pcm)=ring_stage(Encoder::start(path,spec,checked.encode,*plan,&target,audio_src.is_some()),
+                    &target, grant, &stop, wake, "Approved game recording backend is unavailable")?;
                 // Register the child for the common finalize/reap path before
                 // rechecking permission, and never feed a stale first packet.
                 encoder=Some(enc);
                 actual_encoder.store(if checked.encode == VideoEncoder::V4l2 { 1 } else { 2 }, Ordering::Release);
                 if stop.load(Ordering::Acquire)||!grant.valid()||!game.is_live(){return Err(cancelled());}
                 if let Some(source)=audio_src {
-                    let fd=pcm.ok_or_else(||io::Error::other("PCM transport unavailable"))?;
-                    audio=Some(PcmFeed::start(source,fd,grant.clone(),game.clone(),epoch,clock.clone(),wake)?);
+                    let fd=ring_stage(pcm.ok_or_else(||io::Error::other("PCM transport unavailable")),
+                        &target, grant, &stop, wake, "Game audio recording failed")?;
+                    audio=Some(ring_stage(PcmFeed::start(source,fd,grant.clone(),game.clone(),epoch,clock.clone(),wake),
+                        &target, grant, &stop, wake, "Game audio recording failed")?);
                 }
             }
             pixels.resize(size,0);
@@ -1702,6 +1764,8 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
     let initial_fault = partial || !first_frame || !clean_capture_stop(&result, expected);
     latch_capture_fault(ledger, ready, initial_fault, if initial_wake_failed {
         "Replay source crossed suspend or wake generation"
+    } else if !first_frame && !partial {
+        "No first approved recording frame"
     } else { "Replay capture ended unsuccessfully" });
     let audio_ok=audio.as_mut().is_none_or(|feed|feed.finish()&&clock.audio_tail_proven());
     // A complete ordinary stop may flush its admitted packets, but no failed
@@ -1712,6 +1776,8 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
     let fault = initial_fault || wake_failed || !audio_ok;
     latch_capture_fault(ledger, ready, fault, if wake_failed {
         "Replay source crossed suspend or wake generation"
+    } else if !audio_ok {
+        "Game audio recording failed"
     } else { "Replay capture ended unsuccessfully" });
     let flushed=encoder.as_mut().is_some_and(|encoder|{
         if fault { encoder.abort(); false }

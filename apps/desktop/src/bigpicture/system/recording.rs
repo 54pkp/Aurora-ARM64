@@ -1153,7 +1153,6 @@ impl PublicationPermit {
 #[derive(Clone, Debug, Default)]
 struct AsyncSaveStatus {
     ring_pruned: usize,
-    ring_issue: Option<&'static str>,
     in_flight: usize,
     last_completed_clip: Option<PathBuf>,
     last_error: Option<&'static str>,
@@ -1361,6 +1360,9 @@ struct ReplayLedgerState{
     pts_origin:Option<u64>,
     source_pts:Option<(u64,u64)>,
     accepted_source_ms: std::collections::VecDeque<u64>,
+    // Arrival witnesses carry only a proven source-relative PTS, never pixels.
+    // Retain the same bounded source run used by exact replay coverage.
+    source_arrivals: std::collections::VecDeque<(Instant, u64)>,
     source_stopped: bool,
     next_seq:u64,
     last_end:Option<u64>,
@@ -1491,16 +1493,29 @@ impl ReplayLedger{
         Ok(())
     }
     fn healthy(&self)->bool{self.state.lock().is_ok_and(|s|!s.ended&&s.error.is_none()&&s.capture_wake_current())}
+    fn failure_reason(&self) -> Option<&'static str> {
+        self.state.lock().ok().and_then(|s| s.error.or_else(||
+            (!s.source_stopped && !s.capture_wake_current())
+                .then_some("Replay source crossed suspend or wake generation")))
+    }
 
     fn remember_source(state: &mut ReplayLedgerState, at: Instant, ms: u64) {
         state.last_frame = Some(at);
         state.latest_ms = ms;
         state.accepted_source_ms.push_back(ms);
+        state.source_arrivals.push_back((at, ms));
         while state.accepted_source_ms.len() > MAX_SOURCE_SAMPLES
             || state.accepted_source_ms.front().is_some_and(|&oldest|
                 ms.saturating_sub(oldest) > SOURCE_HISTORY_MS)
         {
             state.accepted_source_ms.pop_front();
+        }
+        while state.source_arrivals.len() > MAX_SOURCE_SAMPLES
+            || state.source_arrivals.front().is_some_and(|&(seen, source_ms)|
+                at.saturating_duration_since(seen) > Duration::from_secs(2)
+                    || ms.saturating_sub(source_ms) > SOURCE_HISTORY_MS)
+        {
+            state.source_arrivals.pop_front();
         }
     }
     // Source time is the compositor's monotonic commit PTS; local receipt time
@@ -1633,18 +1648,42 @@ impl ReplayLedger{
     }
     fn admit(self:&Arc<Self>,seconds:u32)->Result<ReplayReadLease,&'static str>{self.admit_at(seconds,Instant::now())}
     fn admit_at(self:&Arc<Self>,seconds:u32,now:Instant)->Result<ReplayReadLease,&'static str>{
+        self.admit_window(seconds, now, None)
+    }
+    fn admit_press(self: &Arc<Self>, seconds: u32, now: Instant, pressed_at: Instant)
+        -> Result<ReplayReadLease, &'static str>
+    {
+        self.admit_window(seconds, now, Some(pressed_at))
+    }
+    fn admit_window(self:&Arc<Self>,seconds:u32,now:Instant,pressed_at:Option<Instant>)->Result<ReplayReadLease,&'static str>{
         let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
         if !s.capture_wake_current() { return Err("Replay source crossed suspend or wake generation"); }
         if s.error.is_some()||s.ended||s.source_stopped||s.origin.is_none()||s.latest_ms==0||s.last_frame.is_none_or(|last|now.saturating_duration_since(last).as_millis()>MAX_CAPTURE_GAP_MS as u128){return Err("Replay has no live frame timeline yet");}
         if s.readers>=4{return Err("Replay save is busy");}
         if seconds==0{return Err("Empty replay interval");}
-        let end = s.latest_ms;
+        let end = if let Some(press) = pressed_at {
+            // Delayed delivery cannot include frames received after the press.
+            // Both the original edge and current producer must still be fresh.
+            let fresh = Duration::from_millis(MAX_CAPTURE_GAP_MS);
+            let deadline = super::super::quick_access::chord_bridge::CAPTURE_ACK_LIMIT;
+            if s.source_pts.is_none()
+                || !now.checked_duration_since(press).is_some_and(|age| age <= deadline)
+                || !s.last_frame.and_then(|seen| now.checked_duration_since(seen)).is_some_and(|age| age <= fresh)
+            {
+                return Err("Replay has no live frame timeline yet");
+            }
+            s.source_arrivals.iter().rev().find(|&&(seen, _)| seen <= press)
+                .filter(|&&(seen, ms)| press.checked_duration_since(seen).is_some_and(|age| age <= fresh)
+                    && ms > 0 && s.accepted_source_ms.contains(&ms))
+                .map(|&(_, ms)| ms).ok_or("Replay has no live frame timeline yet")?
+        } else { s.latest_ms };
         let requested = u64::from(seconds.min(DEFAULT_CLIP_DURATION_SECS)) * 1000;
         let wanted = end.saturating_sub(requested);
         // Retain the surviving, proved prefix after quota eviction, but
         // never move the captured edge back to an older close. The ticket
         // below waits for proof of that exact end if it isn't sealed yet.
         let begin = match s.closed.front() {
+            Some(first) if end <= first.start_ms => return Err("Replay has not closed a segment"),
             Some(first) if end.saturating_sub(first.start_ms) < requested => {
                 if proved_closed_replay_end(&s).is_none_or(|sealed| sealed <= first.start_ms) {
                     return Err("Replay has not closed a segment");
@@ -2101,6 +2140,18 @@ impl RingCapture {
     fn healthy(&self) -> bool {
         let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
         self.ledger.healthy() && !children.is_empty() && children.iter_mut().all(Capture::running)
+    }
+
+    fn terminal_failure(&self) -> Option<&'static str> {
+        if let Some(reason) = self.ledger.failure_reason() { return Some(reason); }
+        if self.stop_flag.load(Ordering::Acquire)
+            || self.ledger.state.lock().ok()?.source_stopped { return None; }
+        // CSV EOF alone disables admission but does not prove the producer's
+        // terminal class. Let the bounded worker latch its real fault before
+        // falling back to a confirmed exited child, rather than replace it.
+        let mut children = self.children.try_lock().ok()?;
+        (children.is_empty() || children.iter_mut().any(|child| !child.running()))
+            .then(capture_exited_reason)
     }
 }
 
@@ -3332,6 +3383,22 @@ struct PendingRing {
     result: Arc<Mutex<Option<Result<RingCapture, &'static str>>>>,
 }
 
+// The current source's first failure stays available to passive readback,
+// but only ROOT may consume its single notification. No worker writes a
+ // manager-global issue that can be inherited by another ring.
+struct ScopedRingIssue {
+    scope: RecordingScope,
+    reason: &'static str,
+    announced: bool,
+}
+impl ScopedRingIssue {
+    fn take_notice(&mut self, expected: Option<&RecordingScope>) -> Option<&'static str> {
+        if self.announced || expected != Some(&self.scope) { return None; }
+        self.announced = true;
+        Some(self.reason)
+    }
+}
+
 /// Steam Game Recording manager owning config persistence, capture lifecycle,
 /// segmented background ring-buffer capture, non-blocking save workers, local
 /// disk quota enforcement, and local clip trimming.
@@ -3354,6 +3421,7 @@ pub(crate) struct RecordingManager {
     // while the same trusted running/covered scope still exists.
     readback_scope: Option<(RecordingScope, RecordingMode)>,
     start_failure: Option<(RecordingScope, &'static str)>,
+    ring_issue: Option<ScopedRingIssue>,
     pending_manual_start: Option<PendingManualStart>,
     pending_manual_close: Option<PendingManualClose>,
     usage_probe: Arc<Mutex<UsageProbe>>,
@@ -3450,6 +3518,7 @@ impl RecordingManager {
             capture_scope: None,
             readback_scope: None,
             start_failure: None,
+            ring_issue: None,
             pending_manual_start: None,
             pending_manual_close: None,
             usage_probe: Arc::new(Mutex::new(UsageProbe::default())),
@@ -3509,6 +3578,7 @@ impl RecordingManager {
             capture_scope: None,
             readback_scope: None,
             start_failure: None,
+            ring_issue: None,
             pending_manual_start: None,
             pending_manual_close: None,
             usage_probe: Arc::new(Mutex::new(UsageProbe::default())),
@@ -3580,6 +3650,7 @@ impl RecordingManager {
         if !returning_to_cover_owner && (self.observed.as_ref().map(|(s, _)| s) != next.as_ref() || !same) {
             self.readback_scope = None;
             self.start_failure = None;
+            self.ring_issue = None;
         }
         if !returning_to_cover_owner && (self.observed.is_some()||next.is_some()){self.revoke_save_permits();}
         if let Some(grant) = self.consent.take() { grant.revoke(); }
@@ -3636,8 +3707,9 @@ impl RecordingManager {
         let mut sealed_replay_ms = (mode == RecordingMode::Background).then_some(0);
         let save = self.async_save.try_lock().ok()?;
         let saving = save.scoped_pending.values().any(|scope| scope == expected);
-        let issue = initiated.and(save.ring_issue).or_else(|| self.start_failure
-            .as_ref().filter(|(scope, _)| scope == expected).map(|&(_, reason)| reason));
+        let issue = self.ring_issue.as_ref().filter(|issue| initiated.is_some() && &issue.scope == expected)
+            .map(|issue| issue.reason).or_else(|| self.start_failure
+                .as_ref().filter(|(scope, _)| scope == expected).map(|&(_, reason)| reason));
         drop(save);
         let phase = if saving {
             RecordingReadbackPhase::Stopping
@@ -3861,9 +3933,14 @@ impl RecordingManager {
     fn sync_async_state(&mut self) {
         self.poll_ring_start();
         #[cfg(target_os="linux")]
-        if self.ring.as_ref().is_some_and(|ring|!ring.healthy()){
-            // Never rearm after a broken timeline or an exited recorder.
+        if let Some(reason) = self.ring.as_ref().and_then(RingCapture::terminal_failure) {
+            let scope = self.current_ring_issue_scope();
+            // Revocation/cancellation semantics are unchanged. Keep this
+            // exact attempt's original failure, not a later stop error.
             self.stop_background_capture();
+            if let Some(scope) = scope {
+                self.ring_issue = Some(ScopedRingIssue { scope, reason, announced: false });
+            }
         }
         if matches!(self.state, RecordingState::Saving) {
             let done = {
@@ -3891,21 +3968,47 @@ impl RecordingManager {
     }
 
     #[cfg(target_os = "linux")]
+    fn current_ring_issue_scope(&self) -> Option<RecordingScope> {
+        let scope = self.capture_scope.as_ref()?;
+        (self.background_armed && self.running_scope().as_ref() == Some(scope)
+            && self.readback_scope.as_ref().is_some_and(|(target, mode)|
+                target == scope && *mode == RecordingMode::Background)
+            && self.consent.as_ref().is_some_and(|grant| &grant.scope == scope && grant.valid()))
+            .then(|| scope.clone())
+    }
+
+    #[cfg(target_os = "linux")]
     fn poll_ring_start(&mut self) {
         let ready = self.pending_ring.as_ref().and_then(|p|
             p.result.lock().unwrap_or_else(|e| e.into_inner()).take());
         if let Some(result) = ready {
             self.pending_ring = None;
-            let mut report = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
             match result {
                 Ok(ring) if self.background_armed && self.consent.as_ref().is_some_and(|g|
                     g.valid() && g.budget()>0 && Arc::ptr_eq(&g.ring_limits,&ring.limits)
                     && self.capture_scope.as_ref()==Some(&g.scope)) => {
-                    self.ring=Some(ring);report.ring_issue=None;
+                    self.ring=Some(ring);
                 }
-                Ok(ring) => {drop(report);self.background_armed=false;self.revoke_capture();
-                    drop(ring);return;}
-                Err(e) => { self.background_armed = false; if let Some(g)=self.consent.take(){g.revoke();} self.capture_scope=None; report.ring_issue = Some(e); }
+                Ok(ring) => {
+                    // Budget exhaustion can race startup completion. Retain
+                    // a proven first fault only for the matching live grant.
+                    let issue = self.current_ring_issue_scope().filter(|_| self.consent.as_ref()
+                        .is_some_and(|grant| Arc::ptr_eq(&grant.ring_limits, &ring.limits) && grant.budget() == 0))
+                        .map(|scope| ScopedRingIssue { scope,
+                            reason: ring.ledger.failure_reason().unwrap_or("Recording storage limit reached"),
+                            announced: false });
+                    self.background_armed=false;self.revoke_capture();
+                    self.ring_issue = issue;
+                    drop(ring);return;
+                }
+                Err(reason) => {
+                    let scope = self.current_ring_issue_scope();
+                    self.background_armed = false;
+                    self.revoke_capture();
+                    if let Some(scope) = scope {
+                        self.ring_issue = Some(ScopedRingIssue { scope, reason, announced: false });
+                    }
+                }
             }
         }
         if self.ring_stopping.as_ref().is_some_and(|r| r.load(Ordering::Acquire)) {
@@ -3964,7 +4067,7 @@ impl RecordingManager {
         let scope = grant.scope.clone();
         self.readback_scope = Some((scope.clone(), RecordingMode::Background));
         self.start_failure = None;
-        self.async_save.lock().unwrap_or_else(|e|e.into_inner()).ring_issue = None;
+        self.ring_issue = None;
         let result = self.start_background_capture_attempt(grant);
         if let Err(reason) = result { self.start_failure = Some((scope, reason)); }
         result
@@ -4030,7 +4133,6 @@ impl RecordingManager {
             }).map_err(|_| "Unable to start replay capture worker")?;
             self.pending_ring = Some(PendingRing { cancelled, finished, result });
             self.background_armed = true;
-            self.async_save.lock().unwrap_or_else(|e| e.into_inner()).ring_issue = None;
             Ok(())
         }
         #[cfg(not(target_os = "linux"))]
@@ -4039,6 +4141,7 @@ impl RecordingManager {
 
     /// Explicit stop or a hard boundary also cancels pending publication.
     pub(crate) fn stop_background_capture(&mut self) {
+        self.ring_issue = None;
         #[cfg(target_os="linux")]
         {
             let carried = self.covered.as_ref().filter(|cover| cover.background_replay)
@@ -4060,6 +4163,8 @@ impl RecordingManager {
     /// Stop the only capture authority. The ordinary-cover caller has
     /// separately resolved each old publication permit before retiring it.
     fn stop_background_capture_source(&mut self) {
+        #[cfg(target_os="linux")]
+        let stopped_scope = self.capture_scope.clone();
         if self.background_armed { self.revoke_capture(); }
         self.background_armed = false;
         #[cfg(target_os = "linux")]
@@ -4082,7 +4187,10 @@ impl RecordingManager {
                     signal.store(true, Ordering::Release);
                 });
                 if stopped.is_err() {
-                    self.async_save.lock().unwrap_or_else(|e| e.into_inner()).ring_issue = Some("Unable to start replay stop worker");
+                    if let Some(scope) = stopped_scope.filter(|scope| self.running_scope().as_ref() == Some(scope)) {
+                        self.ring_issue.get_or_insert(ScopedRingIssue { scope,
+                            reason: "Unable to start replay stop worker", announced: false });
+                    }
                     // Failed worker spawn drops its closure. A prior pending
                     // startup still owns its finished flag, not an orphan latch.
                     self.ring_stopping=fallback_done;
@@ -4163,7 +4271,9 @@ impl RecordingManager {
                     lines.push(i18n::t!("Restart background recording to apply recording quality").to_string());
                 }
             }
-            if let Some(reason) = info.ring_issue { lines.push(reason.to_string()); }
+            if let Some(issue) = self.ring_issue.as_ref().filter(|issue| self.running_scope().as_ref() == Some(&issue.scope)) {
+                lines.push(issue.reason.to_string());
+            }
             #[cfg(target_os = "linux")]
             if let Some(ring) = self.ring.as_mut() {
                 if !ring.healthy() {
@@ -4394,7 +4504,7 @@ impl RecordingManager {
         if let Some(ring) = &self.ring {
             return if ring.healthy() {
                 RecordingState::Recording { started_unix_secs: ring.started_unix_secs, app_id: self.capture_scope.as_ref().map(|s|s.app_id) }
-            } else { RecordingState::Unavailable { reason: capture_exited_reason() } };
+            } else { RecordingState::Unavailable { reason: ring.ledger.failure_reason().unwrap_or_else(capture_exited_reason) } };
         }
         match &self.state {
             RecordingState::Saving => {
@@ -4437,6 +4547,21 @@ impl RecordingManager {
             RecordingState::Unavailable { .. } => {}
         }
         self.state.clone()
+    }
+
+    /// ROOT supplies the exact currently authorized, observed launch before
+    /// asking for active_scope(). A failed source is never itself proof of
+    /// current authorization. Delayed notices cannot migrate across scopes.
+    pub(crate) fn reconcile_current_capture_exit(&mut self, expected: Option<&RecordingScope>) -> Option<&'static str> {
+        self.sync_async_state();
+        let live = self.running_scope();
+        let current = expected.filter(|scope| live.as_ref() == Some(*scope));
+        if current.is_some() && self.capture_scope.as_ref() == current
+            && let Some(reason) = self.reconcile_early_exit()
+        {
+            return Some(reason);
+        }
+        self.ring_issue.as_mut().and_then(|issue| issue.take_notice(current))
     }
 
     /// Reconcile an unexpectedly exited recorder child process back to retryable
@@ -4603,7 +4728,7 @@ impl RecordingManager {
         let scope = grant.scope.clone();
         self.readback_scope = Some((scope.clone(), RecordingMode::Manual));
         self.start_failure = None;
-        self.async_save.lock().unwrap_or_else(|e|e.into_inner()).ring_issue = None;
+        self.ring_issue = None;
         let result = self.start_manual_attempt(app_id, now_unix_secs, grant);
         if let Err(reason) = result { self.start_failure = Some((scope, reason)); }
         result
@@ -4897,17 +5022,28 @@ impl RecordingManager {
         Err("Use the authorized current game replay request")
     }
     pub(crate) fn save_recent_clip_scoped(&mut self,scope:&RecordingScope,duration_secs:u32)->Result<RecordingSaveAdmission,&'static str>{
+        self.save_recent_clip_scoped_window(scope, duration_secs, None)
+    }
+    pub(crate) fn save_recent_clip_scoped_at(&mut self, scope: &RecordingScope, duration_secs: u32, pressed_at: Instant)
+        -> Result<RecordingSaveAdmission, &'static str>
+    {
+        self.save_recent_clip_scoped_window(scope, duration_secs, Some(pressed_at))
+    }
+    fn save_recent_clip_scoped_window(&mut self,scope:&RecordingScope,duration_secs:u32,pressed_at:Option<Instant>)->Result<RecordingSaveAdmission,&'static str>{
         self.sync_async_state();
         if self.active_scope().as_ref()!=Some(scope){return Err("Recording scope changed or expired");}
-        #[cfg(not(target_os="linux"))] {let _=duration_secs;Err(unavailable_reason())}
+        #[cfg(not(target_os="linux"))] {let _=(duration_secs,pressed_at);Err(unavailable_reason())}
         #[cfg(target_os="linux")] {
             let ring=self.ring.as_ref().filter(|r|r.healthy())
                 .ok_or("No active replay buffer; start background recording first")?;
             if duration_secs==0{return Err("Empty replay interval");}
-            let read=ring.ledger.admit(duration_secs.min(DEFAULT_CLIP_DURATION_SECS))?;
+            let seconds = duration_secs.min(DEFAULT_CLIP_DURATION_SECS);
+            let read = if let Some(press) = pressed_at {
+                ring.ledger.admit_press(seconds, Instant::now(), press)?
+            } else { ring.ledger.admit(seconds)? };
             let directory=ring.directory.clone();
             let expected_audio=ring.expected_audio;
-            let grant=self.consent.as_ref().filter(|grant| &grant.scope==scope)
+            let grant=self.consent.as_ref().filter(|grant| &grant.scope==scope && grant.valid())
                 .ok_or("Recording scope changed or expired")?;
             let limits=(grant.storage_ceiling(),grant.budget());
             self.enqueue_replay(scope,read,directory,expected_audio,limits,PublicationPermit::new())
@@ -7548,11 +7684,18 @@ fn spawn_ring_pruner(
                 group.is_empty()||group.iter_mut().any(|c|!c.running())
             };
             if usage.is_err()||stopped{
-                if usage.is_err(){ledger.fail("Replay stopped: storage quota or segment integrity error");}
+                // The ledger belongs only to this ring. A later quota check
+                // or a normal stop cannot overwrite the first source fault.
+                if usage.is_err() {
+                    // An actual integrity/quota fault must still fence an
+                    // already admitted reader even if Stop raced this check.
+                    ledger.fail("Replay stopped: storage quota or segment integrity error");
+                } else if !stop_flag.load(Ordering::Acquire) {
+                    let source_stopped = ledger.state.lock().unwrap_or_else(|e| e.into_inner()).source_stopped;
+                    if !source_stopped { ledger.fail(capture_exited_reason()); }
+                }
                 finish_capture_set(&children);
-                if stopped{ledger.finish();}
-                let mut r=report.lock().unwrap_or_else(|e|e.into_inner());
-                r.ring_issue=Some(if stopped{capture_exited_reason()}else{"Replay stopped: storage quota or filesystem error"});
+                if stopped { ledger.finish(); }
                 break;
             }
             let mut r=report.lock().unwrap_or_else(|e|e.into_inner());r.ring_pruned=r.ring_pruned.saturating_add(usage.unwrap_or(0));
@@ -7587,8 +7730,9 @@ fn spawn_linux_ring_recorder(recorder:&RecorderBackend,video:RecordingVideo,ledg
     if !grant.valid(){return Err("Current recording authorization expired");}
     let RecorderBackend::NativeGameCaptureFfmpeg{ffmpeg,encoder}=recorder else{return Err("Approved game recording backend is unavailable");};
     let pattern=ledger.root.join(format!("{}%06d.ts",ledger.prefix));
-    screencopy::Capture::start(ffmpeg,*encoder,video,screencopy::Target::Ring(pattern,ledger),grant)
-        .map(|h|vec![Capture::Native(h)]).map_err(|_|unavailable_reason())
+    screencopy::Capture::start(ffmpeg,*encoder,video,screencopy::Target::Ring(pattern,ledger.clone()),grant)
+        .map(|h|vec![Capture::Native(h)])
+        .map_err(|_|ledger.failure_reason().unwrap_or_else(unavailable_reason))
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -10372,6 +10516,37 @@ mod ui_w10_rolling_replay_tests{
     }
 
     #[test]
+    fn w52_replay_press_cut_uses_real_prepress_pts_despite_800ms_latency() {
+        let t = Instant::now();
+        let source = Arc::new(ReplayLedger::new(PathBuf::from("synthetic-ring"), PREFIX.into()));
+        for i in 0..=16u64 {
+            source.note_source_frame(t + Duration::from_millis(i * 100),
+                1_000_000_000 + i * 100_000_000).unwrap();
+        }
+        let press = t + Duration::from_millis(800);
+        let now = t + Duration::from_millis(1600);
+        let read = source.admit_press(30, now, press).unwrap();
+        assert_eq!((read.begin, read.end), (0, 800));
+        assert_eq!(&*read.coverage.as_ref().unwrap().pts_ms, &[0,100,200,300,400,500,600,700]);
+        // Later current source observations cannot extend the original grant.
+        source.note_source_frame(t + Duration::from_millis(1700), 2_700_000_000).unwrap();
+        assert_eq!(read.end, 800);
+        assert!(source.admit_press(30, t + Duration::from_millis(1700),
+            t + Duration::from_millis(699)).is_err()); // 1001ms stale
+        assert!(source.admit_press(30, t + Duration::from_millis(1900),
+            t + Duration::from_millis(1500)).is_err()); // producer stale
+        assert!(source.admit_press(30, now, now + Duration::from_millis(1)).is_err());
+        let later = Arc::new(ReplayLedger::new(PathBuf::from("synthetic-next-ring"), PREFIX.into()));
+        for i in 0..=8u64 {
+            later.note_source_frame(t + Duration::from_millis(900+i*100),
+                2_000_000_000+i*100_000_000).unwrap();
+        }
+        assert!(later.admit_press(30, t + Duration::from_millis(1700), press).is_err());
+        source.state.lock().unwrap().source_arrivals.clear();
+        assert!(source.admit_press(30, t + Duration::from_millis(1700), press).is_err());
+    }
+
+    #[test]
     fn w52_replay_inventory_only_reuses_current_source_version_and_software() {
         use std::cell::Cell;
         let stamp=TrimSourceStamp {
@@ -10984,6 +11159,74 @@ mod w33_qam_readback_tests {
         let mut manager = RecordingManager::in_memory_for_test(config, caps);
         manager.observed = Some((scope.clone(), Instant::now()));
         (manager, scope)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w52_pending_ring_failure_announces_once_and_scope_change_or_stop_retires_it() {
+        let (mut manager, scope) = fixture();
+        manager.config.mode = RecordingMode::Background;
+        // Inject the actual asynchronous result slot; no worker, encoder,
+        // storage inspection or native game source is opened by the test.
+        let arm = |manager: &mut RecordingManager, scope: &RecordingScope, reason: &'static str| {
+            let now = Instant::now();
+            manager.observed = Some((scope.clone(), now));
+            manager.capture_scope = Some(scope.clone());
+            manager.consent = Some(CaptureGrant::new(scope.clone(), now));
+            manager.readback_scope = Some((scope.clone(), RecordingMode::Background));
+            manager.background_armed = true;
+            manager.ring_issue = None;
+            manager.pending_ring = Some(PendingRing {
+                cancelled: Arc::new(AtomicBool::new(false)),
+                finished: Arc::new(AtomicBool::new(true)),
+                result: Arc::new(Mutex::new(Some(Err(reason)))),
+            });
+        };
+        arm(&mut manager, &scope, "No first approved recording frame");
+        assert_eq!(manager.reconcile_current_capture_exit(Some(&scope)), Some("No first approved recording frame"));
+        assert!(manager.active_scope().is_none() && !manager.background_armed && manager.consent.is_none());
+        assert_eq!(manager.scope_capability_readback(&scope).unwrap().phase,
+            RecordingReadbackPhase::Failed { reason: "No first approved recording frame" });
+        assert_eq!(manager.reconcile_current_capture_exit(Some(&scope)), None);
+        manager.stop_background_capture();
+        assert!(manager.ring_issue.is_none());
+        assert_eq!(manager.reconcile_current_capture_exit(Some(&scope)), None);
+        // A different real attempt is eligible for its own first fault.
+        arm(&mut manager, &scope, "Game audio recording failed");
+        assert_eq!(manager.reconcile_current_capture_exit(Some(&scope)), Some("Game audio recording failed"));
+        assert_eq!(manager.reconcile_current_capture_exit(Some(&scope)), None);
+
+        let mut next = scope.clone();
+        next.session += 1;
+        arm(&mut manager, &scope, "Recording storage limit reached");
+        manager.observed = Some((next.clone(), Instant::now()));
+        assert_eq!(manager.reconcile_current_capture_exit(Some(&next)), None);
+        assert!(manager.ring_issue.is_none() && manager.consent.is_none());
+        assert_eq!(manager.reconcile_current_capture_exit(Some(&scope)), None);
+
+        // Explicit Stop while the synthetic start result is unconsumed:
+        // the old result is retired, never interpreted as a failure notice.
+        arm(&mut manager, &next, "No first approved recording frame");
+        let cancelled = manager.pending_ring.as_ref().unwrap().cancelled.clone();
+        manager.stop_background_capture();
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(manager.pending_ring.is_none() && manager.consent.is_none());
+        assert_eq!(manager.reconcile_current_capture_exit(Some(&next)), None);
+        assert!(manager.ring_issue.is_none());
+    }
+
+    #[test]
+    fn w52_ring_ledger_keeps_first_failure_in_its_own_source_only() {
+        let a = ReplayLedger::new(PathBuf::from("synthetic-old"), "old_".into());
+        let b = ReplayLedger::new(PathBuf::from("synthetic-new"), "new_".into());
+        a.fail("Game audio recording failed");
+        a.fail("Replay stopped: storage quota or segment integrity error");
+        a.finish();
+        assert_eq!(a.failure_reason(), Some("Game audio recording failed"));
+        assert_eq!(b.failure_reason(), None);
+        b.stop_source();
+        b.finish();
+        assert_eq!(b.failure_reason(), None);
     }
 
     #[test]
