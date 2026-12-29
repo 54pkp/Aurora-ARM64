@@ -2928,44 +2928,116 @@ fn m4_performance_host_preserves_full_dual_thermal_values_and_focus() {
 fn m4_safe_console_status_host_keeps_read_only_focus_and_exact_values() {
     use crate::bigpicture::focus::{Focus, Place};
     use crate::bigpicture::steam_skin_switch::ActiveSkin;
-    use egui::{Id, Rangef, Rect, Shape};
-    fn has_line(shape: &Shape, text: &str) -> bool {
+    use egui::{Id, Rangef, Rect, Shape, epaint::TextShape};
+
+    fn painted_text<'a>(shape: &'a Shape, text: &str) -> Option<&'a TextShape> {
         match shape {
-            Shape::Text(text_shape) => text_shape.galley.job.text == text,
-            Shape::Vec(children) => children.iter().any(|child| has_line(child,text)),
-            _ => false,
+            Shape::Text(shape) if shape.galley.job.text == text => Some(shape),
+            Shape::Vec(children) => children.iter().find_map(|child| painted_text(child, text)),
+            _ => None,
         }
     }
+
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+    let span = Rangef::new(390.0, 642.0);
+    let top = 90.0;
+    let multiline = "Virtual display\nNested Wayland output\nNo native output timing\nNo feedback";
+    let cases = [
+        ("perf-battery", icons::LIGHTNING, t!("Battery"), "12%", true),
+        ("perf-battery", icons::LIGHTNING, t!("Battery"), "↑7.4\u{00a0}W · 32.1\u{00a0}°C", false),
+        ("perf-framegen", icons::SPARKLE, framegen_request_row_label(), "2x", false),
+        ("perf-fg-effective", icons::SPARKLE, framegen_row_label(), "Observed", false),
+        ("perf-native-fps", icons::CHART_BAR, t!("Native FPS"), "41.3", false),
+        ("perf-output-fps", icons::CHART_BAR, t!("Output FPS"), "81.7", false),
+        ("perf-compositor", icons::STACK, t!("Compositor"), "Virtual display", false),
+        ("perf-scanout", icons::EYE, t!("Direct scanout"), "No feedback", false),
+        ("perf-compositor", icons::STACK, t!("Compositor"), multiline, false),
+    ];
+
     for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
-        for (key, icon, label, value, alert) in [
-            ("perf-battery", icons::LIGHTNING, t!("Battery"), "12%", true),
-            ("perf-battery", icons::LIGHTNING, t!("Battery"), "↑7.4\u{00a0}W · 32.1\u{00a0}°C", false),
-            ("perf-framegen", icons::SPARKLE, framegen_request_row_label(), "2x", false),
-            ("perf-fg-effective", icons::SPARKLE, framegen_row_label(), "Observed", false),
-            ("perf-native-fps", icons::CHART_BAR, t!("Native FPS"), "41.3", false),
-            ("perf-output-fps", icons::CHART_BAR, t!("Output FPS"), "81.7", false),
-            ("perf-compositor", icons::STACK, t!("Compositor"), "Virtual display", false),
-            ("perf-scanout", icons::EYE, t!("Direct scanout"), "No feedback", false),
-        ] {
-            let ctx = egui::Context::default();
-            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
-            let theme = ui::Theme::daylight();
-            let mut focus = Focus::default();
-            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                focus.current = Some(qa_id(key));
-                focus.begin(ui, None, true);
-                let mut rows = DrawerRows {
-                    ui, theme: &theme, focus: &mut focus, clip: screen,
-                    span: Rangef::new(390.0, 642.0), y: 90.0, s: 1.0, active: true,
-                    place: Place::Page, open_style: true,
+        for app_fonts in [false, true] {
+            for (key, icon, label, value, alert) in cases {
+                let case = format!("{skin:?}, app_fonts={app_fonts}, {key}, {value:?}");
+                let id = qa_id(key);
+                let ctx = egui::Context::default();
+                if app_fonts {
+                    ui::install_fonts(&ctx);
+                }
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
+                let theme = ui::Theme::daylight();
+                let mut focus = Focus::default();
+                let mut next_y = 0.0;
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| {
+                        focus.current = Some(id);
+                        focus.begin(ui, None, true);
+                        let mut rows = DrawerRows {
+                            ui, theme: &theme, focus: &mut focus, clip: screen,
+                            span, y: top, s: 1.0, active: true,
+                            place: Place::Page, open_style: true,
+                        };
+                        status_row(&mut rows, key, icon, label, value, alert);
+                        next_y = rows.y;
+                    },
+                );
+                out.textures_delta.clear();
+
+                let emitted = |text: &str| {
+                    out.shapes
+                        .iter()
+                        .find_map(|s| painted_text(&s.shape, text).map(|shape| (shape, s.clip_rect)))
+                        .unwrap_or_else(|| panic!("{case}: missing exact painted text {text:?}"))
                 };
-                status_row(&mut rows, key, icon, label, value, alert);
-                assert_eq!(rows.y, 90.0 + 66.0 + 10.0);
-            });
-            out.textures_delta.clear();
-            assert!(focus.exists(qa_id(key)));
-            assert!(out.shapes.iter().any(|s| has_line(&s.shape, value)), "{skin:?}: {value}");
+                let (label_shape, label_clip) = emitted(label);
+                let (value_shape, value_clip) = emitted(value);
+                let label_height = label_shape.galley.size().y;
+                let value_height = value_shape.galley.size().y;
+                // Use the actual painted font metrics, not a second call to the
+                // host height helper or a fixed height for text that may wrap.
+                let min_height = 66.0_f32;
+                let expected_height = if skin == ActiveSkin::SteamGameMode && key != "perf-framegen" {
+                    if label_shape.pos.x == value_shape.pos.x {
+                        let value_top = 28.0_f32.max(7.0 + label_height + 4.0);
+                        assert_eq!(value_shape.pos.y, top + value_top, "{case}: stacked value top");
+                        min_height.max((value_top + value_height + 8.0).ceil())
+                    } else {
+                        min_height
+                    }
+                } else if label_shape.galley.rows.len() > 1 || value_shape.galley.rows.len() > 1 {
+                    min_height.max(label_height + value_height + 26.0)
+                } else {
+                    min_height
+                };
+                if value == multiline {
+                    assert!(value_shape.galley.rows.len() >= 4, "{case}: missing wrapped lines");
+                    assert!(expected_height > min_height, "{case}: multiline row must expand");
+                }
+
+                let rect = Rect::from_min_size(pos2(span.min, top), vec2(span.span(), expected_height));
+                assert_eq!(next_y, rect.bottom() + 10.0, "{case}: next row and exact gap");
+                assert_eq!(focus.current, Some(id), "{case}: stable focus ID");
+                assert_eq!(focus.focused(), Some((rect, Place::Page)), "{case}: scroll focus rect");
+                let response = ctx.read_response(id).unwrap_or_else(|| panic!("{case}: missing hit"));
+                assert_eq!(response.rect, rect, "{case}: exact response rect");
+                assert_eq!(response.interact_rect, rect, "{case}: visible hit rect");
+
+                let bounds = |shape: &TextShape, clip: Rect| {
+                    let bounds = shape.galley.rect.translate(shape.pos.to_vec2());
+                    assert!(
+                        !shape.galley.elided && bounds.is_positive() && rect.intersect(clip).contains_rect(bounds),
+                        "{case}: clipped or elided text {:?} at {bounds:?}",
+                        shape.galley.job.text,
+                    );
+                    bounds
+                };
+                let label_bounds = bounds(label_shape, label_clip);
+                let value_bounds = bounds(value_shape, value_clip);
+                assert!(
+                    label_bounds.right() <= value_bounds.left() || label_bounds.bottom() <= value_bounds.top(),
+                    "{case}: label overlaps exact value",
+                );
+            }
         }
     }
 }
