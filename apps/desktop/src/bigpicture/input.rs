@@ -2782,7 +2782,67 @@ fn w181_footer_bindings_are_contextual() {
 }
 
 pub fn keyboard(ctx: &egui::Context, typing: bool) -> Vec<Press> {
-    keyboard_with_draft(ctx, typing, false)
+    keyboard_with_draft(ctx, typing, false, false)
+}
+
+#[derive(Clone, Copy, Default)]
+struct QuickChatHome {
+    editor_frame: Option<u64>,
+    held: bool,
+}
+
+fn home_event(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Key { key: Key::Home, .. })
+}
+
+/// Reserve the original Home for the current private editor, not a virtual
+/// Guide. Never reinsert an event: the editor must see Home/Text in native
+/// order. After ownership is lost, retire the old frame and any held repeat
+/// before the ordinary keyboard Guide mapping is allowed to see a fresh edge.
+pub(super) fn route_quick_chat_home(ctx: &egui::Context, editor_owns: bool) -> bool {
+    if ctx.viewport_id() != egui::ViewportId::ROOT {
+        return false;
+    }
+    let id = egui::Id::unique("w52-quick-chat-home-root");
+    let frame = ctx.cumulative_frame_nr();
+    let first = ctx.current_pass_index() == 0;
+    let live = editor_owns && first && !ctx.will_discard();
+    let mut state = ctx.data(|d| d.get_temp::<QuickChatHome>(id)).unwrap_or_default();
+    if !editor_owns && !state.held && state.editor_frame != Some(frame) {
+        return false;
+    }
+
+    ctx.input_mut(|input| {
+        if editor_owns && first {
+            state.editor_frame = Some(frame);
+            state.held = input.key_down(Key::Home);
+        }
+        let replay = state.editor_frame == Some(frame);
+        let mut fresh_root = false;
+        if !live {
+            input.events.retain(|event| {
+                let egui::Event::Key { key: Key::Home, pressed, repeat, .. } = event else {
+                    return true;
+                };
+                // A new down after a release can also occur within a single
+                // RawInput batch. egui marks held downs as repeat.
+                fresh_root |= !editor_owns && !replay && first && *pressed && !*repeat;
+                fresh_root
+            });
+        }
+        // Only the processed event stream owns the edit or new press. Retire
+        // the raw mirror so it cannot be read again across an owner change.
+        input.raw.events.retain(|event| !home_event(event));
+        if !editor_owns && first {
+            state.held &= input.key_down(Key::Home) && !fresh_root;
+        }
+    });
+    ctx.data_mut(|d| d.insert_temp(id, state));
+    editor_owns
+}
+
+pub(super) fn keyboard_root(ctx: &egui::Context, typing: bool, editor_home: bool) -> Vec<Press> {
+    keyboard_with_draft(ctx, typing, false, editor_home)
 }
 
 /// A focused Web OSK gets the actual Enter edge, never a simulated pad A
@@ -2790,7 +2850,7 @@ pub fn keyboard(ctx: &egui::Context, typing: bool) -> Vec<Press> {
 /// lets `F1`/`Home` hijack QAM via Left Menu.
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn keyboard_for_web_draft(ctx: &egui::Context) -> Vec<Press> {
-    keyboard_with_draft(ctx, true, true)
+    keyboard_with_draft(ctx, true, true, true)
 }
 
 /// Scrub trailing physical text/Enter/shortcut keys during the brief post-close
@@ -2834,13 +2894,13 @@ pub(super) fn keyboard_post_close_drain(ctx: &egui::Context) -> Vec<Press> {
     out
 }
 
-fn keyboard_with_draft(ctx: &egui::Context, typing: bool, reserve_enter: bool) -> Vec<Press> {
+fn keyboard_with_draft(ctx: &egui::Context, typing: bool, reserve_enter: bool, reserve_home: bool) -> Vec<Press> {
     let mut out = Vec::new();
     ctx.input_mut(|i| {
         let mut map = key_map(typing);
-        if reserve_enter {
-            map.retain(|(key, _)| !matches!(key, Key::Enter | Key::F1 | Key::Home));
-        }
+        map.retain(|(key, _)| {
+            !(reserve_enter && matches!(key, Key::Enter | Key::F1) || reserve_home && *key == Key::Home)
+        });
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         // The compositor can continue repeating a pre-sleep key. Preserve
         // navigation and text repeats without replaying one-shot actions.
