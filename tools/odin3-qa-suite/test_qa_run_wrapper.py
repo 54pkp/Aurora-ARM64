@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -406,9 +407,9 @@ class LifecycleAndByteBackupTests(unittest.TestCase):
             with path.open("rb") as f:
                 opened = os.fstat(f.fileno())
                 pin = q.file_stamp(before, path=path)
-                self.assertEqual(pin, q.file_stamp(opened))
+                self.assertEqual(pin, q.file_stamp(opened, fd=f.fileno()))
                 self.assertEqual(f.read(), b"original")
-                self.assertEqual(pin, q.file_stamp(os.fstat(f.fileno())))
+                self.assertEqual(pin, q.file_stamp(os.fstat(f.fileno()), fd=f.fileno()))
             self.assertEqual(pin, q.file_stamp(path.lstat(), path=path))
             self.assertEqual(q.measure_file_pin(path)["sha256"], hashlib.sha256(b"original").hexdigest())
             root_pin = q.file_stamp(root.lstat(), path=root)
@@ -428,6 +429,35 @@ class LifecycleAndByteBackupTests(unittest.TestCase):
             changed = path.lstat()
             os.utime(path, ns=(changed.st_atime_ns, changed.st_mtime_ns - 2_000_000_000))
             self.assertNotEqual(pin, q.file_stamp(path.lstat(), path=path))
+
+    def test_w52_wrapper_retains_change_clock_after_same_size_write_and_restored_mtime(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td).resolve() / "fixture.bin"
+            path.write_bytes(b"original")
+            initial = path.lstat()
+            path_before = q.file_stamp(initial, path=path)
+            time.sleep(0.025)
+            path.write_bytes(b"replaced")
+            os.utime(path, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+            changed = path.lstat()
+            self.assertEqual((changed.st_dev, changed.st_ino, changed.st_size, changed.st_mtime_ns),
+                             (initial.st_dev, initial.st_ino, initial.st_size, initial.st_mtime_ns))
+            path_after = q.file_stamp(changed, path=path)
+            with path.open("rb") as f:
+                current = os.fstat(f.fileno())
+                self.assertEqual(path_after, q.file_stamp(current, fd=f.fileno()))
+                if os.name == "nt":
+                    # Exercise missing birthtime explicitly on both interpreters.
+                    legacy = types.SimpleNamespace(**{
+                        field: getattr(current, field) for field in
+                        ("st_dev", "st_ino", "st_mode", "st_nlink", "st_size", "st_mtime_ns",
+                         "st_file_attributes", "st_reparse_tag")
+                    }, st_ctime_ns=path_after[6])
+                    self.assertEqual(path_after, q.file_stamp(legacy, fd=f.fileno()))
+                    with self.assertRaisesRegex(q.Blocked, "^artifact.stamp_identity_unavailable$"):
+                        q.file_stamp(legacy)
+            self.assertEqual(path_before[:-1], path_after[:-1])
+            self.assertNotEqual(path_before, path_after)
 
     def test_w52_windows_stamp_keeps_birth_and_true_change_without_tolerance(self):
         # Exercise the exact Windows compatibility helper with synthetic
@@ -1471,7 +1501,8 @@ class RollingBackupCleanupTests(unittest.TestCase):
             root.mkdir()
             self._make_dir_with_payload(root, "agy010-new1", {"a": b"1"}, 1_700_000_500)
             self._make_dir_with_payload(root, "agy011-new2", {"a": b"2"}, 1_700_000_600)
-            sneaky_dir, _ = self._make_dir_with_payload(root, "agy001-sneaky", {"a": b"3"}, 1_700_000_100)
+            sneaky_stamp = 1_700_000_100
+            sneaky_dir, _ = self._make_dir_with_payload(root, "agy001-sneaky", {"a": b"3"}, sneaky_stamp)
             clean_old, clean_sz = self._make_dir_with_payload(root, "agy002-clean", {"a": b"4" * 64}, 1_700_000_200)
 
             top_link = root / "agy000-top-link"
@@ -1487,6 +1518,10 @@ class RollingBackupCleanupTests(unittest.TestCase):
                 symlinks_real = False
 
             if symlinks_real:
+                # Creating the nested directory entry updates its parent's mtime.
+                # Re-establish the fixture age, not the production sort order.
+                os.utime(sneaky_dir, (sneaky_stamp, sneaky_stamp))
+                self.assertLess(sneaky_dir.stat().st_mtime_ns, clean_old.stat().st_mtime_ns)
                 # Symlink backup_root itself MUST be rejected.
                 with self.assertRaisesRegex(q.Blocked, r"^backup_cleanup\.symlink_root$"):
                     q.prune_rolling_qa_backups(root_link)
@@ -1494,6 +1529,7 @@ class RollingBackupCleanupTests(unittest.TestCase):
                 res = q.prune_rolling_qa_backups(root, keep=2)
                 self.assertTrue(res["ok"])
                 # Clean old agy* dir is pruned; escaping top-level symlink and dir containing escaping symlink survive!
+                self.assertEqual([x["name"] for x in res["kept"]], ["agy011-new2", "agy010-new1"])
                 self.assertEqual([x["name"] for x in res["pruned"]], ["agy002-clean"])
                 self.assertEqual(res["freed_bytes"], clean_sz)
                 self.assertFalse(clean_old.exists())

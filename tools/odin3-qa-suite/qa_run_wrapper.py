@@ -928,7 +928,7 @@ def measure_file_pin(path, *, require_executable=False, allow_empty=False, allow
     before_stamp = file_stamp(s, path=p)
     with p.open("rb") as f:
         opened = os.fstat(f.fileno())
-        require(file_stamp(opened) == before_stamp, "artifact.changed_before_read")
+        require(file_stamp(opened, fd=f.fileno()) == before_stamp, "artifact.changed_before_read")
         total = 0
         while True:
             chunk = f.read(1024 * 1024)
@@ -937,7 +937,8 @@ def measure_file_pin(path, *, require_executable=False, allow_empty=False, allow
             total += len(chunk)
             require(total <= max_size, "artifact.size_out_of_bounds")
             h.update(chunk)
-        require(total == s.st_size and file_stamp(os.fstat(f.fileno())) == before_stamp, "artifact.changed_during_read")
+        require(total == s.st_size and file_stamp(os.fstat(f.fileno()), fd=f.fileno()) == before_stamp,
+                "artifact.changed_during_read")
     after = p.lstat() if allow_hardlinks else backup_path(p, False)
     require(file_stamp(after, path=p) == before_stamp, "artifact.changed_after_read")
     mode_bits = stat.S_IMODE(s.st_mode)
@@ -1763,10 +1764,10 @@ def verified_backup_mount(path, observed):
         os.close(fd)
 
 
-def _windows_stat_identity(s):
-    # Python 3.12 path stat still exposes creation time in st_ctime;
-    # descriptor stat exposes the actual NTFS ChangeTime. Keep both clocks.
-    birth = getattr(s, "st_birthtime_ns", None)
+def _windows_stat_identity(s, *, native_birth_ns=None):
+    # Keep the full identity tuple. A legacy path stat cannot expose birthtime
+    # separately, so its already-matching no-follow path witness supplies it.
+    birth = getattr(s, "st_birthtime_ns", native_birth_ns)
     attrs = getattr(s, "st_file_attributes", None)
     tag = getattr(s, "st_reparse_tag", None)
     require(
@@ -1777,6 +1778,44 @@ def _windows_stat_identity(s):
     )
     return (s.st_dev, s.st_ino, s.st_mode, s.st_nlink, s.st_size, s.st_mtime_ns,
             birth, attrs, tag)
+
+
+def _windows_descriptor_times(fd, info):
+    if getattr(info, "st_birthtime_ns", None) is not None:
+        return info  # Newer CPython descriptor stat already carries both clocks.
+    require(type(fd) is int and fd >= 0, "artifact.stamp_identity_unavailable")
+
+    # CPython 3.9 aliases fd ctime to creation; query FileBasicInfo on that
+    # very descriptor, using the existing handle and no additional rights.
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+    from types import SimpleNamespace
+
+    class FileBasicInfo(ctypes.Structure):
+        _fields_ = [
+            ("creation_time", ctypes.c_int64), ("last_access_time", ctypes.c_int64),
+            ("last_write_time", ctypes.c_int64), ("change_time", ctypes.c_int64),
+            ("attributes", wintypes.DWORD),
+        ]
+
+    query = ctypes.WinDLL("kernel32", use_last_error=True).GetFileInformationByHandleEx
+    query.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    query.restype = wintypes.BOOL
+    basic = FileBasicInfo()
+    if not query(msvcrt.get_osfhandle(fd), 0, ctypes.byref(basic), ctypes.sizeof(basic)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    def unix_ns(value):
+        return (value - 116444736000000000) * 100
+
+    birth, write, change = map(unix_ns, (basic.creation_time, basic.last_write_time, basic.change_time))
+    dev, ino, mode, nlink, size, mtime, _, attrs, tag = _windows_stat_identity(info, native_birth_ns=birth)
+    require(attrs == basic.attributes, "artifact.stamp_identity_changed")
+    require(mtime == write and info.st_ctime_ns in (birth, change), "artifact.stamp_time_changed")
+    return SimpleNamespace(st_dev=dev, st_ino=ino, st_mode=mode, st_nlink=nlink,
+                           st_size=size, st_mtime_ns=mtime, st_birthtime_ns=birth,
+                           st_file_attributes=attrs, st_reparse_tag=tag, st_ctime_ns=change)
 
 
 def _windows_path_fstat(path):
@@ -1809,27 +1848,28 @@ def _windows_path_fstat(path):
         close(handle)
         raise
     try:
-        return os.fstat(fd)
+        return _windows_descriptor_times(fd, os.fstat(fd))
     finally:
         os.close(fd)  # CRT descriptor owns the original handle.
 
 
-def file_stamp(s, *, path=None):
+def file_stamp(s, *, path=None, fd=None):
     if os.name != "nt":
         return (s.st_dev, s.st_ino, s.st_mode, s.st_nlink, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
-    shared = _windows_stat_identity(s)
     if path is not None:
         observed = _windows_path_fstat(path)
+        shared = _windows_stat_identity(s, native_birth_ns=observed.st_birthtime_ns)
         # Do not accept a substituted object, changed attributes, size,
         # permissions, links, birth or write time while obtaining ChangeTime.
         require(_windows_stat_identity(observed) == shared,
                 "artifact.stamp_identity_changed")
         # A platform which already reports ChangeTime through the path stat
         # must agree, too; only the proven creation-time alias is different.
-        require(s.st_ctime_ns in (s.st_birthtime_ns, observed.st_ctime_ns),
+        require(s.st_ctime_ns in (observed.st_birthtime_ns, observed.st_ctime_ns),
                 "artifact.stamp_time_changed")
-        s = observed
-    return (*shared, s.st_ctime_ns)
+        return (*shared, observed.st_ctime_ns)
+    s = _windows_descriptor_times(fd, s)
+    return (*_windows_stat_identity(s), s.st_ctime_ns)
 
 
 def pinned_read(path, size):
@@ -1842,7 +1882,7 @@ def pinned_read(path, size):
     )
     f = os.fdopen(fd, "rb")
     try:
-        require(file_stamp(os.fstat(fd)) == before, "backup.file_changed")
+        require(file_stamp(os.fstat(fd), fd=fd) == before, "backup.file_changed")
     except BaseException:
         f.close()
         raise
@@ -1901,13 +1941,14 @@ def reread_pin(path, row, *, copy_to=None, equal_to=None):
                 require(data == other.read(len(data)), "backup.original_bytes_mismatch")
         require(not f.read(1) and h.hexdigest() == row["sha256"], "backup.original_sha_mismatch")
         require(
-            file_stamp(os.fstat(f.fileno())) == before == file_stamp(backup_path(path, False), path=path),
+            file_stamp(os.fstat(f.fileno()), fd=f.fileno())
+            == before == file_stamp(backup_path(path, False), path=path),
             "backup.file_changed",
         )
         if equal_to is not None:
             require(
                 not other.read(1)
-                and file_stamp(os.fstat(other.fileno())) == other_before
+                and file_stamp(os.fstat(other.fileno()), fd=other.fileno()) == other_before
                 == file_stamp(backup_path(equal_to, False), path=equal_to),
                 "backup.copy_changed",
             )
@@ -2938,9 +2979,10 @@ def _read_pinned_regular_bytes(target, st, *, max_size=MAX_APP_RON_BYTES):
     )
     with os.fdopen(fd, "rb") as f:
         opened = os.fstat(fd)
-        require(file_stamp(opened) == before_stamp, "artifact.changed_before_read")
+        require(file_stamp(opened, fd=fd) == before_stamp, "artifact.changed_before_read")
         data = f.read(max_size + 1)
-        require(len(data) == st.st_size and file_stamp(os.fstat(fd)) == before_stamp, "artifact.changed_during_read")
+        require(len(data) == st.st_size and file_stamp(os.fstat(fd), fd=fd) == before_stamp,
+                "artifact.changed_during_read")
     after = target.lstat()
     require(file_stamp(after, path=target) == before_stamp, "artifact.changed_after_read")
     return data, hashlib.sha256(data).hexdigest(), st
