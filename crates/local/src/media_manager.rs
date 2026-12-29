@@ -1288,6 +1288,17 @@ pub fn clip_has_media_payload<R: std::io::Read + std::io::Seek>(r: &mut R) -> bo
     inspect(r) == Some(true)
 }
 
+/// Shared by the Linux gallery writer and the Unix recording index. Never
+/// reuse a five-part name: it cannot distinguish edits with a restored mtime.
+#[cfg(unix)]
+pub fn recording_thumbnail_cache_key(
+    dev: u64, ino: u64, len: u64, modified: (i64, i64), changed: (i64, i64),
+) -> String {
+    let (mtime, mtime_ns) = modified;
+    let (ctime, ctime_ns) = changed;
+    format!("thumb_{dev}_{ino}_{len}_{mtime}_{mtime_ns}_{ctime}_{ctime_ns}.jpg")
+}
+
 // All observations used for one recording row must be from one stable
 // generation before/open/after the read. Atime may change simply by reading.
 // This is metadata correlation, not an account/publication permission.
@@ -1329,8 +1340,7 @@ impl RecordingScanStamp {
     #[cfg(unix)]
     fn thumbnail_not_older(self, thumb: &fs::Metadata) -> bool {
         use std::os::unix::fs::MetadataExt;
-        // The existing producer key contains inode, len and mtime (not
-        // ctime). Reject a matched old key after a same-mtime source edit.
+        // A matching filename alone cannot establish freshness or file type.
         !crate::is_symlink_or_reparse(thumb) && thumb.is_file() && thumb.len() > 0
             && (thumb.ctime(), thumb.ctime_nsec()) >= (self.unix.2, self.unix.3)
     }
@@ -1434,8 +1444,8 @@ pub fn scan_recordings_dir(
             use std::os::unix::fs::MetadataExt;
             let cache = canonical_root.join(".thumbnails");
             if fs::symlink_metadata(&cache).is_ok_and(|m| !crate::is_symlink_or_reparse(&m) && m.is_dir()) {
-                let thumb = cache.join(format!("thumb_{}_{}_{}_{}_{}.jpg", fmeta.dev(), fmeta.ino(),
-                    fmeta.len(), fmeta.mtime(), fmeta.mtime_nsec()));
+                let thumb = cache.join(recording_thumbnail_cache_key(stamp.unix.0, stamp.unix.1, stamp.len,
+                    (fmeta.mtime(), fmeta.mtime_nsec()), (stamp.unix.2, stamp.unix.3)));
                 if fs::symlink_metadata(&thumb).is_ok_and(|m| stamp.thumbnail_not_older(&m)) {
                     item.thumbnail_path = Some(thumb);
                 }
@@ -2721,6 +2731,30 @@ mod tests {
         }
         assert_eq!(clip_trim_limit_ms(&mut Cursor::new(movie(1000, 29_999))), Some(29_999));
         assert_eq!(clip_duration_secs(&mut Cursor::new(movie(1000, 29_999))), Some(30));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w52_recording_index_accepts_only_the_current_thumbnail_generation() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = TempMediaDir::new("clip-thumb-generation");
+        let src = tmp.write_file("recordings/aurora_clip_42_100.mp4", &indexed_movie(4, 1));
+        let root = tmp.path().join("recordings");
+        let m = fs::metadata(src).unwrap();
+        let name = |ns| recording_thumbnail_cache_key(m.dev(), m.ino(), m.len(),
+            (m.mtime(), m.mtime_nsec()), (m.ctime(), ns));
+        let legacy = format!("thumb_{}_{}_{}_{}_{}.jpg", m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+        let put = |key: &str| tmp.write_file(&format!("recordings/.thumbnails/{key}"), b"fixture");
+        let indexed = || {
+            let items = scan_recordings_dir(&root, Some(42)).unwrap();
+            assert_eq!(items.len(), 1);
+            items[0].thumbnail_path.clone()
+        };
+        put(&legacy);
+        put(&name(m.ctime_nsec() ^ 1));
+        assert_eq!(indexed(), None);
+        let current = put(&name(m.ctime_nsec()));
+        assert_eq!(indexed(), Some(fs::canonicalize(current).unwrap()));
     }
 
     #[test]
