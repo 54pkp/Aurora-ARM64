@@ -21,6 +21,7 @@ pub use crate::input_config::{NativeBindingGroup,NativeMenuPage,NativeMenuBindin
 pub use crate::input_config::{NativeActivator, NativeCommand, NativeCommandBank, NativeCommandEdit,
     NativeCommandProgram, MAX_NATIVE_COMMANDS, MAX_NATIVE_SUBCOMMANDS};
 mod native_commands;
+mod trigger_stages;
 /// Exact single connection, supplied by the native SDL producer. A slot/name
 /// alone is not an address; a new hot-plug generation must be selected again.
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -2762,6 +2763,7 @@ impl NativeMenuGate {
 #[derive(Default)]
 struct NativeSourceGate {
     menu:NativeMenuGate,
+    trigger_stages: trigger_stages::TriggerStages,
     lease: Option<((u64,u64,u64,u64),Option<u32>)>,
     scopes: Option<(serde_json::Value,Option<serde_json::Value>)>,
     admitted_sources: u32,
@@ -2817,6 +2819,37 @@ impl NativeSourceGate {
         self.project_programs(route.map(|(lease, entries)| (lease,None,None,entries,&empty)), down, 0, ActionDeviceInstant::now())
     }
 
+    fn route_identity_changed(&self, lease: ((u64,u64,u64,u64),Option<u32>),
+        scopes: Option<(&serde_json::Value,Option<&serde_json::Value>)>) -> bool {
+        let scope_changed=match (&self.scopes,scopes) {
+            (Some((prior,old)),Some((now,legacy)))=>prior!=now || old.as_ref()!=legacy,
+            (None,None)=>false,_=>true
+        };
+        self.lease!=Some(lease) || scope_changed
+    }
+
+    fn sample_native_sources(&mut self, route:Option<NativeProgramRoute<'_>>,
+        buttons:u16, triggers:[i16;2], configs:[haptics::DualStageTriggerConfig;2],
+        floor:f32, pads:[TouchpadFinger;2], stick_touch:[Option<bool>;2],
+        now:ActionDeviceInstant)->(u32,u32) {
+        let Some((generation,device,scopes,_,_))=route else {
+            self.trigger_stages=Default::default();
+            return (0,0);
+        };
+        // Observe the same admitted route/clock that project_programs will
+        // consume. Even a legacy threshold-only binding needs fresh samples.
+        let gap=self.last_sample.is_some_and(|at| now.checked_duration_since(at)
+            .is_none_or(|age| age > ActionDeviceDuration::from_millis(250)));
+        let boundary=self.route_identity_changed((generation,device),scopes) || gap;
+        let sample=self.trigger_stages.sample(triggers,configs,floor,boundary);
+        let mut blocked=0;
+        if sample.blocked[0] {blocked|=NativeSource::LtSoft.bit()|NativeSource::LtFull.bit();}
+        if sample.blocked[1] {blocked|=NativeSource::RtSoft.bit()|NativeSource::RtFull.bit();}
+        // Retire only those command clocks while awaiting real release. The
+        // caller separately preserves the existing native menu reservation.
+        (native_source_sample(buttons,sample.outputs,pads,stick_touch),blocked)
+    }
+
     fn project_programs(&mut self, route:Option<NativeProgramRoute<'_>>, physical:u32, reserved:u32,
         now:ActionDeviceInstant)->NativeProjection {
         let Some((generation,device,scopes,entries,commands))=route else {
@@ -2829,13 +2862,9 @@ impl NativeSourceGate {
         let mapped=entries.keys().fold(command_bits,|bits,source|bits|source.bit());
         let logical=physical & !reserved;
         let held=logical | (physical & command_bits);
-        let scope_changed=match (&self.scopes,scopes) {
-            (Some((prior,old)),Some((now,legacy)))=>prior!=now || old.as_ref()!=legacy,
-            (None,None)=>false,_=>true
-        };
         let gap = !commands.is_empty() && self.last_sample.is_some_and(|at| now.checked_duration_since(at)
             .is_none_or(|age| age > ActionDeviceDuration::from_millis(250)));
-        self.reset_receipts=self.lease!=Some(lease) || scope_changed || gap;
+        self.reset_receipts=self.route_identity_changed(lease,scopes) || gap;
         if self.reset_receipts {
             self.previous=None;
             self.lease=Some(lease);
@@ -2887,17 +2916,14 @@ impl NativeSourceGate {
         out
     }
 }
-/// Real pre-curve SDL trigger travel; the inherited analog axes remain calibrated
-/// and continuous. Soft and full are separate thresholds, not one digital edge.
-fn native_source_sample(buttons:u16,triggers:[i16;2],thresholds:[(f32,f32);2],floor:f32,pads:[TouchpadFinger;2],stick_touch:[Option<bool>;2])->u32 {
+/// Native mapped stages are selected by the per-endpoint trigger state;
+/// the inherited analog axes still use their independent calibrated path.
+fn native_source_sample(buttons:u16,triggers:[haptics::TriggerOutput;2],pads:[TouchpadFinger;2],stick_touch:[Option<bool>;2])->u32 {
     let mut bits=0;
     let mut add=|s:NativeSource,on:bool|if on{bits |= s.bit();};
     for (axis,full,soft) in [(0,NativeSource::LtFull,NativeSource::LtSoft),(1,NativeSource::RtFull,NativeSource::RtSoft)] {
-        let value=f32::from(triggers[axis].max(0))/32767.0;
-        let (soft_threshold,full_threshold)=thresholds[axis];
-        let floor=floor.clamp(0.0,0.50);
-        add(full,value>floor && value>=full_threshold.max(floor+0.05));
-        add(soft,value>floor && value>=soft_threshold);
+        add(full,triggers[axis].full_active);
+        add(soft,triggers[axis].soft_active);
     }
     add(NativeSource::LeftStickClick,buttons&0x0040!=0);
     add(NativeSource::RightStickClick,buttons&0x0080!=0);
@@ -7828,17 +7854,19 @@ mod platform {
                         o.native_axis_gate.project(tune_route.and_then(|r|r.tuning.map(|t|(r.generation,t))),
                             &mut physical_base,&mut native_pads);
                         // SDL3 standard controls carry no independent stick-capacitive channels.
-                        let raw=native_route.as_ref().map_or(0,|_|super::native_source_sample(physical_buttons,triggers,
-                            [ergo.left_trigger.clamped(),ergo.right_trigger.clamped()].map(|t|(t.soft_pull_threshold,t.full_pull_threshold)),
-                            pad_cal.trigger_threshold,native_pads,[None,None]));
+                        let program_route=native_route.as_ref().map(|r|
+                            (r.generation,r.command_device_generation(),Some(r.command_scopes()),&r.entries,&r.commands));
+                        let source_now=Instant::now();
+                        let (raw,trigger_blocked)=o.native_source_gate.sample_native_sources(program_route,
+                            physical_buttons,triggers,[ergo.left_trigger,ergo.right_trigger],
+                            pad_cal.trigger_threshold,native_pads,[None,None],source_now);
                         // A legacy-only route cannot retain a V2 menu reservation.
                         let menu_route=native_route.filter(|r|v2.is_some()
                             && (!r.menus.is_empty() || o.native_source_gate.menu.claimed!=0))
                             .and_then(|r|native_endpoint.map(|e|((r.generation,e.generation()),&r.menus)));
                         let menu=o.native_source_gate.menu.project(menu_route,raw,menu_held,sticks,native_pads);
-                        let mut native=o.native_source_gate.project_programs(native_route.as_ref().map(|r|
-                            (r.generation,r.command_device_generation(),Some(r.command_scopes()),&r.entries,&r.commands)),
-                            raw,menu.reserved,Instant::now());
+                        let mut native=o.native_source_gate.project_programs(program_route,
+                            raw,menu.reserved | trigger_blocked,source_now);
                         native.consumed_buttons|=menu.consumed;
                         let mut base=if native.consumed_buttons!=0 {
                             build_virtual_pad_state(physical_buttons & !native.consumed_buttons,paddles,sticks,triggers,&pad_cal,&ergo,
@@ -9340,6 +9368,98 @@ mod platform {
 #[cfg(test)]
 mod w25_native_sample_tests {
     use super::*;
+
+    // Existing raw-source tests use SimpleThreshold with an observed neutral
+    // sample first, then the same production evaluator/bit projection.
+    fn native_source_sample(buttons:u16,triggers:[i16;2],thresholds:[(f32,f32);2],
+        floor:f32,pads:[TouchpadFinger;2],stick_touch:[Option<bool>;2])->u32 {
+        let configs=thresholds.map(|(soft_pull_threshold,full_pull_threshold)|
+            haptics::DualStageTriggerConfig{soft_pull_threshold,full_pull_threshold,..Default::default()});
+        let mut stages=trigger_stages::TriggerStages::default();
+        stages.sample([0;2],configs,floor,true);
+        let sample=stages.sample(triggers,configs,floor,false);
+        super::native_source_sample(buttons,sample.outputs,pads,stick_touch)
+    }
+
+    #[test]
+    fn w52_native_trigger_stage_route_rearms_only_on_release_and_dispatches_selected_modes() {
+        use NativeSource as S;
+        use NativeTarget as T;
+        use haptics::{DualStageTriggerConfig as Config,TriggerResponseMode as Mode};
+        let entries=std::collections::BTreeMap::from([
+            (S::LtSoft,T::A),(S::LtFull,T::B),(S::RtSoft,T::X),(S::RtFull,T::Y)]);
+        let commands=NativeCommandBank::new();
+        let scope=serde_json::json!({"device":"one","set":"Default"});
+        let revised=serde_json::json!({"device":"one","set":"Changed"});
+        let r7=Some(((1,2,3,4),Some(7),Some((&scope,None)),&entries,&commands));
+        let r8=Some(((1,2,3,4),Some(8),Some((&scope,None)),&entries,&commands));
+        let r9=Some(((1,2,3,5),Some(8),Some((&revised,None)),&entries,&commands));
+        let cfg=[Config{mode:Mode::HipFireExclusive,..Default::default()};2];
+        let start=ActionDeviceInstant::now();
+        let mut gate=NativeSourceGate::default();
+        let advance=|gate:&mut NativeSourceGate,route,travel:[f32;2],ms|{
+            let now=start+ActionDeviceDuration::from_millis(ms);
+            let triggers=travel.map(|v|(v*32767.0).round() as i16);
+            let (raw,blocked)=gate.sample_native_sources(route,0,triggers,cfg,0.1,
+                [Default::default();2],[None,None],now);
+            gate.project_programs(route,raw,blocked,now).buttons
+        };
+        assert_eq!(advance(&mut gate,r7,[0.15,0.0],0),0);
+        assert_eq!(advance(&mut gate,r7,[0.95,0.4],10),T::X.mask());
+        assert_eq!(advance(&mut gate,r7,[0.95,0.95],20),T::X.mask());
+        assert_eq!(advance(&mut gate,r7,[0.0,0.0],30),0);
+        assert_eq!(advance(&mut gate,r7,[0.95,0.4],40),T::B.mask()|T::X.mask());
+        assert_eq!(advance(&mut gate,r8,[0.95,0.4],50),0);
+        assert_eq!(advance(&mut gate,r8,[0.15,0.0],60),0);
+        assert_eq!(advance(&mut gate,r8,[0.95,0.95],70),T::Y.mask());
+        assert_eq!(advance(&mut gate,r9,[0.95,0.95],80),0);
+        assert_eq!(advance(&mut gate,r9,[0.0,0.0],90),0);
+        assert_eq!(advance(&mut gate,r9,[0.95,0.95],100),T::B.mask()|T::Y.mask());
+        // Lost poll even on a legacy-only/simple bank, then explicit grant loss.
+        assert_eq!(advance(&mut gate,r9,[0.95,0.95],400),0);
+        assert_eq!(advance(&mut gate,None,[0.95,0.95],410),0);
+        assert_eq!(advance(&mut gate,r9,[0.95,0.95],420),0);
+        assert_eq!(advance(&mut gate,r9,[0.0,0.0],430),0);
+        assert_eq!(advance(&mut gate,r9,[0.95,0.95],440),T::B.mask()|T::Y.mask());
+        let mut other=NativeSourceGate::default();
+        assert_eq!(advance(&mut other,r9,[0.95,0.95],440),0);
+        assert_eq!(advance(&mut gate,r9,[0.95,0.95],450),T::B.mask()|T::Y.mask());
+        // Existing native wake/reset entry resets this same per-endpoint gate.
+        gate=Default::default();
+        assert_eq!(advance(&mut gate,r9,[0.95,0.95],460),0);
+        assert_eq!(advance(&mut gate,r9,[0.0,0.0],470),0);
+        assert_eq!(advance(&mut gate,r9,[0.95,0.95],480),T::B.mask()|T::Y.mask());
+    }
+
+    #[test]
+    fn w52_native_trigger_config_edit_does_not_seed_double_press() {
+        use NativeSource as S;
+        use NativeTarget as T;
+        use haptics::DualStageTriggerConfig as Config;
+        let entries=std::collections::BTreeMap::new();
+        let commands=NativeCommandBank::from([(S::LtSoft,NativeCommandProgram{
+            commands:vec![NativeCommand{id:1,target:T::A,subcommands:vec![],
+                activator:NativeActivator::DoublePress{window_ms:300}}]})]);
+        let route=Some(((1,2,3,4),Some(7),None,&entries,&commands));
+        let base=[Config::default();2];
+        let changed=[Config{soft_pull_threshold:0.30,..base[0]},base[1]];
+        let start=ActionDeviceInstant::now();
+        let mut gate=NativeSourceGate::default();
+        let mut advance=|configs,travel:f32,ms|{
+            let now=start+ActionDeviceDuration::from_millis(ms);
+            let (raw,blocked)=gate.sample_native_sources(route,0,[(travel*32767.0).round() as i16,0],
+                configs,0.1,[Default::default();2],[None,None],now);
+            gate.project_programs(route,raw,blocked,now).buttons
+        };
+        assert_eq!(advance(base,0.0,0),0);
+        assert_eq!(advance(base,0.4,10),0);
+        assert_eq!(advance(base,0.0,20),0);
+        assert_eq!(advance(changed,0.0,25),0);
+        assert_eq!(advance(changed,0.4,30),0); // old pair retired
+        assert_eq!(advance(changed,0.0,40),0);
+        assert_eq!(advance(changed,0.4,50),T::A.mask());
+    }
+
     #[test]
     fn native_trigger_stick_and_each_pad_are_not_digital_proxies() {
         use NativeSource as S;
