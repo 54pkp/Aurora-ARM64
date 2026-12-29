@@ -508,15 +508,7 @@ pub(in crate::bigpicture) fn capture(
     true
 }
 
-// The legacy caller supplies only an AppID. It cannot prove that the
-// deferred ticket still belongs to the same login, copy and visit.
-// Keep the old API compilable for the adjacent overview lane, but never
-// restore from its weaker input. The synchronous legitimate B return above
-// is already restored; integration should pass the existing live origin.
-pub(super) fn apply_return(bp: &mut BigPicture, _game: AppId) {
-    bp.settings.layout_view.return_to = None;
-}
-
+// Always consume the ticket, even when this visit cannot open the preview.
 pub(super) fn apply_return_for_origin(bp: &mut BigPicture, origin: Option<&ViewOrigin>) {
     let returned = bp.settings.layout_view.return_to.take();
     if let Some(current) = origin.filter(|current| returned.as_ref() == Some(*current)) {
@@ -1051,8 +1043,13 @@ mod tests {
                 },
             );
             results.textures_delta.clear();
-            apply_return(&mut bp, 42);
             assert_eq!(bp.focus.current, Some(opener_id(42)));
+            bp.focus.current = None;
+            bp.preferred = None;
+            apply_return_for_origin(&mut bp, Some(&origin));
+            assert_eq!(bp.focus.current, Some(opener_id(42)));
+            assert_eq!(bp.preferred, Some(opener_id(42)));
+            assert!(bp.settings.layout_view.return_to.is_none());
             assert_eq!(bp.scroller("page").pos, 28.0);
             assert_eq!(bp.scroller("page").target, 40.0);
             bp.back(3.0);
@@ -1107,9 +1104,10 @@ mod tests {
     fn w52_view_return_is_once_bound_to_the_complete_parent_origin() {
         let ctx = Context::default();
         let new_focus = Id::unique("w52-new-parent-focus");
-        let mutate: [fn(&mut ViewOrigin); 9] = [
+        let mutate: [fn(&mut ViewOrigin); 10] = [
             |o| o.visit.owner += 1,
             |o| o.visit.opened += 1,
+            |o| o.online = !o.online,
             |o| o.actor_login += 1,
             |o| o.ui_login += 1,
             |o| o.wake = Some(InputStamp::default()),
@@ -1158,14 +1156,12 @@ mod tests {
         apply_return_for_origin(&mut bp, Some(&origin));
         assert_eq!(bp.focus.current, Some(new_focus));
 
-        // Legacy integration has insufficient identity: expire, never use
-        // AppID as a substitute for a current captured scope.
+        // A transiently missing live origin must consume the ticket too.
         bp.settings.layout_view.return_to = Some(origin.clone());
-        apply_return(&mut bp, 42);
+        apply_return_for_origin(&mut bp, None);
         assert!(bp.settings.layout_view.return_to.is_none());
         assert_eq!(bp.focus.current, Some(new_focus));
-        bp.settings.layout_view.return_to = Some(origin);
-        apply_return_for_origin(&mut bp, None);
+        apply_return_for_origin(&mut bp, Some(&origin));
         assert!(bp.settings.layout_view.return_to.is_none());
         assert_eq!(bp.focus.current, Some(new_focus));
     }

@@ -11686,14 +11686,13 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (can_edit, can_view, target) = {
-        let can_view = controller_view::live_origin(bp, ui, f, id).is_some();
+        let view_origin = controller_view::live_origin(bp, ui, f, id);
+        let can_view = view_origin.is_some();
         let can_edit = controller_layout::overview_available(bp, ui, f, id);
         if can_edit {
             controller_layout::prepare_overview_return(bp, ui, id);
         }
-        if can_view {
-            controller_view::apply_return(bp, id);
-        }
+        controller_view::apply_return_for_origin(bp, view_origin.as_ref());
         (
             can_edit,
             can_view,
