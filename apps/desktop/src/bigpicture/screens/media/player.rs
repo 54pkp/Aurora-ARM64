@@ -336,6 +336,7 @@ struct RailView {
     proof: FrameProof,
     geometry: TimelineGeometry,
     duration_bits: u64,
+    seek_window: Option<SeekWindow>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -496,6 +497,10 @@ impl ButtonIntent {
         if ended { Self::Replay } else if paused { Self::Play } else { Self::Pause }
     }
 
+    fn uses_ordinary_seek_window(self) -> bool {
+        matches!(self, Self::Pause | Self::Play | Self::Replay | Self::SkipBack | Self::SkipForward)
+    }
+
     fn slot(self) -> usize {
         match self {
             Self::Pause | Self::Play | Self::Replay => 0,
@@ -508,11 +513,54 @@ impl ButtonIntent {
     }
 }
 
+/// A new playback phase or seekable window can arrive without a new frame epoch.
+/// Current PTS is not part of the identity: ordinary picture advancement is allowed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SeekWindow {
+    transport: ButtonIntent,
+    nominal_bits: u64,
+    rail_bits: Option<u64>,
+}
+
+impl SeekWindow {
+    fn new(transport: ButtonIntent, nominal: f64, timeline: Option<RailRange>) -> Self {
+        Self {
+            transport,
+            nominal_bits: nominal.to_bits(),
+            rail_bits: timeline.map(|range| range.duration.to_bits()),
+        }
+    }
+}
+
+struct OrdinaryReadback {
+    timeline: Option<RailRange>,
+    window: SeekWindow,
+}
+
+impl OrdinaryReadback {
+    fn from_submitted(
+        player: &video::Player,
+        tail: &mut Option<ProvedPlaybackTail>,
+        presented: Option<(FrameProof, f64, Option<f64>)>,
+    ) -> Self {
+        let nominal = player.duration();
+        let ended = player.status() == video::Status::Ended;
+        let terminal = ended.then(|| player.position());
+        let timeline = presented.and_then(|(proof, pts, end)| {
+            ProvedPlaybackTail::timeline(tail, proof.verified, pts, nominal, terminal)
+                .map(|rail| rail.with_presentable_end(end))
+        });
+        let window = SeekWindow::new(ButtonIntent::transport(player.is_paused(), ended), nominal, timeline);
+        Self { timeline, window }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ButtonView {
     proof: FrameProof,
     intent: ButtonIntent,
     rect: Rect,
+    seek_window: Option<SeekWindow>,
 }
 
 #[derive(Default)]
@@ -586,6 +634,58 @@ enum PlaybackAction {
     Seek(f64),
     Volume(f32),
     Back,
+}
+
+impl PlaybackAction {
+    fn uses_ordinary_seek_window(self) -> bool {
+        match self {
+            Self::Seek(_) => true,
+            Self::Button(intent) => intent.uses_ordinary_seek_window(),
+            Self::Volume(_) | Self::Back => false,
+        }
+    }
+
+    fn receipt_current(
+        self, presented: Option<FrameProof>, latest: Option<FrameProof>,
+        window: SeekWindow, latest_window: Option<SeekWindow>,
+    ) -> bool {
+        presented.is_some() && presented == latest
+            && (!self.uses_ordinary_seek_window() || latest_window == Some(window))
+    }
+}
+
+/// This keeps only navigation intent while a current session has no verified
+/// picture. It never preserves a draft, gesture or a press across the gap.
+#[derive(Default)]
+struct RailFocusRecovery(Option<Id>);
+
+impl RailFocusRecovery {
+    fn observe(
+        &mut self, current: Option<Id>, back: Id, rails: [(Id, bool); 2],
+        waiting: bool, defer: bool, navigated: bool,
+    ) -> Option<Id> {
+        if navigated || current.is_some_and(|id| id != back && !rails.iter().any(|(rail, _)| *rail == id)) {
+            self.0 = None;
+            return None;
+        }
+        if waiting {
+            if let Some(rail) = current.filter(|id| rails.iter().any(|(rail, _)| rail == id)) {
+                self.0 = Some(rail);
+            }
+            return None;
+        }
+        if defer { return None; }
+        let target = self.0.take()?;
+        (current.is_none_or(|id| id == back || id == target)
+            && rails.iter().any(|(id, visible)| *id == target && *visible)).then_some(target)
+    }
+}
+
+fn matching_player_return(
+    anchor: &MediaAssetReturn, scope: &(u64, AppId, PathBuf), login_epoch: u64,
+    visit: u64, path: &Path, stamp: FileStamp,
+) -> bool {
+    anchor.current(Some(scope), login_epoch, visit) && anchor.path.as_path() == path && anchor.stamp == stamp
 }
 
 /// A selection preview is not ordinary playback, nor a substitute for the
@@ -701,6 +801,7 @@ pub(super) struct Session {
     player: video::Player,
     lease: video::LocalPlayback,
     pub(super) origin: Id,
+    origin_is_tile: bool,
     scope: (u64, AppId, PathBuf),
     view_epoch: u64,
     uid: libc::uid_t,
@@ -724,6 +825,7 @@ pub(super) struct Session {
     volume_draft: Option<RailDraft>,
     seek_pointer: TimelinePointer<RailView>,
     volume_pointer: TimelinePointer<RailView>,
+    rail_focus: RailFocusRecovery,
     back_pointer: TimelinePointer<BackView>,
     button_gestures: [ButtonGesture; 4],
     preferred: bool,
@@ -869,8 +971,10 @@ impl Session {
         if let Some(preview) = &selection {
             player.seek(preview.key.range.start_ms as f64/1000.0);
         }
+        let origin_is_tile = selection.is_none() && super::is_steam_skin(ctx)
+            && origin == a.tile_focus_id(a.at);
         Some(Self {
-            player, lease, origin, scope, view_epoch, uid,
+            player, lease, origin, origin_is_tile, scope, view_epoch, uid,
             login: Login::capture(&app.state), stamp, identity: identity_expected,
             publication, cancelled, initial: Some(InitialCheck { deadline, receipt }), verified: None,
             recheck: None, play_on_frame: selection.is_none(),
@@ -879,7 +983,7 @@ impl Session {
             selection_played: false, closing: None, notice: None,
             seek_draft: None, volume_draft: None,
             seek_pointer: Default::default(), volume_pointer: Default::default(),
-            back_pointer: Default::default(), button_gestures: Default::default(),
+            rail_focus: Default::default(), back_pointer: Default::default(), button_gestures: Default::default(),
             preferred: true, selection,
         })
     }
@@ -980,6 +1084,7 @@ impl Session {
         self.volume_draft = None;
         self.seek_pointer = Default::default();
         self.volume_pointer = Default::default();
+        self.rail_focus = Default::default();
         self.back_pointer = Default::default();
         self.button_gestures = Default::default();
         self.cancelled.store(true, Ordering::Release);
@@ -1090,6 +1195,11 @@ impl Session {
     }
 }
 
+fn visible_rail_geometry(ui: &Ui, rail: Rect, axis: Rect, clip: Rect, scale: f32) -> Option<TimelineGeometry> {
+    if !media_d01_visible(ui, rail, clip) || ui.ctx().will_discard() { return None; }
+    TimelineGeometry::new(rail, axis, ui.ctx().pixels_per_point(), scale)
+}
+
 fn edit_rail(
     draft: &mut Option<RailDraft>,
     pointer: &mut TimelinePointer<RailView>,
@@ -1102,12 +1212,11 @@ fn edit_rail(
     scale: f32,
     proof: Option<FrameProof>,
     timeline: Option<RailRange>,
+    seek_window: Option<SeekWindow>,
 ) -> (bool, bool, Option<f64>) {
     let current = proof.zip(timeline).and_then(|(proof, timeline)| {
-        let geometry = TimelineGeometry::new(rail, axis, ui.ctx().pixels_per_point(), scale)?;
-        (media_d01_visible(ui, rail, clip) && !ui.ctx().will_discard()).then_some(
-            (RailView { proof, geometry, duration_bits: timeline.duration.to_bits() }, timeline),
-        )
+        let geometry = visible_rail_geometry(ui, rail, axis, clip, scale)?;
+        Some((RailView { proof, geometry, duration_bits: timeline.duration.to_bits(), seek_window }, timeline))
     });
     // The focus owner handles keyboard/controller activation. The separate
     // widget owns only the current pointer gesture.
@@ -1451,12 +1560,28 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                         // replacement draft or its newly edited range.
                         bp.media.cancel_trim(&mut bp.focus);
                     }
-                }else if super::is_steam_skin(ui.ctx()) && bp.media.schedule_player_asset_return(){
-                    bp.focus.take_press();
-                    restore_focus(&mut bp.focus,shot_focus_id());
-                }else if source_current{
-                    bp.media.pending_focus=Some(s.origin);
-                    restore_focus(&mut bp.focus,s.origin);
+                } else {
+                    // B returns to the initiating control, not the mutable
+                    // selection. Only a tile's own exact anchor may rescan
+                    // for its previous position; it may have moved or gone.
+                    let anchor = s.origin_is_tile && super::is_steam_skin(ui.ctx())
+                        && bp.media.asset_return.as_ref().is_some_and(|anchor| {
+                            matching_player_return(anchor, &s.scope, f.app.state.launch_epoch,
+                                s.view_epoch, &s.publication.asset.path, s.stamp)
+                        });
+                    if anchor && bp.media.schedule_player_asset_return() {
+                        bp.focus.take_press();
+                        restore_focus(&mut bp.focus, shot_focus_id());
+                    } else if source_current {
+                        let target = if s.origin_is_tile {
+                            bp.media.album.as_ref().map(|album| album.tile_focus_id(album.at))
+                        } else { Some(s.origin) };
+                        if let Some(target) = target {
+                            bp.focus.take_press();
+                            bp.media.pending_focus = Some(target);
+                            restore_focus(&mut bp.focus, target);
+                        }
+                    }
                 }
                 if let Some(notice)=s.notice.take(){
                     f.app.toast(f.now,t!("This video can't be played"),notice.description());
@@ -1592,7 +1717,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                 let sample = TimelinePointerSample::read(ui, rect, clip, hit.response.as_ref());
                 let eligible = active && !bp.focus.moved && pointer_context_live && sample.live && !ui.ctx().will_discard();
                 let view = proof.filter(|_| eligible && hit.response.is_some())
-                    .map(|proof| ButtonView { proof, intent, rect });
+                    .map(|proof| ButtonView { proof, intent, rect, seek_window: None });
                 let continuous = s.button_gestures[i].continues(frame_nr, view);
                 let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
                 let down = hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
@@ -1673,11 +1798,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
 
     // Keep the actual submitted PTS. A drained video bound may shorten
     // the rail before natural EOF, but it is not a presented position.
-    let nominal_duration = s.player.duration();
-    let terminal = (s.player.status() == video::Status::Ended).then(|| s.player.position());
-    let timeline = presented_pts.zip(proof).and_then(|(pts, proof)| ProvedPlaybackTail::timeline(
-        &mut s.proved_tail, proof.verified, pts, nominal_duration, terminal,
-    )).map(|rail| rail.with_presentable_end(presentable_end));
+    let OrdinaryReadback { timeline, window } = OrdinaryReadback::from_submitted(
+        &s.player, &mut s.proved_tail,
+        proof.zip(presented_pts).map(|(proof, pts)| (proof, pts, presentable_end)),
+    );
     let audio = proof.is_some() && s.player.has_audio();
     let center_y = layout.ordinary_buttons_top();
     let rails = Rect::from_min_max(pos2(area.left(), stage.bottom()), pos2(area.right(), center_y))
@@ -1690,11 +1814,46 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     let volume = audio.then(|| RailRange::from_readback(f64::from(s.player.volume()), 1.0)).flatten();
     let seek_id = s.control(7);
     let volume_id = s.control(8);
+    let transport = window.transport;
+    let mute = s.player.muted();
+    let controls = [
+        (0, if transport == ButtonIntent::Pause { t!("Pause") } else { t!("Play") }, (transport != ButtonIntent::Pause && proof.is_some()) || timeline.is_some(), Some(transport)),
+        (1, "−5 s", timeline.is_some(), Some(ButtonIntent::SkipBack)),
+        (2, "+5 s", timeline.is_some(), Some(ButtonIntent::SkipForward)),
+        (5, if mute { t!("Unmute") } else { t!("Mute") }, audio, Some(ButtonIntent::Mute { was_muted: mute })),
+        (3, t!("Back"), true, None),
+    ];
+    let count = controls.len();
+    let back_id = s.control(3);
+    let back_rect = layout.button_rect(center_y, count, count - 1, 2.0 * scale);
+    let frame_nr = ui.ctx().cumulative_frame_nr();
+    let (pointer_busy, pointer_context_live, pointing_back) = ui.input(|input| {
+        let busy = input.pointer.primary_pressed() || input.pointer.primary_down() || input.pointer.primary_released();
+        let cancelled = input.raw.events.iter().any(|event| matches!(event,
+            egui::Event::WindowFocused(false) | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. }));
+        let pointing_back = busy && input.pointer.latest_pos().is_some_and(|pos|
+            back_rect.contains(pos) && clip.contains(pos));
+        (busy, input.raw.focused && !cancelled, pointing_back)
+    });
+    let navigated = bp.focus.moved || bp.focus.direction_source_id().is_some() || pointing_back
+        || bp.focus.current == Some(back_id) && (bp.focus.by_pointer || bp.focus.controller_press_on(back_id));
+    let eligible = |rail| visible_rail_geometry(ui, rail, axis(rail), clip, scale).is_some();
+    let rails_ready = [
+        (seek_id, proof.is_some() && timeline.is_some() && eligible(seek_rail)),
+        (volume_id, volume.is_some() && eligible(volume_rail)),
+    ];
+    if let Some(target) = s.rail_focus.observe(bp.focus.current, back_id, rails_ready,
+        proof.is_none() && s.closing.is_none(), pointer_busy || !pointer_context_live, navigated)
+    {
+        // Recovery is reveal-only. Even a stored A edge must not edit yet.
+        bp.focus.take_press();
+        restore_focus(&mut bp.focus, target);
+    }
     let (seek_focus, seek_pointer, seek) = edit_rail(
-        &mut s.seek_draft, &mut s.seek_pointer, &mut bp.focus, ui, seek_id, seek_rail, axis(seek_rail), clip, scale, proof, timeline,
+        &mut s.seek_draft, &mut s.seek_pointer, &mut bp.focus, ui, seek_id, seek_rail, axis(seek_rail), clip, scale, proof, timeline, Some(window),
     );
     let (volume_focus, volume_pointer, changed_volume) = edit_rail(
-        &mut s.volume_draft, &mut s.volume_pointer, &mut bp.focus, ui, volume_id, volume_rail, axis(volume_rail), clip, scale, proof, volume,
+        &mut s.volume_draft, &mut s.volume_pointer, &mut bp.focus, ui, volume_id, volume_rail, axis(volume_rail), clip, scale, proof, volume, None,
     );
     if volume_pointer { s.seek_draft = None; }
     // has_audio() also goes false without an output device. Do not claim
@@ -1720,16 +1879,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     draw_rail(&painter, seek_rail, seek_label, scale, &timestamp, timeline, s.seek_draft, seek_focus, f.t.text);
     draw_rail(&painter, volume_rail, volume_label, scale, &audio_text, volume, s.volume_draft, volume_focus, f.t.text);
 
-    let transport = ButtonIntent::transport(s.player.is_paused(), s.player.status() == video::Status::Ended);
-    let mute = s.player.muted();
-    let controls = [
-        (0, if transport == ButtonIntent::Pause { t!("Pause") } else { t!("Play") }, (transport != ButtonIntent::Pause && proof.is_some()) || timeline.is_some(), Some(transport)),
-        (1, "−5 s", timeline.is_some(), Some(ButtonIntent::SkipBack)),
-        (2, "+5 s", timeline.is_some(), Some(ButtonIntent::SkipForward)),
-        (5, if mute { t!("Unmute") } else { t!("Mute") }, audio, Some(ButtonIntent::Mute { was_muted: mute })),
-        (3, t!("Back"), true, None),
-    ];
-    bp.preferred = Some(s.control(0));
+    bp.preferred = Some(if proof.is_some() { s.control(0) } else { back_id });
     if s.preferred && proof.is_some() {
         if !matches!(bp.focus.current, Some(id) if id == seek_id || id == volume_id) { restore_focus(&mut bp.focus, s.control(0)); }
         s.preferred = false;
@@ -1741,16 +1891,6 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     } else {
         seek.map(PlaybackAction::Seek).or_else(|| changed_volume.map(|v| PlaybackAction::Volume(v as f32)))
     };
-    let count = controls.len();
-    let frame_nr = ui.ctx().cumulative_frame_nr();
-    let (pointer_busy, pointer_context_live) = ui.input(|input| {
-        let pressed = input.pointer.primary_pressed();
-        let cancelled = input.raw.events.iter().any(|event| matches!(event,
-            egui::Event::WindowFocused(false)
-                | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. }));
-        (pressed || input.pointer.primary_down() || input.pointer.primary_released(),
-            input.raw.focused && !cancelled)
-    });
     for (i, (slot, label, enabled, intent)) in controls.into_iter().enumerate() {
         let rect = layout.button_rect(center_y, count, i, 2.0 * scale);
         let active = enabled && media_d01_visible(ui, rect, clip)
@@ -1765,7 +1905,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             let sample = TimelinePointerSample::read(ui, rect, clip, hit.response.as_ref());
             let eligible = active && !bp.focus.moved && pointer_context_live && sample.live && !ui.ctx().will_discard();
             let view = proof.filter(|_| eligible && hit.response.is_some())
-                .map(|proof| ButtonView { proof, intent, rect });
+                .map(|proof| ButtonView { proof, intent, rect,
+                    seek_window: intent.uses_ordinary_seek_window().then_some(window) });
             let primary_click = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
             let down_on = hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
             let observed = visible_selection_pointer(ui, id, rect, clip, view.is_some(), primary_click, down_on);
@@ -1802,19 +1943,21 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             } else {
                 match s.check_publication(ui.ctx(), Instant::now()) {
                     Authorization::Ready => {
-                        let latest = s.player.local_decoded_frame().zip(s.verified)
-                            .map(|(frame, version)| FrameProof::from_frame(&frame, version));
-                        let seek_command = matches!(action, PlaybackAction::Seek(_) |
-                            PlaybackAction::Button(ButtonIntent::SkipBack | ButtonIntent::SkipForward | ButtonIntent::Pause));
-                        let same_duration = !seek_command || timeline.is_some_and(|range|
-                            nominal_duration.to_bits() == s.player.duration().to_bits()
-                                && range.duration <= nominal_duration);
-                        if proof.is_some() && latest == proof && same_duration {
+                        let latest = s.player.local_decoded_frame().zip(s.verified);
+                        let latest_proof = latest.map(|(frame, version)| FrameProof::from_frame(&frame, version));
+                        let latest_window = action.uses_ordinary_seek_window().then(|| {
+                            let mut witness = s.proved_tail;
+                            OrdinaryReadback::from_submitted(&s.player, &mut witness,
+                                latest.zip(latest_proof).map(|((frame, _), proof)|
+                                    (proof, frame.pts_seconds, s.player.local_presentable_end(&frame)))).window
+                        });
+                        let current = action.receipt_current(proof, latest_proof, window, latest_window);
+                        if current {
                             s.playback_action(action, timeline);
                         }
                         let after = s.player.local_decoded_frame().zip(s.verified)
                             .map(|(frame, version)| FrameProof::from_frame(&frame, version));
-                        if after != proof || !same_duration {
+                        if after != proof || !current {
                             // Both a committed seek/restart and an independently
                             // retired receipt invalidate the old presentation.
                             retired_picture=true;
@@ -1877,6 +2020,7 @@ mod tests{
             proof: FrameProof::from_frame(&frame, Version(1, 2, 3, 4, 5)),
             intent,
             rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(60.0, 30.0)),
+            seek_window: None,
         }
     }
 
@@ -2004,6 +2148,165 @@ mod tests{
         assert_eq!(gesture.observe(4, Some(current), mouse_button(true, true), (false, true), focus, focus), None);
         assert_eq!(gesture.observe(6, Some(current), mouse_button(false, false), (true, false), focus, focus), None,
             "a hidden or unpainted frame breaks the held receipt");
+    }
+
+    #[test]
+    fn w52_seek_restore_retires_held_rail_and_keyboard_draft_at_eof_or_window_change() {
+        let proof = FrameProof { ticket: 11, decode_epoch: 3, verified: Version(1, 2, 3, 4, 5) };
+        let geometry = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 20.0));
+        let timeline = RailRange::from_readback(5.0, 10.0);
+        let playing = SeekWindow::new(ButtonIntent::Pause, 10.0, timeline);
+        let base = RailView {
+            proof, geometry: TimelineGeometry::new(geometry, geometry, 1.0, 1.0).unwrap(),
+            duration_bits: 10.0_f64.to_bits(), seek_window: Some(playing),
+        };
+        let idle = TimelinePointerSample { live: true, ..Default::default() };
+        let contact = (egui::TouchDeviceId(1), egui::TouchId(4));
+        let press = TimelinePointerSample {
+            pressed: true, down: true, captured_press: true, touch: Some(contact), touch_start: true, ..idle
+        };
+        let up = TimelinePointerSample { released_x: Some(40.0), touch: Some(contact), touch_end: true, ..idle };
+        let draft = RailDraft { view: base, input: RailInput::Keys, target: 4.0 };
+        assert_eq!(draft.current(Some(base)).map(|draft| draft.target), Some(4.0));
+        for replacement in [
+            Some(RailView { seek_window: Some(SeekWindow::new(ButtonIntent::Replay, 10.0, timeline)), ..base }),
+            Some(RailView { seek_window: Some(SeekWindow::new(ButtonIntent::Play, 10.0, timeline)), ..base }),
+            Some(RailView { seek_window: Some(SeekWindow::new(ButtonIntent::Pause, 11.0, timeline)), ..base }),
+            Some(RailView { seek_window: Some(SeekWindow::new(ButtonIntent::Pause, 10.0,
+                RailRange::from_readback(5.0, 9.0))), duration_bits: 9.0_f64.to_bits(), ..base }),
+            Some(RailView { proof: FrameProof { ticket: 12, ..proof }, ..base }),
+            Some(RailView { proof: FrameProof { decode_epoch: 4, ..proof }, ..base }),
+            Some(RailView { proof: FrameProof { verified: Version(2, 2, 3, 4, 5), ..proof }, ..base }),
+            None,
+        ] {
+            assert!(draft.current(replacement).is_none());
+            let mut pointer = TimelinePointer::default();
+            pointer.observe(1, Some(base), idle);
+            assert!(pointer.observe(2, Some(base), press).started);
+            let rejected = pointer.observe(3, replacement, up);
+            assert!(!rejected.continuous);
+            assert_eq!(rejected.committed_x, None);
+            let ready = replacement.or(Some(base));
+            pointer.observe(4, ready, idle);
+            assert!(pointer.observe(5, ready, press).started);
+            assert_eq!(pointer.observe(6, ready, up).committed_x, Some(40.0));
+        }
+    }
+
+    #[test]
+    fn w52_seek_restore_rechecks_transport_and_exact_window_on_commit() {
+        let slide = RailRange::from_readback(2.0, 10.0);
+        let playing = SeekWindow::new(ButtonIntent::Pause, 10.0, slide);
+        let ended = SeekWindow::new(ButtonIntent::Replay, 10.0, slide);
+        let shortened = SeekWindow::new(ButtonIntent::Pause, 10.0, RailRange::from_readback(2.0, 9.0));
+        let resumed = SeekWindow::new(ButtonIntent::Pause, 10.0, RailRange::from_readback(3.0, 10.0));
+        assert_eq!(playing, resumed, "ordinary PTS changes do not revoke a gesture");
+        let intent = ButtonIntent::SkipForward;
+        let old = ButtonView { seek_window: Some(playing), ..button_view(7, 3, 6.0, 8, intent) };
+        let new = ButtonView { seek_window: Some(ended), ..old };
+        let focus = Some(Id::new("skip-forward"));
+        let mut button = ButtonGesture::default();
+        button.observe(1, Some(old), mouse_button(false, false), (false, false), focus, focus);
+        button.observe(2, Some(old), mouse_button(true, true), (false, true), focus, focus);
+        assert!(!button.continues(3, Some(new)), "controller confirmation also needs the previous window");
+        assert_eq!(button.observe(3, Some(new), mouse_button(false, false), (true, false), focus, focus), None);
+        assert!(button.continues(4, Some(new)));
+        button.observe(4, Some(new), mouse_button(true, true), (false, true), focus, focus);
+        assert_eq!(button.observe(5, Some(new), mouse_button(false, false), (true, false), focus, focus), Some(intent));
+
+        let seen = Some(old.proof);
+        for action in [PlaybackAction::Seek(2.0), PlaybackAction::Button(intent),
+            PlaybackAction::Button(ButtonIntent::Play), PlaybackAction::Button(ButtonIntent::Pause)] {
+            assert!(action.receipt_current(seen, seen, playing, Some(resumed)));
+            assert!(!action.receipt_current(seen, seen, playing, Some(ended)));
+            assert!(!action.receipt_current(seen, seen, playing, Some(shortened)));
+            assert!(!action.receipt_current(seen, None, playing, Some(playing)));
+        }
+        let replay = PlaybackAction::Button(ButtonIntent::Replay);
+        assert!(replay.receipt_current(seen, seen, ended, Some(ended)));
+        assert!(!replay.receipt_current(seen, seen, ended, Some(playing)));
+        assert!(slide.unwrap().seek_request(2.0, video::Status::Ended).unwrap().pause_before_seek);
+        assert!(PlaybackAction::Volume(0.5).receipt_current(seen, seen, playing, None));
+    }
+
+    #[test]
+    fn w52_seek_restore_after_recheck_is_focus_only_and_yields_to_user_navigation() {
+        let seek = Id::new("seek");
+        let volume = Id::new("volume");
+        let back = Id::new("back");
+        let gone = [(seek, false), (volume, false)];
+        let ready = [(seek, true), (volume, true)];
+        for origin in [seek, volume] {
+            let mut focus = RailFocusRecovery::default();
+            assert_eq!(focus.observe(Some(origin), back, gone, true, true, false), None);
+            assert_eq!(focus.observe(Some(back), back, ready, false, true, false), None, "drain the old contact");
+            assert_eq!(focus.observe(Some(back), back, ready, false, false, false), Some(origin));
+            assert_eq!(focus.observe(Some(back), back, ready, false, false, false), None, "restore only once");
+        }
+        for (current, visibility, navigated) in [
+            (Some(back), ready, true),
+            (Some(volume), ready, false),
+            (Some(back), [(seek, false), (volume, true)], false),
+            (Some(Id::new("different session")), ready, false),
+        ] {
+            let mut focus = RailFocusRecovery::default();
+            assert_eq!(focus.observe(Some(seek), back, gone, true, false, false), None);
+            assert_eq!(focus.observe(current, back, visibility, false, false, navigated), None);
+            assert_eq!(focus.observe(Some(back), back, ready, false, false, false), None);
+        }
+    }
+
+    #[test]
+    fn w52_seek_restore_real_rail_rejects_old_confirm_before_new_eof_edit() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 240.0));
+        let rail = Rect::from_min_size(pos2(30.0, 120.0), vec2(220.0, 46.0));
+        let axis = compute_sp_slider_geometry(rail_art(rail), 0.0, 1.0).track;
+        let id = Id::new("ordinary-seek");
+        let mut focus = crate::bigpicture::focus::Focus::default();
+        focus.current = Some(id);
+        let mut draft = None;
+        let mut pointer = TimelinePointer::default();
+        let seen = Some(FrameProof { ticket: 11, decode_epoch: 3, verified: Version(1, 2, 3, 4, 5) });
+        let mut paint = |transport, position, press| {
+            let timeline = RailRange::from_readback(position, 10.0);
+            let window = SeekWindow::new(transport, 10.0, timeline);
+            let mut action = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                focused: true, screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                focus.begin(ui, None, press);
+                let (_, _, command) = edit_rail(&mut draft, &mut pointer, &mut focus,
+                    ui, id, rail, axis, screen, 1.0, seen, timeline, Some(window));
+                action = command;
+                focus.end(&[id], id);
+            });
+            out.textures_delta.clear();
+            (action, draft.map(|draft| draft.target))
+        };
+        assert_eq!(paint(ButtonIntent::Pause, 2.0, false), (None, None));
+        assert_eq!(paint(ButtonIntent::Pause, 2.0, true), (None, Some(2.0)));
+        assert_eq!(paint(ButtonIntent::Replay, 10.0, true), (None, None), "stale A cannot seek or arm");
+        assert_eq!(paint(ButtonIntent::Replay, 10.0, true), (None, Some(10.0)));
+        assert_eq!(paint(ButtonIntent::Replay, 10.0, true), (Some(10.0), None), "fresh A can position without replay");
+    }
+
+    #[test]
+    fn w52_seek_restore_back_requires_original_asset_anchor_and_visit() {
+        let scope = (7, 11, PathBuf::from("synthetic"));
+        let path = scope.2.join("clip-a");
+        let stamp = FileStamp(1, 2, 3, 4, 5, (6, 7));
+        let anchor = MediaAssetReturn {
+            scope: scope.clone(), login: 13, visit: 17, path: path.clone(), stamp,
+            index: 3, offset: 50.0, anchor_fraction: Some(0.25),
+        };
+        assert!(matching_player_return(&anchor, &scope, 13, 17, &path, stamp));
+        assert!(!matching_player_return(&anchor, &scope, 14, 17, &path, stamp));
+        assert!(!matching_player_return(&anchor, &scope, 13, 18, &path, stamp));
+        assert!(!matching_player_return(&anchor, &scope, 13, 17, &scope.2.join("clip-b"), stamp));
+        assert!(!matching_player_return(&anchor, &scope, 13, 17, &path, FileStamp(1, 3, 3, 4, 5, (6, 7))));
+        assert!(!matching_player_return(&anchor, &(8, 11, scope.2.clone()), 13, 17, &path, stamp));
+        assert!(!matching_player_return(&anchor, &(7, 12, scope.2.clone()), 13, 17, &path, stamp));
     }
 
     #[test]
@@ -2389,7 +2692,7 @@ mod tests{
         };
         for input in [RailInput::Pointer, RailInput::Keys] {
             let axis = Rect::from_min_max(pos2(4.0, 1.0), pos2(96.0, 8.0));
-            let view = RailView { proof, geometry: TimelineGeometry::new(axis, axis, 1.0, 1.0).unwrap(), duration_bits: 40.0_f64.to_bits() };
+            let view = RailView { proof, geometry: TimelineGeometry::new(axis, axis, 1.0, 1.0).unwrap(), duration_bits: 40.0_f64.to_bits(), seek_window: None };
             let draft = RailDraft { view, input, target: 15.0 };
             assert_eq!(draft.current(Some(view)).unwrap().target, 15.0);
             assert!(draft.current(None).is_none());
@@ -2405,7 +2708,7 @@ mod tests{
         let rail=Rect::from_min_size(pos2(0.,0.),vec2(100.,20.));
         let axis=Rect::from_min_size(pos2(5.,10.),vec2(90.,4.));
         let view=RailView { proof, geometry: TimelineGeometry::new(rail, axis, 1.0, 1.0).unwrap(),
-            duration_bits: 1.2_f64.to_bits() };
+            duration_bits: 1.2_f64.to_bits(), seek_window: None };
         let mut pointer=TimelinePointer::default();
         let mut observe = |frame, view| pointer.observe(frame,view,
             TimelinePointerSample { live:true, ..Default::default() }).continuous;
