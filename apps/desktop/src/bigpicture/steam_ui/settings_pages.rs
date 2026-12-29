@@ -3239,6 +3239,76 @@ mod row_renderer {
         BtTextLayout { parts, height }
     }
 
+    // Keep the anonymous identity in its own untruncatable cell. Wide
+    // windows reserve a separate column; narrow ones stack it first. If
+    // the marker itself cannot be fully painted, never accept that row.
+    fn bluetooth_button_identity_text(p: &egui::Painter, room: f32, font: egui::FontId,
+        scale: f32, identity: Option<&str>, name: &str, action: &str, battery: Option<u8>,
+        ink: Color32, low_ink: Color32) -> (BtTextLayout, bool) {
+        let Some(identity) = identity else {
+            return (bluetooth_button_text(p, room, font, scale, name, action, battery, ink, low_ink), true);
+        };
+        let marker = p.layout_no_wrap(identity.to_owned(), font.clone(), ink);
+        if !room.is_finite() || marker.size().x > room || !marker.size().x.is_finite() {
+            return (bluetooth_button_text(p, room, font, scale, t!("Bluetooth unavailable"), action, battery, ink, low_ink), false);
+        }
+        let gap = (8.0 * scale).min(room * 0.08).max(1.0);
+        let column = marker.size().x + gap;
+        let side = room - column >= font.size * 5.0;
+        let mut layout = bluetooth_button_text(p, if side { room-column } else { room }, font,
+            scale, name, action, battery, ink, low_ink);
+        let marker_y;
+        if side {
+            let height = layout.height.max(marker.size().y);
+            let inner_y = (height - layout.height) * 0.5;
+            for (_, offset, _) in &mut layout.parts { *offset += vec2(column, inner_y); }
+            marker_y = (height - marker.size().y) * 0.5;
+            layout.height = height;
+        } else {
+            let top = marker.size().y + gap;
+            for (_, offset, _) in &mut layout.parts { offset.y += top; }
+            layout.height += top;
+            marker_y = 0.0;
+        }
+        layout.parts.push((marker, vec2(0.0, marker_y), ink));
+        (layout, true)
+    }
+
+    #[test]
+    fn w52_bluetooth_identity_marker_is_a_separate_unelided_cell() {
+        let ctx = egui::Context::default();
+        let low = Color32::from_rgb(232, 96, 70);
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            for width in [340.0 / scale, 680.0] {
+                let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let font = egui::FontId::proportional(20.0 * scale);
+                    let name = "合成设备 BluetoothControllerVeryLongSingleWord Фиктивное устройство ".repeat(5);
+                    let action = "Connected · Disconnect";
+                    let (result, visible) = bluetooth_button_identity_text(ui.painter(), width, font.clone(),
+                        scale, Some("#123"), &name, action, Some(5), Color32::WHITE, low);
+                    assert!(visible);
+                    let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, result.height));
+                    let mut seen = Vec::new();
+                    for (g, offset, _) in &result.parts {
+                        let rect = Rect::from_min_size(egui::Pos2::ZERO + *offset, g.size());
+                        assert!(bounds.expand(0.5).contains_rect(rect));
+                        assert!(!seen.iter().any(|old: &Rect| {
+                            let overlap = old.intersect(rect);
+                            overlap.width() > 0.5 && overlap.height() > 0.5
+                        }));
+                        seen.push(rect);
+                    }
+                    assert!(result.parts.iter().any(|(g, _, _)| g.text() == "#123" && !g.elided));
+                    assert!(result.parts.iter().any(|(g, _, _)| g.text() == action && !g.elided));
+                    assert!(result.parts.iter().any(|(g, _, color)| g.text() == "5%" && !g.elided && *color == low));
+                    assert!(!bluetooth_button_identity_text(ui.painter(), 1.0, font, scale, Some("#123"),
+                        &name, action, Some(5), Color32::WHITE, low).1);
+                });
+                frame.textures_delta.clear();
+            }
+        }
+    }
+
     #[test]
     fn w48_bluetooth_long_name_keeps_action_and_low_battery_in_own_cells() {
         let ctx = egui::Context::default();
@@ -6313,17 +6383,17 @@ mod row_renderer {
                             // Only this Bluetooth row's exact current ticket
                             // supplies its separate title/status/value fields.
                             let current = system::bluetooth_button_presentation(bp, &key, std::time::Instant::now());
-                            let (name, action, battery) = current.as_ref().map_or(
-                                (t!("Bluetooth unavailable"), "", None),
-                                |fields| (fields.name.as_str(), fields.action.as_str(), fields.battery));
+                            let (name, action, battery, identity) = current.as_ref().map_or(
+                                (t!("Bluetooth unavailable"), "", None, None),
+                                |fields| (fields.name.as_str(), fields.action.as_str(), fields.battery, fields.identity.as_deref()));
                             let btn_s = row_scale;
                             let pad = steam_skin_settings::settings_field_inset(width, btn_s).min(width * 0.10);
                             let icon_slot = (32.0 * btn_s).min(width * 0.16);
                             let check_slot = if checked { (32.0 * btn_s).min(width * 0.16) } else { 0.0 };
                             let room = (width - 2.0 * pad - icon_slot - check_slot).max(1.0);
                             let low = steam_skin_settings::COLOR_SETTING_DANGER;
-                            let mut text_layout = bluetooth_button_text(&q, room, field_label_font.clone(),
-                                btn_s, name, action, battery, c, low);
+                            let (mut text_layout, mut identity_visible) = bluetooth_button_identity_text(&q, room, field_label_font.clone(),
+                                btn_s, identity, name, action, battery, c, low);
                             let h = field_height(text_layout.height, 0.0, false);
                             let r = column.next(&mut y, h, row_gap);
                             let caption = if current.is_some() { label.as_str() } else { t!("Bluetooth unavailable") };
@@ -6331,8 +6401,8 @@ mod row_renderer {
                                 &mut reveal, &key, r, caption);
                             let row_ink = if !danger && hit.focused { SpPalette::HIGH_EMPHASIS } else { c };
                             if row_ink != c {
-                                text_layout = bluetooth_button_text(&q, room, field_label_font.clone(),
-                                    btn_s, name, action, battery, row_ink, low);
+                                (text_layout, identity_visible) = bluetooth_button_identity_text(&q, room, field_label_font.clone(),
+                                    btn_s, identity, name, action, battery, row_ink, low);
                             }
                             let p = q.with_clip_rect(shown.intersect(row_clip));
                             let icon_cx = shown.left() + pad + icon_slot * 0.42;
@@ -6357,7 +6427,7 @@ mod row_renderer {
                             // not fully revealed rows cannot dispatch at all.
                             if current.is_some() {
                                 dispatch_body(&child, &mut picked, f.actions, id, &hit, r, Some(primary),
-                                    !skin_overlay && child.is_enabled() && row_clip.contains_rect(r)
+                                    identity_visible && !skin_overlay && child.is_enabled() && row_clip.contains_rect(r)
                                         && !child.ctx().will_discard(), None, act);
                             }
                             continue;
