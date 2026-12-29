@@ -432,7 +432,10 @@ pub(crate) fn status_language(app: Option<AppId>) -> &'static str {
 
 fn detail_wrapped_galley(p: &Painter, text: impl Into<String>, font: egui::FontId,
     ink: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::simple(text.into(), font, ink, width.max(1.0));
+    // The galley cache rounds wrap widths to whole points, and GUI rounding
+    // allows another half point per line. Keep both inside the padded lane.
+    let mut job = egui::text::LayoutJob::simple(text.into(), font, ink, width.floor().max(1.0));
+    job.round_output_to_gui = false;
     job.wrap.break_anywhere = true;
     p.layout_job(job)
 }
@@ -7230,7 +7233,10 @@ mod tests {
                     for (i, tile) in tiles.iter().enumerate() {
                         assert_eq!(tile.caption.text(), labels[i]);
                         assert!(!tile.caption.elided);
-                        assert!(tile.caption.size().x <= (tile.rect.width() - 20.0 * s).max(1.0) + 0.1);
+                        let inner = (tile.rect.width() - 20.0 * s).max(1.0);
+                        assert!(tile.caption.job.wrap.max_width <= inner + 0.1, "scale {s}, width {width}, tile {i}");
+                        assert!(tile.caption.size().x <= inner + 0.1);
+                        assert!(tile.caption.rows.iter().all(|row| row.rect().right() <= inner + 0.1));
                         assert!(tile.caption.size().y + 12.0 * s <= tile.footer + 0.1);
                         assert!(tile.rect.left() >= area.left() && tile.rect.right() <= area.right() + 0.1);
                         assert!(tiles[i+1..].iter().all(|other| !tile.rect.intersects(other.rect)));
@@ -7240,6 +7246,11 @@ mod tests {
                 assert_eq!(name.text(), title);
                 assert_eq!(state.text(), value);
                 assert!(!name.elided && !state.elided);
+                for text in [&name, &state] {
+                    let inner = 180.0 - 28.0 * s;
+                    assert!(text.size().x <= inner + 0.1);
+                    assert!(text.rows.iter().all(|row| row.rect().right() <= inner + 0.1));
+                }
                 let row = Rect::from_min_size(pos2(0.0,0.0), vec2(180.0, 44.0*s));
                 assert!(draw_photo_meta_row(ui, row, Rect::NOTHING, &title, value, None, s) > row.height());
             }
@@ -7286,25 +7297,35 @@ mod tests {
         let id = Id::unique(("bp-steam-detail-comm-guides", model.app_id));
         let a = Id::new(("community-fixture", model.app_id, 7u64));
         let b = Id::new(("community-fixture", model.app_id, 8u64));
-        let mut step = |scope, clip, fresh| {
+        bp.focus.current = Some(id);
+        let step = |bp: &mut BigPicture, scope, clip, press, fresh| {
             let mut result = None;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
-                bp.focus.current = Some(id);
                 bp.recording_fresh_a = fresh;
-                bp.focus.begin(ui, None, fresh);
-                result = draw_community_tab(&mut bp, ui, area, clip, &model, 1.5, false, &[], false,
+                bp.focus.begin(ui, None, press);
+                result = draw_community_tab(bp, ui, area, clip, &model, 1.5, false, &[], false,
                     Some(CommunityAdmission { scope, workshop_scope: None })).1;
             });
             out.textures_delta.clear();
+            assert_eq!(bp.focus.current, Some(id));
+            assert!(bp.focus.exists(id));
             result
         };
-        assert_eq!(step(Some(a), view, true), None);
-        assert_eq!(step(Some(a), view, true), Some(GameDetailAction::OpenGuides));
-        assert_eq!(step(Some(b), view, true), None);
-        assert_eq!(step(Some(b), Rect::NOTHING, true), None);
-        assert_eq!(step(Some(b), view, true), None);
-        assert_eq!(step(Some(b), view, true), Some(GameDetailAction::OpenGuides));
-        assert_eq!(step(None, view, true), None);
+        // Frame zero cannot publish a witness. The first presented visit
+        // must reject even a fresh press, then reject a repeated confirm.
+        assert_eq!(step(&mut bp, Some(a), view, false, false), None);
+        assert_eq!(step(&mut bp, Some(a), view, true, true), None);
+        assert_eq!(step(&mut bp, Some(a), view, true, false), None);
+        assert_eq!(step(&mut bp, Some(a), view, true, true), Some(GameDetailAction::OpenGuides));
+        bp.focus.pause_frame();
+        assert_eq!(step(&mut bp, Some(a), view, true, true), None);
+        assert_eq!(step(&mut bp, Some(a), view, true, true), Some(GameDetailAction::OpenGuides));
+        assert_eq!(step(&mut bp, Some(b), view, true, true), None);
+        assert_eq!(step(&mut bp, Some(b), Rect::NOTHING, true, true), None);
+        assert!(bp.focus.moved, "offscreen confirm requests reveal");
+        assert_eq!(step(&mut bp, Some(b), view, true, true), None);
+        assert_eq!(step(&mut bp, Some(b), view, true, true), Some(GameDetailAction::OpenGuides));
+        assert_eq!(step(&mut bp, None, view, true, true), None);
     }
 
     #[test]
