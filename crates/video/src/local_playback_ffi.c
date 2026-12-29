@@ -349,7 +349,16 @@ int aurora_codec_receive(void *opaque, struct output *o) {
         if (r==AVERROR(EAGAIN)) return EAGAIN_STATUS;
         if (r==AVERROR_EOF) { d->codec_eof=1; continue; }
         if (r<0) return r;
-        r=d->kind==1 ? convert_video(d,o) : convert_audio(d,d->frame,o);
+        if (d->kind==1 && (d->frame->flags & AV_FRAME_FLAG_DISCARD)) {
+            /* Reference/preroll frames marked for discard are not pictures
+             * the managed player may use as its presented last frame. */
+            d->a.av_frame_unref(d->frame);
+            continue;
+        }
+        if (d->kind==1 && ((d->frame->flags & AV_FRAME_FLAG_CORRUPT) || d->frame->decode_error_flags))
+            r=BAD;
+        else
+            r=d->kind==1 ? convert_video(d,o) : convert_audio(d,d->frame,o);
         d->a.av_frame_unref(d->frame);
         if (r!=EAGAIN_STATUS) return r;
     }

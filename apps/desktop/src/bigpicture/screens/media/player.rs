@@ -405,6 +405,17 @@ impl RailRange {
         // for the nominal duration.
         requested.clamp(0.0, (self.duration - 0.000_001).max(0.0))
     }
+
+    fn with_presentable_end(self, decoded_end: Option<f64>) -> Self {
+        if let Some(end) = decoded_end.filter(|end| end.is_finite()
+            && *end >= self.position && *end > 0.0 && *end <= self.duration)
+        {
+            // The duration of the rail is not the current presented PTS.
+            // Keep the actual submitted frame until the player reaches EOF.
+            return Self { duration: end, ..self };
+        }
+        self
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1351,6 +1362,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     painter.rect_filled(area, 0.0, Color32::BLACK);
     let mut proof = None;
     let mut presented_pts = None;
+    let mut presentable_end = None;
     if let Some(frame) = frame.filter(|frame| frame.ticket == s.lease.ticket()
         && s.selection.as_ref().is_none_or(|p| selection_frame_allowed(p.key.range,
             s.lease.ticket(), frame.ticket, authorized, frame.pts_seconds)))
@@ -1364,6 +1376,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             if s.lease.mark_view_frame(&frame) {
                 proof = Some(FrameProof::from_frame(&frame, verified));
                 presented_pts = Some(frame.pts_seconds);
+                presentable_end = s.player.local_presentable_end(&frame);
                 s.resume_anchor = frame.pts_seconds;
                 if s.play_on_frame {
                     s.play_on_frame = false;
@@ -1524,13 +1537,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         return true;
     }
 
-    // Until a frame is genuinely submitted, a requested seek target or
-    // interpolated clock is not display evidence. EOF is the one exact end.
+    // Keep the actual submitted PTS. A drained video bound may shorten
+    // the rail before natural EOF, but it is not a presented position.
     let nominal_duration = s.player.duration();
     let terminal = (s.player.status() == video::Status::Ended).then(|| s.player.position());
     let timeline = presented_pts.zip(proof).and_then(|(pts, proof)| ProvedPlaybackTail::timeline(
         &mut s.proved_tail, proof.verified, pts, nominal_duration, terminal,
-    ));
+    )).map(|rail| rail.with_presentable_end(presentable_end));
     let audio = proof.is_some() && s.player.has_audio();
     let center_y = layout.ordinary_buttons_top();
     let rails = Rect::from_min_max(pos2(area.left(), stage.bottom()), pos2(area.right(), center_y))
@@ -2061,6 +2074,11 @@ mod tests{
         // before the nominal boundary. The rail is a submitted frame
         // readback, not another place to repeat the requested seek clock.
         let decoded=ProvedPlaybackTail::timeline(&mut witness,verified,7.2,nominal,None).unwrap();
+        let proved = decoded.with_presentable_end(Some(7.23));
+        assert_eq!(proved.position, 7.2);
+        assert_eq!(proved.duration, 7.23);
+        assert_eq!((proved.seek_position(7.90) * 1e6).round() as i64, 7_229_999);
+        assert_eq!(decoded.with_presentable_end(Some(7.1)).duration, nominal);
         assert_eq!(decoded.position,7.2);
         assert!(decoded.position<asked && witness.is_none());
         let end=ProvedPlaybackTail::timeline(&mut witness,verified,7.2,nominal,Some(7.23)).unwrap();
