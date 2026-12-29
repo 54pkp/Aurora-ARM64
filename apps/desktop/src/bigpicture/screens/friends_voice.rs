@@ -2156,6 +2156,50 @@ fn other_call_route(state: &State, view: View, expected: VoiceCallScope) -> Opti
     crate::bigpicture::steam_ui::voice_route_available(state, route).then_some(route)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SameGroupRoomReturn {
+    current: VoiceCallScope,
+    other: VoiceRoomTicket,
+    visit: u64,
+}
+
+impl SameGroupRoomReturn {
+    fn observe(state: &State, place: FeedbackPlace, other: VoiceRoomTicket) -> Option<Self> {
+        let (call, current) = call_in_view(state, place.view)?;
+        let CallTarget::Room { group, room } = current.target else { return None; };
+        // A currently scoped room remains a safety target across a media
+        // reconnect. It does not make the other room's lease an admission.
+        (room != 0 && group == other.group && room != other.room
+            && other.identifies(place.session) && current.session == place.session
+            && target_allowed(state, other.target())
+            && matches!(call.phase, CallPhase::InCall | CallPhase::Reconnecting))
+            .then_some(Self { current, other, visit: place.visit })
+    }
+
+    fn row(self) -> Id {
+        // The B lease and A call generation are both part of this navigation
+        // control's identity. Never inherit an old A edge or touch release.
+        voice_id((self.current, self.other, self.visit, "same-group-current-call"))
+    }
+
+    fn leave_row(self) -> Id { leave_row_id(self.current, self.visit) }
+
+    fn destination(self, state: &State, place: FeedbackPlace,
+        live_room: impl FnOnce(VoiceRoomTicket) -> bool) -> Option<Id> {
+        (Self::observe(state, place, self.other) == Some(self) && live_room(self.other))
+            .then(|| self.leave_row())
+    }
+}
+
+fn focus_existing_leave(focus: &mut Focus, destination: Id) -> bool {
+    if !focus.exists(destination) { return false; }
+    // Even a touch that coincides with A is only a navigation gesture.
+    // The ordinary host reveal follows this moved item without dispatch.
+    let _ = focus.take_press();
+    focus.redirect_direction(destination);
+    true
+}
+
 // Only these exact tickets may paint a caller or enter the visual arming
 // history. The compatibility peer list is not a session receipt: the client
 // can retain it even after discarding a foreign ticket from the same event.
@@ -3979,6 +4023,30 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                         if panel.card_with_readout_focus(bp, ui, key, &room.name, members.as_deref(),
                             Some(action), false, ready && !returning, returning || waiting) && let Some(ticket) = ticket {
                             controls.activate(bp, state, key, Confirm::JoinRoom(ticket));
+                        }
+                        // Keep B visibly unjoinable and give it an independent
+                        // link to the actual A Leave row, not a switch action.
+                        if let Some(place) = controls.feedback_place()
+                            && let Some(occupied) = ticket.and_then(|ticket|
+                                SameGroupRoomReturn::observe(state, place, ticket))
+                        {
+                            panel.stage_text(ui, t!("Already in another voice chat"), false);
+                            let keyboard = egui::LayerId::new(egui::Order::Foreground,
+                                Id::unique("bp-osk-overlay"));
+                            let keyboard_open = ui.ctx().memory(|memory| memory.areas().is_visible(&keyboard));
+                            let enabled = controls.intent.is_none() && controls.device_picker.is_none()
+                                && !controls.block_panel && !keyboard_open && !ui.ctx().will_discard();
+                            if bp.focus.exists(occupied.leave_row())
+                                && panel.card(bp, ui, occupied.row(), t!("Voice call in progress"),
+                                    Some(&target_name(state, occupied.current.target)), Some(t!("Open")), false, enabled)
+                                && bp.page_focus_epoch == place.visit
+                                && View::from_voice_page(bp.page(), place.session) == Some(place.view)
+                                && let Some(destination) = occupied.destination(&f.app.state, place,
+                                    |ticket| current_room_ticket(&f.app.state, &f.app.client, ticket))
+                                && focus_existing_leave(&mut bp.focus, destination)
+                            {
+                                ui.ctx().request_repaint();
+                            }
                         }
                     }
                 }
@@ -6494,6 +6562,109 @@ mod tests {
             &state, Some(ticket), LeaveStatus::ProcessedLocally, join), None);
         state.chat_groups.remove(&ticket.group);
         assert_eq!(first.observe(next, &state, Some(ticket), LeaveStatus::ProcessedLocally, leave), None);
+    }
+
+    #[test]
+    fn w52_same_group_busy_room_returns_only_to_current_leave() {
+        let (mut state, session, scope) = w17_state(w36_room());
+        w52_current_rooms(&mut state);
+        let place = w36_place(session);
+        let other = VoiceRoomTicket { session, group: 22, room: 9, lease: 12 };
+        for phase in [CallPhase::InCall, CallPhase::Reconnecting] {
+            state.voice.call.as_mut().unwrap().phase = phase;
+            let occupied = SameGroupRoomReturn::observe(&state, place, other).unwrap();
+            assert_eq!(occupied.destination(&state, place, |t| t == other),
+                Some(leave_row_id(scope, place.visit)));
+            assert!(occupied.destination(&state, place, |_| false).is_none(), "expired target lease");
+            assert!(!confirm_allowed(&state, Confirm::JoinRoom(other), |_| true));
+            assert!(SameGroupRoomReturn::observe(&state, place, VoiceRoomTicket { room: 8, ..other }).is_none());
+            assert!(SameGroupRoomReturn::observe(&state, place, VoiceRoomTicket { group: 99, ..other }).is_none());
+            assert!(SameGroupRoomReturn::observe(&state, place, VoiceRoomTicket { lease: 0, ..other }).is_none());
+            assert!(occupied.destination(&state, FeedbackPlace { visit: place.visit + 1, ..place }, |_| true).is_none());
+        }
+        let stale = SameGroupRoomReturn::observe(&state, place, other).unwrap();
+        state.voice_call_scope = None;
+        assert!(stale.destination(&state, place, |_| true).is_none(), "split retirement");
+        assert!(!confirm_allowed(&state, Confirm::JoinRoom(other), |_| true));
+        state.voice_call_scope = Some(VoiceCallScope { generation: 10, ..scope });
+        assert!(stale.destination(&state, place, |_| true).is_none(), "replacement call");
+        state.link = client::Link::Reconnecting { attempt: 1, retry_in: 2 };
+        assert!(SameGroupRoomReturn::observe(&state, place, other).is_none(), "unverified connection");
+        state.link = client::Link::Online;
+        let replacement = VoiceSessionScope { account: 15, epoch: 8 };
+        state.steam_id = replacement.account;
+        state.voice_session_scope = Some(replacement);
+        state.voice_call_scope = Some(VoiceCallScope { session: replacement, generation: 1, ..scope });
+        assert!(stale.destination(&state, place, |_| true).is_none(), "account change");
+        assert!(!confirm_allowed(&state, Confirm::JoinRoom(other), |_| true));
+    }
+
+    #[test]
+    fn w52_same_group_return_cannot_reuse_contact_after_target_refresh() {
+        let (state, session, call) = w17_state(w36_room());
+        let place = w36_place(session);
+        let ticket = VoiceRoomTicket { session, group: 22, room: 9, lease: 1 };
+        // UI gate uses the exact row key even if the next room/lease is
+        // painted at the identical geometry.
+        let key = SameGroupRoomReturn { current: call, other: ticket, visit: place.visit };
+        let refreshed = SameGroupRoomReturn { other: VoiceRoomTicket { lease: 2, ..ticket }, ..key };
+        assert_ne!(key.row(), refreshed.row());
+        assert_ne!(key.row(), key.leave_row());
+        assert_ne!(key.row(), room_row_id(Some(session), 22, 9, Some(ticket)));
+        assert!(key.destination(&state, place, |_| true).is_none(), "missing current room roster");
+        let surface = VoiceSurface { view: place.view, session: Some(session), visit: place.visit,
+            call: Some(call), ..w26_surface() };
+        let paint = w26_paint();
+        let mut previous = VoiceGate::new(None, surface, 10, true, false);
+        previous.observe(key.row(), paint, &[], false);
+        let mut down = VoiceGate::new(Some(previous.next), surface, 11, true, false);
+        assert!(down.observe(key.row(), paint,
+            &[w26_touch(7, egui::TouchPhase::Start, paint.rect.center())], false).held);
+        let mut release = VoiceGate::new(Some(down.next.clone()), surface, 12, true, false);
+        let end = [w26_touch(7, egui::TouchPhase::End, paint.rect.center())];
+        assert!(!release.observe(refreshed.row(), paint, &end, false).accepts(true, false));
+        let moved = VoiceSurface { call_presentation: Some((CallPhase::Reconnecting, false)), ..surface };
+        let mut release = VoiceGate::new(Some(down.next.clone()), moved, 12, true, false);
+        assert!(!release.observe(key.row(), paint, &end, false).accepts(true, false));
+        let mut release = VoiceGate::new(Some(down.next), surface, 12, true, false);
+        let proof = release.observe(key.row(), paint, &end, false);
+        assert!(release.permit(&proof, true, false));
+        assert!(!release.permit(&proof, true, false), "one gesture cannot activate a second action");
+    }
+
+    #[test]
+    fn w52_same_group_return_reveals_real_leave_without_carrying_confirm() {
+        let (_, session, call) = w17_state(w36_room());
+        let place = w36_place(session);
+        let occupied = SameGroupRoomReturn { current: call,
+            other: VoiceRoomTicket { session, group: 22, room: 9, lease: 1 }, visit: place.visit };
+        let (source, destination) = (occupied.row(), occupied.leave_row());
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 320.0));
+        let rom = Rect::from_min_size(pos2(20.0, 120.0), vec2(360.0, 55.0));
+        let leave = rom.translate(vec2(0.0, -240.0));
+        let mut focus = Focus::default();
+        let raw = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut out = ctx.run_ui(raw(), |ui| {
+            focus.begin(ui, None, false);
+            focus.item(ui, source, rom, screen, Place::Page);
+            focus.current = Some(source);
+            assert!(!focus_existing_leave(&mut focus, destination));
+            focus.item(ui, destination, leave, screen, Place::Page);
+            assert!(!focus.end(&[source], source));
+        });
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(raw(), |ui| {
+            focus.begin(ui, None, true);
+            focus.item(ui, destination, leave, screen, Place::Page);
+            focus.item(ui, source, rom, screen, Place::Page);
+            assert!(focus_existing_leave(&mut focus, destination));
+            assert_eq!(focus.current, Some(destination));
+            assert!(focus.moved, "the real page reveal follows the existing Leave row");
+            assert!(!focus.controller_press_on(destination));
+            assert!(!focus.take_press());
+        });
+        out.textures_delta.clear();
     }
 
     #[test]
