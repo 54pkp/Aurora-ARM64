@@ -2764,7 +2764,7 @@ impl QuickAccess {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let exact = match row {
             "brightness" => quick_settings::qam_endpoint_generation(ctx, "backlight",
-                sys.controls.light.as_ref().filter(|_| !sys.controls.unavailable && !sys.controls.loading)),
+                super::system::display_ergonomics::handheld_backlight_endpoint(sys).as_ref()),
             "volume" => quick_settings::qam_endpoint_generation(ctx, "output",
                 sys.controls.qam_audio_endpoint()),
             _ => None,
@@ -10159,6 +10159,9 @@ fn steam_quick_settings_rows(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let wifi_radio = qam_wifi_radio_readback(sys, f.app.demo);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let backlight = super::system::display_ergonomics::handheld_backlight(sys, f.app.demo)
+        .map(|seen| seen.owned());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (
         airplane_mode,
         wifi_enabled,
@@ -10175,8 +10178,7 @@ fn steam_quick_settings_rows(
                 Some(wifi_radio.enabled()),
             _ => None,
         },
-        accepts_quick_writes && !sys.controls.unavailable && !sys.controls.pending_light
-            && sys.can_set_brightness && sys.controls.light.is_some() && sys.brightness_percent.is_some(),
+        accepts_quick_writes && sys.can_set_brightness && backlight.is_some(),
         accepts_quick_writes && audio_ready && !sys.controls.unavailable
             && !sys.controls.loading && !sys.controls.switching && !sys.controls.pending_audio
             && sys.can_set_volume && sys.controls.qam_output_levels().is_some()
@@ -10216,9 +10218,7 @@ fn steam_quick_settings_rows(
         let readable = !f.app.demo && !c.unavailable;
         let output_levels = (readable && !c.loading).then(|| c.qam_output_levels()).flatten();
         (
-            if readable && !c.pending_light && c.light.is_some() && c.light_raw.is_some() {
-                sys.brightness_percent.map(|v| v.min(100))
-            } else { None },
+            backlight.as_ref().map(|seen| seen.percent),
             output_levels.map(|(v, _)| v.min(100) as u8),
             output_levels.is_some_and(|(_, muted)| muted),
             // Readback paints the pill; write authority is checked separately.
@@ -10240,7 +10240,7 @@ fn steam_quick_settings_rows(
         None,
     );
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let brightness_disabled = if sys.controls.pending_light { Some(t!("Busy")) }
+    let brightness_disabled = if sys.controls.pending_light { Some(t!("Brightness change pending.")) }
         else if brightness_pct.is_none() { Some(t!("Backlight unavailable")) }
         else if !can_set_brightness { Some(t!("Read-only")) } else { None };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -10327,7 +10327,7 @@ fn steam_quick_settings_rows(
     let drag = QuickSettingsDragTargets {
         scope: drag_scope,
         brightness: observe_qam_endpoint(&ctx, "backlight",
-            sys.controls.light.as_ref().filter(|_| !sys.controls.unavailable && !sys.controls.loading)),
+            super::system::display_ergonomics::handheld_backlight_endpoint(sys).as_ref()),
         volume: observe_qam_endpoint(&ctx, "output", sys.controls.qam_audio_endpoint()),
         microphone: observe_qam_endpoint(&ctx, "microphone", mic_drag_endpoint.as_ref()),
     };
@@ -10435,14 +10435,16 @@ fn steam_quick_settings_rows(
     match action {
         QuickSettingsSectionIntent::SetBrightness(pct) => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if can_set_brightness && accepts_quick_writes && !bp.sys_status.controls.pending_light
-                && let Some(key) = bp.sys_status.controls.light.clone()
+            if can_set_brightness && accepts_quick_writes
+                && let Some(seen) = backlight.as_ref().map(|sample| sample.borrowed())
+                && super::system::display_ergonomics::handheld_backlight(&bp.sys_status, f.app.demo) == Some(seen)
             {
-                let current = brightness_pct;
+                let current = Some(seen.percent);
                 let pointer_active = ctx.input(|i| i.pointer.primary_clicked() || i.pointer.primary_down());
-                if let Some(target) = key.level_target(current, pct, pointer_active).filter(|target| Some(*target) != current) {
+                if let Some(target) = seen.key.level_target(current, pct, pointer_active).filter(|target| Some(*target) != current)
+                    && bp.system.set_light_from_readback(seen, target, &ctx)
+                {
                     play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
-                    bp.system.set_light(&key, target.clamp(5, 100), &ctx);
                     ctx.request_repaint();
                 }
             }

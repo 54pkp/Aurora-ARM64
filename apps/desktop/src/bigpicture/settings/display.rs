@@ -671,7 +671,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         if !bp.in_game() {
             restore_retired_display_scale_focus(bp, f, ctx);
         }
-        let overview = steam_display_rows(out, settings_brightness_row(bp, f.app.demo));
+        let overview = steam_display_rows(out, settings_brightness_row(bp, ctx, f.app.demo));
         if bp.in_game() {
             // In-game settings keep their pre-existing controls and order.
             overview
@@ -715,7 +715,7 @@ fn unavailable_brightness_row(reason: &str) -> Row {
         at_end: true,
         slider_fraction: None,
         wide_slider: Some(WideSlider {
-            kind: WideSliderKind::Brightness, steps: SETTINGS_LIGHT_POINTS, enabled: false,
+            kind: WideSliderKind::Brightness, steps: display_ergonomics::BACKLIGHT_TRACK_POINTS, enabled: false,
         }),
         step: step_act(|_, _, _, _| {}),
     }
@@ -725,28 +725,101 @@ fn settings_brightness_intent(rendered: u8, latest: Option<u8>, change: ChoiceCh
     // A late readback on the same physical target can also invalidate the
     // rendered slider. Do not replay either a relative or an absolute pick.
     if latest != Some(rendered) { return None; }
-    settings_light_request(latest, change)
+    if matches!(change, ChoiceChange::Step(_)) && rendered >= SETTINGS_LIGHT_MIN {
+        return settings_light_request(latest, change);
+    }
+    // Paint and touch both share QAM's 0..=100 rail. The 5% floor
+    // is a constraint on requests, not a clamp on physical readback.
+    let requested = match change {
+        ChoiceChange::Step(direction) if direction > 0 || (direction < 0 && rendered > SETTINGS_LIGHT_MIN) => {
+            (i32::from(rendered) + 5 * direction.signum())
+                .clamp(i32::from(SETTINGS_LIGHT_MIN), i32::from(SETTINGS_LIGHT_MAX)) as u8
+        }
+        ChoiceChange::Pick(i) if i < display_ergonomics::BACKLIGHT_TRACK_POINTS => {
+            (i as u8).max(SETTINGS_LIGHT_MIN)
+        }
+        _ => return None,
+    };
+    (requested != rendered).then_some((requested, matches!(change, ChoiceChange::Pick(_))))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SettingsBacklightStamp {
+    observation: u64,
+    page: u64,
+    wake: u64,
+    scale: u32,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Default)]
+struct SettingsBacklightInput {
+    frame: Option<u64>,
+    prior: Option<SettingsBacklightStamp>,
+    shown: Option<SettingsBacklightStamp>,
+    pointer_origin: Option<SettingsBacklightStamp>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl SettingsBacklightInput {
+    fn observe(&mut self, frame: u64, shown: Option<SettingsBacklightStamp>,
+        pressed: bool, down: bool, released: bool) -> (bool, bool)
+    {
+        if self.frame != Some(frame) {
+            let adjacent = self.frame.and_then(|old| old.checked_add(1)) == Some(frame);
+            self.prior = if adjacent { self.shown } else { None };
+            if !adjacent { self.pointer_origin = None; }
+            self.frame = Some(frame);
+        }
+        if self.shown != shown { self.pointer_origin = None; }
+        self.shown = shown;
+        let stable = shown.is_some() && self.prior == shown;
+        if pressed {
+            self.pointer_origin = shown.filter(|_| stable);
+        }
+        let pick = stable && released && self.pointer_origin == shown;
+        if !down && !released { self.pointer_origin = None; }
+        (stable, pick)
+    }
 }
 
 /// Same reported backlight and platform receiver as QAM; no implicit writes.
-pub(super) fn settings_brightness_row(bp: &BigPicture, demo: bool) -> Row {
+pub(super) fn settings_brightness_row(bp: &BigPicture, ctx: &egui::Context, demo: bool) -> Row {
     let snapshot = &bp.sys_status;
-    let Some(rendered) = snapshot.brightness_percent else {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let target = display_ergonomics::handheld_backlight(snapshot, demo).map(|seen| seen.owned());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (observed, input) = {
+        let stamp = target.as_ref().filter(|_| snapshot.can_set_brightness && !ctx.will_discard()
+            && crate::bigpicture::handoff::focused(ctx)).map(|seen| SettingsBacklightStamp {
+                observation: seen.revision, page: bp.page_focus_epoch, wake: current_wake_epoch(),
+                scale: ctx.pixels_per_point().to_bits(),
+            });
+        let frame = ctx.cumulative_frame_nr();
+        let (pressed, down, released) = ctx.input(|i|
+            (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.primary_released()));
+        let key = Id::new(("settings-backlight-input", ctx.viewport_id()));
+        let edges = ctx.data_mut(|d| d.get_temp_mut_or_default::<SettingsBacklightInput>(key)
+            .observe(frame, stamp, pressed, down, released));
+        if stamp.is_some() && !edges.0 { ctx.request_repaint(); }
+        (target.as_ref().map(|seen| seen.percent), edges)
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let observed = { let _ = ctx; snapshot.brightness_percent.filter(|v| *v <= 100) };
+    let Some(rendered) = observed else {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !demo && !snapshot.controls.unavailable && snapshot.controls.pending_light {
+            return unavailable_brightness_row(t!("Brightness change pending."));
+        }
         return unavailable_brightness_row(if demo || snapshot.can_set_brightness {
             t!("Not adjustable now")
         } else {
             t!("Backlight unavailable")
         });
     };
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let target = snapshot.controls.light.clone();
     let enabled = !demo && snapshot.can_set_brightness;
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let enabled = enabled && target.is_some() && !snapshot.controls.pending_light
-        && !snapshot.controls.unavailable;
-    let shown = rendered.clamp(SETTINGS_LIGHT_MIN, SETTINGS_LIGHT_MAX);
-    let percent = f32::from(shown - SETTINGS_LIGHT_MIN)
-        / f32::from(SETTINGS_LIGHT_MAX - SETTINGS_LIGHT_MIN);
+    let fraction = display_ergonomics::backlight_track_fraction(rendered);
     let step = StepAct {
         menu: None,
         run: Box::new(move |bp, f, ctx, change| {
@@ -759,15 +832,14 @@ pub(super) fn settings_brightness_row(bp: &BigPicture, demo: bool) -> Row {
             let Some((desired, absolute)) = settings_brightness_intent(rendered, latest, change) else { return; };
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
-                let controls = &bp.sys_status.controls;
-                if controls.pending_light || controls.unavailable || controls.light != target {
-                    return;
-                }
-                if let Some(key) = target.as_ref()
-                    && let Some(value) = key.level_target(latest, desired, absolute)
+                let live = display_ergonomics::handheld_backlight(&bp.sys_status, f.app.demo);
+                if input.0 && (!absolute || input.1)
+                    && let Some(live) = live
+                    && target.as_ref().map(|seen| seen.borrowed()) == Some(live)
+                    && let Some(value) = live.key.level_target(latest, desired, absolute)
                     && Some(value) != latest
+                    && bp.system.set_light_from_readback(live, value, ctx)
                 {
-                    bp.system.set_light(key, value, ctx);
                     ctx.request_repaint();
                 }
             }
@@ -779,14 +851,82 @@ pub(super) fn settings_brightness_row(bp: &BigPicture, demo: bool) -> Row {
             }
         }),
     };
-    let note = if enabled { "" } else { t!("Not adjustable now") };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let change_unconfirmed = snapshot.controls.light_error;
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let change_unconfirmed = false;
+    let note = if change_unconfirmed { t!("Brightness change not confirmed.") }
+        else if enabled { "" } else { t!("Not adjustable now") };
     use_wide_slider(
-        choice("disp-brightness", t!("Brightness"), note, format!("{shown}%"),
-            shown == SETTINGS_LIGHT_MIN, shown == SETTINGS_LIGHT_MAX, step),
-        WideSlider { kind: WideSliderKind::Brightness, steps: SETTINGS_LIGHT_POINTS, enabled }, percent,
+        choice("disp-brightness", t!("Brightness"), note, format!("{rendered}%"),
+            rendered <= SETTINGS_LIGHT_MIN, rendered == SETTINGS_LIGHT_MAX, step),
+        WideSlider { kind: WideSliderKind::Brightness,
+            steps: display_ergonomics::BACKLIGHT_TRACK_POINTS, enabled }, fraction,
     )
 }
 
+#[test]
+fn w52_handheld_brightness_settings_input_retires_observation_and_visit() {
+    let previous = SettingsBacklightStamp { observation: 4, page: 6, wake: 2, scale: 1.5_f32.to_bits() };
+    let mut input = SettingsBacklightInput::default();
+    assert_eq!(input.observe(10, Some(previous), false, false, false), (false, false));
+    assert_eq!(input.observe(11, Some(previous), true, true, false), (true, false));
+    assert_eq!(input.observe(12, Some(previous), false, false, true), (true, true));
+    let boundaries = [
+        SettingsBacklightStamp { observation: 5, ..previous },
+        SettingsBacklightStamp { page: 7, ..previous },
+        SettingsBacklightStamp { wake: 3, ..previous },
+        SettingsBacklightStamp { scale: 1.25_f32.to_bits(), ..previous },
+    ];
+    for newer in boundaries {
+        let mut input = SettingsBacklightInput::default();
+        input.observe(20, Some(previous), false, false, false);
+        input.observe(21, Some(previous), true, true, false);
+        assert_eq!(input.observe(22, Some(newer), false, true, false), (false, false));
+        assert_eq!(input.observe(23, Some(newer), false, false, true), (true, false));
+    }
+    assert_eq!(input.observe(18, Some(previous), false, false, true), (false, false));
+}
+
+#[test]
+fn w52_handheld_brightness_painted_settings_track_uses_qam_percent_at_scale() {
+    use super::dropdowns::{paint_settings_wide_slider, settings_wide_slider_pick};
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let slider = WideSlider { kind: WideSliderKind::Brightness,
+        steps: display_ergonomics::BACKLIGHT_TRACK_POINTS, enabled: true };
+    let value = 43;
+    let fraction = display_ergonomics::backlight_track_fraction(value);
+    let screen = Rect::from_min_size(pos2(10.0, 20.0), vec2(920.0, 560.0));
+    for (index, scale) in [1.0_f32, 1.25, 1.5].into_iter().enumerate() {
+        let card = Rect::from_min_size(pos2(30.0, 40.0), vec2(520.0, 74.0 * scale));
+        let mut field = Rect::NOTHING;
+        let mut output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), time: Some(index as f64), ..Default::default()
+        }, |ui| {
+            field = paint_settings_wide_slider(ui.painter(), card, slider, fraction,
+                "Brightness", "43%", "", false, scale, true);
+        });
+        output.textures_delta.clear();
+        let travel = primitives::compute_sp_slider_geometry(field, fraction, scale).track;
+        let x = |fraction| travel.left() + travel.width() * fraction;
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(c)
+            if (c.center.x - x(0.43)).abs() < 0.01 && c.center.y == travel.center().y
+                && c.radius > 0.0 && c.fill != egui::Color32::TRANSPARENT)));
+        let pick = |at| settings_wide_slider_pick(slider, Some(fraction), field, scale, x(at));
+        assert_eq!(pick(0.43), None);
+        assert_eq!(settings_brightness_intent(value, Some(value), ChoiceChange::Pick(pick(0.72).unwrap())),
+            Some((72, true)));
+        assert_eq!(settings_brightness_intent(value, Some(value), ChoiceChange::Pick(pick(0.0).unwrap())),
+            Some((5, true)));
+        assert_eq!(settings_wide_slider_pick(WideSlider { enabled: false, ..slider },
+            None, field, scale, x(0.72)), None);
+    }
+    assert_eq!(settings_brightness_intent(2, Some(2), ChoiceChange::Step(-1)), None);
+    assert_eq!(settings_brightness_intent(2, Some(2), ChoiceChange::Step(1)), Some((7, false)));
+}
+
+/// Available in the existing display resolution picker.
 pub(super) const RESOLUTION_PRESETS: [crate::app::ResolutionPreset; 10] = {
     use crate::app::ResolutionPreset::*;
     [Default, FullHd, HdPlus, Hd, Sd576, Sd450, Sd360, Wxga, Qhd, Uhd]
