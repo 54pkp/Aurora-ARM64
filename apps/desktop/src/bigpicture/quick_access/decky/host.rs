@@ -2153,6 +2153,23 @@ impl Host {
     }
 
     pub(super) fn show_prepared(&mut self, rows: &mut DrawerRows<'_>, plugin: &Plugin) -> Option<Navigation> {
+        // prepare_show may drain a keyboard notice after QAM sampled its body
+        // input gate. The WebInput now owns this pass, including the native
+        // sticky Back above the web canvas; point() only fences the canvas.
+        if !rows.active || !self.editing() {
+            return self.paint_prepared_rows(rows, plugin);
+        }
+
+        self.cancel_touch();
+        rows.focus.retire_drawer_pointer_for_repaint();
+        rows.focus.take_press();
+        rows.active = false;
+        let nav = self.paint_prepared_rows(rows, plugin);
+        rows.active = true;
+        nav
+    }
+
+    fn paint_prepared_rows(&mut self, rows: &mut DrawerRows<'_>, plugin: &Plugin) -> Option<Navigation> {
         if rows.active && self.launch_options_view_live()
             && self.launch_options.active_pass == Some(self.ctx.cumulative_pass_nr())
         {
@@ -4392,6 +4409,117 @@ mod tests {
             input.try_recv(),
             Ok(Action::Page(v)) if v["action"] == "input" && v["data"]["id"] == 104 && v["data"]["cancel"] == true
         ));
+    }
+
+    #[test]
+    fn w52_late_decky_osk_claims_header_before_old_touch_or_confirm() {
+        use super::super::inventory::Status;
+        use crate::bigpicture::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+
+        for from_pad in [false, true] {
+            let ctx = egui::Context::default();
+            let mut fonts = egui::FontDefinitions::default();
+            let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+            for font in [
+                w::font(18.0), w::font_medium(13.5), w::font_medium(18.0),
+                w::font_semibold(18.0), w::font_semibold(20.5), w::font_bold(20.0),
+            ] {
+                fonts.families.insert(font.family, fallback.clone());
+            }
+            ctx.set_fonts(fonts);
+            ctx.data_mut(|d| {
+                d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+            });
+
+            let (mut host, notices, _page) = harness();
+            host.ctx = ctx.clone();
+            host.size = [420, 658];
+            host.image = Some(ctx.load_texture(
+                "w52-late-osk-fixture",
+                ColorImage::filled([4, 4], Color32::from_rgb(20, 24, 30)),
+                TextureOptions::LINEAR,
+            ));
+            let plugin = Plugin {
+                name: "Fixture".into(),
+                version: Some("1.0".into()),
+                api_version: Some(1),
+                root: false,
+                status: Status::Loaded,
+                loaded_version: Some("1.0".into()),
+            };
+            host.plugin_name.clone_from(&plugin.name);
+            host.plugin_version.clone_from(&plugin.version);
+            let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 720.0));
+            let back_id = qa_id("decky-back");
+            let mut focus = Focus::default();
+            focus.current = Some(back_id);
+
+            let mut draw = |host: &mut Host, events: Vec<Event>, press: bool| {
+                let mut nav = None;
+                let mut back_rect = None;
+                let mut out = ctx.run_ui(
+                    RawInput { screen_rect: Some(viewport), focused: true, events, ..Default::default() },
+                    |ui| {
+                        focus.begin_drawer(ui, None, press, |_| false, false);
+                        let mut rows = DrawerRows {
+                            ui,
+                            theme: &Theme::default(),
+                            focus: &mut focus,
+                            clip: viewport,
+                            span: viewport.x_range().shrink(16.0),
+                            y: 6.0,
+                            s: 1.0,
+                            // Model the active sample already taken by QAM.
+                            active: true,
+                            place: Place::Page,
+                            open_style: true,
+                        };
+                        nav = host.show(&mut rows, &plugin);
+                        assert!(rows.active, "do not rewrite the caller's QAM state");
+                        back_rect = ui.ctx().read_response(back_id).map(|r| r.interact_rect);
+                    },
+                );
+                out.textures_delta.clear();
+                (nav, back_rect)
+            };
+
+            let (nav, back_rect) = draw(&mut host, vec![], false);
+            assert!(nav.is_none());
+            let pos = back_rect.expect("real clipped sticky Back").center();
+            assert!(viewport.contains(pos));
+            let mouse = |pressed| Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            };
+            if !from_pad {
+                assert!(draw(&mut host, vec![Event::PointerMoved(pos), mouse(true)], false).0.is_none());
+            }
+
+            // Keep the production gesture check and use the real Host notice
+            // drain. The request becomes visible only after QAM sampled active.
+            assert!(host.input(Press::A));
+            assert!(host.gesture.is_some() && !host.editing());
+            assert!(notices.try_send(Notice::Keyboard(
+                json!({"type":"keyboard","id":1,"secret":false,"inputType":"text","value":"fixture"}),
+            )).is_ok());
+            let old_edges = if from_pad { vec![] } else { vec![mouse(false)] };
+            assert!(draw(&mut host, old_edges, from_pad).0.is_none(), "old Back must not exit");
+            assert!(host.editing());
+
+            assert!(notices.try_send(Notice::Keyboard(
+                json!({"type":"keyboard","id":1,"cancel":true}),
+            )).is_ok());
+            assert!(draw(&mut host, vec![], false).0.is_none());
+            assert!(!host.editing());
+            assert_eq!(host.take_web_close_reason(), Some(CloseReason::Revoked));
+            let nav = if from_pad {
+                draw(&mut host, vec![], true).0
+            } else {
+                assert!(draw(&mut host, vec![Event::PointerMoved(pos), mouse(true)], false).0.is_none());
+                draw(&mut host, vec![mouse(false)], false).0
+            };
+            assert!(matches!(nav, Some(Navigation::Back)), "a fresh Back must remain usable");
+        }
     }
 
     #[test]
