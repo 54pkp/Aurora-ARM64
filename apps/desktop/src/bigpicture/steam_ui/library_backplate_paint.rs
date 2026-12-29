@@ -280,16 +280,16 @@ pub(crate) fn paint_library_rail(
 
     let ctx = p.ctx();
     let id = p.layer_id().id.with(("w52-library-rail-scroll", ctx.viewport_id()));
-    let layout = egui::Id::new((shown_left.to_bits(), shown_right.to_bits(), s.to_bits(),
+    let rail_layout = egui::Id::new((shown_left.to_bits(), shown_right.to_bits(), s.to_bits(),
         tabs.iter().zip(&labels).map(|(tab, item)| (tab.category as u8, item.4.to_bits()))
             .collect::<Vec<_>>()));
     let now = ctx.input(|i| i.time);
     let frame = ctx.cumulative_frame_nr();
-    let settled = RailMotion { layout, frame, started: now, from: target, to: target };
+    let settled = RailMotion { layout: rail_layout, frame, started: now, from: target, to: target };
     let last = ctx.data(|d| d.get_temp::<RailMotion>(id));
     let motion = if reduced_motion || !visible || !now.is_finite() || max_scroll == 0.0 {
         settled
-    } else if let Some(old) = last.filter(|old| old.layout == layout && old.started.is_finite()
+    } else if let Some(old) = last.filter(|old| old.layout == rail_layout && old.started.is_finite()
         && now >= old.started && frame >= old.frame && frame <= old.frame.saturating_add(1))
     {
         if old.to == target {
