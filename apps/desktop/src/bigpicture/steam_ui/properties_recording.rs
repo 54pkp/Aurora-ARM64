@@ -3,7 +3,7 @@
                 RecordingPropertyInput, RecordingPropertyRow as Row, RecordingPropertyRows as Rows,
                 recording_property_presentation_scope, recording_property_presentation_is_current,
                 recording_property_stack, recording_property_info_layout, recording_property_exit_focus,
-                recording_replay_instruction,
+                recording_replay_instruction, recording_property_input_pass,
                 recording_property_action_layout, recording_property_review_visible, RecordingPropertyActionLayout,
             };
             use super::super::settings::property_input::{
@@ -55,8 +55,11 @@
             };
             let (current, previous_identity) = ui.ctx().data(|d| (d.get_temp::<RecordingPolicyDropdown>(key),
                 d.get_temp::<Id>(identity_key)));
-            let mut dropdown = current.filter(|sheet| live_scope.is_some_and(|scope|
-                scope.owner == sheet.owner && scope.app == sheet.app_id && scope.visit == sheet.visit)
+            let input_unfenced = !focus_rebased && !retired_dropdown && !controller_handoff
+                && !f.lb && !f.lt && !f.rb && !f.rt && !f.x && !f.y;
+            let mut dropdown = current.filter(|sheet| !controller_handoff
+                && live_scope.is_some_and(|scope|
+                    scope.owner == sheet.owner && scope.app == sheet.app_id && scope.visit == sheet.visit)
                 && frame.checked_sub(sheet.frame).is_some_and(|age| age <= 1) && policy == Ok(sheet.initial)
                 && policy_ready && identity == previous_identity);
             let picker_retired = current.is_some() && dropdown.is_none();
@@ -76,10 +79,25 @@
                 // Exclusive modal body; no other recording action can run.
                 let mut input = ui.ctx().data(|d| d.get_temp::<PropertiesDropdownInput>(input_key)).unwrap_or_default();
                 let selected = GameRecordingPolicy::OPTIONS.iter().position(|p| *p == sheet.initial).unwrap_or(0);
+                let before_paint = (bp.focus.current, bp.focus.by_pointer, bp.focus.moved);
+                let allow_picker_input = input_unfenced && recording_property_input_pass(ui.ctx());
+                if !allow_picker_input {
+                    bp.focus.take_press();
+                    input.block_activation(frame);
+                }
                 let outcome = show_properties_adaptive_picker(ui, &mut bp.focus, orig_view,
                     key.with(identity), super::gap5_geometry::Menu::Gyro,
                     &options, Some(selected), s, title, &mut input);
-                if outcome == SpDropdownOutcome::Open {
+                let retain_choice = !allow_picker_input || !recording_property_input_pass(ui.ctx());
+                if retain_choice {
+                    // The picker can still report outside dismissal or a
+                    // widget outcome while painting a throwaway layout.
+                    // Keep the real sheet and require a fresh press.
+                    input.block_activation(frame);
+                    bp.focus.take_press();
+                    (bp.focus.current, bp.focus.by_pointer, bp.focus.moved) = before_paint;
+                }
+                if retain_choice || outcome == SpDropdownOutcome::Open {
                     sheet.frame = frame;
                     ui.ctx().data_mut(|d| {
                         d.insert_temp(key, sheet);
@@ -173,8 +191,7 @@
                 scope.with((launch, state_app, idle, unavailable, saving, ctl.manual_ticket,
                     review_eligible, ctl.reviewing, ctl.awaiting_return, ctl.review_elsewhere, ctl.can_revoke))
             });
-            let clean_input = !focus_rebased && !retired_dropdown && !picker_retired && !controller_handoff
-                && !f.lb && !f.lt && !f.rb && !f.rt && !f.x && !f.y;
+            let clean_input = input_unfenced && !picker_retired && recording_property_input_pass(ui.ctx());
             let view_clear = property_view_clear(bp, ui, id, has_inline_confirm);
             let fallback = if policy_ready { policy_id } else { settings_id };
             if !policy_ready && bp.focus.current == Some(policy_id) {
@@ -299,7 +316,7 @@
                         t!("Game Recording"), Some(reason),
                         Some(t!("Manage Game Recording")), false, s).activated)
             };
-            if rec_act {
+            if rec_act && recording_property_input_pass(ui.ctx()) {
                 bp.open_settings_at(super::super::settings::GAME_RECORDING, f.now);
                 return (y - top + 36.0 * s).max(orig_view.height());
             }
@@ -399,7 +416,9 @@
                             Some(policy_cue),Some(policy_value),false,s).activated)
                 }
             };
-            if policy_act && let (Some(scope), Ok(initial), Some(identity)) = (live_scope, policy, identity) {
+            if policy_act && recording_property_input_pass(ui.ctx())
+                && let (Some(scope), Ok(initial), Some(identity)) = (live_scope, policy, identity)
+            {
                 // This activation opens a chooser only; no mode or capture write.
                 bp.focus.take_press();
                 ui.ctx().data_mut(|d| {
@@ -585,7 +604,7 @@
                     } else {
                         primitives::sp_row_action(ui, &mut bp.focus, row_id, r, clip, label, None, value, false, s).activated
                     };
-                    let accepted = authorization_ready && activated;
+                    let accepted = authorization_ready && activated && recording_property_input_pass(ui.ctx());
                     if activated && !accepted { ui.ctx().request_repaint(); }
                     match super::super::finish_property_recording_reveal(f.app, ui, witness, accepted) {
                         Ok(applied) => applied,
@@ -647,7 +666,7 @@
                         _ => None,
                     };
                     drop(runtime_row);
-                    if let Some(action)=action{
+                    if let Some(action) = action.filter(|_| recording_property_input_pass(ui.ctx())) {
                         let live=super::super::recording_controls(f.app,RecordingSurface::Settings);
                         let live_owner=super::super::signed_recording_owner(f.app);
                         let global_now=RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner()).config().mode;

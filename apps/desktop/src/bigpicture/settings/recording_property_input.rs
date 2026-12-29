@@ -94,6 +94,12 @@ pub(in crate::bigpicture) fn recording_property_info_layout(
     RecordingPropertyInfoLayout { label, value, stacked, pad, line_gap, height }
 }
 
+/// The recording properties must never route a press from a provisional
+/// pass or replay that frame's input during egui's layout rerun.
+pub(in crate::bigpicture) fn recording_property_input_pass(ctx: &egui::Context) -> bool {
+    ctx.current_pass_index() == 0 && !ctx.will_discard()
+}
+
 /// Focus returns only to the current live page. A revoked/unavailable
 /// selector cannot receive the canceled pick's old confirm.
 pub(in crate::bigpicture) fn recording_property_exit_focus(
@@ -361,6 +367,31 @@ mod tests {
                     + info.line_gap + 20.0 * scale);
                 assert!(info.value.size().x <= 280.0 - 2.0 * info.pad + 1.0);
             }
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_recording_properties_reject_discarded_and_replayed_input_passes() {
+        use super::recording_property_input_pass as accepts;
+        let ctx = egui::Context::default();
+        let mut passes = 0;
+        let mut accepted = 0;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            if ctx.current_pass_index() == 0 {
+                assert!(accepts(ctx));
+                ctx.request_discard("synthetic recording properties relayout");
+                assert!(ctx.will_discard());
+            }
+            if accepts(ctx) {
+                accepted += 1;
+            }
+            passes += 1;
+        }).textures_delta.clear();
+        assert_eq!((passes, accepted), (2, 0));
+
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(accepts(ui.ctx()), "new frame can accept fresh input");
         }).textures_delta.clear();
     }
 
