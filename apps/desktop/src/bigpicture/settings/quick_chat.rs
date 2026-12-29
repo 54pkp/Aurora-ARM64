@@ -37,6 +37,23 @@ impl Pass {
     }
 }
 
+// Absence can mean a contended cache or a bounded readback retry, not a
+// different preference revision. Scope continuity is checked separately.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DraftWitness {
+    Pending,
+    Current,
+    Superseded,
+}
+
+fn draft_witness<T: Eq>(before: &T, observed: Option<&T>) -> DraftWitness {
+    match observed {
+        None => DraftWitness::Pending,
+        Some(now) if now == before => DraftWitness::Current,
+        Some(_) => DraftWitness::Superseded,
+    }
+}
+
 #[derive(Clone)]
 struct Draft {
     slot: usize,
@@ -153,8 +170,13 @@ pub(in crate::bigpicture) fn prepare_state(bp: &mut BigPicture, state: &client::
     let current = prefs::snapshot(scope.owner);
     let mut changed = previous.as_ref().is_some_and(|v| v.changed);
     let draft = previous.and_then(|v| v.draft).and_then(|draft| {
-        if current.as_ref() == Some(&draft.before) { Some(draft) }
-        else { changed = true; None }
+        if draft_witness(&draft.before, current.as_ref()) == DraftWitness::Superseded {
+            changed = true;
+            restore(bp, ctx, draft.slot);
+            None
+        } else {
+            Some(draft)
+        }
     });
     write(ctx, Visit { scope, pass, current, draft, changed });
 }
@@ -318,8 +340,13 @@ fn new_keyboard() -> Arc<Mutex<osk::OskState>> {
 }
 
 fn save_draft(view: &Visit, draft: &Draft) -> std::io::Result<()> {
-    if !valid_phrase(&draft.text) || view.current.as_ref() != Some(&draft.before) {
+    if !valid_phrase(&draft.text) {
         return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    // Preserve the local draft during a transient miss, but never publish it
+    // without a fresh matching version. prefs::save still does the disk CAS.
+    if draft_witness(&draft.before, view.current.as_ref()) != DraftWitness::Current {
+        return Err(std::io::ErrorKind::WouldBlock.into());
     }
     let mut after = draft.before.clone();
     after.slots[draft.slot] = draft.text.clone();
@@ -519,6 +546,22 @@ mod tests {
         for invalid in ["a\nb", "a\u{0085}", "a\u{2028}b", "a\u{202e}b", "a\u{2066}b"] {
             assert!(!valid_phrase(invalid));
         }
+    }
+
+    #[test]
+    fn w52_quick_chat_pending_read_keeps_edit_without_granting_save() {
+        // An equal visible phrase can come back at a new revision or login.
+        let before = (17, 3, 41, "synthetic phrase");
+        let same = before;
+        let replaced = (17, 3, 42, "synthetic phrase");
+        let new_login = (17, 4, 41, "synthetic phrase");
+        let pending = draft_witness(&before, None);
+        assert_eq!(pending, DraftWitness::Pending);
+        assert_ne!(pending, DraftWitness::Current);
+        assert_ne!(pending, DraftWitness::Superseded);
+        assert_eq!(draft_witness(&before, Some(&same)), DraftWitness::Current);
+        assert_eq!(draft_witness(&before, Some(&replaced)), DraftWitness::Superseded);
+        assert_eq!(draft_witness(&before, Some(&new_login)), DraftWitness::Superseded);
     }
 
     #[test]
