@@ -1808,6 +1808,30 @@ impl HeaderStatusAction {
 
 type HeaderStatusRects = [Option<Rect>; HeaderStatusAction::ALL.len()];
 
+/// The same voice slot can represent a different authenticated call (even to
+/// the same peer), or the incoming-call list. Phase/mute do not change its target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeaderVoiceTarget {
+    Call(model::voice::VoiceCallScope),
+    Incoming(model::voice::VoiceSessionScope),
+}
+
+impl HeaderVoiceTarget {
+    fn from_projection(voice: super::VoiceProjection) -> Option<Self> {
+        match (voice.call, voice.incoming) {
+            (Some(super::VoiceNoticeKey::Call(scope, ..)), _) => Some(Self::Call(scope)),
+            (_, Some(super::VoiceNoticeKey::Incoming(scope))) => Some(Self::Incoming(scope)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct HeaderStatusIdentity {
+    connection: Option<(SteamConnectionStatus, u64)>,
+    voice: Option<HeaderVoiceTarget>,
+}
+
 /// Header navigation uses the last frame's focus geometry. A press must not
 /// activate a reflowed cell, or survive a clip/cover, account or visit change.
 #[derive(Clone, Default)]
@@ -1817,7 +1841,7 @@ struct HeaderStatusGate {
     previous: HeaderStatusRects,
     shown: HeaderStatusRects,
     pointer: Option<HeaderStatusAction>,
-    connection: Option<(SteamConnectionStatus,u64)>,
+    identity: HeaderStatusIdentity,
 }
 
 impl HeaderStatusGate {
@@ -1826,21 +1850,43 @@ impl HeaderStatusGate {
         self.show_with_connection(frame,scope,cells,pressed_at,None);
     }
 
-    fn show_with_connection(&mut self, frame: u64, scope: (u64,u64,u64), cells:HeaderStatusRects,
-        pressed_at:Option<Pos2>, connection:Option<(SteamConnectionStatus,u64)>,
+    #[cfg(test)]
+    fn show_with_connection(
+        &mut self, frame: u64, scope: (u64, u64, u64), cells: HeaderStatusRects,
+        pressed_at: Option<Pos2>, connection: Option<(SteamConnectionStatus, u64)>,
     ) -> bool {
-        let scope_changed=self.scope!=Some(scope);
+        self.show_with_identity(frame, scope, cells, pressed_at, HeaderStatusIdentity {
+            connection, voice: None,
+        }).0
+    }
+
+    fn retire(&mut self, action: HeaderStatusAction) {
+        self.shown[action as usize] = None;
+        self.previous[action as usize] = None;
+        if self.pointer == Some(action) {
+            self.pointer = None;
+        }
+    }
+
+    fn show_with_identity(
+        &mut self, frame: u64, scope: (u64, u64, u64), cells: HeaderStatusRects,
+        pressed_at: Option<Pos2>, identity: HeaderStatusIdentity,
+    ) -> (bool, bool) {
+        let scope_changed = self.scope != Some(scope);
+        let connection_changed = scope_changed || self.identity.connection != identity.connection;
+        // A page visit retires old input, but Back may restore the opener when
+        // the actual voice target is unchanged (including across a cover).
+        let voice_changed = self.identity.voice != identity.voice;
         if scope_changed {
-            *self = Self { scope:Some(scope), ..Self::default() };
+            *self = Self { scope: Some(scope), ..Self::default() };
         }
-        let connection_changed=scope_changed || self.connection!=connection;
         if connection_changed {
-            let i=HeaderStatusAction::Connection as usize;
-            self.shown[i]=None;
-            self.previous[i]=None;
-            if self.pointer==Some(HeaderStatusAction::Connection) { self.pointer=None; }
+            self.retire(HeaderStatusAction::Connection);
         }
-        self.connection=connection;
+        if voice_changed {
+            self.retire(HeaderStatusAction::Voice);
+        }
+        self.identity = identity;
         if self.frame != Some(frame) {
             self.previous = if self.frame.is_some_and(|old| old.saturating_add(1) == frame) {
                 self.shown
@@ -1858,7 +1904,7 @@ impl HeaderStatusGate {
                 .filter(|&action| self.stable(action) && self.visible(action).is_some_and(|r| r.contains(pos)));
             self.pointer = at.next().filter(|_| at.next().is_none());
         }
-        connection_changed
+        (connection_changed, voice_changed)
     }
 
     fn visible(&self, action: HeaderStatusAction) -> Option<Rect> {
@@ -1880,6 +1926,24 @@ impl HeaderStatusGate {
     ) -> bool {
         hit.activated && self.accepts(action, hit.response.as_ref().is_some_and(|r| r.clicked()), pointer_at)
     }
+}
+
+/// Egui can still report the release on the canonical widget ID. A retired
+/// voice press must not open the replacement target or select it by pointer.
+fn header_voice_shortcut_hit(
+    focus: &mut super::super::focus::Focus, ui: &Ui, rect: Rect, clip: Rect,
+    contacts: &HeaderStatusGate, pointer_at: Option<Pos2>,
+) -> super::super::focus::Hit {
+    let id = top_voice_id();
+    let prior = (focus.current, focus.by_pointer);
+    let mut hit = focus.item(ui, id, rect, clip, Place::Bar);
+    let accepted = contacts.activates(HeaderStatusAction::Voice, &hit, pointer_at);
+    if hit.activated && !accepted && hit.response.as_ref().is_some_and(|r| r.clicked()) {
+        (focus.current, focus.by_pointer) = prior;
+        hit.focused = prior.0 == Some(id);
+    }
+    hit.activated = accepted;
+    hit
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2305,6 +2369,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let voice = if f.app.demo { super::VoiceProjection::default() }
         else { super::voice_projection(&f.app.state) };
     let voice_link = voice.header_link();
+    let voice_key = HeaderVoiceTarget::from_projection(voice);
     // A cached room membership is not a current voice receipt.
     let party = voice_link.is_some();
     // Odin only has a manual updater; do not translate "not checked" or ordinary
@@ -2393,7 +2458,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         targets[Status::Settings as usize] = layout.live.and_then(|cells| cells.settings).and_then(visible);
         targets[Status::Download as usize] = link.map(|(rect, _, _)| rect);
         targets[Status::Bell as usize] = visible(layout.bell_rect);
-        if voice_link.is_some() && voice_bar_interactive(bp, ui, &route_page) {
+        if voice_link.is_some() && voice_key.is_some() && voice_bar_interactive(bp, ui, &route_page) {
             targets[Status::Voice as usize] = layout.live.and_then(|cells| cells.party).and_then(visible);
         }
         if signed_in {
@@ -2429,10 +2494,17 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let mut contacts = ui.ctx().data(|data| data.get_temp::<HeaderStatusGate>(contacts_id)).unwrap_or_default();
     let connection_id=Id::unique("bp-steam-connection-settings");
     let connection_key=targets[Status::Connection as usize].map(|_|(steam_status,f.app.qam_identity_epochs().0));
-    let changed=contacts.show_with_connection(ui.ctx().cumulative_frame_nr(),
-        (visit, owner, f.app.state.launch_epoch),targets,pressed_at,connection_key);
-    if bp.focus.current==Some(connection_id) && (changed || contacts.visible(Status::Connection).is_none()) {
-        bp.focus.current=None;
+    let (connection_changed, voice_changed) = contacts.show_with_identity(
+        ui.ctx().cumulative_frame_nr(), (visit, owner, f.app.state.launch_epoch), targets, pressed_at,
+        HeaderStatusIdentity { connection: connection_key, voice: voice_key },
+    );
+    if bp.focus.current == Some(connection_id)
+        && (connection_changed || contacts.visible(Status::Connection).is_none())
+    {
+        bp.focus.current = None;
+    }
+    if voice_changed && bp.focus.current == Some(top_voice_id()) {
+        bp.focus.current = None;
     }
     let mut register_right = interactive;
 
@@ -2573,13 +2645,13 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
             && let Some(rect) = contacts.visible(Status::Voice)
         {
             let id = top_voice_id();
-            let hit = bp.focus.item(ui, id, rect, clip, Place::Bar);
+            let hit = header_voice_shortcut_hit(&mut bp.focus, ui, rect, clip, &contacts, pointer_at);
             if let Some(response) = &hit.response {
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, link.label()));
                 super::super::qa_state::record_focus_label(id, rect, link.label());
             }
             if hit.focused { bp.focus.hide_ring(); voice_focused = Some(rect); }
-            if contacts.activates(Status::Voice, &hit, pointer_at) {
+            if hit.activated {
                 register_right = false;
                 bp.open_voice(&f.app.state, link.route, f.now, true);
             }
@@ -6667,6 +6739,94 @@ mod tests {
     }
 
     #[test]
+    fn w52_same_rectangle_voice_shortcut_retires_the_old_call_not_its_neighbors() {
+        use HeaderStatusAction as A;
+        use model::voice::{CallPhase, CallTarget, VoiceCallScope, VoiceSessionScope};
+        use super::super::{VoiceNoticeKey, VoiceProjection};
+
+        let session = VoiceSessionScope { account: 7, epoch: 20 };
+        let a = VoiceCallScope { session, generation: 11, target: CallTarget::Friend(8) };
+        let b = VoiceCallScope { generation: 12, ..a };
+        let c = VoiceCallScope { target: CallTarget::Friend(9), generation: 13, ..a };
+        let key = |scope, phase, muted, incoming| HeaderVoiceTarget::from_projection(VoiceProjection {
+            call: Some(VoiceNoticeKey::Call(scope, phase, muted)), incoming,
+        });
+        let incoming = Some(VoiceNoticeKey::Incoming(session));
+        let a_key = key(a, CallPhase::InCall, false, None);
+        assert_eq!(a_key, key(a, CallPhase::Reconnecting, true, incoming));
+        let b_key = key(b, CallPhase::Ringing, true, None);
+        let c_key = key(c, CallPhase::InCall, false, incoming);
+        let inbound_key = HeaderVoiceTarget::from_projection(VoiceProjection { call: None, incoming });
+        assert_ne!(a_key, b_key);
+        assert_ne!(b_key, c_key);
+        assert_eq!(inbound_key, Some(HeaderVoiceTarget::Incoming(session)));
+
+        let screen = Rect::from_min_size(pos2(13.0, 7.0), vec2(600.0, 720.0));
+        let layout = re5_header_layout_with_activity(screen, 1.5, Re5Left::Icon,
+            Re5Indicators { download: true, bell: true, recording: true, party: true,
+                battery: true, avatar: true, ..Default::default() },
+            true, None, Re5Activity { cloud_sync: true, clock_ink_width: Some(202.5),
+                ..Default::default() });
+        let voice = layout.live.unwrap().party.unwrap();
+        let bell = layout.bell_rect;
+        let mut cells = [None; A::ALL.len()];
+        cells[A::Voice as usize] = Some(voice);
+        cells[A::Bell as usize] = Some(bell);
+        let mut gate = HeaderStatusGate::default();
+        let scope = (1, 7, 9);
+        let ident = |voice| HeaderStatusIdentity { voice, ..Default::default() };
+        gate.show_with_identity(1, scope, cells, None, ident(a_key));
+        gate.show_with_identity(2, scope, cells, Some(voice.center()), ident(a_key));
+        assert!(gate.accepts(A::Voice, true, Some(voice.center())));
+        assert!(gate.show_with_identity(3, scope, cells, None, ident(b_key)).1);
+        assert!(!gate.accepts(A::Voice, true, Some(voice.center())));
+        assert!(!gate.accepts(A::Voice, false, None));
+        assert!(gate.accepts(A::Bell, false, None), "only the replaced voice target retires");
+        gate.show_with_identity(4, scope, cells, Some(voice.center()), ident(b_key));
+        assert!(gate.accepts(A::Voice, true, Some(voice.center())));
+        assert!(gate.show_with_identity(5, scope, cells, None, ident(c_key)).1);
+        assert!(!gate.accepts(A::Voice, true, Some(voice.center())));
+        assert!(gate.show_with_identity(6, scope, cells, None, ident(inbound_key)).1);
+        assert!(!gate.accepts(A::Voice, false, None));
+        assert!(!gate.show_with_identity(7, (2, 7, 9), cells, None, ident(inbound_key)).1,
+            "Back to the same live voice owner does not reset its restored focus");
+        assert!(!gate.accepts(A::Voice, false, None), "new visit still requires fresh input");
+        gate.show_with_identity(8, (2, 7, 9), cells, None, ident(inbound_key));
+        assert!(gate.accepts(A::Voice, false, None));
+        assert!(!gate.accepts(A::Voice, true, Some(voice.center())));
+
+        // Egui sees the same widget ID on release; the production shortcut
+        // must reject both the route action and that release's pointer focus.
+        let ctx = egui::Context::default();
+        let mut focus = super::super::super::focus::Focus::default();
+        let mut gate = HeaderStatusGate::default();
+        let pos = voice.center();
+        for (pressed, key) in [(None, a_key), (Some(true), a_key), (Some(false), b_key)] {
+            let events = pressed.map_or_else(Vec::new, |pressed| vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                    pressed, modifiers: egui::Modifiers::NONE },
+            ]);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events,
+                ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                let changed = gate.show_with_identity(ui.ctx().cumulative_frame_nr(), scope, cells,
+                    pressed.filter(|p| *p).map(|_| pos), ident(key)).1;
+                if changed && focus.current == Some(top_voice_id()) { focus.current = None; }
+                let prior = focus.current;
+                let hit = header_voice_shortcut_hit(&mut focus, ui, voice,
+                    layout.bar_rect.intersect(ui.clip_rect()), &gate, Some(pos));
+                if pressed == Some(false) {
+                    assert!(hit.response.as_ref().is_some_and(|r| r.clicked()), "same egui widget");
+                    assert!(!hit.activated);
+                    assert_eq!(focus.current, prior);
+                }
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn w42_connection_reason_pill_stays_in_its_own_cell_at_native_ui_scales() {
         let ctx=egui::Context::default();
         ui::install_fonts(&ctx);
@@ -6898,6 +7058,70 @@ mod tests {
         assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::LineSegment { points, stroke }
             if stroke.color == SpPalette::HIGH_EMPHASIS
                 && points.iter().all(|pt| layout.wifi_rect.contains(*pt)))));
+    }
+
+    #[test]
+    fn w52_long_clock_and_live_shortcuts_keep_a_full_square_when_it_fits() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(13.0, 7.0), vec2(600.0, 720.0));
+        let scale = 1.5;
+        let clock = "11:59:59 PM (UTC+08:00)";
+        let flags = Re5Indicators { controller: true, download: true, settings: true, support: true,
+            bell: true, chat: true, recording: true, party: true, bluetooth: true,
+            battery: true, avatar: true };
+        let mut observed = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let p = ui.painter();
+            let galley = p.layout_no_wrap(clock.to_owned(), w::font_medium(16.0 * scale),
+                SpPalette::HIGH_EMPHASIS);
+            let measured = primitives::chrome_galley_bounds(&galley).width();
+            assert!(measured > 108.0 * scale, "exercise the clock's capped extra-width request");
+            let activity = Re5Activity { cloud_sync: true, recording_save: true,
+                clock_ink_width: Some(measured) };
+            let layout = re5_header_layout_with_activity(screen, scale, Re5Left::Icon,
+                flags, true, Some(200.0), activity);
+            let live = layout.live.unwrap();
+            let cells = [layout.download_rect.unwrap(), live.cloud_sync.unwrap(), layout.bell_rect,
+                live.recording_save.unwrap(), layout.recording_rect.unwrap(), live.party.unwrap(),
+                layout.clock_rect, live.avatar_hit.unwrap()];
+            assert!(cells.iter().all(|r| r.is_positive() && layout.bar_rect.contains_rect(*r)));
+            assert!(cells.windows(2).all(|p| p[0].right() <= p[1].left()));
+            assert!(layout.clock_rect.width() >= 48.0 - 0.01);
+            assert!((layout.avatar_rect.width() - 48.0).abs() < 0.01);
+            assert!((layout.avatar_rect.height() - 48.0).abs() < 0.01);
+            assert!(layout.avatar_rect.left() - layout.clock_rect.right() >= 6.0 - 0.01);
+
+            let mut state = sample_top_state();
+            state.clock_text = clock;
+            state.download_summary = Some(HeaderDownload::Task {
+                phase: CapsulePhase::Network, progress: Some((0.42, "42%")),
+            });
+            paint_top_bar_with_radio_and_full(p, &layout, &state, Some(PageChrome::Home),
+                None, HeaderWifi::Connected(Some(4)), false);
+            let _ = paint_header_activity_badges(p, &layout, HeaderCloud::Failed, true, 0.0, false, false);
+            observed = Some(layout);
+        });
+        out.textures_delta.clear();
+        let layout = observed.expect("the egui fixture painted");
+        let live = layout.live.unwrap();
+        let text_in = |text: &str, cell: Rect| out.shapes.iter().any(|s| {
+            cell.contains_rect(s.clip_rect) && matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.job.text == text && !t.galley.elided
+                    && s.clip_rect.expand(0.51).contains_rect(t.visual_bounding_rect()))
+        });
+        assert!(text_in(clock, layout.clock_rect));
+        assert!(text_in("42%", layout.download_rect.unwrap()));
+        let circle_in = |ink, cell: Rect| out.shapes.iter().any(|s| {
+            cell.contains_rect(s.clip_rect) && matches!(&s.shape, egui::Shape::Circle(r)
+                if r.fill == ink && cell.contains(r.center))
+        });
+        assert!(circle_in(SpPalette::BLUE_8, layout.bell_rect));
+        assert!(circle_in(SpPalette::DANGER, live.cloud_sync.unwrap()));
+        assert!(circle_in(SpPalette::DESTRUCTIVE_RED, layout.recording_rect.unwrap()));
+        assert!(circle_in(SpPalette::HIGH_EMPHASIS, live.party.unwrap()));
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.rect == layout.avatar_rect && r.fill == SpPalette::GREYNEUTRAL_7)));
     }
 
     #[test]

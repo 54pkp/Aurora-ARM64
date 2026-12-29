@@ -601,6 +601,7 @@ const RE5_BLUETOOTH_LANE: usize = 9;
 const RE5_CLOCK_LANE: usize = 12;
 const RE5_AVATAR_LANE: usize = 13;
 const RE5_AVATAR_SIDE: f32 = 32.0;
+const RE5_AVATAR_LEADING_GAP: f32 = 4.0;
 
 fn re5_header_nominal_unit(scale: f32, bar_height: f32) -> f32 {
     primitives::sanitize_scale(scale).min(bar_height / RE5_AVATAR_SIDE)
@@ -701,10 +702,9 @@ fn re5_header_layout_with_activity(
     // Preserve the real reason's minimum and the same last-resort compression
     // at extreme widths; the old stock geometry is unchanged with no reason.
     let status_space = (allocation_space - reason_floor).max(0.0);
-    // Protect the trailing reading and square together, after every live
-    // cell's floor is allocated. A very long clock can still use normal
-    // surplus but cannot reserve all remaining width ahead of other cells.
-    // Uncompressed geometry and the connection-reason precedence stay stock.
+    // After every live cell's floor, protect the trailing reading and square.
+    // The clock can grow into spare room, but its extra width must not shrink
+    // a portrait that can fit without cutting the clock's reading floor.
     let surplus = (status_space - status_minimum).max(0.0);
     let clock_need = (desired[RE5_CLOCK_LANE].min(128.0 * nominal) - floors[RE5_CLOCK_LANE]).max(0.0);
     let avatar_need = if flags.avatar {
@@ -713,6 +713,15 @@ fn re5_header_layout_with_activity(
     let trailing_need = clock_need + avatar_need;
     let trailing_fit = (surplus / trailing_need.max(0.001)).min(1.0);
     let trailing_budget = trailing_need * trailing_fit;
+    let mut clock_priority = clock_need * trailing_fit;
+    let mut avatar_priority = avatar_need * trailing_fit;
+    let square_need = ((RE5_AVATAR_SIDE + RE5_AVATAR_LEADING_GAP) * nominal
+        - floors[RE5_AVATAR_LANE]).clamp(0.0, avatar_need);
+    // Transfer only from the clock's surplus, not its floor, and only
+    // enough to fit the square and gap. Other live cells keep their share.
+    let square_shortfall = (square_need - avatar_priority).max(0.0).min(clock_priority);
+    avatar_priority += square_shortfall;
+    clock_priority -= square_shortfall;
     let compression = if status_space >= status_ideal { 1.0 } else {
         ((surplus - trailing_budget) / (status_ideal - status_minimum - trailing_budget).max(0.001))
             .clamp(0.0, 1.0)
@@ -724,8 +733,8 @@ fn re5_header_layout_with_activity(
         if !shown[i] { return 0.0; }
         if compression == 1.0 { return desired[i] * reduced; }
         let priority = match i {
-            RE5_CLOCK_LANE => clock_need * trailing_fit,
-            RE5_AVATAR_LANE => avatar_need * trailing_fit,
+            RE5_CLOCK_LANE => clock_priority,
+            RE5_AVATAR_LANE => avatar_priority,
             _ => 0.0,
         };
         (floors[i] + priority + (desired[i] - floors[i] - priority) * compression) * reduced
@@ -742,7 +751,7 @@ fn re5_header_layout_with_activity(
     out.avatar_rect = avatar_hit.map(|r| {
         // The clock/avatar gap belongs to this cell. Leave some separation
         // even when the portrait cannot use its nominal side length.
-        let gap = (4.0 * nominal).min(r.width() / 8.0);
+        let gap = (RE5_AVATAR_LEADING_GAP * nominal).min(r.width() / 8.0);
         let side = (RE5_AVATAR_SIDE * nominal).min(r.width() - gap).min(r.height());
         Rect::from_center_size(pos2(r.right() - side * 0.5, bar.center().y), vec2(side, side))
     }).unwrap_or(Rect::NOTHING);
