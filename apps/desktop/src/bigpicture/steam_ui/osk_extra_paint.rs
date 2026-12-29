@@ -636,6 +636,12 @@ pub(crate) fn layout_candidate_bar(
     candidate_count: usize,
     scale: f32,
 ) -> CandidateBarLayout {
+    layout_candidate_bar_core(bar_rect,candidate_count,scale,0.0)
+}
+
+fn layout_candidate_bar_core(
+    bar_rect:Rect,candidate_count:usize,scale:f32,page_need:f32,
+)->CandidateBarLayout {
     let s = if scale.is_finite() && scale > 0.0 {
         scale.clamp(0.5, 3.0)
     } else {
@@ -664,7 +670,10 @@ pub(crate) fn layout_candidate_bar(
     let preedit_floor = (72.0 * s).min(preedit_cap);
     let preedit_w = (bar_rect.width() * 0.18).clamp(preedit_floor, preedit_cap);
     let nav_w = (36.0 * s).min(bar_rect.width() * 0.08);
-    let page_w = (56.0 * s).min(bar_rect.width() * 0.10);
+    let reference_page_w=(56.0*s).min(bar_rect.width()*0.10);
+    // Keep reference rail geometry unless the real current page counter
+    // needs more room; even a narrow final-page counter gets distinct ink.
+    let page_w=reference_page_w.max(page_need.min(bar_rect.width()*0.20));
 
     let mut x = bar_rect.left();
     let preedit_rect = rail_cell(x, (x + preedit_w).min(bar_rect.right()));
@@ -700,6 +709,56 @@ pub(crate) fn layout_candidate_bar(
         next_btn,
         page_rect,
     }
+}
+
+/// Actual live rail: use the same measured slots for paint and hit. Preserve
+/// the equal reference geometry when all labels fit; distribute existing
+/// candidate width to multi-character/long words rather than clipping a
+/// word while a neighboring one has unused space.
+pub(crate) fn layout_candidate_bar_measured(
+    p:&Painter,bar:Rect,candidates:&[&str],page:usize,page_count:usize,scale:f32,
+)->CandidateBarLayout {
+    if candidates.is_empty()||!bar.is_finite()||!bar.is_positive(){
+        return layout_candidate_bar(bar,candidates.len(),scale);
+    }
+    let s=if scale.is_finite()&&scale>0.0{scale.clamp(0.5,3.0)}else{1.0};
+    let measured=|text:&str,font:FontId|{
+        let g=p.layout_no_wrap(text.to_owned(),font,Color32::PLACEHOLDER);
+        g.size().x.max(g.mesh_bounds.width())
+    };
+    let page_need=if page_count>0 {
+        measured(&format!("{page}/{page_count}"),FontId::proportional((11.0*s).clamp(8.5,16.0)))
+            + 6.0*s+2.0
+    }else{0.0};
+    let mut lay=layout_candidate_bar_core(bar,candidates.len(),s,page_need);
+    let count=lay.candidate_rects.len();
+    if count<2{return lay;}
+    let font=FontId::proportional((14.0*s).clamp(10.0,20.0));
+    let wants:Vec<_>=candidates.iter().take(count).map(|word|
+        measured(word,font.clone())+20.0*s).collect();
+    if lay.candidate_rects.iter().zip(&wants).all(|(rect,w)|rect.width()>=*w){
+        return lay;
+    }
+    let left=lay.candidate_rects[0].left();
+    let right=lay.candidate_rects[count-1].right();
+    let gap=(lay.candidate_rects[1].left()-lay.candidate_rects[0].right()).max(0.0);
+    let available=(right-left-gap*(count-1)as f32).max(0.0);
+    if available<=0.0{return lay;}
+    let total=wants.iter().sum::<f32>();
+    let floor=available/count as f32*0.30;
+    let weighted=wants.iter().map(|w|(*w-floor).max(1.0)).sum::<f32>();
+    let mut x=left;
+    for (i,rect) in lay.candidate_rects.iter_mut().enumerate(){
+        let width=if total<=available{
+            wants[i]+(available-total)/count as f32
+        }else{
+            floor+(available-floor*count as f32)*((wants[i]-floor).max(1.0)/weighted)
+        };
+        let end=if i+1==count{right}else{(x+width).min(right)};
+        *rect=Rect::from_min_max(pos2(x.min(right),bar.top()),pos2(end.max(x.min(right)),bar.bottom()));
+        x=(end+gap).min(right);
+    }
+    lay
 }
 
 // A line box can be asymmetric (descenders, punctuation, fallback face).
@@ -1748,6 +1807,43 @@ mod tests {
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.candidate_rects[0] && r.fill == STEAM_OSK_ACCENT_BLUE && r.corner_radius == CornerRadius::ZERO)));
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.candidate_rects[2] && r.fill == Color32::WHITE && r.corner_radius == CornerRadius::ZERO)));
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "2/4")));
+    }
+
+    #[test]
+    fn w52_measured_candidate_long_word_and_final_page_keep_complete_ink_and_hits() {
+        let ctx=text_only();
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(960.0,600.0));
+        for s in [0.85,1.5] {
+            let bar=Rect::from_min_size(pos2(12.35,30.25),vec2(680.0,24.0*s));
+            let words=["A","B","C","D","SyntheticLongMultisyllable"];
+            let last=["SyntheticLongMultisyllable"];
+            for labels in [&words[..],&last[..]] {
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                    let lay=layout_candidate_bar_measured(ui.painter(),bar,labels,18,18,s);
+                    assert_eq!(lay.candidate_rects.len(),labels.len());
+                    assert_eq!(lay.page_rect.right(),bar.right());
+                    let mut cells=vec![lay.preedit_rect,lay.prev_btn];
+                    cells.extend_from_slice(&lay.candidate_rects);
+                    cells.extend([lay.next_btn,lay.page_rect]);
+                    for (i,cell)in cells.iter().enumerate(){
+                        assert!(cell.is_positive()&&bar.contains_rect(*cell));
+                        assert!(!cells[i+1..].iter().any(|o|cell.intersect(*o).is_positive()));
+                    }
+                    if labels.len()>1 {
+                        assert!(lay.candidate_rects[4].width()>lay.candidate_rects[0].width());
+                    }
+                    paint_candidate_bar(ui.painter(),&lay,"shi",labels,0,
+                        Some(CandidateBarFocus::Word(labels.len()-1)),18,18,s);
+                });
+                out.textures_delta.clear();
+                for wanted in labels.iter().copied().chain(std::iter::once("18/18")){
+                    assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(t)
+                        if t.galley.text()==wanted&&!t.galley.elided
+                            && shape.clip_rect.contains_rect(t.galley.mesh_bounds.translate(t.pos.to_vec2())))),
+                        "full label {wanted} at {s}");
+                }
+            }
+        }
     }
 
     #[test]
