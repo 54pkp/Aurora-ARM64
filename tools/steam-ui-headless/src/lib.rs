@@ -60,9 +60,6 @@ mod bigpicture {
 
 // This render-only crate shares animation and its tests, not the desktop's
 // input owner or resume monitor. No stand-in input source is installed.
-macro_rules! with_desktop_tab_motion_boundary {
-    ($($item:item)*) => {};
-}
 #[path = "../../../apps/desktop/src/bigpicture/ui_motion.rs"]
 #[allow(dead_code)]
 mod ui_motion;
