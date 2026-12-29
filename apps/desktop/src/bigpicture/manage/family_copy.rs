@@ -36,6 +36,12 @@ impl CopyInfo {
     fn page(&self, index: usize) -> &[(AppId, String)] {
         self.extras.chunks(Self::PAGE_SIZE).nth(index).unwrap_or_default()
     }
+    // Current page is held for this draw even if the next cursor is committed.
+    fn page_cursor(&self,stored:usize)->(usize,usize){
+        let pages=self.page_count().max(1);
+        let visible=stored.min(pages-1);
+        (visible,(visible+1)%pages)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +53,9 @@ enum OccupancyRemedy {
 #[derive(Clone, PartialEq, Eq)]
 struct Catalog {
     scope: Option<client::family::FamilyGuardScope>,
+    // The connection scope alone does not identify a replacement catalogue.
+    // Hold the existing actor-backed authority revision, not a new grant.
+    authority: Option<family::ScopedValue<()>>,
     key: Key,
     family: u64,
     // Membership/role/rejoin changes invalidate a reviewed preference even
@@ -69,6 +78,7 @@ impl Catalog {
         let family = identity::selectable_family(state, key.1)?;
         let mut catalog = Self::build(family, key)?;
         catalog.scope = Some(scope);
+        catalog.authority = Some(family::ScopedValue::new(state, ())?);
         catalog.refresh_occupancy(state);
         Some(catalog)
     }
@@ -160,6 +170,7 @@ impl Catalog {
         }
         Some(Self {
             scope: None,
+            authority: None,
             key,
             family: family.id,
             roster: Self::roster(family),
@@ -222,6 +233,9 @@ pub(super) struct Panel {
     dlc_pages: std::collections::BTreeMap<SteamId, usize>,
     review: Option<Review>,
     return_focus: Option<SteamId>,
+    // Event-driven replacement precedes the next paint. A previously queued
+    // A/touch release must not arm the new rows on that first pass.
+    retired_input: bool,
     pending: Option<(u64, Target)>,
     pending_catalog: Option<Catalog>,
     // An acknowledged request is not a read-back. The owner and family may
@@ -334,16 +348,21 @@ impl Panel {
     fn refresh_roster(&mut self, state: &State) -> bool {
         let Some(book) = &self.catalog else { return false; };
         let key = book.key;
-        if identity::selectable_family(state, key.1)
-            .is_some_and(|family| Catalog::roster(family) == book.roster)
+        if book.authority.as_ref().is_some_and(|authority| authority.get(state).is_some())
+            && identity::selectable_family(state, key.1)
+                .is_some_and(|family| Catalog::roster(family) == book.roster)
         {
             return false;
         }
         let previous = self.review.take();
-        self.catalog = Catalog::read(state, key);
+        let live=Catalog::read(state,key);
+        self.return_focus=previous.map(|r|r.lender).or(self.return_focus).filter(|owner|
+            live.as_ref().is_some_and(|current|current.key==book.key && current.family==book.family
+                && current.scope==book.scope && current.roster==book.roster
+                && current.copies.iter().any(|copy|copy.owner==*owner)));
+        self.catalog=live;
         self.dlc_pages.clear();
-        if let Some(previous) = previous {
-            self.return_focus = Some(previous.lender);
+        if previous.is_some() {
             self.notice = Some(t!("Family details changed. Review the copies again."));
         }
         true
@@ -358,9 +377,10 @@ impl Panel {
         if let Some(previous) = self.review.take() {
             self.return_focus = Some(previous.lender);
             self.notice = Some(t!("Family copy use changed. Review the copies again."));
-            return true;
         }
-        false
+        // A new observation also retires a press on a still-visible chooser
+        // row, even if no confirmation had yet been opened.
+        true
     }
 
     #[cfg(test)]
@@ -433,6 +453,7 @@ impl Panel {
     }
 
     pub(super) fn clear_view(&mut self) {
+        self.retired_input = true;
         self.catalog = None;
         self.dlc_pages.clear();
         self.return_focus = None;
@@ -483,7 +504,22 @@ impl ManageState {
             }
             Event::Family { steam_id, result } if me != 0 && me == *steam_id => {
                 let reviewing = panel.review.is_some();
+                // An authoritative replacement always retires the review.
+                // Restore only its exact still-present owner in the same
+                // catalogue domain; this is a focus hint, never a new review.
+                let details=self.family_details;
+                let return_owner = panel.catalog.as_ref().and_then(|book| {
+                    let owner = panel.review.map(|r|r.lender).or(panel.return_focus)?;
+                    let status = result.as_ref().ok()?;
+                    let group = status.family.as_ref()?;
+                    (details == Some(book.key)
+                        && family::status_matches_viewer(me,status)
+                        && group.id == book.family && Catalog::roster(group) == book.roster
+                        && group.copies(book.key.1,book.key.0).contains(&owner))
+                        .then_some(owner)
+                });
                 panel.clear_view();
+                panel.return_focus = return_owner;
                 panel.loading = false;
                 // A replacement authoritative catalog invalidates an in-flight review
                 // even if the numeric family and lender happen to be unchanged.
@@ -600,6 +636,39 @@ fn deliberate_confirm(activated: bool, moved: bool, already_focused: bool, click
     activated && !moved && (already_focused || clicked)
 }
 
+// Both existing action painters elide one-line captions. Keep their actual
+// button and focus identity, but display full localized text before a narrow
+// row rather than relying on an ellipsized name, warning, or page counter.
+fn family_row_overflow(width:f32,s:f32,label_width:f32,value_width:f32)->bool {
+    let value_slot=if value_width>0.0 {width*0.30}else{0.0};
+    value_width>value_slot || label_width> (width-65.0*s-value_slot).max(1.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn family_action_row(bp:&mut BigPicture,ui:&Ui,f:&Frame,y:&mut f32,left:f32,width:f32,
+    id:Id,icon:&str,label:&str,value:&str,short:&str,selected:bool)->super::super::focus::Hit{
+    let overflow=family_row_overflow(width,f.s,
+        paint::text_width(ui.painter(),label,w::font_semibold(21.0*f.s)),
+        paint::text_width(ui.painter(),value,w::font(16.0*f.s)));
+    let (label,value)=if overflow{
+        let full=if value.is_empty(){label.to_owned()}else{format!("{label} · {value}")};
+        note(ui,f,y,left,width,&full);
+        (short,"")
+    }else{(label,value)};
+    let height=(58.0*f.s).max(paint::MIN_HIT_TARGET_PX);
+    let rect=Rect::from_min_size(pos2(left,*y),vec2(width,height));
+    let mut hit=super::steam_or_aurora_row(bp,ui,f,id,rect,icon,label,value,selected,false);
+    *y+=height+8.0*f.s;
+    let clip=f.view.intersect(ui.clip_rect());
+    // Keep logical focus/scroll reveal, but a partly visible row is never an
+    // actionable confirmation or page transition. B remains independent.
+    hit.activated = hit.activated && ui.is_enabled() && ui.is_visible()
+        && ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard()
+        && clip.contains_rect(rect)
+        && hit.response.as_ref().is_some_and(|response|response.enabled() && clip.contains_rect(response.rect));
+    hit
+}
+
 fn copy_use_note(copy_use: CopyUse) -> &'static str {
     match copy_use {
         CopyUse::InUse => t!("In use by another family member"),
@@ -649,9 +718,6 @@ fn wait_for_copy_note() -> &'static str {
 }
 
 pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mut f32, left: f32, width: f32) {
-    let step = 66.0 * f.s;
-    let height = 58.0 * f.s;
-    let row = |top| Rect::from_min_size(pos2(left, top), vec2(width, height));
     let input = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL));
     let wake = input.as_ref().map(Input::stamp);
     let frame = ui.ctx().cumulative_frame_nr();
@@ -682,9 +748,10 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         }
     };
     let panel = &mut bp.manage.family_copy;
-    let mut review_retired = panel.revisit(enabled && scope.is_some(), frame, wake);
+    let retired_by_event=std::mem::take(&mut panel.retired_input);
+    let mut review_retired=panel.revisit(enabled && scope.is_some(),frame,wake)||retired_by_event;
     if panel.catalog.as_ref().is_some_and(|book| book.key != key || book.scope != scope) {
-        review_retired |= panel.review.is_some();
+        review_retired = true;
         panel.clear_view();
     } else if enabled {
         let roster_changed = panel.refresh_roster(&f.app.state);
@@ -728,10 +795,9 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
     }
     if panel.review.is_none() {
         let action = if f.app.state.family.is_none() { t!("Load family copies") } else { t!("Refresh family copies") };
-        let refresh =
-            super::steam_or_aurora_row(bp, ui, f, Id::unique(("family-refresh", key)), row(*y), icons::REFRESH, action, "", false, false).activated;
-        *y += step;
-        if refresh && !bp.focus.moved {
+        let refresh=family_action_row(bp,ui,f,y,left,width,Id::unique(("family-refresh",key)),
+            icons::REFRESH,action,"",action,false).activated;
+        if refresh && !bp.focus.moved && !review_retired {
             bp.manage.family_copy.begin_reload();
             // The timeout check ran before the click. Draw pending state once
             // to arm its deadline even when no more input or reply arrives.
@@ -755,7 +821,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         }
         return;
     };
-    if book.key != key {
+    if book.key != key || panel.fresh_family != Some(book.family) {
         panel.clear_view();
         return;
     }
@@ -806,34 +872,23 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
             bp.preferred = Some(cancel_id);
             bp.focus.moved = true;
         }
-        let cancel = super::steam_or_aurora_row(bp, ui, f, cancel_id, row(*y), icons::X, t!("Cancel"), "", false, false).activated;
-        *y += step;
+        let cancel=family_action_row(bp,ui,f,y,left,width,cancel_id,icons::X,
+            t!("Cancel"),"",t!("Cancel"),false).activated;
         let confirm_id = Id::unique(("family-confirm", key, review.lender, review.frame));
         let already_focused = bp.focus.current == Some(confirm_id);
-        let hit = super::steam_or_aurora_row(
-            bp,
-            ui,
-            f,
-            confirm_id,
-            row(*y),
-            icons::CHECK,
-            t!("Confirm preferred copy"),
-            "",
-            true,
-            false,
-        );
+        let hit=family_action_row(bp,ui,f,y,left,width,confirm_id,icons::CHECK,
+            t!("Confirm preferred copy"),"",t!("Confirm"),true);
         let confirm = deliberate_confirm(
             hit.activated,
             bp.focus.moved,
             already_focused,
             hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary)),
         );
-        *y += step;
         if has_live_use { arm_display_expiry(review_top, *y); }
         if cancel {
             bp.cancel_family_review();
             ui.ctx().request_repaint();
-        } else if confirm && frame > review.frame {
+        } else if confirm && !review_retired && frame > review.frame {
             let live = Catalog::read(&f.app.state, key);
             let panel = &mut bp.manage.family_copy;
             if let Some((request_id, target)) = panel.confirm(live.as_ref(), frame, wake) {
@@ -880,46 +935,26 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
     for copy in &book.copies {
         let current = Some(copy.owner) == book.preferred;
         let label = identity::label(&f.app.state, copy.owner);
-        let picked = super::steam_or_aurora_row(
-            bp,
-            ui,
-            f,
-            Id::unique(("family-owner", key, copy.owner)),
-            row(*y),
-            if current { icons::STAR } else { icons::USERS },
-            &label,
-            if current { t!("PREFERRED COPY") } else { t!("Select") },
-            current,
-            false,
-        )
-        .activated;
-        *y += step;
+        let action=if current {t!("PREFERRED COPY")}else{t!("Select")};
+        let picked=family_action_row(bp,ui,f,y,left,width,Id::unique(("family-owner",key,copy.owner)),
+            if current{icons::STAR}else{icons::USERS},&label,action,action,current).activated;
         let usage_top = *y;
         note(ui, f, y, left, width, &copy_use_detail(&f.app.state, &book, copy.owner));
         if book.occupancy.is_some() { arm_display_expiry(usage_top, *y); }
         if !copy.extras.is_empty() {
             let pages = copy.page_count();
-            let mut page = bp.manage.family_copy.dlc_pages.get(&copy.owner).copied().unwrap_or(0).min(pages - 1);
+            let (page,next_page)=copy.page_cursor(bp.manage.family_copy.dlc_pages.get(&copy.owner).copied().unwrap_or(0));
             if pages > 1 {
                 let action = if page + 1 == pages { t!("First DLC page") } else { t!("Next DLC page") };
                 let status = t!("Page {page} of {pages}", page = page + 1, pages = pages);
-                let next = super::steam_or_aurora_row(
-                    bp,
-                    ui,
-                    f,
-                    Id::unique(("family-dlc", key, copy.owner)),
-                    row(*y),
-                    icons::STACK,
-                    action,
-                    &status,
-                    false,
-                    false,
-                )
-                .activated;
-                *y += step;
-                if next && !bp.focus.moved {
-                    page = (page + 1) % pages;
-                    bp.manage.family_copy.dlc_pages.insert(copy.owner, page);
+                let next=family_action_row(bp,ui,f,y,left,width,Id::unique(("family-dlc",key,copy.owner)),
+                    icons::STACK,action,&status,action,false).activated;
+                if next && !bp.focus.moved && !review_retired {
+                    // The counter and list in this paint describe one page.
+                    // Commit only the next-frame projection; don't mix them.
+                    bp.manage.family_copy.dlc_pages.insert(copy.owner,next_page);
+                    bp.focus.take_press();
+                    bp.focus.moved=true;
                     ui.ctx().request_repaint();
                 }
             }
@@ -1026,6 +1061,7 @@ mod tests {
             family: Some(group()), ..Default::default()
         }) }, 7);
         assert!(state.family_copy.pending.is_none());
+        assert!(state.family_copy.retired_input);
         state.family_event(&Event::PreferredCopyChanged {
             request_id, steam_id: 7, family_id: 12, app_id: 91, lender: 8, result: Ok(())
         }, 7);
@@ -1352,6 +1388,53 @@ mod tests {
     }
 
     #[test]
+    fn w51_family_page_cursor_and_long_action_copy_are_separate() {
+        let copy=CopyInfo{owner:8,extras:(1..=8).map(|id|(id,format!("Fixture DLC {id}"))).collect()};
+        let (shown,next)=copy.page_cursor(0);
+        assert_eq!((shown,next),(0,1));
+        assert_eq!(copy.page(shown)[0].0,1);
+        assert_eq!(copy.page(next)[0].0,4);
+        let (shown,next)=copy.page_cursor(99);
+        assert_eq!((shown,next),(2,0));
+        assert_eq!(copy.page(shown).len(),2);
+        assert_eq!(copy.page(next)[0].0,1);
+        assert!(!family_row_overflow(800.0,1.0,140.0,90.0));
+        assert!(family_row_overflow(420.0,1.5,310.0,120.0));
+        assert!(family_row_overflow(420.0,1.5,40.0,180.0));
+        assert!(family_row_overflow(420.0,1.5,500.0,0.0));
+    }
+
+    #[test]
+    fn w51_family_same_visible_copy_revision_retires_confirm_and_restores_only_exact_owner(){
+        let mut state=State::default();
+        state.apply(&Event::LoggedIn{steam_id:7,account:"fixture".into()});
+        state.apply(&Event::InventoryAccess{owner:7,key:std::sync::Arc::new(())});
+        let mut group=group();
+        group.members=[7,8].map(|steam_id|model::FamilyMember{
+            steam_id,role:model::FamilyRole::Adult,..Default::default()}).to_vec();
+        let receipt=|family:Family|Event::Family{steam_id:7,result:Ok(model::FamilyStatus{
+            role:model::FamilyRole::Adult,family:Some(family),..Default::default()})};
+        state.apply(&receipt(group.clone()));
+        let before=Catalog::read(&state,(7,91)).unwrap();
+        let mut panel=Panel{fresh_for:Some(7),fresh_family:Some(12),catalog:Some(before.clone()),..Default::default()};
+        panel.select(8,10,None);
+        // Other app changed, while this app's displayed copy list stayed the same.
+        group.shared.push(model::SharedApp{app_id:101,owners:vec![8],..Default::default()});
+        state.apply(&receipt(group.clone()));
+        let current=Catalog::read(&state,(7,91)).unwrap();
+        assert!(before.copies==current.copies && before.scope==current.scope);
+        assert!(before.authority.as_ref().unwrap().get(&state).is_none());
+        assert!(panel.refresh_roster(&state));
+        assert_eq!(panel.return_focus,Some(8));
+        assert!(panel.review.is_none() && panel.confirm(Some(&current),11,None).is_none());
+        panel.select(8,12,None);
+        group.members[1].joined=group.members[1].joined.saturating_add(1);
+        state.apply(&receipt(group));
+        assert!(panel.refresh_roster(&state));
+        assert!(panel.return_focus.is_none() && panel.review.is_none() && panel.pending.is_none());
+    }
+
+    #[test]
     fn family_copy_confirmation_does_not_follow_a_hover_or_same_frame_move() {
         assert!(!deliberate_confirm(true, false, false, false));
         assert!(!deliberate_confirm(true, true, true, false));
@@ -1444,6 +1527,9 @@ mod tests {
         assert!(arm(&available).confirm(Some(&busy), 11, None).is_none()); // Final action alone also re-reads.
         assert!(panel.refresh_occupancy(&state));
         assert!(panel.review.is_none());
+        let mut chooser=Panel{catalog:Some(available.clone()),..Default::default()};
+        assert!(chooser.refresh_occupancy(&state), "old chooser press retires even without armed review");
+        assert!(!chooser.refresh_occupancy(&state), "same current report is stable");
         assert_eq!(panel.return_focus, Some(8));
         assert!(panel.confirm(Some(&busy), 11, None).is_none());
 

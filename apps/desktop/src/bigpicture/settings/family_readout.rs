@@ -37,6 +37,8 @@ struct Receipt {
     snapshot: Snapshot,
     // A roster receipt alone is not permission to display live copy use.
     occupancy_scope: Option<FamilyGuardScope>,
+    // Current actor's existing catalogue revision with the stamped receipt.
+    authority: Option<client::family::ScopedValue<()>>,
 }
 
 enum Snapshot {
@@ -82,12 +84,14 @@ impl MemberPresentation {
     }
 }
 
+#[derive(PartialEq,Eq)]
 struct Catalog {
     verified: usize,
     incomplete: bool,
     titles: Vec<CatalogTitle>,
 }
 
+#[derive(PartialEq,Eq)]
 struct CatalogTitle {
     app_id: AppId,
     title: String,
@@ -174,7 +178,8 @@ impl FamilyReadout {
                     let snapshot = Snapshot::verified(*steam_id, result.as_ref().ok()?)?;
                     let occupancy_scope = family_guard_scope(state)
                         .filter(FamilyGuardScope::has_connection_identity);
-                    Some(Receipt { owner: *steam_id, received, snapshot, occupancy_scope })
+                    let authority=client::family::ScopedValue::new(state, ());
+                    Some(Receipt { owner: *steam_id, received, snapshot, occupancy_scope, authority })
                 });
         }
     }
@@ -207,7 +212,16 @@ impl FamilyReadout {
             let live = state.family.as_ref()?.as_ref().ok()?;
             (active_account(state) == Some(r.owner)
                 && status_matches_viewer(r.owner, live)
-                && r.snapshot.matches_roster(r.owner, live))
+                && r.snapshot.matches_roster(r.owner, live)
+                && match r.authority.as_ref(){
+                    Some(authority)=>authority.get(state).is_some(),
+                    // A stamped cold roster may precede an actor credential.
+                    // Never promote it to the new connection or keep revoked
+                    // catalogue rows. Only this rare cold path inspects the
+                    // actual compared readout; normal paint uses the witness.
+                    None=>client::family::ScopedValue::new(state,()).is_none()
+                        && r.snapshot.matches_unscoped_catalog(live),
+                })
                 .then(|| remaining(r.received, now))
                 .flatten()
         });
@@ -284,6 +298,17 @@ impl Snapshot {
                     && roles.iter().any(|(member, role, _)| *member == me && *role == live.role)
             }
             _ => false,
+        }
+    }
+
+    fn matches_unscoped_catalog(&self,live:&FamilyStatus)->bool{
+        match (self,&live.family){
+            (Self::NoFamily{..},None)=>true,
+            (Self::Family{shared,roles,..},Some(group))=>{
+                let members=roles.iter().map(|(id,_,_)|*id).collect::<BTreeSet<_>>();
+                shared.as_ref()==group.shared_available.then(||Catalog::verified(group,&members)).as_ref()
+            },
+            _=>false,
         }
     }
 
@@ -385,6 +410,7 @@ impl Catalog {
             (n, _) => format!("{}: {n}", t!("Verified")),
         };
         rows.push(info(label, status));
+        let mut used_labels=BTreeSet::new();
         for title in &self.titles {
             let n = title.owners.len();
             let suffix = if n == 1 { t!("copy") } else { t!("copies") };
@@ -392,16 +418,27 @@ impl Catalog {
             // Ratings, family size and persona activity never imply occupancy.
             // Keep the verified ownership count if the app report is absent,
             // invalid, expired, or does not fit the exact displayed set of copies.
+            value.push_str(" · ");
             if let Some((state, ctx)) = occupancy_state
                 && let Some((pool, until_stale)) = copy_occupancy_with_lifetime(state, title.app_id)
                 && pool.matches_owners(&title.owners)
             {
                 ctx.request_repaint_after(until_stale);
                 let used = t!("{used} in use by other family members", used = pool.in_use_by_others());
-                value.push_str(" · ");
                 value.push_str(&used);
+            } else {
+                value.push_str(t!("Copy use not verified"));
             }
-            rows.push(info(title.title.as_str(), value));
+            // Distinguish duplicate sanitized titles by bounded deterministic
+            // display ordinal, never raw account IDs or a guessed title match.
+            let mut label=if self.titles.iter().filter(|other|other.title==title.title).count()>1{
+                let ordinal=self.titles.iter().filter(|other|other.title==title.title && other.app_id<=title.app_id).count();
+                format!("{} ({ordinal})",title.title)
+            }else{title.title.clone()};
+            // Also disambiguate an actual title that itself contains the
+            // ordinal spelling; deterministic AppID ordering, no raw IDs.
+            while !used_labels.insert(label.clone()){label.push_str(" (2)");}
+            rows.push(info(label, value));
         }
         if self.verified > self.titles.len() {
             rows.push(info(t!("Titles shown"), format!("{} / {}", self.titles.len(), self.verified)));
@@ -478,7 +515,7 @@ mod tests {
         assert!(rows.contains(&("Family members".into(), "2".into())));
         assert!(rows.contains(&("You".into(), "Adult".into())));
         assert!(rows.contains(&("Member 2".into(), "Child".into())));
-        assert!(rows.contains(&("Fixture Game".into(), "2 copies".into())));
+        assert!(rows.contains(&("Fixture Game".into(), "2 copies · Copy use not verified".into())));
         assert!(!rows.iter().any(|(l, v)| l.contains('#') || v.contains('#')
             || l.contains("Foreign") || l.contains("Excluded") || l.contains("Duplicate")));
     }
@@ -496,7 +533,7 @@ mod tests {
             steam_id: 7, family_id, apps: vec![model::FamilyRunningApp { app_id: 71, playing_members }],
         };
         let playing = vec![model::FamilyPlayingMember { member: 9, owner: 9 }];
-        let none = ("Shared fixture".into(), "2 copies".into());
+        let none = ("Shared fixture".into(), "2 copies · Copy use not verified".into());
         let occupied = ("Shared fixture".into(), "2 copies · 1 in use by other family members".into());
 
         apply(&mut page, &mut state, login(7), None, now);
@@ -512,7 +549,7 @@ mod tests {
         // reuse the previous stamped settings receipt for live display.
         apply(&mut page, &mut state, inventory(), None, now);
         apply(&mut page, &mut state, report(41, playing.clone()), None, now);
-        assert!(read(&mut page, &state).contains(&none));
+        assert!(!read(&mut page, &state).iter().any(|(label,_)|label=="Shared fixture"));
         apply(&mut page, &mut state, receipt(), Some(now), now);
         apply(&mut page, &mut state, report(41, playing.clone()), None, now);
         assert!(read(&mut page, &state).contains(&occupied));
@@ -525,9 +562,34 @@ mod tests {
         changed.family.as_mut().unwrap().shared[0].owners = vec![9];
         state.apply(&Event::Family { steam_id: 7, result: Ok(changed) });
         state.apply(&report(41, playing));
-        assert!(read(&mut page, &state).contains(&none));
+        assert!(!read(&mut page, &state).iter().any(|(label,_)|label=="Shared fixture"));
         apply(&mut page, &mut state, Event::Link(Link::Offline), None, now);
         assert!(!read(&mut page, &state).iter().any(|(label, _)| label == "Shared fixture"));
+    }
+
+    #[test]
+    fn w51_same_title_rows_keep_exact_app_occupancy_and_unknown_separate(){
+        let ctx=egui::Context::default();
+        let now=FamilyReceiptStamp::now();
+        let mut state=State::default();
+        let mut page=FamilyReadout::default();
+        apply(&mut page,&mut state,login(7),None,now);
+        apply(&mut page,&mut state,Event::Link(Link::Online),None,now);
+        apply(&mut page,&mut state,Event::InventoryAccess{owner:7,key:std::sync::Arc::new(())},None,now);
+        let mut status=fixture("Shared fixture",7);
+        let group=status.family.as_mut().unwrap();
+        group.shared.insert(0,SharedApp{app_id:72,name:"Shared fixture".into(),owners:vec![9],excluded:false});
+        apply(&mut page,&mut state,Event::Family{steam_id:7,result:Ok(status)},Some(now),now);
+        let rows=english(||page.rows(&ctx,&state,now));
+        let first=("Shared fixture (1)".into(),"2 copies · Copy use not verified".into());
+        let second=("Shared fixture (2)".into(),"1 copy · Copy use not verified".into());
+        assert!(rows.contains(&first) && rows.contains(&second));
+        apply(&mut page,&mut state,Event::FamilyRunningApps{steam_id:7,family_id:41,
+            apps:vec![model::FamilyRunningApp{app_id:71,playing_members:vec![model::FamilyPlayingMember{member:9,owner:9}]}]},None,now);
+        let rows=english(||page.rows(&ctx,&state,now));
+        assert!(rows.contains(&("Shared fixture (1)".into(),"2 copies · 1 in use by other family members".into())));
+        assert!(rows.contains(&second) && !rows.contains(&first));
+        assert!(!rows.iter().any(|(label,_)|label.contains('#')));
     }
 
     #[test]
