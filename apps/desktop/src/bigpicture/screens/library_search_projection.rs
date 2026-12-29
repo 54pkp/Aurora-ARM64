@@ -85,11 +85,20 @@ pub(super) struct FriendKey {
     pub(super) steam_id: u64,
 }
 
+/// A real non-Steam Library key is not a Steam AppID or a row position.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(super) struct ShortcutKey {
+    pub(super) owner: u64,
+    pub(super) key: egui::Id,
+    generation: u64,
+}
+
 /// Native result identity, not a geometry/index guess. A friend's prior slot
 /// is only a reveal/fallback hint; it is never used to address an action.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(super) enum FocusAnchor {
     Row(RowKey),
+    Shortcut(ShortcutKey),
     Friend { key: FriendKey, slot: usize },
     Retry(StoreRetryKey),
     StoreMore(StoreRetryKey),
@@ -336,6 +345,20 @@ impl Visit {
             attempt: if source == Source::Store { self.store_attempt } else { 0 } }
     }
 
+    pub(super) fn shortcut_key(&self, key: egui::Id) -> Option<ShortcutKey> {
+        let owner = self.owner.as_ref()?;
+        (owner.account != 0 && !owner.demo && self.scope.shows(Source::Library))
+            .then_some(ShortcutKey { owner: owner.account, key, generation: self.generation })
+    }
+
+    pub(super) fn shortcut_current(
+        &self, key: ShortcutKey, owner: &Owner, query: &str, edit_epoch: u64,
+    ) -> bool {
+        self.shortcut_key(key.key) == Some(key)
+            && self.owner.as_ref() == Some(owner) && self.query == query
+            && self.edit_epoch == edit_epoch
+    }
+
     pub(super) fn friend_key(&self, steam_id: u64) -> Option<FriendKey> {
         let owner = self.owner.as_ref()?;
         (owner.account != 0 && !owner.demo && steam_id != 0
@@ -391,6 +414,7 @@ impl Visit {
         match anchor {
             FocusAnchor::Row(key) => self.owner.as_ref().is_some_and(|owner|
                 self.current(key, owner, &self.query, self.edit_epoch)),
+            FocusAnchor::Shortcut(key) => self.shortcut_key(key.key) == Some(key),
             FocusAnchor::Friend { key, .. } => self.friend_key(key.steam_id) == Some(key),
             FocusAnchor::Retry(key) => self.store_retry_key() == Some(key),
             FocusAnchor::StoreMore(key) => self.store_more_key() == Some(key),
@@ -450,6 +474,9 @@ pub(super) enum PartialStatus {
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Projection<T> {
     Unavailable,
+    // A short query must be explicitly submitted. No provider request or
+    // automatic debounce is pending yet.
+    AwaitingSubmit,
     Loading,
     Error(String),
     Empty,
@@ -470,7 +497,8 @@ impl AllSourceState {
             Projection::Ready(_) => Self::Matches,
             Projection::Loading | Projection::Partial(_, PartialStatus::Loading) => Self::Loading,
             Projection::Error(_) => Self::Failed,
-            Projection::Unavailable | Projection::Partial(_, PartialStatus::Offline) => Self::Unknown,
+            Projection::Unavailable | Projection::AwaitingSubmit
+                | Projection::Partial(_, PartialStatus::Offline) => Self::Unknown,
         }
     }
 }
@@ -590,6 +618,35 @@ mod tests {
     fn owner(account: u64, language: &'static str) -> Owner {
         Owner { account, language, country: Some("us".into()), online: true,
             demo: false, store_allowed: true }
+    }
+
+    #[test]
+    fn w52_shortcut_action_identity_is_isolated_from_app_ids_and_old_visits() {
+        let mut v = Visit::default();
+        let who = owner(42, "english");
+        let key = egui::Id::new(17);
+        assert!(v.shortcut_key(key).is_none());
+        v.sync_session((11, 12));
+        v.sync(who.clone(), "xh", 1, 2, false);
+        let original = v.shortcut_key(key).unwrap();
+        let anchor = FocusAnchor::Shortcut(original);
+        assert_ne!(anchor, FocusAnchor::Row(v.key(Source::Library, 17)));
+        assert!(v.shortcut_current(original, &who, "xh", 1));
+        assert!(!v.shortcut_current(original, &who, "xh", 2));
+        v.remember_focus(anchor);
+        assert_eq!(v.focus_anchor(), Some(anchor));
+        assert_eq!(v.sync(who.clone(), "xh", 1, 3, true), (false, true));
+        assert_eq!(v.focus_anchor(), Some(anchor));
+        v.scope = Scope::Store;
+        assert!(!v.shortcut_current(original, &who, "xh", 1));
+        v.scope = Scope::Library;
+        v.sync_session((11, 13));
+        v.sync(who.clone(), "xh", 1, 3, false);
+        assert!(!v.shortcut_current(original, &who, "xh", 1));
+        let current = v.shortcut_key(key).unwrap();
+        assert!(!v.shortcut_current(current, &owner(43, "english"), "xh", 1));
+        v.sync(who.clone(), "other", 2, 3, false);
+        assert!(!v.shortcut_current(current, &who, "other", 2));
     }
 
     #[test]
