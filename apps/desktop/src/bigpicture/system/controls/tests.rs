@@ -237,6 +237,60 @@ impl Backend for Screen {
 }
 
 #[test]
+fn w51_brightness_internal_readback_never_retargets_to_cached_writable_fallback() {
+    let seen = std::sync::OnceLock::new();
+    let fixture = |name: &str, raw, writable| Light {
+        id: Backlight { path: name.into(), max: 100 }, raw, writable,
+    };
+    let fallback = || Some(fixture("synthetic-generic", 80, true));
+    let initial = host::prefer_internal_panel(|| Some(false), &seen, || unreachable!(), fallback)
+        .expect("generic backend before the known panel is observed");
+    assert_eq!(initial.id.path, PathBuf::from("synthetic-generic"));
+    assert_eq!(initial.percent(), 80);
+    assert!(seen.get().is_none());
+    let readonly = host::prefer_internal_panel(|| Some(true), &seen,
+        || Some(fixture("synthetic-internal", 23, false)), || panic!("must not retarget"))
+        .expect("a real read-only internal observation is still useful");
+    assert_eq!(readonly.id.path, PathBuf::from("synthetic-internal"));
+    assert_eq!(readonly.percent(), 23);
+    assert!(!readonly.writable);
+    assert!(host::prefer_internal_panel(|| Some(true), &seen, || None,
+        || panic!("invalid known readback must remain unavailable")).is_none());
+    assert!(host::prefer_internal_panel(|| Some(false), &seen, || unreachable!(),
+        || panic!("detach must not retarget")).is_none());
+    assert!(host::prefer_internal_panel(|| None, &seen, || unreachable!(),
+        || panic!("unknown identity must not retarget")).is_none());
+    let restored = host::prefer_internal_panel(|| Some(true), &seen,
+        || Some(fixture("synthetic-internal", 41, true)), || panic!("must not retarget"))
+        .unwrap();
+    assert_eq!(restored.id.path, readonly.id.path);
+    assert_eq!(restored.percent(), 41);
+    assert!(restored.writable);
+
+    // If an independently running internal probe identifies the panel while
+    // the fallback is sampled, its result must not publish as the panel.
+    let race = std::sync::OnceLock::new();
+    let racing = host::prefer_internal_panel(|| Some(false), &race, || unreachable!(), || {
+        assert!(race.set(()).is_ok());
+        fallback()
+    });
+    assert!(racing.is_none());
+    let discovered = std::sync::OnceLock::new();
+    let presence = std::cell::Cell::new(false);
+    let arrived = host::prefer_internal_panel(|| Some(presence.get()), &discovered,
+        || Some(fixture("synthetic-internal", 52, false)),
+        || { presence.set(true); fallback() }).unwrap();
+    assert_eq!(arrived.id.path, PathBuf::from("synthetic-internal"));
+    assert_eq!(arrived.percent(), 52);
+    assert!(!arrived.writable);
+    assert!(discovered.get().is_some());
+
+    let unknown = std::sync::OnceLock::new();
+    assert!(host::prefer_internal_panel(|| None, &unknown, || unreachable!(),
+        || panic!("indeterminate panel presence is not absence")).is_none());
+}
+
+#[test]
 fn brightness_rejects_stale_path_and_renders_real_quantized_percent() {
     for (deny, changed, writes, result) in [(true, false, 1, 14), (false, true, 0, 14), (false, false, 1, 57)] {
         let mut host = Screen { raw: 1, deny, changed, writes: 0 };
