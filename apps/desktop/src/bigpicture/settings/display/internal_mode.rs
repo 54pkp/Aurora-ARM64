@@ -282,7 +282,7 @@ mod tests {
             input.push(choice("disp-max-game-resolution",t!("Resolution"),"",current_label(&s),true,true,step_act(|_,_,_,_|{})));
             let actual=steam_launcher_display_rows(input,
                 choice("disp-acc-text-scale","", "", "100%".into(),true,true,step_act(|_,_,_,_|{})),
-                false,true,SettingsState::default().color_edit_witness(),0,5,7,2,output,false);
+                false,true,SettingsState::default().color_edit_witness(),0,5,7,output,false);
             let cancel=actual.iter().position(|row|matches!(row,Row::Button{key,..} if key==CANCEL));
             let keep=actual.iter().position(|row|matches!(row,Row::Button{key,..} if key==KEEP));
             let cap=actual.iter().position(|row|matches!(row,Row::Choice{key,..} if key=="disp-max-game-resolution")).unwrap();
