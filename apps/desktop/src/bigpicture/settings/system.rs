@@ -1691,23 +1691,51 @@ fn w40_one_endpoint_default_pin_and_unknown_have_distinct_selection() {
     assert_eq!(policy_option(None, names()), None);
 }
 
-// A short default-card caption is only a presentation of the observed label.
-// If more than one candidate in this direction shares it, retain the full
-// description. The menu and its route witnesses always keep the original
-// labels and opaque target keys; no device type or capability is inferred.
+// Compact text is only a presentation of observed descriptions. Keep the
+// official common-family caption for one Built-in Audio endpoint; if several
+// share it, use the observed distinct suffix only when no *different* label
+// would become identical. Exact duplicates get a separate opaque-key ordinal
+// below. Never guess a device type, capability, port, or route identity.
 fn default_audio_card_label<'a>(
     physical: &'a str, snapshot: Option<&SettingsAudioSnapshot>, kind: SettingsAudioKind,
 ) -> &'a str {
     const BUILT_IN: &str = "Built-in Audio";
     let same_caption = |label: &str| label == BUILT_IN || label.starts_with("Built-in Audio ");
-    if same_caption(physical) && snapshot.is_some_and(|snap| {
-        snap.nodes.iter().filter(|node| node.target.kind == kind && same_caption(&node.label))
-            .count() == 1
-    }) {
-        BUILT_IN
-    } else {
-        physical
-    }
+    let Some(snapshot) = snapshot else { return physical; };
+    if !same_caption(physical) { return physical; }
+    let family = snapshot.nodes.iter().filter(|node|
+        node.target.kind == kind && same_caption(&node.label)).count();
+    if family == 1 { return BUILT_IN; }
+    let Some(suffix) = physical.strip_prefix("Built-in Audio ").filter(|s| !s.trim().is_empty()) else {
+        return physical;
+    };
+    let collides = snapshot.nodes.iter().any(|node| node.target.kind == kind
+        && node.label != physical && (node.label.trim().eq_ignore_ascii_case(suffix)
+            || node.label.strip_prefix("Built-in Audio ")
+                .is_some_and(|other| other.trim().eq_ignore_ascii_case(suffix))));
+    if collides { physical } else { suffix }
+}
+
+/// A deterministic visual ordinal distinguishes identical descriptions
+/// without printing the private backend name, index, serial, or menu key.
+/// It changes only with the actual same-direction roster; dispatch still
+/// uses the exact reviewed target and authoritative policy, never the ordinal.
+fn audio_duplicate_ordinal(snapshot: Option<&SettingsAudioSnapshot>, target: &SettingsAudioTarget,
+    physical: &str) -> Option<usize>
+{
+    let snapshot = snapshot?;
+    let mut keys: Vec<_> = snapshot.nodes.iter()
+        .filter(|node| node.target.kind == target.kind
+            && node.label.trim().eq_ignore_ascii_case(physical.trim()))
+        .map(|node| node.target.menu_key()).collect();
+    keys.sort();
+    keys.dedup();
+    if keys.len() < 2 { return None; }
+    keys.iter().position(|key| key == &target.menu_key()).map(|index| index+1)
+}
+
+fn audio_route_display(label: &str, ordinal: Option<usize>) -> String {
+    ordinal.map_or_else(|| label.to_owned(), |n| format!("{n} · {label}"))
 }
 
 fn audio_device_row(
@@ -1727,35 +1755,34 @@ fn audio_device_row(
     let configured = policy.as_ref().zip(direction).map(|(p,i)| p.configured[i].as_deref());
     let selected = policy_option(configured, choices.iter().map(|(t,_,_)| t.name.as_str()));
     let physical = current.map(|r| r.label.as_str()).filter(|s| !s.is_empty()).unwrap_or(t!("Unavailable"));
-    let automatic = format!("{} ({physical})", t!("Default"));
+    let current_ordinal = current.and_then(|node| audio_duplicate_ordinal(snapshot, &node.target, physical));
+    let full_physical = audio_route_display(physical, current_ordinal);
+    let automatic = format!("{} ({full_physical})", t!("Default"));
     let reset_unavailable = steam_system_text("Reset to Default is unavailable.", "Le retour au périphérique par défaut est indisponible.",
         "No se puede restablecer el dispositivo predeterminado.", "Сброс на устройство по умолчанию недоступен.", "无法恢复跟随默认设备。");
     let full_value = match configured {
         Some(None) => automatic.clone(),
         Some(Some(name)) => {
             let pin = choices.iter().find(|(t,_,_)| t.name == name)
-                .map(|(_,s,_)| s.as_str()).unwrap_or(t!("Unavailable"));
-            if current_target.as_ref().is_some_and(|t| t.name == name) { pin.to_owned() } else {
+                .map(|(target, label, _)| audio_route_display(label,
+                    audio_duplicate_ordinal(snapshot, target, label))).unwrap_or_else(|| t!("Unavailable").into());
+            if current_target.as_ref().is_some_and(|t| t.name == name) { pin } else {
                 let active = steam_system_text("Current", "Actuel", "Actual", "Сейчас", "当前");
-                format!("{pin} ({active}: {physical})")
+                format!("{pin} ({active}: {full_physical})")
             }
         }
-        _ => physical.to_owned(),
+        _ => full_physical.clone(),
     };
+    let caption = default_audio_card_label(physical, snapshot, kind);
+    let current_caption = audio_route_display(caption, current_ordinal);
+    let pinned_mismatch = matches!(configured, Some(Some(name))
+        if !current_target.as_ref().is_some_and(|target| target.name == name));
     let value = if matches!(configured, Some(None)) {
-        let caption = default_audio_card_label(physical, snapshot, kind);
-        format!("{} ({caption})", t!("Default"))
+        format!("{} ({current_caption})", t!("Default"))
+    } else if matches!(configured, Some(Some(_))) && !pinned_mismatch && caption != "Built-in Audio" {
+        current_caption.clone()
     } else {
         full_value.clone()
-    };
-    // The selector face has one line. Keep the original description readable
-    // in the adjacent note even when the face elides it or the menu is disabled.
-    let detail = if value != full_value || physical.chars().count() > 20
-        || matches!(configured, Some(Some(_))) && full_value.chars().count() > 30
-    {
-        Some(if matches!(configured, Some(Some(_))) { full_value.as_str() } else { physical })
-    } else {
-        None
     };
     let can_route = ready && current_target.as_ref().is_some_and(|target|
         policy.as_ref().is_some_and(|p| p.includes(target))) && !choices.is_empty()
@@ -1776,7 +1803,8 @@ fn audio_device_row(
     } else { automatic };
     let menu = can_route.then(|| std::iter::once(("route:default".to_owned(), follow_label))
         .chain(choices.iter().map(|(id, label, _)| (id.menu_key(),
-            if label.is_empty() { t!("Unknown").into() } else { label.clone() }))).collect::<Vec<_>>()).unwrap_or_default();
+            audio_route_display(if label.is_empty() { t!("Unknown") } else { label.as_str() },
+                audio_duplicate_ordinal(snapshot, id, label))))).collect::<Vec<_>>()).unwrap_or_default();
     let note = if !why.is_empty() { why } else if kind == SettingsAudioKind::Input
         && snapshot.is_some_and(|s| s.captures_idle != Some(true)) { t!("Input selection is unavailable while capture is active or unverified.") }
         else if current.is_none() { t!("No verified audio device") }
@@ -1790,6 +1818,16 @@ fn audio_device_row(
                     "无法核实当前设备的路由。")
             } else if !mixer_reason.is_empty() { mixer_reason } else { settings_audio_controls_unavailable() }
         } else if matches!(configured, Some(Some(_))) && !can_follow { reset_unavailable } else { "" };
+    // A healthy selector already has the full native description in its
+    // expanded menu. Do not repeat it below the public title. Disabled or
+    // unverified routes, a pinned/current mismatch, and unknown policy
+    // selection still need the actual description/reason in the passive row.
+    let detail = if (!can_route || pinned_mismatch || selected.is_none())
+        && (value != full_value || physical.chars().count() > 20
+            || matches!(configured, Some(Some(_))) && full_value.chars().count() > 30)
+    {
+        Some(if matches!(configured, Some(Some(_))) { full_value.as_str() } else { full_physical.as_str() })
+    } else { None };
     let note = match detail {
         Some(full) if !note.is_empty() => format!("{note}\n{full}"),
         Some(full) => full.to_owned(),
@@ -1898,7 +1936,7 @@ mod w50_audio_node_and_mixer_readback {
                 true, "", "", None, 100);
             let Row::Choice { value, note, step, .. } = row else { panic!("expected selector") };
             assert_eq!(value, format!("{} (Built-in Audio)", t!("Default")));
-            assert_eq!(note, target.label);
+            assert!(note.is_empty(), "the enabled dropdown already owns the full description");
             let menu = step.menu.unwrap();
             assert_eq!(menu.selected, Some(0));
             assert_eq!(menu.entries[0], ("route:default".to_owned(),
@@ -1914,8 +1952,8 @@ mod w50_audio_node_and_mixer_readback {
         assert_eq!(pinned, snap.nodes[1].label);
         snap.policy.as_mut().unwrap().configured[input_index] = None;
 
-        // A second observed source with the same short family name must not
-        // make the selected device's label ambiguous or alter the route key.
+        // Two actual source descriptions sharing a family keep distinct
+        // observed suffixes; neither can collapse the selected route key.
         let mut second = snap.nodes[1].clone();
         second.target.serial += 1;
         second.target.name = "different-source".into();
@@ -1924,9 +1962,32 @@ mod w50_audio_node_and_mixer_readback {
         snap.nodes.push(second);
         let target = snap.current(SettingsAudioKind::Input).unwrap();
         assert_eq!(default_audio_card_label(&target.label, Some(&snap), SettingsAudioKind::Input),
-            target.label.as_str());
+            "Internal Microphone");
         let (note, value, _) = selector(&snap, SettingsAudioKind::Input, true, "", SettingsMixerReadback::GRAPH_ONLY);
-        assert!(value.contains(target.label.as_str()) && note.contains(target.label.as_str()));
+        assert_eq!(value, format!("{} (Internal Microphone)", t!("Default")));
+        assert!(note.is_empty());
+        // A different actual device already called the candidate suffix
+        // prohibits that short form. Exact duplicates get a stable ordinal.
+        let mut third = snap.nodes[2].clone();
+        third.target.serial += 10;
+        third.target.name = "fixture-other-source".into();
+        third.label = "Internal Microphone".into();
+        snap.nodes.push(third);
+        assert_eq!(default_audio_card_label("Built-in Audio Internal Microphone", Some(&snap),
+            SettingsAudioKind::Input), "Built-in Audio Internal Microphone");
+        snap.nodes.pop();
+        snap.nodes[2].label = snap.nodes[1].label.clone();
+        let first = snap.nodes[1].target.clone();
+        let second = snap.nodes[2].target.clone();
+        let a = audio_duplicate_ordinal(Some(&snap), &first, &snap.nodes[1].label).unwrap();
+        let b = audio_duplicate_ordinal(Some(&snap), &second, &snap.nodes[2].label).unwrap();
+        assert_ne!(a,b);
+        assert_ne!(first.menu_key(),second.menu_key());
+        snap.nodes.swap(1,2);
+        assert_eq!(audio_duplicate_ordinal(Some(&snap), &first, "Built-in Audio Internal Microphone"),Some(a));
+        assert_eq!(audio_duplicate_ordinal(Some(&snap), &second, "Built-in Audio Internal Microphone"),Some(b));
+        snap.nodes.retain(|node| node.target != second);
+        assert_eq!(audio_duplicate_ordinal(Some(&snap), &first, "Built-in Audio Internal Microphone"),None);
     }
 
     #[test]
