@@ -1125,7 +1125,12 @@ impl GameMenu {
     }
 
     pub(super) fn has_unbridged_drawer(&self) -> bool {
-        self.drawer.as_ref().is_some_and(|d| d.accepts_unbridged_pad(self.controller.is_some()))
+        self.unbridged_pad_owner().is_some()
+    }
+
+    pub(super) fn unbridged_pad_owner(&self) -> Option<u64> {
+        self.drawer.as_ref().filter(|d| d.accepts_unbridged_pad(self.controller.is_some()))
+            .map(|d| d.native_instance)
     }
 
     /// Native input is owned by one drawer instance. A mapped bridge
@@ -6363,7 +6368,9 @@ mod tests {
         menu.push_unbridged_pad_press(Press::A); // cannot open a layer
         let d = test_drawer(None);
         assert!(!d.accepts_unbridged_pad(true)); // connected controller excludes SDL
+        let original = d.native_instance;
         menu.drawer = Some(d);
+        assert_eq!(menu.unbridged_pad_owner(), Some(original));
         let presses = [Press::Guide, Press::QuickAccess, Press::Move(super::super::Dir::Down), Press::A, Press::B];
         for p in presses { menu.push_unbridged_pad_press(p); }
         assert_eq!(menu.take_unbridged_pad_presses(), vec![Press::B]);
@@ -6371,13 +6378,16 @@ mod tests {
         menu.push_unbridged_pad_press(Press::A);
         menu.drawer.as_mut().unwrap().bridge_owned = true;
         assert!(!menu.has_unbridged_drawer());
+        assert_eq!(menu.unbridged_pad_owner(), None);
         assert!(menu.take_unbridged_pad_presses().is_empty());
         menu.drawer.as_mut().unwrap().bridge_owned = false;
         menu.push_unbridged_pad_press(Press::B);
         assert!(!menu.sync_drawer_lifetime(Playback::Idle, false));
+        assert_eq!(menu.unbridged_pad_owner(), None);
         menu.push_unbridged_pad_press(Press::B);
         assert!(menu.take_unbridged_pad_presses().is_empty());
         menu.drawer = Some(test_drawer(None));
+        assert_ne!(menu.unbridged_pad_owner().unwrap(), original);
         assert!(menu.take_unbridged_pad_presses().is_empty());
     }
 

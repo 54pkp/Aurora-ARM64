@@ -1081,7 +1081,7 @@ pub struct BigPicture {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     odin: odin::GameMenu,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    unbridged_pad_owner: bool,
+    unbridged_pad_owner: Option<u64>,
     quick_access: Option<quick_access::QuickAccess>,
     // One return ticket for a Settings visit explicitly entered from QAM.
     qam_return_section: Option<quick_access::Section>,
@@ -4420,13 +4420,19 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     let force_quit_identity = menu::ForceQuitIdentity::current(app);
     let bp = &mut app.bigpicture;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let unbridged = bp.odin.has_unbridged_drawer();
+    let drawer_owner = bp.odin.unbridged_pad_owner();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let released_unbridged = std::mem::replace(&mut bp.unbridged_pad_owner, unbridged) && !unbridged;
+    let unbridged = drawer_owner.is_some();
     // Only the input reader needs foreground edges for the fallback. Do not
     // mark ROOT focused: its UI/OSK must remain inert under the layer.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if input::pad_focus_changed(ctx, focused || unbridged) && !focused {
+    let (drawer_handoff, focus_changed) = sync_drawer_pad_focus(
+        &mut bp.unbridged_pad_owner, drawer_owner, focused, |active| input::pad_focus_changed(ctx, active),
+    );
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let drawer_handoff = false;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if drawer_handoff || (focus_changed && !focused) {
         bp.queued.clear();
         bp.handoff_tap = None;
         bp.osk.cancel_confirm();
@@ -4435,7 +4441,7 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
         // once even when the now-hidden reader has no fresh press to send.
         ctx.request_repaint();
     }
-    if !focused {
+    if !focused || drawer_handoff {
         bp.force_quit = None;
         // A hidden launcher may not paint a frame during this focus change.
         if let Some(menu) = &mut bp.menu {
@@ -4507,7 +4513,7 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
         bp.osk.set_launcher_osk_x_down(false);
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if unbridged || released_unbridged {
+    if unbridged || drawer_handoff {
         bp.osk.set_launcher_osk_x_down(false);
     }
     let Some(rx) = bp.pad.take() else { return false };
@@ -4532,7 +4538,7 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let native_back = unbridged && events.iter().any(|e| matches!(e, PadEvent::Press(Press::B)));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if released_unbridged || native_back { bp.odin.cancel_native_pad(); }
+    if drawer_handoff || native_back { bp.odin.cancel_native_pad(); }
     for event in events {
         // Restore the exact original X press before any existing owner makes
         // a routing decision. Only the ordinary launcher branch may use its hold.
@@ -4545,7 +4551,7 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
             had_pad_activity = true;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        match unbridged_pad_route(unbridged, released_unbridged, &event) {
+        match unbridged_pad_route(unbridged, drawer_handoff, &event) {
             DrawerPadRoute::Edge(down, start, sampled_at) => {
                 if !native_back {
                     bp.odin.push_unbridged_pad_edge(down, start, sampled_at,
@@ -4747,15 +4753,29 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
 enum DrawerPadRoute { Root, Press(Press), Edge(bool, Option<std::time::Instant>, std::time::Instant), Discard }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn unbridged_pad_route(owns: bool, released: bool, event: &PadEvent) -> DrawerPadRoute {
+fn sync_drawer_pad_focus(previous: &mut Option<u64>, owner: Option<u64>, focused: bool,
+    mut publish: impl FnMut(bool) -> bool) -> (bool, bool) {
+    // Both surfaces may keep SDL active. Rotate its existing focus stamp
+    // even then, so a pending Guide+B timer or held A is baselined before
+    // the next owner can receive it. A replacement layer is a new owner too.
+    let handoff = std::mem::replace(previous, owner) != owner;
+    let active = focused || owner.is_some();
+    if handoff && active { publish(false); }
+    let changed = publish(active);
+    (handoff, changed)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn unbridged_pad_route(owns: bool, handoff: bool, event: &PadEvent) -> DrawerPadRoute {
     match event {
         PadEvent::Connected(_) => DrawerPadRoute::Root,
+        // Already delivered events have no proof of the new owner's focus.
+        _ if handoff => DrawerPadRoute::Discard,
         PadEvent::Press(p) if owns => DrawerPadRoute::Press(*p),
         PadEvent::ConfirmDown(down, start, sampled_at) if owns =>
             DrawerPadRoute::Edge(*down, *start, *sampled_at),
-        // Never re-arm ROOT from a drawer's hold/touch or from a batch
-        // queued before ownership was released (including on game exit).
-        _ if owns || released => DrawerPadRoute::Discard,
+        // Drawer holds, touches and force-quit witnesses cannot arm ROOT.
+        _ if owns => DrawerPadRoute::Discard,
         _ => DrawerPadRoute::Root,
     }
 }
@@ -11799,8 +11819,63 @@ mod guide_tests {
     }
 
     #[test]
+    fn w51_drawer_handoff_baselines_held_chords_even_when_reader_stays_active() {
+        let mut owner = None;
+        let mut active = true;
+        for (next, focused, handoff, expected_changes) in [
+            (None, true, false, 0),
+            (Some(3), true, true, 2),
+            (Some(3), false, false, 0),
+            (Some(4), false, true, 2),
+            (None, true, true, 2),
+            (None, true, false, 0),
+            (Some(5), false, true, 2),
+            (None, false, true, 1),
+            (None, true, false, 1),
+        ] {
+            let mut changes = 0;
+            let (changed_owner, changed_focus) = sync_drawer_pad_focus(&mut owner, next, focused, |level| {
+                let changed = std::mem::replace(&mut active, level) != level;
+                if changed { changes += 1; }
+                changed
+            });
+            assert_eq!(owner, next);
+            assert_eq!(changed_owner, handoff);
+            assert_eq!(active, focused || next.is_some());
+            assert_eq!(changes, expected_changes);
+            assert_eq!(changed_focus, changes != 0);
+        }
+    }
+
+    #[test]
+    fn w51_drawer_transfer_discards_previous_confirm_and_force_quit_witnesses() {
+        use input::{ForceQuitEvent, ForceQuitTicket};
+        let ticket = ForceQuitTicket::fixture(7, 3);
+        let now = std::time::Instant::now();
+        for owns in [true, false] {
+            assert_eq!(unbridged_pad_route(owns, true, &PadEvent::Connected(0)), DrawerPadRoute::Root);
+        }
+        for event in [
+            PadEvent::Press(Press::Guide), PadEvent::Press(Press::B), PadEvent::Press(Press::A),
+            PadEvent::ConfirmDown(true, Some(now), now), PadEvent::ConfirmDown(false, Some(now), now),
+            PadEvent::ForceQuitWitness(ForceQuitEvent::Prompt(ticket)),
+            PadEvent::ForceQuitWitness(ForceQuitEvent::Neutral(ticket)),
+            PadEvent::ForceQuitWitness(ForceQuitEvent::Revoked(ticket)),
+        ] {
+            for owns in [true, false] {
+                assert_eq!(unbridged_pad_route(owns, true, &event), DrawerPadRoute::Discard);
+            }
+            if matches!(event, PadEvent::ForceQuitWitness(_)) {
+                assert_eq!(unbridged_pad_route(true, false, &event), DrawerPadRoute::Discard);
+            }
+            assert_eq!(unbridged_pad_route(false, false, &event), DrawerPadRoute::Root);
+        }
+    }
+
+    #[test]
     fn w37_only_unowned_fullscreen_system_edges_enter_the_drawer() {
-        for press in [Press::Guide, Press::QuickAccess, Press::ToggleOsk, Press::A, Press::B, Press::Screenshot] {
+        for press in [Press::Guide, Press::QuickAccess, Press::ToggleOsk, Press::A, Press::B,
+            Press::ForceQuitPrompt, Press::Screenshot] {
             for (playing, focused, owned) in [(true, false, false), (false, false, false),
                 (true, true, false), (true, false, true)] {
                 assert_eq!(background_drawer_press(playing, focused, owned, press),
