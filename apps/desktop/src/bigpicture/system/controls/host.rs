@@ -1937,7 +1937,13 @@ impl<E: Executor> Host<E> {
         let owner = self.nm_service_owner();
         let before = owner.as_ref().and_then(|_| self.exec.command("/usr/bin/nmcli", IDENTITY))
             .as_deref().and_then(net_diag::active_wifi_identity);
+        // A reused interface name cannot authenticate any address family.
+        // Bracket the existing NM union with the exact physical port (including
+        // ifindex); this read is the same bounded, selected-device witness
+        // already used by directional rates and system default interfaces.
+        let port = before.as_ref().and_then(|link| self.read_kernel_link_port(&link.device));
         let witness = owner.as_deref().zip(before.as_ref())
+            .filter(|_| port.is_some())
             .and_then(|(owner, link)| self.wifi_route_witness(owner, link));
         let raw = self.exec.command("/usr/bin/nmcli", &[
             "--wait", "2", "--colors", "no", "-t", "-f",
@@ -1949,6 +1955,7 @@ impl<E: Executor> Host<E> {
         let readback = (|| {
             let owner = owner.as_deref()?;
             let before = before.as_ref()?;
+            let port = port.as_ref()?;
             let witness = witness?;
             let (during, routes, ipv6) = net_diag::scoped_wifi_lease(raw.as_deref()?)?;
             if &during != before { return None; }
@@ -1981,10 +1988,25 @@ impl<E: Executor> Host<E> {
             group.link_rate_kbps = link_rate_kbps;
             // A reachability-only change invalidates that part, not the
             // otherwise stable witnessed local association.
-            group.reachability = witness.stable_reachability(&closing);
+            group.reachability = witness.stable_reachability(&closing, &group.ipv6);
             if let Some(ap_path) = witness.ap.as_deref() {
                 group.network.detail.directional_link_rates =
                     self.read_wifi_station_rates(owner, before, ap_path, IDENTITY).ok()?;
+                // Even an optional unavailable rate may race reassociation.
+                // Close the entire route/AP bracket again after that read;
+                // don't reuse the previously proved address/DNS receipt.
+                let final_witness = self.wifi_route_witness(owner, before)?;
+                if !witness.same_routes(&final_witness) { return None; }
+                if group.reachability != witness.stable_reachability(&final_witness, &group.ipv6) {
+                    group.reachability = net_diag::WifiReachability::Unknown;
+                }
+            }
+            if self.read_kernel_link_port(&before.device).as_ref() != Some(port)
+                || self.exec.command("/usr/bin/nmcli", IDENTITY).as_deref()
+                    .and_then(net_diag::active_wifi_identity).as_ref() != Some(before)
+                || self.nm_service_owner().as_deref() != Some(owner)
+            {
+                return None;
             }
             Some((group, observed_at))
         })();
@@ -2885,6 +2907,7 @@ mod w41_bound_wifi_tests {
         let mut script = Stub::default();
         script.push(OWNER, "s \":1.22\"");
         script.push(IDENTITY, LINK);
+        script.push(PORT, LINK_PORT);
         script.push(CONFIG, format!("{DEVICE_CONFIG}u 1\nu 4\n"));
         script.push(ACTIVE_AP, AP6);
         script.push(DEFAULTS, "b false\nb true\n");
@@ -2905,6 +2928,12 @@ mod w41_bound_wifi_tests {
                 // Existing AP/route/Bitrate fixture is unchanged even if
                 // directional evidence is absent from the managed service.
                 script.0.push_back((PEER, None));
+                script.push(CONFIG, format!("{DEVICE_CONFIG}u 1\nu 4\n"));
+                script.push(ACTIVE_AP, AP6);
+                script.push(DEFAULTS, "b false\nb true\n");
+                script.push(PORT, LINK_PORT);
+                script.push(IDENTITY, LINK);
+                script.push(OWNER, "s \":1.22\"");
             }
         }
         Host { exec: script }
@@ -2942,7 +2971,7 @@ mod w41_bound_wifi_tests {
         ] {
             let mut host = fixture(AP6, true, Some("s \":1.22\""));
             for ((_, reply), value) in host.exec.0.iter_mut().filter(|(command,_)| *command==CONFIG)
-                .zip([first, closing])
+                .zip([first, closing, closing])
             {
                 *reply=Some(format!("{DEVICE_CONFIG}{value}"));
             }
@@ -2993,6 +3022,8 @@ mod w41_bound_wifi_tests {
             (LINK_PORT.to_owned(), AP6, "Station 02:aa:22:33:44:55 (on wlan-fixture)\n", true),
         ] {
             let mut host = fixture(AP6, true, Some("s \":1.22\""));
+            let peer = host.exec.0.iter().position(|(command, _)| *command == PEER).unwrap();
+            let mut final_bracket = host.exec.0.split_off(peer + 1);
             let (_, reply) = host.exec.0.back_mut().unwrap();
             *reply = Some(PEER_VALUE.into());
             host.exec.push(PORT, LINK_PORT);
@@ -3008,6 +3039,7 @@ mod w41_bound_wifi_tests {
                     }
                 }
             }
+            if accepted { host.exec.0.append(&mut final_bracket); }
             let (legacy, scoped) = host.read_bound_wifi_details();
             assert!(legacy.unwrap().directional_link_rates.is_none());
             assert_eq!(scoped.is_some(), accepted);
@@ -3021,6 +3053,34 @@ mod w41_bound_wifi_tests {
             }
             assert!(host.exec.0.is_empty());
         }
+    }
+
+    #[test]
+    fn w52_wifi_whole_receipt_rejects_late_reused_ifindex_and_same_name_ap_route_change() {
+        for changed in [PORT, ACTIVE_AP, DEFAULTS] {
+            let mut host = fixture(AP6, true, Some("s \":1.22\""));
+            let pos = host.exec.0.iter().rposition(|(command, _)| *command == changed).unwrap();
+            host.exec.0[pos].1 = Some(match changed {
+                PORT => LINK_PORT.replace("\"ifindex\":7", "\"ifindex\":21"),
+                ACTIVE_AP => AP7.to_owned(),
+                _ => "b true\nb false\n".to_owned(),
+            });
+            // A changed port short-circuits before the last identity/owner;
+            // changed AP still reads its same witness defaults before rejecting.
+            let consumed = if changed == ACTIVE_AP { pos + 2 } else { pos + 1 };
+            host.exec.0.truncate(consumed);
+            let (legacy, group) = host.read_bound_wifi_details();
+            assert!(legacy.is_some());
+            assert!(group.is_none());
+            assert!(host.exec.0.is_empty());
+        }
+        let mut local_only = fixture(AP6, true, Some("s \":1.22\""));
+        let routes = local_only.exec.0.iter_mut().find(|(command, _)| *command == ROUTES).unwrap();
+        routes.1 = routes.1.take().map(|raw| raw.replace("2001:db8::17/64", "fd00::17/64"));
+        let group = local_only.read_bound_wifi_details().1.expect("local association remains real").0;
+        assert_eq!(group.reachability, net_diag::WifiReachability::Unknown);
+        assert_eq!(group.ipv6.address.unwrap().0.to_string(), "fd00::17");
+        assert!(group.ap.is_some() && local_only.exec.0.is_empty());
     }
 
     #[test]

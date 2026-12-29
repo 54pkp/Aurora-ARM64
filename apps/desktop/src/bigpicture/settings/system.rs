@@ -7932,9 +7932,11 @@ pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame)
         let gateway = projection.gateway.unwrap_or_default().to_owned();
         let dns: Vec<String> = projection.dns.into_iter().map(str::to_owned).collect();
         let receipt_current = connected && readback.is_some();
+        let ipv6_device = readback.map(|receipt| receipt.network.detail.device.clone());
         let ipv6 = readback.map(|receipt| network_details::CachedIpv6 {
             address: receipt.ipv6.address,
             gateway: receipt.ipv6.gateway,
+            device: ipv6_device.as_deref(),
         }).unwrap_or_default();
         let snapshot = network_details::CachedNetwork {
             link: if connected { network_details::Link::Connected } else { network_details::Link::Unknown },

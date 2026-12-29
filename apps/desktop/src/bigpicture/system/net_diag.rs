@@ -492,6 +492,24 @@ pub(crate) struct WifiIpv6Readback {
     pub(crate) gateway: Option<std::net::Ipv6Addr>,
 }
 
+/// Address scope only, never a probe or proof of Internet access. A globally
+/// scoped unicast outranks ULA and link-local addresses for the single address
+/// shown by the existing readout. IPv4-mapped literals are not native IPv6.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn ipv6_scope_rank(ip: std::net::Ipv6Addr) -> Option<u8> {
+    if ip.is_unspecified() || ip.is_multicast() || ip.is_loopback()
+        || ip.to_ipv4_mapped().is_some() { return None; }
+    Some(if ip.segments()[0] & 0xe000 == 0x2000 { 2 }
+        else if ip.is_unicast_link_local() { 0 } else { 1 })
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl WifiIpv6Readback {
+    fn has_global_address(&self) -> bool {
+        self.address.is_some_and(|(ip, bits)| bits <= 128 && ipv6_scope_rank(ip) == Some(2))
+    }
+}
+
 /// One sample of the configuration/route owning objects. Equality includes
 /// the AP object, not its name, so same-name roaming cannot stitch a group.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -512,7 +530,7 @@ impl WifiRouteWitness {
             && self.default4 == closing.default4 && self.default6 == closing.default6
     }
 
-    pub(super) fn stable_reachability(&self, closing: &Self) -> WifiReachability {
+    pub(super) fn stable_reachability(&self, closing: &Self, ipv6: &WifiIpv6Readback) -> WifiReachability {
         if self.ap.is_none() || !self.same_routes(closing) || self.connectivity != closing.connectivity {
             return WifiReachability::Unknown;
         }
@@ -522,6 +540,9 @@ impl WifiRouteWitness {
         for (value, present) in values.iter_mut().zip([self.ip4.is_some(), self.ip6.is_some()]) {
             if !present && matches!(*value, Some(2..=4)) { *value = None; }
         }
+        // A link-local or ULA-only IPv6 receipt is meaningful local evidence,
+        // but cannot independently prove globally scoped Internet access.
+        if values[1] == Some(4) && !ipv6.has_global_address() { values[1] = None; }
         WifiReachability::classify(values)
     }
 
@@ -592,6 +613,7 @@ pub(super) fn scoped_wifi_lease(
 ) -> Option<(WifiLinkIdentity, WifiConnectionDetail, WifiIpv6Readback)> {
     let sample = select_nmcli_wifi(raw).ok()?;
     if sample.identity_changed
+        || sample.duplicate_device
         || sample.competing_transition
         || !nm_object_path(&sample.device_path, "/org/freedesktop/NetworkManager/Devices/")
         || !nm_object_path(
@@ -742,8 +764,7 @@ pub(crate) fn validate_wifi_psk(psk: &str) -> Result<&str, &'static str> {
     Ok(psk)
 }
 
-/// Validate a Linux network interface name for `nmcli device disconnect`.
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+/// Validate an interface name for native commands or scoped read-only display.
 pub(crate) fn is_valid_net_device(device: &str) -> bool {
     !device.is_empty()
         && device.len() <= 32
@@ -1374,10 +1395,19 @@ fn nmcli_device_samples(raw: &str) -> std::collections::BTreeMap<String, NmcliDe
         ip.parse::<std::net::Ipv4Addr>().is_ok_and(|a| !a.is_unspecified())
     }
 
-    fn ipv6(value: &str) -> Option<std::net::Ipv6Addr> {
-        let address = value.parse::<std::net::Ipv6Addr>().ok()?;
-        (!address.is_unspecified() && !address.is_multicast() && !address.is_loopback())
-            .then_some(address)
+    fn ipv6(value: &str, device: &str) -> Option<std::net::Ipv6Addr> {
+        let (literal, zone) = value.split_once('%').map_or((value, None), |(ip, zone)| (ip, Some(zone)));
+        let address = literal.parse::<std::net::Ipv6Addr>().ok()?;
+        ipv6_scope_rank(address)?;
+        // A scope supplied by the record must name this same interface. Bare
+        // link-local literals stay tied to the record; display can append the
+        // independently witnessed interface, never another default route.
+        if let Some(zone) = zone {
+            if !address.is_unicast_link_local() || !is_valid_net_device(device) || zone != device {
+                return None;
+            }
+        }
+        Some(address)
     }
 
     let mut row = NmcliDeviceSample::default();
@@ -1462,30 +1492,32 @@ fn nmcli_device_samples(raw: &str) -> std::collections::BTreeMap<String, NmcliDe
                 };
             }
             _ if indexed(key, "IP6.ADDRESS") => {
-                // Select one assigned address. Prefer a non-link-local sample,
-                // but preserve a genuine link-local address on a local-only link.
+                // Select the highest actual scope, independently of row order.
+                // Preserve a local-only address without claiming global access.
                 if let Some((ip, bits)) = value.split_once('/')
-                    && let Some(address) = ipv6(ip)
+                    && let Some(address) = ipv6(ip, &row.detail.device)
                     && let Ok(prefix) = bits.parse::<u8>()
                     && prefix <= 128
                     && row.ipv6.address.is_none_or(|(old, _)| {
-                        old.is_unicast_link_local() && !address.is_unicast_link_local()
+                        ipv6_scope_rank(address) > ipv6_scope_rank(old)
                     })
                 {
                     row.ipv6.address = Some((address, prefix));
                 }
             }
             "IP6.GATEWAY" => {
-                row.ipv6.gateway = ipv6(value);
+                row.ipv6.gateway = ipv6(value, &row.detail.device);
             }
             _ if row.detail.dns.len() < 8 => {
                 let v4 = indexed(key, "IP4.DNS");
                 let v6 = indexed(key, "IP6.DNS");
-                if (v4 || v6)
-                    && let Ok(ip) = value.parse::<std::net::IpAddr>()
-                    && ip.is_ipv4() == v4
-                    && !ip.is_unspecified()
-                {
+                let ip = if v4 {
+                    value.parse::<std::net::Ipv4Addr>().ok().filter(|ip| !ip.is_unspecified())
+                        .map(std::net::IpAddr::V4)
+                } else if v6 {
+                    ipv6(value, &row.detail.device).map(std::net::IpAddr::V6)
+                } else { None };
+                if let Some(ip) = ip {
                     let server = ip.to_string();
                     if !row.detail.dns.contains(&server) {
                         row.detail.dns.push(server);
@@ -1553,7 +1585,7 @@ pub(crate) fn nmcli_wifi_readback_with_dns(
         Err(link) => return link,
     };
     let scoped_failure = failed.is_some_and(|receipt| {
-        !s.identity_changed
+        !s.identity_changed && !s.duplicate_device
             && receipt.device == s.detail.device
             && receipt.activation_path == s.activation_path
             && nm_object_path(
@@ -1566,7 +1598,9 @@ pub(crate) fn nmcli_wifi_readback_with_dns(
     });
     // A missing family is unknown, not "none". One fully connected family
     // rules out presenting the other family's "none" / limited as link-wide.
-    match WifiReachability::classify(s.connectivity) {
+    let mut connectivity = s.connectivity;
+    if connectivity[1] == Some(4) && !s.ipv6.has_global_address() { connectivity[1] = None; }
+    match WifiReachability::classify(connectivity) {
         WifiReachability::NoInternet => WifiLinkReadback::NoInternet(s.detail),
         WifiReachability::Portal => WifiLinkReadback::Portal(s.detail),
         WifiReachability::Limited => WifiLinkReadback::Limited(s.detail),
@@ -2186,6 +2220,7 @@ IP4.DNS[2]:8.8.8.8
         let base = concat!(
             "GENERAL.DEVICE:wlan-test\nGENERAL.TYPE:wifi\nGENERAL.STATE:100\n",
             "IP4.ADDRESS[1]:192.0.2.5/24\nIP4.GATEWAY:192.0.2.1\n",
+            "IP6.ADDRESS[1]:2001:db8::17/64\n",
             "IP4.DNS[1]:2001\\:db8\\:\\:99\n",
             "IP6.DNS[1]:2001\\:db8\\:\\:53\n",
             "IP6.DNS[2]:192.0.2.99\n",
@@ -2200,6 +2235,33 @@ IP4.DNS[2]:8.8.8.8
         }
         let unknown = format!("{base}GENERAL.IP4-CONNECTIVITY:1 (none)\n");
         assert!(matches!(parse_nmcli_wifi_readback(&unknown), WifiLinkReadback::Associated(_)));
+    }
+
+    #[test]
+    fn w52_ipv6_scope_and_same_name_replacement_never_borrow_other_family_or_port() {
+        let link = concat!(
+            "GENERAL.DEVICE:wlan-fixture\nGENERAL.TYPE:wifi\nGENERAL.STATE:100\n",
+            "GENERAL.DBUS-PATH:/org/freedesktop/NetworkManager/Devices/4\n",
+            "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/9\n",
+        );
+        let local = format!("{link}IP6.ADDRESS[1]:fe80::17/64\nIP6.ADDRESS[2]:fd00::17/64\n\
+            IP6.GATEWAY:fe80::1%wlan-fixture\nIP6.DNS[1]:fe80::53%wlan-fixture\n\
+            IP6.DNS[2]:fe80::99%other-fixture\nGENERAL.IP4-CONNECTIVITY:1\nGENERAL.IP6-CONNECTIVITY:4\n");
+        assert!(matches!(parse_nmcli_wifi_readback(&local), WifiLinkReadback::Associated(_)));
+        let (_, detail, v6) = scoped_wifi_lease(&local).unwrap();
+        assert_eq!(v6.address.unwrap().0.to_string(), "fd00::17");
+        assert_eq!(v6.gateway.unwrap().to_string(), "fe80::1");
+        assert_eq!(detail.dns, ["fe80::53"]);
+        let global = format!("{local}IP6.ADDRESS[3]:2001:db8::17/64\n");
+        assert!(matches!(parse_nmcli_wifi_readback(&global), WifiLinkReadback::Full(_)));
+        assert_eq!(scoped_wifi_lease(&global).unwrap().2.address.unwrap().0.to_string(), "2001:db8::17");
+        let v4 = local.replace("IP4-CONNECTIVITY:1", "IP4-CONNECTIVITY:4");
+        assert!(matches!(parse_nmcli_wifi_readback(&v4), WifiLinkReadback::Full(_)));
+        let bad = format!("{link}IP6.ADDRESS[1]:fe80::17%other-fixture/64\nIP6.GATEWAY:fe80::1%other-fixture\n");
+        assert_eq!(scoped_wifi_lease(&bad).unwrap().2, WifiIpv6Readback::default());
+        let replacement = global.replace("/Devices/4", "/Devices/5").replace("/ActiveConnection/9", "/ActiveConnection/10");
+        assert!(scoped_wifi_lease(&format!("{global}{replacement}")).is_none());
+        assert!(scoped_wifi_lease(&replacement).is_some());
     }
 
     #[test]

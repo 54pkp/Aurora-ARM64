@@ -103,9 +103,12 @@ pub(super) struct CachedAddresses<'a> {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct CachedIpv6 {
+pub(super) struct CachedIpv6<'a> {
     pub address: Option<(Ipv6Addr, u8)>,
     pub gateway: Option<Ipv6Addr>,
+    /// Name of the same bracketed physical Wi-Fi receipt, never a system
+    /// default-route name or saved profile. Needed for link-local literals.
+    pub device: Option<&'a str>,
 }
 
 pub(super) struct CachedNetwork<'a> {
@@ -201,7 +204,7 @@ fn current_routes<'a, 'b>(input: &'a CachedNetwork<'b>) -> Option<&'a CachedAddr
 }
 
 fn usable_ipv6(ip:Ipv6Addr)->bool{
-    !ip.is_unspecified() && !ip.is_multicast() && !ip.is_loopback()
+    !ip.is_unspecified() && !ip.is_multicast() && !ip.is_loopback() && ip.to_ipv4_mapped().is_none()
 }
 
 fn ipv6_cidr(address:Option<(Ipv6Addr,u8)>)->Option<String>{
@@ -210,6 +213,26 @@ fn ipv6_cidr(address:Option<(Ipv6Addr,u8)>)->Option<String>{
 
 fn ipv6_gateway(gateway:Option<Ipv6Addr>)->Option<String>{
     gateway.filter(|&ip|usable_ipv6(ip)).map(|ip|ip.to_string())
+}
+
+fn wifi_ipv6_text(ip: Ipv6Addr, device: Option<&str>) -> Option<String> {
+    if !usable_ipv6(ip) { return None; }
+    if ip.is_unicast_link_local() {
+        let device = device.filter(|name| super::super::system::net_diag::is_valid_net_device(name))?;
+        Some(format!("{ip}%{device}"))
+    } else { Some(ip.to_string()) }
+}
+
+fn wifi_dns_text(values: &[String], device: Option<&str>) -> Option<String> {
+    let values: Vec<_> = values.iter().filter_map(|value| {
+        let value = known_text(value)?;
+        match value.parse::<IpAddr>().ok()? {
+            IpAddr::V4(ip) if !ip.is_unspecified() => Some(ip.to_string()),
+            IpAddr::V6(ip) => wifi_ipv6_text(ip, device),
+            _ => None,
+        }
+    }).take(8).collect();
+    (!values.is_empty()).then(|| values.join(", "))
 }
 
 fn dns_text(values:&[String])->Option<String>{
@@ -225,7 +248,18 @@ fn dns_text(values:&[String])->Option<String>{
 // closed native formatting for this exact AP (with a bracketed route group)
 // or the anonymous route's separately scoped proxy mode. Never reuse a
 // free-form old SSID, signal or proxy after disconnection/replacement.
+fn split_reachability_status(label: &str) -> Option<(&str, &str)> {
+    let delimiter = format!(" · {} · {}: ", t!("Wi-Fi"), t!("Internet"));
+    let (base, value) = label.rsplit_once(delimiter.as_str())?;
+    [t!("Unknown"), t!("No Internet access"), t!("Captive portal"),
+        t!("Limited Internet access"), t!("Connected")].contains(&value).then_some((base, value))
+}
+
 fn current_connected_status(label:&str,ssid:Option<&str>,receipt:bool)->bool{
+    let label = if let Some((base, reachability)) = split_reachability_status(label) {
+        if !receipt && reachability != t!("Unknown") { return false; }
+        base
+    } else { label };
     let connected=t!("Connected");
     if label==connected{return true;}
     if !receipt{return false;}
@@ -245,17 +279,23 @@ fn current_connected_status(label:&str,ssid:Option<&str>,receipt:bool)->bool{
     })
 }
 
-fn project_ipv6(input: &CachedNetwork<'_>, sample: CachedIpv6) -> [Readout; 2] {
+fn project_ipv6(input: &CachedNetwork<'_>, sample: CachedIpv6<'_>) -> [Readout; 2] {
     let admitted = current_routes(input).is_some();
-    let address = admitted.then(||ipv6_cidr(sample.address)).flatten();
-    let gateway = admitted.then(||ipv6_gateway(sample.gateway)).flatten();
+    let address = admitted.then(|| sample.address.and_then(|(ip, prefix)| {
+        (prefix <= 128).then(|| wifi_ipv6_text(ip, sample.device)).flatten()
+            .map(|address| format!("{address}/{prefix}"))
+    })).flatten();
+    let gateway = admitted.then(|| sample.gateway.and_then(|ip| wifi_ipv6_text(ip, sample.device))).flatten();
     [
         route_readout(t!("Wi-Fi"), "ipv6", "IPv6", address.as_deref()),
         route_readout(t!("Wi-Fi"), "gw6", "IPv6 GW", gateway.as_deref()),
     ]
 }
 
-fn project(input: &CachedNetwork<'_>) -> [Readout; 6] {
+#[cfg(test)]
+fn project(input: &CachedNetwork<'_>) -> [Readout; 6] { project_with_device(input, None) }
+
+fn project_with_device(input: &CachedNetwork<'_>, device: Option<&str>) -> [Readout; 6] {
     let status = match input.link {
         Link::Connected => t!("Connected"),
         #[cfg(test)]
@@ -271,6 +311,14 @@ fn project(input: &CachedNetwork<'_>) -> [Readout; 6] {
     let ssid = scoped_ssid(input);
     let routes = current_routes(input);
     let label = input.status_label.filter(|value|!value.is_empty()&&!value.chars().any(char::is_control));
+    let label = if input.cache_unsettled || input.link != Link::Connected {
+        // The host decorates even non-connected states with Unknown reachability.
+        // Recover only that exact non-identifying base; never adopt a stale Full.
+        label.map(|value| match split_reachability_status(value) {
+            Some((base, reach)) if reach == t!("Unknown") => base,
+            _ => value,
+        })
+    } else { label };
     let label = if input.cache_unsettled {
         // The upstream formatted string can include an old network name and
         // strength. Only exact non-identifying, current transition labels survive.
@@ -288,7 +336,7 @@ fn project(input: &CachedNetwork<'_>) -> [Readout; 6] {
             &&[t!("Disconnected"),t!("Connecting…"),t!("Off"),t!("Adapter unavailable"),
                 t!("Unknown"),t!("Wi-Fi operation pending")].contains(value)).unwrap_or(status)
     };
-    let dns = routes.and_then(|routes|dns_text(routes.dns));
+    let dns = routes.and_then(|routes| wifi_dns_text(routes.dns, device));
     [
         readout("status", t!("Wi-Fi status"), Some(label)),
         readout("ssid", "SSID", ssid),
@@ -409,13 +457,21 @@ impl ReadoutLayout {
         let inset = (12.0 * s).min(width * 0.2);
         let width = (width - 2.0 * inset).max(1.0);
         let text = settings_paint::text_scale_factor(settings_paint::settings_text_scale_pct(p.ctx()));
-        let label = p.layout_job(LayoutJob::simple(
+        let wrap = |job: LayoutJob| {
+            let galley = p.layout_job(job);
+            if galley.size().x > width + 0.5 {
+                let mut job = (*galley.job).clone();
+                job.wrap.break_anywhere = true;
+                p.layout_job(job)
+            } else { galley }
+        };
+        let label = wrap(LayoutJob::simple(
             label.to_owned(),
             settings_paint::with_text_scale(w::font_medium(SpTypography::FIELD_LABEL * s), text),
             SpPalette::FIELD_LABEL,
             width,
         ));
-        let value = p.layout_job(LayoutJob::simple(
+        let value = wrap(LayoutJob::simple(
             value.to_owned(),
             settings_paint::with_text_scale(w::font(SpTypography::ACTIVITY_META * s), text),
             SpPalette::HIGH_EMPHASIS,
@@ -738,7 +794,7 @@ pub(super) fn draw_with_default_route_interfaces(
     let action = back.then_some(DetailsAction::Back);
     let mut y = first.bottom();
     let mut focused_readout = None;
-    let [status, ssid, ipv4, gateway, dns, clock] = project(snapshot);
+    let [status, ssid, ipv4, gateway, dns, clock] = project_with_device(snapshot, ipv6.and_then(|sample| sample.device));
     let extended = ipv6.map(|sample| project_ipv6(snapshot, sample));
     for readout in [status, ssid, ipv4, gateway].into_iter()
         .chain(extended.into_iter().flatten())
@@ -765,6 +821,12 @@ pub(super) fn draw_with_default_route_interfaces(
         let visible = rect.intersect(clip);
         if !visible.is_positive() {
             continue;
+        }
+        // Reader receives the public field name only, not SSID, addresses,
+        // interface identities, DNS, route values or other private detail.
+        // The final existing Reader arbiter still checks focus/scope/visibility.
+        if active && hit.focused && focus.reader_visible_focus(ui.ctx()) == Some(id) {
+            super::super::focus::offer_reader_label(ui.ctx(), id, true, readout.label.as_ref());
         }
         let painter = p.with_clip_rect(visible);
         if hit.focused {
@@ -1051,6 +1113,35 @@ mod tests {
     }
 
     #[test]
+    fn w52_wifi_reachability_suffix_and_link_local_zone_are_current_group_only() {
+        let dns = vec!["fe80::53".to_owned(), "2001:db8::53".to_owned()];
+        let mut wifi = fixture(&dns);
+        let status = format!("{} · ExampleWiFi (74%) · {}: {} · {} · {}: {}",
+            t!("Connected"), t!("Configured proxy"), t!("Automatic"), t!("Wi-Fi"), t!("Internet"), t!("Connected"));
+        wifi.status_label = Some(&status);
+        assert_eq!(project_with_device(&wifi, Some("wlan-fixture"))[0].value, status);
+        assert_eq!(project_with_device(&wifi, Some("wlan-fixture"))[4].value,
+            "fe80::53%wlan-fixture, 2001:db8::53");
+        let v6 = CachedIpv6 { address: Some(("fe80::17".parse().unwrap(), 64)),
+            gateway: Some("fe80::1".parse().unwrap()), device: Some("wlan-fixture") };
+        assert_eq!(project_ipv6(&wifi, v6)[0].value, "fe80::17%wlan-fixture/64");
+        assert_eq!(project_ipv6(&wifi, v6)[1].value, "fe80::1%wlan-fixture");
+        assert_eq!(default_route_readouts([Some("eth-other"), Some("wlan-fixture")])[0].value, "eth-other");
+        assert_eq!(default_route_readouts([Some("eth-other"), Some("wlan-fixture")])[1].value, "wlan-fixture");
+        assert_eq!(project_with_device(&wifi, None)[4].value, "2001:db8::53");
+        assert!(project_ipv6(&wifi, CachedIpv6 { device: None, ..v6 }).iter().all(|r| r.value == t!("Unknown")));
+        wifi.address_receipt_current = false;
+        assert_eq!(project_with_device(&wifi, Some("wlan-fixture"))[0].value, t!("Connected"));
+        assert_eq!(project_with_device(&wifi, Some("wlan-fixture"))[4].value, t!("Unknown"));
+        assert!(project_ipv6(&wifi, v6).iter().all(|r| r.value == t!("Unknown")));
+        wifi.address_receipt_current = true;
+        wifi.cache_active_ssid = Some("another-fixture");
+        assert!(project_ipv6(&wifi, v6).iter().all(|r| r.value == t!("Unknown")));
+        wifi.cache_unsettled = true;
+        assert_eq!(project_with_device(&wifi, Some("wlan-fixture"))[0].value, t!("Unknown"));
+    }
+
+    #[test]
     fn w52_wifi_link_detail_renders_only_fresh_proved_directions_and_keeps_the_row() {
         let mut cached = fixture(&[]);
         let legacy = Some(866_700);
@@ -1206,6 +1297,7 @@ mod tests {
         let dns = vec!["2001:db8::53".to_owned()];
         let mut wifi = fixture(&dns);
         let wireless = CachedIpv6 {
+            device: Some("wlan-fixture"),
             address: Some(("2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff".parse().unwrap(), 64)),
             gateway: Some("fe80::1".parse().unwrap()),
         };
@@ -1238,6 +1330,7 @@ mod tests {
         assert_route(&project_ipv6(&wifi, wireless)[0], "ipv6", &wifi_label, t!("Unknown"));
         wifi.address_receipt_current = true;
         let replacement = CachedIpv6 {
+            device: Some("wlan-fixture"),
             address: Some(("2001:db8::2".parse().unwrap(), 64)),
             gateway: None,
         };
@@ -1536,12 +1629,13 @@ mod tests {
         let mut input = fixture(&dns);
         input.addresses = Some(CachedAddresses { ipv4: "", gateway: "", dns: &dns });
         let ip = CachedIpv6 {
+            device: Some("wlan-fixture"),
             address: Some(("2001:db8:ffff:abcf:1234:5678:9abc:def0".parse().unwrap(), 128)),
             gateway: Some("fe80::1".parse().unwrap()),
         };
         assert_eq!(project(&input)[2].value, t!("Unknown"));
         assert_eq!(project_ipv6(&input, ip)[0].value, "2001:db8:ffff:abcf:1234:5678:9abc:def0/128");
-        assert_eq!(project_ipv6(&input, ip)[1].value, "fe80::1");
+        assert_eq!(project_ipv6(&input, ip)[1].value, "fe80::1%wlan-fixture");
 
         input.cache_active_ssid = Some("Other AP");
         assert!(project_ipv6(&input, ip).iter().all(|entry| entry.value == t!("Unknown")));
@@ -1559,6 +1653,7 @@ mod tests {
         let dns = Vec::new();
         let input = fixture(&dns);
         let ip = CachedIpv6 {
+            device: Some("wlan-fixture"),
             address: Some(("2001:db8:ffff:abcf:1234:5678:9abc:def0".parse().unwrap(), 128)),
             gateway: None,
         };
@@ -1567,6 +1662,22 @@ mod tests {
             assert_eq!(body.action, None);
             body.next_y
         });
+    }
+
+    #[test]
+    fn w52_scoped_ipv6_and_dns_list_paint_complete_readable_tail_at_large_text_scale() {
+        let dns = vec!["fe80:abcd:ef01:2345:6789:abcd:ef01:2345".to_owned(),
+            "2001:db8:ffff:abcf:1234:5678:9abc:def0".to_owned()];
+        let device = "wlan-fixture123";
+        let value = format!("{}%{device}, {}", dns[0], dns[1]);
+        let input = fixture(&dns);
+        let ip = CachedIpv6 { address: None, gateway: None, device: Some(device) };
+        check_long_cached_readout(info_id("dns"), &route_label(t!("Wi-Fi"), "DNS"), &value, 3,
+            |ui, focus, pane, span, origin, s| {
+                let body = draw_with_ipv6(ui, focus, pane, span, origin, s, true, Place::Page, &input, Some(ip), None, None);
+                assert_eq!(body.action, None);
+                body.next_y
+            });
     }
 
     fn has_value(shape: &Shape, text: &str) -> bool {
