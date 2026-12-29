@@ -3710,8 +3710,8 @@ struct GeneralFoldBack {
     file_controls: Id,
 }
 
-fn general_fold_back_key(ctx: &egui::Context) -> Id {
-    Id::unique(("general-fold-back", ctx.viewport_id()))
+fn general_fold_back_key(viewport: egui::ViewportId) -> Id {
+    Id::unique(("general-fold-back", viewport))
 }
 
 fn general_fold_expansion_key(ctx: &egui::Context, row: Id, login: u64, visit: (u64, u64)) -> Id {
@@ -3725,12 +3725,15 @@ fn dismiss_general_fold_on_back(
         scope.tab == GamePropertiesTab::General && bp.is_steam_skin()
             && super::super::handoff::focused(ctx)
     }) else { return false; };
-    let key = general_fold_back_key(ctx);
+    // Snapshot the Context values before data_mut takes its non-reentrant write lock.
+    let viewport = ctx.viewport_id();
+    let key = general_fold_back_key(viewport);
     let frame = ctx.cumulative_frame_nr();
+    let focus_epoch = bp.page_focus_epoch;
     let back = ctx.data_mut(|d| {
         let back = d.get_temp::<GeneralFoldBack>(key)?;
         d.remove::<GeneralFoldBack>(key);
-        if !back.origin.current_parent(Some(scope), bp.page_focus_epoch, ctx.viewport_id(), frame)
+        if !back.origin.current_parent(Some(scope), focus_epoch, viewport, frame)
             || d.get_temp::<bool>(back.expansion) != Some(true)
         {
             return None;
@@ -3762,25 +3765,31 @@ fn w52_general_disclosure_back_is_one_shot_and_visit_bound() {
         let visit = (bp.page_focus_epoch, bp.page_since.to_bits());
         let expansion = general_fold_expansion_key(&ctx, row, 3, visit);
         let file_controls = Id::new("w52-fixture-file-controls");
-        let key = general_fold_back_key(&ctx);
+        let file_refresh = file_controls.with("focus-refresh");
+        let key = general_fold_back_key(ctx.viewport_id());
         let mut out = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
             let origin = PropertiesPickerReturn::capture(&bp, &ctx, scope, 3, row);
             ctx.data_mut(|d| {
                 d.insert_temp(expansion, true);
                 d.insert_temp(file_controls, true);
+                d.insert_temp(file_refresh, 1_u64);
                 d.insert_temp(key, GeneralFoldBack { origin, expansion, file_controls });
             });
             if wrong_visit { bp.page_focus_epoch = bp.page_focus_epoch.wrapping_add(1); }
             assert_eq!(consume_properties_physical_back(&mut bp, &ctx, Some(7)), !wrong_visit);
+            assert!(ctx.data(|d| d.get_temp::<GeneralFoldBack>(key)).is_none());
             let returning = properties_picker_return_opener(&bp, &ctx, Some(scope), 3);
             if wrong_visit {
                 assert!(returning.is_none());
                 assert_eq!(ctx.data(|d| d.get_temp::<bool>(expansion)), Some(true));
+                assert_eq!(ctx.data(|d| d.get_temp::<bool>(file_controls)), Some(true));
+                assert_eq!(ctx.data(|d| d.get_temp::<u64>(file_refresh)), Some(1));
                 return;
             }
             assert_eq!(returning, Some(row));
             assert_eq!(ctx.data(|d| d.get_temp::<bool>(expansion)), None);
             assert_eq!(ctx.data(|d| d.get_temp::<bool>(file_controls)), None);
+            assert_eq!(ctx.data(|d| d.get_temp::<u64>(file_refresh)), None);
             assert!(!consume_properties_physical_back(&mut bp, &ctx, Some(7)));
             bp.focus.begin(ui, None, true);
             restore_properties_picker_opener(&mut bp.focus, row);
@@ -8945,7 +8954,7 @@ fn draw_properties_inner(
                     |ui, focus| general_fold::advanced(ui, focus, clip, button, advanced_key, expanded, unit),
                 );
                 let opened = if activated { !expanded } else { expanded };
-                let back_key = general_fold_back_key(ui.ctx());
+                let back_key = general_fold_back_key(ui.ctx().viewport_id());
                 let previous = ui.ctx().data(|d| d.get_temp::<GeneralFoldBack>(back_key));
                 let opener = if activated && !expanded {
                     Some(advanced_key)
