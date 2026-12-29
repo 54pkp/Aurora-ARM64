@@ -473,14 +473,23 @@ impl GuideChordRecognizer {
     pub fn update_xinput_mask(&mut self, buttons_mask: u16, now_ms: u64) -> Vec<GuideChordAction> {
         let mut actions = Vec::new();
         let guide_bit = GamepadButton::Guide.bit();
-        let guide_was_down = (self.pressed_mask & guide_bit) != 0;
+        let previous_mask = self.pressed_mask;
+        let released = previous_mask & !buttons_mask;
+        let pressed = buttons_mask & !previous_mask;
         let guide_is_down = (buttons_mask & guide_bit) != 0;
 
-        // Process Guide press first so simultaneous Guide + companion press on the same frame
-        // is recognized as a chord.
-        if !guide_was_down
-            && guide_is_down
-            && let Some(action) = self.on_button(GamepadButton::Guide, true, now_ms)
+        // Retire old companions before arming edges in the new snapshot. This
+        // keeps the release ownership of each old gesture and avoids treating
+        // a D-pad replacement as two physically overlapping directions.
+        for button in GamepadButton::ALL {
+            if button != GamepadButton::Guide && released & button.bit() != 0 {
+                let _ = self.on_button(button, false, now_ms);
+            }
+        }
+        // A new simultaneous Guide + companion press is a chord; a newly
+        // pressed companion in a snapshot with Guide already up is not.
+        if (pressed | released) & guide_bit != 0
+            && let Some(action) = self.on_button(GamepadButton::Guide, guide_is_down, now_ms)
         {
             actions.push(action);
         }
@@ -494,49 +503,32 @@ impl GuideChordRecognizer {
             && (buttons_mask & (GamepadButton::DpadLeft.bit() | GamepadButton::DpadRight.bit()))
                 == (GamepadButton::DpadLeft.bit() | GamepadButton::DpadRight.bit());
 
-        // Process all non-Guide button transitions.
         for button in GamepadButton::ALL {
-            if button == GamepadButton::Guide {
+            let bit = button.bit();
+            if button == GamepadButton::Guide || pressed & bit == 0 {
                 continue;
             }
-            let bit = button.bit();
-            let was_down = (self.pressed_mask & bit) != 0;
-            let is_down = (buttons_mask & bit) != 0;
-            if was_down != is_down {
-                let dpad_conflict = is_down
-                    && ((vert_conflict
-                        && matches!(button, GamepadButton::DpadUp | GamepadButton::DpadDown))
-                        || (horiz_conflict
-                            && matches!(
-                                button,
-                                GamepadButton::DpadLeft | GamepadButton::DpadRight
-                            )));
-                if dpad_conflict {
-                    self.pressed_mask |= bit;
-                    if (self.pre_guide_held_mask & bit) == 0 {
-                        self.swallowed_mask |= bit;
-                        self.companion_pressed_during_hold = true;
-                        self.last_event_swallowed = true;
-                    }
-                    if let Some(rep) = self.active_repeat
-                        && (rep.button == button || rep.button.opposite_dpad() == Some(button))
-                    {
-                        self.active_repeat = None;
-                    }
-                    continue;
+            let dpad_conflict = (vert_conflict
+                && matches!(button, GamepadButton::DpadUp | GamepadButton::DpadDown))
+                || (horiz_conflict && matches!(button, GamepadButton::DpadLeft | GamepadButton::DpadRight));
+            if dpad_conflict {
+                self.pressed_mask |= bit;
+                self.swallowed_mask |= bit;
+                self.companion_pressed_during_hold = true;
+                self.last_event_swallowed = true;
+                // A real new companion cancels pending Guide+B even when
+                // conflicting directions suppress the replacement action.
+                self.force_close_hold = None;
+                if let Some(rep) = self.active_repeat
+                    && (rep.button == button || rep.button.opposite_dpad() == Some(button))
+                {
+                    self.active_repeat = None;
                 }
-                if let Some(action) = self.on_button(button, is_down, now_ms) {
-                    actions.push(action);
-                }
+                continue;
             }
-        }
-
-        // Process Guide release last so simultaneous companion press + Guide release behaves cleanly.
-        if guide_was_down
-            && !guide_is_down
-            && let Some(action) = self.on_button(GamepadButton::Guide, false, now_ms)
-        {
-            actions.push(action);
+            if let Some(action) = self.on_button(button, true, now_ms) {
+                actions.push(action);
+            }
         }
 
         actions.extend(self.tick(now_ms));
@@ -1325,6 +1317,69 @@ mod tests {
         assert!(mask_rec.should_swallow_button(GamepadButton::DpadRight));
         // Releasing all does not emit OpenSteamMenu.
         assert_eq!(mask_rec.update_xinput_mask(0, 200), Vec::<GuideChordAction>::new());
+    }
+
+    #[test]
+    fn snapshot_dpad_replacement_is_independent_of_button_order() {
+        use GamepadButton::*;
+        use GuideChordAction::*;
+        for (first, next, first_action, next_action) in [
+            (DpadRight, DpadLeft, VolumeUp, VolumeDown),
+            (DpadLeft, DpadRight, VolumeDown, VolumeUp),
+            (DpadDown, DpadUp, BrightnessDown, BrightnessUp),
+            (DpadUp, DpadDown, BrightnessUp, BrightnessDown),
+        ] {
+            let mut rec = GuideChordRecognizer::new();
+            assert_eq!(rec.update_xinput_mask(Guide.bit() | first.bit(), 10), vec![first_action]);
+            assert_eq!(rec.update_xinput_mask(Guide.bit() | next.bit(), 20), vec![next_action]);
+            assert_eq!(rec.tick(420), vec![next_action]);
+            assert!(rec.update_xinput_mask(next.bit(), 421).is_empty());
+            assert!(rec.should_swallow_button(next));
+            assert!(rec.update_xinput_mask(0, 422).is_empty());
+            assert!(rec.last_event_swallowed());
+            assert!(!rec.should_swallow_button(next));
+        }
+    }
+
+    #[test]
+    fn snapshot_guide_up_does_not_admit_a_new_partner_into_the_old_gesture() {
+        use GamepadButton::*;
+        let mut rec = GuideChordRecognizer::new();
+        assert!(rec.update_xinput_mask(Guide.bit(), 10).is_empty());
+        assert_eq!(rec.update_xinput_mask(A.bit(), 40), vec![GuideChordAction::OpenSteamMenu]);
+        assert!(!rec.should_swallow_button(A));
+        assert!(rec.update_xinput_mask(0, 50).is_empty());
+        assert!(!rec.last_event_swallowed());
+        assert_eq!(
+            rec.update_xinput_mask(Guide.bit() | A.bit(), 90),
+            vec![GuideChordAction::ToggleQuickAccess]
+        );
+        assert!(rec.update_xinput_mask(A.bit(), 100).is_empty());
+        assert!(rec.should_swallow_button(A));
+        assert!(rec.update_xinput_mask(0, 120).is_empty());
+        assert!(rec.last_event_swallowed());
+    }
+
+    #[test]
+    fn conflicting_snapshot_and_reset_do_not_replay_a_pending_long_chord() {
+        use GamepadButton::*;
+        let mut rec = GuideChordRecognizer::new();
+        let hold = Guide.bit() | B.bit();
+        assert!(rec.update_xinput_mask(hold, 100).is_empty());
+        assert!(rec.force_close_progress(1599).is_some());
+        assert!(rec.update_xinput_mask(hold | DpadUp.bit() | DpadDown.bit(), 1600).is_empty());
+        assert!(rec.force_close_progress(1600).is_none());
+        assert!(rec.update_xinput_mask(hold, 1700).is_empty());
+        assert!(rec.update_xinput_mask(Guide.bit(), 1710).is_empty());
+        assert!(rec.update_xinput_mask(hold, 1720).is_empty());
+        rec.reset();
+        assert!(rec.on_button(B, false, 1740).is_none());
+        assert!(rec.on_button(Guide, false, 1750).is_none());
+        assert!(rec.tick(3220).is_empty());
+        assert_eq!(
+            rec.update_xinput_mask(Guide.bit() | Rb.bit(), 3300),
+            vec![GuideChordAction::CaptureScreenshot]
+        );
     }
 
     #[test]
