@@ -127,12 +127,16 @@ pub(crate) struct Snapshot {
     pub(crate) busy: bool,
     pub(crate) saving: bool,
     pub(crate) failed: bool,
-    revision: u64,
+    pub(crate) revision: u64,
 }
 
 impl Snapshot {
     pub(crate) fn demo() -> Self {
         Self { policy: Some(Policy::default()), busy: false, saving: false, failed: false, revision: 0 }
+    }
+
+    pub(crate) fn editable_policy(self) -> Option<Policy> {
+        self.policy.filter(|_| !self.saving)
     }
 }
 
@@ -181,11 +185,14 @@ impl Cache {
 
     fn begin_edit(&mut self, expected: Snapshot, on_ac: bool, mins: u16, now: Instant) -> Option<(Ticket, Work)> {
         let current = self.snapshot(now);
-        if current.busy || current.revision != expected.revision || current.policy != expected.policy {
+        let before = current.editable_policy()?;
+        if current.revision != expected.revision || expected.editable_policy() != Some(before) {
             return None;
         }
-        let before = current.policy?;
         let after = before.edited(on_ac, mins)?;
+        // A fresh, still-reviewed policy can supersede a passive read.
+        // The save worker compares against disk; the old read ticket cannot
+        // publish after this explicit edit claims the slot.
         let ticket = new_ticket(true);
         self.pending = Some(ticket);
         self.last_attempt = Some(now);
@@ -194,12 +201,16 @@ impl Cache {
 
     fn finish(&mut self, ticket: Ticket, receipt: Receipt, now: Instant) -> bool {
         if self.pending != Some(ticket) { return false; }
+        let unchanged_read = !ticket.saving && !self.failed && !receipt.failed
+            && self.snapshot(now).policy.is_some_and(|policy| receipt.observed == Some(policy));
         self.pending = None;
         self.observed = receipt.observed;
         self.sampled = receipt.observed.map(|_| now);
         self.failed = receipt.failed;
         self.last_attempt = Some(now);
-        self.revision = ticket.id;
+        if !unchanged_read {
+            self.revision = ticket.id;
+        }
         true
     }
 }
@@ -316,6 +327,69 @@ mod tests {
         ctx.data_mut(|d| d.insert_temp(cache_id(), cache));
         assert_eq!(saver_minutes(&ctx, true), 5);
         assert_eq!(saver_minutes(&ctx, false), 0);
+    }
+
+    #[test]
+    fn w52_saver_passive_refresh_keeps_a_fresh_review_and_yields_to_an_explicit_edit() {
+        let at = Instant::now();
+        let mut cache = Cache::default();
+        let saved = Policy::default();
+        let first = cache.begin_read(at).unwrap();
+        let unchanged = Receipt { observed: Some(saved), failed: false };
+        assert!(cache.finish(first, unchanged, at));
+        let reviewed = cache.snapshot(at);
+
+        let poll = at + POLL;
+        let passive = cache.begin_read(poll).unwrap();
+        let during = cache.snapshot(poll);
+        assert!(during.busy && !during.saving);
+        assert_eq!(during.editable_policy(), Some(saved));
+        assert!(cache.finish(passive, unchanged, poll));
+        assert_eq!(cache.snapshot(poll).revision, reviewed.revision);
+
+        let next = poll + POLL;
+        let pending_read = cache.begin_read(next).unwrap();
+        let (ticket, work) = cache.begin_edit(reviewed, false, 15, next).unwrap();
+        assert!(cache.snapshot(next).saving);
+        assert_eq!(cache.snapshot(next).editable_policy(), None);
+        assert!(!cache.finish(pending_read, unchanged, next));
+        let Work::Save { before, after } = work else { unreachable!() };
+        assert_eq!(before, saved);
+        assert_eq!((after.minutes(true), after.minutes(false)), (saved.minutes(true), 15));
+        assert!(cache.finish(ticket, Receipt { observed: Some(after), failed: false }, next));
+        assert_eq!(cache.snapshot(next).policy, Some(after));
+        assert!(cache.begin_edit(reviewed, true, 10, next).is_none());
+    }
+
+    #[test]
+    fn w52_saver_expired_or_changed_readback_cannot_resurrect_a_review() {
+        let at = Instant::now();
+        let mut cache = Cache::default();
+        let saved = Policy::default();
+        let unchanged = Receipt { observed: Some(saved), failed: false };
+        let first = cache.begin_read(at).unwrap();
+        assert!(cache.finish(first, unchanged, at));
+        let old = cache.snapshot(at);
+
+        let pending = cache.begin_read(at + POLL).unwrap();
+        let expired = at + MAX_AGE;
+        assert_eq!(cache.snapshot(expired).editable_policy(), None);
+        assert!(cache.begin_edit(old, false, 15, expired).is_none());
+        assert!(cache.finish(pending, unchanged, expired));
+        let refreshed = cache.snapshot(expired);
+        assert_ne!(refreshed.revision, old.revision);
+        assert!(cache.begin_edit(old, false, 15, expired).is_none());
+
+        let changed_at = expired + POLL;
+        let changed = cache.begin_read(changed_at).unwrap();
+        let other = saved.edited(true, 5).unwrap();
+        assert!(cache.finish(changed, Receipt { observed: Some(other), failed: false }, changed_at));
+        let restored_at = changed_at + POLL;
+        let restored = cache.begin_read(restored_at).unwrap();
+        assert!(cache.finish(restored, unchanged, restored_at));
+        assert_eq!(cache.snapshot(restored_at).policy, refreshed.policy);
+        assert_ne!(cache.snapshot(restored_at).revision, refreshed.revision);
+        assert!(cache.begin_edit(refreshed, false, 15, restored_at).is_none());
     }
 
     #[test]
