@@ -2795,7 +2795,7 @@ pub(crate) mod tests {
         ]);
         assert_eq!(r.textures[&0].set, 104);
         assert!(r.slots[0].uploaded.is_none());
-        assert!(r.retired_tex.iter().any(|(gen, tex)| *gen == r.submit_gen && tex.set == public_set));
+        assert!(r.retired_tex.iter().any(|(submission_generation, tex)| *submission_generation == r.submit_gen && tex.set == public_set));
 
         // Original F12 and ordinary overlay draw still use the real old
         // descriptor, and copy BEFORE the actual render pass.
@@ -2840,7 +2840,7 @@ pub(crate) mod tests {
         let mut r = renderer(&c);
         assert_eq!(unsafe { r.process_public_shot_present(q, 0, &[11], Some(&f), full()) }, (Some(24), Some(Err(()))));
         assert!(r.slots[0].fence_pending && r.slots[0].staging.len() >= 2);
-        assert!(r.retired_tex.iter().any(|(gen, tex)| *gen == r.submit_gen && tex.set != 104));
+        assert!(r.retired_tex.iter().any(|(submission_generation, tex)| *submission_generation == r.submit_gen && tex.set != 104));
         assert_eq!(r.textures[&0].set, 104);
         assert!(!calls().iter().any(|c| matches!(c, Call::Read(..))));
         r.destroy();
