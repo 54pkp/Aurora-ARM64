@@ -102,4 +102,78 @@ mod tests {
         assert_eq!(g.sample(held, levels, 0, 0, false), (0,0));
         assert_eq!(g.sample(held, levels, both, 0, false), (0,both));
     }
+
+    #[test]
+    fn w52_ring_and_trigger_long_presses_share_sample_order_not_clocks() {
+        use super::super::{
+            ActionDeviceDuration, ActionDeviceInstant, NativeActivator, NativeCommand,
+            NativeCommandBank, NativeCommandProgram, NativeSourceGate, NativeTarget,
+            haptics::{DualStageTriggerConfig, TriggerResponseMode},
+        };
+        use NativeSource as S;
+        use NativeTarget as T;
+        use crate::vpad::VirtualPadState;
+
+        let entries = std::collections::BTreeMap::from([(S::LtSoft, T::A), (S::RtFull, T::X)]);
+        let hold = |target, hold_ms| NativeCommandProgram {
+            commands: vec![NativeCommand {
+                id: 1, target, activator: NativeActivator::LongPress { hold_ms },
+                subcommands: vec![],
+            }],
+        };
+        let programs = NativeCommandBank::from([
+            (S::LeftStickRing, hold(T::Y, 200)),
+            (S::LtFull, hold(T::B, 100)),
+        ]);
+        let route = |layer| Some(((1, 2, 3, 4), Some(layer), None, &entries, &programs));
+        let configs = [
+            DualStageTriggerConfig { mode: TriggerResponseMode::HipFireAggressive,
+                ..Default::default() },
+            DualStageTriggerConfig::default(),
+        ];
+        let mut gate = NativeSourceGate::default();
+        let start = ActionDeviceInstant::now();
+        let mut sample = |layer, ms, lx, effective_lx, lt, rt, menu| {
+            let route = route(layer);
+            let now = start + ActionDeviceDuration::from_millis(ms);
+            let (triggers, trigger_blocked) = gate.sample_native_sources(
+                route, 0, [lt, rt], configs, 0.1, [Default::default(); 2],
+                [None; 2], [true; 2], now,
+            );
+            let (rings, ring_blocked) = gate.sample_stick_rings(
+                route, [lx, 0, 0, 0], VirtualPadState { lx: effective_lx, ..Default::default() },
+                menu, now,
+            );
+            gate.project_programs(route, triggers | rings, trigger_blocked | ring_blocked, now).buttons
+        };
+        let (a, b, x, y) = (T::A.mask(), T::B.mask(), T::X.mask(), T::Y.mask());
+        let full = 32767;
+        let outer = 30000;
+        let hysteresis_band = 24500;
+
+        assert_eq!(sample(7, 0, outer, outer, full, full, 0), 0); // held during warmup
+        assert_eq!(sample(7, 10, 0, 0, 0, 0, 0), 0);
+        assert_eq!(sample(7, 20, outer, outer, full, full, 0), x); // skipped LT soft
+        assert_eq!(sample(7, 119, hysteresis_band, hysteresis_band, full, full, 0), x);
+        assert_eq!(sample(7, 120, hysteresis_band, hysteresis_band, full, full, 0), b | x);
+        assert_eq!(sample(7, 219, hysteresis_band, hysteresis_band, full, full, 0), b | x);
+        assert_eq!(sample(7, 220, hysteresis_band, hysteresis_band, full, full, 0), b | x | y);
+        assert_eq!(sample(7, 221, 22500, 22500, 0, full, 0), x); // both left releases
+        assert_eq!(sample(7, 222, hysteresis_band, hysteresis_band, 13000, full, 0), a | x);
+        assert_eq!(sample(7, 223, outer, outer, full, full, 0), a | x); // phased upgrade
+        assert_eq!(sample(7, 323, outer, outer, full, full, 0), a | b | x);
+        assert_eq!(sample(7, 423, outer, outer, full, full, 0), a | b | x | y);
+
+        assert_eq!(sample(8, 424, outer, outer, full, full, 0), 0);
+        assert_eq!(sample(8, 425, 10000, 0, 0, full, 0), 0); // apparent ring center
+        assert_eq!(sample(8, 426, outer, outer, full, 0, 0), 0);
+        assert_eq!(sample(8, 526, outer, outer, full, full, 0), b | x);
+        assert_eq!(sample(8, 527, outer, 0, full, full, 1), b | x);
+        assert_eq!(sample(8, 528, outer, outer, full, full, 0), b | x);
+        assert_eq!(sample(8, 529, 0, 0, 0, 0, 0), 0);
+        assert_eq!(sample(8, 530, outer, outer, full, 0, 0), 0);
+        assert_eq!(sample(8, 630, outer, outer, full, 0, 0), b);
+        assert_eq!(sample(8, 730, outer, outer, full, 0, 0), b | y);
+        assert_eq!(sample(8, 731, 0, 0, 0, 0, 0), 0);
+    }
 }
