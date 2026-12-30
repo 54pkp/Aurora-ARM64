@@ -333,6 +333,15 @@ pub(crate) fn draw_action(
                 break;
             }
         }
+        if labels.2 > height {
+            let text_h = labels
+                .0
+                .size()
+                .y
+                .max(labels.1.as_ref().map_or(0.0, |g| g.size().y));
+            let tight_pad_y = style.pad_y.min(((height - text_h) * 0.5).max(0.0));
+            labels.2 = min_height.max(text_h + 2.0 * tight_pad_y);
+        }
     }
     let (normal_label, focused_label, height) = labels;
     let rect = Rect::from_min_max(
@@ -432,7 +441,11 @@ pub(crate) fn draw_help(
                 || rows(model).iter().any(|row| id == guide_row_id(row.key))
         }) {
             focus.redirect_direction(guide_row_id("help-detail-back"));
+            ui.ctx().request_repaint();
         }
+        return start_y;
+    }
+    if !span.min.is_finite() || !span.max.is_finite() || span.max <= span.min {
         return start_y;
     }
     let s = primitives::sanitize_scale(scale);
@@ -463,6 +476,7 @@ pub(crate) fn draw_help(
         };
         if focus.current == Some(retired) {
             focus.redirect_direction(next);
+            ui.ctx().request_repaint();
         }
     }
 
@@ -473,6 +487,7 @@ pub(crate) fn draw_help(
         // A layout collision or lost page capability can also retire a
         // focused row. Restore the real Back control instead of an orphan ID.
         focus.redirect_direction(guide_row_id("help-detail-back"));
+        ui.ctx().request_repaint();
     }
     for row in current_rows {
         if !row.enabled {
@@ -487,12 +502,14 @@ pub(crate) fn draw_help(
                     vec2(width, label.size().y + 12.0 * s),
                 );
                 let focused = focus.item(ui, unavailable, rect, Rect::NOTHING, place).focused;
+                if focused {
+                    focus.hide_ring();
+                }
                 y = rect.bottom();
                 let visible = rect.intersect(clip);
                 if visible.is_positive() {
                     let p = body.with_clip_rect(visible);
                     let ink = if focused {
-                        focus.hide_ring();
                         p.rect_filled(rect, CornerRadius::same(2), SpPalette::GREYNEUTRAL_8);
                         SpPalette::HIGH_EMPHASIS
                     } else {
@@ -533,6 +550,9 @@ pub(crate) fn draw_help(
         // response. A pointer click on an instruction must not give a Confirm
         // cue or publish a footer Select for a non-action.
         let hit = focus.item(ui, guide_row_id(row.key), rect, Rect::NOTHING, place);
+        if hit.focused {
+            focus.hide_ring();
+        }
         y = rect.bottom();
         // These rows are read-only. Keep the visible slice readable while scrolling.
         let visible = rect.intersect(clip);
@@ -541,7 +561,6 @@ pub(crate) fn draw_help(
         }
         let p = body.with_clip_rect(visible);
         if hit.focused {
-            focus.hide_ring();
             p.rect_filled(rect, CornerRadius::same(2), SpPalette::GREYNEUTRAL_8);
         }
         let ppp = ui.ctx().pixels_per_point().max(1.0);
@@ -1124,5 +1143,310 @@ mod tests {
                 .iter()
                 .any(|shape| has_text(&shape.shape, "Guide") || has_text(&shape.shape, t!("STEAM Shortcuts")))
         );
+    }
+
+    #[test]
+    fn m27l_help_live_abxy_swap_controller_switch_and_game_exit_paint_and_focus() {
+        use super::super::super::super::focus::Scroller;
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 900.0));
+        let full_clip = Rect::from_min_size(pos2(400.0, 20.0), vec2(280.0, 840.0));
+        let theme = ui::Theme::daylight();
+        let back_id = guide_row_id("help-detail-back");
+        let reason_id = guide_row_id(SAVE_CLIP_UNAVAILABLE);
+        let back_style = |scale: f32| ActionStyle {
+            min_height: paint::row_height(40.0, scale),
+            gap: 12.0 * scale,
+            font: 16.0 * scale,
+            pad_x: 10.0 * scale,
+            pad_y: 6.0 * scale,
+            radius: 2.0 * scale,
+            emphasize_focus: false,
+        };
+
+        let mut focus = Focus::default();
+        let mut paint_guide = |focus: &mut Focus,
+                               clip: Rect,
+                               scroll_y: f32,
+                               scale: f32,
+                               model: &HelpModel,
+                               press: bool| {
+            let mut back_result = (false, false);
+            let mut back_has_response = false;
+            let mut any_shortcut_response = false;
+            let mut help_bottom = 0.0;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut body = ui.new_child(egui::UiBuilder::new().max_rect(clip));
+                    body.set_clip_rect(clip);
+                    focus.begin(&body, None, press);
+                    let mut rows_ctx = super::super::DrawerRows {
+                        ui: &body,
+                        theme: &theme,
+                        focus,
+                        clip,
+                        span: clip.x_range(),
+                        y: clip.top() - scroll_y,
+                        s: scale,
+                        active: true,
+                        place: Place::Page,
+                        open_style: true,
+                    };
+                    back_result = draw_action(
+                        &mut rows_ctx,
+                        back_id,
+                        t!("Back"),
+                        true,
+                        back_style(scale),
+                    );
+                    back_has_response = body.ctx().read_response(back_id).is_some();
+                    help_bottom = draw_help(
+                        rows_ctx.ui,
+                        rows_ctx.focus,
+                        rows_ctx.clip,
+                        rows_ctx.span,
+                        rows_ctx.y,
+                        rows_ctx.s,
+                        rows_ctx.active,
+                        rows_ctx.place,
+                        model,
+                    );
+                    rows_ctx.focus.end(&[back_id], back_id);
+                    any_shortcut_response = (0..7)
+                        .map(id)
+                        .chain(std::iter::once(reason_id))
+                        .any(|row_id| body.ctx().read_response(row_id).is_some());
+                },
+            );
+            out.textures_delta.clear();
+            (
+                back_result,
+                back_has_response,
+                any_shortcut_response,
+                help_bottom,
+                out.shapes,
+            )
+        };
+
+        // 1. Live ABXY swap on Xbox: face_roles/rows and painted badges stay in sync.
+        let mut model = full();
+        focus.current = Some(id(6));
+        let (back, back_resp, shortcut_resp, _, shapes) =
+            paint_guide(&mut focus, full_clip, 0.0, 1.0, &model, false);
+        assert_eq!(back, (false, true));
+        assert!(back_resp && !shortcut_resp);
+        assert_eq!(focus.current, Some(id(6)));
+        assert_eq!(model.face_roles(), (paint::FaceAction::Confirm, paint::FaceAction::Back));
+        for text in ["Guide", "A", "B", "RB", "LB", "1500 ms", t!("Force quit current game")] {
+            assert!(shapes.iter().any(|s| has_text(&s.shape, text)), "missing {text}");
+        }
+
+        // Toggle swap_ab without ARM64 physical-south collision: focus remains on id(6).
+        model.swap_ab = true;
+        let (_, _, shortcut_resp, _, shapes) =
+            paint_guide(&mut focus, full_clip, 0.0, 1.0, &model, false);
+        assert!(!shortcut_resp);
+        assert_eq!(focus.current, Some(id(6)));
+        assert_eq!(model.face_roles(), (paint::FaceAction::Back, paint::FaceAction::Confirm));
+        assert_eq!(rows(&model)[0].glyph, SteamGlyph::FaceBack);
+        assert_eq!(rows(&model)[6].glyph, SteamGlyph::FaceConfirm);
+        assert!(shapes.iter().any(|s| has_text(&s.shape, "1500 ms")));
+
+        // ARM64 physical-south collision retires id(6) and redirects to Back without activating it.
+        model.physical_south_quick_access = true;
+        let (back, _, shortcut_resp, _, shapes) =
+            paint_guide(&mut focus, full_clip, 0.0, 1.0, &model, true);
+        assert_eq!(back, (false, true), "same-frame redirect must not activate Back");
+        assert!(!shortcut_resp);
+        assert!(!focus.exists(id(6)));
+        assert_eq!(focus.current, Some(back_id));
+        assert!(focus.moved);
+        assert!(!shapes.iter().any(|s| has_text(&s.shape, "1500 ms")));
+        assert!(!shapes.iter().any(|s| has_text(&s.shape, t!("Force quit current game"))));
+
+        // 2. Active controller family switches update real painted glyphs while keeping focus row.
+        model.physical_south_quick_access = false;
+        focus.current = Some(id(0));
+        for (family, expected_guide, expected_rb, expected_lb) in [
+            (GlyphFamily::Nintendo, "HOME", "R", "L"),
+            (GlyphFamily::PlayStation, "PS", "R1", "L1"),
+            (GlyphFamily::SteamDeck, "STEAM", "RB", "LB"),
+            (GlyphFamily::Xbox, "Guide", "RB", "LB"),
+        ] {
+            model.family = family;
+            let (_, _, shortcut_resp, _, shapes) =
+                paint_guide(&mut focus, full_clip, 0.0, 1.0, &model, false);
+            assert!(!shortcut_resp);
+            assert_eq!(focus.current, Some(id(0)));
+            for token in [expected_guide, expected_rb, expected_lb] {
+                assert!(
+                    shapes.iter().any(|s| has_text(&s.shape, token)),
+                    "family {family:?} missing {token}"
+                );
+            }
+        }
+
+        // 3. Game exit retires force-quit and screenshot rows to Back, and swaps save-clip to reason.
+        focus.current = Some(id(3));
+        model.save_clip = false;
+        let (_, _, shortcut_resp, _, _) =
+            paint_guide(&mut focus, full_clip, 0.0, 1.0, &model, false);
+        assert!(!shortcut_resp);
+        assert_eq!(focus.current, Some(reason_id));
+        assert!(!focus.exists(id(3)) && focus.exists(reason_id));
+
+        focus.current = Some(id(2));
+        model.screenshot = false;
+        let (back, _, shortcut_resp, _, _) =
+            paint_guide(&mut focus, full_clip, 0.0, 1.0, &model, true);
+        assert_eq!(back, (false, true));
+        assert!(!shortcut_resp);
+        assert_eq!(focus.current, Some(back_id));
+        assert!(!focus.exists(id(2)));
+
+        focus.current = Some(id(6));
+        model.open_game_menu = false;
+        let (back, _, shortcut_resp, _, shapes) =
+            paint_guide(&mut focus, full_clip, 0.0, 1.0, &model, true);
+        assert_eq!(back, (false, true));
+        assert!(!shortcut_resp);
+        assert_eq!(focus.current, Some(back_id));
+        assert!(!focus.exists(id(6)));
+        assert!(!shapes.iter().any(|s| has_text(&s.shape, t!("Force quit current game"))));
+
+        // 4. Short scaled screen + controller disconnect to Keyboard:
+        //    Back starts scrolled above the viewport (no Response, no confirm),
+        //    disconnect redirects focus to Back, reveal brings it into clip, fresh A activates.
+        let short_clip = Rect::from_min_size(pos2(400.0, 80.0), vec2(220.0, 64.0));
+        let mut live = full();
+        focus.current = Some(id(6));
+        let (back, back_resp, shortcut_resp, _, _) =
+            paint_guide(&mut focus, short_clip, 180.0, 1.75, &live, false);
+        assert_eq!(back, (false, false));
+        assert!(!back_resp && !shortcut_resp, "clipped Back and static rows must not expose Select");
+
+        live.family = GlyphFamily::Keyboard;
+        let (back, back_resp, shortcut_resp, bottom, shapes) =
+            paint_guide(&mut focus, short_clip, 180.0, 1.75, &live, true);
+        assert_eq!(back, (false, false));
+        assert!(!back_resp && !shortcut_resp);
+        assert_eq!(focus.current, Some(back_id));
+        assert!(focus.moved);
+        assert!(
+            !shapes.iter().any(|s| has_text(&s.shape, t!("STEAM Shortcuts"))),
+            "Keyboard family must not paint Guide header"
+        );
+        let (back_rect, _) = focus.focused().expect("redirected Back row geometry");
+        assert!(!short_clip.contains_rect(back_rect));
+        assert!(bottom < short_clip.top());
+
+        let mut scroller = Scroller::default();
+        scroller.pos = 180.0;
+        scroller.target = 180.0;
+        scroller.reveal(
+            back_rect.top() - short_clip.top() + 180.0,
+            back_rect.bottom() - short_clip.top() + 180.0,
+            short_clip.height(),
+            12.0,
+        );
+        let (back, back_resp, _, _, _) =
+            paint_guide(&mut focus, short_clip, scroller.target, 1.75, &live, true);
+        assert_eq!(back, (true, true));
+        assert!(back_resp);
+    }
+
+    #[test]
+    fn m27l_disabled_action_never_exposes_confirm_and_short_pad_tightens_above_floor() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 420.0));
+        let short_clip = Rect::from_min_size(pos2(380.0, 80.0), vec2(180.0, 52.0));
+        let theme = ui::Theme::daylight();
+        let disabled_id = Id::unique("m27l-disabled-action");
+        let tight_id = Id::unique("m27l-tight-action");
+        let style = ActionStyle {
+            min_height: 84.0,
+            gap: 12.0,
+            font: 32.0,
+            pad_x: 12.0,
+            pad_y: 16.0,
+            radius: 2.0,
+            emphasize_focus: true,
+        };
+
+        let mut focus = Focus::default();
+        focus.current = Some(disabled_id);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                ..Default::default()
+            },
+            |ui| {
+                focus.begin(ui, None, true);
+                let mut rows_ctx = super::super::DrawerRows {
+                    ui,
+                    theme: &theme,
+                    focus: &mut focus,
+                    clip: short_clip,
+                    span: short_clip.x_range(),
+                    y: short_clip.top(),
+                    s: 2.0,
+                    active: true,
+                    place: Place::Page,
+                    open_style: true,
+                };
+                let (accepted, full) =
+                    draw_action(&mut rows_ctx, disabled_id, "Unavailable action", false, style);
+                assert_eq!((accepted, full), (false, false));
+                assert!(!rows_ctx.focus.exists(disabled_id));
+                assert!(ui.ctx().read_response(disabled_id).is_none());
+            },
+        );
+        out.textures_delta.clear();
+
+        // Tight vertical padding on a 52px short viewport still fits above the 44px touch floor.
+        focus.current = Some(tight_id);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                focused: true,
+                ..Default::default()
+            },
+            |ui| {
+                focus.begin(ui, None, true);
+                let mut rows_ctx = super::super::DrawerRows {
+                    ui,
+                    theme: &theme,
+                    focus: &mut focus,
+                    clip: short_clip,
+                    span: short_clip.x_range(),
+                    y: short_clip.top(),
+                    s: 2.0,
+                    active: true,
+                    place: Place::Page,
+                    open_style: true,
+                };
+                let (accepted, full) = draw_action(
+                    &mut rows_ctx,
+                    tight_id,
+                    "Return to guide",
+                    true,
+                    style,
+                );
+                let row_h = rows_ctx.y - short_clip.top() - style.gap;
+                assert!(row_h >= paint::MIN_HIT_TARGET_PX && row_h <= short_clip.height());
+                assert_eq!((accepted, full), (true, true));
+                assert!(ui.ctx().read_response(tight_id).is_some());
+            },
+        );
+        out.textures_delta.clear();
     }
 }
