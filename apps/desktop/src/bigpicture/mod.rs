@@ -11808,6 +11808,51 @@ impl BigPicture {
         }
     }
 
+    fn take_configured_root_menu(
+        &self,
+        ctx: &egui::Context,
+        route: Option<(crate::app::ScreenshotUiScope, &input::menu_chords::MenuChords)>,
+    ) -> Option<input::menu_chords::ScopedMenuPress> {
+        input::menu_chords::take_scoped_press_with_source(ctx, route)
+            .filter(|_| self.queued.is_empty() && self.pointer_hint.is_none())
+    }
+
+    fn configured_menu_hint_before(
+        &self,
+        shortcut: Option<input::menu_chords::ScopedMenuPress>,
+        presses: &[(Press, bool)],
+        eligible: bool,
+        startup_guide: bool,
+    ) -> Option<(bool, bool, bool)> {
+        shortcut.filter(|edge| {
+            edge.physical && eligible
+                // The startup handoff can replace Guide with its own edge.
+                && (edge.press != Press::Guide || !startup_guide)
+                && presses.contains(&(edge.press, true))
+        }).map(|_| self.root_menu_hint_state())
+    }
+
+    fn root_menu_hint_state(&self) -> (bool, bool, bool) {
+        (
+            self.menu.as_ref().is_some_and(menu::Menu::ordinary_launcher_chrome),
+            self.menu.as_ref().is_some_and(menu::Menu::power_footer_guide_active),
+            self.quick_access.as_ref().is_some_and(quick_access::QuickAccess::is_closing),
+        )
+    }
+
+    fn observe_configured_menu_hint(
+        &mut self,
+        before: (bool, bool, bool),
+        drawer_changed: bool,
+        drawer_reopening: bool,
+    ) {
+        // The existing action must actually reach the live drawer. A discarded
+        // pass, a private cover or an ignored transition is not a new source.
+        if drawer_changed || drawer_reopening || before != self.root_menu_hint_state() {
+            self.steam_hint_context = steam_ui::glyphs::HintInputContext::Keyboard;
+        }
+    }
+
     fn gap6_keyboard_hints(&self, pref: ButtonHintMode) -> bool {
         let direct_desktop=matches!(self.steam_hint_context,
             steam_ui::glyphs::HintInputContext::Keyboard|steam_ui::glyphs::HintInputContext::Mouse);
@@ -13237,9 +13282,9 @@ impl BigPicture {
         let movie_guide_safe = menu_route.is_some() && !root_return_replay && !self.launch_modal_owns_input();
         let movie_guide = movie_guide.filter(|_| movie_guide_safe);
         self.startup_movie.route_handed_off_home(app, &ctx, movie_guide_safe, movie_guide == Some(true));
-        let menu_shortcut = menu_keys::take_scoped_press(&ctx,
-            menu_route.as_ref().map(|(owner, view)| (*owner, &view.pair)))
-            .filter(|_|self.queued.is_empty() && self.pointer_hint.is_none());
+        let menu_shortcut = self.take_configured_root_menu(
+            &ctx, menu_route.as_ref().map(|(owner, view)| (*owner, &view.pair)),
+        );
         // Capture provenance before drain_presses appends synthesized footer
         // pointer_hint. An aged/held Enter, footer click, multi-edge batch
         // or newly navigated row cannot become a fresh controller consent.
@@ -13324,10 +13369,10 @@ impl BigPicture {
                 &ctx, typing || local_keyboard || private_beta_owned || quick_chat_owned || detail_editor_owned || home_thread_editor_owned, quick_chat_home), now);
             presses
         };
-        if let Some(shortcut)=menu_shortcut {
-            presses.insert(0,(shortcut,true));
-            self.device=Device::Keyboard;
-            self.flash=Some((shortcut,now));
+        if let Some(shortcut) = menu_shortcut {
+            presses.insert(0, (shortcut.press, true));
+            self.device = Device::Keyboard;
+            self.flash = Some((shortcut.press, now));
         }
         if let Some(keyboard) = movie_guide {
             // Same live ROOT frame only. The cover already retired the entire
@@ -13714,6 +13759,9 @@ impl BigPicture {
             && (self.menu.as_ref().is_some_and(|m| m.wants_guide_reopen(&presses))
                 || self.quick_access.as_ref().is_some_and(|qa| qa.is_closing())
                     && presses.iter().any(|(p, _)| *p == Press::QuickAccess));
+        let menu_hint_before = self.configured_menu_hint_before(
+            menu_shortcut, &presses, root_nav_eligible && !root_return_replay, movie_guide.is_some(),
+        );
         let mut restored_note_focus = None;
         if self.menu.is_some() {
             if presses.iter().any(|(p, _)| *p == Press::QuickAccess) {
@@ -14172,6 +14220,9 @@ impl BigPicture {
             }
         }
         let root_drawer_changed = root_nav_eligible && root_drawer_before != self.root_drawer_owner();
+        if let Some(before) = menu_hint_before {
+            self.observe_configured_menu_hint(before, root_drawer_changed, root_drawer_reopening);
+        }
         let root_page_changed = self.page_focus_epoch != input_page_epoch
             && (top_level_route(&page) || top_level_route(&self.page()));
         let root_return_fenced = root_return_replay || (root_nav_eligible
@@ -18947,6 +18998,121 @@ mod layout_tests {
         assert_eq!(bp.steam_hint_context,C::Keyboard,"synthetic footer activation does not masquerade as pad");
         assert!(bp.effective_pad_mode(ButtonHintMode::Controller));
         assert!(!bp.effective_pad_mode(ButtonHintMode::Keyboard));
+    }
+
+    #[test]
+    fn w53_configured_root_menu_uses_physical_source_for_painted_hints() {
+        use egui::{Event, Key, Modifiers, Shape};
+        use input::menu_chords::{MenuChords, Which};
+        use steam_ui::glyphs::HintInputContext as Source;
+        fn has_text(shape: &Shape, expected: &str) -> bool {
+            match shape {
+                Shape::Text(text) => text.galley.text() == expected,
+                Shape::Vec(shapes) => shapes.iter().any(|shape| has_text(shape, expected)),
+                _ => false,
+            }
+        }
+        let defaults = MenuChords::default();
+        let remapped: MenuChords = serde_json::from_value(serde_json::json!({
+            "guide":{"key":"K","shift":true,"ctrl":true,"alt":false},
+            "quick":{"key":"Tab","shift":true,"ctrl":true,"alt":false},
+        })).unwrap();
+        assert!(remapped.get(Which::Guide).is_some());
+        let owner = crate::app::ScreenshotUiScope::synthetic(42, 7, Some(9));
+        for (pair, key, ctrl, action) in [
+            (&defaults, Key::Tab, false, Press::Guide),
+            (&remapped, Key::K, true, Press::Guide),
+            (&defaults, Key::Tab, true, Press::QuickAccess),
+        ] {
+            for (scale, labels) in [(1.0, ("Select", "Back")), (1.5, ("\u{9009}\u{62e9}", "\u{8fd4}\u{56de}"))] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut bp = BigPicture { active: true, deck_preview: true, ..Default::default() };
+                bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
+                let route = Some((owner, pair));
+                let mods = Modifiers { shift: true, ctrl, command: ctrl, ..Modifiers::NONE };
+                let chord = |physical: bool, pressed: bool| Event::Key {
+                    key, physical_key: physical.then_some(key), pressed, repeat: false,
+                    modifiers: if pressed { mods } else { Modifiers::NONE },
+                };
+                for stage in 0..=10 {
+                    let events = match stage {
+                        // Start with a real pad edge and an eligible neutral frame.
+                        1 | 4 | 6 | 8 => vec![chord(true, true)],
+                        2 | 5 | 7 | 9 => vec![chord(true, false), Event::ModifiersChanged(Modifiers::NONE)],
+                        3 => vec![chord(false, true)],
+                        _ => Vec::new(),
+                    };
+                    let expect_keyboard = matches!(stage, 6 | 8 | 9);
+                    let mut frame = ctx.run_ui(egui::RawInput {
+                        focused: true, screen_rect: Some(screen), events, ..Default::default()
+                    }, |ui| {
+                        let ctx = ui.ctx();
+                        if ctx.current_pass_index() != 0 { return; }
+                        if matches!(stage, 0 | 1 | 7 | 10) { bp.queued.push(Press::A); }
+                        let shortcut = bp.take_configured_root_menu(ctx, route);
+                        assert_eq!(shortcut.map(|edge| (edge.press, edge.physical)), match stage {
+                            3 => Some((action, false)),
+                            4 => None, // Same held chord after the synthetic accepted action.
+                            6 | 8 => Some((action, true)),
+                            _ => None,
+                        });
+                        assert!(bp.take_configured_root_menu(ctx, route).is_none(), "same ROOT frame never replays");
+                        let mut presses = bp.drain_presses(Vec::new(), stage as f64);
+                        if let Some(edge) = shortcut {
+                            presses.insert(0, (edge.press, true));
+                            bp.device = Device::Keyboard;
+                        }
+                        // A downstream cover or startup replacement must not gain
+                        // provenance even if the original router admitted the key.
+                        if stage == 6 {
+                            assert!(bp.configured_menu_hint_before(shortcut, &[], true, false).is_none());
+                            assert!(bp.configured_menu_hint_before(shortcut, &presses, false, false).is_none());
+                            if action == Press::Guide {
+                                assert!(bp.configured_menu_hint_before(shortcut, &presses, true, true).is_none());
+                            }
+                        }
+                        let before = bp.configured_menu_hint_before(shortcut, &presses, true, false);
+                        let drawer = bp.root_drawer_owner();
+                        if stage == 6 {
+                            if action == Press::Guide {
+                                bp.open_menu(stage as f64);
+                            } else {
+                                // Offline fixture: instantiate the exact drawer
+                                // without the outer live system refresh.
+                                bp.quick_access = Some(quick_access::QuickAccess::new(
+                                    stage as f64, quick_access::Section::System,
+                                ));
+                            }
+                        }
+                        if stage == 8 {
+                            if let Some(menu) = bp.menu.as_mut() {
+                                menu.input_steam_launcher_for_frame(&presses, stage as f64, nav_sound::PlaybackPolicy::SILENT);
+                            } else if let Some(qam) = bp.quick_access.as_mut() {
+                                qam.input(&presses, stage as f64);
+                            }
+                        }
+                        if let Some(before) = before {
+                            let drawer_changed = drawer != bp.root_drawer_owner();
+                            if stage == 6 { assert!(drawer_changed); }
+                            if stage == 8 { assert_ne!(before, bp.root_menu_hint_state(), "fresh menu chord closes its existing drawer"); }
+                            bp.observe_configured_menu_hint(before, drawer_changed, false);
+                        }
+                        assert_eq!(bp.steam_hint_context, if expect_keyboard { Source::Keyboard } else { Source::Pad });
+                        assert!(!bp.effective_pad_mode(ButtonHintMode::Keyboard));
+                        assert!(bp.effective_pad_mode(ButtonHintMode::Controller));
+                        let pad_mode = bp.effective_pad_mode(ButtonHintMode::Auto);
+                        steam_ui::chrome::draw_footer_items(&mut bp, ui, scale, screen, pad_mode,
+                            stage as f64, &[(Press::A, labels.0.into()), (Press::B, labels.1.into())]);
+                    });
+                    assert_eq!(frame.shapes.iter().any(|shape| has_text(&shape.shape, "Enter")), expect_keyboard);
+                    assert_eq!(frame.shapes.iter().any(|shape| has_text(&shape.shape, "Esc")), expect_keyboard);
+                    textures.finish(&mut frame);
+                }
+            }
+        }
     }
 
     #[test]

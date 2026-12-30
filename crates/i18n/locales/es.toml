@@ -7701,3 +7701,14 @@
 "Sale ended" = "Venta finalizada"
 "Not yet available" = "Aún no disponible"
 "Check result before retrying: capture cancelled after dispatch." = "Comprueba el resultado antes de reintentar: captura cancelada tras el envío."
+
+# Compact OSK labels for combined emoji when no exact glyph is available.
+"Heart" = "Corazón"
+"China flag" = "China"
+"Pride flag" = "Orgullo"
+"Dev" = "Prog."
+"Wave" = "Saludo"
+"Thumb up" = "Pulgar +"
+"Thumb down" = "Pulgar −"
+"Clap" = "Aplauso"
+"Thanks" = "Gracias"

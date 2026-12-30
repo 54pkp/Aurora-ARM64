@@ -259,7 +259,7 @@ pub(crate) fn paint_host_cap(
     swapped_ab: bool,
     scale: f32,
 ) {
-    paint_host_cap_with_shine(p, rect, cap, colors, focused, touched, family, swapped_ab, scale, None);
+    paint_host_cap_with_shine(p, rect, cap, colors, focused, touched, family, swapped_ab, scale, None, true);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -274,6 +274,7 @@ pub(crate) fn paint_host_cap_with_shine(
     swapped_ab: bool,
     scale: f32,
     shine_elapsed: Option<f64>,
+    show_badge: bool,
 ) {
     if !rect_is_finite(rect) || !rect.is_positive() {
         return;
@@ -425,11 +426,13 @@ pub(crate) fn paint_host_cap_with_shine(
         SteamOskActionPlacement::Centered
     };
     let mut badge_w = 0.0;
-    let mut painted_badge = false;
+    // Keep the original label placement and reserve even when only badge
+    // ink is suppressed, e.g. when a native trigger belongs to a touchpad.
+    let mut reserved_badge = false;
     if let Some((glyph, family)) = cap.badge.zip(family)
         && rect.width() >= 34.0 * s
     {
-        painted_badge = true;
+        reserved_badge = true;
         let box_rect = if ordinary_reference && action_placement != SteamOskActionPlacement::Centered {
             steam_osk_badge_rect(rect, action_placement, s)
         } else {
@@ -446,7 +449,7 @@ pub(crate) fn paint_host_cap_with_shine(
             .intersect(rect)
         };
         let badge_clip = clip.intersect(box_rect);
-        if badge_clip.is_positive() {
+        if show_badge && badge_clip.is_positive() {
             let badge_p = p.with_clip_rect(badge_clip);
             let glyph = remap_face(glyph, family, swapped_ab);
             if !ordinary_reference || !super::glyphs::paint_official_osk_badge(&badge_p, box_rect, glyph, family, focused) {
@@ -493,7 +496,7 @@ pub(crate) fn paint_host_cap_with_shine(
     let (anchor, align, text_area, max_w) =
         if ordinary_reference && action_placement != SteamOskActionPlacement::Centered {
             let (anchor, align, text_area) =
-                steam_osk_label_anchor(rect, action_placement, painted_badge, s);
+                steam_osk_label_anchor(rect, action_placement, reserved_badge, s);
             let avail_w = match action_placement {
                 SteamOskActionPlacement::LeftModifier => text_area.right() - anchor.x,
                 SteamOskActionPlacement::RightModifier => anchor.x - text_area.left(),
@@ -601,18 +604,55 @@ pub(crate) fn paint_emoji_inactive_arrow(p: &Painter, rect: Rect, label: &str, s
 /// Use the identical platform glyph/fitted name fallback in caps and holds.
 /// A joined emoji is never painted as separate misleading scalar fragments.
 pub(crate) fn paint_emoji_label(p: &Painter, rect: Rect, glyph: &str, name: &str, s: f32, ink: Color32) {
+    paint_emoji_label_for_language(p, rect, glyph, name, s, ink, i18n::language());
+}
+
+fn paint_emoji_label_for_language(
+    p: &Painter, rect: Rect, glyph: &str, name: &str, s: f32, ink: Color32, lang: i18n::Lang,
+) {
     let family = w::font_semibold(14.0).family;
+    if let Some((localized, compact)) = joined_emoji_labels(glyph, lang) {
+        // The installed bitmap rasterizer can return just the first scalar or
+        // its variation-selector glyph for a whole cluster. Color/ink alone
+        // therefore cannot prove a ZWJ sequence or selected tone. Until a
+        // renderer attests to the exact item, paint its name, not that bitmap.
+        extra_paint::paint_label_with_compact(p, rect, "", Some(&localized), Some(&compact), s, ink, family);
+        return;
+    }
     if paint_emoji_color_scalar(p, rect, glyph, s, ink, &family) { return; }
     let label = if glyph.chars().count() > 1 { "" } else { glyph };
-    let compact = match glyph {
-        "\u{1f44b}\u{1f3fb}" => Some("W1"),
-        "\u{1f44b}\u{1f3fc}" => Some("W2"),
-        "\u{1f44b}\u{1f3fd}" => Some("W3"),
-        "\u{1f44b}\u{1f3fe}" => Some("W4"),
-        "\u{1f44b}\u{1f3ff}" => Some("W5"),
-        _ => None,
+    extra_paint::paint_label(p, rect, label, Some(name), s, ink, family);
+}
+
+/// Only combinations in our key/pill catalog have these abbreviated names.
+/// Match the complete token: an unexpected tail must never borrow a label.
+fn joined_emoji_labels(glyph: &str, lang: i18n::Lang) -> Option<(String, String)> {
+    let mut chars = glyph.chars();
+    let first = chars.next()?;
+    let second = chars.next()?;
+    let suffix = chars.as_str();
+    let tone = matches!(second, '\u{1f3fb}'..='\u{1f3ff}')
+        .then(|| (b'1' + (second as u32 - 0x1f3fb) as u8) as char);
+    let (key, compact, tone) = match (first, second, suffix) {
+        ('\u{2764}', '\u{fe0f}', "") => ("Heart", "HT", None),
+        ('\u{1f1e8}', '\u{1f1f3}', "") => ("China flag", "CN", None),
+        ('\u{1f3f3}', '\u{fe0f}', "\u{200d}\u{1f308}") => ("Pride flag", "PF", None),
+        ('\u{1f469}', '\u{200d}', "\u{1f4bb}") => ("Dev", "DV", None),
+        ('\u{1f469}', _, "\u{200d}\u{1f4bb}") if tone.is_some() => ("Dev", "P", tone),
+        ('\u{1f44b}', _, "") if tone.is_some() => ("Wave", "W", tone),
+        ('\u{1f44d}', _, "") if tone.is_some() => ("Thumb up", "U", tone),
+        ('\u{1f44e}', _, "") if tone.is_some() => ("Thumb down", "D", tone),
+        ('\u{1f44f}', _, "") if tone.is_some() => ("Clap", "C", tone),
+        ('\u{1f64f}', _, "") if tone.is_some() => ("Thanks", "T", tone),
+        _ => return None,
     };
-    extra_paint::paint_label_with_compact(p, rect, label, Some(name), compact, s, ink, family);
+    let mut localized = i18n::tr_for_language(lang, key).to_owned();
+    let mut compact = compact.to_owned();
+    if let Some(tone) = tone {
+        localized.push(tone);
+        compact.push(tone);
+    }
+    Some((localized, compact))
 }
 
 fn paint_emoji_color_scalar(
@@ -790,6 +830,111 @@ pub(crate) fn paint_host_hints(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w53_emoji_joined_key_and_tint_have_distinguishable_ink() {
+        use std::{collections::HashSet, sync::Arc};
+
+        let dev = "\u{1f469}\u{200d}\u{1f4bb}";
+        let flag = "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}";
+        let fixed = [("\u{2764}\u{fe0f}", "Heart"), ("\u{1f1e8}\u{1f1f3}", "China"),
+            (dev, "Developer"), (flag, "Rainbow flag")];
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::empty();
+        fonts.font_data.insert("text".into(), Arc::new(egui::FontData::from_static(
+            include_bytes!("../../../../../crates/ui/assets/fonts/Inter-Regular.ttf"),
+        )));
+        fonts.families.insert(egui::FontFamily::Proportional, vec!["text".into()]);
+        ctx.set_fonts(fonts);
+        // Like the installed Linux rasterizer, many different exact clusters
+        // can return one identical colored bitmap. It is not identity proof.
+        ctx.add_glyph_rasterizer(egui::GlyphRasterizer::new("w53-shared-first-scalar", |req| {
+            let first = req.cluster.chars().next()?;
+            if !matches!(first, '\u{1f469}' | '\u{1f44b}' | '\u{1f642}') {
+                return None;
+            }
+            Some(egui::RasterizedGlyph {
+                bitmap: egui::GlyphBitmap {
+                    image: egui::ColorImage::filled([7, 8], Color32::RED),
+                    offset_px: vec2(0.0, -7.0),
+                    is_color: true,
+                },
+                advance_px: req.font_size_px,
+            })
+        }));
+        let mut textures = crate::test_textures::FrameTextures::default();
+        assert_eq!(joined_emoji_labels(dev, i18n::Lang::SimplifiedChinese).unwrap().0, "开发者");
+        assert_eq!(joined_emoji_labels(flag, i18n::Lang::SimplifiedChinese).unwrap().0, "彩虹旗");
+        assert!(joined_emoji_labels("\u{1f469}\u{1f3fb}\u{200d}\u{1f4bb}X", i18n::Lang::English).is_none());
+        // Force the compact-code fit itself in a much smaller cap. With only
+        // Inter available the CJK name cannot lend either tofu or colored art.
+        let cap = Rect::from_min_size(pos2(8.0, 8.0), vec2(11.0, 14.0));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_emoji_label_for_language(ui.painter(), cap, "\u{1f469}\u{1f3ff}\u{200d}\u{1f4bb}", "Developer 5", 1.5, Color32::WHITE, i18n::Lang::SimplifiedChinese);
+            paint_emoji_label(ui.painter(), cap.translate(vec2(20.0, 0.0)), "\u{1f642}", "Smile", 1.0, Color32::WHITE);
+        });
+        textures.finish(&mut out);
+        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+            if t.galley.job.text == "P5" && shape.clip_rect == cap
+                && cap.contains_rect(t.galley.mesh_bounds.translate(t.pos.to_vec2())))));
+        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+            if t.galley.job.text == "\u{1f642}" && t.galley.rows[0].row.glyphs[0].is_color)));
+        for (width, scale, lang) in [
+            (1353.5, 1.0, i18n::Lang::English),
+            (390.0, 1.5, i18n::Lang::SimplifiedChinese),
+        ] {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 600.0));
+            let panel = Rect::from_min_max(pos2(0.0, 330.0), screen.max);
+            let grid = layout_emoji_panel(panel, 8, scale);
+            let mut families: Vec<Vec<(String, String)>> =
+                vec![fixed.into_iter().map(|(glyph, name)| (glyph.to_owned(), name.to_owned())).collect()];
+            for (base, names) in [
+                ('\u{1f44b}', ["Light wave", "Light-mid", "Mid wave", "Mid-dark", "Dark wave"]),
+                ('\u{1f44d}', ["Like 1", "Like 2", "Like 3", "Like 4", "Like 5"]),
+                ('\u{1f44e}', ["Dislike 1", "Dislike 2", "Dislike 3", "Dislike 4", "Dislike 5"]),
+                ('\u{1f44f}', ["Clap 1", "Clap 2", "Clap 3", "Clap 4", "Clap 5"]),
+                ('\u{1f64f}', ["Thanks 1", "Thanks 2", "Thanks 3", "Thanks 4", "Thanks 5"]),
+                ('\u{1f469}', ["Developer 1", "Developer 2", "Developer 3", "Developer 4", "Developer 5"]),
+            ] {
+                families.push(('\u{1f3fb}'..='\u{1f3ff}').zip(names).map(|(tone, name)| {
+                    let item = if base == '\u{1f469}' { format!("{base}{tone}\u{200d}\u{1f4bb}") }
+                        else { format!("{base}{tone}") };
+                    (item, name.to_owned())
+                }).collect());
+            }
+            let anchor = grid.grid_slots[0];
+            let tints = layout_emoji_tint_popup(anchor, screen, scale).unwrap();
+            let mut seen = HashSet::new();
+            for (family, items) in families.into_iter().enumerate() {
+                let caps = if family == 0 { &grid.grid_slots } else { &tints.pills };
+                let expected: Vec<_> = items.iter().zip(caps).map(|((item, name), cap)| {
+                    // The actual popup gives the painter its inset cap.
+                    let cap = if family == 0 { *cap } else { cap.shrink2(vec2(3.0*scale, 5.0*scale)) };
+                    (item, name, cap, joined_emoji_labels(item, lang).unwrap())
+                }).collect();
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    if family == 0 {
+                        let sample = ui.painter().layout_no_wrap(dev.to_owned(), egui::FontId::proportional(14.0), Color32::WHITE);
+                        assert!(sample.rows.iter().flat_map(|r| &r.row.glyphs).any(|g| g.is_color));
+                    }
+                    for (item, name, cap, _) in &expected {
+                        paint_emoji_label_for_language(ui.painter(), *cap, item, name, scale, Color32::WHITE, lang);
+                    }
+                });
+                textures.finish(&mut out);
+                for (item, _, cap, (localized, compact)) in expected {
+                    let text = out.shapes.iter().find_map(|shape| {
+                        let egui::Shape::Text(text) = &shape.shape else { return None };
+                        (shape.clip_rect == cap).then_some(text)
+                    }).expect("every registered joined item has visible ink");
+                    assert!(text.galley.job.text == localized || text.galley.job.text == compact, "{item}");
+                    assert!(cap.contains_rect(text.galley.mesh_bounds.translate(text.pos.to_vec2())));
+                    assert!(seen.insert(text.galley.job.text.clone()), "different items must not borrow the same label");
+                }
+            }
+        }
+
+    }
 
     #[test]
     fn mt28_dock_fraction_and_opacity_follow_distinct_keyframes() {

@@ -1768,7 +1768,23 @@ pub(crate) fn paint_label_with_compact(
     let clip = rect.intersect(p.clip_rect());
     if !clip.is_positive() { return; }
     let fitted = label_layout(p, rect, glyph, fallback, scale, ink, fallback_family.clone())
-        .or_else(|| compact.and_then(|name| label_layout(p, rect, "", Some(name), scale, ink, fallback_family)));
+        .or_else(|| compact.and_then(|name| {
+            let primary = FontFamily::Proportional;
+            let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+            let size = (14.0 * s).clamp(9.0, 18.0);
+            // The full name path keeps its readability floor. Only an
+            // explicit, short identity code may use smaller measured ink:
+            // a narrow cap must not become indistinguishable from a blank.
+            std::iter::once(&fallback_family)
+                .chain((fallback_family != primary).then_some(&primary))
+                .find_map(|family| {
+                    [size, 9.0, 7.0, 6.0].into_iter().find_map(|size| {
+                        has_complete_glyphs(p, family, size, name)
+                            .then(|| p.layout_no_wrap(name.to_owned(), FontId::new(size, family.clone()), ink))
+                            .and_then(|galley| centered_ink(rect, galley))
+                    })
+                })
+        }));
     if let Some((at, galley)) = fitted {
         p.with_clip_rect(clip).galley(at, galley, ink);
     }
