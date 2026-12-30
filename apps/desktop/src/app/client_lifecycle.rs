@@ -575,6 +575,14 @@ pub(crate) enum RecentRecordingState {
     Failed { reason: RecordingSaveFailure },
 }
 
+// One process-local presentation receipt. Unlike the capture capability it
+// may survive a focus/suspend fence, but never an actor or different game.
+struct SettingsSaveReentry {
+    scope: RecordingScope,
+    job: u64,
+    terminal: Option<(RecentRecordingState, Instant)>,
+}
+
 struct SealedTail {
     scope: RecordingScope,
     expires: Instant,
@@ -600,6 +608,7 @@ pub(crate) struct RecordingUiLifecycle {
     // terminal receipt and does not retire the real busy/publication fence.
     pending_cancel_admitted: bool,
     last_recent: Option<(RecordingScope, RecentRecordingState, Instant)>,
+    settings_save_reentry: Option<SettingsSaveReentry>,
     terminal: TerminalCursor,
     published: VecDeque<(u32, u64)>,
     publish_revision: u64,
@@ -618,6 +627,7 @@ impl RecordingUiLifecycle {
             self.published.clear();
             self.pending_recent = None;
             self.last_recent = None;
+            self.settings_save_reentry = None;
             self.revoke();
         }
         self.bind(owner, launch) || generation_changed
@@ -634,6 +644,11 @@ impl RecordingUiLifecycle {
     pub(crate) fn bind(&mut self, owner: Option<u64>, launch: Option<RecordingIdentity>) -> bool {
         let owner_changed = self.owner != owner;
         let changed = owner_changed || self.launch != launch;
+        if owner_changed || self.settings_save_reentry.as_ref().is_some_and(|job|
+            launch.is_some_and(|launch| identity(&job.scope) != launch))
+        {
+            self.settings_save_reentry = None;
+        }
         if owner_changed {
             self.owner = owner;
             self.terminal = TerminalCursor::default();
@@ -655,6 +670,9 @@ impl RecordingUiLifecycle {
     pub(crate) fn observe(&mut self, scope: &RecordingScope) {
         if Some(identity(scope)) == self.launch {
             if self.target.as_ref() != Some(scope) {
+                if self.settings_save_reentry.as_ref().is_some_and(|job| &job.scope != scope) {
+                    self.settings_save_reentry = None;
+                }
                 self.manual_key.retire_wrong_scope(scope);
                 self.last_recent = None;
                 if self.sealed.as_ref().is_some_and(|tail| &tail.scope != scope) {
@@ -887,6 +905,9 @@ impl RecordingUiLifecycle {
         }
         self.last_recent = None;
         self.pending_visible = self.target.as_ref() == Some(&scope) && Some(identity(&scope)) == self.launch;
+        self.settings_save_reentry = (job_id != 0 && scope.valid() && self.login_generation != 0
+            && self.owner == Some(scope.account) && self.pending_visible)
+            .then(|| SettingsSaveReentry { scope: scope.clone(), job: job_id, terminal: None });
         self.pending_recent = Some((scope, job_id));
         self.pending_cancel_admitted = false;
     }
@@ -946,6 +967,18 @@ impl RecordingUiLifecycle {
     /// Clear the genuine worker busy fence even if its presentation retired.
     pub(crate) fn record_recent_terminal(&mut self, scope: &RecordingScope, job_id: u64,
         result: Result<u64, RecordingSaveFailure>, now: Instant) -> bool {
+        let terminal = match result {
+            Ok(duration_ms) if duration_ms != 0 => RecentRecordingState::Saved { duration_ms },
+            Ok(_) => RecentRecordingState::Failed { reason: RecordingSaveFailure::PublicationUnconfirmed },
+            Err(reason) => RecentRecordingState::Failed { reason },
+        };
+        if let Some(reentry) = self.settings_save_reentry.as_mut().filter(|entry|
+            entry.job == job_id && &entry.scope == scope && entry.terminal.is_none())
+        {
+            // The existing ROOT receipt boundary already validated success.
+            // Retaining it here does not resurrect QAM notices or grants.
+            reentry.terminal = Some((terminal, now));
+        }
         if !self.pending_recent.as_ref().is_some_and(|(expected, id)| expected == scope && *id == job_id) {
             return false;
         }
@@ -954,18 +987,30 @@ impl RecordingUiLifecycle {
         let visible = std::mem::take(&mut self.pending_visible)
             && self.target.as_ref() == Some(scope) && Some(identity(scope)) == self.launch;
         if !visible { return false; }
-        let state = match result {
-            Ok(duration_ms) if duration_ms != 0 => RecentRecordingState::Saved { duration_ms },
-            Ok(_) => RecentRecordingState::Failed { reason: RecordingSaveFailure::PublicationUnconfirmed },
-            Err(reason) => RecentRecordingState::Failed { reason },
-        };
-        self.last_recent = Some((scope.clone(), state, now));
+        self.last_recent = Some((scope.clone(), terminal, now));
         true
     }
 
     #[cfg(test)]
     pub(crate) fn record_recent_result(&mut self, scope: &RecordingScope, job_id: u64, duration_ms: Option<u64>) {
         self.record_recent_terminal(scope, job_id, duration_ms.ok_or(RecordingSaveFailure::Unknown), Instant::now());
+    }
+
+    /// Settings-only readback. The caller must supply a currently authenticated
+    /// launch, even after a reversible absent launch during suspend.
+    pub(crate) fn settings_save_reentry(
+        &self, launch: RecordingIdentity, login: u64, now: Instant,
+    ) -> Option<(&RecordingScope, u64, RecentRecordingState)> {
+        if !self.matches_session(launch.0, login, Some(launch)) { return None; }
+        let entry = self.settings_save_reentry.as_ref().filter(|entry|
+            identity(&entry.scope) == launch
+                && self.target.as_ref().is_none_or(|target| target == &entry.scope))?;
+        let state = match entry.terminal {
+            Some((state, at)) if now.checked_duration_since(at)? < RECENT_FEEDBACK_WINDOW => state,
+            Some(_) => return None,
+            None => RecentRecordingState::Saving,
+        };
+        Some((&entry.scope, entry.job, state))
     }
 
     pub(crate) fn recent_state_at(&self, launch: Option<RecordingIdentity>, now: Instant) -> Option<RecentRecordingState> {
@@ -1015,6 +1060,60 @@ impl RecordingUiLifecycle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_settings_save_reentry_is_same_job_and_never_restores_cancel_after_suspend() {
+        use RecentRecordingState::{Failed, Saved, Saving};
+        let actor = scope(4, 9, "fictional-output");
+        let launch = identity(&actor);
+        let now = Instant::now();
+        let mut ui = RecordingUiLifecycle::default();
+        ui.bind_session(Some(4), 7, Some(launch));
+        ui.observe(&actor);
+        assert!(ui.settings_save_reentry(launch, 7, now).is_none()); // cold
+        ui.record_recent_admission(actor.clone(), 8, false);
+        assert_eq!(ui.settings_save_reentry(launch, 7, now), Some((&actor, 8, Saving)));
+        ui.bind_session(Some(4), 7, None);
+        assert!(ui.settings_save_reentry(launch, 7, now).is_none());
+        assert!(!ui.record_recent_terminal(&actor, 8, Err(RecordingSaveFailure::Authorization), now));
+        ui.bind_session(Some(4), 7, Some(launch));
+        assert_eq!(ui.settings_save_reentry(launch, 7, now),
+            Some((&actor, 8, Failed { reason: RecordingSaveFailure::Authorization })));
+        assert!(ui.pending_qam_save(launch, 7).is_none());
+        ui.observe(&actor);
+        ui.record_recent_admission(actor.clone(), 9, false);
+        assert!(!ui.record_recent_terminal(&actor, 8, Ok(30_000), now));
+        assert!(!ui.request_qam_save_cancel(launch, 7, &actor, 8, || panic!("old job")));
+        assert_eq!(ui.settings_save_reentry(launch, 7, now), Some((&actor, 9, Saving)));
+        assert!(ui.record_recent_terminal(&actor, 9, Ok(30_000), now));
+        assert_eq!(ui.settings_save_reentry(launch, 7, now), Some((&actor, 9, Saved { duration_ms: 30_000 })));
+        assert!(ui.settings_save_reentry(launch, 7, now + RECENT_FEEDBACK_WINDOW).is_none());
+        ui.bind_session(Some(4), 8, Some(launch));
+        assert!(ui.settings_save_reentry(launch, 8, now).is_none());
+    }
+
+    #[test]
+    fn w52_settings_save_reentry_retires_old_output_owner_or_game() {
+        let original = scope(4, 9, "fictional-output");
+        let launch = identity(&original);
+        let now = Instant::now();
+        for change in 0..3 {
+            let mut ui = RecordingUiLifecycle::default();
+            ui.bind_session(Some(4), 7, Some(launch));
+            ui.observe(&original);
+            ui.record_recent_admission(original.clone(), 8, false);
+            match change {
+                0 => ui.observe(&scope(4, 9, "different-output")),
+                1 => { ui.bind_session(Some(5), 7, Some((5, launch.1, launch.2))); }
+                _ => { ui.bind_session(Some(4), 7, Some((4, launch.1 + 1, launch.2))); }
+            }
+            ui.bind_session(Some(4), 7, Some(launch));
+            ui.observe(&original);
+            assert!(ui.settings_save_reentry(launch, 7, now).is_none());
+            assert!(!ui.record_recent_terminal(&original, 8, Ok(30_000), now));
+            assert!(ui.settings_save_reentry(launch, 7, now).is_none());
+        }
+    }
 
     fn scope(owner: u64, session: u64, output: &str) -> RecordingScope {
         RecordingScope { account: owner, app_id: 77, session, output: output.into() }

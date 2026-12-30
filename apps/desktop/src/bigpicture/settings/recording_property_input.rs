@@ -21,6 +21,74 @@ fn recording_property_try_observe<T, R>(manager: Option<&Mutex<T>>,
     Some(project(&guard))
 }
 
+/// Shared passive readback for Properties and Settings. The exact worker
+/// record cannot be synthesized from a global Saving flag or cold disk note.
+pub(in crate::bigpicture) struct SettingsSaveFeedback {
+    pub label: String,
+    pub busy: bool,
+    pub cancel: Option<SettingsSaveCancel>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::bigpicture) struct SettingsSaveCancel {
+    scope: crate::bigpicture::system::recording::RecordingScope,
+    login: u64,
+    job: u64,
+}
+
+impl SettingsSaveCancel {
+    pub(in crate::bigpicture) fn witness(&self) -> Id {
+        Id::new((self.scope.account, self.scope.app_id, self.scope.session,
+            self.scope.output.as_str(), self.login, self.job))
+    }
+
+    pub(in crate::bigpicture) fn request(&self, app: &mut SteamApp) -> bool {
+        let Some(launch) = recording_identity(app).filter(|launch|
+            *launch == (self.scope.account, self.scope.app_id, self.scope.session)) else { return false; };
+        if app.state.launch_epoch != self.login || app.recording_private_surface()
+            || app.recording_ui.has_review() { return false; }
+        app.recording_ui.request_qam_save_cancel(launch, self.login, &self.scope, self.job, || {
+            RecordingManager::try_global().and_then(|global| global.try_lock().ok())
+                .is_some_and(|manager| manager.try_cancel_qam_save_job(&self.scope, self.job))
+        })
+    }
+}
+
+pub(in crate::bigpicture) fn observed_settings_save(
+    app: &SteamApp, game: Option<AppId>,
+) -> Option<SettingsSaveFeedback> {
+    use crate::bigpicture::system::recording::SaveJobPhase;
+    if app.recording_private_surface() { return None; }
+    let launch = recording_identity(app).filter(|launch| game.is_none_or(|game| launch.1 == game))?;
+    let login = app.state.launch_epoch;
+    let (scope, job, state) = app.recording_ui.settings_save_reentry(launch, login, Instant::now())?;
+    let mut cancel = None;
+    let busy = matches!(state, RecentRecordingState::Saving);
+    let label = match state {
+        RecentRecordingState::Saving => {
+            let manager = RecordingManager::try_global()?.try_lock().ok()?;
+            let phase = manager.try_recording_save_phase(scope, job)?;
+            if phase.can_cancel() && !app.recording_ui.has_review()
+                && app.recording_ui.pending_qam_save(launch, login) == Some((scope, job, false))
+                && manager.try_qam_save_job_phase(scope, job).is_some_and(SaveJobPhase::can_cancel)
+            {
+                cancel = Some(SettingsSaveCancel { scope: scope.clone(), login, job });
+            }
+            if phase == SaveJobPhase::Cancelling {
+                i18n::t!("Cancelling recording save…").to_owned()
+            } else {
+                i18n::t!("Saving recording clip…").to_owned()
+            }
+        }
+        RecentRecordingState::Saved { duration_ms } => {
+            let seconds = format!("{:.1}", duration_ms as f64 / 1000.0);
+            i18n::t!("Clip saved locally ({seconds}s)", seconds = seconds).to_owned()
+        },
+        RecentRecordingState::Failed { reason } => reason.message().to_owned(),
+    };
+    Some(SettingsSaveFeedback { label, busy, cancel })
+}
+
 pub(in crate::bigpicture) fn try_recording_property_config() -> Option<(RecordingMode, u16)> {
     recording_property_try_observe(RecordingManager::try_global(), |manager|
         (manager.config().mode, manager.config().buffer_minutes))

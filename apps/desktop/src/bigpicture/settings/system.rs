@@ -7226,11 +7226,15 @@ fn recording_recovery_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> V
 
 pub(super) fn game_recording_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Vec<Row> {
     let viewer = recording_settings_viewer(bp, f);
+    let target = crate::bigpicture::recording_identity(f.app)
+        .filter(|launch| Some(launch.0) == viewer && !f.app.recording_private_surface()
+            && f.app.recording_ui.matches_session(launch.0, f.app.state.launch_epoch, Some(*launch)))
+        .and_then(|launch| f.app.recording_ui.target(Some(launch)));
     #[cfg(not(target_os = "linux"))]
     let _ = ctx;
     let (cfg, recording_status, hardware_available, encoder_readback) = {
-        let mut mgr = recording::RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
-        (mgr.config().clone(), mgr.display_status(), mgr.hardware_encoding_available(),
+        let mgr = recording::RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+        (mgr.config().clone(), mgr.scoped_settings_status(target).to_owned(), mgr.hardware_encoding_available(),
             viewer.and_then(|owner| mgr.recording_encoder_readback(owner)))
     };
     let mode_idx = RECORDING_MODES
@@ -7256,6 +7260,10 @@ pub(super) fn game_recording_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Contex
             mode_idx == 0,
             mode_idx + 1 >= RECORDING_MODES.len(),
             menu_step(RECORDING_MODES.map(recording_mode_label), Some(mode_idx), |_, f, _, change| {
+                let target = crate::bigpicture::recording_identity(f.app)
+                    .filter(|launch| !f.app.recording_private_surface()
+                        && f.app.recording_ui.matches_session(launch.0, f.app.state.launch_epoch, Some(*launch)))
+                    .and_then(|launch| f.app.recording_ui.target(Some(launch)));
                 let mut mgr = recording::RecordingManager::global()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
@@ -7266,7 +7274,7 @@ pub(super) fn game_recording_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Contex
                  };
                 let mode = next_cfg.mode;
                 let result = mgr.update_config(next_cfg);
-                if let Some(message) = recording_mode_feedback(mode, result, || mgr.display_status()) {
+                if let Some(message) = recording_mode_feedback(mode, result, || mgr.scoped_settings_status(target).to_owned()) {
                     f.actions.push(Action::Toast(message));
                 }
             }),
