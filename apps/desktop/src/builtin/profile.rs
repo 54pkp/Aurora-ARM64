@@ -289,6 +289,7 @@ impl Extension for Profile {
         match event {
             client::Event::Profile(p) => { self.requested.remove(&p.steam_id); }
             client::Event::PlayerGames { steam_id, .. } => { self.games_requested.remove(steam_id); }
+            client::Event::Showcases { steam_id, .. } => { self.showcase_requested.remove(steam_id); }
             client::Event::Reviews { steam_id, page, .. } => { self.lists_requested.remove(&(*steam_id, Section::Reviews, *page)); }
             client::Event::Connecting | client::Event::LoginCancelled
             | client::Event::Link(client::Link::Offline | client::Link::Reconnecting { .. }) => self.retire_alias_menu(),

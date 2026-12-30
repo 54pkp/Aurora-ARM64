@@ -246,11 +246,6 @@ impl Profile {
         }
     }
 
-    pub(super) fn page_read_waiting(&self, state: &client::State, id: SteamId) -> bool {
-        self.page_reads.scope.is_some() && self.page_reads.scope == page_scope(state)
-            && self.page_reads.waiting(id, i18n::language().steam_name(), Instant::now())
-    }
-
     pub(super) fn page_read_notice(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx,
         id: SteamId, readout: &ProfilePageReadout)
     {
