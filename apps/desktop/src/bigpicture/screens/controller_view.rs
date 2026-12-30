@@ -525,6 +525,16 @@ fn close(bp: &mut BigPicture) -> bool {
     finish_view(bp, true)
 }
 
+// The overview is also painted behind an overlay. A matching game/visit is
+// not authority to take focus from an OSK, drawer, or its retiring frame.
+fn may_restore_view_parent(bp: &BigPicture, ctx: &Context) -> bool {
+    owner_is_foreground(bp)
+        && bp.game_gear_menu.is_none() && bp.library_filter_drawer.is_none()
+        && bp.shortcut_picker.is_none() && !bp.guide_chord_sheet
+        && !bp.chat_input_blocked && !bp.is_lock_screen_active()
+        && bp.root_return_frame != Some(ctx.cumulative_frame_nr())
+}
+
 fn finish_view(bp: &mut BigPicture, restore_parent: bool) -> bool {
     let state = &mut bp.settings.layout_view;
     let Some(view) = state.active.take() else { return false };
@@ -535,7 +545,9 @@ fn finish_view(bp: &mut BigPicture, restore_parent: bool) -> bool {
     state.return_to = None;
     state.return_device = None;
     state.browse_pending = None;
-    if restore_parent && bp.page() == Page::Controller(view.origin.visit.game) {
+    if restore_parent && bp.page() == Page::Controller(view.origin.visit.game)
+        && may_restore_view_parent(bp, &view.context)
+    {
         let game = view.origin.visit.game;
         bp.settings.layout_view.return_to = Some(view.origin.clone());
         if let Some(devices) = view.devices {
@@ -740,7 +752,12 @@ fn apply_return_with(
     let device = bp.settings.layout_view.return_device.take();
     if let Some(current) = origin.filter(|current| returned.as_ref() == Some(*current)) {
         let game = current.visit.game;
-        if bp.page() == Page::Controller(game) {
+        // Consume before checking the foreground: a covered or retired
+        // ticket cannot replay when its competing overlay later closes.
+        if bp.page() == Page::Controller(game)
+            && bp.settings.layout_view.closed_context.as_ref()
+                .is_some_and(|ctx| may_restore_view_parent(bp, ctx))
+        {
             let position = if let Some(device) = device {
                 if continuity(bp, &device) { device.scroll } else { (0.0, 0.0) }
             } else {
@@ -1696,6 +1713,70 @@ mod tests {
         });
         accepted.textures_delta.clear();
         assert!(is_open(&bp));
+    }
+
+    #[test]
+    fn m25g_return_ticket_does_not_take_drawer_or_osk_focus_or_replay_after_close() {
+        let ctx = Context::default();
+        let frame = ctx.cumulative_frame_nr();
+        let fresh = Id::unique("m25g-foreground-owner");
+        for mask in 0u8..8 {
+            let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+            bp.settings.layout_view.closed_context = Some(ctx.clone());
+            bp.settings.layout_view.return_to = Some(origin.clone());
+            bp.settings.layout_view.return_device = Some(DeviceViewReturn {
+                devices: ViewDevices(Vec::new()), requested: None, scroll: (28.0, 40.0),
+            });
+            bp.focus.current = Some(fresh);
+            bp.preferred = Some(fresh);
+            let scroll = bp.scroller("page");
+            (scroll.pos, scroll.target) = (5.0, 7.0);
+            if mask & 1 != 0 {
+                bp.menu = Some(crate::bigpicture::menu::Menu::new(0.0));
+            }
+            if mask & 2 != 0 {
+                bp.activate_product.open(origin.visit.owner, frame);
+                bp.activate_product.open_osk();
+                assert!(bp.osk_open());
+            }
+            if mask & 4 != 0 {
+                bp.root_return_frame = Some(frame);
+            }
+            let mut checked_device = false;
+            apply_return_with(&mut bp, Some(&origin), |_, _| {
+                checked_device = true;
+                true
+            });
+            assert_eq!(checked_device, mask == 0);
+            let expected = if mask == 0 { opener_id(origin.visit.game) } else { fresh };
+            let expected_scroll = if mask == 0 { (28.0, 40.0) } else { (5.0, 7.0) };
+            assert_eq!((bp.focus.current, bp.preferred), (Some(expected), Some(expected)));
+            let scroll = bp.scroller("page");
+            assert_eq!((scroll.pos, scroll.target), expected_scroll);
+            assert!(bp.settings.layout_view.return_to.is_none());
+            assert!(bp.settings.layout_view.return_device.is_none());
+            bp.menu = None;
+            bp.activate_product.close();
+            bp.root_return_frame = None;
+            bp.focus.current = Some(fresh);
+            apply_return_with(&mut bp, Some(&origin), |_, _| panic!("retired device ticket"));
+            assert_eq!(bp.focus.current, Some(fresh));
+        }
+    }
+
+    #[test]
+    fn m25g_covered_view_retirement_does_not_install_its_eager_opener() {
+        let ctx = Context::default();
+        let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+        assert!(begin(&mut bp, &ctx, origin, &BindingChoice::Auto, "Fixture", None));
+        bp.menu = Some(crate::bigpicture::menu::Menu::new(0.0));
+        let fresh = Id::unique("m25g-other-owner");
+        bp.focus.current = Some(fresh);
+        bp.preferred = Some(fresh);
+        assert!(close(&mut bp));
+        assert!(!is_open(&bp));
+        assert!(bp.settings.layout_view.return_to.is_none());
+        assert_eq!((bp.focus.current, bp.preferred), (Some(fresh), Some(fresh)));
     }
 
     #[test]
