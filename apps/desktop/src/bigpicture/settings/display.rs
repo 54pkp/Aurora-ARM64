@@ -2012,7 +2012,7 @@ fn magnifier_scale_row(cfg: &accessibility::AccessibilityConfig, visit: u64, ena
         let notify = ctx.clone();
         match LensWrite::start(scope, current_wake_epoch(), &bp.settings.accessibility_cfg, shown, next,
             move || notify.request_repaint(), display_ergonomics::commit_magnifier_appearance) {
-            Ok(job) => ctx.data_mut(|d| d.insert_temp(lens_write_key(), job)),
+            Ok(job) => { ctx.data_mut(|d| d.insert_temp(lens_write_key(), job)); }
             Err(error) => display_save_error(f.actions, t!("Could not save accessibility settings."), error),
         }
         ctx.request_repaint();
