@@ -45,6 +45,15 @@ pub(super) fn catalog_visible_row(rows: &[super::Item], item: &super::Item, tab:
     super::catalog_matches(query,&[&label,&value]).then_some(index)
 }
 
+/// The Current card is a descriptor of the exact readback, not a
+/// first-title hit in a catalogue that may have changed during the read.
+pub(super) fn current_catalog_index(rows: &[super::Item], saved: &BindingChoice,
+    evidence: &super::ChooserEvidence) -> Option<usize> {
+    let mut matches = rows.iter().enumerate().filter(|(_, item)| &item.choice == saved);
+    let (index, item) = matches.next()?;
+    (matches.next().is_none() && evidence.selected_item(item)).then_some(index)
+}
+
 pub(super) fn template_matches(query: &str, tpl: super::ControllerTemplateId) -> bool {
     super::catalog_matches(query, &[i18n::tr(tpl.name_en()), i18n::tr(tpl.template().description_en),
         tpl.name_en(), tpl.template().description_en])
@@ -138,12 +147,32 @@ pub(super) fn personal_copy_review_matches(choice: &BindingChoice, expected: &su
 }
 
 impl super::Picker {
+    /// The local cache reread must not discard the live read-only page/cursor
+    /// when returning from an exact Community card. All other loading paths
+    /// still drop the old token; the broker's weak reference fences late replies.
+    pub(super) fn reload_return_catalog(&mut self, load: impl FnOnce(&mut Self)) {
+        let live = if self.view == super::View::Templates && self.choose_tab == 3
+            && self.return_catalog.as_ref().is_some_and(|opener| opener.tab == 3) {
+            self.live_community.take()
+        } else { None };
+        load(self);
+        if self.view == super::View::Loading {
+            self.live_community = live;
+        }
+    }
+
     /// A preview is opened for the controller roster on which the card was
     /// chosen. A replacement endpoint must not inherit its receiver, visible
     /// action set, confirm target or return-focus ticket, even at equal count.
     pub(super) fn retire_catalog_device_preview(&mut self) {
         use super::View;
+        // A same-count controller replacement must retire the broker's
+        // pending page even if there was no selected cache card or preview.
+        self.live_community = None;
         self.return_catalog = None;
+        self.return_template = None;
+        self.return_template_opener = None;
+        self.return_personal_catalog = None;
         let Some(opener) = self.catalog_opener.take() else { return };
         if !matches!(self.view, View::Loading | View::Preview | View::Confirm
             | View::Verified | View::CachedCommunity | View::Failed) { return; }
@@ -310,6 +339,55 @@ mod tests {
             assert!(tx.send(Reply::Checked(true)).is_err());
             assert!(!picker.selection.commit(visit, &BindingChoice::Auto, |_| panic!("no implicit Apply")));
         }
+    }
+
+    #[test]
+    fn m26e_community_back_keeps_exact_page_ticket_until_roster_replacement() {
+        use super::super::{CatalogOpener, CalDevice, Item, Picker, Reply, View, game_input};
+        let visit = Visit { owner: 1, game: 9, opened: 2 };
+        let scope = NativeCommunityScope { owner: visit.owner, app: visit.game, login: 3,
+            ui_login: 4, visit: visit.opened };
+        let token = Arc::new(());
+        let retired = Arc::downgrade(&token);
+        let item = Item { choice: BindingChoice::Community(21), title: "Twin".into(), kind: "pad".into() };
+        let device = CalDevice { id: "fixture".into(), name: "Synthetic".into(), backend: "SDL3",
+            vendor: 1, product: 2, slot: Some(0), transport: client::ConnectionKind::Unknown, key: "fixture".into() };
+        let mut picker = Picker { view: View::CachedCommunity, choose_tab: 3,
+            pads: Some(1), input_roster: Some(Some(vec![(device.clone(), Some(7))])),
+            live_community: Some(LiveBrowse { scope, token, failed: false }),
+            catalog_opener: Some(CatalogOpener { item: item.clone(), visit, login: (3, 4), tab: 3, scroll: 120.0 }),
+            ..Default::default() };
+        assert!(picker.back() && picker.catalog_refresh_pending);
+        assert_eq!(picker.return_catalog.as_ref().unwrap().scroll, 120.0);
+        assert!(picker.back() && picker.view == View::Templates, "duplicate Back before restore cannot leave the chooser");
+        let (tx, rx) = std::sync::mpsc::channel();
+        picker.after_catalog_tab = Some(3);
+        picker.reload_return_catalog(|p| { p.switch(View::Loading); p.pending = Some(rx); });
+        assert!(retired.upgrade().is_some(), "same visit retains accumulated broker pages");
+        tx.send(Reply::Items(vec![item.clone()], game_input::CommunityCache::Present)).unwrap_or_else(|_| panic!("local reload"));
+        picker.poll();
+        assert!(picker.view == View::Templates);
+        assert_eq!(picker.return_catalog.as_ref().unwrap().return_position(&picker.selection.items), (Some(0), 120.0));
+        assert!(retired.upgrade().is_some());
+        assert!(picker.sync_device_roster(1, Some(vec![(device, Some(8))])));
+        assert!(retired.upgrade().is_none(), "late page from old controller has no live ticket");
+        assert!(picker.return_catalog.is_none() && picker.live_community.is_none());
+    }
+
+    #[test]
+    fn m26e_current_card_requires_exact_unique_readback_not_same_title() {
+        use super::super::{ChooserEvidence, Item};
+        let choice = BindingChoice::Community(21);
+        let row = Item { choice: choice.clone(), title: "Twin".into(), kind: "pad".into() };
+        let twin = Item { choice: BindingChoice::Community(22), ..row.clone() };
+        let changed = Item { kind: "other".into(), ..row.clone() };
+        let evidence = ChooserEvidence { selected: Some(choice.clone()), title: Some(row.title.clone()),
+            kind: Some(row.kind.clone()), ..Default::default() };
+        assert_eq!(current_catalog_index(&[twin.clone(), row.clone()], &choice, &evidence), Some(1));
+        assert_eq!(current_catalog_index(&[twin], &choice, &evidence), None);
+        assert_eq!(current_catalog_index(&[changed], &choice, &evidence), None);
+        assert_eq!(current_catalog_index(&[row.clone(), row.clone()], &choice, &evidence), None);
+        assert_eq!(current_catalog_index(&[row], &choice, &ChooserEvidence::default()), None);
     }
 
     #[test]
