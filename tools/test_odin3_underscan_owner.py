@@ -155,8 +155,8 @@ class OwnerSourceTests(unittest.TestCase):
         self.assertIn(b"const struct wlr_box *underscan",wlr["include/wlr/types/wlr_scene.h"])
         workflow=(ROOT/".github/workflows/odin3-rotation.yml").read_text(encoding="utf-8")
         self.assertIn(SHA,workflow)
-        for path in ("sway-1.12-underscan.patch","aurora-output-viewport-v1.xml","wlroots-0.20.2-underscan.patch"):
-            self.assertNotIn(path,workflow)
+        from test_odin3_underscan_scene import require_underscan_workflow_isolated
+        require_underscan_workflow_isolated(workflow)
 
     def test_exact_patch_reapply_and_offset_rejected(self):
         with self.assertRaises(ValueError): patch_units(self.final,PATCH.read_bytes())
