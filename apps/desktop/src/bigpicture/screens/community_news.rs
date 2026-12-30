@@ -944,30 +944,45 @@ fn feed_zoom_rect(view: Rect, size: egui::Vec2, zoom: usize) -> Option<Rect> {
     Some(Rect::from_center_size(fit.center(), fit.size() * factor))
 }
 
+fn feed_gallery_in_view(active: bool, clip: Rect, image: Rect, mut controls: impl Iterator<Item = Rect>) -> bool {
+    active && clip.is_positive() && clip.is_finite()
+        && (image.intersect(clip).is_positive()
+            || controls.any(|button| button.intersect(clip).is_positive()))
+}
+
 // The cached-art capability is already scoped to a current, validated
 // attachment. Zoom a decoded texture in the same clipped viewport; never
 // fetch or manufacture a texture, and never report zoom when not ready.
 fn feed_picture(ui: &Ui, f: &Frame, rect: Rect, clip: Rect, uri: &str, zoom: usize) -> bool {
     use egui::load::TexturePoll;
-    let p = ui.painter_at(rect.intersect(clip));
-    p.rect_filled(rect, paint::radius(4.0 * f.s), SpPalette::GREYNEUTRAL_5);
+    let visible = rect.intersect(clip);
+    let painter = visible.is_positive().then(|| ui.painter_at(visible));
+    if let Some(p) = &painter {
+        p.rect_filled(rect, paint::radius(4.0 * f.s), SpPalette::GREYNEUTRAL_5);
+    }
     if uri.starts_with(crate::image_cache::CACHED_ART_PREFIX) {
         match egui::Image::new(uri).load_for_size(ui.ctx(), rect.size()) {
             Ok(TexturePoll::Ready { texture }) => {
                 if let Some(fit) = feed_zoom_rect(rect, texture.size, zoom) {
-                    p.image(texture.id, fit, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    if let Some(p) = &painter {
+                        p.image(texture.id, fit, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    }
                     return true;
                 }
             }
             Ok(TexturePoll::Pending { .. }) => {
-                paint::skeleton(ui, &f.t, rect, paint::radius(4.0 * f.s));
+                if painter.is_some() {
+                    paint::skeleton(ui, &f.t, rect, paint::radius(4.0 * f.s));
+                }
                 return false;
             }
             Err(_) => {}
         }
     }
-    paint::line(&p, rect.center(), Align2::CENTER_CENTER, t!("Image unavailable"),
-        w::font(15.0 * f.s), f.t.text_dim, (rect.width() - 16.0 * f.s).max(1.0));
+    if let Some(p) = &painter {
+        paint::line(p, rect.center(), Align2::CENTER_CENTER, t!("Image unavailable"),
+            w::font(15.0 * f.s), f.t.text_dim, (rect.width() - 16.0 * f.s).max(1.0));
+    }
     false
 }
 
@@ -1010,7 +1025,13 @@ fn feed_gallery(
     }
     let height = (width * 0.75).min(f.view.height() * 0.76).max(1.0);
     let rect = Rect::from_min_size(pos2(left, next_y), vec2(width, height));
-    let ready = active && rect.intersects(clip) && feed_picture(ui, f, rect, clip, &images[index].1, state.zoom);
+    // At large text sizes the control rows and photo can occupy separate
+    // viewports. Check this attachment's cache as soon as any gallery
+    // control is visible, so a controller can move to the final zoom row
+    // before the photo itself enters view. Never paint the offscreen photo.
+    let controls = buttons.iter().map(|(_, _, _, bounds)| *bounds);
+    let ready = feed_gallery_in_view(active, clip, rect, controls)
+        && feed_picture(ui, f, rect, clip, &images[index].1, state.zoom);
     let paint_scope = scope.with(("gallery-current", state.selected, state.zoom, ready));
     let mut painted = ReaderRowsPaint::new(paint_scope, ui.ctx().cumulative_frame_nr());
     let (down, held, release) = reader_pointer_edges(ui.ctx());
@@ -1058,7 +1079,7 @@ fn feed_gallery(
         }
         ui.ctx().request_repaint();
     }
-    flow.extent(scope.with("gallery-controls"), y - top, next_y - top);
+    flow.card_extent(scope.with("gallery-controls"), y - top, next_y - top);
     flow.image_extent(photo, next_y - top, rect.bottom() - top);
     feed_read_stop(bp, ui, photo, rect);
     (photo, rect.bottom() + 16.0 * s)
@@ -1188,8 +1209,10 @@ fn feed_page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,owner:SteamId,ev
         else { ui.ctx().data_mut(|d| d.remove::<FeedGallery>(gallery_key)); }
     }
     if let Some(id)=first {bp.preferred=Some(id);}
+    let height = (y-top+36.0*s).max(f.view.height());
+    flow.set_home_view_end(height, f.view.height());
     flow.apply(bp,ui.ctx(),Id::new("friend-feed-reader-flow"),active);
-    (y-top+36.0*s).max(f.view.height())
+    height
 }
 
 #[cfg(test)]
@@ -1283,6 +1306,46 @@ fn w52_import_feed_image_only_zoom_and_scope_are_exact() {
     let reopened = FeedGallery::current(Some(gallery), Id::new("new-visit"), selected, &images).unwrap();
     assert_eq!(reopened.selected, selected);
     assert_eq!(reopened.zoom, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn w52_feed_gallery_keeps_zoom_available_before_the_photo_enters_view() {
+    use FeedGalleryAction::Larger;
+    let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(220.0, 160.0));
+    let zoom = Rect::from_min_size(pos2(12.0, 102.0), vec2(196.0, 56.0));
+    let image = Rect::from_min_size(pos2(12.0, 166.0), vec2(196.0, 120.0));
+    assert!(!viewport.intersects(image));
+    let scope = Id::new("synthetic-gallery");
+    let photo = scope.with("photo");
+    let images = [(photo, String::new())];
+    let mut state = FeedGallery::current(None, scope, photo, &images).unwrap();
+    assert!(!feed_gallery_in_view(false, viewport, image, std::iter::once(zoom)));
+    assert!(!feed_gallery_in_view(true, viewport, image, std::iter::empty()));
+    let consult = feed_gallery_in_view(true, viewport, image, std::iter::once(zoom));
+    assert!(consult && state.enabled(Larger, &images, consult));
+    assert!(state.apply(Larger, &images, consult));
+    assert!(!state.enabled(Larger, &images, false));
+}
+
+#[cfg(test)]
+#[test]
+fn w52_feed_gallery_reflow_retains_control_region_and_true_tail() {
+    let scope = Id::new("synthetic-feed-visit");
+    let controls = scope.with("gallery-controls");
+    let picture = scope.with("same-attachment");
+    let mut old = ArticleFlow::new(scope, 5);
+    old.card_extent(controls, 20.0, 120.0);
+    old.image_extent(picture, 120.0, 300.0);
+    old.set_home_view_end(336.0, 128.0);
+    let mut resized = ArticleFlow::new(scope, 6);
+    resized.card_extent(controls, 30.0, 230.0);
+    resized.image_extent(picture, 230.0, 420.0);
+    resized.set_home_view_end(474.0, 128.0);
+    assert_eq!(resized.reflow_scroll(&old, 70.0, 208.0), Some((130.0, 346.0)));
+    assert_eq!(resized.reflow_scroll(&old, 208.0, 208.0), Some((346.0, 346.0)));
+    resized.scope = scope.with("another-visit");
+    assert_eq!(resized.reflow_scroll(&old, 70.0, 208.0), None);
 }
 
 #[cfg(test)]
@@ -1506,7 +1569,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         let content_height = y - top + 36.0 * s;
         // Use the same measured content and reserved viewport as the host
         // clamp, not the transient painter clip or the bottom paragraph alone.
-        flow.set_view_end(content_height, f.view.height());
+        flow.set_home_view_end(content_height, f.view.height());
         flow.apply(bp,ui.ctx(),Id::new("community-article-flow-paint"),active);
         return content_height;
     }
