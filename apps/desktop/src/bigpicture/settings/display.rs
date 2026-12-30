@@ -723,6 +723,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                 rows.insert(index + 1, super::account::view_scale_row(bp, f, Some(ctx)));
                 rows.splice(index + 2..index + 2, scale_preview_actions(bp, ctx));
             }
+            color_editor::add_hdr_preview(&mut rows, bp, f, ctx);
             reader_panel::publish_display_scale_labels(bp, ctx, &rows, f.app.prefs.bigpicture_scale);
             rows
         }
