@@ -4153,6 +4153,20 @@ fn settings(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut Panel, cont
         device_row(bp, ui, panel, controls, state, false, &[], false);
     }
     if !scope_ready {
+        // Preserve M24H's fail-closed local monitor retirement even though
+        // the previous account's local test section is no longer painted.
+        client::voice::local_monitor::revoke_all();
+        let old = ui.ctx().data_mut(|d| {
+            let key=voice_id("local-mic-test-presented-rows");
+            let rows=d.get_temp::<[Id; 3]>(key);
+            d.remove::<[Id; 3]>(key);
+            rows
+        });
+        if old.is_some_and(|rows| bp.focus.current.is_some_and(|focus| rows.contains(&focus))) {
+            bp.focus.take_press();
+            let refresh=voice_id((session, "devices"));
+            if bp.focus.exists(refresh) { restore_dismissed_origin(bp,refresh); }
+        }
         // Keep the current selector origins visible for navigation, but
         // don't show an old account's volume, PTT, DSP or local test values.
         panel.stage_text(ui, t!("Voice session is not ready. Please reconnect."), false);
