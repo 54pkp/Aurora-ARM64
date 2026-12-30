@@ -2991,7 +2991,7 @@ pub(super) fn draw_mixer_opener(
         if viewport_clip.intersects(rect) {
             let radius = if rows.open_style { 12.0 * rows.s } else { 10.0 * rows.s };
             let idle = if rows.open_style { egui::Color32::from_white_alpha(9) } else { rows.theme.surface };
-            let active_bg = if rows.open_style { egui::Color32::from_white_alpha(30) } else { rows.theme.surface_hi };
+            let active_bg = if rows.open_style { egui::Color32::from_white_alpha(30) } else { rows.theme.surface_hover };
             let bg = super::w::mix(idle, active_bg, if whole { hit.glow } else { 0.0 });
             rows.ui.painter().with_clip_rect(viewport_clip)
                 .rect_filled(rect, super::paint::radius(radius), bg);
@@ -6922,9 +6922,6 @@ use crate::test_textures::FrameTextures;
         }));
         assert_eq!(stale_writes, 0);
     }
-
-    // Share the renderer-faithful atlas across frames of each egui context.
-    use crate::test_textures::FrameTextures;
 
     fn w53_collect_texts(shape: &egui::Shape, clip: Rect, out: &mut Vec<String>) {
         match shape {
