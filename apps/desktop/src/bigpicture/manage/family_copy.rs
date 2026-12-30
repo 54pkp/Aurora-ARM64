@@ -462,6 +462,9 @@ struct Review {
     frame: u64,
     seen: u64,
     wake: Option<InputStamp>,
+    // Exact previously visible Cancel/Confirm geometry and contact. A
+    // scroll/reflow/scale transition may retain the review but not its input.
+    buttons: Option<BlockButtons>,
 }
 
 #[derive(Default)]
@@ -656,7 +659,7 @@ impl Panel {
             && self.catalog.as_ref().is_some_and(|c| self.fresh(c.key) && c.review_target(lender).is_some())
         {
             let difference = self.catalog.as_ref().and_then(|book| book.difference(lender));
-            self.review = Some(Review { lender, difference, difference_page: 0, frame, seen: frame, wake });
+            self.review = Some(Review { lender, difference, difference_page: 0, frame, seen: frame, wake, buttons: None });
             self.notice = None;
         }
     }
@@ -905,9 +908,17 @@ fn note(ui: &Ui, f: &Frame, y: &mut f32, left: f32, width: f32, text: &str) {
     } else {
         f.t.text_dim
     };
-    *y = paint::wrapped(ui.painter(), pos2(left, *y), text, w::font(19.0 * f.s), color, width, usize::MAX)
-        .bottom()
-        + 12.0 * f.s;
+    let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(f.view).intersect(ui.ctx().content_rect()));
+    let galley = family_note_galley(&p, text, w::font(19.0 * f.s), color, width);
+    *y = paint::line_galley(&p, pos2(left, *y), Align2::LEFT_TOP, text, galley, color)
+        .bottom() + 12.0 * f.s;
+}
+
+fn family_note_galley(p: &egui::Painter, text: &str, font: egui::FontId,
+    color: egui::Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, width.max(1.0));
+    job.wrap.break_anywhere = true;
+    p.layout_job(job)
 }
 
 // Hover can move Focus::current inside item() without setting Focus::moved.
@@ -938,6 +949,7 @@ fn action_with_geometry(bp:&mut BigPicture,ui:&Ui,f:&Frame,y:&mut f32,left:f32,w
     let value_font = if f.is_steam_skin() { w::font(15.0 * f.s) } else { w::font_medium(18.0 * f.s) };
     let value_width = paint::text_width(ui.painter(), value, value_font);
     let overflow = family_row_overflow(width, f.s, label_width(label), value_width);
+    let full_label = if value.is_empty() { label.to_owned() } else { format!("{label} · {value}") };
     let (label, value) = if overflow {
         let full = if value.is_empty() { label.to_owned() } else { format!("{label} · {value}") };
         note(ui, f, y, left, width, &full);
@@ -952,13 +964,22 @@ fn action_with_geometry(bp:&mut BigPicture,ui:&Ui,f:&Frame,y:&mut f32,left:f32,w
     let rect=Rect::from_min_size(pos2(left,*y),vec2(width,height));
     let mut hit=super::steam_or_aurora_row(bp,ui,f,id,rect,icon,label,value,selected,false);
     *y+=height+8.0*f.s;
-    let clip=f.view.intersect(ui.clip_rect());
-    // Keep logical focus/scroll reveal, but a partly visible row is never an
-    // actionable confirmation or page transition. B remains independent.
-    let visible = rect.is_positive() && ui.is_enabled() && ui.is_visible() && clip.contains_rect(rect);
-    hit.activated = hit.activated && visible
-        && ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard()
-        && hit.response.as_ref().is_some_and(|response|response.enabled() && clip.contains_rect(response.rect));
+    let clip=f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+    // A registered sliver is reveal-only. Do not record an actionable
+    // geometry witness if the real response is smaller or belongs to a
+    // discarded pass; the next A or pointer contact must be independent.
+    let visible = rect.is_finite() && rect.is_positive() && ui.is_enabled() && ui.is_visible()
+        && rect.width() + 0.01 >= paint::MIN_HIT_TARGET_PX && rect.height() + 0.01 >= paint::MIN_HIT_TARGET_PX
+        && clip.contains_rect(rect) && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && hit.response.as_ref().is_some_and(|response| response.enabled()
+            && response.rect == rect && response.interact_rect == rect);
+    if overflow {
+        hit.response = hit.response.take().map(|response| {
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, visible, full_label.as_str()));
+            response.on_hover_text(full_label.as_str())
+        });
+    }
+    hit.activated &= visible;
     (hit, visible.then_some(rect))
 }
 
@@ -1123,6 +1144,7 @@ enum BlockAction { Close, Review }
 #[derive(Clone, Copy)]
 struct BlockButtons {
     frame: u64,
+    scale_bits: u32,
     viewport: egui::ViewportId,
     wake: Option<InputStamp>,
     close: Rect,
@@ -1133,7 +1155,8 @@ struct BlockButtons {
 impl BlockButtons {
     fn follows(self, next: Self) -> bool {
         self.frame.checked_add(1) == Some(next.frame) && self.viewport == next.viewport
-            && self.wake == next.wake && self.close == next.close && self.review == next.review
+            && self.wake == next.wake && self.scale_bits == next.scale_bits
+            && self.close == next.close && self.review == next.review
     }
 
     fn gesture(self, pointer: &OwnerPointer, action: BlockAction, down_on_row: bool) -> (bool, bool) {
@@ -1217,25 +1240,84 @@ impl BigPicture {
     }
 }
 
+#[cfg(test)]
 fn block_sheet_layout(view: Rect, s: f32, text_h: f32, review: bool) -> (Rect, Rect, Rect, Option<Rect>) {
+    block_sheet_layout_measured(view, s, text_h, review, [48.0 * s; 2])
+}
+
+// Reserve Close first, and offer Review only if its actual measured label
+// fits beside a real scrollable text region. A too-small viewport must not
+// disable Close merely because an optional Review cannot be shown.
+fn block_footer_plan(room_h: f32, body_min: f32, gap: f32, minimum: f32,
+    desired: [f32; 2], review: bool) -> (f32, Option<f32>) {
+    if room_h < minimum { return (0.0, None); }
+    let [close, next] = desired.map(|h| h.max(minimum));
+    if review && close + next + 2.0 * gap + body_min <= room_h {
+        (close, Some(next))
+    } else {
+        (close.min((room_h - body_min - gap).max(minimum)).min(room_h), None)
+    }
+}
+
+fn block_sheet_layout_measured(view: Rect, s: f32, text_h: f32, review: bool,
+    desired: [f32; 2]) -> (Rect, Rect, Rect, Option<Rect>) {
     let width = super::super::steam_ui::modals::confirm_card_width(view, s).min(view.width());
     let pad = (24.0 * s).min(width * 0.12).min(view.height() * 0.08);
-    let gap = 8.0 * s;
-    let rows = if review { 2.0 } else { 1.0 };
-    let button_h = (48.0 * s).min((view.height() - 2.0 * pad - rows * gap) / (rows + 1.0))
-        .max(paint::MIN_HIT_TARGET_PX);
-    let height = (2.0 * pad + text_h + rows * (gap + button_h)).min(view.height());
+    let gap = (8.0 * s).min(view.height() * 0.05);
+    let room_h = (view.height() - 2.0 * pad).max(0.0);
+    let body_min = text_h.min(24.0 * s).max(0.0);
+    let (close_h, next_h) = block_footer_plan(room_h, body_min, gap,
+        paint::MIN_HIT_TARGET_PX, desired, review);
+    let footer_h = close_h + next_h.map_or(0.0, |h| h + gap);
+    let body_gap = if footer_h > 0.0 { gap } else { 0.0 };
+    let height = (2.0 * pad + text_h + body_gap + footer_h).min(view.height());
     let card = Rect::from_center_size(view.center(), vec2(width, height));
     let inner = card.shrink(pad);
-    let lower = Rect::from_min_max(pos2(inner.left(), (inner.bottom() - button_h).max(inner.top())), inner.max);
-    let close = if review {
-        let bottom = (lower.top() - gap).max(inner.top());
-        Rect::from_min_max(pos2(inner.left(), (bottom - button_h).max(inner.top())), pos2(inner.right(), bottom))
-    } else {
-        lower
-    };
-    let body = Rect::from_min_max(inner.min, pos2(inner.right(), (close.top() - gap).max(inner.top())));
-    (card, body, close, review.then_some(lower))
+    let next = next_h.map(|h| Rect::from_min_max(pos2(inner.left(), inner.bottom() - h), inner.max));
+    let close_bottom = next.map_or(inner.bottom(), |r| r.top() - gap);
+    let close = Rect::from_min_max(pos2(inner.left(), (close_bottom-close_h).max(inner.top())),
+        pos2(inner.right(), close_bottom.max(inner.top())));
+    let body = Rect::from_min_max(inner.min, pos2(inner.right(), (close.top() - body_gap).max(inner.top())));
+    (card, body, close, next)
+}
+
+// Shared Zoo button typography, measured before choosing footer height.
+// No click target should be issued against an elided label.
+fn block_button_galley(ui: &Ui, icon: &str, label: &str, width: f32, s: f32,
+    max_rows: usize) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::default();
+    job.halign = egui::Align::Center;
+    job.append(&format!("{icon}  {label}"), 0.0, egui::TextFormat {
+        font_id: w::font(16.0 * s), line_height: Some(20.0 * s), ..Default::default()
+    });
+    job.wrap.max_width = width.max(1.0);
+    job.wrap.max_rows = max_rows;
+    job.wrap.overflow_character = Some('…');
+    ui.painter().layout_job(job)
+}
+
+fn block_button_height(ui: &Ui, icon: &str, label: &str, width: f32, s: f32) -> f32 {
+    use super::super::steam_ui::modals::zoo::{BUTTON_PAD_X_CSS, BUTTON_PAD_Y_CSS};
+    let pad_x = (BUTTON_PAD_X_CSS * s).min(width * 0.25);
+    let galley = block_button_galley(ui, icon, label, (width - 2.0 * pad_x).max(1.0), s, usize::MAX);
+    let base = if galley.rows.len() > 1 { 52.0 } else { 48.0 } * s;
+    base.max(galley.size().y + 2.0 * BUTTON_PAD_Y_CSS * s)
+}
+
+fn block_button_visible(ui: &Ui, rect: Rect, clip: Rect, icon: &str, label: &str, s: f32) -> bool {
+    use super::super::steam_ui::modals::zoo::{BUTTON_PAD_X_CSS, BUTTON_PAD_Y_CSS};
+    if !rect.is_finite() || !clip.contains_rect(rect)
+        || rect.width() + 0.01 < paint::MIN_HIT_TARGET_PX || rect.height() + 0.01 < paint::MIN_HIT_TARGET_PX {
+        return false;
+    }
+    let pad_x = (BUTTON_PAD_X_CSS * s).min(rect.width() * 0.25);
+    let pad_y = (BUTTON_PAD_Y_CSS * s).min(rect.height() * 0.25);
+    let max_rows = if rect.height() >= 52.0 * s {
+        ((rect.height() - 2.0 * pad_y) / (20.0 * s)).floor().max(1.0) as usize
+    } else { 1 };
+    let width = (rect.width() - 2.0 * pad_x).max(1.0);
+    let g = block_button_galley(ui, icon, label, width, s, max_rows);
+    !g.elided && g.size().x <= width + 0.01 && g.size().y <= rect.height()
 }
 
 pub(super) fn show_block_sheet(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, app: AppId) -> bool {
@@ -1302,10 +1384,12 @@ pub(super) fn show_block_sheet(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, 
         (t!("Copy availability unknown"), vec![t!("Family details changed. Review the copies again.").to_owned()], false)
     };
     identity::request_family_display_at(ui.ctx(), deadline);
-    let view = f.view.intersect(ui.clip_rect());
-    if view.is_positive() {
+    let view = f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+    if view.is_finite() && view.is_positive() {
         let s = f.s;
-        let (_, measure, _, _) = block_sheet_layout(view, s, 1.0, review);
+        let (_, measure, _, _) = block_sheet_layout_measured(view, s, 1.0, review, [48.0*s; 2]);
+        let desired = [block_button_height(ui, icons::X, t!("Close"), measure.width(), s),
+            block_button_height(ui, icons::STACK, t!("View copies"), measure.width(), s)];
         let texts = std::iter::once((title, w::font_semibold(23.0 * s), SpPalette::HIGH_EMPHASIS))
             .chain(details.iter().map(|text| (text.as_str(), w::font(18.0 * s), SpPalette::GREYNEUTRAL_12)));
         let mut rows = Vec::new();
@@ -1317,19 +1401,20 @@ pub(super) fn show_block_sheet(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, 
         let gap = 8.0 * s;
         let text_h = rows.iter().map(|(g, _)| g.size().y).sum::<f32>()
             + gap * rows.len().saturating_sub(1) as f32;
-        let (card, body, close, review_rect) = block_sheet_layout(view, s, text_h, review);
+        let (card, body, close, review_rect) = block_sheet_layout_measured(view, s, text_h, review, desired);
+        let button_clip = card.intersect(view);
+        let close_visible = block_button_visible(ui, close, button_clip, icons::X, t!("Close"), s);
+        let review_rect = review_rect.filter(|r|
+            block_button_visible(ui, *r, button_clip, icons::STACK, t!("View copies"), s));
         let id = Id::unique(("family-block-close", sheet.key, sheet.visit, sheet.opened));
         let review_id = id.with("review");
         let ctx = ui.ctx().clone();
         let wake = ctx.data(|d| d.get_temp::<Input>(Id::NULL)).as_ref().map(Input::stamp);
         let current = ctx.current_pass_index() == 0 && !ctx.will_discard();
-        let valid = |r: Rect| card.contains_rect(r) && r.width() >= paint::MIN_HIT_TARGET_PX
-            && r.height() >= paint::MIN_HIT_TARGET_PX;
         let active = current && ui.is_enabled() && ui.is_visible() && handoff::focused(&ctx)
             && !f.app.demo && !f.app.exiting && bp.menu.is_none() && bp.quick_access.is_none()
-            && !bp.launch_dialog && !bp.pin_modal_open() && valid(close)
-            && review_rect.is_none_or(valid);
-        let mut next = BlockButtons { frame: ctx.cumulative_frame_nr(), close, review: review_rect,
+            && !bp.launch_dialog && !bp.pin_modal_open() && close_visible;
+        let mut next = BlockButtons { frame: ctx.cumulative_frame_nr(), scale_bits: s.to_bits(), close, review: review_rect,
             viewport: ctx.viewport_id(), wake, held: None };
         let prior = sheet.last_buttons.filter(|prior| active && prior.follows(next));
         if prior.is_none() {
@@ -1345,7 +1430,7 @@ pub(super) fn show_block_sheet(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, 
         let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(card));
         if !active || scrolling { buttons.disable(); }
         for (action, button_id, rect, icon, label, idle) in [
-            (BlockAction::Close, id, Some(close), icons::X, t!("Close"), zoo::ZooButtonState::Idle),
+            (BlockAction::Close, id, close_visible.then_some(close), icons::X, t!("Close"), zoo::ZooButtonState::Idle),
             (BlockAction::Review, review_id, review_rect, icons::STACK, t!("View copies"), zoo::ZooButtonState::MutedSecondary),
         ] {
             let Some(rect) = rect else { continue };
@@ -1597,18 +1682,29 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
             }
         }
         bp.manage.family_copy.catalog = Some(book);
-        let cancel=family_action_row(bp,ui,f,y,left,width,cancel_id,icons::X,
-            t!("Cancel"),"",t!("Cancel"),false).activated;
+        let (cancel_hit, cancel_rect)=action_with_geometry(bp,ui,f,y,left,width,cancel_id,icons::X,
+            t!("Cancel"),"",t!("Cancel"),false);
+        let cancel = cancel_hit.activated;
         let confirm_id = Id::unique(("family-confirm", key, review.lender, review.frame));
         let already_focused = bp.focus.current == Some(confirm_id);
-        let hit=family_action_row(bp,ui,f,y,left,width,confirm_id,icons::CHECK,
+        let (hit, confirm_rect)=action_with_geometry(bp,ui,f,y,left,width,confirm_id,icons::CHECK,
             t!("Confirm preferred copy"),"",t!("Confirm"),true);
-        let confirm = deliberate_confirm(
-            hit.activated,
-            bp.focus.moved,
-            already_focused,
-            hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary)),
-        );
+        let mut painted = BlockButtons { frame, scale_bits: f.s.to_bits(), viewport: ui.ctx().viewport_id(), wake,
+            close: cancel_rect.unwrap_or(Rect::NOTHING), review: confirm_rect, held: None };
+        let prior = review.buttons.filter(|old| !review_retired && frame > review.frame
+            && confirm_rect.is_some() && old.follows(painted));
+        let pointer = ui.input(|i| OwnerPointer::from_events(&i.raw.events, prior.is_some_and(|p| p.held.is_some())));
+        let down = hit.response.as_ref().is_some_and(egui::Response::is_pointer_button_down_on);
+        let (released, held) = prior.map_or((false, false), |old| old.gesture(&pointer, BlockAction::Review, down));
+        if held { painted.held = Some(BlockAction::Review); }
+        let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+        let confirm = deliberate_confirm(hit.activated, bp.focus.moved, already_focused, clicked)
+            && prior.is_some() && (!clicked || released);
+        if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+            && let Some(r) = &mut bp.manage.family_copy.review
+        {
+            r.buttons = (confirm_rect.is_some() && !review_retired).then_some(painted);
+        }
         if has_live_use { arm_display_expiry(review_top, *y); }
         if cancel {
             bp.cancel_family_review();
@@ -1617,6 +1713,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
             // Paging only changes the next review draw; it never confirms.
             if let Some(review) = &mut bp.manage.family_copy.review {
                 review.difference_page = next_page;
+                review.buttons = None;
             }
             ui.ctx().request_repaint();
         } else if confirm && !review_retired && frame > review.frame {
@@ -2795,10 +2892,15 @@ mod tests {
         assert!(preferred.starts_with(&title) && preferred.ends_with(t!("PREFERRED COPY")));
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             for scale in [1.0, 1.25, 1.5] {
-                let visible = paint::wrapped(ui.painter(), pos2(0.0, 0.0), &unavailable,
-                    egui::FontId::proportional(19.0 * scale), egui::Color32::WHITE, 330.0, usize::MAX);
-                assert!(visible.height() > 2.0 * 19.0 * scale);
-                assert!(visible.width() <= 331.0, "wrapped text stays in the narrow column");
+                let visible = family_note_galley(ui.painter(), &unavailable,
+                    egui::FontId::proportional(19.0 * scale), egui::Color32::WHITE, 330.0);
+                assert!(visible.size().y > 2.0 * 19.0 * scale);
+                assert!(visible.size().x <= 331.0 && !visible.elided, "wrapped text stays in the narrow column");
+                let unbroken = "SyntheticVeryLongOwnerAndGameName".repeat(30);
+                let detail = family_note_galley(ui.painter(), &unbroken,
+                    egui::FontId::proportional(19.0 * scale), egui::Color32::WHITE, 330.0);
+                assert!(detail.rows.len() > 10 && !detail.elided);
+                assert_eq!(detail.text(), unbroken.as_str());
             }
         });
         out.textures_delta.clear();
@@ -2917,7 +3019,7 @@ mod tests {
         assert_eq!(names.len(), 2);
         assert!(names[0].starts_with("#8 ") && names[1].starts_with("#9 "));
         let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(120.0, 50.0));
-        sheet.last_buttons = Some(BlockButtons { frame: 20, viewport: egui::ViewportId::ROOT,
+        sheet.last_buttons = Some(BlockButtons { frame: 20, scale_bits: 1.5_f32.to_bits(), viewport: egui::ViewportId::ROOT,
             wake: None, close: rect, review: None, held: Some(BlockAction::Close) });
 
         w47_copy_running(&mut state, key.1, vec![held]);
@@ -2946,10 +3048,14 @@ mod tests {
     fn w52_family_occupied_sheet_requires_a_new_contact_for_the_review_button() {
         let close = Rect::from_min_size(pos2(10.0, 10.0), vec2(120.0, 50.0));
         let review = close.translate(vec2(0.0, 60.0));
-        let previous = BlockButtons { frame: 3, viewport: egui::ViewportId::ROOT, wake: None,
+        let previous = BlockButtons { frame: 3, scale_bits: 1.5_f32.to_bits(), viewport: egui::ViewportId::ROOT, wake: None,
             close, review: None, held: Some(BlockAction::Close) };
         let current = BlockButtons { frame: 4, review: Some(review), held: None, ..previous };
         assert!(!previous.follows(current), "new actions retire prior geometry");
+        let same = BlockButtons { frame: 5, ..current };
+        assert!(current.follows(same));
+        assert!(!current.follows(BlockButtons { scale_bits: 1.0_f32.to_bits(), ..same }));
+        assert!(!current.follows(BlockButtons { review: Some(review.translate(vec2(0.0, 2.0))), ..same }));
         let stale = OwnerPointer { up: Some(review.center()), valid: true, ..Default::default() };
         assert_eq!(current.gesture(&stale, BlockAction::Review, false), (false, false));
         let tap = OwnerPointer { down: Some(review.center()), up: Some(review.center()),
@@ -2982,7 +3088,7 @@ mod tests {
             phase, pos, force: None };
         let pointer = |pressed| Event::PointerButton { pos, button: PointerButton::Primary,
             pressed, modifiers: Modifiers::NONE };
-        let before = BlockButtons { frame: 10, viewport: egui::ViewportId::ROOT,
+        let before = BlockButtons { frame: 10, scale_bits: 1.5_f32.to_bits(), viewport: egui::ViewportId::ROOT,
             wake: Some(input.stamp()), close, review: Some(review), held: None };
         let down = filter(vec![touch(TouchPhase::Start), pointer(true)], false);
         assert_eq!(before.gesture(&down, BlockAction::Review, true), (false, true));
@@ -3029,6 +3135,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w52_family_measured_footer_keeps_close_when_review_cannot_fit() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            for s in [1.0_f32, 1.25, 1.5] {
+                let view = Rect::from_min_size(pos2(10.0, 10.0), vec2(760.0, 540.0));
+                let (_, measure, _, _) = block_sheet_layout_measured(view, s, 1.0, true, [48.0*s; 2]);
+                let desired = [block_button_height(ui, icons::X, t!("Close"), measure.width(), s),
+                    block_button_height(ui, icons::STACK, t!("View copies"), measure.width(), s)];
+                let (card, body, close, review) = block_sheet_layout_measured(view, s, 1200.0, true, desired);
+                let review = review.expect("room for both actual footer actions");
+                assert!(body.bottom() < close.top() && close.bottom() < review.top());
+                assert!(block_button_visible(ui, close, card, icons::X, t!("Close"), s));
+                assert!(block_button_visible(ui, review, card, icons::STACK, t!("View copies"), s));
+                let compact = Rect::from_min_size(view.min, vec2(320.0, 180.0));
+                let (card, body, close, review) = block_sheet_layout_measured(compact, s, 1200.0, true,
+                    [48.0*s, 400.0*s]);
+                assert!(review.is_none() && card.contains_rect(close) && body.bottom() <= close.top());
+                assert!(close.height() >= paint::MIN_HIT_TARGET_PX);
+                assert!(!block_button_visible(ui, close, Rect::from_min_max(card.min,
+                    pos2(card.right(), close.center().y)), icons::X, t!("Close"), s));
+            }
+        });
+        out.textures_delta.clear();
     }
 
     #[test]
