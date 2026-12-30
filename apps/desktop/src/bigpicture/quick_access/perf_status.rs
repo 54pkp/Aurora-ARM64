@@ -5427,26 +5427,35 @@ POWER_SUPPLY_POWER_NOW=72433729";
         let mut panel = Panel::default();
         let key = w38_fg_key();
         let start = std::time::UNIX_EPOCH + Duration::from_secs(100);
+        let mono = Instant::now();
         panel.observe_framegen_visit(Some(key), 1, start);
-        for (offset, count, bypass, expected) in [
-            (1, 900, false, None),      // A positive first total is just a baseline.
-            (1, 901, false, None),      // Equal-stamp overwrite is not a receipt.
-            (2, 904, false, Some(904)),
-            (2, 904, false, Some(904)), // Redraw emits no new receipt.
-            (3, 904, false, None),      // Same total in a new sample stops the claim.
-            (4, 906, false, Some(906)),
-            (3, 950, false, None),      // Out-of-order data cannot extend the claim.
-            (5, 905, false, None),      // Counter reset starts a new baseline.
-            (6, 907, false, Some(907)),
-            (7, 999, true, None),       // Bypass retires the baseline.
-            (8, 999, false, None),
-            (9, 1000, false, Some(1000)),
-            (15, 1001, false, None),    // An old baseline cannot prove current activity.
+        // Delivery time drives both clocks. A late producer stamp is not
+        // a rollback of either clock, and a redraw isn't a distinct sample.
+        for (tick, offset, count, bypass, expected) in [
+            (1, 1, 900, false, None),      // A positive first total is just a baseline.
+            (1, 1, 901, false, None),      // Equal-stamp conflict retires that baseline.
+            (2, 1, 900, false, None),      // Rereading the original stamp cannot revive it.
+            (2, 2, 904, false, None),      // First clean stamp after the conflict rebaselines.
+            (3, 3, 905, false, Some(905)),
+            (3, 3, 905, false, Some(905)), // Redraw emits no new receipt.
+            (4, 4, 905, false, None),      // Same total in a new sample stops the claim.
+            (5, 5, 906, false, Some(906)),
+            (5, 4, 950, false, None),      // Out-of-order data cannot extend the claim.
+            (6, 6, 905, false, None),      // First good sample after the late report.
+            (7, 7, 907, false, Some(907)),
+            (8, 8, 2, false, None),        // A real counter reset withdraws the claim.
+            (9, 9, 4, false, Some(4)),
+            (10, 10, 999, true, None),     // Bypass also retires the baseline.
+            (11, 11, 999, false, None),
+            (12, 12, 1000, false, Some(1000)),
+            (18, 18, 1001, false, None),   // An old baseline cannot prove current activity.
         ] {
             let stamp = start + Duration::from_secs(offset);
+            let elapsed = Duration::from_secs(tick);
             panel.snapshot = Some(w38_fg_sample(key, stamp, count, false, bypass));
-            let report = panel.qam_framegen_report(stamp);
-            if (offset, count) == (3, 950) {
+            let report = panel.qam_framegen_report_at(start + elapsed, mono + elapsed)
+                .map(|(report, _)| report);
+            if (offset, count) == (4, 950) {
                 // A regressed report no longer lends its rates either.
                 assert!(report.is_none());
                 continue;
@@ -5456,7 +5465,8 @@ POWER_SUPPLY_POWER_NOW=72433729";
             assert_eq!(report.generated_count, expected, "sample {offset}/{count}");
             assert_eq!(observed_framegen(Some(report)), expected.is_some());
         }
-        assert!(panel.qam_framegen_report(start + Duration::from_secs(21)).is_none());
+        let expired = Duration::from_secs(24);
+        assert!(panel.qam_framegen_report_at(start + expired, mono + expired).is_none());
         assert!(panel.snapshot.as_ref().unwrap().framegen.report.is_none());
     }
 
