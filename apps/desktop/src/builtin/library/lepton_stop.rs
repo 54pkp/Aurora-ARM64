@@ -3,21 +3,35 @@
 
 use super::{ResolvedShortcutLaunch, RunningShortcut};
 use std::path::{Path, PathBuf};
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+use std::time::{Duration, Instant};
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+const STOP_CONFIRMATION_WAIT: Duration = Duration::from_secs(10);
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stop {
     Ready,
-    Requested,
+    Requested(Instant),
     Failed,
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 impl Stop {
-    fn send_once(&mut self, send: impl FnOnce() -> bool) -> bool {
+    // This bounds only UI presentation. Expiry neither confirms exit nor
+    // authorizes a second signal. The existing waiter owns exit evidence.
+    fn confirmation_wait(self, now: Instant) -> Option<Duration> {
+        let Self::Requested(at) = self else { return None };
+        Some(STOP_CONFIRMATION_WAIT.saturating_sub(now.saturating_duration_since(at)))
+    }
+
+    fn send_once(&mut self, now: Instant, send: impl FnOnce() -> bool) -> bool {
         if *self != Self::Ready {
             return false;
         }
         let sent = send();
-        *self = if sent { Self::Requested } else { Self::Failed };
+        *self = if sent { Self::Requested(now) } else { Self::Failed };
         sent
     }
 }
@@ -150,7 +164,6 @@ mod linux {
         io::Read,
         os::fd::{AsRawFd, FromRawFd, OwnedFd},
         os::unix::fs::{MetadataExt, OpenOptionsExt},
-        time::{Duration, Instant},
     };
 
     pub(crate) struct Managed {
@@ -261,16 +274,22 @@ mod linux {
             valid.then_some(managed.serial())
         }
 
-        pub(crate) fn lepton_stop_pending(&self, key: egui::Id, owner: u64) -> bool {
+        /// The serial keeps this display tied to the exact original request.
+        /// A zero wait means its deadline passed without a confirmed exit.
+        pub(crate) fn lepton_stop_confirmation_wait(
+            &self,
+            key: egui::Id,
+            owner: u64,
+        ) -> Option<(u64, Duration)> {
             if self.active_shortcut_owner() != Some(owner) {
-                return false;
+                return None;
             }
-            let Ok(state) = self.running_shortcuts.lock() else { return false };
-            let Some(current) = state.entries.get(&key) else { return false };
-            state.lepton_stop.as_ref().is_some_and(|managed| {
-                managed.state == Stop::Requested
-                    && managed.binding.matches(owner, key, *current, || self.resolve_shortcut_launch_by_key(key))
-            })
+            let state = self.running_shortcuts.lock().ok()?;
+            let current = *state.entries.get(&key)?;
+            let managed = state.lepton_stop.as_ref()?;
+            let wait = managed.state.confirmation_wait(Instant::now())?;
+            managed.binding.matches(owner, key, current, || self.resolve_shortcut_launch_by_key(key))
+                .then_some((managed.serial(), wait))
         }
 
         pub(crate) fn request_lepton_stop(&mut self, key: egui::Id, owner: u64, launch_id: u64) -> Result<(), String> {
@@ -293,7 +312,7 @@ mod linux {
                 return Err(unavailable());
             }
             let fd = managed.fd.as_raw_fd();
-            let sent = managed.state.send_once(|| {
+            let sent = managed.state.send_once(Instant::now(), || {
                 // SAFETY: the launch table owns this live descriptor throughout
                 // the call. No fallback to a numeric PID, group or escalation.
                 unsafe {
@@ -426,13 +445,21 @@ mod tests {
         let (launch, row) = sample();
         let mut launches = super::super::ShortcutLaunches::default();
         launches.started(row.key, launch);
+        let submitted = Instant::now();
         for result in [false, true] {
             let mut state = Stop::Ready;
-            assert_eq!(state.send_once(|| result), result);
-            assert_eq!(state == Stop::Requested, result);
-            assert!(!state.send_once(|| panic!("duplicate stop")));
-            assert_eq!(launches.running().len(), 1);
-            assert_eq!(launches.exited, None);
+            assert_eq!(state.confirmation_wait(submitted), None);
+            assert_eq!(state.send_once(submitted, || result), result);
+            for elapsed in [Duration::ZERO, Duration::from_secs(9), STOP_CONFIRMATION_WAIT, Duration::from_secs(90)] {
+                let now = submitted + elapsed;
+                assert_eq!(
+                    state.confirmation_wait(now),
+                    result.then_some(STOP_CONFIRMATION_WAIT.saturating_sub(elapsed)),
+                );
+                assert!(!state.send_once(now, || panic!("duplicate stop even after timeout")));
+                assert_eq!(launches.running().len(), 1);
+                assert_eq!(launches.exited, None);
+            }
         }
         launches.finished(row.key, launch.launch_id + 1, true);
         assert_eq!(launches.running().len(), 1);
