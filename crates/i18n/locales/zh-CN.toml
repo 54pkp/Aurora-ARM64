@@ -7676,3 +7676,4 @@
 "Rename not confirmed. Review the current collection to try again." = "未确认重命名。请检查当前收藏夹后再试。"
 "Rename not confirmed. The original collection was removed." = "未确认重命名。原收藏夹已移除。"
 "Existing scoped controller bindings or selections cannot be safely carried to a new layout revision." = "无法将当前作用域内的控制器绑定或选择安全地迁移到新版布局。"
+"Check result before retrying: capture cancelled after dispatch." = "先核对结果再重试：截图请求发出后取消。"

@@ -4704,7 +4704,7 @@ fn publish_screenshot_authority(app: &SteamApp, ctx: &egui::Context) {
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RootShotFeedback {
+pub(crate) enum RootShotFeedback {
     Unavailable,
     TimedOut,
     Cancelled,
@@ -4728,13 +4728,7 @@ fn shot_root_feedback(app: &mut SteamApp, ctx: &egui::Context, feedback: RootSho
     if client::ingame::parent_screenshot_allowed() && !app.demo
         && app.state.phase == client::state::Phase::LoggedIn
     {
-        let detail = match feedback {
-            RootShotFeedback::Unavailable => t!("Capture unavailable."),
-            RootShotFeedback::TimedOut => t!("Game screenshot timed out."),
-            RootShotFeedback::Cancelled => t!("Cancelled"),
-            RootShotFeedback::CancelledAfterDispatch => t!("Request cancelled after dispatch. Check the result before retrying."),
-        };
-        app.toast_screenshot_result(ctx.input(|i| i.time), false, detail);
+        app.toast_root_shot_feedback(ctx.input(|i| i.time), feedback);
     }
 }
 
@@ -4999,6 +4993,90 @@ fn m26l_shot_timeout_and_same_frame_request_emit_one_terminal_status() {
     assert_eq!(root_shot_early_feedback(false, false, true), Some(Unavailable));
     assert_eq!(root_shot_early_feedback(false, false, false), None);
     assert_eq!(root_shot_early_feedback(false, true, true), None);
+}
+
+#[cfg(test)]
+#[test]
+fn w53_root_shot_terminal_copy_survives_private_and_title_only_presentation() {
+    use RootShotFeedback::*;
+    use crate::bigpicture::steam_skin_overlay as skin;
+    use screenshot_receipts::{CaptureKey,CaptureWorker};
+    let now = Instant::now();
+    let proof = shot_route::PublicProof {
+        scope: ManagedRenderScope { owner: 8, app_id: 9, playing_revision: 11,
+            output_generation: 12, peer_pid: 14, peer_start_ticks: 15 },
+        foreground_lease: (16, 17), connection:18, chain:19, level:PerfOverlayLevel::FpsOnly,
+    };
+    // Actual trusted ROOT classification, not a fabricated renderer result.
+    let outcomes = [root_shot_early_feedback(false,false,true).unwrap(),
+        root_shot_early_feedback(true,true,true).unwrap(),
+        root_shot_scope_loss_feedback(shot_route::ActivePath::Public { proof,saving:false,synced_at:now },true).unwrap(),
+        root_shot_scope_loss_feedback(shot_route::ActivePath::Public { proof,saving:true,synced_at:now },true).unwrap()];
+    assert_eq!(outcomes,[Unavailable,TimedOut,Cancelled,CancelledAfterDispatch]);
+    assert_eq!(root_shot_early_feedback(false,false,false),None);
+    assert_eq!(root_shot_scope_loss_feedback(shot_route::ActivePath::Public { proof,saving:true,synced_at:now },false),None);
+    // A late worker completion cannot generate another terminal after expiry.
+    // The synthetic file name is a value only: never opened or published.
+    let key = CaptureKey::for_game(9,8,Some((9,now))).unwrap();
+    let (mut worker,tx) = CaptureWorker::new(key,now);
+    let deadline=worker.deadline;
+    let terminal=worker.poll(deadline);
+    assert!(!matches!(terminal,Some(Ok(_))));
+    assert!(tx.send(Ok(std::path::PathBuf::from("private_synthetic_late_receipt.png"))).is_err());
+    assert!(worker.poll(deadline+Duration::from_secs(1)).is_none());
+
+    fn title_glyphs(shape: &egui::Shape, title: &str, text: &mut Option<String>) {
+        match shape {
+            egui::Shape::Text(t) if t.galley.job.text == title => {
+                *text = Some(t.galley.rows.iter().flat_map(|r| r.row.glyphs.iter().map(|g| g.chr)).collect());
+            }
+            egui::Shape::Vec(shapes) => for child in shapes { title_glyphs(child,title,text); },
+            _ => {}
+        }
+    }
+    for (lang,warning,short_warning) in [
+        (i18n::Lang::English,"Check result before retrying","Check result"),
+        (i18n::Lang::French,"Vérifiez le résultat avant réessai","Vérifiez le résultat"),
+        (i18n::Lang::SimplifiedChinese,"先核对结果再重试","先核对结果"),
+    ] {
+        for (width,zoom,full_warning) in [(420.0,1.0,true),(420.0,1.5,true),(340.0,1.5,false)] {
+            let ctx=egui::Context::default();
+            ui::theme::install_fonts(&ctx);
+            ctx.set_zoom_factor(zoom);
+            let screen=Rect::from_min_size(Pos2::ZERO,vec2(width,240.0));
+            let mut titles=std::collections::HashSet::new();
+            let mut visible=std::collections::HashSet::new();
+            for outcome in outcomes {
+                let toast=crate::app::Toast::root_shot_for_test(outcome,lang,1.0);
+                for private in [false,true] {
+                    let spec=steam_hud_toast_spec(&toast,private,2.0).expect("live feedback");
+                    let (_,title,body)=spec.resolved_copy();
+                    assert_eq!(title,toast.title);
+                    assert!(body.is_empty());
+                    assert!(spec.hide_preview == false);
+                    if !private { assert!(titles.insert(title.clone())); }
+                    let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
+                        let painter=ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground,egui::Id::new("root-shot-terminal-test")));
+                        let card=skin::compute_toast_rect_in_corner(screen,Align2::RIGHT_BOTTOM,0.0);
+                        let painted=skin::paint_steam_toast_at(&painter,screen,&spec,Align2::RIGHT_BOTTOM,true,card).unwrap();
+                        assert!(screen.contains_rect(painted));
+                    });
+                    let mut glyphs=None;
+                    for shape in &out.shapes { title_glyphs(&shape.shape,&title,&mut glyphs); }
+                    let glyphs=glyphs.expect("real title text painted");
+                    assert!(!glyphs.is_empty() && !glyphs.contains("private_synthetic"));
+                    if outcome == CancelledAfterDispatch {
+                        assert!(glyphs.starts_with(if full_warning {warning} else {short_warning}),"retry protection lost at {width}/{zoom}: {glyphs}");
+                    }
+                    if private { assert!(visible.insert(glyphs)); }
+                    // Same real Context/cache in each scale/language series.
+                    crate::test_textures::finish_frame(&ctx,&mut out);
+                }
+            }
+            assert_eq!(titles.len(),4);
+            assert_eq!(visible.len(),4);
+        }
+    }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
