@@ -15825,7 +15825,7 @@ mod tests {
             let sheet = PropertiesDropdownSession {
                 scope, kind, last_frame: frame, opened_frame: frame,
                 input: PropertiesDropdownInput::default(), preference_key, resolution_more: false,
-                steam_input_review: None, auto_update_expected: None,
+                steam_input_review: None, steam_input_devices: None, auto_update_expected: None,
                 back: Some(PropertiesPickerReturn::capture(&bp, &ctx, scope, 1, kind.origin(42))),
             };
             assert!(sheet.preference_current(preference_key));
