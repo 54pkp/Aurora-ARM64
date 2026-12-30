@@ -3444,21 +3444,104 @@ mod tests {
 
     #[test]
     fn m26l_invitee_admission_requires_the_current_typed_friends_roster() {
-        // Reserved synthetic identity from the existing fixed actor trace.
+        // Reserved non-public synthetic identities (no live accounts or fixture exposure).
+        let owner = 0x7f10_0001_0000_000b;
         let peer = 0x7f10_0001_0000_0063;
-        let mut checked = 0;
-        client::session::desktop_chat_restore_fixture::replay(|stage, state, _| {
-            let expected = match stage {
-                "first-typed" | "reconnect-typed" | "readded-typed" => true,
-                "first-raw" | "offline" | "reconnect-raw" | "removed-typed" | "readded-raw" => false,
-                _ => return,
-            };
-            let login = GroupInviteLogin { owner: state.steam_id, login: 1, epoch: state.launch_epoch };
-            let intent = ManageIntent::Create { name: None, friends: vec![peer] };
-            assert_eq!(intent.admissible(state, login), expected, "{stage}");
-            checked += 1;
-        });
-        assert_eq!(checked, 8);
+
+        // Release builds intentionally hide desktop_chat_restore_fixture; exercise
+        // the real production admission gate against synthetic reducer states on
+        // both debug and release without depending on the debug-only fixture.
+        let mut state = client::State::default();
+        let login_session = |state: &mut client::State, epoch| {
+            state.apply(&client::Event::LoggedIn { steam_id: owner, account: "synthetic".into() });
+            state.apply(&client::Event::LaunchEpoch { owner, epoch });
+            state.apply(&client::Event::Link(client::Link::Online));
+            GroupInviteLogin { owner: state.steam_id, login: 1, epoch: state.launch_epoch }
+        };
+        let login = login_session(&mut state, 7);
+        state.chat_groups.insert(3, model::ChatGroup { id: 3, my_rank: 50, ..Default::default() });
+        let create_with_peer = ManageIntent::Create { name: None, friends: vec![peer] };
+        let create_solo = ManageIntent::Create { name: Some("synthetic".into()), friends: vec![] };
+        let invite_peer = ManageIntent::Invite { group: 3, friend: peer };
+        let voice = ManageIntent::Voice { group: 3, name: "voice".into() };
+
+        assert!(!state.friend_request_roster_ready());
+        assert!(!create_with_peer.admissible(&state, login));
+        assert!(!invite_peer.admissible(&state, login));
+        assert!(create_solo.admissible(&state, login));
+        assert!(voice.admissible(&state, login));
+
+        // Raw Event::Friends satisfies valid(), but never supplies the typed
+        // FriendRequestRoster witness required by admissible().
+        state.apply(&client::Event::Friends(vec![(peer, Relationship::Friend)]));
+        assert!(!state.friend_request_roster_ready());
+        assert!(create_with_peer.valid(&state, login));
+        assert!(invite_peer.valid(&state, login));
+        assert!(!create_with_peer.admissible(&state, login));
+        assert!(!invite_peer.admissible(&state, login));
+        assert_eq!(
+            client::chat_delivery::current_peer_relationship(&state, owner, peer),
+            Err(client::chat_delivery::PeerRestriction::UnknownRelationship),
+        );
+
+        state.apply(&client::Event::Link(client::Link::Offline));
+        assert!(!create_with_peer.admissible(&state, login));
+        assert!(!invite_peer.admissible(&state, login));
+        assert!(!create_solo.admissible(&state, login));
+        assert!(!voice.admissible(&state, login));
+        assert_eq!(
+            client::chat_delivery::current_peer_relationship(&state, owner, peer),
+            Err(client::chat_delivery::PeerRestriction::Offline),
+        );
+
+        let reconnect = login_session(&mut state, 8);
+        state.chat_groups.insert(3, model::ChatGroup { id: 3, my_rank: 50, ..Default::default() });
+        assert!(!create_solo.admissible(&state, login));
+        assert!(create_solo.admissible(&state, reconnect));
+        assert!(voice.admissible(&state, reconnect));
+        for raw in [
+            vec![(peer, Relationship::Friend)],
+            vec![(peer, Relationship::Blocked)],
+            vec![(peer, Relationship::Ignored)],
+            vec![],
+            vec![(peer, Relationship::Friend)],
+        ] {
+            state.apply(&client::Event::Friends(raw));
+            assert!(!state.friend_request_roster_ready());
+            assert!(!create_with_peer.admissible(&state, reconnect));
+            assert!(!invite_peer.admissible(&state, reconnect));
+        }
+
+        let wrong_owner = GroupInviteLogin { owner: owner + 1, ..reconnect };
+        assert!(!create_solo.admissible(&state, wrong_owner));
+        assert!(!create_with_peer.admissible(&state, wrong_owner));
+        assert_eq!(
+            client::chat_delivery::current_peer_relationship(&state, owner + 1, peer),
+            Err(client::chat_delivery::PeerRestriction::WrongSession),
+        );
+        assert_eq!(
+            client::chat_delivery::current_peer_relationship(&state, owner, owner),
+            Err(client::chat_delivery::PeerRestriction::WrongSession),
+        );
+
+        #[cfg(debug_assertions)]
+        {
+            // Debug builds additionally replay the closed actor trace to verify
+            // positive admission once Event::FriendRequestRoster attests the peer.
+            let mut checked = 0;
+            client::session::desktop_chat_restore_fixture::replay(|stage, state, _| {
+                let expected = match stage {
+                    "first-typed" | "reconnect-typed" | "readded-typed" => true,
+                    "first-raw" | "offline" | "reconnect-raw" | "removed-typed" | "readded-raw" => false,
+                    _ => return,
+                };
+                let login = GroupInviteLogin { owner: state.steam_id, login: 1, epoch: state.launch_epoch };
+                let intent = ManageIntent::Create { name: None, friends: vec![peer] };
+                assert_eq!(intent.admissible(state, login), expected, "{stage}");
+                checked += 1;
+            });
+            assert_eq!(checked, 8);
+        }
     }
 
     #[test]
