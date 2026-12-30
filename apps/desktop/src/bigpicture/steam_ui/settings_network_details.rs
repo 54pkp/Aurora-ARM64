@@ -4,7 +4,7 @@
 
 use std::{
     borrow::Cow,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv6Addr},
     sync::Arc,
 };
 
@@ -153,17 +153,10 @@ fn known_text(value: &str) -> Option<&str> {
 }
 
 fn ipv4(value: &str, allow_prefix: bool) -> Option<&str> {
-    let value = known_text(value)?;
-    let literal = if let Some((address, prefix)) = value.split_once('/') {
-        if !allow_prefix || prefix.parse::<u8>().ok()? > 32 {
-            return None;
-        }
-        address
-    } else {
-        value
-    };
-    let ip = literal.parse::<Ipv4Addr>().ok()?;
-    (!ip.is_unspecified()).then_some(value)
+    // A physical wired address/gateway is held to the same host-address
+    // validity as a Wi-Fi route. Merely parsing a literal does not make a
+    // multicast, loopback or directed broadcast a link-owned host.
+    wifi_ipv4(value, allow_prefix)
 }
 
 fn wifi_ipv4(value: &str, allow_prefix: bool) -> Option<&str> {
@@ -262,8 +255,12 @@ fn ethernet_dns_text(values: &[String], device: Option<&str>) -> Option<String> 
         let value = known_text(address)?;
         match value.parse::<IpAddr>().ok()? {
             IpAddr::V6(ip) if ip.is_unicast_link_local() => ipv6_text(ip, device).map(Cow::Owned),
-            // IPv4 and non-link-local IPv6 keep their existing presentation.
-            ip if !ip.is_unspecified() => Some(Cow::Borrowed(value)),
+            // Keep the supplied spelling for valid global/ULA IPv6. A
+            // multicast, mapped or loopback v6 literal is not a scoped
+            // physical-link resolver; do not let it consume the display cap.
+            IpAddr::V6(ip) if usable_ipv6(ip) => Some(Cow::Borrowed(value)),
+            // Local IPv4 resolver stubs remain legal as in Wi-Fi.
+            IpAddr::V4(ip) if !ip.is_unspecified() => Some(Cow::Borrowed(value)),
             _ => None,
         }
     }).take(8).collect();
@@ -1391,6 +1388,29 @@ mod tests {
         assert_eq!(retired_route_focus(Some(info_id("wired-rate")), true, None, true), Some(back_id()));
         let ambiguous = EthernetReadback { routes: None, ..wired };
         assert_eq!(ethernet_readouts(&ambiguous).last().unwrap().value, t!("Unknown"));
+    }
+
+    #[test]
+    fn w52_m24r_invalid_link_addresses_and_resolvers_never_occupy_valid_tail() {
+        use crate::bigpicture::system::net_diag::EthernetRoutes;
+        let mut dns=vec!["ff02::1".into(),"::1".into(),"::ffff:192.0.2.4".into(),
+            "::".into(),"ff05::53".into(),"::1".into(),"invalid".into(),"fe80::53%foreign".into()];
+        let valid="2001:0db8:ffff:abcf:1234:5678:9abc:00ff";
+        dns.extend([valid.to_owned(),"fe80::53".into(),"127.0.0.53".into()]);
+        let mut wired=EthernetReadback{status:EthernetStatus::Connected,routes:Some(EthernetRoutes{
+            device:Some("eth-fixture".into()),ipv4:"127.0.0.1/8".into(),gateway4:"224.0.0.1".into(),
+            dns:dns.clone(),..Default::default()
+        })};
+        let rows=ethernet_readouts(&wired);
+        assert_eq!(rows[1].value,t!("Unknown"));
+        assert_eq!(rows[2].value,t!("Unknown"));
+        assert_eq!(rows[5].value,format!("{valid}, fe80::53%eth-fixture, 127.0.0.53"));
+        let wireless=fixture(&dns);
+        let v6=CachedIpv6{device:Some("wlan-fixture"),..Default::default()};
+        assert_eq!(project_with_family(&wireless,v6.device,Some(v6))[4].value,
+            "2001:db8:ffff:abcf:1234:5678:9abc:ff, fe80::53%wlan-fixture, 127.0.0.53");
+        wired.status=EthernetStatus::Disconnected;
+        assert_eq!(ethernet_readouts(&wired).len(),1);
     }
 
     #[test]
