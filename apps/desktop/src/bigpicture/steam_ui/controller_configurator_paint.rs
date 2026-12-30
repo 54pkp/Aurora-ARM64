@@ -2177,9 +2177,15 @@ pub(crate) fn paint_binding_row_card_icon(
     let pad = (EDITOR_CARD_PAD_CSS * s).min(card.width().max(0.0) * 0.15);
     let mut left_x = card.left() + pad;
     if let Some(ic) = icon {
+        let lane = (controls.label_max_right - left_x).max(0.0);
+        let gap = if row_label.is_empty() { 0.0 } else { ROW_GLYPH_LABEL_GAP_CSS * s };
+        // The paddle glyph is a cue, not a substitute for the field identity.
+        // At high zoom the cue yields rather than clipping the entire label.
+        let caption_reserve = if row_label.is_empty() { 0.0 } else { 32.0 * s };
         let g_side = (ROW_GLYPH_SIZE_CSS * s)
-            .min((controls.label_max_right - left_x).max(0.0)).min(card.height().max(0.0));
-        if g_side > 0.0 {
+            .min((lane - caption_reserve - gap).max(0.0))
+            .min(card.height().max(0.0));
+        if g_side >= 12.0 * s {
             let g_rect = Rect::from_min_size(
                 pos2(left_x, card.center().y - g_side * 0.5),
                 vec2(g_side, g_side),
@@ -2187,7 +2193,7 @@ pub(crate) fn paint_binding_row_card_icon(
             let glyph_painter = p.with_clip_rect(p.clip_rect().intersect(
                 Rect::from_min_max(card.min, pos2(controls.label_max_right, card.bottom()))));
             paint_configurator_icon(&glyph_painter, g_rect, ic, family, false, s);
-            left_x = g_rect.right() + ROW_GLYPH_LABEL_GAP_CSS * s;
+            left_x = g_rect.right() + gap;
         }
     }
     if !row_label.is_empty() {
@@ -2942,6 +2948,31 @@ mod tests {
                 assert!(expected_action.inline_action_btn.contains_rect(text_clip(action)));
             }
         }
+    }
+
+    #[test]
+    fn m25l_compact_paddle_card_keeps_its_label_before_the_binding_target() {
+        let ctx = egui::Context::default();
+        let s = 1.5;
+        let card = Rect::from_min_size(pos2(20.0, 40.0), vec2(190.0, 64.0 * s));
+        let expected = BindingRowControlLayout::compute(card, s);
+        let caption = "R5";
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let actual = paint_binding_row_card_icon(
+                ui.painter(), card, s, true, Some(ConfiguratorIcon::BackPaddle(caption)),
+                paint::GlyphFamily::SteamDeck, caption, "Long back-paddle command alias", true,
+                ControlVisualState::Focused, ControlVisualState::Normal,
+            );
+            assert_eq!(actual, expected);
+        });
+        out.textures_delta.clear();
+        let (clip, label) = out.shapes.iter().find_map(|shape| match &shape.shape {
+            Shape::Text(text) if text.galley.job.text == caption => Some((shape.clip_rect, text)),
+            _ => None,
+        }).expect("binding card must identify the physical paddle");
+        assert!(!label.galley.elided);
+        assert!(clip.is_positive());
+        assert!(clip.right() < expected.primary_btn.left());
     }
 
     #[test]
