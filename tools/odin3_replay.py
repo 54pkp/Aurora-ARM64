@@ -355,6 +355,71 @@ class Job:
             self.kernel.CloseHandle(self.handle)
 
 
+# Keep one failing/hung process from hiding an entire suite. A small suite
+# still starts once and each libtest child remains single-threaded.
+MAX_SHARD_CASES = 256
+EXACT_ARGS = ("--exact", "--format", "pretty", "--color", "never", "--test-threads", "1")
+
+
+@dataclass(frozen=True)
+class ArgvBudget:
+    windows: bool
+    capacity: int
+    max_string: int
+
+    def cost(self, arg):
+        if self.windows:
+            # Popen serializes each argument with list2cmdline. One unit per
+            # argument accounts for separators and the final terminating NUL.
+            quoted = subprocess.list2cmdline([arg])
+            return 1 + len(quoted.encode("utf-16-le")) // 2
+        size = len(os.fsencode(arg)) + 1
+        return size + struct.calcsize("P") if size <= self.max_string else float("inf")
+
+
+def argv_budget(executable, env, *, windows=None):
+    windows = os.name == "nt" if windows is None else windows
+    if windows:
+        return ArgvBudget(True, 32767, 32767)
+
+    def limit(key, fallback):
+        try:
+            value = os.sysconf(key)
+            return value if value > 0 else fallback
+        except (AttributeError, OSError, ValueError):
+            return fallback
+
+    pointer = struct.calcsize("P")
+    max_string = 32 * limit("SC_PAGE_SIZE", 4096)  # Linux MAX_ARG_STRLEN
+    sizes = [len(os.fsencode(k + "=" + v)) + 1 for k, v in env.items()]
+    # Bound large/optimistic libc reports conservatively. Reserve the exec
+    # filename copy, envp strings, pointers, null slots and stack overhead.
+    available = (min(limit("SC_ARG_MAX", 4096), 128 * 1024) - 2048
+                 - len(os.fsencode(executable)) - 1 - (len(sizes) + 2) * pointer
+                 - sum(sizes))
+    return ArgvBudget(False, 0 if any(n > max_string for n in sizes) else available, max_string)
+
+
+def case_chunks(suite, names, run_dir, libraries):
+    # The longest possible shard label bounds every actual HOME/TEMP value.
+    longest = run_dir / f"tests-{suite.name}-{len(names):04d}"
+    env = child_env(suite, longest / "home", longest / "tmp", libraries)
+    budget = argv_budget(suite.argv[0], env)
+    space = budget.capacity - sum(budget.cost(a) for a in (*suite.argv, *EXACT_ARGS))
+    chunk, used = [], 0
+    for name in names:
+        size = budget.cost(name)
+        if chunk and (len(chunk) >= MAX_SHARD_CASES or used + size > space):
+            yield chunk
+            chunk, used = [], 0
+        # Even an impossible singleton keeps its place. invoke rejects it
+        # before Popen with its own evidence; the following shard still runs.
+        chunk.append(name)
+        used += size
+    if chunk:
+        yield chunk
+
+
 def invoke(suite, args, run_dir, label, timeout, libraries):
     folder = run_dir / label
     folder.mkdir()
@@ -372,11 +437,16 @@ def invoke(suite, args, run_dir, label, timeout, libraries):
                 binary = safe_path(suite.argv[0])
                 if stamp(binary) != suite.witness:
                     raise ReplayError("validated executable changed before reuse")
+            argv = [*suite.argv, *args]
+            env = child_env(suite, home, temp, libraries)
+            budget = argv_budget(argv[0], env)
+            if sum(budget.cost(arg) for arg in argv) > budget.capacity:
+                raise ReplayError("argument vector exceeds the safe native launch limit")
             with Job() as job:
                 proc = subprocess.Popen(
-                    [*suite.argv, *args], cwd=suite.folder, shell=False,
+                    argv, cwd=suite.folder, shell=False,
                     stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
-                    env=child_env(suite, home, temp, libraries), **launch,
+                    env=env, **launch,
                 )
                 job.bind(proc)
                 try:
@@ -430,12 +500,62 @@ SUMMARY = re.compile(
 )
 
 
+def display_name(name):
+    # Raw evidence remains local. Non-identifier names may contain paths,
+    # quoted user data or terminal escapes; log only a stable short reference.
+    if not re.fullmatch(r"\w+(?:::\w+)*", name):
+        return "selector#" + hashlib.sha256(name.encode("utf-8", "replace")).hexdigest()[:12]
+    return name if len(name) <= 100 else name[:45] + "..." + name[-50:]
+
+
+def sample_names(names):
+    return ", ".join(display_name(n) for n in names[:3]) + (
+        f" (+{len(names)-3} more)" if len(names) > 3 else "")
+
+
+def failure_details(lines, names):
+    """Only recognized assertion types and source basenames, never raw values."""
+    details = {n: ["", ""] for n in names[:3]}
+    active = None
+    for line in lines:
+        if line.startswith("---- ") and line.endswith(" ----"):
+            active = line[5:-5].rsplit(" ", 1)[0]
+            continue
+        if active not in details:
+            continue
+        if line.startswith(("failures:", "successes:", "test result:")):
+            active = None
+            continue
+        row = details[active]
+        if not row[0] and ("panicked at " in line or line.startswith("assertion at ")):
+            loc = re.search(r"([A-Za-z0-9_-]{1,60}\.rs:\d{1,8}(?::\d{1,8})?)(?=:|\s|$)", line)
+            if loc:
+                row[0] = loc[1]
+        stripped = line.strip()
+        cmp = re.match(r"assertion [\x60(]?left (==|!=|<=|>=|<|>) right[\x60)]? failed", stripped)
+        if cmp:
+            row[1] = "assertion left " + cmp[1] + " right failed"
+        elif row[1] in ("", "panic") and stripped.startswith(("assertion failed", "assertion at ")):
+            # A plain identifier/zero-argument predicate is useful without
+            # copying string literals, paths or actual left/right values.
+            pred = re.fullmatch(r"assertion failed: (!?[\w.]{1,48}(?:\(\))?)", stripped, re.ASCII)
+            row[1] = stripped if pred else "assertion failed"
+        elif row[1] in ("", "panic") and "Result::unwrap()" in stripped:
+            row[1] = "unwrapped an Err"
+        elif row[1] in ("", "panic") and "Option::unwrap()" in stripped:
+            row[1] = "unwrapped None"
+        elif not row[1] and "panicked at " in stripped:
+            row[1] = "panic"
+    return [display_name(n) + ": " + (why or "see raw logs")
+            + (" at " + where if where else "") for n, (where, why) in details.items()]
+
+
 def audit(lines, names, rc, state):
     """Keep partial outcomes on crashes/timeouts, never turn them into green."""
 
     expected = set(names)
     statuses, issues = {}, []
-    count, summary, terminal = None, None, False
+    count, summary, terminal, last_started = None, None, False, None
     for line in lines:
         m = RUNNING.fullmatch(line)
         if m and not terminal:
@@ -453,23 +573,31 @@ def audit(lines, names, rc, state):
             continue
         if line.startswith(("failures:", "successes:", "---- ")):
             terminal = True
+        partial = line.rstrip()
+        if not terminal and partial.startswith("test ") and partial.endswith(" ..."):
+            name = partial[5:-4]
+            if name in expected and name not in statuses:
+                last_started = name
         m = OUTCOME.fullmatch(line)
         if m and not terminal:
             name, result = m.groups()
             if name not in expected or name in statuses:
-                issues.append(f"unexpected/duplicate outcome: {name}")
+                if len(issues) < 4:
+                    issues.append(f"unexpected/duplicate outcome: {display_name(name)}")
             else:
                 statuses[name] = result.split(",", 1)[0]
     passed = sum(x == "ok" for x in statuses.values())
     failed = sum(x == "FAILED" for x in statuses.values())
     ignored = sum(x == "ignored" for x in statuses.values())
-    lost = sorted(expected.difference(statuses))
+    lost = [n for n in names if n not in statuses]
     if count != len(names):
         issues.append(f"reported test count {count}, expected {len(names)}")
     if lost:
-        issues.append("no outcome: " + ", ".join(lost))
+        first = last_started if last_started in lost else lost[0]
+        basis = "last observed start" if first == last_started else "selection order"
+        issues.append(f"no outcome ({len(lost)}); first uncompleted: {display_name(first)} ({basis})")
     if ignored:
-        issues.append("ignored: " + ", ".join(sorted(n for n, s in statuses.items() if s == "ignored")))
+        issues.append("ignored: " + sample_names([n for n, s in statuses.items() if s == "ignored"]))
     if summary is None:
         issues.append("missing libtest summary")
     else:
@@ -480,13 +608,15 @@ def audit(lines, names, rc, state):
     if rc != 0:
         issues.append(f"process return code {rc}")
     if failed:
-        issues.append("failed: " + ", ".join(sorted(n for n, s in statuses.items() if s == "FAILED")))
+        failed_names = [n for n, s in statuses.items() if s == "FAILED"]
+        issues.append("failed: " + sample_names(failed_names))
+        issues.extend(failure_details(lines, failed_names))
     outcome = state if state != "exited" else ("failed" if issues else "passed")
     return outcome, passed, failed, ignored, len(lost), issues
 
 
 def run_group(suite, names, run_dir, label, timeout, libraries):
-    args = [*names, "--exact", "--format", "pretty", "--color", "never", "--test-threads", "1"]
+    args = [*names, *EXACT_ARGS]
     rc, state, problem, seconds, out, err = invoke(suite, args, run_dir, label, timeout, libraries)
     outcome, passed, failed, ignored, lost, issues = audit(text_log(out), names, rc, state)
     if problem:
@@ -524,6 +654,19 @@ def replay(root, base, head, build, run_dir, selector,
         results.append(result)
         emit("group_result", **asdict(result))
 
+    def execute(name, names, label, timeout):
+        emit("group_started", group=label, suite=name, selected=len(names))
+        start = time.monotonic()
+        try:
+            return run_group(build.suites[name], names, run_dir, label, timeout, build.library_dirs)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            # Never claim evidence from a pre-existing/partly created folder.
+            # This applies to the isolated sentinel as well as normal shards.
+            reason = f"{type(exc).__name__}; first uncompleted: {display_name(names[0])}"
+            emit("group_error", group=label, suite=name, reason=reason)
+            return Result(label, name, len(names), None, round(time.monotonic() - start, 3),
+                          0, 0, 0, len(names), "error", "", "", [reason])
+
     for name, suite in sorted(build.suites.items()):
         rc, status, problem, seconds, out, err = invoke(
             suite, ["--list", "--format", "pretty", "--color", "never"],
@@ -547,13 +690,12 @@ def replay(root, base, head, build, run_dir, selector,
     # build includes desktop. It is never silently excluded or rerun in a batch.
     if "aurora" in build.suites:
         if HANG_TEST in available.get("aurora", []):
-            emit("group_started", group="isolated-aurora", suite="aurora", selected=1)
-            save(run_group(build.suites["aurora"], [HANG_TEST], run_dir, "isolated-aurora",
-                           isolate_timeout, build.library_dirs))
+            save(execute("aurora", [HANG_TEST], "isolated-aurora", isolate_timeout))
         else:
             problems.append("historical isolated desktop case missing from actual --list")
             emit("isolation_missing", suite="aurora", name=HANG_TEST)
 
+    extra_sentinel = int(HANG_TEST in available.get("aurora", []))
     selected = {}
     if available:
         try:
@@ -580,14 +722,16 @@ def replay(root, base, head, build, run_dir, selector,
         listed = set(available.get(suite_name, []))
         for name in names:
             if name in seen:
-                problems.append(f"{suite_name}: duplicate selected case {name}")
+                problems.append(f"{suite_name}: duplicate selected case {display_name(name)}")
                 continue
             seen.add(name)
             total_selected += 1
             if name not in listed:
                 omitted += 1
-                problems.append(f"{suite_name}: selected case absent from actual --list: {name}")
-            elif name != HANG_TEST or suite_name != "aurora":
+                problems.append(f"{suite_name}: selected case absent from actual --list: {display_name(name)}")
+            elif name == HANG_TEST and suite_name == "aurora":
+                extra_sentinel = 0  # already executed and counted in the selection
+            else:
                 group.append(name)
         if group:
             groups[suite_name] = group
@@ -596,20 +740,26 @@ def replay(root, base, head, build, run_dir, selector,
 
     with ThreadPoolExecutor(max_workers=jobs) as executor:
         tasks = {}
-        def execute(name, names):
-            emit("group_started", group=f"tests-{name}", suite=name, selected=len(names))
-            return run_group(build.suites[name], names, run_dir, f"tests-{name}",
-                             group_timeout, build.library_dirs)
-        for name, names in groups.items():
-            tasks[executor.submit(execute, name, names)] = (name, len(names))
-        for future in as_completed(tasks):
-            name, count = tasks[future]
-            try:
-                save(future.result())
-            except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                omitted += count
-                problems.append(f"{name}: runner error: {exc}")
-                emit("group_error", suite=name, reason=str(exc))
+        plans = {name: enumerate(case_chunks(build.suites[name], names, run_dir,
+                                             build.library_dirs), 1)
+                 for name, names in groups.items()}
+
+        def submit_next(name):
+            for index, chunk in plans[name]:
+                # Keep the original first (and ordinary small-suite) label.
+                label = f"tests-{name}" if index == 1 else f"tests-{name}-{index:04d}"
+                tasks[executor.submit(execute, name, chunk, label, group_timeout)] = name
+                break
+
+        # Preserve both the global jobs cap and the original per-suite
+        # serialization. A slow suite never queues all its chunks ahead of peers.
+        for name in plans:
+            submit_next(name)
+        while tasks:
+            future = next(as_completed(tasks))
+            name = tasks.pop(future)
+            save(future.result())
+            submit_next(name)
 
     summary = dict(passed=sum(r.passed for r in results), failed=sum(r.failed for r in results),
                    ignored=sum(r.ignored for r in results),
@@ -619,6 +769,9 @@ def replay(root, base, head, build, run_dir, selector,
                    groups=len(results), elapsed_seconds=round(time.monotonic() - begin, 3),
                    group_seconds_sum=round(sum(r.seconds for r in results), 3),
                    problems=problems, run_dir=str(run_dir))
+    summary["selected"] = total_selected + extra_sentinel
+    if sum(summary[k] for k in ("passed", "failed", "ignored", "not_run")) != summary["selected"]:
+        problems.append("total selected cases do not reconcile with accounted outcomes")
     summary["success"] = not problems and bool(results) and all(r.state == "passed" for r in results)
     emit("summary", **summary)
     return summary

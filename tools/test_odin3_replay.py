@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -44,6 +45,7 @@ failed_names = []
 for name in names:
     outcome = spec["cases"][name]
     if outcome == "timeout":
+        print(f"test {name} ... ", end="", flush=True)
         print("owned synthetic child entered slow assertion", file=sys.stderr, flush=True)
         time.sleep(30)
     else:
@@ -56,6 +58,8 @@ if failed_names:
     print("failures:")
     for name in failed_names:
         print(f"---- {name} stdout ----\nassertion at synthetic_fixture.rs:12")
+        print("assertion `left == right` failed")
+        print("  left: PRIVATE_FIXTURE_VALUE (https://private.invalid/?token=sensitive)")
 status = "FAILED" if counts["FAILED"] else "ok"
 print("test result: {}. {} passed; {} failed; {} ignored; 0 measured; 0 filtered out; finished in 0.01s".format(
     status, counts["ok"], counts["FAILED"], counts["ignored"]))
@@ -75,17 +79,19 @@ class Fixtures(unittest.TestCase):
         folder = self.root / name
         folder.mkdir()
         script = folder / "child.py"
-        script.write_text(FAKE.replace("DATA", repr(dict(suite=name, cases=cases, **options)), 1),
+        # ASCII source escapes avoid the Python 3.9 tokenizer's long UTF-8
+        # physical-line issue; the child's actual case strings remain Unicode.
+        script.write_text(FAKE.replace("DATA", ascii(dict(suite=name, cases=cases, **options)), 1),
                           encoding="utf-8")
-        return replay.Suite(name, folder, (sys.executable, "-I", "-B", str(script)))
+        return replay.Suite(name, folder, (sys.executable, "-I", "-B", "-X", "utf8", str(script)))
 
-    def execute(self, suites, selected):
+    def execute(self, suites, selected, *, group_timeout=12):
         text = io.StringIO()
         with redirect_stdout(text), patch.dict(os.environ, {"M28LT_SYNTHETIC_SECRET": "fake"}):
             result = replay.replay(
                 self.root, "1" * 40, "2" * 40, replay.Build(suites, ()), self.log,
                 selected if callable(selected) else lambda *args: selected,
-                jobs=2, list_timeout=12, isolate_timeout=1, group_timeout=12,
+                jobs=2, list_timeout=12, isolate_timeout=1, group_timeout=group_timeout,
             )
         self.events = [json.loads(line) for line in text.getvalue().splitlines()]
         return result
@@ -150,6 +156,110 @@ class Fixtures(unittest.TestCase):
         self.assertEqual(result["passed"], 1)
         self.assertTrue(any(x["event"] == "discovery_failed" and x["rc"] == 9 for x in self.events))
 
+    def test_preexisting_sentinel_evidence_is_not_owned_and_does_not_stop_tail(self):
+        area = self.log / "isolated-aurora"
+        area.mkdir()
+        old = area / "stdout.log"
+        old.write_bytes(b"prior evidence")
+        suite = self.suite("aurora", {replay.HANG_TEST: "ok", "tail::pass": "ok"})
+        # The required sentinel is counted even when the impact set omits it.
+        result = self.execute({"aurora": suite}, {"aurora": ["tail::pass"]})
+        self.assertEqual((result["success"], result["selected"], result["passed"],
+                          result["not_run"], result["failed_groups"]), (False, 2, 1, 1, 1))
+        first, tail = [e for e in self.events if e["event"] == "group_result"]
+        self.assertEqual((first["state"], first["stdout"], first["stderr"]), ("error", "", ""))
+        self.assertEqual(tail["state"], "passed")
+        self.assertEqual(old.read_bytes(), b"prior evidence")
+
+    def test_large_non_bmp_and_quoted_selectors_run_exactly_once(self):
+        # The unsplit CI-sized vector cannot be launched by CreateProcessW.
+        names = [f"case::{n:04d} " + "\U0001f680" * 77 + '\\"x\\' for n in range(2229)]
+        rand = "do_not_run_this_unselected_case"
+        suite = self.suite("client", {**dict.fromkeys(names, "ok"), rand: "FAILED"})
+        win = replay.argv_budget(suite.argv[0], {}, windows=True)
+        fixed = sum(win.cost(a) for a in (*suite.argv, *replay.EXACT_ARGS))
+        self.assertGreater(fixed + sum(win.cost(n) for n in names), win.capacity)
+        result = self.execute({"client": suite}, {"client": names})
+        self.assertTrue(result["success"], result)
+        self.assertEqual((result["selected"], result["passed"], result["not_run"]), (2229, 2229, 0))
+        groups = [e for e in self.events if e["event"] == "group_result"]
+        self.assertGreater(len(groups), 1)
+        seen = []
+        for e in groups:
+            raw = replay.text_log(Path(e["stdout"]))
+            observed = [m[1] for line in raw if (m := replay.OUTCOME.fullmatch(line))]
+            seen.extend(observed)
+            self.assertEqual(len(observed), e["selected"])
+            self.assertLessEqual(len(observed), replay.MAX_SHARD_CASES)
+            if os.name == "nt":
+                self.assertLessEqual(fixed + sum(win.cost(n) for n in observed), 32767)
+            self.assertTrue((Path(e["stdout"]).parent / "home").is_dir())
+            self.assertTrue((Path(e["stderr"]).parent / "tmp").is_dir())
+        self.assertEqual(seen, names)
+        self.assertEqual(len({e["stdout"] for e in groups}), len(groups))
+
+    def test_shard_failure_and_ignored_do_not_block_same_suite(self):
+        cases = {"first::broken": "FAILED", "first::ignored": "ignored",
+                 "later::one": "ok", "later::two": "ok", "later::three": "ok"}
+        with patch.object(replay, "MAX_SHARD_CASES", 2):
+            result = self.execute({"client": self.suite("client", cases)}, {"client": list(cases)})
+        self.assertFalse(result["success"])
+        self.assertEqual((result["selected"], result["passed"], result["failed"], result["ignored"],
+                          result["not_run"], result["failed_groups"]), (5, 3, 1, 1, 0, 1))
+        groups = [e for e in self.events if e["event"] == "group_result"]
+        self.assertEqual([e["returncode"] for e in groups], [101, 0, 0])
+        first = groups[0]
+        diagnostic = " ".join(first["issues"])
+        self.assertIn("first::broken", diagnostic)
+        self.assertIn("assertion left == right failed at synthetic_fixture.rs:12", diagnostic)
+        self.assertNotIn("PRIVATE_FIXTURE", diagnostic)
+        self.assertNotIn("token=", diagnostic)
+        self.assertIn("PRIVATE_FIXTURE_VALUE", Path(first["stdout"]).read_text(encoding="utf-8"))
+        self.assertLess(len(diagnostic), 400)
+
+    def test_same_suite_timeout_keeps_partial_and_executes_following_shard(self):
+        cases = {"first::ok": "ok", "z::stuck": "timeout", "a::never": "ok", "later::ok": "ok"}
+        with patch.object(replay, "MAX_SHARD_CASES", 3):
+            result = self.execute({"client": self.suite("client", cases)}, {"client": list(cases)},
+                                  group_timeout=1)
+        self.assertFalse(result["success"])
+        self.assertEqual((result["selected"], result["passed"], result["not_run"],
+                          result["timeouts"]), (4, 2, 2, 1))
+        bad, good = [e for e in self.events if e["event"] == "group_result"]
+        self.assertEqual((bad["state"], good["state"]), ("timeout", "passed"))
+        self.assertIn("first uncompleted: z::stuck", " ".join(bad["issues"]))
+        self.assertIn("slow assertion", Path(bad["stderr"]).read_text(encoding="utf-8"))
+
+    def test_oversized_singleton_is_not_launched_or_silently_dropped(self):
+        huge = "secret value?token=" + "x" * 34000
+        cases = {huge: "ok", "tail::good": "ok"}
+        win = replay.argv_budget("test.exe", {}, windows=True)
+        with patch.object(replay, "argv_budget", return_value=win):
+            result = self.execute({"client": self.suite("client", cases)}, {"client": list(cases)})
+        self.assertEqual((result["success"], result["selected"], result["passed"],
+                          result["not_run"], result["failed_groups"]), (False, 2, 1, 1, 1))
+        bad, good = [e for e in self.events if e["event"] == "group_result"]
+        self.assertEqual((bad["state"], bad["returncode"], good["state"]), ("error", None, "passed"))
+        self.assertIn("safe native launch limit", str(bad["issues"]))
+        self.assertIn("first uncompleted: selector#", str(bad["issues"]))
+        self.assertNotIn("token=", str(bad["issues"]))
+        self.assertEqual(Path(bad["stdout"]).stat().st_size, 0)
+
+    def test_8586_plan_covers_every_selector_and_preserves_small_group(self):
+        names = [f"group::{n:05}" for n in range(8586)]
+        suite = replay.Suite("client", self.root, (str(self.root / "long tree" / "native.exe"),))
+        big = list(replay.case_chunks(suite, names, self.log, ()))
+        self.assertEqual([n for chunk in big for n in chunk], names)
+        self.assertEqual(max(map(len, big)), replay.MAX_SHARD_CASES)
+        self.assertEqual(list(replay.case_chunks(suite, names[:3], self.log, ())), [names[:3]])
+        real = self.suite("client", dict.fromkeys(names, "ok"))
+        result = self.execute({"client": real}, {"client": names})
+        self.assertTrue(result["success"], result)
+        self.assertEqual((result["selected"], result["passed"], result["not_run"]),
+                         (8586, 8586, 0))
+        self.assertEqual(sum(e["selected"] for e in self.events if e["event"] == "group_result"),
+                         8586)
+
     def test_list_and_outcome_corruption_fail_closed(self):
         for lines in (["x: test", "x: test", "2 tests, 0 benchmarks"],
                       ["x: test", "2 tests, 0 benchmarks"],
@@ -160,6 +270,61 @@ class Fixtures(unittest.TestCase):
                  "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"]
         state, passed, _, _, missing, _ = replay.audit(lines, ["x", "y"], 0, "exited")
         self.assertEqual((state, passed, missing), ("failed", 1, 1))
+
+
+class ArgvLimits(unittest.TestCase):
+    def test_win32_native_quote_utf16_and_nul_boundaries(self):
+        exe = "D:\\tested tree\\\U0001f680\\aurora-native.exe"
+        argv = [exe, "", "simple", 'a b\\"tail', "quoted path \\\\",
+                "\U0001f680" * 9, *replay.EXACT_ARGS]
+        budget = replay.argv_budget(exe, {}, windows=True)
+        native_line = subprocess.list2cmdline(argv)
+        size = sum(budget.cost(a) for a in argv)
+        self.assertEqual(size, len(native_line.encode("utf-16-le")) // 2 + 1)
+        self.assertGreater(size, len(native_line) + 1)
+        self.assertEqual(budget.capacity, 32767)
+        fill = "x" * (budget.capacity - size - 1)
+        self.assertEqual(size + budget.cost(fill), budget.capacity)
+        self.assertGreater(size + budget.cost(fill + "x"), budget.capacity)
+
+    def test_posix_native_bytes_env_pointers_and_single_string_limit(self):
+        env = {"PATH": "/private path", "HOME": "/tmp/" + "\U0001f680" * 300}
+        exe = "/long test path/native"
+        def sysconf(key):
+            return {"SC_ARG_MAX": 16384, "SC_PAGE_SIZE": 4096}[key]
+        with patch.object(replay.os, "sysconf", create=True, side_effect=sysconf):
+            budget = replay.argv_budget(exe, env, windows=False)
+            empty = replay.argv_budget(exe, {}, windows=False)
+            huge = replay.argv_budget(exe, {"VAR": "z" * 131072}, windows=False)
+        pointer = struct.calcsize("P")
+        expected = sum(len(os.fsencode(k + "=" + v)) + 1 + pointer for k, v in env.items())
+        self.assertEqual(empty.capacity - budget.capacity, expected)
+        self.assertLess(empty.capacity, 16384 - len(os.fsencode(exe)))
+        arg = 'a "b"\\\U0001f680'
+        self.assertEqual(budget.cost(arg), len(os.fsencode(arg)) + 1 + pointer)
+        self.assertEqual(budget.cost("x" * 131072), float("inf"))
+        self.assertLessEqual(huge.capacity, 0)
+
+
+    def test_posix_chunks_use_real_paths_and_sanitized_child_environment(self):
+        root = Path(tempfile.gettempdir()).resolve() / "hypothetical long log path"
+        suite = replay.Suite("voice", root / "source", (str(root / "bin" / "native test"),))
+        names = [f"case {i}:" + "\U0001f680" * 24 for i in range(400)]
+        native = replay.argv_budget
+        conf = {"SC_ARG_MAX": 16384, "SC_PAGE_SIZE": 4096}
+        with patch.dict(os.environ, {"PATH": "x" * 6900}, clear=True), \
+                patch.object(replay.os, "sysconf", create=True, side_effect=conf.__getitem__), \
+                patch.object(replay, "argv_budget",
+                             side_effect=lambda exe, env: native(exe, env, windows=False)):
+            chunks = list(replay.case_chunks(suite, names, root, ()))
+            self.assertEqual([n for chunk in chunks for n in chunk], names)
+            self.assertLess(max(map(len, chunks)), replay.MAX_SHARD_CASES)
+            for i, chunk in enumerate(chunks, 1):
+                folder = root / ("tests-voice" if i == 1 else f"tests-voice-{i:04d}")
+                env = replay.child_env(suite, folder / "home", folder / "tmp", ())
+                bound = native(suite.argv[0], env, windows=False)
+                self.assertLessEqual(sum(bound.cost(a) for a in (*suite.argv, *chunk, *replay.EXACT_ARGS)),
+                                     bound.capacity)
 
 
 class ArtifactReceipts(unittest.TestCase):
