@@ -1555,8 +1555,44 @@ type StopScope = odin_stop::Scope;
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 type StopScope = ();
 
+#[cfg(test)]
+#[test]
+fn w52_initial_family_running_retired_same_account_source_cannot_prove_idle() {
+    use crate::family::{Availability, InitialFamilyRunningRead};
+    use model::{Family, FamilyMember, FamilyRole, FamilyStatus, FamilyRunningApp, SharedApp};
+    let (owner, group, app) = (7, 5, 42);
+    let ui = Arc::new(std::sync::Mutex::new(crate::State::default()));
+    let state = ui.clone();
+    let output: Sink = Arc::new(move |event| state.lock().unwrap().apply(&event));
+    let old = login_events::LoginEvents::new(&output);
+    let late = old.events.clone();
+    drop(old);
+    let fresh = login_events::LoginEvents::new(&output);
+    (fresh.events)(Event::LoggedIn {steam_id: owner, account:"fixture".into()});
+    (fresh.events)(Event::Link(Link::Online));
+    (fresh.events)(Event::LaunchEpoch {owner, epoch:12});
+    (fresh.events)(Event::InventoryAccess {owner, key:Arc::new(())});
+    let catalogue = || Event::Family {steam_id:owner, result:Ok(FamilyStatus {
+        role:FamilyRole::Adult, family:Some(Family { id:group, shared_available:true,
+            members:[7,8].into_iter().map(|steam_id| FamilyMember {
+                steam_id, role:FamilyRole::Adult, ..Default::default()
+            }).collect(), shared:vec![SharedApp {app_id:app, owners:vec![8], ..Default::default()}],
+            ..Default::default() }), ..Default::default()
+    })};
+    (fresh.events)(catalogue());
+    let read = InitialFamilyRunningRead::after_event(&mut ui.lock().unwrap(), &catalogue()).unwrap();
+    assert_eq!(read.group(), group);
+    let idle = || Event::FamilyRunningApps {steam_id:owner, family_id:group, apps:vec![
+        FamilyRunningApp {app_id:app, playing_members:vec![]}
+    ]};
+    late(idle());
+    assert_eq!(crate::family::inspect(&ui.lock().unwrap(), app).availability, Availability::Unknown);
+    (fresh.events)(idle());
+    assert_eq!(crate::family::inspect(&ui.lock().unwrap(), app).copy_counts(), Some((1,1)));
+}
+
 fn family_request(command: &Command) -> bool {
-    matches!(command, Command::LoadFamily { .. } | Command::RecheckFamilyCopies(_) | Command::CreateFamily { .. }
+    matches!(command, Command::LoadFamily { .. } | Command::RecheckFamilyCopies(_) | Command::ReadInitialFamilyRunning(_) | Command::CreateFamily { .. }
         | Command::RenameFamily { .. } | Command::InviteToFamily { .. }
         | Command::CancelFamilyInvite { .. } | Command::ResendFamilyInvite { .. }
         | Command::JoinFamily { .. } | Command::RemoveFromFamily { .. } | Command::DeleteFamily { .. }
@@ -12541,6 +12577,20 @@ async fn online(
                 Some(ref cmd) if family_request(cmd) && st.link != Link::Online => continue,
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Some(ref cmd) if family_request(cmd) && issued <= st.family_since => continue,
+                Some(Command::ReadInitialFamilyRunning(read)) => {
+                    if !st.live_social() || st.account == "demo" { continue; }
+                    let (conn, actor, me) = (st.conn.clone(), st.family_launch.clone(), st.me);
+                    let turn = st.family_events.family_turn(family_gate.clone());
+                    tokio::spawn(async move {
+                        let Some(_guard) = turn.await else { return; };
+                        if !social_transport(Link::Online, me, conn.steam_id(), conn.is_logged_on() && !conn.is_closed())
+                            || !actor.take_initial_running_read(&read) { return; }
+                        // The ACK (including an empty/error/timeout response) is
+                        // intentionally not an input to the occupancy reducer.
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(12),
+                            crate::account::request_family_running(&conn, read.group())).await;
+                    });
+                }
                 Some(Command::RecheckFamilyCopies(request)) => {
                     use crate::family::FamilyRecheckResult;
                     // Reuse the already-authorized family read with an explicit
@@ -12560,12 +12610,8 @@ async fn online(
                                 let _ = reply.send(FamilyRecheckResult::Failed);
                                 return;
                             }
-                            let query = proto::webui::CFamilyGroupsGetFamilyGroupRequest {
-                                family_groupid: Some(request.group()), send_running_apps: Some(true),
-                            };
                             let result = tokio::time::timeout(std::time::Duration::from_secs(12),
-                                conn.call::<_, proto::webui::CFamilyGroupsGetFamilyGroupResponse>(
-                                    "FamilyGroups.GetFamilyGroup#1", &query)).await;
+                                crate::account::request_family_running(&conn, request.group())).await;
                             if !actor.authorizes_recheck(&request) { return; }
                             let outcome = match result {
                                 Ok(Ok(group)) if request.confirms_members(&group.members.iter()

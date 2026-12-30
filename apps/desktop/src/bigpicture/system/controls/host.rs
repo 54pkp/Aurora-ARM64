@@ -2366,7 +2366,7 @@ impl<E: Executor> Host<E> {
             group.link_rate_kbps = link_rate_kbps;
             // A reachability-only change invalidates that part, not the
             // otherwise stable witnessed local association.
-            group.reachability = witness.stable_reachability(&closing, &group.ipv6);
+            group.reachability = witness.stable_reachability(&closing, &group.network.detail, &group.ipv6);
             if let Some(ap_path) = witness.ap.as_deref() {
                 group.network.detail.directional_link_rates =
                     self.read_wifi_station_rates(owner, before, ap_path, IDENTITY).ok()?;
@@ -2375,7 +2375,7 @@ impl<E: Executor> Host<E> {
                 // don't reuse the previously proved address/DNS receipt.
                 let final_witness = self.wifi_route_witness(owner, before)?;
                 if !witness.same_routes(&final_witness) { return None; }
-                if group.reachability != witness.stable_reachability(&final_witness, &group.ipv6) {
+                if group.reachability != witness.stable_reachability(&final_witness, &group.network.detail, &group.ipv6) {
                     group.reachability = net_diag::WifiReachability::Unknown;
                 }
             }

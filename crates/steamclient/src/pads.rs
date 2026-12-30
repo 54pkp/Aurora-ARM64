@@ -460,19 +460,23 @@ fn steam_input_pads_with(
             legacy_seat: Some(LegacySeat::NativeXInput { slot, connection }) })
     });
     if let Some(s) = shm {
-        let active_shared: Vec<usize> = (0..pads_shm::SLOTS)
-            .filter(|k| s.slots[*k].read().is_some_and(|st| pads_shm::family_allowed(mask, st.family)))
-            .collect();
-        let seats = pads_shm::seats(real.map(|p| p.is_some()), &active_shared);
-        for (i, k) in seats.iter().enumerate() {
-            if let Some(&slot) = k.as_ref() {
-                let connection = s.slots[slot].rumble_generation();
-                let Some(st) = s.slots[slot].read() else { continue };
-                if s.slots[slot].rumble_generation() != connection { continue; }
-                let legacy_seat = (st.device_id != 0 && connection != 0)
-                    .then_some(LegacySeat::Shared { slot, device_id: st.device_id, connection });
-                out[i] = Some(SteamInputPad { device_id: st.device_id, pad: Pad::from(st), calibrated: st.calibrated, family: st.family, paddles: st.paddles, legacy_seat });
+        // Filter and serve the very same seqlock snapshot. A second read
+        // after selecting seats could otherwise expose a replacement pad
+        // whose family was never admitted by the player's configuration.
+        let mut shared_pads = s.slots.iter().enumerate().filter_map(|(slot, shared)| {
+            let connection = shared.rumble_generation();
+            let st = shared.read()?;
+            if !pads_shm::family_allowed(mask, st.family) || shared.rumble_generation() != connection {
+                return None;
             }
+            let legacy_seat = (st.device_id != 0 && connection != 0)
+                .then_some(LegacySeat::Shared { slot, device_id: st.device_id, connection });
+            Some(SteamInputPad { device_id: st.device_id, pad: Pad::from(st), calibrated: st.calibrated,
+                family: st.family, paddles: st.paddles, legacy_seat })
+        });
+        for (i, output) in out.iter_mut().enumerate() {
+            // A real XInput slot remains reserved even if its family is off.
+            if real[i].is_none() { *output = shared_pads.next(); }
         }
     }
     out

@@ -897,9 +897,207 @@ pub(crate) fn repair_sdl_mapping_line(raw: &str) -> Cow<'_, str> {
     }
 }
 
+
+// Exact, bounded display readback from an OPEN SDL_Gamepad, never the exported,
+// repaired or per-ID fallback mapping. Only normalized joystick tokens survive;
+// GUID, name, platform, hints and arbitrary text are not UI data.
+type LocalRows = Vec<(&'static str, String)>;
+const LOGICAL_BUTTONS: [&str; 15] = [
+    "a", "b", "x", "y", "back", "guide", "start", "leftstick", "rightstick",
+    "leftshoulder", "rightshoulder", "dpup", "dpdown", "dpleft", "dpright",
+];
+const LOCAL_RECHECK: std::time::Duration = std::time::Duration::from_millis(500);
+const LOCAL_TTL: std::time::Duration = std::time::Duration::from_millis(1000);
+
+pub(crate) fn opened_button_rows(line: &str, has_button: impl Fn(i32) -> bool) -> LocalRows {
+    if line.len() > 8192 || line.contains(['\0', '\r', '\n']) { return vec![]; }
+    let mut fields = line.split(',');
+    let Some(guid) = fields.next() else { return vec![]; };
+    if guid.len() != 32 || !guid.bytes().all(|b| b.is_ascii_hexdigit()) || fields.next().is_none() {
+        return vec![];
+    }
+    let mut tokens: [Option<&str>; 15] = [None; 15];
+    let mut seen = [false; 15];
+    for field in fields {
+        let (key, value) = field.split_once(':').unwrap_or((field, ""));
+        let key = match key {
+            "south" => "a", "east" => "b", "west" => "x", "north" => "y", other => other,
+        };
+        let Some(i) = LOGICAL_BUTTONS.iter().position(|&k| k == key) else { continue; };
+        // Conflicting or duplicate fields are ambiguous even if the last value is valid.
+        if seen[i] { tokens[i] = None; continue; }
+        seen[i] = true;
+        if value.len() <= 10 && parse_physical_token(value).is_some() {
+            tokens[i] = Some(value);
+        }
+    }
+    tokens.into_iter().enumerate().filter_map(|(i,t)| {
+        let token = t?;
+        has_button(i as i32).then(|| (LOGICAL_BUTTONS[i], token.to_owned()))
+    }).collect()
+}
+
+pub(crate) fn fenced_button_read(expected: u32, mut live_id: impl FnMut() -> Option<u32>,
+    read: impl FnOnce() -> Option<LocalRows>) -> Option<LocalRows> {
+    if expected == 0 || live_id() != Some(expected) { return None; }
+    let rows = read()?;
+    (live_id() == Some(expected)).then_some(rows)
+}
+
+/// Read-only SDL logical-button → joystick binding. A retained UI snapshot
+/// cannot extend the open handle, grant gameplay input, or hold a stale mapping live.
+#[derive(Clone)]
+pub struct LocalButtonObservation {
+    device: std::sync::Arc<str>,
+    generation: u32,
+    sampled: std::time::Instant,
+    rows: std::sync::Arc<[(&'static str, String)]>,
+    owner: std::sync::Weak<()>,
+}
+
+impl std::fmt::Debug for LocalButtonObservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The internal connection scope can carry a hardware token. Never log it.
+        f.debug_struct("LocalButtonObservation").field("buttons", &self.rows.len()).finish_non_exhaustive()
+    }
+}
+impl PartialEq for LocalButtonObservation {
+    fn eq(&self, rhs: &Self) -> bool {
+        self.sampled == rhs.sampled && self.owner.ptr_eq(&rhs.owner)
+    }
+}
+impl Eq for LocalButtonObservation {}
+
+impl LocalButtonObservation {
+    pub fn belongs_to(&self, device: &str) -> bool {
+        self.device.as_ref() == device && self.generation != 0 && self.buttons().is_some()
+    }
+
+    pub fn matches(&self, device: &str, generation: u32) -> bool {
+        self.device.as_ref() == device && self.generation == generation && self.buttons().is_some()
+    }
+
+    pub fn buttons(&self) -> Option<&[(&'static str, String)]> {
+        self.at(std::time::Instant::now())
+    }
+
+    fn at(&self, now: std::time::Instant) -> Option<&[(&'static str, String)]> {
+        (self.owner.strong_count() > 0 && now.checked_duration_since(self.sampled)? < LOCAL_TTL)
+            .then_some(self.rows.as_ref())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct LocalButtonReader {
+    scope: Option<(std::sync::Arc<str>, u32)>,
+    last: Option<std::time::Instant>,
+    current: Option<(std::sync::Arc<()>, LocalButtonObservation)>,
+    // If Aurora installed a repair, only fields ALSO read from the opened handle
+    // before the repair can be displayed. Never promote newly inferred fields.
+    original: Option<LocalRows>,
+}
+
+impl LocalButtonReader {
+    pub(crate) fn new(original: Option<LocalRows>) -> Self {
+        Self { original, ..Self::default() }
+    }
+    pub(crate) fn retire(&mut self) {
+        self.current = None; self.scope = None; self.last = None;
+    }
+    pub(crate) fn sample(&mut self, device: &str, generation: u32, now: std::time::Instant,
+        read: impl FnOnce() -> Option<LocalRows>) -> Option<LocalButtonObservation> {
+        if device.is_empty() || generation == 0 { self.retire(); return None; }
+        if self.scope.as_ref().is_none_or(|(id, g)| id.as_ref() != device || *g != generation) {
+            self.retire();
+            self.scope = Some((std::sync::Arc::from(device), generation));
+        }
+        if !self.last.is_some_and(|t| now.checked_duration_since(t).is_some_and(|d| d < LOCAL_RECHECK)) {
+            self.last = Some(now);
+            let mut rows = read().unwrap_or_default();
+            if let Some(original) = &self.original { rows.retain(|r| original.contains(r)); }
+            if rows.is_empty() { self.current = None; }
+            else if let Some((_, old)) = &mut self.current
+                && old.rows.as_ref() == rows.as_slice() && old.at(now).is_some() {
+                old.sampled = now;
+            } else {
+                let token = std::sync::Arc::new(());
+                let receipt = LocalButtonObservation {device: self.scope.as_ref()?.0.clone(),
+                    generation, sampled: now, rows: rows.into(), owner: std::sync::Arc::downgrade(&token)};
+                self.current = Some((token, receipt));
+            }
+        }
+        self.current.as_ref().map(|(_, observation)| observation.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn local_layout_readback_preserves_real_positions_and_filters_unsupported_or_ambiguous() {
+        let guid = "0123456789abcdef0123456789abcdef";
+        let line = format!("{guid},fixture,a:b8,b:b0,x:b2,west:b5,dpup:h0.1,dpleft:h0.8,rightshoulder:+a2~,leftstick:q9,back:b65536,guide:b6,type:private,platform:Linux,");
+        let rows = opened_button_rows(&line, |i| i != 5);
+        assert_eq!(rows, vec![("a","b8".into()),("b","b0".into()),("rightshoulder","+a2~".into()),
+            ("dpup","h0.1".into()),("dpleft","h0.8".into())]);
+        for bad in ["placeholder,fixture,a:b1", "x,fixture,a:b0", "line\nbreak"] {
+            assert!(opened_button_rows(bad, |_| true).is_empty());
+        }
+        assert!(opened_button_rows(&format!("{guid},fixture,a:b0,{:8200}", "x"), |_|true).is_empty());
+        assert!(opened_button_rows(&format!("{guid},fixture,x:b1,x,x:b2,dpleft:h0.3"), |_|true).is_empty());
+    }
+
+    #[test]
+    fn local_layout_opened_id_is_fenced_on_both_sides_of_the_read() {
+        let read = || Some(vec![("a", "b3".into())]);
+        let mut exact=[Some(7),Some(7)].into_iter();
+        assert_eq!(fenced_button_read(7, || exact.next().flatten(), read),read());
+        for tail in [None,Some(8),Some(0)] {
+            let mut sides=[Some(7),tail].into_iter();
+            assert!(fenced_button_read(7,|| sides.next().flatten(),read).is_none());
+        }
+        for head in [None,Some(0),Some(8)] {
+            assert!(fenced_button_read(7,||head,||panic!("wrong handle read")).is_none());
+        }
+        assert!(fenced_button_read(0,||Some(0),||panic!("invalid zero instance")).is_none());
+    }
+
+    #[test]
+    fn local_layout_scope_changes_revoke_even_the_same_instance_and_same_numeric_binding() {
+        use std::time::Instant;
+        let t=Instant::now(); let rows=||Some(vec![("a","b0".into())]);
+        let mut r=LocalButtonReader::default();
+        let a=r.sample("first",1,t,rows).unwrap();
+        assert!(a.belongs_to("first") && a.matches("first",1) && !a.matches("first",2));
+        assert!(r.sample("first",1,t,||panic!("duplicate read")).is_some());
+        let b=r.sample("first",2,t,rows).unwrap();
+        assert!(a.at(t).is_none());
+        let c=r.sample("other",2,t,rows).unwrap();
+        assert!(b.at(t).is_none()); assert!(c.at(t).is_some());
+        assert!(r.sample("",2,t,rows).is_none()); assert!(c.at(t).is_none());
+        assert!(r.sample("first",0,t,rows).is_none());
+        let d=r.sample("first",3,t,rows).unwrap(); drop(r); assert!(d.at(t).is_none());
+    }
+
+    #[test]
+    fn local_layout_readback_failure_change_expiry_and_repair_never_revive_old_receipts() {
+        use std::time::{Instant,Duration};
+        let t=Instant::now();
+        let mut r=LocalButtonReader::new(Some(vec![("a","b2".into()),("b","b3".into())]));
+        let get=||Some(vec![("a","b2".into()),("b","b99".into()),("guide","b0".into())]);
+        let a=r.sample("same",1,t,get).unwrap();
+        assert_eq!(a.at(t).unwrap(), &[("a","b2".to_owned())]);
+        assert!(a.at(t- Duration::from_millis(1)).is_none());
+        assert!(a.at(t+LOCAL_TTL).is_none());
+        let b=r.sample("same",1,t+LOCAL_TTL,get).unwrap(); assert!(a.at(t).is_none());
+        let c=r.sample("same",1,t+LOCAL_TTL+LOCAL_RECHECK,||Some(vec![("b","b3".into())])).unwrap();
+        assert!(b.at(t+LOCAL_TTL).is_none()); assert_eq!(c.rows.as_ref(), &[("b","b3".to_owned())]);
+        assert!(r.sample("same",1,t+LOCAL_TTL+2*LOCAL_RECHECK,||None).is_none());
+        assert!(c.at(t+LOCAL_TTL+LOCAL_RECHECK).is_none());
+        assert!(LocalButtonReader::new(Some(vec![])).sample("x",9,t,get).is_none());
+    }
 
     fn token_map(line: &str) -> BTreeMap<String, String> {
         let (_, _, fields) = parse_mapping_line(line).expect("valid SDL mapping");

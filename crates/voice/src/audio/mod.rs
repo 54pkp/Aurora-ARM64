@@ -266,6 +266,12 @@ pub trait Backend: Send + Sync {
     /// The backend can prove a fresh playback route and cancel a pending
     /// receive-only open. Never enables recovery for capture or legacy stubs.
     fn can_recover_output(&self) -> bool { false }
+    /// Only backends with a cancellable, read-only exact route observation
+    /// can rearm an exhausted retry budget on a genuinely new endpoint.
+    fn can_observe_output_route(&self)->bool { false }
+    fn observe_output_route(&self,_device:Option<&str>,_cancelled:&AtomicBool)->Result<DeviceRoute,String>{
+        Err("voice output observation unavailable".into())
+    }
     /// Open receive-only audio away from the transport/capture worker.
     fn open_output_candidate(&self, device: Option<&str>, pull: Pull, cancelled: &AtomicBool) -> Result<Box<dyn Stream>, String> {
         output_cancelled(cancelled)?;
@@ -277,6 +283,13 @@ pub trait Backend: Send + Sync {
     /// exact candidate behavior unless they explicitly implement it.
     fn open_call_output_candidate(&self, device: Option<&str>, pull: Pull, cancelled: &AtomicBool) -> Result<Box<dyn Stream>, String> {
         self.open_output_candidate(device, pull, cancelled)
+    }
+    /// For late hotplug recovery the observed identity is a restriction,
+    /// never a preference that allows changing to some other output.
+    fn open_call_output_pinned_candidate(&self,device:Option<&str>,expected:Option<&DeviceRoute>,
+        pull:Pull,cancelled:&AtomicBool)->Result<Box<dyn Stream>,String>{
+        if expected.is_some(){return Err("pinned call playback route unavailable".into());}
+        self.open_call_output_candidate(device,pull,cancelled)
     }
 }
 
@@ -338,6 +351,21 @@ impl Backend for System {
     }
 
     fn can_recover_output(&self) -> bool { cfg!(target_os = "linux") }
+    fn can_observe_output_route(&self)->bool {cfg!(target_os="linux")}
+    fn observe_output_route(&self,device:Option<&str>,cancelled:&AtomicBool)->Result<DeviceRoute,String>{
+        #[cfg(target_os="linux")]
+        {platform::observe_call_output_route(device,cancelled)}
+        #[cfg(not(target_os="linux"))]
+        {let _=(device,cancelled);Err("voice output observation unavailable".into())}
+    }
+    fn open_call_output_pinned_candidate(&self,device:Option<&str>,expected:Option<&DeviceRoute>,
+        pull:Pull,cancelled:&AtomicBool)->Result<Box<dyn Stream>,String>{
+        #[cfg(target_os="linux")]
+        {platform::open_call_output_pinned_candidate(device,expected,pull,cancelled)}
+        #[cfg(not(target_os="linux"))]
+        {if expected.is_some(){return Err("pinned call playback route unavailable".into());}
+          self.open_call_output_candidate(device,pull,cancelled)}
+    }
 
     fn open_output_candidate(&self, device: Option<&str>, pull: Pull, cancelled: &AtomicBool) -> Result<Box<dyn Stream>, String> {
         #[cfg(target_os = "linux")]

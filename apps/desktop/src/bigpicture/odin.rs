@@ -3147,15 +3147,11 @@ impl Drawer {
             }
             if bp.menu.is_some() || bp.quick_access.is_some() {
                 let (pinned, opacity) = app.overlay.active_panel_pin_opacity();
-                let (recording_active, recording_elapsed) = super::recording_game_status(app);
-                let mut overlay_status = (app.overlay.ingame.is_some() || pinned || recording_active)
+                let game = match bp.playback { Playback::Steam(id) => Some(id), _ => None };
+                let recording = super::recording_game_hud(app, bp, game);
+                let mut overlay_status = (app.overlay.ingame.is_some() || pinned || recording.is_some())
                     .then(|| {
-                        format_overlay_panel_status_with_recording(
-                            pinned,
-                            opacity,
-                            recording_active,
-                            recording_elapsed,
-                        )
+                        format_overlay_panel_status_with_recording(pinned, opacity, recording)
                     });
                 if let Some(voice)=super::steam_ui::voice_projection(&app.state).label() {
                     overlay_status=Some(match overlay_status {
@@ -3536,19 +3532,13 @@ fn format_overlay_panel_status(pinned: bool, opacity: f32) -> String {
 fn format_overlay_panel_status_with_recording(
     pinned: bool,
     opacity: f32,
-    recording_active: bool,
-    recording_elapsed_secs: u64,
+    recording: Option<crate::overlay::RecordingHud>,
 ) -> String {
     let base = format_overlay_panel_status(pinned, opacity);
-    if !recording_active {
-        return base;
+    match recording {
+        Some(status) => format!("{base} · {}", status.label()),
+        None => base,
     }
-    let mins = recording_elapsed_secs / 60;
-    let secs = recording_elapsed_secs % 60;
-    format!(
-        "{base} · {} {mins:02}:{secs:02}",
-        i18n::t!("Recording active")
-    )
 }
 
 /// Suppress full-screen `aurora-game-toast` Wayland `Layer::Overlay` during
@@ -7115,12 +7105,12 @@ mod tests {
         let nan_fallback = format_overlay_panel_status(false, f32::NAN);
         assert!(nan_fallback.contains("100%"));
 
-        let rec = format_overlay_panel_status_with_recording(true, 0.80, true, 125);
+        let rec = format_overlay_panel_status_with_recording(true, 0.80, Some(crate::overlay::RecordingHud::Manual { elapsed: Some(125) }));
         assert!(rec.contains("80%"));
         assert!(rec.contains(i18n::t!("Recording active")));
         assert!(rec.contains("02:05"));
 
-        let idle = format_overlay_panel_status_with_recording(false, 0.85, false, 99);
+        let idle = format_overlay_panel_status_with_recording(false, 0.85, None);
         assert!(!idle.contains(i18n::t!("Recording active")));
     }
 

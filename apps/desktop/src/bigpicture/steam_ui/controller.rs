@@ -410,6 +410,31 @@ pub(crate) struct ControllerOverviewModel<'a> {
     pub quick: Option<ControllerQuickSummary>,
 }
 
+/// The same selected-device proof drives the menu entry and its description.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) enum OverviewDeviceGear {
+    Settings(Id),
+    ReadOnly(Id),
+}
+
+impl OverviewDeviceGear {
+    pub(in crate::bigpicture) fn proof(self) -> Id {
+        match self { Self::Settings(id) | Self::ReadOnly(id) => id }
+    }
+}
+
+fn overview_device_note(gear: Option<OverviewDeviceGear>, can_view: bool, can_edit: bool) -> Option<&'static str> {
+    use OverviewDeviceGear::*;
+    match (gear, can_view, can_edit) {
+        (Some(Settings(_)), _, _) => Some(t!("Controller-specific changes are available through the gear icon menu above.")),
+        (Some(ReadOnly(_)), _, _) => Some(t!("Use the gear to view calibration. Device settings can't be changed here.")),
+        (None, true, true) => Some(t!("Use View Layout to inspect the bindings or Edit Layout to open the editor.")),
+        (None, true, false) => Some(t!("Use View Layout to inspect the current bindings.")),
+        (None, false, true) => Some(t!("Edit Layout opens this game's layout editor. Device options depend on the selected controller.")),
+        (None, false, false) => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ControllerOverviewAction {
     OpenControllerSettings,
@@ -946,7 +971,8 @@ fn overview_button(
     ui.is_enabled() && rect.intersect(clip).is_positive() && hit.activated
 }
 
-fn overview_device_gear(ui:&Ui,focus:&mut Focus,clip:Rect,app:AppId,rect:Rect,proof:Option<Id>,s:f32)->bool {
+fn overview_device_gear(ui:&Ui,focus:&mut Focus,clip:Rect,app:AppId,rect:Rect,gear:Option<OverviewDeviceGear>,s:f32)->bool {
+    let proof=gear.map(OverviewDeviceGear::proof);
     let id=settings_id(app);
     // Keep the familiar target and geometry even while observation is
     // unavailable; an unavailable edge only reports a short reason.
@@ -963,7 +989,13 @@ fn overview_device_gear(ui:&Ui,focus:&mut Focus,clip:Rect,app:AppId,rect:Rect,pr
             rect.intersect(p.clip_rect()).intersect(ui.clip_rect()));
     }
     let clicked=hit.response.as_ref().is_some_and(|r|r.clicked_by(egui::PointerButton::Primary));
-    if let Some(response)=hit.response {response.on_hover_text(if proof.is_some(){t!("Controller settings")}else{t!("Input unavailable")});}
+    if let Some(response)=hit.response {
+        response.on_hover_text(match gear {
+            Some(OverviewDeviceGear::Settings(_))=>t!("Controller settings"),
+            Some(OverviewDeviceGear::ReadOnly(_))=>t!("Calibration"),
+            None=>t!("Controller-specific settings are unavailable."),
+        });
+    }
     let bound=proof.unwrap_or_else(||Id::unique(("unavailable-controller-gear",app)));
     let stable=rear_sub_witness(ui,id,rect,clip,bound,true,clicked);
     stable && hit.activated && !focus.moved && focus.last_dir.is_none()
@@ -1895,7 +1927,7 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode(
 
 pub(in crate::bigpicture) fn draw_controller_overview_mode_with_device_gear(
     ui:&Ui,focus:&mut Focus,view:Rect,top:f32,scale:f32,model:&ControllerOverviewModel<'_>,
-    preference:Option<ViewScalePreference>,device_gear:Option<Id>,
+    preference:Option<ViewScalePreference>,device_gear:Option<OverviewDeviceGear>,
 )->(f32,Option<ControllerOverviewAction>,Rect) {
     if !primitives::rect_is_finite(view) || !view.is_positive() || !top.is_finite() {
         return (0.0, None, Rect::NOTHING);
@@ -1910,7 +1942,7 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode_with_device_gear(
     );
     // Conditional explanation only: layout provenance cannot prove official support.
     let community_hint=model.can_edit.then(||t!("For games without official controller support, browse Community Layouts."));
-    let controller_note=model.can_edit.then(||t!("Controller-specific changes are available through the gear icon menu above."));
+    let controller_note = overview_device_note(device_gear, model.can_view, model.can_edit);
     let mut community=overview_paint::community_hint_rect(&layout,s);
     if let Some(text)=community_hint {
         let pad=(11.0*s).min(community.width()*0.12);
@@ -2022,7 +2054,7 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode_with_device_gear(
     }
 
     if overview_device_gear(ui,focus,clip,id,layout.settings,device_gear,s) && intent.is_none() {
-        intent=Some(Action::OpenControllerDeviceGear(device_gear));
+        intent=Some(Action::OpenControllerDeviceGear(device_gear.map(OverviewDeviceGear::proof)));
     }
 
     let mut y = top + layout.top_h + 15.0 * s;
@@ -3262,6 +3294,72 @@ mod tests {
     }
 
     #[test]
+    fn w52_overview_note_uses_menu_access_not_layout_or_virtual_target() {
+        use OverviewDeviceGear::{ReadOnly, Settings};
+        let id = Id::new("synthetic-endpoint-generation");
+        assert_eq!(Settings(id).proof(), id);
+        assert_eq!(ReadOnly(id).proof(), id);
+        for (gear, view, edit, note) in [
+            (Some(Settings(id)), true, true, Some(t!("Controller-specific changes are available through the gear icon menu above."))),
+            (Some(ReadOnly(id)), true, true, Some(t!("Use the gear to view calibration. Device settings can't be changed here."))),
+            (None, true, true, Some(t!("Use View Layout to inspect the bindings or Edit Layout to open the editor."))),
+            (None, true, false, Some(t!("Use View Layout to inspect the current bindings."))),
+            (None, false, true, Some(t!("Edit Layout opens this game's layout editor. Device options depend on the selected controller."))),
+            (None, false, false, None),
+        ] {
+            assert_eq!(overview_device_note(gear, view, edit), note);
+        }
+    }
+
+    #[test]
+    fn w52_overview_paints_live_gear_note_below_toolbar_without_losing_layout_or_help() {
+        use OverviewDeviceGear::{ReadOnly, Settings};
+        let proof = Id::new("synthetic-endpoint-generation");
+        let fixture = ControllerOverviewModel {
+            app_id: 42, game_title: "Fixture", steam_input_preference: ControllerInputPreference::Enabled,
+            virtual_target_label: Some("Virtual fixture"), virtual_face_label: None, virtual_target_hint: None,
+            device_preset_label: None, observed: None, layout_name: "Fixture", can_edit: true, can_view: true,
+            can_open_input: false, can_open_calibration: false, rumble_enabled: false, quick: None,
+        };
+        for (width, scale) in [(1280.0, 1.0), (1920.0, 1.5), (360.0, 1.5)] {
+            let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 1300.0));
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut focus = Focus::default();
+            for gear in [None, Some(Settings(proof)), None, Some(ReadOnly(proof))] {
+                let expected = overview_device_note(gear, true, true).unwrap();
+                let settings = t!("Controller-specific changes are available through the gear icon menu above.");
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
+                    focus.current = Some(view_layout_id(42));
+                    focus.begin(ui, None, false);
+                    let (_, action, _) = draw_controller_overview_mode_with_device_gear(
+                        ui, &mut focus, view, 0.0, scale, &fixture, None, gear);
+                    assert_eq!(action, None);
+                });
+                out.textures_delta.clear();
+                let rect = |id| ctx.read_response(id).expect("existing control").interact_rect;
+                let (inspect, edit, gear_rect) = (rect(view_layout_id(42)), rect(edit_layout_id(42)), rect(settings_id(42)));
+                assert!(rect(overview_help_id(42)).is_positive());
+                if width >= 1280.0 {
+                    assert!((inspect.center().y-edit.center().y).abs() < 1.0);
+                    assert!((edit.center().y-gear_rect.center().y).abs() < 1.0);
+                    assert!(inspect.right() <= edit.left() && edit.right() <= gear_rect.left());
+                }
+                let text = |label: &str| out.shapes.iter().find_map(|item| match &item.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some((Rect::from_min_size(t.pos, t.galley.size()), item.clip_rect))
+                    }
+                    _ => None,
+                });
+                let (bounds, clip) = text(expected).expect("actual guidance");
+                assert_eq!(text(settings).is_some(), matches!(gear, Some(Settings(_))));
+                assert!(clip.expand(1.0).contains_rect(bounds), "whole translated note fits");
+                assert!(gear_rect.bottom() <= bounds.top() && bounds.bottom() <= text(t!("Quick Settings")).unwrap().0.top());
+            }
+        }
+    }
+
+    #[test]
     fn view_only_overview_focuses_view_and_does_not_register_unavailable_actions() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 520.0));
@@ -4169,7 +4267,7 @@ fn w52_overview_device_gear_requires_same_painted_endpoint_through_touch_release
             let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(view),focused:true,events,..Default::default()},|ui|{
                 focus.current=Some(id);
                 focus.begin(ui,None,false);
-                assert_eq!(overview_device_gear(ui,&mut focus,view,42,rect,Some(Id::new(proof)),scale),expected);
+                assert_eq!(overview_device_gear(ui,&mut focus,view,42,rect,Some(OverviewDeviceGear::Settings(Id::new(proof))),scale),expected);
                 assert_eq!(crate::shell::painted_controller_notice_top(ui.ctx()), [None,None,None,None,Some(rect)]);
                 focus.end(&[id],id);
             });

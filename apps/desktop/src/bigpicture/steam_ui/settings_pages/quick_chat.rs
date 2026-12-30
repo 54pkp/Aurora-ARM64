@@ -12,6 +12,7 @@ struct RootFence {
     neutral_required: bool,
     draining: bool,
     preedit_back_wait: bool,
+    local_drain_frame: Option<u64>,
     blocked_frame: Option<u64>,
     nav: Option<(u64, u64, osk::OskInput)>,
 }
@@ -19,6 +20,7 @@ impl RootFence {
     fn observe(&mut self, frame: u64, owned: bool) {
         if owned && !self.owned {
             self.neutral_required = true;
+            self.local_drain_frame = Some(frame);
             self.draining = false;
             self.preedit_back_wait = false;
             self.nav = None;
@@ -26,6 +28,7 @@ impl RootFence {
             self.neutral_required = false;
             self.preedit_back_wait = false;
             self.draining = true;
+            self.local_drain_frame = Some(frame);
             self.nav = None;
         }
         self.owned = owned;
@@ -37,12 +40,14 @@ impl RootFence {
     fn observe_preedit_back(&mut self, frame: u64) {
         self.neutral_required = true;
         self.preedit_back_wait = true;
+        self.local_drain_frame = Some(frame);
         self.blocked_frame = Some(frame);
         self.nav = None;
     }
     fn accept_local(&mut self, frame: u64, neutral: bool) -> bool {
         if self.draining || self.neutral_required {
             self.blocked_frame = Some(frame);
+            self.local_drain_frame = Some(frame);
             if neutral {
                 self.draining = false;
                 self.neutral_required = false;
@@ -51,7 +56,10 @@ impl RootFence {
             self.nav = None;
             return false;
         }
-        self.owned
+        self.owned && self.local_drain_frame != Some(frame)
+    }
+    fn local_draining(self, frame: u64) -> bool {
+        self.draining || self.neutral_required || self.local_drain_frame == Some(frame)
     }
 }
 fn fence_key(ctx: &egui::Context) -> Id {
@@ -99,6 +107,16 @@ fn discard_private_events(ctx:&egui::Context) {
         input.raw.events.retain_mut(wipe_event);
     });
 }
+// Only a retired/opening/neutral frame: never let the old wheel move the
+// disabled Settings underlay. Live owned OSK wheel/candidate behavior remains.
+fn discard_retired_scroll(ctx: &egui::Context) {
+    ctx.input_mut(|input| {
+        input.smooth_scroll_delta = egui::Vec2::ZERO;
+        input.events.retain(|e| !matches!(e,egui::Event::MouseWheel {..}));
+        input.raw.events.retain(|e| !matches!(e,egui::Event::MouseWheel {..}));
+    });
+}
+
 fn sync_fence(bp:&mut BigPicture,ctx:&egui::Context) -> bool {
     let frame=ctx.cumulative_frame_nr();
     let owned=quick_chat::is_editing(bp,ctx);
@@ -113,7 +131,10 @@ fn sync_fence(bp:&mut BigPicture,ctx:&egui::Context) -> bool {
     // observation. Synchronously revoke an in-flight screenshot ticket and
     // keep the native worker's final write gate false.
     if guard.blocked(frame) { crate::overlay::revoke_pending_screenshot(); }
-    if retired || preedit_back { discard_private_events(ctx); }
+    if retired || preedit_back {
+        discard_private_events(ctx);
+        discard_retired_scroll(ctx);
+    }
     owned
 }
 
@@ -184,6 +205,7 @@ pub(in crate::bigpicture) fn route_root(bp:&mut BigPicture,ctx:&egui::Context,
             });
         }
         discard_private_events(ctx);
+        discard_retired_scroll(ctx);
         sync_fence(bp,ctx);
     } else if ctx.current_pass_index()==0 && !ctx.will_discard()
         && guard.accept_local(frame,!guard.confirm_down && neutral(ctx,presses))
@@ -199,7 +221,10 @@ pub(in crate::bigpicture) fn route_root(bp:&mut BigPicture,ctx:&egui::Context,
         put_fence(ctx,guard);
     } else {
         put_fence(ctx,guard);
-        if !guard.owned || guard.preedit_back_wait { discard_private_events(ctx); }
+        if !guard.owned || guard.local_draining(frame) {
+            discard_private_events(ctx);
+            discard_retired_scroll(ctx);
+        }
     }
     presses.clear();
     bp.focus.pause_frame();
@@ -222,8 +247,13 @@ pub(super) fn take_keyboard(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context)->Opt
     Some(nav.unwrap_or_default())
 }
 pub(super) fn finish_editor(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,nav:osk::OskInput) {
-    let preedit_back_draining=fence(ui.ctx()).preedit_back_wait;
-    quick_chat::draw_editor(bp,ui,f,nav,preedit_back_draining);
+    let guard=fence(ui.ctx());
+    let draining=guard.local_draining(ui.ctx().cumulative_frame_nr());
+    if draining {
+        discard_private_events(ui.ctx());
+        discard_retired_scroll(ui.ctx());
+    }
+    quick_chat::draw_editor(bp,ui,f,nav,draining,guard.preedit_back_wait);
     sync_fence(bp,ui.ctx());
     bp.focus.pause_frame();
     bp.pointer_hint=None;
@@ -341,6 +371,29 @@ mod tests {
         assert!(fence.accept_local(6,false));
         fence.observe(6,false);
         assert!(fence.draining && !fence.accept_local(6,false));
+    }
+
+    #[test]
+    fn w52_quick_chat_raw_editor_drains_opening_and_neutral_release_passes() {
+        let mut guard=RootFence::default();
+        guard.observe(10,true);
+        assert!(guard.local_draining(10));
+        assert!(!guard.accept_local(10,false));
+        assert!(!guard.accept_local(11,true));
+        assert!(guard.local_draining(11));
+        assert!(!guard.accept_local(11,false), "neutral release cannot arm a second pass in the same frame");
+        assert!(!guard.local_draining(12));
+        assert!(guard.accept_local(12,false));
+        guard.observe_preedit_back(12);
+        assert!(guard.local_draining(12));
+        assert!(!guard.accept_local(13,true));
+        assert!(guard.local_draining(13));
+        assert!(guard.accept_local(14,false));
+        guard.observe(14,false);
+        assert!(guard.local_draining(14));
+        assert!(!guard.accept_local(15,true));
+        assert!(guard.local_draining(15));
+        assert!(!guard.local_draining(16));
     }
 
     #[test]

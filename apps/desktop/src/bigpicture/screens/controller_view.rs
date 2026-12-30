@@ -251,9 +251,35 @@ impl ViewDevices {
         true
     }
 }
+
+/// Without an explicit device only a genuinely sole controller is eligible.
+/// A same-model replacement, duplicate ID or missing choice must not borrow its mapping.
+fn choose_local_pad<'a, T>(pads: &'a [T], wanted: Option<&str>, id: impl Fn(&T) -> &str) -> Option<&'a T> {
+    if let Some(wanted) = wanted {
+        let mut matches = pads.iter().filter(|p| id(p) == wanted);
+        let one = matches.next()?;
+        matches.next().is_none().then_some(one)
+    } else {
+        let [one] = pads else { return None; };
+        Some(one)
+    }
+}
+
+fn native_local_layout(snap: &client::DetectionSnapshot, selected: Option<&client::pads::NativeEndpoint>)
+    -> Option<view_only::LocalView> {
+    let pad = choose_local_pad(&snap.controllers, selected.map(|e| e.id()), |p| p.id.as_str())?;
+    let buttons = pad.live.local_buttons.as_ref()?;
+    if pad.backend != "SDL3" || !buttons.belongs_to(&pad.id) { return None; }
+    if let Some(e) = selected && (client::pads::native_edit_endpoint(pad).as_ref() != Some(e)
+        || !buttons.matches(e.id(), e.generation())) { return None; }
+    Some(view_only::LocalView { buttons: buttons.clone(), handheld: pad.live.sdl_odin_source.clone(),
+        transport: pad.live.transport_origin })
+}
+
 struct ActiveView {
     origin: ViewOrigin,
     devices: Option<ViewDevices>,
+    requested_endpoint: Option<client::pads::NativeEndpoint>,
     browse_available: bool,
     scope: ReadOnlyVisit,
     choice: BindingChoice,
@@ -453,7 +479,7 @@ fn begin(
         i18n::language().code(),
     ) else { return false };
     state.active = Some(ActiveView {
-        origin, devices:None, browse_available:false, scope, choice: choice.clone(), title: title.to_owned(), snapshot,
+        origin, devices:None, requested_endpoint:None, browse_available:false, scope, choice: choice.clone(), title: title.to_owned(), snapshot,
         gyro_document: None, gyro_cfg: Err(()),
         selection: ViewSelection::default(), read: None, opened_at: Instant::now(),
         phase_frame: ctx.cumulative_frame_nr(), context: ctx.clone(), old_scroll,
@@ -694,7 +720,9 @@ pub(super) fn open_overview_view(bp: &mut BigPicture, ui: &Ui, f: &Frame, game: 
         }
         Some((choice, f.app.state.app_name(game).unwrap_or("").to_owned(), None))
     }) {
+        let requested = super::controller_layout::overview_requested_endpoint(bp).cloned();
         if let Some(view) = bp.settings.layout_view.active.as_mut() {
+            view.requested_endpoint = requested;
             // Existing passive UI reader's published inventory only; never
             // send its local connection ID as a Steam configuration serial.
             view.devices=Some(ViewDevices::from_snapshot(&client::poll_controllers()));
@@ -1058,15 +1086,26 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, game: AppI
     let origin = live_origin(bp, ui, f, game);
     let saved = client::app_binding(game);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let device_witness = bp.settings.layout_view.active.as_mut()
-        .filter(|view| view.devices.is_some())
-        .map_or(DeviceWitness::Current, |view|
-            view.check_devices(&ViewDevices::from_snapshot(&client::poll_controllers())));
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if device_witness == DeviceWitness::Replaced {
-        invalidate_for_origin(bp, origin.as_ref());
-        return Some(0.0);
-    }
+    let device_witness = if bp.settings.layout_view.active.as_ref().is_some_and(|view| view.devices.is_some()) {
+        // Use one passive sample for both the visit witness and local button projection.
+        let observed = client::poll_controllers();
+        let current = ViewDevices::from_snapshot(&observed);
+        let witness = bp.settings.layout_view.active.as_mut()?.check_devices(&current);
+        let selected = super::controller_layout::overview_requested_endpoint(bp);
+        let view = bp.settings.layout_view.active.as_ref()?;
+        if witness == DeviceWitness::Replaced || selected != view.requested_endpoint.as_ref() {
+            invalidate_for_origin(bp, origin.as_ref());
+            return Some(0.0);
+        }
+        // A transient proof gap permits only a device-neutral sheet, never a layout or Browse.
+        let local = (witness == DeviceWitness::Current && origin.as_ref() == Some(&view.origin)
+            && saved == view.choice && view.read == Some(ReadState::Missing) && view.choice == BindingChoice::Auto
+            && owner_is_foreground(bp) && handoff::focused(ui.ctx()) && ui.is_enabled()
+            && read_revision_current(&view.origin, &view.choice))
+            .then(|| native_local_layout(&observed, selected)).flatten();
+        bp.settings.layout_view.active.as_mut()?.snapshot.set_local_buttons(local);
+        witness
+    } else { DeviceWitness::Current };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let browse_available = device_witness == DeviceWitness::Current
         && super::controller_layout::view_browse_available(bp,ui,f,game);
@@ -1229,6 +1268,17 @@ mod tests {
         assert!(bp.settings.layout_view.browse_pending.is_none());
         assert_eq!(bp.focus.current,Some(opener_id(42)));
         assert_eq!((bp.scroller("page").pos,bp.scroller("page").target),(28.0,40.0));
+    }
+
+
+    #[test]
+    fn w52_local_layout_never_substitutes_a_neighbour_for_the_chosen_controller() {
+        let pads=[("A",7),("B",9)];
+        assert_eq!(choose_local_pad(&pads,Some("B"),|p|p.0),Some(&("B",9)));
+        assert!(choose_local_pad(&pads,None,|p|p.0).is_none());
+        assert!(choose_local_pad(&pads,Some("C"),|p|p.0).is_none());
+        assert!(choose_local_pad(&[("A",7),("A",9)],Some("A"),|p|p.0).is_none());
+        assert_eq!(choose_local_pad(&pads[..1],None,|p|p.0),Some(&("A",7)));
     }
 
     #[test]

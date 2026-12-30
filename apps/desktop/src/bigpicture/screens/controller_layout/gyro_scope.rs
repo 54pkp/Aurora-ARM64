@@ -1,6 +1,6 @@
 //! Pure chooser mapping for the versioned exact IMU/base-set editor.
 use super::*;
-use client::pads::{GyroActivationCapability, GyroEditorCapabilities, ScopedGyroGate};
+use client::pads::{GyroActivationCapability, GyroEditorCapabilities, ScopedGyroGate, ScopedGyroResponse};
 use client::pads::gyro::{GyroActivation, activation_buttons};
 use super::super::controller_view::activation_label;
 
@@ -8,11 +8,8 @@ pub(super) fn scope_for_document(base:serde_json::Value, doc:&LayoutDocument, cf
     let (_,sets)=client::parse_vdf_summary(&doc.write());
     let mut identities=cfg.action_set_history.clone();
     if let Some(scope)=cfg.action_set_scope.as_ref().filter(|scope|!identities.contains(scope)){identities.push(scope.clone());}
-    let selected=client::pads::selected_gyro_scope(&base,doc,&sets,&identities);
-    if selected.is_none() && cfg.native_axes.iter().any(|group|group.scope.get("gyro_set_version").is_some()
-        && client::pads::gyro_device_scope(&group.scope).as_ref()==Some(&base)){
-        return None;
-    }
+    let selected=client::pads::selected_gyro_scope_for_review(&base,doc,&sets,&identities,&cfg.native_axes);
+    if selected.is_none() && client::pads::gyro_scope_needs_exact_set(&cfg.native_axes,&base){return None;}
     selected.or(Some(base))
 }
 fn is_set(scope:&serde_json::Value)->bool{scope.get("gyro_set_version").and_then(|v|v.as_u64())==Some(1)}
@@ -22,6 +19,7 @@ fn inherited_mode(cfg:&GameControllerConfig, id:AppId, scope:&serde_json::Value)
     if old!=GyroBehaviorMode::Inherit{old}else{cfg.gyro_behavior}
 }
 pub(super) fn saved_label(mode:GyroBehaviorMode,scope:&serde_json::Value,cfg:&GameControllerConfig,id:AppId)->String{
+    if client::pads::gyro_source_review_pending(&cfg.native_axes,scope){return t!("Unavailable").into();}
     if !is_set(scope){return mode.label().into();}
     let gate=NativeAxisGroup::desired(id,&cfg.native_axes,scope).map(|v|v.gyro_gate).unwrap_or(None);
     format!("{} · {}: {}",mode.label(),t!("Activation"),activation_label(gate))
@@ -31,10 +29,17 @@ pub(super) fn saved_label(mode:GyroBehaviorMode,scope:&serde_json::Value,cfg:&Ga
 /// apply. The displayed gate is persisted independently from the behavior.
 pub(super) fn choices(ticket:&ScopedAxisEdit)->Vec<(String,Option<ScopedAxisTuning>)>{
     let Some(caps)=ticket.gyro_caps else{return vec![]};
-    choices_for(ticket.tuning,caps,is_set(&ticket.scope),inherited_mode(&ticket.expected,ticket.visit.game,&ticket.scope))
+    choices_for_review(ticket.tuning,caps,is_set(&ticket.scope),
+        inherited_mode(&ticket.expected,ticket.visit.game,&ticket.scope),
+        client::pads::gyro_source_review_pending(&ticket.expected.native_axes,&ticket.scope))
 }
+#[cfg(test)]
 fn choices_for(tuning:ScopedAxisTuning,caps:GyroEditorCapabilities,selected_set:bool,inherited:GyroBehaviorMode)
     ->Vec<(String,Option<ScopedAxisTuning>)>{
+    choices_for_review(tuning,caps,selected_set,inherited,false)
+}
+fn choices_for_review(tuning:ScopedAxisTuning,caps:GyroEditorCapabilities,selected_set:bool,
+    inherited:GyroBehaviorMode,pending_source:bool)->Vec<(String,Option<ScopedAxisTuning>)>{
     let available=|label:String,allowed:bool|if allowed{label}else{format!("{} · {}",label,t!("Unavailable"))};
     let mut out:Vec<_>=GyroBehaviorMode::CHOICES.iter().map(|&mode|{
         let label=if mode==GyroBehaviorMode::Inherit {
@@ -51,14 +56,56 @@ fn choices_for(tuning:ScopedAxisTuning,caps:GyroEditorCapabilities,selected_set:
     }
     gate_choices.extend(activation_buttons().iter().map(|&(_,mask)|Some(ScopedGyroGate{activation:GyroActivation::ButtonHold,button_mask:mask})));
     for gate in gate_choices {
-        let allowed=gate.is_none_or(|gate|gate.valid() && caps.activation.for_mode(gate.activation)==GyroActivationCapability::Supported);
+        let allowed=!pending_source && gate.is_none_or(|gate|gate.valid() && caps.activation.for_mode(gate.activation)==GyroActivationCapability::Supported);
         let label=format!("{}: {}{}",t!("Activation"),activation_label(gate),if gate==tuning.gyro_gate{format!(" · {}",t!("Current"))}else{String::new()});
         out.push((available(label,allowed),allowed.then_some(ScopedAxisTuning{gyro_gate:gate,..tuning})));
+    }
+    // Only an explicitly selected, actually supported output mode has response
+    // options. Unknown or inherited/global mode, a replacement IMU source, or
+    // an unsupported right-stick output never becomes an edit authority.
+    if !pending_source && caps.output.allows(tuning.gyro_mode){
+        if let Some(response)=tuning.gyro_response(tuning.gyro_mode){
+            out.extend(response_choices(tuning,response));
+        }
+    }
+    out
+}
+fn response_choices(tuning:ScopedAxisTuning,response:ScopedGyroResponse)->Vec<(String,Option<ScopedAxisTuning>)>{
+    let mut out=Vec::new();
+    let mut push=|label:String,next:ScopedGyroResponse|{
+        let mut candidate=tuning;
+        let allowed=candidate.set_gyro_response(tuning.gyro_mode,next);
+        out.push((format!("{label}{}",if response==next{format!(" · {}",t!("Current"))}else{String::new()}),
+            allowed.then_some(candidate)));
+    };
+    push(format!("{}: {}",t!("Gyro sensitivity"),t!("Inherit")),ScopedGyroResponse{sensitivity_pct:None,..response});
+    // Include any already saved legal value (old clients may use finer steps)
+    // in addition to the bounded 10% increments, so the readback is visible.
+    let mut gains:Vec<_>=(10u16..=500).step_by(10).collect();
+    if let Some(v)=response.sensitivity_pct.filter(|v|!gains.contains(v)){gains.push(v);gains.sort_unstable();}
+    for v in gains{
+        push(format!("{}: {v}%",t!("Gyro sensitivity")),ScopedGyroResponse{sensitivity_pct:Some(v),..response});
+    }
+    push(format!("{}: {}",t!("Gyro deadzone"),t!("Inherit")),ScopedGyroResponse{deadzone_deg_s:None,..response});
+    for v in 0..=45{
+        push(format!("{}: {v}°/s",t!("Gyro deadzone")),ScopedGyroResponse{deadzone_deg_s:Some(v),..response});
     }
     out
 }
 pub(super) fn can_write(ticket:&ScopedAxisEdit,next:ScopedAxisTuning)->bool{
     let Some(caps)=ticket.gyro_caps else{return false};
+    let pending=client::pads::gyro_source_review_pending(&ticket.expected.native_axes,&ticket.scope);
+    if pending && (next.gyro_gate!=ticket.tuning.gyro_gate
+        || next.gyro_mouse_response!=ticket.tuning.gyro_mouse_response
+        || next.gyro_stick_response!=ticket.tuning.gyro_stick_response){return false;}
+    let response_changed=next.gyro_mouse_response!=ticket.tuning.gyro_mouse_response
+        || next.gyro_stick_response!=ticket.tuning.gyro_stick_response;
+    if response_changed && (!is_set(&ticket.scope) || ticket.tuning.gyro_mode!=next.gyro_mode
+        || next.gyro_response(next.gyro_mode).is_none()
+        || (next.gyro_mode!=ScopedGyroMode::AsMouse && next.gyro_mouse_response!=ticket.tuning.gyro_mouse_response)
+        || (next.gyro_mode!=ScopedGyroMode::AsRightStick && next.gyro_stick_response!=ticket.tuning.gyro_stick_response)){
+        return false;
+    }
     caps.output.allows(next.gyro_mode) && next.gyro_gate.is_none_or(|gate|{
         is_set(&ticket.scope) && gate.valid() && caps.activation.for_mode(gate.activation)==GyroActivationCapability::Supported
     })
@@ -90,6 +137,33 @@ mod tests {
             let unavailable = choices_for(tuning, caps(cap), true, GyroBehaviorMode::Off);
             assert_eq!(unavailable.len(), supported.len());
             assert_eq!(unavailable[index], (format!("{} · {}", current, t!("Unavailable")), None));
+        }
+    }
+
+    #[test]
+    fn w52_gyro_response_choices_match_explicit_mode_and_keep_other_mode_dormant(){
+        let caps=GyroEditorCapabilities{output:GyroOutputCapability::NativePad,activation:Default::default()};
+        let mouse=ScopedGyroResponse{sensitivity_pct:Some(125),deadzone_deg_s:Some(0)};
+        let stick=ScopedGyroResponse{sensitivity_pct:Some(80),deadzone_deg_s:Some(10)};
+        let tuning=ScopedAxisTuning{gyro_mode:ScopedGyroMode::AsMouse,
+            gyro_mouse_response:mouse,gyro_stick_response:stick,..Default::default()};
+        let key=format!("{}: 125% · {}",t!("Gyro sensitivity"),t!("Current"));
+        let choices=choices_for(tuning,caps,true,GyroBehaviorMode::Off);
+        assert_eq!(choices.iter().find(|(label,_)|label==&key).unwrap().1,Some(tuning));
+        let next=choices.iter().find(|(label,_)|label==&format!("{}: 140%",t!("Gyro sensitivity"))).unwrap().1.unwrap();
+        assert_eq!(next.gyro_mouse_response.sensitivity_pct,Some(140));
+        assert_eq!(next.gyro_mouse_response.deadzone_deg_s,Some(0));
+        assert_eq!(next.gyro_stick_response,stick);
+        let switched=ScopedAxisTuning{gyro_mode:ScopedGyroMode::AsRightStick,..next};
+        let choices=choices_for(switched,caps,true,GyroBehaviorMode::Off);
+        let key=format!("{}: 10°/s · {}",t!("Gyro deadzone"),t!("Current"));
+        assert_eq!(choices.iter().find(|(label,_)|label==&key).unwrap().1,Some(switched));
+        let relative=GyroEditorCapabilities{output:GyroOutputCapability::RelativeOnly,..caps};
+        for choices in [choices_for(switched,relative,true,GyroBehaviorMode::Off),
+            choices_for(tuning,caps,false,GyroBehaviorMode::Off),
+            choices_for_review(tuning,caps,true,GyroBehaviorMode::Off,true),
+            choices_for(ScopedAxisTuning{gyro_mode:ScopedGyroMode::Inherit,..tuning},caps,true,GyroBehaviorMode::AsMouse)]{
+            assert!(!choices.iter().any(|(label,_)|label.starts_with(t!("Gyro sensitivity")) || label.starts_with(t!("Gyro deadzone"))));
         }
     }
 

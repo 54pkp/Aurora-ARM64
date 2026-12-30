@@ -832,6 +832,7 @@ mod sdk {
     }
     pub(super) fn open(
         device: Option<&str>,
+        expected: Option<&DeviceRoute>,
         pull: Pull,
         cancelled: &AtomicBool,
     ) -> Result<Box<dyn Stream>, String> {
@@ -839,6 +840,12 @@ mod sdk {
         let graph = snapshot(cancelled)?;
         let chosen = graph.pick(Direction::Output, device)?.clone();
         let route = graph.route(&chosen)?;
+        // An exhausted-budget hotplug witness cannot open a different
+        // default/node between observation and the candidate's graph read.
+        if expected.is_some_and(|expected|expected!=&route){
+            return Err("observed PipeWire output changed before reopen".into());
+        }
+        output_cancelled(cancelled)?;
         let follows_default = device.is_none();
         let state = Arc::new(State {
             signal: Arc::new(Signal::default()),
@@ -888,10 +895,11 @@ mod sdk {
 #[cfg(all(target_os = "linux", aurora_pipewire_native))]
 pub(super) fn open(
     device: Option<&str>,
+    expected: Option<&super::DeviceRoute>,
     pull: super::Pull,
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<Box<dyn super::Stream>, String> {
-    sdk::open(device, pull, cancelled)
+    sdk::open(device, expected, pull, cancelled)
 }
 
 #[cfg(test)]

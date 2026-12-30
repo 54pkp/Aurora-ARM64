@@ -69,6 +69,87 @@
                 old_revision != revision || (same_volume && was_paired))
         }
 
+        // Discovery tracks physical volumes per scanner generation, not per game
+        // or open property page. Rendering B must never erase A's rejection.
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        #[derive(Clone)]
+        struct InstalledVolumePairs<V> {
+            scope: (model::SteamId, u64, u64), // owner, login epoch, inventory revision
+            roots: std::collections::BTreeMap<std::path::PathBuf, (Option<V>, bool)>,
+        }
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        impl<V: Clone + PartialEq> InstalledVolumePairs<V> {
+            fn new(scope: (model::SteamId, u64, u64)) -> Self {
+                Self { scope, roots: Default::default() }
+            }
+            fn observe(&mut self, scope: (model::SteamId, u64, u64), root: &std::path::Path,
+                volume: &Option<V>, publish: bool) -> bool {
+                if self.scope != scope {
+                    if !publish { return true; }
+                    self.roots.clear();
+                    self.scope = scope;
+                }
+                let old = self.roots.get(root);
+                let paired = paired_inventory(old.map(|(was, allowed)|
+                    (self.scope.2, was == volume, *allowed)), scope.2);
+                if publish && old.is_none_or(|(was, allowed)| was != volume || *allowed != paired) {
+                    self.roots.insert(root.to_owned(), (volume.clone(), paired));
+                }
+                paired
+            }
+        }
+
+        fn installed_source_caption(roots: &[std::path::PathBuf], source: &std::path::Path) -> Option<String> {
+            let mut positions = roots.iter().enumerate().filter(|(_, root)| root.as_path() == source);
+            let (index, _) = positions.next()?;
+            if positions.next().is_some() { return None; }
+            // Use the same localized captions as the picker. We need only
+            // collisions with the selected label, not all pairs on every frame.
+            use crate::bigpicture::system::hardware_info::{classify_storage_kind, DisplayLocale};
+            let locale = DisplayLocale::current();
+            let label = |path: &std::path::Path| manage::drive_option(path, None, classify_storage_kind(path), locale).1;
+            let short = label(source);
+            if short.trim().is_empty() { return None; }
+            if roots.iter().any(|root| root.as_path() != source && label(root) == short) {
+                // Position in the complete inventory, not an index into the
+                // filtered destination picker. Do not disclose a user's full path.
+                return Some(format!("{}/{} · {short}", index + 1, roots.len()));
+            }
+            Some(short)
+        }
+
+        #[cfg(test)]
+        fn w52_disk_row_volume_regression() {
+            use std::path::Path;
+            let a = Path::new("/run/media/fixture/EG8Y7/First");
+            let b = Path::new("/run/media/fixture/EG8Y7/Second");
+            let c = Path::new("/fixture/internal");
+            let roots = vec![c.to_owned(), a.to_owned(), b.to_owned()];
+            let first = installed_source_caption(&roots, a).unwrap();
+            let second = installed_source_caption(&roots, b).unwrap();
+            assert!(first.starts_with("2/3 · ") && second.starts_with("3/3 · "));
+            assert!(!second.contains("/run/media/") && first != second);
+            assert_eq!(installed_source_caption(&[a.to_owned()], a),
+                manage::move_drive_labels(std::iter::once(a)).pop());
+            assert!(installed_source_caption(&[c.to_owned()], a).is_none());
+            assert!(installed_source_caption(&[a.to_owned(), a.to_owned()], a).is_none());
+            let scope = (7, 4, 10);
+            let mut pairs = InstalledVolumePairs::new(scope);
+            assert!(pairs.observe(scope, a, &Some(1), true));
+            assert!(pairs.observe(scope, b, &Some(2), true));
+            assert!(!pairs.observe(scope, a, &None, true)); // offline
+            assert!(pairs.observe(scope, b, &Some(2), true));
+            assert!(!pairs.observe(scope, a, &Some(9), true)); // remount, no publication
+            assert!(!pairs.observe(scope, a, &Some(1), true)); // old medium also stays retired
+            assert!(pairs.observe((7, 4, 11), a, &Some(1), false)); // discarded pass
+            assert!(!pairs.observe(scope, a, &Some(1), false));
+            assert!(pairs.observe((7, 4, 11), a, &Some(1), true)); // newer inventory
+            assert_eq!(pairs.roots.len(), 1);
+            assert!(!pairs.observe((7, 4, 11), a, &Some(2), true));
+            assert!(pairs.observe((7, 5, 11), a, &Some(2), true)); // new login
+            assert!(pairs.observe((8, 5, 11), a, &Some(3), true)); // new owner
+        }
+
         #[derive(Clone, Copy)]
         struct InstalledScanRequest { scope: Id, revision: u64, requested_at: f64 }
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -103,7 +184,8 @@
         fn installed_verify_inventory_current(previous: Option<Id>, current: Id) -> bool {
             previous.is_none_or(|presented| presented == current)
         }
-        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        // The native integrity status and the cross-platform Browse receipt
+        // both use this wrapping helper, including outside test builds.
         fn installed_verify_status_galley(p: &egui::Painter, status: &str, width: f32, scale: f32)
             -> std::sync::Arc<egui::Galley>
         {
@@ -114,7 +196,7 @@
             layout.wrap.break_anywhere = true;
             p.layout_job(layout)
         }
-        fn installed_verify_needs_reveal(target: Rect, viewport: Rect) -> bool {
+        fn installed_action_needs_reveal(target: Rect, viewport: Rect) -> bool {
             target.is_finite() && target.is_positive() && viewport.is_finite()
                 && target.height() <= viewport.height()
                 && target.left() >= viewport.left() && target.right() <= viewport.right()
@@ -255,10 +337,10 @@
             for scale in [1.0, 1.25, 1.5] {
                 let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 160.0) * scale);
                 let target = |y: f32, h: f32| Rect::from_min_size(pos2(8.0, y * scale), vec2(240.0, h) * scale);
-                assert!(installed_verify_needs_reveal(target(-16.0, 48.0), viewport));
-                assert!(installed_verify_needs_reveal(target(172.0, 48.0), viewport));
-                assert!(!installed_verify_needs_reveal(target(24.0, 48.0), viewport));
-                assert!(!installed_verify_needs_reveal(target(-16.0, 168.0), viewport));
+                assert!(installed_action_needs_reveal(target(-16.0, 48.0), viewport));
+                assert!(installed_action_needs_reveal(target(172.0, 48.0), viewport));
+                assert!(!installed_action_needs_reveal(target(24.0, 48.0), viewport));
+                assert!(!installed_action_needs_reveal(target(-16.0, 168.0), viewport));
             }
             assert_eq!(installed_return_target(Some(scan),move_id,verify_id,manage_id,true,true,true,None),move_id);
             assert_eq!(installed_return_target(Some(scan),move_id,verify_id,manage_id,true,true,true,Some(scan)),scan);
@@ -278,6 +360,8 @@
             assert!(!absence_confirmed(true, true, false));
             assert!(!absence_confirmed(true, false, true));
             assert!(absence_confirmed(true, false, false));
+            static DISK_ROW_VOLUMES: std::sync::Once = std::sync::Once::new();
+            DISK_ROW_VOLUMES.call_once(w52_disk_row_volume_regression);
             assert!(paired_inventory(None,4));
             assert!(paired_inventory(Some((4,true,true)),4));
             assert!(!paired_inventory(Some((4,false,true)),4));
@@ -780,16 +864,12 @@
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let (receipt_state, mount_paired) = {
                 let key = panel_key.with("inventory-volume-pair");
-                let previous = ui.ctx().data(|d|d.get_temp::<(InstalledCopy,u64,bool)>(key));
-                let previous = previous.as_ref().filter(|(old,_,_)|
-                    old.account == copy.account && old.login_epoch == copy.login_epoch
-                        && old.app == copy.app && old.visit == copy.visit
-                        && old.library == copy.library && old.folder == copy.folder);
-                let paired = paired_inventory(previous.map(|(old,rev,paired)|
-                    (*rev,old.volume==copy.volume,*paired)),scan_revision);
-                if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
-                    ui.ctx().data_mut(|d|d.insert_temp(key,(copy.clone(),scan_revision,paired)));
-                }
+                let scope = (copy.account, copy.login_epoch, scan_revision);
+                let publish = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+                let paired = ui.ctx().data_mut(|data| {
+                    let ledger = data.get_temp_mut_or_insert_with(key, || InstalledVolumePairs::new(scope));
+                    ledger.observe(scope, &copy.library, &copy.volume, publish)
+                });
                 (if receipt_state == InstalledDiskState::Ready && !paired {
                     InstalledDiskState::Unknown
                 } else { receipt_state },paired)
@@ -883,12 +963,10 @@
                 bp.manage.cancel_inline_confirm(&mut bp.focus);
             }
 
-            let volume = manage::move_drive_labels(std::iter::once(g.library.as_path()))
-                .into_iter().next().filter(|v| !v.trim().is_empty());
             let size = installed_known_bytes(disk_state,g.size_on_disk)
                 .map(ui::bytes).unwrap_or_else(||t!("Unknown").to_owned());
             let storage = if copy_live {
-                match volume {
+                match installed_source_caption(&f.app.local.libraries, &g.library) {
                     Some(volume) => t!("{size} on {drive}", size = size, drive = volume),
                     None => size,
                 }
@@ -995,14 +1073,13 @@
             let is_scoped_move_action = |row| row == browse_id || odin_body && (row == move_id || row == move_back
                 || row == scan_id || row == manage_id || row == manage_back);
             let verify_id = Id::unique(("bp-manage-verify", id));
-            let reveal_verify = |ui: &Ui, focus: &mut Focus, row: Id, target: Rect| {
-                // Partial visibility reaches Focus::item, but the integrity
-                // witness correctly rejects it. Turn the edge into a reveal,
-                // not an activation of either Verify or Cancel verification.
-                if odin_body && row == verify_id && fresh && ui.is_enabled() && ui.is_visible()
+            let reveal_root_action = |ui: &Ui, focus: &mut Focus, row: Id, target: Rect| {
+                // Move and Verify share the full-visibility requirement. If a long
+                // label displaced the well, the first controller edge only reveals it.
+                if odin_body && (row == verify_id || row == move_id) && fresh && ui.is_enabled() && ui.is_visible()
                     && !ui.ctx().will_discard() && focus.last_dir.is_none() && !focus.moved
                     && focus.controller_press_on(row)
-                    && installed_verify_needs_reveal(target, clip.intersect(ui.clip_rect()))
+                    && installed_action_needs_reveal(target, clip.intersect(ui.clip_rect()))
                 {
                     focus.take_press();
                     focus.redirect_direction(row);
@@ -1043,7 +1120,7 @@
                             title, caption, reason, odin_body, s);
                         return (false, target);
                     }
-                    reveal_verify(ui, focus, row, target);
+                    reveal_root_action(ui, focus, row, target);
                     let move_gesture = is_scoped_move_action(row).then(||
                         begin_complete_property_row(ui,focus,row,target,clip,move_action_scope(row)));
                     let hit = if odin_body {
@@ -1088,7 +1165,7 @@
                     return (false, target);
                 }
                 let (focus_here, pressed) = if disabled.is_none() {
-                    reveal_verify(ui, focus, row, target);
+                    reveal_root_action(ui, focus, row, target);
                     let move_gesture = is_scoped_move_action(row).then(||
                         begin_complete_property_row(ui,focus,row,target,clip,move_action_scope(row)));
                     let hit = focus.item(ui, row, target, clip, Place::Page);

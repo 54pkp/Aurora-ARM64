@@ -2632,7 +2632,7 @@ impl Overlay {
         self.game = (app_id != 0).then(|| (app_id, Instant::now()));
         self.achievement_cues = AchievementCueGate { since: unix_now_secs(), ..Default::default() };
         self.screenshot_saves.clear();
-        self.retire_presentation(app_id);
+        self.retire_presentation(app_id, session_isolation::PresentationBoundary::LaunchOrAccount);
         self.asked = false;
         self.enabled = app_id != 0 && enabled;
         self.checked = None;
@@ -2753,7 +2753,7 @@ impl Overlay {
             repaint_fallback(ctx);
         }
         self.flush_notes();
-        self.retire_presentation(0);
+        self.retire_presentation(0, session_isolation::PresentationBoundary::LaunchOrAccount);
         self.achievement_window_visible = false;
         self.achievements = Default::default();
         self.game = None;
@@ -3153,12 +3153,12 @@ impl Overlay {
         self.panels.active_pin_opacity(self.enabled)
     }
 
-    fn retire_presentation(&mut self, app_id: AppId) {
+    fn retire_presentation(&mut self, app_id: AppId, boundary: session_isolation::PresentationBoundary) {
         if let Some(s) = &self.ingame {
             release_overlay_focus(&s.ctx, true);
         }
         session_isolation::retire_presentation(
-            app_id, &mut self.achievement_notifications, &mut self.screenshot_receipts,
+            app_id, boundary, &mut self.achievement_notifications, &mut self.screenshot_receipts,
             (&mut self.focused, &mut self.had_focus, &mut self.game_window),
         );
         self.capture_gate = Default::default();
@@ -3333,7 +3333,7 @@ impl Overlay {
         self.fps = None;
         self.present_history.clear();
         let app_id = self.game.map_or(0, |(id, _)| id);
-        self.retire_presentation(app_id);
+        self.retire_presentation(app_id, session_isolation::PresentationBoundary::Renderer);
         self.screenshot_saves.clear();
         self.post_game_shots = Default::default();
         self.panels.clear_for_account();
@@ -3407,7 +3407,7 @@ impl Overlay {
         self.raise_pages = false;
         self.community = Default::default();
         self.achievements = Default::default();
-        self.retire_presentation(0);
+        self.retire_presentation(0, session_isolation::PresentationBoundary::LaunchOrAccount);
         self.timer = OverlayTimerState::new();
         self.guide_toc_open = false;
         self.guide_toc_selected = None;
@@ -3826,6 +3826,17 @@ fn poll_screenshot_saves(app: &mut SteamApp, ctx: &egui::Context, public: bool) 
             && app.state.launching.is_none()
             && !app.launch_popup.as_ref().is_some_and(|p| matches!(p.stage, crate::launch_popup::Stage::Launching));
         let launcher_shot = same_account && idle && origin_app == 0 && launch.is_none();
+        if let ShotOrigin::NativeGameFrame { ticket } = source {
+            // A successful result from the sealed native publisher is bound
+            // to the original full owner, login and game ticket. Do this
+            // BEFORE receipt log/debounce/gallery/toast, not just at paint.
+            let (login_generation,game_instance)=app.qam_identity_epochs();
+            if app.demo || app.state.phase!=client::state::Phase::LoggedIn
+                || !key.native_receipt_context(ticket.identity,app.state.steam_id,
+                    app.state.launch_epoch,login_generation,current,idle,
+                    app.state.playing,app.state.playing_revision,game_instance)
+            {continue;}
+        }
         let receipt_now = Instant::now();
         let ended = app.overlay.post_game_shots.accepts_ended(origin_app, origin_account, launch,
             current_account, idle, receipt_now);
@@ -3848,7 +3859,7 @@ fn poll_screenshot_saves(app: &mut SteamApp, ctx: &egui::Context, public: bool) 
                 // repopulate the retired in-game receipt log. A known duplicate
                 // named success must not replay a toast or overwrite newer feedback.
                 let newly_saved=(current||launcher_shot)
-                    && app.overlay.screenshot_receipts.record_saved(origin_app,origin_account,Some(path));
+                    && app.overlay.screenshot_receipts.record_saved(origin_app,origin_account,Some(path.clone()));
                 if newly_saved {
                     app.overlay.last_shot_origin=Some((key,source));
                     if current && let Some(start)=launch {
@@ -3868,7 +3879,7 @@ fn poll_screenshot_saves(app: &mut SteamApp, ctx: &egui::Context, public: bool) 
                     app.state.app_name(origin_app).map(str::to_owned).unwrap_or_else(|| t!("App {id}", id = origin_app))
                 };
                 if newly_saved || late.open_gallery || native_late_saved {
-                    present_saved_screenshot(app, key, source, now, &detail);
+                    present_saved_screenshot(app, key, source, now, &detail, Some(&path));
                 }
             }
             Err(e) => {
@@ -4236,7 +4247,7 @@ fn play_local_achievement_sound(app: &SteamApp) {
 
 // Only a completed, owner/launch-validated screenshot receipt reaches this function.
 fn present_saved_screenshot(app: &mut SteamApp, key: screenshot_receipts::CaptureKey,
-    origin: ShotOrigin, now: f64, detail: &str) {
+    origin: ShotOrigin, now: f64, detail: &str, _saved_path: Option<&std::path::Path>) {
     use crate::app::ScreenshotNoticeReceipt;
     if key.game == 0 {
         app.toast_screenshot_result(now, true, detail);
@@ -4257,6 +4268,15 @@ fn present_saved_screenshot(app: &mut SteamApp, key: screenshot_receipts::Captur
             ShotOrigin::RendererFrame | ShotOrigin::ComposedOutput => ScreenshotNoticeReceipt::AdmittedNamed,
             ShotOrigin::RendererReceipt => ScreenshotNoticeReceipt::Anonymous,
         };
+        #[cfg(target_os = "linux")]
+        if let Some(path) = _saved_path
+            && let (ShotOrigin::NativeGameFrame { ticket } | ShotOrigin::PublicPerformanceHud { ticket, .. }) = origin
+        {
+            // Only these receipts carry the capture-time login. A renderer's
+            // anonymous/launch-only receipt must not refresh a later visit.
+            app.bigpicture.note_local_screenshot_saved(ticket.identity.owner, ticket.identity.login,
+                &app.local.steam_root, key.game, path);
+        }
         app.toast_verified_screenshot(now, key.game, launch, receipt, detail);
     }
 }
@@ -4309,7 +4329,7 @@ fn deliver_capture_owned(
                 app.overlay.post_game_shots.record(origin_app, account_id, since);
             }
             app.overlay.last_shot_origin = Some((key, ShotOrigin::RendererReceipt));
-            present_saved_screenshot(app, key, ShotOrigin::RendererReceipt, now, "");
+            present_saved_screenshot(app, key, ShotOrigin::RendererReceipt, now, "", None);
         } else {
             #[cfg(target_os = "linux")]
             let fell_back = spawn_wayland_screenshot_capture(app, ctx, origin_app);
@@ -4822,14 +4842,27 @@ fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_ga
             && shot_route::allowed(ticket, &scope, Instant::now());
         let res = (|| {
             if !allowed() { return Err(t!("Screenshot save worker stopped.").into()); }
-            screenshot_receipts::validate_local_target(&steam_root, account_id, app_id, true, false)
+            let expected=screenshot_receipts::validate_local_target(&steam_root, account_id, app_id, true, false)
                 .map_err(|e| e.detail())?;
-            let png = screenshot_receipts::capture_game_only_png(&scope, &allowed)?;
-            // The native function revalidates its own scene around every frame
-            // and encode. Revalidate ROOT/parent/request again before any save.
-            if !allowed() { return Err(t!("Screenshot save worker stopped.").into()); }
-            screenshot_receipts::save_local_screenshot_png(&steam_root, account_id, app_id, true, false, &png)
-                .map_err(|e| e.detail())
+            let mut captured=screenshot_receipts::capture_game_only_png(&scope,&allowed)?;
+            let png=captured.take_png().ok_or_else(||t!("Screenshot save worker stopped.").to_owned())?;
+            // Preserve the same lossless game PNG. The original live
+            // compositor snapshot owns the frame through preparation and
+            // final publication; never re-acquire from a newer window.
+            let prepared=client::ingame::prepare_native_shot_png(png)
+                .map_err(|_|t!("Screenshot save worker stopped.").to_owned())?;
+            if !allowed()||!captured.is_live(){return Err(t!("Screenshot save worker stopped.").into());}
+            shot_route::commit_native_save(ticket,&scope,|scope_allowed|{
+                let final_allowed=||!tx.is_closed()&&Instant::now()<deadline
+                    && client::ingame::parent_screenshot_allowed()
+                    && captured.is_live()&&scope_allowed();
+                if !final_allowed(){return Err(t!("Screenshot save worker stopped.").into());}
+                let target=screenshot_receipts::validate_local_target(&steam_root,account_id,app_id,true,false)
+                    .map_err(|e|e.detail())?;
+                if target!=expected||!final_allowed(){return Err(t!("Screenshot save worker stopped.").into());}
+                client::ingame::publish_prepared_native_shot_png(&target,prepared,&final_allowed)
+                    .map_err(|_|t!("Screenshot save worker stopped.").to_owned())
+            })
         })();
         shot_route::finish(ticket);
         let _ = tx.send(res);
@@ -7187,6 +7220,145 @@ fn timer_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
     });
 }
 
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RecordingHud {
+    Starting,
+    Manual { elapsed: Option<u64> },
+    Replay { retained_ms: u64 },
+    Stopping,
+    Unavailable,
+}
+
+impl RecordingHud {
+    pub(crate) fn for_source(
+        expected: Option<&crate::bigpicture::system::recording::RecordingScope>,
+        observed: Option<&crate::bigpicture::system::recording::RecordingScope>,
+        now_secs: u64,
+        read: impl FnOnce(&crate::bigpicture::system::recording::RecordingScope)
+            -> Option<crate::bigpicture::system::recording::RecordingCapabilityReadback>,
+    ) -> Option<Self> {
+        let expected = expected.filter(|scope| scope.valid() && Some(*scope) == observed)?;
+        Self::from_readback(read(expected)?, now_secs)
+    }
+
+    // An ordinary drawer stops the live stream. Its already-issued, unspent
+    // sealed tail can still describe retained time, never a running recorder.
+    pub(crate) fn from_seal(
+        expected: &crate::bigpicture::system::recording::RecordingScope,
+        unspent: Option<&crate::bigpicture::system::recording::RecordingScope>,
+        covered: Option<&crate::bigpicture::system::recording::RecordingScope>,
+        read_ms: impl FnOnce(&crate::bigpicture::system::recording::RecordingScope) -> Option<u64>,
+    ) -> Option<Self> {
+        if !expected.valid() || unspent != Some(expected) || covered != Some(expected) { return None; }
+        let ms = read_ms(expected).filter(|ms| *ms > 0)?;
+        Some(Self::Replay {
+            retained_ms: ms.min(u64::from(crate::bigpicture::system::recording::DEFAULT_CLIP_DURATION_SECS) * 1000),
+        })
+    }
+
+    // Only the closed contiguous window from the current output is a replay
+    // length. The capture start clock belongs to manual elapsed time, not it.
+    pub(crate) fn from_readback(
+        read: crate::bigpicture::system::recording::RecordingCapabilityReadback,
+        now_secs: u64,
+    ) -> Option<Self> {
+        use crate::bigpicture::system::recording::{DEFAULT_CLIP_DURATION_SECS, RecordingReadbackPhase as Phase};
+        match (read.phase, read.sealed_replay_ms) {
+            (Phase::Starting, _) => Some(Self::Starting),
+            (Phase::Healthy { .. }, Some(ms)) => Some(Self::Replay {
+                retained_ms: ms.min(u64::from(DEFAULT_CLIP_DURATION_SECS) * 1000),
+            }),
+            (Phase::Healthy { started_unix_secs }, None) => Some(Self::Manual {
+                elapsed: now_secs.checked_sub(started_unix_secs),
+            }),
+            (Phase::Stopping, _) => Some(Self::Stopping),
+            (Phase::Failed { .. }, _) => Some(Self::Unavailable),
+            (Phase::Idle, _) => None,
+        }
+    }
+
+    pub(crate) fn label(self) -> String {
+        match self {
+            Self::Starting => t!("Waiting for the approved game stream").to_owned(),
+            Self::Manual { elapsed: Some(s) } =>
+                format!("{} {:02}:{:02}", t!("Recording active"), s / 60, s % 60),
+            Self::Manual { elapsed: None } => t!("Recording active").to_owned(),
+            Self::Replay { retained_ms } => {
+                let time = crate::bigpicture::system::recording::format_duration_secs((retained_ms / 1000) as u32);
+                let fraction = retained_ms % 1000;
+                if fraction == 0 { format!("{}: {time}", t!("Current retained replay")) }
+                else { format!("{}: {time}.{fraction:03}", t!("Current retained replay")) }
+            }
+            Self::Stopping => t!("Recording is busy").to_owned(),
+            Self::Unavailable => t!("Unavailable").to_owned(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod replay_hud_source_tests {
+    use super::RecordingHud as Hud;
+    use crate::bigpicture::system::recording::{RecordingCapabilityReadback as Read,
+        RecordingReadbackPhase as Phase, RecordingScope as Scope};
+
+    fn scope() -> Scope { Scope { account: 1, app_id: 2, session: 3, output: "fixture-A".into() } }
+    fn frame(t: u64, phase: Phase, sealed: Option<u64>) -> Option<Hud> {
+        let root = scope();
+        Hud::for_source(Some(&root), Some(&root), t, |_| Some(Read { phase, sealed_replay_ms: sealed }))
+    }
+
+    #[test]
+    fn w52_replay_hud_frames_use_closed_ms_not_launch_time() {
+        assert_eq!(frame(100, Phase::Starting, Some(30_000)), Some(Hud::Starting));
+        let healthy = Phase::Healthy { started_unix_secs: 100 };
+        for (wall, ms, expected) in [(101, 0, 0), (140, 1, 1), (125, 9_951, 9_951),
+            (160, 29_999, 29_999), (300, 30_000, 30_000), (700, 49_000, 30_000)] {
+            assert_eq!(frame(wall, healthy, Some(ms)), Some(Hud::Replay { retained_ms: expected }));
+        }
+        assert_eq!(frame(125, healthy, None), Some(Hud::Manual { elapsed: Some(25) }));
+        assert_eq!(frame(99, healthy, None), Some(Hud::Manual { elapsed: None }));
+        assert_eq!(frame(171, Phase::Stopping, Some(29_999)), Some(Hud::Stopping));
+        assert_eq!(frame(172, Phase::Failed { reason: "fixture interrupted" }, Some(29_999)), Some(Hud::Unavailable));
+        assert_eq!(frame(173, Phase::Idle, Some(29_999)), None);
+    }
+
+    #[test]
+    fn w52_replay_hud_ordinary_cover_never_extends_an_expiring_or_spent_tail() {
+        let original = scope();
+        let other = Scope { output: "fixture-B".into(), ..scope() };
+        for t in [19_999, 20_000, 20_001] {
+            let live_ticket = (t < 20_000).then_some(&original);
+            let value = Hud::from_seal(&original, live_ticket, Some(&original), |_| Some(9_951));
+            assert_eq!(value, (t < 20_000).then_some(Hud::Replay { retained_ms: 9_951 }));
+        }
+        for (ticket, manager) in [(None, Some(&original)), (Some(&original), None),
+            (Some(&other), Some(&original)), (Some(&original), Some(&other))] {
+            assert_eq!(Hud::from_seal(&original, ticket, manager, |_| panic!("old/consumed")), None);
+        }
+        for ms in [None, Some(0)] {
+            assert_eq!(Hud::from_seal(&original, Some(&original), Some(&original), |_| ms), None);
+        }
+    }
+
+    #[test]
+    fn w52_replay_hud_switch_retires_prior_output_before_probe() {
+        let old = scope();
+        for new in [Scope { output: "fixture-B".into(), ..old.clone() },
+            Scope { session: 4, ..old.clone() }, Scope { app_id: 4, ..old.clone() },
+            Scope { account: 4, ..old.clone() }] {
+            assert_eq!(Hud::for_source(Some(&old), Some(&new), 5, |_| panic!("read stale source")), None);
+            assert_eq!(Hud::for_source(Some(&new), Some(&new), 5, |_| None), None);
+            assert_eq!(Hud::for_source(Some(&new), Some(&new), 6, |_| Some(Read {
+                phase: Phase::Starting, sealed_replay_ms: Some(29_999) })), Some(Hud::Starting));
+        }
+        assert_eq!(Hud::for_source(Some(&old), None, 7, |_| panic!("missing source")), None);
+        assert_eq!(Hud::for_source(None, Some(&old), 8, |_| panic!("unbound source")), None);
+        let invalid = Scope { output: String::new(), ..old };
+        assert_eq!(Hud::for_source(Some(&invalid), Some(&invalid), 9, |_| panic!("invalid")), None);
+    }
+}
+
 fn game_recording_toolbar(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, active: bool, steam_skin: bool) {
     if !active || !app.overlay.recording_toolbar_open { return; }
     let bg = if steam_skin {
@@ -7222,6 +7394,10 @@ fn game_recording_toolbar(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, ac
                             app.overlay.recording_toolbar_open = false;
                         }
                     });
+                    let game = app.overlay.ingame.as_ref().map(|session| session.conn.app_id);
+                    if let Some(status) = crate::bigpicture::recording_game_hud(app, &app.bigpicture, game) {
+                        ui.label(status.label());
+                    }
                 });
         });
 }
@@ -9459,7 +9635,7 @@ mod overlay_page_tests {
         let ctx = egui::Context::default();
         let mut ach = achievement_notifications::Notifications::default();
         ach.start(7);
-        ach.enqueue_stored(7, &[model::Achievement::default()]);
+        ach.enqueue_stored(7, &[model::Achievement { unlocked: true, ..Default::default() }]);
         ach.update(true, &ctx);
         assert!(ach.visible());
         let mut hud = HudQuiet::default();
@@ -9511,7 +9687,7 @@ mod overlay_page_tests {
             sync_overlay_active_skin_ctx(&ctx, steam_skin);
             let mut achievements = achievement_notifications::Notifications::default();
             achievements.start(7);
-            achievements.enqueue_stored(7, &[model::Achievement { name: "Achievement probe".into(), ..Default::default() }]);
+            achievements.enqueue_stored(7, &[model::Achievement { name: "Achievement probe".into(), unlocked: true, ..Default::default() }]);
             achievements.update(true, &ctx);
             let render = || {
                 let mut occupied = None;

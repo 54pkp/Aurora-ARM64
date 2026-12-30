@@ -70,8 +70,10 @@ pub async fn family(conn: &Connection, me: SteamId, language: &str) -> Result<Fa
     let id = r.family_groupid();
     let g = match r.family_group {
         Some(g) => g,
+        // Fetch the missing roster, not occupancy. The initial running read is
+        // issued after this catalogue and the connection identity reach the reducer.
         None => conn
-            .call::<_, CFamilyGroupsGetFamilyGroupResponse>("FamilyGroups.GetFamilyGroup#1", &CFamilyGroupsGetFamilyGroupRequest { family_groupid: Some(id), send_running_apps: Some(true) })
+            .call::<_, CFamilyGroupsGetFamilyGroupResponse>("FamilyGroups.GetFamilyGroup#1", &CFamilyGroupsGetFamilyGroupRequest { family_groupid: Some(id), send_running_apps: Some(false) })
             .await
             .map_err(|e| e.to_string())?,
     };
@@ -127,6 +129,13 @@ pub async fn family(conn: &Connection, me: SteamId, language: &str) -> Result<Fa
         preferred,
     });
     Ok(status)
+}
+
+/// Steam sends running apps separately; this response is only a roster ACK.
+pub(crate) async fn request_family_running(conn: &Connection, group: u64) -> Result<CFamilyGroupsGetFamilyGroupResponse, String> {
+    conn.call("FamilyGroups.GetFamilyGroup#1", &CFamilyGroupsGetFamilyGroupRequest {
+        family_groupid: Some(group), send_running_apps: Some(true),
+    }).await.map_err(|e| e.to_string())
 }
 
 /// Steam's `EProtoAppType` value for DLC.

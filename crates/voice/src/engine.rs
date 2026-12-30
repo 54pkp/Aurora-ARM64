@@ -59,6 +59,11 @@ const OUTPUT_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(2),
 ];
 const OUTPUT_RETRY_REARM: Duration = Duration::from_secs(8);
+// An unplugged private sink can remain absent far longer than the initial
+// retry window. Watch only while the current call has no output. Each
+// distinct, verified graph identity earns at most one additional budget.
+const OUTPUT_ROUTE_WATCH_PERIOD: Duration=Duration::from_secs(3);
+const OUTPUT_ROUTE_WATCH_LIMIT:usize=4;
 pub const ME: u32 = 0;
 
 #[derive(Debug, Clone)]
@@ -1721,7 +1726,7 @@ struct OpeningOutput {
 }
 
 impl OpeningOutput {
-    fn begin(request: OutputRequest, backend: Arc<dyn Backend>, shared: Arc<Shared>) -> Result<Self, (OutputRequest, String)> {
+    fn begin(request: OutputRequest, expected:Option<DeviceRoute>, backend: Arc<dyn Backend>, shared: Arc<Shared>) -> Result<Self, (OutputRequest, String)> {
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancel_worker = cancelled.clone();
         let device = request.device.clone();
@@ -1731,9 +1736,11 @@ impl OpeningOutput {
         // Keep receiving/mixing on the old route and service mute/revoke barriers.
         let worker = std::thread::Builder::new().name("voice-output-selection".into()).spawn(move || {
             let prepared = (|| {
-                let stream = backend.open_call_output_candidate(device.as_deref(), speaker_pull(shared, generation), &cancel_worker)?;
+                let stream = backend.open_call_output_pinned_candidate(device.as_deref(),expected.as_ref(),
+                    speaker_pull(shared,generation),&cancel_worker)?;
                 let route = stream.confirm_output_route(&cancel_worker)?;
-                if device.as_deref().is_some_and(|id| id != route.id.as_str())
+                if expected.as_ref().is_some_and(|pin|pin!=&route)
+                    || device.as_deref().is_some_and(|id| id != route.id.as_str())
                     || route.id.is_empty() || route.serial == 0 || route.instance == 0
                 {
                     return Err("speaker route identity did not match the requested device".into());
@@ -1769,6 +1776,10 @@ struct OutputRecovery {
     not_before: Option<Instant>,
     active_since: Option<Instant>,
     active_generation: Option<u64>,
+    last_active_route:Option<DeviceRoute>,
+    watch_seen:Vec<DeviceRoute>,
+    watch_after:Option<Instant>,
+    expected_route:Option<DeviceRoute>,
 }
 
 impl OutputRecovery {
@@ -1781,16 +1792,60 @@ impl OutputRecovery {
             not_before: None,
             active_since: Some(now),
             active_generation: Some(request.generation),
+            last_active_route:None,watch_seen:Vec::new(),watch_after:None,expected_route:None,
         }
+    }
+
+    fn accept_active(&mut self, generation:u64,route:DeviceRoute,now:Instant){
+        self.active_since=Some(now);
+        self.active_generation=Some(generation);
+        if !self.watch_seen.contains(&route)&&self.watch_seen.len()<OUTPUT_ROUTE_WATCH_LIMIT{
+            self.watch_seen.push(route.clone());
+        }
+        self.last_active_route=Some(route);
+        self.watch_after=None;
+        self.expected_route=None;
     }
 
     fn schedule(&mut self, now: Instant) {
         // A briefly live pipe does not reset the retry budget when it flaps.
         if self.active_since.take().is_some_and(|at| now.saturating_duration_since(at) >= OUTPUT_RETRY_REARM) {
             self.attempts = 0;
+            self.watch_seen.clear();
+            if let Some(route)=&self.last_active_route {self.watch_seen.push(route.clone());}
+            self.expected_route=None;
         }
         self.active_generation=None;
         self.not_before = OUTPUT_RETRY_DELAYS.get(self.attempts).map(|delay| now + *delay);
+        self.watch_after=if self.not_before.is_none(){Some(now+OUTPUT_ROUTE_WATCH_PERIOD)}else{None};
+    }
+
+    fn watch_current(&self,gate:&OutputGate)->bool{
+        !gate.stopped&&gate.media_online&&gate.active.is_none()&&gate.latest_request==self.generation
+            && self.active_generation.is_none()&&self.not_before.is_none()
+            && self.attempts>=OUTPUT_RETRY_DELAYS.len()
+            && self.watch_seen.len()<OUTPUT_ROUTE_WATCH_LIMIT
+    }
+
+    fn watch_due(&self,gate:&OutputGate,now:Instant)->bool{
+        self.watch_current(gate)&&self.watch_after.is_some_and(|at|now>=at)
+    }
+
+    fn observe_new_route(&mut self,gate:&OutputGate,route:DeviceRoute,now:Instant)->bool{
+        if !self.watch_current(gate)||route.id.is_empty()||route.serial==0||route.instance==0
+            || self.device.as_ref().is_some_and(|id|id!=&route.id)
+            || self.last_active_route.as_ref()==Some(&route)||self.watch_seen.contains(&route){
+            return false;
+        }
+        // A valid new service identity can rearm the exhausted budget once.
+        // Retain the original explicit/default preference and pin every
+        // attempt in this additional budget to the exact observed route.
+        self.watch_seen.push(route.clone());
+        self.expected_route=Some(route);
+        self.attempts=0;
+        self.watch_after=None;
+        self.not_before=Some(now);
+        true
     }
 
     fn reserve(&mut self, gate: &mut OutputGate, now: Instant) -> Option<OutputRequest> {
@@ -1807,6 +1862,29 @@ impl OutputRecovery {
     }
 }
 
+struct OutputRouteWatch {
+    generation:u64,
+    cancelled:Arc<AtomicBool>,
+    result:Receiver<Result<DeviceRoute,String>>,
+    worker:Option<JoinHandle<()>>,
+}
+impl OutputRouteWatch {
+    fn begin(generation:u64,device:Option<String>,backend:Arc<dyn Backend>)->Option<Self>{
+        let cancelled=Arc::new(AtomicBool::new(false));
+        let stop=cancelled.clone();
+        let (tx,result)=mpsc::channel();
+        let worker=std::thread::Builder::new().name("voice-output-observe".into()).spawn(move||
+            {let _=tx.send(backend.observe_output_route(device.as_deref(),&stop));}).ok()?;
+        Some(Self{generation,cancelled,result,worker:Some(worker)})
+    }
+}
+impl Drop for OutputRouteWatch {
+    fn drop(&mut self){
+        self.cancelled.store(true,Ordering::Release);
+        if let Some(worker)=self.worker.take(){let _=worker.join();}
+    }
+}
+
 #[derive(Default)]
 struct OutputSwitch {
     changed: Option<OnOutputChanged>,
@@ -1816,10 +1894,12 @@ struct OutputSwitch {
     unavailable_reported: bool,
     recovers_output: bool,
     recovery: Option<OutputRecovery>,
+    route_watch:Option<OutputRouteWatch>,
 }
 
 impl OutputSwitch {
     fn enqueue(&mut self, request: OutputRequest, on_event: &OnEvent) {
+        if let Some(watch)=&self.route_watch{watch.cancelled.store(true,Ordering::Release);}
         // Keep a dormant plan only for an actually surviving old activation.
         // The newer generation blocks reserve. Ordinary terminal failure
         // still supersedes it; transport loss can retire the uncommitted
@@ -1878,6 +1958,7 @@ impl OutputSwitch {
     }
 
     fn transport_lost(&mut self, shared:&Shared) {
+        if let Some(watch)=&self.route_watch{watch.cancelled.store(true,Ordering::Release);}
         let retired = {
             let mut gate=shared.output.lock().unwrap_or_else(|p|p.into_inner());
             gate.media_online=false;
@@ -1942,6 +2023,8 @@ impl OutputSwitch {
         if gate.pending_selection==Some(request.generation) { gate.pending_selection=None; }
         let result = match prepared {
             Ok(candidate) if candidate.generation==request.generation
+                && (!request.recovery||self.recovery.as_ref().and_then(|plan|plan.expected_route.as_ref())
+                    .is_none_or(|pin|pin==&candidate.route))
                 && candidate.stream.failure().is_none() && candidate.stream.route().as_ref() == Some(&candidate.route) => {
                 let route = candidate.route.clone();
                 if !gate.activate(request.generation,request.request,route.clone(),candidate.retirement.clone()){
@@ -1966,11 +2049,12 @@ impl OutputSwitch {
                 let now = Instant::now();
                 if request.recovery {
                     if let Some(recovery) = &mut self.recovery {
-                        recovery.active_since = Some(now);
-                        recovery.active_generation = Some(request.generation);
+                        recovery.accept_active(request.generation,route.clone(),now);
                     }
                 } else if self.recovers_output {
-                    self.recovery = Some(OutputRecovery::new(&request, now));
+                    let mut recovery=OutputRecovery::new(&request,now);
+                    recovery.accept_active(request.generation,route.clone(),now);
+                    self.recovery=Some(recovery);
                 }
                 if let Some(changed) = &self.changed { changed(); }
                 drop(old);
@@ -1986,6 +2070,53 @@ impl OutputSwitch {
             }
         };
         request.report(result, on_event);
+    }
+
+    fn poll_route_watch(&mut self,backend:&Arc<dyn Backend>,shared:&Shared){
+        // Exact generation and transport status are rechecked both before
+        // launching a read and after accepting its receipt. Lost+Back, a new
+        // user choice, and Leave all cancel old observations.
+        let now=Instant::now();
+        let current=|plan:&OutputRecovery| {
+            let gate=shared.output.lock().unwrap_or_else(|p|p.into_inner());
+            !shared.retired.load(Ordering::Acquire)&&plan.watch_current(&gate)
+        };
+        if let Some(watch)=self.route_watch.as_ref(){
+            let valid=!watch.cancelled.load(Ordering::Acquire)
+                && self.pending.is_none()&&self.opening.is_none()&&self.active.is_none()
+                && self.recovery.as_ref().is_some_and(|plan|plan.generation==watch.generation&&current(plan));
+            if !valid {drop(self.route_watch.take());return;}
+            let observed=match watch.result.try_recv(){
+                Ok(result)=>Some(result),
+                Err(mpsc::TryRecvError::Disconnected)=>Some(Err("voice output observation stopped".into())),
+                Err(mpsc::TryRecvError::Empty)=>None,
+            };
+            if let Some(result)=observed{
+                let Some(watch)=self.route_watch.take()else{return;};
+                let generation=watch.generation;
+                let cancelled=watch.cancelled.load(Ordering::Acquire);
+                drop(watch);
+                if !cancelled&&let Some(plan)=self.recovery.as_mut().filter(|p|p.generation==generation){
+                    let gate=shared.output.lock().unwrap_or_else(|p|p.into_inner());
+                    if !shared.retired.load(Ordering::Acquire)&&plan.watch_current(&gate){
+                        plan.watch_after=Some(now+OUTPUT_ROUTE_WATCH_PERIOD);
+                        if let Ok(route)=result{plan.observe_new_route(&gate,route,now);}
+                    }
+                }
+            }
+            return;
+        }
+        if !backend.can_observe_output_route()||self.pending.is_some()||self.opening.is_some()||self.active.is_some(){return;}
+        if let Some(plan)=self.recovery.as_mut(){
+            let due={
+                let gate=shared.output.lock().unwrap_or_else(|p|p.into_inner());
+                !shared.retired.load(Ordering::Acquire)&&plan.watch_due(&gate,now)
+            };
+            if due{
+                plan.watch_after=Some(now+OUTPUT_ROUTE_WATCH_PERIOD);
+                self.route_watch=OutputRouteWatch::begin(plan.generation,plan.device.clone(),backend.clone());
+            }
+        }
     }
 
     fn poll(&mut self, backend: &Arc<dyn Backend>, shared: &Arc<Shared>, on_event: &OnEvent) {
@@ -2016,6 +2147,7 @@ impl OutputSwitch {
                 self.finish(request, result, shared, on_event);
             }
         }
+        self.poll_route_watch(backend,shared);
         // Bounded one in-flight proposal, native cancellation releases the old
         // candidate quickly. Never try an intermediate request once superseded.
         if self.opening.is_none() {
@@ -2031,7 +2163,10 @@ impl OutputSwitch {
                         && !shared.retired.load(Ordering::Acquire)
                 };
                 if current {
-                    match OpeningOutput::begin(request, backend.clone(), shared.clone()) {
+                    let expected=request.recovery.then(||self.recovery.as_ref()
+                        .filter(|plan|plan.generation==request.generation)
+                        .and_then(|plan|plan.expected_route.clone())).flatten();
+                    match OpeningOutput::begin(request, expected, backend.clone(), shared.clone()) {
                         Ok(opening) => self.opening = Some(opening),
                         Err((request, error)) => self.finish(request, Err(error), shared, on_event),
                     }
@@ -4751,6 +4886,132 @@ mod tests {
             retired:AtomicBool::new(false),life:Mutex::new(()),
         }
     }
+    #[test]
+    fn w52_output_hotswap_late_graph_rearms_only_new_exact_private_route() {
+        let shared=rearm_fixture();
+        let now=Instant::now();
+        let original=OutputRequest{generation:0,request:Some(42),device:Some("private-headset".into()),recovery:false};
+        let old=DeviceRoute{id:"private-headset".into(),serial:11,instance:2};
+        let mut plan=OutputRecovery::new(&original,now);
+        plan.accept_active(0,old.clone(),now);
+        plan.schedule(now);
+        let mut gate=shared.output.lock().unwrap();
+        for delay in OUTPUT_RETRY_DELAYS {
+            let due=plan.not_before.unwrap();
+            assert!(due>=now+delay);
+            let request=plan.reserve(&mut gate,due).unwrap();
+            assert_eq!(request.device,original.device);
+            assert!(request.recovery);
+            plan.schedule(due);
+        }
+        assert!(plan.not_before.is_none());
+        let due=plan.watch_after.unwrap();
+        assert!(!plan.watch_due(&gate,due-Duration::from_millis(1)));
+        assert!(plan.watch_due(&gate,due));
+        // A different default or another endpoint with the same display
+        // name never qualifies for this explicit preference.
+        let speaker=DeviceRoute{id:"built-in-speakers".into(),serial:12,instance:2};
+        assert!(!plan.observe_new_route(&gate,speaker,due));
+        assert!(!plan.observe_new_route(&gate,old.clone(),due));
+        assert!(!plan.observe_new_route(&gate,DeviceRoute{serial:0,..old.clone()},due));
+        let returned=DeviceRoute{serial:13,..old.clone()};
+        gate.media_online=false;
+        assert!(!plan.observe_new_route(&gate,returned.clone(),due));
+        gate.media_online=true;
+        gate.latest_request+=1;
+        assert!(!plan.observe_new_route(&gate,returned.clone(),due));
+        gate.latest_request=plan.generation;
+        assert!(plan.observe_new_route(&gate,returned.clone(),due));
+        assert_eq!(plan.expected_route.as_ref(),Some(&returned));
+        assert_eq!(plan.attempts,0);
+        let next=plan.reserve(&mut gate,due).unwrap();
+        assert_eq!(next.request,Some(42));
+        assert_eq!(next.device.as_deref(),Some("private-headset"));
+        assert_eq!(plan.expected_route.as_ref(),Some(&returned));
+        plan.attempts=OUTPUT_RETRY_DELAYS.len();
+        plan.schedule(due);
+        assert!(!plan.observe_new_route(&gate,returned.clone(),due));
+        let changed_core=DeviceRoute{instance:3,..returned.clone()};
+        assert!(plan.observe_new_route(&gate,changed_core.clone(),due));
+        assert_eq!(plan.expected_route.as_ref(),Some(&changed_core));
+        assert_eq!(plan.watch_seen.len(),3);
+        plan.attempts=OUTPUT_RETRY_DELAYS.len();
+        plan.schedule(due);
+        let fourth=DeviceRoute{serial:14,..changed_core};
+        assert!(plan.observe_new_route(&gate,fourth,due));
+        plan.attempts=OUTPUT_RETRY_DELAYS.len();
+        plan.schedule(due);
+        assert_eq!(plan.watch_seen.len(),OUTPUT_ROUTE_WATCH_LIMIT);
+        assert!(!plan.watch_current(&gate),"flapping cannot buy endless retry budgets");
+        // A default-follow plan can instead admit a truly new default,
+        // but the resulting restart still pins the exact fresh identity.
+        let mut follow=OutputRecovery::new(&OutputRequest{device:None,..original},now);
+        follow.accept_active(0,old,now);
+        follow.attempts=OUTPUT_RETRY_DELAYS.len();
+        follow.schedule(now);
+        let default_gate=OutputGate{media_online:true,..Default::default()};
+        let default=DeviceRoute{id:"new-default".into(),serial:55,instance:2};
+        assert!(follow.observe_new_route(&default_gate,default.clone(),now));
+        assert_eq!(follow.expected_route.as_ref(),Some(&default));
+    }
+
+    #[test]
+    fn w52_output_hotswap_watch_receipt_is_coalesced_and_rejects_lost_or_old_generation(){
+        let shared=rearm_fixture();
+        let now=Instant::now();
+        let old=DeviceRoute{id:"usb".into(),serial:1,instance:1};
+        let fresh=DeviceRoute{id:"usb".into(),serial:2,instance:1};
+        let request=OutputRequest{generation:0,request:None,device:Some(old.id.clone()),recovery:false};
+        let mut plan=OutputRecovery::new(&request,now);
+        plan.accept_active(0,old,now);
+        plan.attempts=OUTPUT_RETRY_DELAYS.len();
+        plan.schedule(now);
+        let mut switch=OutputSwitch{recovery:Some(plan),..Default::default()};
+        let backend:Arc<dyn Backend>=Arc::new(FakeAudio(Arc::new(FakeState::default())));
+        let make_watch=|generation,cancelled:bool,route:DeviceRoute|{
+            let (tx,rx)=mpsc::channel();
+            tx.send(Ok(route)).unwrap();
+            OutputRouteWatch{generation,cancelled:Arc::new(AtomicBool::new(cancelled)),result:rx,worker:None}
+        };
+        switch.route_watch=Some(make_watch(0,false,fresh.clone()));
+        switch.transport_lost(&shared);
+        shared.output.lock().unwrap().media_online=true; // Back before receipt
+        switch.poll_route_watch(&backend,&shared);
+        assert!(switch.route_watch.is_none());
+        assert!(switch.recovery.as_ref().unwrap().expected_route.is_none());
+        switch.route_watch=Some(make_watch(99,false,fresh.clone()));
+        switch.poll_route_watch(&backend,&shared);
+        assert!(switch.recovery.as_ref().unwrap().expected_route.is_none());
+        switch.route_watch=Some(make_watch(0,false,fresh.clone()));
+        switch.poll_route_watch(&backend,&shared);
+        assert_eq!(switch.recovery.as_ref().unwrap().expected_route,Some(fresh));
+        assert!(shared.output.lock().unwrap().active.is_none(),"observation is not a media activation");
+    }
+
+    #[test]
+    fn w52_output_hotswap_candidate_cannot_borrow_a_new_route_witness(){
+        let shared=rearm_fixture();
+        let now=Instant::now();
+        let request=OutputRequest{generation:0,request:Some(8),device:None,recovery:false};
+        let mut plan=OutputRecovery::new(&request,now);
+        plan.accept_active(0,DeviceRoute{id:"old".into(),serial:2,instance:7},now);
+        plan.attempts=OUTPUT_RETRY_DELAYS.len();
+        plan.schedule(now);
+        let pin=DeviceRoute{id:"fixture-speaker".into(),serial:123,instance:7};
+        assert!(plan.observe_new_route(&shared.output.lock().unwrap(),pin.clone(),now));
+        let request=plan.reserve(&mut shared.output.lock().unwrap(),now).unwrap();
+        let mut switch=OutputSwitch{recovery:Some(plan),..Default::default()};
+        let (tx,_rx)=mpsc::channel();
+        let event:OnEvent=Box::new(move|e|{let _=tx.send(e);});
+        let (different,_)=candidate(request.generation,false);
+        assert_ne!(different.route,pin);
+        switch.finish(request,Ok(different),&shared,&event);
+        assert!(shared.output.lock().unwrap().active.is_none());
+        assert!(switch.active.is_none());
+        assert_eq!(switch.recovery.as_ref().unwrap().expected_route.as_ref(),Some(&pin));
+        assert!(switch.recovery.as_ref().unwrap().not_before.is_some());
+    }
+
     #[test]
     fn w52_route_snapshot_retirement_rearms_only_current_recovery_and_remaining_budget() {
         let shared=rearm_fixture();

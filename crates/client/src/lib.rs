@@ -1519,6 +1519,7 @@ pub enum Command {
     /// Your Steam Family and its shared library.
     LoadFamily { language: String },
     RecheckFamilyCopies(family::FamilyRecheckRequest),
+    ReadInitialFamilyRunning(family::InitialFamilyRunningRead),
     /// Create a new Steam Family with you as its first adult member.
     CreateFamily { name: String, language: String },
     /// Rename your Steam Family (adult role required).
@@ -2007,6 +2008,7 @@ impl std::fmt::Debug for Command {
             Command::LoadLicenses { language } => f.debug_struct("LoadLicenses").field("language", language).finish(),
             Command::LoadFamily { language } => f.debug_struct("LoadFamily").field("language", language).finish(),
             Command::RecheckFamilyCopies(_) => f.debug_struct("RecheckFamilyCopies").finish_non_exhaustive(),
+            Command::ReadInitialFamilyRunning(_) => f.debug_struct("ReadInitialFamilyRunning").finish_non_exhaustive(),
             Command::CreateFamily { name, language } => f.debug_struct("CreateFamily").field("name", name).field("language", language).finish(),
             Command::RenameFamily { family_id, name, language } => f.debug_struct("RenameFamily").field("family_id", family_id).field("name", name).field("language", language).finish(),
             Command::InviteToFamily { family_id, steam_id, role, language } => {
@@ -5025,6 +5027,14 @@ impl Client {
     pub fn try_launch_selected(&self, ticket: LaunchCopyTicket, args: LaunchArgs) -> bool {
         !ticket.expired() && matches!(&self.tx, ClientTx::Engine(..))
             && self.send_with_review(Command::LaunchSelected { ticket, args }, None)
+    }
+
+    /// Called once per admitted event, immediately after the actual UI reducer.
+    pub fn maybe_read_initial_family_running(&self, state: &mut State, event: &Event) {
+        if matches!(&self.tx, ClientTx::Engine(..))
+            && let Some(read) = family::InitialFamilyRunningRead::after_event(state, event) {
+            self.send_with_review(Command::ReadInitialFamilyRunning(read), None);
+        }
     }
 
     /// Deliberate read-only family occupancy request, not a launch permission.

@@ -2,7 +2,7 @@
 //! No action, query, cache of quote data, or checkout authority originates here.
 use super::{BigPicture, Frame, Place, heading};
 use crate::bigpicture::steam_skin_store_extra as skin;
-use egui::{Id, Ui, pos2};
+use egui::{Id, Rect, Ui, pos2};
 use i18n::t;
 use model::AppId;
 use store::{Details, edition_options::{EditionGroup, EditionPackage}};
@@ -74,6 +74,7 @@ impl<'a> Comparison<'a> {
         Some(Self { scope, groups })
     }
 
+    #[cfg(test)]
     fn ids(&self) -> Vec<Id> {
         self.groups.iter().flat_map(|group| &group.packages)
             .map(|pkg| self.scope.row_id(pkg.package_id)).collect()
@@ -118,7 +119,21 @@ struct FocusMemo {
     app: AppId,
     visit: u64,
     ids: Vec<Id>,
+    rects: Vec<Rect>,
+    clip: Rect,
     height: f32,
+    retired_contact: bool,
+}
+
+// A single visit-scoped row may disclose its full provider name. It never
+// becomes a new focus target, page, selection, or purchase authority.
+fn name_disclosure(shown: Option<Id>, focus: Option<Id>, toggled: Option<Id>) -> Option<Id> {
+    let focus = focus?;
+    if toggled == Some(focus) {
+        (shown != Some(focus)).then_some(focus)
+    } else {
+        shown.filter(|old| *old == focus)
+    }
 }
 
 fn focus_memo_key() -> Id { Id::unique("bp-store-edition-last-row-ids") }
@@ -149,22 +164,45 @@ fn reconcile_focus(bp: &mut BigPicture, ui: &Ui, previous: Option<&FocusMemo>,
     }
 }
 
+// A price or name can reflow two rows in opposite directions without
+// changing either the package sequence or the total comparison height.
+// Apply the new projection *before* registering any hits, not after paint.
+// A contact which already spans a reflow stays retired through its release;
+// an independent next down can use the freshly registered rectangles.
+fn pointer_fence(retired: bool, changed: bool, down: bool, pressed: bool, released: bool) -> (bool, bool) {
+    let old = retired && (!pressed || released);
+    let blocked = changed || old;
+    (blocked, (changed && down) || (old && (!released || down)))
+}
+
+fn projection_changed(old: &FocusMemo, ids: &[Id], rects: &[Rect], clip: Rect) -> bool {
+    old.ids != ids || old.rects != rects || (!rects.is_empty() && old.clip != clip)
+}
+
 fn remember_layout(bp: &mut BigPicture, ui: &Ui, previous: Option<&FocusMemo>,
-    ids: Vec<Id>, app: AppId, height: f32, fallback: Id)
+    ids: Vec<Id>, rects: Vec<Rect>, clip: Rect, app: AppId, height: f32, fallback: Id)
 {
-    if previous.is_some_and(|old| old.app == app && old.visit == bp.page_focus_epoch
-        && (old.height - height).abs() > 0.5)
-    {
+    reconcile_focus(bp, ui, previous, &ids, app, fallback);
+    let strip_moved = previous.is_some_and(|old| old.app == app && old.visit == bp.page_focus_epoch
+        && (old.height - height).abs() > 0.5);
+    if strip_moved {
         retire_strip_input(bp, fallback);
     }
+    let changed = strip_moved || previous.is_some_and(|old| projection_changed(old, &ids, &rects, clip));
+    let (blocked, retired_contact) = ui.input(|i| pointer_fence(
+        previous.is_some_and(|o| o.retired_contact), changed, i.pointer.primary_down(),
+        i.pointer.primary_pressed(), i.pointer.primary_released()));
+    if blocked {
+        bp.focus.retire_drawer_pointer_for_repaint();
+    }
     ui.ctx().data_mut(|d| d.insert_temp(focus_memo_key(), FocusMemo {
-        app, visit: bp.page_focus_epoch, ids, height,
+        app, visit: bp.page_focus_epoch, ids, rects, clip, height, retired_contact,
     }));
 }
 
 /// Draw the comparison before the unchanged action strip. The caller has
 /// already admitted this exact product through Store::big_picture_access.
-/// Focus/touch rows are informational; no activation result is acted upon.
+/// Focus/touch rows are informational; activation may only disclose a name.
 pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32,
     app: AppId, details: Option<&Details>, fallback: Id)
 {
@@ -176,19 +214,21 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32,
     let s = f.s;
     let left = f.view.left() + f.pad;
     let width = (f.view.width() - 2.0 * f.pad).max(1.0);
-    let ids = if width.is_finite() && width > 1.0 {
-        comparison.as_ref().map(Comparison::ids).unwrap_or_default()
-    } else { Vec::new() };
     let previous = ui.ctx().data(|d| d.get_temp::<FocusMemo>(focus_memo_key()));
-    reconcile_focus(bp, ui, previous.as_ref(), &ids, app, fallback);
+    let clip = ui.clip_rect().intersect(f.view);
+    let disclosure_key = focus_memo_key().with("disclosed-name");
+    let stored = ui.ctx().data(|d| d.get_temp::<Id>(disclosure_key));
+    let selected = stored.filter(|id| Some(*id) == bp.focus.current);
+    let mut shown = None;
+    let mut rows = Vec::new();
     let start = *y;
     // An unavailable AppDetails is still handled by the existing page. An
     // explicitly free app without options has no comparison to advertise.
     if !permitted || (comparison.is_none() && details.is_none_or(|d| d.is_free)) {
-        remember_layout(bp, ui, previous.as_ref(), ids, app, 0.0, fallback);
+        remember_layout(bp, ui, previous.as_ref(), Vec::new(), Vec::new(), clip, app, 0.0, fallback);
+        if stored.is_some() { ui.ctx().data_mut(|d| d.remove::<Id>(disclosure_key)); }
         return;
     }
-    let clip = ui.clip_rect().intersect(f.view);
     heading(ui, f, y, &format!("{} · {}", t!("VERSIONS"), t!("Read-only")));
     let p = ui.painter().with_clip_rect(clip);
     if let Some(comparison) = comparison {
@@ -207,12 +247,13 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32,
                 let amount = format!("{}: {}", t!("Price"), quote.as_deref().unwrap_or_else(|| t!("Unknown")));
                 if let Some(row) = skin::layout_edition_row(&p, pos2(left, *y), width, s, name, &amount) {
                     let id = comparison.scope.row_id(package.package_id);
-                    let hit = bp.focus.item(ui, id, row.rect, clip, Place::Page);
-                    if hit.focused {
-                        bp.focus.hide_ring();
-                    }
-                    skin::paint_edition_row(&p, &row, hit.focused, quote.is_some(), s);
                     *y = row.rect.bottom() + 5.0 * s;
+                    if selected == Some(id) && row.name_elided() {
+                        // Only on request, below the unchanged compact hit and its quote.
+                        *y += skin::paint_edition_caption(&p, pos2(left, *y), width, s, name, false) + 5.0 * s;
+                        shown = Some(id);
+                    }
+                    rows.push((id, row, name, quote.is_some()));
                 }
             }
             *y += 10.0 * s;
@@ -223,7 +264,31 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32,
         *y += skin::paint_edition_caption(&p, pos2(left, *y), width, s, quote_note(), false) + 12.0 * s;
     }
     *y += 12.0 * s;
-    remember_layout(bp, ui, previous.as_ref(), ids, app, *y - start, fallback);
+    let ids = rows.iter().map(|(id, _, _, _)| *id).collect();
+    let rects = rows.iter().map(|(_, row, _, _)| row.rect).collect();
+    remember_layout(bp, ui, previous.as_ref(), ids, rects, clip, app, *y - start, fallback);
+    let mut toggled = None;
+    for (id, row, name, known) in rows {
+        let hit = bp.focus.item(ui, id, row.rect, clip, Place::Page);
+        if hit.focused {
+            bp.focus.hide_ring();
+        }
+        if row.name_elided() {
+            if hit.activated { toggled = Some(id); }
+            if let Some(response) = hit.response { response.on_hover_text(name); }
+        }
+        // No package selection or checkout. The same measured rectangle
+        // supplies the sole focus target and the painted comparison.
+        skin::paint_edition_row(&p, &row, hit.focused, known, s);
+    }
+    let next = name_disclosure(shown, bp.focus.current, toggled);
+    if next != stored {
+        ui.ctx().data_mut(|d| {
+            if let Some(id) = next { d.insert_temp(disclosure_key, id); }
+            else { d.remove::<Id>(disclosure_key); }
+        });
+        ui.ctx().request_repaint();
+    }
 }
 
 #[cfg(test)]
@@ -290,7 +355,8 @@ mod tests {
         let fallback = Id::unique("purchase strip fixture");
         let moved = Id::unique("new edition fixture");
         bp.focus.current = Some(old);
-        let previous = FocusMemo { app: 42, visit: bp.page_focus_epoch, ids: vec![old], height: 52.0 };
+        let previous = FocusMemo { app: 42, visit: bp.page_focus_epoch, ids: vec![old], rects: vec![],
+            clip: Rect::NOTHING, height: 52.0, retired_contact: false };
         let out = ctx.run_ui(Default::default(), |ui| {
             bp.focus.begin(ui, None, true);
             reconcile_focus(&mut bp, ui, Some(&previous), &[moved], 42, fallback);
@@ -299,6 +365,112 @@ mod tests {
             assert!(!bp.focus.item(ui, fallback, rect, rect, Place::Page).activated);
         });
         out.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn w52_edition_equal_height_reflow_drains_old_release_but_not_next_press() {
+        let ids = [Id::unique("standard"), Id::unique("deluxe")];
+        let row = |top, bottom| Rect::from_min_max(pos2(12.0, top), pos2(402.0, bottom));
+        let clip = row(80.0, 450.0);
+        let before = FocusMemo { app: 42, visit: 7, ids: ids.to_vec(),
+            rects: vec![row(96.0, 192.0), row(200.0, 264.0)], clip,
+            height: 176.0, retired_contact: false };
+        let after = [row(96.0, 160.0), row(168.0, 264.0)];
+        assert!(!projection_changed(&before, &ids, &before.rects, clip));
+        assert!(projection_changed(&before, &ids, &after, clip));
+        assert!(projection_changed(&before, &ids, &before.rects, row(96.0, 450.0)));
+        assert!(projection_changed(&before, &[ids[1], ids[0]], &before.rects, clip));
+        assert_eq!(pointer_fence(false, true, true, false, false), (true, true));
+        assert_eq!(pointer_fence(true, false, true, false, false), (true, true));
+        assert_eq!(pointer_fence(true, false, false, false, true), (true, false));
+        assert_eq!(pointer_fence(false, false, true, true, false), (false, false));
+        // A missing up is not an inferred release; a new clean down may supersede it.
+        assert_eq!(pointer_fence(true, false, false, false, false), (true, true));
+        assert_eq!(pointer_fence(true, false, true, true, false), (false, false));
+        assert_eq!(pointer_fence(true, false, true, true, true), (true, true));
+    }
+
+    #[test]
+    fn w52_edition_full_name_disclosure_never_transfers_to_a_different_focus() {
+        let a = Id::unique("standard");
+        let b = Id::unique("deluxe");
+        assert_eq!(name_disclosure(None, Some(a), Some(a)), Some(a));
+        assert_eq!(name_disclosure(Some(a), Some(a), None), Some(a));
+        assert_eq!(name_disclosure(Some(a), Some(a), Some(a)), None);
+        assert_eq!(name_disclosure(Some(a), Some(b), None), None);
+        assert_eq!(name_disclosure(None, Some(b), Some(a)), None);
+        assert_eq!(name_disclosure(Some(a), None, Some(a)), None);
+    }
+
+    #[test]
+    fn w52_edition_live_focus_reflow_retires_touch_up_then_accepts_fresh_touch_and_a() {
+        use egui::{Event, Modifiers, PointerButton, TouchPhase};
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let ids = [Id::unique("edition A"), Id::unique("edition B")];
+        let fallback = Id::unique("commerce strip fixture");
+        bp.focus.current = Some(ids[0]);
+        let row = |top, bottom| Rect::from_min_max(pos2(24.0,top),pos2(360.0,bottom));
+        let before = [row(30.0,130.0), row(134.0,220.0)];
+        let after = [row(30.0,90.0), row(94.0,220.0)];
+        let clip = Rect::from_min_max(pos2(0.0,0.0),pos2(500.0,320.0));
+        let point = pos2(110.0,111.0); // belongs to A before reflow, B afterwards
+        let edge = |pressed| Event::PointerButton { pos: point, button: PointerButton::Primary,
+            pressed, modifiers: Modifiers::NONE };
+        let touch = |id,phase| Event::Touch { device_id: egui::TouchDeviceId(42),
+            id: egui::TouchId(id), phase, pos: point, force: None };
+        let mut shown = None;
+        let mut frame = |rects: &[Rect;2], events, press, expected: Option<Id>| {
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events,
+                ..Default::default() }, |ui| {
+                bp.focus.begin(ui,None,press);
+                let previous = ui.ctx().data(|d| d.get_temp::<FocusMemo>(focus_memo_key()));
+                remember_layout(&mut bp,ui,previous.as_ref(),ids.to_vec(),rects.to_vec(),
+                    clip,42,200.0,fallback);
+                let mut fired = None;
+                for (id,rect) in ids.iter().zip(rects) {
+                    if bp.focus.item(ui,*id,*rect,clip,Place::Page).activated {
+                        assert!(fired.replace(*id).is_none());
+                    }
+                }
+                assert!(!bp.focus.item(ui,fallback,row(224.0,282.0),clip,Place::Page).activated);
+                assert_eq!(fired,expected);
+                shown = name_disclosure(shown,bp.focus.current,fired);
+            });
+            out.drop_without_applying_deltas();
+            shown
+        };
+        frame(&before,vec![],false,None);
+        frame(&before,vec![],false,None);
+        frame(&before,vec![touch(1,TouchPhase::Start),Event::PointerMoved(point),edge(true)],false,None);
+        frame(&after,vec![],false,None);
+        assert_eq!(frame(&after,vec![touch(1,TouchPhase::End),edge(false)],false,None),None);
+        frame(&after,vec![touch(2,TouchPhase::Start),Event::PointerMoved(point),edge(true)],false,None);
+        assert_eq!(frame(&after,vec![touch(2,TouchPhase::End),edge(false)],false,Some(ids[1])),Some(ids[1]));
+        assert_eq!(frame(&after,vec![],true,Some(ids[1])),None);
+    }
+
+    #[test]
+    fn w52_edition_full_name_does_not_replace_shelf_back_destination() {
+        use crate::bigpicture::Page;
+        use crate::builtin::store::NativeShelf;
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        let shelf = Page::StoreShelf(NativeShelf::Specials,7);
+        let opener = Id::unique("authorized shelf item 42");
+        bp.open(shelf.clone(),1.0);
+        bp.focus.current = Some(opener);
+        bp.open(Page::StoreApp(42),2.0);
+        let edition = Id::unique(("synthetic readonly edition",bp.page_focus_epoch));
+        bp.focus.current = Some(edition);
+        let shown = name_disclosure(None,bp.focus.current,Some(edition));
+        assert_eq!(shown,Some(edition));
+        assert_eq!(bp.page(),Page::StoreApp(42));
+        assert!(bp.store_handoff.is_none());
+        bp.back(3.0);
+        assert_eq!(bp.page(),shelf);
+        assert_eq!(bp.focus.current,Some(opener));
+        assert!(name_disclosure(shown,bp.focus.current,None).is_none());
+        assert!(bp.store_handoff.is_none());
     }
 
     #[test]
