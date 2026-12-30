@@ -10,7 +10,7 @@ use egui::{Align, Align2, CornerRadius, Layout, Margin, Rect, Sense, Stroke, Ui,
 use extensions::Ctx;
 use i18n::t;
 use model::{AppId, InventoryItem, ListingStatus, MarketPrice, SteamId, art, fees, format_money};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use ui::{Theme, icons, widgets as w};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1743,18 +1743,43 @@ fn market_link(ui: &mut Ui, t: &Theme) -> bool {
         .clicked()
 }
 
+const HISTORY_DAY: u64 = 86_400;
+
+#[derive(Clone, Copy)]
+struct HistoryWindow {
+    start: u64,
+    end: u64,
+    bucket: u64,
+    all: bool,
+}
+
+impl HistoryWindow {
+    fn new(days: u64, now: u64) -> Self {
+        Self {
+            start: if days == 0 { 0 } else { now.saturating_sub(days.saturating_mul(HISTORY_DAY)) },
+            end: now,
+            bucket: if days > 0 && days <= 7 { HISTORY_DAY / 4 } else { HISTORY_DAY },
+            all: days == 0,
+        }
+    }
+
+    fn horizontal_bounds(self, first_bucket: u64, last_bucket: u64) -> (u64, u64) {
+        if self.all { (first_bucket, last_bucket) } else { (self.start, self.end) }
+    }
+}
+
 // History reports median prices. Missing purchase counts decode to zero.
 // Keep the chart's unit fallback weight separate from reported volume.
-fn history_points(history: &[(u64, f64, u32)], days: u64) -> Vec<(u64, f64, Option<u64>)> {
-    let valid = history.iter().filter(|h| h.1.is_finite() && (0.0..=1e12).contains(&h.1));
-    let last = valid.clone().map(|h| h.0).max().unwrap_or(0);
-    let bucket = if days > 0 && days <= 7 { 6 * 3600 } else { 86_400 };
+fn history_points(history: &[(u64, f64, u32)], window: HistoryWindow) -> Vec<(u64, f64, Option<u64>)> {
     let mut buckets = std::collections::BTreeMap::new();
-    for &(time, median, count) in valid {
-        if days != 0 && last - time > days.saturating_mul(86_400) {
+    for &(time, median, count) in history {
+        if time < window.start || time > window.end || !median.is_finite() || !(0.0..=1e12).contains(&median) {
             continue;
         }
-        let entry = buckets.entry(time / bucket * bucket).or_insert((0.0, 0.0, Some(0u64)));
+        // The first UTC bucket may straddle the start of a rolling window.
+        // Its displayed timestamp must not precede the admitted interval.
+        let at = (time / window.bucket * window.bucket).max(window.start);
+        let entry = buckets.entry(at).or_insert((0.0, 0.0, Some(0u64)));
         let weight = count.max(1) as f64;
         entry.1 += weight;
         entry.0 += (median - entry.0) * (weight / entry.1);
@@ -1780,14 +1805,19 @@ fn chart(ui: &mut Ui, t: &Theme, p: &MarketPrice, currency: i32) {
     });
     ui.data_mut(|d| d.insert_temp(id, days));
 
-    let points = history_points(&p.history, days);
+    // Use one wall-clock sample for both admission and the time axis. A
+    // failed clock read must not rebase the range to a sale or admit future data.
+    let window = SystemTime::now().duration_since(UNIX_EPOCH).ok()
+        .map(|utc| HistoryWindow::new(days, utc.as_secs()));
+    let points = window.map_or_else(Vec::new, |window| history_points(&p.history, window));
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 120.0), Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, t.corner_small(), t.raised);
-    if points.len() < 2 {
+    let (Some(window), [first, _, ..]) = (window, points.as_slice()) else {
         painter.text(rect.center(), Align2::CENTER_CENTER, t!("Not enough sales yet"), w::font(12.0), t.text_faint);
         return;
-    }
+    };
+    let (t0, t1) = window.horizontal_bounds(first.0, points[points.len() - 1].0);
     // Scale with headroom; ignore the top 3% so one odd sale can't flatten it.
     let mut sorted: Vec<f64> = points.iter().map(|h| h.1).collect();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -1798,9 +1828,8 @@ fn chart(ui: &mut Ui, t: &Theme, p: &MarketPrice, currency: i32) {
     let lo = (bottom - span * 0.15).max(0.0);
     let hi = (top + span * 0.15).max(lo + 0.01);
     let inner = Rect::from_min_max(rect.min + vec2(8.0, 20.0), rect.max - vec2(8.0, 18.0));
-    let (t0, t1) = (points[0].0 as f64, points[points.len() - 1].0 as f64);
     let at = |h: &(u64, f64, Option<u64>)| {
-        let x = inner.left() + ((h.0 as f64 - t0) / (t1 - t0).max(1.0)) as f32 * inner.width();
+        let x = inner.left() + ((h.0 - t0) as f64 / (t1 - t0).max(1) as f64) as f32 * inner.width();
         let y = inner.bottom() - (((h.1.min(hi) - lo) / (hi - lo)) as f32) * inner.height();
         pos2(x, y)
     };
@@ -1934,10 +1963,50 @@ mod write_tests {
 
     #[test]
     fn history_weights_do_not_invent_sales() {
-        let rows = [(1, 1.0, 3), (2, 5.0, 0), (86_400, 4.0, 2), (u64::MAX, f64::NAN, 1)];
-        assert_eq!(history_points(&rows, 7), [(0, 2.0, None), (86_400, 4.0, Some(2))]);
+        let rows = [(1, 1.0, 3), (2, 5.0, 0), (3, f64::NAN, 1), (86_400, 4.0, 2), (u64::MAX, f64::NAN, 1)];
+        assert_eq!(history_points(&rows, HistoryWindow::new(7, HISTORY_DAY)), [(0, 2.0, None), (86_400, 4.0, Some(2))]);
         let large = [(1, 1.0, u32::MAX), (2, 1.0, 1)];
-        assert_eq!(history_points(&large, 30)[0].2, Some(1u64 << 32));
+        assert_eq!(history_points(&large, HistoryWindow::new(30, HISTORY_DAY))[0].2, Some(1u64 << 32));
+        let end = 40 * HISTORY_DAY + 123;
+        let recent = HistoryWindow::new(7, end);
+        let rows = [(recent.start - 1, 99.0, 10), (recent.start, 2.0, 0), (recent.start + 1, 6.0, 2)];
+        let points = history_points(&rows, recent);
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].0, recent.start);
+        assert!((points[0].1 - 14.0 / 3.0).abs() < 1e-12);
+        assert_eq!(points[0].2, None, "a price weight is not a reported sale count");
+    }
+
+    #[test]
+    fn inventory_item_chart_recent_range_does_not_rebase_to_old_sale() {
+        let old_sale = 100 * HISTORY_DAY;
+        let now = 500 * HISTORY_DAY + 123;
+        let price = MarketPrice { history: vec![
+            (old_sale, 2.0, 0),
+            (old_sale + HISTORY_DAY, 4.0, 3),
+            (now + 1, 99.0, 20),
+        ], ..Default::default() };
+
+        for days in [7, 30, 90, 365] {
+            let recent = HistoryWindow::new(days, now);
+            assert!(history_points(&price.history, recent).is_empty(), "{days} day window must not slide back");
+            assert_eq!(recent.horizontal_bounds(old_sale, old_sale + HISTORY_DAY), (now - days * HISTORY_DAY, now));
+        }
+        let all = HistoryWindow::new(0, now);
+        let points = history_points(&price.history, all);
+        assert_eq!(points, [(old_sale, 2.0, None), (old_sale + HISTORY_DAY, 4.0, Some(3))]);
+        assert_eq!(all.horizontal_bounds(points[0].0, points[1].0), (old_sale, old_sale + HISTORY_DAY));
+    }
+
+    #[test]
+    fn inventory_item_chart_admits_both_utc_window_edges_but_not_adjacent_rows() {
+        let now = 400 * HISTORY_DAY + 123;
+        for days in [7, 30, 90, 365] {
+            let window = HistoryWindow::new(days, now);
+            let start = now - days * HISTORY_DAY;
+            let rows = [(now + 1, 30.0, 1), (now, 2.0, 1), (start - 1, 10.0, 1), (start, 1.0, 1)];
+            assert_eq!(history_points(&rows, window), [(start, 1.0, Some(1)), (now - 123, 2.0, Some(1))]);
+        }
     }
 
     fn sample() -> SaleReview {
