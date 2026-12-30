@@ -450,6 +450,49 @@ mod tests {
     }
 
     #[test]
+    fn w52_quick_chat_last_numbered_slot_mixed_phrase_round_trips_and_clears() {
+        let language = i18n::Lang::SimplifiedChinese;
+        let record = Record::blank(17);
+        let last = SLOT_COUNT - 1;
+        let before = record.snapshot(6, language);
+        let unit = "\u{5408}\u{6210}\u{1f469}\u{200d}\u{1f4bb}e\u{301}\u{6587}";
+        let long = unit.repeat(MAX_SLOT_SCALARS / unit.chars().count());
+        assert_eq!(long.chars().count(), MAX_SLOT_SCALARS);
+        let mut added = before.clone();
+        added.slots[last - 1] = "synthetic previous slot".into();
+        added.slots[last] = long.clone();
+        let added = record.edited(&before, &added).unwrap().unwrap();
+        let visible = added.snapshot(6, language);
+        assert_eq!(visible.slots[last], long);
+
+        // Edit at the scalar boundary without splitting the final sequence.
+        let replacement = long.replacen("\u{1f4bb}", "\u{1f680}", 1);
+        assert_ne!(replacement, long);
+        let mut edited = visible.clone();
+        edited.slots[last] = replacement.clone();
+        let edited = added.edited(&visible, &edited).unwrap().unwrap();
+        let wire = edited.bytes().unwrap();
+        let reopened = Record::decode(17, &wire).unwrap();
+        let saved = reopened.snapshot(6, language);
+        assert_eq!(saved.slots[last], replacement);
+
+        // A caller can preview a reordering on a clone and discard it.
+        let mut draft = saved.clone();
+        draft.slots.swap(last - 1, last);
+        assert_ne!(draft.slots, saved.slots);
+        drop(draft);
+        assert_eq!(reopened.snapshot(6, language), saved);
+        assert_eq!(reopened.bytes().unwrap(), wire);
+
+        let mut cleared = saved.clone();
+        cleared.slots[last].clear();
+        let cleared = reopened.edited(&saved, &cleared).unwrap().unwrap();
+        let final_visible = Record::decode(17, &cleared.bytes().unwrap()).unwrap().snapshot(6, language);
+        assert_eq!(&final_visible.slots[..last], &saved.slots[..last]);
+        assert_eq!(final_visible.slots[last], default_for(last, language));
+    }
+
+    #[test]
     fn w50_quick_chat_invalid_record_never_becomes_a_default_write() {
         for raw in [
             json!({"owner":17,"version":2,"revision":1,"slots":["","","","","","","",""]}),

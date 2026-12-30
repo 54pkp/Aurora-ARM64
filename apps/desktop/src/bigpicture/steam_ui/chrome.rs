@@ -3850,45 +3850,7 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
     draw_footer_items_with_menu_cap(bp, ui, f.s, screen, pad_mode, f.now, &hints, library_menu_cap);
 }
 
-#[derive(Clone, Copy)]
-struct FooterInputPresentation {
-    family: GlyphFamily,
-    swap_face_ink: bool,
-}
-
-impl FooterInputPresentation {
-    fn capture(
-        pad_mode: bool,
-        steam_skin: bool,
-        observe_pad: impl FnOnce() -> (Option<GlyphFamily>, bool),
-    ) -> Self {
-        if !pad_mode {
-            return Self { family: GlyphFamily::Keyboard, swap_face_ink: false };
-        }
-
-        // The pad reader can replace or clear the observed family while the UI
-        // paints. Use the same observation for the renderer and physical A/B ink.
-        let (live_family, swapped_ab) = observe_pad();
-        let fallback = GlyphFamily::from_pad_mode(true, swapped_ab);
-        Self {
-            family: if steam_skin { live_family.unwrap_or(fallback) } else { fallback },
-            swap_face_ink: live_family.is_some() && swapped_ab,
-        }
-    }
-
-    fn glyph(self, press: Press) -> SteamGlyph {
-        let display = match (press, self.swap_face_ink) {
-            (Press::A, true) => Press::B,
-            (Press::B, true) => Press::A,
-            _ => press,
-        };
-        SteamGlyph::from_press(display, self.family)
-    }
-
-    fn gesture_key(self) -> (GlyphFamily, bool) {
-        (self.family, self.swap_face_ink)
-    }
-}
+use super::glyphs::PromptPresentation as FooterInputPresentation;
 
 /// Stateful entry point called from `BigPicture::draw_hint_bar_items()` when `self.is_steam_skin()`
 /// (covers `login.rs:578` and any explicit hint slice caller).

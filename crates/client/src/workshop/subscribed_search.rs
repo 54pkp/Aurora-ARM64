@@ -475,4 +475,27 @@ mod tests {
         }, Duration::ZERO).await;
         assert_eq!(timeout.unwrap_err(), Error::Timeout);
     }
+
+    #[tokio::test]
+    async fn m27u_subscribed_search_post_unsubscribe_rebase_and_cross_page_duplicate_guard() {
+        // After unsubscribing the 31st match, requesting the old page 2 returns
+        // the proven total (30) and an empty slice so the UI rebases to page 1.
+        let shrunk = || std::iter::once(Ok(packet(Some(30), Some(0), rows(1..=30, "hit"))));
+        let stale_p2 = scan(request("hit", 2), shrunk()).await.unwrap();
+        assert_eq!((stale_p2.total, ids(&stale_p2)), (30, Vec::new()));
+        let rebased_p1 = scan(request("hit", 1), shrunk()).await.unwrap();
+        assert_eq!(rebased_p1.total, 30);
+        assert_eq!(ids(&rebased_p1), (1u64..=30).collect::<Vec<_>>());
+
+        // Mid-scan shift repeating item 30 on page 2 is rejected as Incomplete
+        // rather than emitting duplicate pagination across pages.
+        let dup_across_pages = [
+            Ok(packet(Some(31), Some(0), rows(1..=30, "hit"))),
+            Ok(packet(Some(31), Some(30), rows([30], "hit"))),
+        ];
+        assert_eq!(
+            scan(request("hit", 2), dup_across_pages.into_iter()).await.unwrap_err(),
+            SubscribedSearchError::Incomplete
+        );
+    }
 }

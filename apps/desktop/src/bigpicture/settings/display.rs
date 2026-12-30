@@ -1226,6 +1226,20 @@ fn game_cap_choices(snap:Option<&dock_profile::ModeSnapshot>) -> Vec<(crate::app
     game_cap_choices_for_pixels(pixels)
 }
 
+// The sample reports physical output pixels after orientation, not the
+// display's preferred mode or the game's rendering buffer.
+fn display_mode_readout(label: &str, (w,h): (u32,u32)) -> String {
+    format!("{label}: {w} × {h}")
+}
+
+fn game_cap_face_note(saved: &str, display: &str, observed_default: Option<(u32,u32)>) -> String {
+    match observed_default {
+        Some(size) => format!("{} · {saved}", display_mode_readout(display, size)),
+        None => saved.to_owned(),
+    }
+}
+
+
 fn game_cap_choices_for_pixels(pixels: Option<(u32,u32)>) -> Vec<(crate::app::ResolutionPreset,String,String)> {
     use crate::app::ResolutionPreset::*;
     let recommended=pixels.and_then(|size|RESOLUTION_PRESETS.iter().copied()
@@ -1248,9 +1262,9 @@ fn game_cap_choices_for_pixels(pixels: Option<(u32,u32)>) -> Vec<(crate::app::Re
         };
         let key=format!("game-cap:{}{}",if extra{"extra:"}else{""},preset.wire().unwrap_or("default"));
         let label=match (preset,pixels) {
-            // Default remains no global cap. Native describes observed pixels,
-            // not a command or a per-game override.
-            (Default,Some((w,h)))=>format!("{} ({} {w} × {h})",t!("Default"),t!("Native")),
+            // Default remains no global cap. The output mode is readback only.
+            (Default,Some(size))=>format!("{} ({})", t!("Default"),
+                display_mode_readout(t!("Display mode"), size)),
             _ if Some(preset)==recommended=>format!("{} ({})",resolution_label(preset,true),t!("Recommended")),
             _=>resolution_label(preset,true).to_owned(),
         };
@@ -1278,7 +1292,14 @@ fn resolution_choice_with_context(prefs: crate::app::DisplayResolutionPrefs, gam
     let value = if context.is_some() && current != crate::app::ResolutionPreset::Default {
         entries[idx].2.clone()
     } else { resolution_label(current,true).to_owned() };
-    choice("disp-max-game-resolution",t!("Maximum Game Resolution"),saved_game_resolution_cap_note(current),
+    // The face preserves the saved Default value; oriented verified physical
+    // pixels are explanatory and never become the game's resolution setting.
+    let cap_note = saved_game_resolution_cap_note(current);
+    let default_pixels = context.as_ref()
+        .filter(|_| current == crate::app::ResolutionPreset::Default)
+        .and_then(GameCapContext::pixels);
+    let note = game_cap_face_note(cap_note, t!("Display mode"), default_pixels);
+    choice("disp-max-game-resolution",t!("Maximum Game Resolution"),&note,
         value,idx==0,idx+1==options.len(),
         keyed_menu_step(entries.into_iter().map(|(_,key,label)|(key,label)),Some(idx),move |bp,f,ctx,change| {
             if f.app.demo || f.app.exiting || f.app.prefs.display_resolution.game_max!=current
@@ -1341,7 +1362,7 @@ pub(super) fn exact_mode_option_key(snap: &dock_profile::ModeSnapshot, target: O
 }
 
 fn physical_resolution_value(snap: &dock_profile::ModeSnapshot) -> String {
-    let Some(current) = snap.current.filter(|m| valid_exact_output_mode(*m)) else { return t!("Unavailable").to_owned(); };
+    let Some(current) = snap.current.filter(|_| observed_external_mode(snap)) else { return t!("Unavailable").to_owned(); };
     let mode = exact_output_mode_label(current);
     if snap.automatic { format!("{} | {mode}",t!("Automatic")) } else { mode }
 }
@@ -1378,7 +1399,7 @@ fn display_resolution_rows_scoped(prefs: crate::app::DisplayResolutionPrefs,
     let note = if available { t!("Choose an advertised external mode and keep or restore it after preview.") }
         else if matches!(snap.phase,dock_profile::ModePhase::Applying | dock_profile::ModePhase::Preview) { t!("External display preview in progress.") }
         else { t!("Managed external output is unavailable or read-only.") };
-    let automatic = snap.automatic && snap.current.is_some();
+    let automatic = snap.automatic && observed_external_mode(snap);
     let auto = toggle_enabled("disp-auto-resolution", t!("Automatically Set Resolution"), note, automatic,
         available, act(move |bp, f, ctx| {
             if !eligible_for_display_mode_action(bp, f, ctx) { return; }
@@ -2588,6 +2609,108 @@ mod resolution_contract_tests {
         assert_eq!(resolution_label(Default, false), t!("Native"));
     }
     #[test]
+    fn m27u_default_face_uses_only_verified_oriented_output_pixels() {
+        use crate::app::{DisplayResolutionPrefs, ResolutionPreset};
+        let create = |scope,witness| GameCapContext { scope,wake:19,readback_after:None,witness };
+        let landscape = create(LauncherOutputScope::InternalOnly, Some(GameCapWitness::Internal {
+            mode:(1080,1920,60090), rotation:"90", pixels:(1920,1080),
+        }));
+        let portrait = create(LauncherOutputScope::InternalOnly, Some(GameCapWitness::Internal {
+            mode:(1080,1920,60090), rotation:"normal", pixels:(1080,1920),
+        }));
+        let external = create(LauncherOutputScope::External, Some(GameCapWitness::External {
+            connector:"DP-1".into(),generation:8,mode:(1280,720,59940),route:Id::new("confirmed-route"),
+            rotation:"normal",pixels:(1280,720),
+        }));
+        let lost = create(LauncherOutputScope::Unknown, None);
+        for (context, pixels, recommends) in [
+            (&landscape,Some((1920,1080)),1),(&portrait,Some((1080,1920)),0),
+            (&external,Some((1280,720)),1),(&lost,None,0),(&landscape,Some((1920,1080)),1),
+        ] {
+            let prefs=DisplayResolutionPrefs { game_max:ResolutionPreset::Default,
+                ..Default::default() };
+            let Row::Choice { value,note,step,.. } =
+                resolution_choice_with_context(prefs,true,None,Some(context.clone()))
+                else { panic!("expected game cap choice"); };
+            let menu=step.menu.expect("global preference remains accessible");
+            let default=t!("Default");
+            assert_eq!(value,default);
+            assert_eq!(menu.selected,Some(0));
+            assert_eq!(menu.entries[0].0,"game-cap:default");
+            let saved=saved_game_resolution_cap_note(ResolutionPreset::Default);
+            if let Some((w,h))=pixels {
+                let display=format!("{}: {w} × {h}",t!("Display mode"));
+                assert_eq!(note,format!("{display} · {saved}"));
+                assert_eq!(menu.entries[0].1,format!("{default} ({display})"));
+            } else {
+                assert_eq!(note,saved);
+                assert_eq!(menu.entries[0].1,default);
+            }
+            assert_eq!(menu.entries.iter().filter(|(_,v)|v.contains(t!("Recommended"))).count(),recommends);
+            let explicit=DisplayResolutionPrefs { game_max:ResolutionPreset::Hd,..prefs };
+            let Row::Choice { note,.. } =
+                resolution_choice_with_context(explicit,true,None,Some(context.clone()))
+                else { panic!("expected explicit cap"); };
+            assert_eq!(note,saved_game_resolution_cap_note(ResolutionPreset::Hd));
+        }
+    }
+
+    #[test]
+    fn m27u_display_mode_readout_rejects_retired_or_unadvertised_snapshot() {
+        use dock_profile::{ModePhase,OutputMode};
+        let current=OutputMode { width:1280,height:720,mhz:59940 };
+        let valid=dock_profile::ModeSnapshot { generation:7,connector:"DP-1".into(),current:Some(current),
+            modes:vec![current],automatic:true,ticket:None,phase:ModePhase::Reverted,remaining_ms:0,detail:String::new() };
+        let mut unadvertised=valid.clone(); unadvertised.modes.clear();
+        let mut stale=valid.clone(); stale.phase=ModePhase::Unavailable;
+        let mut unknown=valid.clone(); unknown.generation=0;
+        let mut internal=valid.clone(); internal.connector="DSI-1".into();
+        for (snap,confirmed) in [(&valid,true),(&unadvertised,false),(&stale,false),
+            (&unknown,false),(&internal,false),(&valid,true)] {
+            let [auto,row,_]=display_resolution_rows(Default::default(),snap,true);
+            let Row::Toggle { on,enabled,.. }=auto else { panic!("expected automatic toggle"); };
+            assert_eq!((on,enabled),(confirmed,confirmed));
+            let Row::Choice { value,step,.. }=row else { panic!("expected mode row"); };
+            assert_eq!(step.menu.is_some(),confirmed);
+            if confirmed { assert!(value.contains("1280 × 720 @ 59.940 Hz")); }
+            else { assert_eq!(value,t!("Unavailable")); }
+        }
+    }
+
+    #[test]
+    fn m27u_localized_output_note_fits_launcher_layout_scales() {
+        use super::super::dropdowns::{settings_dropdown_layout,settings_dropdown_preferred_width};
+        let ctx=egui::Context::default();
+        ctx.options_mut(|opt| opt.max_passes=1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let mut measurements=Vec::new();
+        let mut output=ctx.run_ui(egui::RawInput::default(), |ui| {
+            for lang in i18n::Lang::ALL {
+                let saved=i18n::tr_for_language(lang,"No global game resolution cap. Per-game settings take priority.");
+                let display=i18n::tr_for_language(lang,"Display mode");
+                let note=game_cap_face_note(saved,display,Some((1920,1080)));
+                for scale in [1.0_f32,1.15,1.25,1.30,1.42,1.50] {
+                    for width in [960.0_f32,1430.0] {
+                        let field=settings_dropdown_layout(width,scale,
+                            settings_dropdown_preferred_width("disp-max-game-resolution",0.0,scale));
+                        let room=field.columns.label_right-field.columns.label_left;
+                        let text=layout_wrapped(ui.painter(),&note,w::font(12.0*scale),
+                            Color32::WHITE,room,3);
+                        measurements.push((lang,width,scale,room,text.size().x,text.elided));
+                    }
+                }
+            }
+        });
+        output.textures_delta.clear();
+        assert_eq!(measurements.len(),i18n::Lang::ALL.len()*6*2);
+        for (lang,width,scale,room,ink,elided) in measurements {
+            assert!(room>0.0 && ink<=room+1.0 && !elided,
+                "unreadable physical mode or saved cap: {lang:?} {width} {scale}");
+        }
+    }
+
+
+    #[test]
     fn w40_game_cap_catalog_uses_verified_output_only_and_all_curated_values() {
         use crate::app::ResolutionPreset::*;
         let native=dock_profile::OutputMode{width:1920,height:1080,mhz:60000};
@@ -2759,6 +2882,7 @@ mod w09_st04_scale_tests {
             (DISPLAY, ScaleFocusOwner::ManualView, "gen-scale", ScaleEdit::View { expected: auto, next: restored }),
             (INTERFACE, ScaleFocusOwner::ManualView, "gen-scale", ScaleEdit::View { expected: auto, next: restored }),
             (DISPLAY, ScaleFocusOwner::Text, "disp-acc-text-scale", ScaleEdit::Text { expected: 125, next: 130 }),
+            (ACCESSIBILITY, ScaleFocusOwner::ManualView, "gen-scale", ScaleEdit::View { expected: auto, next: restored }),
             (ACCESSIBILITY, ScaleFocusOwner::Text, "disp-acc-text-scale", ScaleEdit::Text { expected: 125, next: 130 }),
         ] {
             // Save and Cancel share the same scoped draft consumption.
@@ -2787,6 +2911,7 @@ mod w09_st04_scale_tests {
         for (section, owner, edit) in [
             (DISPLAY, ScaleFocusOwner::Auto, ScaleEdit::View { expected: manual, next: auto }),
             (INTERFACE, ScaleFocusOwner::ManualView, ScaleEdit::View { expected: auto, next: manual }),
+            (ACCESSIBILITY, ScaleFocusOwner::ManualView, ScaleEdit::View { expected: auto, next: manual }),
             (ACCESSIBILITY, ScaleFocusOwner::Text, ScaleEdit::Text { expected: 125, next: 130 }),
         ] {
             let ctx = egui::Context::default();
@@ -4454,7 +4579,7 @@ mod w43_image_scale_scope_tests {
         let entries = game_cap_choices_for_pixels(expected.pixels());
         assert_eq!(entries[0].0,Default);
         assert!(entries[0].2.starts_with(t!("Default")));
-        assert!(entries[0].2.contains(t!("Native")));
+        assert_eq!(entries[0].2, format!("{} ({}: 1920 × 1080)", t!("Default"), t!("Display mode")));
         assert_eq!(entries[1].0,FullHd);
         assert!(entries[1].2.contains(t!("Recommended")));
         assert_eq!(entries.len(),RESOLUTION_PRESETS.len());
@@ -5289,16 +5414,17 @@ fn w52_accessibility_actual_preview_retirement_is_visit_scoped_and_preserves_tex
     let key = scale_preview_id(&ctx);
     let retirement = retired_accessibility_scale_focus_id(&ctx);
     let text = 135;
-    for (owner, edit) in [
-        (ScaleFocusOwner::ManualView, ScaleEdit::View { expected: saved, next: ViewScalePreference::Manual(1.25) }),
-        (ScaleFocusOwner::Auto, ScaleEdit::View { expected: saved, next: auto }),
-        (ScaleFocusOwner::Text, ScaleEdit::Text { expected: text, next: 145 }),
+    for (owner, edit, baseline) in [
+        (ScaleFocusOwner::ManualView, ScaleEdit::View { expected: saved, next: ViewScalePreference::Manual(1.25) }, saved),
+        (ScaleFocusOwner::Auto, ScaleEdit::View { expected: saved, next: auto }, saved),
+        (ScaleFocusOwner::ManualView, ScaleEdit::View { expected: auto, next: ViewScalePreference::Manual(1.25) }, auto),
+        (ScaleFocusOwner::Text, ScaleEdit::Text { expected: text, next: 145 }, saved),
     ] {
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx();
             let frame = ctx.cumulative_frame_nr();
             let p = SettingsScalePreview { section: ACCESSIBILITY, frame, visit: 12, owner, edit, deadline: None };
-            assert!(p.matches_saved(text, Some(saved)));
+            assert!(p.matches_saved(text, Some(baseline)));
             if matches!(edit, ScaleEdit::View { .. }) {
                 assert!(p.text().is_none());
                 assert!(!p.matches_saved(text, Some(ViewScalePreference::Manual(1.0))));
@@ -5841,6 +5967,80 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, instant_menus: bool, steam
     accessibility_rows_with_view(bp, instant_menus, steam_ui, ctx, None)
 }
 
+// The layout rail belongs to the native Accessibility visit. The independent
+// text enhancement stays reachable after the reader, while Display and
+// legacy callers keep their original text-first projection.
+fn arrange_accessibility_rows(rows: &mut Vec<Row>, layout: Option<Row>, companions: Vec<Row>)
+    -> std::ops::Range<usize>
+{
+    let secondary_text = layout.map(|layout| {
+        let text = rows.remove(0);
+        rows.insert(0, layout);
+        text
+    });
+    let start = rows.len();
+    rows.extend(companions);
+    let end = rows.len();
+    rows.extend(secondary_text);
+    start..end
+}
+
+fn accessibility_preview_row_index(rows: &[Row], owner: ScaleFocusOwner) -> Option<usize> {
+    // The Auto switch belongs exclusively to Display, never the native
+    // Accessibility review. A retired or absent owner cannot expose Save.
+    if owner == ScaleFocusOwner::Auto { return None; }
+    rows.iter().position(|row| matches!(row,
+        Row::Choice { key, .. } if key == owner.row_key()))
+}
+
+#[test]
+fn m27e_accessibility_native_order_keeps_reader_and_text_reachable() {
+    let mut bp = BigPicture::default();
+    let mut cfg = accessibility::AccessibilityConfig::default();
+    cfg.set_ui_text_scale_pct(125);
+    bp.settings.set_accessibility_for_test(cfg);
+    let key = |key: &str| choice(key, "", "", "100%".into(), false, false, step_act(|_,_,_,_| {}));
+    let names = |rows: &[Row]| -> Vec<String> {
+        rows.iter().map(|row| match row {
+            Row::Choice { key, .. } | Row::Toggle { key, .. } => key.clone(),
+            Row::Info { label, .. } => label.clone(),
+            _ => panic!("unexpected fixture row"),
+        }).collect()
+    };
+    let companions = || vec![toggle("disp-acc-mono-audio", "", "", false, act(|_,_,_| {})),
+        Row::Info { label: "reader".into(), value: String::new() },
+        toggle("disp-reader-enabled", "", "", false, act(|_,_,_| {})),
+        key("disp-reader-volume"), key("disp-reader-rate"), key("disp-reader-pitch"), key("disp-reader-language")];
+    for value in [1.0, 1.25, 1.5] {
+        let manual = ViewScalePreference::Manual(value);
+        for view in [manual, manual.request_auto(true).unwrap()] {
+            let mut rows = accessibility_rows(&mut bp, false, true, None);
+            let layout = super::account::accessibility_view_slider(view, step_act(|_,_,_,_| {}));
+            let readers = arrange_accessibility_rows(&mut rows, Some(layout), companions());
+            assert_eq!(names(&rows), ["gen-scale", "disp-acc-high-contrast", "disp-acc-reduced-motion",
+                "disp-acc-colorblind", "disp-acc-mono-audio", "reader", "disp-reader-enabled",
+                "disp-reader-volume", "disp-reader-rate", "disp-reader-pitch", "disp-reader-language", "disp-acc-text-scale"]);
+            assert_eq!(names(&rows[readers]), ["disp-acc-mono-audio", "reader", "disp-reader-enabled",
+                "disp-reader-volume", "disp-reader-rate", "disp-reader-pitch", "disp-reader-language"]);
+            assert_eq!(accessibility_preview_row_index(&rows, ScaleFocusOwner::ManualView), Some(0));
+            assert_eq!(accessibility_preview_row_index(&rows, ScaleFocusOwner::Text), Some(rows.len()-1));
+            assert_eq!(accessibility_preview_row_index(&rows, ScaleFocusOwner::Auto), None);
+
+            // The unavailable projection still preserves independently valid
+            // companions and does not invent a manual slider or Auto switch.
+            let mut unavailable = accessibility_rows(&mut bp, false, true, None);
+            unavailable_appearance_rows(&mut unavailable);
+            let range = arrange_accessibility_rows(&mut unavailable,
+                Some(Row::Info { label: "layout unavailable".into(), value: String::new() }), companions());
+            assert_eq!(names(&unavailable[range]), names(&rows[4..11]));
+            assert_eq!(accessibility_preview_row_index(&unavailable, ScaleFocusOwner::ManualView), None);
+        }
+    }
+    let mut legacy = accessibility_rows(&mut bp, false, true, None);
+    arrange_accessibility_rows(&mut legacy, None, Vec::new());
+    assert_eq!(names(&legacy)[0], "disp-acc-text-scale");
+}
+
 fn accessibility_rows_with_view(bp: &mut BigPicture, instant_menus: bool, steam_ui: bool,
     ctx: Option<&egui::Context>, frame: Option<&Frame>) -> Vec<Row> {
     let _ = bp.settings.ensure_accessibility_loaded();
@@ -6023,7 +6223,7 @@ fn accessibility_rows_with_view(bp: &mut BigPicture, instant_menus: bool, steam_
                     if refresh_appearance(bp, ctx, ticket.visit, AppearanceRead::Retry(ticket))
                         .is_some_and(|p| p.phase == AppearancePhase::Restored) {
                         bp.focus.take_press();
-                        focus_scale_row(bp, ACCESSIBILITY, ScaleFocusOwner::Text);
+                        focus_scale_row(bp, ACCESSIBILITY, ScaleFocusOwner::ManualView);
                     }
                     ctx.request_repaint();
                 })));
@@ -6032,32 +6232,33 @@ fn accessibility_rows_with_view(bp: &mut BigPicture, instant_menus: bool, steam_
             rows.push(Row::Info { label: t!("Accessibility").into(), value: t!("Ready").into() });
         }
         let mut saved_view = None;
-        if native_appearance && let Some(f) = frame {
+        let layout = if native_appearance && let Some(f) = frame {
             if unavailable || f.app.demo || f.app.exiting
                 || bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale).is_none() {
-                rows.insert(0, Row::Info { label: accessibility_view_label(), value: t!("Unavailable").into() });
+                Some(Row::Info { label: accessibility_view_label(), value: t!("Unavailable").into() })
             } else {
                 saved_view = bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale);
-                rows.splice(0..0, [super::account::view_scale_row(bp, f, Some(ctx)), responsive_ui_row(bp, f, ctx)]);
+                Some(super::account::view_scale_row(bp, f, Some(ctx)))
             }
+        } else { None };
+        let mut companions = Vec::new();
+        if steam_ui {
+            companions.push(mono_audio::row(bp, ctx));
+            companions.extend(reader_panel::rows(bp,ctx));
         }
+        let companions = arrange_accessibility_rows(&mut rows, layout, companions);
         if native_appearance && let Some(f) = frame {
             restore_retired_accessibility_scale_focus(bp, f, ctx, &rows, ticket);
         }
         if !unavailable && let Some(preview) = scale_preview(ctx, ACCESSIBILITY) {
-            let owner = preview.owner.row_key();
-            if let Some(index) = rows.iter().position(|row| matches!(row,
-                Row::Choice { key, .. } | Row::Toggle { key, .. } if key == owner)) {
+            if let Some(index) = accessibility_preview_row_index(&rows, preview.owner) {
                 rows.splice(index + 1..index + 1, scale_preview_actions(bp, ctx));
             }
         }
         if steam_ui {
-            let companion_rows = rows.len();
-            rows.push(mono_audio::row(bp, ctx));
-            rows.extend(reader_panel::rows(bp,ctx));
-            // Reader's independent valid rows retain their public labels.
-            // Disabled appearance placeholders do not announce dummy values.
-            let labels = if unavailable { &rows[companion_rows..] } else { &rows[..] };
+            // Only available appearance rows can add a review; these bounds
+            // therefore still select exactly the independent rows on failure.
+            let labels = if unavailable { &rows[companions] } else { &rows[..] };
             reader_panel::publish_public_labels(bp, ctx, labels, reduced_motion, txt_pct, filter_feedback, saved_view);
         }
     }

@@ -123,9 +123,9 @@ impl MotionCapture {
     }
 
     pub(super) fn retire(&mut self, reason: MotionFailure) {
-        // Keep only the stream identity for an expired receipt. No pending
-        // sample or start time survives and recovery cannot resume the attempt.
-        let receipt = (reason == MotionFailure::TimedOut)
+        // Keep only the stream identity for an expired or rejected receipt. No
+        // pending sample or start time survives and recovery cannot resume it.
+        let receipt = matches!(reason, MotionFailure::TimedOut | MotionFailure::Rejected)
             .then_some(self.watermark).flatten();
         self.stop();
         self.watermark = receipt;
@@ -635,5 +635,53 @@ mod tests {
         assert_eq!(current, None);
         assert_eq!(Panel::Tests.next(), None);
         assert_eq!(Panel::Tests.previous(), None);
+    }
+
+    #[test]
+    fn m27u_gyro_calibration_return_clears_cancel_and_replaces_rejected_stream_echo() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let pad_a = gyro_report(21, 1, now);
+        let mut cap = MotionCapture::default();
+
+        // Incomplete attempt cancelled via B (stop) must not commit a pending
+        // sample or leave any failure/cancel echo for later publications.
+        assert!(cap.start(Some(pad_a), now));
+        let t1 = now + Duration::from_millis(8);
+        cap.publish_scoped(Some(gyro_report(21, 2, t1)), true, [0.02, -0.01, 0.0], t1);
+        cap.stop();
+        assert!(!cap.started());
+        assert_eq!(cap.take(t1), None);
+        assert_eq!(cap.failure_at(t1), None);
+        let t2 = t1 + Duration::from_millis(8);
+        cap.publish_scoped(Some(gyro_report(21, 3, t2)), true, [0.0, 0.0, 0.0], t2);
+        assert_eq!(cap.take(t2), None);
+        assert_eq!(cap.failure_at(t2), None);
+
+        // A rejected verification on controller A keeps its receipt only for
+        // stream A (no implicit retry); a fresh report from replacement
+        // controller B retires the stale Rejected echo to Lost.
+        assert!(cap.start(Some(gyro_report(21, 4, t2)), t2));
+        cap.retire(MotionFailure::Rejected);
+        assert!(!cap.started());
+        assert_eq!(cap.failure_at(t2), Some(MotionFailure::Rejected));
+        let t3 = t2 + Duration::from_millis(8);
+        cap.publish_scoped(Some(gyro_report(21, 5, t3)), true, [0.0, 0.0, 0.0], t3);
+        assert_eq!(cap.failure_at(t3), Some(MotionFailure::Rejected));
+        assert_eq!(cap.take(t3), None);
+
+        let pad_b = gyro_report(22, 1, t3);
+        cap.publish_scoped(Some(pad_b), true, [0.0, 0.0, 0.0], t3);
+        assert_eq!(cap.failure_at(t3), Some(MotionFailure::Lost));
+        assert_eq!(cap.take(t3), None);
+
+        // Explicit start on replacement controller B clears Lost and only
+        // accepts new reports from B.
+        assert!(cap.start(Some(pad_b), t3));
+        assert_eq!(cap.failure_at(t3), None);
+        assert_eq!(cap.take(t3), None);
+        let t4 = t3 + Duration::from_millis(8);
+        cap.publish_scoped(Some(gyro_report(22, 2, t4)), true, [0.01, 0.0, -0.01], t4);
+        assert_eq!(cap.take(t4), Some([0.01, 0.0, -0.01]));
     }
 }
