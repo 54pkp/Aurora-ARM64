@@ -1684,6 +1684,9 @@ impl State {
             }
             Event::Blocked { steam_id, result: Ok(true) } => {
                 let removed_friend = self.friends.remove(steam_id) == Some(Relationship::Friend);
+                // The block receipt retires this membership before a CM roster
+                // arrives. Re-adding the peer must not revive the old category.
+                self.friend_groups.prune(&self.friends);
                 if self.forget_library_friend(*steam_id) || removed_friend {
                     self.bump_library_friend_presence();
                 }
