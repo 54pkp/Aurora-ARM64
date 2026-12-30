@@ -301,6 +301,7 @@ impl ChargeGate {
 #[derive(Clone)]
 struct ChargeProbeMemo {
     scope: ChargeScope,
+    ticket: u64,
     request:Instant, running:bool, observed:Option<(Instant,armada_power::ChargeSettingsProbe)>,
 }
 #[derive(Clone)]
@@ -398,8 +399,16 @@ impl ChargeView {
         }
     }
 }
-/// The visible active hardware reading is shared with the header's original
-/// battery worker, not the saved policy or the separate writer capability.
+/// Do not substitute the writer probe for the shared passive publication,
+/// but withhold an old passive threshold until the current Settings probe
+/// corroborates it. A failed first read after resume never implies 100%.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn corroborated_passive_threshold(passive: Option<u8>, current: Option<u8>) -> Option<u8> {
+    passive.filter(|pct| current == Some(*pct))
+}
+
+/// The displayed threshold originates in the same battery snapshot as the
+/// header; the Settings probe may only suppress it, not supply a replacement.
 fn active_charge_display(
     permitted: bool, pending: ChargePendingView,
     fallback: (Option<u8>, hardware_info::BatteryStatus),
@@ -409,9 +418,9 @@ fn active_charge_display(
     if !permitted || pending.blocks_edit() { return (None, BatteryStatus::Unknown, None); }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
-        let _ = fallback; // never substitute the independent writer's observation
         let Some(battery) = battery else { return (None, BatteryStatus::Unknown, None); };
-        (battery.display.charge_limit, battery.phase, battery.display.power_source)
+        let threshold = corroborated_passive_threshold(battery.display.charge_limit, fallback.0);
+        (threshold, battery.phase, battery.display.power_source)
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     { let _ = battery; (fallback.0, fallback.1, None) }
@@ -436,6 +445,16 @@ impl ChargeJournal {
 }
 
 impl ChargeProbeMemo {
+    #[cfg(any(test, target_os = "linux"))]
+    fn belongs_to(&self, scope: ChargeScope, ticket: u64) -> bool {
+        self.scope == scope && self.ticket == ticket
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    fn can_publish(&self, scope: ChargeScope, ticket: u64, request: Instant) -> bool {
+        self.belongs_to(scope, ticket) && self.request == request && self.running
+    }
+
     #[cfg(any(test, target_os = "linux"))]
     fn due(&self, now: Instant) -> bool {
         if self.running {
@@ -485,7 +504,9 @@ fn current_charge_view(ctx: &egui::Context, gate: &ChargeGate) -> ChargeView {
         if !gate.current() { return ChargeView::Waiting; }
         ctx.data(|d| {
             if !gate.power_current(|key| d.get_temp(key)) { return ChargeView::Waiting; }
+            let ticket = CHARGE_REQUEST.load(std::sync::atomic::Ordering::Acquire);
             d.get_temp::<ChargeProbeMemo>(cap_key())
+                .filter(|memo| memo.belongs_to(gate.scope, ticket))
                 .map_or(ChargeView::Waiting, |memo| memo.view_for(gate.scope, Instant::now()))
         })
     }
@@ -495,29 +516,37 @@ fn refresh_charge_probe(f: &Frame, ctx: &egui::Context, gate: &ChargeGate) -> Ch
     if !f.app.demo && !charge_pending(ctx) && gate.live(ctx) {
         let scope = gate.scope;
         let now = Instant::now();
+        use std::sync::atomic::Ordering;
+        // A probe ticket is captured before dispatch, not from whichever
+        // write happens to be current when the read callback eventually runs.
         let launch = ctx.data_mut(|d| {
-            let old = d.get_temp::<ChargeProbeMemo>(cap_key()).filter(|m| m.scope == scope);
-            let due = old.as_ref().is_none_or(|m| m.due(now));
-            if due {
-                d.insert_temp(cap_key(), ChargeProbeMemo {
-                    scope, request: now, running: true, observed: old.and_then(|m| m.observed),
-                });
+            let ticket = CHARGE_REQUEST.load(Ordering::Acquire);
+            if d.get_temp::<ChargeJournal>(journal_key())
+                .is_some_and(|j| j.request.ticket == ticket && j.result.is_none())
+            {
+                return None;
             }
-            due
+            let old = d.get_temp::<ChargeProbeMemo>(cap_key())
+                .filter(|m| m.belongs_to(scope, ticket));
+            if old.as_ref().is_some_and(|m| !m.due(now)) { return None; }
+            d.insert_temp(cap_key(), ChargeProbeMemo {
+                scope, ticket, request: now, running: true, observed: old.and_then(|m| m.observed),
+            });
+            Some(ticket)
         });
-        if launch {
+        if let Some(ticket) = launch {
             let ctx = ctx.clone();
             let gate = gate.clone();
             f.app._rt.spawn_blocking(move || {
-                if !gate.live(&ctx) { return; }
+                if !gate.live(&ctx) || CHARGE_REQUEST.load(Ordering::Acquire) != ticket { return; }
                 let value = armada_power::probe_charge_settings();
                 ctx.data_mut(|d| {
                     if gate.current() && gate.power_current(|key| d.get_temp(key))
+                        && CHARGE_REQUEST.load(Ordering::Acquire) == ticket
                         && d.get_temp::<ChargeProbeMemo>(cap_key())
-                            .is_some_and(|m| m.scope == scope && m.request == now && m.running)
+                            .is_some_and(|m| m.can_publish(scope, ticket, now))
                     {
                         let sampled = Instant::now();
-                        let ticket = CHARGE_REQUEST.load(std::sync::atomic::Ordering::Acquire);
                         // A completed negative read must retire the receipt even if the
                         // foreground skips this frame and re-probes before drawing it.
                         if let Some(mut journal) = d.get_temp::<ChargeJournal>(journal_key())
@@ -530,7 +559,7 @@ fn refresh_charge_probe(f: &Frame, ctx: &egui::Context, gate: &ChargeGate) -> Ch
                             }
                         }
                         d.insert_temp(cap_key(), ChargeProbeMemo {
-                            scope, request: now, running: false, observed: Some((sampled, value)),
+                            scope, ticket, request: now, running: false, observed: Some((sampled, value)),
                         });
                     }
                 });
@@ -670,26 +699,29 @@ fn adjust_charge_threshold(
 // new backend observation, and fail closed when either receipt is absent.
 #[cfg(any(test, target_os = "linux"))]
 fn charge_threshold_scope_id(visit: u64, wake: u64, power_revision: u64, preference_revision: u64,
-    requested: Instant, sampled: Instant) -> Id
+    ticket: u64, requested: Instant, sampled: Instant) -> Id
 {
-    Id::new(("charge-threshold-input", visit, wake, power_revision, preference_revision, requested, sampled))
+    Id::new(("charge-threshold-input", visit, wake, power_revision, preference_revision, ticket, requested, sampled))
 }
 
 #[cfg(target_os = "linux")]
 pub(super) fn charge_threshold_input_scope(ctx: &egui::Context, visit: u64) -> Option<Id> {
     let gate = ChargeGate::capture(ctx, visit);
     let prefs = preference_readback(ctx)?;
-    let memo = ctx.data(|d| d.get_temp::<ChargeProbeMemo>(cap_key()))?;
+    let memo = ctx.data(|d| {
+        let ticket = CHARGE_REQUEST.load(std::sync::atomic::Ordering::Acquire);
+        d.get_temp::<ChargeProbeMemo>(cap_key()).filter(|m| m.belongs_to(gate.scope, ticket))
+    })?;
     let (sampled, probe) = memo.observed.as_ref()?;
     if prefs.visit != visit || prefs.wake != gate.scope.wake || prefs.charge.is_none_or(|p| !p.enabled)
-        || memo.scope != gate.scope || memo.running || !gate.current()
+        || memo.running || !gate.current()
         || !charge_probe_fresh(memo.request, *sampled, Instant::now())
         || !matches!(&probe.capability, armada_power::ChargeProbe::Writable(_))
     {
         return None;
     }
     Some(charge_threshold_scope_id(visit, gate.scope.wake, gate.scope.power.revision,
-        prefs.charge_revision, memo.request, *sampled))
+        prefs.charge_revision, memo.ticket, memo.request, *sampled))
 }
 
 fn charge_threshold_row(saved: Option<armada_power::ChargeLimitPolicy>, enabled: bool, note: &str, step: StepAct) -> Row {
@@ -1994,7 +2026,7 @@ mod w16_charge_pref_tests{
         let battery = ChargePowerObservation::observe(Some(lost), boundary, next, next, Some(Battery));
         let replug = ChargePowerObservation::observe(Some(battery), boundary, next, next, Some(Ac));
         assert!(!battery_health_readback_current(next, at));
-        let memo = ChargeProbeMemo { scope: old, request: at, running: false,
+        let memo = ChargeProbeMemo { scope: old, ticket: 0, request: at, running: false,
             observed: Some((at, armada_power::ChargeSettingsProbe::without_status(armada_power::ChargeProbe::ReadOnly(80)))) };
         for observed in [late, future, lost, battery, replug] {
             let current = scope(observed.view(boundary, next));
@@ -2101,14 +2133,15 @@ mod w16_charge_pref_tests{
         let now = Instant::now();
         let sampled = now + Duration::from_millis(1);
         let later = sampled + Duration::from_millis(1);
-        let scope = charge_threshold_scope_id(7, 8, 9, 10, now, sampled);
-        assert_eq!(scope, charge_threshold_scope_id(7, 8, 9, 10, now, sampled));
+        let scope = charge_threshold_scope_id(7, 8, 9, 10, 20, now, sampled);
+        assert_eq!(scope, charge_threshold_scope_id(7, 8, 9, 10, 20, now, sampled));
         for replaced in [
-            charge_threshold_scope_id(8, 8, 9, 10, now, sampled), // reentry
-            charge_threshold_scope_id(7, 9, 9, 10, now, sampled), // wake
-            charge_threshold_scope_id(7, 8, 10, 10, now, sampled), // AC/power revision
-            charge_threshold_scope_id(7, 8, 9, 11, now, sampled), // saved policy
-            charge_threshold_scope_id(7, 8, 9, 10, sampled, later), // refreshed capability
+            charge_threshold_scope_id(8, 8, 9, 10, 20, now, sampled), // reentry
+            charge_threshold_scope_id(7, 9, 9, 10, 20, now, sampled), // wake
+            charge_threshold_scope_id(7, 8, 10, 10, 20, now, sampled), // AC/power revision
+            charge_threshold_scope_id(7, 8, 9, 11, 20, now, sampled), // saved policy
+            charge_threshold_scope_id(7, 8, 9, 10, 21, now, sampled), // new edit/retry
+            charge_threshold_scope_id(7, 8, 9, 10, 20, sampled, later), // refreshed capability
         ] {
             assert_ne!(scope, replaced);
         }
@@ -2291,11 +2324,11 @@ mod w16_charge_pref_tests{
         let at = Instant::now();
         let scope = ChargeScope { visit: 7, wake: 3, input: None, power: ChargePowerStamp::default() };
         let just_before = at + CHARGE_CAP_TTL - Duration::from_millis(1);
-        let memo = ChargeProbeMemo { scope, request: at, running: false, observed: Some((just_before, armada_power::ChargeSettingsProbe::without_status(ReadOnly(80)))) };
+        let memo = ChargeProbeMemo { scope, ticket: 0, request: at, running: false, observed: Some((just_before, armada_power::ChargeSettingsProbe::without_status(ReadOnly(80)))) };
         assert!(matches!(memo.clone().view_for(scope, just_before), ChargeView::Probe(armada_power::ChargeSettingsProbe { capability: ReadOnly(80), .. })));
         assert!(matches!(memo.view_for(scope, at + CHARGE_CAP_TTL), ChargeView::Stale));
         let late = at + CHARGE_CAP_TTL + Duration::from_secs(2);
-        let memo = ChargeProbeMemo { scope, request: at, running: false, observed: Some((late, armada_power::ChargeSettingsProbe::without_status(ReadOnly(80)))) };
+        let memo = ChargeProbeMemo { scope, ticket: 0, request: at, running: false, observed: Some((late, armada_power::ChargeSettingsProbe::without_status(ReadOnly(80)))) };
         assert!(matches!(memo.view_for(scope, late), ChargeView::Stale));
         assert!(!charge_probe_fresh(at, at, at - Duration::from_millis(1)));
     }
@@ -2429,7 +2462,7 @@ mod w16_charge_pref_tests{
         use armada_power::ChargeProbe::ReadOnly;
         let at = Instant::now();
         let scope = ChargeScope { visit: 7, wake: 3, input: None, power: ChargePowerStamp::default() };
-        let memo = ChargeProbeMemo { scope, request: at, running: false, observed: Some((at, armada_power::ChargeSettingsProbe::without_status(ReadOnly(80)))) };
+        let memo = ChargeProbeMemo { scope, ticket: 0, request: at, running: false, observed: Some((at, armada_power::ChargeSettingsProbe::without_status(ReadOnly(80)))) };
         assert!(matches!(memo.clone().view_for(scope, at), ChargeView::Probe(armada_power::ChargeSettingsProbe { capability: ReadOnly(80), .. })));
         assert!(matches!(memo.clone().view_for(ChargeScope { visit: 8, ..scope }, at), ChargeView::Waiting));
         assert!(matches!(memo.clone().view_for(ChargeScope { wake: 4, ..scope }, at), ChargeView::Waiting));
@@ -2498,7 +2531,7 @@ mod w16_charge_pref_tests{
         let scope = ChargeGate::capture(&egui::Context::default(), 7).scope;
         for probe in [Unknown, ReadOnly(70), Unsupported] {
             let transient = !matches!(probe, Unsupported);
-            let memo = ChargeProbeMemo { scope, request, running: false, observed: Some((sampled, armada_power::ChargeSettingsProbe::without_status(probe))) };
+            let memo = ChargeProbeMemo { scope, ticket: 0, request, running: false, observed: Some((sampled, armada_power::ChargeSettingsProbe::without_status(probe))) };
             assert!(!memo.due(retry - Duration::from_millis(1)));
             assert_eq!(memo.due(retry), transient);
             assert!(memo.clone().view_for(scope, retry).writable().is_none());
@@ -2541,7 +2574,7 @@ mod w16_charge_pref_tests{
         let scope = ChargeScope { visit: 7, wake: 2, input: None, power: ac };
         for status in [Charging, Full, NotCharging, Unknown] {
             let probe = ChargeSettingsProbe { capability: ChargeProbe::ReadOnly(70), status };
-            let memo = ChargeProbeMemo { scope, request: at, running: false, observed: Some((at, probe)) };
+            let memo = ChargeProbeMemo { scope, ticket: 0, request: at, running: false, observed: Some((at, probe)) };
             let live = memo.clone().view_for(scope, at);
             assert_eq!(live.readback(true, ChargePendingView::Idle), (Some(70), status));
             assert_eq!(live.readback(true, ChargePendingView::Current), (None, Unknown));
@@ -2584,6 +2617,51 @@ mod w16_charge_pref_tests{
         assert!(!failure.lost_failure_value);
         assert_eq!(failure.project(Some(Unconfirmed(Some(70))), true, None, false), Outcome(Unconfirmed(None)));
         assert_eq!(failure.project(Some(Unconfirmed(Some(70))), true, Some((true, 70)), false), Outcome(Unconfirmed(None)));
+    }
+
+    #[test]
+    fn w52_m27e_charge_probe_publication_requires_the_original_transaction_ticket() {
+        let start = Instant::now();
+        let scope = ChargeScope { visit: 7, wake: 3, input: None, power: ChargePowerStamp::default() };
+        let old = ChargeProbeMemo { scope, ticket: 10, request: start, running: true, observed: None };
+        assert!(old.can_publish(scope, 10, start));
+        // Same page, source and timestamp do not authorize a probe once
+        // a newer charge edit begins, or after the same page resumes.
+        assert!(!old.can_publish(scope, 11, start));
+        assert!(!old.belongs_to(scope, 11));
+        let resumed = ChargeScope { wake: 4, ..scope };
+        assert!(!old.can_publish(resumed, 10, start));
+        let new = ChargeProbeMemo { scope: resumed, ticket: 11, ..old };
+        assert!(new.can_publish(resumed, 11, start));
+        assert!(!new.can_publish(resumed, 11, start + Duration::from_millis(1)));
+        assert!(!ChargeProbeMemo { running: false, ..new }.can_publish(resumed, 11, start));
+    }
+
+    #[test]
+    fn w52_m27e_charge_display_does_not_revive_old_full_threshold_on_resume() {
+        use armada_power::{ChargeProbe::ReadOnly, ChargeResult::Applied, ChargeSettingsProbe};
+        use ChargeReceiptView::{Expired, Outcome, Verifying};
+        let start = Instant::now();
+        let sampled = start + Duration::from_millis(10);
+        let old_passive = Some(100);
+        let mut receipt = ChargeReceiptEvidence::default();
+
+        // A successful transaction does not turn its result into a sample.
+        assert_eq!(receipt.project(Some(Applied(80)), true, None, true), Verifying);
+        assert_eq!(corroborated_passive_threshold(old_passive, None), None);
+        assert_eq!(receipt.project(Some(Applied(80)), true, Some((true, 80)), false), Outcome(Applied(80)));
+        assert_eq!(corroborated_passive_threshold(old_passive, Some(80)), None);
+        assert_eq!(corroborated_passive_threshold(Some(80), Some(80)), Some(80));
+
+        // Simulate the first failed probe, then a genuinely measured 100%.
+        receipt.observe_completed_probe(Applied(80), None, start, sampled);
+        assert_eq!(receipt.project(Some(Applied(80)), true, Some((true, 80)), false), Expired);
+        let failed = ChargeView::Probe(ChargeSettingsProbe::without_status(armada_power::ChargeProbe::Unknown));
+        let recovered = ChargeView::Probe(ChargeSettingsProbe::without_status(ReadOnly(100)));
+        for (view, expected) in [(failed, None), (recovered, Some(100))] {
+            let (threshold, _) = view.readback(true, ChargePendingView::Idle);
+            assert_eq!(corroborated_passive_threshold(old_passive, threshold), expected);
+        }
     }
 
     #[test]
