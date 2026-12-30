@@ -1669,7 +1669,7 @@ impl Input {
         Some(seat)
     }
 
-    fn shared_right_stick_scope(&self, handle: u64, action: &str, set: &str, layers: &[String])
+    fn shared_right_stick_scope(&self, handle: u64, action: &str, set: &str, layers: &[String], active: &[(&str, &Group)])
         -> Option<SharedAnalogReadScope> {
         let doc = self.action_document.as_ref()?;
         if self.analog_document_digest.as_deref() != Some(doc.sha256.as_str()) { return None; }
@@ -1681,7 +1681,6 @@ impl Input {
             || layers.iter().any(|l| !b.layers.contains(l) || !b.presets.contains_key(l)) {
             return None;
         }
-        let active = b.active(set, layers);
         let mut selected = active.iter().filter(|(_, g)| g.analog.iter().any(|a| a == action));
         let (source, group) = selected.next()?;
         // Exactly one full right-stick action. A trigger, left stick, gyro
@@ -1702,13 +1701,18 @@ impl Input {
     fn read_analog_current(&mut self, handle: u64, action: u64, now: Instant) -> Option<(i32, f32, f32)> {
         let name = named(&self.actions, action)?.clone();
         let current = context_current(self, handle).and_then(|(pad, calibrated, cal, set, layers)| {
-            let value = active_bindings(self)?.active(&set, &layers)
-                .into_iter().filter(|(_, g)| g.analog.contains(&name))
+            // Resolve the effective user-selected groups only once for both
+            // the returned axes and their optional reader witness.
+            let active = active_bindings(self)?.active(&set, &layers);
+            let value = active.iter().copied().filter(|(_, g)| g.analog.contains(&name))
                 .map(|(src, g)| analog_value(&pad, src, &g.mode, &cal, calibrated))
                 .max_by(|a, b| (a.1.abs() + a.2.abs()).total_cmp(&(b.1.abs() + b.2.abs())))?;
-            Some((value, set, layers))
+            let scope = if value.0 == 6 && value.1.is_finite() && value.2.is_finite() {
+                self.shared_right_stick_scope(handle, &name, &set, &layers, &active)
+            } else { None };
+            Some((value, scope))
         });
-        let Some((value, set, layers)) = current else {
+        let Some((value, scope)) = current else {
             if self.analog_reader.latest.as_ref().is_some_and(|read|
                 read.scope.action == name && handle == ((1u64 << 32) | u64::from(read.scope.device))) {
                 self.analog_reader.retire();
@@ -1717,8 +1721,7 @@ impl Input {
         };
         if let Some(at) = self.polled.filter(|at| now.checked_duration_since(*at)
                 .is_some_and(|age| age < ANALOG_READ_MAX_AGE))
-            && value.0 == 6 && value.1.is_finite() && value.2.is_finite()
-            && let Some(scope) = self.shared_right_stick_scope(handle, &name, &set, &layers)
+            && let Some(scope) = scope
         {
             self.analog_reader.observe(scope, [value.1, value.2], at);
             // The actual getter uses the same final composition seam as the
@@ -1748,12 +1751,15 @@ impl Input {
             None => Some((String::new(), Vec::new())),
         };
         if !read.current_at(now)
-            || self.polled.is_none_or(|at| at < read.observed_at || now.checked_duration_since(at)
-                .is_none_or(|age| age >= ANALOG_READ_MAX_AGE))
+            // A newer RunFrame/pad poll may already contain different axes.
+            // It is not a game getter and must not renew the previous sample.
+            || self.polled != Some(read.observed_at)
             || !self.action_document.as_ref().is_some_and(|doc| read.scope.document_matches(doc))
             || !self.shared_analog_seat(handle).is_some_and(|seat| read.scope.seat_matches(seat))
-            || actual.and_then(|(set, layers)|
-                self.shared_right_stick_scope(handle, &read.scope.action, &set, &layers))
+            || actual.and_then(|(set, layers)| {
+                let active = self.bindings.as_ref()?.active(&set, &layers);
+                self.shared_right_stick_scope(handle, &read.scope.action, &set, &layers, &active)
+            })
                 .as_ref() != Some(&read.scope)
         {
             self.analog_reader.retire();
@@ -2082,6 +2088,62 @@ mod identity_tests {
         s.pads[0].as_mut().unwrap().calibrated = false;
         assert!(s.read_analog_current(handle, 1, at).is_some());
         assert!(s.take_shared_analog_read(at).is_none());
+    }
+
+    #[test]
+    fn w52_steaminput_client_readout_new_poll_cannot_deliver_an_old_centered_stick() {
+        let at = Instant::now();
+        let (mut s, handle) = shared_analog_fixture(at);
+        assert_eq!(s.read_analog_current(handle, 1, at), Some((6, 0.0, 0.0)));
+
+        let next = at + Duration::from_millis(3);
+        let mut pads = s.pads;
+        pads[0].as_mut().unwrap().pad.ry = -8192;
+        s.polled = Some(next);
+        s.replace_pads(pads);
+        // Same launch/seat/action, even inside the freshness window: there is
+        // no actual game getter for the new physical sample yet.
+        assert!(s.take_shared_analog_read(next).is_none());
+        let value = s.read_analog_current(handle, 1, next).unwrap();
+        assert!(value.2 < 0.0);
+        assert_eq!(s.take_shared_analog_read(next).unwrap().physical, [value.1, value.2]);
+    }
+
+    #[test]
+    fn w52_steaminput_client_readout_reconnect_retires_sample_but_keeps_live_manual_camera() {
+        let at = Instant::now();
+        let (mut s, handle) = shared_analog_fixture(at);
+        assert!(s.read_analog_current(handle, 1, at).is_some());
+        let mut pads = s.pads;
+        let p = pads[0].as_mut().unwrap();
+        p.legacy_seat = Some(LegacySeat::Shared { slot: 2, device_id: 19, connection: 8 });
+        p.pad.ry = 16384;
+        let next = at + Duration::from_millis(3);
+        s.polled = Some(next);
+        s.replace_pads(pads);
+        assert!(s.take_shared_analog_read(next).is_none());
+        let ordinary = s.read_analog_current(handle, 1, next).unwrap();
+        assert!(ordinary.2 > 0.0);
+        let fresh = s.take_shared_analog_read(next).unwrap();
+        assert_eq!((fresh.scope.connection, fresh.physical), (8, [ordinary.1, ordinary.2]));
+        s.update_actions(handle, ActionUpdate::Set(2));
+        let camera = s.read_analog_current(handle, 1, next).unwrap();
+        assert_eq!(camera, (8, ordinary.1 * 12.0, -ordinary.2 * 12.0));
+        assert!(s.take_shared_analog_read(next).is_none());
+    }
+
+    #[test]
+    fn w52_steaminput_client_readout_versioned_action_interfaces_share_one_getter() {
+        for version in ["SteamController003", "SteamController004", "SteamController005",
+            "SteamController006", "SteamController007", "SteamController008",
+            "SteamInput001", "SteamInput002", "SteamInput005", "SteamInput006", "SteamInput007"] {
+            let (kind, slots) = crate::vt::target_layout(version).unwrap();
+            assert!(slots.contains(&"GetAnalogActionData"), "{version}");
+            assert_eq!(crate::extras::imp(kind, "GetAnalogActionData"), Some(analog_data as Fp), "{version}");
+            let (kind32, slots32) = crate::vt::layout32(version).unwrap();
+            assert_eq!(kind32, kind);
+            assert!(slots32.contains(&("GetAnalogActionData", 20)), "{version}");
+        }
     }
 
     #[test]
