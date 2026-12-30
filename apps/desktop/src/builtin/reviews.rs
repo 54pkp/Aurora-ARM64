@@ -155,6 +155,11 @@ pub struct ReviewWindow {
     /// Long reviews unfolded.
     expanded: std::collections::BTreeSet<String>,
     loaded: bool,
+    // The local text belongs to the same app and owner, not to an old ticket.
+    reconnecting: bool,
+    draft_needs_resume: bool,
+    ime_composing: bool,
+    focus_editor: bool,
 }
 
 impl ReviewWindow {
@@ -188,6 +193,10 @@ impl ReviewWindow {
             confirm_delete: false,
             expanded: Default::default(),
             loaded: false,
+            reconnecting: false,
+            draft_needs_resume: false,
+            ime_composing: false,
+            focus_editor: write,
         }
     }
 
@@ -200,12 +209,23 @@ impl ReviewWindow {
     }
 
     fn bind(&mut self, visit: ReviewVisit) -> bool {
-        if visit.app == 0 {
+        if visit.app == 0 || visit.app != self.app {
             return false;
         }
         match self.visit {
-            Some(original) if original != visit => false,
-            Some(_) => true,
+            Some(original) if original.app != visit.app || original.owner != visit.owner => false,
+            Some(original) if original.login == visit.login => true,
+            // LoggedIn may precede its fresh LaunchEpoch. Keep the draft in
+            // memory, but do not admit a read or write until the new epoch.
+            Some(_) if self.reconnecting && visit.login == 0 => true,
+            Some(original) if original.owner != 0 && visit.login > original.login
+                && (self.reconnecting || original.login == 0) =>
+            {
+                self.visit = Some(visit);
+                self.reconnecting = false;
+                true
+            }
+            Some(_) => false,
             None => {
                 self.owner = visit.owner;
                 self.visit = Some(visit);
@@ -220,13 +240,18 @@ impl ReviewWindow {
 
     fn load(&mut self, ctx: &mut Ctx) {
         self.loaded = !self.owned || ctx.state.account == "demo";
-        if !self.loaded && ctx.state.online() && self.owner != 0 {
+        if !self.loaded && self.can_read_own(self.scope(ctx), ctx.state.online()) {
             self.waiting = true;
             self.own_read = None;
             self.ticket = None;
             ctx.send(Command::LoadMyReview { app_id: self.app });
             self.loaded = true;
         }
+    }
+
+    fn can_read_own(&self, visit: ReviewVisit, online: bool) -> bool {
+        online && !self.reconnecting && visit.owner != 0 && visit.login != 0
+            && self.visit == Some(visit)
     }
 
     /// Real visits render only the list they accepted. The shared reducer is
@@ -267,6 +292,9 @@ impl ReviewWindow {
         self.public = None;
         self.allow_comments = None;
         self.confirm_delete = false;
+        self.draft_needs_resume = false;
+        self.ime_composing = false;
+        self.focus_editor = false;
         self.editor_id = next_editor();
     }
 
@@ -280,8 +308,8 @@ impl ReviewWindow {
         if self.pending.is_some() || !self.owned || self.owner == 0 || self.confirm_delete != delete {
             return None;
         }
-        if !delete && (!self.editing || self.posting_options().is_none() || self.text.trim().is_empty()
-            || self.text.chars().count() > MAX_LEN) {
+        if !delete && (!self.editing || self.draft_needs_resume || self.posting_options().is_none()
+            || self.text.trim().is_empty() || self.text.chars().count() > MAX_LEN) {
             return None;
         }
         let ticket = self.ticket.take()?;
@@ -294,7 +322,24 @@ impl ReviewWindow {
         self.pending.as_ref().is_some_and(|(id, kind)| *kind == delete && Arc::ptr_eq(id, request))
     }
 
+    fn interrupt_connection(&mut self) {
+        self.disconnect();
+        self.reconnecting = self.visit.is_some_and(|visit| visit.owner != 0);
+    }
+
+    fn resume_draft(&mut self) {
+        if self.draft_needs_resume && self.own_read.as_ref().is_some_and(Result::is_ok)
+            && self.ticket.is_some() && !self.reconnecting
+        {
+            self.draft_needs_resume = false;
+            self.focus_editor = true;
+        }
+    }
+
     fn disconnect(&mut self) {
+        self.draft_needs_resume |= self.editing && !self.text.trim().is_empty();
+        self.ime_composing = false;
+        self.editor_id = next_editor();
         self.public = None;
         self.allow_comments = None;
         self.loaded = false;
@@ -315,12 +360,12 @@ impl ReviewWindow {
             Event::LoggedIn { steam_id, .. } if self.owner != *steam_id => {
                 *self = Self::new(0, "", false, false);
             }
-            Event::LoggedIn { .. } => self.disconnect(),
+            Event::LoggedIn { .. } => self.interrupt_connection(),
             Event::Link(link) if *link != client::Link::Online => {
                 if self.pending.is_some() {
                     ctx.toast(t!("Review change not confirmed. Check again after reconnecting."));
                 }
-                self.disconnect();
+                self.interrupt_connection();
             }
             Event::AppReviews { app_id, filter, more, result }
                 if self.visit == Some(self.scope(ctx)) && ctx.state.account != "demo" && ctx.state.online() =>
@@ -329,8 +374,8 @@ impl ReviewWindow {
                 self.history.receive(&now, *app_id, *filter, *more, result);
             }
             Event::MyReview { app_id, ticket, result } if *app_id == self.app
-                && self.visit == Some(self.scope(ctx)) && self.owned && self.waiting
-                && self.pending.is_none() && ctx.state.online() => {
+                && self.can_read_own(self.scope(ctx), ctx.state.online()) && self.owned
+                && self.waiting && self.pending.is_none() => {
                 self.waiting = false;
                 self.confirm_delete = false;
                 self.public = None;
@@ -350,7 +395,7 @@ impl ReviewWindow {
                 && self.visit == Some(self.scope(ctx)) => {
                 if !self.matches_request(request, *deleted) {
                     // A second view can share a read, never a completion.
-                    if self.pending.is_none() && (result.is_ok() || self.waiting) {
+                    if self.pending.is_none() && result.is_ok() {
                         self.disconnect();
                     }
                     return;
@@ -380,11 +425,17 @@ impl ReviewWindow {
             self.load(ctx);
         }
         let mut open = true;
-        // A modal like the app's other dialogs, sized to the window every frame.
+        let editor = egui::Id::unique(("review-editor", self.editor_id));
+        let composing = if self.editing && !self.draft_needs_resume
+            && ui.memory(|m| m.has_focus(editor))
+        {
+            ui.input(|i| review_ime_frame(&mut self.ime_composing, &i.events))
+        } else {
+            self.ime_composing = false;
+            false
+        };
         let screen = ui.ctx().content_rect();
-        // Big: most of the window, so long reviews are easy to read.
-        let width = (screen.width() - 120.0).clamp(360.0, 920.0);
-        let height = (screen.height() - 240.0).max(280.0);
+        let (width, height) = review_window_metrics(screen.width(), screen.height());
         w::modal(ui.ctx(), egui::Id::unique(("reviews", self.view_id))).show(ui.ctx(), |ui| {
             ui.set_width(width);
             ui.horizontal(|ui| {
@@ -397,17 +448,19 @@ impl ReviewWindow {
             });
             if !open { return; }
             ui.add_space(6.0);
-            self.summary(ui, t, ctx);
-            ui.add_space(10.0);
             egui::ScrollArea::vertical()
-                .id_salt(("review-list", self.view_id, self.language(), self.filter))
+                .id_salt(("review-list", self.view_id))
                 .min_scrolled_height(height).max_height(height).auto_shrink([false, false]).show(ui, |ui| {
-                self.mine(ui, t, ctx);
+                self.summary(ui, t, ctx);
+                ui.add_space(10.0);
+                self.mine(ui, t, ctx, composing);
                 ui.add_space(14.0);
                 self.list(ui, t, ctx);
             });
         });
-        if !self.confirm_delete && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !self.confirm_delete && !composing
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
             open = false;
         }
         if open { self.delete_dialog(ui, t, ctx); }
@@ -467,7 +520,7 @@ impl ReviewWindow {
     }
 
     /// Your review, or the editor.
-    fn mine(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+    fn mine(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, composing: bool) {
         ui.label(w::caption_text(t, t!("YOUR REVIEW")));
         ui.add_space(4.0);
         if !self.owned {
@@ -476,6 +529,10 @@ impl ReviewWindow {
         }
         if !ctx.state.online() || self.owner == 0 || ctx.state.account == "demo" {
             ui.label(w::text(t!("Offline"), 13.0, t.text_faint));
+            return;
+        }
+        if self.reconnecting || self.scope(ctx).login == 0 {
+            w::loading(ui, t, t!("Looking for your review…"));
             return;
         }
         if let Some((_, delete)) = &self.pending {
@@ -500,6 +557,23 @@ impl ReviewWindow {
             }
             Some(Ok(r)) => r.clone(),
         };
+        if self.draft_needs_resume {
+            ui.add(egui::Label::new(w::text(t!("Your draft was kept. Check your current review before editing again."), 13.0, t.text_dim)).wrap());
+            ui.horizontal_wrapped(|ui| {
+                if w::button(ui, t, None, t!("Continue editing draft"), w::Kind::Primary, w::Size::Sm).clicked() {
+                    self.resume_draft();
+                }
+                if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                    self.discard();
+                }
+            });
+            if let Some(current) = &existing {
+                ui.add(egui::Label::new(w::text(&current.text, 13.5, t.text)).wrap());
+            } else {
+                ui.label(w::text(t!("You haven't reviewed this game yet."), 13.0, t.text_dim));
+            }
+            return;
+        }
         if let (Some(r), false) = (&existing, self.editing) {
             w::panel(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -513,6 +587,7 @@ impl ReviewWindow {
                         }
                         if w::button(ui, t, Some(icons::NOTE), t!("Edit review"), w::Kind::Secondary, w::Size::Sm).clicked() {
                             self.editing = true;
+                            self.focus_editor = true;
                             self.text = r.text.clone();
                             self.recommended = Some(r.recommended);
                         }
@@ -528,14 +603,15 @@ impl ReviewWindow {
                 ui.label(w::text(t!("You haven't reviewed this game yet."), 13.0, t.text_dim));
                 if w::button(ui, t, Some(icons::NOTE), t!("Write a review"), w::Kind::Primary, w::Size::Sm).clicked() {
                     self.editing = true;
+                    self.focus_editor = true;
                 }
             });
             return;
         }
-        self.editor(ui, t, ctx, existing.is_some());
+        self.editor(ui, t, ctx, existing.is_some(), composing);
     }
 
-    fn editor(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, editing_existing: bool) {
+    fn editor(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, editing_existing: bool, composing: bool) {
         w::panel(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(w::text_semibold(t!("Do you recommend {name}?", name = self.name.clone()), 14.0, t.text));
@@ -550,7 +626,7 @@ impl ReviewWindow {
                 }
             });
             ui.add_space(8.0);
-            ui.add(
+            let editor = ui.add(
                 egui::TextEdit::multiline(&mut self.text)
                     .id(egui::Id::unique(("review-editor", self.editor_id)))
                     .hint_text(t!("What did you like or dislike? What should other players know?"))
@@ -559,6 +635,10 @@ impl ReviewWindow {
                     .char_limit(MAX_LEN)
                     .margin(vec2(10.0, 8.0)),
             );
+            if std::mem::take(&mut self.focus_editor) {
+                editor.request_focus();
+                editor.scroll_to_me(Some(egui::Align::Min));
+            }
             if editing_existing {
                 ui.add(egui::Label::new(w::text(t!("Previous settings are unavailable. Choose whether to make this review public and allow comments."), 13.0, t.text_dim)).wrap());
             }
@@ -576,7 +656,7 @@ impl ReviewWindow {
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let ready = !ui.input(|i| i.key_pressed(egui::Key::Escape)) && self.posting_options().is_some() && !self.text.trim().is_empty() && self.ticket.is_some() && self.text.chars().count() <= MAX_LEN;
+                let ready = !composing && !ui.input(|i| i.key_pressed(egui::Key::Escape)) && self.posting_options().is_some() && !self.text.trim().is_empty() && self.ticket.is_some() && self.text.chars().count() <= MAX_LEN;
                 let label = if editing_existing { t!("Update review") } else { t!("Post review") };
                 let post = ui.add_enabled_ui(ready, |ui| w::button(ui, t, Some(icons::SEND), label, w::Kind::Primary, w::Size::Md)).inner.clicked();
                 if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Md).clicked() {
@@ -709,6 +789,36 @@ impl ReviewWindow {
             self.confirm_delete = false;
         }
     }
+}
+
+// Retain the top-level close/back control on compact screens and give all
+// inner controls one scroll owner, including wrapped filters and long drafts.
+fn review_window_metrics(width: f32, height: f32) -> (f32, f32) {
+    (
+        (width - 120.0).clamp(360.0, 920.0).min((width - 32.0).max(1.0)),
+        (height - 240.0).max(280.0).min((height - 108.0).max(1.0)),
+    )
+}
+
+// Escape during preedit belongs to the IME, not to the outer review window.
+// The commit frame is still an IME frame; do not send the draft from it.
+fn review_ime_frame(composing: &mut bool, events: &[egui::Event]) -> bool {
+    let mut claimed = *composing;
+    for event in events {
+        match event {
+            egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
+                *composing = !text.is_empty();
+                claimed |= *composing;
+            }
+            egui::Event::Ime(egui::ImeEvent::Commit(_)) => {
+                *composing = false;
+                claimed = true;
+            }
+            egui::Event::Ime(egui::ImeEvent::Disabled) => *composing = false,
+            _ => {}
+        }
+    }
+    claimed
 }
 
 // The read carries its own app identity as well as the event's routing key.
@@ -909,6 +1019,67 @@ mod review_editor_tests {
     }
 
     #[test]
+    fn same_owner_reconnect_keeps_only_the_draft_until_fresh_review() {
+        let visit = feed_visit(17, 7, 3, "english").review;
+        let mut w = ReviewWindow::new(17, "Fixture", true, true);
+        assert!(w.bind(visit));
+        w.text = "local draft".into();
+        w.recommended = Some(false);
+        w.public = Some(false);
+        w.allow_comments = Some(false);
+        let initial_editor = w.editor_id;
+        w.ticket = Some(Arc::new(()));
+        let (_, retired) = w.begin(false).unwrap();
+        w.interrupt_connection();
+        assert_eq!(w.text, "local draft");
+        assert_ne!(w.editor_id, initial_editor);
+        assert!(!w.matches_request(&retired, false));
+        assert!(w.posting_options().is_none());
+        assert!(w.draft_needs_resume);
+        assert!(!w.bind(ReviewVisit { owner: 8, login: 4, ..visit }));
+        assert!(!w.bind(ReviewVisit { app: 18, login: 4, ..visit }));
+        let interim = ReviewVisit { login: 0, ..visit };
+        assert!(w.bind(interim));
+        assert!(!w.can_read_own(interim, true));
+        assert!(!w.can_read_own(visit, true));
+        let current = ReviewVisit { login: 4, ..visit };
+        assert!(w.bind(current));
+        assert!(w.can_read_own(current, true));
+        assert!(!w.can_read_own(visit, true));
+        w.resume_draft();
+        assert!(w.draft_needs_resume);
+        w.own_read = Some(Ok(None));
+        w.ticket = Some(Arc::new(()));
+        w.public = Some(false);
+        w.allow_comments = Some(false);
+        assert!(w.begin(false).is_none());
+        w.resume_draft();
+        assert!(w.focus_editor);
+        assert!(w.begin(false).is_some());
+    }
+
+    #[test]
+    fn review_ime_claims_preedit_and_commit_but_not_the_next_escape() {
+        let mut composing = false;
+        assert!(!review_ime_frame(&mut composing, &[]));
+        let start = egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: "draft".into(), active_range_chars: None,
+        });
+        assert!(review_ime_frame(&mut composing, &[start]));
+        assert!(review_ime_frame(&mut composing, &[]));
+        let commit = egui::Event::Ime(egui::ImeEvent::Commit("draft".into()));
+        assert!(review_ime_frame(&mut composing, &[commit]));
+        assert!(!review_ime_frame(&mut composing, &[]));
+    }
+
+    #[test]
+    fn review_scrollport_fits_short_and_scaled_screens() {
+        assert_eq!(review_window_metrics(320.0, 240.0), (288.0, 132.0));
+        assert_eq!(review_window_metrics(400.0, 320.0), (360.0, 212.0));
+        assert_eq!(review_window_metrics(1280.0, 800.0), (920.0, 560.0));
+    }
+
+    #[test]
     fn review_cancel_reconnect_and_late_replies() {
         let mut w = ReviewWindow::new(17, "Fixture", true, true);
         w.owner = 1;
@@ -927,6 +1098,8 @@ mod review_editor_tests {
         assert!(w.begin(false).is_none());
         w.ticket = Some(Arc::new(()));
         assert!(w.begin(false).is_none());
+        w.own_read = Some(Ok(None));
+        w.resume_draft();
         w.public = Some(true);
         w.allow_comments = Some(false);
         let (_, new) = w.begin(false).unwrap();

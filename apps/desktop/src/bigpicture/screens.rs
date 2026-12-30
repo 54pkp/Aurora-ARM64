@@ -238,7 +238,7 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         Page::Cart => cart_page(bp, ui, f, top),
         Page::Wishlist => wishlist_page(bp, ui, f, top),
         Page::Market(tab) => market_page(bp, ui, f, top, tab),
-        Page::Review(id, review) => review_page(ui, f, top, id, &review),
+        Page::Review(id, review) => review_page(bp, ui, f, top, id, &review),
         Page::News(id, index) => news_page(bp, ui, f, top, id, index),
         Page::Search => search(bp, ui, f, top),
         Page::Shots(id, i) => shots(bp, ui, f, id, i),
@@ -18294,44 +18294,254 @@ fn reviews<'a>(f: &'a Frame<'_>, id: AppId) -> Option<&'a Result<model::AppRevie
     f.app.state.app_reviews.get(&(id, filter))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StoreReviewOwner {
+    app: AppId,
+    owner: model::SteamId,
+    login: u64,
+    language: i18n::Lang,
+    demo: bool,
+}
+
+fn store_review_owner(f: &Frame, app: AppId) -> StoreReviewOwner {
+    StoreReviewOwner {
+        app, owner: f.app.state.steam_id, login: f.app.state.launch_epoch,
+        language: i18n::language(), demo: f.app.demo,
+    }
+}
+
+fn store_review_slot(ctx: &egui::Context) -> Id {
+    Id::new(("bp-store-review-history", ctx.viewport_id()))
+}
+
+// Legacy AppReviews aggregates do not carry exact request receipts. This is
+// a presentation snapshot, not authorization or a proof of request identity.
+#[derive(Clone, PartialEq, Eq)]
+enum StoreReviewStamp {
+    Missing,
+    Failed(String),
+    Page(Option<String>, usize, u32, Option<String>, Option<String>),
+}
+
+fn store_review_stamp(observed: Option<&Result<model::AppReviews, String>>) -> StoreReviewStamp {
+    match observed {
+        None => StoreReviewStamp::Missing,
+        Some(Err(error)) => StoreReviewStamp::Failed(error.clone()),
+        Some(Ok(page)) => StoreReviewStamp::Page(
+            page.cursor.clone(), page.items.len(), page.total,
+            page.items.first().map(|row| row.id.clone()),
+            page.items.last().map(|row| row.id.clone()),
+        ),
+    }
+}
+
+#[derive(Clone)]
+struct StoreReviewRead {
+    cursor: Option<String>,
+    before: StoreReviewStamp,
+    started: f64,
+}
+
+#[derive(Clone)]
+struct StoreReviewHistory {
+    owner: StoreReviewOwner,
+    visit: u64,
+    depth: usize,
+    // Only the child actually opened from the signed snapshot can restore it.
+    opened: Option<(u64, std::sync::Arc<model::AppReview>)>,
+    saved: Option<std::sync::Arc<model::AppReviews>>,
+    read: Option<StoreReviewRead>,
+    requested: bool,
+    seen_cursors: std::sync::Arc<std::collections::HashSet<String>>,
+}
+
+impl StoreReviewHistory {
+    fn new(owner: StoreReviewOwner, visit: u64, depth: usize) -> Self {
+        Self { owner, visit, depth, opened: None, saved: None, read: None,
+            requested: false, seen_cursors: Default::default() }
+    }
+
+    fn can_restore(&self, owner: StoreReviewOwner, visit: u64, depth: usize) -> bool {
+        self.owner == owner && self.depth == depth
+            && (self.visit == visit || self.opened.as_ref()
+                .is_some_and(|(child, _)| child.wrapping_add(1) == visit))
+    }
+
+    fn begin(&mut self, cursor: Option<String>, before: StoreReviewStamp, now: f64) {
+        self.requested = true;
+        self.read = Some(StoreReviewRead { cursor, before, started: now });
+    }
+
+    fn observe(&mut self, observed: Option<&Result<model::AppReviews, String>>) {
+        let Some(Ok(page)) = observed else { return };
+        if let Some(read) = self.read.as_ref() {
+            if read.before == store_review_stamp(observed) {
+                return;
+            }
+            let read = self.read.take().expect("observed a pending review read");
+            if let Some(cursor) = read.cursor {
+                let Some(prior) = self.saved.as_deref() else { return };
+                let mut merged = prior.clone();
+                let mut ids: std::collections::HashSet<_> =
+                    merged.items.iter().map(|row| row.id.clone()).collect();
+                merged.items.extend(page.items.iter()
+                    .filter(|row| !row.id.is_empty() && ids.insert(row.id.clone())).cloned());
+                std::sync::Arc::make_mut(&mut self.seen_cursors).insert(cursor);
+                merged.cursor = page.cursor.as_ref()
+                    .filter(|cursor| !self.seen_cursors.contains(*cursor)).cloned();
+                self.saved = Some(std::sync::Arc::new(merged));
+                return;
+            }
+            self.seen_cursors = Default::default();
+            self.saved = Some(std::sync::Arc::new(page.clone()));
+        } else if self.saved.is_none() {
+            // Demo and the existing initial public snapshot need no pagination.
+            self.saved = Some(std::sync::Arc::new(page.clone()));
+        }
+    }
+
+    fn retry(&self, stamp: &StoreReviewStamp, now: f64) -> bool {
+        self.read.as_ref().is_some_and(|read| {
+            // A first observed failure is actionable immediately. If retrying
+            // left the same reducer error in place, don't queue a write/read
+            // on every paint; one explicit retry after a bounded wait suffices.
+            let failed = matches!(stamp, StoreReviewStamp::Failed(_)) && read.before != *stamp;
+            failed || now - read.started >= 12.0
+        })
+    }
+}
+
+#[cfg(test)]
+mod store_review_paging_tests {
+    use super::*;
+
+    fn subject() -> StoreReviewOwner {
+        StoreReviewOwner { app: 41, owner: 7, login: 3, language: i18n::language(), demo: false }
+    }
+
+    fn page(ids: &[&str], cursor: Option<&str>) -> Result<model::AppReviews, String> {
+        Ok(model::AppReviews { total: 5, cursor: cursor.map(str::to_owned),
+            items: ids.iter().map(|id| model::AppReview { id: (*id).into(), ..Default::default() }).collect(),
+            ..Default::default() })
+    }
+
+    #[test]
+    fn continuation_error_keeps_rows_and_retry_merges_a_suffix_without_duplicates() {
+        let first = page(&["one", "two"], Some("opaque"));
+        let failed = Err("offline fixture".into());
+        let suffix = page(&["two", "three"], Some("opaque"));
+        let mut history = StoreReviewHistory::new(subject(), 10, 2);
+        history.observe(Some(&first));
+        history.begin(Some("opaque".into()), store_review_stamp(Some(&first)), 5.0);
+        history.observe(Some(&first));
+        assert!(history.read.is_some());
+        history.observe(Some(&failed));
+        assert_eq!(history.saved.as_ref().unwrap().items.len(), 2);
+        assert!(history.retry(&store_review_stamp(Some(&failed)), 5.1));
+        assert_eq!(history.read.as_ref().unwrap().cursor.as_deref(), Some("opaque"));
+        history.begin(Some("opaque".into()), store_review_stamp(Some(&failed)), 6.0);
+        assert!(!history.retry(&store_review_stamp(Some(&failed)), 6.1));
+        history.observe(Some(&suffix));
+        let snapshot = history.saved.as_ref().unwrap();
+        assert_eq!(snapshot.items.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["one","two","three"]);
+        assert!(snapshot.cursor.is_none());
+        assert!(history.read.is_none());
+    }
+
+    #[test]
+    fn review_restore_needs_same_owner_epoch_app_depth_and_adjacent_return() {
+        let owner = subject();
+        let mut history = StoreReviewHistory::new(owner, 10, 2);
+        assert!(history.can_restore(owner, 10, 2));
+        assert!(!history.can_restore(owner, 12, 2));
+        history.opened = Some((11, std::sync::Arc::new(model::AppReview::default())));
+        assert!(history.can_restore(owner, 12, 2));
+        assert!(!history.can_restore(owner, 13, 2));
+        assert!(!history.can_restore(owner, 12, 3));
+        assert!(!history.can_restore(StoreReviewOwner { login: 4, ..owner }, 12, 2));
+        assert!(!history.can_restore(StoreReviewOwner { owner: 8, ..owner }, 12, 2));
+        assert!(!history.can_restore(StoreReviewOwner { app: 42, ..owner }, 12, 2));
+    }
+}
+
 fn store_reviews(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, y: &mut f32) {
     let s = f.s;
     let left = f.view.left() + f.pad;
-    let language = i18n::language();
-    let load = |f: &Frame, cursor| f.app.client.send(Command::LoadAppReviews {
-        app_id: id, language: language.steam_name().into(), cursor, filter: review_filter(),
-    });
-    if bp.reviews_requested != Some((id, language)) && !f.app.demo && f.app.state.online() {
-        bp.reviews_requested = Some((id, language));
-        bp.review_cursor = None;
-        load(f, None);
+    let owner = store_review_owner(f, id);
+    let live = !owner.demo && owner.owner != 0 && owner.login != 0 && f.app.state.online();
+    let slot = store_review_slot(ui.ctx());
+    let visit = bp.page_focus_epoch;
+    let depth = bp.stack.len();
+    let previous = ui.ctx().data(|d| d.get_temp::<StoreReviewHistory>(slot));
+    let mut history = previous.filter(|h| h.can_restore(owner, visit, depth))
+        .unwrap_or_else(|| StoreReviewHistory::new(owner, visit, depth));
+    if history.visit != visit {
+        history.visit = visit;
+        history.opened = None;
+    }
+    let observed = reviews(f, id);
+    let load = |history: &mut StoreReviewHistory, cursor: Option<String>, f: &Frame| {
+        debug_assert!(live);
+        let before = store_review_stamp(reviews(f, id));
+        history.begin(cursor.clone(), before, f.now);
+        f.app.client.send(Command::LoadAppReviews {
+            app_id: id, language: owner.language.steam_name().into(), cursor, filter: review_filter(),
+        });
+    };
+    if owner.demo || history.requested || live {
+        history.observe(observed);
+    }
+    if live && !history.requested {
+        // The shared seed is the public all-languages result for this App ID.
+        // Use it as a starting display (not an exact receipt). Otherwise an
+        // identical fresh first page is indistinguishable from the old seed.
+        if bp.reviews_requested != Some((id, owner.language)) {
+            bp.reviews_requested = Some((id, owner.language));
+        }
+        if history.saved.is_some() {
+            history.requested = true;
+        } else {
+            bp.review_cursor = None;
+            load(&mut history, None, f);
+        }
     }
     let rating = with_store(f.app, f.actions, |store, _| store.ratings_for(id)).flatten();
-    let result = reviews(f, id);
+    let summary = history.saved.clone();
     let all = rating.or_else(|| {
-        let summary = result?.as_ref().ok()?;
+        let summary = summary.as_ref()?;
         let (positive, total) = (u64::from(summary.positive), u64::from(summary.total));
         (total > 0).then(|| ((positive * 100 / total).min(100) as u32, total))
     });
-    if all.is_none() && result.is_none() {
+    let stamp = store_review_stamp(reviews(f, id));
+    ui.ctx().data_mut(|d| d.insert_temp(slot, history.clone()));
+    if all.is_none() && summary.is_none() && owner.demo {
         return;
     }
     heading(ui, f, y, t!("Reviews"));
     show_review_rating(ui, f, y, all);
-    let summary = match result {
-        None => return,
-        Some(Ok(summary)) => summary,
-        Some(Err(error)) => {
+    let retry = live && history.retry(&stamp, f.now);
+    let error = match &stamp {
+        StoreReviewStamp::Failed(error) => Some(error),
+        _ => None,
+    };
+    let Some(summary) = summary else {
+        if let Some(error) = error {
             paint::line(ui.painter(), pos2(left, *y), Align2::LEFT_TOP, &i18n::tr_dyn(error.as_str()), w::font(20.0 * s), f.t.text_dim, f.view.width() - 2.0 * f.pad);
             *y += 36.0 * s;
+        }
+        if retry {
             let (_, hit) = button(bp, ui, f, Id::unique("bp-reviews-retry"), pos2(left, *y), 0.0, Some(icons::REFRESH), t!("Try again"), Kind::Secondary, None);
             if hit.activated {
-                bp.review_cursor = None;
-                load(f, None);
+                load(&mut history, None, f);
+                ui.ctx().data_mut(|d| d.insert_temp(slot, history));
             }
-            *y += 90.0 * s;
-            return;
+        } else if !owner.demo {
+            let label = if live { t!("Loading reviews…") } else { t!("Offline") };
+            paint::line(ui.painter(), pos2(left, *y), Align2::LEFT_TOP, label,
+                w::font(20.0 * s), f.t.text_dim, f.view.width() - 2.0 * f.pad);
         }
+        *y += 90.0 * s;
+        return;
     };
     if !summary.items.is_empty() {
         let steam_skin = is_steam_skin(ui.ctx());
@@ -18372,18 +18582,46 @@ fn store_reviews(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, y: 
             }
             if hit.activated {
                 bp.open(Page::Review(id, review.id.clone()), f.now);
+                if bp.page() == Page::Review(id, review.id.clone()) {
+                    history.opened = Some((bp.page_focus_epoch, std::sync::Arc::new(review.clone())));
+                    ui.ctx().data_mut(|d| d.insert_temp(slot, history.clone()));
+                    return;
+                }
             }
         }
         *y += 22.0 * s;
     }
-    if let Some(cursor) = summary.cursor.as_ref().filter(|_| !f.app.demo && f.app.state.online() && summary.items.len() < summary.total as usize) {
-        // Retain a stable focus target while this page is loading.
-        let pending = bp.review_cursor.as_ref() == Some(cursor);
-        let label = if pending { t!("Loading…") } else { t!("More reviews") };
+    // Preserve the last successful rows and exact continuation on failure.
+    // Keep the same widget ID through retry so Back and controller focus
+    // still refer to what was painted, not to a retry on some other game.
+    let status = if !live && !owner.demo { Some(t!("Offline").to_string()) }
+        else { error.map(|error| i18n::tr_dyn(error.as_str()).to_string()) };
+    if let Some(status) = status {
+        paint::line(ui.painter(), pos2(left, *y), Align2::LEFT_TOP, &status,
+            w::font(20.0 * s), f.t.text_dim, f.view.width() - 2.0 * f.pad);
+        *y += 36.0 * s;
+    }
+    if live && retry && history.read.as_ref().is_some_and(|read| read.cursor.is_none()) {
+        let (_, hit) = button(bp, ui, f, Id::unique("bp-reviews-retry"), pos2(left, *y), 0.0, Some(icons::REFRESH), t!("Try again"), Kind::Secondary, None);
+        if hit.activated {
+            load(&mut history, None, f);
+            ui.ctx().data_mut(|d| d.insert_temp(slot, history));
+        }
+        *y += 92.0 * s;
+        return;
+    }
+    let next = match &history.read {
+        Some(read) => read.cursor.as_ref(),
+        None => summary.cursor.as_ref().filter(|_| summary.items.len() < summary.total as usize),
+    };
+    if live && let Some(cursor) = next.cloned() {
+        let pending = history.read.is_some() && !retry;
+        let label = if pending { t!("Loading…") } else if retry { t!("Try again") } else { t!("More reviews") };
         let (_, hit) = button(bp, ui, f, Id::unique("bp-more-reviews"), pos2(left, *y), 0.0, Some(icons::CARET_DOWN), label, Kind::Secondary, None);
         if hit.activated && !pending {
             bp.review_cursor = Some(cursor.clone());
-            load(f, Some(cursor.clone()));
+            load(&mut history, Some(cursor), f);
+            ui.ctx().data_mut(|d| d.insert_temp(slot, history));
         }
         *y += 92.0 * s;
     }
@@ -18413,11 +18651,19 @@ fn review_heading(ui: &Ui, f: &Frame, origin: egui::Pos2, review: &model::AppRev
     ui.painter().text(origin + vec2(0.0, 32.0 * f.s), Align2::LEFT_TOP, t!("{h} hrs played", h = format!("{:.1}", review.minutes_played as f32 / 60.0)), w::font(16.0 * f.s), f.t.text_faint);
 }
 
-fn review_page(ui: &mut Ui, f: &mut Frame, top: f32, id: AppId, review_id: &str) -> f32 {
-    let Some(review) = reviews(f, id).and_then(|result| result.as_ref().ok()).and_then(|summary| summary.items.iter().find(|review| review.id == review_id)) else {
-        return 0.0;
-    };
+fn review_page(bp: &BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId, review_id: &str) -> f32 {
+    let history = ui.ctx().data(|d| d.get_temp::<StoreReviewHistory>(store_review_slot(ui.ctx())));
+    let opened = history.as_ref()
+        .filter(|h| h.owner == store_review_owner(f, id) && h.depth + 1 == bp.stack.len())
+        .and_then(|h| h.opened.as_ref())
+        .filter(|(visit, row)| *visit == bp.page_focus_epoch && row.id == review_id)
+        .map(|(_, row)| row.as_ref());
     let origin = pos2(f.view.left() + f.pad, top + 26.0 * f.s);
+    let Some(review) = opened else {
+        paint::line(ui.painter(), origin, Align2::LEFT_TOP, t!("Review unavailable"),
+            w::font(22.0 * f.s), f.t.text_dim, f.view.width() - 2.0 * f.pad);
+        return 64.0 * f.s;
+    };
     review_heading(ui, f, origin, review);
     let rect = paint::wrapped(ui.painter(), origin + vec2(0.0, 70.0 * f.s), &review.text, w::font(22.0 * f.s), f.t.text, f.view.width() - 2.0 * f.pad, usize::MAX);
     rect.bottom() - top + 30.0 * f.s
