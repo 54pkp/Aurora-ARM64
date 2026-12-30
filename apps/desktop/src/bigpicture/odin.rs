@@ -3603,10 +3603,15 @@ fn clear_native_replay_gate(ctx: &Context) {
 fn publish_native_replay_gate(ctx: &Context, view: crate::app::NativeReplayView,
     notice: Option<crate::app::ReplayFeedbackKey>, notice_now: f64, page: bool) {
     if ctx.will_discard() || ctx.current_pass_index() != 0 { return; }
-    ctx.data_mut(|data| data.insert_temp(native_replay_gate_id(), NativeReplayGate {
-        view, notice, notice_now, frame: ctx.cumulative_frame_nr(), pass: ctx.cumulative_pass_nr(),
-        viewport: ctx.viewport_id(), page,
-    }));
+    // Context getters take the same lock as data_mut. Stamp this viewport before borrowing data.
+    let viewport = ctx.viewport_id();
+    let gate = NativeReplayGate {
+        view, notice, notice_now,
+        frame: ctx.cumulative_frame_nr_for(viewport),
+        pass: ctx.cumulative_pass_nr_for(viewport),
+        viewport, page,
+    };
+    ctx.data_mut(|data| data.insert_temp(native_replay_gate_id(), gate));
 }
 
 fn native_replay_uncovered(bp: &BigPicture) -> bool {
@@ -7000,6 +7005,38 @@ mod tests {
             let mut fresh = vec![(opener, false)];
             prioritize_native_drawer_frame_back(&mut fresh, &drawer.sheet, true);
             assert_eq!(fresh, [(opener, false)]);
+        }
+    }
+
+    #[test]
+    fn w53_native_replay_gate_captures_current_viewport_before_borrowing_data() {
+        let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let root = ViewportId::ROOT;
+        let detail = ViewportId::from_hash_of("w53-detached-replay");
+        let view = crate::app::NativeReplayView {
+            instance: 1, input_epoch: 2, owner: 3, login: 4,
+            launch_epoch: 5, app: 6, session: 7,
+        };
+        let key = crate::app::ReplayFeedbackKey::new(3, 6, 7, 5, 8);
+        for (viewport, page) in [(root, true), (detail, false), (root, true)] {
+            let mut input = egui::RawInput { viewport_id: viewport, ..Default::default() };
+            if viewport != root {
+                input.viewports.entry(viewport).or_default().parent = Some(root);
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                let ctx = ui.ctx();
+                assert_eq!(ctx.viewport_id(), viewport);
+                let notice = (!page).then_some(key);
+                let frame = ctx.cumulative_frame_nr();
+                let pass = ctx.cumulative_pass_nr();
+                publish_native_replay_gate(ctx, view, notice, 12.0, page);
+                let gate = ctx.data(|data| data.get_temp::<NativeReplayGate>(native_replay_gate_id()))
+                    .expect("the live first pass can publish its gate");
+                assert_eq!((gate.viewport, gate.frame, gate.pass), (viewport, frame, pass));
+                assert_eq!((gate.view, gate.notice, gate.notice_now, gate.page), (view, notice, 12.0, page));
+            });
+            textures.finish(&mut out);
         }
     }
 
