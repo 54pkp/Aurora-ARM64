@@ -88,8 +88,20 @@ fn w52_thread_reply_candidate_review_requires_its_own_later_edge() {
 
 impl Actions {
     pub(in crate::bigpicture) fn advance(&mut self) { self.revision = self.revision.saturating_add(1); }
+    pub(in crate::bigpicture) fn busy(&self) -> bool {
+        self.editor.is_some() || self.pending.is_some() || self.offer.is_some() || self.sending
+    }
     pub(in crate::bigpicture) fn engaged(&self) -> bool {
-        self.editor.is_some() || self.pending.is_some() || self.offer.is_some() || !self.draft.is_empty()
+        self.busy() || !self.draft.is_empty()
+    }
+    pub(in crate::bigpicture) fn cancel_transient(&mut self, feedback: Option<&'static str>) {
+        debug_assert!(!self.sending);
+        self.editor = None;
+        self.pending = None;
+        self.offer = None;
+        self.sending = false;
+        self.feedback = feedback;
+        self.advance();
     }
     pub(in crate::bigpicture) fn cancel(&mut self) {
         let uncertain = self.sending;
@@ -264,6 +276,9 @@ impl Actions {
             self.advance();
             bp.focus.current=Some(scope.with(("thread-action-card",if apply && valid_reply(&self.draft) {"prepare"} else {"reply"})));
             bp.focus.by_pointer=false;
+            bp.focus.moved=true;
+            bp.recording_fresh_a=false;
+            ctx.request_repaint();
         }
         bp.focus.take_press();
         ctx.request_repaint_after(std::time::Duration::from_millis(120));
@@ -565,8 +580,14 @@ fn w52_detail_reply_validation_keeps_empty_control_and_unicode_limits() {
     assert!(!valid_reply(&"🙂".repeat(1001)));
     let mut state=Actions::default();
     state.draft="synthetic".into();
+    assert!(state.engaged() && !state.busy());
+    let before_rev = state.revision;
+    state.cancel_transient(Some("Could not verify the thread action."));
+    assert_eq!(state.draft, "synthetic");
+    assert_eq!(state.feedback, Some("Could not verify the thread action."));
+    assert!(state.revision > before_rev && !state.busy() && state.engaged());
     state.cancel();
-    assert!(!state.engaged());
+    assert!(!state.engaged() && !state.busy());
     assert_eq!(state.availability,(None,None));
     state.availability=(Some(true),Some(FriendThreadRating{upvoted:true,upvotes:1}));
     state.sending=true;
