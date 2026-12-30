@@ -834,6 +834,157 @@ fn guide_title_hit(open: &mut Option<ReaderHit>, cover: egui::Id, clicked: bool)
 
 // ---------- one item ----------
 
+pub(super) struct ScopedWorkshopPage {
+    ticket: hub::WorkshopItemTicket,
+    deadline: std::time::Instant,
+    result: Option<Result<hub::Item, hub::WorkshopItemFailure>>,
+}
+
+impl ScopedWorkshopPage {
+    fn scope_current(&self, state: &client::State, app: AppId, file: u64) -> bool {
+        super::workshop_ready(state, app)
+            && state.phase == client::state::Phase::LoggedIn
+            && self.ticket.owner == state.steam_id
+            && self.ticket.launch_epoch != 0
+            && self.ticket.launch_epoch == state.launch_epoch
+            && self.ticket.language == i18n::language().steam_name()
+            && self.ticket.app_id == app && self.ticket.file_id == file
+    }
+
+    pub(super) fn accept(
+        &mut self, state: &client::State, ticket: &hub::WorkshopItemTicket,
+        result: &Result<hub::Item, hub::WorkshopItemFailure>, now: std::time::Instant,
+    ) {
+        if self.ticket != *ticket || self.result.is_some() || now >= self.deadline
+            || !self.scope_current(state, ticket.app_id, ticket.file_id)
+        {
+            return;
+        }
+        self.result = Some(match result {
+            Ok(item) if item.entry.app_id == ticket.app_id && item.entry.id == ticket.file_id
+                && item.file_type == 0 && !item.banned && !item.entry.mature && !item.entry.spoiler =>
+                Ok(item.clone()),
+            Ok(_) => Err(hub::WorkshopItemFailure::Rejected),
+            Err(why) => Err(*why),
+        });
+    }
+}
+
+#[test]
+fn m26l_workshop_detail_only_paints_the_first_exact_current_receipt() {
+    let now = std::time::Instant::now();
+    let mut state = client::State::default();
+    state.steam_id = 41;
+    state.account = "test".to_owned();
+    state.phase = client::state::Phase::LoggedIn;
+    state.link = client::Link::Online;
+    state.launch_epoch = 5;
+    let ticket = hub::WorkshopItemTicket {
+        owner: 41, launch_epoch: 5, app_id: 11, file_id: 7, attempt: 31,
+        language: i18n::language().steam_name().to_owned(),
+    };
+    let page = || ScopedWorkshopPage {
+        ticket: ticket.clone(), deadline: now + std::time::Duration::from_secs(2), result: None,
+    };
+    let item = |app_id, id| hub::Item {
+        entry: hub::FileEntry { app_id, id, title: "Current title".into(), ..Default::default() },
+        ..Default::default()
+    };
+    let mut detail = page();
+    let allowed = Ok(item(11, 7));
+    for stale in [
+        hub::WorkshopItemTicket { owner: 42, ..ticket.clone() },
+        hub::WorkshopItemTicket { launch_epoch: 4, ..ticket.clone() },
+        hub::WorkshopItemTicket { app_id: 12, ..ticket.clone() },
+        hub::WorkshopItemTicket { file_id: 8, ..ticket.clone() },
+        hub::WorkshopItemTicket { attempt: 30, ..ticket.clone() },
+        hub::WorkshopItemTicket { language: String::new(), ..ticket.clone() },
+    ] {
+        detail.accept(&state, &stale, &allowed, now);
+    }
+    detail.accept(&state, &ticket, &allowed, detail.deadline);
+    assert!(detail.result.is_none());
+    state.launch_epoch = 6;
+    detail.accept(&state, &ticket, &allowed, now);
+    assert!(detail.result.is_none());
+    state.launch_epoch = 5;
+    detail.accept(&state, &ticket, &allowed, now);
+    assert!(matches!(detail.result, Some(Ok(ref value)) if value.entry.title == "Current title"));
+
+    let mut denied = page();
+    denied.accept(&state, &ticket, &Err(hub::WorkshopItemFailure::Private), now);
+    denied.accept(&state, &ticket, &allowed, now);
+    assert!(matches!(denied.result, Some(Err(hub::WorkshopItemFailure::Private))));
+
+    for wrong in [item(12, 7), item(11, 8), hub::Item { banned: true, ..item(11, 7) }] {
+        let mut detail = page();
+        detail.accept(&state, &ticket, &Ok(wrong), now);
+        assert!(matches!(detail.result, Some(Err(hub::WorkshopItemFailure::Rejected))));
+    }
+}
+
+pub(super) fn scoped_workshop_item(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: AppId, id: u64) {
+    use hub::WorkshopItemFailure::{Hidden, Missing, Private, Rejected, TimedOut, Unavailable};
+    let state = io.state;
+    let can_read = id != 0 && super::workshop_ready(state, app)
+        && state.phase == client::state::Phase::LoggedIn && state.launch_epoch != 0;
+    if !can_read || hv.scoped_workshop_item.as_ref().is_some_and(|page| !page.scope_current(state, app, id)) {
+        hv.scoped_workshop_item = None;
+        hv.lightbox = None;
+        hv.media.remove(&id);
+        hv.reader_slots.clear();
+    }
+    if !can_read {
+        ui.add_space(20.0);
+        ui.label(w::text(t!("Unavailable"), 14.0, t.text_dim));
+        return;
+    }
+
+    let now = std::time::Instant::now();
+    if hv.scoped_workshop_item.is_none() && ui.is_enabled() && ui.is_visible() && !ui.ctx().will_discard() {
+        let Some(attempt) = super::super::workshop::next_workshop_item_attempt() else { return };
+        let ticket = hub::WorkshopItemTicket {
+            owner: state.steam_id, launch_epoch: state.launch_epoch, app_id: app, file_id: id,
+            language: io.lang(), attempt,
+        };
+        hv.scoped_workshop_item = Some(ScopedWorkshopPage {
+            ticket: ticket.clone(), deadline: now + hub::WORKSHOP_ITEM_READ_TIMEOUT + std::time::Duration::from_secs(3),
+            result: None,
+        });
+        io.send(Command::Hub(Request::WorkshopItem { ticket }));
+    }
+    let Some(page) = hv.scoped_workshop_item.as_mut() else { return };
+    if page.result.is_none() && now >= page.deadline {
+        page.result = Some(Err(TimedOut));
+    }
+    let attempt = page.ticket.attempt;
+    match page.result.clone() {
+        None => {
+            ui.ctx().request_repaint_after(page.deadline.saturating_duration_since(now));
+            ui.add_space(20.0);
+            w::loading(ui, t, &t!("Loading…"));
+        }
+        Some(Err(why)) => {
+            let message = match why {
+                TimedOut => "Workshop item lookup timed out.",
+                Missing => "This item doesn't exist or was removed.",
+                Private => "This item is private or friends-only.",
+                Hidden | Rejected | Unavailable => "Unavailable",
+            };
+            if error(ui, t, message) && !ui.ctx().will_discard() {
+                hv.scoped_workshop_item = None;
+            }
+        }
+        Some(Ok(it)) => {
+            // Existing membership controls still require independent actor,
+            // visit and mutation receipts; this read does not grant a write.
+            ui.push_id(("desktop-workshop-item", app, id, attempt), |ui| {
+                paint_item(hv, ui, t, io, &it, true);
+            });
+        }
+    }
+}
+
 pub(super) fn item(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, id: u64) {
     let have = io.state.hub.items.contains_key(&id);
     let lang = io.lang();
@@ -851,7 +1002,13 @@ pub(super) fn item(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, id: u6
         }
         Some(Ok(it)) => it.clone(),
     };
+    if it.entry.id != id { return; }
+    paint_item(hv, ui, t, io, &it, false);
+}
+
+fn paint_item(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::Item, scoped_workshop: bool) {
     let e = &it.entry;
+    let id = e.id;
     ui.add_space(14.0);
     // Mature content stays hidden until asked for.
     if e.mature && !hv.mature_ok.contains(&id) {
@@ -898,7 +1055,7 @@ pub(super) fn item(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, id: u6
     });
     ui.add_space(12.0);
     if guide {
-        return guide_body(hv, ui, t, io, &it);
+        return guide_body(hv, ui, t, io, it);
     }
     let side = if io.overlay { 260.0 } else { 320.0 };
     columns(
@@ -907,7 +1064,7 @@ pub(super) fn item(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, id: u6
         hv,
         io,
         |ui, hv, io| {
-            media(hv, ui, t, io, &it);
+            media(hv, ui, t, io, it);
             if !it.description.trim().is_empty() {
                 ui.add_space(14.0);
                 ui.label(w::caption_text(&t, t!("DESCRIPTION")));
@@ -919,12 +1076,12 @@ pub(super) fn item(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, id: u6
             }
             if !it.change_notes.is_empty() {
                 ui.add_space(18.0);
-                change_notes(hv, ui, t, &it);
+                change_notes(hv, ui, t, it);
             }
             ui.add_space(18.0);
             comments(hv, ui, t, io, e);
         },
-        |ui, hv, io| item_side(hv, ui, t, io, &it),
+        |ui, hv, io| item_side(hv, ui, t, io, it, scoped_workshop),
     );
 }
 
@@ -1256,7 +1413,7 @@ fn membership_controls(ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::Item, kind
 }
 
 /// Subscribe, rate, favorite, stats, tags and required items.
-fn item_side(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::Item) {
+fn item_side(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::Item, scoped_workshop: bool) {
     let e = &it.entry;
     let workshop = it.file_type == 0;
     w::card(t).show(ui, |ui| {
@@ -1352,7 +1509,13 @@ fn item_side(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::It
             let galley = ui.painter().layout(title_text, w::font_medium(13.0), t.text, title_max_w);
             ui.painter().galley(egui::pos2(img.right() + 8.0, row.center().y - galley.size().y / 2.0), galley, t.text);
             if r.id != 0 && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                io.go(View::Item(r.id));
+                if scoped_workshop {
+                    if r.app_id == e.app_id && !r.mature && !r.spoiler {
+                        io.go(View::WorkshopFile { app: e.app_id, id: r.id });
+                    }
+                } else {
+                    io.go(View::Item(r.id));
+                }
             }
         }
     }

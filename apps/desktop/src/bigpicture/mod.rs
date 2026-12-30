@@ -250,6 +250,14 @@ pub(crate) enum ChatTarget {
     Group(GroupChatId, ChatRoomId),
 }
 
+fn chat_peer_send_allowed(state: &client::State, target: ChatTarget) -> bool {
+    match target {
+        ChatTarget::Friend(peer) =>
+            client::chat_delivery::current_peer_relationship(state, state.steam_id, peer).is_ok(),
+        ChatTarget::Group(..) => true,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum MarketTab {
     BuyOrders,
@@ -11909,6 +11917,29 @@ impl BigPicture {
             crate::builtin::store::Store::route_native_points_input(&ctx,app.state.steam_id,
                 app.state.launch_epoch,self.page_focus_epoch,active,restricted,&mut presses);
         }
+        // Full native Store results are the exact search route only; the
+        // generic Embedded wheel/other pages and stack Back remain unchanged.
+        let full_store_term = match &page {
+            Page::Embedded(name, Some(arg)) if name == "store" && self.is_steam_skin() => arg.strip_prefix("search:"),
+            _ => None,
+        };
+        let full_store_child = match &page { Page::StoreApp(id) if self.is_steam_skin() => Some(*id), _ => None };
+        // The shared Store registry has moved to the App. A Back to the
+        // exact Embedded search must run its navigate callback again.
+        if full_store_child.is_some() && self.embedded.as_ref().is_some_and(|(name,arg)|
+            name == "store" && arg.as_deref().is_some_and(|a| a.starts_with("search:"))) {
+            self.embedded = None;
+        }
+        let full_store_restricted = self.is_surface_pin_restricted(system::family_pin::RestrictedSurface::Store);
+        let full_store_active = full_store_term.is_some() && self.active && self.is_steam_skin() && !self.in_game()
+            && !drawer_open && !osk_active && !embedded_typing && !conflict_open && !activate_open
+            && !pin_open && !self.launch_dialog && self.menu.is_none() && !self.guide_chord_sheet
+            && !self.is_lock_screen_active() && handoff::focused(&ctx) && !app.exiting && !app.demo
+            && app.state.online() && app.state.phase == client::state::Phase::LoggedIn
+            && app.state.steam_id != 0 && app.state.launch_epoch != 0;
+        crate::builtin::store::Store::route_native_full_search_input(&ctx,full_store_term,full_store_child,
+            app.state.steam_id,app.state.launch_epoch,self.page_focus_epoch,self.stack.len(),
+            full_store_active,full_store_restricted,&mut presses);
         if family_owns_input {
             let submodal = ctx.data(|d| d.get_temp::<bool>(Id::unique("bp_family_submodal_open"))).unwrap_or(false);
             if !submodal && !embedded_typing && handoff::focused(&ctx) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
@@ -12314,10 +12345,12 @@ impl BigPicture {
                     Press::Move(d) => dir = Some(d),
                     // Typing on a real keyboard with OSK closed: Enter submits cleanly.
                     Press::A if typing && from_keys && chat && field_focused && !self.drafts.text.trim().is_empty() => {
-                        if let Page::Chat(target) = page {
+                        if let Page::Chat(target) = page
+                            && chat_peer_send_allowed(&f.app.state, target)
+                        {
                             self.drafts.request(target);
+                            nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
                         }
-                        nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
                     }
                     Press::A if typing && from_keys && lib_typing => {
                         self.library_search_open = false;
@@ -13667,6 +13700,9 @@ impl BigPicture {
                 );
             }
             let nickname_keyboard=!self.activate_product.is_open() && self.friend_nickname.as_ref().is_some_and(|e|e.keyboard(self));
+            let chat_submit_unavailable = !self.activate_product.is_open()
+                && overlay_page.chat_target().is_some_and(|target|
+                    !chat_peer_send_allowed(&f.app.state, target));
             let go_label = if self.activate_product.is_open() {
                 t!("Done")
             } else if self.launcher_achievement_edit.is_some() {
@@ -13676,6 +13712,7 @@ impl BigPicture {
             } else {
                 match self.page() {
                     Page::Search | Page::ProfileGames(_) => t!("Search"),
+                    Page::Chat(_) if chat_submit_unavailable => t!("Unavailable"),
                     Page::Chat(_) => t!("Send"),
                     Page::GameManage(_) => t!("Save"),
                     Page::Game(_) => t!("Send"),
@@ -13817,6 +13854,9 @@ impl BigPicture {
                     || self.page()!=page || self.page_focus_epoch!=input_page_epoch
                     || !handoff::focused(&ctx) || ctx.will_discard() || ctx.current_pass_index()!=0
                     || !launch_draft_overlay_action_allowed(action,true,self.osk.physical_draft_frame(&ctx))) {continue;}
+                if chat_submit_unavailable && action == osk::OverlayAction::Submit {
+                    continue;
+                }
                 self.osk.queue_function_key(action);
                 if let Some(outcome) = apply_field_overlay_action(self, &page, action, &ctx, f.app.state.steam_id, &f.app.client, visible_h) {
                     if outcome.request_paste {
@@ -13947,7 +13987,10 @@ impl BigPicture {
         }
         // Resolve all input paths after navigation, including OSK actions from this frame.
         if let Some(target) = self.stack.last().and_then(Page::chat_target) {
-            let unblocked = !f.app.demo && page.chat_target() == Some(target)
+            // A Send activation can come from the footer or OSK without
+            // touching the composer button. Revalidate at local admission.
+            let unblocked = !f.app.demo && chat_peer_send_allowed(&f.app.state, target)
+                && page.chat_target() == Some(target)
                 && !was_composing && self.chat_visible(target, &ctx)
                 && f.app.state.phase == client::state::Phase::LoggedIn
                 && !ime_changed && !Self::chat_back_frame(&ctx);
