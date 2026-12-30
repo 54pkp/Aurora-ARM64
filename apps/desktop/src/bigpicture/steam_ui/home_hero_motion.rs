@@ -164,6 +164,27 @@ struct WarmProbe {
     at: f64,
 }
 
+#[derive(Clone, Copy, Default)]
+struct MotionPreference {
+    presented_animate: bool,
+    snap_due: bool,
+}
+
+impl MotionPreference {
+    fn resolve(&mut self, requested: bool, owns_surface: bool) -> (bool, bool) {
+        if !owns_surface {
+            // An obscured Home can still draw its exact frozen blend behind
+            // the overlay; it may not consume the static preference edge.
+            self.snap_due |= !requested && self.presented_animate;
+            return (self.presented_animate, false);
+        }
+        let resume_after_snap = requested && std::mem::take(&mut self.snap_due);
+        self.snap_due = false;
+        self.presented_animate = requested && !resume_after_snap;
+        (self.presented_animate, resume_after_snap)
+    }
+}
+
 #[derive(Clone, Default)]
 struct Scene {
     scope: Option<Id>,
@@ -175,10 +196,7 @@ struct Scene {
     boundary: Option<MotionBoundary>,
     paused_at: Option<f64>,
     sampled_motion: bool,
-    // A preference change can be observed while the stage is hidden. Retire
-    // the old transition on the next visible pass, even if motion was already
-    // re-enabled before Home regained its surface.
-    snap_on_return: bool,
+    preference: MotionPreference,
     direction: i8,
     // These clocks belong to the admitted texture, not the pending selection.
     // A tip back to resident art resumes its current pose instead of resetting
@@ -864,16 +882,8 @@ pub(super) fn paint(
         return None;
     };
     let app = cards[index].app_id;
-    let resume_motion_after_snap = visible && animate && scene.snap_on_return;
-    if visible {
-        scene.snap_on_return = false;
-    } else if !animate && (scene.sampled_motion || scene.inactive.is_some()) {
-        scene.snap_on_return = true;
-    }
-    // Honor a hidden mode change once on the real surface. The selected old
-    // exit may still be an exact still lease; let the normal snap path validate
-    // it rather than clearing the art while offscreen.
-    let animate = animate && !resume_motion_after_snap;
+    let owns_surface = visible && foreground && !boundary_blocked;
+    let (animate, resume_motion_after_snap) = scene.preference.resolve(animate, owns_surface);
     // The model can change while Home remains mounted. A removed game is no
     // longer eligible, even as an outgoing image held during a pending load.
     let still_listed = |id: AppId| cards.iter().any(|c| c.app_id != 0 && c.app_id == id);
@@ -1995,12 +2005,12 @@ mod tests {
         for (at, animate) in [(1.20, false), (8.0, true)] {
             assert!(paint_stills_with_visibility(&ctx, &cards, size, None, at, animate, false).1.is_empty());
             let scene = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
-            assert!(scene.snap_on_return && scene.warm_probe.is_none());
+            assert!(scene.preference.snap_due && scene.warm_probe.is_none());
         }
         let shown = w28_paint_stills(&ctx, &cards, size, Some(1), 9.0).1;
         assert_eq!(shown, vec![(bid,255)], "never revive the pre-preference outgoing blend");
         let snapped = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
-        assert!(!snapped.sampled_motion && !snapped.snap_on_return && snapped.inactive.is_none());
+        assert!(!snapped.sampled_motion && !snapped.preference.snap_due && snapped.inactive.is_none());
         assert_eq!(snapped.active_zoom(snapped.sample_time.unwrap()), 1.0);
         assert_eq!(w28_paint_stills(&ctx, &cards, size, Some(1), 9.1).1, shown);
         let resumed = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();

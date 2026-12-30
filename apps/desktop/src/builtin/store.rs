@@ -107,6 +107,82 @@ enum Load<T> {
 }
 type Shared<T> = Arc<Mutex<Load<T>>>;
 
+// Read-only anonymous package metadata: exactly one in flight, at most eight
+// recent outcomes (including misses), 60s maximum age and 2s start spacing.
+// No raw response bytes are saved, and a view change cannot attach old results.
+type PackageQuery = store::edition_options::PackageQuery;
+type PackagePrice = store::edition_options::PackagePrice;
+type PackageResult = (PackageQuery, std::time::Instant, Option<PackagePrice>);
+const PACKAGE_PRICE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const PACKAGE_PRICE_GAP: std::time::Duration = std::time::Duration::from_secs(2);
+const PACKAGE_PRICE_LIMIT: usize = 8;
+
+#[derive(Default)]
+struct PackagePriceReads {
+    scope: Option<(AppId, u64, u64)>, // app, login, visit
+    active: Option<(PackageQuery, Shared<Option<PackagePrice>>, tokio::task::AbortHandle, std::time::Instant)>,
+    cache: Vec<PackageResult>,
+    last_started: Option<std::time::Instant>,
+}
+impl PackagePriceReads {
+    fn retire(&mut self) {
+        if let Some((_, _, worker, _)) = self.active.take() { worker.abort(); }
+        self.scope = None;
+        self.cache.clear();
+        // Keep start spacing even across app/login/visit changes.
+    }
+    fn poll(&mut self, now: std::time::Instant) {
+        self.cache.retain(|(_, at, _)| now.duration_since(*at) < PACKAGE_PRICE_TTL);
+        let result = self.active.as_ref().and_then(|(_, slot, _, started)| {
+            if now.duration_since(*started) >= std::time::Duration::from_secs(4) {
+                return Some(None); // stale epoch or stalled transport: terminal miss
+            }
+            let value = slot.try_lock().ok()?;
+            package_price_outcome(&*value)
+        });
+        if let Some(result) = result {
+            let (key, _, worker, started) = self.active.take().expect("finished package read");
+            worker.abort();
+            // Age from request start, never from a UI poll after a long sleep.
+            if now.duration_since(started) < PACKAGE_PRICE_TTL {
+                self.cache.retain(|(old, _, _)| old != &key);
+                if self.cache.len() == PACKAGE_PRICE_LIMIT { self.cache.remove(0); }
+                self.cache.push((key,started,result));
+            }
+        }
+    }
+    fn can_start(&self, query: &PackageQuery, now: std::time::Instant) -> bool {
+        package_read_start_allowed(self.active.is_some(), self.cache.iter().any(|(key, at, _)|
+            key == query && now.duration_since(*at) < PACKAGE_PRICE_TTL), self.last_started, now)
+    }
+}
+
+fn package_price_outcome<T: Clone>(value: &Load<Option<T>>) -> Option<Option<T>> {
+    match value {
+        Load::Loading => None,
+        Load::Ready(result) => Some(result.clone()),
+        Load::Failed(_) => Some(None),
+    }
+}
+fn package_read_start_allowed(active: bool, cached: bool, last: Option<std::time::Instant>,
+    now: std::time::Instant) -> bool {
+    !active && !cached && last.is_none_or(|time| now.duration_since(time) >= PACKAGE_PRICE_GAP)
+}
+
+#[cfg(test)]
+#[test]
+fn m25b_failed_package_read_keeps_base_quote_and_suppresses_retry_burst() {
+    use std::time::{Duration,Instant};
+    assert_eq!(package_price_outcome(&Load::Loading::<Option<u32>>), None);
+    assert_eq!(package_price_outcome(&Load::Failed::<Option<u32>>("synthetic timeout".into())), Some(None));
+    assert_eq!(package_price_outcome(&Load::Ready(Some(17u32))), Some(Some(17)));
+    let start=Instant::now();
+    assert!(!package_read_start_allowed(true,false,None,start));
+    assert!(!package_read_start_allowed(false,true,None,start));
+    assert!(!package_read_start_allowed(false,false,Some(start),start+Duration::from_millis(1999)));
+    assert!(package_read_start_allowed(false,false,Some(start),start+Duration::from_secs(2)));
+}
+
 // The native Search grid starts with one ranked SearchSuggestions result.
 // Query's offset service does not accept this text. Explicit expansion asks
 // for a larger bounded prefix of the same suggestion request, never page two.
@@ -465,6 +541,7 @@ pub struct Store {
     details: HashMap<AppId, Shared<Arc<Details>>>,
     details_generations: HashMap<AppId, u64>,
     details_sequence: u64,
+    package_price_reads: PackagePriceReads,
     browse: HashMap<AppId, Shared<Arc<BrowseInfo>>>,
     /// Games whose details, info, players and price history are kept.
     recent: super::RecentApps,
@@ -607,6 +684,7 @@ impl Store {
             details: HashMap::new(),
             details_generations: HashMap::new(),
             details_sequence: 0,
+            package_price_reads: Default::default(),
             browse: HashMap::new(),
             recent: super::RecentApps::new(24),
             players: HashMap::new(),
@@ -997,6 +1075,7 @@ impl Store {
     }
 
     fn reset_locale_cache(&mut self) {
+        self.package_price_reads.retire();
         self.invalidate_native_shelf();
         self.home_platforms.retire();
         self.retire_points_context(false);
@@ -1058,6 +1137,7 @@ impl Store {
     }
 
     fn cancel_transient_on_offline(&mut self) {
+        self.package_price_reads.retire();
         self.home_platforms.retire();
         self.retire_points_context(true);
         self.online = false;
@@ -1720,6 +1800,76 @@ impl Store {
         if matches!(self.big_picture_screenshots(ctx, id, account), StoreShotFeed::Failed) {
             self.retry_details(id);
         }
+    }
+
+    /// Native StoreApp only. The paint source must still be the exact current
+    /// accepted details slot; the UI supplies an inspection only for a fresh
+    /// visible row activation. Polling/painting alone never creates a request.
+    pub(crate) fn package_price_observations(&mut self, ctx: &Ctx, details: &Details,
+        login: u64, visit: u64, inspect: Option<u32>) -> HashMap<u32, PackagePrice> {
+        let state = ctx.state;
+        let id = details.app_id;
+        if id == 0 || login == 0 || state.steam_id == 0
+            || state.phase != client::state::Phase::LoggedIn || state.account == "demo"
+            || !state.online() || !self.online || !self.sync_locale(ctx)
+            || !matches!(self.big_picture_access(ctx,id), Some(Ok(true)))
+            || !self.cached_details(id).is_some_and(|d| std::ptr::eq(d.as_ref(), details)) {
+            self.package_price_reads.retire();
+            return HashMap::new();
+        }
+        let Some(currency) = details.price.as_ref().map(|p| p.currency.trim()) else {
+            self.package_price_reads.retire();
+            return HashMap::new();
+        };
+        let (market, language) = self.locale.clone();
+        let query = |package| details.edition_options.package_query(id,&market,currency,&language,package);
+        let scope = (id,login,visit);
+        if self.package_price_reads.scope != Some(scope) {
+            self.package_price_reads.retire();
+            self.package_price_reads.scope = Some(scope);
+        }
+        let now = std::time::Instant::now();
+        self.package_price_reads.poll(now);
+        if let Some((key, _, _, _)) = &self.package_price_reads.active
+            && query(key.package_id()).as_ref() != Some(key) {
+            // A changed/faded row cannot write into the current projection.
+            if let Some((_,_,worker,_)) = self.package_price_reads.active.take() { worker.abort(); }
+        }
+        self.package_price_reads.cache.retain(|(key,_,_)| query(key.package_id()).as_ref() == Some(key));
+        if let Some(key) = inspect.and_then(query)
+            && self.package_price_reads.can_start(&key,now) {
+            let api = self.api.clone();
+            let request = key.clone();
+            // Same native runtime and fetch epoch, independent of cart-title
+            // revision: this read has no commerce effects.
+            let slot = Arc::new(Mutex::new(Load::Loading));
+            let out = Arc::downgrade(&slot);
+            let epoch_ref = self.fetch_epoch.clone();
+            let epoch = epoch_ref.load(Ordering::Acquire);
+            let repaint = self.egui.clone();
+            let worker = self.rt.spawn(async move {
+                let result = api.package_price(&request).await;
+                if epoch_ref.load(Ordering::Acquire) != epoch { return; }
+                let Some(out) = out.upgrade() else { return; };
+                *out.lock().unwrap() = match result {
+                    Ok(value) => Load::Ready(value), Err(e) => Load::Failed(e.to_string()),
+                };
+                repaint.request_repaint();
+            });
+            self.package_price_reads.last_started = Some(now);
+            self.package_price_reads.active = Some((key,slot,worker.abort_handle(),now));
+        }
+        if let Some((_,_,_,started)) = &self.package_price_reads.active {
+            self.egui.request_repaint_after(std::time::Duration::from_secs(4).saturating_sub(now.duration_since(*started)));
+        }
+        let mut observed = HashMap::new();
+        for (key, at, result) in &self.package_price_reads.cache {
+            if let Some(result) = result.as_ref().filter(|value| value.matches(key)) {
+                self.egui.request_repaint_after(PACKAGE_PRICE_TTL.saturating_sub(now.duration_since(*at)));
+                observed.insert(key.package_id(), result.clone());
+            }
+        }
+        observed
     }
 
     pub(crate) fn details_for(&mut self, ctx: &Ctx, id: AppId) -> Option<Arc<Details>> {

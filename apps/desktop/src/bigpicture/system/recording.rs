@@ -876,6 +876,11 @@ impl From<ClipTrimRange> for ClipTrimRangeMs {
 
 // Decimal seconds for FFmpeg and filenames; no binary float and no unit suffix.
 // Whole-second cuts retain their historic filename.
+/// Format a measured save receipt without rounding into the next whole second.
+pub(crate) fn saved_clip_seconds(ms: u64) -> String {
+    trim_seconds_text(ms)
+}
+
 fn trim_seconds_text(ms: u64) -> String {
     if ms % 1000 == 0 { (ms / 1000).to_string() }
     else { format!("{}.{:03}", ms / 1000, ms % 1000) }
@@ -1995,6 +2000,22 @@ fn proved_replay_spans(state:&ReplayLedgerState)->std::collections::VecDeque<Clo
 }
 
 #[cfg(any(target_os="linux",test))]
+fn recent_closed_replay_end(state: &ReplayLedgerState) -> Option<u64> {
+    let end = proved_closed_replay_end(state)?;
+    // A live producer can still deliver frames while segment receipts stall.
+    // A whole open segment plus the source gap budget is the same maximum
+    // age allowed by the covered tail; older evidence is not a recent clip.
+    (state.latest_ms.saturating_sub(end)
+        <= u64::from(LIVE_SEGMENT_SECS) * 1000 + MAX_CAPTURE_GAP_MS).then_some(end)
+}
+
+#[cfg(any(target_os="linux",test))]
+fn current_recently_closed_replay_ms(state: &ReplayLedgerState) -> u64 {
+    if recent_closed_replay_end(state).is_none() { return 0; }
+    current_closed_replay_ms(state)
+}
+
+#[cfg(any(target_os="linux",test))]
 fn current_closed_replay_ms(state: &ReplayLedgerState) -> u64 {
     let Some(end) = proved_closed_replay_end(state) else { return 0; };
     let mut begin = end;
@@ -2167,12 +2188,7 @@ impl ReplayLedger {
         expires: Instant) -> Option<ReplayReadLease> {
         if !state.source_stopped || state.ended || state.error.is_some() || !state.capture_wake_current()
             || state.source_pts.is_none() || state.readers >= 4 || cutoff >= expires { return None; }
-        let end = proved_closed_replay_end(state)?;
-        // A recorder can be feeding new frames while its close receipts stall.
-        // A much older clip is not the recent tail the user asked to save.
-        if state.latest_ms.saturating_sub(end) > u64::from(LIVE_SEGMENT_SECS)*1000 + MAX_CAPTURE_GAP_MS {
-            return None;
-        }
+        let end = recent_closed_replay_end(state)?;
         // The overlay edge is synchronous. Copy only the closed suffix needed
         // for 30s, not the configured multi-hour ring or any media bytes.
         let requested=u64::from(DEFAULT_CLIP_DURATION_SECS)*1000;
@@ -2388,12 +2404,12 @@ impl RingCapture {
                 // A new episode needs an actual closed 30s window. A source
                 // without authorized audio is separately video-only.
                 Ok(Some(window)) if window.generation!=0
-                    && current_closed_replay_ms(&state)<u64::from(DEFAULT_CLIP_DURATION_SECS)*1000 =>
+                    && current_recently_closed_replay_ms(&state)<u64::from(DEFAULT_CLIP_DURATION_SECS)*1000 =>
                     (RecordingReadbackPhase::Starting,0),
                 _ if state.last_frame.is_none_or(|at| at.elapsed().as_millis() > u128::from(MAX_CAPTURE_GAP_MS)) =>
                     return None, // a stale video observation cannot certify health
                 _ => (RecordingReadbackPhase::Healthy { started_unix_secs: self.started_unix_secs },
-                    current_closed_replay_ms(&state)),
+                    current_recently_closed_replay_ms(&state)),
             }
         };
         Some(result)
@@ -11058,6 +11074,108 @@ mod ui_w10_rolling_replay_tests{
         assert_eq!(l.state.lock().unwrap().readers, 0);
         assert!(l.healthy());
     }
+    #[test]
+    fn m25g_saved_clip_label_does_not_round_a_short_receipt_up_to_thirty() {
+        for (ms, expected) in [(1, "0.001"), (2099, "2.099"), (29_950, "29.950"),
+            (29_999, "29.999"), (30_000, "30")] {
+            assert_eq!(saved_clip_seconds(ms), expected);
+        }
+    }
+
+    #[test]
+    fn m25g_recent_readback_retires_stale_seal_and_recovers_after_rollover() {
+        let source = ledger(Path::new("memory-only"));
+        let at = Instant::now();
+        source_range(&source, at, 0, 20);
+        {
+            let mut state = source.state.lock().unwrap();
+            assert_eq!(current_recently_closed_replay_ms(&state), 0);
+            state.closed.push_back(memory_segment(0, 0, 2000, at));
+            state.next_seq = 1;
+            state.last_end = Some(2000);
+            assert_eq!(current_recently_closed_replay_ms(&state), 2000);
+        }
+
+        source_range(&source, at, 21, 41);
+        {
+            let state = source.state.lock().unwrap();
+            assert_eq!(current_recently_closed_replay_ms(&state), 2000);
+        }
+        source_range(&source, at, 42, 42);
+        {
+            let mut state = source.state.lock().unwrap();
+            assert_eq!(current_closed_replay_ms(&state), 2000); // inventory is still sealed
+            assert_eq!(current_recently_closed_replay_ms(&state), 0); // not recent from this source
+            state.closed.push_back(memory_segment(1, 2000, 4000, at));
+            state.closed.pop_front();
+            state.next_seq = 2;
+            state.last_end = Some(4000);
+            assert_eq!(current_recently_closed_replay_ms(&state), 2000);
+        }
+
+        let read = source.admit_at(30, at + Duration::from_millis(4200)).unwrap();
+        assert_eq!((read.begin, read.end), (2000, 4200));
+        source.stop_source();
+        assert!(source.admit_at(30, at + Duration::from_millis(4200)).is_err());
+        assert_eq!(read.wait_closed().err(), Some("Capture ended before requested replay interval sealed"));
+        let successor = ledger(Path::new("memory-only-next-session"));
+        source_range(&successor, at, 0, 1);
+        assert_eq!(current_recently_closed_replay_ms(&successor.state.lock().unwrap()), 0);
+        let new_cut = successor.admit_at(30, at + Duration::from_millis(100)).unwrap();
+        assert_eq!((new_cut.begin, new_cut.end), (0, 100));
+        assert!(!read.ticket.as_ref().unwrap().source.ptr_eq(&new_cut.ticket.as_ref().unwrap().source));
+    }
+
+    #[test]
+    fn m25g_concurrent_short_save_receipts_keep_their_own_scope_and_window() {
+        let source = ledger(Path::new("memory-only"));
+        let at = Instant::now();
+        source_range(&source, at, 0, 20);
+        let owner = scope(1, 2, 3, "synthetic-output");
+        let other = scope(1, 2, 4, "synthetic-output");
+        let first = source.admit_at(30, at + Duration::from_millis(2000)).unwrap();
+        let first_ticket = first.ticket.as_ref().unwrap().clone();
+        let permit = PublicationPermit::new();
+        let mut status = AsyncSaveStatus::default();
+        status.scoped_pending.insert(11, owner.clone());
+        status.replay_reads.insert(11, first_ticket.clone());
+        status.in_flight = 1;
+        assert_eq!(status.check_replay_admission(&owner, &first_ticket, &permit), Err(REPLAY_SEGMENT_REQUESTED));
+
+        {
+            let mut state = source.state.lock().unwrap();
+            state.closed.push_back(memory_segment(0, 0, 2000, at));
+            state.next_seq = 1;
+            state.last_end = Some(2000);
+        }
+        source_range(&source, at, 21, 21);
+        let second = source.admit_at(30, at + Duration::from_millis(2100)).unwrap();
+        let second_ticket = second.ticket.as_ref().unwrap().clone();
+        assert_eq!(status.check_replay_admission(&owner, &second_ticket, &permit), Ok(()));
+        assert_eq!((first.begin, first.end, second.begin, second.end), (0, 2000, 0, 2100));
+        status.scoped_pending.insert(12, owner.clone());
+        status.replay_reads.insert(12, second_ticket);
+        status.in_flight = 2;
+        let status = Mutex::new(status);
+        let a = PathBuf::from("synthetic-a.mp4");
+        let b = PathBuf::from("synthetic-b.mp4");
+        let deliver = |job, scope: &RecordingScope, path: &PathBuf, ms| {
+            record_scoped_save_receipt(&status, job, Some(scope.app_id), Some(path.clone()),
+                Some(scope.clone()), Ok(Some(path.clone())), Some(ms), None)
+        };
+        deliver(12, &other, &b, 2100); // another launch cannot consume the exact pending job
+        assert_eq!(status.lock().unwrap().in_flight, 2);
+        deliver(12, &owner, &b, 2099); // completion order is not admission order
+        deliver(12, &owner, &b, 2100); // duplicate completion cannot rewrite measured duration
+        deliver(11, &owner, &a, 30_000); // cannot promote a short cut to "30 seconds"
+        let status = status.lock().unwrap();
+        assert_eq!(status.in_flight, 0);
+        assert_eq!(status.pending_delivery.len(), 2);
+        assert_eq!(status.completed[&12].duration_ms, Some(2099));
+        assert!(status.completed[&11].result.is_err());
+        assert_eq!(status.completed[&11].duration_ms, None);
+    }
+
     #[test]
     fn ui_w10_rolling_two_admissions_freeze_distinct_cutoffs_without_sealing(){
         let dir=tempfile::tempdir().unwrap();let l=ledger(dir.path());

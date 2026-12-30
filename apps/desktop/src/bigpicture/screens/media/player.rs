@@ -435,6 +435,13 @@ impl RailRange {
         (base + seconds).clamp(0.0, self.duration)
     }
 
+    fn edit_step(self, is_seek: bool) -> f64 {
+        // Keep a usable keyboard step even when the entire selection is
+        // shorter than a video frame. Volume retains its existing step.
+        let minimum = if is_seek { 0.000_001 } else { 0.1 };
+        (self.duration / 40.0).clamp(minimum, 30.0)
+    }
+
     fn seek_request(self, requested: f64, status: video::Status) -> Option<OrdinarySeek> {
         requested.is_finite().then(|| OrdinarySeek {
             position: self.seek_position(requested),
@@ -1597,7 +1604,7 @@ fn edit_rail(
             && from_rail
             && let Some(dir @ (Dir::Left | Dir::Right)) = focus.last_dir
         {
-            let step = (timeline.duration / 40.0).clamp(0.1, 30.0);
+            let step = timeline.edit_step(view.seek_window.is_some());
             draft.target = timeline.shifted(draft.target, if dir == Dir::Left { -step } else { step });
             focus.redirect_direction(id);
         }
@@ -1712,8 +1719,11 @@ fn ordinary_time_label(timeline: RailRange, draft: Option<RailDraft>,
     let end = playback_readback_ms(timeline.duration, timeline.duration);
     let shown = format!("{current} / {end}");
     if let Some(draft) = draft {
+        // The endpoint can be drawn as a duration, not picked as a frame.
+        // Use the same interior projection as the eventual seek command.
         return rail_draft_label(&shown,
-            playback_readback_ms(draft.target, timeline.duration), draft.input, fits);
+            playback_readback_ms(timeline.seek_position(draft.target), timeline.duration),
+            draft.input, fits);
     }
     if fits(&shown) { return shown; }
 
@@ -1793,7 +1803,7 @@ fn draw_seek_rail(
     draw_rail(p, rail, label_rail, scale, label, range, None, focused, color);
     if let Some((range, draft)) = range.zip(draft) {
         let art = rail_art(rail);
-        let fraction = (draft.target / range.duration).clamp(0.0, 1.0) as f32;
+        let fraction = (range.seek_position(draft.target) / range.duration) as f32;
         let target = compute_sp_slider_geometry(art, fraction, scale);
         let readback = compute_sp_slider_geometry(art, (range.position / range.duration) as f32, scale);
         let radius = (4.0 * scale).min(target.handle_radius * 0.5);
@@ -3239,7 +3249,8 @@ mod tests{
                 target: timeline.pointer_target(compute_sp_slider_geometry(rail_art(rail), 0.0, scale).track, 1000.0)
                     .unwrap() };
             let now = compute_sp_slider_geometry(rail_art(rail), 0.25, scale).handle_center;
-            let pending = compute_sp_slider_geometry(rail_art(rail), 1.0, scale).handle_center;
+            let target_fraction = (timeline.seek_position(draft.target) / timeline.duration) as f32;
+            let pending = compute_sp_slider_geometry(rail_art(rail), target_fraction, scale).handle_center;
             let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), ..Default::default()
             }, |ui| {
@@ -3254,6 +3265,48 @@ mod tests{
             assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape,
                 egui::Shape::Circle(circle) if circle.center == pending && circle.fill != Color32::TRANSPARENT)));
         }
+    }
+
+    #[test]
+    fn w52_scrub_preview_and_keyboard_target_use_the_half_open_selection() {
+        let axis = Rect::from_min_max(pos2(10.0, 0.0), pos2(110.0, 20.0));
+        let geometry = TimelineGeometry::new(axis, axis, 1.0, 1.0).unwrap();
+        let proof = FrameProof { ticket: 7, decode_epoch: 9, verified: Version(1, 2, 3, 4, 5) };
+        let as_us = |seconds: f64| (seconds * 1e6).round() as u64;
+        for length_ms in [1_u64, 7, 35, 404, 5_000] {
+            let range = ClipTrimRangeMs { start_ms: 17, end_ms: 17 + length_ms };
+            let rail = selection_timeline(range, 0.017).unwrap();
+            let window = SeekWindow::new(ButtonIntent::Replay, rail.duration, Some(rail));
+            let view = RailView { proof, geometry, duration_bits: rail.duration.to_bits(), seek_window: Some(window) };
+            let mut key_target = rail.shifted(0.0, rail.edit_step(true));
+            assert!(key_target > 0.0 && key_target < rail.duration);
+            for _ in 0..48 {
+                key_target = rail.shifted(key_target, rail.edit_step(true));
+            }
+            for (input, target) in [(RailInput::Pointer, rail.pointer_target(axis, 1_000.0).unwrap()),
+                (RailInput::Keys, key_target)]
+            {
+                let draft = RailDraft { view, input, target };
+                let (relative, resume) =
+                    selection_position_request(PlaybackAction::Seek(target), ButtonIntent::Replay, rail).unwrap();
+                assert!(!resume, "positioning at the tail isn't replay");
+                assert_eq!(as_us(relative), length_ms * 1_000 - 1);
+                let label = ordinary_time_label(rail, Some(draft), |_| true);
+                assert_eq!(label, rail_draft_label(
+                    &format!("{} / {}", playback_readback_ms(0.0, rail.duration),
+                        playback_readback_ms(rail.duration, rail.duration)),
+                    playback_readback_ms(relative, rail.duration), input, |_| true));
+                assert_eq!(as_us(selection_seek_target(range, relative).unwrap()), range.end_ms * 1_000 - 1);
+                assert!(draft.current(Some(RailView {
+                    proof: FrameProof { ticket: 8, ..proof }, ..view
+                })).is_none(), "a replacement clip cannot carry the old edge target");
+            }
+            let (replay, resume) = selection_position_request(
+                PlaybackAction::Button(ButtonIntent::Replay), ButtonIntent::Replay, rail).unwrap();
+            assert!(resume);
+            assert_eq!(as_us(selection_seek_target(range, replay).unwrap()), 17_000);
+        }
+        assert_eq!(RailRange::from_readback(0.4, 1.0).unwrap().edit_step(false), 0.1);
     }
 
     #[test]

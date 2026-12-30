@@ -90,7 +90,7 @@ pub(in crate::bigpicture) fn recording_save_status(state: RecentRecordingState, 
             i18n::t!("Cancelling recording save…").into(),
         RecentRecordingState::Saving => i18n::t!("Saving recording clip…").into(),
         RecentRecordingState::Saved { duration_ms } => {
-            let seconds = format!("{:.1}", duration_ms as f64 / 1000.0);
+            let seconds = recording::saved_clip_seconds(duration_ms);
             i18n::t!("Clip saved locally ({seconds}s)", seconds = seconds).into()
         }
         RecentRecordingState::Failed { reason } => reason.message().into(),
@@ -1375,6 +1375,8 @@ mod tests {
         assert_eq!(recording_save_status(Recent::Saving, None), i18n::t!("Saving recording clip…"));
         assert_eq!(recording_save_status(Recent::Saving, Some(SaveJobPhase::Cancelling)),
             i18n::t!("Cancelling recording save…"));
+        assert_eq!(recording_save_status(Recent::Saved { duration_ms: 29_999 }, None),
+            i18n::t!("Clip saved locally ({seconds}s)", seconds = "29.999"));
         for reason in [Failed::StorageLimit, Failed::DestinationFull, Failed::FilesystemQuota] {
             let failure = Recent::Failed { reason };
             assert_eq!(recording_save_status(failure, None), reason.message());

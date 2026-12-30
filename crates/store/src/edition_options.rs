@@ -1,6 +1,10 @@
 //! Browse-only package editions from the existing AppDetails response.
 //! Nothing here selects a cart target or proves checkout eligibility.
 
+mod offer;
+mod package;
+pub use package::{PackagePrice, PackageQuery};
+
 use crate::{RawDetails, html};
 use model::AppId;
 use serde_json::Value;
@@ -40,21 +44,25 @@ struct Scope {
     app_id: AppId,
     market: String,
     currency: String,
+    language: String,
 }
 
 impl Scope {
-    fn new(app_id: AppId, market: &str, currency: &str) -> Option<Self> {
+    fn new(app_id: AppId, market: &str, currency: &str, language: &str) -> Option<Self> {
         let market = market.trim();
         let currency = currency.trim();
         (app_id != 0
             && market.len() == 2
             && market.bytes().all(|c| c.is_ascii_alphabetic())
             && currency.len() == 3
-            && currency.bytes().all(|c| c.is_ascii_alphabetic()))
+            && currency.bytes().all(|c| c.is_ascii_alphabetic())
+            && !language.is_empty() && language.len() <= 32
+            && language.bytes().all(|c| c.is_ascii_alphabetic() || c == b'-'))
         .then(|| Self {
             app_id,
             market: market.to_ascii_uppercase(),
             currency: currency.to_ascii_uppercase(),
+            language: language.to_ascii_lowercase(),
         })
     }
 }
@@ -76,9 +84,22 @@ impl EditionOptions {
         .then_some(self.groups.as_slice())
     }
 
+    /// Only make a request from an independently quoted, unique package row
+    /// of the same app, country, language and denomination.
+    pub fn package_query(&self, app_id: AppId, market: &str, currency: &str,
+        language: &str, package_id: u32) -> Option<PackageQuery> {
+        let scope = self.scope.as_ref()?;
+        if !scope.language.eq_ignore_ascii_case(language) { return None; }
+        let row = self.for_current(app_id, market, currency)?.iter()
+            .flat_map(|g| &g.packages).find(|p| p.package_id == package_id)?;
+        let final_amount = row.price.as_ref()?.amount_for_currency(currency)?;
+        Some(PackageQuery::from_row(app_id, package_id, &scope.market, &scope.language,
+            &scope.currency, final_amount))
+    }
+
     // Only called after selecting the exact successful AppDetails envelope.
     // Its request/cache key already includes AppID, country and language.
-    pub(crate) fn from_app_details(app_id: AppId, market: &str, details: &RawDetails) -> Self {
+    pub(crate) fn from_app_details(app_id: AppId, market: &str, language: &str, details: &RawDetails) -> Self {
         // If the payload also declares an ID, it must agree with the envelope.
         if !details.steam_appid.is_null()
             && unsigned(&details.steam_appid) != Some(u64::from(app_id))
@@ -89,7 +110,7 @@ impl EditionOptions {
         else {
             return Self::default();
         };
-        let Some(scope) = Scope::new(app_id, market, currency) else {
+        let Some(scope) = Scope::new(app_id, market, currency, language) else {
             return Self::default();
         };
 
@@ -112,21 +133,7 @@ impl EditionOptions {
                     .map(|sub| EditionPackage {
                         package_id: sub.packageid,
                         name: provider_text(&sub.option_text),
-                        // Currency is the denomination in this same regional
-                        // response. Never reuse the app's amount or parse a
-                        // caption. An explicit conflicting row currency vetoes
-                        // the quote, not the identity of the option.
-                        price: (sub.currency.is_null()
-                            || sub.currency.as_str().is_some_and(|code| {
-                                code.trim().eq_ignore_ascii_case(&scope.currency)
-                            }))
-                        .then(|| unsigned(&sub.price_in_cents_with_discount))
-                        .flatten()
-                        .filter(|&amount| i64::try_from(amount).is_ok())
-                        .map(|amount| EditionPrice {
-                            final_in_minor_units: amount,
-                            currency: scope.currency.clone(),
-                        }),
+                        price: offer::from_app_details_row(sub, &scope.currency),
                     })
                     .collect::<Vec<_>>();
                 (!packages.is_empty()).then(|| EditionGroup {
@@ -167,7 +174,27 @@ mod tests {
 
     fn project(data: Value, market: &str) -> EditionOptions {
         let raw: RawDetails = serde_json::from_value(data).unwrap();
-        EditionOptions::from_app_details(42, market, &raw)
+        EditionOptions::from_app_details(42, market, "english", &raw)
+    }
+
+    #[test]
+    fn m25b_only_confirmed_same_locale_package_can_request_independent_terms() {
+        let data = json!({"steam_appid":42,"price_overview":{"currency":"USD"},
+            "package_groups":[{"subs":[{"packageid":101,"price_in_cents_with_discount":1000},
+                {"packageid":102},{"packageid":103,"price_in_cents_with_discount":1000},
+                {"packageid":103,"price_in_cents_with_discount":1000}]}]});
+        let options = project(data.clone(),"US");
+        let get = |app,market,currency,language,pkg| options.package_query(app,market,currency,language,pkg);
+        let key = get(42,"us","USD","english",101).unwrap();
+        assert_eq!(key.package_id(),101);
+        for (app,market,currency,language,pkg) in [(43,"US","USD","english",101),
+            (42,"DE","USD","english",101),(42,"US","EUR","english",101),
+            (42,"US","USD","schinese",101),(42,"US","USD","english",102),
+            (42,"US","USD","english",103)] {
+            assert!(get(app,market,currency,language,pkg).is_none());
+        }
+        let mut changed=data; changed["package_groups"][0]["subs"][0]["price_in_cents_with_discount"]=json!(2000);
+        assert_ne!(project(changed,"US").package_query(42,"US","USD","english",101).unwrap(),key);
     }
 
     #[test]
@@ -232,6 +259,47 @@ mod tests {
         no_currency["price_overview"] = json!({});
         assert!(project(no_currency, "US").for_current(42,"US","USD").is_none());
         assert!(project(base, "").for_current(42,"US","USD").is_none());
+    }
+
+    #[test]
+    fn m24t_edition_source_keeps_app_promos_and_duplicate_package_quotes_out() {
+        // Exact App match and coincident final amount are intentionally not
+        // evidence of the app promo applying to any package row.
+        let data = json!({
+            "steam_appid":42,
+            "price_overview":{"currency":"USD","initial":2999,"final":1199,
+                "discount_percent":60,"final_formatted":"$11.99"},
+            "packages":[11,12,13,14,15,16,17],"dlc":[99,100],
+            "package_groups":[{"name":"default","subs":[
+                {"packageid":11,"option_text":"Deluxe - Expansion","price_in_cents_with_discount":1199},
+                {"packageid":12,"option_text":"Pack claims 60% off but no quote"},
+                {"packageid":13,"price_in_cents_with_discount":1199},
+                {"packageid":14,"price_in_cents_with_discount":1199,"currency":"EUR"},
+                {"packageid":15,"price_in_cents_with_discount":"+1199"},
+                {"packageid":16,"price_in_cents_with_discount":1800,"currency":"usd"},
+                {"packageid":17,"price_in_cents_with_discount":0}
+            ]},{"name":"other","subs":[
+                {"packageid":13,"price_in_cents_with_discount":1199}
+            ]}]
+        });
+        let us = project(data.clone(),"US");
+        let groups = us.for_current(42,"US","USD").unwrap();
+        let result = groups.iter().flat_map(|g| &g.packages).map(|p|
+            (p.package_id, p.price.as_ref().and_then(|q| q.amount_for_currency("USD")))
+        ).collect::<Vec<_>>();
+        assert_eq!(result, [
+            (11,Some(1199)), (12,None), (14,None), (15,None), (16,Some(1800)), (17,Some(0)),
+        ]);
+        assert_eq!(groups[0].packages[0].name.as_deref(), Some("Deluxe - Expansion"));
+        assert!(us.for_current(42,"DE","USD").is_none());
+        assert!(us.for_current(42,"US","EUR").is_none());
+
+        let mut de = data;
+        de["price_overview"]["currency"] = json!("EUR");
+        let de = project(de,"DE");
+        let rows = &de.for_current(42,"DE","EUR").unwrap()[0].packages;
+        assert_eq!(rows[2].price.as_ref().unwrap().amount_for_currency("EUR"), Some(1199));
+        assert!(rows[4].price.is_none()); // explicit USD on the same DE resource
     }
 
     #[test]

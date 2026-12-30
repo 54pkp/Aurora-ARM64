@@ -454,7 +454,7 @@ impl StoreClient {
             .query(&[("appids", id.to_string()), ("cc", self.country.clone()), ("l", self.language.clone())]);
         let mut raw: HashMap<String, RawEnvelope> = self.cached_json(req, max_age).await?;
         let d = raw.remove(&id.to_string()).filter(|e| e.success).and_then(|e| e.data).ok_or(Error::NotFound(id))?;
-        let edition_options = edition_options::EditionOptions::from_app_details(id, &self.country, &d);
+        let edition_options = edition_options::EditionOptions::from_app_details(id, &self.country, &self.language, &d);
         let (min, rec) = match d.pc_requirements {
             serde_json::Value::Object(m) => (
                 m.get("minimum").and_then(|v| v.as_str()).map(requirements).unwrap_or_default(),
@@ -1039,6 +1039,8 @@ struct RawPackageGroup {
     subs: Vec<RawSub>,
 }
 
+// Only this row supplies the package identity, caption and final amount.
+// RawPrice is App-level and does not supply any missing package fields.
 #[derive(Deserialize)]
 struct RawSub {
     #[serde(default, deserialize_with = "u32_str_or_num")]
