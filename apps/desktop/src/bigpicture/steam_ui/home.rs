@@ -5113,6 +5113,7 @@ fn draw_whats_new_cards(
     let cr = if odin { CornerRadius::ZERO } else { primitives::corner_radius(SpMetrics::RADIUS_SM * s) };
 
     let live = home_news_live(ui.ctx());
+    let returning = news_menu::restore_article(bp, ui, live.as_ref(), model, rail, top, clip);
     let phase = HomeNewsPhase::observe(live.as_ref(), !model.news.is_empty(), model.news_loading);
     if model.news.is_empty() {
         if phase == HomeNewsPhase::Loading {
@@ -5159,11 +5160,13 @@ fn draw_whats_new_cards(
         if odin && let Some(r) = &hit.response {
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &item.title));
         }
-        let menu_opened = news_menu::offer(bp, ui, live.as_ref(), item, i, id, rect, input.clip,
+        let menu_opened = !returning && news_menu::offer(bp, ui, live.as_ref(), item, i, id, rect, input.clip,
             !input.manual && !input.moving, &hit);
-        if !menu_opened && !news_menu::blocking(ui.ctx()) && open && witnessed && action.is_none()
-            && let Some(gid) = live.as_ref().and_then(|observation| verified_news_gid(observation, item))
+        if !returning && !menu_opened && !news_menu::blocking(ui.ctx()) && open && witnessed && action.is_none()
+            && let Some(observation) = live.as_ref()
+            && let Some(gid) = verified_news_gid(observation, item)
         {
+            news_menu::remember_article(ui, observation, model, i, rect, clip, left, card_w + gap);
             bp.focus.current = Some(id);
             super::super::screens::record_home_news_intent(ui.ctx(), item.app_id, item.post_index, gid);
             action = Some(HomeAction::OpenNews(item.app_id, item.post_index));
@@ -7207,6 +7210,58 @@ mod tests {
         HomeNewsLive {
             scope_valid: true, online: true, pending: false, failed: false, exhausted: false,
             owner: 1, login_epoch: 1, country: "us".into(), language: "english", articles,
+        }
+    }
+
+    #[test]
+    fn w52_home_article_return_reordered_or_removed_card_uses_real_scrollers() {
+        for removed in [false, true] {
+            let ctx = egui::Context::default();
+            let view = Rect::from_min_size(Pos2::ZERO, vec2(850.0, 650.0));
+            let clip = Rect::from_min_max(pos2(32.0, 80.0), pos2(452.0, 620.0));
+            let rail = NewsRail::calibrated(32.0, 420.0, 1.0);
+            let mut bp = BigPicture::default();
+            bp.tab = crate::bigpicture::Tab::Home;
+            bp.page_focus_epoch = 20;
+            let mut model = sample_home_model(HomeTab::WhatsNew);
+            for n in 1..=2 {
+                let mut card = model.news[0].clone();
+                card.post_index = n;
+                card.gid = format!("synthetic-news-{n}");
+                model.news.push(card);
+            }
+            let live = w25_news_fixture(&mut model);
+            let origin = model.news[0].clone();
+            let old_id = news_card_id(Some(&live), &origin);
+            let next_id = news_card_id(Some(&live), &model.news[1]);
+            bp.focus.current = Some(old_id);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
+                begin_home_open_frame(&bp, ui, view, HomeTab::WhatsNew, Some((1, 1)), 1.0, false, false);
+                let rect = Rect::from_min_size(pos2(rail.left, 130.0), vec2(rail.card_w, rail.img_h + rail.meta_h));
+                news_menu::remember_article(ui, &live, &model, 0, rect, clip, rail.left, rail.card_w + rail.gap);
+                news_menu::seal_article(ui.ctx(), 21, origin.app_id, origin.post_index, &origin.gid);
+            }).textures_delta.clear();
+            if removed {
+                model.news.remove(0);
+            } else {
+                model.news.swap(0, 1);
+            }
+            for (i, card) in model.news.iter_mut().enumerate() { card.post_index = i; }
+            let live = w25_news_fixture(&mut model);
+            bp.page_focus_epoch = 22;
+            bp.focus.current = Some(if removed { HomeTab::WhatsNew.id() } else { old_id });
+            bp.scroller("page").pos = 40.0;
+            bp.scroller("page").target = 40.0;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
+                begin_home_open_frame(&bp, ui, view, HomeTab::WhatsNew, Some((1, 1)), 1.0, false, false);
+                assert!(news_menu::restore_article(&mut bp, ui, Some(&live), &model, rail, 200.0, clip));
+                assert_eq!(bp.focus.current, Some(if removed { next_id } else { old_id }));
+                assert_eq!(bp.scroller("page").pos, 110.0);
+                assert_eq!(bp.scroller("page").target, 110.0);
+                assert_eq!(bp.scroller("steam-home-news").pos, if removed { 0.0 } else { rail.card_w + rail.gap });
+                assert!(!news_menu::restore_article(&mut bp, ui, Some(&live), &model, rail, 200.0, clip),
+                    "return is a single immediate Home visit, never a deferred replay");
+            }).textures_delta.clear();
         }
     }
 

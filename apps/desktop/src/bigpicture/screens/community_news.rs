@@ -600,7 +600,7 @@ pub(super) struct ArticleFlow {
 }
 impl ArticleFlow {
     pub(super) fn new(scope:Id,frame:u64)->Self{Self{scope,frame,blocks:Vec::new(),scroll_end:None}}
-    fn set_view_end(&mut self, measured_height: f32, viewport_height: f32) {
+    pub(super) fn set_view_end(&mut self, measured_height: f32, viewport_height: f32) {
         self.scroll_end = (measured_height.is_finite() && measured_height > 0.0
             && viewport_height.is_finite() && viewport_height > 0.0)
             .then(|| (measured_height - viewport_height).max(0.0));

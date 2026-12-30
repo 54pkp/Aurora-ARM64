@@ -4628,7 +4628,12 @@ fn open_news_bound(bp: &mut BigPicture, ui: &Ui, f: &Frame, app: AppId, index: u
         _ => false,
     };
     if !valid_origin { return; }
+    let from_home = bp.page() == Page::Tab(Tab::Home);
     bp.open_news_visit(NewsVisit { scope, app, index, gid: gid.to_owned(), published: None }, f.now);
+    if from_home && bp.page() == Page::News(app, index)
+        && bp.news_visit().is_some_and(|ticket| ticket.gid == gid) {
+        super::steam_ui::home::news_menu::seal_article(ui.ctx(), bp.page_focus_epoch, app, index, gid);
+    }
 }
 
 fn open_news_from_intent(bp: &mut BigPicture, ui: &Ui, f: &Frame, app: AppId, index: usize, source: Id) {
@@ -5924,15 +5929,21 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             ui.ctx().request_repaint();
         }
     }
+    let content_height = y - top + 40.0 * s;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let same_reader = focused_reader && bp.page() == Page::News(id, index);
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    flow.apply(bp, ui.ctx(), Id::new("bp-home-news-flow"), same_reader);
+    {
+        // Match the host clamp, including the reader's bottom padding, so a
+        // settled end follows a late image or scale reflow without disturbing
+        // a mid-article anchor or a still-pending scroll.
+        flow.set_view_end(content_height, f.view.height());
+        let same_reader = focused_reader && bp.page() == Page::News(id, index);
+        flow.apply(bp, ui.ctx(), Id::new("bp-home-news-flow"), same_reader);
+    }
     if !video.review_seen { video.link_review = None; }
     if ui.ctx().current_pass_index() == 0 {
         ui.ctx().data_mut(|data| data.insert_temp(news_video_frame_store(), video));
     }
-    y - top + 40.0 * s
+    content_height
 }
 
 #[test]
