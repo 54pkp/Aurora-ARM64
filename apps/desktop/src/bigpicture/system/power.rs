@@ -2152,6 +2152,7 @@ pub(crate) fn header_battery_display(status: &super::SystemStatus) -> HeaderBatt
 #[test]
 fn w52_m26a_battery_render_reads_once_per_frame_and_retires_on_wake() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let make = |pct, charging| BatteryUiSnapshot {
         display: HeaderBatteryDisplay::from_observation(Some(pct), Some(charging),
             false, false, Some(charging), false, false),
@@ -2159,7 +2160,7 @@ fn w52_m26a_battery_render_reads_once_per_frame_and_retires_on_wake() {
     };
     let charging = make(18, true);
     let draining = make(18, false);
-    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+    let mut first = ctx.run_ui(egui::RawInput::default(), |ui| {
         let a = frame_battery_with(ui.ctx(), 10, || charging.clone());
         assert_eq!(a, charging);
         let b = frame_battery_with(ui.ctx(), 10, || panic!("second read in same frame"));
@@ -2170,9 +2171,15 @@ fn w52_m26a_battery_render_reads_once_per_frame_and_retires_on_wake() {
         assert!(c.display.low_level() && !c.display.green());
         assert_eq!(frame_battery_with(ui.ctx(), 11, || panic!("second read after wake")), draining);
     });
-    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+    textures.finish(&mut first);
+    let mut next = ctx.run_ui(egui::RawInput::default(), |ui| {
         assert_eq!(frame_battery_with(ui.ctx(), 11, || charging.clone()), charging);
+        assert_eq!(
+            frame_battery_with(ui.ctx(), 11, || panic!("second read in next frame")),
+            charging,
+        );
     });
+    textures.finish(&mut next);
 }
 
 #[cfg(test)]
