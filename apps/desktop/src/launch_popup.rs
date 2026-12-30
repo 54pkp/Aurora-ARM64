@@ -650,6 +650,19 @@ impl LaunchProgress {
                 if !visible { return None; }
             }
         }
+        if matches!(outcome, client::LaunchOutcome::Begun)
+            && let Some(previous) = popup.as_ref().filter(|p|
+                p.app_id == scope.app_id && matches!(p.stage, Stage::Failed { .. })
+                    && p.failed_cloud_pending.as_ref().is_some_and(|ticket| ticket.admitted_for(scope)))
+        {
+            // Only this actor-confirmed continuation can replace the old
+            // terminal card. It receives a fresh instance and no old gestures.
+            #[allow(unused_mut)]
+            let mut next = LaunchPopup::new(previous.app_id, previous.name.clone(), now);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            { next.copy_origin = previous.copy_origin.as_ref().map(|(copy, _)| (copy.clone(), Some(*scope))); }
+            *popup = Some(next);
+        }
         let p = popup.as_mut().filter(|p| p.app_id == scope.app_id)?;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if p.copy_pending.is_some() || p.copy_origin.as_ref().is_some_and(|(_, accepted)|
@@ -920,6 +933,38 @@ impl ReviewFailureOrigin {
             && (self.kind != ReviewFailureKind::Cloud
                 || self.playing == (state.playing, state.playing_revision))
     }
+}
+
+fn cloud_failure_offer(app: &SteamApp) -> Option<client::CloudFailureTicket> {
+    let popup = app.launch_popup.as_ref()?;
+    let origin = popup.review_failure?;
+    if app.demo || !app.state.online() || origin.kind != ReviewFailureKind::Cloud
+        || !matches!(popup.stage, Stage::Failed { .. }) || popup.failed_cloud_pending.is_some()
+        || !origin.current(popup, &app.state)
+    { return None; }
+    app.client.failed_cloud_launch_offer(origin.scope)
+}
+
+fn submit_cloud_failure_offer(app: &mut SteamApp, instance: u64, ticket: &client::CloudFailureTicket) {
+    if !app.launch_popup.as_ref().is_some_and(|p| p.instance == instance)
+        || cloud_failure_offer(app).is_none() { return; }
+    if app.client.try_continue_failed_cloud_launch(ticket)
+        && let Some(popup) = app.launch_popup.as_mut().filter(|p| p.instance == instance)
+    {
+        popup.failed_cloud_pending = Some(ticket.clone());
+        popup.failure_focus = FailureFocus::default();
+    }
+}
+
+fn cloud_failure_action_label() -> &'static str {
+    if i18n::language() == i18n::Lang::SimplifiedChinese { "本次不使用 Steam 云启动" }
+    else { t!("Play without Steam Cloud this time") }
+}
+
+fn cloud_failure_risk() -> &'static str {
+    if i18n::language() == i18n::Lang::SimplifiedChinese {
+        "本地存档可能不是最新版本。本次启动不会同步存档。"
+    } else { t!("Local saves may be older. This launch will not sync them.") }
 }
 
 fn native_failure_owner_current(popup: &LaunchPopup, state: &client::State) -> bool {
@@ -1490,6 +1535,7 @@ pub struct LaunchPopup {
     native_failure: Option<NativeFailureOrigin>,
     scoped_failure_message: Option<(client::LaunchScope, String)>,
     review_failure: Option<ReviewFailureOrigin>,
+    failed_cloud_pending: Option<client::CloudFailureTicket>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     verify_offer: Option<VerifyOffer>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1845,6 +1891,7 @@ impl LaunchPopup {
             native_failure: None,
             scoped_failure_message: None,
             review_failure: None,
+            failed_cloud_pending: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             verify_offer: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2349,6 +2396,7 @@ fn paint_steam_failure_pill(
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum FailureAction {
     Retry,
+    PlayAfterCloudFailure,
     Verify,
     RecheckFamily,
     ShowTechnical,
@@ -2359,7 +2407,7 @@ enum FailureAction {
 
 impl FailureAction {
     fn label(self) -> &'static str {
-        match self { Self::Retry => t!("Retry"), Self::Verify => t!("Verify integrity of game files"), Self::RecheckFamily => t!("Check family copy availability"),
+        match self { Self::Retry => t!("Retry"), Self::PlayAfterCloudFailure => cloud_failure_action_label(), Self::Verify => t!("Verify integrity of game files"), Self::RecheckFamily => t!("Check family copy availability"),
             Self::ShowTechnical => t!("Show details"), Self::HideTechnical => t!("Hide details"), Self::Close => t!("Close") }
     }
 }
@@ -2485,7 +2533,8 @@ impl FailureFocus {
         let armed = frame > *self.opened_frame.get_or_insert(frame);
         let rows = [FailureAction::Retry, secondary.unwrap_or(FailureAction::Verify), FailureAction::Close];
         let enabled = |a| match a { FailureAction::Retry=>retryable,
-            FailureAction::Verify | FailureAction::RecheckFamily | FailureAction::ShowTechnical | FailureAction::HideTechnical=>secondary == Some(a), FailureAction::Close=>true };
+            FailureAction::Verify | FailureAction::RecheckFamily | FailureAction::ShowTechnical | FailureAction::HideTechnical
+                 | FailureAction::PlayAfterCloudFailure => secondary == Some(a), FailureAction::Close=>true };
         let mut current = rows.iter().position(|&a| a==self.selected && enabled(a)).unwrap_or(2);
         let old_valid = enabled(self.selected);
         if dir < 0 {
@@ -3355,7 +3404,17 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
         (Some(previous), Some(current)) => Some(format!("{previous}\n{current}")),
         (previous, current) => previous.or_else(|| current.map(str::to_owned)),
     };
-    let secondary = if recheckable { Some(FailureAction::RecheckFamily) }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let cloud_family_clear = family_block.is_none();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let cloud_family_clear = true;
+    let cloud_offer = (!waiting && !prefix_blocked && !device_denied && !device_blocked && cloud_family_clear)
+        .then(|| cloud_failure_offer(app)).flatten();
+    if cloud_offer.is_some() {
+        guidance = Some(cloud_failure_risk().to_owned());
+    }
+    let secondary = if cloud_offer.is_some() { Some(FailureAction::PlayAfterCloudFailure) }
+        else if recheckable { Some(FailureAction::RecheckFamily) }
         else if verifyable { Some(FailureAction::Verify) } else { None };
     let (pointer_down, pointer_released) = ctx.input(|i| (i.pointer.any_down(), i.pointer.any_released()));
     let mut failure = app.launch_popup.as_ref().expect("checked failure popup").failure_focus;
@@ -3494,7 +3553,8 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                         if button.enabled && ui.is_enabled() {
                             match button.action {
                                 FailureAction::Retry => buttons.rects.retry = Some(rect),
-                                FailureAction::Verify | FailureAction::RecheckFamily | FailureAction::ShowTechnical | FailureAction::HideTechnical => buttons.rects.verify = Some(rect),
+                                FailureAction::Verify | FailureAction::RecheckFamily | FailureAction::ShowTechnical | FailureAction::HideTechnical
+                                    | FailureAction::PlayAfterCloudFailure => buttons.rects.verify = Some(rect),
                                 FailureAction::Close => buttons.rects.close = Some(rect),
                             }
                             if focused_button {
@@ -3562,9 +3622,15 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
             frame, focused && retryable && !device_gate_changed && !offline_retry_changed,
             keys.down, keys.released, pointer_down, pointer_released,
         );
+        let cloud_arm = cloud_offer.is_some() && failure.steam_confirm_allowed(
+            frame, focused && !keys.reading_gesture, keys.down, keys.released, pointer_down, pointer_released,
+        );
         let previous = failure.selected;
-        let action = failure.step_options(frame, retryable, verifyable, keys.direction, keys.accept, keys.back)
-            .filter(|a| *a != FailureAction::Retry || !offline_recovery || keys.fresh || pad.1);
+        let legacy_secondary = if cloud_offer.is_some() { Some(FailureAction::PlayAfterCloudFailure) }
+            else { verifyable.then_some(FailureAction::Verify) };
+        let action = failure.step_secondary(frame, retryable, legacy_secondary, keys.direction, keys.accept, keys.back)
+            .filter(|a| *a != FailureAction::Retry || !offline_recovery || keys.fresh || pad.1)
+            .filter(|a| *a != FailureAction::PlayAfterCloudFailure || (cloud_arm && keys.direction == 0 && (keys.fresh || pad.1)));
         let selected = failure.selected;
         if selected != previous { nav_sound::play_with_policy(Cue::FocusMove, policy); }
         let modal = w::modal(ctx, modal_id).show(ctx, |ui| {
@@ -3590,14 +3656,14 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
             ui.add_space(14.0 * s);
             let mut clicked = None;
             ui.horizontal_wrapped(|ui| {
-                for item in [FailureAction::Retry, FailureAction::Verify, FailureAction::Close] {
+                for item in [FailureAction::Retry, legacy_secondary.unwrap_or(FailureAction::Verify), FailureAction::Close] {
                     if item == FailureAction::Retry && !retryable && !prefix_blocked && !device_blocked { continue; }
                     if item == FailureAction::Verify && !verifyable { continue; }
                     let enabled = item != FailureAction::Retry || retryable;
                     let label = if item == FailureAction::Close { close_label } else { item.label() };
                     let on = enabled && selected == item;
                     let response = popup_pill_button(ui, &t, label, false, on, enabled, s);
-                    if on && item != FailureAction::Verify {
+                    if on && matches!(item, FailureAction::Retry | FailureAction::Close) {
                         crate::bigpicture::record_launch_failure_focus(app, ui, &response, item == FailureAction::Retry);
                     }
                     if enabled && focused && response.clicked() { clicked = Some(item); }
@@ -3607,7 +3673,8 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
         });
         (if focused && modal.should_close() { Some(FailureAction::Close) }
         else { merge_failure_actions(action, modal.inner)
-            .filter(|a| *a != FailureAction::Retry || retry_armed) }, false)
+            .filter(|a| *a != FailureAction::Retry || retry_armed)
+            .filter(|a| *a != FailureAction::PlayAfterCloudFailure || cloud_arm) }, false)
     };
     let Some(popup) = app.launch_popup.as_mut().filter(|p|
         failure_action_owner(p, &app.state, app_id, instance, review_origin)) else { return };
@@ -3620,6 +3687,11 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     // The awaiting card owns only Back/Close, never another Retry.
     if waiting && action != FailureAction::Close { return; }
     match action {
+        FailureAction::PlayAfterCloudFailure => {
+            if let Some(ticket) = &cloud_offer {
+                submit_cloud_failure_offer(app, instance, ticket);
+            }
+        }
         FailureAction::ShowTechnical | FailureAction::HideTechnical => {
             // Same exact popup/current actor still owns this non-launch action.
             // Verify/recheck keep priority; no action reaches the client.
@@ -5009,6 +5081,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
     }
     let t = app.prefs.theme.clone();
     let (app_id, name, instance) = (p.app_id, p.name.clone(), p.instance);
+    let cloud_offer = cloud_failure_offer(app);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let cancel_scope = p.native_cancel_scope(&app.launch_progress, &app.state);
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -5019,12 +5092,13 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
     }
     let builder = egui::ViewportBuilder::default()
         .with_title(t!("Launching {name}", name = name))
-        .with_inner_size([440.0, 170.0])
+        .with_inner_size([440.0, if cloud_offer.is_some() { 218.0 } else { 170.0 }])
         .with_resizable(false)
         .with_decorations(false)
         .with_always_on_top();
     let mut close = false;
     let mut stop = false;
+    let mut continue_local = false;
     ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("launch-popup"), builder, |ui, _| {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(t.chrome).stroke(Stroke::new(1.0, t.border)).inner_margin(Margin::same(18)))
@@ -5056,7 +5130,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
                                     i18n::language() == i18n::Lang::SimplifiedChinese);
                                 let label = format!("{}  {}", icons::WARNING, headline);
                                 ui.add(egui::Label::new(w::text(label, 13.0, t.danger)).wrap());
-                                if let Some(guide) = guide {
+                                if let Some(guide) = cloud_offer.as_ref().map(|_| cloud_failure_risk().to_owned()).or(guide) {
                                     ui.add(egui::Label::new(w::text(guide, 12.0, t.text_dim)).wrap());
                                 }
                             }
@@ -5068,6 +5142,12 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
                     ui.horizontal(|ui| {
                         if w::button(ui, &t, None, t!("Close"), w::Kind::Ghost, w::Size::Sm).clicked() {
                             close = true;
+                        }
+                        if cloud_offer.is_some()
+                            && ui.push_id(("failed-cloud-continue", instance), |ui|
+                                w::button(ui, &t, Some(icons::PLAY), cloud_failure_action_label(), w::Kind::Danger, w::Size::Sm)).inner.clicked()
+                        {
+                            continue_local = true;
                         }
                         let launching = match app.launch_popup.as_ref().map(|p| &p.stage) {
                             Some(Stage::Launching) => true,
@@ -5098,6 +5178,8 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
     }
     if close {
         app.launch_popup = None;
+    } else if continue_local && let Some(ticket) = &cloud_offer {
+        submit_cloud_failure_offer(app, instance, ticket);
     }
 }
 

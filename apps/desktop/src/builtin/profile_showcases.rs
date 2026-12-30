@@ -794,20 +794,28 @@ fn game_collector(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, s: &Showca
 fn review(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, s: &Showcase) {
     let Some(app) = s.slots.iter().map(|x| x.app_id).find(|a| *a != 0) else { return };
     let found = ctx.state.reviews.get(&(id, 1)).and_then(|r| r.as_ref().ok()).and_then(|r| r.items.iter().find(|x| x.app_id == app).cloned());
-    ui.horizontal_top(|ui| {
-        game_header(ui, t, ctx, app, vec2(184.0, 69.0));
-        ui.add_space(8.0);
-        ui.vertical(|ui| {
-            ui.label(w::text_semibold(game_name(ctx, id, app), 16.0, t.text));
-            if let Some(r) = &found {
-                let (icon, label, color) = if r.recommended { (icons::THUMBS_UP, t!("Recommended|review"), t.online) } else { (icons::THUMBS_DOWN, t!("Not Recommended"), t.danger) };
-                ui.label(w::text(format!("{icon}  {label}"), 14.0, color));
-                if !r.hours.is_empty() {
-                    ui.label(w::text(&r.hours, 12.0, t.text_faint));
-                }
+    let meta = |ui: &mut Ui, ctx: &mut Ctx| {
+        ui.add(egui::Label::new(w::text_semibold(game_name(ctx, id, app), 16.0, t.text)).wrap());
+        if let Some(r) = &found {
+            let (icon, label, color) = if r.recommended { (icons::THUMBS_UP, t!("Recommended|review"), t.online) } else { (icons::THUMBS_DOWN, t!("Not Recommended"), t.danger) };
+            ui.add(egui::Label::new(w::text(format!("{icon}  {label}"), 14.0, color)).wrap());
+            if !r.hours.is_empty() {
+                ui.add(egui::Label::new(w::text(&r.hours, 12.0, t.text_faint)).wrap());
             }
+        }
+    };
+    let header = header_size_for_width(ui.available_width(), 184.0);
+    if ui.available_width() < header.x + 128.0 {
+        game_header(ui, t, ctx, app, header);
+        ui.add_space(6.0);
+        meta(ui, ctx);
+    } else {
+        ui.horizontal_top(|ui| {
+            game_header(ui, t, ctx, app, header);
+            ui.add_space(8.0);
+            ui.vertical(|ui| meta(ui, ctx));
         });
-    });
+    }
     if let Some(r) = found {
         ui.add_space(8.0);
         let text: String = r.text.chars().take(600).collect();

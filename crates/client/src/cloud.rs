@@ -2256,13 +2256,60 @@ pub(crate) async fn sync_reviewed_with_quota(
     claim: &Result<crate::offline::Claim, &'static str>,
     automatic: bool,
 ) -> (CloudReport, Option<u64>) {
+    let (report, limit, _) = sync_reviewed_with_initial_status(
+        conn, t, mode, keep_local, keep_cloud, valid, review, claim, automatic,
+    ).await;
+    (report, limit)
+}
+
+/// The additional in-process flag is only a typed transient listing failure
+/// at the pre-transfer edge. It is not a conflict choice or permission.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sync_reviewed_with_initial_status(
+    conn: &Connection,
+    t: &Target,
+    mode: Mode,
+    keep_local: &[String],
+    keep_cloud: &[String],
+    valid: &(dyn Fn() -> bool + Sync),
+    review: &mut Review,
+    claim: &Result<crate::offline::Claim, &'static str>,
+    automatic: bool,
+) -> (CloudReport, Option<u64>, bool) {
     let mut limit = None;
+    let mut pre_transfer_timeout = false;
     let report = sync_reviewed_inner_with_quota(
-        CloudTransport::Live(conn), t, mode, keep_local, keep_cloud, valid, review, claim, automatic, &mut limit,
+        CloudTransport::Live(conn), t, mode, keep_local, keep_cloud, valid, review, claim, automatic,
+        &mut limit, &mut pre_transfer_timeout,
     ).await;
     let report = finish_live_check(mode, conn.is_closed(), report);
     let fresh = mode == Mode::Check && report.errors.is_empty() && !report.review_changed;
-    (report, fresh.then_some(limit).flatten())
+    (report, fresh.then_some(limit).flatten(), pre_transfer_timeout)
+}
+
+fn initial_listing_failure_can_offer_local(
+    mode: Mode, automatic: bool, kind: CloudErrorKind, roots_current: bool,
+    no_pending_claim: bool, live_grant: bool,
+) -> bool {
+    mode == Mode::Download && !automatic && kind == CloudErrorKind::Transient
+        && roots_current && no_pending_claim && live_grant
+}
+
+#[test]
+fn only_first_transient_listing_failure_offers_unsynced_local_play() {
+    for mode in [Mode::Download, Mode::Sync, Mode::Check, Mode::Upload] {
+        for kind in [CloudErrorKind::Transient, CloudErrorKind::Fatal, CloudErrorKind::Cancelled] {
+            for flags in 0..16 {
+                let automatic = flags & 1 != 0;
+                let roots_current = flags & 2 != 0;
+                let no_pending_claim = flags & 4 != 0;
+                let live_grant = flags & 8 != 0;
+                assert_eq!(initial_listing_failure_can_offer_local(
+                    mode, automatic, kind, roots_current, no_pending_claim, live_grant,
+                ), mode == Mode::Download && kind == CloudErrorKind::Transient && flags == 14);
+            }
+        }
+    }
 }
 
 fn finish_live_check(mode: Mode, connection_closed: bool, mut report: CloudReport) -> CloudReport {
@@ -2291,8 +2338,10 @@ async fn sync_reviewed_inner(
     automatic: bool,
 ) -> CloudReport {
     let mut ignored_limit = None;
+    let mut ignored_initial_failure = false;
     sync_reviewed_inner_with_quota(
         transport, t, mode, keep_local, keep_cloud, valid, review, claim, automatic, &mut ignored_limit,
+        &mut ignored_initial_failure,
     ).await
 }
 
@@ -2308,6 +2357,7 @@ async fn sync_reviewed_inner_with_quota(
     claim: &Result<crate::offline::Claim, &'static str>,
     automatic: bool,
     quota_limit: &mut Option<u64>,
+    pre_transfer_timeout: &mut bool,
 ) -> CloudReport {
     // quota_bytes records ONLY a server readout; PICS remains an independent source.
     let mut report = CloudReport { app_id: t.app_id, finished: now(), ..Default::default() };
@@ -2358,6 +2408,10 @@ async fn sync_reviewed_inner_with_quota(
                     return report;
                 }
                 Err(e) => {
+                    *pre_transfer_timeout = initial_listing_failure_can_offer_local(
+                        mode, automatic, e.kind, matches!(&roots, Ok(Ok(_))),
+                        matches!(claim, Claim::Absent), valid() && !conn.is_closed(),
+                    );
                     report.errors.push((String::new(), format!("Couldn't reach Steam Cloud: {}", e.message)));
                     return report;
                 }

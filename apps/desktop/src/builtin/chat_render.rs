@@ -230,6 +230,8 @@ pub(crate) fn clear_account_ui(ctx: &egui::Context) {
         data.remove_by_type::<egui::text_edit::TextEditState>();
         data.remove_by_type::<client::ChatAttachment>();
         data.remove_by_type::<super::chat_image_picker::ImagePicker>();
+        data.remove_by_type::<super::chat_image_picker::ImageDrafts>();
+        data.remove_by_type::<super::chat_image_picker::AttachmentPaint>();
     });
 }
 

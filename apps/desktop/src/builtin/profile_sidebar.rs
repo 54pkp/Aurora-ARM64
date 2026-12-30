@@ -378,6 +378,7 @@ impl Profile {
                 return;
             }
         };
+        let open_id = egui::Id::unique(("mutual-friends", id, self.surface_generation, self.alias_menu_epoch));
         panel(ui, t, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             // Level, featured badge and Edit Profile sit in the header, like
@@ -389,7 +390,7 @@ impl Profile {
             // Badges: the four Steam shows (newest first).
             if let Some(c) = page.counts.iter().find(|c| c.key == "badges") {
                 ui.add_space(14.0);
-                count_header(ui, t, ctx, id, mine, c);
+                self.count_header(ui, t, ctx, id, mine, c);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     for b in page.badges.iter().take(4) {
@@ -407,12 +408,12 @@ impl Profile {
             // The other count links.
             ui.add_space(10.0);
             for c in page.counts.iter().filter(|c| !matches!(c.key.as_str(), "badges" | "groups" | "friends")) {
-                count_header(ui, t, ctx, id, mine, c);
+                self.count_header(ui, t, ctx, id, mine, c);
             }
             // Groups.
             if let Some(c) = page.counts.iter().find(|c| c.key == "groups") {
                 ui.add_space(14.0);
-                count_header(ui, t, ctx, id, mine, c);
+                self.count_header(ui, t, ctx, id, mine, c);
                 in_common(ui, t, ctx, &page.groups_in_common);
                 for g in &page.groups {
                     let resp = ui
@@ -441,7 +442,7 @@ impl Profile {
             // Friends: Steam's top 6, highest level first.
             if let Some(c) = page.counts.iter().find(|c| c.key == "friends") {
                 ui.add_space(14.0);
-                count_header(ui, t, ctx, id, mine, c);
+                self.count_header(ui, t, ctx, id, mine, c);
                 if !page.friends_in_common.is_empty() {
                     let html = &page.friends_in_common;
                     let html = if let Some(start) = html.find("<a ") {
@@ -450,7 +451,7 @@ impl Profile {
                         } else { html.clone() }
                     } else { html.clone() };
                     if ui::steam_text::show(ui, t, &html, ui::steam_text::Mode::Markup, 12.5, t.text_dim).is_some() {
-                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(("mutual-friends", id)), true));
+                        ui.ctx().data_mut(|d| d.insert_temp(open_id, true));
                     }
                     ui.add_space(4.0);
                 }
@@ -461,10 +462,9 @@ impl Profile {
                 }
             }
         });
-        let open_id = egui::Id::unique(("mutual-friends", id));
         if ui.ctx().data(|d| d.get_temp::<bool>(open_id).unwrap_or(false)) {
             let mut close = false;
-            let modal = w::modal(ui.ctx(), egui::Id::unique(("mutual-friends-modal", id))).show(ui.ctx(), |ui| {
+            let modal = w::modal(ui.ctx(), open_id.with("modal")).show(ui.ctx(), |ui| {
                 ui.set_width(ui.available_width().min(820.0));
                 ui.horizontal(|ui| {
                     ui.label(w::text_bold(t!("Friends in Common"), 20.0, t.text));
@@ -749,80 +749,84 @@ fn in_common(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, html: &str) {
     ui.add_space(4.0);
 }
 
-/// "Games 124" as Steam writes it: the label, then the count large and dim.
-fn count_header(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, mine: bool, c: &model::PageCount) {
-    let resp = ui
-        .horizontal(|ui| {
-            ui.label(w::text(&c.label, 14.5, t.text));
-            if let Some(n) = c.count {
-                ui.label(w::text(n.to_string(), 22.0, t.text_dim));
-            }
-        })
-        .response
-        .interact(Sense::click());
-    let files = |kind: &str| Link::Page("user_files", Some(format!("{id}/{kind}")));
-    let link = match c.key.as_str() {
-        "badges" => Link::Section(Section::Badges),
-        "games" => Link::Section(Section::Games),
-        "reviews" => Link::Section(Section::Reviews),
-        "groups" => Link::Section(Section::Groups),
-        "inventory" => Link::Page("inventory", Some(id.to_string())),
-        "screenshots" => files("screenshots"),
-        "artwork" => files("artwork"),
-        "videos" => files("videos"),
-        "workshop" => files("workshop"),
-        "guides" => files("guides"),
-        "friends" if mine => Link::Page("community", None),
-        _ => Link::Web(c.url.clone()),
-    };
-    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+impl Profile {
+    /// "Games 124" as Steam writes it: the label, then the count large and dim.
+    fn count_header(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, mine: bool, c: &model::PageCount) {
+        let resp = ui.push_id(("profile-count", id, &c.key, &c.url), |ui| ui
+            .horizontal(|ui| {
+                ui.label(w::text(&c.label, 14.5, t.text));
+                if let Some(n) = c.count {
+                    ui.label(w::text(n.to_string(), 22.0, t.text_dim));
+                }
+            })
+            .response
+            .interact(Sense::click())).inner;
+        let files = |kind: &str| Link::Page("user_files", Some(format!("{id}/{kind}")));
+        let link = match c.key.as_str() {
+            "badges" => Link::Section(Section::Badges),
+            "games" => Link::Section(Section::Games),
+            "reviews" => Link::Section(Section::Reviews),
+            "groups" => Link::Section(Section::Groups),
+            "inventory" => Link::Page("inventory", Some(id.to_string())),
+            "screenshots" => files("screenshots"),
+            "artwork" => files("artwork"),
+            "videos" => files("videos"),
+            "workshop" => files("workshop"),
+            "guides" => files("guides"),
+            "friends" if mine => Link::Page("community", None),
+            _ => Link::Web(c.url.clone()),
+        };
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
         match link {
-            Link::Page(page, arg) => ctx.navigate(page, arg),
-            Link::Section(s) => ctx.navigate("profile", Some(format!("{id}/{}", s.slug()))),
-            Link::Web(url) => {
-                crate::links::open_page(ui.ctx(), &url);
+            Link::Section(s) if self.press_profile_list_link(&resp, s) => {
+                ctx.navigate("profile", Some(format!("{id}/{}", s.slug())));
             }
+            Link::Page(page, arg) if resp.clicked() => ctx.navigate(page, arg),
+            Link::Web(url) if resp.clicked() => crate::links::open_page(ui.ctx(), &url),
+            _ => {}
         }
     }
 }
 
 fn friend_row(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, f: &PageFriend) {
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(r, t.corner_small(), t.surface_hover.gamma_multiply(0.6));
-    }
-    let color = status_color(t, &f.status);
-    let av = Rect::from_min_size(r.min + vec2(2.0, 6.0), vec2(36.0, 36.0));
-    match &f.avatar {
-        Some(u) => {
-            if !w::paint_cover(ui, av, u, CornerRadius::same(2)) {
-                w::skeleton(ui, t, av, CornerRadius::same(2));
-            }
+    ui.push_id(("profile-friend", f.steam_id), |ui| {
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(r, t.corner_small(), t.surface_hover.gamma_multiply(0.6));
         }
-        None => w::placeholder(ui, t, av, "", CornerRadius::same(2)),
-    }
-    ui.painter().rect_stroke(av, CornerRadius::same(2), Stroke::new(1.5, color), egui::StrokeKind::Outside);
-    let x = av.right() + 10.0;
-    let max_w = (r.right() - 48.0 - x).max(40.0);
-    let galley = |s: &str, size: f32, c: Color32| {
-        let mut job = egui::text::LayoutJob::simple_singleline(s.to_string(), w::font(size), c);
-        job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
-        ui.painter().layout_job(job)
-    };
-    let name = galley(&f.name, 13.0, if f.status == "offline" { t.text_dim } else { color });
-    let mut y = r.top() + 5.0;
-    ui.painter().galley(pos2(x, y), name, t.text);
-    for line in f.lines.iter().take(2) {
-        y += 14.0;
-        ui.painter().galley(pos2(x, y), galley(line, 11.5, if f.status == "offline" { t.text_faint } else { color }), t.text);
-    }
-    // Level on the right, like Steam.
-    let lr = Rect::from_center_size(pos2(r.right() - 20.0, r.center().y), vec2(34.0, 34.0));
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(lr).layout(Layout::left_to_right(Align::Center)));
-    if f.level > 0 { level_badge(&mut child, t, f.level); }
-    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-        ctx.navigate("profile", Some(f.steam_id.to_string()));
-    }
+        let color = status_color(t, &f.status);
+        let av = Rect::from_min_size(r.min + vec2(2.0, 6.0), vec2(36.0, 36.0));
+        match &f.avatar {
+            Some(u) => {
+                if !w::paint_cover(ui, av, u, CornerRadius::same(2)) {
+                    w::skeleton(ui, t, av, CornerRadius::same(2));
+                }
+            }
+            None => w::placeholder(ui, t, av, "", CornerRadius::same(2)),
+        }
+        ui.painter().rect_stroke(av, CornerRadius::same(2), Stroke::new(1.5, color), egui::StrokeKind::Outside);
+        let x = av.right() + 10.0;
+        let max_w = (r.right() - 48.0 - x).max(40.0);
+        let galley = |s: &str, size: f32, c: Color32| {
+            let mut job = egui::text::LayoutJob::simple_singleline(s.to_string(), w::font(size), c);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
+            ui.painter().layout_job(job)
+        };
+        let name = galley(&f.name, 13.0, if f.status == "offline" { t.text_dim } else { color });
+        let mut y = r.top() + 5.0;
+        ui.painter().galley(pos2(x, y), name, t.text);
+        for line in f.lines.iter().take(2) {
+            y += 14.0;
+            ui.painter().galley(pos2(x, y), galley(line, 11.5, if f.status == "offline" { t.text_faint } else { color }), t.text);
+        }
+        // Level on the right, like Steam.
+        let lr = Rect::from_center_size(pos2(r.right() - 20.0, r.center().y), vec2(34.0, 34.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(lr).layout(Layout::left_to_right(Align::Center)));
+        if f.level > 0 { level_badge(&mut child, t, f.level); }
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            ctx.navigate("profile", Some(f.steam_id.to_string()));
+        }
+    });
 }
 
 fn recent_game(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, g: &RecentGame) {
