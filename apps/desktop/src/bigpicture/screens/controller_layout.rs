@@ -494,8 +494,13 @@ fn scoped_template_badges(scope: &PersonalScope, origin: &PersonalOrigin,
         let PersonalContent::Preview(layout) = &record.content else { return None; };
         // A modified snapshot or a different document/selection generation
         // does not certify this exact unmodified catalog descriptor.
-        (snapshot_template_supported(layout.template_id)
-            && *layout == GameControllerLayout::for_app(scope.app, layout.template_id))
+        let mut expected = GameControllerLayout::for_personal_template(scope, layout.template_id);
+        // Pre-grip snapshots remain valid unmodified descriptors; do not rewrite
+        // them or treat a changed explicit mapping as the catalog preset.
+        if layout.back_paddles.is_none() {
+            expected.back_paddles = None;
+        }
+        (snapshot_template_supported(layout.template_id) && *layout == expected)
             .then_some(layout.template_id)
     }).collect()
 }
@@ -2242,6 +2247,12 @@ fn build_action_layer_engine(layout: &GameControllerLayout) -> ActionLayerEngine
         let _ = engine.push_layer("NintendoABXY");
     }
     engine
+}
+
+fn template_back_paddles_summary(paddles: templates::BackPaddleSnapshot) -> String {
+    let [l4, r4, l5, r5] = [paddles.l4, paddles.r4, paddles.l5, paddles.r5]
+        .map(|action| preset_action_label(action.label()));
+    format!("L4: {l4}   R4: {r4}   L5: {l5}   R5: {r5}")
 }
 
 fn action_layers_summary(layout: &GameControllerLayout) -> String {
@@ -13510,6 +13521,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                         note(ui, f, &mut y, t!("Source layout unavailable"));
                                         if let PersonalContent::Preview(layout) = &record.content {
                                             note(ui, f, &mut y, &action_layers_summary(layout));
+                                            if let Some(paddles) = layout.back_paddles {
+                                                note(ui, f, &mut y, &template_back_paddles_summary(paddles));
+                                            }
                                         }
                                     }
                                     let row = rect(y);
@@ -13730,7 +13744,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             }
             View::TemplatePreview(tpl_id) => {
                 let tpl = tpl_id.template();
-                let preview_layout = GameControllerLayout::for_app(id, tpl_id);
+                let preview_layout = picker.personal_proof.as_ref()
+                    .filter(|proof| personal_ready && proof.visit == scope)
+                    .map(|proof| GameControllerLayout::for_personal_template(&proof.scope, tpl_id))
+                    .unwrap_or_else(|| GameControllerLayout::for_app(id, tpl_id));
                 note(ui, f, &mut y, i18n::tr(tpl.name_en));
                 note(ui, f, &mut y, i18n::tr(tpl.description_en));
                 if snapshot_template_supported(tpl_id) {
@@ -13778,6 +13795,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         personal_save::open_template_copy(&mut picker, bp, ui, f, scope);
                     }
                     for binding in &tpl.bindings {
+                        if binding.source == templates::InputSource::BackGrip
+                            && let Some(paddles) = preview_layout.back_paddles
+                        {
+                            note(ui, f, &mut y, &template_back_paddles_summary(paddles));
+                            continue;
+                        }
                         let line = format!(
                             "{}  →  {}",
                             i18n::tr(binding.source.label_en()),
