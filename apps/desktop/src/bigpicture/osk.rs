@@ -13258,12 +13258,14 @@ mod tests {
                 state.focus.current = Some(keys[0].0);
                 let geometry = SteamOskGeometry::measure(
                     effective_steam_osk_scale(&ctx, screen, scale, &state), &state);
-                let frame = ctx.run_ui(egui::RawInput {
+                let mut frame = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), time: Some(now), ..Default::default()
                 }, |ui| {
                     assert!(draw_overlay(&mut state, ui, &Theme::default(), scale, screen, now,
                         "Done", OskInput::default()).is_empty());
                 });
+                // Headless layout test has no GPU renderer to apply texture uploads/frees.
+                frame.textures_delta.clear();
                 if now < 1.6 { continue; } // retained Area is live after a neutral frame
                 for (id, name) in keys {
                     let hit = w41_cap_rect(&state, id);

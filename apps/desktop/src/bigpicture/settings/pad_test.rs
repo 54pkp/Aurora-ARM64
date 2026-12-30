@@ -4382,7 +4382,7 @@ mod selection_tests {
                         host: Some(TestOrigin::WizardObserve), selected_back_only: true,
                         disconnected, ..View::default()
                     };
-                    let _ = ctx.run_ui(egui::RawInput {
+                    let mut output = ctx.run_ui(egui::RawInput {
                         screen_rect: Some(screen), ..Default::default()
                     }, |ui| {
                         assert_eq!(display::draw_with_gyro(
@@ -4390,6 +4390,8 @@ mod selection_tests {
                             PadCalibration::default(), false, false, None,
                         ), (false, false, false));
                     });
+                    // Headless layout test has no GPU renderer to apply texture deltas.
+                    output.textures_delta.clear();
                     let back = ctx.read_response(Id::unique("close-controller-test")).unwrap();
                     assert!(back.rect.is_positive() && screen.contains_rect(back.rect));
                     assert!(ctx.read_response(Id::unique("pad-test-vibration")).is_none());
