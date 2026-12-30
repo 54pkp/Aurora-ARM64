@@ -1214,6 +1214,38 @@ fn live_property_language_access(
 
 // The Keep entry is not a second language. Still let an existing override
 // (including one the catalog no longer offers) be explicitly cleared.
+fn installed_writes_ready(idle: bool, hold: Option<game_language::LanguageHold>) -> bool {
+    idle && hold.is_none()
+}
+
+#[test]
+fn w53_installed_files_language_hold_blocks_writes_before_download_projection() {
+    use game_language::LanguageHold::{Downloading, QueuedOrPaused};
+    for hold in [Downloading, QueuedOrPaused] {
+        assert!(!installed_writes_ready(true, Some(hold)));
+    }
+    assert!(!installed_writes_ready(false, None));
+    assert!(installed_writes_ready(true, None));
+}
+
+fn property_language_receipt_caption(
+    receipt: Option<&'static str>, unavailable: Option<&'static str>,
+) -> Option<&'static str> {
+    receipt.map(i18n::tr).or(unavailable)
+}
+
+#[test]
+fn w53_properties_general_displays_live_language_receipt_without_changing_access() {
+    let blocked = Some(t!("Wait for the download to finish first."));
+    assert_eq!(property_language_receipt_caption(Some("Download requested"), blocked),
+        Some(t!("Download requested")));
+    assert_eq!(property_language_receipt_caption(Some("Added to downloads"), blocked),
+        Some(t!("Added to downloads")));
+    assert_eq!(property_language_receipt_caption(Some("Download failed"), None),
+        Some(t!("Download failed")));
+    assert_eq!(property_language_receipt_caption(None, blocked), blocked);
+}
+
 fn property_language_single_choice(saved: &str, catalog: Option<&[String]>) -> bool {
     saved.is_empty() && catalog.is_some_and(|choices| choices.len() == 1)
 }
@@ -9273,6 +9305,15 @@ fn draw_properties_inner(
     let fresh_visit = bp.manage.app_id != Some(id);
     bp.manage
         .refresh_if_needed(id, installed.as_ref(), &f.app.local.libraries, op_busy);
+    let language_visit = Id::unique(("properties-language-receipt", f.app.state.steam_id,
+        f.app.state.launch_epoch, id, bp.page_since.to_bits(), bp.page_focus_epoch,
+        ui.ctx().viewport_id()));
+    let language_job = game_language::poll_language_progress(
+        bp, f, ui, id, has_manage_snapshot.then_some(snap.language.as_str()), language_visit,
+    );
+    if let Some(note) = language_job.toast {
+        f.actions.push(extensions::Action::Toast(note.to_owned()));
+    }
     let language_owner = identity::viewer(&f.app.state).filter(|_| !f.app.demo);
     let installed_language = bp.manage.proven_language(owned.as_ref(),installed.as_ref(),language_owner);
     let observed_language = owned.as_ref().zip(installed.as_ref()).and_then(|(app, copy)|
@@ -9412,8 +9453,8 @@ fn draw_properties_inner(
     if bp.manage.confirm_uninstall {
         if let Some(game) = primary_copy {
             let uninst_id = Id::unique(("bp-manage-uninst", id));
-            let locked = op_busy || running || launch_pending || snap.uninstalling
-                || f.app.state.launching == Some(id);
+            let locked = !installed_writes_ready(language_write_ready, active_language_hold)
+                || snap.uninstalling;
             let spec = super::modals::uninstall_confirm_spec(
                 id, &name, &ui::bytes(game.size_on_disk), game.install_dir.display().to_string(), locked,
             );
@@ -10235,6 +10276,7 @@ fn draw_properties_inner(
         }),
         _ => None,
     };
+    let language_block_reason = property_language_receipt_caption(language_job.status, language_block_reason);
     let show_language = language_access != PropertyLanguageAccess::Hidden;
     let language_row = Id::unique(("bp-manage-language", id));
     let returned_opener = properties_picker_return_opener(bp, ui.ctx(), live_scope, f.app.state.launch_epoch);
