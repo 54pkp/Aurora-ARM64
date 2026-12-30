@@ -5787,6 +5787,17 @@ mod row_renderer {
                         y = r.bottom() + row_gap;
                     }
                     Row::Info { label, value } => {
+                        if steam_skin && steam_launcher && section == APPEARANCE && index == 0
+                            && super::startup_movie_cards::intro_heading(&label)
+                        {
+                            let layout = super::startup_movie_cards::IntroLayout::new(
+                                &q, width, control_scale, &label, &value,
+                                field_label_font.clone(), field_note_font.clone());
+                            let r = column.next(&mut y, layout.height, row_gap);
+                            layout.paint(&q, r, steam_skin_settings::COLOR_SETTING_LABEL,
+                                steam_skin_settings::COLOR_SETTING_SECONDARY);
+                            continue; // passive measured heading; no new focus/Act
+                        }
                         if steam_skin && steam_launcher && section == STORAGE
                             && let Some(card) = storage_first_cards.get(&value).filter(|card|
                                 card.title == label && card.row_key() == value)
@@ -6419,7 +6430,9 @@ mod row_renderer {
                         // existing visual policy. HC never changes permission.
                         let high_contrast = body_high_contrast && !account_fallback;
                         let readable_locked_reason = locked_auto_resolution_reason(
-                            steam_skin && steam_launcher, section, &key, enabled);
+                            steam_skin && steam_launcher, section, &key, enabled)
+                            || (steam_skin && steam_launcher && section == APPEARANCE && !enabled
+                                && super::startup_movie_cards::fixed_toggle_key(&key));
                         let toggle_label_col = |focused: bool| {
                             if steam_skin {
                                 ordinary_toggle_ink(enabled, focused, high_contrast, readable_locked_reason).0
