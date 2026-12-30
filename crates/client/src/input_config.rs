@@ -1756,6 +1756,7 @@ fn summarize_layout_document(doc: &LayoutDocument) -> (String, Vec<ActionSetSumm
 
     struct GroupInfo {
         mode: String,
+        output_joystick_right: bool,
         inputs: Vec<(String, Vec<String>)>,
         analog: Vec<String>,
     }
@@ -1770,6 +1771,10 @@ fn summarize_layout_document(doc: &LayoutDocument) -> (String, Vec<ActionSetSumm
             "group" => {
                 let id = o.str("id").unwrap_or_default().to_string();
                 let mode = o.str("mode").unwrap_or_default().to_string();
+                let output_joystick_right = o
+                    .obj("settings")
+                    .and_then(|s| s.str("output_joystick"))
+                    == Some("1");
                 let mut inputs = Vec::new();
                 if let Some(inp) = o.obj("inputs") {
                     for (name, item) in inp.iter() {
@@ -1788,7 +1793,7 @@ fn summarize_layout_document(doc: &LayoutDocument) -> (String, Vec<ActionSetSumm
                     .obj("gameactions")
                     .map(|ga| ga.iter().filter_map(|(_, a)| a.as_str()).take(MAX_ACTIONS_PER_INPUT).map(str::to_string).collect())
                     .unwrap_or_default();
-                groups.insert(id, GroupInfo { mode, inputs, analog });
+                groups.insert(id, GroupInfo { mode, output_joystick_right, inputs, analog });
             }
             "preset" => {
                 if sets.len() >= MAX_SUMMARY_SETS {
@@ -1821,6 +1826,37 @@ fn summarize_layout_document(doc: &LayoutDocument) -> (String, Vec<ActionSetSumm
                                 total_bindings += 1;
                                 total_actions += g.analog.len();
                                 bindings.push((source.to_string(), g.mode.clone(), g.analog.clone()));
+                            } else {
+                                let legacy_mode = match g.mode.as_str() {
+                                    "absolute_mouse" | "relative_mouse" | "mouse_joystick" => {
+                                        Some(Output::MouseMove.display_label())
+                                    }
+                                    "joystick_move"
+                                        if source.eq_ignore_ascii_case("left_joystick")
+                                            || source.eq_ignore_ascii_case("right_joystick")
+                                            || source.eq_ignore_ascii_case("left_trackpad")
+                                            || source.eq_ignore_ascii_case("right_trackpad") =>
+                                    {
+                                        let stick = if g.output_joystick_right {
+                                            Control::RightStick
+                                        } else {
+                                            Control::LeftStick
+                                        };
+                                        Some(Output::Pad(stick).display_label())
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(label) = legacy_mode {
+                                    if bindings.len() >= MAX_SUMMARY_BINDINGS_PER_SET
+                                        || total_bindings >= MAX_SUMMARY_TOTAL_BINDINGS
+                                        || total_actions.saturating_add(1) > MAX_SUMMARY_TOTAL_ACTIONS
+                                    {
+                                        break 'gsb;
+                                    }
+                                    total_bindings += 1;
+                                    total_actions += 1;
+                                    bindings.push((source.to_string(), g.mode.clone(), vec![label]));
+                                }
                             }
                             for (input_name, acts) in &g.inputs {
                                 if bindings.len() >= MAX_SUMMARY_BINDINGS_PER_SET
@@ -5742,6 +5778,83 @@ mod tests {
         assert_eq!(cfg2.back_paddles.remap_buttons([false, false, true, false]), 0x0000); // R5 -> Screenshot (non-XInput)
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w53_per_set_summary_collects_legacy_modes_and_preserves_gameactions() {
+        let vdf = r##""controller_mappings"
+{
+	"version"		"3"
+	"controller_type"		"controller_neptune"
+	"actions" { "InGame" { "title" "In-Game" } "Menu" { "title" "Menu" } }
+	"action_layers" { "Aim" { "title" "Aim Layer" } }
+	"group" { "id" "0" "mode" "four_buttons" "inputs" {
+		"button_a" { "activators" { "Full_Press" { "bindings" { "binding" "key_press KEY_SPACE, , " } } } }
+		"button_b" { "activators" { "Full_Press" { "bindings" { "binding" "unassigned, , " } } } }
+		"button_x" { "activators" { "Full_Press" { "bindings" { "binding" "game_action InGame interact, Interact, " } } } }
+	} }
+	"group" { "id" "1" "mode" "joystick_move" "inputs" {
+		"click" { "activators" { "Full_Press" { "bindings" { "binding" "pad L3, , " } } } }
+	} }
+	"group" { "id" "2" "mode" "joystick_move" "settings" { "output_joystick" "1" } "inputs" {
+		"click" { "activators" { "Full_Press" { "bindings" { "binding" "pad R3, , " } } } }
+	} }
+	"group" { "id" "3" "mode" "relative_mouse" }
+	"group" { "id" "4" "mode" "absolute_mouse" "inputs" {
+		"click" { "activators" { "Full_Press" { "bindings" { "binding" "mouse_button RIGHT, , " } } } }
+	} }
+	"group" { "id" "5" "mode" "mouse_joystick" }
+	"group" { "id" "6" "mode" "joystick_move" "gameactions" { "InGame" "Move" } }
+	"group" { "id" "7" "mode" "absolute_mouse" "gameactions" { "Menu" "Cursor" } }
+	"preset" { "id" "0" "name" "InGame" "group_source_bindings" {
+		"0" "button_diamond active"
+		"1" "left_joystick active"
+		"2" "right_joystick active"
+		"3" "gyro active"
+		"4" "right_trackpad active"
+		"5" "left_trackpad active"
+	} }
+	"preset" { "id" "1" "name" "Menu" "group_source_bindings" {
+		"6" "left_joystick active"
+		"7" "right_trackpad active"
+	} }
+	"preset" { "id" "2" "name" "Aim" "group_source_bindings" {
+		"3" "right_joystick active"
+	} }
+}"##;
+        let mut doc = LayoutDocument::parse(vdf).unwrap();
+        doc.set_authored_ordinary_binding("InGame", None, Control::LB, Some(&Output::Unassigned)).unwrap();
+        let (ct, sets) = parse_vdf_summary(&doc.write());
+        assert_eq!(ct, "controller_neptune");
+        assert_eq!(sets.len(), 3);
+
+        let has = |set: &ActionSetSummary, src: &str, field: &str, expected: &[&str]| {
+            set.bindings.iter().any(|(s, f, acts)| {
+                s == src && f == field && acts.iter().map(String::as_str).collect::<Vec<_>>() == expected
+            })
+        };
+
+        assert!(has(&sets[0], "left_joystick", "joystick_move", &["Pad: Left stick"]));
+        assert!(has(&sets[0], "left_joystick", "click", &["Pad: L3"]));
+        assert!(has(&sets[0], "right_joystick", "joystick_move", &["Pad: Right stick"]));
+        assert!(has(&sets[0], "right_joystick", "click", &["Pad: R3"]));
+        assert!(has(&sets[0], "gyro", "relative_mouse", &["Relative Mouse"]));
+        assert!(has(&sets[0], "right_trackpad", "absolute_mouse", &["Relative Mouse"]));
+        assert!(has(&sets[0], "right_trackpad", "click", &["Mouse: Right"]));
+        assert!(has(&sets[0], "left_trackpad", "mouse_joystick", &["Relative Mouse"]));
+        assert!(has(&sets[0], "button_diamond", "button_a", &["Key: Space"]));
+        assert!(has(&sets[0], "button_diamond", "button_b", &["Unassigned"]));
+        assert!(has(&sets[0], "button_diamond", "button_x", &["interact"]));
+        assert!(has(&sets[0], "switch", "left_bumper", &["Unassigned"]));
+
+        // Native gameactions must remain intact without legacy-mode duplication.
+        assert!(has(&sets[1], "left_joystick", "joystick_move", &["Move"]));
+        assert!(!has(&sets[1], "left_joystick", "joystick_move", &["Pad: Left stick"]));
+        assert!(has(&sets[1], "right_trackpad", "absolute_mouse", &["Cursor"]));
+        assert!(!has(&sets[1], "right_trackpad", "absolute_mouse", &["Relative Mouse"]));
+
+        assert!(sets[2].is_layer);
+        assert!(has(&sets[2], "right_joystick", "relative_mouse", &["Relative Mouse"]));
     }
 }
 
