@@ -7743,8 +7743,9 @@ fn paint_account_game_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, i
     let refresh_id = Id::unique(("bp-steam-game-privacy-refresh", id));
     if let Some((desired, dlc, opener)) = bp.manage.account_privacy.review_details() {
         let desired_label = if desired { t!("Mark as private") } else { t!("Unmark as private") };
-        let details = format!("{desired_label}\n{}\n{}: {dlc}",
+        let details = format!("{desired_label}\n{}\n{}\n{}: {dlc}",
             t!("This changes the game and its owned DLC on your Steam account. Local Aurora privacy is unchanged."),
+            t!("This does not change Steam profile visibility or Steam Networking."),
             t!("Owned DLC"));
         y += account_privacy_text(ui, text_at(y), clip, &details, s);
         let cancel_id = Id::unique(("bp-steam-game-privacy-cancel", id));
