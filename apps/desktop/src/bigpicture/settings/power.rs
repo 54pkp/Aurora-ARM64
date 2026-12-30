@@ -44,9 +44,6 @@ const CHARGE_SAVE_ERROR: &str = "aurora_power_charge_save_error";
 static CHARGE_REQUEST:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 static CHARGE_PREF_SERIAL:std::sync::Mutex<()>=std::sync::Mutex::new(());
 
-fn charge_save_error_visible(recorded: Option<(u64, u64)>, visit: u64, wake: u64) -> bool {
-    recorded == Some((visit, wake))
-}
 const CHARGE_CAP_TTL:Duration=Duration::from_secs(15);
 #[cfg(any(test, target_os = "linux"))]
 const CHARGE_UNAVAILABLE_RETRY: Duration = Duration::from_secs(3);
@@ -239,6 +236,18 @@ impl ChargeScope {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ChargeSaveFailure {
+    scope: ChargeScope,
+    readback: PowerPreferenceReadback,
+}
+
+impl ChargeSaveFailure {
+    fn is_current(self, scope: ChargeScope, readback: PowerPreferenceReadback, scope_live: bool) -> bool {
+        scope_live && self.scope == scope && self.readback.same_charge(readback)
+    }
+}
+
 #[derive(Clone)]
 struct ChargeGate {
     scope: ChargeScope,
@@ -403,12 +412,24 @@ impl ChargeView {
         }
     }
 }
-/// Do not substitute the writer probe for the shared passive publication,
-/// but withhold an old passive threshold until the current Settings probe
-/// corroborates it. A failed first read after resume never implies 100%.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn corroborated_passive_threshold(passive: Option<u8>, current: Option<u8>) -> Option<u8> {
     passive.filter(|pct| current == Some(*pct))
+}
+
+/// A new Settings source can precede the passive battery worker after a
+/// cable change. The old frame's equal percentage cannot corroborate it.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn passive_charge_display_for_source(
+    passive_pct: Option<u8>, current_pct: Option<u8>, phase: hardware_info::BatteryStatus,
+    passive_ac: Option<bool>, source: Option<IdlePowerSource>,
+) -> (Option<u8>, hardware_info::BatteryStatus, Option<bool>) {
+    if source.is_some_and(|source| passive_ac != Some(source == IdlePowerSource::Ac)) {
+        return (None, hardware_info::BatteryStatus::Unknown, None);
+    }
+    // The writer probe only corroborates the passive threshold. Never use
+    // it to fill a missing reading, including immediately after resume.
+    (corroborated_passive_threshold(passive_pct, current_pct), phase, passive_ac)
 }
 
 /// The displayed threshold originates in the same battery snapshot as the
@@ -416,18 +437,19 @@ fn corroborated_passive_threshold(passive: Option<u8>, current: Option<u8>) -> O
 fn active_charge_display(
     permitted: bool, pending: ChargePendingView,
     fallback: (Option<u8>, hardware_info::BatteryStatus),
-    battery: Option<&native_power::BatteryUiSnapshot>,
+    battery: Option<&native_power::BatteryUiSnapshot>, source: Option<IdlePowerSource>,
 ) -> (Option<u8>, hardware_info::BatteryStatus, Option<bool>) {
     use hardware_info::BatteryStatus;
     if !permitted || pending.blocks_edit() { return (None, BatteryStatus::Unknown, None); }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         let Some(battery) = battery else { return (None, BatteryStatus::Unknown, None); };
-        let threshold = corroborated_passive_threshold(battery.display.charge_limit, fallback.0);
-        (threshold, battery.phase, battery.display.power_source)
+        passive_charge_display_for_source(
+            battery.display.charge_limit, fallback.0, battery.phase, battery.display.power_source, source,
+        )
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    { let _ = battery; (fallback.0, fallback.1, None) }
+    { let _ = (battery, source); (fallback.0, fallback.1, None) }
 }
 
 impl ChargeJournal {
@@ -701,6 +723,12 @@ fn charge_control_note(
     } else {
         charge.message().to_owned()
     }
+}
+
+fn charge_pending_description(policy: armada_power::ChargeLimitPolicy) -> String {
+    let expected = policy.expected_readback_pct();
+    let pending = t!("Charge limit request pending");
+    format!("{pending}: {expected}%")
 }
 
 fn charge_recovery_mode(
@@ -1220,7 +1248,7 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     // it does not stand in for the common passive display publication.
     let (actual, status) = charge.readback(scope_live, pending);
     let (display_actual, display_status, display_ac) = active_charge_display(
-        !f.app.demo && charge_gate.current(), pending, (actual, status), Some(&battery));
+        scope_live, pending, (actual, status), Some(&battery), charge_scope.power.source);
     // Check `actual` from the live Settings probe so passive-worker lag after
     // resume, replug or vendor rejection never hides a real configured/effective mismatch.
     let note = charge_control_note(pending, saved, actual, &charge, enabled);
@@ -1275,7 +1303,7 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             });
         }
         let message = match view {
-            Pending => t!("Charge limit request pending").into(),
+            Pending => charge_pending_description(j.request.policy),
             Verifying => ChargeView::Waiting.message().into(),
             Expired => t!("Charge limit confirmation expired").into(),
             Outcome(Applied(v)) => format!("{}: {v}%", t!("Charge limit applied")),
@@ -1302,8 +1330,8 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         out.push(Row::Button{key:"power-charge-limit-retry".into(),icon:icons::POWER,label:label.into(),danger:false,checked:false,
             act:act(move|bp,f,ctx|charge_edit(bp,f,ctx,charge_scope,prefs,Some(cap),pol,pol,mode))});
     }
-    let save_error = ctx.data(|d| d.get_temp::<(u64, u64)>(Id::unique(CHARGE_SAVE_ERROR)));
-    if charge_save_error_visible(save_error, charge_scope.visit, charge_scope.wake) {
+    let save_error = ctx.data(|d| d.get_temp::<ChargeSaveFailure>(Id::unique(CHARGE_SAVE_ERROR)));
+    if save_error.is_some_and(|failure| failure.is_current(charge_scope, prefs, scope_live)) {
         out.push(Row::Info{label:t!("Battery charge limit").into(),value:t!("Charge limit preference write not confirmed").into()});
     }
     #[cfg(target_os = "linux")]
@@ -1889,12 +1917,17 @@ fn charge_edit(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context,scope:ChargeScope,
         update_preference_readback(ctx, |memo| memo.charge = observed);
         CHARGE_REQUEST.fetch_add(1,std::sync::atomic::Ordering::AcqRel);
         ctx.data_mut(|d| {
-            d.insert_temp(Id::unique(CHARGE_SAVE_ERROR), (scope.visit, scope.wake));
+            // The write did not confirm. Scope the message to the preference
+            // actually read after failure; a different power or preference
+            // generation must not inherit an old failure.
+            if let Some(readback) = d.get_temp::<PowerPreferenceReadback>(preference_key()) {
+                d.insert_temp(Id::unique(CHARGE_SAVE_ERROR), ChargeSaveFailure { scope, readback });
+            }
             d.remove::<ChargeJournal>(journal_key());
         });
         ctx.request_repaint();return;
     }
-    ctx.data_mut(|d| d.remove::<(u64, u64)>(Id::unique(CHARGE_SAVE_ERROR)));
+    ctx.data_mut(|d| d.remove::<ChargeSaveFailure>(Id::unique(CHARGE_SAVE_ERROR)));
     bp.settings.charge_limit_policy=next;
     update_preference_readback(ctx, |memo| memo.charge = Some(next));
     let ticket=CHARGE_REQUEST.fetch_add(1,std::sync::atomic::Ordering::AcqRel).wrapping_add(1);
@@ -2695,11 +2728,11 @@ mod w16_charge_pref_tests{
     fn w52_m24r_settings_display_retires_noncurrent_and_pending_observations() {
         use hardware_info::BatteryStatus::*;
         for status in [Charging, Full, NotCharging, Unknown] {
-            assert_eq!(active_charge_display(false, ChargePendingView::Idle, (Some(80), status), None),
+            assert_eq!(active_charge_display(false, ChargePendingView::Idle, (Some(80), status), None, None),
                 (None, Unknown, None));
-            assert_eq!(active_charge_display(true, ChargePendingView::Current, (Some(80), status), None),
+            assert_eq!(active_charge_display(true, ChargePendingView::Current, (Some(80), status), None, None),
                 (None, Unknown, None));
-            assert_eq!(active_charge_display(true, ChargePendingView::Retiring, (Some(80), status), None),
+            assert_eq!(active_charge_display(true, ChargePendingView::Retiring, (Some(80), status), None, None),
                 (None, Unknown, None));
         }
     }
@@ -2964,11 +2997,61 @@ mod w16_charge_pref_tests{
     }
 
     #[test]
-    fn w52_m27u_charge_save_error_retires_on_wake_or_reentry() {
-        assert!(charge_save_error_visible(Some((7, 3)), 7, 3));
-        assert!(!charge_save_error_visible(Some((7, 3)), 8, 3)); // page re-entry
-        assert!(!charge_save_error_visible(Some((7, 3)), 7, 4)); // suspend/resume
-        assert!(!charge_save_error_visible(None, 7, 3));
+    fn w53_m28y_save_failure_does_not_follow_new_input_or_preference_readback() {
+        use IdlePowerSource::{Ac, Battery};
+        let power = ChargePowerStamp { revision: 4, source: Some(Ac) };
+        let scope = ChargeScope { visit: 7, wake: 3, input: None, power };
+        let readback = PowerPreferenceReadback {
+            visit: 7, wake: 3, sampled: Instant::now(), charge_revision: 2, sleep_revision: 2,
+            charge: Some(Default::default()), sleep: None,
+        };
+        let failure = ChargeSaveFailure { scope, readback };
+        assert!(failure.is_current(scope, readback, true));
+        assert!(!failure.is_current(scope, readback, false));
+        assert!(failure.is_current(scope, PowerPreferenceReadback {
+            sleep_revision: 3, ..readback
+        }, true)); // unrelated preference
+        for changed in [
+            ChargeScope { visit: 8, ..scope },
+            ChargeScope { wake: 4, ..scope },
+            ChargeScope { power: ChargePowerStamp { revision: 5, source: Some(Battery) }, ..scope },
+            ChargeScope { power: ChargePowerStamp { revision: 6, ..power }, ..scope },
+        ] {
+            assert!(!failure.is_current(changed, readback, true));
+        }
+        // A failure must not return after a lost/recovered or changed-away/
+        // changed-back preference, even if the saved target compares equal.
+        for changed in [
+            PowerPreferenceReadback { charge_revision: 3, charge: None, ..readback },
+            PowerPreferenceReadback { charge_revision: 4, ..readback },
+        ] {
+            assert!(!failure.is_current(scope, changed, true));
+        }
+    }
+
+    #[test]
+    fn w53_m28y_charge_display_never_corroborates_a_previous_source_by_percentage() {
+        use IdlePowerSource::{Ac, Battery};
+        use hardware_info::BatteryStatus::*;
+        // The saved/requested 85% is not a current hardware percentage.
+        let configured = armada_power::ChargeLimitPolicy { enabled: true, threshold_pct: 85 };
+        assert_eq!(charge_pending_description(configured), format!("{}: 85%", t!("Charge limit request pending")));
+        assert_eq!(active_charge_display(true, ChargePendingView::Current, (Some(85), Charging), None, Some(Ac)),
+            (None, Unknown, None));
+        assert_eq!(passive_charge_display_for_source(Some(70), Some(70), Charging, Some(true), Some(Ac)),
+            (Some(70), Charging, Some(true)));
+        // First post-unplug probe sees the same threshold, but the battery
+        // worker has not yet published a frame for the new source.
+        assert_eq!(passive_charge_display_for_source(Some(70), Some(70), Charging, Some(true), Some(Battery)),
+            (None, Unknown, None));
+        assert_eq!(passive_charge_display_for_source(Some(70), Some(70), Discharging, None, Some(Battery)),
+            (None, Unknown, None));
+        assert_eq!(passive_charge_display_for_source(Some(70), None, Discharging, Some(false), Some(Battery)),
+            (None, Discharging, Some(false)));
+        assert_eq!(passive_charge_display_for_source(Some(70), Some(70), Discharging, Some(false), Some(Battery)),
+            (Some(70), Discharging, Some(false)));
+        assert_eq!(passive_charge_display_for_source(Some(70), Some(70), Discharging, Some(false), Some(Ac)),
+            (None, Unknown, None));
     }
 }
 
