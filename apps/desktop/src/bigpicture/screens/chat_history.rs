@@ -542,6 +542,10 @@ struct History {
     prepend: Option<PrependPosition>,
     reading: Option<ReadingPosition>,
     interrupted_reading: bool,
+    bookmark: Option<crate::app::chat_tab_restore::ReaderPosition>,
+    bookmark_checked: bool,
+    bookmark_waiting: bool,
+    bookmark_read_hold: bool,
     painted_head: Option<u64>,
 }
 
@@ -555,11 +559,7 @@ struct AnchorRow {
     height: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct VisibleAnchor {
-    row: RowKey,
-    inset: f32,
-}
+type VisibleAnchor = crate::app::chat_tab_restore::ReaderAnchor;
 
 // Keep a small ordered set from the actual old viewport. A deletion or
 // an unconfirmed live echo must not discard the entire scroll position.
@@ -756,6 +756,22 @@ impl History {
         (frame == ready && !keep_input).then_some(anchors)
     }
 
+    fn bookmark_candidate(&mut self, current: Option<crate::app::chat_tab_restore::ReaderPosition>,
+        dormant: bool, explicit_scroll: bool) -> Option<crate::app::chat_tab_restore::ReaderPosition> {
+        if explicit_scroll {
+            self.bookmark = None;
+            self.bookmark_checked = true;
+            self.bookmark_waiting = false;
+            self.bookmark_read_hold = false;
+        } else if self.bookmark.is_some() && self.bookmark != current {
+            self.bookmark = None;
+            self.bookmark_waiting = dormant;
+            self.bookmark_checked = !dormant;
+            self.bookmark_read_hold = dormant;
+        }
+        self.bookmark
+    }
+
     fn remember_reading(&mut self, frame: u64, pos: f32, anchors: VisibleAnchors, following: bool) {
         self.reading = (!following && pos.is_finite() && anchors.iter().any(Option::is_some))
             .then_some(ReadingPosition { frame, pos, anchors });
@@ -867,10 +883,10 @@ fn laid_reader_rows(
     bp: &super::BigPicture, state: &client::State, target: super::ChatTarget,
 ) -> Option<Vec<AnchorRow>> {
     let layout = bp.chat_layout_cache.as_ref().filter(|layout| layout.target == target)?;
-    let mut rows = Vec::with_capacity(layout.laid.len());
     let mut laid = layout.laid.iter();
     match target {
         super::ChatTarget::Group(group, room) => {
+            let mut rows = Vec::with_capacity(layout.laid.len());
             for m in state.group_messages.get(&(group, room))?.iter()
                 .filter(|m| super::chat_invites::visible(m)) {
                 let (top, size, mine, _, time) = laid.next()?;
@@ -880,18 +896,28 @@ fn laid_reader_rows(
                     .map(|id| (id, m.from));
                 rows.push(AnchorRow { key, top: *top, height: size.y });
             }
+            laid.next().is_none().then_some(rows)
         }
-        super::ChatTarget::Friend(peer) => {
-            // Friend history has no server ordinal. Only a unique real
-            // (time, sender) is usable. Same-second same-sender twins are
-            // intentionally ambiguous, not resolved by body or array index.
-            for m in state.chats.get(&peer)?.iter() {
-                let (top, size, mine, _, time) = laid.next()?;
-                if *time != m.time || *mine != (m.from == state.steam_id) { return None; }
-                let key = friend_anchor_key(state.steam_id, peer, m.friend, m.from, m.time);
-                rows.push(AnchorRow { key, top: *top, height: size.y });
-            }
-        }
+        super::ChatTarget::Friend(peer) => laid_friend_reader_rows(
+            state.steam_id, peer, state.chats.get(&peer)?,
+            laid.map(|(top, size, mine, _, time)| (*top, size.y, *mine, *time)),
+        ),
+    }
+}
+
+// Only certified layout rows may be used by a DM restore. The anonymous
+// galley is cosmetic; match the same time and sender side as the transcript.
+fn laid_friend_reader_rows(
+    owner: model::SteamId, peer: model::SteamId, messages: &[model::ChatMessage],
+    mut laid: impl Iterator<Item = (f32, f32, bool, u64)>,
+) -> Option<Vec<AnchorRow>> {
+    let mut rows = Vec::with_capacity(messages.len());
+    for m in messages {
+        let (top, height, mine, time) = laid.next()?;
+        if time != m.time || mine != (m.from == owner) { return None; }
+        // A same-second same-sender twin is intentionally ambiguous;
+        // unique_anchor_row will not guess using index or message text.
+        rows.push(AnchorRow { key: friend_anchor_key(owner, peer, m.friend, m.from, m.time), top, height });
     }
     laid.next().is_none().then_some(rows)
 }
@@ -912,15 +938,44 @@ fn transcript_clip(ui: &super::Ui, area: egui::Rect) -> Option<(f32, f32)> {
 
 pub(super) fn restore_prepend(
     bp: &super::BigPicture, ui: &super::Ui, f: &super::Frame, target: super::ChatTarget,
-    area: egui::Rect, keep_input: bool,
+    area: egui::Rect, keep_input: bool, explicit_scroll: bool,
 ) -> Option<f32> {
     if f.app.demo || !is_signed_in(&f.app.state) { return None; }
     let ctx = ui.ctx();
     let key = history_key(bp, ctx);
     let scope = visit_scope(bp, f, target);
     let frame = ctx.cumulative_frame_nr();
-    let keep_input = keep_input || !bp.chat_visible(target, ctx)
-        || !super::super::handoff::focused(ctx) || ui.opacity() < 0.99;
+    let visible = bp.chat_visible(target, ctx) && super::super::handoff::focused(ctx)
+        && ui.opacity() >= 0.99 && ui.is_enabled() && ctx.current_pass_index() == 0 && !ctx.will_discard();
+    let keep_input = keep_input || !visible;
+    // A parked bookmark is not an old gesture or a request. Let only a
+    // current authorized transcript resolve it; explicit wheel/D-pad input
+    // wins over restoration and a covered pass does not spend it.
+    let current = f.app.chat_tab_restore_session.reader_position(
+        &f.app.state, &f.app.prefs.chat_tab_restore, target.into());
+    let bookmark = ctx.data_mut(|d| {
+        let mut history = d.get_temp::<History>(key).filter(|h| h.scope == Some(scope))?;
+        let dormant = f.app.chat_tab_restore_session.has_dormant_reader(
+            &f.app.state, &f.app.prefs.chat_tab_restore, target.into());
+        let pending = history.bookmark_candidate(current, dormant, explicit_scroll && visible);
+        d.insert_temp(key, history);
+        pending
+    });
+    if let Some(bookmark) = bookmark {
+        if !visible { return None; }
+        let clip = transcript_clip(ui, area)?;
+        let rows = laid_reader_rows(bp, &f.app.state, target)?;
+        // Older data may arrive later. Never turn an unresolved short
+        // transcript into an automatic tail-read, or guess another row.
+        let offset = relocated_scroll(rows.into_iter(), bookmark.anchors, clip)?;
+        ctx.data_mut(|d| {
+            if let Some(mut history) = d.get_temp::<History>(key).filter(|h| h.scope == Some(scope)) {
+                history.bookmark = None;
+                d.insert_temp(key, history);
+            }
+        });
+        return Some(offset);
+    }
     let (prepend, reading) = ctx.data_mut(|d| {
         let mut history = d.get_temp::<History>(key).filter(|h| h.scope == Some(scope))?;
         let prepend = history.take_prepend(frame, keep_input);
@@ -935,6 +990,15 @@ pub(super) fn restore_prepend(
         return relocated_scroll(rows.into_iter(), anchor, clip);
     }
     relocated_reading(rows.into_iter(), reading?, clip)
+}
+
+pub(super) fn reader_bookmark_pending(
+    bp: &super::BigPicture, ctx: &egui::Context, f: &super::Frame, target: super::ChatTarget,
+) -> bool {
+    let scope = visit_scope(bp, f, target);
+    ctx.data(|d| d.get_temp::<History>(history_key(bp, ctx)))
+        .is_some_and(|history| history.scope == Some(scope)
+            && (history.bookmark.is_some() || history.bookmark_waiting || history.bookmark_read_hold))
 }
 
 pub(super) fn record_prepend(
@@ -976,6 +1040,17 @@ pub(super) fn record_prepend(
     };
     history.remember_prepend(anchors);
     history.remember_reading(ctx.cumulative_frame_nr(), pos, anchors, following);
+    if visible && ui.is_enabled() && ctx.current_pass_index() == 0
+        && history.bookmark.is_none() && !history.bookmark_waiting {
+        let position = (!following && pos.is_finite() && anchors.iter().any(Option::is_some))
+            .then_some(crate::app::chat_tab_restore::ReaderPosition { pos, anchors });
+        // An incomplete/non-tail projection cannot erase the last known
+        // reader just because no unique anchor was painted this frame.
+        if following || position.is_some() {
+            f.app.chat_tab_restore_session.remember_reader(
+                &f.app.state, &f.app.prefs.chat_tab_restore, target.into(), position);
+        }
+    }
     ctx.data_mut(|d| d.insert_temp(key, history));
 }
 
@@ -1292,6 +1367,20 @@ pub(super) fn header(
         bp.chat_follow = false;
     }
     let fresh_view = changed_scope || opened;
+    if fresh_view { history.bookmark_checked = false; history.bookmark_read_hold = false; }
+    if !history.bookmark_checked {
+        history.bookmark = f.app.chat_tab_restore_session.reader_position(
+            state, &f.app.prefs.chat_tab_restore, target.into());
+        history.bookmark_waiting = history.bookmark.is_none()
+            && f.app.chat_tab_restore_session.has_dormant_reader(state, &f.app.prefs.chat_tab_restore, target.into());
+        history.bookmark_checked = !history.bookmark_waiting;
+        if history.bookmark.is_some() || history.bookmark_waiting {
+            bp.chat_follow = false;
+            // Even after relocation, a smaller/clamped viewport does not
+            // automatically acknowledge unread messages on a reopened tab.
+            history.bookmark_read_hold = true;
+        } else { history.bookmark_read_hold = false; }
+    }
     let mut step = history.step(now, fresh_view, online, false);
     let rejected = bp.drafts.not_sent(target);
     let pending = history.older;
@@ -1533,6 +1622,126 @@ pub(super) fn header(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn w52_dm_restore_typed_roster_drives_first_open_prepend_reconnect_and_readd() {
+        use crate::app::chat_tab_restore::{ReaderPosition, Saved, Session, Target, View};
+
+        const OWNER: u64 = 0x7f10_0001_0000_000b;
+        const PEER: u64 = 0x7f10_0001_0000_0063;
+        let target = Target::Friend(PEER);
+        let clip = (0.0, 25.0);
+        let (mut session, mut saved) = (Session::default(), Saved::default());
+        assert!(saved.set_enabled(OWNER, saved.revision(), true));
+        let mut first_view = None;
+        let mut reconnected_view = None;
+        let mut checked = Vec::new();
+        let rows = |state: &client::State| {
+            let messages = state.chats.get(&PEER).unwrap();
+            // Fixed layout measurements, actual UI row certification. A stale
+            // cache with the wrong last time (or sender) must be refused.
+            let mut layout: Vec<_> = messages.iter().enumerate().map(|(i, m)|
+                (i as f32 * 30.0, 30.0, m.from == state.steam_id, m.time)).collect();
+            let checked = laid_friend_reader_rows(OWNER, PEER, messages, layout.iter().copied()).unwrap();
+            let last = layout.last_mut().unwrap();
+            last.3 += 1;
+            assert!(laid_friend_reader_rows(OWNER, PEER, messages, layout.iter().copied()).is_none());
+            let last = layout.last_mut().unwrap();
+            last.3 -= 1;
+            last.2 = !last.2;
+            assert!(laid_friend_reader_rows(OWNER, PEER, messages, layout.into_iter()).is_none());
+            checked
+        };
+
+        client::session::desktop_chat_restore_fixture::replay(|stage, state, event| {
+            let removed = session.observe(state, event, &mut saved);
+            if matches!(stage, "login" | "epoch" | "online") { return; }
+            checked.push(stage);
+            let fresh = |s: &Session, saved: &Saved| {
+                let scope = s.current(state).expect("current online login");
+                let list = View::request(s, state, saved, scope, 1, 1).unwrap();
+                let items = list.items(s, state, saved, scope, 1);
+                (scope, list, items)
+            };
+            match stage {
+                "first-raw" | "reconnect-raw" | "removed-typed" | "readded-raw" => {
+                    let (scope, _, items) = fresh(&session, &saved);
+                    assert!(items.is_empty(), "{stage}");
+                    let revision = saved.revision();
+                    assert!(!session.record(state, &mut saved, scope, revision, target), "{stage}");
+                    assert!(session.reader_position(state, &saved, target).is_none(), "{stage}");
+                    assert_eq!(session.has_dormant_reader(state, &saved, target), stage == "reconnect-raw");
+                }
+                "first-typed" => {
+                    let (scope, _, initial) = fresh(&session, &saved);
+                    assert!(initial.is_empty());
+                    let revision = saved.revision();
+                    assert!(session.record(state, &mut saved, scope, revision, target));
+                    let (_, list, items) = fresh(&session, &saved);
+                    assert_eq!(items.len(), 1);
+                    assert!(items[0].target == target && list.permits(&session, state, &saved, scope, 1, items[0]));
+                    first_view = Some((list, items[0]));
+                }
+                "first-history" => {
+                    let rows = rows(state);
+                    let anchors = visible_anchors(rows.iter().copied(), 5.0, clip);
+                    assert_eq!(anchors[0].unwrap().row, ((20, 0), PEER));
+                    assert_eq!(anchors[0].unwrap().inset, -5.0);
+                    session.remember_reader(state, &saved, target, Some(ReaderPosition { pos: 5.0, anchors }));
+                }
+                "prepend" | "reloaded-history" => {
+                    let rows = rows(state);
+                    let position = session.reader_position(state, &saved, target).expect("authorized reader");
+                    assert_eq!(rows.len(), 3);
+                    let pos = relocated_scroll(rows.iter().copied(), position.anchors, clip).unwrap();
+                    assert_eq!(pos, 35.0, "{stage}: retain the same visible row and inset");
+                    session.remember_reader(state, &saved, target, Some(ReaderPosition {
+                        pos, anchors: visible_anchors(rows.iter().copied(), pos, clip),
+                    }));
+                }
+                "offline" => {
+                    assert!(session.current(state).is_none());
+                    assert!(session.reader_position(state, &saved, target).is_none());
+                    assert!(session.has_dormant_reader(state, &saved, target));
+                }
+                "reconnect-typed" => {
+                    let (scope, list, items) = fresh(&session, &saved);
+                    let (old, item) = first_view.as_ref().unwrap();
+                    assert!(!old.permits(&session, state, &saved, scope, 1, *item));
+                    assert_eq!(items.len(), 1);
+                    assert!(list.permits(&session, state, &saved, scope, 1, items[0]));
+                    assert_eq!(session.reader_position(state, &saved, target).unwrap().pos, 35.0);
+                    reconnected_view = Some((list, items[0]));
+                }
+                "removed-raw" => {
+                    assert!(removed.as_slice() == [target]);
+                    assert!(fresh(&session, &saved).2.is_empty());
+                    assert!(!session.has_dormant_reader(state, &saved, target));
+                    assert!(session.reader_position(state, &saved, target).is_none());
+                }
+                "readded-typed" => {
+                    let (scope, _, items) = fresh(&session, &saved);
+                    assert!(items.is_empty());
+                    assert!(session.reader_position(state, &saved, target).is_none());
+                    let (old, item) = reconnected_view.as_ref().unwrap();
+                    assert!(!old.permits(&session, state, &saved, scope, 1, *item));
+                    let revision = saved.revision();
+                    assert!(session.record(state, &mut saved, scope, revision, target));
+                    let (_, new, items) = fresh(&session, &saved);
+                    assert_eq!(items.len(), 1);
+                    assert!(new.permits(&session, state, &saved, scope, 1, items[0]));
+                    assert!(!old.permits(&session, state, &saved, scope, 1, *item));
+                    assert!(session.reader_position(state, &saved, target).is_none());
+                }
+                other => panic!("unexpected trace stage: {other}"),
+            }
+        });
+        assert_eq!(checked, ["first-raw", "first-typed", "first-history", "prepend", "offline",
+            "reconnect-raw", "reconnect-typed", "reloaded-history", "removed-raw", "removed-typed",
+            "readded-raw", "readded-typed"]);
+    }
+
 
     #[test]
     fn w51_retire_pending_link_is_scoped_to_the_interrupted_conversation() {
@@ -1814,6 +2023,34 @@ mod tests {
         let _ = history.earlier(now, &Step::Ready, Some(before), false);
         history.reconcile_prepend(true, pending, Some(before), now, 9);
         assert_eq!(history.take_prepend(9, false), None);
+    }
+
+    #[test]
+    fn w52_restore_bookmark_waits_for_exact_relocated_row_and_user_scroll_wins() {
+        let bookmark = crate::app::chat_tab_restore::ReaderPosition {pos:54.0,
+            anchors:[Some(VisibleAnchor {row:((30,2),7),inset:-5.0}),None,None,None]};
+        let row = |time,ordinal,top| AnchorRow {key:Some(((time,ordinal),7)),top,height:50.0};
+        let mut history=History::default();
+        let visit=super::super::Id::unique("synthetic-bookmarked-reader");
+        assert!(history.bind_scope(visit));
+        history.bookmark=Some(bookmark);
+        history.bookmark_checked=true;
+        history.bookmark_read_hold=true;
+        assert_eq!(history.bookmark_candidate(Some(bookmark),true,false),Some(bookmark));
+        let short=[row(31,1,0.0)];
+        assert_eq!(relocated_scroll(short.into_iter(),bookmark.anchors,(2.0,94.0)),None);
+        assert!(history.bookmark_read_hold);
+        let prepend=[row(29,1,0.0),row(30,1,51.0),row(30,2,101.0),row(31,1,152.0)];
+        assert_eq!(relocated_scroll(prepend.into_iter(),bookmark.anchors,(2.0,94.0)),Some(104.0));
+        // Explicit user input wins even when the previously unavailable row arrives.
+        assert_eq!(history.bookmark_candidate(Some(bookmark),true,true),None);
+        assert!(history.bookmark_checked && !history.bookmark_waiting && !history.bookmark_read_hold);
+        history.bookmark=Some(bookmark);
+        assert_eq!(history.bookmark_candidate(None,true,false),None); // transient unknown
+        assert!(history.bookmark_waiting && !history.bookmark_checked && history.bookmark_read_hold);
+        history.bookmark=Some(bookmark);
+        assert_eq!(history.bookmark_candidate(None,false,false),None); // actual retirement
+        assert!(history.bookmark_checked && !history.bookmark_waiting && !history.bookmark_read_hold);
     }
 
     #[test]

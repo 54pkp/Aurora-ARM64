@@ -73,6 +73,9 @@ pub(crate) struct Saved {
     accounts: BTreeMap<SteamId, Vec<Target>>,
     #[serde(skip)]
     revision: u64,
+    // A new explicit enable cannot recover an earlier in-memory reader.
+    #[serde(skip)]
+    enabled_generation: BTreeMap<SteamId, u64>,
 }
 
 impl Saved {
@@ -94,9 +97,17 @@ impl Saved {
             || on && self.accounts.len() >= MAX_OWNERS || !self.advance() {
             return false;
         }
-        if on { self.accounts.insert(owner, Vec::new()); }
-        else { self.accounts.remove(&owner); }
+        if on {
+            self.accounts.insert(owner, Vec::new());
+            self.enabled_generation.insert(owner, self.revision);
+        } else {
+            self.accounts.remove(&owner);
+            self.enabled_generation.remove(&owner);
+        }
         true
+    }
+    fn generation(&self, owner: SteamId) -> Option<u64> {
+        self.enabled(owner).then(|| self.enabled_generation.get(&owner).copied().unwrap_or(0))
     }
     fn entries(&self, owner: SteamId) -> &[Target] {
         self.accounts.get(&owner).map_or(&[], Vec::as_slice)
@@ -169,6 +180,27 @@ impl GroupEvidence {
     }
 }
 
+// Only in memory: positions carry typed row identities and measured offsets,
+// not text, unread receipts, or permission to fetch/display a transcript.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ReaderAnchor {
+    pub(crate) row: ((u32, u32), SteamId),
+    pub(crate) inset: f32,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ReaderPosition {
+    pub(crate) pos: f32,
+    pub(crate) anchors: [Option<ReaderAnchor>; 4],
+}
+#[derive(Clone, Copy)]
+struct RememberedReader {
+    owner: SteamId,
+    target: Target,
+    generation: u64,
+    joined: Option<u32>,
+    position: Option<ReaderPosition>,
+}
+
 /// The reducer can retain group presentation across a same-account reconnect.
 /// A fresh full group list for this observed login is required independently.
 #[derive(Default)]
@@ -179,6 +211,10 @@ pub(crate) struct Session {
     members: BTreeMap<model::GroupChatId, GroupEvidence>,
     friend_ready_seen: bool,
     roster_revision: u64,
+    // Paint can read/write its small in-memory projection via shared Frame.
+    // Actor roster events remain the sole authority and retire entries before
+    // a later paint can consume them.
+    readers: std::cell::RefCell<Vec<RememberedReader>>,
 }
 
 impl Session {
@@ -186,7 +222,14 @@ impl Session {
         let scope = Scope::authenticated(state)?;
         (state.online() && self.scope == Some(scope)).then_some(scope)
     }
-    pub(crate) fn observe(&mut self, state: &State, event: &Event, saved: &mut Saved) {
+    pub(crate) fn observe(&mut self, state: &State, event: &Event, saved: &mut Saved) -> Vec<Target> {
+        // Preserve dormant same-owner positions across transport interruption,
+        // never across an explicit sign-out or a different account.
+        if matches!(event, Event::LoggedOut { .. } | Event::LoginCancelled | Event::LoginFailed(_)) {
+            self.readers.get_mut().clear();
+        } else if let Event::LoggedIn { steam_id, .. } = event {
+            self.readers.get_mut().retain(|entry| entry.owner == *steam_id);
+        }
         if matches!(event, Event::LoggedIn { .. } | Event::LoggedOut { .. }
             | Event::Connecting | Event::ConnectingScoped { .. } | Event::LoginCancelled
             | Event::LoginFailed(_) | Event::ConnectionError { .. } | Event::ConnectionErrorScoped { .. })
@@ -209,7 +252,8 @@ impl Session {
                 self.friend_ready_seen = false;
             }
         }
-        let Some(scope) = self.current(state) else { return; };
+        let Some(scope) = self.current(state) else { return Vec::new(); };
+        let remembered_before = saved.entries(scope.owner).to_vec();
         let roster_boundary = matches!(event, Event::Friends(_) | Event::FriendRequestRoster(_)
             | Event::ChatGroups(_) | Event::ChatGroupUpdated(_) | Event::ChatGroupRemoved(_)
             | Event::GroupHeaderUpdated(_) | Event::GroupRoomsChanged { .. })
@@ -296,11 +340,22 @@ impl Session {
         }
         // Unknown roster is not a denial or permission: keep stored IDs
         // dormant until an authoritative current roster arrives.
+        let saved_generation_for_readers = saved.generation(scope.owner);
         if saved.enabled(scope.owner) {
             saved.prune(scope.owner, |target| {
-                !self.known(state, scope, target) || self.witness(state, scope, target).is_some()
+                if !self.known(state, scope, target) { return true; }
+                let Some(witness) = self.witness(state, scope, target) else { return false; };
+                // A reconnect clears the raw roster, not our last known
+                // membership. A full new roster with a different join
+                // identity is revocation, not a continuation of that tab.
+                let generation = saved_generation_for_readers;
+                !self.readers.borrow().iter().any(|entry| entry.owner == scope.owner
+                    && entry.target == target && Some(entry.generation) == generation
+                    && entry.joined != witness.proof.joined)
             });
         }
+        self.reader_cleanup(saved, scope.owner);
+        remembered_before.into_iter().filter(|target| !saved.entries(scope.owner).contains(target)).collect()
     }
     fn known(&self, state: &State, scope: Scope, target: Target) -> bool {
         self.current(state) == Some(scope) && match target {
@@ -320,9 +375,64 @@ impl Session {
         let proof = VisibleChatScope::current(state, target.visible())?;
         Some(Witness { target, proof })
     }
+    fn reader_cleanup(&self, saved: &Saved, owner: SteamId) {
+        self.readers.borrow_mut().retain(|entry| entry.owner == owner
+            && Some(entry.generation) == saved.generation(owner)
+            && saved.entries(owner).contains(&entry.target));
+    }
+
+    // The existence bit authorizes neither a position nor transcript access.
+    // It lets the same owner's reader stay dormant during fresh roster load.
+    pub(crate) fn has_dormant_reader(&self, state: &State, saved: &Saved, target: Target) -> bool {
+        let owner = state.steam_id;
+        let Some(generation) = saved.generation(owner) else { return false; };
+        saved.entries(owner).contains(&target) && self.readers.borrow().iter().any(|entry|
+            entry.owner == owner && entry.target == target && entry.generation == generation
+            && entry.position.is_some())
+    }
+
+    pub(crate) fn reader_position(&self, state: &State, saved: &Saved, target: Target) -> Option<ReaderPosition> {
+        let scope = self.current(state)?;
+        let generation = saved.generation(scope.owner)?;
+        if !saved.entries(scope.owner).contains(&target) { return None; }
+        let proof = self.witness(state, scope, target)?.proof;
+        self.readers.borrow().iter().find(|entry| entry.owner == scope.owner
+            && entry.target == target && entry.generation == generation && entry.joined == proof.joined)?.position
+    }
+
+    // A caller only supplies an actual painted, stable transcript position.
+    // None is explicit tail following; it never fabricates a read receipt.
+    pub(crate) fn remember_reader(&self, state: &State, saved: &Saved, target: Target,
+        position: Option<ReaderPosition>) {
+        let Some(scope) = self.current(state) else { return; };
+        let Some(generation) = saved.generation(scope.owner) else { return; };
+        if !saved.entries(scope.owner).contains(&target) { return; }
+        let Some(proof) = self.witness(state, scope, target).map(|w| w.proof) else { return; };
+        self.reader_cleanup(saved, scope.owner);
+        let mut entries = self.readers.borrow_mut();
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.target == target) {
+            if entry.joined == proof.joined { entry.position = position; }
+            return;
+        }
+        if entries.len() < MAX_TABS {
+            entries.push(RememberedReader { owner: scope.owner, target, generation, joined: proof.joined, position });
+        }
+    }
+
     pub(crate) fn record(&self, state: &State, saved: &mut Saved, scope: Scope,
         before: u64, target: Target) -> bool {
-        self.witness(state, scope, target).is_some() && saved.record(scope.owner, before, target)
+        let Some(proof) = self.witness(state, scope, target).map(|w| w.proof) else { return false; };
+        if before != saved.revision() || !saved.enabled(scope.owner) { return false; }
+        let changed = saved.record(scope.owner, before, target);
+        self.reader_cleanup(saved, scope.owner);
+        if let Some(generation) = saved.generation(scope.owner)
+            && saved.entries(scope.owner).contains(&target) {
+            let mut entries = self.readers.borrow_mut();
+            if !entries.iter().any(|entry| entry.target == target) && entries.len() < MAX_TABS {
+                entries.push(RememberedReader { owner: scope.owner, target, generation, joined: proof.joined, position: None });
+            }
+        }
+        changed
     }
 }
 
@@ -376,6 +486,7 @@ impl View {
         visit: u64, item: Witness) -> bool {
         if !self.permits(session, state, saved, scope, visit, item)
             || !saved.close(scope.owner, self.revision, item.target) { return false; }
+        session.reader_cleanup(saved, scope.owner);
         self.items.retain(|old| *old != item);
         self.revision = saved.revision();
         true
@@ -390,7 +501,7 @@ mod tests {
 
     fn step(session: &mut Session, state: &mut State, saved: &mut Saved, event: Event) {
         state.apply(&event);
-        session.observe(state, &event, saved);
+        let _ = session.observe(state, &event, saved);
     }
 
     fn login(session: &mut Session, state: &mut State, saved: &mut Saved, owner: u64, epoch: u64) -> Scope {
@@ -422,6 +533,86 @@ mod tests {
         fn set_string(&mut self,key:&str,value:String){self.0.insert(key.into(),value);}
         fn remove_string(&mut self,key:&str){self.0.remove(key);}
         fn flush(&mut self){}
+    }
+
+    #[test]
+    fn w52_restore_readers_are_dormant_across_reconnect_and_retire_exact_membership() {
+        let (mut state,mut session,mut saved)=(State::default(),Session::default(),Saved::default());
+        enable(&mut saved,11);
+        let scope=login(&mut session,&mut state,&mut saved,11,7);
+        let (a,b,dm)=(Target::Group(50,51),Target::Group(50,52),Target::Friend(51));
+        step(&mut session,&mut state,&mut saved,Event::ChatGroups(vec![group(9,&[51,52])]));
+        for target in [a,b] {
+            let rev=saved.revision();
+            assert!(session.record(&state,&mut saved,scope,rev,target));
+        }
+        let pos=|dy| ReaderPosition {pos:dy,anchors:[Some(ReaderAnchor {
+            row:((30,1),7),inset:dy/10.0
+        }),None,None,None]};
+        session.remember_reader(&state,&saved,a,Some(pos(45.0)));
+        session.remember_reader(&state,&saved,b,Some(pos(80.0)));
+        assert_eq!(session.reader_position(&state,&saved,a),Some(pos(45.0)));
+        assert_eq!(session.reader_position(&state,&saved,b),Some(pos(80.0)));
+        // A numeric room ID is not a DM identity. Even a stored ID and
+        // cached friend map cannot forge the unproduced typed roster proof.
+        assert!(saved.record(11,saved.revision(),dm));
+        step(&mut session,&mut state,&mut saved,Event::Friends(vec![(51,model::Relationship::Friend)]));
+        session.remember_reader(&state,&saved,dm,Some(pos(99.0)));
+        assert_eq!(session.reader_position(&state,&saved,dm),None);
+        assert_eq!(session.reader_position(&state,&saved,a),Some(pos(45.0)));
+        step(&mut session,&mut state,&mut saved,Event::Link(Link::Offline));
+        assert_eq!(session.reader_position(&state,&saved,a),None);
+        let fresh=login(&mut session,&mut state,&mut saved,11,8);
+        assert!(session.has_dormant_reader(&state,&saved,a));
+        assert_eq!(session.reader_position(&state,&saved,a),None);
+        step(&mut session,&mut state,&mut saved,Event::ChatGroups(vec![group(9,&[51,52])]));
+        assert_eq!(session.reader_position(&state,&saved,a),Some(pos(45.0)));
+        assert_eq!(session.reader_position(&state,&saved,b),Some(pos(80.0)));
+        // Exact room loss in a fresh full roster retires only that room.
+        let removed=Event::ChatGroups(vec![group(9,&[52])]);
+        state.apply(&removed);
+        assert_eq!(session.observe(&state,&removed,&mut saved),vec![a]);
+        assert!(!session.has_dormant_reader(&state,&saved,a));
+        assert_eq!(session.reader_position(&state,&saved,b),Some(pos(80.0)));
+        step(&mut session,&mut state,&mut saved,Event::ChatGroups(vec![group(9,&[51,52])]));
+        assert!(!saved.entries(11).contains(&a));
+        let rev=saved.revision();
+        assert!(session.record(&state,&mut saved,fresh,rev,a));
+        assert_eq!(session.reader_position(&state,&saved,a),None);
+        // A new membership across another reconnect must not inherit the
+        // surviving other room's reader, even if the raw room IDs match.
+        step(&mut session,&mut state,&mut saved,Event::Link(Link::Offline));
+        login(&mut session,&mut state,&mut saved,11,9);
+        let rejoined=Event::ChatGroups(vec![group(10,&[51,52])]);
+        state.apply(&rejoined);
+        let revoked=session.observe(&state,&rejoined,&mut saved);
+        assert!(revoked.contains(&a) && revoked.contains(&b));
+        assert!(!session.has_dormant_reader(&state,&saved,b));
+        assert!(saved.entries(11).contains(&dm));
+    }
+
+    #[test]
+    fn w52_restore_reader_opt_in_generation_never_revives_or_serializes_position() {
+        let (mut state,mut session,mut saved)=(State::default(),Session::default(),Saved::default());
+        enable(&mut saved,11);
+        let scope=login(&mut session,&mut state,&mut saved,11,7);
+        let target=Target::Group(50,51);
+        step(&mut session,&mut state,&mut saved,Event::ChatGroups(vec![group(9,&[51])]));
+        let rev=saved.revision(); assert!(session.record(&state,&mut saved,scope,rev,target));
+        let pos=ReaderPosition {pos:33.0,anchors:[Some(ReaderAnchor {row:((30,1),7),inset:2.0}),None,None,None]};
+        session.remember_reader(&state,&saved,target,Some(pos));
+        let value=serde_json::to_value(&saved).unwrap();
+        assert_eq!(value.as_object().unwrap().len(),1);
+        assert!(value.get("accounts").is_some()); // only existing typed IDs
+        assert_eq!(session.reader_position(&state,&saved,target),Some(pos));
+        let rev=saved.revision(); assert!(saved.set_enabled(11,rev,false));
+        assert!(!session.has_dormant_reader(&state,&saved,target));
+        enable(&mut saved,11);
+        let rev=saved.revision(); assert!(session.record(&state,&mut saved,scope,rev,target));
+        assert_eq!(session.reader_position(&state,&saved,target),None);
+        session.remember_reader(&state,&saved,target,Some(pos));
+        session.remember_reader(&state,&saved,target,None); // user followed tail
+        assert_eq!(session.reader_position(&state,&saved,target),None);
     }
 
     #[test]

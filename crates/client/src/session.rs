@@ -1399,6 +1399,10 @@ mod inventory_scope;
 mod review_scope;
 mod friend_join;
 pub(crate) mod friend_request;
+// No roster factory or publication path is added to production builds.
+#[cfg(any(test, all(debug_assertions, feature = "desktop-chat-roster-test")))]
+#[doc(hidden)]
+pub mod desktop_chat_restore_fixture;
 mod wishlist_sync;
 mod library;
 use wishlist_sync::Action as WishAction;
@@ -14537,6 +14541,43 @@ fn games_played(conn: &Connection, app: Option<AppId>) -> Result<(), Error> {
     Ok(())
 }
 
+// Keep the relationship map and the typed-publication validity bit together.
+// The caller decides what presence metadata to request; this routine never does I/O.
+fn apply_friend_list_rows(
+    list: &CMsgClientFriendsList,
+    friends: &mut HashMap<SteamId, Relationship>,
+    mut on_present: impl FnMut(SteamId),
+) -> (HashSet<SteamId>, bool) {
+    if !list.bincremental() {
+        friends.clear();
+    }
+    let mut friend_request_touched = HashSet::new();
+    let mut friend_request_roster_valid = true;
+    for f in &list.friends {
+        let id = f.ulfriendid();
+        // The legacy display map remains unchanged. A missing
+        // identity/relation or duplicate individual record must
+        // not turn a defaulted None into a confirmed removal.
+        if f.ulfriendid.is_none() || id == 0 {
+            friend_request_roster_valid = false;
+        }
+        if !is_individual(id) {
+            continue;
+        }
+        if f.efriendrelationship.is_none() || !friend_request_touched.insert(id) {
+            friend_request_roster_valid = false;
+        }
+        let rel = Relationship::from_u32(f.efriendrelationship());
+        if rel == Relationship::None {
+            friends.remove(&id);
+        } else {
+            on_present(id);
+            friends.insert(id, rel);
+        }
+    }
+    (friend_request_touched, friend_request_roster_valid)
+}
+
 fn is_individual(id: SteamId) -> bool {
     (id >> 52) & 0xF == 1
 }
@@ -14665,38 +14706,15 @@ impl Online {
                 };
                 let prior_voice_friends: Vec<_> = self.friends.iter()
                     .filter_map(|(id, rel)| (*rel == Relationship::Friend).then_some(*id)).collect();
-                if !list.bincremental() {
-                    self.friends.clear();
-                }
                 let mut new_ids = Vec::new();
-                let mut friend_request_touched = HashSet::new();
-                let mut friend_request_roster_valid = true;
-                for f in &list.friends {
-                    let id = f.ulfriendid();
-                    // The legacy display map remains unchanged. A missing
-                    // identity/relation or duplicate individual record must
-                    // not turn a defaulted None into a confirmed removal.
-                    if f.ulfriendid.is_none() || id == 0 {
-                        friend_request_roster_valid = false;
-                    }
-                    if !is_individual(id) {
-                        continue;
-                    }
-                    if f.efriendrelationship.is_none() || !friend_request_touched.insert(id) {
-                        friend_request_roster_valid = false;
-                    }
-                    let rel = Relationship::from_u32(f.efriendrelationship());
-                    if rel == Relationship::None {
-                        self.friends.remove(&id);
-                    } else {
+                let (friend_request_touched, friend_request_roster_valid) =
+                    apply_friend_list_rows(&list, &mut self.friends, |id| {
                         // A cached name is not a current presence after reconnect.
                         if self.personas.get(&id).is_none_or(|p| p.name.is_empty()
                             || (!list.bincremental() && self.generation != 0 && p.state == PersonaState::Offline)) {
                             new_ids.push(id);
                         }
-                        self.friends.insert(id, rel);
-                    }
-                }
+                    });
                 // Only an authenticated complete list authorizes voice; cached
                 // friends from a previous transport never authorize a new call.
                 if self.live_social() && !list.bincremental() {
