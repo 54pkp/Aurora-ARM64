@@ -772,11 +772,25 @@ mod tests {
         let muted = i18n::t!("Muted");
         assert_eq!(labels(&state, old), vec![(idle, false), (talking, false)]);
         assert_ne!(read(&state, old).unwrap().mic_label(), talking);
-        // Actor emits a positive sample only after an authorized PTT press,
-        // and an empty local sample after release; no actual key/audio here.
+        // A bare talking bit is not a PTT receipt. Keep remote playback
+        // independent while the unproven local sample stays dark.
+        voice.call.as_mut().unwrap().people[0].talking = true;
+        state.apply(&Event::Voice(VoiceEvent::State(voice.clone())));
+        assert_eq!(labels(&state, old), vec![(idle, false), (talking, false)]);
+        assert_ne!(read(&state, old).unwrap().mic_label(), talking);
+
+        // Exercise a fresh actor open-mic sample with the existing verified
+        // capture route, not a process-global synthetic key press. Retire
+        // the previous sample before changing settings.
+        voice.call.as_mut().unwrap().people[0].talking = false;
+        state.apply(&Event::Voice(VoiceEvent::State(voice.clone())));
+        settings.push_to_talk = false;
+        state.apply(&Event::Voice(VoiceEvent::Settings(settings.clone())));
+        assert_eq!(labels(&state, old), vec![(idle, false), (talking, false)]);
         voice.call.as_mut().unwrap().people[0].talking = true;
         state.apply(&Event::Voice(VoiceEvent::State(voice.clone())));
         assert_eq!(labels(&state, old), vec![(talking, false), (talking, false)]);
+        assert_eq!(read(&state, old).unwrap().mic_label(), talking);
         voice.call.as_mut().unwrap().people[0].talking = false;
         state.apply(&Event::Voice(VoiceEvent::State(voice.clone())));
         assert_eq!(labels(&state, old), vec![(idle, false), (talking, false)]);
