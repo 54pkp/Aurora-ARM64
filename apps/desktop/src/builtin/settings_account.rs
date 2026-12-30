@@ -1606,21 +1606,22 @@ mod family_access_tests {
     #[test]
     fn w52_family_library_search_real_text_focus_esc_modal_and_reentry() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
         let theme = Theme::default();
         let mut page = AccountPages::default();
         let mut field_id = None;
         // First paint obtains the genuine TextEdit response ID; next actual
         // pass owns focus. No synthetic boolean alone may publish editing.
-        let out = ctx.run_ui(Default::default(), |ui| {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
             let field = page.family_library_search(ui, &theme, true, true);
             field_id = Some(field.id);
             field.request_focus();
             page.finish_family_library_search(ui, true);
         });
-        out.drop_without_applying_deltas();
+        textures.finish(&mut out);
         let id = field_id.unwrap();
-        let out = ctx.run_ui(Default::default(), |ui| {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
             let field = page.family_library_search(ui, &theme, true, true);
             assert_eq!(field.id, id);
             assert!(field.has_focus());
@@ -1629,28 +1630,28 @@ mod family_access_tests {
             assert_eq!(ctx.data(|d| d.get_temp::<(egui::Id, u64, bool)>(family_search_focus_key()))
                 .map(|(id, _, _)| id), Some(id));
         });
-        out.drop_without_applying_deltas();
+        textures.finish(&mut out);
         let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None,
             pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
-        let out = ctx.run_ui(egui::RawInput { events: vec![escape], ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { events: vec![escape], ..Default::default() }, |ui| {
             page.family_library_search(ui, &theme, true, true);
             page.finish_family_library_search(ui, true);
             assert!(!ui.memory(|m| m.has_focus(id)));
             assert!(ctx.data(|d| d.get_temp::<(egui::Id,u64,bool)>(family_search_focus_key())).is_none());
         });
-        out.drop_without_applying_deltas();
+        textures.finish(&mut out);
         // A modal/disabled view cannot publish stale focus; reopening only
         // clears the editor lease, not the existing same-family filter.
         ctx.memory_mut(|m| m.request_focus(id));
         page.shared_filter = "fixture query".into();
         page.family_invite_open = true;
-        let out = ctx.run_ui(Default::default(), |ui| {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
             page.family_library_search(ui, &theme, true, true);
             page.finish_family_library_search(ui, true);
             assert!(ctx.data(|d| d.get_temp::<(egui::Id,u64,bool)>(family_search_focus_key())).is_none());
             assert!(!ui.memory(|m| m.has_focus(id)));
         });
-        out.drop_without_applying_deltas();
+        textures.finish(&mut out);
         page.enter_family_management();
         assert!(page.family_search_focus.is_none() && page.family_search_paint.is_none());
         assert_eq!(page.shared_filter, "fixture query");

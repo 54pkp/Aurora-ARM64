@@ -3740,19 +3740,21 @@ mod popup_policy_tests {
         let b = Target::Group(100, 11);
         state.group_messages.insert((100, 10), Vec::new());
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let viewport = egui::ViewportId::ROOT;
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
         let mut raw = egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() };
         raw.viewports.insert(viewport, egui::ViewportInfo { focused: Some(true), minimized: Some(false), ..Default::default() });
         let mut proof = None;
-        ctx.run_ui(raw.clone(), |ui| {
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(300.0, 160.0), egui::Sense::hover());
             ui.painter().rect_filled(rect, 0.0, egui::Color32::DARK_GRAY);
             proof = VisibleChatReceipt::painted(&state, a, ui, rect, 5);
             assert!(VisibleChatReceipt::painted(&state, a, ui, rect.translate(egui::vec2(9000.0, 0.0)), 5).is_none());
             // Room B's catalogue selection is not a painted, loaded feed.
             assert!(VisibleChatReceipt::painted(&state, b, ui, rect, 5).is_none());
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         let proof = proof.expect("actual synthetic visible feed");
         assert!(proof.current(&state, a, &ctx, viewport, 5));
         assert!(!proof.current(&state, b, &ctx, viewport, 5));
@@ -3785,10 +3787,11 @@ mod popup_policy_tests {
         assert!(!proof.current(&state, a, &ctx, viewport, 5));
         state.launch_epoch -= 1;
         raw.viewports.insert(viewport, egui::ViewportInfo { focused: Some(true), minimized: Some(true), ..Default::default() });
-        ctx.run_ui(raw, |ui| {
+        let mut out = ctx.run_ui(raw, |ui| {
             assert!(!proof.current(&state, a, ui.ctx(), viewport, 5));
             assert!(VisibleChatReceipt::painted(&state, a, ui, screen, 5).is_none());
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -13252,14 +13255,15 @@ mod memory_trim_tests {
     #[test]
     fn trim_is_due_only_after_a_completed_frame() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut pending_memory_trim = 0;
         assert!(!finish_memory_trim(&ctx, &mut pending_memory_trim));
 
-        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             crate::chrome::minimize(ui.ctx());
             assert_eq!(pending_memory_trim, 0);
         });
-        output.drop_without_applying_deltas();
+        textures.finish(&mut output);
         assert!(finish_memory_trim(&ctx, &mut pending_memory_trim));
         assert!(!finish_memory_trim(&ctx, &mut pending_memory_trim));
 
@@ -13326,6 +13330,7 @@ mod memory_trim_tests {
             (false, ExitDialogFocus::ExitAnyway),
         ] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut state = client::State::default();
             state.download_queue.push(20);
             let mut exiting = false;
@@ -13335,7 +13340,7 @@ mod memory_trim_tests {
                 queue.push(Press::Move(Dir::Down));
             }
 
-            let opening = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut opening = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let d = dialog.insert(begin_exit_request(&state, ui.ctx(), &mut exiting).unwrap());
                 assert_eq!(d.focus, ExitDialogFocus::Stay);
                 let input = d.read_frame(ui.ctx(), Some(&mut queue));
@@ -13343,6 +13348,7 @@ mod memory_trim_tests {
                 assert_eq!(input.action(d.focus, false, false, false), ExitDialogAction::KeepOpen);
                 assert!(queue.is_empty());
             });
+            textures.finish(&mut opening);
             let mut raw = egui::RawInput::default();
             queue.push(Press::A);
             if escape_key {
@@ -13353,7 +13359,7 @@ mod memory_trim_tests {
             } else {
                 queue.push(Press::B);
             }
-            let armed = ctx.run_ui(raw, |ui| {
+            let mut armed = ctx.run_ui(raw, |ui| {
                 let d = dialog.as_mut().unwrap();
                 let input = d.read_frame(ui.ctx(), Some(&mut queue));
                 assert!(input.confirm, "A must be armed for this conflict");
@@ -13363,13 +13369,13 @@ mod memory_trim_tests {
                 let replay = d.read_frame(ui.ctx(), Some(&mut queue));
                 assert_eq!(replay.action(d.focus, false, false, false), ExitDialogAction::KeepOpen);
             });
+            textures.finish(&mut armed);
             assert!(!exiting);
             for output in [opening, armed] {
                 assert!(!output.viewport_output.values().any(|v| v.commands.iter().any(|cmd|
                     matches!(cmd, egui::ViewportCommand::Close | egui::ViewportCommand::Visible(false)
                         | egui::ViewportCommand::Minimized(true))
                 )));
-                output.drop_without_applying_deltas();
             }
         }
     }
@@ -13540,6 +13546,7 @@ mod w21_root_notice_tests {
         for scale in [1.0, 1.25, 1.5, 1.42] {
             for pixels in [340.0, 850.0] {
                 let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 let vp = egui::Rect::from_min_size(egui::pos2(18.0, 11.0), egui::vec2(pixels / scale, 620.0 / scale));
                 let mut short = WebFallbackBanner::from_error("ERROR DISPLAY").unwrap();
                 short.detail = "Offline".into();
@@ -13552,7 +13559,7 @@ mod w21_root_notice_tests {
                     for _ in 0..3 {
                         let mut input = egui::RawInput { screen_rect: Some(vp), ..Default::default() };
                         input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
-                        ctx.run_ui(input, |ui| {
+                        let mut out = ctx.run_ui(input, |ui| {
                             let (buttons, rect) = show_root_web_notice(ui.ctx(), scope(4), &theme, banner, false);
                             if let Some(rect) = rect {
                                 let library = buttons.library.expect("not on library");
@@ -13563,7 +13570,8 @@ mod w21_root_notice_tests {
                                 assert_ne!(library.id, buttons.dismiss.id);
                                 measured = Some(rect.height());
                             }
-                        }).textures_delta.clear();
+                        });
+                        textures.finish(&mut out);
                     }
                     sizes.push(measured.expect("must report measured paint after sizing"));
                 }
@@ -13576,13 +13584,14 @@ mod w21_root_notice_tests {
     fn w21_release_after_countdown_does_not_replay_a_web_click() {
         use egui::{Event, Modifiers, PointerButton};
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let theme = Theme::default();
         let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 540.0));
         let web = WebFallbackBanner::from_error("ERROR WEBKIT").unwrap();
         let mut gate = RootNoticeGate::default();
         let mut step = |events, n, secs, cancelled| {
             let mut result = (None, None, None);
-            ctx.run_ui(egui::RawInput {
+            let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(vp), time: Some(n as f64 * 0.03), events, ..Default::default()
             }, |ui| {
                 let scope = scope(n);
@@ -13602,7 +13611,8 @@ mod w21_root_notice_tests {
                     }
                     RootNotice::Deferred | RootNotice::Empty => {}
                 }
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             result
         };
         for n in 1..=3 { let _ = step(vec![], n, None, false); }
@@ -13941,13 +13951,14 @@ mod steam_handoff_fallback_tests {
 
         // SteamOS notice modal shell builds and renders cleanly.
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out = ctx.run_ui(Default::default(), |_| {
             let _ = super::steam_notice_modal(egui::Id::unique("test-steam-notice-modal"), &pal)
                 .show(&ctx, |ui| {
                     ui.label("notice");
                 });
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(!out.shapes.is_empty());
     }
 }
