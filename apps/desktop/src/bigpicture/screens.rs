@@ -148,6 +148,7 @@ pub fn with_store<R>(app: &mut SteamApp, actions: &mut Vec<Action>, f: impl FnOn
 pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
     super::steam_ui::detail::retire_family_availability_elsewhere(bp,ui,f);
     let page = bp.page();
+    store_shelf::retire_detail_return_elsewhere(bp, ui.ctx(), f.app.state.online());
     if bp.store_shelf_live.is_some() && !bp.stack.iter().any(|page|matches!(page,Page::StoreShelf(..))) {
         bp.store_shelf_live=None;
         with_store(f.app,f.actions,|store,_|store.close_native_shelf());
@@ -16922,6 +16923,18 @@ fn store_details_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, y: f32, 
     500.0 * f.s
 }
 
+// A confirmed offline exclusion deserves its own explanation, with no
+// override or data read. Unknown access is not evidence of a restriction.
+enum OfflineStoreDetail<T> { Hidden, Cached(T), Unavailable }
+
+fn offline_store_detail<T>(visible: Option<bool>, cached: impl FnOnce() -> Option<T>) -> OfflineStoreDetail<T> {
+    match visible {
+        Some(false) => OfflineStoreDetail::Hidden,
+        Some(true) => cached().map_or(OfflineStoreDetail::Unavailable, OfflineStoreDetail::Cached),
+        None => OfflineStoreDetail::Unavailable,
+    }
+}
+
 fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
     use library_search_entry::{StoreLibraryProvenance as Source, store_library_provenance};
     restore_store_origin(bp, &f.app.state);
@@ -16930,9 +16943,16 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     if !f.app.state.online() {
         // Cached text only; neither art, trailer/reviews nor mutating controls
         // may mint a worker or imply a current license in an offline visit.
-        let cached = with_store(f.app, f.actions, |store, cx| store.big_picture_details(cx, id))
-            .flatten().and_then(Result::ok);
-        if let Some(details) = cached {
+        let detail = with_store(f.app, f.actions, |store, cx| {
+            let visible = store.big_picture_access(cx, id).and_then(Result::ok);
+            offline_store_detail(visible, || store.big_picture_details(cx, id).and_then(Result::ok))
+        }).unwrap_or(OfflineStoreDetail::Unavailable);
+        if let OfflineStoreDetail::Hidden = detail {
+            store_status_readout(ui, f, top, icons::LOCK, t!("Mature content"),
+                t!("This game contains content you chose to hide in your store preferences."));
+            return 500.0 * s;
+        }
+        if let OfflineStoreDetail::Cached(details) = detail {
             let left = f.view.left() + f.pad;
             let width = (f.view.width() - f.pad * 2.0).max(1.0);
             let p = ui.painter();
