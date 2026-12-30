@@ -5168,7 +5168,7 @@ mod w183_controller_hub_tests {
                         assert_eq!(value_galley.job.text, *value);
                     }
                 });
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(&ctx, &mut out);
             }
 
             // B: Layout preview -> Overview restores HUB_LAYOUT focus and scroll.
