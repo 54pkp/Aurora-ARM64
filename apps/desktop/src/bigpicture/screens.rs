@@ -10209,6 +10209,44 @@ fn w52_detail_finishing_projects_the_live_shared_job_action_only() {
         if icon == icons::CLOCK && label == phase));
 }
 
+/// A submitted Stop is not an exit receipt. Only the actor's current
+/// owner/login/AppID/playing-revision readback may replace Resume and Stop.
+fn detail_exit_closing(state: &client::State, id: AppId) -> bool {
+    state.game_exit_status(id) == client::GameExitStatus::Closing
+}
+
+fn detail_running_face(
+    current: Option<AppId>, id: AppId, target: GameButton, closing: Option<&str>,
+) -> Option<super::steam_ui::detail::PrimaryCtaKind> {
+    use super::steam_ui::detail::PrimaryCtaKind;
+    if current == Some(id) {
+        Some(match closing {
+            Some(label) => PrimaryCtaKind::Exiting { label: label.into() },
+            None => PrimaryCtaKind::Running { can_resume: target == GameButton::Resume },
+        })
+    } else {
+        (target == GameButton::CurrentGameMenu).then_some(PrimaryCtaKind::CurrentGameMenu)
+    }
+}
+
+#[test]
+fn w52_detail_only_the_closing_instance_retires_resume_and_stop() {
+    use super::steam_ui::detail::PrimaryCtaKind as C;
+    let closing = "Closing fixture";
+    let app = 42;
+    for target in [GameButton::Normal, GameButton::Resume] {
+        assert_eq!(detail_running_face(Some(app), app, target, Some(closing)),
+            Some(C::Exiting { label: closing.into() }));
+        assert_eq!(detail_running_face(Some(app), app, target, None),
+            Some(C::Running { can_resume: target == GameButton::Resume }));
+    }
+    // An old closing label must not cover B's download/verify/sync/Play.
+    assert_eq!(detail_running_face(Some(app), 43, GameButton::Normal, Some(closing)), None);
+    assert_eq!(detail_running_face(None, app, GameButton::Normal, Some(closing)), None);
+    assert_eq!(detail_running_face(Some(app), 43, GameButton::CurrentGameMenu, Some(closing)),
+        Some(C::CurrentGameMenu));
+}
+
 pub(crate) fn build_game_detail_model(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -10278,14 +10316,13 @@ pub(crate) fn build_game_detail_model(
                 preparation == crate::launch_popup::Preparation::Steam,
             )
         };
-        if target == GameButton::CurrentGameMenu {
-            PrimaryCtaKind::CurrentGameMenu
-        } else if target == GameButton::Resume {
-            PrimaryCtaKind::Running { can_resume: true }
-        } else if f.app.state.playing == Some(id) {
-            PrimaryCtaKind::Running {
-                can_resume: bp.in_game(),
-            }
+        let closing = detail_exit_closing(&f.app.state, id).then(|| {
+            crate::overlay::GameStopReview::status_text_in(
+                ui.ctx(), &f.app.state, id, None, f.app.qam_identity_epochs(), true,
+            )
+        });
+        if let Some(face) = detail_running_face(f.app.state.playing, id, target, closing) {
+            face
         } else {
             match action {
                 MainAction::Play | MainAction::Install | MainAction::Update
@@ -10640,7 +10677,8 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
     };
     let licensed = detail_catalog_license(state, id);
     let owner = super::identity::viewer(state);
-    let allowed = !detail_copy_unavailable(bp, id, copy.as_ref())
+    let closing = !soundtrack && detail_exit_closing(state, id);
+    let allowed = !closing && !detail_copy_unavailable(bp, id, copy.as_ref())
         && (soundtrack || shared_job || cancel || target != GameButton::Normal
             || (!preparing && match action {
                 MainAction::Play | MainAction::Install | MainAction::Update => licensed,
@@ -10670,7 +10708,7 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
         (copy.as_ref().map(|g| (&g.install_dir, &g.library, g.last_updated,
             std::mem::discriminant(&g.state))), client::family::state_fingerprint(state),
             licensed, soundtrack, std::mem::discriminant(&action), action_flags,
-            std::mem::discriminant(&target), cancel, shared_job),
+            std::mem::discriminant(&target), cancel, shared_job, closing),
         (download, worker, native_job, state.download_queue.contains(&id),
             cancel_scope.map(client::LaunchScope::turn_key),
             detail_operation_receipt(action,pending_worker,integrity)),
@@ -10678,6 +10716,11 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
     let family_start = !soundtrack && target == GameButton::Normal
         && matches!(action, MainAction::Play | MainAction::Install | MainAction::Update);
     DetailPrimaryScope { key, actionable: allowed, family_start, cancel_scope }
+}
+
+#[cfg(test)]
+pub(super) fn synthetic_detail_operation_scope(key: Id, actionable: bool) -> DetailPrimaryScope {
+    DetailPrimaryScope { key, actionable, family_start: false, cancel_scope: None }
 }
 
 #[cfg(test)]
@@ -10988,6 +11031,8 @@ fn dispatch_game_detail_action(
             }
         }
         GameDetailAction::StopRunning => {
+            // The row may have been painted just before the actor admitted exit.
+            if detail_exit_closing(&f.app.state, id) { return; }
             if soundtrack || f.app.state.playing != Some(id) || !super::menu::open_detail_stop(bp, ui, f, id) {
                 f.actions.push(Action::Toast(t!("Unavailable").into()));
             }
