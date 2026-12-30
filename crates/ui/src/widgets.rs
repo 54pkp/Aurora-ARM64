@@ -695,6 +695,8 @@ mod cover_frost_tests {
 
     #[test]
     fn w52_portrait_fallback_banner_contains_both_ends_with_one_opacity_layer() {
+        use egui::emath::GuiRounding;
+
         let slot = Rect::from_min_size(pos2(80.0, 60.0), vec2(200.0, 300.0));
         let tex = vec2(460.0, 215.0);
         let banner = portrait_fallback_banner_rect(slot, tex).unwrap();
