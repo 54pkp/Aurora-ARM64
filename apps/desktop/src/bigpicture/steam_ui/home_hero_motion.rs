@@ -350,7 +350,7 @@ fn art_mesh(
         dx_css,
         alpha,
     } = layer;
-    let x = dx_css * css;
+    let x = if css.is_finite() { dx_css * css } else { 0.0 };
     if alpha <= 0.0 {
         return None;
     }
@@ -365,7 +365,7 @@ fn art_mesh(
             v.color = Color32::from_white_alpha((v.color.a() as f32 * alpha).round() as u8);
         }
     }
-    Some(mesh)
+    mesh.vertices.iter().any(|v| v.color.a() > 0).then_some(mesh)
 }
 
 fn held_resize_uri(uri: &str, logical_size: egui::Vec2, density: f32) -> Option<String> {
@@ -469,14 +469,26 @@ impl Scene {
         zoom(self.outgoing_elapsed)
     }
 
+    #[cfg(test)]
     fn retain_visible_layers(&mut self, ctx: &Context, app: AppId, animate: bool, now: f64) {
+        self.retain_visible_layers_with_resident(ctx, app, animate, animate, now);
+    }
+
+    fn retain_visible_layers_with_resident(
+        &mut self,
+        ctx: &Context,
+        app: AppId,
+        keep_inactive: bool,
+        keep_other_active: bool,
+        now: f64,
+    ) {
         if self.active.as_ref().is_some_and(|art| {
-            (animate || art.app == app) && !art.retain_for_pass(ctx)
+            (keep_other_active || art.app == app) && !art.retain_for_pass(ctx)
         }) {
             self.active = None;
         }
         if self.inactive.as_ref().is_some_and(|art| {
-            !animate
+            !keep_inactive
                 || (self.active.is_some() && now >= self.transition_at + FADE)
                 || !art.retain_for_pass(ctx)
         }) {
@@ -875,7 +887,6 @@ pub(super) fn paint(
 ) -> Option<String> {
     let ctx = ui.ctx();
     let clip = ui.clip_rect();
-    let visible = visible && primitives::rect_is_finite(rect.intersect(clip));
     let scope = Id::new((
         ctx.viewport_id(),
         visit,
@@ -895,8 +906,38 @@ pub(super) fn paint(
         };
     }
     scene.seen = Some((ctx.viewport_id(), ctx.cumulative_pass_nr()));
+    if ctx.will_discard() {
+        // A discarded sizing/layout pass never presents shapes on screen.
+        // Do not advance the logical clock, consume pause/reduced-motion
+        // edges, start decodes, or schedule repaints; keep the resident URI.
+        let uri = scene.active.as_ref().map(|art| art.uri.clone());
+        ctx.data_mut(|d| d.insert_temp(key(), scene));
+        return uri;
+    }
+    let (viewport_hidden, window_unfocused, window_refocused) = ctx.input(|i| {
+        let hidden = i.viewport().visible() == Some(false);
+        let unfocused = !i.raw.focused
+            || i.viewport().focused == Some(false)
+            || i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::WindowFocused(false)));
+        let refocused = i
+            .events
+            .iter()
+            .any(|e| matches!(e, egui::Event::WindowFocused(true)));
+        (hidden, unfocused, refocused)
+    });
+    let visible = visible
+        && ui.is_visible()
+        && !viewport_hidden
+        && primitives::rect_is_finite(rect.intersect(clip));
+    let foreground = foreground && visible && !window_unfocused;
     let (boundary, boundary_blocked) = motion_boundary(ctx);
-    let focus = if boundary_blocked { None } else { focused_index };
+    let focus = if boundary_blocked || !visible || !foreground {
+        None
+    } else {
+        focused_index
+    };
     let Some(index) = scene.index(cards, focus) else {
         scene.clear_held_upgrade(ctx);
         custom::clear(ctx);
@@ -905,6 +946,11 @@ pub(super) fn paint(
     let app = cards[index].app_id;
     let owns_surface = visible && foreground && !boundary_blocked;
     let (animate, resume_motion_after_snap) = scene.preference.resolve(animate, owns_surface);
+    // Motion is currently requested even on the single recovery pass that
+    // retires a pre-preference fade and resets zoom to 1.0. Keep an existing
+    // outgoing resident displayable and leased while a late target is still
+    // pending so foreground return never flashes black for one frame.
+    let allow_outgoing_resident = animate || resume_motion_after_snap;
     // The model can change while Home remains mounted. A removed game is no
     // longer eligible, even as an outgoing image held during a pending load.
     let still_listed = |id: AppId| cards.iter().any(|c| c.app_id != 0 && c.app_id == id);
@@ -922,6 +968,13 @@ pub(super) fn paint(
         scene.inactive = None;
     }
     let hold = focus.is_none() || !visible || !foreground || boundary_blocked;
+    if window_refocused && scene.raw_time.is_some() {
+        // A parked background game or unfocused launcher can return without
+        // painting an intervening held frame. Reanchor only the raw observer
+        // so the first visible return frame preserves the held pose instead
+        // of fast-forwarding the 25s slow push, crossfade, or clip PTS.
+        scene.raw_time = now.is_finite().then_some(now);
+    }
     let now = scene.clock_scoped(now, hold || !animate, boundary);
     if !visible || !foreground || boundary_blocked {
         // Revoke the old completion witness before any hold/lease processing.
@@ -938,7 +991,9 @@ pub(super) fn paint(
         // backdrop retention marker; the shared loader may still finish the
         // decode for a later foreground selection or another screen.
         scene.preloaded = None;
-        let uri = scene.visible_active(app, animate).map(|art| art.uri.clone());
+        let uri = scene
+            .visible_active(app, allow_outgoing_resident)
+            .map(|art| art.uri.clone());
         ctx.data_mut(|d| d.insert_temp(key(), scene));
         return uri;
     }
@@ -973,13 +1028,16 @@ pub(super) fn paint(
         .cloned();
     // Pin the exact visible IDs *before* a ready decode can allocate and
     // trim this pass's cache. Reject invalidated IDs, not just changed URIs.
-    scene.retain_visible_layers(ctx, app, animate, now);
+    scene.retain_visible_layers_with_resident(ctx, app, animate, allow_outgoing_resident, now);
     // Decoder jobs may warm the bounded cache in the background, but a
     // covered/offscreen or preparing owner does not spend a completion repaint.
     // A static pending selection still needs its own ready poster; use the
     // exact displayability after retiring/validating the old leases.
     if !boundary_blocked && foreground {
-        custom::set_wake_allowed(ctx, scene.permits_custom_completion_wake(app, animate, hold));
+        custom::set_wake_allowed(
+            ctx,
+            scene.permits_custom_completion_wake(app, allow_outgoing_resident, hold),
+        );
     }
     // Non-card focus freezes the actually painted composition, even if the
     // last selected app is still pending behind a resident Hero.
@@ -1011,7 +1069,10 @@ pub(super) fn paint(
             );
         }
         scene.active.as_ref().map(|a| a.uri.clone())
-    } else if hold && (scene.visible_active(app, animate).is_some() || scene.failed_retarget.is_some()) {
+    } else if hold
+        && (scene.visible_active(app, allow_outgoing_resident).is_some()
+            || scene.failed_retarget.is_some())
+    {
         // A held neutral composition cannot consume a failed return ticket.
         custom::retire_repaint(ctx);
         if selected_resident {
@@ -1050,9 +1111,9 @@ pub(super) fn paint(
     if !hold {
         scene.sampled_motion = moving;
     }
-    scene.retain_visible_layers(ctx, app, animate, now);
+    scene.retain_visible_layers_with_resident(ctx, app, animate, allow_outgoing_resident, now);
 
-    let active = scene.visible_active(app, animate);
+    let active = scene.visible_active(app, allow_outgoing_resident);
     let mut incoming = SwitchLayer::SETTLED;
     let mut painted_direction = scene.direction;
     let outgoing = scene.inactive.as_ref();
@@ -1127,8 +1188,8 @@ pub(super) fn paint(
         ctx.request_repaint();
     }
     // Do not let speculative neighbors spend the decoder's free permit
-    // while the selected surface is still unavailable.
-    let neighbor = (moving && !deferred && active.is_some_and(|a| a.app == app))
+    // while the selected surface is still unavailable or fully transparent.
+    let neighbor = (moving && !deferred && painted_active && active.is_some_and(|a| a.app == app))
         .then(|| index.checked_add_signed(isize::from(scene.direction)))
         .flatten()
         .and_then(|i| cards.get(i))
@@ -2651,5 +2712,366 @@ mod tests {
                 .iter()
                 .any(|v| v.pos.y == stage.top() && v.uv.y > 0.01)
         );
+    }
+
+    #[test]
+    fn m28j_hero_occluded_minimized_and_invisible_ui_pause_without_hidden_repaints() {
+        for mode in 0..3 {
+            let (ctx, fixture, cards, urls, mut initial) = w28_still_fixture_with_textures();
+            let mut gpu = std::collections::HashMap::new();
+            apply_hero_texture_frame(&mut initial, &mut gpu, &[]);
+            let density = ctx.pixels_per_point();
+            let size = vec2(640.0, 320.0) / density;
+            for url in &urls {
+                fixture.set(&home_hero_uri(url, size, density), true);
+            }
+            let rect = Rect::from_min_size(egui::Pos2::ZERO, size);
+            let mut step = |at: f64, focus: usize, viewport: egui::ViewportInfo, hide_ui: bool| {
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(rect),
+                    time: Some(at),
+                    focused: true,
+                    ..Default::default()
+                };
+                raw.viewports.insert(egui::ViewportId::ROOT, viewport);
+                let mut meshes = Vec::new();
+                let mut out = ctx.run_ui(raw, |ui| {
+                    ui.set_clip_rect(rect);
+                    if hide_ui {
+                        ui.set_invisible();
+                    }
+                    let mut shapes = Vec::new();
+                    let _ = paint(
+                        ui, rect, &cards, Some(focus), None, at, 1.42, true, true, true, 1,
+                        &mut shapes,
+                    );
+                    meshes = shapes
+                        .into_iter()
+                        .map(|shape| {
+                            let egui::Shape::Mesh(mesh) = shape else {
+                                panic!("Hero mesh expected")
+                            };
+                            mesh
+                        })
+                        .collect();
+                });
+                let drawn: Vec<_> = meshes
+                    .iter()
+                    .map(|mesh| {
+                        (
+                            mesh.texture_id,
+                            mesh.vertices.iter().map(|v| v.color.a()).max().unwrap_or(0),
+                        )
+                    })
+                    .collect();
+                apply_hero_texture_frame(&mut out.textures_delta, &mut gpu, &drawn);
+                (meshes, out.viewport_output[&egui::ViewportId::ROOT].repaint_delay)
+            };
+            let normal = egui::ViewportInfo {
+                focused: Some(true),
+                occluded: Some(false),
+                minimized: Some(false),
+                ..Default::default()
+            };
+            let _ = step(1.0, 0, normal.clone(), false);
+            let _ = step(11.0, 1, normal.clone(), false);
+            let (mid_blend, delay) = step(11.12, 1, normal.clone(), false);
+            assert_eq!(mid_blend.len(), 2);
+            assert!(delay <= Duration::from_millis(9));
+
+            // Stale focus/foreground flags must still pause and emit zero
+            // repaints when the window is occluded by a background game,
+            // minimized, or rendered inside an invisible UI pass.
+            let hidden_vp = match mode {
+                0 => egui::ViewportInfo {
+                    focused: Some(true),
+                    occluded: Some(true),
+                    minimized: Some(false),
+                    ..Default::default()
+                },
+                1 => egui::ViewportInfo {
+                    focused: Some(true),
+                    occluded: Some(false),
+                    minimized: Some(true),
+                    ..Default::default()
+                },
+                _ => normal.clone(),
+            };
+            let (hidden, hidden_delay) = step(90.0, 2, hidden_vp, mode == 2);
+            assert!(hidden.is_empty());
+            assert_eq!(hidden_delay, Duration::MAX);
+            let paused = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
+            assert_eq!(paused.selection.map(|(app, _)| app), Some(cards[1].app_id));
+            assert!(paused.warm_probe.is_none() && paused.preloaded.is_none());
+
+            // Return resumes the exact held two-layer pose without jumping.
+            let (resumed, resume_delay) = step(150.0, 1, normal.clone(), false);
+            assert_eq!(resumed.len(), 2);
+            assert_eq!(resumed[0].vertices, mid_blend[0].vertices);
+            assert_eq!(resumed[1].vertices, mid_blend[1].vertices);
+            assert!(resume_delay <= Duration::from_millis(9));
+            let (settled, pan_delay) = step(150.25, 1, normal, false);
+            assert_eq!(settled.len(), 1);
+            assert_eq!(settled[0].texture_id, mid_blend[1].texture_id);
+            assert_eq!(pan_delay, PAN_FRAME);
+        }
+    }
+
+    #[test]
+    fn m28j_hero_parked_background_game_refocus_preserves_pose_without_frame_jump() {
+        for css in [1.0_f32, 1.42] {
+            let (ctx, fixture, cards, urls, mut initial) = w28_still_fixture_with_textures();
+            let mut gpu = std::collections::HashMap::new();
+            apply_hero_texture_frame(&mut initial, &mut gpu, &[]);
+            let density = ctx.pixels_per_point();
+            let size = vec2(640.0, 320.0) / density;
+            for url in &urls[..2] {
+                fixture.set(&home_hero_uri(url, size, density), true);
+            }
+            let rect = Rect::from_min_size(egui::Pos2::ZERO, size);
+            let mut step = |at: f64, focus: usize, focused: bool, events: Vec<egui::Event>| {
+                let mut meshes = Vec::new();
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(rect),
+                        time: Some(at),
+                        focused,
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.set_clip_rect(rect);
+                        let mut shapes = Vec::new();
+                        let _ = paint(
+                            ui, rect, &cards, Some(focus), None, at, css, true, true, true, 1,
+                            &mut shapes,
+                        );
+                        meshes = shapes
+                            .into_iter()
+                            .map(|shape| {
+                                let egui::Shape::Mesh(mesh) = shape else {
+                                    panic!("Hero mesh expected")
+                                };
+                                mesh
+                            })
+                            .collect();
+                    },
+                );
+                let drawn: Vec<_> = meshes
+                    .iter()
+                    .map(|mesh| {
+                        (
+                            mesh.texture_id,
+                            mesh.vertices.iter().map(|v| v.color.a()).max().unwrap_or(0),
+                        )
+                    })
+                    .collect();
+                apply_hero_texture_frame(&mut out.textures_delta, &mut gpu, &drawn);
+                (meshes, out.viewport_output[&egui::ViewportId::ROOT].repaint_delay)
+            };
+            let _ = step(1.0, 0, true, vec![]);
+            let _ = step(11.0, 0, true, vec![]);
+            let _ = step(11.05, 1, true, vec![]);
+            let (before_game, delay) = step(11.17, 1, true, vec![]);
+            assert_eq!(before_game.len(), 2);
+            assert!(delay <= Duration::from_millis(9));
+
+            // No intervening held paint while the launcher is parked behind a
+            // fullscreen game: WindowFocused(true) reanchors raw_time only.
+            let (return_first, return_delay) =
+                step(131.17, 1, true, vec![egui::Event::WindowFocused(true)]);
+            assert_eq!(return_first.len(), 2);
+            assert_eq!(return_first[0].vertices, before_game[0].vertices);
+            assert_eq!(return_first[1].vertices, before_game[1].vertices);
+            assert!(return_delay <= Duration::from_millis(9));
+
+            // Fresh foreground time advances the remaining blend smoothly.
+            let (advancing, _) = step(131.22, 1, true, vec![]);
+            assert_eq!(advancing.len(), 2);
+            let before_in = before_game[1].vertices.iter().map(|v| v.color.a()).max().unwrap();
+            let after_in = advancing[1].vertices.iter().map(|v| v.color.a()).max().unwrap();
+            assert!(after_in > before_in);
+
+            // An explicit WindowFocused(false) event pauses the visible surface.
+            let (blurred, blur_delay) =
+                step(131.25, 0, true, vec![egui::Event::WindowFocused(false)]);
+            assert_eq!(blurred.len(), 2);
+            assert_eq!(blurred[0].vertices, advancing[0].vertices);
+            assert_eq!(blurred[1].vertices, advancing[1].vertices);
+            assert_eq!(blur_delay, Duration::MAX);
+        }
+    }
+
+    #[test]
+    fn m28j_hero_covered_reduced_motion_toggle_with_late_target_avoids_black_flash() {
+        let (ctx, fixture, cards, urls, mut initial) = w28_still_fixture_with_textures();
+        let mut gpu = std::collections::HashMap::new();
+        apply_hero_texture_frame(&mut initial, &mut gpu, &[]);
+        let density = ctx.pixels_per_point();
+        let size = vec2(640.0, 320.0) / density;
+        let a = home_hero_uri(&urls[0], size, density);
+        let b = home_hero_uri(&urls[1], size, density);
+        fixture.set(&a, true);
+        fixture.set(&b, false);
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, size);
+        let mut draw = |at: f64, focus: Option<usize>, foreground: bool, animate: bool| {
+            let mut drawn = Vec::new();
+            let mut uri = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    time: Some(at),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_clip_rect(rect);
+                    let mut shapes = Vec::new();
+                    uri = paint(
+                        ui, rect, &cards, focus, None, at, 1.42, true, foreground, animate, 1,
+                        &mut shapes,
+                    );
+                    drawn = shapes
+                        .into_iter()
+                        .map(|shape| {
+                            let egui::Shape::Mesh(mesh) = shape else {
+                                panic!("Hero mesh expected")
+                            };
+                            (
+                                mesh.texture_id,
+                                mesh.vertices.iter().map(|v| v.color.a()).max().unwrap_or(0),
+                            )
+                        })
+                        .collect();
+                },
+            );
+            apply_hero_texture_frame(&mut out.textures_delta, &mut gpu, &drawn);
+            (uri, drawn, out.viewport_output[&egui::ViewportId::ROOT].repaint_delay)
+        };
+
+        let (_, first, _) = draw(1.0, Some(0), true, true);
+        assert_eq!(first.len(), 1);
+        let aid = first[0].0;
+        let _ = draw(26.0, Some(0), true, true);
+        let (_, pending_b, _) = draw(26.1, Some(1), true, true);
+        assert_eq!(pending_b, vec![(aid, 255)]);
+
+        // Menu opens; user toggles Reduced Motion ON then OFF while covered.
+        let (_, covered_off, delay_off) = draw(27.0, None, false, false);
+        assert_eq!(covered_off, vec![(aid, 255)]);
+        assert_eq!(delay_off, Duration::MAX);
+        let (_, covered_on, delay_on) = draw(28.0, None, false, true);
+        assert_eq!(covered_on, vec![(aid, 255)]);
+        assert_eq!(delay_on, Duration::MAX);
+
+        // Foreground return while late B is still pending must keep A visible
+        // at unit zoom instead of flashing blank for one frame.
+        let (snap_uri, snap, snap_delay) = draw(29.0, Some(1), true, true);
+        assert_eq!(snap_uri.as_deref(), Some(a.as_str()));
+        assert_eq!(snap, vec![(aid, 255)]);
+        assert_eq!(snap_delay, Duration::ZERO);
+        let snapped = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
+        assert!(!snapped.sampled_motion && !snapped.preference.snap_due);
+        assert_eq!(snapped.active_zoom(snapped.sample_time.unwrap()), 1.0);
+
+        let (_, resumed, resumed_delay) = draw(29.01, Some(1), true, true);
+        assert_eq!(resumed, vec![(aid, 255)]);
+        assert_eq!(resumed_delay, Duration::MAX, "pending B does not spin pan repaints");
+        fixture.set(&b, true);
+        let (_, start_fade, fade_delay) = draw(29.05, Some(1), true, true);
+        assert_eq!(start_fade, vec![(aid, 255)]);
+        assert!(fade_delay <= Duration::from_millis(9));
+        let cross = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
+        assert_eq!(cross.outgoing_zoom(), 1.0);
+        let (_, mid, _) = draw(29.20, Some(1), true, true);
+        assert_eq!(mid.len(), 2);
+        assert_eq!(mid[0].0, aid);
+        assert_ne!(mid[1].0, aid);
+    }
+
+    #[test]
+    fn m28j_hero_discarded_pass_and_zero_alpha_tail_do_not_consume_state_or_repaint() {
+        let (ctx, fixture, cards, urls, mut initial) = w28_still_fixture_with_textures();
+        let mut gpu = std::collections::HashMap::new();
+        apply_hero_texture_frame(&mut initial, &mut gpu, &[]);
+        let density = ctx.pixels_per_point();
+        let size = vec2(640.0, 320.0) / density;
+        for url in &urls[..2] {
+            fixture.set(&home_hero_uri(url, size, density), true);
+        }
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, size);
+        let mut draw = |at: f64, focus: Option<usize>, hero_rect: Rect, visible: bool, foreground: bool, animate: bool, discard_first: bool| {
+            let mut pass0_checked = false;
+            let mut shapes_final = Vec::new();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    time: Some(at),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_clip_rect(rect);
+                    let discarding = discard_first && ui.ctx().current_pass_index() == 0;
+                    if discarding {
+                        ui.ctx().request_discard("m28j synthetic layout discard");
+                    }
+                    let mut shapes = Vec::new();
+                    let _ = paint(
+                        ui, hero_rect, &cards, focus, None, at, 1.42, visible, foreground, animate,
+                        1, &mut shapes,
+                    );
+                    if discarding {
+                        assert!(shapes.is_empty());
+                        let s = ui.ctx().data(|d| d.get_temp::<Scene>(key())).unwrap();
+                        assert!(s.preference.snap_due && s.paused_at.is_some());
+                        pass0_checked = true;
+                    } else {
+                        shapes_final = shapes;
+                    }
+                },
+            );
+            let drawn: Vec<_> = shapes_final
+                .iter()
+                .filter_map(|shape| match shape {
+                    egui::Shape::Mesh(mesh) => Some((
+                        mesh.texture_id,
+                        mesh.vertices.iter().map(|v| v.color.a()).max().unwrap_or(0),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            apply_hero_texture_frame(&mut out.textures_delta, &mut gpu, &drawn);
+            assert_eq!(pass0_checked, discard_first);
+            (drawn, out.viewport_output[&egui::ViewportId::ROOT].repaint_delay)
+        };
+
+        let _ = draw(1.0, Some(0), rect, true, true, true, false);
+        let _ = draw(1.05, Some(1), rect, true, true, true, false);
+        let (blend, _) = draw(1.15, Some(1), rect, true, true, true, false);
+        assert_eq!(blend.len(), 2);
+        let bid = blend[1].0;
+        let _ = draw(2.0, None, rect, false, false, false, false);
+        let _ = draw(3.0, None, rect, false, false, true, false);
+
+        // Pass 0 is discarded before paint(); Pass 1 must still execute the
+        // single snap recovery cleanly without reviving the old blend.
+        let (recovered, _) = draw(4.0, Some(1), rect, true, true, true, true);
+        assert_eq!(recovered, vec![(bid, 255)]);
+        let snapped = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
+        assert!(!snapped.sampled_motion && !snapped.preference.snap_due && snapped.inactive.is_none());
+
+        // Scrolled to the final 0-alpha bottom tail: no zero-alpha mesh or
+        // hidden pan repaint. Visible recommended-tab band still paints.
+        let _ = draw(4.1, Some(1), rect, true, true, true, false);
+        let zero_tail = rect.translate(vec2(0.0, -(rect.height() - 0.5)));
+        let (tail_drawn, tail_delay) = draw(4.2, Some(1), zero_tail, true, true, true, false);
+        assert!(tail_drawn.is_empty());
+        assert_eq!(tail_delay, Duration::MAX);
+        let tail_scene = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
+        assert!(tail_scene.warm_probe.is_none() && tail_scene.preloaded.is_none());
+        let recommended_band = rect.translate(vec2(0.0, -(rect.height() * 0.88)));
+        let (band_drawn, band_delay) = draw(4.3, Some(1), recommended_band, true, true, true, false);
+        assert_eq!(band_drawn.len(), 1);
+        assert!(band_drawn[0].1 > 0);
+        assert_eq!(band_delay, PAN_FRAME);
     }
 }
