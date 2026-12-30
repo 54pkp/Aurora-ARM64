@@ -6667,33 +6667,131 @@ fn paint_properties_left_rail(
     chosen
 }
 
-fn wide_version_header(ui: &Ui, clip: Rect, x: f32, wdt: f32, form: WideBody) {
+fn beta_steam_copy(lang: i18n::Lang, token: &str, fallback: [&'static str; 5]) -> String {
+    let idx = match lang {
+        i18n::Lang::English => 0,
+        i18n::Lang::SimplifiedChinese => 1,
+        i18n::Lang::Russian => 2,
+        i18n::Lang::French => 3,
+        i18n::Lang::Spanish => 4,
+    };
+    i18n::steam_loc_for_lang(lang, token, fallback[idx])
+}
+
+fn beta_selection_title(lang: i18n::Lang) -> String {
+    beta_steam_copy(lang, "#AppProperties_Beta_Selection", [
+        "Selected Game Version",
+        "已选中的游戏版本",
+        "Выбранная версия",
+        "Version du jeu sélectionnée",
+        "Versión del juego seleccionada",
+    ])
+}
+
+fn beta_selection_desc(lang: i18n::Lang) -> String {
+    beta_steam_copy(lang, "#AppProperties_Beta_SelectionDescription", [
+        "Versions here are provided by the game developer and may be unstable test builds or old versions of the game. Proceed with caution.",
+        "此处的版本由游戏开发者提供，可能是游戏不稳定的测试版或旧版本。请谨慎操作。",
+        "Эти версии предоставлены разработчиком игры, и некоторые из них могут быть нестабильными тестовыми сборками или старыми версиями. Будьте осторожны.",
+        "Les versions proposées ici sont fournies par l'équipe de développement. Il peut s'agir de versions de test instables ou d'anciennes versions, alors faites preuve de vigilance.",
+        "Si decides utilizar estas versiones, ten en cuenta que las proporciona el desarrollador del juego y pueden ser compilaciones de prueba inestables o versiones antiguas del juego.",
+    ])
+}
+
+fn beta_column_name(lang: i18n::Lang) -> String {
+    beta_steam_copy(lang, "#AppProperties_Beta_Name", [
+        "Name & Description",
+        "名称及描述",
+        "Название и описание",
+        "Nom et description",
+        "Nombre y descripción",
+    ])
+}
+
+fn beta_column_updated(lang: i18n::Lang) -> String {
+    beta_steam_copy(lang, "#AppProperties_Beta_LastUpdated", [
+        "Last Updated",
+        "最后更新时间",
+        "Последнее обновление",
+        "Dernières mises à jour",
+        "Última actualización",
+    ])
+}
+
+fn beta_default_public_name(lang: i18n::Lang) -> String {
+    beta_steam_copy(lang, "#AppProperties_Beta_Select_Default", [
+        "Default Public Version",
+        "默认公开版本",
+        "Стандартная общедоступная версия",
+        "Version publique par défaut",
+        "Versión pública predeterminada",
+    ])
+}
+
+fn beta_default_public_desc(lang: i18n::Lang) -> String {
+    beta_steam_copy(lang, "#AppProperties_Beta_Select_Default_Desc", [
+        "Most common version of the game",
+        "游戏最常见版本",
+        "Самая распространённая версия игры",
+        "La version la plus répandue du jeu.",
+        "Versión más común del juego",
+    ])
+}
+
+fn beta_branch_wide_name(branch: &model::Branch, lang: i18n::Lang) -> std::borrow::Cow<'_, str> {
+    if branch.name == "public" {
+        std::borrow::Cow::Owned(beta_default_public_name(lang))
+    } else {
+        std::borrow::Cow::Borrowed(branch.name.as_str())
+    }
+}
+
+fn beta_branch_wide_desc(branch: &model::Branch, lang: i18n::Lang) -> std::borrow::Cow<'_, str> {
+    if !branch.description.is_empty() {
+        std::borrow::Cow::Borrowed(branch.description.as_str())
+    } else if branch.name == "public" {
+        std::borrow::Cow::Owned(beta_default_public_desc(lang))
+    } else {
+        std::borrow::Cow::Borrowed("")
+    }
+}
+
+fn wide_version_header_for_lang(ui: &Ui, clip: Rect, x: f32, wdt: f32, form: WideBody, lang: i18n::Lang) {
     let p = ui.painter().with_clip_rect(clip);
     let s = form.unit;
     let intro = Rect::from_min_size(pos2(x, form.first()), vec2(wdt, 40.0 * s));
     let inset = (12.0 * s).min(wdt * 0.08);
+    let title = beta_selection_title(lang);
+    let desc = beta_selection_desc(lang);
+    let col_name = beta_column_name(lang);
+    let col_updated = beta_column_updated(lang);
     p.rect_filled(intro, primitives::corner_radius(2.0 * s), SpPalette::GREYNEUTRAL_6);
-    paint::line(&p, pos2(x + inset, intro.top() + 2.0 * s), Align2::LEFT_TOP, t!("Selected game version"),
+    paint::line(&p, pos2(x + inset, intro.top() + 2.0 * s), Align2::LEFT_TOP, &title,
         w::font(SpTypography::FIELD_LABEL * s), SpPalette::FIELD_LABEL, (wdt - 2.0 * inset).max(1.0));
-    paint::line(&p, pos2(x + inset, intro.bottom() - 2.0 * s), Align2::LEFT_BOTTOM,
-        t!("These versions are provided by the developer and may be unstable."),
+    paint::line(&p, pos2(x + inset, intro.bottom() - 2.0 * s), Align2::LEFT_BOTTOM, &desc,
         w::font(SpTypography::FIELD_DESC * s), SpPalette::GREYNEUTRAL_12, (wdt - 2.0 * inset).max(1.0));
     let (top, height) = form.version_header();
     let header = Rect::from_min_size(pos2(x, top), vec2(wdt, height));
     p.rect_filled(header, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_8);
     let font = w::font_medium(13.0 * s);
     paint::line(&p, pos2(x + 40.0 * s, header.center().y), Align2::LEFT_CENTER,
-        t!("Name and description"), font.clone(), SpPalette::FIELD_LABEL, wdt * 0.60);
+        &col_name, font.clone(), SpPalette::FIELD_LABEL, wdt * 0.60);
     paint::line(&p, pos2(header.right() - 8.0 * s, header.center().y), Align2::RIGHT_CENTER,
-        t!("Last updated"), font, SpPalette::GREYNEUTRAL_11, wdt * 0.27);
+        &col_updated, font, SpPalette::GREYNEUTRAL_11, wdt * 0.27);
+}
+
+#[allow(dead_code)]
+fn wide_version_header(ui: &Ui, clip: Rect, x: f32, wdt: f32, form: WideBody) {
+    wide_version_header_for_lang(ui, clip, x, wdt, form, i18n::language());
 }
 
 #[allow(clippy::too_many_arguments)]
-fn wide_version_row(ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
-    branch: &model::Branch, status: Option<&str>, selected: bool, index: usize, s: f32) -> bool {
+fn wide_version_row_for_lang(ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
+    branch: &model::Branch, status: Option<&str>, selected: bool, index: usize, s: f32, lang: i18n::Lang) -> bool {
     let hit = focus.item(ui, id, rect, clip, Place::Page);
-    let name = if branch.name == "public" { t!("Default public version") } else { &branch.name };
-    record_qa_focus_label(id, rect, clip, hit.focused, name);
+    let name = beta_branch_wide_name(branch, lang);
+    let desc = beta_branch_wide_desc(branch, lang);
+    record_qa_focus_label(id, rect, clip, hit.focused, name.as_ref());
     if let Some(resp) = hit.response { resp.on_hover_cursor(egui::CursorIcon::PointingHand); }
     let p = ui.painter().with_clip_rect(clip.intersect(rect));
     let alt = Color32::from_rgb(44, 48, 58);
@@ -6723,14 +6821,14 @@ fn wide_version_row(ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
     }
     let x = rect.left() + 40.0 * s;
     let max_text = (rect.width() * 0.71 - 40.0 * s).max(1.0);
-    let sub = match (branch.description.is_empty(), status) {
+    let sub = match (desc.is_empty(), status) {
         (true, label) => label.unwrap_or_default().to_owned(),
-        (false, None) => branch.description.clone(),
-        (false, Some(label)) => format!("{} · {}", branch.description, label),
+        (false, None) => desc.into_owned(),
+        (false, Some(label)) => format!("{desc} · {label}"),
     };
     let cy = rect.center().y;
     paint::line(&p, pos2(x, if sub.is_empty() { cy } else { cy - 9.0 * s }), Align2::LEFT_CENTER,
-        name, w::font_semibold(SpTypography::ACTIVITY_META * s), SpPalette::HIGH_EMPHASIS, max_text);
+        name.as_ref(), w::font_semibold(SpTypography::ACTIVITY_META * s), SpPalette::HIGH_EMPHASIS, max_text);
     if !sub.is_empty() {
         paint::line(&p, pos2(x, cy + 9.0 * s), Align2::LEFT_CENTER, &sub,
             w::font(SpTypography::FIELD_DESC * s), SpPalette::FIELD_LABEL, max_text);
@@ -6740,6 +6838,12 @@ fn wide_version_row(ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
             w::font(SpTypography::FIELD_DESC * s), SpPalette::GREYNEUTRAL_12, rect.width() * 0.26);
     }
     hit.activated
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wide_version_row(ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
+    branch: &model::Branch, status: Option<&str>, selected: bool, index: usize, s: f32) -> bool {
+    wide_version_row_for_lang(ui, focus, id, rect, clip, branch, status, selected, index, s, i18n::language())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10434,6 +10538,9 @@ fn draw_properties_inner(
     if active_tab != GamePropertiesTab::General {
         let key = display_apply_notice_key(ui.ctx());
         ui.ctx().data_mut(|data| data.remove::<DisplayApplyNotice>(key));
+    }
+    if active_tab != GamePropertiesTab::Betas {
+        bp.manage.clear_betas_visit();
     }
     super::compat_feedback::properties_tab(bp, ui, f, active_tab == GamePropertiesTab::Feedback, feedback_reopen);
     bp.preferred = Some(active_tab.id());
@@ -14499,6 +14606,86 @@ mod tests {
         }).collect();
         assert!(labels.contains(&"stable-team") && labels.contains(&"Release preview"));
         assert!(labels.contains(&ui::date(row.updated).as_str()));
+    }
+
+    #[test]
+    fn m29yn_betas_wide_default_copy_5lang_headless() {
+        use i18n::Lang::{English, French, Russian, SimplifiedChinese, Spanish};
+
+        let public_row = model::Branch {
+            name: "public".into(),
+            description: String::new(),
+            build_id: 100,
+            updated: 1_677_801_600,
+            password: false,
+        };
+        let custom_public = model::Branch {
+            description: "Custom developer public notes".into(),
+            ..public_row.clone()
+        };
+        let plain_beta = model::Branch {
+            name: "beta-empty-desc".into(),
+            description: String::new(),
+            build_id: 101,
+            updated: 1_677_801_600,
+            password: false,
+        };
+
+        for lang in [English, SimplifiedChinese, Russian, French, Spanish] {
+            let expected_name = beta_default_public_name(lang);
+            let expected_desc = beta_default_public_desc(lang);
+            for label in [
+                beta_selection_title(lang),
+                beta_selection_desc(lang),
+                beta_column_name(lang),
+                beta_column_updated(lang),
+                expected_name.clone(),
+                expected_desc.clone(),
+            ] {
+                assert!(!label.is_empty() && !label.starts_with('#'), "{lang:?}: {label}");
+            }
+            assert_eq!(beta_branch_wide_desc(&custom_public, lang).as_ref(), "Custom developer public notes");
+            assert!(beta_branch_wide_desc(&plain_beta, lang).is_empty());
+
+            for scale in [1.0_f32, 1.42] {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                ui::install_fonts(&ctx);
+                let mut focus = Focus::default();
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.0 * scale, 761.0 * scale));
+                let clip = Rect::from_min_size(pos2(308.0 * scale, 40.0 * scale), vec2(1007.0 * scale, 680.0 * scale));
+                let row_h = WideBody { top: 40.0 * scale, unit: scale }.version_height(0, 44.0);
+                let rect = Rect::from_min_size(pos2(308.0 * scale, 231.5 * scale), vec2(1007.0 * scale, row_h));
+                let id = Id::unique(("m29yn-beta-default", lang as u8, scale.to_bits()));
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    focus.begin(ui, None, false);
+                    assert!(!wide_version_row_for_lang(
+                        ui, &mut focus, id, rect, clip, &public_row, None, true, 0, scale, lang,
+                    ));
+                });
+                textures.finish(&mut out);
+
+                let find_text = |wanted: &str| {
+                    out.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.job.text == wanted => {
+                            assert!(!t.galley.elided, "{lang:?} @ {scale}x elided: {wanted}");
+                            Some(t.visual_bounding_rect())
+                        }
+                        _ => None,
+                    }).unwrap_or_else(|| panic!("missing `{wanted}` for {lang:?} @ {scale}x"))
+                };
+                let name_ink = find_text(&expected_name);
+                let desc_ink = find_text(&expected_desc);
+                let date_ink = find_text(&ui::date(public_row.updated));
+                assert!(rect.expand(1.0).contains_rect(name_ink));
+                assert!(rect.expand(1.0).contains_rect(desc_ink));
+                assert!(rect.expand(1.0).contains_rect(date_ink));
+                assert!(name_ink.bottom() <= desc_ink.top() + 0.5,
+                    "{lang:?} @ {scale}x overlap: name={name_ink:?} desc={desc_ink:?}");
+                assert!(name_ink.right() <= date_ink.left() - 0.5 && desc_ink.right() <= date_ink.left() - 0.5,
+                    "{lang:?} @ {scale}x collided with date: name={name_ink:?} desc={desc_ink:?} date={date_ink:?}");
+            }
+        }
     }
 
     #[test]
