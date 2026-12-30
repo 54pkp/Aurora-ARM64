@@ -1446,6 +1446,8 @@ pub(super) struct Management {
     selected: Option<Selection>,
     list: Option<SectionState>,
     catalog_search: controls::PluginSearch,
+    // Capture on actual entry, never derive an opener from an old ordinal on Back.
+    catalog_opener: Option<controls::RefreshPlugin>,
     detail_refresh: Option<DetailRefresh>,
     detail_stage_scope: Option<DetailStageScope>,
     detail_stage_visit: u64,
@@ -2731,10 +2733,15 @@ impl Management {
 
     fn restore_catalog_list(&mut self, section: &mut SectionState, target: Id) {
         *section = self.list.take().unwrap_or_default();
-        // Keep the previous scroll position as a starting point, but follow
-        // the rebuilt row under the sticky header, not a stale drag/rect.
+        self.catalog_opener = None;
+        Self::restore_landing(section, target);
+    }
+
+    fn restore_landing(section: &mut SectionState, target: Id) {
+        // Keep only the previous position. Re-measure the row in today's
+        // geometry; a stale drag, hover, press or manual-scroll lock is not an opener.
         section.focus = Default::default();
-        section.focus.current = Some(target);
+        section.focus.redirect_direction(target);
         section.steam_manual_row = None;
         section.scroll.target = section.scroll.pos;
         let _ = section.scroll.cancel_drawer_gesture();
@@ -2772,6 +2779,7 @@ impl Management {
             && self.detail_stage_origin.is_some()
             && (self.has_unconfirmed_stage() || self.zip_picker.is_some() || self.stage_review.is_some());
         self.retire_detail_stage();
+        self.catalog_opener = None;
         self.detail_stage_scope = scope;
         if retire_preview {
             // Only the unconfirmed detail preview is retired; confirmed writes
@@ -2880,6 +2888,16 @@ impl Management {
         let _ = section.scroll.cancel_drawer_gesture();
     }
 
+    fn catalog_opener_target(&self) -> Id {
+        let filter = self.catalog_search.filter();
+        self.catalog.as_ref().and_then(|c| {
+            let selected = self.catalog_opener.as_ref()?.resolve(c.entries(), &c.local)?;
+            c.visible_plugin_row(selected, &filter)
+        }).unwrap_or_else(|| if self.catalog.is_some() && !filter.is_empty() {
+            controls::catalog_search_id()
+        } else { controls::list_refresh_id() })
+    }
+
     fn moved_catalog_target(&self, identity: Option<&controls::RefreshPlugin>) -> Id {
         identity.and_then(|identity| {
             let catalog = self.catalog.as_ref()?;
@@ -2974,38 +2992,30 @@ impl Management {
                 {
                     section.focus.current = Some(qa_id("decky-store"));
                 }
-                section.focus.by_pointer = false;
+                if let Some(target) = section.focus.current {
+                    Self::restore_landing(section, target);
+                }
                 self.leave();
             } else {
                 self.restore_catalog_list(section, qa_id("decky-manage-install-store"));
             }
         } else if let Some(review) = self.grants.review.take() {
             *section = self.grants.saved_list.take().unwrap_or_default();
-            section.focus.current = self
-                .grants
-                .entries
-                .as_ref()
+            let target = self.grants.entries.as_ref()
                 .and_then(|list| list.iter().find(|entry| entry.id == review.entry.id))
-                .map(|entry| controls::grant_id(&entry.id))
-                .or(Some(qa_id(BACK)));
-            section.focus.by_pointer = false;
+                .map_or_else(|| qa_id(BACK), |entry| controls::grant_id(&entry.id));
+            Self::restore_landing(section, target);
         } else if self.grants.open {
             self.grants.close();
-            *section = self.list.take().unwrap_or_default();
-            section.focus.current = Some(qa_id(GRANTS_BTN));
-            section.focus.by_pointer = false;
+            self.restore_catalog_list(section, qa_id(GRANTS_BTN));
         } else if let Some(refresh) = self.detail_refresh.as_mut().filter(|r| r.stay_in_detail) {
             // B or the header Back leaves the detail once. The still-running
             // read may restore a catalog row, but cannot reopen the detail.
             refresh.stay_in_detail = false;
             *section = SectionState::default();
             section.focus.current = Some(qa_id(BACK));
-        } else if let Some(selected) = self.selected.take() {
-            let target = self.catalog.as_ref().and_then(|c| {
-                let plugin = controls::RefreshPlugin::capture(c.entries(), &c.local, selected)?;
-                let selected = plugin.resolve(c.entries(), &c.local)?;
-                c.visible_plugin_row(selected, &self.catalog_search.filter())
-            }).unwrap_or_else(controls::list_refresh_id);
+        } else if self.selected.take().is_some() {
+            let target = self.catalog_opener_target();
             self.restore_catalog_list(section, target);
         } else {
             *section = self.parent.take().unwrap_or_default();
@@ -3016,7 +3026,9 @@ impl Management {
             {
                 section.focus.current = Some(qa_id("decky-manage"));
             }
-            section.focus.by_pointer = false;
+            if let Some(target) = section.focus.current {
+                Self::restore_landing(section, target);
+            }
             self.leave();
         }
         true
@@ -3087,6 +3099,7 @@ impl Management {
         self.wine_cellar_default = None;
         self.detail_refresh = None;
         self.refresh_catalog_return = None;
+        self.catalog_opener = None;
         self.uninstall_return_pending = false;
         self.uninstall_origin = None;
         self.store_return = None;
@@ -4435,6 +4448,8 @@ impl Management {
     fn select_management_item(&mut self, selected: Selection) -> Navigation {
         self.retire_detail_stage();
         self.wine_cellar_default = None;
+        self.catalog_opener = self.catalog.as_ref().and_then(|c|
+            controls::RefreshPlugin::capture(c.entries(), &c.local, selected));
         self.selected = Some(selected);
         self.suppress = true;
         Navigation::Focus(BACK)
@@ -5384,6 +5399,85 @@ mod refresh_return_tests {
             disabled: false,
             hidden: false,
         }
+    }
+
+
+    fn catalog(names: &[&str]) -> Catalog {
+        let plugins: Vec<_> = names.iter().map(|name| plugin(name, "1")).collect();
+        let entries = plugins.iter().map(entry).collect();
+        Catalog::new(Inventory { plugins, ..Default::default() },
+            manage::Snapshot::test_snapshot("v3.3.1", entries, false), None, &[])
+    }
+
+    #[test]
+    fn plain_detail_back_uses_opener_even_if_its_ordinal_now_belongs_to_a_peer() {
+        let mut page = Management::default();
+        let mut section = SectionState::default();
+        page.open(&mut section);
+        page.catalog = Some(catalog(&["A", "B", "C"]));
+        page.catalog_search = controls::PluginSearch::fixture("B");
+        let chosen = Selection::Loader(1);
+        let opener = chosen.id(page.catalog.as_ref().unwrap()).unwrap();
+        section.focus.current = Some(opener);
+        section.scroll.pos = 83.0;
+        section.scroll.target = 253.0;
+        section.steam_manual_row = Some(opener);
+        page.select_management_item(chosen);
+        page.remember_list(&mut section);
+        page.catalog.as_mut().unwrap().entries.swap(0, 1);
+        assert!(page.back(&mut section));
+        assert_eq!(section.focus.current, Some(opener));
+        assert_eq!((section.scroll.pos, section.scroll.target), (83.0, 83.0));
+        assert!(!section.focus.by_pointer && section.steam_manual_row.is_none());
+        assert!(page.catalog_opener.is_none() && page.selected.is_none() && !page.has_in_flight());
+    }
+
+    #[test]
+    fn missing_filtered_opener_returns_to_search_but_unavailable_catalog_to_refresh() {
+        for absent in [false, true] {
+            let mut page = Management::default();
+            let mut section = SectionState::default();
+            page.open(&mut section);
+            page.catalog = Some(catalog(&["A", "B"]));
+            page.select_management_item(Selection::Loader(0));
+            page.remember_list(&mut section);
+            page.catalog_search = controls::PluginSearch::fixture("no matching plugin");
+            if absent { page.catalog = None; }
+            assert!(page.back(&mut section));
+            assert_eq!(section.focus.current, Some(if absent {
+                controls::list_refresh_id()
+            } else { controls::catalog_search_id() }));
+            assert!(!page.has_in_flight() && page.review.is_none() && page.stage_review.is_none());
+        }
+    }
+
+    #[test]
+    fn grants_back_and_panel_reopen_never_reuse_old_scroll_or_press() {
+        let mut page = Management::default();
+        let mut section = SectionState::default();
+        let parent = qa_id("decky-manage");
+        section.focus.current = Some(parent);
+        section.scroll.pos = 24.0;
+        section.scroll.target = 240.0;
+        section.steam_manual_row = Some(parent);
+        page.open(&mut section);
+        section.scroll.pos = 67.0;
+        section.scroll.target = 200.0;
+        section.steam_manual_row = Some(qa_id(GRANTS_BTN));
+        section.focus.by_pointer = true;
+        page.enter_grants_for_test(27, &mut section);
+        assert!(page.back(&mut section));
+        assert_eq!(section.focus.current, Some(qa_id(GRANTS_BTN)));
+        assert_eq!((section.scroll.pos, section.scroll.target), (67.0, 67.0));
+        assert!(section.steam_manual_row.is_none() && !section.focus.by_pointer);
+        assert!(page.back(&mut section));
+        assert_eq!(section.focus.current, Some(parent));
+        assert_eq!((section.scroll.pos, section.scroll.target), (24.0, 24.0));
+        assert!(section.steam_manual_row.is_none());
+        page.open(&mut section);
+        assert_eq!(section.focus.current, Some(qa_id(BACK)));
+        assert_eq!((section.scroll.pos, section.scroll.target), (0.0, 0.0));
+        assert!(page.catalog_opener.is_none() && !page.has_in_flight());
     }
 
     #[test]
