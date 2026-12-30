@@ -2914,3 +2914,14 @@ diff --git a/sway/odin_output_viewport.c b/sway/odin_output_viewport.c
      struct sway_cursor *c=seat->cursor;
      struct wlr_seat *w=seat->wlr_seat;
      if (c->pressed_button_count || c->active_constraint || c->simulating_pointer_from_touch ||
+diff --git a/sway/odin_output_viewport.c b/sway/odin_output_viewport.c
+--- a/sway/odin_output_viewport.c
++++ b/sway/odin_output_viewport.c
+@@ -18,6 +18,7 @@
+ #include <wlr/backend/drm.h>
+ #endif
+ #include <wlr/types/wlr_compositor.h>
++#include <wlr/types/wlr_cursor.h>
+ #include <wlr/types/wlr_damage_ring.h>
+ #include <wlr/types/wlr_output.h>
+ #include <wlr/types/wlr_output_layout.h>

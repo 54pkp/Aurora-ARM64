@@ -374,6 +374,15 @@ class ActualInputPatch(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gesture_contract(bad[OWNER],bad[CURSOR],bad[DEFAULT],bad[DRAG])
 
+    def test_gesture_hit_test_uses_complete_wlr_cursor(self):
+        # sway/input/cursor.h exposes a pointer, not the wlroots cursor definition.
+        # Check the final patched translation unit, not the patch text or another TU.
+        owner=self.code[OWNER]
+        includes=owner.split('enum phase {',1)[0].splitlines()
+        self.assertIn('#include <wlr/types/wlr_cursor.h>',includes)
+        scope=only_body(owner,"static bool gesture_scope(","bool odin_viewport_gesture_mapped(")
+        self.assertIn("node_at_coords(seat,seat->cursor->cursor->x,seat->cursor->cursor->y,",scope)
+
     def test_actual_seatop_and_drag_no_raw_fallback(self):
         seat_contract(self.code[DEFAULT],self.code[DOWN],self.code[DRAG])
         bad=self.code[DOWN].replace("odin_viewport_input_current(seat, &e->viewport)","false",1)
