@@ -119,6 +119,55 @@ pub(super) fn launch_advice(raw: &str) -> Option<&'static str> {
     Some(copy)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GameBinding {
+    owner: SteamId,
+    app: AppId,
+    login: u64,
+    game: u64,
+}
+
+impl GameBinding {
+    fn current(state: &client::State, owner: SteamId, app: Option<AppId>) -> Option<Self> {
+        let app = app.filter(|&id| id != 0)?;
+        (super::super::super::identity::viewer(state) == Some(owner)
+            && state.playing == Some(app)
+            && state.launch_epoch != 0
+            && state.playing_revision != 0)
+            .then_some(Self { owner, app, login: state.launch_epoch, game: state.playing_revision })
+    }
+}
+
+/// Presentation state for one page visit only. Once its binding is lost,
+/// only leaving and explicitly opening support again can acquire a new one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct GameVisit {
+    visit: u64,
+    binding: Option<GameBinding>,
+    pub(super) details: bool,
+}
+
+impl GameVisit {
+    pub(super) fn observe(
+        previous: Option<Self>, visit: u64, state: &client::State, owner: SteamId, app: Option<AppId>,
+    ) -> Self {
+        let binding = GameBinding::current(state, owner, app);
+        match previous.filter(|old| old.visit == visit) {
+            Some(old) if old.binding == binding => old,
+            Some(_) => Self { visit, binding: None, details: false },
+            None => Self { visit, binding, details: false },
+        }
+    }
+
+    pub(super) fn app(self) -> Option<AppId> {
+        self.binding.map(|b| b.app)
+    }
+
+    pub(super) fn belongs_to(self, visit: u64) -> bool {
+        self.visit == visit
+    }
+}
+
 /// Identity for an inline panel, not a credential or capability. A different
 /// visit/account/app/readback must never inherit an open panel or its buttons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,6 +237,62 @@ pub(super) fn restore_local_focus(bp: &mut BigPicture, target: Id) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    fn running_support_state() -> client::State {
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7;
+        state.launch_epoch = 9;
+        state.playing = Some(42);
+        state.playing_revision = 3;
+        state.link = client::Link::Online;
+        state
+    }
+
+    #[test]
+    fn ingame_support_visit_survives_offline_but_never_rebinds_after_game_change() {
+        let mut state = running_support_state();
+        let mut opened = GameVisit::observe(None, 13, &state, 7, Some(42));
+        assert_eq!(opened.app(), Some(42));
+        opened.details = true;
+
+        state.apply(&client::Event::Link(client::Link::Offline));
+        assert_eq!(GameVisit::observe(Some(opened), 13, &state, 7, Some(42)), opened);
+
+        state.playing = Some(43);
+        state.playing_revision += 1;
+        let expired = GameVisit::observe(Some(opened), 13, &state, 7, Some(42));
+        assert!(!expired.details);
+        assert_eq!(expired.app(), None);
+        assert_eq!(GameVisit::observe(Some(expired), 13, &state, 7, Some(43)), expired);
+
+        state.playing = Some(42);
+        state.playing_revision += 1;
+        assert_eq!(GameVisit::observe(Some(expired), 13, &state, 7, Some(42)), expired);
+        let reopened = GameVisit::observe(Some(expired), 14, &state, 7, Some(42));
+        assert_eq!(reopened.app(), Some(42));
+        assert!(!reopened.details);
+        assert_ne!(reopened.binding, opened.binding);
+    }
+
+    #[test]
+    fn ingame_support_requires_exact_login_and_play_generation() {
+        let state = running_support_state();
+        assert_eq!(GameVisit::observe(None, 13, &state, 7, None).app(), None);
+        assert_eq!(GameVisit::observe(None, 13, &state, 7, Some(0)).app(), None);
+        assert_eq!(GameVisit::observe(None, 13, &state, 8, Some(42)).app(), None);
+        let mut opened = GameVisit::observe(None, 13, &state, 7, Some(42));
+        opened.details = true;
+        for (login, play) in [(9, 0), (0, 3), (10, 3), (9, 4)] {
+            let mut changed = running_support_state();
+            changed.launch_epoch = login;
+            changed.playing_revision = play;
+            let closed = GameVisit::observe(Some(opened), 13, &changed, 7, Some(42));
+            assert_eq!(closed.app(), None);
+            assert!(!closed.details);
+        }
+    }
 
     #[test]
     fn local_support_scopes_readback_and_never_projects_raw_diagnostic() {
