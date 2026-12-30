@@ -1081,7 +1081,7 @@ fn stop_scope(bp: &BigPicture, ui: &Ui, f: &Frame, id: AppId, snapshot: &MoveSna
         && bp.game_gear_menu.is_none()
         && !bp.osk_open()
         && super::super::handoff::focused(ui.ctx())
-        && snapshot.phase.can_cancel()
+        && super::progress::move_stop_current(ui.ctx(), snapshot, f.app.state.moving.contains_key(&id))
         && ticket.app() == id
         && ticket.matches_session(f.app.state.steam_id, f.app.state.launch_epoch)
         && move_mounts_observed(f, ticket)
@@ -1137,6 +1137,21 @@ fn stop_return_current(
     viewport == review.viewport && visit.follows(review.visit) && observed == Some(&review.ticket)
 }
 
+// Back is a presentation handoff only. A replaced or retired ticket is
+// never allowed to claim another operation's Storage or Stop row.
+fn stop_observation_return(
+    review: &StopMoveReview, visit: Visit, viewport: egui::ViewportId,
+    observed: Option<&MoveTicket>, stoppable: Option<&MoveTicket>,
+    inspect: impl FnOnce() -> Option<Id>,
+) -> (bool, Option<Id>) {
+    if !stop_return_current(review, visit, viewport, observed) {
+        return (false, None);
+    }
+    let restore = stop_return_current(review, visit, viewport, stoppable);
+    let inspection = if !restore { inspect() } else { None };
+    (restore, inspection)
+}
+
 fn close_stop_review(bp: &mut BigPicture, ticket: &MoveTicket, still_visible: bool) {
     // A withdrawn/replaced or already-stopping ticket has no action row to
     // restore. Let the current page choose a fresh anchor instead of the
@@ -1167,7 +1182,17 @@ fn show_stop_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, m
     if ctx.viewport_id() != review.viewport
         || !visit.follows(review.visit) || observed != Some(review.phase) || !viewport.is_positive()
     {
+        let live_ticket = f.app.state.move_status(id).map(|snapshot| &snapshot.ticket);
+        let same_observation = stop_return_current(&review, visit, ctx.viewport_id(), live_ticket);
         close_stop_review(bp, &review.ticket, false);
+        if same_observation && viewport.is_positive()
+            && ctx.current_pass_index() == 0 && !ctx.will_discard() {
+            // Withdraw the old confirmation immediately. Same-ticket phase
+            // advance or missing target can return only navigation on the
+            // next real paint, not stop consent.
+            review.visit = visit;
+            bp.manage.review = Some(Review::StopReturn(review));
+        }
         ctx.request_repaint();
         // Do not replay this frame's A/tap on an action behind the closed review.
         return f.view.height();
@@ -1320,6 +1345,23 @@ fn stop_receipt_does_not_reenter_context_and_is_scoped_to_viewport_ticket_and_ph
     assert!(!stop_return_current(&review, next, egui::ViewportId::ROOT, Some(&replacement)));
     assert!(!stop_return_current(&review, next, egui::ViewportId::from_hash_of("different"), Some(&ticket)));
     assert!(!stop_return_current(&review, Visit { frame: 7, ..next }, egui::ViewportId::ROOT, Some(&ticket)));
+
+    // B/withdrawal with the same ticket: either the still-present Stop or
+    // a separately verified read-only inspection row, never both. A
+    // replacement ticket/visit must not execute the inspection callback.
+    let storage = Id::unique("synthetic-storage-inspection");
+    assert_eq!(stop_observation_return(&review, next, egui::ViewportId::ROOT, Some(&ticket), Some(&ticket),
+        || panic!("navigation already has Stop")), (true, None));
+    assert_eq!(stop_observation_return(&review, next, egui::ViewportId::ROOT, Some(&ticket), None,
+        || Some(storage)), (false, Some(storage)));
+    assert_eq!(stop_observation_return(&review, next, egui::ViewportId::ROOT, Some(&replacement), None,
+        || panic!("replacement must not own inspection")), (false, None));
+    assert_eq!(stop_observation_return(&review, next, egui::ViewportId::ROOT, Some(&replacement), Some(&ticket),
+        || panic!("inconsistent Stop and current ticket")), (false, None));
+    assert_eq!(stop_observation_return(&review, next, egui::ViewportId::ROOT, None, None,
+        || panic!("no current ticket")), (false, None));
+    assert_eq!(stop_observation_return(&review, Visit { frame: 7, ..next }, egui::ViewportId::ROOT,
+        Some(&ticket), None, || panic!("old visit")), (false, None));
 
     fn frame(ctx: &egui::Context, viewport: egui::ViewportId, draw: impl FnOnce(&egui::Context)) {
         let mut raw = egui::RawInput { viewport_id: viewport, ..Default::default() };
@@ -2696,8 +2738,24 @@ pub(super) fn show_modal(
             let input = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL));
             let visit = stop_visit(bp, f, ui.ctx(), input.as_ref());
             let observed = stoppable_move(bp, ui, f, id).map(|snapshot| &snapshot.ticket);
-            let restore = stop_return_current(&review, visit, ui.ctx().viewport_id(), observed);
+            let exact = f.app.state.move_status(id).map(|snapshot| &snapshot.ticket);
+            let (restore, inspection) = stop_observation_return(&review, visit, ui.ctx().viewport_id(), exact,
+                observed, || {
+                    if !ui.is_enabled() || !ui.is_visible() || !authenticated_move(f)
+                        || !super::super::handoff::focused(ui.ctx()) || bp.menu.is_some()
+                        || bp.quick_access.is_some() || bp.game_gear_menu.is_some()
+                        || bp.osk_open() || bp.launch_dialog || bp.manage.confirm_uninstall
+                    { return None; }
+                    super::progress::move_inspection_target(bp, f, id, &review.ticket)
+                });
             close_stop_review(bp, &review.ticket, restore);
+            if let Some(target) = inspection {
+                bp.preferred = Some(target);
+                bp.focus.redirect_direction(target);
+                bp.focus.take_press();
+                bp.focus.pause_frame();
+                ui.ctx().request_repaint();
+            }
         }
         return None;
     }
