@@ -395,6 +395,35 @@ impl ChargeView {
         }
     }
 }
+/// The visible active hardware reading is shared with the header's original
+/// battery worker, not the saved policy or the separate writer capability.
+fn active_charge_display(
+    permitted: bool, pending: ChargePendingView,
+    fallback: (Option<u8>, hardware_info::BatteryStatus),
+) -> (Option<u8>, hardware_info::BatteryStatus, Option<bool>) {
+    use hardware_info::BatteryStatus;
+    if !permitted || pending.blocks_edit() { return (None, BatteryStatus::Unknown, None); }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let _ = fallback; // never substitute the independent writer's observation
+        let Some(pack) = super::super::system::SystemStatus::latest_qam_battery_readback() else {
+            return (None, BatteryStatus::Unknown, None);
+        };
+        if let Some(receipt) = pack.active_charge {
+            return (Some(receipt.threshold_pct), receipt.status, receipt.ac);
+        }
+        let status = if pack.fault { BatteryStatus::Unknown }
+            else if pack.full { BatteryStatus::Full }
+            else if pack.stopped { BatteryStatus::NotCharging }
+            else if pack.direction == Some(true) { BatteryStatus::Charging }
+            else if pack.direction == Some(false) { BatteryStatus::Discharging }
+            else { BatteryStatus::Unknown };
+        (None, status, pack.ac)
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { (fallback.0, fallback.1, None) }
+}
+
 impl ChargeJournal {
     fn probe_readback(&self, cap: Option<&armada_power::ChargeCapability>) -> Option<(bool, u8)> {
         cap.map(|c| (c.generation == self.request.before.generation, c.threshold_pct))
@@ -1057,10 +1086,14 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     let enabled = cap.is_some() && !pending.blocks_edit() && saved.is_some() && scope_live;
     // Present the saved control, measured threshold and measured phase
     // independently. A pending request never makes its percentage a sample.
+    // The writer-specific observation remains the sole transaction receipt;
+    // it does not stand in for the common passive display publication.
     let (actual, status) = charge.readback(scope_live, pending);
+    let (display_actual, display_status, display_ac) = active_charge_display(
+        !f.app.demo && charge_gate.current(), pending, (actual, status));
     let note = if let Some(note) = pending.note() { note.to_owned() }
         else if saved.is_none() { t!("Charge limit preference could not be read").to_owned() }
-        else if matches!((saved, actual), (Some(policy), Some(pct)) if pct != policy.expected_readback_pct()) {
+        else if matches!((saved, display_actual), (Some(policy), Some(pct)) if pct != policy.expected_readback_pct()) {
             let mismatch = t!("Configured charge limit differs from the hardware reading");
             if enabled { mismatch.to_owned() } else { format!("{mismatch} · {}", charge.message()) }
         }
@@ -1083,9 +1116,15 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     }
     out.push(Row::Info {
         label: t!("Charge limit (current hardware reading)").into(),
-        value: actual.map_or_else(|| t!("Unknown").into(), |value| format!("{value}%")),
+        value: display_actual.map_or_else(|| t!("Unknown").into(), |value| format!("{value}%")),
     });
-    out.push(Row::Info { label: t!("Battery").into(), value: status.label(locale).into() });
+    let source = match display_ac {
+        Some(true) => t!("AC"),
+        Some(false) => t!("Battery"),
+        None => t!("Unknown"),
+    };
+    out.push(Row::Info { label: t!("Battery").into(),
+        value: format!("{} · {}: {source}", display_status.label(locale), t!("Power source")) });
     let mut retry_ticket = None;
     if let Some(mut j) = journal {
         use armada_power::ChargeResult::*;
@@ -2338,6 +2377,19 @@ mod w16_charge_pref_tests{
         let row = charge_enabled_row(None, false, "fixture", act(|_, _, _| panic!("no edit")));
         assert!(matches!(row, Row::Choice { key, value, at_start: true, at_end: true,
             slider_fraction: None, .. } if key == "power-charge-limit-enable" && value == t!("Unknown")));
+    }
+
+    #[test]
+    fn w52_m24r_settings_display_retires_noncurrent_and_pending_observations() {
+        use hardware_info::BatteryStatus::*;
+        for status in [Charging, Full, NotCharging, Unknown] {
+            assert_eq!(active_charge_display(false, ChargePendingView::Idle, (Some(80), status)),
+                (None, Unknown, None));
+            assert_eq!(active_charge_display(true, ChargePendingView::Current, (Some(80), status)),
+                (None, Unknown, None));
+            assert_eq!(active_charge_display(true, ChargePendingView::Retiring, (Some(80), status)),
+                (None, Unknown, None));
+        }
     }
 
     #[test]

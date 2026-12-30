@@ -1,6 +1,7 @@
 //! Production F3 sheet for the ordinary All Games and Installed grids. The
 //! real tab and facets decide selection; geometry uses responsive design units.
 use super::*;
+mod language_names;
 
 const INK: Color32 = Color32::from_rgb(196, 199, 201);
 const MUTED: Color32 = Color32::from_rgb(150, 157, 164);
@@ -587,28 +588,7 @@ fn choices(group: Group, m: &LibraryModel, selection: &FilterValues) -> Vec<Choi
             );
         }
         Group::Language => {
-            add(
-                Id::unique("gap16-all-languages"),
-                t!("All languages"),
-                selection.language.as_deref().is_none_or(|v| v.trim().is_empty()),
-                LibraryAction::SetFacetLanguage(None),
-            );
-            let mut languages = m.gap16_languages.clone();
-            super::retain_selected_facet(&mut languages, selection.language.as_deref());
-            for lang in unique_language_choices(&languages) {
-                let chosen = selection.language.as_deref()
-                    .is_some_and(|active| active.trim().eq_ignore_ascii_case(lang));
-                let label = i18n::Lang::ALL
-                    .into_iter()
-                    .find(|l| l.steam_name().eq_ignore_ascii_case(lang))
-                    .map_or(lang, |l| l.native_name());
-                add(
-                    Id::unique(("gap16-language", lang.to_ascii_lowercase())),
-                    label,
-                    chosen,
-                    LibraryAction::SetFacetLanguage((!chosen).then(|| lang.to_owned())),
-                );
-            }
+            rows.extend(language_names::choices(m,selection,i18n::language()));
         }
         Group::Genre => {
             // As in the grid predicate, whitespace is not an active tag and
@@ -3713,6 +3693,76 @@ mod w40_library_filter_tests {
             assert!(row.checked && selection.stage(row.action.unwrap()));
             assert_eq!(selection.played, None);
         }
+    }
+
+    #[test]
+    fn w52_m24p_filter_language_labels_change_without_changing_filter_identity_or_back() {
+        let mut m=model(LibraryTab::AllGames,"");
+        let long="Հայերեն العربية हिन्दी ქართული ".repeat(8);
+        m.gap16_languages=vec!["turkmen".into(),"UKRAINIAN".into(),"  ukrainian ".into(),
+            "schinese".into(),"Simplified Chinese".into(),long.clone(),"uyghur".into()];
+        let mut selection=FilterValues::from_model(&m,None);
+        let id=Id::unique(("gap16-language","ukrainian"));
+        let chinese=language_names::choices(&m,&selection,i18n::Lang::SimplifiedChinese);
+        let english=language_names::choices(&m,&selection,i18n::Lang::English);
+        let lookup=|rows:&[Choice],key|rows.iter().find(|row|row.id==key).cloned().unwrap();
+        assert_eq!(chinese.len(),english.len());
+        assert_eq!(chinese.iter().map(|row|row.id).collect::<Vec<_>>(),
+            english.iter().map(|row|row.id).collect::<Vec<_>>());
+        assert_eq!(lookup(&chinese,id).label,"乌克兰语");
+        assert_eq!(lookup(&english,id).label,"Ukrainian");
+        let choice=lookup(&chinese,id);
+        assert_eq!(choice.action,Some(LibraryAction::SetFacetLanguage(Some("UKRAINIAN".into()))));
+        // Same display caption does not merge two separately matchable keys.
+        let keys=[Id::unique(("gap16-language","schinese")),Id::unique(("gap16-language","simplified chinese"))];
+        assert_eq!(lookup(&chinese,keys[0]).label,lookup(&chinese,keys[1]).label);
+        assert_ne!(lookup(&chinese,keys[0]).action,lookup(&chinese,keys[1]).action);
+        let mut drawer=LibraryFilterDrawerState::new(1.0);
+        drawer.bind_scope(m.filter_scope.unwrap());
+        drawer.draft_for_live(&m,None).unwrap();
+        drawer.stage_filter(choice.action.unwrap());
+        let draft=drawer.draft_for_live(&m,None).unwrap();
+        assert_eq!(draft.gap16_facets.language.as_deref(),Some("UKRAINIAN"));
+        let filter=filter_for_draft(&draft,m.sort_mode);
+        assert!(filter.extra.catalog_matches(&[],&["ukrainian".into()]));
+        assert!(!filter.extra.catalog_matches(&[],&["乌克兰语".into()]));
+        assert!(!filter.extra.catalog_matches(&[],&[]));
+        selection.language=draft.gap16_facets.language.clone();
+
+        // Repaint after locale and inventory order change; B returns to the
+        // same Language group and preserves the staged raw selected value.
+        m.gap16_languages.reverse();
+        let french_rows=language_names::choices(&m,&selection,i18n::Lang::French);
+        let selected=lookup(&french_rows,id);
+        assert_eq!(selected.label,"Ukrainien");
+        assert!(selected.checked);
+        assert_eq!(selected.action,Some(LibraryAction::SetFacetLanguage(None)));
+        drawer.gap16.edit=Some(Group::Language);
+        drawer.focus.current=Some(id);
+        assert!(!drawer.handle_press(Press::B,2.0));
+        assert_eq!(drawer.focus.current,Some(Group::Language.id()));
+        assert_eq!(drawer.draft_for_live(&m,None),Some(draft.clone()));
+        // Refresh may remove the original row, but the selected facet stays removable.
+        m.gap16_languages.retain(|raw|!raw.trim().eq_ignore_ascii_case("ukrainian"));
+        let refreshed=language_names::choices(&m,&selection,i18n::Lang::Russian);
+        assert_eq!(lookup(&refreshed,id).label,"Украинский");
+        assert!(lookup(&refreshed,id).checked);
+        drawer.stage_filter(lookup(&refreshed,id).action.unwrap());
+        assert!(drawer.draft_for_live(&m,None).unwrap().gap16_facets.language.is_none());
+        let long_id=Id::unique(("gap16-language",long.trim().to_ascii_lowercase()));
+        let row=lookup(&refreshed,long_id);
+        assert_eq!(row.label,long.trim());
+        let ctx=egui::Context::default();
+        let mut out=ctx.run_ui(egui::RawInput::default(), |ui| {
+            for scale in [1.0,1.25,1.5] {
+                let viewport=Rect::from_min_size(pos2(30.0,40.0),vec2(220.0,600.0));
+                let h=checkbox_height(ui.painter(),viewport,29.0*scale,scale,&row);
+                let layout=FacetCheckboxLayout::new(viewport,viewport.top(),h,scale);
+                let galley=ui.painter().layout(row.label.clone(),w::font(14.0*scale),INK,layout.label.width());
+                assert!(galley.size().y<h && layout.row.contains_rect(layout.label));
+            }
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

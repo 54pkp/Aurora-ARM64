@@ -612,23 +612,44 @@ pub(crate) enum ChangeStatus {
     Failed(ChangeError),
 }
 
+// Opaque to callers: this witness is tied to the existing readback and
+// current registry generation, not merely a successful write.
+struct PreviewWitness {
+    revision: u64,
+    published_uri: Option<String>,
+}
+
+impl PreviewWitness {
+    fn matches(&self, slot: &Slot, rendered_uri: Option<&str>) -> bool {
+        slot.revision == self.revision && slot.mutation.is_none()
+            && slot.capacity_hint.is_none()
+            && self.published_uri.as_deref() == rendered_uri
+            && slot.ready.as_ref().map(|source| source.uri.as_str()) == rendered_uri
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ChangeReceipt {
     key: ArtKey,
-    state: Arc<Mutex<ChangeStatus>>,
+    state: Arc<Mutex<(ChangeStatus, Option<PreviewWitness>)>>,
 }
 
 impl ChangeReceipt {
     fn pending(key: ArtKey) -> Self {
-        Self { key, state: Arc::new(Mutex::new(ChangeStatus::Pending)) }
+        Self { key, state: Arc::new(Mutex::new((ChangeStatus::Pending, None))) }
     }
 
     pub(crate) fn status(&self) -> ChangeStatus {
-        *self.state.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).0
     }
 
     fn finish(&self, status: ChangeStatus) {
-        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = status;
+        self.finish_with_preview(status, None);
+    }
+
+    fn finish_with_preview(&self, status: ChangeStatus, witness: Option<PreviewWitness>) {
+        let witness = witness.filter(|_| status == ChangeStatus::Applied);
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = (status, witness);
     }
 }
 
@@ -718,6 +739,19 @@ impl ChangeFeedback {
     pub(crate) fn status(&self, kind: &str) -> Option<(ChangeOperation, ChangeStatus)> {
         let row = self.rows[Self::index(kind)?].as_ref()?;
         Some((row.operation, row.status()))
+    }
+
+    pub(crate) fn applied_matches_preview(&self, kind: &str, uri: Option<&str>) -> bool {
+        let Some(row) = Self::index(kind).and_then(|index| self.rows[index].as_ref()) else { return false };
+        if (row.operation == ChangeOperation::Import) != uri.is_some() {
+            return false;
+        }
+        let Ok(receipt) = &row.receipt else { return false };
+        // Do not expose path, URI, or readback data through the feedback object.
+        let registry = match KNOWN.lock() { Ok(registry) => registry, Err(_) => return false };
+        let Some(slot) = registry.slots.get(&receipt.key) else { return false };
+        let state = match receipt.state.lock() { Ok(state) => state, Err(_) => return false };
+        state.0 == ChangeStatus::Applied && state.1.as_ref().is_some_and(|witness| witness.matches(slot, uri))
     }
 
     pub(crate) fn take_applied_reset(&mut self, kind: &str) -> bool {
@@ -891,11 +925,15 @@ static MUTATIONS: LazyLock<Mutator> = LazyLock::new(|| {
             let (app, kind) = work.key;
             let readback = mutation_readback(result, reconcile, ||
                 read_current_source(&root, app, kind, work.id));
+            let witness = readback.publication.as_ref().map(|source| PreviewWitness {
+                revision: work.id,
+                published_uri: source.as_ref().map(|source| source.uri.clone()),
+            });
             let finished = KNOWN.lock().unwrap().settle_mutation(
                 work.key, work.id, &root, readback, Instant::now(),
             );
             if let Some((status, mut wakes, retired)) = finished {
-                work.receipt.finish(status);
+                work.receipt.finish_with_preview(status, witness);
                 wakes.retain(|w| w.ctx != work.wake.ctx || w.view != work.wake.view);
                 for wake in std::iter::once(work.wake).chain(wakes) {
                     if let Some(uri) = &retired {
@@ -1180,6 +1218,38 @@ mod tests {
         assert_eq!(latest.status(), ChangeStatus::Pending);
         assert_eq!(queue.take().unwrap().id, 42);
         assert_eq!(queue.take().unwrap().key, (2, "capsule"));
+    }
+
+    #[test]
+    fn w52_artwork_preview_witness_rejects_newer_generation_and_unpublished_state() {
+        let now = Instant::now();
+        let mut slot = Slot::new(now);
+        let reset = PreviewWitness { revision: slot.revision, published_uri: None };
+        assert!(reset.matches(&slot, None));
+        assert!(!reset.matches(&slot, Some("unrelated")));
+        slot.mutation = Some(slot.revision);
+        assert!(!reset.matches(&slot, None));
+        slot.mutation = None;
+        slot.capacity_hint = Some((1, now));
+        assert!(!reset.matches(&slot, None));
+        slot.capacity_hint = None;
+        slot.revision = ticket();
+        assert!(!reset.matches(&slot, None));
+        let import = PreviewWitness { revision: slot.revision, published_uri: Some("pending".into()) };
+        assert!(!import.matches(&slot, None));
+        assert!(!import.matches(&slot, Some("pending")));
+        let key = (42, "logo");
+        let job = Probe { key, revision: slot.revision, id: slot.revision };
+        let source = synthetic(Path::new("custom-art"), &job, 12);
+        let applied = PreviewWitness { revision: slot.revision, published_uri: Some(source.uri.clone()) };
+        let uri = source.uri.clone();
+        slot.ready = Some(source);
+        assert!(applied.matches(&slot, Some(&uri)));
+        assert!(!applied.matches(&slot, Some("different-custom-source")));
+        assert!(!applied.matches(&slot, None));
+        let receipt = ChangeReceipt::pending((42, "logo"));
+        receipt.finish_with_preview(ChangeStatus::Failed(ChangeError::Readback), Some(import));
+        assert!(receipt.state.lock().unwrap().1.is_none());
     }
 
     #[test]

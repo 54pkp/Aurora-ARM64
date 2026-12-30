@@ -1,6 +1,9 @@
 //! Native Customization sort-name draft. This is local Prefs data only:
 //! the real authenticated owner/app and current visible visit are authority.
 
+#[path = "properties_customization/artwork.rs"]
+pub(super) mod artwork;
+
 use super::*;
 use super::super::chrome::launcher_caret::{osk_cluster, osk_cluster_spans, osk_snap_caret};
 use std::ops::Range;
