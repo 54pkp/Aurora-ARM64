@@ -3362,28 +3362,38 @@ impl TrimModalState {
             range:self.range,total:self.total_duration_ms,header_ms:self.header_duration_ms})
     }
 
-    fn step_start(&mut self, delta_ms: i64) {
+    fn step_start(&mut self, delta_ms: i64) -> bool {
         let max_start = self.range.end_ms.saturating_sub(1);
         let next = if delta_ms < 0 {
             self.range.start_ms.saturating_sub(delta_ms.unsigned_abs())
         } else {
             self.range.start_ms.saturating_add(delta_ms as u64)
         };
-        let next=next.min(max_start);
-        if next!=self.range.start_ms {self.range.start_ms=next;self.reviewed=false;self.motion_request=None;}
+        self.replace_range(next.min(max_start), self.range.end_ms)
     }
 
-    fn step_end(&mut self, delta_ms: i64) {
+    fn step_end(&mut self, delta_ms: i64) -> bool {
         let min_end = self.range.start_ms.saturating_add(1);
         let max_end = self.total_duration_ms;
-        if min_end > max_end { return; }
+        if min_end > max_end { return false; }
         let next = if delta_ms < 0 {
             self.range.end_ms.saturating_sub(delta_ms.unsigned_abs())
         } else {
             self.range.end_ms.saturating_add(delta_ms as u64)
         };
-        let next=next.clamp(min_end,max_end);
-        if next!=self.range.end_ms {self.range.end_ms=next;self.reviewed=false;self.motion_request=None;}
+        self.replace_range(self.range.start_ms, next.clamp(min_end, max_end))
+    }
+
+    fn apply_endpoint_edit(&mut self, set_start: bool, set_end: bool, start_delta: i64, end_delta: i64) -> bool {
+        // A single activation owns the transition. Conflicting edges must
+        // not move both endpoints or accidentally choose one by call order.
+        match (set_start, set_end, start_delta, end_delta) {
+            (true, false, 0, 0) => self.set_cursor_endpoint(true),
+            (false, true, 0, 0) => self.set_cursor_endpoint(false),
+            (false, false, delta, 0) if delta != 0 => self.step_start(delta),
+            (false, false, 0, delta) if delta != 0 => self.step_end(delta),
+            _ => false,
+        }
     }
 
     fn place_cursor(&mut self, ms: u64) -> bool {
@@ -3410,11 +3420,16 @@ impl TrimModalState {
         } else {
             (self.range.start_ms, self.cursor_ms)
         };
-        let Some(next) = checked_trim_range_ms(a,b,self.total_duration_ms)
-        else { return false; };
+        self.replace_range(a, b)
+    }
+
+    fn replace_range(&mut self, start: u64, end: u64) -> bool {
+        let Some(next) = checked_trim_range_ms(start, end, self.total_duration_ms) else {
+            return false;
+        };
         if next == self.range { return false; }
         self.range = next;
-        self.reviewed = false;
+        self.record_presentation(0, false);
         self.motion_request = None;
         true
     }
@@ -8452,39 +8467,48 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let step_label=if coarse%1000==0 {format!("{}s",coarse/1000)} else {format!("{coarse}ms")};
             let dec_label=format!("-{step_label}");
             let inc_label=format!("+{step_label}");
-            let step_row = |bp: &mut BigPicture, row_y: f32, name: &str, ms: u64,
-                            dec_id: Id, inc_id: Id, dec: bool, inc: bool| -> i64 {
+            let step_row = |bp: &mut BigPicture, row_y: f32, name: &str,
+                            dec_id: Id, inc_id: Id, dec: bool, inc: bool| -> (i64, Rect) {
                 let left = inner.left();
                 paint::line(&p, pos2(left, row_y + btn_h * 0.5), Align2::LEFT_CENTER, name,
                     w::font(16.0 * s), title_col, label_w);
                 let r1=edge(left+label_w+step_gap,row_y,step_w);
                 let value=edge(r1.right()+step_gap,row_y,value_w);
                 let r2=edge(value.right()+step_gap,row_y,step_w);
-                paint::line(&p.with_clip_rect(value.intersect(controls_clip)),value.center(),
-                    Align2::CENTER_CENTER,&format_trim_ms(ms),
-                    w::font_bold(17.0*s),dim_col,value_w);
                 let less = button(bp,dec_id,r1,&dec_label,dec,false,controls_clip);
                 let more = button(bp,inc_id,r2,&inc_label,inc,false,controls_clip);
-                if less { -coarse } else if more { coarse } else { 0 }
+                (match (less, more) {
+                    (true, false) => -coarse,
+                    (false, true) => coarse,
+                    _ => 0,
+                }, value)
             };
             let step_enabled = source_current && !moving && !set_start && !set_end;
-            let start_delta = step_row(bp, y, t!("Trim start"), range.start_ms, trim_start_dec_id(), trim_start_inc_id(),
+            let (start_delta, start_value) = step_row(bp, y, t!("Trim start"), trim_start_dec_id(), trim_start_inc_id(),
                 step_enabled && range.start_ms > 0, step_enabled && range.start_ms.saturating_add(1) < range.end_ms);
             y += stride;
-            let end_delta = step_row(bp, y, t!("Trim end"), range.end_ms, trim_end_dec_id(), trim_end_inc_id(),
+            let (end_delta, end_value) = step_row(bp, y, t!("Trim end"), trim_end_dec_id(), trim_end_inc_id(),
                 step_enabled && range.end_ms > range.start_ms.saturating_add(1), step_enabled && range.end_ms < total);
             y += stride;
             let adjusted = set_start || set_end || start_delta != 0 || end_delta != 0;
             let mutating = moving || adjusted;
             if adjusted && let Some(trim) = bp.media.trim.as_mut() {
-                if set_start || set_end { trim.set_cursor_endpoint(set_start); }
-                else { trim.step_start(start_delta); trim.step_end(end_delta); }
-                bp.media.trim_review = None;
+                if trim.apply_endpoint_edit(set_start, set_end, start_delta, end_delta) {
+                    bp.media.trim_review = None;
+                }
                 ui.ctx().request_repaint();
             }
 
-            let current_range = bp.media.trim.as_ref().unwrap().range;
-            let current_key = bp.media.trim.as_ref().and_then(TrimModalState::review_key);
+            // Input uses the presentation captured on entry. Text, range
+            // paint and action keys all use the same post-input readback.
+            let current = bp.media.trim.as_ref().unwrap();
+            let current_range = current.range;
+            let current_key = current.review_key();
+            for (value, ms) in [(start_value, current_range.start_ms), (end_value, current_range.end_ms)] {
+                paint::line(&p.with_clip_rect(value.intersect(controls_clip)), value.center(),
+                    Align2::CENTER_CENTER, &format_trim_ms(ms),
+                    w::font_bold(17.0 * s), dim_col, value.width());
+            }
             let matching = source_current && current_key.as_ref().is_some_and(|k|
                 exact_review_ready(bp.media.trim_review.as_ref(), k));
             let caption = format!("{} / {} · {}", format_trim_ms(current_range.duration_ms()),
@@ -8571,7 +8595,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let waiting_preview = bp.media.trim.as_ref().is_some_and(|t|t.motion_request.is_some());
             let preview_eligible = source_current && !mutating && !unconfirmed
                 && !f.app.recording_trim.is_pending()
-                && draft_key.as_ref().is_some_and(|key|
+                && current_key.as_ref().is_some_and(|key|
                     player::can_offer_selection(bp.media.album.as_ref(), bp.media.shared, key.range));
             let can_preview = preview_eligible && !waiting_preview;
             // Keep the waiting row in the same focus graph while rejecting
@@ -8640,7 +8664,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 ui.ctx().request_repaint();
             } else if (preview && can_preview) || waiting_preview {
                 if preview && can_preview && recheck.is_none()
-                    && let Some(current) = draft_key.clone()
+                    && let Some(current) = current_key.clone()
                     && bp.media.trim.as_mut().is_some_and(|draft|
                         draft.request_motion_preview(current, visit_identity))
                 {
@@ -8679,7 +8703,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                     return f.view.height();
                 }
             } else if export && export_available
-                && let Some(current) = bp.media.trim.as_ref().and_then(TrimModalState::review_key)
+                && let Some(current) = current_key
                 && draft_key.as_ref() == Some(&current) && exact_review_ready(bp.media.trim_review.as_ref(), &current)
             {
                 if let Some(draft) = bp.media.trim.clone() {
@@ -15929,6 +15953,56 @@ mod tests {
         assert_eq!(media_asset_return_index(&a, original, 1, [
             (1, a.clone(), replaced)
         ]), None);
+    }
+
+    #[test]
+    fn w52_trim_endpoint_action_replaces_one_range_and_retires_older_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let synthetic = dir.path().join("synthetic.mp4");
+        std::fs::write(&synthetic, synthetic_movie_ms(431)).unwrap();
+        let metadata = std::fs::symlink_metadata(&synthetic).unwrap();
+        let stamp = entry_stamp(synthetic.file_name().unwrap(), &metadata).unwrap();
+        let mut draft = TrimModalState::open_bound(synthetic, "fixture".into(), metadata.len(),
+            431, clip_trim_action_id(), stamp).unwrap();
+        let visit = (7, 3, 1);
+        let initial = draft.review_key().unwrap();
+        assert!(draft.request_motion_preview(initial.clone(), visit));
+        assert!(draft.record_presentation(1, true));
+        assert!(draft.place_cursor(38));
+        assert!(draft.apply_endpoint_edit(true, false, 0, 0));
+        assert!(!draft.previously_presented(2));
+        assert_eq!(draft.review_frame, None);
+        assert!(!draft.request_motion_preview(initial, visit));
+        assert!(draft.place_cursor(111));
+        assert!(draft.apply_endpoint_edit(false, true, 0, 0));
+        let key = draft.review_key().unwrap();
+        assert_eq!(key.bounds_ms(), (38, 111));
+        assert_eq!(format_trim_ms(key.range.start_ms), "00:00.038");
+        assert_eq!(format_trim_ms(key.range.end_ms), "00:00.111");
+        assert_eq!(format_trim_ms(key.range.duration_ms()), "00:00.073");
+        assert!(!draft.apply_endpoint_edit(true, false, 0, 0), "cannot set start to end");
+        assert!(!draft.apply_endpoint_edit(true, true, 0, 0), "conflicting cursor edges");
+        assert!(!draft.apply_endpoint_edit(false, false, 1, -1), "conflicting step edges");
+        assert_eq!(draft.review_key(), Some(key.clone()));
+        assert!(draft.request_motion_preview(key.clone(), visit));
+        assert_eq!(draft.take_motion_preview(visit, true, false), Some(key.clone()));
+        // Returning from the bounded player discards prior presentation
+        // credit, not the draft. A fresh endpoint move changes the next key.
+        draft.prepare_motion_preview();
+        assert_eq!(draft.review_key(), Some(key.clone()));
+        assert!(draft.apply_endpoint_edit(false, false, i64::MAX, 0));
+        let terminal = draft.review_key().unwrap();
+        assert_eq!(terminal.bounds_ms(), (110, 111));
+        assert!(draft.request_motion_preview(terminal.clone(), visit));
+        assert!(draft.apply_endpoint_edit(false, false, 0, 1));
+        assert!(draft.take_motion_preview(visit, true, false).is_none());
+        assert!(!draft.request_motion_preview(terminal, visit));
+        assert!(draft.place_cursor(431));
+        assert!(draft.apply_endpoint_edit(false, true, 0, 0));
+        let tail = draft.scrub_key(visit).unwrap();
+        assert!(tail.last);
+        assert_eq!(tail.source.bounds_ms(), (430, 431));
+        assert_eq!(draft.review_key().unwrap().bounds_ms(), (110, 431));
     }
 
     #[test]
