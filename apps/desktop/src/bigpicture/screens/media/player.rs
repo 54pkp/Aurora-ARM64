@@ -2520,6 +2520,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
 
 #[cfg(test)]
 mod tests{
+use crate::test_textures::FrameTextures;
     use super::*;
     #[test] fn admission_needs_provider_consumer_and_private_scope(){
         for p in [false,true]{for c in [false,true]{for o in [false,true]{
@@ -2923,6 +2924,7 @@ mod tests{
     #[test]
     fn w52_seek_restore_real_rail_rejects_old_confirm_before_new_eof_edit() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 240.0));
         let rail = Rect::from_min_size(pos2(30.0, 120.0), vec2(220.0, 46.0));
         let axis = compute_sp_slider_geometry(rail_art(rail), 0.0, 1.0).track;
@@ -2945,7 +2947,7 @@ mod tests{
                 action = command;
                 focus.end(&[id], id);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             (action, draft.map(|draft| draft.target))
         };
         assert_eq!(paint(ButtonIntent::Pause, 2.0, false), (None, None));
@@ -2958,6 +2960,7 @@ mod tests{
     #[test]
     fn w52_seek_rail_switch_rejects_long_clip_draft_then_stays_inside_short_clip() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 240.0));
         let rail = Rect::from_min_size(pos2(30.0, 120.0), vec2(220.0, 46.0));
         let axis = compute_sp_slider_geometry(rail_art(rail), 0.0, 1.0).track;
@@ -2979,7 +2982,7 @@ mod tests{
                 action = command;
                 focus.end(&[id], id);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             (action, draft.map(|draft| draft.target))
         };
         let long = FrameProof { ticket: 11, decode_epoch: 3, verified: Version(1, 2, 3, 4, 5) };
@@ -3049,6 +3052,7 @@ mod tests{
     #[test]
     fn w52_ordinary_volume_uses_measured_width_at_150_percent() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let scale = 1.50;
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 240.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -3100,12 +3104,13 @@ mod tests{
             assert_eq!(unavailable_rail_labels(&p, seek_rail, volume_rail, scale,
                 reason, Some(time), true), (seek_rail, volume_rail));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w52_ordinary_long_time_keeps_both_ends_before_falling_back_to_current_pts() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let scale = 1.50;
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 220.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -3132,7 +3137,7 @@ mod tests{
             assert_eq!(timeline.position, 7201.125);
             assert_eq!(timeline.duration, 10799.999);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -3360,6 +3365,7 @@ mod tests{
     #[test]
     fn w52_seek_draft_glyph_never_replaces_presented_thumb_or_crosses_relayout() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 300.0));
         let timeline = RailRange::from_readback(2.0, 8.0).unwrap();
         let window = SeekWindow::new(ButtonIntent::Play, 8.0, Some(timeline));
@@ -3391,7 +3397,7 @@ mod tests{
                 draw_seek_rail(ui.painter(), rail, rail, scale, "", Some(timeline),
                     Some(draft), false, Color32::WHITE);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
                 egui::Shape::Circle(circle) if circle.center == now && circle.fill != Color32::TRANSPARENT)));
             assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,

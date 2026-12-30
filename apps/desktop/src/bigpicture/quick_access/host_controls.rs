@@ -295,10 +295,14 @@ fn host_level(
     let pct = (i32::from(current?) + 5 * delta.signum()).clamp(i32::from(minimum), 100) as u8;
     Some(pct).filter(|pct| Some(*pct) != current).map(|value| HostLevelIntent { value, pointer: false })
 }
+#[cfg(test)]
+use crate::test_textures::FrameTextures;
+
 #[test]
 fn w120_mt39_muted_host_readout_keeps_its_step_and_focus_on_the_live_painter() {
     use super::{Focus, Id, Place, Rangef, SpPalette, Theme};
     let ctx = egui::Context::default();
+    let mut textures = FrameTextures::default();
     ui::install_fonts(&ctx);
     ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"),
         super::super::steam_skin_switch::ActiveSkin::SteamGameMode));
@@ -321,7 +325,7 @@ fn w120_mt39_muted_host_readout_keeps_its_step_and_focus_on_the_live_painter() {
             change = host_level(&mut rows, step, "volume", icons::SPEAKER_X, "Volume",
                 Some(50), 0, writable, Some("Muted"), &mut track, true, true).map(|intent| intent.value);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let knob = out.shapes.iter().find_map(|s| match &s.shape {
             egui::Shape::Circle(c) if c.fill == SpPalette::FOCUS_BG && c.center.x > 200.0 => Some((c.center, c.radius)),
             _ => None,
@@ -424,6 +428,7 @@ fn w120_mt39_host_track_painted_two_rows_multiframe_touch_and_pad() {
         (1.0, ActiveSkin::LegacyCompatibility, false), (1.5, ActiveSkin::LegacyCompatibility, false),
     ] {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
         let theme = Theme::daylight();
@@ -455,7 +460,7 @@ fn w120_mt39_host_track_painted_two_rows_multiframe_touch_and_pad() {
                 views[1] = brightness.painted.map(|(_, view, _)| view);
                 rows.focus.end(&[vol_id, bright_id], vol_id);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             (intents, views)
         };
         let all = [true, true];
@@ -2315,6 +2320,7 @@ mod tests {
     fn w19_mic_mute_native_row_keeps_focus_while_mixer_outcomes_change() {
         use super::super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
         let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 520.0));
@@ -2339,7 +2345,7 @@ mod tests {
             sample.busy = busy;
             sample.receipt = receipt.map(|(request, state)| MicReceiptStamp { request, state });
             let mut intent = None;
-            ctx.run_ui(egui::RawInput {
+            let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(1.0 + 0.016 * i as f64), ..Default::default()
             }, |ui| {
                 let ready = gate.observe(ui.ctx().cumulative_frame_nr(), sample);
@@ -2354,7 +2360,8 @@ mod tests {
                 assert!(!rows.focus.item(rows.ui, neighbor, next, screen, Place::Page).activated);
                 assert!(rows.focus.exists(item));
                 rows.focus.end(&[neighbor], neighbor);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             assert_eq!(intent, expected, "mock frame {i}");
             assert_eq!(focus.current, Some(item), "mock frame {i}");
         }
@@ -2365,6 +2372,7 @@ mod tests {
         use super::super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
         use egui::{Event, Modifiers, PointerButton, RawInput, Rect, TouchDeviceId, TouchId, TouchPhase};
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
         let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 520.0));
@@ -2403,7 +2411,7 @@ mod tests {
             (false, pane, false, vec![], None, false),
         ].into_iter().enumerate() {
             let mut actual = None;
-            ctx.run_ui(RawInput {
+            let mut out = ctx.run_ui(RawInput {
                 screen_rect: Some(screen), time: Some(1.0 + 0.1 * i as f64), events,
                 ..Default::default()
             }, |ui| {
@@ -2430,7 +2438,8 @@ mod tests {
                 let next = rows.next_rect(48.0);
                 assert!(!rows.focus.item(rows.ui, neighbor, next, rows.clip, Place::Page).activated);
                 rows.focus.end(&[neighbor], neighbor);
-            }).textures_delta.clear();
+            });
+            textures.finish(&mut out);
             assert_eq!(actual, expected, "frame {i}");
             assert_eq!(gate.pointer, held.then_some(item), "contact lifetime in frame {i}");
             assert_eq!(focus.current, Some(item), "focus in frame {i}");
@@ -2504,6 +2513,7 @@ mod tests {
         use super::super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.data_mut(|data| {
             data.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
@@ -2530,7 +2540,7 @@ mod tests {
             rhythm.after_volume(&mut rows);
             system_y = rows.y;
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         W29AudioProbe { before, volume, system_y, output }
     }
 
@@ -2797,6 +2807,7 @@ mod tests {
         use egui::{Event, Modifiers, PointerButton, RawInput, Rect, TouchDeviceId, TouchId, TouchPhase};
 
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
         let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 520.0));
@@ -2869,7 +2880,7 @@ mod tests {
                 }
                 rows.focus.end(&[item], item);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(focus.current, Some(item), "focus in frame {i}");
             assert_eq!(panel.preview.is_some(), preview, "preview in frame {i}");
             assert_eq!(next.as_ref(), switch.then_some(&b), "write intent in frame {i}");
@@ -3010,6 +3021,7 @@ mod tests {
     #[test]
     fn w25_qam_status_rows_are_flat_and_keep_real_level_and_connection_readbacks() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0));
         let span = egui::Rangef::new(1380.0, 1890.0);
@@ -3028,7 +3040,7 @@ mod tests {
             draw_steam_status_row(&mut rows, "system-wifi", "Wi-Fi", "Connected · Example (81%)", 3, &palette);
             y = rows.y;
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(focus.exists(qa_id("system-battery")) && focus.exists(qa_id("system-wifi")));
         assert!((y - (565.0 + 96.0 * 1.495)).abs() < 0.04);
         assert!(!out.shapes.iter().any(|d| matches!(&d.shape,
@@ -3056,6 +3068,7 @@ mod tests {
     #[test]
     fn w25_qam_status_stacks_on_narrow_panes_and_focus_does_not_activate_the_next_item() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         ui::install_fonts(&ctx);
         let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(550.0, 410.0));
         let span = egui::Rangef::new(312.0, 525.0);
@@ -3078,7 +3091,7 @@ mod tests {
             let next = rows.next_rect(48.0);
             assert!(!rows.focus.item(ui, qa_id("following-live-switch"), next, screen, page).activated);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let (title, _) = w25_label_shapes(&out, "Wi-Fi").expect("title");
         let (value, clip) = w25_label_shapes(&out, detail).expect("full wrapped detail");
         assert!(rect.height() > 60.0);
@@ -3111,6 +3124,7 @@ mod tests {
             let same = airplane_snapshot_unchanged(&mut prior, state);
             assert_eq!(prior, state);
             let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
             ui::install_fonts(&ctx);
             let skin = if steam { ActiveSkin::SteamGameMode } else { ActiveSkin::AuroraDefault };
             ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), skin));
@@ -3129,7 +3143,7 @@ mod tests {
                     intent = draw_airplane_mode(&mut rows, Step { item: None, delta: 0 }, state, same, &palette);
                 },
             );
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             assert_eq!(intent, expected);
             assert!(focus.exists(qa_id("system-airplane")));
             let thumb = out.shapes.iter().any(|d| matches!(&d.shape,
