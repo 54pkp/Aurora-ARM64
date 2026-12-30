@@ -427,22 +427,118 @@ fn field<T>(value:ChatPolicyField<T>,known:impl FnOnce(T)->String)->String{
     }
 }
 
-fn mode_label(mode:ChatFilterSetting)->String{
-    match mode{
-        ChatFilterSetting::SteamLabOptedOut=>t!("Steam Labs opt-out").into(),
-        ChatFilterSetting::Enabled=>t!("Enabled").into(),
-        ChatFilterSetting::EnabledAllowProfanity=>t!("Enabled (profanity allowed)").into(),
-        ChatFilterSetting::Disabled=>i18n::steam_loc_or("#ChatFilterType_Disabled","Do not filter strong profanity or slurs"),
+fn localized(lang:i18n::Lang,[en,zh,ru,fr,es]:[&'static str;5])->&'static str{
+    match lang{
+        i18n::Lang::English=>en,
+        i18n::Lang::SimplifiedChinese=>zh,
+        i18n::Lang::Russian=>ru,
+        i18n::Lang::French=>fr,
+        i18n::Lang::Spanish=>es,
     }
 }
 
+fn mode_label_for_lang(lang:i18n::Lang,mode:ChatFilterSetting)->String{
+    match mode{
+        ChatFilterSetting::SteamLabOptedOut=>i18n::tr_for_language(lang,"Steam Labs opt-out").into(),
+        ChatFilterSetting::Enabled=>i18n::steam_loc_for_lang(
+            lang,"#ChatFilterType_Enabled","Filter strong profanity and slurs with \"♥♥♥\" or \"***\""),
+        ChatFilterSetting::EnabledAllowProfanity=>i18n::steam_loc_for_lang(
+            lang,"#ChatFilterType_AllowProfanity","Allow strong profanity, but filter slurs"),
+        ChatFilterSetting::Disabled=>i18n::steam_loc_for_lang(
+            lang,"#ChatFilterType_Disabled","Do not filter strong profanity or slurs"),
+    }
+}
+
+fn mode_label(mode:ChatFilterSetting)->String{
+    mode_label_for_lang(i18n::language(),mode)
+}
+
+fn mode_effect_note_for_lang(lang:i18n::Lang,mode:ChatFilterSetting)->&'static str{
+    match mode{
+        ChatFilterSetting::Enabled=>localized(lang,[
+            "Filters both strong profanity and slurs",
+            "同时过滤脏话与侮辱性文字",
+            "Скрывает и ругательства, и оскорбления",
+            "Filtre les obscénités et les insultes",
+            "Oculta palabrotas e insultos",
+        ]),
+        ChatFilterSetting::EnabledAllowProfanity=>localized(lang,[
+            "Allows profanity; still filters slurs",
+            "允许脏话，仍会过滤侮辱性文字",
+            "Показывает ругательства; оскорбления скрыты",
+            "Autorise les obscénités ; filtre encore les insultes",
+            "Permite palabrotas; sigue ocultando insultos",
+        ]),
+        ChatFilterSetting::Disabled=>localized(lang,[
+            "Filters neither profanity nor slurs",
+            "不过滤脏话，也不过滤侮辱性文字",
+            "Не скрывает ни ругательства, ни оскорбления",
+            "Ne filtre ni les obscénités ni les insultes",
+            "No oculta ni palabrotas ni insultos",
+        ]),
+        ChatFilterSetting::SteamLabOptedOut=>localized(lang,[
+            "Legacy opt-out; pick a mode to change",
+            "旧版退出状态；选择模式以更改",
+            "Прежний отказ; выберите режим для смены",
+            "Ancien refus ; choisissez un mode pour changer",
+            "Exclusión anterior; elige un modo para cambiar",
+        ]),
+    }
+}
+
+fn friends_exception_note_for_lang(lang:i18n::Lang,excluded:bool)->&'static str{
+    if excluded{
+        localized(lang,[
+            "Friends' messages skip text filtering",
+            "好友消息不经过文本过滤",
+            "Сообщения друзей не фильтруются",
+            "Les messages des contacts ne sont pas filtrés",
+            "Los mensajes de amigos no se filtran",
+        ])
+    }else{
+        localized(lang,[
+            "Friends' messages are also filtered",
+            "好友消息也会应用文本过滤",
+            "Сообщения друзей также фильтруются",
+            "Les messages des contacts sont aussi filtrés",
+            "Los mensajes de amigos también se filtran",
+        ])
+    }
+}
+
+fn friends_exception_value_for_lang(lang:i18n::Lang,excluded:bool)->String{
+    let yn=i18n::tr_for_language(lang,if excluded{"Yes"}else{"No"});
+    format!("{yn} · {}",friends_exception_note_for_lang(lang,excluded))
+}
+
+fn review_scope_label_for_lang(lang:i18n::Lang)->&'static str{
+    localized(lang,[
+        "Account readback & separate draft",
+        "已验证账户读回与独立草稿",
+        "Чтение настроек аккаунта и черновик",
+        "Lecture du compte et brouillon distinct",
+        "Lectura de la cuenta y borrador aparte",
+    ])
+}
+
+fn review_scope_note_for_lang(lang:i18n::Lang)->&'static str{
+    localized(lang,[
+        "Shows verified account readback and any unconfirmed draft, not live chat filtering output.",
+        "展示当前已验证账户读回与未确认草稿，并非实时聊天文本过滤结果。",
+        "Показаны подтверждённые настройки аккаунта и отдельный черновик, а не живая фильтрация чата.",
+        "Affiche la lecture vérifiée du compte et le brouillon local, pas un filtrage de chat en direct.",
+        "Muestra la lectura verificada de la cuenta y el borrador local, no el filtrado de chat en vivo.",
+    ])
+}
+
 fn readout_rows(status:ChatPolicyStatus)->Vec<Row>{
+    let lang=i18n::language();
     let mut rows=vec![Row::Info{label:title(),value:t!("Read-only").into()},
         Row::Info{label:t!("Status").into(),value:status_text(status).into()}];
     if let ChatPolicyStatus::Reported(values)=status{
         rows.push(Row::Info{label:t!("Text filter setting").into(),value:field(values.text_filter_setting,mode_label)});
         rows.push(Row::Info{label:t!("Exclude friends from filtering").into(),
-            value:field(values.ignore_friends,|v|if v {t!("Yes").into()}else{t!("No").into()})});
+            value:field(values.ignore_friends,|v|friends_exception_value_for_lang(lang,v))});
     }
     rows
 }
@@ -493,13 +589,34 @@ fn confirm(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,turn:Turn,draft:Dr
     ctx.request_repaint();
 }
 
+fn discard_intent(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context,turn:Turn){
+    if !current_turn(bp,f,ctx,turn)||settings_dropdown_visible(bp)||!consume(ctx,turn){return;}
+    let Some(r)=bp.settings.chat_filter.current.as_mut()else{return;};
+    let edit=if let Some(draft)=r.draft.take(){
+        draft.edit
+    }else if r.attempt.is_some_and(|a|a.phase!=AttemptPhase::Saving){
+        r.attempt.take().unwrap().edit
+    }else{
+        return;
+    };
+    let (observed,readback)=if r.origin.ready(){
+        r.visit.status_and_review(&f.app.state)
+    }else{
+        (status(&mut r.visit,r.origin,&f.app.state),None)
+    };
+    let next=if readback.is_some(){edit_key(edit)}else{retry_focus(r.origin,observed)};
+    refocus_body(bp,next);
+    ctx.request_repaint();
+}
+
 fn edit_rows(rows:&mut Vec<Row>,turn:Turn,review:ChatPolicyReview){
     // A review is constructed only from the exact complete readback.
+    let lang=i18n::language();
     let values=review.values();
     let (ChatPolicyField::Value(mode),ChatPolicyField::Value(friends))=
         (values.text_filter_setting,values.ignore_friends) else{return;};
     rows[0]=Row::Info{label:title(),value:t!("Current readback").into()};
-    rows[2]=choice(MODE,t!("Text filter setting"),"",mode_label(mode),false,false,
+    rows[2]=choice(MODE,t!("Text filter setting"),mode_effect_note_for_lang(lang,mode),mode_label(mode),false,false,
         menu_step(MODES.into_iter().map(mode_label),MODES.iter().position(|v|*v==mode),
             move|bp,f,ctx,change| {
                 let ChoiceChange::Pick(index)=change else{return;};
@@ -507,17 +624,18 @@ fn edit_rows(rows:&mut Vec<Row>,turn:Turn,review:ChatPolicyReview){
                     stage(bp,f,ctx,turn,review,ChatPolicyEdit::Mode(mode),true);
                 }
             }));
-    rows[3]=toggle(FRIENDS,t!("Exclude friends from filtering"),"",friends,
+    rows[3]=toggle(FRIENDS,t!("Exclude friends from filtering"),friends_exception_note_for_lang(lang,friends),friends,
         act(move|bp,f,ctx|stage(bp,f,ctx,turn,review,ChatPolicyEdit::ExcludeFriends(!friends),false)));
 }
 
 fn desired_row(edit: ChatPolicyEdit, title: &str) -> Row {
     // The intended value is deliberately separate from authoritative readback.
+    let lang=i18n::language();
     let (field, value) = match edit {
         ChatPolicyEdit::Mode(next) => (t!("Text filter setting"), mode_label(next)),
         ChatPolicyEdit::ExcludeFriends(next) => (
             t!("Exclude friends from filtering"),
-            if next { t!("Yes").into() } else { t!("No").into() },
+            friends_exception_value_for_lang(lang, next),
         ),
     };
     Row::Info { label: format!("{title} · {field}"), value }
@@ -590,15 +708,21 @@ pub(in crate::bigpicture::settings) fn rows(bp:&mut BigPicture,f:&mut Frame,ctx:
         rows.push(desired_row(draft.edit,t!("Review changes")));
         rows.push(action_row(CONFIRM,icons::CHECK,t!("Confirm change"),act(move|bp,f,ctx|
             confirm(bp,f,ctx,turn,draft))));
-        rows.push(action_row(CANCEL,icons::X,t!("Cancel"),act(move|bp,f,ctx|{
-            if current_turn(bp,f,ctx,turn)&&consume(ctx,turn){back(bp);ctx.request_repaint();}
-        })));
+        rows.push(action_row(CANCEL,icons::X,t!("Cancel"),act(move|bp,f,ctx|
+            discard_intent(bp,f,ctx,turn))));
     }else if let Some(attempt)=attempt{
         let label=if attempt.phase==AttemptPhase::Saving {t!("Saving…")} else {t!("Not confirmed")};
         rows.push(desired_row(attempt.edit,label));
+        if attempt.phase!=AttemptPhase::Saving{
+            rows.push(action_row(CANCEL,icons::X,t!("Cancel"),act(move|bp,f,ctx|
+                discard_intent(bp,f,ctx,turn))));
+        }
     }else if let Some(readback)=readback{
         edit_rows(&mut rows,turn,readback);
     }
+    let lang=i18n::language();
+    rows.push(Row::Info{label:review_scope_label_for_lang(lang).into(),
+        value:review_scope_note_for_lang(lang).into()});
     rows.push(Row::Info{label:t!("Text filtering only").into(),
         value:t!("Does not block or unblock anyone.").into()});
     rows.push(action_row(BACK,icons::CARET_LEFT,t!("Back"),act(move|bp,f,ctx|{
@@ -870,6 +994,221 @@ mod tests {
         textures.finish(&mut output);
         bp.settings.listed_dropdown.close(&ctx);
         assert!(!own_choice(&bp));
+    }
+
+    #[test]
+    fn w53_chat_filter_review_mode_effect_and_discard_survive_readback_refresh() {
+        // 1. Offline 5-language mode effect, friend exception, and review-scope copy
+        // without any word list or installed localization bundle.
+        for lang in i18n::Lang::ALL {
+            let labels: Vec<String> = MODES.into_iter().map(|m| mode_label_for_lang(lang, m)).collect();
+            assert_eq!(labels.len(), 3);
+            assert_ne!(labels[0], labels[1], "{lang:?}: Enabled vs AllowProfanity must differ");
+            assert_ne!(labels[1], labels[2], "{lang:?}: AllowProfanity vs Disabled must differ");
+            assert_ne!(labels[0], labels[2], "{lang:?}: Enabled vs Disabled must differ");
+            for (idx, label) in labels.iter().enumerate() {
+                assert!(!label.trim().is_empty() && !label.starts_with('#'), "{lang:?} mode {idx}");
+                if lang != i18n::Lang::English {
+                    assert_ne!(label, &mode_label_for_lang(i18n::Lang::English, MODES[idx]),
+                        "{lang:?} mode {idx} must not fall back to English");
+                }
+                let note = mode_effect_note_for_lang(lang, MODES[idx]);
+                assert!(!note.trim().is_empty());
+            }
+            let exempt_yes = friends_exception_value_for_lang(lang, true);
+            let exempt_no = friends_exception_value_for_lang(lang, false);
+            assert_ne!(exempt_yes, exempt_no);
+            assert_ne!(friends_exception_note_for_lang(lang, true), friends_exception_note_for_lang(lang, false));
+            assert!(!review_scope_label_for_lang(lang).trim().is_empty());
+            assert!(!review_scope_note_for_lang(lang).trim().is_empty());
+            if lang != i18n::Lang::English {
+                assert_ne!(review_scope_note_for_lang(lang), review_scope_note_for_lang(i18n::Lang::English));
+            }
+        }
+
+        // 2. Real native_friends_chat_rows -> chat_filter::rows multi-frame flow
+        // with narrow widths at 100% and 150%, zero writes on Cancel, Saving non-cancellable,
+        // stale gamepad hold rejection, async late refresh, Back, and account switch.
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = crate::app::SteamApp::new(&cc, None);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.client = client::Client::from_sender(tx);
+        app.demo = false;
+        app.exiting = false;
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.open(Page::Settings, 1.0);
+        bp.settings.section = FRIENDS_CHAT;
+
+        let mut o = origin();
+        o.page = bp.page_focus_epoch;
+        o.since = bp.page_since.to_bits();
+        o.account_generation = crate::bigpicture::settings::security::personal_action_generation();
+        app.state = state(o);
+
+        // Measure 100%/150% narrow-width wrapping for all 5 languages so copy never clips/occludes.
+        let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 480.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() }, |ui| {
+            for u in [1.0_f32, 1.5] {
+                for width in [370.0_f32, 240.0, 180.0] {
+                    let label_font = egui::FontId::proportional(16.0 * u);
+                    let note_font = egui::FontId::proportional(12.0 * u);
+                    for lang in i18n::Lang::ALL {
+                        let card = ManageCard::measure(ui.painter(), width, u,
+                            &mode_label_for_lang(lang, ChatFilterSetting::EnabledAllowProfanity),
+                            review_scope_note_for_lang(lang),
+                            &i18n::steam_loc_for_lang(lang, "#Button_Manage", "Manage"),
+                            label_font.clone(), note_font.clone());
+                        let row = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, card.height));
+                        let btn = card.button(row);
+                        let txt = card.text_bounds(row);
+                        assert!(row.contains_rect(btn) && row.contains_rect(txt));
+                        assert!(!btn.intersects(txt));
+                        let g_mode = ui.painter().layout(
+                            mode_label_for_lang(lang, ChatFilterSetting::Enabled),
+                            label_font.clone(), Color32::WHITE, width);
+                        let g_friends = ui.painter().layout(
+                            friends_exception_value_for_lang(lang, true),
+                            note_font.clone(), Color32::WHITE, width);
+                        let g_scope = ui.painter().layout(
+                            review_scope_note_for_lang(lang).to_owned(),
+                            note_font.clone(), Color32::WHITE, width);
+                        assert!(g_mode.size().x <= width + 1.0 && g_mode.size().y > 0.0);
+                        assert!(g_friends.size().x <= width + 1.0 && g_friends.size().y > 0.0);
+                        assert!(g_scope.size().x <= width + 1.0 && g_scope.size().y > 0.0);
+                    }
+                }
+            }
+        });
+        textures.finish(&mut out);
+
+        // Open synthetic review visit bound to current origin and context.
+        let visit_seq = 77_u64;
+        let mut rev = review(o, visit_seq);
+        rev.attempt = Some(Attempt {
+            edit: ChatPolicyEdit::Mode(ChatFilterSetting::Disabled),
+            phase: AttemptPhase::RefreshRequired,
+        });
+        let scope_before = rev.visit.scope();
+        bp.settings.chat_filter.current = Some(rev);
+        let vid = visit_id(o.viewport);
+        ctx.data_mut(|d| d.insert_temp(vid, visit_seq));
+
+        let run_rows = |ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+                        bp: &mut BigPicture, app: &mut crate::app::SteamApp,
+                        raw: egui::RawInput, run_cancel: bool| -> Vec<Row> {
+            let mut captured = Vec::new();
+            let mut full = ctx.run_ui(raw, |ui| {
+                let mut actions = Vec::new();
+                let mut f = Frame {
+                    app: &mut *app, actions: &mut actions, t: ui::Theme::default(), s: 1.0,
+                    view, pad: 16.0, now: 1.0, x: false, y: false, lt: false, rt: false,
+                    lb: false, rb: false, start: false, stick_scroll: 0.0,
+                };
+                let rows = super::super::native_friends_chat_rows(bp, &mut f, ui.ctx(), AppFlags::default(), true);
+                if run_cancel {
+                    for row in rows {
+                        if let Row::Button { key, act, .. } = row {
+                            if key == CANCEL {
+                                act(bp, &mut f, ui.ctx());
+                                return;
+                            }
+                        }
+                    }
+                    panic!("expected CANCEL row");
+                } else {
+                    captured = rows;
+                }
+            });
+            textures.finish(&mut full);
+            captured
+        };
+
+        let neutral_raw = || egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() };
+
+        // Frame A (neutral): RefreshRequired shows separate desired_row, review-scope row, and CANCEL.
+        let rows = run_rows(&ctx, &mut textures, &mut bp, &mut app, neutral_raw(), false);
+        assert!(rows.iter().any(|r| matches!(r, Row::Info { label, value }
+            if label.contains(t!("Not confirmed")) && *value == mode_label(ChatFilterSetting::Disabled))));
+        assert!(rows.iter().any(|r| matches!(r, Row::Info { label, value }
+            if label == review_scope_label_for_lang(i18n::language())
+                && value == review_scope_note_for_lang(i18n::language()))));
+        assert!(rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key == CANCEL)));
+
+        // Frame B (armed press): Cancel clears RefreshRequired intent, keeps same visit, zero writes, reachable focus.
+        let gen_before = bp.settings.chat_filter.generation;
+        run_rows(&ctx, &mut textures, &mut bp, &mut app, neutral_raw(), true);
+        let cur = bp.settings.chat_filter.current.as_ref().expect("same visit must stay open");
+        assert_eq!(cur.visit.scope(), scope_before);
+        assert!(cur.attempt.is_none() && cur.draft.is_none());
+        assert!(bp.settings.chat_filter.generation > gen_before);
+        assert_eq!(bp.focus.current, Some(row_id(READ)));
+        assert!(rx.try_recv().is_err(), "cancel must emit zero writes");
+
+        // Next frame after Cancel: no desired_row and no CANCEL; stale held key cannot arm until released.
+        let mut held_raw = neutral_raw();
+        held_raw.events.push(egui::Event::Key {
+            key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        });
+        let rows = run_rows(&ctx, &mut textures, &mut bp, &mut app, held_raw, false);
+        assert!(!rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key == CANCEL)));
+        assert!(!rows.iter().any(|r| matches!(r, Row::Info { label, .. } if label.contains(t!("Not confirmed")))));
+
+        // Frame C: Async refresh in flight (Refreshing) -> held key cannot cancel; release + neutral -> Cancel -> late readback never restages.
+        bp.settings.chat_filter.current.as_mut().unwrap().attempt = Some(Attempt {
+            edit: ChatPolicyEdit::ExcludeFriends(true),
+            phase: AttemptPhase::Refreshing,
+        });
+        let mut release_raw = neutral_raw();
+        release_raw.events.push(egui::Event::Key {
+            key: egui::Key::Enter, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE,
+        });
+        let rows = run_rows(&ctx, &mut textures, &mut bp, &mut app, release_raw, false);
+        assert!(rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key == CANCEL)));
+        // First neutral frame after release arms the turn; next frame's Cancel succeeds.
+        let _ = run_rows(&ctx, &mut textures, &mut bp, &mut app, neutral_raw(), false);
+        run_rows(&ctx, &mut textures, &mut bp, &mut app, neutral_raw(), true);
+        assert!(bp.settings.chat_filter.current.as_ref().unwrap().attempt.is_none());
+        assert_eq!(bp.settings.chat_filter.current.as_ref().unwrap().visit.scope(), scope_before);
+        assert!(rx.try_recv().is_err(), "cancel during Refreshing must emit zero writes");
+        // Subsequent frame after late readback: still no restaged draft or attempt.
+        let rows = run_rows(&ctx, &mut textures, &mut bp, &mut app, neutral_raw(), false);
+        assert!(bp.settings.chat_filter.current.as_ref().unwrap().draft.is_none());
+        assert!(bp.settings.chat_filter.current.as_ref().unwrap().attempt.is_none());
+        assert!(!rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key == CONFIRM || key == CANCEL)));
+
+        // Frame D: Saving cannot be fake-cancelled (no CANCEL row, and direct discard_intent is a no-op).
+        bp.settings.chat_filter.current.as_mut().unwrap().attempt = Some(Attempt {
+            edit: ChatPolicyEdit::Mode(ChatFilterSetting::EnabledAllowProfanity),
+            phase: AttemptPhase::Saving,
+        });
+        let rows = run_rows(&ctx, &mut textures, &mut bp, &mut app, neutral_raw(), false);
+        assert!(rows.iter().any(|r| matches!(r, Row::Info { label, .. } if label.contains(t!("Saving…")))));
+        assert!(!rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key == CANCEL)));
+        let saving_turn = bp.settings.chat_filter.turn(o);
+        let mut full = ctx.run_ui(neutral_raw(), |ui| {
+            let mut actions = Vec::new();
+            let f = Frame {
+                app: &mut app, actions: &mut actions, t: ui::Theme::default(), s: 1.0,
+                view, pad: 16.0, now: 1.0, x: false, y: false, lt: false, rt: false,
+                lb: false, rb: false, start: false, stick_scroll: 0.0,
+            };
+            discard_intent(&mut bp, &f, ui.ctx(), saving_turn);
+        });
+        textures.finish(&mut full);
+        assert!(bp.settings.chat_filter.current.as_ref().unwrap().attempt
+            .is_some_and(|a| a.phase == AttemptPhase::Saving));
+        assert!(rx.try_recv().is_err(), "Saving must not be fake-undone");
+
+        // Frame E: Account switch retires visit cleanly and returns parent Friends & Chat rows.
+        app.state.steam_id = o.owner + 1;
+        let rows = run_rows(&ctx, &mut textures, &mut bp, &mut app, neutral_raw(), false);
+        assert!(bp.settings.chat_filter.current.is_none());
+        assert_eq!(bp.focus.current, Some(row_id(MANAGE)));
+        assert!(rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key == MANAGE)));
     }
 
 }
