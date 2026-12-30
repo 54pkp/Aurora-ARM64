@@ -41,8 +41,12 @@ pub(crate) fn read_image(
         }
         ChatAttachment::TradeOfferUrl => return Err("Expected an image attachment.".into()),
     };
-    let mut bytes = Vec::new();
     let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file() {
+        return Err("Choose a regular image file.".into());
+    }
+    let mut bytes = Vec::new();
     file.take((MAX_IMAGE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
@@ -68,12 +72,11 @@ fn prepare_image(bytes: Vec<u8>, file_name: &str) -> Result<ChatImage, String> {
         _ => return Err("Choose a PNG, JPEG, GIF, or WebP image.".into()),
     };
     let (width, height) = reader.into_dimensions().map_err(|e| e.to_string())?;
+    if width == 0 || height == 0 {
+        return Err("Choose a valid non-empty image.".into());
+    }
     let file_id = auth::random_hex(20);
-    let file_name: String = file_name
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(160)
-        .collect();
+    let file_name = sanitize_file_name(file_name);
     Ok(ChatImage {
         bytes,
         name: format!("{file_id}_{file_name}"),
@@ -82,6 +85,19 @@ fn prepare_image(bytes: Vec<u8>, file_name: &str) -> Result<ChatImage, String> {
         height,
         file_id,
     })
+}
+
+fn sanitize_file_name(file_name: &str) -> String {
+    let cleaned: String = file_name
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\'))
+        .collect();
+    let trimmed: String = cleaned.trim().chars().take(160).collect();
+    if trimmed.is_empty() || trimmed.chars().all(|c| c == '.') {
+        "image".to_string()
+    } else {
+        trimmed
+    }
 }
 
 impl ChatImage {
@@ -199,11 +215,22 @@ pub(crate) async fn upload(
         .error_for_status()
         .map_err(|e| format!("Steam Chat couldn't deliver the attachment ({e})."))?;
     if let Ok(body) = response.json::<serde_json::Value>().await {
-        if matches!(body.get("success"), Some(result) if result == false || result == 0) {
-            return Err("Steam Chat rejected the attachment.".into());
-        }
+        verify_commit_response(&body)?;
     }
     Ok(())
+}
+
+fn verify_commit_response(body: &serde_json::Value) -> Result<(), String> {
+    let ok = match body.get("success") {
+        Some(serde_json::Value::Bool(true)) => true,
+        Some(serde_json::Value::Number(n)) => n.as_u64() == Some(1),
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("Steam Chat rejected the attachment.".into())
+    }
 }
 
 async fn begin_details(response: Response) -> Result<Begin, String> {
@@ -222,15 +249,26 @@ async fn begin_details(response: Response) -> Result<Begin, String> {
         .map_err(|_| "Steam Chat returned an invalid upload response.".into())
 }
 
-async fn put_image(target: &UploadTarget, bytes: Vec<u8>) -> Result<(), String> {
+fn storage_url(target: &UploadTarget) -> Result<reqwest::Url, String> {
     if !target.use_https
+        || target.url_host.is_empty()
+        || target.url_host.chars().any(char::is_whitespace)
         || target.url_host.contains(['/', '\\', '?', '#', '@'])
         || !target.url_path.starts_with('/')
+        || target.url_path.starts_with("//")
     {
         return Err("Steam Chat returned an invalid storage URL.".into());
     }
     let url = reqwest::Url::parse(&format!("https://{}{}", target.url_host, target.url_path))
         .map_err(|_| "Steam Chat returned an invalid storage URL.")?;
+    if url.scheme() != "https" || url.host_str().is_none() {
+        return Err("Steam Chat returned an invalid storage URL.".into());
+    }
+    Ok(url)
+}
+
+async fn put_image(target: &UploadTarget, bytes: Vec<u8>) -> Result<(), String> {
+    let url = storage_url(target)?;
     // Storage uses its own signed headers. Keep it separate from the Steam login session.
     let storage = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -313,16 +351,96 @@ mod tests {
         }
     }
 
-    #[test]
-    fn detects_gif_from_bytes_regardless_of_name() {
+    fn tiny_gif() -> Vec<u8> {
         let mut encoded = Vec::new();
         image::codecs::gif::GifEncoder::new(&mut encoded)
             .encode(&[0, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
             .unwrap();
+        encoded
+    }
+
+    #[test]
+    fn detects_gif_from_bytes_regardless_of_name() {
+        let encoded = tiny_gif();
         let image = prepare_image(encoded.clone(), "test.png").unwrap();
         assert_eq!(image.mime, "image/gif");
         assert_eq!((image.width, image.height), (1, 1));
         assert_eq!(image.bytes, encoded);
         assert!(prepare_image(b"not an image".to_vec(), "test.png").is_err());
+    }
+
+    #[test]
+    fn read_image_rejects_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_image(ChatAttachment::Image(dir.path().to_path_buf()), None, 0).is_err());
+    }
+
+    #[test]
+    fn prepare_image_falls_back_for_empty_or_invalid_file_names() {
+        let gif = tiny_gif();
+        for bad_name in ["", "\x00\r\n\t", "   ", "/", "\\", "/\\", ".", "..", "../.."] {
+            let image = prepare_image(gif.clone(), bad_name).unwrap();
+            assert_eq!(image.name, format!("{}_image", image.file_id));
+        }
+        let sanitized = prepare_image(gif, "dir/sub\\pic\n.gif").unwrap();
+        assert_eq!(sanitized.name, format!("{}_dirsubpic.gif", sanitized.file_id));
+    }
+
+    #[test]
+    fn prepare_image_rejects_zero_dimensions() {
+        for (w, h) in [(0u16, 0u16), (0, 1), (1, 0)] {
+            let mut gif = tiny_gif();
+            gif[6..8].copy_from_slice(&w.to_le_bytes());
+            gif[8..10].copy_from_slice(&h.to_le_bytes());
+            assert!(prepare_image(gif, "zero.gif").is_err());
+        }
+    }
+
+    #[test]
+    fn storage_url_rejects_empty_whitespace_host_and_double_slash_path() {
+        let make_target = |use_https: bool, url_host: &str, url_path: &str| UploadTarget {
+            use_https,
+            url_host: url_host.to_string(),
+            url_path: url_path.to_string(),
+            ugcid: serde_json::json!("1"),
+            request_headers: Vec::new(),
+        };
+
+        let valid = storage_url(&make_target(true, "storage.example", "/image")).unwrap();
+        assert_eq!(valid.as_str(), "https://storage.example/image");
+
+        for target in [
+            make_target(false, "storage.example", "/image"),
+            make_target(true, "", "/image"),
+            make_target(true, "", "//evil.example/image"),
+            make_target(true, "   ", "/image"),
+            make_target(true, "storage.example ", "/image"),
+            make_target(true, "storage\texample", "/image"),
+            make_target(true, "storage.example", "//evil.example/image"),
+            make_target(true, "storage.example", "image"),
+        ] {
+            assert!(storage_url(&target).is_err());
+        }
+    }
+
+    #[test]
+    fn verify_commit_response_accepts_only_true_or_one() {
+        for ok in [
+            serde_json::json!({"success": true}),
+            serde_json::json!({"success": 1}),
+        ] {
+            assert!(verify_commit_response(&ok).is_ok());
+        }
+        for bad in [
+            serde_json::json!({"success": false}),
+            serde_json::json!({"success": 0}),
+            serde_json::json!({"success": 2}),
+            serde_json::json!({"success": 15}),
+            serde_json::json!({"success": -1}),
+            serde_json::json!({"success": null}),
+            serde_json::json!({}),
+        ] {
+            assert!(verify_commit_response(&bad).is_err());
+        }
     }
 }
