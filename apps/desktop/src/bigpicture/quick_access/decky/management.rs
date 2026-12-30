@@ -6045,7 +6045,7 @@ mod refresh_return_tests {
             let mut picker = None;
             assert!(page.sync_picker(&mut picker, &[]));
             if !direct_store {
-                let synced = picker.expect("empty catalog synced back to picker");
+                let synced = picker.as_ref().expect("empty catalog synced back to picker");
                 assert!(synced.runtime.is_ok() && synced.local.plugins.is_empty());
             }
             assert!(!page.sync_picker(&mut picker, &[]));
