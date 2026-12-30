@@ -2265,15 +2265,31 @@ pub(crate) fn paint_pin_label(p: &Painter, rect: Rect, text: &str, font: FontId,
         .galley(Align2::CENTER_CENTER.anchor_size(rect.center(), galley.size()).min, galley, ink);
 }
 
+fn pin_feedback_scroll_geometry(height: f32, text_height: f32, requested: f32) -> (f32, f32, f32) {
+    let overflow = (text_height - height).max(0.0);
+    let offset = if requested.is_finite() { requested.clamp(0.0, overflow) } else { 0.0 };
+    let top_in_view = ((height - text_height) * 0.5).max(0.0) - offset;
+    (overflow, offset, top_in_view)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::bigpicture) fn paint_pin_feedback(ui: &Ui, p: &Painter, rect: Rect, identity: Id, text: &str, ink: Color32, s: f32, armed: bool, pad_scroll: f32) {
-    let clip = rect.intersect(p.clip_rect());
-    if !clip.is_positive() {
+    let clip = rect.intersect(p.clip_rect()).intersect(ui.clip_rect());
+    if !primitives::rect_is_finite(clip) || !clip.is_positive() {
         return;
     }
-    let width = (rect.width() - 8.0).max(1.0);
-    let galley = p.layout_job(LayoutJob::simple(text.to_owned(), w::font((SpTypography::ACTIVITY_META * s).max(9.0)), ink, width));
-    let overflow = (galley.size().y - rect.height()).max(0.0);
+    let text_pct = super::settings_paint::native_text_scale_pct(ui.ctx());
+    let font_size = (SpTypography::ACTIVITY_META * s).max(9.0)
+        * super::settings_paint::text_scale_factor(text_pct);
+    let mut job = LayoutJob::simple(text.to_owned(), w::font(font_size), ink, (clip.width() - 8.0).max(1.0));
+    job.wrap.break_anywhere = true;
+    let galley = p.layout_job(job);
+    let height = clip.height();
+    let text_height = galley.size().y;
+    let overflow = pin_feedback_scroll_geometry(height, text_height, 0.0).0;
+    // A different clip or font layout is a different scroll presentation;
+    // do not apply a former drag to the replacement disclosure.
+    let identity = identity.with((pin_geometry_key(clip), text_pct));
     let key = Id::new(("bp-pin-feedback-offset", ui.layer_id()));
     let (last, mut offset) = ui.ctx().data(|d| d.get_temp::<(Id, f32)>(key)).unwrap_or((identity, 0.0));
     if last != identity || overflow == 0.0 {
@@ -2288,16 +2304,16 @@ pub(in crate::bigpicture) fn paint_pin_feedback(ui: &Ui, p: &Painter, rect: Rect
         };
         offset += pad_scroll - wheel - response.drag_delta().y;
     }
-    offset = offset.clamp(0.0, overflow);
+    let (_, offset, top_in_view) = pin_feedback_scroll_geometry(height, text_height, offset);
     ui.ctx().data_mut(|d| d.insert_temp(key, (identity, offset)));
-    let y = rect.top() + ((rect.height() - galley.size().y) * 0.5).max(0.0) - offset;
-    let x = rect.center().x - galley.size().x * 0.5;
+    let x = clip.center().x - galley.size().x * 0.5;
     let painter = p.with_clip_rect(clip);
-    painter.galley(pos2(x, y), galley, ink);
+    painter.galley(pos2(x, clip.top() + top_in_view), galley, ink);
     if overflow > 0.0 {
-        let h = rect.height() * rect.height() / (rect.height() + overflow);
-        let y = rect.top() + offset / overflow * (rect.height() - h);
-        painter.rect_filled(Rect::from_min_size(pos2(rect.right() - 2.0, y), vec2(2.0, h)), CornerRadius::ZERO, ink);
+        let h = height * height / (height + overflow);
+        let y = clip.top() + offset / overflow * (height - h);
+        let width = clip.width().min(2.0);
+        painter.rect_filled(Rect::from_min_size(pos2(clip.right() - width, y), vec2(width, h)), CornerRadius::ZERO, ink);
     }
 }
 
@@ -8454,6 +8470,44 @@ mod tests {
             assert!(ready && middle > first);
             let (again, _) = identity_result(0.0);
             assert_eq!(middle, again);
+        }
+    }
+
+    #[test]
+    fn m26e_pin_long_error_reaches_tail_in_live_clip_and_restarts_at_new_text_scale() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 480.0));
+        let region = Rect::from_min_size(pos2(50.0, 50.0), vec2(420.0, 72.0));
+        let clip = Rect::from_min_size(pos2(66.0, 69.0), vec2(210.0, 28.0));
+        let text = "LongErrorWithNoWordBreaks".repeat(35);
+        let run = |text_pct, delta| {
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, ..Default::default()
+            }, |ui| {
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(ui.ctx(), text_pct);
+                let p = ui.painter().with_clip_rect(clip);
+                paint_pin_feedback(ui, &p, region, Id::new("m26e-pin-long-error"),
+                    &text, Color32::WHITE, 1.25, true, delta);
+                let key = Id::new(("bp-pin-feedback-offset", ui.layer_id()));
+                result = ui.ctx().data(|d| d.get_temp::<(Id, f32)>(key)).map(|(_, offset)| offset);
+            });
+            let mut bottom = None;
+            for shape in &out.shapes {
+                if let egui::Shape::Text(g) = &shape.shape {
+                    if g.galley.size().y > clip.height() {
+                        assert_eq!(shape.clip_rect, clip);
+                        bottom = Some(g.pos.y + g.galley.size().y);
+                    }
+                }
+            }
+            out.textures_delta.clear();
+            (result.unwrap(), bottom.unwrap())
+        };
+        for text_pct in [100, 125, 150] {
+            assert_eq!(run(text_pct, 0.0).0, 0.0);
+            let (offset, bottom) = run(text_pct, 1.0e6);
+            assert!(offset > 0.0 && (bottom - clip.bottom()).abs() < 0.5);
         }
     }
 
