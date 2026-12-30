@@ -844,6 +844,97 @@ impl SelectionPreview {
     fn bounds_ok(&self, seconds: f64) -> bool { selection_contains(self.key.range, seconds) }
 }
 
+// The local decoder's visibility lease uses Instant. In particular, the
+// platform clock may not advance while suspended, and the ROOT need not
+// paint a hidden frame before returning. Bind the player to the actual
+// existing Odin wake/input observation, not to elapsed wall time.
+struct PlaybackWake {
+    epoch: u64,
+    monitor: Option<(crate::odin_resume::Input, crate::odin_resume::InputStamp)>,
+    watcher: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl PlaybackWake {
+    fn from_observation(epoch: u64, input: Option<crate::odin_resume::Input>) -> Option<Self> {
+        let monitor = if let Some(input) = input {
+            let stamp = input.stamp();
+            if !input.accepts(stamp) { return None; }
+            Some((input, stamp))
+        } else { None };
+        Some(Self { epoch, monitor, watcher: None })
+    }
+
+    fn current_at(&self, epoch: u64, input: Option<&crate::odin_resume::Input>) -> bool {
+        self.epoch == epoch && match (&self.monitor, input) {
+            (None, None) => true,
+            (Some((original, stamp)), Some(current)) => original.receiver().same_channel(&current.receiver())
+                && original.accepts(*stamp) && current.accepts(*stamp),
+            _ => false,
+        }
+    }
+
+    fn capture(ctx: &egui::Context) -> Option<Self> {
+        let epoch = crate::odin_resume::recovery::global_wake_epoch();
+        let input = ctx.data(|d| d.get_temp::<crate::odin_resume::Input>(Id::NULL));
+        let wake = Self::from_observation(epoch, input)?;
+        wake.current(ctx).then_some(wake)
+    }
+
+    fn current(&self, ctx: &egui::Context) -> bool {
+        let epoch = crate::odin_resume::recovery::global_wake_epoch();
+        let input = ctx.data(|d| d.get_temp::<crate::odin_resume::Input>(Id::NULL));
+        self.current_at(epoch, input.as_ref())
+            && epoch == crate::odin_resume::recovery::global_wake_epoch()
+    }
+
+    fn watch(&mut self, app: &SteamApp, lease: &video::LocalPlayback,
+        cancelled: &Arc<AtomicBool>, ctx: &egui::Context)
+    {
+        let Some((input, stamp)) = self.monitor.clone() else { return; };
+        let lease = lease.clone();
+        let cancelled = Arc::clone(cancelled);
+        let ctx = ctx.clone();
+        // One existing runtime task waits for the already shared generation.
+        // No second system subscription, periodic poll or device call.
+        self.watcher = Some(app._rt.spawn(async move {
+            wait_for_playback_boundary(input, stamp).await;
+            retire_wake_once(&cancelled, || {
+                lease.cancel();
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            });
+        }));
+    }
+
+    fn stop_watch(&self) {
+        if let Some(watcher) = &self.watcher { watcher.abort(); }
+    }
+
+    fn watch_stopped(&mut self) -> bool {
+        if self.watcher.as_ref().is_some_and(|w| !w.is_finished()) { return false; }
+        self.watcher = None;
+        true
+    }
+}
+
+// A transition between capture and the task's first poll must not be lost.
+// Mark only this receiver's current value as seen, then check the exact
+// initial stamp. Closed monitor or the next change both retire the old player.
+async fn wait_for_playback_boundary(
+    input: crate::odin_resume::Input, stamp: crate::odin_resume::InputStamp,
+) {
+    let mut receiver = input.receiver();
+    let initial = *receiver.borrow_and_update();
+    if initial == stamp && input.accepts(stamp) {
+        let _ = receiver.changed().await;
+    }
+}
+
+// Back or another explicit close already retired this exact ticket. A late
+// monitor notification must not issue another wake on its behalf.
+fn retire_wake_once(cancelled: &AtomicBool, retire: impl FnOnce()) {
+    if !cancelled.swap(true, Ordering::AcqRel) { retire(); }
+}
+
 pub(super) struct Session {
     player: video::Player,
     lease: video::LocalPlayback,
@@ -851,6 +942,7 @@ pub(super) struct Session {
     origin_is_tile: bool,
     scope: (u64, AppId, PathBuf),
     view_epoch: u64,
+    wake: PlaybackWake,
     uid: libc::uid_t,
     login: Login,
     stamp: FileStamp,
@@ -906,6 +998,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
         self.lease.cancel();
+        self.wake.stop_watch();
     }
 }
 
@@ -930,6 +1023,7 @@ impl Session {
         selection: Option<SelectionPreview>,
     ) -> Option<Self> {
         let scope = g.scope.clone()?;
+        let mut wake = PlaybackWake::capture(ctx)?;
         let range = selection.as_ref().map(|p| p.key.range);
         let ready = match &selection {
             None => g.selection_ready(true),
@@ -1020,14 +1114,21 @@ impl Session {
         let opts = if selection.is_some() {
             video::Options { muted: true, volume: 0.0, ..Default::default() }
         } else { video::Options::default() };
+        if !wake.current(ctx) { return None; }
         let (mut player, lease) = video::Player::new_local(ctx, token, opts).ok()?;
+        if !wake.current(ctx) {
+            cancelled.store(true, Ordering::Release);
+            lease.cancel();
+            return None;
+        }
+        wake.watch(app, &lease, &cancelled, ctx);
         if let Some(preview) = &selection {
             player.seek(preview.key.range.start_ms as f64/1000.0);
         }
         let origin_is_tile = selection.is_none() && super::is_steam_skin(ctx)
             && origin == a.tile_focus_id(a.at);
         Some(Self {
-            player, lease, origin, origin_is_tile, scope, view_epoch, uid,
+            player, lease, origin, origin_is_tile, scope, view_epoch, wake, uid,
             login: Login::capture(&app.state), stamp, identity: identity_expected,
             publication, cancelled, initial: Some(InitialCheck { deadline, receipt }), verified: None,
             recheck: None, reproof: None, last_submitted_epoch: None, held_eof: false,
@@ -1177,6 +1278,13 @@ impl Session {
         use Authorization::{Pending, Revoked};
         use PlaybackNotice::{CheckUnavailable, SourceChanged};
 
+        // A wake is a quiet lifetime retirement, not a changed-file error.
+        // Keep the original return visit/focus, but never authorize an old
+        // receipt, picture, seek or PCM session after a monitor transition.
+        if !self.wake.current(ctx) {
+            self.close();
+            return Revoked(SourceChanged);
+        }
         // Explicit Back/cancel is final for this ticket, even if a prior
         // picture was submitted earlier in this pass.
         if self.closing.is_some() || self.cancelled.load(Ordering::Acquire) {
@@ -1246,6 +1354,7 @@ impl Session {
         self.button_gestures = Default::default();
         self.cancelled.store(true, Ordering::Release);
         self.lease.cancel();
+        self.wake.stop_watch();
         if self.closing.is_none() {
             self.closing = Some(Instant::now());
             self.notice = notice;
@@ -1366,7 +1475,9 @@ impl Session {
                 let _ = done.job.join();
             }
         }
-        self.lease.is_quiescent() && self.recheck.is_none()
+        // The cancellation task also owns a clone of the native admission
+        // guard. Wait for its actual retirement before releasing this visit.
+        self.wake.watch_stopped() && self.lease.is_quiescent() && self.recheck.is_none()
     }
 
     fn control(&self, slot: usize) -> Id {
@@ -1665,8 +1776,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         i.raw.focused, i.viewport().focused, i.viewport().minimized,
         i.raw.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))),
     ));
-    let valid = visible && s.selected(&bp.media, f.app, bp.page_focus_epoch, ui.ctx());
-    if !valid || (s.closing.is_none() && !s.lease.renew_visible()) {
+    let valid = s.wake.current(ui.ctx()) && visible
+        && s.selected(&bp.media, f.app, bp.page_focus_epoch, ui.ctx());
+    if !valid || (s.closing.is_none()
+        && (!s.wake.current(ui.ctx()) || !s.lease.renew_visible())) {
         s.close();
     }
     let mut authorized = false;
@@ -1676,7 +1789,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             s.stop(Some(reason));
         } else {
             s.player.poll(ui.ctx());
-            if s.player.status() == video::Status::Failed {
+            if !s.wake.current(ui.ctx()) || s.cancelled.load(Ordering::Acquire) {
+                // The monitor can retire the native lease while poll returns
+                // Failed. This is a quiet cancellation, never a decoder error.
+                s.close();
+            } else if s.player.status() == video::Status::Failed {
                 // A frame/worker from the retired proof cannot become an
                 // error receipt for its replacement. Leave the session closed.
                 let reason = if s.reproof.is_some() { PlaybackNotice::CheckUnavailable }
@@ -2267,6 +2384,80 @@ mod tests{
             ticket, decode_epoch: epoch, sequence, pts_seconds,
             texture: egui::TextureId::Managed(0), size: vec2(32.0, 18.0),
         }
+    }
+
+    #[test]
+    fn w52_media_wake_generation_retires_original_lease_not_return_scope() {
+        use crate::odin_resume::{Action, Input};
+        let (input, transition) = Input::test_pair();
+        let (other, _other_transition) = Input::test_pair();
+        let original = PlaybackWake::from_observation(7, Some(input.clone())).unwrap();
+        assert!(original.current_at(7, Some(&input)));
+        assert!(!original.current_at(7, Some(&other)), "equal initial counters are not the same monitor");
+        assert!(!original.current_at(7, None));
+        assert!(!original.current_at(8, Some(&input)), "completed wake without a painted prepare");
+        transition(Action::PrepareForSleep);
+        assert!(!original.current_at(7, Some(&input)));
+        assert!(PlaybackWake::from_observation(7, Some(input.clone())).is_none());
+        transition(Action::Resume);
+        assert!(!original.current_at(7, Some(&input)), "unobserved prepare/resume cannot resurrect");
+        let new = PlaybackWake::from_observation(8, Some(input.clone())).unwrap();
+        assert!(new.current_at(8, Some(&input)));
+        transition(Action::MonitorLost);
+        assert!(!new.current_at(8, Some(&input)));
+        transition(Action::Reconnected);
+        assert!(!new.current_at(8, Some(&input)));
+        // Other Linux platforms without an Odin monitor retain existing
+        // visibility watchdog admission, still fenced by any known wake.
+        let portable = PlaybackWake::from_observation(7, None).unwrap();
+        assert!(portable.current_at(7, None));
+        assert!(!portable.current_at(8, None));
+        assert!(!portable.current_at(7, Some(&input)));
+    }
+
+    #[test]
+    fn w52_media_wake_watch_detects_late_first_poll_prepare_and_monitor_loss() {
+        use crate::odin_resume::{Action, Input};
+        use std::{future::Future, task::{Context, Poll, Waker}};
+        let mut cx = Context::from_waker(Waker::noop());
+        let (input, transition) = Input::test_pair();
+        let stamp = input.stamp();
+        let mut wait = Box::pin(wait_for_playback_boundary(input.clone(), stamp));
+        assert!(matches!(wait.as_mut().poll(&mut cx), Poll::Pending));
+        transition(Action::PrepareForSleep);
+        assert!(matches!(wait.as_mut().poll(&mut cx), Poll::Ready(())));
+
+        // Producer can publish the entire wake before this task runs. The
+        // previous exact receipt is still retired, never rearmed.
+        transition(Action::Resume);
+        let stamp = input.stamp();
+        let mut late = Box::pin(wait_for_playback_boundary(input.clone(), stamp));
+        transition(Action::PrepareForSleep);
+        transition(Action::Resume);
+        assert!(matches!(late.as_mut().poll(&mut cx), Poll::Ready(())));
+
+        let mut closed = Box::pin(wait_for_playback_boundary(input.clone(), input.stamp()));
+        assert!(matches!(closed.as_mut().poll(&mut cx), Poll::Pending));
+        drop(transition);
+        assert!(matches!(closed.as_mut().poll(&mut cx), Poll::Ready(())));
+    }
+
+    #[test]
+    fn w52_media_wake_and_back_retire_receipt_only_once() {
+        use std::cell::Cell;
+        let retired = AtomicBool::new(false);
+        let calls = Cell::new(0);
+        let effect = || calls.set(calls.get() + 1);
+        retire_wake_once(&retired, effect);
+        assert!(retired.load(Ordering::Acquire));
+        retire_wake_once(&retired, effect);
+        assert_eq!(calls.get(), 1);
+        let closed_by_back = AtomicBool::new(true);
+        retire_wake_once(&closed_by_back, effect);
+        assert_eq!(calls.get(), 1, "late monitor cannot wake a cancelled player");
+        let fresh_explicit_visit = AtomicBool::new(false);
+        retire_wake_once(&fresh_explicit_visit, effect);
+        assert_eq!(calls.get(), 2, "only a new explicit ticket has its own retirement");
     }
 
     #[test]
