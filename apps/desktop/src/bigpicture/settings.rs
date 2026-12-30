@@ -1244,7 +1244,60 @@ fn w48_account_matrix_traversal_stays_same_axis_and_checks_scope() {
     assert!(!bookmark.matches((7,10,12,scope.3)));
 }
 
+fn qam_audio_settings_row(direction: super::steam_ui::qam::quick_settings::AudioDirection) -> Id {
+    Id::unique(("bp-set-row", AUDIO, direction.settings_key()))
+}
+
+/// A QAM shortcut selects only the existing row after it has actually
+/// registered in this new Settings visit. It never opens a chooser, restores
+/// an old endpoint or submits an action on that first pass.
+fn prepare_qam_audio_focus(bp: &mut BigPicture, ui: &Ui, f: &Frame<'_>) -> Option<Id> {
+    let visit = bp.qam_audio_return.as_ref()?;
+    let ctx = ui.ctx();
+    let valid = bp.active && bp.is_steam_skin() && !bp.in_game()
+        && bp.page() == Page::Settings && bp.settings.section == AUDIO
+        && bp.stack.len() == visit.depth + 1 && bp.page_focus_epoch == visit.child_visit
+        && !f.app.demo && !f.app.exiting && !f.app.login.cancelling && f.app.login.signing_in.is_none()
+        && visit.recall.same_identity(&f.app.state, f.app.qam_identity_epochs().0,
+            ctx.viewport_id(), ctx.pixels_per_point().to_bits())
+        && !bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Settings);
+    if !valid {
+        bp.qam_audio_return = None;
+        bp.qam_return_section = None;
+        return None;
+    }
+    if !visit.focus_pending { return None; }
+    let elapsed = f.now - visit.opened;
+    let direction = visit.recall.direction;
+    let deliberate = bp.focus.last_dir.is_some() || f.stick_scroll != 0. || f.lt || f.rt
+        || f.lb || f.rb || f.x || f.y || f.start || bp.focus.take_press();
+    let pointer = ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
+    if deliberate || !elapsed.is_finite() || !(0.0..=2.5).contains(&elapsed)
+        || !super::handoff::focused(ctx) || bp.pin_modal_open() || bp.osk_open()
+        || settings_dropdown_open(bp) || (pointer && elapsed > 0.15)
+    {
+        if let Some(visit) = bp.qam_audio_return.as_mut() { visit.focus_pending = false; }
+        return None;
+    }
+    if pointer || ctx.will_discard() {
+        ctx.request_repaint();
+        return None;
+    }
+    Some(qam_audio_settings_row(direction))
+}
+
+#[test]
+fn w52_qam_audio_settings_target_is_the_existing_direction_device_not_gain() {
+    use super::steam_ui::qam::quick_settings::AudioDirection;
+    let output = qam_audio_settings_row(AudioDirection::Output);
+    let input = qam_audio_settings_row(AudioDirection::Input);
+    assert_eq!(output, Id::unique(("bp-set-row", AUDIO, "audio-output-device")));
+    assert_eq!(input, Id::unique(("bp-set-row", AUDIO, "audio-input-source")));
+    assert_ne!(output, input);
+}
+
 pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
+    let audio_focus = prepare_qam_audio_focus(bp, ui, f);
     prepare_chat_filter_root(bp,&f.app.state,f.app.demo,f.app.exiting,ui.ctx());
     if bp.settings.section != AUDIO || f.app.demo { bp.settings.retire_audio_visit(); }
     // The same ROOT counters can recur in another egui context. The proof
@@ -1297,6 +1350,21 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 {
     bp.settings.notification_matrix_receipt = None;
     ui.ctx().data_mut(|d| d.remove::<(u64,u64,egui::ViewportId)>(matrix_receipt_id));
     let height = SettingsPageLayout::draw_page(bp, ui, f);
+    if let Some(target) = audio_focus {
+        // Real current row registration is authoritative, including a
+        // provider's disabled/unknown presentation. No guessed row focus.
+        if bp.settings.root_rendered && bp.settings.root_row_ids.contains(&target)
+            && bp.focus.exists(target) && !ui.ctx().will_discard()
+        {
+            bp.focus.take_press();
+            bp.focus.redirect_direction(target);
+            bp.settings.last_focus = Some(target);
+            bp.settings.last_row_index = bp.settings.root_row_ids.iter().position(|id| *id == target);
+            bp.settings.rows_paused = None;
+            if let Some(visit) = bp.qam_audio_return.as_mut() { visit.focus_pending = false; }
+        }
+        ui.ctx().request_repaint();
+    }
     let scope=notification_provider::matrix_scope(bp,f,ui.ctx());
     let frame=ui.ctx().cumulative_frame_nr();
     let painted=ui.ctx().data(|d|d.get_temp::<AccountMatrixReceipt>(account_key))

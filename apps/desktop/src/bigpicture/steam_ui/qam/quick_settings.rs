@@ -173,12 +173,166 @@ pub(crate) enum QuickSettingsSectionIntent {
     SetBrightness(u8),
     SetVolume(u8),
     SetMicrophone(u8),
+    OpenAudioSettings(AudioDirection),
     ToggleAirplaneMode(bool),
     ToggleWifi(bool),
     ToggleBluetooth(bool),
     OpenBluetoothSettings(BluetoothSettingsEntry),
     ToggleNightMode,
     ToggleAutoScaleUi,
+}
+
+/// Navigation from the two existing gain controls, not a device or gain command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AudioDirection { Output, Input }
+
+impl AudioDirection {
+    pub(crate) fn row_id(self) -> Id {
+        row_id(match self { Self::Output => "volume", Self::Input => "microphone" })
+    }
+    pub(crate) fn settings_key(self) -> &'static str {
+        match self { Self::Output => "audio-output-device", Self::Input => "audio-input-source" }
+    }
+    pub(crate) fn gain_label(self) -> &'static str {
+        match self { Self::Output => t!("Volume"), Self::Input => t!("Microphone") }
+    }
+    fn from_slider(index: usize) -> Option<Self> {
+        match index { 1 => Some(Self::Output), 2 => Some(Self::Input), _ => None }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct AudioNavigationTarget {
+    direction: AudioDirection,
+    scope: QuickSettingsDragScope,
+    row: Rect,
+    icon: Option<Rect>,
+    endpoint: Option<u64>,
+}
+
+fn audio_navigation_confirm(
+    target: Option<AudioNavigationTarget>,
+    prior: Option<Option<AudioNavigationTarget>>,
+    before_focused: bool, current_focused: bool, activated: bool,
+    pointer_batch: bool, step: i32,
+) -> Option<AudioDirection> {
+    let target = target?;
+    (prior == Some(Some(target)) && before_focused && current_focused
+        && activated && !pointer_batch && step == 0).then_some(target.direction)
+}
+
+#[test]
+fn w52_qam_audio_direction_confirmation_never_reuses_scope_geometry_or_gain_contact() {
+    let scope = QuickSettingsDragScope {
+        account: 1, login: 2, launch_epoch: 3, game: None, launch_revision: 0,
+        drawer: 4, visit: 5, page_visit: 6, configure: None, viewport: egui::ViewportId::ROOT,
+        pixels_per_point: 1.42f32.to_bits(), bounds: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400., 700.)),
+    };
+    for direction in [AudioDirection::Output, AudioDirection::Input] {
+        let target = AudioNavigationTarget { direction, scope, row: scope.bounds,
+            icon: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(20., 20.))), endpoint: Some(9) };
+        assert_eq!(audio_navigation_confirm(Some(target), Some(Some(target)), true, true, true, false, 0), Some(direction));
+        assert_eq!(audio_navigation_confirm(Some(target), None, true, true, true, false, 0), None);
+        assert_eq!(audio_navigation_confirm(Some(target), Some(Some(target)), false, true, true, false, 0), None);
+        assert_eq!(audio_navigation_confirm(Some(target), Some(Some(target)), true, true, true, true, 0), None);
+        assert_eq!(audio_navigation_confirm(Some(target), Some(Some(target)), true, true, true, false, 1), None);
+        for stale in [
+            AudioNavigationTarget { endpoint: Some(10), ..target },
+            AudioNavigationTarget { icon: None, ..target },
+            AudioNavigationTarget { row: target.row.translate(egui::vec2(0., 1.)), ..target },
+            AudioNavigationTarget { scope: QuickSettingsDragScope { login: 8, ..scope }, ..target },
+            AudioNavigationTarget { scope: QuickSettingsDragScope { visit: 8, ..scope }, ..target },
+            AudioNavigationTarget { direction: if direction == AudioDirection::Input { AudioDirection::Output } else { AudioDirection::Input }, ..target },
+        ] {
+            assert_eq!(audio_navigation_confirm(Some(target), Some(Some(stale)), true, true, true, false, 0), None);
+        }
+    }
+    assert_ne!(AudioDirection::Output.row_id(), AudioDirection::Input.row_id());
+    assert_eq!(AudioDirection::Output.settings_key(), "audio-output-device");
+    assert_eq!(AudioDirection::Input.settings_key(), "audio-input-source");
+    assert!(AudioDirection::from_slider(0).is_none());
+    for scale in [1.0, 1.42, 1.5] {
+        let row = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360., 48. * scale));
+        let span = egui::Rangef::new(12. * scale, row.right() - 12. * scale);
+        for icon in [QamRowIcon::VolumeSpeaker, QamRowIcon::Microphone] {
+            let g = panel_paint::qam_slider_geometry(row, span, icon, scale);
+            let painted = g.icon_rect(row, span).expect("actual painted icon");
+            assert!(row.contains_rect(painted) && !g.contains_drag(painted.center()));
+            for fraction in [0., 0.5, 1.] {
+                assert!(!g.pointer_bounds(fraction, 1.4).contains(painted.center()));
+            }
+        }
+    }
+}
+
+#[test]
+fn w52_qam_audio_existing_slider_routes_a_and_exact_icon_without_gain_or_stale_touch() {
+    use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+    let model = QuickSettingsSectionsModel {
+        brightness_pct: Some(40), can_set_brightness: true, volume_pct: Some(50),
+        volume_muted: false, can_set_volume: true, microphone_pct: Some(30),
+        airplane_mode: Some(false), wifi_enabled: Some(true), bluetooth_enabled: Some(false),
+        night_mode: Some(false), auto_scale_ui: Some(true),
+    };
+    let availability = QuickSettingsAvailability { audio_navigation_available: true, ..Default::default() };
+    for scale in [1.0, 1.42, 1.5] {
+        for direction in [AudioDirection::Output, AudioDirection::Input] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600., 1200.));
+            let pane = Rect::from_min_size(egui::pos2(300., 100.), egui::vec2(440., 1000.));
+            let span = panel_paint::qam_content_span(pane, scale);
+            let layout = QuickRowsLayout::new(pane, span, pane.top(), scale, &model, availability);
+            let row = layout.rows.iter().flatten().find(|r| r.id == direction.row_id()).unwrap().rect;
+            let glyph = match direction { AudioDirection::Output => QamRowIcon::VolumeSpeaker,
+                AudioDirection::Input => QamRowIcon::Microphone };
+            let pos = panel_paint::qam_slider_geometry(row, span, glyph, scale).icon_rect(row, span).unwrap().center();
+            let mut focus = Focus::default();
+            let mut now = 1.;
+            let mut frame = |focus: &mut Focus, visit: u64, viewport: Rect, press: bool, step: i32,
+                events: Vec<Event>| {
+                now += 0.1;
+                let mut got = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
+                    events, ..Default::default() }, |ui| {
+                    focus.begin(ui, None, press);
+                    let drag = QuickSettingsDragTargets { scope: Some(QuickSettingsDragScope {
+                        account: 1, login: 2, launch_epoch: 3, game: None, launch_revision: 0,
+                        drawer: 4, visit, page_visit: 5, configure: None,
+                        viewport: ui.ctx().viewport_id(), pixels_per_point: ui.ctx().pixels_per_point().to_bits(),
+                        bounds: viewport,
+                    }), volume: Some(7), microphone: Some(8), ..Default::default() };
+                    got = draw_scoped_quick_settings_sections(ui, focus, (step != 0).then_some(direction.row_id()), step,
+                        pane, viewport, pane.top(), scale, true, false, Place::Page, &model, availability, drag).1;
+                    focus.end(&[row_id("brightness")], row_id("brightness"));
+                });
+                out.textures_delta.clear();
+                got
+            };
+            let edge = |finger, down| vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: down, modifiers: Modifiers::NONE },
+                Event::Touch { device_id: TouchDeviceId(1), id: TouchId(finger),
+                    phase: if down { TouchPhase::Start } else { TouchPhase::End }, pos, force: None },
+            ];
+            let expected = Some(QuickSettingsSectionIntent::OpenAudioSettings(direction));
+            assert_eq!(frame(&mut focus, 7, pane, false, 0, vec![]), None);
+            focus.current = Some(direction.row_id());
+            assert_eq!(frame(&mut focus, 7, pane, true, 0, vec![]), expected);
+            assert_eq!(frame(&mut focus, 7, pane, false, 1, vec![]),
+                Some(match direction { AudioDirection::Output => QuickSettingsSectionIntent::SetVolume(55),
+                    AudioDirection::Input => QuickSettingsSectionIntent::SetMicrophone(35) }));
+            assert_eq!(frame(&mut focus, 7, pane, false, 0, vec![]), None);
+            assert_eq!(frame(&mut focus, 7, pane, false, 0, edge(1, true)), None);
+            assert_eq!(frame(&mut focus, 7, pane, false, 0, edge(1, false)), expected);
+            assert_eq!(frame(&mut focus, 7, pane, false, 0, vec![]), None);
+            assert_eq!(frame(&mut focus, 7, pane, false, 0, edge(2, true)), None);
+            assert_eq!(frame(&mut focus, 8, pane, false, 0, edge(2, false)), None);
+            assert_eq!(frame(&mut focus, 8, pane, false, 0, vec![]), None);
+            assert_eq!(frame(&mut focus, 8, pane, false, 0, edge(3, true)), None);
+            let clip = Rect::from_min_max(pane.min, egui::pos2(pane.right(), row.center().y));
+            assert_eq!(frame(&mut focus, 8, clip, false, 0, edge(3, false)), None);
+        }
+    }
 }
 
 /// Two different, real navigation controls; neither is a radio command.
@@ -294,6 +448,8 @@ pub(crate) struct QuickSettingsAvailability {
     // The host must separately prove the live, permitted Settings route;
     // a fixture or generic radio projection alone is not route authority.
     pub bluetooth_navigation_available: bool,
+    /// Actual host permits opening the existing Audio Settings visit; not gain permission.
+    pub audio_navigation_available: bool,
     pub brightness_disabled: Option<&'static str>,
     pub microphone_disabled: Option<&'static str>,
     /// Reserve the original rail while the provider cannot yet attest gain
@@ -872,7 +1028,9 @@ impl QuickRowsLayout {
         reason_notes: [Vec<std::sync::Arc<egui::Galley>>; 4],
     ) -> Self {
         let enabled = [
-            model.brightness_pct.is_some(), model.volume_pct.is_some(), model.microphone_pct.is_some(),
+            model.brightness_pct.is_some(),
+            model.volume_pct.is_some() || availability.audio_navigation_available,
+            model.microphone_pct.is_some() || availability.audio_navigation_available,
             model.airplane_mode.is_some() && availability.airplane_disabled.is_none(),
             model.wifi_enabled.is_some() && availability.wifi_disabled.is_none(),
             model.bluetooth_enabled.is_some() && availability.bluetooth_disabled.is_none(),
@@ -1289,6 +1447,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         })
     });
     let mut drag_owner = None;
+    let mut audio_navigation = None;
 
     let mut draw_slider = |index: usize,
                        focus: &mut Focus,
@@ -1305,8 +1464,16 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         let visible = rail::visible_whole_row(rect, viewport, ui_clip, allow_partial_bottom)?;
         let whole = active && visible.contains_rect(rect) && clip.contains_rect(rect);
         let interactive = whole && enabled && pct.is_some();
-        let volume_mute = (key == "volume").then_some(model.volume_muted);
+        let direction = AudioDirection::from_slider(index);
         let real_geometry = panel_paint::qam_slider_geometry(rect, span, icon, s);
+        let nav_target = direction.zip(drag_scope).filter(|_| whole
+            && availability.audio_navigation_available && !manual_scroll && nav.is_none()
+            && ui.opacity() >= 0.99 && super::super::super::handoff::focused(ui.ctx()))
+            .map(|(direction, scope)| AudioNavigationTarget { direction, scope, row: rect,
+                icon: real_geometry.icon_rect(rect, span).filter(|r| visible.contains_rect(*r) && clip.contains_rect(*r)), endpoint });
+        let nav_key = ui.id().with("audio-direction-nav").with(id);
+        let prior_nav = observe_target(ui.ctx(), nav_key, frame, nav_target);
+        let volume_mute = (key == "volume").then_some(model.volume_muted);
         let writable = writable && real_geometry.is_adjustable();
         let pending_touch_focus = backlight_touch.filter(|hold| {
             key == "brightness" && whole && keep_backlight_focus && pct.is_none()
@@ -1314,7 +1481,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
                 && Some(hold.endpoint) == endpoint
                 && focus.current == Some(id) && focus.by_pointer
         });
-        if interactive && landing == Some(id) { focus.redirect_direction(id); }
+        if (interactive || nav_target.is_some()) && landing == Some(id) { focus.redirect_direction(id); }
         // Known read-only levels retain their reading location, not step/write.
         // Unknown levels register neither focus nor a fabricated value.
         if interactive && writable {
@@ -1336,6 +1503,10 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             } else {
                 Some(focus.item(ui, id, rect, Rect::NOTHING, place))
             }
+        } else if nav_target.is_some() {
+            // An unknown gain remains unknown; this real direction may open
+            // Settings but accepts no gain pointer or step.
+            Some(focus.item(ui, id, rect, Rect::NOTHING, place))
         } else if let Some(hold) = pending_touch_focus {
             // Keep the focused reading location across a touch release while
             // Busy, but do not register a pointer response or steppable rail.
@@ -1371,6 +1542,68 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         };
         let prior_step = observe_target(ui.ctx(), ui.id().with("qam-quick-level-step").with(id), frame, step_target);
         let step_matches = prior_step.is_none_or(|previous| previous == step_target);
+        let stable_nav = nav_target.is_some() && prior_nav == Some(nav_target);
+        let old_icon_press = take_quick_toggle_press(ui.ctx(), nav_key.with("icon-press"));
+        // A touch on the actual painted icon is a navigation contact. The
+        // gain rail is separately registered, and never participates here.
+        if let Some(target) = nav_target && let Some(icon_rect) = target.icon {
+            let response = ui.interact(icon_rect, nav_key.with("icon"), egui::Sense::click());
+            let help = if target.scope.game.is_some() || target.scope.configure.is_some() {
+                t!("Available in the launcher").to_owned()
+            } else {
+                format!("{} > {} · {}", t!("Settings"), t!("Audio"), target.direction.gain_label())
+            };
+            let _ = response.clone().on_hover_text(help);
+            let old = old_icon_press.filter(|p| stable_nav && p.scope == Some(target.scope)
+                && p.rect == icon_rect && p.readback
+                && (p.frame == frame || p.frame.checked_add(1) == Some(frame)));
+            let contains = |pos| icon_rect.contains(pos) && !geometry.contains_drag(pos);
+            let (contact, released) = ui.input(|i| {
+                let events = &i.raw.events;
+                if !stable_nav || (pointer_pressed && pointer_released)
+                    || events.iter().any(|event| match event {
+                        egui::Event::WindowFocused(false) => true,
+                        egui::Event::PointerMoved(pos) |
+                        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, .. } |
+                        egui::Event::Touch { phase: egui::TouchPhase::Move | egui::TouchPhase::End, pos, .. } => !contains(*pos),
+                        _ => false,
+                    }) { return (None, false); }
+                let contact = if pointer_pressed {
+                    drag_contact(events, None, true, contains)
+                } else if pointer_released {
+                    old.map(|p| p.contact)
+                } else {
+                    drag_contact(events, old.map(|p| p.contact), false, contains)
+                };
+                let released = pointer_released && contact.is_some_and(|c| toggle_release_matches(events, c, icon_rect));
+                (contact, released)
+            });
+            if stable_nav && pointer_down && pointer_pos.is_some_and(contains)
+                && let Some(contact) = contact
+                && (old.is_some() && !pointer_pressed || response.is_pointer_button_down_on())
+            {
+                ui.ctx().data_mut(|data| data.insert_temp(nav_key.with("icon-press"), QuickTogglePress {
+                    scope: Some(target.scope), rect: icon_rect, readback: true, contact, frame,
+                }));
+            }
+            if stable_nav && !pointer_pressed && !pointer_down && released
+                && response.clicked_by(egui::PointerButton::Primary) && step_delta == 0
+            {
+                focus.take_press();
+                focus.current = Some(id);
+                focus.by_pointer = false;
+                audio_navigation = Some(target.direction);
+                return None;
+            }
+        }
+        if let Some(direction) = audio_navigation_confirm(
+            nav_target, prior_nav, was_focused, focus.current == Some(id),
+            hit.as_ref().is_some_and(|h| h.activated),
+            pointer_pressed || pointer_down || pointer_released, step_delta,
+        ) {
+            audio_navigation = Some(direction);
+            return None;
+        }
         if !interactive { return None; }
         let pct = measured?;
         // Publish only after the real rail was drawn; a partially painted
@@ -1691,6 +1924,9 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         && intent.is_none()
     {
         intent = Some(Intent::SetMicrophone(next));
+    }
+    if intent.is_none() && let Some(direction) = audio_navigation {
+        intent = Some(Intent::OpenAudioSettings(direction));
     }
     if let Some(ticket) = drag_owner {
         ui.ctx().data_mut(|data| data.insert_temp(drag_key, ticket));
