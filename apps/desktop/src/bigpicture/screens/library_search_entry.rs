@@ -1030,6 +1030,25 @@ fn search_has_foreground(ui: &Ui) -> bool {
     ui.is_enabled() && ui.is_visible() && crate::bigpicture::handoff::focused(ui.ctx())
 }
 
+/// A retired category still needs current focus geometry on the transition
+/// paint. IME and covered frames, unlike a category change, own the body.
+fn search_body_registers(ui: &Ui, browse: bool, editor_fenced: bool) -> bool {
+    browse && !editor_fenced && search_has_foreground(ui)
+}
+
+fn settle_retired_search_tab_focus(bp: &mut BigPicture, editor_fenced: bool) {
+    let header = top_search_id();
+    let target = if bp.search_osk_open || editor_fenced || bp.focus.current == Some(header) {
+        header
+    } else {
+        tab_focus_id(SearchTab::All)
+    };
+    let _ = bp.focus.take_press();
+    bp.focus.suppress_drawer_pointer();
+    bp.focus.redirect_direction(target);
+    bp.preferred = Some(target);
+}
+
 /// A shoulder edge owns this frame's tab action; an old pill cannot consume
 /// A and override the destination.
 fn begin_shoulder_tab(
@@ -2429,6 +2448,51 @@ mod card_activation_tests {
     }
 
     #[test]
+    fn m27y_retired_hidden_tab_keeps_current_focus_and_retires_confirm() {
+        for scale in [1.0, 1.5] {
+            let mut bp = BigPicture::default();
+            let ctx = egui::Context::default();
+            let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0) * scale);
+            let field = Rect::from_min_size(pos2(12.0, 12.0) * scale, vec2(400.0, 28.0) * scale);
+            let pill = Rect::from_min_size(pos2(100.0, 52.0) * scale, vec2(70.0, 34.0) * scale);
+            let all = tab_focus_id(SearchTab::All);
+            let hidden = tab_focus_id(SearchTab::Hidden);
+            let header = top_search_id();
+            let query = "\u{4f60}\u{597d}";
+            assert!(SearchTab::visible(query, 1).contains(&SearchTab::Hidden));
+            assert_eq!(SearchTab::visible(query, 0), &SearchTab::ALL);
+            for frame in 0..4 {
+                ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(clip), focused: true, ..Default::default()
+                }, |ui| {
+                    let browsing = search_body_registers(ui, true, frame == 3);
+                    match frame {
+                        0 => bp.focus.current = Some(hidden),
+                        2 => assert_eq!(bp.focus.current, Some(all)),
+                        3 => bp.focus.current = Some(header),
+                        _ => (),
+                    }
+                    bp.focus.begin(ui, None, frame == 1 || frame == 3);
+                    if frame == 1 || frame == 3 {
+                        settle_retired_search_tab_focus(&mut bp, frame == 3);
+                    }
+                    let field = bp.focus.item(ui, header, field, clip, Place::Bar);
+                    assert!(!field.activated);
+                    let hit = shelf_hit(browsing, || bp.focus.item(ui, all, pill, clip, Place::Page));
+                    assert!(!hit.activated);
+                    if frame == 0 {
+                        bp.focus.item(ui, hidden, pill.translate(vec2(300.0 * scale, 0.0)), clip, Place::Page);
+                    }
+                    let target = match frame { 0 => hidden, 3 => header, _ => all };
+                    assert!(bp.focus.exists(target), "target must be registered on frame {frame}");
+                    assert!(!bp.focus.end(&[target], header));
+                    assert_eq!(bp.focus.current, Some(target));
+                }).textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
     fn m21_search_shoulder_same_word_does_not_transfer_touch_to_new_column_or_row() {
         use egui::{Event, TouchDeviceId, TouchId, TouchPhase};
         let visit = visit();
@@ -3441,13 +3505,13 @@ impl Entry {
             self.visit.scope = Scope::All;
             self.visit.clear_focus();
             self.transitioned = self.ext.transition_in_frame(ui.ctx().cumulative_frame_nr(), true);
-            let _ = bp.focus.take_press();
-            bp.focus.suppress_drawer_pointer();
-            bp.focus.current = Some(if bp.search_osk_open { top_search_id() } else { tab_focus_id(SearchTab::All) });
-            bp.focus.moved = true;
+            settle_retired_search_tab_focus(bp, self.editor_fenced);
             ui.ctx().request_repaint();
         }
-        let browse = browse && !forced_switch && !self.editor_fenced && search_has_foreground(ui);
+        // Register the new tab on this very paint so Focus::end cannot
+        // replace its unregistered ID with chrome when Hidden disappears.
+        // transitioned still fences shoulder, pill and card activation.
+        let browse = search_body_registers(ui, browse, self.editor_fenced);
         let epoch = bp.query_changed.to_bits();
         let active_search = bp.page() == Page::Search;
         let live_owner = owner(bp, f);
