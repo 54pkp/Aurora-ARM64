@@ -939,12 +939,20 @@ jobs:
             pads::sdl_odin_origin::tests::w52_sdl_odin_source_requires_actual_endpoint_and_same_owner_target_set pads::sdl_odin_origin::tests::w52_sdl_odin_source_rejects_recycled_nodes_and_retires_snapshots pads::templates::tests::w52_personal_rename_preserves_mappings_and_rejects_stale_duplicate_or_long_title \
             pads::transport_origin::native::tests::w50_transport_recycled_event_and_missing_identity_retire_irreversibly pads::trigger_stages::tests::w52_trigger_analog_swaps_off_and_rearms_only_affected_physical_sources pads::trigger_stages::tests::w52_trigger_analog_missing_axis_never_counts_as_release_or_replays_held_input \
             pads::trigger_stages::tests::w52_trigger_digital_clock_does_not_rearm_from_missing_analog_source session::w52_initial_family_running_retired_same_account_source_cannot_prove_idle state::group_tests::w52_library_presence_frame_batch_retires_old_app_without_leaking_members \
-            voice::duplex::tests::w52_duplex_controls_selection_and_real_signal_are_independent voice::tests::w52_output_hotswap_same_node_name_invalidates_label_identity_and_call_scope voice::tests::w52_output_hotswap_inventory_coalesces_and_retires_old_label_receipts)
+            voice::duplex::tests::w52_duplex_controls_selection_and_real_signal_are_independent voice::tests::w52_output_hotswap_same_node_name_invalidates_label_identity_and_call_scope voice::tests::w52_output_hotswap_inventory_coalesces_and_retires_old_label_receipts \
+            ipc::right_transport::tests::linux_native_right_unix_current_process_samples_and_timeout ipc::right_transport::tests::linux_native_right_unix_layout_change_retires_reader \
+            ipc::right_transport::tests::linux_native_right_unix_revoke_wakes_idle_reader ipc::right_transport::tests::linux_native_right_unix_sdk_worker_retires_after_revoke \
+            voice::local_monitor::tests::w52_local_mic_handoff_revokes_actor_and_needs_fresh_gesture_after_occupancy voice::tests::w52_local_monitor_deferred_ring_expires_and_never_replays_retired_invite \
+            voice::tests::w52_monitor_handoff_ring_engine_require_release_and_use_current_output_without_retargeting pads::odin_gyro::analog_consumer::native_sample_rejects_revoked_settings_before_ttl \
+            pads::odin_gyro::analog_consumer::tests::native_sample_to_real_wire_and_getter_contract_without_transport_io pads::odin_gyro::analog_consumer::tests::native_physical_or_remapped_pair_wins_through_release)
           checked net -p net --lib -- connection::tests::cm_stages_
           for pkg in local client depot; do
             checked "$pkg" -p "$pkg" --lib -- "${core_filters[@]}"
           done
-          checked steamclient-default -p steamclient --lib -- input::tests::action_set_ input::tests::stick_directions_ input::tests::edge_uses_vector_ input::tests::maps_pad_to_actions input::identity_tests:: game_language_ ifaces::html_tests::
+          checked steamclient-default -p steamclient --lib -- input::tests::action_set_ input::tests::stick_directions_ input::tests::edge_uses_vector_ input::tests::maps_pad_to_actions input::identity_tests:: game_language_ ifaces::html_tests:: \
+            input::native_right::mailbox::tests::latest_once_no_replay_or_post_stop input::native_right::mailbox::tests::delayed_reply_cannot_revive_seat \
+            input::native_right::mailbox::tests::sdk_does_not_wait_for_worker_io_and_eof_retires_sample input::native_right::wire::tests::synthetic_reader_end_to_end_release_focus_disconnect_and_replacement \
+            input::native_right::wire::tests::read_round_trip_identity_neutral_manual_and_loss
           checked aurora -p aurora --bin aurora -- builtin::library::lepton_stop:: bigpicture:: w132_ w127_ lepton_repair:: decky::loader:: app::popup_policy_tests:: achievement_notifications::tests::quiet_discards_current builtin::library::cloud_browser:: builtin::library::download_builds:: builtin::library::themed_library_tests::plugin_metadata_ builtin::downloads::held_ui:: builtin::downloads::download_policy_tests:: builtin::store::tests:: builtin::store::more::cart_review_tests:: links::tests::steam_web_links_open_in_aurora shortcut game_language_ links::arm_desktop::tests updater::tests:: odin_controller:: odin_resume:: odin_sway:: odin_layer:: \
             odin_qa_persistence:: login::tests::saved_picker_keeps_offline login::tests::stale_failure_cannot_reopen login::tests::returning_to_saved \
             cloud_ownership layout_requests_and_editor_do_not_cross_login local_reset_only_invalidates \
