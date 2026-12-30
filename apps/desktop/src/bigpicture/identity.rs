@@ -435,7 +435,20 @@ fn project_family_detail(
     // A membership source is not proof that the old selected lender remains
     // current while the exact per-app report is unknown or revoked.
     let current_source = report_source_current(state,view);
+    // A current personal catalogue receipt plus the live family ownership
+    // are evidence of source, not evidence of free copies. Without them the
+    // previous UIW96/97 generic family label must not become an owned badge.
+    let personal_source = owned && view.scope.is_some()
+        && status.scope.is_some_and(|scope| scope.family_id.is_some() && scope.matches_live(state))
+        && state.has_current_catalog_license(app);
     let source: String = match status.source {
+        CopySource::Unknown => t!("Copy source unknown. Check Family in desktop settings.").into(),
+        CopySource::Offline => match state.link {
+            Link::Offline => t!("Steam offline").into(),
+            _ => t!("Reconnecting…").into(),
+        },
+        CopySource::NoFamily => t!("No family in the last Steam report.").into(),
+        _ if personal_source => t!("Owned by {names}", names = t!("You")),
         CopySource::Sole(id) if borrowed && current_source => t!("Borrowed from {member}", member = label(state, id)),
         CopySource::Preferred(id) if borrowed && current_source => t!("Last reported preferred copy: {member}", member = label(state, id)),
         CopySource::Multiple | CopySource::Sole(_) | CopySource::Preferred(_) if borrowed =>

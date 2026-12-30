@@ -1460,8 +1460,8 @@ mod tests {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(510.0, 850.0));
         let mut row = egui::Rect::NOTHING;
         let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            row = super::super::gap1a::Reference { unit: 1.5 }.readout(
-                ui.painter(), egui::pos2(10.0, 20.0), 450.0, "Member 2", value, true, false, false,
+            row = super::super::gap1a::Reference { unit: 1.5 }.family_readout(
+                ui.painter(), egui::pos2(10.0, 20.0), 450.0, "Member 2", value, true, false,
             );
         });
         frame.textures_delta.clear();
@@ -1469,9 +1469,50 @@ mod tests {
             egui::Shape::Text(text) if text.galley.job.text.as_str() == value.as_str() => Some(text),
             _ => None,
         }).expect("painted member text");
-        assert!(painted.galley.rows.len() > 1);
+        assert!(painted.galley.rows.len() > 1 && !painted.galley.elided);
         assert!(painted.pos.y + painted.galley.size().y <= row.bottom());
+        assert!(painted.pos.x + painted.galley.size().x <= row.right() + 0.01);
         assert_eq!(row.right(), 460.0);
+    }
+
+    #[test]
+    fn w52_family_measured_long_group_and_title_at_auto_and_manual_scale() {
+        let name = "SyntheticFamilyName".repeat(6);
+        let title = "SyntheticLongGameTitle".repeat(8);
+        let mut status = fixture(&title, 7);
+        status.family.as_mut().unwrap().name = name;
+        status.family.as_mut().unwrap().members.push(FamilyMember { steam_id: 10,
+            role: FamilyRole::Adult, ..Default::default() });
+        status.family.as_mut().unwrap().shared[0].owners.push(10);
+        let snapshot = Snapshot::verified(7, &status).unwrap();
+        let rows = english(|| snapshot.rows());
+        let (group_label, group_name) = rows.iter().find(|(label, _)| label == "Steam Family").unwrap();
+        let (game_label, game_status) = rows.iter().find(|(label, _)| label.starts_with("SyntheticLongGameTitle")).unwrap();
+        assert!(group_name.ends_with('…') && game_label.ends_with('…'));
+        assert!(game_status.starts_with("3 copies") && game_status.contains("Copy use not verified"));
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1500.0, 2200.0));
+        for scale in [1.0_f32, 1.25, 1.42, 1.5] {
+            let mut painted_rows = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let renderer = super::super::gap1a::Reference { unit: scale };
+                let group = renderer.family_readout(ui.painter(), egui::pos2(10.0, 20.0), 450.0,
+                    group_label, group_name, false, true);
+                let game = renderer.family_readout(ui.painter(), egui::pos2(10.0, group.bottom()+8.0), 450.0,
+                    game_label, game_status, false, false);
+                painted_rows = vec![(group, group_name.as_str()), (game, game_label.as_str()), (game, game_status.as_str())];
+            });
+            out.textures_delta.clear();
+            for (rect, expected) in painted_rows {
+                let text = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == expected => Some(text),
+                    _ => None,
+                }).expect("full bounded readout");
+                assert!(!text.galley.elided);
+                assert!(text.pos.x + text.galley.size().x <= rect.right() + 0.01);
+                assert!(text.pos.y + text.galley.size().y <= rect.bottom() + 0.01);
+            }
+        }
     }
 
     #[test]
