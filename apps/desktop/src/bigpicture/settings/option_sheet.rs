@@ -14,13 +14,16 @@ pub(super) fn compatibility_tool(section: usize, row: Id) -> bool {
     { let _ = (section, row); false }
 }
 
+pub(super) fn reader_language(section: usize, row: Id) -> bool {
+    section == ACCESSIBILITY && row == Id::unique(("bp-set-row", ACCESSIBILITY, "disp-reader-language"))
+}
+
 pub(super) fn applies(section: usize, row: Id) -> bool {
-    compatibility_tool(section, row) || [
+    compatibility_tool(section, row) || reader_language(section, row) || [
         (AUDIO, "audio-output-device"),
         (AUDIO, "audio-input-source"),
         (DOWNLOADS, "dl-region"),
         (ACCESSIBILITY, "disp-acc-colorblind"),
-        (ACCESSIBILITY, "disp-reader-language"),
         (DISPLAY, "disp-max-game-resolution"),
         (NOTIFICATIONS, "notif-toast-corner"),
     ].into_iter().any(|(owner, key)| {
