@@ -802,4 +802,94 @@ mod tests {
             ))
         ));
     }
+
+    #[test]
+    fn m28z_private_app_selection_family_dlc_and_conflicting_depot_guards() {
+        use std::collections::BTreeMap;
+        let depot = |id, dlc_app| model::DepotInfo {
+            id,
+            dlc_app: Some(dlc_app),
+            ..Default::default()
+        };
+        let game = OwnedApp {
+            app_id: 42,
+            kind: "game".into(),
+            depots: vec![depot(1, 100), depot(2, 101)],
+            ..Default::default()
+        };
+        let mut catalog = BTreeMap::from([
+            (42, game),
+            (100, OwnedApp { app_id: 100, kind: "dlc".into(), parent: Some(42), ..Default::default() }),
+            // 101 is present in catalog (e.g. family-shared or unowned DLC) but not in personal licenses.
+            (101, OwnedApp { app_id: 101, kind: "dlc".into(), parent: Some(42), ..Default::default() }),
+        ]);
+        let personal = BTreeSet::from([42, 100]);
+        let pick = PrivateAppSelection::from_catalog(7, 10, 12, 42, &personal, |id| catalog.get(&id))
+            .expect("unowned/family-shared depot DLC must not block personally owned selection");
+        assert_eq!(pick.scope(11).unwrap().app_ids(), &[42, 100]);
+
+        // If a personally owned depot DLC loses its valid child proof, refuse to silently shrink selection.
+        catalog.insert(100, OwnedApp { app_id: 100, kind: "dlc".into(), parent: None, ..Default::default() });
+        assert!(PrivateAppSelection::from_catalog(7, 10, 12, 42, &personal, |id| catalog.get(&id)).is_none());
+        catalog.insert(100, OwnedApp { app_id: 100, kind: "tool".into(), parent: Some(42), ..Default::default() });
+        assert!(PrivateAppSelection::from_catalog(7, 10, 12, 42, &personal, |id| catalog.get(&id)).is_none());
+    }
+
+    #[tokio::test]
+    async fn m28z_private_app_owner_switch_aborts_before_toggle_and_readback() {
+        let expected = scope();
+        let live_owner = Cell::new(8u64);
+        let check = || {
+            if live_owner.get() == expected.owner {
+                Ok(())
+            } else {
+                Err(PrivateAppError::WrongOwner)
+            }
+        };
+        let toggle_calls = Cell::new(0);
+        let read_calls = Cell::new(0);
+
+        // Account already switched before Toggle: never issues Toggle or Readback.
+        let before_toggle = change_once(
+            &expected,
+            true,
+            check,
+            |_| { toggle_calls.set(toggle_calls.get() + 1); ready(Ok(ToggleAppPrivacyResponse {})) },
+            || { read_calls.set(read_calls.get() + 1); ready(Ok(payload(&[42, 100, 101]))) },
+        ).await;
+        assert_eq!(before_toggle.err(), Some(PrivateAppChangeError::NotIssued(PrivateAppError::WrongOwner)));
+        assert_eq!((toggle_calls.get(), read_calls.get()), (0, 0));
+
+        // Account switched while Toggle was in flight: never issues Readback.
+        live_owner.set(7);
+        let after_toggle = change_once(
+            &expected,
+            true,
+            check,
+            |_| {
+                toggle_calls.set(toggle_calls.get() + 1);
+                live_owner.set(8);
+                ready(Ok(ToggleAppPrivacyResponse {}))
+            },
+            || { read_calls.set(read_calls.get() + 1); ready(Ok(payload(&[42, 100, 101]))) },
+        ).await;
+        assert_eq!(after_toggle.err(), Some(PrivateAppChangeError::ToggleUnconfirmed(PrivateAppError::WrongOwner)));
+        assert_eq!((toggle_calls.get(), read_calls.get()), (1, 0));
+
+        // Account switched while Readback was in flight: never publishes old list.
+        live_owner.set(7);
+        let after_readback = change_once(
+            &expected,
+            true,
+            check,
+            |_| { toggle_calls.set(toggle_calls.get() + 1); ready(Ok(ToggleAppPrivacyResponse {})) },
+            || {
+                read_calls.set(read_calls.get() + 1);
+                live_owner.set(8);
+                ready(Ok(payload(&[42, 100, 101])))
+            },
+        ).await;
+        assert_eq!(after_readback.err(), Some(PrivateAppChangeError::ReadbackUnconfirmed(PrivateAppError::WrongOwner)));
+        assert_eq!((toggle_calls.get(), read_calls.get()), (2, 1));
+    }
 }
