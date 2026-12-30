@@ -953,9 +953,18 @@ impl SampleClock {
             return Err(invalid("game audio clock discontinuity before PCM read"));
         }
         self.last_observed_ns = now_ns;
-        let step = read()?;
+        let mut step = read()?;
         if let PcmRead::Empty(buffered) = &step {
             self.wait_for_more(epoch, now_ns, *buffered)?;
+        } else if !self.end_for_bytes(CHUNK_BYTES)
+            .is_some_and(|end|now_ns.saturating_sub(end)<=self.drift_limit())
+        {
+            // Even a complete packet could no longer meet this old clock.
+            // Positive/partial/EINTR progress is not proof of an idle pipe,
+            // so it must not masquerade as the bounded graph-pause recovery.
+            self.retired=true;
+            if let PcmRead::Packet(pcm)=&mut step {pcm.fill(0);}
+            return Err(invalid("game audio clock discontinuity during PCM read"));
         }
         Ok(step)
     }
@@ -2736,6 +2745,30 @@ mod tests {
         assert_eq!(previous_end - at, 30_000_000_000);
     }
 
+    #[test]
+    fn w52_ring_pcm_late_partial_or_eintr_retires_clock_without_fake_idle() {
+        let at=9_000_000_000;
+        for first in [true,false] {
+            let ready=if first {at} else {at+20_000_000};
+            let bound=if first {MAX_FIRST_CLOCK_DRIFT_NS} else {MAX_CLOCK_DRIFT_NS};
+            let limit=ready+20_000_000+bound;
+            for kind in [0,1,2] {
+                let mut clock=SampleClock::after_drain(7,at).unwrap();
+                if !first {clock.packet(7,ready,vec![0;CHUNK_BYTES]).unwrap();}
+                assert!(matches!(clock.observe_read(7,limit,||Ok(PcmRead::Partial)).unwrap(),PcmRead::Partial));
+                let err=clock.observe_read(7,limit+1,||Ok(match kind {
+                    0=>PcmRead::Partial,1=>PcmRead::Interrupted,_=>PcmRead::Packet(vec![0;CHUNK_BYTES]),
+                })).err().unwrap();
+                assert_eq!(err.kind(),io::ErrorKind::InvalidData);
+                assert!(clock.retired);
+                assert!(clock.observe_read(7,limit+2,||panic!("retired clock read")).is_err());
+                assert!(clock.packet(7,limit,vec![0;CHUNK_BYTES]).is_err());
+            }
+            let mut idle=SampleClock::after_drain(7,at).unwrap();
+            if !first {idle.packet(7,ready,vec![0;CHUNK_BYTES]).unwrap();}
+            assert_eq!(idle.observe_read(7,limit+1,||Ok(PcmRead::Empty(0))).err().unwrap().kind(),io::ErrorKind::TimedOut);
+        }
+    }
     #[test]
     fn w52_game_pcm_empty_pipe_breaks_late_first_and_resumed_partial() {
         let at = 9_000_000_000;
