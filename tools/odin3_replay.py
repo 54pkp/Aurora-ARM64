@@ -33,7 +33,7 @@ import time
 NATIVE = "aarch64-unknown-linux-gnu"
 MSVC = "x86_64-pc-windows-msvc"
 PACKAGES = {"aurora", "local", "net", "client", "depot", "steamclient",
-            "store", "plugins", "video", "ui", "voice"}
+            "store", "plugins", "video", "ui", "voice", "i18n"}
 ISOLATED_CHILD = "ipc::right_transport::tests::linux_native_right_isolated_guest"
 HANG_TEST = ("bigpicture::steam_ui::controller::tests::"
              "ui_w06_paddle_card_and_gear_have_distinct_targets_without_fake_gyro")
@@ -143,6 +143,11 @@ def build_options(receipt, target, suites):
             or option(argv, "--target") != ([MSVC] if target == MSVC else [])
             or "--all-features" in argv or "--no-default-features" in argv):
         raise ReplayError("unexpected Cargo command, target, or test configuration")
+    # Schema 1 predates catalog replay: old builds need not contain i18n,
+    # but a trusted build explicitly selecting its library cannot drop it.
+    packages = option(argv, "-p") + option(argv, "--package")
+    if "--lib" in argv and "i18n" in packages and "i18n" not in suites:
+        raise ReplayError("missing explicitly requested i18n library test executable")
     profiles = option(argv, "--profile")
     actual = "release" if "--release" in argv or profiles == ["release"] else "debug"
     if profiles not in ([], ["release"], ["dev"], ["test"]) or actual != receipt["profile"]:
