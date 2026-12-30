@@ -20,6 +20,7 @@ struct ShelfProjection {
     // only paint identity and geometry, never a price or availability cache.
     stamp: Id,
     cards: Vec<Id>,
+    offers: Vec<Id>,
     controls: (bool, bool, Option<&'static str>, u8),
     anchor: egui::Pos2,
     width: f32,
@@ -29,7 +30,8 @@ struct ShelfProjection {
 
 impl ShelfProjection {
     fn source_changed(&self, old: &Self) -> bool {
-        self.stamp != old.stamp || self.cards != old.cards || self.controls != old.controls
+        self.stamp != old.stamp || self.cards != old.cards || self.offers != old.offers
+            || self.controls != old.controls
     }
 }
 
@@ -40,7 +42,30 @@ struct ShelfMemo {
 }
 
 fn fence_projection(bp: &mut BigPicture, ui: &Ui, next: ShelfProjection) {
-    let key = Id::unique("native-shelf-input-projection");
+    fence_projection_at(bp,ui,Id::unique("native-shelf-input-projection"),next);
+}
+
+pub(super) fn offer_fence_id(app:AppId,label:Option<&str>,discount:Option<u8>)->Id {
+    // Hash readout identity only; no price cache or action authority.
+    Id::unique(("native-readout-offer",app,label,discount))
+}
+
+pub(super) fn fence_wishlist(bp:&mut BigPicture,ui:&Ui,stamp:Id,cards:Vec<Id>,offers:Vec<Id>,
+    anchor:egui::Pos2,width:f32,scale:f32,clip:Rect,same_membership:bool,fallback:Id) {
+    let key=Id::unique(("native-wishlist-input-projection",ui.ctx().viewport_id()));
+    let lost=bp.focus.current.is_some_and(|id| (!same_membership || !cards.contains(&id))
+        && ui.ctx().data(|d|d.get_temp::<ShelfMemo>(key))
+            .is_some_and(|old|old.projection.cards.contains(&id)));
+    fence_projection_at(bp,ui,key,ShelfProjection {stamp,cards,offers,controls:(false,false,None,0),
+        anchor,width,scale,clip});
+    if lost {
+        bp.focus.take_press();
+        bp.focus.redirect_direction(fallback);
+        bp.preferred=Some(fallback);
+    }
+}
+
+fn fence_projection_at(bp: &mut BigPicture, ui: &Ui, key:Id, next: ShelfProjection) {
     let previous = ui.ctx().data(|d| d.get_temp::<ShelfMemo>(key));
     let changed = previous.as_ref().is_some_and(|old| old.projection != next);
     // Asynchronously admitted cards can insert ahead of an existing card
@@ -366,15 +391,16 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,
     };
     let domain=Id::unique(("native-shelf-return-scope",&scope));
     if allow_start {
-        let (cards, mode) = match &snap.status {
-            NativeShelfStatus::Loading => (Vec::new(), 0),
-            NativeShelfStatus::Failed => (Vec::new(), 1),
+        let (cards, offers, mode) = match &snap.status {
+            NativeShelfStatus::Loading => (Vec::new(), Vec::new(), 0),
+            NativeShelfStatus::Failed => (Vec::new(), Vec::new(), 1),
             NativeShelfStatus::Ready {items, ..} => (items.iter().map(|card|
-                shelf_card(&snap.stamp,card.item.app_id)).collect(), 2),
+                shelf_card(&snap.stamp,card.item.app_id)).collect(),
+                items.iter().map(|card| offer_fence_id(card.item.app_id, card.price_label.as_deref(), card.discount)).collect(), 2),
         };
         fence_projection(bp,ui,ShelfProjection {
             stamp: Id::unique(("native-shelf-projection",&snap.stamp)),
-            cards, controls:(snap.previous,snap.next,snap.currency,mode),
+            cards, offers, controls:(snap.previous,snap.next,snap.currency,mode),
             anchor:pos2(left,y), width, scale:s, clip:ui.clip_rect().intersect(f.view),
         });
         recover_return(bp,ui,&snap,kind,visit,domain);
@@ -446,7 +472,7 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,
                 hit.activated=false;
                 if rect.expand(80.0*s).intersect(clip).is_positive(){
                     store_tile_with_query_price(bp,ui,f,rect,&hit,i.min(8),item,Some(true),false,
-                        Some(card.price_label.as_deref()));
+                        Some((card.price_label.as_deref(),card.discount)));
                 }
                 if opened && current(bp,f,ui,kind,visit)
                     && with_store(f.app,f.actions,|store,cx|store.native_shelf_action(
@@ -721,6 +747,58 @@ mod tests {
     }
 
     #[test]
+    fn w52_m25h_wishlist_projection_keeps_same_visit_card_and_retires_foreign_focus() {
+        let ctx=egui::Context::default();
+        let mut bp=BigPicture {active:true,..Default::default()};
+        let card=Id::unique(("bp-wish-row",42_u32));
+        let fallback=Id::unique("bp-wish-filter-sale");
+        let clip=Rect::from_min_size(pos2(0.,0.),vec2(600.,450.));
+        bp.focus.current=Some(card);
+        for (stamp,offers,cards,same_member,expected) in [
+            (Id::unique("market-a"),vec![offer_fence_id(42,Some("$5"),Some(20))],vec![card],true,card),
+            (Id::unique("market-b"),vec![offer_fence_id(42,Some("5€"),Some(0))],vec![card],true,card),
+            (Id::unique("new account"),vec![offer_fence_id(42,Some("5€"),Some(0))],vec![card],false,fallback),
+        ] {
+            let out=ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui| {
+                bp.focus.begin(ui,None,true);
+                fence_wishlist(&mut bp,ui,stamp,cards.clone(),offers.clone(),pos2(0.,0.),600.,1.,clip,
+                    same_member,fallback);
+                assert_eq!(bp.focus.current,Some(expected));
+            });
+            out.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn w52_m25h_shelf_same_item_offer_change_retires_press_without_renaming_focus() {
+        let ctx=egui::Context::default();
+        let mut bp=BigPicture {active:true,..Default::default()};
+        let card=Id::unique("synthetic exact card");
+        let stamp=Id::unique("same request");
+        let clip=Rect::from_min_size(pos2(0.,0.),vec2(600.,450.));
+        let rect=Rect::from_min_size(pos2(40.,40.),vec2(260.,80.));
+        bp.focus.current=Some(card);
+        for (label,discount,press,activated) in [
+            (Some("$4.99"),Some(20),false,false),
+            (Some("$4.99"),Some(20),false,false),
+            (Some("4,99€"),Some(0),true,false),
+            (Some("4,99€"),Some(0),true,true),
+            (None,None,true,false),
+        ] {
+            let out=ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui| {
+                bp.focus.begin(ui,None,press);
+                fence_projection(&mut bp,ui,ShelfProjection{stamp,cards:vec![card],
+                    offers:vec![offer_fence_id(42,label,discount)],controls:(false,true,None,2),
+                    anchor:rect.min,width:260.,scale:1.,clip});
+                let hit=bp.focus.item(ui,card,rect,clip,Place::Page);
+                assert!(hit.focused);
+                assert_eq!(hit.activated,activated);
+            });
+            out.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
     fn w52_native_shelf_same_stamp_reflow_cancels_old_contact_but_keeps_exact_back_card() {
         let ctx=egui::Context::default();
         let mut bp=BigPicture { active: true, ..Default::default() };
@@ -738,7 +816,7 @@ mod tests {
             let output=ctx.run_ui(egui::RawInput {screen_rect:Some(clip),events,..Default::default()},|ui| {
                 bp.focus.begin(ui,None,press);
                 fence_projection(&mut bp,ui,ShelfProjection {
-                    stamp,cards:cards.to_vec(),controls:(false,true,Some("USD"),2),
+                    stamp,cards:cards.to_vec(),offers:Vec::new(),controls:(false,true,Some("USD"),2),
                     anchor:pos2(40.0,40.0),width:260.0,scale:1.0,clip,
                 });
                 let mut fired=None;
