@@ -264,7 +264,7 @@ pub(super) fn collect(
         out.tap = Some(false);
         if let Some((position, p)) = routed_wheel {
             *wheel = Some(WheelWitness { frame, surface, position });
-            out.wheel = Some((p, (-scroll / scale).clamp(-400.0, 400.0)));
+            out.wheel = Some((p, hit.page_delta_y(-scroll).clamp(-400.0, 400.0)));
         }
         return out;
     }
@@ -771,7 +771,8 @@ mod tests {
                 assert_eq!(out.tap, Some(false));
                 let (point, delta) = out.wheel.unwrap();
                 assert_eq!(point, target);
-                assert!((delta + 14.0).abs() < 0.001);
+                let moved_css = 14.0 * scale * size[1] as f32 / rect.height();
+                assert!((delta + moved_css).abs() < 0.001);
 
                 // End the synthetic wheel stream before the fresh press;
                 // egui intentionally retains smoothing on a wheel Move.
@@ -785,6 +786,49 @@ mod tests {
                 assert_eq!(fresh.tap, Some(true));
             }
         }
+    }
+
+    #[test]
+    fn fitted_drawer_resize_and_overlay_cannot_transfer_a_held_button() {
+        use super::super::super::renderer::presentation::{DrawerEdges, fit_in_drawer};
+
+        let ctx = Context::default();
+        let mut contact = None;
+        let surface = |height, scale| {
+            let clip = Rect::from_min_size(pos2(20., 20.), vec2(400., height));
+            let rect = fit_in_drawer(clip, clip.top(), [400, 320], scale, DrawerEdges::Flush);
+            Surface { rect, clip, size: [400, 320], scale, cover: None }
+        };
+        let wide = surface(320., 1.);
+        let short = surface(160., 1.5);
+        let x = 270.25;
+        let y = 100.25;
+        let down = || button(x, y, true);
+        let up = || button(x, y, false);
+        let press = pass_surface(&ctx, &mut contact, vec![down()], wide);
+        assert_eq!(press.events, [("down", [250, 80])]);
+        let stale = pass_surface(&ctx, &mut contact, vec![up()], short);
+        assert_eq!(stale.events, [("cancel", [250, 80])]);
+        assert_eq!(stale.tap, Some(false));
+
+        // Same physical position is over a different CSS button now. Only a
+        // fresh pair may activate it. The pill neither stretches nor shifts it.
+        let fresh = pass_surface(&ctx, &mut contact, vec![down(), up()], short);
+        assert_eq!(fresh.events, [("down", [300, 160]), ("up", [300, 160])]);
+        assert_eq!(fresh.tap, Some(true));
+        let covered = Surface {
+            cover: Some(Rect::from_center_size(pos2(x, y), vec2(40., 20.))), ..short
+        };
+        assert_eq!(pass_surface(&ctx, &mut contact, vec![down()], short).events, [("down", [300, 160])]);
+        let blocked = pass_surface(&ctx, &mut contact, vec![up()], covered);
+        assert_eq!(blocked.events, [("cancel", [300, 160])]);
+        assert_eq!(blocked.tap, Some(false));
+        assert!(pass_surface(&ctx, &mut contact, vec![down(), up()], covered).events.is_empty());
+
+        // Collapsed drawer: no invisible CSS target; reopening alone is not a press.
+        let collapsed = surface(0., 1.5);
+        assert!(pass_surface(&ctx, &mut contact, vec![down()], collapsed).events.is_empty());
+        assert!(pass_surface(&ctx, &mut contact, vec![up()], short).events.is_empty());
     }
 
     #[test]

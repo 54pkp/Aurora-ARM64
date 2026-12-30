@@ -1643,6 +1643,9 @@ impl Host {
                     } else { self.recoverable_focus().map(Navigation::Focus) };
                 }
                 Notice::Ask(r) => {
+                    // A native sheet takes the page's pointer immediately,
+                    // even if it expires before the next canvas paint.
+                    self.cancel_touch();
                     self.reviews.push_back(r);
                 }
                 Notice::Expired(id) => self.reviews.retain(|r| r.id != id),
@@ -2383,7 +2386,7 @@ impl Host {
                 let view_bottom = if body.clip.is_positive() {
                     body.clip.bottom().max(view_top)
                 } else {
-                    view_top + 120.0 * body.s
+                    view_top
                 };
                 let full_rect = Rect::from_min_max(
                     pos2(panel_span.min, view_top),
@@ -2423,12 +2426,9 @@ impl Host {
                 if body.active && self.image.is_some() {
                     self.sync_language(i18n::language().steam_name());
                 }
-                let space = full_rect.height().max(1.0);
-                let size = vec2(self.size[0].max(1) as f32, self.size[1].max(1) as f32);
-                let fit = (panel_span.span() / size.x).min(space / size.y);
-                let rect = Rect::from_min_size(
-                    pos2(panel_span.center() - size.x * fit * 0.5, full_rect.top()),
-                    size * fit,
+                let rect = super::renderer::presentation::fit_in_drawer(
+                    full_rect, full_rect.top(), self.size.map(|n| n as usize), body.s,
+                    super::renderer::presentation::DrawerEdges::Flush,
                 );
                 let overlay_notice = back_pressure.or_else(|| self.steam_non_blocking_notice());
                 if let Some(image) = &self.image {
@@ -2525,18 +2525,22 @@ impl Host {
             rows.ui.ctx().request_repaint_after(remaining);
             return None;
         };
-        let space = (rows.clip.bottom() - rows.y - 16. * rows.s).max(rows.s * 120.);
-        let panel_span = rows.span;
-        let size = vec2(self.size[0] as f32, self.size[1] as f32);
-        let fit = (panel_span.span() / size.x).min(space / size.y);
-        let rect = Rect::from_min_size(pos2(panel_span.center() - size.x * fit * 0.5, rows.y), size * fit);
+        // Keep the page's document-space origin when scrolled. Its visible
+        // clip rejects hidden rows without stretching them across the canvas.
+        let bounds = Rect::from_min_max(
+            pos2(rows.span.min, rows.clip.top().min(rows.y)), pos2(rows.span.max, rows.clip.bottom()),
+        );
+        let rect = super::renderer::presentation::fit_in_drawer(
+            bounds, rows.y, self.size.map(|n| n as usize), rows.s,
+            super::renderer::presentation::DrawerEdges::FocusInset,
+        );
         rows.ui.painter().image(
             image.id(),
             rect,
             Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
             Color32::WHITE,
         );
-        rows.y = rect.bottom();
+        rows.y = rows.y.max(rect.bottom());
         self.point(rows, rect, None);
         None
     }
@@ -3153,6 +3157,26 @@ mod tests {
             assert!(panel.input_with_collection_surface(Press::A, id, || true));
             assert!(panel.tech_review.is_none() && actions.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn expiring_review_between_paints_retires_only_the_old_page_contact() {
+        let ctx = egui::Context::default();
+        let (mut host, notices, mut actions) = harness();
+        let rect = Rect::from_min_size(pos2(20., 20.), vec2(400., 320.));
+        host.pointer = Some(touch::Contact::new([100, 50], rect));
+        host.gesture = Some(Instant::now());
+        host.gesture_origin = Some(GestureOrigin::Touch);
+        assert!(notices.try_send(Notice::Ask(Review {
+            id: 131, method: "fixture".into(), args: "[]".into(), until: Instant::now() + Duration::from_secs(30),
+            persistent: false, kind: ReviewKind::Request,
+        })).is_ok());
+        assert!(notices.try_send(Notice::Expired(131)).is_ok());
+        let _ = host.update(&ctx);
+        assert!(host.pointer.is_none() && host.gesture.is_none() && host.reviews.is_empty());
+        assert!(matches!(actions.try_recv(), Ok(Action::Page(v)) if
+            v["action"] == "pointer" && v["data"] == json!({"kind":"cancel","x":100,"y":50})));
+        assert!(actions.try_recv().is_err());
     }
 
     #[test]
