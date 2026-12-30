@@ -700,6 +700,70 @@ pub(super) fn guides(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app:
     }
 }
 
+fn guide_search_editor(
+    ui: &mut Ui, t: &Theme, query: &mut String, labels: (&str, &str, &str),
+) -> (egui::Response, egui::Response, egui::Response) {
+    let (hint, search, cancel) = labels;
+    let available = ui.available_width().min(ui.clip_rect().right() - ui.next_widget_position().x);
+    let button_pad = t.native_metrics.map(|m| m.padding[1].max(m.padding[3])).unwrap_or(12.0);
+    let button_width = |label: &str| ui.painter().layout_no_wrap(
+        label.to_owned(), w::font_medium(13.0), t.text,
+    ).size().x + 2.0 * button_pad;
+    let spare = available - button_width(search) - button_width(cancel)
+        - 2.0 * ui.spacing().item_spacing.x - 1.0;
+    let buttons = |ui: &mut Ui| (
+        w::button(ui, t, None, search, w::Kind::Secondary, w::Size::Sm),
+        w::button(ui, t, None, cancel, w::Kind::Ghost, w::Size::Sm),
+    );
+    if spare >= 160.0 {
+        ui.horizontal(|ui| {
+            let field = w::search(ui, t, query, hint, spare.min(300.0));
+            let (submit, cancel) = buttons(ui);
+            (field, submit, cancel)
+        }).inner
+    } else {
+        let field = w::search(ui, t, query, hint, available.clamp(0.0, 300.0));
+        // Wrapped rows must advance even when two long translated buttons
+        // cannot share a line. Register their original response IDs.
+        let (submit, cancel) = ui.horizontal_wrapped(buttons).inner;
+        (field, submit, cancel)
+    }
+}
+
+#[test]
+fn w53_native_guide_search_actions_remain_fully_visible_on_narrow_translated_rows() {
+    for scale in [1.0, 1.42, 1.5] {
+        for width in [360.0, 480.0, 640.0] {
+            for labels in [
+                ("Search guides", "Search", "Cancel"),
+                ("搜索指南", "搜索", "取消"),
+                ("Rechercher des guides", "Rechercher", "Annuler"),
+                ("Buscar guías", "Buscar", "Cancelar"),
+                ("Искать руководства", "Поиск", "Отмена"),
+            ] {
+                let ctx = egui::Context::default();
+                let mut query = String::from("offline fixture");
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width / scale, 320.0));
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let clip = ui.clip_rect();
+                        let (field, submit, cancel) = guide_search_editor(ui, &Theme::default(), &mut query, labels);
+                        assert!(clip.contains_rect(field.rect));
+                        for button in [&submit, &cancel] {
+                            assert!(button.rect.is_positive() && clip.contains_rect(button.rect)
+                                && button.interact_rect.contains_rect(button.rect), "{labels:?} {width} {scale}");
+                        }
+                        assert!(!submit.rect.intersects(cancel.rect));
+                    });
+                });
+                crate::test_textures::finish_frame(&ctx, &mut output);
+            }
+        }
+    }
+}
+
 fn native_guide_controls(
     hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, l: &mut ListState, sorts: &[(u32, String)],
 ) {
@@ -723,25 +787,23 @@ fn native_guide_controls(
         }
     });
     if let Some(edit) = &mut hv.guide_edit {
-        ui.horizontal(|ui| {
-            let response = w::search(ui, t, &mut l.search, &t!("Search guides"), 300.0);
-            if ui.is_enabled() && std::mem::take(&mut edit.focus_field) {
-                response.request_focus();
-            }
-            let armed = response.has_focus() || response.lost_focus();
-            let key = |want| armed && ui.input(|i| i.events.iter().any(|event| {
-                matches!(event, egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
-                    if *key == want && modifiers.is_none())
-            }));
-            if ui.is_enabled() {
-                if key(egui::Key::Escape) { io.guide_key(GuideAction::CancelSearch); }
-                else if key(egui::Key::Enter) { io.guide_key(GuideAction::SubmitSearch); }
-            }
-            let submit = w::button(ui, t, None, t!("Search"), w::Kind::Secondary, w::Size::Sm);
-            io.guide_control(ui, submit, GuideAction::SubmitSearch);
-            let cancel = w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Sm);
-            io.guide_control(ui, cancel, GuideAction::CancelSearch);
-        });
+        let (response, submit, cancel) = guide_search_editor(
+            ui, t, &mut l.search, (t!("Search guides"), t!("Search"), t!("Cancel")),
+        );
+        if ui.is_enabled() && std::mem::take(&mut edit.focus_field) {
+            response.request_focus();
+        }
+        let armed = response.has_focus() || response.lost_focus();
+        let key = |want| armed && ui.input(|i| i.events.iter().any(|event| {
+            matches!(event, egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                if *key == want && modifiers.is_none())
+        }));
+        if ui.is_enabled() {
+            if key(egui::Key::Escape) { io.guide_key(GuideAction::CancelSearch); }
+            else if key(egui::Key::Enter) { io.guide_key(GuideAction::SubmitSearch); }
+        }
+        io.guide_control(ui, submit, GuideAction::SubmitSearch);
+        io.guide_control(ui, cancel, GuideAction::CancelSearch);
     } else {
         let label = if l.submitted.is_empty() { t!("Search guides") } else { l.submitted.as_str() };
         let search = w::button(ui, t, Some(icons::SEARCH), label, w::Kind::Secondary, w::Size::Sm);

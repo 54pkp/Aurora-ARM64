@@ -649,10 +649,55 @@ fn media_entry_matches(app: AppId, kind: FileKind, entry: &hub::PublicMediaEntry
         && hub::public_media_url(&entry.image).is_some() && reader_image(&entry.image)
 }
 
+// Capture a list viewport only from the frame that admitted a native
+// opening. Keep it outside egui's ScrollArea state, which a short Loading
+// page otherwise clamps before it can draw the returning list.
+struct ReaderListPosition {
+    visit: ReaderVisit,
+    owner: SteamId,
+    language: String,
+    body: egui::Id,
+    offset: f32,
+}
+
+enum ReaderListTarget {
+    Guide { target: ReaderTarget, id: u64, creator: SteamId },
+    All(Option<(FileKind, u64)>),
+}
+
+struct ReaderListReturn {
+    position: ReaderListPosition,
+    target: ReaderListTarget,
+}
+
+fn hub_banner_columns(banner: Rect, overlay: bool, store_width: Option<f32>) -> (Rect, Rect, Option<Rect>) {
+    let pad = (if overlay { 12.0_f32 } else { 32.0_f32 }).min(banner.width() * 0.12);
+    let cap_h = if overlay { 44.0 } else { 62.0 };
+    let cover_width = (cap_h * 460.0 / 215.0).min((banner.width() - 2.0 * pad) * 0.42);
+    let cover_h = cover_width * 215.0 / 460.0;
+    let content_right = banner.right() - pad;
+    let bottom = banner.bottom() - 12.0;
+    let cover = Rect::from_min_size(
+        egui::pos2(banner.left() + pad, bottom - cover_h), vec2(cover_width, cover_h),
+    );
+    let title_left = (cover.right() + 14.0).min(content_right);
+    let right = store_width.filter(|width| content_right - title_left >= *width + 110.0)
+        .map(|width| Rect::from_min_max(
+            egui::pos2(content_right - width, bottom - cap_h),
+            egui::pos2(content_right, bottom),
+        ));
+    let title_right = right.map_or(content_right, |rect| rect.left() - 14.0);
+    let title = Rect::from_min_max(
+        egui::pos2(title_left, bottom - cap_h + 4.0), egui::pos2(title_right, bottom),
+    );
+    (cover, title, right)
+}
+
 struct MediaSelection {
     ticket: ReaderTicket,
     entry: hub::PublicMediaEntry,
     anchor: Option<egui::Id>,
+    return_scroll: Option<ReaderListReturn>,
 }
 
 /// Draws community views and remembers their per-page state. The main
@@ -695,7 +740,9 @@ pub struct HubView {
     media_pages: HashMap<(AppId, FileKind), u32>,
     media_receipts: HashMap<FileKind, (ReaderTicket, hub::PublicMediaPage)>,
     native_media: Option<MediaSelection>,
-    native_returns: Vec<(Option<egui::Id>, Option<FileEntry>)>,
+    native_returns: Vec<(Option<egui::Id>, Option<FileEntry>, Option<ReaderListReturn>)>,
+    reader_list_position: Option<ReaderListPosition>,
+    reader_list_return: Option<ReaderListReturn>,
     guide_edit: Option<GuideEdit>,
 }
 
@@ -732,6 +779,8 @@ impl HubView {
             self.scoped_workshop_item = None;
             self.stack.clear();
             self.native_returns.clear();
+            self.reader_list_position = None;
+            self.reader_list_return = None;
             self.native_guide = None;
             self.native_guide_scroll_reset = None;
             self.native_media = None;
@@ -895,7 +944,12 @@ impl HubView {
                 if media_entry_matches(visit.app, entry.kind, &entry)
                     && self.observed_media(visit, &ticket).is_some_and(|page| page.items.contains(&entry))
                 {
-                    self.native_media = Some(MediaSelection { ticket, entry, anchor: choice.hit.anchor });
+                    let return_scroll = self.capture_reader_list_return(
+                        visit, ReaderListTarget::All(Some((entry.kind, entry.id))),
+                    );
+                    self.native_media = Some(MediaSelection {
+                        ticket, entry, anchor: choice.hit.anchor, return_scroll,
+                    });
                     out.focus = Some(None);
                     // Leave independent page receipts intact for back; host
                     // retires only unsubmitted requests queued this frame.
@@ -930,6 +984,7 @@ impl HubView {
                     && self.native_media.as_ref().is_some_and(|selected| selected.ticket == ticket)
                     && let Some(selected) = self.native_media.take()
                 {
+                    self.reader_list_return = selected.return_scroll;
                     out.focus = Some(selected.anchor);
                     out.retire_requests = true;
                 }
@@ -938,23 +993,31 @@ impl HubView {
                 return self.apply_guide_action(visit.app, action, choice.hit);
             }
             action if self.guide_edit.is_none() => {
-                let (view, selected) = match action {
+                let (view, selected, guide_target) = match action {
                     ReaderAction::Guide { entry, ticket }
                         if self.current() == Some(&View::Guides(visit.app))
                             && guide_entry_matches(visit.app, &entry)
                             && ticket.app == visit.app && ticket.login_generation == visit.generation
                             && self.reader_slots.get(&0).is_some_and(|(active, _, status)| *status == ReaderLoad::Observed && *active == ticket) =>
                     {
-                        (View::Item(entry.id), Some(*entry))
+                        let goal = ReaderListTarget::Guide {
+                            target: ticket.target, id: entry.id, creator: entry.creator,
+                        };
+                        (View::Item(entry.id), Some(*entry), Some(goal))
                     }
-                    ReaderAction::Route(view) if !matches!(view, View::Item(_)) => (view, None),
+                    ReaderAction::Route(view) if !matches!(view, View::Item(_)) => (view, None, None),
                     _ => return out,
                 };
                 if self.current() != Some(&view) && allows(&view) {
                     // Commit the chosen file record and its derived route together.
                     let reset = selected.as_ref().map(|entry| (visit, entry.id, entry.creator));
                     let previous = std::mem::replace(&mut self.native_guide, selected);
-                    self.native_returns.push((choice.hit.anchor, previous));
+                    let target = guide_target.or_else(|| {
+                        matches!(self.current(), Some(View::Hub { tab: HubTab::All, .. }))
+                            .then_some(ReaderListTarget::All(None))
+                    });
+                    let return_scroll = target.and_then(|target| self.capture_reader_list_return(visit, target));
+                    self.native_returns.push((choice.hit.anchor, previous, return_scroll));
                     self.open(view, false);
                     self.native_guide_scroll_reset = reset;
                     self.native_media = None;
@@ -1035,10 +1098,12 @@ impl HubView {
             return self.apply_guide_action(app, GuideAction::CancelSearch, ReaderHit { source: ReaderSource::Confirm, anchor: None }).focus;
         }
         if let Some(selected) = self.native_media.take() {
+            self.reader_list_return = selected.return_scroll;
             return Some(selected.anchor);
         }
-        let (anchor, previous) = self.native_returns.pop()?;
+        let (anchor, previous, return_scroll) = self.native_returns.pop()?;
         self.stack.pop();
+        self.reader_list_return = return_scroll;
         self.native_guide = previous;
         self.native_guide_scroll_reset = None;
         self.media_receipts.clear();
@@ -1118,6 +1183,127 @@ impl HubView {
         self.current().map(|view|egui::Id::new(self.reader_scroll_salt(view,true)))
     }
 
+    fn capture_reader_list_return(
+        &mut self, visit: ReaderVisit, target: ReaderListTarget,
+    ) -> Option<ReaderListReturn> {
+        let position = self.reader_list_position.take()?;
+        (position.visit == visit && self.reader_body_identity() == Some(position.body))
+            .then_some(ReaderListReturn { position, target })
+    }
+
+    pub(crate) fn reader_list_return_pending(&self) -> bool {
+        self.reader_list_return.is_some()
+    }
+
+    pub(crate) fn reader_list_return_waiting(&self, visit: ReaderVisit, state: &State) -> bool {
+        self.reader_list_return.is_some() && self.reader_list_return_status(
+            visit, state, i18n::language().steam_name(),
+        ).is_none()
+    }
+
+    fn reader_list_return_status(
+        &self, visit: ReaderVisit, state: &State, language: &str,
+    ) -> Option<bool> {
+        self.scoped_reader_list_status(visit, state, language, native_reader_owner(state))
+    }
+
+    fn scoped_reader_list_status(
+        &self, visit: ReaderVisit, state: &State, language: &str, owner: Option<(SteamId, u64)>,
+    ) -> Option<bool> {
+        let mark = self.reader_list_return.as_ref()?;
+        let position = &mark.position;
+        if position.visit != visit
+            || self.reader_body_identity() != Some(position.body)
+            || position.language != language
+            || owner != Some((position.owner, visit.generation))
+        {
+            return Some(false);
+        }
+
+        let page = |slot, target: &ReaderTarget| {
+            let (ticket, since, status) = self.reader_slots.get(&slot)?;
+            if ticket.owner != position.owner || ticket.login_generation != visit.generation
+                || ticket.app != visit.app || ticket.language != language || &ticket.target != target
+            {
+                return None;
+            }
+            let mut status = *status;
+            if !status.accept_at(since.elapsed()) {
+                return Some(None);
+            }
+            match state.hub.reader(ticket) {
+                Some(Ok(data)) => Some(Some(data)),
+                Some(Err(_)) => Some(None),
+                // An observed receipt that has disappeared is terminal.
+                None if status == ReaderLoad::Observed => Some(None),
+                None => None,
+            }
+        };
+        match &mark.target {
+            ReaderListTarget::Guide { target, id, creator } => {
+                let data = page(0, target)?;
+                Some(matches!(data, Some(ReaderPage::Guides(guides))
+                    if guides.items.iter().any(|entry| guide_entry_matches(visit.app, entry)
+                        && entry.id == *id && entry.creator == *creator)))
+            }
+            ReaderListTarget::All(selected) => {
+                // Both sections must have settled before restoring a pixel
+                // offset: the first section contributes to the second's Y.
+                let media = |kind| {
+                    page(media_slot(kind)?, &ReaderTarget::PublicMedia {
+                        kind, page: self.media_page_number(visit.app, kind),
+                    })
+                };
+                let exact = |data, kind| match data {
+                    Some(ReaderPage::PublicMedia(result))
+                        if result.kind == kind && result.page == self.media_page_number(visit.app, kind)
+                        => Some(result),
+                    _ => None,
+                };
+                let screenshots = exact(media(FileKind::Screenshots)?, FileKind::Screenshots);
+                let art = exact(media(FileKind::Art)?, FileKind::Art);
+                Some(match selected {
+                    None => screenshots.is_some() && art.is_some(),
+                    Some((kind, id)) => {
+                        let page = if *kind == FileKind::Screenshots { screenshots } else { art };
+                        page.is_some_and(|result| result.items.iter().any(|item| {
+                            item.id == *id && media_entry_matches(visit.app, *kind, item)
+                        }))
+                    }
+                })
+            }
+        }
+    }
+
+    // This runs before focus callbacks so a stale scope or a manual scroll
+    // cannot let even one frame restore an old row's focus.
+    pub(crate) fn discard_reader_list_return(
+        &mut self, visit: ReaderVisit, state: &State, manual_scroll: bool,
+    ) -> bool {
+        if self.reader_list_return.is_none() {
+            return false;
+        }
+        if manual_scroll || self.reader_list_return_status(
+            visit, state, i18n::language().steam_name(),
+        ) == Some(false) {
+            self.reader_list_return = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_reader_list_return_offset(&mut self, ui: &Ui, io: &Io) -> Option<f32> {
+        let visit = io.reader_visit?;
+        if !ui.is_visible() || !ui.is_enabled() || !ui.clip_rect().is_positive()
+            || ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard()
+            || self.reader_list_return_status(visit, io.state, &io.lang()) != Some(true)
+        {
+            return None;
+        }
+        self.reader_list_return.take().map(|mark| mark.position.offset)
+    }
+
     fn reader_scroll_area(&mut self, ui: &Ui, view: &View, visit: Option<ReaderVisit>) -> egui::ScrollArea {
         let salt=self.reader_scroll_salt(view,visit.is_some());
         if self.native_media.is_none()
@@ -1137,6 +1323,7 @@ impl HubView {
 
     /// Draw the current view, filling `ui`.
     pub fn show(&mut self, ui: &mut Ui, t: &Theme, io: &mut Io) {
+        self.reader_list_position = None;
         let language = i18n::language().steam_name();
         if self.language != language {
             self.language = language;
@@ -1166,14 +1353,16 @@ impl HubView {
         self.observe_topic_return(&view);
         let return_plan = forum::ready_return(self, ui, io, &view);
         let mut area = self.reader_scroll_area(ui, &view, io.reader_visit);
-        if let Some(plan) = &return_plan {
+        let offset = return_plan.as_ref().map(|plan| plan.offset)
+            .or_else(|| self.take_reader_list_return_offset(ui, io));
+        if let Some(offset) = offset {
             let id = ui.make_persistent_id(egui::IdSalt::new(self.reader_scroll_salt(&view, io.native())));
-            // The temporary loading page can clamp the old offset. Also
-            // discard its inertia; only the confirmed topic page restores.
+            // A temporary loading page can clamp the old offset. Discard
+            // its inertia and apply the saved offset only on the real list.
             egui::scroll_area::State::default().store(ui.ctx(), id);
-            area = area.vertical_scroll_offset(plan.offset);
+            area = area.vertical_scroll_offset(offset);
         }
-        area.show_viewport(ui, |ui, viewport| {
+        let scroll = area.show_viewport(ui, |ui, viewport| {
             let dy = std::mem::take(&mut io.reader_scroll);
             if dy.is_finite() && dy != 0.0 && ui.is_enabled() && ui.is_visible() {
                 ui.scroll_with_delta(egui::vec2(0.0, dy));
@@ -1234,6 +1423,21 @@ impl HubView {
             }
             ui.add_space(30.0);
         });
+        let list_offset = scroll.state.clamped_offset().y;
+        if self.native_media.is_none()
+            && matches!(&view, View::Guides(_) | View::Hub { tab: HubTab::All, .. })
+            && ui.is_enabled() && ui.is_visible() && ui.clip_rect().is_positive()
+            && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+            && list_offset.is_finite()
+            && let (Some(visit), Some((owner, generation)), Some(body)) =
+                (io.reader_visit, native_reader_owner(io.state), self.reader_body_identity())
+            && generation == visit.generation
+        {
+            self.reader_list_position = Some(ReaderListPosition {
+                visit, owner, language: language.to_owned(), body,
+                offset: list_offset.max(0.0),
+            });
+        }
         self.show_lightbox(ui, t);
     }
 
@@ -1272,18 +1476,47 @@ impl HubView {
             w::gradient(ui.painter(), banner, t.accent.gamma_multiply(0.3), t.accent_2.gamma_multiply(0.2), true);
         }
         w::fade_down(ui, banner, t.bg, 0.0);
-        let pad = if io.overlay { 12.0 } else { 32.0 };
-        let cap_h = if io.overlay { 44.0 } else { 62.0 };
-        let cap = Rect::from_min_size(egui::pos2(banner.left() + pad, banner.bottom() - cap_h - 12.0), vec2(cap_h * 460.0 / 215.0, cap_h));
-        w::image_or_title(ui, t, cap, &art::header(app), &name, CornerRadius::same(4));
-        let x = cap.right() + 14.0;
-        ui.painter().text(egui::pos2(x, cap.top() + 4.0), Align2::LEFT_TOP, &name, w::font_bold(if io.overlay { 18.0 } else { 26.0 }), Color32::WHITE);
-        ui.painter().text(egui::pos2(x, cap.bottom()), Align2::LEFT_BOTTOM, t!("Community hub"), w::font_medium(13.0), t.text_dim);
-        // Store page and Workshop on the right, like Steam's hub header.
-        let right = Rect::from_min_max(egui::pos2(banner.right() - 360.0, cap.top()), egui::pos2(banner.right() - pad, cap.bottom()));
-        let mut r = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(Layout::right_to_left(Align::Center)));
-        if !io.native() && w::button(&mut r, t, Some(icons::STOREFRONT), t!("Store page"), w::Kind::Secondary, w::Size::Sm).clicked() {
-            io.go(View::Page("store".into(), Some(format!("app:{app}"))));
+        let store = t!("Store page");
+        let button_pad = t.native_metrics.map(|m| m.padding[1].max(m.padding[3])).unwrap_or(12.0);
+        let store_width = (!io.native()).then(|| {
+            ui.painter().layout_no_wrap(format!("{}  {store}", icons::STOREFRONT),
+                w::font_medium(13.0), t.text).size().x + button_pad * 2.0 + 1.0
+        });
+        let (cap, title, right) = hub_banner_columns(banner, io.overlay, store_width);
+        let mut cover = ui.new_child(egui::UiBuilder::new().max_rect(cap));
+        cover.set_clip_rect(ui.clip_rect().intersect(cap));
+        w::image_or_title(&cover, t, cap, &art::header(app), &name, CornerRadius::same(4));
+        if title.is_positive() {
+            let painter = ui.painter().with_clip_rect(title);
+            for (label, font, ink, bottom) in [
+                (name.as_str(), w::font_bold(if io.overlay { 18.0 } else { 26.0 }), Color32::WHITE, false),
+                (t!("Community hub"), w::font_medium(13.0), t.text_dim, true),
+            ] {
+                let mut job = egui::text::LayoutJob::simple(label.to_string(), font, ink, title.width());
+                job.wrap.max_rows = 1;
+                job.wrap.break_anywhere = true;
+                let galley = painter.layout_job(job);
+                let y = if bottom { title.bottom() - galley.size().y } else { title.top() };
+                painter.galley(egui::pos2(title.left(), y), galley, ink);
+            }
+        }
+        if store_width.is_some() {
+            let draw_store = |ui: &mut Ui| w::button(
+                ui, t, Some(icons::STOREFRONT), store, w::Kind::Secondary, w::Size::Sm,
+            ).clicked();
+            let clicked = if let Some(right) = right {
+                let mut controls = ui.new_child(
+                    egui::UiBuilder::new().max_rect(right).layout(Layout::right_to_left(Align::Center)),
+                );
+                controls.set_clip_rect(ui.clip_rect().intersect(right));
+                draw_store(&mut controls)
+            } else {
+                // The narrow desktop host keeps the action on its own row.
+                ui.with_layout(Layout::right_to_left(Align::Center), draw_store).inner
+            };
+            if clicked {
+                io.go(View::Page("store".into(), Some(format!("app:{app}"))));
+            }
         }
         ui.add_space(6.0);
         // Tabs.
@@ -1763,6 +1996,70 @@ mod tests {
         ReaderChoice {
             visit, hit: ReaderHit { source, anchor: Some(anchor) },
             action: ReaderAction::Guide { entry: Box::new(entry), ticket },
+        }
+    }
+
+    #[test]
+    fn w53_hub_guide_return_waits_for_refetched_list_and_retires_stale_scope() {
+        let visit = ReaderVisit { app: 42, generation: 10, token: 3 };
+        let mut state = State::default();
+        let list = View::Guides(visit.app);
+        let mut hub = HubView::default();
+        hub.open(list.clone(), true);
+        let first = guide_fixture(visit.app, visit.generation, 12);
+        let owner = Some((first.owner, visit.generation));
+        let anchor = egui::Id::new("scroll-return-card");
+        hub.reader_list_position = Some(ReaderListPosition {
+            visit, owner: first.owner, language: first.language.clone(),
+            body: hub.reader_body_identity().unwrap(), offset: 418.0,
+        });
+        hub.reader_slots.insert(0, (first.clone(), std::time::Instant::now(), ReaderLoad::Observed));
+        let choice = mock_choice(visit, first.clone(), 1001, ReaderSource::Confirm, anchor);
+        assert!(hub.apply_reader_choice(visit, choice, |_| true).retire_requests);
+        assert_eq!(hub.reader_back(), Some(Some(anchor)));
+        assert_eq!(hub.current(), Some(&list));
+        assert!(hub.reader_list_return_pending());
+        assert_eq!(hub.scoped_reader_list_status(visit, &state, "english", owner), None);
+
+        let data = |creator| ReaderPage::Guides(hub::FilePage {
+            items: vec![FileEntry { id: 1001, app_id: 42, creator, ..FileEntry::default() }],
+            total: 1,
+        });
+        let fresh = guide_fixture(visit.app, visit.generation, 13);
+        hub.reader_slots.insert(0, (fresh.clone(), std::time::Instant::now(), ReaderLoad::Pending));
+        state.hub.apply(&hub::Response::Reader { ticket: first, result: Ok(data(73)) });
+        assert_eq!(hub.scoped_reader_list_status(visit, &state, "english", owner), None,
+            "a prior result cannot finish the loading return");
+        state.hub.apply(&hub::Response::Reader { ticket: fresh, result: Ok(data(88)) });
+        assert_eq!(hub.scoped_reader_list_status(visit, &state, "english", owner), Some(false),
+            "the same file number from another creator isn't the exact row");
+        let current = guide_fixture(visit.app, visit.generation, 14);
+        hub.reader_slots.insert(0, (current.clone(), std::time::Instant::now(), ReaderLoad::Pending));
+        state.hub.apply(&hub::Response::Reader { ticket: current, result: Ok(data(73)) });
+        assert_eq!(hub.scoped_reader_list_status(visit, &state, "english", owner), Some(true));
+        assert_eq!(hub.reader_list_return.as_ref().unwrap().position.offset, 418.0);
+        assert_eq!(hub.scoped_reader_list_status(visit, &state, "french", owner), Some(false));
+        assert_eq!(hub.scoped_reader_list_status(visit, &state, "english", None), Some(false));
+        hub.lists.entry((visit.app, HubTab::Guides)).or_default().page = 2;
+        assert_eq!(hub.scoped_reader_list_status(visit, &state, "english", owner), Some(false));
+        assert!(hub.discard_reader_list_return(visit, &state, true));
+        assert!(!hub.reader_list_return_pending());
+    }
+
+    #[test]
+    fn w53_hub_banner_keeps_title_cover_and_store_in_separate_columns() {
+        for width in [240.0, 360.0, 480.0, 640.0] {
+            let banner = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 150.0));
+            let (cover, title, store) = hub_banner_columns(banner, false, Some(160.0));
+            assert!(banner.contains_rect(cover) && banner.contains_rect(title));
+            assert!(title.is_positive() && title.left() >= cover.right());
+            if let Some(store) = store {
+                assert!(banner.contains_rect(store) && title.right() < store.left());
+            } else {
+                assert!(width < 640.0);
+            }
+            let (_, native_title, store) = hub_banner_columns(banner, false, None);
+            assert!(native_title.width() >= title.width() && store.is_none());
         }
     }
 
