@@ -403,28 +403,18 @@ impl ChargeView {
 fn active_charge_display(
     permitted: bool, pending: ChargePendingView,
     fallback: (Option<u8>, hardware_info::BatteryStatus),
+    battery: Option<&native_power::BatteryUiSnapshot>,
 ) -> (Option<u8>, hardware_info::BatteryStatus, Option<bool>) {
     use hardware_info::BatteryStatus;
     if !permitted || pending.blocks_edit() { return (None, BatteryStatus::Unknown, None); }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         let _ = fallback; // never substitute the independent writer's observation
-        let Some(pack) = super::super::system::SystemStatus::latest_qam_battery_readback() else {
-            return (None, BatteryStatus::Unknown, None);
-        };
-        if let Some(receipt) = pack.active_charge {
-            return (Some(receipt.threshold_pct), receipt.status, receipt.ac);
-        }
-        let status = if pack.fault { BatteryStatus::Unknown }
-            else if pack.full { BatteryStatus::Full }
-            else if pack.stopped { BatteryStatus::NotCharging }
-            else if pack.direction == Some(true) { BatteryStatus::Charging }
-            else if pack.direction == Some(false) { BatteryStatus::Discharging }
-            else { BatteryStatus::Unknown };
-        (None, status, pack.ac)
+        let Some(battery) = battery else { return (None, BatteryStatus::Unknown, None); };
+        (battery.display.charge_limit, battery.phase, battery.display.power_source)
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    { (fallback.0, fallback.1, None) }
+    { let _ = battery; (fallback.0, fallback.1, None) }
 }
 
 impl ChargeJournal {
@@ -958,16 +948,17 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     }
     let locale = hardware_info::DisplayLocale::current();
     let mut out = Vec::new();
+    let battery = native_power::frame_battery_snapshot(ctx, &bp.sys_status);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     out.push(Row::Info {
         label: t!("Battery").into(),
-        value: bp.sys_status.battery_detail(),
+        value: battery.detail.clone(),
     });
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    if let Some(pct) = bp.sys_status.battery_percent {
+    if battery.display.percent.is_some() {
         out.push(Row::Info {
             label: t!("Battery").into(),
-            value: format!("{pct}%"),
+            value: battery.detail.clone(),
         });
     }
     let battery_text = native_power::show_battery_percentage();
@@ -1142,7 +1133,7 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     // it does not stand in for the common passive display publication.
     let (actual, status) = charge.readback(scope_live, pending);
     let (display_actual, display_status, display_ac) = active_charge_display(
-        !f.app.demo && charge_gate.current(), pending, (actual, status));
+        !f.app.demo && charge_gate.current(), pending, (actual, status), Some(&battery));
     let note = if let Some(note) = pending.note() { note.to_owned() }
         else if saved.is_none() { t!("Charge limit preference could not be read").to_owned() }
         else if matches!((saved, display_actual), (Some(policy), Some(pct)) if pct != policy.expected_readback_pct()) {
@@ -2480,11 +2471,11 @@ mod w16_charge_pref_tests{
     fn w52_m24r_settings_display_retires_noncurrent_and_pending_observations() {
         use hardware_info::BatteryStatus::*;
         for status in [Charging, Full, NotCharging, Unknown] {
-            assert_eq!(active_charge_display(false, ChargePendingView::Idle, (Some(80), status)),
+            assert_eq!(active_charge_display(false, ChargePendingView::Idle, (Some(80), status), None),
                 (None, Unknown, None));
-            assert_eq!(active_charge_display(true, ChargePendingView::Current, (Some(80), status)),
+            assert_eq!(active_charge_display(true, ChargePendingView::Current, (Some(80), status), None),
                 (None, Unknown, None));
-            assert_eq!(active_charge_display(true, ChargePendingView::Retiring, (Some(80), status)),
+            assert_eq!(active_charge_display(true, ChargePendingView::Retiring, (Some(80), status), None),
                 (None, Unknown, None));
         }
     }
