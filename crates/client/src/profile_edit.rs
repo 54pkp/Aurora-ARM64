@@ -12,7 +12,7 @@
 pub mod private_apps;
 
 use crate::market::Web;
-use model::{ProfileEdit, ProfileItemChoice, ProfilePrivacy};
+use model::{PointRewardCommunityKey, PointRewardInventoryEntry, ProfileEdit, ProfileItemChoice, ProfilePrivacy};
 use net::Connection;
 use proto::*;
 use serde_json::Value;
@@ -139,6 +139,63 @@ fn startup_movies(items: &[ProfileItem]) -> Vec<ProfileItemChoice> {
     order.into_iter().filter_map(|id| by_id.remove(&id).flatten()).collect()
 }
 
+// Positive evidence only from the protocol's owned categories. An instance
+// identifies duplicate or equipped rows; it is never used as a catalog key.
+type PointRewardOwnedTypes = std::collections::BTreeMap<u64, Option<PointRewardCommunityKey>>;
+
+fn point_reward_item_key(item: &ProfileItem, class: u32) -> Option<PointRewardCommunityKey> {
+    if item.communityitemid() == 0 || item.item_class.is_some_and(|wire| wire != class) {
+        return None;
+    }
+    PointRewardCommunityKey::new(item.appid(), class, item.item_type?)
+}
+
+fn point_reward_owned_types(owned: &CPlayerGetProfileItemsOwnedResponse) -> PointRewardOwnedTypes {
+    let mut types = PointRewardOwnedTypes::new();
+    for (class, items) in [
+        (3, &owned.profile_backgrounds),
+        (8, &owned.profile_modifiers),
+        (13, &owned.mini_profile_backgrounds),
+        (14, &owned.avatar_frames),
+        (15, &owned.animated_avatars),
+        (16, &owned.steam_deck_keyboard_skins),
+        (17, &owned.steam_deck_startup_movies),
+    ] {
+        for item in items {
+            if item.communityitemid() == 0 {
+                continue;
+            }
+            let key = point_reward_item_key(item, class);
+            types.entry(item.communityitemid()).and_modify(|old| {
+                if *old != key {
+                    *old = None;
+                }
+            }).or_insert(key);
+        }
+    }
+    types
+}
+
+fn point_reward_inventory(
+    owned: PointRewardOwnedTypes,
+    equipped: Option<&CPlayerGetProfileItemsEquippedResponse>,
+) -> Vec<PointRewardInventoryEntry> {
+    let in_use = equipped.map(|q| [
+        (3, q.profile_background.as_ref()),
+        (13, q.mini_profile_background.as_ref()),
+        (14, q.avatar_frame.as_ref()),
+        (15, q.animated_avatar.as_ref()),
+    ]);
+    owned.into_iter().filter_map(|(id, key)| {
+        let key = key?;
+        let equipped = in_use.as_ref().is_some_and(|items| items.iter().any(|&(class, item)| {
+            item.is_some_and(|item| item.communityitemid() == id
+                && point_reward_item_key(item, class) == Some(key))
+        }));
+        Some(PointRewardInventoryEntry { key, equipped })
+    }).collect()
+}
+
 /// Your profile's editable details, privacy, owned items, themes, and featured badge.
 pub async fn load(web: &Web, conn: &Connection, language: &str) -> Result<ProfileEdit, String> {
     let body = crate::market::page(web, &format!("{COMMUNITY}/profiles/{}/edit/info", web.me)).await?;
@@ -147,6 +204,7 @@ pub async fn load(web: &Web, conn: &Connection, language: &str) -> Result<Profil
     let startup_owner_matches = || startup_owner != 0
         && conn.is_logged_on() && conn.steam_id() == startup_owner;
     let startup_request_scoped = startup_owner_matches();
+    let mut reward_types = None;
     let owned: Result<CPlayerGetProfileItemsOwnedResponse, _> = conn
         .call("Player.GetProfileItemsOwned#1", &CPlayerGetProfileItemsOwnedRequest { language: Some(language.to_string()), ..Default::default() })
         .await;
@@ -172,6 +230,7 @@ pub async fn load(web: &Web, conn: &Connection, language: &str) -> Result<Profil
         if startup_request_scoped && startup_owner_matches() {
             e.startup_movies = startup_movies(&o.steam_deck_startup_movies);
             e.startup_movies_owner = startup_owner;
+            reward_types = Some(point_reward_owned_types(&o));
         }
         // Which game each item comes from, by name.
         let mut apps: Vec<u32> = e
@@ -205,7 +264,7 @@ pub async fn load(web: &Web, conn: &Connection, language: &str) -> Result<Profil
     let equipped: Result<CPlayerGetProfileItemsEquippedResponse, _> = conn
         .call("Player.GetProfileItemsEquipped#1", &CPlayerGetProfileItemsEquippedRequest { steamid: Some(web.me), language: Some(language.to_string()) })
         .await;
-    if let Ok(q) = equipped {
+    if let Ok(q) = &equipped {
         let id = |i: &Option<ProfileItem>| i.as_ref().map(|i| i.communityitemid()).unwrap_or(0);
         e.equipped = [id(&q.profile_background), id(&q.mini_profile_background), id(&q.avatar_frame), id(&q.animated_avatar)];
         e.background_full = q.profile_background.as_ref().is_some_and(|i| i.equipped_flags() & 1 != 0);
@@ -221,6 +280,8 @@ pub async fn load(web: &Web, conn: &Connection, language: &str) -> Result<Profil
         e.startup_movies.clear();
         e.startup_movies_owner = 0;
         e.startup_movies_epoch = 0;
+    } else if let Some(types) = reward_types {
+        e.point_reward_inventory = point_reward_inventory(types, equipped.as_ref().ok());
     }
     Ok(e)
 }
@@ -481,6 +542,45 @@ pub fn parse_locations(v: &Value) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w52_point_reward_inventory_joins_types_not_instance_ids_and_verifies_equipped() {
+        use super::*;
+        let item = |id, ty, class, app| ProfileItem {
+            communityitemid: Some(id), appid: Some(app), item_type: ty, item_class: Some(class),
+            ..Default::default()
+        };
+        let owned = CPlayerGetProfileItemsOwnedResponse {
+            avatar_frames: vec![
+                item(81, Some(7), 14, 440),
+                item(81, Some(7), 14, 440),
+                item(7, None, 14, 440),
+                item(90, Some(8), 14, 440),
+                item(90, Some(8), 14, 441),
+                item(92, Some(9), 13, 440),
+            ],
+            ..Default::default()
+        };
+        let equipped = |id, ty, app| CPlayerGetProfileItemsEquippedResponse {
+            avatar_frame: Some(item(id, ty, 14, app)), ..Default::default()
+        };
+        for (id, ty, app, expected) in [
+            (81, Some(7), 440, true),
+            (7, Some(7), 440, false),
+            (81, Some(8), 440, false),
+            (81, None, 440, false),
+            (81, Some(7), 441, false),
+        ] {
+            let receipt = point_reward_inventory(
+                point_reward_owned_types(&owned), Some(&equipped(id, ty, app)),
+            );
+            assert_eq!(receipt, vec![PointRewardInventoryEntry {
+                key: PointRewardCommunityKey::new(440, 14, 7).unwrap(),
+                equipped: expected,
+            }]);
+        }
+        assert!(!point_reward_inventory(point_reward_owned_types(&owned), None)[0].equipped);
+    }
+
     #[test]
     fn w49_startup_movies_are_full_owned_distinct_and_validated() {
         use super::*;

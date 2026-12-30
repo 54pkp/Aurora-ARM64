@@ -2,7 +2,7 @@
 //! needs no sign-in; the points balance and redeeming do, and aren't here.
 
 use crate::{Result, StoreClient};
-use model::AppId;
+use model::{AppId, PointRewardCommunityKey};
 use serde::Deserialize;
 
 const API: &str = "https://api.steampowered.com/ILoyaltyRewardsService/QueryRewardItems/v1/";
@@ -39,6 +39,9 @@ pub struct RewardItem {
     pub app_id: AppId,
     /// What kind of item ([`class`]).
     pub class: u32,
+    /// App-scoped community item type from this exact catalog definition.
+    /// It is a separate wire field from defid and inventory instance ID.
+    pub community_item_type: u32,
     pub name: String,
     pub description: String,
     /// A present public quote; absence is never a zero-cost item.
@@ -54,6 +57,11 @@ pub struct RewardItem {
 impl RewardItem {
     pub fn key(&self) -> Option<RewardKey> {
         (self.defid!=0).then_some(RewardKey{defid:self.defid,app_id:self.app_id,class:self.class})
+    }
+
+    pub fn community_key(&self) -> Option<PointRewardCommunityKey> {
+        self.key()?;
+        PointRewardCommunityKey::new(self.app_id, self.class, self.community_item_type)
     }
 }
 
@@ -126,6 +134,8 @@ struct RawDef {
     active: Option<bool>,
     #[serde(deserialize_with = "u32_str_or_num")]
     community_item_class: u32,
+    #[serde(deserialize_with = "u32_str_or_num")]
+    community_item_type: u32,
     #[serde(deserialize_with = "opt_u64_str_or_num")]
     point_cost: Option<u64>,
     community_item_data: Option<RawData>,
@@ -227,6 +237,7 @@ fn page(r: RawResponse) -> RewardPage {
                 defid: d.defid,
                 app_id: d.appid,
                 class: d.community_item_class,
+                community_item_type: d.community_item_type,
                 name: first_non_empty(&[data.item_title.as_deref(), data.item_name.as_deref(), d.name.as_deref()]),
                 description: data.item_description.as_deref().unwrap_or_default().trim().to_owned(),
                 cost: Some(cost),
@@ -289,6 +300,22 @@ mod tests {
         let q2 = build_reward_query(&[], &[], Some("  AoJ4  "), 12, "english");
         assert!(q2.contains(&("cursor".into(), "AoJ4".into())));
         assert!(q2.contains(&("count".into(), "12".into())));
+    }
+
+    #[test]
+    fn w52_reward_association_requires_the_separate_community_item_type() {
+        let raw: Raw = serde_json::from_str(r#"{"response":{"definitions":[
+            {"appid":440,"defid":81,"community_item_class":14,"community_item_type":"7","point_cost":"1"},
+            {"appid":440,"defid":7,"community_item_class":14,"point_cost":"1"},
+            {"appid":440,"defid":82,"community_item_class":14,"community_item_type":4294967296,"point_cost":"1"},
+            {"appid":0,"defid":83,"community_item_class":14,"community_item_type":7,"point_cost":"1"},
+            {"appid":440,"community_item_class":14,"community_item_type":7,"point_cost":"1"}
+        ]}}"#).unwrap();
+        let items = page(raw.response).items;
+        assert_eq!(items.len(), 5);
+        assert_eq!(items[0].key().unwrap().defid, 81);
+        assert_eq!(items[0].community_key(), PointRewardCommunityKey::new(440, 14, 7));
+        assert!(items[1..].iter().all(|item| item.community_key().is_none()));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use super::{Load, Shared, Store, View};
 use egui::{Align, Align2, CornerRadius, Layout, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use extensions::Ctx;
 use i18n::t;
-use model::AppId;
+use model::{AppId, PointRewardReadback};
 use store::points::{RewardItem, RewardKey, RewardPage, class};
 use std::collections::{HashMap,HashSet};
 use crate::bigpicture::{focus::Dir,input::Press};
@@ -82,6 +82,18 @@ fn fmt_points(n: u64) -> String {
         out.push(ch);
     }
     out
+}
+
+fn point_reward_readback(state: &client::State, item: &RewardItem) -> PointRewardReadback {
+    // This guard validates the same existing authenticated owned-items RPC
+    // and its actor-captured epoch, even when there were no startup movies.
+    // Do not open the profile editor or ask for additional account data.
+    if state.owned_startup_movies().is_none() {
+        return PointRewardReadback::Unknown;
+    }
+    state.profile_edit.as_ref().and_then(|edit| edit.as_ref().ok())
+        .zip(item.community_key())
+        .map_or(PointRewardReadback::Unknown, |(edit, key)| edit.point_reward_readback(key))
 }
 
 fn canonical_apps(mut apps: Vec<AppId>) -> Vec<AppId> {
@@ -598,7 +610,8 @@ impl Store {
             let neutral=!pointer.held&&!pointer.released&&dir.is_none()&&!raw_confirm&&!confirm
                 &&!ui.input(|i|i.key_down(egui::Key::Enter)||i.key_down(egui::Key::Space));
             let key=preview.key();
-            let choice=point_reward_preview::show(ui,t,preview,back,confirm&&native.is_some(),horiz,active,neutral);
+            let readback = point_reward_readback(ctx.state, &preview.item);
+            let choice=point_reward_preview::show(ui,t,preview,back,confirm&&native.is_some(),horiz,active,neutral,readback);
             match choice{
                 Choice::Back=>{
                     self.points.return_from_preview(key, &items);
@@ -801,6 +814,49 @@ fn reward_card(ui: &mut Ui, t: &Theme, it: &RewardItem, width: f32,id:egui::Id,f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_points_preview_drops_old_account_epoch_and_failed_ownership_readback() {
+        use model::{PointRewardCommunityKey, PointRewardInventoryEntry, ProfileEdit};
+        let reward = RewardItem {
+            defid: 81, app_id: 440, class: class::AVATAR_FRAME, community_item_type: 7,
+            ..Default::default()
+        };
+        let receipt = |owner, epoch, equipped| client::Event::ProfileEdit(Ok(ProfileEdit {
+            startup_movies_owner: owner, startup_movies_epoch: epoch,
+            point_reward_inventory: vec![PointRewardInventoryEntry {
+                key: PointRewardCommunityKey::new(440, class::AVATAR_FRAME, 7).unwrap(), equipped,
+            }],
+            ..Default::default()
+        }));
+        let login = |s: &mut client::State, owner, epoch| {
+            s.apply(&client::Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+            s.apply(&client::Event::LaunchEpoch { owner, epoch });
+            s.apply(&client::Event::Link(client::Link::Online));
+        };
+        let mut s = client::State::default();
+        login(&mut s, 7, 31);
+        s.apply(&receipt(7, 31, true));
+        assert_eq!(point_reward_readback(&s, &reward), PointRewardReadback::Equipped);
+        for different in [
+            RewardItem { community_item_type: 81, ..reward.clone() },
+            RewardItem { app_id: 441, ..reward.clone() },
+            RewardItem { class: class::AVATAR, ..reward.clone() },
+        ] {
+            assert_eq!(point_reward_readback(&s, &different), PointRewardReadback::Unknown);
+        }
+        s.apply(&client::Event::Link(client::Link::Offline));
+        s.apply(&client::Event::Link(client::Link::Online));
+        s.apply(&receipt(7, 31, true));
+        assert_eq!(point_reward_readback(&s, &reward), PointRewardReadback::Unknown);
+        login(&mut s, 8, 32);
+        s.apply(&receipt(7, 31, true));
+        assert_eq!(point_reward_readback(&s, &reward), PointRewardReadback::Unknown);
+        s.apply(&receipt(8, 32, false));
+        assert_eq!(point_reward_readback(&s, &reward), PointRewardReadback::Owned);
+        s.apply(&client::Event::ProfileEdit(Err("fixture read failed".into())));
+        assert_eq!(point_reward_readback(&s, &reward), PointRewardReadback::Unknown);
+    }
 
     fn page(next: &str) -> Page {
         Some(Ok(std::sync::Arc::new(RewardPage { next: Some(next.into()), ..Default::default() })))

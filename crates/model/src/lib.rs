@@ -958,6 +958,41 @@ pub struct ProfileItemChoice {
     pub app_name: String,
 }
 
+/// Shared wire identity from the public reward definition and the account's
+/// owned profile item. Neither the catalog defid nor the inventory instance
+/// ID can be substituted for the app-scoped community item type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PointRewardCommunityKey {
+    app_id: AppId,
+    item_class: u32,
+    item_type: u32,
+}
+
+impl PointRewardCommunityKey {
+    pub fn new(app_id: AppId, item_class: u32, item_type: u32) -> Option<Self> {
+        (app_id != 0 && item_class != 0 && item_type != 0).then_some(Self {
+            app_id,
+            item_class,
+            item_type,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PointRewardReadback {
+    #[default]
+    Unknown,
+    Owned,
+    /// Exact item was in use in the same verified profile read.
+    Equipped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PointRewardInventoryEntry {
+    pub key: PointRewardCommunityKey,
+    pub equipped: bool,
+}
+
 /// Your profile as Steam's Edit Profile pages show it.
 /// Adapted from upstream SteamInRust PR #74 / #101 by madonchik123.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -993,6 +1028,10 @@ pub struct ProfileEdit {
     /// consumer's current generation. Zero means no authenticated receipt.
     #[serde(default)]
     pub startup_movies_epoch: u64,
+    /// In-memory proof from the same authenticated owned-list receipt; it
+    /// must not survive persistence, demo construction or session retirement.
+    #[serde(skip)]
+    pub point_reward_inventory: Vec<PointRewardInventoryEntry>,
     /// Equipped item ids: background, mini profile background, frame,
     /// animated avatar (0 = none).
     pub equipped: [u64; 4],
@@ -1010,6 +1049,22 @@ impl ProfileEdit {
     pub fn owned_startup_movies(&self, owner: u64) -> Option<&[ProfileItemChoice]> {
         (owner != 0 && self.startup_movies_owner == owner && self.startup_movies_epoch != 0)
             .then_some(self.startup_movies.as_slice())
+    }
+
+    /// A positive readback only. Missing/unsupported definitions, incomplete
+    /// snapshots and absence in the list cannot prove "not owned" or ineligible.
+    /// Callers also must require the active authenticated receipt in State.
+    pub fn point_reward_readback(&self, key: PointRewardCommunityKey) -> PointRewardReadback {
+        let mut status = PointRewardReadback::Unknown;
+        for entry in &self.point_reward_inventory {
+            if entry.key == key {
+                if entry.equipped {
+                    return PointRewardReadback::Equipped;
+                }
+                status = PointRewardReadback::Owned;
+            }
+        }
+        status
     }
 }
 
