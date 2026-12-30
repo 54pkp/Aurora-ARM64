@@ -1514,6 +1514,7 @@ pub struct BigPicture {
     // Only the exact original Bluetooth Settings child visit may recall a
     // typed source row. Parent section return itself keeps its old contract.
     qam_bluetooth_return: Option<(Page, usize, u64, quick_access::BluetoothQamRecall)>,
+    qam_audio_return: Option<quick_access::AudioQamVisit>,
     qam_voice_return: Option<QamVoiceReturn>,
     qam_soundtrack_return: Option<quick_access::QamSoundtrackReturn>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1849,6 +1850,7 @@ impl BigPicture {
         }
         self.qam_return_section = None;
         self.qam_bluetooth_return = None;
+        self.qam_audio_return = None;
         self.menu = None;
         self.quick_access = None;
         self.game_gear_menu = None;
@@ -2008,6 +2010,7 @@ impl BigPicture {
         self.force_quit = None;
         self.qam_return_section = None;
         self.qam_bluetooth_return = None;
+        self.qam_audio_return = None;
         self.qam_voice_return = None;
         self.close_m3_overlays();
         self.support_pending = None;
@@ -2357,6 +2360,7 @@ impl BigPicture {
         {
             self.qam_return_section = None;
             self.qam_bluetooth_return = None;
+            self.qam_audio_return = None;
         }
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         if matches!(event, client::Event::Link(_) | client::Event::LoggedOut { .. }
@@ -2521,6 +2525,7 @@ impl BigPicture {
         // Leave video_on intact until the screen dispatcher stops the player.
         self.qam_return_section = None;
         self.qam_bluetooth_return = None;
+        self.qam_audio_return = None;
         self.truncate_pages(0);
         self.support_pending = None;
         self.store_handoff = None;
@@ -3059,6 +3064,7 @@ impl BigPicture {
         crate::odin_sway::nested::invalidate(true);
         self.qam_return_section = None;
         self.qam_bluetooth_return = None;
+        self.qam_audio_return = None;
         self.clear_controller_property_returns();
         self.gap6_keyboard_active = false;
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -4216,6 +4222,9 @@ impl BigPicture {
         if !self.try_chat_navigation(page.chat_target()) {
             return;
         }
+        // Audio's ticket belongs only to its one exact child. A subsequent
+        // successful navigation can never return to the old QAM gain row.
+        if self.qam_audio_return.take().is_some() { self.qam_return_section = None; }
         self.running_controller_pending=None;
         if self.running_controller_return.as_ref().is_some_and(|origin|{
             // Only the distinct, previously qualified Odin CTA can mint
@@ -4316,6 +4325,7 @@ impl BigPicture {
         if self.qam_return_section.is_some() && !self.stack.contains(&Page::Settings) {
             self.qam_return_section = None;
             self.qam_bluetooth_return = None;
+            self.qam_audio_return = None;
         }
         self.arrive(now, 0.0);
         self.remember_explicit_chat_open(target);
@@ -4456,6 +4466,8 @@ impl BigPicture {
             let running_pop=self.running_controller_return.as_ref().is_some_and(|origin|origin.root_child_current(self));
             let qam_bluetooth_child_visit = self.page_focus_epoch;
             let qam_bluetooth_section = self.settings.is_section(settings::BLUETOOTH);
+            let qam_audio_section = self.settings.is_section(settings::AUDIO);
+            let qam_audio_child_visit = self.page_focus_epoch;
             let install_storage_restore = self.install_storage_return.take()
                 .filter(|origin| origin.matches_child(self));
             let popped = self.stack.pop();
@@ -4490,10 +4502,19 @@ impl BigPicture {
                 let recall = self.qam_bluetooth_return.take().filter(|(parent, depth, child_visit, _)|
                     qam_bluetooth_section && *child_visit == qam_bluetooth_child_visit
                         && *depth == self.stack.len() && parent == &self.page());
+                let audio = self.qam_audio_return.take();
+                let audio_expected = audio.is_some();
+                let audio = audio.filter(|visit| qam_audio_section
+                    && visit.child_visit == qam_audio_child_visit
+                    && visit.depth == self.stack.len() && visit.parent == self.page());
+                if audio_expected && audio.is_none() { self.qam_return_section = None; }
                 if let Some(section) = self.qam_return_section.take() && self.can_restore_qam() {
                     let mut drawer = quick_access::QuickAccess::new(now, section);
                     if section == quick_access::Section::System && let Some((_, _, _, recall)) = recall {
                         drawer.arm_bluetooth_recall(recall);
+                    }
+                    if section == quick_access::Section::System && let Some(visit) = audio {
+                        drawer.arm_audio_recall(visit.recall);
                     }
                     self.quick_access = Some(drawer);
                     self.apply_focus_event(focus_arbitrator::FocusEvent::OpenRightQam);
@@ -4538,6 +4559,7 @@ impl BigPicture {
         let slide = if tab.index() >= self.tab.index() { 1.0 } else { -1.0 };
         self.qam_return_section = None;
         self.qam_bluetooth_return = None;
+        self.qam_audio_return = None;
         self.truncate_pages(0);
         self.tab = tab;
         if tab == Tab::Home {
@@ -4598,6 +4620,7 @@ impl BigPicture {
             return;
         }
         self.qam_bluetooth_return = None;
+        self.qam_audio_return = None;
         self.qam_return_section = (!self.in_game() && self.playback == Playback::Idle).then_some(return_qam);
         self.quick_access = None;
         if self.focus_arbitrator.active_layer() == focus_arbitrator::ForegroundLayer::RightQam {
@@ -4620,6 +4643,30 @@ impl BigPicture {
             || self.qam_return_section != Some(quick_access::Section::System)
         { return false; }
         self.qam_bluetooth_return = Some((parent, depth, self.page_focus_epoch, recall));
+        true
+    }
+
+    fn open_audio_settings_from_qam(&mut self, recall: quick_access::AudioQamRecall, now: f64) -> bool {
+        // Existing launcher Settings gate only. A game Drawer cannot borrow
+        // this permission, nor can a stale owner/visit bypass the PIN gate.
+        if !self.active || !self.is_steam_skin() || self.in_game() || self.playback != Playback::Idle
+            || recall.scope.page_visit != self.page_focus_epoch
+            || recall.scope.account == 0 || recall.scope.login == 0 || recall.scope.launch_epoch == 0
+            || recall.scope.game.is_some() || recall.scope.configure.is_some()
+            || recall.scope.viewport != egui::ViewportId::ROOT
+            || !recall.scroll.is_finite() || recall.scroll < 0.0 || !now.is_finite()
+            || self.focus_arbitrator.active_layer() != focus_arbitrator::ForegroundLayer::RightQam
+        { return false; }
+        let parent = self.page();
+        let depth = self.stack.len();
+        self.open_settings_from_qam(settings::AUDIO, quick_access::Section::System, now);
+        if self.stack.len() != depth + 1 || self.page() != Page::Settings
+            || self.qam_return_section != Some(quick_access::Section::System)
+        { return false; }
+        self.qam_audio_return = Some(quick_access::AudioQamVisit {
+            parent, depth, child_visit: self.page_focus_epoch, recall,
+            focus_pending: true, opened: now,
+        });
         true
     }
 
@@ -4662,6 +4709,7 @@ impl BigPicture {
         if launched {
             self.qam_return_section = None;
             self.qam_bluetooth_return = None;
+            self.qam_audio_return = None;
         }
         self.playback = target;
         launched
@@ -15947,6 +15995,57 @@ mod guide_tests {
                 assert_eq!(drawer.section, Section::System);
                 assert_eq!(drawer.pending_bluetooth_recall(), (boundary == 0).then_some(recall));
                 assert!(bp.qam_bluetooth_return.is_none() && bp.qam_return_section.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn w52_audio_settings_back_is_directional_and_never_follows_another_child() {
+        use quick_access::{AudioQamRecall, Section};
+        use steam_ui::qam::quick_settings::{AudioDirection, QuickSettingsDragScope};
+        use focus_arbitrator::{FocusEvent, ForegroundLayer};
+        for direction in [AudioDirection::Output, AudioDirection::Input] {
+            for boundary in 0..4 {
+                let mut bp = BigPicture { active: true, ..Default::default() };
+                bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
+                bp.bind_chat_account(1);
+                bp.open(Page::Game(570), 0.);
+                bp.quick_access = Some(quick_access::QuickAccess::new(1., Section::System));
+                bp.apply_focus_event(FocusEvent::OpenRightQam);
+                let recall = AudioQamRecall { direction, scroll: 24., scope: QuickSettingsDragScope {
+                    account: 1, login: 2, launch_epoch: 3, game: None, launch_revision: 0,
+                    drawer: 4, visit: 5, page_visit: bp.page_focus_epoch, configure: None,
+                    viewport: egui::ViewportId::ROOT, pixels_per_point: 1.42f32.to_bits(),
+                    bounds: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(440., 800.)),
+                }};
+                let stale = AudioQamRecall { scope: QuickSettingsDragScope {
+                    page_visit: recall.scope.page_visit.wrapping_add(1), ..recall.scope
+                }, ..recall };
+                assert!(!bp.open_audio_settings_from_qam(stale, 1.5));
+                bp.surface = PictureSurface::Drawer;
+                assert!(!bp.open_audio_settings_from_qam(recall, 1.6));
+                assert!(bp.qam_audio_return.is_none());
+                bp.surface = PictureSurface::Launcher;
+                assert!(bp.open_audio_settings_from_qam(recall, 2.0));
+                assert_eq!(bp.page(), Page::Settings);
+                assert!(bp.settings.is_section(settings::AUDIO));
+                assert_eq!(bp.qam_audio_return.as_ref().unwrap().recall, recall);
+                if boundary == 1 { bp.open(Page::Settings, 2.5); bp.back(2.6); }
+                if boundary == 2 { bp.bind_chat_account(2); }
+                if boundary == 3 { bp.settings.open_at(settings::GENERAL); }
+                if boundary == 2 {
+                    assert!(bp.qam_audio_return.is_none() && bp.qam_return_section.is_none());
+                    continue;
+                }
+                bp.back(3.0);
+                assert_eq!(bp.page(), Page::Game(570));
+                if boundary == 0 {
+                    assert_eq!(bp.focus_arbitrator.active_layer(), ForegroundLayer::RightQam);
+                    assert_eq!(bp.quick_access.as_ref().unwrap().pending_audio_recall(), Some(recall));
+                } else {
+                    assert!(bp.quick_access.is_none());
+                }
+                assert!(bp.qam_audio_return.is_none() && bp.qam_return_section.is_none());
             }
         }
     }

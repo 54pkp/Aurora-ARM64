@@ -606,6 +606,33 @@ impl Signal {
         ).ok().map(|_| MediaAdmission(&self.media_admission))
     }
 
+    fn playback_current(&self, epoch: u64) -> bool {
+        self.live() && self.playback_epoch.load(Ordering::Acquire) == epoch
+    }
+
+    // A stale fill must not acquire another mixer callback after a policy cut.
+    // A callback already admitted before the cut may finish; its output must
+    // still pass the epoch check at the separate write/queue boundary.
+    fn admit_playback_callback(&self, epoch: u64) -> Option<MediaAdmission<'_>> {
+        if !self.playback_current(epoch) { return None; }
+        let permit = self.admit_media()?;
+        self.playback_current(epoch).then_some(permit)
+    }
+
+    fn register_io_thread(&self, id: ThreadId) {
+        *self.io_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
+    }
+
+    fn join_supervisor(&self, thread: JoinHandle<()>) {
+        // Both backends' supervisors join their own I/O worker. A callback
+        // dropping its exact stream must not join that supervisor in return.
+        // On other threads, keep normal synchronous owner cleanup.
+        thread.thread().unpark();
+        let from_io = *self.io_thread.lock().unwrap_or_else(|e| e.into_inner())
+            == Some(thread::current().id());
+        if !from_io { let _ = thread.join(); }
+    }
+
     fn discard_playback_pcm(&self) {
         if !self.stopping() && self.playback_epoch.fetch_update(
             Ordering::AcqRel, Ordering::Acquire, |epoch| epoch.checked_add(1),
@@ -929,7 +956,7 @@ fn playback_one_frame(pipe: &mut impl Write, pull: &mut Pull, signal: &Signal,
         // As for capture, the clock check must precede the final admission;
         // retirement during that check cannot start an old mixer callback.
         if expired() { return Err(frame_timeout("playback")); }
-        if let Some(_callback) = signal.admit_callback() {
+        if let Some(_callback) = signal.admit_playback_callback(epoch) {
             pull(frame);
             pulled = true;
         }
@@ -942,7 +969,7 @@ fn playback_one_frame(pipe: &mut impl Write, pull: &mut Pull, signal: &Signal,
         return Ok(false);
     }
     signal.io_pulse.fetch_add(1, Ordering::Relaxed);
-    if began_verified && pulled && signal.verified.load(Ordering::Acquire) {
+    if began_verified && pulled && signal.playback_current(epoch) {
         signal.pulse.fetch_add(1, Ordering::Relaxed);
     }
     Ok(true)
@@ -1133,12 +1160,7 @@ impl Drop for Running {
     fn drop(&mut self) {
         self.signal.retire();
         if let Some(thread) = self.supervisor.take() {
-            thread.thread().unpark();
-            let from_io = *self.signal.io_thread.lock().unwrap_or_else(|e| e.into_inner())
-                == Some(thread::current().id());
-            if !from_io {
-                let _ = thread.join();
-            }
+            self.signal.join_supervisor(thread);
         }
     }
 }
@@ -1181,7 +1203,7 @@ fn supervise(
                 })
             }
         }.map_err(|e| e.to_string())?;
-        *signal.io_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(io.thread().id());
+        signal.register_io_thread(io.thread().id());
         Ok((child, io))
     })();
     let (mut child, io) = match opened {
@@ -3063,6 +3085,50 @@ mod tests {
         drop(successor);
         assert!(next.admit_callback().is_some());
         assert!(!next.stopping());
+    }
+
+    #[test]
+    fn w52_playback_cut_between_clock_and_pull_never_consumes_new_mix_or_marks_ready() {
+        let signal = Signal::default();
+        assert!(signal.verify());
+        let mut bytes = [0; PLAYBACK_BYTES];
+        let mut frame = [0.0; FRAME];
+        let mut sink = Vec::new();
+        let mut pull: Pull = Box::new(|_| panic!("stale fill consumed the current mix"));
+        let mut first = true;
+        assert!(playback_one_frame(&mut sink, &mut pull, &signal, &mut bytes, &mut frame, || {
+            if first {
+                first = false;
+                signal.discard_playback_pcm();
+            }
+            false
+        }).unwrap());
+        assert_eq!(sink.as_slice(), &SILENT_PLAYBACK[..]);
+        assert_eq!(signal.pulse.load(Ordering::Relaxed), 0);
+        assert_eq!(signal.io_pulse.load(Ordering::Relaxed), 1);
+        let mut pull: Pull = Box::new(|out| out[0] = 0.25);
+        assert!(playback_one_frame(&mut sink, &mut pull, &signal, &mut bytes, &mut frame, || false).unwrap());
+        assert_eq!(signal.pulse.load(Ordering::Relaxed), 1);
+        assert_eq!(&sink[PLAYBACK_BYTES..PLAYBACK_BYTES + 2], &8192i16.to_ne_bytes());
+    }
+
+    #[test]
+    fn w52_playback_cut_during_admitted_callback_reports_no_stale_ready_pulse() {
+        let signal = Arc::new(Signal::default());
+        assert!(signal.verify());
+        let old = signal.clone();
+        let mut bytes = [0; PLAYBACK_BYTES];
+        let mut frame = [0.0; FRAME];
+        let mut sink = Vec::new();
+        let mut pull: Pull = Box::new(move |out| {
+            out.fill(0.5);
+            old.discard_playback_pcm();
+        });
+        assert!(playback_one_frame(&mut sink, &mut pull, &signal, &mut bytes, &mut frame, || false).unwrap());
+        assert_eq!(sink.as_slice(), &SILENT_PLAYBACK[..]);
+        assert_eq!(signal.pulse.load(Ordering::Relaxed), 0);
+        assert!(signal.admit_playback_callback(0).is_none());
+        assert!(signal.admit_playback_callback(1).is_some());
     }
 
     #[test]

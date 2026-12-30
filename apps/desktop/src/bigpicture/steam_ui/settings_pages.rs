@@ -3264,9 +3264,21 @@ mod row_renderer {
 
     // Native appearance is the same saved preference consumed by the shell;
     // not a focused-only color, a Decky override, or an enablement predicate.
-    fn ordinary_toggle_ink(enabled: bool, focused: bool, high_contrast: bool) -> (Color32, Color32) {
+    fn locked_auto_resolution_reason(native: bool, section: usize, key: &str, enabled: bool) -> bool {
+        native && section == DISPLAY && key == "disp-internal-auto-resolution" && !enabled
+    }
+
+    fn ordinary_toggle_ink(enabled: bool, focused: bool, high_contrast: bool,
+        readable_locked_reason: bool) -> (Color32, Color32) {
         if !enabled {
-            (SpPalette::GREYNEUTRAL_10, SpPalette::GREYNEUTRAL_10)
+            // The locked title and switch remain muted. Only the explanatory
+            // reason on the actual internal Auto Resolution row is emphasized.
+            let reason = if readable_locked_reason {
+                if high_contrast { SpPalette::HIGH_EMPHASIS }
+                else if focused { SpPalette::GREYNEUTRAL_12 }
+                else { SpPalette::GREYNEUTRAL_11 }
+            } else { SpPalette::GREYNEUTRAL_10 };
+            (SpPalette::GREYNEUTRAL_10, reason)
         } else {
             (
                 if focused || high_contrast { SpPalette::HIGH_EMPHASIS }
@@ -3338,19 +3350,153 @@ mod row_renderer {
         band
     }
 
+    // The provider supplies this Info row from the actual current_layout:
+    // automatic None has the explicit note, a saved selection has no note.
+    // The group itself is paint-only and must never synthesize a radio/Act.
+    fn keyboard_layout_group_heading(label: &str, value: &str) -> bool {
+        let title = i18n::steam_loc_or("#Settings_Keyboard_ActiveKeyboards", t!("Active Keyboards"));
+        label == &*title && (value.is_empty() || value == t!("Automatic (language and input field)"))
+    }
+
+    struct KeyboardLayoutHeading {
+        band: Rect,
+        title: (Pos2, std::sync::Arc<egui::Galley>),
+        note: Option<(Pos2, std::sync::Arc<egui::Galley>)>,
+    }
+    impl KeyboardLayoutHeading {
+        fn measure(p: &Painter, band: Rect, scale: f32, text: f32, label: &str, value: &str) -> Self {
+            let s = primitives::sanitize_scale(scale);
+            let (mut band, title) = accessible_body_heading_layout(p, band, s, text, label);
+            let at = pos2(band.left(), band.center().y - 0.5 * (title.size().y + s));
+            let note = (!value.is_empty()).then(|| {
+                let mut job = egui::text::LayoutJob::simple(value.to_owned(),
+                    settings_paint::with_text_scale(w::font(12.0 * s), text),
+                    steam_skin_settings::COLOR_SETTING_SECONDARY, band.width().max(1.0));
+                job.wrap.max_rows = usize::MAX;
+                job.wrap.break_anywhere = true;
+                let galley = p.layout_job(job);
+                let start = at + vec2(0.0, title.size().y + 4.0 * s);
+                band.max.y = band.bottom().max(start.y + galley.size().y + 8.0 * s);
+                (start, galley)
+            });
+            Self { band, title: (at, title), note }
+        }
+        fn paint(self, p: &Painter) -> Rect {
+            let p = p.with_clip_rect(self.band.intersect(p.clip_rect()));
+            p.galley(self.title.0, self.title.1, SpPalette::FIELD_LABEL);
+            if let Some((at, galley)) = self.note {
+                p.galley(at, galley, steam_skin_settings::COLOR_SETTING_SECONDARY);
+            }
+            self.band
+        }
+    }
+
+    #[test]
+    fn w52_keyboard_layout_automatic_is_a_measured_noninteractive_group_note() {
+        let title = i18n::steam_loc_or("#Settings_Keyboard_ActiveKeyboards", t!("Active Keyboards"));
+        let automatic = t!("Automatic (language and input field)");
+        assert!(keyboard_layout_group_heading(&title, automatic));
+        assert!(keyboard_layout_group_heading(&title, ""));
+        assert!(!keyboard_layout_group_heading(&title, t!("Current Layout")));
+        assert!(!keyboard_layout_group_heading(t!("Trackpad Input"), automatic));
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for s in [1.0,1.25,1.42,1.5] {
+                for pct in [100,125,150] {
+                    for width in [210.0,720.0] {
+                        let text = settings_paint::text_scale_factor(pct);
+                        let band = settings_paint::section_subheader_rect(pos2(8.0,8.0),width,s,false);
+                        let explicit = KeyboardLayoutHeading::measure(ui.painter(),band,s,text,&title,"");
+                        assert!(explicit.note.is_none());
+                        let shown = KeyboardLayoutHeading::measure(ui.painter(),band,s,text,&title,automatic);
+                        let (at,g) = shown.note.as_ref().unwrap();
+                        assert!(!g.elided && !shown.title.1.elided);
+                        assert!(at.y >= shown.title.0.y + shown.title.1.size().y);
+                        assert!(at.y + g.size().y <= shown.band.bottom());
+                        assert!(g.size().x <= shown.band.width()+0.5);
+                        assert!(shown.band.bottom() >= explicit.band.bottom());
+                        shown.paint(ui.painter());
+                    }
+                }
+            }
+        });
+        frame.textures_delta.clear();
+    }
+
     #[test]
     fn w52_body_toggle_contrast_preserves_disabled_and_focus_across_theme_switches() {
         let normal = (steam_skin_settings::COLOR_SETTING_LABEL, steam_skin_settings::COLOR_SETTING_SECONDARY);
         let bright = (SpPalette::HIGH_EMPHASIS, SpPalette::HIGH_EMPHASIS);
         let disabled = (SpPalette::GREYNEUTRAL_10, SpPalette::GREYNEUTRAL_10);
         for high in [false, true, false, true, false] {
-            assert_eq!(ordinary_toggle_ink(true, false, high), if high { bright } else { normal });
-            assert_eq!(ordinary_toggle_ink(true, true, high),
+            assert_eq!(ordinary_toggle_ink(true, false, high, false), if high { bright } else { normal });
+            assert_eq!(ordinary_toggle_ink(true, true, high, false),
                 (SpPalette::HIGH_EMPHASIS, if high { bright.1 } else { normal.1 }));
             for focused in [false, true] {
-                assert_eq!(ordinary_toggle_ink(false, focused, high), disabled);
+                assert_eq!(ordinary_toggle_ink(false, focused, high, false), disabled);
             }
         }
+    }
+
+    #[test]
+    fn w52_locked_auto_resolution_reason_preserves_lock_and_focus_contrast() {
+        use crate::bigpicture::steam_skin::wcag_contrast_ratio;
+        let key = "disp-internal-auto-resolution";
+        assert!(locked_auto_resolution_reason(true, DISPLAY, key, false));
+        assert!(!locked_auto_resolution_reason(true, DISPLAY, key, true));
+        assert!(!locked_auto_resolution_reason(false, DISPLAY, key, false));
+        assert!(!locked_auto_resolution_reason(true, KEYBOARD, key, false));
+        assert!(!locked_auto_resolution_reason(true, DISPLAY, "disp-auto-ui-scale", false));
+        let backgrounds = [SpPalette::GREYNEUTRAL_6, SpPalette::SETTINGS_FOCUS_END];
+        let old_idle = wcag_contrast_ratio(SpPalette::GREYNEUTRAL_10, backgrounds[0]);
+        let old_focus = wcag_contrast_ratio(SpPalette::GREYNEUTRAL_10, backgrounds[1]);
+        // UIW73 measured the same old gray against these two exact surfaces.
+        assert!((old_idle - 3.01).abs() < 0.02);
+        assert!((old_focus - 2.26).abs() < 0.02);
+        let mut normal = [0.0; 2];
+        for (i, focused) in [false, true].into_iter().enumerate() {
+            for high in [false, true] {
+                let (label, note) = ordinary_toggle_ink(false, focused, high, true);
+                assert_eq!(label, SpPalette::GREYNEUTRAL_10);
+                let ratio = wcag_contrast_ratio(note, backgrounds[i]);
+                assert!(ratio >= if high { 7.0 } else { 4.5 });
+                if high { assert_eq!(note, SpPalette::HIGH_EMPHASIS); }
+                else { normal[i] = ratio; }
+            }
+        }
+        assert!(normal[1] >= normal[0], "normal focus must not reduce reason contrast");
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for s in [1.0, 1.25, 1.42, 1.5] {
+                for pct in [100, 125, 150] {
+                    let text = settings_paint::text_scale_factor(pct);
+                    let probe = Rect::from_min_size(pos2(0.0,0.0),vec2(250.0*s,44.0*s));
+                    let room = steam_skin_settings::settings_toggle_geometry(probe,s,true).label.width();
+                    let measure = |focused,high| {
+                        let (label,reason) = ordinary_toggle_ink(false,focused,high,true);
+                        let title = layout_wrapped(ui.painter(),t!("Automatically Set Resolution"),
+                            settings_paint::with_text_scale(w::font(16.0*s),text),label,room,usize::MAX);
+                        let note = layout_wrapped(ui.painter(),t!("No managed display control"),
+                            settings_paint::with_text_scale(w::font(12.0*s),text),reason,room,usize::MAX);
+                        assert!(!title.elided && !note.elided);
+                        let h = (title.size().y+6.0*s+note.size().y+24.0*s).max(44.0*s);
+                        let row = Rect::from_min_size(probe.min,vec2(probe.width(),h));
+                        let geom = steam_skin_settings::settings_toggle_geometry(row,s,true);
+                        steam_skin_settings::paint_settings_toggle_text(ui.painter(),geom.label,title.clone(),
+                            Some(note.clone()),(label,reason),s);
+                        steam_skin_settings::paint_locked_settings_toggle(ui.painter(),geom.track,false);
+                        assert!(!geom.label.intersects(geom.track));
+                        (title.size(),note.size(),geom.track,geom.label)
+                    };
+                    let idle = measure(false,false);
+                    assert_eq!(measure(true,false),idle);
+                    assert_eq!(measure(true,true),idle);
+                }
+            }
+        });
+        frame.textures_delta.clear();
     }
 
     #[test]
@@ -3368,7 +3514,7 @@ mod row_renderer {
                     );
                     let width = geom.label.width().max(1.0);
                     let measure = |high| {
-                        let (label_ink, note_ink) = ordinary_toggle_ink(true, false, high);
+                        let (label_ink, note_ink) = ordinary_toggle_ink(true, false, high, false);
                         let label = layout_wrapped(ui.painter(), &label,
                             settings_paint::with_text_scale(w::font(16.0 * scale), text),
                             label_ink, width, settings_text_rows(true, 2));
@@ -5416,6 +5562,12 @@ mod row_renderer {
                             continue;
                         }
                         if steam_skin && steam_launcher && section == KEYBOARD
+                            && keyboard_layout_group_heading(&label, &value) {
+                            let band = settings_paint::section_subheader_rect(pos2(x,y),width,control_scale,false);
+                            y = KeyboardLayoutHeading::measure(&q,band,control_scale,text,&label,&value).paint(&q).bottom();
+                            continue;
+                        }
+                        if steam_skin && steam_launcher && section == KEYBOARD
                             && quick_chat_host::heading(&label,&value) {
                             paint_calibrated_subheader(&mut y,&label,false);
                             continue;
@@ -5992,9 +6144,11 @@ mod row_renderer {
                         // Specialized notification fallbacks keep their own
                         // existing visual policy. HC never changes permission.
                         let high_contrast = body_high_contrast && !account_fallback;
+                        let readable_locked_reason = locked_auto_resolution_reason(
+                            steam_skin && steam_launcher, section, &key, enabled);
                         let toggle_label_col = |focused: bool| {
                             if steam_skin {
-                                ordinary_toggle_ink(enabled, focused, high_contrast).0
+                                ordinary_toggle_ink(enabled, focused, high_contrast, readable_locked_reason).0
                             } else if enabled {
                                 f.t.text
                             } else {
@@ -6002,11 +6156,12 @@ mod row_renderer {
                             }
                         };
                         let mut label_col = toggle_label_col(pre_focused);
-                        let note_col = if steam_skin {
-                            ordinary_toggle_ink(enabled, pre_focused, high_contrast).1
-                        } else {
-                            f.t.text_dim
+                        let toggle_note_col = |focused: bool| {
+                            if steam_skin {
+                                ordinary_toggle_ink(enabled, focused, high_contrast, readable_locked_reason).1
+                            } else { f.t.text_dim }
                         };
+                        let mut note_col = toggle_note_col(pre_focused);
                         // Keep each original note on focus, in expanded view or for a disabled control.
                         let brief = security_grouped && !security_more_open && enabled
                             && matches!(key.as_str(), "sec-pin-wake" | "sec-pin-desktop")
@@ -6029,8 +6184,8 @@ mod row_renderer {
                         } else { settings_text_rows(steam_skin, 2) };
                         let mut label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, label_rows);
                         let show_note = note_geometry && !(gap7_screen && matches!(key.as_str(), "gap7-family-copies" | "lib-whats-new"));
-                        let note_g = show_note.then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room,
-                            if email_row {usize::MAX}else{settings_text_rows(steam_skin, 3)}));
+                        let note_rows = if email_row {usize::MAX}else{settings_text_rows(steam_skin, 3)};
+                        let mut note_g = show_note.then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room,note_rows));
                         let base_h = field_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some());
                         let reader_hint=(steam_skin&&steam_launcher&&section==ACCESSIBILITY&&key=="disp-reader-enabled"
                             &&enabled&&reader_view_hint_allowed(bp,f,child.ctx()))
@@ -6056,6 +6211,13 @@ mod row_renderer {
                         if steam_skin && enabled && hit.focused != pre_focused {
                             label_col = toggle_label_col(hit.focused);
                             label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, label_rows);
+                        }
+                        // Focus can change at item registration (pointer/pad).
+                        // Re-layout only this locked reason with the actual
+                        // final hit color; text metrics and the action remain unchanged.
+                        if readable_locked_reason && hit.focused != pre_focused {
+                            note_col = toggle_note_col(hit.focused);
+                            note_g = show_note.then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room,note_rows));
                         }
                         if steam_skin {
                             // Match the actual below-toggle card surface without

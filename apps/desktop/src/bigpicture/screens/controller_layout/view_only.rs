@@ -624,7 +624,7 @@ impl ViewLayoutSnapshot {
     // Only a genuine parsed source and its selected group can own the
     // diagram. An explicitly empty group still belongs to that source;
     // a partial rear bank or a missing/failed source does not.
-    fn has_source_mapping(&self,selection:ViewSelection)->bool {
+    pub(super) fn has_source_mapping(&self,selection:ViewSelection)->bool {
         self.displayed_document(selection).and_then(|doc|doc.group(selection)).is_some()
     }
     pub(super) fn can_browse(&self,selection:ViewSelection)->bool {
@@ -999,7 +999,7 @@ fn protect_view_binding_paint(ui: &Ui, bounds: impl IntoIterator<Item = Rect>, c
 /// neighbour lane. The complete focusable binding list below remains intact.
 fn paint_deck_lines(ui: &Ui, p: &egui::Painter, x: f32, top: f32, width: f32, s: f32,
     rows: &[DeckLine], align_right: bool, lane: usize, first_row: usize,
-    diagram_focus: &mut Option<DiagramFocus<'_>>) -> f32
+    wide:bool, diagram_focus: &mut Option<DiagramFocus<'_>>) -> f32
 {
     let mut y = top;
     let width = width.max(1.0);
@@ -1015,7 +1015,14 @@ fn paint_deck_lines(ui: &Ui, p: &egui::Painter, x: f32, top: f32, width: f32, s:
         let label_w = (width - budget).max(1.0);
         let ink = if row.heading { SpPalette::GREYNEUTRAL_11 } else { SpPalette::FIELD_LABEL };
         let text = cfg_paint::summary_text(p, &row.text, label_w, font_size, ink);
-        let height = text.size().y.max(if row.key.is_some() { cap } else { 0.0 });
+        // The official wide side keycaps have a measured ~57px pitch
+        // at Auto on a 1920×1080 reference. Increase real row/hit height,
+        // not font clipping or empty hit padding detached from paint.
+        // Narrow columns retain the original intrinsic wrapped flow.
+        let min_row=if wide&&!row.heading&&row.key.is_some() {
+            (if lane<2 {30.0}else{27.0})*s
+        }else{0.0};
+        let height = text.size().y.max(if row.key.is_some() { cap } else { 0.0 }).max(min_row);
         let row_rect = Rect::from_min_size(pos2(x, y), vec2(width, height));
         let focused = diagram_focus.as_mut().is_some_and(|f|
             f.line(ui, lane, first_row + index, row, row_rect, s));
@@ -1058,10 +1065,15 @@ fn paint_deck_lines(ui: &Ui, p: &egui::Painter, x: f32, top: f32, width: f32, s:
             protect_view_binding_paint(ui, std::iter::once(label_rect).chain(key_rect),
                 clipped.clip_rect());
         }
-        y += height + (5.0 * s).max(2.0);
+        let row_gap=if wide {if lane<2{11.0}else{8.0}}else{5.0};
+        y += height + (row_gap * s).max(2.0);
     }
     y
 }
+
+// Official wide lower lanes begin around 508px below the side-callout
+// origin in the 1920px reference; scale with the actual usable column.
+const VIEW_HANDHELD_LOWER_START_RATIO:f32=0.285;
 
 fn paint_handheld_diagram(ui: &Ui, rect: Rect, s: f32, group: Option<&DocumentGroup>) -> f32 {
     paint_handheld_diagram_focused(ui, rect, s, group, None)
@@ -1102,20 +1114,20 @@ fn paint_handheld_diagram_focused(ui: &Ui, rect: Rect, s: f32, group: Option<&Do
     view_device::paint_handheld(&p,device);
     let side_bottom = if wide {
         let side_w = ((width-device_w)*0.5-gap).max(1.0);
-        paint_deck_lines(ui,&p,rect.left(),rect.top(),side_w,s,&left,true,0,0,&mut diagram_focus)
-            .max(paint_deck_lines(ui,&p,device.right()+gap,rect.top(),side_w,s,&right,false,1,0,&mut diagram_focus))
+        paint_deck_lines(ui,&p,rect.left(),rect.top(),side_w,s,&left,true,0,0,wide,&mut diagram_focus)
+            .max(paint_deck_lines(ui,&p,device.right()+gap,rect.top()+8.0*s,side_w,s,&right,false,1,0,wide,&mut diagram_focus))
             .max(device.bottom())
     } else if width >= 260.0 * s {
         let lane = ((width-gap)*0.5).max(1.0);
         let top = device.bottom()+gap;
-        paint_deck_lines(ui,&p,rect.left(),top,lane,s,&left,false,0,0,&mut diagram_focus)
-            .max(paint_deck_lines(ui,&p,rect.left()+lane+gap,top,lane,s,&right,false,1,0,&mut diagram_focus))
+        paint_deck_lines(ui,&p,rect.left(),top,lane,s,&left,false,0,0,wide,&mut diagram_focus)
+            .max(paint_deck_lines(ui,&p,rect.left()+lane+gap,top,lane,s,&right,false,1,0,wide,&mut diagram_focus))
     } else {
-        let top = paint_deck_lines(ui,&p,rect.left(),device.bottom()+gap,width,s,&left,false,0,0,&mut diagram_focus);
-        paint_deck_lines(ui,&p,rect.left(),top+gap,width,s,&right,false,1,0,&mut diagram_focus)
+        let top = paint_deck_lines(ui,&p,rect.left(),device.bottom()+gap,width,s,&left,false,0,0,wide,&mut diagram_focus);
+        paint_deck_lines(ui,&p,rect.left(),top+gap,width,s,&right,false,1,0,wide,&mut diagram_focus)
     };
     let mut bottom = side_bottom + gap * 2.0;
-    if wide { bottom = bottom.max(rect.top()+width*0.30); }
+    if wide { bottom = bottom.max(rect.top()+width*VIEW_HANDHELD_LOWER_START_RATIO); }
     // Official five lower positions; only narrow layouts reflow into rows,
     // never compressing the text into overlapping columns.
     let groups = [(t!("D-Pad"), dpad),(t!("Left Stick"),ls),(t!("Gyro"),gyro),
@@ -1130,8 +1142,8 @@ fn paint_handheld_diagram_focused(ui: &Ui, rect: Rect, s: f32, group: Option<&Do
             let x = rect.left()+inset+index as f32*(col_w+gap);
             let head = DeckLine { key: None, text: (*heading).into(), heading: true, focusable: group.is_some() };
             let lane = 2 + chunk_index * cols + index;
-            let next = paint_deck_lines(ui,&p,x,bottom,col_w,s,std::slice::from_ref(&head),false,lane,0,&mut diagram_focus);
-            end = end.max(paint_deck_lines(ui,&p,x,next,col_w,s,rows,false,lane,1,&mut diagram_focus));
+            let next = paint_deck_lines(ui,&p,x,bottom,col_w,s,std::slice::from_ref(&head),false,lane,0,wide,&mut diagram_focus);
+            end = end.max(paint_deck_lines(ui,&p,x,next,col_w,s,rows,false,lane,1,wide,&mut diagram_focus));
         }
         bottom = end + gap;
     }
@@ -1203,6 +1215,76 @@ fn pill(
         && ui.clip_rect().contains_rect(rect) && !focus.moved && hit.activated
 }
 
+// The actual UIW81 pill was 207×58 px vs the reference 209×78.
+// Keep its proven width and apply the height/ink/top correction only to
+// these two surface tabs, not the other compact action/group pills.
+fn surface_tab_text(p:&egui::Painter,label:&str,width:f32,s:f32,ink:Color32)->std::sync::Arc<egui::Galley> {
+    let bold=w::font_bold(20.0*s);
+    let font=if p.fonts_mut(|f|f.families().contains(&bold.family)){bold}else{w::font(20.0*s)};
+    let mut job=egui::text::LayoutJob::default();
+    job.wrap.max_width=width.max(1.0);
+    job.wrap.overflow_character=None;
+    job.append(label,0.0,egui::TextFormat{font_id:font,color:ink,extra_letter_spacing:0.4*s,..Default::default()});
+    let galley=p.layout_job(job.clone());
+    if galley.size().x>job.wrap.max_width {
+        job.wrap.break_anywhere=true;
+        p.layout_job(job)
+    }else{galley}
+}
+
+fn surface_tab_top(top:f32,layout_top:f32,s:f32)->f32 {
+    let natural=top-4.0*s;
+    // Use the layout origin, not a temporary paint clip, so a scroll
+    // fragment cannot change the geometry recorded by the preceding pass.
+    // A scrolled page is not a sticky overlay. The host separately keeps
+    // an unscrolled tab above its genuine header boundary.
+    if top>=layout_top{natural.max(layout_top)}else{natural}
+}
+
+fn surface_tab(ui:&Ui,focus:&mut Focus,id:Id,rect:Rect,label:&str,active:bool,armed:bool,s:f32)->bool {
+    let hit=focus.item(ui,id,rect,ui.clip_rect(),Place::Page);
+    let p=ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let radius=paint::radius(rect.height()*0.5);
+    let ink=if active{SpPalette::FOCUS_INK}else{SpPalette::HIGH_EMPHASIS};
+    if active {
+        p.rect_filled(rect,radius,SpPalette::FOCUS_BG);
+    }else if hit.focused {
+        // Focus on the other tab is not a selected layout receipt.
+        p.rect_stroke(rect,radius,egui::Stroke::new((2.0*s).max(1.0),SpPalette::FOCUS_BG),egui::StrokeKind::Inside);
+    }
+    let text=surface_tab_text(&p,label,(rect.width()-12.0*s).max(1.0),s,ink);
+    paint::line_galley(&p,rect.center(),egui::Align2::CENTER_CENTER,label,text,ink);
+    if hit.focused{focus.hide_ring();}
+    armed&&ui.is_enabled()&&ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard()
+        &&ui.clip_rect().contains_rect(rect)&&!focus.moved&&hit.activated
+}
+
+// Keep the full actual provenance text and a touchable Back. On the
+// mapped page it follows the real diagram so names/status changes never
+// push the controller/callouts down. Back is never as tall as a long title.
+fn mapped_source_footer(ui:&Ui,focus:&mut Focus,left:f32,top:f32,width:f32,s:f32,gap:f32,
+    scope:ReadOnlyVisit,status:&str,armed:bool)->(f32,bool) {
+    let p=ui.painter();
+    let back_w=(96.0*s).min(width*0.38).max(1.0);
+    let back_label=t!("Back");
+    let back_h=(38.0*s).max(44.0).max(cfg_paint::summary_text(p,back_label,
+        (back_w-8.0*s).max(1.0),15.0*s,SpPalette::HIGH_EMPHASIS).size().y+8.0*s);
+    let stacked=width<260.0*s;
+    let info_w=if stacked{width}else{(width-back_w-gap).max(1.0)};
+    let info=cfg_paint::summary_text(p,status,info_w,14.0*s,SpPalette::GREYNEUTRAL_12);
+    let row_h=if stacked{info.size().y+gap+back_h}else{info.size().y.max(back_h)};
+    let back_pos=if stacked{pos2(left+(width-back_w)*0.5,top+info.size().y+gap)}
+        else{pos2(left,top+(row_h-back_h)*0.5)};
+    let back=Rect::from_min_size(back_pos,vec2(back_w,back_h));
+    let info_center=if stacked{pos2(left+width*0.5,top+info.size().y*0.5)}
+        else{pos2(left+back_w+gap+info_w*0.5,top+row_h*0.5)};
+    let source_rect=paint::line_galley(p,info_center,egui::Align2::CENTER_CENTER,status,info,SpPalette::GREYNEUTRAL_12);
+    p.rect_filled(back,paint::radius(4.0*s),SpPalette::GREYNEUTRAL_6);
+    let back_hit=pill(ui,focus,scope.back_id(),back,back_label,false,armed,s);
+    protect_view_binding_paint(ui,[source_rect,back],ui.clip_rect());
+    (top+row_h+gap,back_hit)
+}
+
 /// Shared by the production surface pills and the isolated shortcut fixture.
 fn surface_hint(pad: bool, groups: usize, next: bool) -> Option<&'static str> {
     if !pad { Some(if next { "F7" } else { "F6" }) }
@@ -1267,10 +1349,10 @@ pub(super) fn draw_selected(
         ui.input_mut(|input| input.smooth_scroll_delta.y += dy);
         ui.ctx().request_repaint();
     }
-    let mut y = top + 8.0 * s;
+    let mut y = surface_tab_top(top,ui.ctx().content_rect().top(),s);
     let p = ui.painter();
     let steam_skin = paint::is_steam_skin_ctx(ui.ctx());
-    let backdrop = Rect::from_min_max(pos2(clip.left(), top.max(clip.top())), clip.max);
+    let backdrop = Rect::from_min_max(pos2(clip.left(), y.min(top).max(clip.top())), clip.max);
     // The host owns the chrome. Fill only this actually clipped view body;
     // preserve any real save-failure notice painted immediately above top.
     if steam_skin && backdrop.is_positive() {
@@ -1279,9 +1361,9 @@ pub(super) fn draw_selected(
     let gap = (8.0*s).min(width*0.04).max(1.0);
     let cap_w = (46.0*s).min(width*0.15).max(1.0);
     let pill_w = (150.0*s).min(((width-2.0*cap_w-4.0*gap)*0.5).max(1.0));
-    let pill_h = [t!("Desktop"),t!("Gamepad")].iter().map(|label|
-        cfg_paint::summary_text(p,label,(pill_w-8.0*s).max(1.0),15.0*s,SpPalette::HIGH_EMPHASIS).size().y+8.0*s
-    ).fold((42.0*s).max(44.0),f32::max);
+    let labels=[t!("Desktop").to_uppercase(),t!("Gamepad").to_uppercase()];
+    let pill_h=labels.iter().map(|label|surface_tab_text(p,label,(pill_w-12.0*s).max(1.0),
+        s,SpPalette::HIGH_EMPHASIS).size().y+12.0*s).fold((56.0*s).max(44.0),f32::max);
     // Follow real input mode. With multiple groups the host's shoulders
     // navigate groups instead of surfaces; don't advertise a false shortcut
     // on the surface pills in that mode. The pills retain normal A/touch.
@@ -1304,9 +1386,9 @@ pub(super) fn draw_selected(
         }
     }
     let armed = armed && !drag_owned;
-    for (i,(surface,label)) in [(ViewSurface::Desktop,t!("Desktop")),(ViewSurface::Gamepad,t!("Gamepad"))].into_iter().enumerate() {
+    for (i,surface) in [ViewSurface::Desktop,ViewSurface::Gamepad].into_iter().enumerate() {
         let r = Rect::from_min_size(pos2(center_left+i as f32*(pill_w+gap),y),vec2(pill_w,pill_h));
-        if pill(ui,focus,scope.surface_id(surface),r,label,selection.surface==surface,armed,s)
+        if surface_tab(ui,focus,scope.surface_id(surface),r,&labels[i],selection.surface==surface,armed,s)
             && selection.surface!=surface {
             return (r.bottom()-top,Some(ViewLayoutIntent::SelectSurface(surface)));
         }
@@ -1366,28 +1448,29 @@ pub(super) fn draw_selected(
         }
         y+=h+gap;
     } else {
-        let back_w = (108.0*s).min(width*0.30).max(1.0);
-        let status_w = (width-back_w-gap).max(1.0);
-        let info = cfg_paint::summary_text(p,&status,status_w,14.0*s,SpPalette::GREYNEUTRAL_12);
-        let row_h = (36.0*s).max(44.0).max(info.size().y+4.0*s);
-        let back = Rect::from_min_size(pos2(left,y),vec2(back_w,row_h));
-        let hit = focus.item(ui,scope.back_id(),back,clip,Place::Page);
-        let color = if hit.focused { Color32::BLACK } else { SpPalette::HIGH_EMPHASIS };
-        if hit.focused { p.rect_filled(back,paint::radius(4.0*s),SpPalette::FOCUS_BG); focus.hide_ring(); }
-        paint::line(p,back.center(),egui::Align2::CENTER_CENTER,t!("Back"),w::font(15.0*s),color,(back_w-8.0*s).max(1.0));
-        if armed && clip.contains_rect(back) && !focus.moved && hit.activated {
-            return (back.bottom()-top,Some(ViewLayoutIntent::Back));
-        }
-        paint::line_galley(p,pos2(left+back_w+gap+status_w*0.5,y+row_h*0.5),
-            egui::Align2::CENTER_CENTER,&status,info,SpPalette::GREYNEUTRAL_12);
-        y += row_h+gap;
+        // One short source-kind cue above actual mapping, no duplicate
+        // variable-height title/Back block. The complete verified/preview
+        // source explanation remains below the diagram at every scale.
+        let cue=if preview_identity.is_some(){t!("Preview")}else{t!("Read-only")};
+        let info=cfg_paint::summary_text(p,cue,(width-2.0*gap).max(1.0),14.0*s,SpPalette::GREYNEUTRAL_12);
+        let lead=(if group_count<=1&&width>=760.0*s{48.0*s}else{24.0*s}).max(info.size().y+8.0*s);
+        paint::line_galley(p,pos2(left+width*0.5,y+lead*0.5),egui::Align2::CENTER_CENTER,
+            cue,info,SpPalette::GREYNEUTRAL_12);
+        y+=lead;
     }
     if let Some(group) = group.filter(|_| group_count>1) {
         let progress=format!("{} / {} · {}",selection.group+1,group_count,group.caption());
         let side=(76.0*s).min(width*0.20).max(1.0);
         let title_w=(width-2.0*side-2.0*gap).max(1.0);
         let title=cfg_paint::summary_text(p,&progress,title_w,15.0*s,SpPalette::HIGH_EMPHASIS);
-        let h=(38.0*s).max(44.0).max(title.size().y+4.0*s);
+        // Source identity strings can vary between already-parsed sets.
+        // Reserve their widest actual wrapped band once for this document
+        // so switching between its long and short group names is stable.
+        let max_title_h=(0..group_count).filter_map(|index|doc.and_then(|d|d.group(
+            ViewSelection{group:index,..selection})).map(|g|format!("{} / {} · {}",index+1,group_count,g.caption())))
+            .map(|label|cfg_paint::summary_text(p,&label,title_w,15.0*s,SpPalette::HIGH_EMPHASIS).size().y)
+            .fold(title.size().y,f32::max);
+        let h=(38.0*s).max(44.0).max(max_title_h+4.0*s);
         for (next,x) in [(false,left),(true,left+width-side)] {
             let label = if snapshot.pad_input { if next { "RB" } else { "LB" } }
                 else if next { "›" } else { "‹" };
@@ -1401,7 +1484,8 @@ pub(super) fn draw_selected(
             &progress,title,SpPalette::HIGH_EMPHASIS);
         y += h+gap;
     }
-    let diagram=Rect::from_min_size(pos2(left,y+gap),vec2(width,(width*0.30).max(1.0)));
+    let diagram_ratio=if doc.and_then(|d|d.kind)==Some(SummaryDeviceKind::SteamDeck){VIEW_HANDHELD_LOWER_START_RATIO}else{0.30};
+    let diagram=Rect::from_min_size(pos2(left,y+gap),vec2(width,(width*diagram_ratio).max(1.0)));
     if show_diagram {
         y = match (doc.and_then(|doc|doc.kind),group) {
             (Some(kind),Some(group)) => paint_document_diagram_focused(
@@ -1411,6 +1495,9 @@ pub(super) fn draw_selected(
             _ => paint::wrapped(p,pos2(left,y),t!("Controller"),w::font(16.0*s),
                 SpPalette::GREYNEUTRAL_12,width,usize::MAX).bottom(),
         } + gap;
+        let (footer_bottom,back)=mapped_source_footer(ui,focus,left,y,width,s,gap,scope,&status,armed);
+        y=footer_bottom;
+        if back{return (y-top,Some(ViewLayoutIntent::Back));}
     }
     let mut selected_rows: Vec<Row> = Vec::new();
     if let Some(group) = group {
@@ -2072,6 +2159,137 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w52_view_tabs_and_source_footer_use_stable_actual_geometry() {
+        let scope=visit();
+        let choice=BindingChoice::Auto;
+        let selection=ViewSelection::default();
+        let mut short_doc=LayoutDocument::parse(W26_LAYOUT).unwrap();
+        short_doc.set_title("Fixture short layout");
+        let mut long_doc=short_doc.clone();
+        let long_request=format!("{} REAL-SOURCE-END","Very long synthetic title 界 ".repeat(4));
+        long_doc.set_title(&long_request);
+        let long_name=long_doc.title().unwrap().to_owned();
+        assert!(long_name.len()>60);
+        let short=ViewLayoutSnapshot::from_resolved_snapshot(scope,"Fixture",&choice,Some(&short_doc),None,None,None,"en").unwrap();
+        let long=ViewLayoutSnapshot::from_resolved_snapshot(scope,"Fixture",&choice,Some(&long_doc),None,None,None,"en").unwrap();
+        let mut empty=ViewLayoutSnapshot::from_snapshot(scope,"Fixture",&choice,None,None,None,"en").unwrap();
+        empty.set_source_read(Some(super::super::ReadState::Missing));
+        empty.set_browse_available(true);
+        for (width,scale) in [(1788.0,1.38),(620.0,1.5),(340.0,1.5)] {
+            let ctx=egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(width+20.0,8000.0));
+            let top=91.0;
+            let tab=scope.surface_id(ViewSurface::Gamepad);
+            let render=|snapshot:&ViewLayoutSnapshot,focused:Id|{
+                let mut focus=Focus::default();
+                focus.current=Some(focused);
+                let mut measured=None;
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                    focus.begin(ui,None,false);
+                    let (h,intent)=draw_selected(ui,&mut focus,10.0,top,width,scale,scope,snapshot,&choice,
+                        selection,false,true);
+                    assert_eq!(intent,None);
+                    assert!(h>56.0*scale);
+                    measured=focus.focused().map(|(r,_)|r);
+                });
+                out.textures_delta.clear();
+                (measured.expect("actual retained focus slot"),out.shapes)
+            };
+            let (tab_short,short_shapes)=render(&short,tab);
+            let(tab_long,long_shapes)=render(&long,tab);
+            let(tab_empty,empty_shapes)=render(&empty,tab);
+            assert_eq!(tab_short,tab_long);
+            assert_eq!(tab_short,tab_empty,"mapping status cannot move surface selector");
+            assert!(tab_short.height()>=56.0*scale&&tab_short.width()<=150.0*scale+0.01);
+            assert!(screen.contains_rect(tab_short));
+            assert!((tab_short.top()-surface_tab_top(top,0.0,scale)).abs()<0.02);
+            let face=t!("Face Buttons");
+            let named_y=|shapes:&[egui::epaint::ClippedShape],label:&str|shapes.iter().find_map(|shape|match &shape.shape{
+                egui::Shape::Text(t) if t.galley.text().contains(label)=>Some(t.pos.y),_=>None
+            });
+            let face_short=named_y(&short_shapes,face).expect("real diagram callouts");
+            assert_eq!(Some(face_short),named_y(&long_shapes,face));
+            assert!(named_y(&empty_shapes,face).is_none(),"no invented diagram in empty");
+            assert!(named_y(&empty_shapes,t!("No source layout")).is_some());
+            assert!(named_y(&empty_shapes,t!("Browse Layouts")).is_some());
+            // Full actual source name still paints, after the diagram rather than
+            // stretching its top anchor. Back uses its own compact measured hit.
+            assert!(named_y(&long_shapes,&long_name).expect("complete long source")>face_short);
+            let (back_short,_)=render(&short,scope.back_id());
+            let (back_long,_)=render(&long,scope.back_id());
+            assert!((back_short.height()-back_long.height()).abs()<0.02);
+            assert!(back_short.top()>face_short&&back_long.top()>face_short);
+            assert!(back_long.height()<=56.0*scale+1.0);
+            let selected_label=t!("Gamepad").to_uppercase();
+            let text=long_shapes.iter().find_map(|shape|match &shape.shape{
+                egui::Shape::Text(t) if t.galley.text()==selected_label=>Some((shape.clip_rect,t)),
+                _=>None,
+            }).expect("actual tab ink");
+            assert!(tab_long.contains_rect(text.0));
+            assert_eq!(text.1.galley.text(),selected_label);
+            assert!(text.1.galley.job.wrap.max_width<=tab_long.width());
+        }
+        // Unscrolled geometry cannot paint through a safe layout top, and
+        // cropped/scrolled content never silently becomes a sticky selector.
+        assert_eq!(surface_tab_top(90.0,90.0,1.5),90.0);
+        assert_eq!(surface_tab_top(20.0,90.0,1.5),14.0);
+        assert_eq!(short_doc.title(),Some("Fixture short layout"));
+        assert_eq!(long_doc.title(),Some(long_name.as_str()));
+    }
+
+    #[test]
+    fn w52_view_surface_tab_touch_uses_real_taller_hit_and_distinct_selection() {
+        use egui::{Event,Modifiers,PointerButton};
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let scope=visit();
+        let choice=BindingChoice::Auto;
+        let selection=ViewSelection::default();
+        let mut snapshot=ViewLayoutSnapshot::from_snapshot(scope,"Fixture",&choice,None,None,None,"en").unwrap();
+        snapshot.set_source_read(Some(super::super::ReadState::Missing));
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(620.0,900.0));
+        let left=scope.surface_id(ViewSurface::Desktop);
+        let mut focus=Focus::default();
+        focus.current=Some(left);
+        let render=|focus:&mut Focus,events:Vec<Event>,armed|{
+            let mut result=None;
+            let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),events,..Default::default()},|ui|{
+                focus.begin(ui,None,false);
+                let (_,intent)=draw_selected(ui,focus,10.0,30.0,600.0,1.5,scope,&snapshot,&choice,
+                    selection,false,armed);
+                result=intent;
+            });
+            output.textures_delta.clear();
+            (result,output.shapes)
+        };
+        let (none,shapes)=render(&mut focus,vec![],true);
+        assert_eq!(none,None);
+        let rect=focus.focused().expect("actual desktop tab focus").0;
+        assert!(rect.height()>=84.0&&screen.contains_rect(rect));
+        // Focus alone has a bordered, unfilled tab; only the actual
+        // selected pill has the white receipt background.
+        assert!(!shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Rect(r)
+            if r.rect==rect&&r.fill==SpPalette::FOCUS_BG)));
+        assert!(shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Rect(r)
+            if r.fill==SpPalette::FOCUS_BG&&r.rect.left()>rect.right())));
+        let pos=rect.center();
+        let edge=|pressed|Event::PointerButton{pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+        assert_eq!(render(&mut focus,vec![Event::PointerMoved(pos)],true).0,None);
+        assert_eq!(render(&mut focus,vec![edge(true)],true).0,None);
+        assert_eq!(render(&mut focus,vec![edge(false)],true).0,Some(ViewLayoutIntent::SelectSurface(ViewSurface::Desktop)));
+
+        let mut wrapped=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            let text="A VERY LONG LOCALIZED SURFACE LABEL";
+            let galley=surface_tab_text(ui.painter(),text,90.0,1.5,SpPalette::HIGH_EMPHASIS);
+            assert_eq!(galley.text(),text);
+            assert!(galley.rows.len()>1&&galley.size().x<=90.5);
+            assert!(galley.job.wrap.overflow_character.is_none());
+        });
+        wrapped.textures_delta.clear();
     }
 
     #[test]
