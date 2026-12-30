@@ -2898,4 +2898,58 @@ mod tests {
         assert_eq!(inspect(&s, owned_app).availability, Availability::Available { free_copies: 2, total_copies: 3 });
         assert_eq!(known_family_play_block(&s, owned_app), None);
     }
+
+    #[test]
+    fn w53_m28y_occupied_holder_multicopy_counts_app_switch_and_offline_boundaries() {
+        let app_a = 920;
+        let app_b = 921;
+        let status = make_family(
+            43,
+            &[7, 8, 9, 10, 11],
+            vec![
+                SharedApp { app_id: app_a, owners: vec![8, 9, 10], ..Default::default() },
+                SharedApp { app_id: app_b, owners: vec![8, 9], ..Default::default() },
+            ],
+            vec![(app_a, 8)],
+        );
+        let mut s = logged_in_state(7, status);
+        s.launch_epoch = 17;
+        s.link = Link::Online;
+        let report = |app_id, playing_members| Event::FamilyRunningApps {
+            steam_id: 7, family_id: 43, apps: vec![FamilyRunningApp { app_id, playing_members }],
+        };
+
+        // App A has 3 copies, preferred 8 occupied by member 11, copy 9 occupied by member 10 -> 1 of 3 free.
+        s.apply(&report(app_a, vec![
+            FamilyPlayingMember { member: 11, owner: 8 },
+            FamilyPlayingMember { member: 10, owner: 9 },
+        ]));
+        let st_a = inspect(&s, app_a);
+        assert_eq!(st_a.copy_counts(), Some((1, 3)));
+        assert!(matches!(st_a.conflict(), Some(LenderConflict::PreferredLenderBusy {
+            lender: 8, active_player: 11, free_copies: 1, total_copies: 3
+        })));
+        let occ_a = copy_occupancy(&s, app_a).unwrap();
+        assert_eq!(occ_a.reported_holder(8), Some(11));
+        assert_eq!(occ_a.reported_holder(9), Some(10));
+        assert_eq!(occ_a.reported_holder(10), None);
+        assert_eq!(occ_a.copy_use(10), CopyUse::NotInUseByOther);
+
+        // Switching to App B never inherits App A's occupied state or recheck offer.
+        assert_eq!(inspect(&s, app_b).availability, Availability::Unknown);
+        assert!(copy_occupancy(&s, app_b).is_none());
+        let offer_a = FamilyRecheckOffer::current(&s, app_a).expect("borrowed busy offer for app A");
+        assert!(FamilyRecheckOffer::current(&s, app_b).is_none());
+        s.apply(&report(app_b, vec![]));
+        assert_eq!(inspect(&s, app_b).copy_counts(), Some((2, 2)));
+        assert_eq!(inspect(&s, app_a).copy_counts(), Some((1, 3)));
+        assert!(offer_a.matches(&s));
+
+        // Offline transition redacts live occupancy and counts while keeping licensing strict.
+        s.apply(&Event::Link(Link::Offline));
+        assert_eq!(inspect(&s, app_a).availability, Availability::Offline);
+        assert_eq!(inspect(&s, app_a).copy_counts(), None);
+        assert!(copy_occupancy(&s, app_a).is_none());
+        assert!(!offer_a.matches(&s));
+    }
 }

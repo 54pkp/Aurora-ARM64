@@ -1627,4 +1627,55 @@ mod tests {
         let game = rows.iter().find_map(|(l, v)| (l == "Shared fixture").then_some(v.as_str())).unwrap();
         assert_eq!(game, "2 copies · Copy use not verified");
     }
+
+    #[test]
+    fn w53_m28y_multicopy_remaining_counts_app_isolation_and_offline_readonly() {
+        let ctx = egui::Context::default();
+        let now = FamilyReceiptStamp::now();
+        let mut state = State::default();
+        let mut page = FamilyReadout::default();
+        apply(&mut page, &mut state, login(7), None, now);
+        apply(&mut page, &mut state, Event::Link(Link::Online), None, now);
+        apply(&mut page, &mut state, Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) }, None, now);
+        let mut status = fixture("Multi Copy Game", 7);
+        let group = status.family.as_mut().unwrap();
+        group.members.push(FamilyMember { steam_id: 10, role: FamilyRole::Adult, ..Default::default() });
+        group.shared[0].owners = vec![7, 9, 10];
+        group.shared.push(SharedApp {
+            app_id: 72, name: "Solo Borrowed Game".into(), owners: vec![9], excluded: false,
+        });
+        apply(&mut page, &mut state, Event::Family { steam_id: 7, result: Ok(status) }, Some(now), now);
+
+        apply(&mut page, &mut state, Event::FamilyRunningApps {
+            steam_id: 7,
+            family_id: 41,
+            apps: vec![
+                model::FamilyRunningApp {
+                    app_id: 71,
+                    playing_members: vec![model::FamilyPlayingMember { member: 10, owner: 9 }],
+                },
+                model::FamilyRunningApp {
+                    app_id: 72,
+                    playing_members: vec![model::FamilyPlayingMember { member: 10, owner: 9 }],
+                },
+            ],
+        }, None, now);
+
+        let rows = english(|| page.rows(&ctx, &state, now));
+        assert!(rows.contains(&(
+            "Multi Copy Game".into(),
+            "3 copies · 1 in use by other family members\nCopies not in use by other family members: 2 of 3".into(),
+        )));
+        assert!(rows.contains(&(
+            "Solo Borrowed Game".into(),
+            "1 copy · 1 in use by other family members\nCopies not in use by other family members: 0 of 1".into(),
+        )));
+
+        // Offline switches to read-only status, clears previous occupancy/counts, and disallows refresh.
+        apply(&mut page, &mut state, Event::Link(Link::Offline), None, now);
+        assert!(!page.begin_refresh(&state, now, true));
+        let offline_rows = english(|| page.rows(&ctx, &state, now));
+        assert_eq!(offline_rows, vec![("Family data".into(), "Connect to Steam to manage your family.".into())]);
+        assert!(!offline_rows.iter().any(|(l, v)| l.contains("Multi Copy") || v.contains("in use")));
+    }
 }
