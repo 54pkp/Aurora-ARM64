@@ -54,6 +54,7 @@ mod store_editions;
 mod store_shelf;
 mod friends_voice;
 mod group_voice;
+pub(super) use friends_voice::{qam_party_media, qam_party_name};
 pub(super) mod account_privacy;
 
 /// The physical B host and touch cancellation share the same scoped pending

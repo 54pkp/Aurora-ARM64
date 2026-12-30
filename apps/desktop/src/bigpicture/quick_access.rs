@@ -7304,7 +7304,7 @@ fn show_with_geometry(
                 ppp.to_bits(), s.to_bits()));
         let action = drawer.voice_view.as_ref().and_then(|view|
             voice::paint(&mut rows, &mut drawer.voice_controls, owner, view, &f.app.state, now,
-                presented, can_act));
+                presented, can_act, !matches!(bp.page(), Page::Voice(..))));
         if let Some(action) = action
             && let Some(effect) = action.dispatch(&f.app.client, &f.app.state, rows.ui, now)
         {

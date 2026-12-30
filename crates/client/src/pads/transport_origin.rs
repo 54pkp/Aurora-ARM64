@@ -214,6 +214,17 @@ mod native {
 
         pub(crate) fn observation(&self) -> Option<Observation> { self.observation }
 
+        /// A live SDL handle with an exact event path can prove inventory
+        /// identity, not evdev fd ownership. Recycled bindings stay retired.
+        pub(crate) fn sdl_platform_event(&self, path: &Path, now: Instant) -> Option<EventEndpoint> {
+            let identity = self.identity.as_ref()?;
+            let age = now.checked_duration_since(self.observation?.checked_at)?;
+            (age < MAX_AGE && path.parent() == Some(Path::new("/dev/input"))
+                && path.file_name() == identity.event.file_name()
+                && identity.input.starts_with("/sys/devices/platform"))
+                .then(|| EventEndpoint(identity.clone()))
+        }
+
         /// Compare a currently FD-backed input binding against an opaque
         /// source inventory witness. No new I/O or identity disclosure.
         pub(crate) fn matches_open_endpoint(&self, endpoint: &EventEndpoint, now: Instant) -> bool {
@@ -239,6 +250,23 @@ mod native {
             b.accept(Some((identity.clone(), TransportOrigin::Virtual)), at);
             let witnessed = EventEndpoint(identity.clone());
             assert!(b.matches_open_endpoint(&witnessed, at));
+            // A path-only SDL inventory witness must not become an fd receipt.
+            let physical_input = PathBuf::from("/sys/devices/platform/test/input/input9");
+            let mut physical = identity.clone();
+            physical.event = physical_input.join("event9");
+            physical.input = physical_input;
+            let mut sdl = Binding { identity: Some(physical.clone()), observation: None, fd_backed: false };
+            sdl.accept(Some((physical.clone(), TransportOrigin::Unknown)), at);
+            let node = EventEndpoint(physical);
+            assert!(sdl.sdl_platform_event(Path::new("/dev/input/event9"), at).as_ref() == Some(&node));
+            assert!(!sdl.matches_open_endpoint(&node, at));
+            assert!(sdl.sdl_platform_event(Path::new("/dev/input/event8"), at).is_none());
+            assert!(sdl.sdl_platform_event(Path::new("/dev/hidraw9"), at).is_none());
+            assert!(sdl.sdl_platform_event(Path::new("/dev/input/event9"), at + MAX_AGE).is_none());
+            assert!(b.sdl_platform_event(Path::new("/dev/input/event9"), at).is_none()); // virtual
+            sdl.retire();
+            assert!(sdl.sdl_platform_event(Path::new("/dev/input/event9"), at).is_none());
+
             let copied=b.clone();
             assert_eq!(copied.observation(),b.observation());
             assert!(!copied.matches_open_endpoint(&witnessed,at),"inventory copy owns no fd");

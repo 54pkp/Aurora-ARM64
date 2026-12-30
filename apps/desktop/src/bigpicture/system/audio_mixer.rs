@@ -876,6 +876,9 @@ fn parse_pulse_streams(raw: &str, require_channels: bool) -> PulseStreamSample {
         // An invalid/conflicting process claim may keep a row in the inventory,
         // but its levels cannot be published as evidence for an app.
         let level_identity_ok = !internal
+            // A conflicting or malformed game claim is not an untagged track.
+            // Keep its label and competition evidence, but no gain/mute proof.
+            && explicit_game != Some(None)
             && secure_pid != Some(None)
             && (secure_pid.is_some() || client_pid != Some(None));
         let observed_mute = level_identity_ok.then_some(muted.flatten()).flatten();
@@ -2333,7 +2336,23 @@ fn settings_stream_route_key(row: &serde_json::Value, props: &serde_json::Value)
         None => 0,
         Some(pid) => u32::try_from(settings_audio_serial(pid)?).ok().filter(|pid| *pid > 1)?,
     };
-    Some(format!("{SETTINGS_STREAM_ROUTE_PREFIX}{sink}/{client}/{secure_pid}"))
+    // A launcher/compatibility host can keep its client, PID, sink-input and
+    // display name while handing playback to another title. A structured
+    // game claim can only narrow this route, never authorize it by itself.
+    let mut game = None;
+    for key in ["steam.app_id", "SteamAppId", "application.steam_app_id"] {
+        if let Some(value) = props.get(key) {
+            let id = u32::try_from(settings_audio_serial(value)?).ok()?;
+            if game.replace(id).is_some_and(|prior| prior != id) {
+                return None;
+            }
+        }
+    }
+    let route = format!("{SETTINGS_STREAM_ROUTE_PREFIX}{sink}/{client}/{secure_pid}");
+    Some(match game {
+        Some(id) => format!("{route}/steam/{id}"),
+        None => route,
+    })
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -2378,10 +2397,14 @@ pub(in crate::bigpicture) fn settings_audio_nodes(
         } else {
             name.to_owned()
         };
+        let binary_label = if kind == SettingsAudioKind::Stream { prop("application.process.binary") } else { None };
         let label = [row["description"].as_str(), prop("application.name"), prop("media.name"),
-            prop("device.description"), row["name"].as_str()].into_iter().flatten()
-            .find(|text| !text.trim().is_empty()).unwrap_or("").chars()
-            .filter(|c| !c.is_control()).take(120).collect();
+            prop("device.description"), row["name"].as_str(), binary_label]
+            .into_iter().flatten().find_map(|text| {
+                let clean = text.trim().chars().filter(|c| !c.is_control()).take(120).collect::<String>();
+                let clean = clean.trim();
+                (!clean.is_empty()).then(|| clean.to_owned())
+            }).unwrap_or_default();
         let volume = row["volume"].as_object().filter(|channels| !channels.is_empty())
             .and_then(|channels| {
                 let values = channels.values().map(|entry| {
@@ -3172,6 +3195,28 @@ mod w47_pulse_track_tests {
     }
 
     #[test]
+    fn w52_stream_owner_conflicting_claims_do_not_publish_qam_levels() {
+        let player = input("40", 101, &["74"], false);
+        let sibling = input("41", 103, &["75"], true);
+        for tag in ["102", "bad", "0", "4294967296"] {
+            let raw = format!("{player}\t\tSteamAppId = \"{tag}\"\n{sibling}");
+            let tracks = parse_pulse_stream_sample(&raw);
+            assert_eq!(tracks.streams.len(), 2);
+            let row = &tracks.streams[0];
+            assert!(row.pulse_receipt.is_some());
+            assert!(row.observed_pulse_volume().is_none() && row.observed_pulse_mute().is_none());
+            assert!(!tracks.gains.contains_key("40"));
+            assert_eq!(tracks.streams[1].observed_pulse_mute(), Some(true));
+            assert!(tracks.gains["41"].command("41", 60, 100).is_some());
+        }
+        let raw = format!("{player}\t\tSteamAppId = \"101\"\n{sibling}");
+        let valid = parse_pulse_stream_sample(&raw);
+        assert_eq!(valid.streams[0].observed_pulse_volume(), Some(50));
+        assert_eq!(valid.streams[0].observed_pulse_mute(), Some(false));
+        assert!(valid.gains["40"].command("40", 60, 100).is_some());
+    }
+
+    #[test]
     fn w47_track_receipt_separates_same_pid_and_route_generations_from_levels() {
         let raw = format!(
             "{}{}",
@@ -3312,6 +3357,70 @@ mod w52_device_volume_grace_tests {
             assert_eq!((current.nodes[count].volume, current.nodes[count].mute), (Some(50), Some(false)));
             assert!(request.command_if_fresh(&current).is_none());
             assert!(!request.confirmed(&current));
+        }
+    }
+
+    #[test]
+    fn w52_stream_owner_shared_host_handoff_retires_queued_gain_and_mute() {
+        let mut original = stream(40, 74, 9, 31, 19);
+        original["properties"]["steam.app_id"] = json!("101");
+        let current = snapshot(&[original.clone()], SERVER);
+        let target = current.nodes[0].target.clone();
+        let gain = SettingsAudioRequest { target: target.clone(),
+            edit: SettingsAudioEdit::Gain { was: 50, to: 60, muted: false } };
+        let mute = SettingsAudioRequest { target,
+            edit: SettingsAudioEdit::Mute { was: false, to: true } };
+
+        // Equivalent aliases and harmless title changes keep the same native owner.
+        let mut same = original.clone();
+        same["properties"].as_object_mut().unwrap().remove("steam.app_id");
+        same["properties"]["SteamAppId"] = json!(101);
+        same["properties"]["application.steam_app_id"] = json!("101");
+        same["properties"]["application.name"] = json!("Renamed player");
+        let exact = snapshot(&[same.clone()], SERVER);
+        assert_eq!(gain.command_if_fresh(&exact).unwrap(), ["set-sink-input-volume", "40", "60%"]);
+        assert_eq!(mute.command_if_fresh(&exact).unwrap(), ["set-sink-input-mute", "40", "1"]);
+
+        let mut next = original.clone();
+        next["properties"]["steam.app_id"] = json!(102);
+        let mut absent = original.clone();
+        absent["properties"].as_object_mut().unwrap().remove("steam.app_id");
+        let mut switched = original.clone();
+        switched["sink"] = json!(17);
+        let mut restarted = original.clone();
+        restarted["properties"]["object.serial"] = json!(75);
+        for (mut row, valid) in [(same, true), (next, false), (absent, false),
+                                  (switched, false), (restarted, false)] {
+            let fresh = snapshot(&[row.clone()], SERVER);
+            assert_eq!(fresh.nodes[0].target.menu_key() == gain.target.menu_key(), valid);
+            assert_eq!(gain.command_if_fresh(&fresh).is_some(), valid);
+            assert_eq!(mute.command_if_fresh(&fresh).is_some(), valid);
+            row["volume"]["mono"]["value_percent"] = json!("60%");
+            assert_eq!(gain.confirmed(&snapshot(&[row.clone()], SERVER)), valid);
+            row["mute"] = json!(true);
+            assert_eq!(mute.confirmed(&snapshot(&[row], SERVER)), valid);
+        }
+    }
+
+    #[test]
+    fn w52_stream_owner_bad_claim_is_display_only_and_does_not_hide_sibling() {
+        let mut bad = stream(40, 74, 9, 31, 19);
+        bad["description"] = json!("\u{7} ");
+        bad["properties"]["steam.app_id"] = json!(101);
+        let mut sibling = stream(41, 75, 17, 32, 20);
+        sibling["properties"]["application.name"] = json!(" ");
+        sibling["properties"]["application.process.binary"] = json!("game-bin");
+        for conflict in [json!(102), json!("bad"), json!(0), json!(4294967296_u64), Value::Null] {
+            bad["properties"]["SteamAppId"] = conflict;
+            let rows = snapshot(&[bad.clone(), sibling.clone()], SERVER);
+            let a = &rows.nodes[0];
+            let b = &rows.nodes[1];
+            assert_eq!(a.label, "Player");
+            assert!(a.target.name.is_empty() && a.volume.is_none() && a.mute.is_none());
+            assert_eq!((&*b.label, b.volume, b.mute), ("game-bin", Some(50), Some(false)));
+            let request = SettingsAudioRequest { target: b.target.clone(),
+                edit: SettingsAudioEdit::Mute { was: false, to: true } };
+            assert_eq!(request.command_if_fresh(&rows).unwrap(), ["set-sink-input-mute", "41", "1"]);
         }
     }
 
