@@ -203,6 +203,7 @@ struct OptionRow {
 // 280 CSS minimum. No checkmark column or unrelated popup dimensions.
 fn settings_metrics(
     p: &Painter, screen: Rect, options: &[&str], css: f32, access: PickerAccess, min_hit: f32,
+    submenu: Option<usize>,
 ) -> Option<gap5_geometry::PickerMetrics> {
     if !screen.is_finite() || !css.is_finite() || css <= 0.0
         || screen.width() < 2.0 * min_hit || screen.height() < min_hit {
@@ -210,9 +211,13 @@ fn settings_metrics(
     }
     let font_size = 16.0 * css * super::settings_paint::text_scale_factor(access.text_pct);
     if !font_size.is_finite() || font_size <= 0.0 { return None; }
-    let label_width = options.iter().map(|label|
-        p.layout_no_wrap((*label).into(), w::font(font_size), Color32::WHITE).size().x
-    ).fold(0.0_f32, f32::max);
+    let label_width = options.iter().enumerate().map(|(i,label)| {
+        let ink=p.layout_no_wrap((*label).into(),w::font(font_size),Color32::WHITE).size().x;
+        // More has a 16 CSS icon, 4 CSS right inset and 6 CSS gap
+        // instead of the ordinary 14 CSS right padding. Reserve only
+        // the additional 12 CSS; all other native sheet rows are unchanged.
+        ink + if submenu == Some(i) {12.0*css} else {0.0}
+    }).fold(0.0_f32, f32::max);
     let gutter = (8.0 * css).min((screen.width() - 2.0 * min_hit) * 0.5);
     let padding = 14.0 * css;
     let width = (label_width + 2.0 * padding).max(280.0 * css)
@@ -289,8 +294,18 @@ pub(crate) fn show_settings_options(
     ui: &Ui, focus: &mut Focus, screen: Rect, id: Id, options: &[&str],
     selected: Option<usize>, css: f32, scale: f32, cancel: Option<usize>,
 ) -> SpDropdownOutcome {
+    show_settings_catalog(ui, focus, screen, id, options, selected, css, scale, None, cancel)
+}
+
+/// Nested Settings catalogue: More is a navigation row, not a saved option,
+/// and a child deliberately has neither More nor a fictitious Cancel row.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn show_settings_catalog(
+    ui: &Ui, focus: &mut Focus, screen: Rect, id: Id, options: &[&str],
+    selected: Option<usize>, css: f32, scale: f32, submenu: Option<usize>, cancel: Option<usize>,
+) -> SpDropdownOutcome {
     show_catalog_impl(ui, focus, screen, id, Menu::Proton, options, selected, css, scale, "",
-        None, cancel, true)
+        submenu, cancel, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -316,7 +331,7 @@ fn show_catalog_impl(
     let access = PickerAccess::from_ui(ui);
     let p = ui.painter();
     let metrics = if settings {
-        settings_metrics(p, screen, options, unit, access, min_hit)
+        settings_metrics(p, screen, options, unit, access, min_hit, submenu)
     } else {
         gap5_geometry::picker_metrics(menu, screen.width(), screen.height(), unit, access.text_pct, min_hit)
     };
@@ -362,10 +377,17 @@ fn show_catalog_impl(
         let left = if !settings && menu == Menu::Gyro && i > 0 && i + 1 < n {
             (99.0 * unit).min(metrics.width * 0.20).max(pad)
         } else { pad };
-        let text_width = if settings { metrics.width - left - pad }
-            else { metrics.width - left - pad - check_size - pad * 0.4 };
+        let text_width = if settings {
+            let right = if submenu == Some(i) { (26.0*unit).min(metrics.width*0.30).max(pad) } else { pad };
+            metrics.width - left - right
+        } else { metrics.width - left - pad - check_size - pad * 0.4 };
         let galley = wrapped_label(p, label, font.clone(), text_width, max_lines);
-        let natural = if settings { 48.0 * unit } else { menu.height(i, n) * unit };
+        let natural = if settings {
+            // Official resolution parent More measures 48.5 CSS instead of
+            // the 48 CSS value/Cancel rows. The same wrapped/min-hit floor
+            // still owns the shape and pointer rectangle at small scales.
+            (if submenu == Some(i) { 48.5 } else { 48.0 }) * unit
+        } else { menu.height(i, n) * unit };
         OptionRow {
             height: gap5_geometry::picker_row_height(
                 natural, galley.size().y, y_pad, min_hit, max_view_height,
@@ -482,11 +504,18 @@ fn show_catalog_impl(
         let hit = focus.item(ui, row_id(i), rect,
             if target_fits && !scrolling { body } else { Rect::NOTHING }, Place::Page);
         if let Some(response) = &hit.response {
-            response.widget_info(|| egui::WidgetInfo::selected(
-                if submenu == Some(i) || cancel == Some(i) { egui::WidgetType::Button }
-                else { egui::WidgetType::RadioButton },
-                ui.is_enabled(), selected == Some(i), *label,
-            ));
+            response.widget_info(|| {
+                let navigation = submenu == Some(i) || cancel == Some(i);
+                if settings && submenu == Some(i) {
+                    // Parent focus may stand on More for a saved child value,
+                    // but never represent that navigation as a saved radio.
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), *label)
+                } else {
+                    egui::WidgetInfo::selected(
+                        if navigation { egui::WidgetType::Button } else { egui::WidgetType::RadioButton },
+                        ui.is_enabled(), selected == Some(i), *label)
+                }
+            });
         }
         if hit.activated && !scrolling && !wheel_reflow {
             let pointer_pick = hit.response.as_ref().is_some_and(|response| response.clicked());
@@ -523,10 +552,18 @@ fn show_catalog_impl(
         if submenu == Some(i) {
             // Navigation-only, even when selectedWithin is true. Leave the
             // separate real value check to the chosen child entry.
-            let center = pos2(rect.right() - pad - check_size * 0.25, rect.center().y);
-            let half = check_size * 0.22;
+            let (center, half, stroke) = if settings {
+                // Reference More row SVG lives in a 16×14 CSS box, four CSS
+                // from the right. Paint the little chevron inside that box;
+                // its reserved ink budget is not another action/hit target.
+                let size=(16.0*unit).min(rect.width()*0.18).min(rect.height()*0.50);
+                (pos2(rect.right()-4.0*unit-size*0.5,rect.center().y),size*0.22,
+                    Stroke::new((1.5*unit).max(1.0),ink))
+            } else {
+                (pos2(rect.right()-pad-check_size*0.25,rect.center().y),check_size*0.22,
+                    Stroke::new((unit*2.5).max(1.0),ink))
+            };
             let tip = center + vec2(half, 0.0);
-            let stroke = Stroke::new((unit * 2.5).max(1.0), ink);
             label_painter.line_segment([center + vec2(-half, -half), tip], stroke);
             label_painter.line_segment([tip, center + vec2(-half, half)], stroke);
         } else if checked && !settings {
@@ -622,6 +659,68 @@ mod tests {
             }
             assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
                 if t.galley.job.text == icons::CHECK)), "no independent selection check glyph");
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_settings_native_game_catalogue_more_has_own_arrow_row_and_terminal_fence() {
+        let rows=["Native","1920x1080","1600x900","1280x720","1024x576","800x450","640x360","More options","Cancel"];
+        let full=Rect::from_min_size(Pos2::ZERO,vec2(1600.,1050.));
+        for (s,ppp,text_pct) in [(1.,1.,100),(1.25,1.,125),(1.42,1.42,100),(1.5,1.42,150)] {
+            let ctx=test_context();
+            ctx.options_mut(|opts| opts.max_passes=1.try_into().unwrap());
+            super::super::settings_paint::publish_native_text_scale(&ctx,text_pct);
+            let key=Id::unique("settings-game-catalogue");
+            let mut focus=Focus::default();
+            let raw=||{
+                let mut raw=egui::RawInput{screen_rect:Some(full),focused:true,..Default::default()};
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point=Some(ppp);
+                raw
+            };
+            let mut output=ctx.run_ui(raw(),|ui|{
+                focus.begin_drawer(ui,None,false,|_|false,false);
+                assert_eq!(show_settings_catalog(ui,&mut focus,full,key,&rows,Some(7),s,s,Some(7),Some(8)),
+                    SpDropdownOutcome::Open);
+            });
+            let geom=ctx.data(|d|d.get_temp::<PickerState>(key.with("picker-state"))).unwrap().geometry.unwrap();
+            assert!(full.contains_rect(geom.body));
+            assert!((geom.pixels_per_point-ppp).abs()<0.01);
+            assert_eq!(focus.current,Some(key.with(7usize)));
+            assert!(geom.row_heights[7]+0.01>=48.5*s);
+            for (a,b) in geom.row_heights[9..].iter().zip([15.0*s,40.0*s,2.0*s]) {
+                assert!((*a-b).abs()<0.05);
+            }
+            if text_pct==100 {
+                assert!((geom.body.width()-280.*s).abs()<0.05);
+                assert!((geom.body.height()-489.5*s).abs()<0.1);
+            }
+            let top=geom.body.top()+15.*s+geom.row_heights[..7].iter().sum::<f32>();
+            let more=Rect::from_min_size(pos2(geom.body.left(),top),vec2(geom.body.width(),geom.row_heights[7]));
+            let focused=output.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Rect(r)
+                if r.fill==Color32::WHITE && (r.rect.min-more.min).length()<0.05
+                    && (r.rect.max-more.max).length()<0.05 && r.corner_radius==CornerRadius::ZERO));
+            assert!(focused,"actual full-width white More focus row");
+            let arrow_box=Rect::from_min_max(pos2(more.right()-20.*s,more.center().y-7.*s),
+                pos2(more.right()-4.*s,more.center().y+7.*s));
+            let arrow=output.shapes.iter().filter(|shape|matches!(&shape.shape,egui::Shape::LineSegment{points,..}
+                if points.iter().all(|p|arrow_box.expand(0.01).contains(*p)))).count();
+            assert_eq!(arrow,2,"one navigation arrow, inside the measured right icon box");
+            assert!(output.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(g)
+                if g.galley.job.text=="More options" && !g.galley.elided
+                    && g.pos.x+g.galley.size().x<arrow_box.left())));
+            assert!(!output.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(t)
+                if t.galley.job.text==icons::CHECK)));
+            output.textures_delta.clear();
+            let mut output=ctx.run_ui(raw(),|ui|{
+                focus.begin_drawer(ui,None,true,|_|false,false);
+                assert_eq!(show_settings_catalog(ui,&mut focus,full,key,&rows,Some(7),s,s,Some(7),Some(8)),
+                    SpDropdownOutcome::Selected(7));
+                // Even another immediate call cannot replay the More action.
+                focus.begin_drawer(ui,None,true,|_|false,false);
+                assert_eq!(show_settings_catalog(ui,&mut focus,full,key,&rows,Some(7),s,s,Some(7),Some(8)),
+                    SpDropdownOutcome::Open);
+            });
             output.textures_delta.clear();
         }
     }

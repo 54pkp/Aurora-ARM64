@@ -1393,8 +1393,13 @@ impl ListedDropdown {
             let shown = if official_sheet {
                 // Same focus, drag/reflow, terminal-frame, and real source
                 // admission as the other native measured pickers.
-                crate::bigpicture::steam_ui::gap5_picker::show_settings_options(
-                    ui, &mut self.focus, screen, sheet_id, &visible, checked, unit, s, cancel_index)
+                if indices.is_some() {
+                    crate::bigpicture::steam_ui::gap5_picker::show_settings_catalog(
+                        ui, &mut self.focus, screen, sheet_id, &visible, checked, unit, s, more_index, cancel_index)
+                } else {
+                    crate::bigpicture::steam_ui::gap5_picker::show_settings_options(
+                        ui, &mut self.focus, screen, sheet_id, &visible, checked, unit, s, cancel_index)
+                }
             } else if indices.is_some() {
                 crate::bigpicture::steam_ui::gap5_picker::show_catalog(ui, &mut self.focus, screen, sheet_id, menu,
                     &visible, checked, unit, s, if self.resolution_more { t!("More options") } else { &origin.title },
@@ -1740,7 +1745,8 @@ fn w52_settings_option_sheet_t150_reflow_drains_contact_and_cancel_returns_exact
     use egui::{Event, Modifiers, PointerButton};
     for (section, key) in [(COMPATIBILITY,"compat-tool"), (AUDIO,"audio-output-device"),
         (AUDIO,"audio-input-source"),(DOWNLOADS,"dl-region"),
-        (ACCESSIBILITY,"disp-acc-colorblind"),(ACCESSIBILITY,"disp-reader-language")] {
+        (ACCESSIBILITY,"disp-acc-colorblind"),(ACCESSIBILITY,"disp-reader-language"),
+        (NOTIFICATIONS,"notif-toast-corner")] {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
         ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
@@ -1791,6 +1797,54 @@ fn w52_settings_option_sheet_t150_reflow_drains_contact_and_cancel_returns_exact
             assert_eq!(draw(&mut sheet,short,false,Some(Dir::Down),false,true,vec![]).0,None);
         }
         assert_eq!(draw(&mut sheet,short,false,None,true,false,vec![]).0,Some(None));
+        assert!(!sheet.is_open());
+    }
+}
+
+#[test]
+fn w52_notification_corner_catalogue_selects_only_original_four_and_revokes_missing_source() {
+    let screen=Rect::from_min_size(pos2(0.,0.),vec2(1150.,720.));
+    let row=Id::unique(("bp-set-row",NOTIFICATIONS,"notif-toast-corner"));
+    let other_labels=["Bottom right","Top right","Bottom left","Top left"];
+    for scale in [1.,1.25,1.42,1.5] {
+        let ctx=egui::Context::default();
+        ctx.options_mut(|opts| opts.max_passes=1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let mut sheet=ListedDropdown::default();
+        let mut time=0.;
+        let mut draw=|sheet:&mut ListedDropdown,open:bool,available:bool,dir:Option<Dir>,confirm:bool| {
+            time+=0.2;
+            let mut result=None;
+            let mut raw=egui::RawInput{screen_rect:Some(screen),focused:true,time:Some(time),..Default::default()};
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point=Some(1.42);
+            let mut output=ctx.run_ui(raw,|ui|{
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx,150);
+                // Model exactly the existing menu_step four corner order;
+                // this test may receive an index but must never call a writer.
+                if available {
+                    let step=menu_step(other_labels,Some(1),|_,_,_,_|panic!("no actual notification write"));
+                    let origin=ListedChoiceOrigin{section:NOTIFICATIONS,row,title:"Notification corner".into(),
+                        value:"Top right".into(),options:step.menu.clone().unwrap()};
+                    sheet.route_row(&ctx,origin,step,open);
+                } else { sheet.retire_row(NOTIFICATIONS,row); }
+                result=sheet.draw(ui,screen,scale,&SettingsDropdownFrame{dir,confirm,raw_move:dir.is_some(),..Default::default()},None)
+                    .map(|(section,id,pick)|{assert_eq!((section,id),(NOTIFICATIONS,row));pick.map(|(_,index)|index)});
+            });
+            output.textures_delta.clear();
+            result
+        };
+        assert_eq!(draw(&mut sheet,true,true,None,true),None);
+        assert_eq!(draw(&mut sheet,false,true,None,false),None);
+        let sheet_id=row.with(("listed-options",NOTIFICATIONS,sheet.opened.as_ref().unwrap().1));
+        assert_eq!(sheet.focus.current,Some(sheet_id.with(1usize)));
+        assert!(ctx.read_response(sheet_id.with(4usize)).is_some(),"one separate Cancel after the four corners");
+        assert!(ctx.read_response(sheet_id.with(5usize)).is_none(),"no synthetic option");
+        assert_eq!(draw(&mut sheet,false,true,Some(Dir::Down),false),None);
+        assert_eq!(draw(&mut sheet,false,true,None,true),Some(Some(2)));
+        assert!(!sheet.is_open());
+        assert_eq!(draw(&mut sheet,true,true,None,false),None);
+        assert_eq!(draw(&mut sheet,false,true,None,false),None);
+        assert_eq!(draw(&mut sheet,false,false,None,true),Some(None),"retired real observation cannot save");
         assert!(!sheet.is_open());
     }
 }

@@ -1,6 +1,6 @@
 //! The explicitly evidenced native Settings option-list family. Keep the
 //! stable row scope here, independent of localized title, user data and value.
-use super::{ACCESSIBILITY, AUDIO, COMPATIBILITY, DOWNLOADS};
+use super::{ACCESSIBILITY, AUDIO, COMPATIBILITY, DISPLAY, DOWNLOADS, NOTIFICATIONS};
 use egui::{Id, Rect};
 
 pub(super) fn applies(section: usize, row: Id) -> bool {
@@ -11,6 +11,8 @@ pub(super) fn applies(section: usize, row: Id) -> bool {
         (DOWNLOADS, "dl-region"),
         (ACCESSIBILITY, "disp-acc-colorblind"),
         (ACCESSIBILITY, "disp-reader-language"),
+        (DISPLAY, "disp-max-game-resolution"),
+        (NOTIFICATIONS, "notif-toast-corner"),
     ].into_iter().any(|(owner, key)| {
         owner == section && row == Id::unique(("bp-set-row", owner, key))
     })
@@ -24,6 +26,7 @@ pub(super) fn css_unit(view: Rect, scale: f32, pixels_per_point: f32) -> f32 {
 mod tests {
     use super::*;
 
+    // The six original rows must retain their exact admission contract.
     #[test]
     fn w52_settings_option_sheet_only_six_exact_section_row_ids() {
         for (section, key) in [
@@ -45,6 +48,26 @@ mod tests {
             (super::super::GENERAL, "gen-lang"), (super::super::DISPLAY, "disp-resolution"),
         ] {
             assert!(!applies(section, Id::unique(("bp-set-row", section, key))));
+        }
+    }
+
+    #[test]
+    fn w52_settings_option_sheet_catalogue_only_admits_exact_two_new_rows() {
+        for (section, key) in [
+            (DISPLAY,"disp-max-game-resolution"), (NOTIFICATIONS,"notif-toast-corner"),
+        ] {
+            let row=Id::unique(("bp-set-row",section,key));
+            assert!(applies(section,row));
+            assert!(!applies(section+100,row));
+            assert!(!applies(section,Id::unique(key)));
+        }
+        for (section,key) in [
+            (DISPLAY,"disp-resolution"), (DISPLAY,"disp-dock-mode"),
+            (NOTIFICATIONS,"notif-popup-schedule"), (NOTIFICATIONS,"notif-master-sound"),
+            (super::super::KEYBOARD,"osk-theme"),
+            (super::super::POWER,"power-charge-limit"),
+        ] {
+            assert!(!applies(section,Id::unique(("bp-set-row",section,key))));
         }
     }
 }
