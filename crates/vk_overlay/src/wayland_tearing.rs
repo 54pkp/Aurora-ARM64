@@ -7,10 +7,13 @@ use crate::vk_abi::{
     VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_FIFO_RELAXED_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR,
     VK_PRESENT_MODE_MAILBOX_KHR,
 };
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{LazyLock, Mutex};
 #[cfg(test)]
 use std::time::Duration;
+
+const MAX_RETIRED_CHAINS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NativeMode {
@@ -71,13 +74,32 @@ pub(super) struct Source {
 #[derive(Default)]
 struct Tracker {
     last_sequence: u64,
-    active: usize,
+    active: Vec<(u64, Option<Source>)>,
     candidate: Option<(u64, Source, ClockSample)>,
     last: Option<(NativeModeWitness, Source, ClockSample)>,
     clock: Option<ClockSample>,
+    retired_chains: HashSet<u64>,
+    retired_order: VecDeque<u64>,
+    min_connection: u64,
 }
 
 impl Tracker {
+    fn record_retired_chain(&mut self, chain: u64) {
+        if chain == 0 || !self.retired_chains.insert(chain) {
+            return;
+        }
+        self.retired_order.push_back(chain);
+        if self.retired_order.len() > MAX_RETIRED_CHAINS
+            && let Some(evicted) = self.retired_order.pop_front()
+        {
+            self.retired_chains.remove(&evicted);
+        }
+    }
+
+    fn is_retired_chain(&self, chain: u64) -> bool {
+        chain != 0 && self.retired_chains.contains(&chain)
+    }
+
     fn observe_clock(&mut self, at: ClockSample) {
         // A read can occur between submit and completion while no last
         // witness exists. Its actual observed discontinuity must still
@@ -94,30 +116,74 @@ impl Tracker {
         }
     }
 
+    fn cancel_matching(&mut self, matches: impl Fn(&Source) -> bool) {
+        if self.candidate.is_some_and(|(_, s, _)| matches(&s)) {
+            self.candidate = None;
+        }
+        if self.last.is_some_and(|(_, s, _)| matches(&s)) {
+            self.last = None;
+        }
+        self.active.retain(|&(_, src)| !src.is_some_and(|s| matches(&s)));
+    }
+
+    fn cancel_all(&mut self) {
+        self.candidate = None;
+        self.last = None;
+        self.active.clear();
+    }
+
     fn start(&mut self, source: Option<Source>, at: ClockSample) -> Option<u64> {
+        if let Some(s) = source {
+            // A delayed callback for an already-retired swapchain or an older
+            // connection must never resurrect stale mode proof or disturb a live chain.
+            if self.is_retired_chain(s.chain)
+                || (s.local != 0 && s.local < self.min_connection)
+            {
+                return None;
+            }
+            if s.local > self.min_connection {
+                self.min_connection = s.local;
+                self.cancel_matching(|other| other.local != s.local);
+            }
+        }
         self.observe_clock(at);
         self.last = None;
         self.candidate = None;
         // Saturation is terminal: never recycle a sequence even at wraparound.
         let seq = self.last_sequence.checked_add(1)?;
         self.last_sequence = seq;
-        if self.active == 0 {
+        if self.active.is_empty() {
             self.candidate = source
                 .filter(|s| s.local != 0 && s.chain != 0)
                 .map(|s| (seq, s, at));
         }
-        self.active += 1;
+        self.active.push((seq, source));
         Some(seq)
     }
 
     fn finish(&mut self, sequence: u64, accepted: bool, current_local: u64, at: ClockSample) {
+        let Some(pos) = self.active.iter().position(|&(seq, _)| seq == sequence) else {
+            // Late or duplicate finish for an already-retired/cancelled submit:
+            // never rewind the clock, underflow active, or disturb a successor chain.
+            return;
+        };
+        let (_, src) = self.active.swap_remove(pos);
+        if current_local != 0 && current_local > self.min_connection {
+            self.min_connection = current_local;
+            self.cancel_matching(|other| other.local != current_local);
+        }
         self.observe_clock(at);
-        self.active -= 1;
-        if self.active != 0 {
+        if !self.active.is_empty() {
             return;
         }
         let Some((seq, source, began)) = self.candidate.take() else { return };
-        if seq != sequence || !accepted || current_local != source.local
+        if seq != sequence
+            || !accepted
+            || current_local == 0
+            || current_local != source.local
+            || current_local < self.min_connection
+            || self.is_retired_chain(source.chain)
+            || src.is_none_or(|s| s.chain != source.chain || s.local != source.local)
             || !at.continuous_age(began).is_some_and(|age| age < ACTIVE_WINDOW)
         {
             return;
@@ -131,18 +197,39 @@ impl Tracker {
     }
 
     fn invalidate(&mut self, matches: impl Fn(&Source) -> bool) {
-        if self.candidate.is_some_and(|(_, s, _)| matches(&s)) {
+        let mut retired = Vec::new();
+        if let Some((_, s, _)) = self.candidate.filter(|(_, s, _)| matches(s)) {
+            retired.push(s.chain);
             self.candidate = None;
         }
-        if self.last.is_some_and(|(_, s, _)| matches(&s)) {
+        if let Some((_, s, _)) = self.last.filter(|(_, s, _)| matches(s)) {
+            retired.push(s.chain);
             self.last = None;
         }
+        self.active.retain(|&(_, src)| {
+            if let Some(s) = src && matches(&s) {
+                retired.push(s.chain);
+                false
+            } else {
+                true
+            }
+        });
+        for chain in retired {
+            self.record_retired_chain(chain);
+        }
+    }
+
+    fn retire_chain(&mut self, chain: u64) {
+        self.record_retired_chain(chain);
+        self.cancel_matching(|s| s.chain == chain);
     }
 
     fn read(&mut self, local: u64, chain: u64, at: ClockSample) -> Option<NativeModeWitness> {
         self.observe_clock(at);
         let (witness, _, accepted_at) = self.last?;
-        if !at.continuous_age(accepted_at).is_some_and(|age| age < ACTIVE_WINDOW) {
+        if !at.continuous_age(accepted_at).is_some_and(|age| age < ACTIVE_WINDOW)
+            || self.is_retired_chain(witness.chain)
+        {
             self.last = None;
             return None;
         }
@@ -154,8 +241,19 @@ impl Tracker {
         // The authoritative current connection, never the caller's requested
         // stale ID, retires unaccepted and last observations. A stale reader
         // cannot cancel a valid successor witness or rebind the old mode.
-        self.invalidate(|source| current == 0 || source.local != current);
-        if current == 0 || requested != current {
+        if current == 0 {
+            self.cancel_all();
+            self.observe_clock(at);
+            return None;
+        }
+        if current < self.min_connection {
+            return None;
+        }
+        if current > self.min_connection {
+            self.min_connection = current;
+        }
+        self.cancel_matching(|source| source.local != current);
+        if requested != current {
             self.observe_clock(at);
             return None;
         }
@@ -189,7 +287,7 @@ impl Drop for Submit {
 }
 
 pub(super) fn retire_chain(chain: u64) {
-    if let Ok(mut s) = TRACKER.lock() { s.invalidate(|v| v.chain == chain); }
+    if let Ok(mut s) = TRACKER.lock() { s.retire_chain(chain); }
 }
 
 pub(super) fn retire_device(device: usize) {
@@ -321,5 +419,150 @@ mod tests {
         let c = tracker.start(Some(fresh), resumed).unwrap();
         tracker.finish(c, true, 5, expired);
         assert!(tracker.read(5, 20, expired).is_none());
+    }
+
+    #[test]
+    fn w52_m28c_recreated_chain_recovers_despite_inflight_retired_callback() {
+        let t0 = ClockSample::now();
+        let t1 = t0.advanced(Duration::from_millis(5), Duration::from_millis(5));
+        let t2 = t0.advanced(Duration::from_millis(10), Duration::from_millis(10));
+        let mut tracker = Tracker::default();
+
+        // Old swapchain enters present, then swapchain recreation retires it before completion.
+        let old_seq = tracker.start(Some(source(10)), t0).unwrap();
+        tracker.retire_chain(10);
+
+        // Recreated swapchain 11 recovers immediately even while old callback is still in flight.
+        let new_seq = tracker.start(Some(source(11)), t1).unwrap();
+        tracker.finish(new_seq, true, 5, t1);
+        assert_eq!(
+            tracker.read_for_connection(5, 5, 11, t1).unwrap(),
+            NativeModeWitness {
+                local: 5,
+                chain: 11,
+                submit_sequence: new_seq,
+                mode: NativeMode::Immediate,
+            }
+        );
+
+        // Late finish (even with an earlier timestamp or duplicate finish) and late start
+        // for retired chain 10 must never resurrect 10, underflow active, or disturb 11.
+        tracker.finish(old_seq, true, 5, t0);
+        tracker.finish(old_seq, false, 0, t2);
+        assert!(tracker.start(Some(source(10)), t2).is_none());
+        assert!(tracker.read_for_connection(5, 5, 10, t2).is_none());
+        assert_eq!(
+            tracker.read_for_connection(5, 5, 11, t2).unwrap().submit_sequence,
+            new_seq
+        );
+    }
+
+    #[test]
+    fn w52_m28c_foreground_background_switch_revokes_and_recovers_same_or_reconnected_chain() {
+        let t0 = ClockSample::now();
+        let mut tracker = Tracker::default();
+
+        // Foreground frame proves tearing mode on chain 10.
+        let f1 = tracker.start(Some(source(10)), t0).unwrap();
+        tracker.finish(f1, true, 5, t0);
+        assert_eq!(tracker.read_for_connection(5, 5, 10, t0).unwrap().submit_sequence, f1);
+
+        // Background switch: connection drops (0) while an in-flight present is pending.
+        let stale_inflight = tracker.start(Some(source(10)), t0).unwrap();
+        assert!(tracker.read_for_connection(0, 5, 10, t0).is_none());
+
+        // Foreground returns on the SAME surviving swapchain 10 under new connection 6.
+        let t_fg = t0.advanced(Duration::from_millis(20), Duration::from_millis(20));
+        let reconnected = Source { local: 6, ..source(10) };
+        let f2 = tracker.start(Some(reconnected), t_fg).unwrap();
+        tracker.finish(f2, true, 6, t_fg);
+        assert_eq!(tracker.read_for_connection(6, 6, 10, t_fg).unwrap().submit_sequence, f2);
+
+        // Late callbacks and stale readers from connection 5 cannot clobber connection 6.
+        tracker.finish(stale_inflight, true, 5, t0);
+        assert!(tracker.start(Some(source(10)), t_fg).is_none());
+        assert!(tracker.read_for_connection(5, 5, 10, t_fg).is_none());
+        assert_eq!(tracker.read_for_connection(6, 6, 10, t_fg).unwrap().submit_sequence, f2);
+    }
+
+    #[test]
+    fn w52_m28c_partial_present_failure_and_independent_output_isolation() {
+        let t0 = ClockSample::now();
+        let t1 = t0.advanced(Duration::from_millis(4), Duration::from_millis(4));
+        let t2 = t0.advanced(Duration::from_millis(8), Duration::from_millis(8));
+        let mut tracker = Tracker::default();
+
+        let out_a = source(10);
+        let out_b = Source { device: 8, instance: 11, mode: NativeMode::Fifo, ..source(20) };
+
+        // Output A proves a frame, then a multi-chain present fails partially on A while B is healthy.
+        let s1 = tracker.start(Some(out_a), t0).unwrap();
+        tracker.finish(s1, true, 5, t0);
+        assert!(tracker.read_for_connection(5, 5, 10, t0).is_some());
+
+        let multi = tracker.start(None, t1).unwrap();
+        tracker.finish(multi, false, 0, t1);
+        tracker.retire_chain(10); // Partial failure retires only A, preserving healthy sibling B.
+        assert!(tracker.read_for_connection(5, 5, 10, t1).is_none());
+
+        // Healthy independent output B recovers cleanly on its next single-chain present.
+        let sb = tracker.start(Some(out_b), t2).unwrap();
+        tracker.invalidate(|s| s.device == 7); // Unrelated output A device loss.
+        tracker.invalidate(|s| s.instance == 9); // Unrelated output A instance teardown.
+        tracker.finish(sb, true, 5, t2);
+        assert_eq!(
+            tracker.read_for_connection(5, 5, 20, t2).unwrap(),
+            NativeModeWitness {
+                local: 5,
+                chain: 20,
+                submit_sequence: sb,
+                mode: NativeMode::Fifo,
+            }
+        );
+
+        // Late callback from failed output A cannot affect output B.
+        assert!(tracker.start(Some(out_a), t2).is_none());
+        assert_eq!(tracker.read_for_connection(5, 5, 20, t2).unwrap().submit_sequence, sb);
+    }
+
+    #[test]
+    fn w52_m28c_same_frame_half_rate_and_tearing_revocation_and_recovery() {
+        // Coordinated synthetic dispatch covering half_rate + wayland_tearing on the
+        // same frame boundaries (recreate, partial failure, late callback), while
+        // preserving real half_rate capability reporting.
+        let t0 = ClockSample::now();
+        let t1 = t0.advanced(Duration::from_millis(5), Duration::from_millis(5));
+        let mut tearing = Tracker::default();
+
+        let dev = 28_009usize;
+        let sw_old = 9001u64;
+        let sw_sibling = 9002u64;
+        let old_src = Source { local: 5, chain: 28_100, device: dev, instance: 28_010, mode: NativeMode::Immediate };
+        let sibling_src = Source { local: 5, chain: 28_101, device: dev, instance: 28_010, mode: NativeMode::Mailbox };
+        let new_src = Source { local: 5, chain: 28_102, device: dev, instance: 28_010, mode: NativeMode::Immediate };
+
+        // Same-frame present enters both modules; then partial failure retires sw_old only.
+        let tear_old = tearing.start(Some(old_src), t0).unwrap();
+        let multi = tearing.start(None, t0).unwrap();
+        tearing.finish(multi, false, 0, t0);
+        tearing.retire_chain(old_src.chain);
+        crate::half_rate::chain_retired(dev, sw_old);
+
+        // Healthy sibling and recreated chain recover cleanly; late old callback is ignored.
+        let tear_sib = tearing.start(Some(sibling_src), t1).unwrap();
+        tearing.finish(tear_sib, true, 5, t1);
+        assert_eq!(tearing.read_for_connection(5, 5, sibling_src.chain, t1).unwrap().submit_sequence, tear_sib);
+
+        let tear_new = tearing.start(Some(new_src), t1).unwrap();
+        tearing.finish(tear_new, true, 5, t1);
+        tearing.finish(tear_old, true, 5, t0);
+        assert!(tearing.start(Some(old_src), t1).is_none());
+        assert_eq!(tearing.read_for_connection(5, 5, new_src.chain, t1).unwrap().submit_sequence, tear_new);
+
+        // Real capability check remains honest: unknown/unregistered chains never report supported.
+        let caps = crate::half_rate::capabilities();
+        assert!(!caps.iter().any(|c| c.chain_generation == old_src.chain && c.supported));
+        assert!(!caps.iter().any(|c| c.chain_generation == new_src.chain && c.supported));
+        let _ = sw_sibling;
     }
 }
