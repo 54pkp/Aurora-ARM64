@@ -139,11 +139,11 @@ struct OwnedRow {
 
 impl OwnedRow {
     fn key(&self, scope: Scope, verb: &str) -> String {
-        // The cover returns to the text-only Preview control, not the selection
-        // card's art. A poster refresh must not lose the exact movie's opener.
-        // A changed title, playable resource, owner or visit still retires it.
+        // The text-only Preview opener follows the exact admitted source.
+        // A delayed title or poster is decoration, not a different movie.
+        // Resource, owner, login and visit changes still retire the opener.
         let witness = if verb == "preview" {
-            Id::new(("startup-movie-preview-row", self.id, &self.name, &self.playable))
+            Id::new(("startup-movie-preview-row", self.id, &self.playable))
         } else {
             Id::new(("startup-movie-row", self))
         };
@@ -308,6 +308,14 @@ impl Selection {
         }
     }
 
+    fn shuffle_preference(self, owner: u64) -> bool {
+        owner != 0 && self.owner == owner && self.shuffle
+    }
+
+    fn can_set_shuffle(self, owner: u64, catalog: &Catalog, wanted: bool) -> bool {
+        catalog.has_playable() || (!wanted && self.shuffle_preference(owner))
+    }
+
     fn next(self, owner: u64, catalog: &Catalog, intent: &Change) -> Option<Self> {
         if owner == 0 {
             return None;
@@ -323,7 +331,9 @@ impl Selection {
                 next.id = item.id;
                 next.shuffle = false;
             }
-            Change::Shuffle(value) if catalog.has_playable() => next.shuffle = *value,
+            Change::Shuffle(value) if self.can_set_shuffle(owner, catalog, *value) => {
+                next.shuffle = *value;
+            }
             Change::Resume(value) if next.id != 0 || next.shuffle => next.resume = *value,
             _ => return None,
         }
@@ -371,6 +381,17 @@ fn still_current(
     }
     let catalog = Catalog::current(&f.app.state);
     (catalog.stamp() == expected).then_some(catalog)
+}
+
+fn preview_admitted(
+    expected: Selection,
+    observed: Selection,
+    catalog: &Catalog,
+    wanted: &MovieIdentity,
+) -> bool {
+    // An unrelated row, title or poster can arrive while confirming.
+    // Neither an old preference nor a replacement for this movie may do so.
+    expected == observed && catalog.admits(wanted)
 }
 
 fn changed_notice(f: &mut Frame<'_>) {
@@ -489,8 +510,8 @@ fn append_movie_cards(
     out: &mut Vec<Row>, scope: Scope, stamp: Id, observed: Selection, current: Selection,
     catalog: &Catalog,
 ) {
-    // Card focus has a per-row witness; callbacks still recheck the complete
-    // catalog stamp and the existing selection before accepting a stale action.
+    // Selection actions keep the rendered catalog fence. Preview actions
+    // instead recheck the actual movie, not the whole inventory snapshot.
     for row in &catalog.rows {
         if let Some(item) = &row.playable {
             out.push(row_button(
@@ -514,11 +535,14 @@ fn append_movie_cards(
                     format!("{} · {}", t!("Preview startup movie"), row.name),
                     false,
                     act(move |bp, f, ctx| {
-                        let Some(catalog) = still_current(scope, stamp, bp, f, ctx) else {
-                            changed_notice(f);
-                            return;
-                        };
-                        if Selection::read(f) != observed || !catalog.admits(&item) {
+                        if !scope.current(bp, f, ctx)
+                            || !preview_admitted(
+                                observed,
+                                Selection::read(f),
+                                &Catalog::current(&f.app.state),
+                                &item,
+                            )
+                        {
                             changed_notice(f);
                             return;
                         }
@@ -780,6 +804,10 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) 
     );
     let ready = catalog.has_playable();
     let unavailable = t!("No verified playable startup movie.");
+    // Show the saved intent honestly even when today's inventory cannot
+    // play it. A user can turn it off without waiting for the list to reload.
+    let shuffle_on = observed.shuffle_preference(scope.owner);
+    let can_toggle_shuffle = observed.can_set_shuffle(scope.owner, &catalog, !shuffle_on);
     let shuffle_note = if ready {
         loc(
             "#Settings_Customization_StartupVideo_Shuffle_Desc",
@@ -801,9 +829,9 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) 
         scope.key(stamp, "shuffle"),
         &shuffle_title,
         &shuffle_note,
-        current.shuffle,
-        ready,
-        change_act(scope, stamp, observed, Change::Shuffle(!current.shuffle)),
+        shuffle_on,
+        can_toggle_shuffle,
+        change_act(scope, stamp, observed, Change::Shuffle(!shuffle_on)),
     ));
     out.push(toggle_enabled(
         scope.key(stamp, "resume"),
@@ -1211,6 +1239,64 @@ mod tests {
         assert_ne!(keys(&refreshed, scope)[3], before[1], "same item ID, replaced video");
         refreshed.rows[1].playable = None;
         assert!(!keys(&refreshed, scope).contains(&before[1]));
+    }
+
+    #[test]
+    fn m26j_preview_follows_source_through_delayed_metadata_not_replacement() {
+        let scope = Scope { owner: 11, epoch: 1, visit: 5, since: 0 };
+        let original = synthetic_catalog();
+        let wanted = original.identity(9).unwrap().clone();
+        let saved = Selection { owner: 11, id: 9, shuffle: true, resume: true };
+        let opener = original.rows[0].key(scope, "preview");
+        let mut refreshed = original.clone();
+        refreshed.rows[0].name = "Late title for the same source".into();
+        refreshed.rows[0].thumbnail = Some("late poster".into());
+        assert_ne!(refreshed.stamp(), original.stamp());
+        assert_eq!(refreshed.rows[0].key(scope, "preview"), opener);
+        assert_ne!(refreshed.rows[0].key(scope, "select"), original.rows[0].key(scope, "select"));
+        assert!(preview_admitted(saved, saved, &refreshed, &wanted));
+        assert!(!preview_admitted(saved, Selection { id: 10, ..saved }, &refreshed, &wanted));
+
+        // Explicit selection disables shuffle and still keeps the wake preference.
+        let fixed = saved.next(scope.owner, &refreshed, &Change::Choose(Some(wanted.clone()))).unwrap();
+        assert_eq!(fixed, Selection { shuffle: false, ..saved });
+        assert_eq!(fixed.launch_mode(fixed.effective(scope.owner, &refreshed), true), LaunchMode::Fixed(9));
+
+        // The same raw ID with a replaced path cannot inherit the preview ticket.
+        refreshed.rows[0].playable.as_mut().unwrap().url = "https://fixture.invalid/replaced.mp4".into();
+        assert_ne!(refreshed.rows[0].key(scope, "preview"), opener);
+        assert!(!preview_admitted(saved, saved, &refreshed, &wanted));
+        assert!(saved.next(scope.owner, &refreshed, &Change::Choose(Some(wanted.clone()))).is_none());
+        refreshed.rows[0].playable = None;
+        assert!(!preview_admitted(saved, saved, &refreshed, &wanted));
+        assert!(refreshed.needs_available_refresh(fixed, scope.owner));
+        assert_eq!(fixed.launch_mode(fixed.effective(scope.owner, &refreshed), true), LaunchMode::Fallback);
+        assert_eq!(fixed.launch_mode(fixed.effective(scope.owner, &original), true), LaunchMode::Fixed(9));
+    }
+
+    #[test]
+    fn m26j_saved_shuffle_can_turn_off_after_the_last_playable_item_is_removed() {
+        let saved = Selection { owner: 11, id: 9, shuffle: true, resume: true };
+        let available = synthetic_catalog();
+        let mut missing = available.clone();
+        missing.rows[0].playable = None;
+        let empty = Catalog::from_inventory(Some(&[]));
+        for catalog in [&Catalog::default(), &empty, &missing] {
+            assert!(saved.shuffle_preference(11));
+            assert!(!saved.effective(11, catalog).shuffle, "not playable");
+            assert!(saved.can_set_shuffle(11, catalog, false));
+            assert!(!saved.can_set_shuffle(11, catalog, true));
+            assert!(!saved.shuffle_preference(22));
+            assert!(!saved.can_set_shuffle(22, catalog, false));
+            let off = saved.next(11, catalog, &Change::Shuffle(false)).unwrap();
+            assert_eq!(off, Selection { shuffle: false, ..saved });
+            assert!(off.next(11, catalog, &Change::Shuffle(true)).is_none());
+            assert!(off.next(11, catalog, &Change::Resume(false)).is_none());
+            assert_eq!(off.effective(11, &available), off, "same fixed choice becomes playable again");
+        }
+        let only_shuffle = Selection { id: 0, ..saved };
+        assert_eq!(only_shuffle.next(11, &missing, &Change::Shuffle(false)),
+            Some(Selection { owner: 11, ..Selection::default() }));
     }
 
     #[test]

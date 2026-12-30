@@ -641,7 +641,19 @@ impl Scene {
                 Some(art.app) != self.selection.map(|(app, _)| app))
     }
 
+    #[cfg(test)]
     fn present(&mut self, next: Option<Art>, pending: bool, now: f64, moving: bool) {
+        self.present_retiring(next, pending, now, moving, None);
+    }
+
+    fn present_retiring(
+        &mut self,
+        next: Option<Art>,
+        pending: bool,
+        now: f64,
+        moving: bool,
+        retiring: Option<(&Art, f64)>,
+    ) {
         if !moving || now >= self.transition_at + FADE {
             self.inactive = None;
         } else if self.defers_retarget(now) {
@@ -653,7 +665,16 @@ impl Scene {
         if let Some(next) = next {
             let return_elapsed = self.failed_retarget.take()
                 .filter(|old| moving && self.active.is_none() && old.matches(&next))
-                .map_or(0.0, |old| old.elapsed);
+                .map(|old| old.elapsed)
+                .or_else(|| {
+                    // A direct reversal can reuse the old pose only through
+                    // this pass's validated retiring layer and exact source.
+                    // Use its *pre-switch* anchor, not its exit slide/scale.
+                    retiring
+                        .filter(|(old, _)| moving && old.same_source(&next))
+                        .map(|(_, elapsed)| elapsed)
+                })
+                .unwrap_or(0.0);
             let changed_source = self.active.as_ref().is_none_or(|old| !old.same_source(&next));
             if self.active.as_ref().is_none_or(|old| old.app != next.app) {
                 if self.active.is_some() && moving {
@@ -930,17 +951,16 @@ pub(super) fn paint(
         scene.focus_away_at = (active.app != app).then_some(now);
         scene.clip_reanchor = true;
     }
-    // When reversing to the outgoing game, its last still can already be
-    // the right source for the new viewport. Keep it as a one-pass lookup
-    // candidate when the layer retires, not as a third visible layer. The
-    // selected poll must still validate the lease and exact source.
-    let retiring_selected_still = scene
+    // A direct reversal may use the retiring game's exact pre-switch pose
+    // and (for stills) its resolution bucket. This one-pass candidate does
+    // not add a layer or extend the finished blend. Revalidate its lease
+    // before the current selection can use it.
+    let retiring_selected = scene
         .inactive
         .as_ref()
         .filter(|art| {
             foreground && !boundary_blocked
                 && art.app == app
-                && art._owner.is_none()
                 // A visible neutral focus may turn motion off during an
                 // interrupted reversal. Keep the candidate through the snap,
                 // but only poll with the exact live lease and source below.
@@ -999,11 +1019,12 @@ pub(super) fn paint(
     } else {
         scene.clear_held_upgrade(ctx);
         let return_still = scene.failed_retarget.as_ref().and_then(|old| old.leased_still(ctx, app));
-        let resident = scene.active.as_ref().filter(|art| art.app == app).or_else(|| {
-            retiring_selected_still
-                .as_ref()
-                .filter(|art| art.retain_for_pass(ctx))
-        }).or(return_still.as_ref());
+        let retiring = retiring_selected
+            .as_ref()
+            .filter(|art| art.retain_for_pass(ctx));
+        let retiring_pose = retiring.map(|art| (art, scene.outgoing_elapsed));
+        let resident = scene.active.as_ref().filter(|art| art.app == app)
+            .or(retiring).or(return_still.as_ref());
         let (current, picked, pending, next_frame) = poll(
             ui,
             rect,
@@ -1015,7 +1036,7 @@ pub(super) fn paint(
         );
         if !(hold && pending && current.is_none()) {
             clip_due = next_frame;
-            scene.present(current, pending, now, moving);
+            scene.present_retiring(current, pending, now, moving, retiring_pose);
             if hold {
                 scene.sampled_motion = false;
             }
@@ -1935,6 +1956,99 @@ mod tests {
             assert_eq!(enlarged.len(), 1);
             assert_eq!(enlarged[0].1, 255);
             assert!(![aid, bid].contains(&enlarged[0].0));
+        }
+    }
+
+    #[test]
+    fn m26j_hero_direct_reverse_resumes_only_the_live_retiring_source_pose() {
+        for valid_lease in [true, false] {
+            let (ctx, fixture, cards, urls) = w28_still_fixture();
+            let size = vec2(640.0, 320.0);
+            let density = ctx.pixels_per_point();
+            let [a, b, c] = urls.map(|url| home_hero_uri(&url, size, density));
+            fixture.set(&a, true);
+            fixture.set(&b, false);
+            fixture.set(&c, false);
+            let draw = |app, at| w28_paint_stills(&ctx, &cards, size, Some(app), at);
+            let aid = draw(0, 1.0).1[0].0;
+            // B's slow decode does not alter A's 25s pose or show neutral.
+            assert_eq!(draw(1, 26.0).1, vec![(aid, 255)]);
+            fixture.set(&b, true);
+            assert_eq!(draw(1, 26.10).1, vec![(aid, 255)]);
+            let ab = draw(2, 26.20).1;
+            assert_eq!(ab.len(), 2);
+            assert_eq!(ab[0].0, aid);
+            let bid = ab[1].0;
+            fixture.set(&c, true); // C's late completion is superseded by A.
+            let (uri, reversed) = draw(0, 26.25);
+            assert_eq!(uri.as_deref(), Some(b.as_str()));
+            assert_eq!(reversed.iter().map(|pair| pair.0).collect::<Vec<_>>(), [aid, bid]);
+            if !valid_lease {
+                ctx.forget_image(&a);
+                assert!(ctx.tex_manager().read().meta(aid).is_none());
+            }
+
+            // On admission the next fade starts from fully painted B, not
+            // from a blank frame or a third layer finished out of order.
+            let (uri, entered) = draw(0, 26.41);
+            assert_eq!(uri.as_deref(), Some(a.as_str()));
+            assert_eq!(entered, vec![(bid, 255)]);
+            let focus_pose = |scene: &Scene| {
+                let sample = scene.sample_time.unwrap();
+                (scene.active_elapsed(sample), scene.active_zoom(sample))
+            };
+            let scene = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
+            let (elapsed, z) = focus_pose(&scene);
+            let expected = if valid_lease { 25.0 } else { 0.0 };
+            assert!((elapsed - expected).abs() < 0.00001);
+            assert_eq!(z, zoom(expected));
+            assert_eq!(scene.transition_direction, -1);
+            let admitted_id = scene.active.unwrap().texture.id;
+            assert_eq!(admitted_id == aid, valid_lease);
+            let blended = draw(0, 26.56).1;
+            assert_eq!(blended.iter().map(|pair| pair.0).collect::<Vec<_>>(), [bid, admitted_id]);
+            assert_eq!(draw(0, 26.80).1, vec![(admitted_id, 255)]);
+        }
+    }
+
+    #[test]
+    fn m26j_hero_reversal_anchor_rejects_changed_custom_source_and_static_mode() {
+        let ctx = Context::default();
+        let custom_art = |uri: &str| {
+            let handle = ctx.load_texture(
+                uri,
+                egui::ColorImage::filled([64, 32], Color32::WHITE),
+                egui::TextureOptions::LINEAR,
+            );
+            Art {
+                app: 11,
+                uri: uri.into(),
+                texture: SizedTexture::from_handle(&handle),
+                _owner: Some(handle),
+            }
+        };
+        let a = custom_art("fixture:custom/a");
+        let replacement = custom_art("fixture:custom/a");
+        assert_ne!(a.texture.id, replacement.texture.id);
+        let b = Art {
+            app: 22,
+            uri: "fixture:still/b".into(),
+            _owner: None,
+            texture: SizedTexture { id: egui::TextureId::User(22), size: vec2(64.0, 32.0) },
+        };
+        for (next, moving, expected) in [
+            (a.clone(), true, 25.0),
+            (replacement.clone(), true, 0.0),
+            (a.clone(), false, 0.0),
+        ] {
+            let mut scene = Scene::default();
+            scene.select(22, 1, 40.0);
+            scene.present(Some(b.clone()), false, 40.0, true);
+            scene.sampled_motion = true;
+            scene.select(11, 0, 41.0);
+            scene.present_retiring(Some(next), false, 41.0, moving, Some((&a, 25.0)));
+            assert_eq!(scene.active_elapsed(41.0), expected);
+            assert_eq!(scene.inactive.is_some(), moving);
         }
     }
 

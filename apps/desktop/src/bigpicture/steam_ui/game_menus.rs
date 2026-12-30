@@ -6020,7 +6020,7 @@ fn resolution_label(mode: &str) -> &str {
 fn w194_compat_back_restores_the_real_opener_without_writing() {
     let mut state = manage::ManageState::default();
     state.gap5_tools = Some(manage::Gap5Tools { owner:7, id:42, path:None, current:None,
-        properties_generation:1, initial_index:0,
+        properties_generation:1, initial_index:0, catalog: manage::Gap5Catalog::default(),
         options:vec![(None,"Automatic".into()),(Some("stub".into()),"Stub tool".into())],
         registrations: Vec::new(), armed:false });
     let mut focus = crate::bigpicture::focus::Focus::default();
@@ -9166,14 +9166,23 @@ fn draw_properties_inner(
         let same_parent = compat_block.is_none() && compat_input_ready && sheet.id == id
             && sheet.owner == f.app.state.steam_id && sheet.properties_generation == compat_visit.generation
             && sheet.path.as_deref() == installed.as_ref().map(|g| g.install_dir.as_path())
-            && bp.manage.property_tab == GamePropertiesTab::Compatibility && live_scope.is_some();
+            && bp.manage.property_tab == GamePropertiesTab::Compatibility && live_scope.is_some()
+            && sheet.preferences_current();
         let can_replay = same_parent && replay_parent_ink(ui, live_scope, orig_view, orig_s);
         if can_replay && let Some(app) = owned.as_ref()
             && let Some(scope) = live_scope
             && let Some((parent_extent, offset)) = property_parent_scroll(ui.ctx(), scope)
         {
             restore_properties_scroll(bp, offset);
-            let mut labels: Vec<_> = sheet.options.iter().map(|(_,label)| label.as_str()).collect();
+            let work: Vec<_> = sheet.options.iter().map(|(key, _)|
+                sheet.work(key.as_deref(), &f.app.state)).collect();
+            let row_labels: Vec<_> = sheet.options.iter().zip(&work).map(|((_, label), work)| {
+                match work.label() {
+                    Some(status) => format!("{label} - {status}"),
+                    None => label.clone(),
+                }
+            }).collect();
+            let mut labels: Vec<_> = row_labels.iter().map(String::as_str).collect();
             let is_selected = |tool: &Option<String>| match (tool.as_deref(),sheet.current.as_deref()) {
                 (None,None) => true, (Some(a),Some(b)) => client::runtime_config::tool_name_matches(a,b), _ => false,
             };
@@ -9182,15 +9191,17 @@ fn draw_properties_inner(
                 bp.focus.current = None; // Do not borrow a stale option ID from another visit.
                 bp.focus.take_press();
             }
-            let select_tool_title =
-                i18n::steam_loc_or("#AppProperties_Compat_SelectTool", "Select compatibility tool");
+            let title = i18n::steam_loc_or("#AppProperties_Compat_SelectTool", "Select compatibility tool");
+            let select_tool_title = if let Some(status) = sheet.status(&work, &f.app.state) {
+                format!("{title} - {status}")
+            } else { title };
             let outcome = if steam_launcher {
                 let (opened, mut input) = if sheet.armed {
                     ui.ctx().data(|d| d.get_temp::<(u64, PropertiesDropdownInput)>(compat_input_key))
                 } else { None }.unwrap_or_default();
                 let opened = if input.shown.is_none() { frame } else { opened };
                 let owner = Id::new(("compat-picker", sheet.properties_generation, sheet.owner, sheet.id,
-                    &sheet.path, &sheet.options, &sheet.current, bp.page_since.to_bits(), opened, &select_tool_title));
+                    &sheet.path, &sheet.options, &row_labels, &sheet.current, bp.page_since.to_bits(), opened, &select_tool_title));
                 let outcome = show_properties_adaptive_picker(
                     ui, &mut bp.focus, orig_view, owner, super::gap5_geometry::Menu::Proton,
                     &labels, selected, s, &select_tool_title, &mut input,
@@ -9211,7 +9222,15 @@ fn draw_properties_inner(
                     &labels, sheet.initial_index, s,
                 )
             };
-            if matches!(outcome, SpDropdownOutcome::Open)
+            // Work is scoped to the painted registration. Automatic remains
+            // a reset even if the runtime it would inherit cannot be used now.
+            let blocked_choice = match outcome {
+                SpDropdownOutcome::Selected(i) => sheet.options.get(i).is_some_and(|(key, _)| {
+                    key.is_some() && work.get(i).is_some_and(|work| work.blocks_choice())
+                }),
+                _ => false,
+            };
+            if matches!(outcome, SpDropdownOutcome::Open) || blocked_choice
                 || (!sheet.armed && matches!(outcome, SpDropdownOutcome::Selected(_)))
             {
                 let back = PropertiesPickerReturn::capture(bp, ui.ctx(), scope, f.app.state.launch_epoch, compat_opener);
@@ -9229,7 +9248,9 @@ fn draw_properties_inner(
                     refresh_steam_compat_display(ui, bp, sheet.owner, id);
                     let mut fresh = manage::gap5_tool_choices(bp,sheet.owner,id,installed.as_ref(),app,true);
                     fresh.properties_generation = compat_visit.generation;
-                    if sheet.selection_still_eligible(&fresh, choice) {
+                    if sheet.selection_still_eligible(&fresh, choice)
+                        && (choice.is_none() || !fresh.work(choice, &f.app.state).blocks_choice())
+                    {
                         let scope_is_current = || compat_scope.as_ref().is_some_and(|scope| {
                             scope.app == id && scope.owner == f.app.state.steam_id
                                 && scope.epoch == f.app.state.launch_epoch
@@ -15024,7 +15045,7 @@ mod tests {
                 ctx.data_mut(|d| d.insert_temp(key, back));
                 bp.manage.gap5_tools = Some(manage::Gap5Tools {
                     owner: 7, id: 42, path: None, current: None, properties_generation: 1,
-                    initial_index: 0, options: vec![(None, "Automatic".into())],
+                    initial_index: 0, options: vec![(None, "Automatic".into())], catalog: manage::Gap5Catalog::default(),
                     registrations: Vec::new(), armed: true,
                 });
                 bp.focus.current = Some(row);

@@ -75,7 +75,8 @@ struct MetadataProbe {
     at: Instant,
     tools: Vec<DiscoveredTool>,
     registrations: Vec<CompatToolRegistration>,
-    default_display: Option<String>,
+    default: Option<DiscoveredTool>,
+    observed: bool,
 }
 
 /// Cached per-game runtime inspection state inside `ManageState` (no per-frame disk I/O).
@@ -133,16 +134,16 @@ impl Panel {
     #[cfg(target_os = "linux")]
     pub(super) fn metadata_tool_choices(
         &mut self, owner: model::SteamId, app: AppId, native: bool, windows: bool,
-    ) -> (Vec<ToolOption>, &[CompatToolRegistration]) {
+    ) -> (Vec<ToolOption>, &[CompatToolRegistration], Option<&str>, bool) {
         if !windows {
-            return (tool_choices(native, false, None, &[]), &[]);
+            return (tool_choices(native, false, None, &[]), &[], None, false);
         }
         self.refresh_metadata_probe(owner, app);
         let Some(probe) = &self.metadata_probe else {
-            return (tool_choices(native, windows, None, &[]), &[]);
+            return (tool_choices(native, windows, None, &[]), &[], None, false);
         };
-        (tool_choices(native, windows, probe.default_display.as_deref(), &probe.tools),
-            &probe.registrations)
+        (tool_choices(native, windows, probe.default.as_ref().map(|tool| tool.display.as_str()), &probe.tools),
+            &probe.registrations, probe.default.as_ref().map(|tool| tool.name.as_str()), probe.observed)
     }
 
     #[cfg(target_os = "linux")]
@@ -153,7 +154,7 @@ impl Panel {
         let (default, tools) = if windows {
             self.refresh_metadata_probe(owner, app);
             self.metadata_probe.as_ref()
-                .map_or((None, &[][..]), |probe| (probe.default_display.as_deref(), probe.tools.as_slice()))
+                .map_or((None, &[][..]), |probe| (probe.default.as_ref().map(|tool| tool.display.as_str()), probe.tools.as_slice()))
         } else {
             (None, &[][..])
         };
@@ -168,9 +169,9 @@ impl Panel {
         }) {
             // Capture the choices and their witnesses together, without
             // probing a fabricated installation path for a metadata-only app.
-            let (tools, registrations, default_display) = runtime_config::inspect_metadata_compat_tools(app);
+            let (tools, registrations, default, observed) = runtime_config::inspect_metadata_compat_tools(app);
             self.metadata_probe = Some(MetadataProbe {
-                owner, app, override_tool, at: Instant::now(), tools, registrations, default_display,
+                owner, app, override_tool, at: Instant::now(), tools, registrations, default, observed,
             });
         }
     }
@@ -314,27 +315,12 @@ pub(super) struct ToolOption {
 #[cfg(any(target_os = "linux", test))]
 const HOST_NEEDS_ARM64: bool = cfg!(all(target_os = "linux", target_arch = "aarch64"));
 
-/// The runtime resolver, not the UI list order, supplies the default. For
-/// ARM installations require an unambiguous discovery record with ARM64
-/// capability. The localized label itself cannot establish compatibility.
+/// This is the label of the launch resolver's already eligible default
+/// from this snapshot. Never turn it back into a registry key: unrelated
+/// ARM64 and x86 registrations may legitimately share the display name.
 #[cfg(any(target_os = "linux", test))]
-fn compatible_default_display<'a>(
-    display: Option<&'a str>, tools: &[DiscoveredTool], needs_arm64: bool,
-) -> Option<&'a str> {
-    let display = display?;
-    if !needs_arm64 {
-        return Some(display);
-    }
-    let mut matching = tools.iter().filter(|tool| tool.display == display);
-    let unique = matching.next()?;
-    (matching.next().is_none() && named_compat_tool_eligibility(tools, &unique.name, true).is_ok())
-        .then_some(display)
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn available_default_display<'a>(display: Option<&'a str>, tools: &[DiscoveredTool]) -> Option<&'a str> {
-    compatible_default_display(display, tools, HOST_NEEDS_ARM64)
-        .filter(|display| steam_compat_clean_label(display).is_some())
+fn available_default_display(display: Option<&str>) -> Option<&str> {
+    display.filter(|display| steam_compat_clean_label(display).is_some())
 }
 
 /// Build the ordered list of per-game compatibility tool choices:
@@ -373,7 +359,7 @@ fn tool_choices_for_arch(
         return out;
     }
     if let Some(tool) =
-        compatible_default_display(default_tool_display, tools, needs_arm64).and_then(steam_compat_clean_label)
+        available_default_display(default_tool_display).and_then(steam_compat_clean_label)
     {
         out.push(ToolOption {
             value: Some(client::DEFAULT_PROTON.to_owned()),
@@ -450,8 +436,7 @@ fn unavailable_tool_rows(
         let label = if tool_name_matches(saved, client::NATIVE) {
             (!native).then(|| t!("Native (Linux)").to_owned())
         } else if tool_name_matches(saved, client::DEFAULT_PROTON) {
-            (!windows || compatible_default_display(default, tools, needs_arm64)
-                .and_then(steam_compat_clean_label).is_none())
+            (!windows || available_default_display(default).is_none())
                 .then(|| steam_compat_tool_display_summary(Some(client::DEFAULT_PROTON), None, &[]))
         } else if !shown.iter().any(|name| tool_name_matches(name, saved))
             && (!windows || named_compat_tool_eligibility(tools, saved, needs_arm64).is_err())
@@ -479,7 +464,7 @@ pub(super) fn snapshot_unavailable_tool_rows(
 
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn current_tool_summary(snap: &GameRuntimeSnapshot) -> String {
-    let default = available_default_display(snap.default_tool_display.as_deref(), &snap.tools)
+    let default = available_default_display(snap.default_tool_display.as_deref())
         .filter(|_| snap.has_windows_build);
     let saved = snap.config.compat_tool.as_deref();
     if (saved.is_some() && !snap.resolution.selected_tool_valid)
@@ -587,7 +572,7 @@ fn tool_remedy(snap: &GameRuntimeSnapshot) -> Option<String> {
     }
     let unavailable_default = snap.config.compat_tool.as_deref()
         .is_some_and(|tool| tool_name_matches(tool, client::DEFAULT_PROTON))
-        && (!snap.has_windows_build || available_default_display(snap.default_tool_display.as_deref(), &snap.tools).is_none());
+        && (!snap.has_windows_build || available_default_display(snap.default_tool_display.as_deref()).is_none());
     if unavailable_default {
         return Some(t!("Saved compatibility tool unavailable. Choose Automatic or an installed tool, then refresh.").to_owned());
     }
@@ -1580,6 +1565,8 @@ mod tests {
             tools,
             tool_registrations: Vec::new(),
             default_tool_display: default_tool_display.map(str::to_owned),
+            default_tool_key: None,
+            compat_catalog_observed: true,
             has_native_build: true,
             has_windows_build: true,
             resolution: RuntimeResolution {
@@ -1621,6 +1608,7 @@ mod tests {
             }, true);
             GameRuntimeSnapshot {
                 config, tools, tool_registrations: Vec::new(), default_tool_display: None,
+                default_tool_key: None, compat_catalog_observed: true,
                 has_native_build: native, has_windows_build: windows, resolution,
             }
         };
@@ -1792,7 +1780,7 @@ mod tests {
     }
 
     #[test]
-    fn w11_windows_only_default_proton_requires_attested_architecture() {
+    fn w52_resolved_default_and_named_arm_survive_shared_display_and_reordering() {
         let arm = DiscoveredTool {
             name: "fixture-arm".into(), display: "Fixture default".into(),
             origin: CompatToolOrigin::ValveProton, arm64: true,
@@ -1800,12 +1788,23 @@ mod tests {
         let x86 = DiscoveredTool {
             name: "fixture-x86".into(), arm64: false, ..arm.clone()
         };
-        assert_eq!(compatible_default_display(Some("Fixture default"), std::slice::from_ref(&arm), true),
-            Some("Fixture default"));
-        assert_eq!(compatible_default_display(Some("Fixture default"), std::slice::from_ref(&x86), true), None);
-        assert_eq!(compatible_default_display(Some("Fixture default"), &[arm, x86], true), None);
-        assert_eq!(compatible_default_display(Some("No matching record"), &[], true), None);
-        assert_eq!(compatible_default_display(Some("Non ARM host"), &[], false), Some("Non ARM host"));
+        for tools in [[arm.clone(), x86.clone()], [x86.clone(), arm.clone()]] {
+            let rows = tool_choices_for_arch(false, true, Some(&arm.display), &tools, true);
+            let keys = rows.iter().map(|row| row.value.as_deref()).collect::<Vec<_>>();
+            assert_eq!(keys, [None, Some(client::DEFAULT_PROTON), Some("fixture-arm")]);
+            assert_eq!(tool_entry_index(&rows, Some("fixture-arm"), true), Some(2));
+            let inactive = unavailable_tool_rows(
+                false, true, Some(&arm.display), &tools, Some("fixture-x86"), true, true,
+            );
+            assert_eq!(inactive.len(), 1);
+            assert_eq!(inactive[0].reason, t!("Not verified for ARM64"));
+        }
+
+        // A new resolver snapshot after removal has no eligible default.
+        let rows = tool_choices_for_arch(false, true, None, std::slice::from_ref(&x86), true);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].value.is_none());
+        assert!(available_default_display(Some("   ")).is_none());
     }
 
     #[test]

@@ -270,6 +270,17 @@ impl LayerReport {
     }
 }
 
+/// Shared conversion for independently measured real/output rates. Never
+/// interpret a configuration multiple, target refresh, or counter as FPS.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn measured_layer_mfps(fps: f64) -> Option<u32> {
+    (fps.is_finite() && (0.0..=9999.0).contains(&fps)).then(|| {
+        // Preserve the distinction between a tiny measured rate and real zero.
+        let mfps = (fps * 1000.0).round() as u32;
+        if fps > 0.0 { mfps.max(1) } else { 0 }
+    })
+}
+
 #[cfg(any(test, target_os = "linux"))]
 pub(super) fn parse_layer_report(raw: &[u8], launch: (model::AppId, u64)) -> Option<LayerReport> {
     let (app, revision) = launch;
@@ -285,15 +296,7 @@ pub(super) fn parse_layer_report(raw: &[u8], launch: (model::AppId, u64)) -> Opt
         };
         Some((dimension(width)?, dimension(height)?))
     };
-    let rate = |key: &str| {
-        let fps = report.get(key)?.as_f64()?;
-        (fps.is_finite() && (0.0..=9999.0).contains(&fps)).then(|| {
-            // The report uses millifps. Do not quantize a measured positive
-            // rate to the sentinel for an explicitly measured stop.
-            let mfps = (fps * 1000.0).round() as u32;
-            if fps > 0.0 { mfps.max(1) } else { 0 }
-        })
-    };
+    let rate = |key: &str| measured_layer_mfps(report.get(key)?.as_f64()?);
     let fg = report.get("fg_active").and_then(|v| v.as_bool()) == Some(true);
     // A still-loaded layer can be passing frames through. Its output FPS
     // remains a real measurement, but a retained generation counter is not
@@ -527,15 +530,33 @@ fn no_extended_access_acl(file: &std::fs::File) -> bool {
 pub(super) fn read_layer_report(
     launch: (model::AppId, u64), since: std::time::SystemTime,
 ) -> Option<(std::time::SystemTime, LayerReport)> {
+    use std::time::{Instant, SystemTime};
+
+    if !valid_launch(&launch) { return None; }
+    let (when, raw) = read_layer_status_bytes(launch.0, since, HUD_MAX_AGE)?;
+    let now = Instant::now();
+    let wall = SystemTime::now();
+    let report = parse_current_file(&raw, launch, since, when, wall)?
+        .seal_sample(when, wall, now)?;
+    Some((when, report))
+}
+
+/// Canonical per-app producer sample, kept separate from consumer scope and
+/// presentation. Both native HUD/QAM and the approved Decky host snapshot use
+/// this bounded, trusted file read; each proves its own observation window.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_layer_status_bytes(
+    app: model::AppId, since: std::time::SystemTime, max_age: std::time::Duration,
+) -> Option<(std::time::SystemTime, Vec<u8>)> {
     use std::fs::OpenOptions;
     use std::io::Read;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    use std::time::{Instant, SystemTime};
+    use std::time::SystemTime;
 
-    if !valid_launch(&launch) { return None; }
+    if app == 0 { return None; }
     // Anchor both opens on file descriptors, do not follow links, and never
-    // read pipes/devices or a sample written by another user or launch.
+    // read pipes/devices or a file owned by another user.
     let dir = OpenOptions::new().read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open("/tmp/lsfg-sgsr-live").ok()?;
@@ -547,7 +568,6 @@ pub(super) fn read_layer_report(
         *private.get_or_init(|| private_local_group(uid, gid)) && no_extended_access_acl(f));
     let dm = dir.metadata().ok()?;
     if !dm.is_dir() || !trusted(&dir, &dm) { return None; }
-    let app = launch.0;
     let path = format!("/proc/self/fd/{}/status-{app}.json", dir.as_raw_fd());
     let file = OpenOptions::new().read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -555,7 +575,7 @@ pub(super) fn read_layer_report(
     let m = file.metadata().ok()?;
     let when = m.modified().ok()?;
     if !m.is_file() || !trusted(&file, &m) || m.len() > 128 * 1024
-        || when < since || SystemTime::now().duration_since(when).ok()? > HUD_MAX_AGE
+        || when < since || SystemTime::now().duration_since(when).ok()? > max_age
     { return None; }
     let mut raw = Vec::new();
     (&file).take(128 * 1024 + 1).read_to_end(&mut raw).ok()?;
@@ -563,11 +583,8 @@ pub(super) fn read_layer_report(
     let end = file.metadata().ok()?;
     if end.len() != m.len() || end.ctime() != m.ctime() || end.ctime_nsec() != m.ctime_nsec()
         || end.modified().ok()? != when { return None; }
-    let now = Instant::now();
-    let wall = SystemTime::now();
-    let report = parse_current_file(&raw, launch, since, when, wall)?
-        .seal_sample(when, wall, now)?;
-    Some((when, report))
+    if raw.len() > 128 * 1024 { return None; }
+    Some((when, raw))
 }
 
 /// A saved launch configuration is evidence of intent, not proof of a
@@ -1939,6 +1956,54 @@ mod tests {
         assert!(life.read_qam(Some((stamp,first)),launch,now,wall).is_none());
         let next=stamp+Duration::from_secs(1);
         assert_eq!(life.read_qam(Some((next,changed)),launch,now,wall).unwrap().1.output_mfps,Some(110100));
+    }
+
+    #[test]
+    fn w52_same_stamp_counter_dispute_withdraws_zero_in_both_readers() {
+        use std::time::{Duration, Instant, UNIX_EPOCH};
+        let launch = (42, 5);
+        let origin = UNIX_EPOCH + Duration::from_secs(100);
+        let now = Instant::now();
+        let base = LayerReport {
+            launch,
+            native_mfps: Some(41_300),
+            output_mfps: Some(81_700),
+            generated_count: Some(30),
+            ..Default::default()
+        };
+        let mut qam = ReportLifetime::default();
+        let mut qam_counter = QamCounterWindow::default();
+        let mut hud = StandaloneHudSampler::default();
+        hud.select_scope(Some(launch), Some(4), StandaloneRead::ReportOnly, origin, now);
+        let mut read = |tick, stamp, count, expected| {
+            let at = now + Duration::from_millis(tick);
+            let wall = origin + Duration::from_millis(tick);
+            let stamp = origin + Duration::from_millis(stamp);
+            let report = LayerReport { generated_count: count, ..base };
+            let (stamp, qam, _) = qam.read_qam(Some((stamp, report)), launch, at, wall).unwrap();
+            let advancing = qam_counter.observe(Some((stamp, qam)));
+            let count = qam.generated_count.filter(|&value| value == 0 || advancing);
+            assert_eq!(count, expected, "QAM at tick {tick}");
+            assert_eq!((qam.native_mfps, qam.output_mfps), (Some(41_300), Some(81_700)));
+
+            hud.observed = Some(Observed {
+                launch, output_generation: Some(4), at, layer: Some((stamp, report)), direct: None,
+            });
+            let (hud, staged, _) = hud.readout_at(launch, at, wall);
+            assert_eq!(hud.generated, expected, "HUD at tick {tick}");
+            let staged = staged.unwrap();
+            assert_eq!((staged.native_mfps, staged.output_mfps), (Some(41_300), Some(81_700)));
+        };
+        read(1, 1, Some(30), None);
+        read(2, 2, Some(31), Some(31));
+        read(3, 2, Some(0), None); // replaced mtime is not a measured zero
+        read(4, 2, Some(31), None); // not resurrected by replacing the original content
+        read(5, 5, Some(99), None); // first new receipt is a fresh baseline
+        read(6, 6, Some(100), Some(100));
+        read(7, 7, Some(0), Some(0)); // genuine zero on a distinct receipt
+        read(8, 7, None, None);
+        read(9, 7, Some(0), None); // missing count and zero are different receipts
+        read(10, 10, Some(0), Some(0));
     }
 
     #[test]

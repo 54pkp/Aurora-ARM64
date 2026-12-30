@@ -128,8 +128,11 @@ impl WriteNotice {
 // A picker row's identity, not its index in the next version list.
 enum ReadFocus {
     Refresh,
-    Clear,
-    Version { host: String, version: String },
+    Clear { saved: String },
+    Version {
+        witness: WineVersionSnapshot,
+        version: String,
+    },
 }
 
 #[derive(Default)]
@@ -167,6 +170,41 @@ fn allowed(
         }
         None => current.is_some(),
     }
+}
+
+// A version string and the public Proton key can both survive reinstalling
+// the carrier. Reacquire the old row only under the same full backend witness.
+fn witnessed_version<T: PartialEq>(
+    original: &T,
+    refreshed: &T,
+    version: &str,
+    available: &[String],
+    custom_wrapper: Option<bool>,
+) -> bool {
+    original == refreshed
+        && custom_wrapper == Some(false)
+        && !version.is_empty()
+        && available.iter().any(|known| known == version)
+}
+
+fn verified_arm64_carrier(host: Option<&str>, available: &[String]) -> bool {
+    // The backend only fills available from an inspected ARM64 payload with
+    // a registered, explicit host. A display name alone proves neither fact.
+    host.is_some_and(|key| !key.is_empty()) && available.iter().any(|version| !version.is_empty())
+}
+
+fn verified_selection<'a>(
+    current: Option<&'a str>,
+    host: Option<&str>,
+    available: &[String],
+    custom_wrapper: Option<bool>,
+) -> Option<&'a str> {
+    current.filter(|saved| {
+        custom_wrapper == Some(false)
+            && verified_arm64_carrier(host, available)
+            && !saved.is_empty()
+            && available.iter().any(|version| version.as_str() == *saved)
+    })
 }
 
 // The normal drawer tile is retained for text that fits. Long releases must
@@ -276,20 +314,19 @@ impl Picker {
         &self,
         app: u32,
         wanted: &ReadFocus,
-        host: Option<&str>,
-        versions: &[String],
-        current: Option<&str>,
+        snap: &WineVersionSnapshot,
     ) -> Id {
         match wanted {
-            ReadFocus::Clear if current.is_some() => self.row_id("wine-version-clear").with(app),
-            ReadFocus::Version { host: old_host, version }
-                if self.custom_wrapper == Some(false)
-                    && host == Some(old_host.as_str())
-                    && !old_host.is_empty()
-                    && !version.is_empty()
-                    && versions.iter().any(|candidate| candidate == version) =>
+            ReadFocus::Clear { saved } if snap.current.as_deref() == Some(saved.as_str()) => {
+                self.row_id("wine-version-clear").with(app)
+            }
+            ReadFocus::Version { witness, version }
+                if verified_arm64_carrier(snap.host.as_deref(), &snap.available)
+                    && witnessed_version(
+                        witness, snap, version, &snap.available, self.custom_wrapper,
+                    ) =>
             {
-                self.row_id("wine-version-select").with((app, version.as_str()))
+                self.row_id("wine-version-select").with((app, snap.host.as_deref(), version.as_str()))
             }
             _ => self.row_id("wine-version-refresh"),
         }
@@ -301,9 +338,7 @@ impl Picker {
         }
         let wanted = self.read_focus.take()?;
         Some(match self.snapshot.as_ref() {
-            Some(snap) => self.resolved_read_focus(
-                app, &wanted, snap.host.as_deref(), &snap.available, snap.current.as_deref(),
-            ),
+            Some(snap) => self.resolved_read_focus(app, &wanted, snap),
             None => self.row_id("wine-version-refresh"),
         })
     }
@@ -419,23 +454,30 @@ impl Picker {
         let Some(snap) = self.snapshot.as_ref() else {
             return true;
         };
-        if let Some(host) = snap.host.as_deref() {
-            rows.note(&format!("{}: {}", t!("Proton host"), host));
-        }
-        rows.note(&format!(
-            "{}: {}",
-            t!("Wine version"),
-            snap.current.as_deref().unwrap_or(t!("Not set"))
-        ));
-        let mut request = None;
-        if let Some(saved) = snap.current.as_deref() {
-            if self.write_notice != Some(WriteNotice::Unconfirmed)
-                && !snap.available.iter().any(|v| !v.is_empty() && v == saved)
-            {
-                // A saved constraint is not evidence that the updated carrier
-                // still provides it. Never present it as currently verified.
-                rows.note(t!("Wine version was not confirmed. Check the current selection."));
+        let host = snap.host.as_deref();
+        let current = snap.current.as_deref();
+        let verified = verified_selection(current, host, &snap.available, self.custom_wrapper);
+        if let Some(host) = host {
+            if verified_arm64_carrier(Some(host), &snap.available) {
+                rows.note(&format!("{}: {} (ARM64)", t!("Proton host"), host));
+            } else {
+                // This is the configured key, not proof that its current
+                // payload was found or is eligible as the native carrier.
+                rows.note(&format!("{}: {}", t!("Proton host"), host));
             }
+        }
+        let version_status = match (verified, current) {
+            (Some(version), _) => version.to_owned(),
+            (None, Some(saved)) => format!("{} ({saved})", t!("Unavailable")),
+            (None, None) => t!("Not set").to_owned(),
+        };
+        rows.note(&format!("{}: {}", t!("Wine version"), version_status));
+        let mut request = None;
+        if current.is_some()
+            && verified.is_none()
+            && self.write_notice != Some(WriteNotice::Unconfirmed)
+        {
+            rows.note(t!("Wine version was not confirmed. Check the current selection."));
         }
         if self.custom_wrapper == Some(true) {
             rows.note(t!("This game's custom launch wrapper prevents Wine version verification. Temporarily remove the wrapper in Properties > Launch Options, or leave the Wine version unset."));
@@ -452,11 +494,11 @@ impl Picker {
                 if version.is_empty() {
                     continue;
                 }
-                let selected = snap.current.as_deref() == Some(version.as_str());
+                let selected = verified == Some(version.as_str());
                 let label = format!("Wine {}", version);
                 let hit = version_button(
                     rows,
-                    self.row_id("wine-version-select").with((app, version.as_str())),
+                    self.row_id("wine-version-select").with((app, host, version.as_str())),
                     &label,
                     selected,
                 );
@@ -518,12 +560,14 @@ impl Picker {
                 }
                 _ => {
                     self.write_notice = Some(WriteNotice::Unconfirmed);
-                    let wanted = match (value, snap.host.as_deref()) {
-                        (Some(version), Some(host)) => ReadFocus::Version {
-                            host: host.to_owned(), version: version.to_owned(),
+                    let wanted = match value {
+                        Some(version) => ReadFocus::Version {
+                            witness: snap.clone(),
+                            version: version.to_owned(),
                         },
-                        (None, _) => ReadFocus::Clear,
-                        _ => ReadFocus::Refresh,
+                        None => snap.current.clone().map_or(ReadFocus::Refresh, |saved| {
+                            ReadFocus::Clear { saved }
+                        }),
                     };
                     self.refresh(f, rows.ui.ctx(), app, Some(wanted));
                 }
@@ -652,21 +696,28 @@ mod tests {
     }
 
     #[test]
-    fn w52_wine_picker_restores_only_the_same_visible_host_and_version() {
-        let mut picker = Picker { custom_wrapper: Some(false), ..Default::default() };
-        let wanted = ReadFocus::Version { host: "host-a".into(), version: "11.0".into() };
-        let app = 17;
+    fn w52_wine_picker_restores_only_the_same_verified_carrier() {
+        // Synthetic private artifact stamps: public host/version labels alone
+        // do not tell a refresh whether the same registration still exists.
+        let old = ("host-a", "11.0", 101);
         let versions = vec!["12.1".to_owned(), "11.0".to_owned()];
-        let retry_id = picker.row_id("wine-version-select").with((app, "11.0"));
-        let refresh = picker.row_id("wine-version-refresh");
-        let clear = picker.row_id("wine-version-clear").with(app);
-        assert_eq!(picker.resolved_read_focus(app, &wanted, Some("host-a"), &versions, None), retry_id);
-        assert_eq!(picker.resolved_read_focus(app, &wanted, Some("host-b"), &versions, None), refresh);
-        assert_eq!(picker.resolved_read_focus(app, &wanted, Some("host-a"), &versions[..1], None), refresh);
-        assert_eq!(picker.resolved_read_focus(app, &ReadFocus::Clear, None, &[], Some("saved")), clear);
-        assert_eq!(picker.resolved_read_focus(app, &ReadFocus::Clear, None, &[], None), refresh);
-        picker.custom_wrapper = Some(true);
-        assert_eq!(picker.resolved_read_focus(app, &wanted, Some("host-a"), &versions, None), refresh);
+        assert!(witnessed_version(&old, &old, "11.0", &versions, Some(false)));
+        assert!(!witnessed_version(&old, &("host-a", "11.0", 102), "11.0", &versions, Some(false)));
+        assert!(!witnessed_version(&old, &("host-b", "11.0", 101), "11.0", &versions, Some(false)));
+        assert!(!witnessed_version(&old, &old, "11.0", &versions[..1], Some(false)));
+        assert!(!witnessed_version(&old, &old, "11.0", &versions, Some(true)));
+    }
+
+    #[test]
+    fn old_wine_preference_is_not_a_verified_selection_or_architecture() {
+        let versions = vec!["11.0".to_owned()];
+        assert!(!verified_arm64_carrier(Some("same-aarch64-name"), &[]));
+        assert!(!verified_arm64_carrier(None, &versions));
+        assert!(verified_arm64_carrier(Some("explicit-host"), &versions));
+        assert_eq!(verified_selection(Some("10.1"), Some("explicit-host"), &versions, Some(false)), None);
+        assert_eq!(verified_selection(Some("11.0"), Some("explicit-host"), &[], Some(false)), None);
+        assert_eq!(verified_selection(Some("11.0"), Some("explicit-host"), &versions, Some(true)), None);
+        assert_eq!(verified_selection(Some("11.0"), Some("explicit-host"), &versions, Some(false)), Some("11.0"));
     }
 
     #[test]
@@ -676,7 +727,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let old = picker.row_id("wine-version-refresh");
         picker.begin_read(PendingRead { rx, started: now });
-        picker.read_focus = Some(ReadFocus::Clear);
+        picker.read_focus = Some(ReadFocus::Clear { saved: "11.0".into() });
         assert_eq!(picker.take_read_focus(17), None);
         tx.send(Err(std::io::ErrorKind::Interrupted.into())).unwrap();
         assert_eq!(picker.poll_read(now), None);

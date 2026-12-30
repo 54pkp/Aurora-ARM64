@@ -1518,8 +1518,71 @@ pub(crate) struct Gap5Tools {
     pub(crate) properties_generation: u64,
     pub(crate) options: Vec<(Option<String>, String)>,
     pub(crate) registrations: Vec<client::runtime_config::CompatToolRegistration>,
+    pub(crate) catalog: Gap5Catalog,
     pub(crate) armed: bool,
     pub(crate) initial_index: usize,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+pub(crate) struct Gap5Catalog {
+    windows: bool,
+    observed: bool,
+    global: Option<String>,
+    default: Option<client::runtime_config::CompatToolRegistration>,
+    missing_runtime_entries: std::collections::HashSet<AppId>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Gap5Work {
+    Idle,
+    MissingRuntime,
+    Failed,
+    Busy,
+    Queued,
+    Downloading,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Gap5Work {
+    pub(crate) fn blocks_choice(self) -> bool { self != Self::Idle }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Idle => None,
+            Self::MissingRuntime => Some(t!("The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools.")),
+            Self::Failed => Some(t!("Download failed")),
+            Self::Busy => Some(t!("Busy")),
+            Self::Queued => Some(t!("Queued")),
+            Self::Downloading => Some(t!("Downloading")),
+        }
+    }
+}
+
+/// Recover only a documented Steam Proton AppID after its install disappeared.
+/// Arbitrary saved names and unrelated catalogue transfers are not evidence.
+#[cfg(any(target_os = "linux", test))]
+fn known_proton_install_id(key: &str) -> Option<AppId> {
+    [1_493_710, 4_427_310, 4_628_710, 4_628_740].into_iter()
+        .find(|id| client::runtime_config::tool_name_matches(key, &id.to_string()))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn gap5_dependency_work(
+    phase: Option<model::DownloadPhase>, queued: bool, occupied: bool,
+    installed: bool, runtime_missing: bool,
+) -> Gap5Work {
+    use model::DownloadPhase::{Downloading, Done, Failed, Queued};
+    match phase {
+        Some(Downloading) => Gap5Work::Downloading,
+        _ if queued || phase == Some(Queued) => Gap5Work::Queued,
+        _ if occupied || phase.is_some_and(|p| !matches!(p, Done | Failed)) => Gap5Work::Busy,
+        Some(Failed) if !installed || runtime_missing => Gap5Work::Failed,
+        _ if runtime_missing => Gap5Work::MissingRuntime,
+        _ => Gap5Work::Idle,
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1530,6 +1593,54 @@ impl Gap5Tools {
         client::runtime_config::compat_tool_registration(&self.registrations, key)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn preferences_current(&self) -> bool {
+        self.current == client::runtime_config::get(self.id).compat_tool
+            && self.catalog.global == client::proton_override()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn work(&self, key: Option<&str>, state: &client::State) -> Gap5Work {
+        let default = key.is_none() || key == Some(client::DEFAULT_PROTON);
+        let registration = if default { self.catalog.default.as_ref() } else { self.registration(key) };
+        let fallback = if default { self.catalog.global.as_deref() } else { key };
+        let ids = registration.map_or_else(
+            || [fallback.and_then(known_proton_install_id), None],
+            client::runtime_config::CompatToolRegistration::dependency_app_ids,
+        );
+        ids.into_iter().flatten().filter(|&id| id != 0).map(|id| {
+            let phase = state.downloads.get(&id).map(|download| download.phase);
+            let queued = state.download_queue.contains(&id) || state.download_held(id);
+            let occupied = local_storage_worker_active(state, id)
+                || crate::builtin::downloads::held_ui::worker_active(state, id);
+            gap5_dependency_work(phase, queued, occupied, registration.is_some(),
+                self.catalog.missing_runtime_entries.contains(&id))
+        }).max().unwrap_or(Gap5Work::Idle)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn status(&self, work: &[Gap5Work], state: &client::State) -> Option<&'static str> {
+        if !self.catalog.windows {
+            return None;
+        }
+        let current_work = self.work(self.current.as_deref(), state);
+        if current_work != Gap5Work::Idle {
+            return current_work.label();
+        }
+        if !self.catalog.observed {
+            return Some(t!("Cannot read the compatibility tool or its runtime. Check library permissions and refresh."));
+        }
+        let available = self.options.iter().zip(work).any(|((key, _), status)| {
+            key.as_deref().is_some_and(|key| key != client::NATIVE) && !status.blocks_choice()
+        });
+        if available {
+            return None;
+        }
+        work.iter().copied().max().and_then(Gap5Work::label).or_else(|| {
+            Some(t!("No compatible Proton installation was found. Check the library drive and installed tools."))
+        })
+    }
+
     /// A named row cannot inherit an earlier gesture merely by keeping its
     /// key and label when the registered target is replaced.
     pub(crate) fn selection_still_eligible(&self, fresh: &Self, key: Option<&str>) -> bool {
@@ -1537,9 +1648,14 @@ impl Gap5Tools {
         let live = fresh.options.iter().find(|(value, _)| value.as_deref() == key);
         self.owner == fresh.owner && self.id == fresh.id && self.path == fresh.path
             && self.properties_generation == fresh.properties_generation
-            && self.current == fresh.current && shown.is_some() && shown == live
-            && (!client::runtime_config::requires_compat_tool_registration(key)
-                || self.registration(key).is_some_and(|stamp| fresh.registration(key) == Some(stamp)))
+            && self.current == fresh.current && self.catalog.global == fresh.catalog.global
+            && shown.is_some() && shown == live
+            && if key == Some(client::DEFAULT_PROTON) {
+                self.catalog.default.as_ref().is_some_and(|stamp| fresh.catalog.default.as_ref() == Some(stamp))
+            } else {
+                !client::runtime_config::requires_compat_tool_registration(key)
+                    || self.registration(key).is_some_and(|stamp| fresh.registration(key) == Some(stamp))
+            }
     }
 }
 
@@ -1548,7 +1664,7 @@ fn w52_gap5_picker_keeps_scope_and_reset_without_accepting_an_unwitnessed_named_
     let sheet = |owner, id, path, generation, current| Gap5Tools {
         owner, id, path, current, properties_generation: generation,
         options: vec![(None, "Automatic".into()), (Some("fixture-arm64".into()), "Fixture tool".into())],
-        registrations: Vec::new(), armed: true, initial_index: 0,
+        registrations: Vec::new(), catalog: Gap5Catalog::default(), armed: true, initial_index: 0,
     };
     let path = Some(PathBuf::from("fixture/game-1"));
     let previous = Some("unavailable-fixture".to_owned());
@@ -1567,6 +1683,27 @@ fn w52_gap5_picker_keeps_scope_and_reset_without_accepting_an_unwitnessed_named_
     }
 }
 
+#[test]
+fn w52_gap5_activity_uses_exact_install_and_does_not_resurrect_failure() {
+    use model::DownloadPhase::{Done, Downloading, Failed, Queued};
+    assert_eq!(known_proton_install_id("proton11_arm64"), Some(4_628_740));
+    assert_eq!(known_proton_install_id("proton_11"), Some(4_628_710));
+    assert_eq!(known_proton_install_id("Shared display"), None);
+    for installed in [false, true] {
+        for missing in [false, true] {
+            assert_eq!(gap5_dependency_work(Some(Downloading), false, false, installed, missing), Gap5Work::Downloading);
+            assert_eq!(gap5_dependency_work(Some(Queued), false, false, installed, missing), Gap5Work::Queued);
+            assert_eq!(gap5_dependency_work(Some(Failed), true, true, installed, missing), Gap5Work::Queued);
+            assert_eq!(gap5_dependency_work(Some(Done), false, true, installed, missing), Gap5Work::Busy);
+            assert_eq!(gap5_dependency_work(Some(Done), false, false, installed, missing),
+                if missing { Gap5Work::MissingRuntime } else { Gap5Work::Idle });
+            assert_eq!(gap5_dependency_work(Some(Failed), false, false, installed, missing),
+                if installed && !missing { Gap5Work::Idle } else { Gap5Work::Failed });
+            assert_eq!(gap5_dependency_work(None, false, false, installed, missing).blocks_choice(), missing);
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn gap5_metadata_builds(app: &model::OwnedApp) -> (bool, bool) {
     // Deliberately use declared launch targets, never fabricate an install path.
@@ -1580,22 +1717,25 @@ fn gap5_metadata_builds(app: &model::OwnedApp) -> (bool, bool) {
 pub(crate) fn gap5_tool_choices(bp: &mut BigPicture, owner: model::SteamId, id: AppId,
     installed: Option<&model::InstalledGame>, app: &model::OwnedApp, show_all: bool) -> Gap5Tools {
     use client::runtime_config::{compat_tool_registration, requires_compat_tool_registration};
-    let (current, valid, choices, registrations) = if let Some(g) = installed {
+    let global = client::proton_override();
+    let (current, valid, choices, registrations, default_key, windows, observed) = if let Some(g) = installed {
         let snap = bp.manage.runtime.ensure_snapshot(id, g, Some(app));
         (snap.config.compat_tool.clone(), snap.resolution.selected_tool_valid, runtime_ui::tool_choices(
             snap.has_native_build, snap.has_windows_build, snap.default_tool_display.as_deref(), &snap.tools),
-            snap.tool_registrations.as_slice())
+            snap.tool_registrations.as_slice(), snap.default_tool_key.as_deref(), snap.has_windows_build,
+            snap.compat_catalog_observed)
     } else {
         let (native, windows) = gap5_metadata_builds(app);
-        let (choices, registrations) = bp.manage.runtime.metadata_tool_choices(owner, id, native, windows);
-        (client::runtime_config::get(id).compat_tool, true, choices, registrations)
+        let (choices, registrations, default_key, observed) = bp.manage.runtime.metadata_tool_choices(owner, id, native, windows);
+        (client::runtime_config::get(id).compat_tool, true, choices, registrations, default_key, windows, observed)
     };
+    let default = compat_tool_registration(registrations, default_key).cloned();
     let mut visible_registrations = Vec::new();
     let choices: Vec<_> = choices.into_iter().filter(|opt| {
         let key = opt.value.as_deref();
         let listed = show_all || opt.badge.is_empty()
             || key.zip(current.as_deref()).is_some_and(|(a, b)| client::runtime_config::tool_name_matches(a, b));
-        if !listed { return false; }
+        if !listed || (key == Some(client::DEFAULT_PROTON) && default.is_none()) { return false; }
         if requires_compat_tool_registration(key) {
             let Some(registration) = compat_tool_registration(registrations, key) else { return false };
             visible_registrations.push(registration.clone());
@@ -1604,8 +1744,14 @@ pub(crate) fn gap5_tool_choices(bp: &mut BigPicture, owner: model::SteamId, id: 
     }).collect();
     let initial_index = runtime_ui::tool_entry_index(&choices, current.as_deref(), valid).unwrap_or(0);
     let options = choices.into_iter().map(|opt| (opt.value, opt.label)).collect();
+    let missing_runtime_entries = client::runtime_config::missing_properties_compat_runtime_entries(
+        visible_registrations.iter().chain(default.iter())
+            .filter_map(|registration| registration.dependency_app_ids()[1]),
+    );
     Gap5Tools { owner, id, path: installed.map(|g| g.install_dir.clone()), current,
-        properties_generation: 0, options, registrations: visible_registrations, armed: false, initial_index }
+        properties_generation: 0, options, registrations: visible_registrations,
+        catalog: Gap5Catalog { windows, observed, global, default, missing_runtime_entries },
+        armed: false, initial_index }
 }
 
 /// Display-only labels. Never append these to the selectable value list.
