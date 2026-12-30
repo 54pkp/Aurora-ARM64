@@ -54,6 +54,7 @@ mod store_editions;
 mod store_shelf;
 mod friends_voice;
 mod group_voice;
+pub(super) use group_voice::{current_call_media, live_voice_room};
 pub(super) mod account_privacy;
 
 /// The physical B host and touch cancellation share the same scoped pending
