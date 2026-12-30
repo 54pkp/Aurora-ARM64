@@ -31,15 +31,12 @@ impl Preference {
         }
     }
 
-    fn publish(&mut self, owner: u64, mode: u8) -> bool {
-        if mode > 3 {
-            return false;
-        }
-        if owner == 0 {
-            *self = Self::default();
-            return true;
-        }
-        if self.login.is_none_or(|key| key.owner != owner) {
+    fn publish(&mut self, owner: u64, epoch: Option<u64>, mode: u8) -> bool {
+        let Some(key) = self.login else { return false; };
+        if mode > 3 || key.owner != owner || match epoch {
+            Some(epoch) => key.epoch != epoch,
+            None => mode != NEVER, // owner-only revoke may narrow, never broaden
+        } {
             return false;
         }
         self.mode = mode;
@@ -68,11 +65,11 @@ static PREFERENCE: Mutex<Preference> = Mutex::new(Preference {
     roster_revision: 0,
 });
 
-/// Publish a validated intent for the current login owner. The caller must
-/// discard any UI edit from a previous login generation before calling; the
-/// actor independently binds and retires its actual generation. Owner 0 clears.
-pub fn publish_steam_networking_share_ip(owner: u64, mode: u8) -> bool {
-    PREFERENCE.lock().is_ok_and(|mut current| current.publish(owner, mode))
+/// Publish UI intent only into the exact generation bound by the live actor.
+/// A UI event can lag a same-owner reconnect. Only an explicit Never
+/// revocation is safe without that generation; it cannot clear the binding.
+pub fn publish_steam_networking_share_ip(owner: u64, epoch: Option<u64>, mode: u8) -> bool {
+    PREFERENCE.lock().is_ok_and(|mut current| current.publish(owner, epoch, mode))
 }
 
 /// Exactly the authenticated actor's lifetime, not a cached UI/account name.
@@ -193,30 +190,55 @@ mod tests {
     fn w50_network_privacy_is_owner_generation_scoped_and_invalid_does_not_commit() {
         let mut p = Preference::default();
         let a = key(7, 1);
-        assert!(!p.publish(7, 3));
+        assert!(!p.publish(7, Some(1), 3));
         p.bind(a);
         assert_eq!(p.mode_for(a), Some(0));
         for mode in 0..=3 {
-            assert!(p.publish(7, mode));
+            assert!(p.publish(7, Some(1), mode));
             assert_eq!(p.mode_for(a), Some(mode));
         }
-        assert!(!p.publish(7, 4));
-        assert!(!p.publish(8, 3));
+        assert!(!p.publish(7, Some(1), 4));
+        assert!(!p.publish(8, Some(1), 3));
         assert_eq!(p.mode_for(a), Some(3));
         let b = key(8, 2);
         p.bind(b);
         p.retire(a);
         assert_eq!(p.mode_for(b), Some(0));
         assert_eq!(p.mode_for(a), None);
-        assert!(!p.publish(7, 0));
-        assert!(p.publish(8, 2));
+        assert!(!p.publish(7, Some(1), 0));
+        assert!(p.publish(8, Some(2), 2));
         let same_owner_new_login = key(8, 3);
         p.bind(same_owner_new_login);
         assert_eq!(p.mode_for(b), None);
         assert_eq!(p.mode_for(same_owner_new_login), Some(0));
-        assert!(p.publish(0, 0));
+        assert!(!p.publish(0, None, NEVER));
+        assert_eq!(p.mode_for(same_owner_new_login), Some(0));
+        p.retire(same_owner_new_login);
         assert_eq!(p.mode_for(same_owner_new_login), None);
-        assert!(!p.publish(8, 3));
+        assert!(!p.publish(8, Some(1), 3));
+    }
+
+    #[test]
+    fn w53_network_privacy_late_ui_publication_cannot_relax_new_login() {
+        let mut p = Preference::default();
+        let old = key(7, 1);
+        let new = key(7, 2);
+        p.bind(old);
+        assert!(p.publish(old.owner, Some(old.epoch), NEVER));
+        let old_launch = LaunchPolicy::new(old, p.mode_for(old).unwrap());
+        let old_receipt = old_launch.receipt_with(&p, false);
+
+        // The actor already rebound; the UI can still have the earlier view.
+        p.bind(new);
+        assert!(!p.publish(old.owner, Some(old.epoch), 3));
+        assert!(!p.publish(new.owner, None, 3));
+        assert_eq!(p.mode_for(new), Some(0));
+        assert_eq!(old_receipt.mode_with(&p), NEVER);
+        assert!(p.publish(new.owner, Some(new.epoch), 3));
+        assert_eq!(p.mode_for(new), Some(3));
+        assert!(!p.publish(8, None, NEVER));
+        assert!(p.publish(new.owner, None, NEVER));
+        assert_eq!(p.mode_for(new), Some(NEVER));
     }
 
     #[test]
@@ -226,10 +248,10 @@ mod tests {
         p.bind(a);
         let default = LaunchPolicy::new(a, p.mode_for(a).unwrap());
         assert_eq!(default.receipt_with(&p, false).mode_with(&p), 0);
-        assert!(p.publish(7, 3));
+        assert!(p.publish(7, Some(1), 3));
         let frozen = LaunchPolicy::new(a, p.mode_for(a).unwrap());
         let r = frozen.receipt_with(&p, false);
-        assert!(p.publish(7, 1));
+        assert!(p.publish(7, Some(1), 1));
         assert_eq!(r.mode_with(&p), 3);
         let next = LaunchPolicy::new(a, p.mode_for(a).unwrap());
         assert_eq!(next.receipt_with(&p, false).mode_with(&p), 1);
@@ -246,7 +268,7 @@ mod tests {
         let mut p = Preference::default();
         let a = key(7, 1);
         p.bind(a);
-        assert!(p.publish(7, FRIENDS));
+        assert!(p.publish(7, Some(1), FRIENDS));
         let launch = LaunchPolicy::new(a, p.mode_for(a).unwrap());
         assert_eq!(launch.receipt_with(&p, true).mode_with(&p), NEVER);
         p.observe_roster(a);
