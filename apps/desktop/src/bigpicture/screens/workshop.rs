@@ -4897,6 +4897,7 @@ mod tests {
         let browse = workshop_tab_id(41, 11, WorkshopTab::Browse);
         for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
             let mut bp = BigPicture::default();
             bp.open(page.clone(), 1.0);
@@ -4906,7 +4907,7 @@ mod tests {
                 bp.workshop.qa_frame(true);
                 bp.workshop.qa_page(41, 11, None, true);
                 qa_state::begin_explicit_labels(true);
-                let _ = ctx.run_ui(egui::RawInput {
+                let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), time: Some(time), ..Default::default()
                 }, |ui| {
                     bp.focus.begin(ui, dir, press);
@@ -4927,6 +4928,7 @@ mod tests {
                     assert_eq!(bp.workshop.qa_focus_codes(&page, browse), Some(("workshop.tab.browse", "Browse")));
                     bp.focus.end(&[back], back);
                 });
+                textures.finish(&mut out);
                 qa_state::begin_explicit_labels(false);
                 time += 0.12;
             };
@@ -4947,6 +4949,7 @@ mod tests {
     fn w105_workshop_disabled_confirm_is_inert_and_cancel_remains_reachable() {
         let theme = ui::Theme::default();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(540.0, 360.0));
         let target = UnsubscribeTarget { owner: 41, app: 11, item: 7 };
         let cancel = UnsubscribeChoice::Cancel.focus_id(target);
@@ -4956,7 +4959,7 @@ mod tests {
         bp.workshop.qa_frame(true);
         bp.workshop.qa_page(41,11,Some(UNSUBSCRIBE_REVIEW),true);
         bp.focus.current = Some(keep);
-        let _ = ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()}, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()}, |ui| {
             bp.focus.begin(ui,None,true);
             let (_,decision) = draw_unsubscribe_confirmation(ui,&mut bp.focus,&theme,true,
                 pos2(10.0,8.0),480.0,1.0,target,AccessState::Ready,false,true,bp.workshop.qa_frame.as_mut());
@@ -4967,6 +4970,7 @@ mod tests {
             assert_eq!(bp.workshop.qa_focus_codes(&page,cancel),Some(("workshop.confirm.cancel","Cancel")));
             bp.focus.end(&[cancel],cancel);
         });
+        textures.finish(&mut out);
         assert_eq!(bp.focus.current,Some(cancel));
     }
 
@@ -4974,6 +4978,7 @@ mod tests {
     fn w105_workshop_static_subscribe_unsubscribe_labels_and_tab_no_replay() {
         let theme = ui::Theme::default();
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(880.0, 350.0));
         let page = Page::Workshop(41,11,None);
         let target = UnsubscribeTarget { owner:41, app:11, item:7 };
@@ -4981,7 +4986,7 @@ mod tests {
         bp.workshop.qa_frame(true);
         bp.workshop.qa_page(41,11,None,true);
         bp.focus.current=Some(Id::new("old-item"));
-        let _=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()}, |ui| {
+        let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()}, |ui| {
             bp.focus.begin(ui,None,true);
             step_workshop_tab(&mut bp,41,11,true);
             let selected=workshop_tab_id(41,11,WorkshopTab::Subscribed);
@@ -5000,6 +5005,7 @@ mod tests {
                 paint::Kind::Danger,QaAction::Unsubscribe);
             assert_eq!(bp.workshop.qa_focus_codes(&page,other),Some(("workshop.unsubscribe","Unsubscribe")));
         });
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -5176,6 +5182,7 @@ mod tests {
         bp.open(detail.clone(), 2.0);
         begin_unsubscribe(&mut bp, target, 3.0);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(540.0, 360.0));
         let input = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
         let theme = ui::Theme::default();
@@ -5188,7 +5195,7 @@ mod tests {
             bp.workshop.qa_page(target.owner, target.app, Some(UNSUBSCRIBE_REVIEW), true);
             let id = choice.focus_id(target);
             bp.focus.current = Some(id);
-            let _ = ctx.run_ui(input(), |ui| {
+            let mut out = ctx.run_ui(input(), |ui| {
                 bp.focus.begin(ui, None, false);
                 let (_, decision) = draw_unsubscribe_confirmation(
                     ui, &mut bp.focus, &theme, true, pos2(10.0, 8.0), 480.0,
@@ -5196,6 +5203,7 @@ mod tests {
                 );
                 assert!(decision.is_none());
             });
+            textures.finish(&mut out);
             assert_eq!(bp.workshop.qa_focus_codes(&bp.page(), id), Some(expected));
         }
 
@@ -5206,11 +5214,12 @@ mod tests {
         assert!(bp.workshop.qa_focus_codes(&bp.page(), detail_id).is_none());
         bp.workshop.qa_frame(true);
         bp.workshop.qa_page(target.owner, target.app, Some(target.item), true);
-        let _ = ctx.run_ui(input(), |ui| {
+        let mut out = ctx.run_ui(input(), |ui| {
             bp.focus.begin(ui, None, false);
             let hit = bp.focus.item(ui, detail_id, screen.shrink(12.0), ui.clip_rect(), Place::Page);
             qa_record(bp.workshop.qa_frame.as_mut(), ui, detail_id, QaAction::Unsubscribe, &hit);
         });
+        textures.finish(&mut out);
         assert_eq!(bp.workshop.qa_focus_codes(&bp.page(), detail_id), Some(("workshop.unsubscribe", "Unsubscribe")));
         bp.back(5.0);
         assert_eq!(bp.page(), list);
@@ -5219,11 +5228,12 @@ mod tests {
 
         bp.workshop.qa_frame(true);
         bp.workshop.qa_page(target.owner, target.app, None, true);
-        let _ = ctx.run_ui(input(), |ui| {
+        let mut out = ctx.run_ui(input(), |ui| {
             bp.focus.begin(ui, None, false);
             let hit = bp.focus.item(ui, list_id, screen.shrink(12.0), ui.clip_rect(), Place::Page);
             qa_record(bp.workshop.qa_frame.as_mut(), ui, list_id, QaAction::Item, &hit);
         });
+        textures.finish(&mut out);
         assert_eq!(bp.workshop.qa_focus_codes(&bp.page(), list_id), Some(("workshop.open_item", "Open item")));
         bp.workshop.search_osk_open = true;
         assert!(bp.workshop.qa_focus_codes(&bp.page(), list_id).is_none());
