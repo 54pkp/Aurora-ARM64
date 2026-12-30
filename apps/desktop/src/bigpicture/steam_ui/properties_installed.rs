@@ -100,22 +100,7 @@
         }
 
         fn installed_source_caption(roots: &[std::path::PathBuf], source: &std::path::Path) -> Option<String> {
-            let mut positions = roots.iter().enumerate().filter(|(_, root)| root.as_path() == source);
-            let (index, _) = positions.next()?;
-            if positions.next().is_some() { return None; }
-            // Use the same localized captions as the picker. We need only
-            // collisions with the selected label, not all pairs on every frame.
-            use crate::bigpicture::system::hardware_info::{classify_storage_kind, DisplayLocale};
-            let locale = DisplayLocale::current();
-            let label = |path: &std::path::Path| manage::drive_option(path, None, classify_storage_kind(path), locale).1;
-            let short = label(source);
-            if short.trim().is_empty() { return None; }
-            if roots.iter().any(|root| root.as_path() != source && label(root) == short) {
-                // Position in the complete inventory, not an index into the
-                // filtered destination picker. Do not disclose a user's full path.
-                return Some(format!("{}/{} · {short}", index + 1, roots.len()));
-            }
-            Some(short)
+            manage::inventory_drive_caption(roots,source)
         }
 
         #[cfg(test)]
@@ -283,6 +268,11 @@
         fn installed_move_input(copy: Id, viewing_picker: bool, locale: &str, game_language: &str) -> Id {
             copy.with((viewing_picker, locale, game_language))
         }
+        fn installed_copy_input_keys(
+            copy: Id, inventory: impl std::hash::Hash, locale: &str, game_language: &str,
+        ) -> (Id, Id) {
+            (copy.with(inventory), installed_move_input(copy, true, locale, game_language))
+        }
         #[cfg(test)]
         {
             let scope = Id::new(("installed-verify", 12_u64, 91_u32));
@@ -313,6 +303,17 @@
             assert_ne!(shown, installed_move_input(source, true, "zh-CN", "english"));
             assert_ne!(shown, installed_move_input(source, true, "en", "french"));
             assert_ne!(shown, installed_move_input(source.with("replacement"), true, "en", "english"));
+            let (old_action, old_picker) = installed_copy_input_keys(source,
+                (10u64, InstalledScanState::Idle, true), "en", "english");
+            let (new_action, new_picker) = installed_copy_input_keys(source,
+                (11u64, InstalledScanState::Idle, true), "en", "english");
+            assert_ne!(old_action, new_action);
+            assert_eq!(old_picker, new_picker);
+            assert_eq!(old_picker, shown);
+            let (different_action, different_picker) = installed_copy_input_keys(
+                source.with("replacement"), (11u64, InstalledScanState::Idle, true), "en", "english");
+            assert_ne!(new_action, different_action);
+            assert_ne!(new_picker, different_picker);
             // Exact destination order and membership are the painted target;
             // a Manage panel has no destination list to invalidate.
             let p = std::path::PathBuf::from;
@@ -893,10 +894,15 @@
                 .filter(|path| *path != &g.library).cloned().collect();
             let old = ui.ctx().data(|d| d.get_temp::<PanelVisit>(panel_key));
             let locale = i18n::language().code();
-            let copy_key = Id::new((copy.account, copy.login_epoch, copy.app, copy.visit,
-                &copy.library, &copy.folder, copy.bytes, copy.updated, std::mem::discriminant(&copy.state)))
-                .with((scan_revision, scan_state, mount_paired));
-            let panel_presentation = installed_move_input(copy_key, true, locale, &snap.language);
+            let copy_identity = Id::new((copy.account, copy.login_epoch, copy.app, copy.visit,
+                &copy.library, &copy.folder, copy.bytes, copy.updated, std::mem::discriminant(&copy.state)));
+            // A new inventory revision retires root action contacts, but
+            // does not close a native picker for the exact same live source.
+            // The native move_ui owns the full target-list and volume
+            // retirement (including missing rows and preflight checks).
+            // PanelVisit.copy still compares the real LibraryId itself.
+            let (copy_key, panel_presentation) = installed_copy_input_keys(copy_identity,
+                (scan_revision, scan_state, mount_paired), locale, &snap.language);
             let panel_scope_changed = old.as_ref().is_some_and(|v| v.copy != copy
                 || (odin_body && matches!(&v.panel, FilePanel::Move) && v.presentation != panel_presentation)
                 || installed_move_list_changed(v.move_libraries.as_deref(), &move_libraries));
@@ -1512,7 +1518,7 @@
                     {
                         let targets: Vec<_> = f.app.local.libraries.iter()
                             .filter(|p| *p != &g.library).cloned().collect();
-                        let labels = manage::move_drive_labels(targets.iter().map(|p| p.as_path()));
+                        let labels = manage::inventory_move_drive_labels(&f.app.local.libraries,&g.library,&targets);
                         for (dest, caption) in targets.into_iter().zip(labels) {
                             let row = Id::unique(("bp-manage-move", id, &dest));
                             let description = t!("Move to {path}", path = caption);

@@ -169,7 +169,12 @@ fn install_location_readout_with(
     } else if incomplete {
         readout.issue = Some(t!("Scan incomplete").to_string());
     } else if let Some(rows) = picker.rows.get() {
-        if let Some((path, probe)) = rows.iter().find(|(path, _)| path == chosen) {
+        let count = rows.iter().filter(|(path, _)| path == chosen).count();
+        if count > 1 {
+            // A duplicated configured path is ambiguous, even if its first
+            // asynchronous result happens to match an earlier approval.
+            readout.issue = Some(install_storage::message(StorageError::IdentityUnknown).to_owned());
+        } else if let Some((path, probe)) = unique_install_root(rows, chosen) {
             readout.available_bytes = probe.as_ref().ok().map(|(_, space)| space.available);
             let (usable, status, awaiting_reselect) = install_display_status(
                 false, probe, estimated_bytes, true, picker.marks_selected(chosen, path, probe));
@@ -516,6 +521,12 @@ fn saved_root_index<P>(saved: &str, entries: &[(PathBuf, P)],
     (found.next().is_none() && usable(path, probe)).then_some(index)
 }
 
+fn unique_install_root<'a, P>(entries: &'a [(PathBuf, P)], path: &Path) -> Option<&'a (PathBuf, P)> {
+    let mut matching = entries.iter().filter(|(root, _)| root.as_path() == path);
+    let first = matching.next()?;
+    matching.next().is_none().then_some(first)
+}
+
 fn preflight_space_if_observed(probe: &Probe, estimated_bytes: u64) -> bool {
     probe.as_ref().is_ok_and(|(_, space)| preflight_space(*space, estimated_bytes).is_ok())
 }
@@ -574,6 +585,71 @@ fn w52_install_default_root_never_retargets_after_replacement() {
     assert!(!same_preferred_volume(Some(&first), Some(&other)));
     assert!(!same_preferred_volume(Some(&first), None));
     assert!(!same_preferred_volume(None, Some(&same)));
+}
+
+/// Navigation proof only: the last really painted controller-focused root
+/// and its physical volume. A focus receipt never becomes an install choice.
+#[derive(Clone)]
+struct InstallRowFocus<V> {
+    visit: InstallVisit,
+    frame: u64,
+    batch: Weak<Results>,
+    key: Id,
+    root: PathBuf,
+    volume: V,
+    waiting: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstallFocusStep { Abandon, Keep, Wait, Restore(Id), Recheck }
+
+fn install_focus_follow<V>(
+    old: &InstallRowFocus<V>, visit: InstallVisit, frame: u64, batch_changed: bool,
+    new_key: Id, current: Option<Id>, refresh: Id, navigated: bool, exact: Option<bool>,
+) -> InstallFocusStep {
+    if old.visit != visit || old.frame.checked_add(1) != Some(frame) || navigated
+        || current != Some(if old.waiting { refresh } else { old.key })
+    { return InstallFocusStep::Abandon; }
+    if !old.waiting && !batch_changed && new_key == old.key && exact == Some(true) {
+        return InstallFocusStep::Keep;
+    }
+    match exact {
+        None => InstallFocusStep::Wait,
+        Some(true) => InstallFocusStep::Restore(new_key),
+        Some(false) => InstallFocusStep::Recheck,
+    }
+}
+
+#[test]
+fn w52_install_focus_restores_only_actual_continuing_volume_not_default_index() {
+    let cell=Arc::new(Results::new());
+    let visit=(7,9,12,42);
+    let before=Id::new("first actual other drive");
+    let refresh=Id::new("recheck");
+    let new=Id::new("same physical drive new probe");
+    let mut old=InstallRowFocus{visit,frame:20,batch:Arc::downgrade(&cell),key:before,
+        root:PathBuf::from("/fixture/old"),volume:2u64,waiting:false};
+    let step=|old:&InstallRowFocus<u64>,visit,frame,changed,key,current,moved,exact|
+        install_focus_follow(old,visit,frame,changed,key,current,refresh,moved,exact);
+    assert_eq!(step(&old,visit,21,false,before,Some(before),false,Some(true)),InstallFocusStep::Keep);
+    assert_eq!(step(&old,visit,21,true,new,Some(before),false,None),InstallFocusStep::Wait);
+    assert_eq!(step(&old,visit,21,true,new,Some(before),false,Some(true)),InstallFocusStep::Restore(new));
+    assert_eq!(step(&old,visit,21,true,new,Some(before),false,Some(false)),InstallFocusStep::Recheck);
+    assert_eq!(step(&old,visit,21,true,new,Some(refresh),false,Some(true)),InstallFocusStep::Abandon);
+    assert_eq!(step(&old,(7,9,13,42),21,true,new,Some(before),false,Some(true)),InstallFocusStep::Abandon);
+    assert_eq!(step(&old,visit,22,true,new,Some(before),false,Some(true)),InstallFocusStep::Abandon);
+    assert_eq!(step(&old,visit,21,true,new,Some(before),true,Some(true)),InstallFocusStep::Abandon);
+    old.waiting=true;
+    old.frame=21;
+    assert_eq!(step(&old,visit,22,false,new,Some(refresh),false,None),InstallFocusStep::Wait);
+    assert_eq!(step(&old,visit,22,false,new,Some(refresh),false,Some(true)),InstallFocusStep::Restore(new));
+    assert_eq!(step(&old,visit,22,false,new,Some(refresh),false,Some(false)),InstallFocusStep::Recheck);
+    let a=PathBuf::from("/fixture/same-name/first");
+    let b=PathBuf::from("/fixture/same-name/second");
+    let entries=[(b.clone(),9u64),(a.clone(),2u64)];
+    assert_eq!(unique_install_root(&entries,&a).map(|(_,v)|*v),Some(2));
+    assert_eq!(unique_install_root(&entries,&b).map(|(_,v)|*v),Some(9));
+    assert!(unique_install_root(&[(a.clone(),2u64),(a,3)],&entries[1].0).is_none());
 }
 
 #[derive(Default)]
@@ -1183,6 +1259,59 @@ pub(crate) fn locations(
         result
     });
     let shown = frame != first;
+    // Keep the user's actual focused drive across the immutable probe-cell
+    // replacement, not the selected/default drive or the previous ordinal.
+    // A missing/replaced/ambiguous root returns to Recheck with no new intent.
+    let focus_key = Id::unique(("install-row-focus-proof",ui.ctx().viewport_id()));
+    let mut focus_proof: Option<InstallRowFocus<local::odin_storage::LibraryId>> = if input_active && retained_pass {
+        ui.ctx().data(|data| data.get_temp(focus_key))
+    } else { None };
+    let mut focus_transition = None;
+    if let Some(old) = focus_proof.as_mut() {
+        let next_key = Id::unique(("bp-install-lib",owner,id,first,old.root.as_path()));
+        let exact = ready.map(|entries| unique_install_root(entries,&old.root)
+            .and_then(|(_,probe)|probe.as_ref().ok())
+            .is_some_and(|(volume,_)|volume==&old.volume));
+        let step = install_focus_follow(old,visit,frame,!old.batch.ptr_eq(&Arc::downgrade(&rows)),
+            next_key,bp.focus.current,refresh,bp.focus.moved || bp.focus.by_pointer || bp.focus.last_dir.is_some(),exact);
+        match step {
+            InstallFocusStep::Abandon => focus_proof=None,
+            InstallFocusStep::Keep => { old.frame=frame; }
+            InstallFocusStep::Wait => {
+                if !old.waiting {
+                    bp.focus.current=Some(refresh);
+                    bp.focus.by_pointer=false;
+                    bp.focus.take_press();
+                    bp.focus.moved=true;
+                }
+                old.waiting=true;
+                old.frame=frame;
+                old.batch=Arc::downgrade(&rows);
+                focus_transition=Some(refresh);
+            }
+            InstallFocusStep::Restore(key) => {
+                bp.focus.current=Some(key);
+                bp.focus.by_pointer=false;
+                bp.focus.take_press();
+                bp.focus.moved=true;
+                old.key=key;
+                old.waiting=false;
+                old.frame=frame;
+                old.batch=Arc::downgrade(&rows);
+                focus_transition=Some(key);
+                ui.ctx().request_repaint();
+            }
+            InstallFocusStep::Recheck => {
+                bp.focus.current=Some(refresh);
+                bp.focus.by_pointer=false;
+                bp.focus.take_press();
+                bp.focus.moved=true;
+                focus_proof=None;
+                focus_transition=Some(refresh);
+            }
+        }
+    }
+    let mut painted_focus = None;
     let had_choice = !chosen.as_os_str().is_empty();
     let preference = if owner_view && signed_in && !had_choice {
         super::super::settings::current_install_root_preference(bp, f, ui.ctx())
@@ -1254,11 +1383,22 @@ pub(crate) fn locations(
     if let Some(entries) = ready {
         // Keep the path as the user's intent, never the pre-unplug approval.
         // Even the same card returning at the same path must be picked again.
-        let listed = entries.iter().find(|(path, _)| path == chosen);
-        let missing = had_choice && listed.is_none();
+        let listed = unique_install_root(entries, chosen);
+        let missing = had_choice && !entries.iter().any(|(path,_)|path==chosen);
         let missing_probe = Err(StorageError::Unavailable);
-        let entry_rows = || entries.iter().map(|(path, probe)| (path.as_path(), probe, false))
-            .chain(missing.then_some((chosen, &missing_probe, true)));
+        let ambiguous_probe = Err(StorageError::IdentityUnknown);
+        let mut counts = std::collections::HashMap::<PathBuf, usize>::new();
+        for (path, _) in entries {
+            *counts.entry(path.clone()).or_default() += 1;
+        }
+        let mut rendered = std::collections::HashSet::<PathBuf>::new();
+        let unique_entries: Vec<_> = entries.iter()
+            .filter(|(path, _)| rendered.insert(path.to_path_buf())).collect();
+        let entry_rows = || {
+            unique_entries.iter().map(|(path,probe)|(path.as_path(),
+                    if counts[path.as_path()]==1{probe}else{&ambiguous_probe},false))
+                .chain(missing.then_some((chosen,&missing_probe,true)))
+        };
         let number_key = Id::unique(("install-ordinals", ui.ctx().viewport_id()));
         let retain_numbers = owner_view && retained_pass && ui.is_visible();
         let numbers = ui.ctx().data_mut(|data| {
@@ -1277,7 +1417,8 @@ pub(crate) fn locations(
                 && preflight_space_if_observed(probe, estimated_bytes));
             withdraw_unavailable_approval(picker, path, listed.map(|(_, probe)| probe), storage_usable);
         }
-        if steam_skin && input_active && !shown && !bp.focus.moved && !bp.focus.by_pointer
+        if steam_skin && input_active && !shown && focus_transition.is_none()
+            && !bp.focus.moved && !bp.focus.by_pointer
             && bp.focus.current == Some(refresh)
             && let Some((path, probe)) = listed
             && picker.marks_selected(chosen, path, probe)
@@ -1287,7 +1428,7 @@ pub(crate) fn locations(
             bp.focus.current = Some(Id::unique(("bp-install-lib", owner, id, first, path)));
         }
         let recovery_needed = !entries.iter().any(|(path, probe)| {
-            !f.app.local.incomplete_scans.contains(path)
+            counts[path.as_path()]==1 && !f.app.local.incomplete_scans.contains(path)
                 && probe.as_ref().is_ok_and(|(_, space)| preflight_space(*space, estimated_bytes).is_ok())
         });
         if retained_pass && !recovery_needed {
@@ -1296,7 +1437,7 @@ pub(crate) fn locations(
             bp.install_storage_return=None;
         }
         let list_height = if steam_skin {
-            let count = entries.len().max(1) + usize::from(missing);
+            let count = counts.len().max(1) + usize::from(missing);
             let recover_h = if recovery_needed { (58.0 * s).max(44.0) + 14.0 * s } else { 0.0 };
             let mut scroll_details = false;
             let extra: f32 = entry_rows().zip(&numbers).map(|((path, probe, _), &number)| {
@@ -1417,6 +1558,16 @@ pub(crate) fn locations(
                         r.enabled() && r.rect == row_rect && r.interact_rect == row_rect);
                 let target_active = !missing && input_active && !ui.ctx().will_discard()
                     && ui.is_visible() && fully_revealed;
+                // Capture only the real, complete focused row. Hover or a
+                // missing/ambiguous probe cannot become a return target.
+                if target_active && hit.focused && !bp.focus.by_pointer
+                    && let Ok((volume,_))=probe
+                {
+                    painted_focus=Some(InstallRowFocus {
+                        visit,frame,batch:Arc::downgrade(&rows),key,root:path.to_owned(),
+                        volume:volume.clone(),waiting:false,
+                    });
+                }
                 let previous = previously_revealed.iter().copied().find(|old| old.same_presentation(target));
                 let can_select = target_active && shown && !changed && !bp.focus.moved && previous.is_some();
                 let (down, released) = if can_select {
@@ -1665,21 +1816,24 @@ pub(crate) fn locations(
     {
         picker.refresh(ui, owner, &f.app.local.steam_root, &f.app.local.libraries, &mut choice.1, true);
         changed = !Arc::ptr_eq(&rows, &picker.rows);
+        // Explicitly focused Recheck outranks an older automatic return.
+        focus_proof=None;
+        painted_focus=None;
         if changed && online {
             // This explicit new cell, not the expired receipt, is the
             // post-reconnect read. It still needs real capacity and selection.
             ui.ctx().data_mut(|data| data.insert_temp(connection_key, InstallConnection::new(visit)));
         }
     }
-    bp.preferred = Some(if had_choice {
+    bp.preferred = Some(if let Some(target)=focus_transition { target } else if had_choice {
         targets.preferred(had_choice, refresh)
     } else {
         // A cold/failed read or a saved root that is no longer available must
         // not silently focus another drive. This is not install approval.
         preferred_root.unwrap_or(refresh)
     });
-    if !steam_skin && active && !shown && !bp.focus.moved && !bp.focus.by_pointer
-        && bp.focus.current == Some(refresh)
+    if !steam_skin && active && !shown && focus_transition.is_none()
+        && !bp.focus.moved && !bp.focus.by_pointer && bp.focus.current == Some(refresh)
     {
         bp.focus.current = None;
     }
@@ -1687,6 +1841,14 @@ pub(crate) fn locations(
         ui.ctx().request_repaint();
     }
     let input_active = input_active && !ui.ctx().will_discard();
+    if retained_pass {
+        let proof=painted_focus.filter(|v|bp.focus.current==Some(v.key)).or_else(||
+            focus_proof.filter(|v|bp.focus.current==Some(if v.waiting{refresh}else{v.key})));
+        ui.ctx().data_mut(|data| {
+            if let Some(proof)=proof.filter(|_| input_active) {data.insert_temp(focus_key,proof);}
+            else{data.remove::<InstallRowFocus<local::odin_storage::LibraryId>>(focus_key);}
+        });
+    }
     if input_active {
         ui.ctx().data_mut(|data| {
             if let Some(proof) = readable_now.filter(|_| !changed) {
@@ -3361,6 +3523,13 @@ mod tests {
         assert_eq!(changed.available_bytes, Some(need * 2));
         let incomplete = install_location_readout(Some(&app), "windows", &picker, &chosen, true);
         assert!(!incomplete.ready && incomplete.available_bytes.is_none());
+        let exact=probe(2,need);
+        picker.select(&mut chosen,root,&exact);
+        picker.rows=Arc::new(Results::new());
+        picker.rows.set(vec![(root.to_owned(),exact),(root.to_owned(),probe(4,need*2))]).unwrap();
+        let duplicated=install_location_readout(Some(&app),"windows",&picker,&chosen,false);
+        assert!(!duplicated.ready && duplicated.available_bytes.is_none());
+        assert_eq!(duplicated.issue.as_deref(),Some(install_storage::message(StorageError::IdentityUnknown)));
     }
 
     #[test]
