@@ -98,6 +98,8 @@ pub(crate) enum FocusEvent {
     OpenInGameOverlay { app_id: u32 },
     /// Close only the named game surface, even when another UI layer covers it.
     CloseInGameOverlay { app_id: u32 },
+    /// A native worker retires its own host, not an unrelated foreground modal.
+    CloseNativeDrawer(ForegroundLayer),
     CloseTopOverlay,
     GameStarted { app_id: u32 },
     GameExited { app_id: u32 },
@@ -363,6 +365,12 @@ impl FocusArbitratorState {
                     self.stack.retain(|layer| *layer != (ForegroundLayer::InGameOverlay { app_id }));
                 }
             }
+            FocusEvent::CloseNativeDrawer(owned) => {
+                if matches!(owned, ForegroundLayer::LeftSteamMenu | ForegroundLayer::RightQam
+                    | ForegroundLayer::OnScreenKeyboard) {
+                    self.stack.retain(|&layer| layer != owned);
+                }
+            }
             FocusEvent::CloseTopOverlay => {
                 if self.active_layer().is_overlay() && self.stack.len() > 1 {
                     self.stack.pop();
@@ -469,6 +477,32 @@ mod tests {
         assert!(!state.has_running_game());
         assert_eq!(state.active_game_app_id(), None);
         assert!(!state.is_overlay_open());
+    }
+
+    #[test]
+    fn m29l_named_drawer_retirement_preserves_modal_and_allows_reentry() {
+        let mut state = FocusArbitratorState::new();
+        state.apply_event(FocusEvent::GameStarted { app_id: 17 });
+        for (open, owned) in [
+            (FocusEvent::OpenRightQam, ForegroundLayer::RightQam),
+            (FocusEvent::OpenLeftMenu, ForegroundLayer::LeftSteamMenu),
+            (FocusEvent::OpenOsk, ForegroundLayer::OnScreenKeyboard),
+        ] {
+            state.apply_event(open);
+            state.apply_event(FocusEvent::OpenModal);
+            for _ in 0..2 {
+                let effect = state.apply_event(FocusEvent::CloseNativeDrawer(owned));
+                assert_eq!(effect.active_layer, ForegroundLayer::ModalDialog);
+                assert!(!effect.routing_changed && !effect.intercept_changed);
+                assert!(!state.layer_stack().contains(&owned));
+            }
+            state.apply_event(FocusEvent::CloseTopOverlay);
+            assert_eq!(state.active_game_for_focus_restore(), Some(17));
+            state.apply_event(open);
+            assert_eq!(state.active_layer(), owned);
+            state.apply_event(FocusEvent::CloseNativeDrawer(owned));
+            assert_eq!(state.routing_target(), InputRoutingTarget::RunningGame);
+        }
     }
 
     #[test]

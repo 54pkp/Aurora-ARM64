@@ -3,6 +3,7 @@
 //! outside the short-lived layer. An SDL background event alone never grants
 //! us ownership of the buttons that still belong to the game.
 use super::{BigPicture, Device, Frame, Page, PictureSurface, Playback, Press, SteamApp, Tab, input, menu, nav_sound, qa_state, quick_access};
+use super::focus_arbitrator::ForegroundLayer;
 use crate::odin_layer::{self, TextRequestKey, Host, KeyboardTarget, Message};
 use egui::{Context, Pos2, Rect, Vec2, ViewportId};
 use extensions::Action;
@@ -1834,6 +1835,9 @@ fn clear_qam_configure_generation(ctx:&Context) {
 }
 struct Drawer {
     runtime: Option<WarmLayer>,
+    // The visible sheet/editor is cleared by close(), before late worker ACKs.
+    // Keep this visit's logical owner until that worker actually retires.
+    root_focus_layer: ForegroundLayer,
     warm: bool,
     parked: bool,
     bridge_owned: bool,
@@ -2131,7 +2135,7 @@ impl Drawer {
 
     fn release_root_focus(&self, root: &mut BigPicture) {
         if !self.focus_returned_on_dismiss {
-            root.apply_focus_event(super::focus_arbitrator::FocusEvent::CloseTopOverlay);
+            root.apply_focus_event(super::focus_arbitrator::FocusEvent::CloseNativeDrawer(self.root_focus_layer));
         }
     }
 
@@ -2157,7 +2161,8 @@ impl Drawer {
         if self.idle_close_deadline.is_some() && target != Playback::Idle {
             self.focus_returned_on_dismiss = true; // late teardown of a previous title
         }
-        self.disallow_warm();
+        // close(None) below sends the one full close, even after an earlier Hide.
+        self.warm = false;
         let reply = self.close(None);
         self.release_root_focus(root);
         (reply, self.game_return(root, playing, was_closing, revision, probe))
@@ -2296,6 +2301,7 @@ impl Drawer {
         // without SWAYSOCK), that ToggleOsk would cancel the new editor on
         // its first frame. The authenticated request is the opening action.
         self.keys.clear();
+        self.root_focus_layer = ForegroundLayer::OnScreenKeyboard;
         self.keyboard_owner = Some(owner);
         self.keyboard_open_sound = true;
         self.editor = Some(game_keyboard::Editor::for_steamworks(req));
@@ -2387,6 +2393,11 @@ impl Drawer {
         // has temporarily moved the real ROOT out of app.
         Ok(Self {
             runtime: Some(runtime),
+            root_focus_layer: match press {
+                Press::Guide => ForegroundLayer::LeftSteamMenu,
+                Press::QuickAccess => ForegroundLayer::RightQam,
+                _ => ForegroundLayer::OnScreenKeyboard,
+            },
             warm,
             parked: false,
             bridge_owned,
@@ -5023,7 +5034,7 @@ pub(crate) fn dismiss_game_keyboard_request(app: &mut SteamApp, key: &TextReques
         }
     }
     app.bigpicture
-        .apply_focus_event(super::focus_arbitrator::FocusEvent::CloseTopOverlay);
+        .apply_focus_event(super::focus_arbitrator::FocusEvent::CloseNativeDrawer(ForegroundLayer::OnScreenKeyboard));
     if let Some(app_id) = app.bigpicture.focus_arbitrator.active_game_for_focus_restore() {
         app.client.send(client::Command::OverlayActivated {
             app_id,
@@ -7592,6 +7603,7 @@ mod tests {
     fn test_drawer(editor: Option<game_keyboard::Editor>) -> Drawer {
         Drawer {
             runtime: None,
+            root_focus_layer: if editor.is_some() { ForegroundLayer::OnScreenKeyboard } else { ForegroundLayer::LeftSteamMenu },
             warm: false,
             parked: false,
             bridge_owned: false,
@@ -7882,12 +7894,14 @@ mod tests {
     fn m29h_bridge_failure_unwinds_drawer_focus_and_overlay_state() {
         use super::super::focus_arbitrator::{FocusEvent, InputRoutingTarget};
         let game = Playback::Steam(17);
-        for open in [FocusEvent::OpenLeftMenu, FocusEvent::OpenRightQam] {
+        for (open, owned) in [(FocusEvent::OpenLeftMenu, ForegroundLayer::LeftSteamMenu),
+            (FocusEvent::OpenRightQam, ForegroundLayer::RightQam)] {
             let mut root = BigPicture::default();
             root.apply_focus_event(FocusEvent::GameStarted { app_id: 17 });
             root.apply_focus_event(open);
             let mut drawer = test_drawer(None);
             drawer.bridge_owned = true;
+            drawer.root_focus_layer = owned;
             let (reply, game_return) = drawer.finish_bridge_loss(&mut root, game, game, 1, false);
             assert!(reply.is_none());
             assert_eq!(game_return, Some((17, true)));
@@ -7900,6 +7914,14 @@ mod tests {
             stale.focus_returned_on_dismiss = true;
             assert_eq!(stale.finish_bridge_loss(&mut root, game, game, 1, false).1, None);
             assert_eq!(root.focus_arbitrator.overlay_active_for_game(), Some(17));
+            // A modal may cover the actual drawer before the guard dies.
+            root.apply_focus_event(FocusEvent::OpenModal);
+            let mut covered = test_drawer(None);
+            covered.root_focus_layer = owned;
+            assert_eq!(covered.finish_bridge_loss(&mut root, game, game, 1, false).1, None);
+            assert_eq!(root.focus_arbitrator.active_layer(), ForegroundLayer::ModalDialog);
+            root.apply_focus_event(FocusEvent::CloseTopOverlay);
+            assert_eq!(root.focus_arbitrator.active_game_for_focus_restore(), Some(17));
         }
     }
 
@@ -7910,7 +7932,9 @@ mod tests {
         let game = Playback::Steam(17);
         root.apply_focus_event(FocusEvent::GameStarted { app_id: 17 });
         root.apply_focus_event(FocusEvent::OpenRightQam);
-        root.odin.drawer = Some(test_drawer(None));
+        let mut previous = test_drawer(None);
+        previous.root_focus_layer = ForegroundLayer::RightQam;
+        root.odin.drawer = Some(previous);
         assert!(root.odin.drawer.as_mut().unwrap().close(None).is_none());
         let keyboard = test_steamworks_drawer(SteamworksTextInputRequest {
             app_id: 17, token: "fixture".into(), pid: 1, request_id: 2, floating: false,
