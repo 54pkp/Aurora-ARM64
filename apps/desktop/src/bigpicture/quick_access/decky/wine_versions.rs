@@ -11,6 +11,10 @@ use std::time::{Duration, Instant};
 use ui::widgets as w;
 
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+// A registration can change without publishing a preference notification.
+// Recheck only while this picker is visible; never read the file on a UI frame.
+const RECHECK_AFTER: Duration = Duration::from_secs(5);
+const WITNESS_LIFETIME: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Target {
@@ -93,13 +97,29 @@ pub(super) fn is_dashboard(plugin: &Plugin) -> bool {
         && super::local_bridge::is_declared_plugin(plugin)
 }
 
+struct ReadReceipt {
+    snapshot: WineVersionSnapshot,
+    checked_at: Instant,
+}
+
 struct PendingRead {
-    rx: Receiver<std::io::Result<WineVersionSnapshot>>,
+    rx: Receiver<std::io::Result<ReadReceipt>>,
     started: Instant,
+    preferences: u64,
+    recheck: bool,
 }
 
 impl PendingRead {
-    fn poll_at(&self, now: Instant) -> Result<std::io::Result<WineVersionSnapshot>, TryRecvError> {
+    #[cfg(test)]
+    fn foreground(
+        rx: Receiver<std::io::Result<ReadReceipt>>,
+        started: Instant,
+        preferences: u64,
+    ) -> Self {
+        Self { rx, started, preferences, recheck: false }
+    }
+
+    fn poll_at(&self, now: Instant) -> Result<std::io::Result<ReadReceipt>, TryRecvError> {
         if now.saturating_duration_since(self.started) >= READ_TIMEOUT {
             // A late completion is as unusable as a dropped reader. The next
             // explicit Refresh creates a different receiver and gesture scope.
@@ -141,6 +161,10 @@ pub(super) struct Picker {
     entry: P08Entry,
     open: bool,
     snapshot: Option<WineVersionSnapshot>,
+    checked_at: Option<Instant>,
+    preferences: Option<u64>,
+    // A retired value is shown only as Unavailable; it grants no row/action.
+    unverified_saved: Option<String>,
     custom_wrapper: Option<bool>,
     pending: Option<PendingRead>,
     read_failed: bool,
@@ -151,6 +175,16 @@ pub(super) struct Picker {
     return_pending: bool,
     focus_body: bool,
     read_focus: Option<ReadFocus>,
+}
+
+fn admits_read<T: PartialEq>(
+    shown: Option<&T>,
+    receipt: &T,
+    recheck: bool,
+    started_preferences: u64,
+    live_preferences: u64,
+) -> bool {
+    started_preferences == live_preferences && (!recheck || shown == Some(receipt))
 }
 
 fn nonblank(value: &str) -> bool {
@@ -294,7 +328,10 @@ impl Picker {
         self.generation = self.generation.wrapping_add(1);
         self.focus_body = true;
         self.read_focus = None;
-        self.snapshot = None;
+        self.unverified_saved = self.snapshot.take().and_then(|s| s.current)
+            .or_else(|| self.unverified_saved.take());
+        self.checked_at = None;
+        self.preferences = Some(pending.preferences);
         self.read_failed = false;
         // A fresh read cannot prove what happened to the previous write.
         // In particular, a failed save can be a failed readback after persistence.
@@ -304,20 +341,80 @@ impl Picker {
         self.pending = Some(pending);
     }
 
-    fn poll_read(&mut self, now: Instant) -> Option<Duration> {
+    fn retire_read(&mut self, saved: Option<String>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = None;
+        self.snapshot = None;
+        self.checked_at = None;
+        self.preferences = None;
+        self.unverified_saved = saved;
+        self.read_failed = true;
+        self.focus_body = false;
+        self.read_focus = Some(ReadFocus::Refresh);
+        if self.write_notice == Some(WriteNotice::Saved) {
+            self.write_notice = None;
+        }
+    }
+
+    fn read_is_current(&self, now: Instant, preferences: u64) -> bool {
+        self.preferences.is_none_or(|observed| observed == preferences)
+            && self.checked_at.is_none_or(|checked| {
+                now.saturating_duration_since(checked) < WITNESS_LIFETIME
+            })
+    }
+
+    fn forget_if_stale(&mut self, now: Instant, preferences: u64) {
+        if !self.read_is_current(now, preferences) {
+            let saved = self.snapshot.as_ref().and_then(|s| s.current.clone())
+                .or_else(|| self.unverified_saved.take());
+            self.retire_read(saved);
+        }
+    }
+
+    fn publish_read(&mut self, snapshot: WineVersionSnapshot, at: Instant, preferences: u64) {
+        self.snapshot = Some(snapshot);
+        self.checked_at = Some(at);
+        self.preferences = Some(preferences);
+        self.unverified_saved = None;
+        self.read_failed = false;
+    }
+
+    fn poll_read(&mut self, now: Instant, preferences: u64) -> Option<Duration> {
+        self.forget_if_stale(now, preferences);
         let pending = self.pending.as_ref()?;
-        match pending.poll_at(now) {
-            Ok(Ok(snapshot)) => {
+        let result = pending.poll_at(now);
+        let recheck = pending.recheck;
+        let started_preferences = pending.preferences;
+        let started = pending.started;
+        match result {
+            Ok(Ok(ReadReceipt { snapshot, checked_at })) => {
                 self.pending = None;
-                self.snapshot = Some(snapshot);
+                if admits_read(
+                    self.snapshot.as_ref(), &snapshot, recheck, started_preferences, preferences,
+                ) && now.saturating_duration_since(checked_at) < WITNESS_LIFETIME {
+                    // A late paint does not renew the worker's witness lease.
+                    self.publish_read(snapshot, checked_at, preferences);
+                } else {
+                    // A valid read of a *different* registration is not a
+                    // replacement consent. Present the saved value as unverified.
+                    self.retire_read(snapshot.current);
+                }
             }
             Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
                 self.pending = None;
-                self.read_failed = true;
+                if recheck {
+                    let saved = self.snapshot.as_ref().and_then(|s| s.current.clone());
+                    self.retire_read(saved);
+                } else {
+                    self.preferences = None;
+                    self.read_failed = true;
+                }
             }
             Err(TryRecvError::Empty) => {
-                let elapsed = now.saturating_duration_since(pending.started);
-                return Some(READ_TIMEOUT.saturating_sub(elapsed));
+                if !recheck {
+                    let elapsed = now.saturating_duration_since(started);
+                    return Some(READ_TIMEOUT.saturating_sub(elapsed));
+                }
             }
         }
         None
@@ -357,22 +454,47 @@ impl Picker {
         })
     }
 
+    fn start_read(
+        f: &mut Frame<'_>, ctx: &egui::Context, app: u32, recheck: bool,
+    ) -> PendingRead {
+        let (tx, rx) = mpsc::channel();
+        let preferences = client::preferences_revision();
+        let started = Instant::now();
+        let ctx = ctx.clone();
+        let _reader = f.app._rt.spawn_blocking(move || {
+            let receipt = wine_version_snapshot(app).map(|snapshot| ReadReceipt {
+                snapshot,
+                checked_at: Instant::now(),
+            });
+            if tx.send(receipt).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+        PendingRead { rx, started, preferences, recheck }
+    }
+
     fn refresh(
         &mut self, f: &mut Frame<'_>, ctx: &egui::Context, app: u32, wanted: Option<ReadFocus>,
     ) {
         self.custom_wrapper = self.target.as_ref().and_then(|target| custom_wrapper(f, target));
-        let (tx, rx) = mpsc::channel();
-        self.begin_read(PendingRead {
-            rx,
-            started: Instant::now(),
-        });
+        // An explicit refresh can adopt a current background inspection
+        // instead of issuing a second concurrent scan.
+        let read = self.pending.take().map(|mut pending| {
+            pending.recheck = false;
+            pending
+        }).unwrap_or_else(|| Self::start_read(f, ctx, app, false));
+        self.begin_read(read);
         self.read_focus = wanted;
-        let ctx = ctx.clone();
-        let _reader = f.app._rt.spawn_blocking(move || {
-            if tx.send(wine_version_snapshot(app)).is_ok() {
-                ctx.request_repaint();
-            }
-        });
+    }
+
+    fn maintain_witness(&mut self, f: &mut Frame<'_>, ctx: &egui::Context, app: u32, now: Instant) {
+        let Some(checked) = self.checked_at else { return; };
+        let age = now.saturating_duration_since(checked);
+        if self.pending.is_none() && age >= RECHECK_AFTER {
+            self.pending = Some(Self::start_read(f, ctx, app, true));
+        }
+        let deadline = if self.pending.is_some() { WITNESS_LIFETIME } else { RECHECK_AFTER };
+        ctx.request_repaint_after(deadline.saturating_sub(age));
     }
 
     /// Synchronize target binding. Returns `(return_early, consume_press)`.
@@ -441,8 +563,12 @@ impl Picker {
             rows.ui.ctx().request_repaint();
             return true;
         }
+        let now = Instant::now();
+        let preferences = client::preferences_revision();
+        let wait = self.poll_read(now, preferences);
+        self.forget_if_stale(now, client::preferences_revision());
+        self.maintain_witness(f, rows.ui.ctx(), app, now);
         let back_id = self.row_id("decky-back");
-        let wait = self.poll_read(Instant::now());
         if let Some(id) = self.take_read_focus(app) {
             self.focus_body = false;
             // A press queued while the old list was visible or the new one
@@ -466,7 +592,7 @@ impl Picker {
         if self.read_failed {
             rows.note(t!("Wine version information is unavailable."));
         }
-        if let Some(wait) = wait {
+        if let Some(wait) = wait.filter(|_| self.pending.is_some()) {
             rows.ui.ctx().request_repaint_after(wait);
             rows.note(t!("Loading…"));
             return true;
@@ -482,6 +608,11 @@ impl Picker {
             return true;
         }
         let Some(snap) = self.snapshot.as_ref() else {
+            if let Some(saved) = self.unverified_saved.as_deref() {
+                rows.note(&format!(
+                    "{}: {}", t!("Wine version"), format_version_status(None, Some(saved)),
+                ));
+            }
             return true;
         };
         let host = snap.host.as_deref().filter(|h| nonblank(h));
@@ -546,6 +677,13 @@ impl Picker {
             request = Some(None);
         }
         if let Some(choice) = request {
+            if !self.read_is_current(Instant::now(), client::preferences_revision()) {
+                let saved = snap.current.clone();
+                self.retire_read(saved);
+                rows.focus.take_press();
+                rows.ui.ctx().request_repaint();
+                return true;
+            }
             let Some(target) = self.target.as_ref() else { return false; };
             let value = choice.as_deref();
             // A launch option can change while the drawer is open. Do not
@@ -574,9 +712,12 @@ impl Picker {
             }
             // One explicit native activation, exact snapshot and AppID. The backend
             // revalidates identity/host/artifacts and returns disk readback, not a launch receipt.
+            let checked_at = Instant::now();
             match set_wine_version_constraint(app, snap, value) {
                 Ok(new) if new.current.as_deref() == value => {
-                    self.snapshot = Some(new);
+                    // Any pending passive reply predates this explicit edit.
+                    self.pending = None;
+                    self.publish_read(new, checked_at, client::preferences_revision());
                     self.write_notice = Some(WriteNotice::Saved);
                     if value.is_none() {
                         // Clear disappeared; retire the old input IDs and
@@ -596,6 +737,9 @@ impl Picker {
                             ReadFocus::Clear { saved }
                         }),
                     };
+                    // Never restore focus from a passive probe that could
+                    // have inspected the carrier before the rejected edit.
+                    self.pending = None;
                     self.refresh(f, rows.ui.ctx(), app, Some(wanted));
                 }
             }
@@ -621,7 +765,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let mut picker = Picker {
             open: true,
-            pending: Some(PendingRead { rx, started: Instant::now() }),
+            pending: Some(PendingRead::foreground(rx, Instant::now(), 0)),
             ..Default::default()
         };
         assert_eq!(picker.input(Press::A, None), Some(false));
@@ -667,7 +811,7 @@ mod tests {
     fn pending_read_rejects_late_completion_at_exact_timeout() {
         let (tx, rx) = mpsc::channel();
         let start = Instant::now();
-        let pending = PendingRead { rx, started: start };
+        let pending = PendingRead::foreground(rx, start, 0);
         assert!(matches!(pending.poll_at(start), Err(TryRecvError::Empty)));
         tx.send(Err(std::io::ErrorKind::Interrupted.into())).unwrap();
         assert!(matches!(pending.poll_at(start + READ_TIMEOUT), Err(TryRecvError::Disconnected)));
@@ -686,20 +830,20 @@ mod tests {
         };
         let now = Instant::now();
         let (tx, rx) = mpsc::channel();
-        picker.begin_read(PendingRead { rx, started: now });
-        assert_eq!(picker.poll_read(now), Some(READ_TIMEOUT));
+        picker.begin_read(PendingRead::foreground(rx, now, 0));
+        assert_eq!(picker.poll_read(now, 0), Some(READ_TIMEOUT));
         assert_eq!(picker.write_notice, Some(WriteNotice::Unconfirmed));
 
         tx.send(Err(std::io::ErrorKind::Interrupted.into())).unwrap();
-        assert_eq!(picker.poll_read(now), None);
+        assert_eq!(picker.poll_read(now, 0), None);
         assert!(picker.read_failed);
         assert!(picker.snapshot.is_none());
         assert_eq!(picker.write_notice, Some(WriteNotice::Unconfirmed));
 
         let (tx, rx) = mpsc::channel();
-        picker.begin_read(PendingRead { rx, started: now });
+        picker.begin_read(PendingRead::foreground(rx, now, 0));
         assert!(!picker.read_failed);
-        assert_eq!(picker.poll_read(now + READ_TIMEOUT), None);
+        assert_eq!(picker.poll_read(now + READ_TIMEOUT, 0), None);
         assert!(picker.read_failed);
         assert!(tx.send(Err(std::io::ErrorKind::Interrupted.into())).is_err());
         assert_eq!(picker.write_notice, Some(WriteNotice::Unconfirmed));
@@ -717,9 +861,9 @@ mod tests {
         };
         let (_tx, rx) = mpsc::channel();
         let now = Instant::now();
-        picker.begin_read(PendingRead { rx, started: now });
+        picker.begin_read(PendingRead::foreground(rx, now, 0));
         assert_eq!(picker.write_notice, None);
-        assert_eq!(picker.poll_read(now), Some(READ_TIMEOUT));
+        assert_eq!(picker.poll_read(now, 0), Some(READ_TIMEOUT));
     }
 
     #[test]
@@ -733,6 +877,70 @@ mod tests {
         assert!(!witnessed_version(&old, &("host-b", "11.0", 101), "11.0", &versions, Some(false)));
         assert!(!witnessed_version(&old, &old, "11.0", &versions[..1], Some(false)));
         assert!(!witnessed_version(&old, &old, "11.0", &versions, Some(true)));
+    }
+
+    #[test]
+    fn w53_wine_version_retires_visible_witness_on_same_game_host_change() {
+        let now = Instant::now();
+        let target = Target {
+            owner: 17,
+            login_epoch: 3,
+            playing_revision: 5,
+            playback: Playback::Idle,
+            app: 31,
+            title: "Synthetic title".into(),
+        };
+        let mut picker = Picker { target: Some(target.clone()), open: true, ..Default::default() };
+        let old_select = picker.row_id("wine-version-select");
+        let a = ("host-a", "11.0", 101);
+        let reinstalled_a = ("host-a", "11.0", 102);
+        let b = ("host-b", "11.0", 103);
+
+        // Unchanged background evidence accepts without advancing row IDs/focus.
+        assert!(admits_read(Some(&a), &a, true, 7, 7));
+        assert_eq!(picker.reconcile_target(Some(target.clone())), (false, false));
+        assert_eq!(picker.row_id("wine-version-select"), old_select);
+        assert!(picker.take_read_focus(target.app).is_none());
+
+        // The same game/name/release is not necessarily the same registration,
+        // and a queued first receipt cannot survive a preference transition.
+        assert!(!admits_read(Some(&a), &reinstalled_a, true, 7, 7));
+        assert!(!admits_read(Some(&a), &b, true, 7, 8));
+        assert!(!admits_read(None, &a, false, 7, 8));
+
+        picker.checked_at = Some(now);
+        picker.preferences = Some(7);
+        picker.unverified_saved = Some("11.0".into());
+        picker.write_notice = Some(WriteNotice::Saved);
+        picker.forget_if_stale(now + RECHECK_AFTER, 7);
+        assert_eq!(picker.row_id("wine-version-select"), old_select);
+        picker.forget_if_stale(now + RECHECK_AFTER, 8);
+        assert_eq!(picker.target.as_ref(), Some(&target));
+        assert!(picker.open && picker.read_failed && picker.snapshot.is_none());
+        assert_eq!(picker.unverified_saved.as_deref(), Some("11.0"));
+        assert_eq!(picker.write_notice, None);
+        assert_ne!(picker.row_id("wine-version-select"), old_select);
+        assert_eq!(picker.take_read_focus(target.app), Some(picker.row_id("wine-version-refresh")));
+        assert!(picker.take_read_focus(target.app).is_none());
+
+        // A same-visit pending A read is dropped (not retargeted to B).
+        let (tx, rx) = mpsc::channel();
+        picker.begin_read(PendingRead::foreground(rx, now, 7));
+        assert_eq!(picker.poll_read(now, 8), None);
+        assert!(tx.send(Err(std::io::ErrorKind::Interrupted.into())).is_err());
+        assert!(picker.read_failed);
+        assert!(admits_read(None, &b, false, 8, 8));
+        assert!(admits_read(Some(&b), &b, true, 8, 8));
+
+        // An unreadable/stalled passive inspection cannot renew the old lease.
+        picker.checked_at = Some(now);
+        picker.preferences = Some(8);
+        let (tx, rx) = mpsc::channel();
+        picker.pending = Some(PendingRead { rx, started: now + RECHECK_AFTER, preferences: 8, recheck: true });
+        assert_eq!(picker.poll_read(now + WITNESS_LIFETIME, 8), None);
+        assert!(tx.send(Err(std::io::ErrorKind::Interrupted.into())).is_err());
+        assert!(picker.snapshot.is_none());
+        assert_eq!(picker.take_read_focus(target.app), Some(picker.row_id("wine-version-refresh")));
     }
 
     #[test]
@@ -753,11 +961,11 @@ mod tests {
         let now = Instant::now();
         let (tx, rx) = mpsc::channel();
         let old = picker.row_id("wine-version-refresh");
-        picker.begin_read(PendingRead { rx, started: now });
+        picker.begin_read(PendingRead::foreground(rx, now, 0));
         picker.read_focus = Some(ReadFocus::Clear { saved: "11.0".into() });
         assert_eq!(picker.take_read_focus(17), None);
         tx.send(Err(std::io::ErrorKind::Interrupted.into())).unwrap();
-        assert_eq!(picker.poll_read(now), None);
+        assert_eq!(picker.poll_read(now, 0), None);
         let refresh = picker.row_id("wine-version-refresh");
         assert_ne!(old, refresh);
         assert_eq!(picker.take_read_focus(17), Some(refresh));
@@ -848,7 +1056,7 @@ mod tests {
         // consumes press on both the retirement frame and the repaint frame.
         let (tx, rx) = mpsc::channel();
         picker.open = true;
-        picker.pending = Some(PendingRead { rx, started: Instant::now() });
+        picker.pending = Some(PendingRead::foreground(rx, Instant::now(), 0));
         assert_eq!(picker.reconcile_target(Some(game_b.clone())), (true, true));
         assert!(tx.send(Err(std::io::ErrorKind::Interrupted.into())).is_err());
         assert!(!picker.open);
