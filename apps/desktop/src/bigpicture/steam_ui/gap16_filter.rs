@@ -160,6 +160,7 @@ struct FilterDrawerInput {
     painted: std::collections::HashMap<Id, (FilterControlPaint, SteamosRadioTap, Option<(LibraryAction, bool)>)>,
     frame: Option<u64>,
     selection: Option<FilterValues>,
+    outside_tap: SteamosRadioTap,
 }
 
 impl FilterDrawerInput {
@@ -168,6 +169,7 @@ impl FilterDrawerInput {
     fn retire_layer(&mut self) {
         self.prior.clear();
         self.painted.clear();
+        self.outside_tap.armed = false;
     }
 
     fn begin(&mut self, frame: u64, active: bool, selection: &FilterValues) {
@@ -180,9 +182,11 @@ impl FilterDrawerInput {
             std::mem::swap(&mut self.prior, &mut self.painted);
         } else {
             self.prior.clear();
+            self.outside_tap.armed = false;
         }
         self.painted.clear();
         if self.selection.as_ref() != Some(selection) {
+            self.outside_tap.armed = false;
             for (_, tap, _) in self.prior.values_mut() { tap.armed = false; }
             // Apply and Save are exact draft intents, not context-free
             // buttons. A new draft must first own a real paint of its action.
@@ -1352,7 +1356,14 @@ impl SteamosRadioTap {
         let to_local = body.ctx().layer_transform_from_global(response.layer_id);
         let visible = response.interact_rect;
         let contains = |pos| visible.contains(to_local.map_or(pos, |transform| transform * pos));
-        let released_inside = body.input(|input| {
+        let released_inside = self.primary_release(body, contains);
+        // Focus's controller A and egui's keyboard/accessibility activation
+        // do not produce a physical primary click.
+        hit.activated && (!response.clicked_by(egui::PointerButton::Primary) || released_inside)
+    }
+
+    fn primary_release(&mut self, body: &Ui, contains: impl Fn(Pos2) -> bool) -> bool {
+        body.input(|input| {
             let mut released_inside = false;
             for event in &input.raw.events {
                 match event {
@@ -1382,10 +1393,7 @@ impl SteamosRadioTap {
                 self.armed = false;
             }
             released_inside
-        });
-        // Focus's controller A and egui's keyboard/accessibility activation
-        // do not produce a physical primary click.
-        hit.activated && (!response.clicked_by(egui::PointerButton::Primary) || released_inside)
+        })
     }
 }
 
@@ -1750,6 +1758,13 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     if opening{state.gap16.started=true;state.focus.current=Some(first);state.scroll=Scroller::default();}
     let touch=if state.w08_controls { state.w08_touch.read(ui,panel) } else { W08TouchSample::default() };
     touch.apply(&mut state.scroll);
+    let first_pass = ui.ctx().current_pass_index() == 0;
+    let active = ui.is_enabled() && crate::bigpicture::handoff::focused(ui.ctx())
+        && ui.is_visible() && ui.opacity() >= 0.99;
+    let suppress_input = first_pass && std::mem::take(&mut state.gap16.suppress_input);
+    if first_pass {
+        state.gap16.live_input.begin(ui.ctx().cumulative_frame_nr(), active, &selection);
+    }
     let dialog_receipt = library_dialog_contrast(ui);
     let dialog_high = dialog_receipt.unwrap_or_else(|| is_high_contrast_ctx(ui.ctx()));
     let shell = if !dialog_high && crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ui.ctx()) {
@@ -1758,7 +1773,26 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     } else {
         primitives::sp_modal_shell(ui, bounds, panel, 1.0, None, s)
     };
-    if shell.dismissed_outside && !touch.blocks_tap { return state.finish_filter_live(ui,live,false); }
+    if first_pass {
+        // The shell lives outside Focus's drawer input fence. Its egui hit ID
+        // survives an inner Back/disclosure transition, but that old contact
+        // must not cancel the new layer or discard the entire draft.
+        let tap = &mut state.gap16.live_input.outside_tap;
+        if !active || opening || suppress_input || touch.blocks_tap
+            || state.press || state.dir.is_some()
+        {
+            tap.armed = false;
+        } else {
+            let to_local = ui.ctx().layer_transform_from_global(ui.layer_id());
+            let released = tap.primary_release(ui, |pos| {
+                let pos = to_local.map_or(pos, |transform| transform * pos);
+                bounds.contains(pos) && !panel.contains(pos)
+            });
+            if shell.dismissed_outside && released {
+                return state.finish_filter_live(ui,live,false);
+            }
+        }
+    }
     let p=ui.painter().with_clip_rect(panel.intersect(bounds));
     p.rect_filled(panel,CornerRadius::ZERO,Color32::from_rgb(16,22,29));
     let inset=(width*0.059).max(12.0*s).min(width*0.13);
@@ -1775,13 +1809,6 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     // including raw wheel input whose smooth delta was already consumed.
     let manual_wheel = body.rect_contains_pointer(viewport.intersect(body.clip_rect()))
         && body.input(library_vertical_wheel_active);
-    let first_pass = ui.ctx().current_pass_index() == 0;
-    let active = ui.is_enabled() && crate::bigpicture::handoff::focused(ui.ctx())
-        && ui.is_visible() && ui.opacity() >= 0.99;
-    if first_pass {
-        state.gap16.live_input.begin(ui.ctx().cumulative_frame_nr(), active, &selection);
-    }
-    let suppress_input=std::mem::take(&mut state.gap16.suppress_input);
     let mut blocked=opening || suppress_input || touch.blocks_tap || !first_pass || !active;
     // The Library producer stamps this exact pass only when its open drawer
     // is the front layer (no QAM/menu/game/OSK/PIN/other modal). Require a
@@ -2103,6 +2130,9 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         // Independent explicit pointer actions (radio, Deck, Clear) stay
         // reachable; they leave the entered group rather than trap focus.
         state.gap16.edit=None;
+    }
+    if toggle_advanced {
+        state.gap16.live_input.outside_tap.armed = false;
     }
     if edit != state.gap16.edit {
         state.gap16.live_input.retire_layer();
@@ -2889,6 +2919,70 @@ mod w40_library_filter_tests {
     }
 
     #[test]
+    fn w52_filter_outside_release_cannot_cross_back_layers() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1400.0));
+        let mut m = model(LibraryTab::AllGames, "");
+        m.sort_mode = LibrarySortMode::Size;
+        m.deck_filter = DeckFilter::PlayableOrVerified;
+        let mut drawer = LibraryFilterDrawerState::new(1.0);
+        drawer.bind_scope(m.filter_scope.unwrap());
+        let clock = std::cell::Cell::new(1.0);
+        let draw = |drawer: &mut LibraryFilterDrawerState, events| {
+            let now = clock.get() + 0.1;
+            clock.set(now);
+            let mut output = (None, false);
+            let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events,
+                time: Some(now), focused: true, ..Default::default() },
+                |ui| output = draw_centered_live(drawer, ui, screen, 1.0, &m));
+            frame.textures_delta.clear();
+            output
+        };
+        let outside = pos2(96.0, screen.center().y);
+        let edge = |pressed| vec![egui::Event::PointerMoved(outside), egui::Event::PointerButton {
+            pos: outside, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        }];
+        assert_eq!(draw(&mut drawer, vec![]), (None, false));
+        drawer.gap16.advanced = true;
+        drawer.gap16.edit = Some(Group::Mode);
+        drawer.focus.current = Some(Id::unique(("gap16-category", 2_u32)));
+        for action in [LibraryAction::ToggleCategory(2), LibraryAction::ToggleCategory(1),
+            LibraryAction::ToggleDeckFilter(DeckFilter::Verified)] {
+            drawer.stage_filter(action);
+        }
+        let staged = drawer.draft_for_live(&m, None).unwrap();
+        assert_eq!(staged.deck_filter, DeckFilter::Verified);
+        assert_eq!(staged.gap16_facets.categories.len(), 2);
+        assert_eq!(draw(&mut drawer, vec![]), (None, false));
+
+        assert_eq!(draw(&mut drawer, edge(true)), (None, false));
+        assert!(!drawer.handle_press(Press::B, clock.get()));
+        assert_eq!(draw(&mut drawer, edge(false)), (None, false),
+            "outside release racing inner Back must not discard the parent draft");
+        assert_eq!(drawer.focus.current, Some(Group::Mode.id()));
+        assert_eq!(drawer.gap16.edit, None);
+        assert!(drawer.gap16.advanced);
+        assert_eq!(drawer.draft_for_live(&m, None), Some(staged.clone()));
+
+        assert_eq!(draw(&mut drawer, edge(true)), (None, false));
+        assert!(!drawer.handle_press(Press::B, clock.get()));
+        assert_eq!(draw(&mut drawer, vec![]), (None, false));
+        assert_eq!(draw(&mut drawer, edge(false)), (None, false),
+            "contact held across collapse cannot dismiss its replacement layer");
+        assert_eq!(drawer.focus.current, Some(deck_options_id()));
+        assert!(!drawer.gap16.advanced);
+        assert_eq!(drawer.draft_for_live(&m, None), Some(staged));
+
+        assert_eq!(draw(&mut drawer, edge(true)), (None, false));
+        assert_eq!(draw(&mut drawer, edge(false)), (None, true),
+            "an independent outside tap still cancels the draft, never applies it");
+        assert!(!drawer.draft_dirty());
+        assert_eq!(m.deck_filter, DeckFilter::PlayableOrVerified);
+        assert!(m.gap16_facets.categories.is_empty());
+        assert_eq!(m.sort_mode, LibrarySortMode::Size);
+    }
+
+    #[test]
     fn w52_filter_shrinking_tail_rebases_before_new_extent_clamp() {
         for scale in [1.0, 1.42, 1.5] {
             let ctx = egui::Context::default();
@@ -3201,6 +3295,25 @@ mod w40_library_filter_tests {
         assert_eq!(draft.steamos_filter, SteamOsFilter::CompatibleOrUntested);
         assert_eq!(draft.gap16_facets.categories, vec![2]);
         assert_eq!(pending_facet_count(&draft, m.sort_mode), 2);
+        for (from, checked) in [
+            (DeckFilter::Any, [false, false]),
+            (DeckFilter::Verified, [true, false]),
+            (DeckFilter::PlayableOrVerified, [false, true]),
+        ] {
+            assert_eq!(deck_filter_options(from).map(|row| row.checked), checked);
+            for row in deck_filter_options(from) {
+                let mut exact = FilterDraft::from_model(&m);
+                exact.deck_filter = from;
+                let action = row.action.unwrap();
+                let LibraryAction::ToggleDeckFilter(mode) = action else {
+                    panic!("only real Deck rating controls may be exposed");
+                };
+                exact.stage(LibraryAction::ToggleDeckFilter(mode));
+                assert_eq!(exact.deck_filter, if from == mode { DeckFilter::Any } else { mode });
+                assert_eq!(exact.steamos_filter, m.steamos_filter);
+                assert_eq!(exact.gap16_facets.categories, vec![2]);
+            }
+        }
         assert_eq!(m.deck_filter, DeckFilter::PlayableOrVerified);
     }
 

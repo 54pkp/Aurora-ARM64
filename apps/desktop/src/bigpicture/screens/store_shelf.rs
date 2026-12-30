@@ -14,6 +14,49 @@ fn current(bp:&BigPicture,f:&Frame,ui:&Ui,kind:NativeShelf,visit:u64)->bool {
         && crate::bigpicture::handoff::focused(ui.ctx())
 }
 
+#[derive(Clone, PartialEq)]
+struct ShelfProjection {
+    // The stamp remains the backend's action authority. This memo contains
+    // only paint identity and geometry, never a price or availability cache.
+    stamp: Id,
+    cards: Vec<Id>,
+    controls: (bool, bool, Option<&'static str>, u8),
+    anchor: egui::Pos2,
+    width: f32,
+    scale: f32,
+    clip: Rect,
+}
+
+impl ShelfProjection {
+    fn source_changed(&self, old: &Self) -> bool {
+        self.stamp != old.stamp || self.cards != old.cards || self.controls != old.controls
+    }
+}
+
+#[derive(Clone)]
+struct ShelfMemo {
+    projection: ShelfProjection,
+    retired_contact: bool,
+}
+
+fn fence_projection(bp: &mut BigPicture, ui: &Ui, next: ShelfProjection) {
+    let key = Id::unique("native-shelf-input-projection");
+    let previous = ui.ctx().data(|d| d.get_temp::<ShelfMemo>(key));
+    let changed = previous.as_ref().is_some_and(|old| old.projection != next);
+    // Asynchronously admitted cards can insert ahead of an existing card
+    // with the same request stamp. Never forward an old A to a changed list.
+    if previous.as_ref().is_some_and(|old| next.source_changed(&old.projection)) {
+        let _ = bp.focus.take_press();
+    }
+    let (blocked, retired_contact) = ui.input(|i| super::store_editions::pointer_fence(
+        previous.as_ref().is_some_and(|old| old.retired_contact), changed,
+        i.pointer.primary_down(), i.pointer.primary_pressed(), i.pointer.primary_released()));
+    if blocked {
+        bp.focus.retire_drawer_pointer_for_repaint();
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(key, ShelfMemo {projection: next, retired_contact}));
+}
+
 fn visible_hit(hit:&Hit,rect:Rect,ui:&Ui,f:&Frame)->bool {
     hit.activated && rect.is_positive() && ui.clip_rect().intersect(f.view).contains_rect(rect)
 }
@@ -88,6 +131,19 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,
         store_link_notice(ui,f,y);
         return y-top+400.0*s;
     };
+    if allow_start {
+        let (cards, mode) = match &snap.status {
+            NativeShelfStatus::Loading => (Vec::new(), 0),
+            NativeShelfStatus::Failed => (Vec::new(), 1),
+            NativeShelfStatus::Ready {items, ..} => (items.iter().map(|card|
+                Id::unique(("native-shelf-item",&snap.stamp,card.item.app_id))).collect(), 2),
+        };
+        fence_projection(bp,ui,ShelfProjection {
+            stamp: Id::unique(("native-shelf-projection",&snap.stamp)),
+            cards, controls:(snap.previous,snap.next,snap.currency,mode),
+            anchor:pos2(left,y), width, scale:s, clip:ui.clip_rect().intersect(f.view),
+        });
+    }
     let mut x=left;
     let mut action=None;
     if control(bp,ui,f,&snap,&mut x,&mut y,"any",t!("Any price"),snap.limit.is_none(),true) {
@@ -169,4 +225,60 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,
         },
     }
     y-top+22.0*s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, TouchPhase};
+
+    // The real fence runs before a card is registered. The source request
+    // remains identical while a newly admitted card moves the old one down.
+    #[test]
+    fn w52_native_shelf_same_stamp_reflow_cancels_old_contact_but_keeps_exact_back_card() {
+        let ctx=egui::Context::default();
+        let mut bp=BigPicture { active: true, ..Default::default() };
+        let a=Id::unique("shelf fixture app 42");
+        let b=Id::unique("shelf fixture app 43");
+        let stamp=Id::unique("same accepted request");
+        let clip=Rect::from_min_max(pos2(0.0,0.0),pos2(600.0,450.0));
+        let rect=|i:usize| Rect::from_min_size(pos2(40.0,40.0+i as f32*90.0),vec2(260.0,80.0));
+        let pt=pos2(100.0,80.0);
+        let edge=|pressed| Event::PointerButton {pos:pt,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+        let touch=|id,phase| Event::Touch {device_id:egui::TouchDeviceId(9),
+            id:egui::TouchId(id),phase,pos:pt,force:None};
+        bp.focus.current=Some(a);
+        let mut frame=|cards:&[Id],events,press,expected:Option<Id>| {
+            let output=ctx.run_ui(egui::RawInput {screen_rect:Some(clip),events,..Default::default()},|ui| {
+                bp.focus.begin(ui,None,press);
+                fence_projection(&mut bp,ui,ShelfProjection {
+                    stamp,cards:cards.to_vec(),controls:(false,true,Some("USD"),2),
+                    anchor:pos2(40.0,40.0),width:260.0,scale:1.0,clip,
+                });
+                let mut fired=None;
+                for (i,id) in cards.iter().copied().enumerate() {
+                    if bp.focus.item(ui,id,rect(i),clip,Place::Page).activated {
+                        assert!(fired.replace(id).is_none());
+                    }
+                }
+                assert_eq!(fired,expected);
+            });
+            output.drop_without_applying_deltas();
+        };
+        frame(&[a],vec![],false,None);
+        frame(&[a],vec![],false,None);
+        frame(&[a],vec![touch(1,TouchPhase::Start),Event::PointerMoved(pt),edge(true)],false,None);
+        frame(&[b,a],vec![],true,None);
+        frame(&[b,a],vec![touch(1,TouchPhase::End),edge(false)],false,None);
+        frame(&[b,a],vec![touch(2,TouchPhase::Start),Event::PointerMoved(pt),edge(true)],false,None);
+        frame(&[b,a],vec![touch(2,TouchPhase::End),edge(false)],false,Some(b));
+        assert_eq!(bp.focus.current,Some(b));
+        let shelf=Page::StoreShelf(NativeShelf::Specials,7);
+        bp.open(shelf.clone(),1.0);
+        bp.focus.current=Some(b);
+        bp.open(Page::StoreApp(43),2.0);
+        bp.back(3.0);
+        assert_eq!(bp.page(),shelf);
+        assert_eq!(bp.focus.current,Some(b));
+    }
 }

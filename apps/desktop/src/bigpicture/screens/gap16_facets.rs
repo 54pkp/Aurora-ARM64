@@ -19,13 +19,21 @@ impl Extra {
             if !live.insert(id) { ambiguous.insert(id); }
         }
         let present = |id: &T| live.contains(id) && !ambiguous.contains(id);
+        let index = previous.iter().position(|&id| id == wanted);
+        let mut seen = std::collections::HashSet::new();
+        let mut previous_ambiguous = std::collections::HashSet::new();
+        for &id in previous {
+            if !seen.insert(id) { previous_ambiguous.insert(id); }
+        }
+        if previous_ambiguous.contains(&wanted) { return None; }
         if present(&wanted) { return Some(wanted); }
-        let index = previous.iter().position(|&id| id == wanted)?;
-        if previous[index + 1..].contains(&wanted) { return None; }
+        let index = index?;
         for distance in 1..previous.len() {
             for candidate in [previous.get(index + distance),
                 index.checked_sub(distance).and_then(|i| previous.get(i))].into_iter().flatten() {
-                if present(candidate) { return Some(*candidate); }
+                if present(candidate) && !previous_ambiguous.contains(candidate) {
+                    return Some(*candidate);
+                }
             }
         }
         None
@@ -77,6 +85,9 @@ mod tests {
         assert_eq!(pick(&[]), None);
         assert_eq!(pick(&[1001, 1002]), None);
         assert_eq!(Extra::retained_neighbor(&[1, 2, 2, 3], 2, [1, 3]), None);
+        assert_eq!(Extra::retained_neighbor(&[1, 2, 2, 3], 2, [1, 2, 3]), None);
+        assert_eq!(Extra::retained_neighbor(&[1, 2, 3, 3, 4], 2, [1, 3, 4]), Some(1));
+        assert_eq!(Extra::retained_neighbor(&[1, 2, 3], 99, [99]), Some(99));
     }
 
     #[test]

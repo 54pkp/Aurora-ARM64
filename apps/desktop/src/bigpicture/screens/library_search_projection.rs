@@ -837,6 +837,30 @@ mod tests {
     }
 
     #[test]
+    fn w52_mixed_query_clear_and_reentry_cannot_reactivate_the_old_local_row() {
+        let owner = owner(7, "schinese");
+        let mut visit = Visit::default();
+        let a = "\u{661f}\u{6d77} guidao";
+        visit.sync(owner.clone(), a, 1, 22, false);
+        let original = visit.key(Source::Library, 11);
+        visit.remember_focus(FocusAnchor::Row(original));
+        assert_eq!(visit.focus_anchor(), Some(FocusAnchor::Row(original)));
+        for (query, epoch, new_app) in [("\u{661f}\u{6d77} tian", 2, 12), ("", 3, 13), (a, 4, 11)] {
+            let (changed, _, retained) = visit.sync_with_local_focus(
+                owner.clone(), query, epoch, 22, false, Some(FocusAnchor::Row(original)),
+            );
+            assert!(changed && retained.is_none());
+            visit.set_source_count(Source::Library, Some(1));
+            visit.remember_focus(FocusAnchor::Row(original));
+            assert!(visit.focus_anchor().is_none());
+            assert!(!visit.current(original, &owner, query, epoch));
+            let current = visit.key(Source::Library, new_app);
+            assert!(visit.current(current, &owner, query, epoch));
+            assert_ne!(current, original);
+        }
+    }
+
+    #[test]
     fn w41_synthetic_store_responses_cannot_cross_a_clear_edit_locale_or_login() {
         use std::{cell::RefCell, rc::Rc};
         type Slot = Rc<RefCell<Option<Projection<Vec<u32>>>>>;

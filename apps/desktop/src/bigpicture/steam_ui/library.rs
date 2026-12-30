@@ -2741,7 +2741,21 @@ pub(crate) fn draw(
     // Physical Start and special Library views keep their existing handling.
     // Ordinary keyboard F9 shares the exact projection used by the label
     // and touch. Never reinterpret an edge after this paint changes focus.
-    let options = if page_options && !bp.focus.moved {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mixed_options = is_typed_collection(model).then(|| {
+        // Both the physical/key action and a secondary click consume the one
+        // proof made by the actual mixed painter. Never use a registered but
+        // clipped, moved or virtual row as an options opener.
+        let requested = !moving_before_grid && !bp.focus.moved && (page_options || keyboard_options);
+        mixed_collection::painted_options_card(bp, ui, model, requested)
+            .map(LibraryAction::GameOptions)
+            .or_else(|| (page_options && !bp.focus.moved).then_some(LibraryAction::LibraryOptions))
+    });
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let mixed_options: Option<Option<LibraryAction>> = None;
+    let options = if let Some(options) = mixed_options {
+        options
+    } else if page_options && !bp.focus.moved {
         painted_options_card(model, &bp.focus, ui.clip_rect()).map(LibraryAction::GameOptions)
             .or(Some(LibraryAction::LibraryOptions))
     } else if keyboard_options && ordinary_game_gallery(model.active_tab) {
