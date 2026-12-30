@@ -60,6 +60,10 @@ pub const DEFAULT_MOTION_SPIKE_THRESHOLD_DEG_S: f32 = 15.0;
 /// the user's output deadzone. Bound the total excursion by the default deadzone
 /// so a changing rate cannot train a mean that produces stationary drift.
 const MAX_CALIBRATION_WINDOW_SPAN_DEG_S: f64 = DEFAULT_DEADZONE_DEG_S as f64;
+/// A stable turn has zero span, but it is not a zero-rate estimate. Use the
+/// same fixed near-rest envelope as the native Odin gravity-checked path,
+/// independent of output sensitivity, the user deadzone, or the spike filter.
+pub(super) const MAX_ZERO_RATE_DEG_S: f32 = DEFAULT_DEADZONE_DEG_S;
 
 /// Steam Deck Game Mode gyro output behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
@@ -534,9 +538,14 @@ impl GyroCalibrator {
         self.has_imu
     }
 
-    /// Update IMU sensor availability. Losing the IMU cancels in-flight
-    /// sampling without altering the previously committed bias.
+    /// Losing the IMU retires the entire source scope. An ordinary explicit
+    /// cancellation on the same IMU still preserves its committed bias.
     pub fn set_has_imu(&mut self, has_imu: bool) {
+        if !has_imu || !self.has_imu {
+            // A saved value may be inspected offline, never installed on a
+            // newly available source just because the availability bit rose.
+            self.committed_bias = GyroBias::default();
+        }
         self.has_imu = has_imu;
         if !has_imu {
             self.reset_working_buffer();
@@ -654,7 +663,10 @@ impl GyroCalibrator {
                 })
                 .sum();
             let max_span = MAX_CALIBRATION_WINDOW_SPAN_DEG_S.min(threshold);
-            if span_sq > max_span * max_span {
+            let n = self.collected as f64;
+            let mean = self.sum.map(|sum| sum / n);
+            let mean_sq = mean.into_iter().map(|axis| axis * axis).sum::<f64>();
+            if span_sq > max_span * max_span || mean_sq > f64::from(MAX_ZERO_RATE_DEG_S).powi(2) {
                 self.reset_sample_window();
                 self.rejected_spikes = self.rejected_spikes.saturating_add(1);
                 self.state = CalibrationState::Sampling {
@@ -666,16 +678,10 @@ impl GyroCalibrator {
                     rejected_spikes: self.rejected_spikes,
                 });
             }
-            // A constant angular rate cannot be distinguished from a constant
-            // sensor bias by gyro-only samples. This check establishes stability,
-            // not physical stationarity: the caller still requires a still pad.
-            let n = self.collected as f64;
+            // Inside that narrow envelope a gyro alone still cannot separate
+            // constant motion from bias. Keep the user's still-pad instruction.
             let bias = GyroBias {
-                offset_deg_s: [
-                    sanitize_finite((self.sum[0] / n) as f32),
-                    sanitize_finite((self.sum[1] / n) as f32),
-                    sanitize_finite((self.sum[2] / n) as f32),
-                ],
+                offset_deg_s: mean.map(|axis| axis as f32),
                 calibrated: true,
             };
             self.committed_bias = bias;
@@ -811,6 +817,7 @@ impl GyroProcessor {
     }
 
     pub fn set_has_imu(&mut self, has_imu: bool) {
+        if !has_imu || !self.has_imu { self.bias = GyroBias::default(); }
         self.has_imu = has_imu;
     }
 
@@ -2228,7 +2235,7 @@ mod tests {
 
         cal.start().unwrap();
         assert_eq!(
-            cal.push_sample([1.0, -2.0, 0.5]).unwrap(),
+            cal.push_sample([0.5, -1.0, 0.25]).unwrap(),
             CalibrationSampleOutcome::Accepted { collected: 1, target: 4 }
         );
         // Motion spike should be rejected without advancing collected count.
@@ -2242,23 +2249,23 @@ mod tests {
             Err(GyroError::NonFiniteSample)
         );
         assert_eq!(
-            cal.push_sample([1.4, -1.8, 0.3]).unwrap(),
+            cal.push_sample([0.9, -0.8, 0.05]).unwrap(),
             CalibrationSampleOutcome::Accepted { collected: 2, target: 4 }
         );
         assert_eq!(
-            cal.push_sample([0.6, -2.2, 0.7]).unwrap(),
+            cal.push_sample([0.1, -1.2, 0.45]).unwrap(),
             CalibrationSampleOutcome::Accepted { collected: 3, target: 4 }
         );
 
-        let completed = cal.push_sample([1.0, -2.0, 0.5]).unwrap();
+        let completed = cal.push_sample([0.5, -1.0, 0.25]).unwrap();
         let bias = match completed {
             CalibrationSampleOutcome::Completed(b) => b,
             other => panic!("expected Completed, got {other:?}"),
         };
         assert!(bias.calibrated);
-        assert!(approx_eq(bias.offset_deg_s[0], 1.0, 1e-4));
-        assert!(approx_eq(bias.offset_deg_s[1], -2.0, 1e-4));
-        assert!(approx_eq(bias.offset_deg_s[2], 0.5, 1e-4));
+        assert!(approx_eq(bias.offset_deg_s[0], 0.5, 1e-4));
+        assert!(approx_eq(bias.offset_deg_s[1], -1.0, 1e-4));
+        assert!(approx_eq(bias.offset_deg_s[2], 0.25, 1e-4));
         assert_eq!(cal.state(), CalibrationState::Completed);
         assert_eq!(cal.progress(), 1.0);
 
@@ -2270,9 +2277,116 @@ mod tests {
         };
         let proc = GyroProcessor::with_bias(cfg, bias, true);
         assert_eq!(
-            proc.step([1.0, -2.0, 0.5], GyroTriggerState::default(), 0.016),
+            proc.step([0.5, -1.0, 0.25], GyroTriggerState::default(), 0.016),
             GyroOutput::RightStick { x: 0.0, y: 0.0 }
         );
+    }
+
+    #[test]
+    fn m27a_native_calibration_timed_scope_deadzone_mouse_and_stick() {
+        use crate::pads::{GYRO_REPORT_MAX_AGE, apply_gyro_calibration, gyro_calibration_snapshot};
+        use crate::pads::inspection::{GyroEndpoint, GyroSource};
+        use std::time::{Duration, Instant};
+        let id = "synthetic-m27a-calibration-stream";
+        let mut owner = GyroEndpoint::default();
+        let empty = GyroBias::default();
+        assert_eq!(owner.observe(Some(id), Some(GyroSource::Sdl3)), empty);
+        let (scope, _) = gyro_calibration_snapshot(id).unwrap();
+        let mut meter = GyroCalibrator::new(true);
+        meter.start().unwrap();
+        let mut rates = FreshSdlRates::default();
+        let epoch = Instant::now();
+        let mut ns = 1_u64;
+        let mut publish = |raw| {
+            ns += 10_000_000;
+            let now = epoch + Duration::from_nanos(ns);
+            assert!(rates.accept(motion(ns, MotionClock::SdlDevice, raw), now));
+            rates.current_report(now).unwrap().0
+        };
+
+        // Low-variance rotation below the spike threshold, including a turn
+        // distributed across axes. Neither window may become a zero offset.
+        for moving in [[0., -8., 0.], [1.125, 1.125, 0.]] {
+            for _ in 0..DEFAULT_CALIBRATION_SAMPLES {
+                let report = publish(moving);
+                assert!(!matches!(meter.push_sample(report.degrees_per_second).unwrap(),
+                    CalibrationSampleOutcome::Completed(_)));
+            }
+            assert_eq!(meter.progress(), 0.);
+            assert_eq!(gyro_calibration_snapshot(id).unwrap().1, empty);
+        }
+        let raw = [0.25, -0.5, 0.125];
+        for n in 1..=DEFAULT_CALIBRATION_SAMPLES {
+            let report = publish(raw);
+            let outcome = meter.push_sample(report.degrees_per_second).unwrap();
+            assert_eq!(matches!(outcome, CalibrationSampleOutcome::Completed(_)), n == DEFAULT_CALIBRATION_SAMPLES);
+        }
+        assert!(apply_gyro_calibration(&scope, meter.bias()));
+        let bias = owner.observe(Some(id), Some(GyroSource::Sdl3));
+        assert_eq!(bias, GyroBias { offset_deg_s: raw, calibrated: true });
+
+        let cfg = GyroConfig { behavior: GyroBehavior::AsMouse, activation: GyroActivation::AlwaysOn,
+            deadzone_deg_s: 0.5, ..Default::default() };
+        let mut mouse = AimStream::default();
+        let mut stick = AimStream::default();
+        mouse.configure(42, Some(cfg), bias);
+        let scfg = GyroConfig { behavior: GyroBehavior::AsRightStick, ..cfg };
+        stick.configure(42, Some(scfg), bias);
+        let gate = GyroTriggerState::default();
+        for aim in [&mut mouse, &mut stick] {
+            assert!(!aim.admit_scoped_live(true, false, true, gate));
+        }
+        let mut total = crate::vpad::RelativeMotion::default();
+        // Both native consumers use the same actual timed stream, raw bias
+        // and radial deadzone. Boundary is quiet; one subcount/s accumulates.
+        for (y, expected_x, count) in [(raw[1], 0., 8), (raw[1] - 0.5, 0., 8),
+            (raw[1] - 1.5, 1. / DEFAULT_STICK_FULL_SCALE_DEG_S, 100)] {
+            for _ in 0..count {
+                let sample = publish([raw[0], y, raw[2]]);
+                assert!(mouse.admit_scoped_live(true, true, true, gate));
+                assert!(stick.admit_scoped_live(true, true, true, gate));
+                let delta = mouse.relative_batch(std::iter::once(sample), gate);
+                if expected_x == 0. { assert!(delta.is_empty()); }
+                total.accumulate(delta);
+                let Some(GyroOutput::RightStick { x, y }) = stick.gamepad(Some(sample.degrees_per_second), gate)
+                    else { panic!("missing native stick projection") };
+                assert!((x - expected_x).abs() < 1e-6 && y == 0.);
+            }
+        }
+        assert_eq!((total.dx, total.dy), (1, 0));
+        let expired = epoch + Duration::from_nanos(ns) + GYRO_REPORT_MAX_AGE;
+        assert!(rates.expire(expired));
+        assert!(rates.current_report(expired).is_none());
+        assert_eq!(owner.observe(Some(id), None), empty);
+        assert!(gyro_calibration_snapshot(id).is_none());
+        for aim in [&mut mouse, &mut stick] {
+            assert!(!aim.admit_scoped_live(false, false, false, gate));
+        }
+        // Same visible endpoint, different sensor generation. An in-flight
+        // candidate or receipt from the old sensor can't apply to either mode.
+        let new_bias = owner.observe(Some(id), Some(GyroSource::Sdl3));
+        assert_ne!(gyro_calibration_snapshot(id).unwrap().0, scope);
+        assert!(!apply_gyro_calibration(&scope, bias));
+        assert_eq!(new_bias, empty);
+        assert!(mouse.configure(42, Some(cfg), new_bias));
+        assert!(stick.configure(42, Some(scfg), new_bias));
+        assert!(!mouse.admit_scoped_live(true, false, true, gate));
+        assert!(!stick.admit_scoped_live(true, false, true, gate));
+        let after = ns + GYRO_REPORT_MAX_AGE.as_nanos() as u64 + 10_000_000;
+        let replacement = motion(after, MotionClock::SdlDevice, [0.; 3]);
+        assert!(mouse.admit_scoped_live(true, true, true, gate));
+        assert!(stick.admit_scoped_live(true, true, true, gate));
+        assert!(mouse.relative_batch(std::iter::once(replacement), gate).is_empty());
+        assert_eq!(stick.gamepad(Some(replacement.degrees_per_second), gate),
+            Some(GyroOutput::RightStick { x: 0., y: 0. }));
+        let mut fresh_counts = crate::vpad::RelativeMotion::default();
+        for i in 1..=10 {
+            let input = motion(after + i * 10_000_000, MotionClock::SdlDevice, [0., -10.5, 0.]);
+            fresh_counts.accumulate(mouse.relative_batch(std::iter::once(input), gate));
+            assert_eq!(stick.gamepad(Some(input.degrees_per_second), gate),
+                Some(GyroOutput::RightStick { x: 10. / DEFAULT_STICK_FULL_SCALE_DEG_S, y: 0. }));
+        }
+        assert_eq!((fresh_counts.dx, fresh_counts.dy), (1, 0));
     }
 
     #[test]
@@ -2712,6 +2826,8 @@ mod tests {
         assert_eq!(cal.start(), Err(GyroError::NoImuSensor));
         assert_eq!(cal.push_sample([0.0, 0.0, 0.0]), Err(GyroError::NoImuSensor));
         assert_eq!(cal.bias(), prior);
+        cal.set_has_imu(true);
+        assert_eq!(cal.bias(), GyroBias::default(), "offline estimate cannot adopt a new IMU");
     }
 
     #[test]
@@ -3007,10 +3123,14 @@ mod tests {
             cal.push_sample([-8.0, 0.0, 0.0]).unwrap(),
             CalibrationSampleOutcome::RejectedSpike { rejected_spikes: 1 }
         );
-        assert!(matches!(
-            cal.push_sample([8.0, 0.0, 0.0]).unwrap(),
-            CalibrationSampleOutcome::Completed(_)
-        ));
+        // A perfectly steady 8 deg/s is still a turn. It cannot train zero.
+        assert_eq!(cal.push_sample([8.0, 0.0, 0.0]).unwrap(),
+            CalibrationSampleOutcome::RejectedSpike { rejected_spikes: 2 });
+        assert_eq!(cal.bias(), GyroBias::default());
+        assert!(matches!(cal.push_sample([0.5; 3]).unwrap(),
+            CalibrationSampleOutcome::Accepted { collected: 1, .. }));
+        assert!(matches!(cal.push_sample([0.5; 3]).unwrap(),
+            CalibrationSampleOutcome::Completed(_)));
         // Pushing after Completed returns CalibrationNotStarted.
         assert_eq!(
             cal.push_sample([0.0, 0.0, 0.0]),
@@ -3019,7 +3139,7 @@ mod tests {
     }
 
     #[test]
-    fn calibration_imu_loss_mid_sampling_preserves_prior_bias() {
+    fn calibration_imu_loss_mid_sampling_retires_prior_bias() {
         let prior = GyroBias {
             offset_deg_s: [0.4, -0.6, 0.1],
             calibrated: true,
@@ -3029,12 +3149,27 @@ mod tests {
         cal.push_sample([2.0, 2.0, 2.0]).unwrap();
         cal.set_has_imu(false);
         assert_eq!(cal.state(), CalibrationState::Unavailable);
-        assert_eq!(cal.bias(), prior);
+        assert_eq!(cal.bias(), GyroBias::default());
         assert_eq!(cal.push_sample([0.0, 0.0, 0.0]), Err(GyroError::NoImuSensor));
 
         cal.set_has_imu(true);
         assert_eq!(cal.state(), CalibrationState::Idle);
-        assert_eq!(cal.bias(), prior);
+        assert_eq!(cal.bias(), GyroBias::default());
+    }
+
+    #[test]
+    fn m27a_processor_never_reuses_bias_after_sensor_loss() {
+        let bias = GyroBias { offset_deg_s: [0., -1., 0.], calibrated: true };
+        let mut p = GyroProcessor::with_bias(GyroConfig { behavior: GyroBehavior::AsRightStick,
+            activation: GyroActivation::AlwaysOn, deadzone_deg_s: 0., ..Default::default() }, bias, true);
+        let gate = GyroTriggerState::default();
+        assert_eq!(p.step(bias.offset_deg_s, gate, 0.), GyroOutput::RightStick { x: 0., y: 0. });
+        p.set_has_imu(false);
+        assert_eq!(p.step([0.; 3], gate, 0.), GyroOutput::NoImuSensor);
+        p.set_bias(bias); // Offline review cannot seed a replacement either.
+        p.set_has_imu(true);
+        assert_eq!(p.bias(), GyroBias::default());
+        assert_eq!(p.step([0.; 3], gate, 0.), GyroOutput::RightStick { x: 0., y: 0. });
     }
 
     #[test]

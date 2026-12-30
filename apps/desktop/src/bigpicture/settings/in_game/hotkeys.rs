@@ -37,6 +37,7 @@ fn conflict_caption(target: ConflictTarget) -> String {
     let owner=match target {
         ConflictTarget::Fixed(FixedAction::Screenshot)=>format!("{} (F12)",t!("Screenshot")),
         ConflictTarget::Fixed(FixedAction::ExitBigPicture)=>format!("{} (Shift+Ctrl+B / Shift+Esc)",t!("Exit Big Picture")),
+        ConflictTarget::Fixed(FixedAction::InGameOverlay)=>format!("{} (Shift+Tab)",t!("In-Game")),
         ConflictTarget::Menu(which)=>title(which),
     };
     format!("{} · {}",t!("Shortcut already in use"),owner)
@@ -118,14 +119,22 @@ struct ConfirmationFence {
 }
 
 impl ConfirmationFence {
+    #[cfg(test)]
     fn observe(&mut self, frame: u64, shown: ConfirmationView, pointer: bool) -> bool {
+        self.observe_input(frame, shown, pointer, false)
+    }
+
+    fn observe_input(&mut self, frame: u64, shown: ConfirmationView, pointer: bool,
+        competing_keys: bool) -> bool
+    {
         let continuous = self.shown.as_ref().is_some_and(|(old_frame, old)| {
             (*old_frame == frame || old_frame.checked_add(1) == Some(frame)) && *old == shown
         });
         let blocked_this_frame = self.blocked
             && self.shown.as_ref().is_some_and(|(old_frame, _)| *old_frame == frame);
-        self.retire_pointer |= !continuous && pointer;
-        self.blocked = !continuous || blocked_this_frame || (self.retire_pointer && pointer);
+        self.retire_pointer |= (!continuous || competing_keys) && pointer;
+        self.blocked = !continuous || competing_keys || blocked_this_frame
+            || (self.retire_pointer && pointer);
         if !pointer { self.retire_pointer = false; }
         self.shown = Some((frame, shown));
         !self.blocked
@@ -199,6 +208,55 @@ fn release_key(ctx: &egui::Context) -> Id {
     Id::unique(("w52-menu-chord-capture-release", ctx.viewport_id()))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CapturePadSession {
+    release: CaptureRelease,
+    pads: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PadDeviceTransition { Unchanged, Reconnected, Disconnected }
+
+fn pad_session_key(ctx: &egui::Context) -> Id {
+    Id::unique(("w52-menu-chord-pad-session", ctx.viewport_id()))
+}
+
+fn witness_key(ctx: &egui::Context) -> Id {
+    Id::unique(("w52-menu-chord-confirmation", ctx.viewport_id()))
+}
+
+fn clear_capture_temp(ctx: &egui::Context) {
+    let release = release_key(ctx);
+    let pads = pad_session_key(ctx);
+    let witness = witness_key(ctx);
+    ctx.data_mut(|d| {
+        d.remove::<CaptureRelease>(release);
+        d.remove::<CapturePadSession>(pads);
+        d.remove::<ConfirmationFence>(witness);
+    });
+}
+
+fn observe_pad_session(session: &mut Option<CapturePadSession>, release: CaptureRelease,
+    pads: usize) -> PadDeviceTransition
+{
+    match *session {
+        Some(current) if current.release == release => {
+            if pads < current.pads {
+                PadDeviceTransition::Disconnected
+            } else if pads > current.pads {
+                *session = Some(CapturePadSession { release, pads });
+                PadDeviceTransition::Reconnected
+            } else {
+                PadDeviceTransition::Unchanged
+            }
+        }
+        _ => {
+            *session = Some(CapturePadSession { release, pads });
+            PadDeviceTransition::Unchanged
+        }
+    }
+}
+
 // The keys held when opening the editor are not a new chord. Only a
 // committed, quiet, unmodified frame arms this exact draft. Never retain
 // the physical keys or let a blocked key become a candidate on another pass.
@@ -219,11 +277,21 @@ fn capture_edge(ctx: &egui::Context, draft: &mut Draft) -> (CaptureKeys, DraftEd
             _ => true,
         }));
     }
+    let waiting_snapshot = waiting.then(|| draft.clone());
     let ambiguous = !waiting && draft.which.recording() && ctx.current_pass_index() == 0
         && !ctx.will_discard() && ctx.cumulative_frame_nr() > draft.frame
         && ctx.input(|i| ambiguous_recording_keys(&i.events));
     let before = ambiguous.then(|| draft.value.clone());
     let edge = menu_chords::take_draft_edge(ctx, draft);
+    if let Some(previous) = waiting_snapshot {
+        if edge != DraftEdge::Cancel {
+            // While held modifiers are still retiring, pad step/reset/confirm
+            // must not mutate or commit the draft.
+            *draft = previous;
+            return (CaptureKeys::Competing, DraftEdge::None, true, clear);
+        }
+        return (CaptureKeys::Competing, DraftEdge::Cancel, true, false);
+    }
     if let Some(previous) = before
         && edge != DraftEdge::Cancel
     {
@@ -235,11 +303,7 @@ fn capture_edge(ctx: &egui::Context, draft: &mut Draft) -> (CaptureKeys, DraftEd
         draft.invalid = true;
         return (CaptureKeys::Competing, DraftEdge::None, false, false);
     }
-    if waiting {
-        (CaptureKeys::Competing, if edge == DraftEdge::Cancel { edge } else { DraftEdge::None }, true, clear)
-    } else {
-        (keys, edge, false, false)
-    }
+    (keys, edge, false, false)
 }
 
 fn confirm_intent(edge: DraftEdge, pointer_confirm: bool, keys: CaptureKeys, pointer_batch: bool) -> bool {
@@ -270,8 +334,7 @@ fn close_capture(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, draft: &Dr
         bp.preferred = Some(id);
     }
     menu_chords::store_draft(ctx,None);
-    let key = release_key(ctx);
-    ctx.data_mut(|d| { d.remove::<CaptureRelease>(key); });
+    clear_capture_temp(ctx);
     ctx.request_repaint();
 }
 
@@ -281,14 +344,37 @@ fn cancel_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, draft
 }
 
 fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current: Option<EditScope>) {
-    if !menu_chords::retain_draft(ctx,current) { return; }
+    let had_draft = menu_chords::draft(ctx).is_some();
+    if !menu_chords::retain_draft(ctx,current) {
+        if had_draft {
+            clear_capture_temp(ctx);
+            ctx.request_repaint();
+        }
+        return;
+    }
     let Some(mut draft) = menu_chords::draft(ctx) else { return; };
     let admitted_pass = ctx.current_pass_index() == 0 && !ctx.will_discard();
     if admitted_pass && !owns_capture(&draft, current, bp.focus.current) {
         // The root modal fence still drains the original batch, but a
         // replaced row must never resume or commit its old draft.
         menu_chords::store_draft(ctx,None);
+        clear_capture_temp(ctx);
         ctx.request_repaint();
+        return;
+    }
+    let pad_transition = if admitted_pass {
+        let key = pad_session_key(ctx);
+        let mut session = ctx.data(|d| d.get_temp::<CapturePadSession>(key));
+        let transition = observe_pad_session(&mut session, CaptureRelease::from(&draft), bp.pads);
+        ctx.data_mut(|d| {
+            if let Some(live) = session { d.insert_temp(key, live); }
+        });
+        transition
+    } else {
+        PadDeviceTransition::Unchanged
+    };
+    if pad_transition == PadDeviceTransition::Disconnected {
+        cancel_capture(bp, f, ctx, &draft);
         return;
     }
     let view = f.app.prefs.menu_chord_view(Some(draft.scope.owner));
@@ -298,11 +384,19 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
     }
     // Keep only the fact of a competing key batch, never the input contents.
     // Inspect before take_draft_edge consumes even rejected keys.
+    let reconnected = pad_transition == PadDeviceTransition::Reconnected;
+    let before_reconnect = reconnected.then(|| draft.clone());
     let (key_batch, edge, waiting_release, clear_release) = capture_edge(ctx, &mut draft);
     if edge == DraftEdge::Cancel {
         cancel_capture(bp,f,ctx,&draft);
         return;
     }
+    let (key_batch, edge) = if let Some(previous) = before_reconnect {
+        draft = previous;
+        (CaptureKeys::Competing, DraftEdge::None)
+    } else {
+        (key_batch, edge)
+    };
     // A confirm only consents to the replacement already presented. A
     // changed key and pointer Confirm, or pad A and a pointer reset/unbind,
     // can arrive in the same frame even though neither intended both actions.
@@ -313,9 +407,10 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
     let (down, pointer_edge) = ctx.input(|i| (i.pointer.primary_down(),
         i.pointer.primary_pressed() || i.pointer.primary_released()));
     let pointer = down || pointer_edge;
-    let witness_key = Id::unique(("w52-menu-chord-confirmation", ctx.viewport_id()));
+    let witness_key = witness_key(ctx);
     let mut fence = ctx.data(|d| d.get_temp::<ConfirmationFence>(witness_key)).unwrap_or_default();
-    let stable = fence.observe(ctx.cumulative_frame_nr(), shown.clone(), pointer);
+    let stable = fence.observe_input(ctx.cumulative_frame_nr(), shown.clone(), pointer,
+        key_batch == CaptureKeys::Competing);
     let width = (540.0 * f.s).min(ctx.content_rect().width()*0.86).max(1.0);
     let scale = f.s.max(0.5);
     let panel = egui::Modal::new(Id::unique(("w50-menu-chord-modal",ctx.viewport_id())))
@@ -363,7 +458,8 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
                 unbind || reset
             }).inner;
             ui.add_space(12.0*scale);
-            let valid = admitted_pass && !waiting_release && stable && !edited && shown.pair.is_some();
+            let valid = admitted_pass && !waiting_release && stable && !edited
+                && key_batch != CaptureKeys::Competing && shown.pair.is_some();
             ui.horizontal_wrapped(|ui| {
                 let confirm = ui.add_enabled(valid, egui::Button::new(t!("Confirm")))
                     .clicked_by(egui::PointerButton::Primary);
@@ -434,10 +530,15 @@ fn begin_row(key: &'static str, title: &str, visit: Option<Visit>, frame: u64,
         { return; }
         let draft = Draft::new(edit_scope(visit),which,shown.pair,frame);
         let held = ctx.input(|i| capture_modified(&i.events, i.modifiers));
+        let release = CaptureRelease::from(&draft);
         let key = release_key(ctx);
+        let pads_key = pad_session_key(ctx);
+        let witness = witness_key(ctx);
         ctx.data_mut(|d| {
-            if held { d.insert_temp(key, CaptureRelease::from(&draft)); }
+            if held { d.insert_temp(key, release); }
             else { d.remove::<CaptureRelease>(key); }
+            d.insert_temp(pads_key, CapturePadSession { release, pads: bp.pads });
+            d.remove::<ConfirmationFence>(witness);
         });
         menu_chords::store_draft(ctx,Some(draft));
         ctx.request_repaint();
@@ -822,5 +923,112 @@ mod tests {
         }
         assert_eq!(value(menu_chords::MenuChords::default().get(Which::Guide)),"Shift+Tab");
         assert_eq!(value(menu_chords::MenuChords::default().get(Which::Quick)),"Shift+Ctrl+Tab");
+    }
+
+    #[test]
+    fn m27a_recording_system_conflicts_unbind_and_b_cancel_restore_opener() {
+        let scope = synthetic_draft().scope;
+        let base = menu_chords::MenuChords::default();
+        let mut draft = Draft::new(scope, Which::Manual, base.clone(), 10);
+        assert_eq!(value(draft.value.as_ref()), t!("Not bound"));
+        for (action, needle) in [
+            (FixedAction::Screenshot, t!("Screenshot")),
+            (FixedAction::ExitBigPicture, t!("Exit Big Picture")),
+            (FixedAction::InGameOverlay, t!("In-Game")),
+        ] {
+            draft.reserved = Some(action);
+            draft.conflict = true;
+            assert_eq!(conflict_target(&draft), Some(ConflictTarget::Fixed(action)));
+            let caption = conflict_caption(conflict_target(&draft).unwrap());
+            assert!(caption.contains(t!("Shortcut already in use")) && caption.contains(needle));
+            assert!(ConfirmationView::from_draft(&draft).confirmed(&draft, true, false, true).is_none());
+        }
+        // Unbinding clears conflict/value and leaves the sibling slot intact.
+        draft.update(None);
+        assert_eq!(conflict_target(&draft), None);
+        assert_eq!(ConfirmationView::from_draft(&draft).confirmed(&draft, true, false, true), Some(base));
+        // Only the exact recording opener row reclaims focus on Unbind/B close.
+        assert!(owns_capture(&draft, Some(scope), Some(opener_id(Which::Manual))));
+        assert!(!owns_capture(&draft, Some(scope), Some(opener_id(Which::Recent))));
+        assert!(!owns_capture(&draft, Some(scope), Some(opener_id(Which::Guide))));
+    }
+
+    #[test]
+    fn m27a_recording_repeat_and_waiting_release_block_premature_confirm_or_pad_edit() {
+        use egui::{Context, Event, Key, Modifiers, RawInput};
+        let shift_ctrl = Modifiers { shift: true, ctrl: true, command: true, ..Modifiers::NONE };
+        let key = |k, repeat| Event::Key {
+            key: k, physical_key: None, pressed: true, repeat, modifiers: shift_ctrl,
+        };
+        let ctx = Context::default();
+        let mut draft = Draft::new(synthetic_draft().scope, Which::Manual,
+            menu_chords::MenuChords::default(), 0);
+        // 1. Waiting for inherited modifier release blocks pad step/reset/confirm,
+        //    while pad B Cancel still cancels cleanly.
+        ctx.run_ui(RawInput { events: vec![Event::ModifiersChanged(shift_ctrl)], ..Default::default() }, |ui| {
+            let ctx = ui.ctx();
+            if ctx.current_pass_index() != 0 { return; }
+            draft.frame = ctx.cumulative_frame_nr();
+            let release = release_key(ctx);
+            ctx.data_mut(|d| d.insert_temp(release, CaptureRelease::from(&draft)));
+            menu_chords::store_draft(ctx, Some(draft.clone()));
+        }).textures_delta.clear();
+        for pad_edge in [DraftEdge::Next, DraftEdge::Previous, DraftEdge::Reset, DraftEdge::Confirm] {
+            ctx.run_ui(RawInput { events: vec![key(Key::R, true)], ..Default::default() }, |ui| {
+                let ctx = ui.ctx();
+                if ctx.current_pass_index() != 0 { return; }
+                menu_chords::queue_draft_pad(ctx, pad_edge);
+                let mut active = menu_chords::draft(ctx).unwrap();
+                assert_eq!(capture_edge(ctx, &mut active),
+                    (CaptureKeys::Competing, DraftEdge::None, true, false));
+                assert!(active.value.is_none());
+                menu_chords::store_draft(ctx, Some(active));
+            }).textures_delta.clear();
+        }
+        ctx.run_ui(RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            if ctx.current_pass_index() != 0 { return; }
+            menu_chords::queue_draft_pad(ctx, DraftEdge::Cancel);
+            let mut active = menu_chords::draft(ctx).unwrap();
+            assert_eq!(capture_edge(ctx, &mut active),
+                (CaptureKeys::Competing, DraftEdge::Cancel, true, false));
+            assert!(active.value.is_none());
+        }).textures_delta.clear();
+
+        // 2. Auto-repeating a newly captured recording key keeps ConfirmationFence
+        //    blocked until a quiet unmodified frame arrives.
+        let mut fence = ConfirmationFence::default();
+        let mut rec = Draft::new(synthetic_draft().scope, Which::Manual,
+            menu_chords::MenuChords::default(), 5);
+        let chord: menu_chords::Chord = serde_json::from_value(serde_json::json!({
+            "key": "R", "shift": true, "ctrl": true, "alt": false
+        })).unwrap();
+        rec.update(Some(chord));
+        let shown = ConfirmationView::from_draft(&rec);
+        assert!(!fence.observe_input(6, shown.clone(), false, true)); // fresh capture
+        assert!(!fence.observe_input(7, shown.clone(), false, true)); // held repeat tick
+        assert!(!fence.observe_input(8, shown.clone(), true, true));  // pointer during repeat
+        assert!(!fence.observe_input(9, shown.clone(), true, false)); // retired pointer release
+        assert!(fence.observe_input(10, shown.clone(), false, false)); // quiet unmodified frame
+        assert!(shown.confirmed(&rec, true, false,
+            confirm_intent(DraftEdge::Confirm, false, CaptureKeys::Enter, false)).is_some());
+    }
+
+    #[test]
+    fn m27a_pad_disconnect_cancels_capture_and_reconnect_fences_confirmation() {
+        let draft = Draft::new(synthetic_draft().scope, Which::Recent,
+            menu_chords::MenuChords::default(), 12);
+        let release = CaptureRelease::from(&draft);
+        let mut session = None;
+        assert_eq!(observe_pad_session(&mut session, release, 1), PadDeviceTransition::Unchanged);
+        assert_eq!(observe_pad_session(&mut session, release, 1), PadDeviceTransition::Unchanged);
+        // Dropping from 1 -> 0 or 2 -> 1 signals disconnect to cancel cleanly.
+        assert_eq!(observe_pad_session(&mut session, release, 0), PadDeviceTransition::Disconnected);
+        assert_eq!(observe_pad_session(&mut session, release, 2), PadDeviceTransition::Reconnected);
+        assert_eq!(observe_pad_session(&mut session, release, 1), PadDeviceTransition::Disconnected);
+        // A new capture session resets its own device count baseline.
+        let next = CaptureRelease { opened: release.opened + 1, ..release };
+        assert_eq!(observe_pad_session(&mut session, next, 0), PadDeviceTransition::Unchanged);
+        assert_eq!(observe_pad_session(&mut session, next, 1), PadDeviceTransition::Reconnected);
     }
 }

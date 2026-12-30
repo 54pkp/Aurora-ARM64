@@ -676,6 +676,7 @@ pub struct Store {
     /// Discovery Queue walkthrough state.
     discovery: Option<Result<Vec<AppId>, String>>,
     discovery_visible: Option<Vec<AppId>>,
+    discovery_projection_pending: bool,
     discovery_skip: Option<(Arc<()>, std::time::Instant)>,
     discovery_bp_visit: Option<u64>,
     discovery_bp_instance: u64,
@@ -809,6 +810,7 @@ impl Store {
             points: Default::default(),
             discovery: None,
             discovery_visible: None,
+            discovery_projection_pending: false,
             discovery_skip: None,
             discovery_bp_visit: None,
             discovery_bp_instance: 0,

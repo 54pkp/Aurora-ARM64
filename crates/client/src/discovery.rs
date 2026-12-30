@@ -135,15 +135,21 @@ fn decode_queue(country: &str, response: proto::CStoreGetDiscoveryQueueResponse)
     Ok(ids)
 }
 
-async fn fetch(conn: &Connection, owner: SteamId, country: &str, rebuild: bool) -> Result<Vec<AppId>, String> {
-    require_queue_owner(conn, owner)?;
-    let req = proto::CStoreGetDiscoveryQueueRequest {
+fn queue_request(country: &str, rebuild: bool) -> proto::CStoreGetDiscoveryQueueRequest {
+    proto::CStoreGetDiscoveryQueueRequest {
         queue_type: Some(proto::EStoreDiscoveryQueueType::KEStoreDiscoveryQueueTypeNew as i32),
         country_code: (!country.is_empty()).then(|| country.to_string()),
         rebuild_queue: Some(rebuild),
-        rebuild_queue_if_stale: Some(true),
+        // Entry, retry, and the explicit restart's preflight only read the
+        // current queue. A stale queue must not promote any of them to a write.
+        rebuild_queue_if_stale: Some(rebuild),
         ..Default::default()
-    };
+    }
+}
+
+async fn fetch(conn: &Connection, owner: SteamId, country: &str, rebuild: bool) -> Result<Vec<AppId>, String> {
+    require_queue_owner(conn, owner)?;
+    let req = queue_request(country, rebuild);
     let r: proto::CStoreGetDiscoveryQueueResponse = conn.call("Store.GetDiscoveryQueue#1", &req).await.map_err(|e| e.to_string())?;
     require_queue_owner(conn, owner)?;
     decode_queue(country, r)
@@ -169,6 +175,24 @@ async fn skip_for_owner(conn: &Connection, owner: SteamId, app_id: AppId) -> Res
         // EResult::DuplicateRequest (29) means this queue item was already marked skipped (e.g. Previous -> Next).
         Err(net::Error::EResult(29, _)) => Ok(()),
         Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_discovery_passive_read_cannot_request_rebuild() {
+    use prost::Message as _;
+
+    for country in ["", "jp"] {
+        for rebuild in [false, true] {
+            let wire = queue_request(country, rebuild).encode_to_vec();
+            let request = proto::CStoreGetDiscoveryQueueRequest::decode(wire.as_slice()).unwrap();
+            assert_eq!(request.queue_type,
+                Some(proto::EStoreDiscoveryQueueType::KEStoreDiscoveryQueueTypeNew as i32));
+            assert_eq!(request.country_code.as_deref(), (!country.is_empty()).then_some(country));
+            assert_eq!(request.rebuild_queue, Some(rebuild));
+            assert_eq!(request.rebuild_queue_if_stale, Some(rebuild));
+        }
     }
 }
 

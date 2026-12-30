@@ -261,6 +261,9 @@ struct Active {
     #[cfg(any(target_os = "linux", test))]
     closed_generation: Option<u64>,
     pending: Option<PendingTransport>,
+    // A rejected IPC request or an unchanged short-track position must
+    // not release the wait early. This evidence belongs to one exact ticket.
+    seek_basis: Option<(PendingTransport, u64)>,
     // A manual skip rejected before any player replacement. Only a new
     // positive readback from that same generation can release its wait.
     #[cfg(any(target_os = "linux", test))]
@@ -280,6 +283,7 @@ impl Active {
             #[cfg(any(target_os = "linux", test))]
             closed_generation: None,
             pending: None,
+            seek_basis: None,
             #[cfg(any(target_os = "linux", test))]
             rejected_skip: None,
             #[cfg(target_os = "linux")]
@@ -377,12 +381,17 @@ impl Active {
         if let Some(pending) = self.pending {
             if !pending.is_confirmed(view, *seen)
                 && !pending.has_post_deadline_toggle_readback(view, *seen)
-                && !self.clock.as_ref().is_some_and(|clock|pending.has_seek_readback(clock))
+                && !self.clock.as_ref().is_some_and(|clock| {
+                    let origin = self.seek_basis
+                        .filter(|(ticket, _)| *ticket == pending).map(|(_, origin)| origin);
+                    pending.has_seek_readback(clock, origin)
+                })
                 && !self.settings.is_some_and(|(g, settings, receipt)| pending.has_player_readback(g, settings, receipt, stamp))
             {
                 return None;
             }
             self.pending = None;
+            self.seek_basis = None;
         }
         Some(view)
     }
@@ -446,7 +455,43 @@ impl Active {
             return false;
         }
         pending.started_at = Some(now);
+        self.seek_basis = None;
         true
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn seek_ticket_current(&self, token: u64, grant: &Grant, ticket: PendingTransport) -> bool {
+        self.token == token
+            && &self.grant == grant
+            && self.pending == Some(ticket)
+            && ticket.started_at.is_some()
+            && self.latest_generation == Some(ticket.generation)
+            && self.closed_generation != Some(ticket.generation)
+            && matches!(ticket.action, Transport::Seek(_))
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn seek_preflight_current(
+        &self, token: u64, grant: &Grant, ticket: PendingTransport,
+        values: ClockValues, now: ClockStamp,
+    ) -> bool {
+        let Transport::Seek(target) = ticket.action else { return false; };
+        // The private peer's property round trips can outlive this exact
+        // press or change its timeline. Never renew the original deadline.
+        self.seek_ticket_current(token, grant, ticket)
+            && now.mono.checked_duration_since(self.grant_seen_at).is_some_and(|age| age <= FRESH)
+            && now.mono.checked_duration_since(ticket.queued_at).is_some_and(|age| age <= FRESH)
+            && ticket.started_at.is_some_and(|at| now.mono >= at)
+            && self.admits_seek(ticket.generation, ticket.action, now)
+            && self.clock.as_ref().is_some_and(|clock| clock.duration_ms == values.duration_ms)
+            && values.admits(target)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn note_seek_accepted(&mut self, token: u64, grant: &Grant, ticket: PendingTransport, origin: u64) {
+        if self.seek_ticket_current(token, grant, ticket) {
+            self.seek_basis = Some((ticket, origin));
+        }
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -564,11 +609,21 @@ impl PendingTransport {
         self.generation == generation && now.fresh_since(receipt) && self.started_at.is_some_and(|at|
             receipt.mono.checked_duration_since(at).is_some_and(|age| !age.is_zero() && (change.reached(settings) || age >= FRESH)))
     }
-    fn has_seek_readback(self,clock:&TrackClockView)->bool{
-        let Transport::Seek(target)=self.action else{return false;};
-        self.generation==clock.generation&&self.started_at.is_some_and(|started|
-            clock.seen.mono.checked_duration_since(started).is_some_and(|age|
-                !age.is_zero()&& (clock.position_ms.is_some_and(|position|position.abs_diff(target)<=1_000)||age>=FRESH)))
+    fn has_seek_readback(self, clock: &TrackClockView, origin: Option<u64>) -> bool {
+        let Transport::Seek(target) = self.action else { return false; };
+        self.generation == clock.generation && self.started_at.is_some_and(|started| {
+            clock.seen.mono.checked_duration_since(started).is_some_and(|age| {
+                // After the deadline reveal actual readback, not assumed success.
+                age >= FRESH || (!age.is_zero() && origin.is_some_and(|from| {
+                    // Preserve normal decoder tolerance for long jumps. For a
+                    // short jump even the unchanged origin can be inside 1 s.
+                    let tolerance = (from.abs_diff(target) / 2).min(1_000);
+                    clock.values().admits(target) && clock.position_ms.is_some_and(|position| {
+                        position.abs_diff(target) <= tolerance
+                    })
+                }))
+            })
+        })
     }
     fn has_post_deadline_toggle_readback(self, view: &Snapshot, seen: Instant) -> bool {
         // The serial worker has returned from Pause/Resume before polling this
@@ -1004,6 +1059,9 @@ mod tests {
         active.pending=Some(PendingTransport{generation:6,action:Transport::Seek(10_000),
             queued_at:start+Duration::from_millis(204),started_at:None});
         assert!(active.begin_pending_at(6,Transport::Seek(10_000),clock(204,120_104)));
+        let ticket = active.pending.unwrap();
+        assert!(active.seek_preflight_current(5, &grant, ticket, observed, clock(205, 120_105)));
+        active.note_seek_accepted(5, &grant, ticket, 20_000);
         assert!(active.clock_view(clock(205,120_105)).is_none());
         assert!(active.worker_clock_readback(5,&grant,6,Some(view(6,true)),path_a,
             Some(ClockValues::new(Some(10_000),Some(62_000),true)),clock(220,120_120)));
@@ -1024,6 +1082,86 @@ mod tests {
         let invalid=active.clock_view(clock(250,120_150)).unwrap();
         assert_eq!(invalid.position_ms,None);
         assert!(!invalid.seekable);
+    }
+
+    #[test]
+    fn m26w_short_seek_hides_unchanged_or_unaccepted_position_until_real_readback() {
+        for paused in [false, true] {
+            for (from, target) in [(0, 499), (499, 0), (498, 499), (1, 0)] {
+                let grant = Grant {owner: 1, epoch: 2, catalog_turn: 3, app_id: 4,
+                    root: "synthetic".into(), installed: (1, None, None)};
+                let mut active = Active::new(grant.clone(), 5);
+                let start = active.grant_seen_at;
+                let at = |ms| ClockStamp::from(start + Duration::from_millis(ms));
+                let sample = |active: &mut Active, ms, pos| {
+                    active.worker_clock_readback(5, &grant, 6,
+                        Some(Snapshot {app_id: 4, title: "Fixture".into(), paused,
+                            can_next: false, can_previous: false, generation: 6}),
+                        Path::new("short.synthetic"), Some(ClockValues::new(Some(pos), Some(500), true)), at(ms))
+                };
+                assert!(sample(&mut active, 1, from));
+                let action = Transport::Seek(target);
+                active.pending = Some(PendingTransport {generation: 6, action,
+                    queued_at: at(2).mono, started_at: None});
+                assert!(active.begin_pending_at(6, action, at(2)));
+                let ticket = active.pending.unwrap();
+                let values = ClockValues::new(Some(from), Some(500), true);
+                assert!(active.seek_preflight_current(5, &grant, ticket, values, at(3)));
+                assert!(sample(&mut active, 4, target)); // Not an accepted seek yet.
+                assert!(active.published_view_at(at(4)).is_none());
+                active.note_seek_accepted(5, &grant, ticket, from);
+                assert!(sample(&mut active, 5, from)); // Same position is not progress.
+                let inside = |_: &TrackClockView| true;
+                assert!(matches!(active.detail_view(4, inside, at(5)),
+                    Some(DetailReadback::Awaiting(Transport::Seek(q))) if q == target));
+                assert!(sample(&mut active, 6, target));
+                assert!(matches!(active.detail_view(4, inside, at(6)),
+                    Some(DetailReadback::Ready(view, clock))
+                        if view.paused == paused && clock.position_ms == Some(target)));
+            }
+        }
+    }
+
+    #[test]
+    fn m26w_seek_preflight_checks_expiry_identity_and_current_timeline() {
+        let grant = Grant {owner: 1, epoch: 2, catalog_turn: 3, app_id: 4,
+            root: "synthetic".into(), installed: (1, None, None)};
+        let mut active = Active::new(grant.clone(), 5);
+        let start = active.grant_seen_at;
+        let at = |ms| ClockStamp::from(start + Duration::from_millis(ms));
+        let known = ClockValues::new(Some(10), Some(100), true);
+        let view = Snapshot {app_id: 4, title: "Fixture".into(), paused: true,
+            can_next: true, can_previous: false, generation: 6};
+        let path = Path::new("short.synthetic");
+        assert!(active.worker_clock_readback(5, &grant, 6, Some(view.clone()), path, Some(known), at(0)));
+        assert_eq!(active.clock_view(at(0)).unwrap().seek_target(true), Some(99));
+        let action = Transport::Seek(99);
+        active.pending = Some(PendingTransport {generation: 6, action, queued_at: at(1).mono, started_at: None});
+        assert!(active.begin_pending_at(6, action, at(1)));
+        let ticket = active.pending.unwrap();
+        assert!(active.seek_preflight_current(5, &grant, ticket, known, at(2)));
+        let different_album = Grant {root: "other".into(), ..grant.clone()};
+        assert!(!active.seek_preflight_current(5, &different_album, ticket, known, at(2)));
+        assert!(!active.seek_preflight_current(9, &grant, ticket, known, at(2)));
+        assert!(!active.seek_preflight_current(5, &grant, ticket, known, at(0)));
+        for values in [
+            ClockValues::new(Some(10), None, true),
+            ClockValues::new(Some(10), Some(0), true),
+            ClockValues::new(Some(10), Some(101), true),
+            ClockValues::new(Some(10), Some(100), false),
+        ] {
+            assert!(!active.seek_preflight_current(5, &grant, ticket, values, at(2)));
+        }
+        let deadline = ClockStamp::from(ticket.started_at.unwrap() + FRESH);
+        assert!(!active.seek_preflight_current(5, &grant, ticket, known, deadline));
+        assert!(active.worker_clock_readback(5, &grant, 6, Some(view), path, Some(known), deadline));
+        // Rejected/revoked seek does not hide actual same-track state forever.
+        assert_eq!(active.clock_view(deadline).unwrap().position_ms, Some(10));
+        assert!(active.pending.is_none());
+        assert!(active.close_readback(6));
+        assert!(!active.seek_preflight_current(5, &grant, ticket, known, deadline));
+        active.note_seek_accepted(5, &grant, ticket, 10);
+        assert!(active.seek_basis.is_none()); // Late reply to a retired ticket.
     }
 
     #[test]

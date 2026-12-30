@@ -9,7 +9,7 @@ use super::Press;
 /// Shift+Tab overlay and Ctrl+Shift+Tab cycling have a separate foreground
 /// owner and are intentionally not reservations of the launcher menu pair.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum FixedAction { Screenshot, ExitBigPicture }
+pub(crate) enum FixedAction { Screenshot, ExitBigPicture, InGameOverlay }
 
 pub(crate) fn fixed_action(key: Key, mods: Modifiers) -> Option<FixedAction> {
     if key == Key::F12 && mods.is_none() {
@@ -21,6 +21,15 @@ pub(crate) fn fixed_action(key: Key, mods: Modifiers) -> Option<FixedAction> {
     } else {
         None
     }
+}
+
+/// System combinations that remain reserved when capturing a game recording
+/// or replay shortcut, even if the launcher menu binding was changed/unbound.
+fn recording_system_conflict(key: Key, mods: Modifiers) -> Option<FixedAction> {
+    fixed_action(key, mods).or_else(|| {
+        (key == Key::Tab && mods.shift && !mods.ctrl && !mods.alt && !mods.mac_cmd)
+            .then_some(FixedAction::InGameOverlay)
+    })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -144,6 +153,12 @@ impl MenuChords {
         if fixed_action(key, mods).is_some() { return None; }
         if self.guide.as_ref().is_some_and(|c| c.matches(key, mods)) { Some(Press::Guide) }
         else if self.quick.as_ref().is_some_and(|c| c.matches(key, mods)) { Some(Press::QuickAccess) }
+        else { None }
+    }
+    pub(crate) fn matches_recording(&self, key: Key, mods: Modifiers) -> Option<Which> {
+        if fixed_action(key, mods).is_some() { return None; }
+        if self.manual.as_ref().is_some_and(|c| c.matches(key, mods)) { Some(Which::Manual) }
+        else if self.recent.as_ref().is_some_and(|c| c.matches(key, mods)) { Some(Which::Recent) }
         else { None }
     }
 }
@@ -297,7 +312,10 @@ pub(crate) fn take_scoped_press(ctx: &Context,
             ctx.input_mut(|i| i.events.retain(|event| {
                 let Event::Key { key, pressed: true, modifiers, .. } = event else { return true; };
                 !(pair.matches(*key, *modifiers).is_some()
-                    || state.retired_pair.as_ref().is_some_and(|p| p.matches(*key, *modifiers).is_some())
+                    || pair.matches_recording(*key, *modifiers).is_some()
+                    || state.retired_pair.as_ref().is_some_and(|p|
+                        p.matches(*key, *modifiers).is_some()
+                            || p.matches_recording(*key, *modifiers).is_some())
                     || state.retire_legacy_tab && *key == Key::Tab && *modifiers == Modifiers::SHIFT)
             }));
             if !lost && !modified && !key_down && !state.await_modifier_release {
@@ -478,7 +496,10 @@ pub(crate) fn direct_screenshot_edge(ctx: &Context) -> bool {
 pub(crate) fn retain_draft(ctx: &Context, expected: Option<EditScope>) -> bool {
     let Some(current) = draft(ctx) else { return false };
     if expected != Some(current.scope) || ctx.viewport_id() != ViewportId::ROOT
-        || ctx.input(|i|i.events.iter().any(|e|matches!(e,Event::WindowFocused(false))))
+        || ctx.input(|i| !i.raw.focused || i.viewport().focused == Some(false)
+            || i.viewport().minimized == Some(true)
+            || i.raw.events.iter().any(|e| matches!(e, Event::WindowFocused(false)))
+            || i.events.iter().any(|e| matches!(e, Event::WindowFocused(false))))
     {
         store_draft(ctx, None);
         false
@@ -541,11 +562,21 @@ pub(crate) fn take_draft_edge(ctx: &Context, draft: &mut Draft) -> DraftEdge {
     let (key, mods) = edges[0];
     if mods == Modifiers::NONE && key == Key::Enter { return DraftEdge::Confirm; }
     if let Some(value) = Chord::from_edge(key, mods) {
+        let other_owner = Which::ALL.into_iter()
+            .any(|other| other != draft.which && draft.initial.get(other) == Some(&value));
+        let recording_reserved = draft.which.recording()
+            .then(|| recording_system_conflict(key, mods)).flatten();
         let unsupported = draft.which.recording() && value.recording_symbol().is_none()
-            && value.fixed_conflict().is_none()
-            && !Which::ALL.into_iter().any(|other| other != draft.which && draft.initial.get(other) == Some(&value));
+            && value.fixed_conflict().is_none() && recording_reserved.is_none() && !other_owner;
         draft.update(Some(value));
-        if unsupported { draft.invalid = true; draft.conflict = false; }
+        if !other_owner && let Some(reserved) = recording_reserved {
+            draft.reserved = Some(reserved);
+            draft.conflict = true;
+            draft.invalid = false;
+        } else if unsupported {
+            draft.invalid = true;
+            draft.conflict = false;
+        }
     } else if let Some(reserved) = fixed_action(key, mods) {
         // F12/Shift+Escape cannot become menu chords; retain only the
         // reservation category for the explanatory UI, not a raw key log.
@@ -1047,5 +1078,153 @@ mod tests {
         assert!(Chord::new(Key::F2,true,false,false).is_none());
         assert!(Chord::new(Key::Tab,false,false,true).is_none());
         assert!(Chord::new(Key::A,false,false,false).is_none());
+    }
+
+    #[test]
+    fn m27a_recording_capture_reports_system_conflicts_and_distinguishes_modifiers() {
+        let scope = EditScope {
+            owner: ScreenshotUiScope::synthetic(21, 3, Some(4)),
+            visit: 7, opened: 8, viewport: ViewportId::ROOT,
+        };
+        let key = |key, shift, ctrl, alt| Event::Key {
+            key, physical_key: None, pressed: true, repeat: false,
+            modifiers: Modifiers { shift, ctrl, alt, command: ctrl, ..Modifiers::NONE },
+        };
+        // Rebind Guide away from Shift+Tab so Shift+Tab tests the fixed
+        // gameplay overlay fallback, while Guide holds Shift+R (same key as
+        // recording Shift+Ctrl+R with a different modifier set).
+        let base = MenuChords::default()
+            .replaced(Which::Guide, Chord::new(Key::R, true, false, false)).unwrap();
+        assert_eq!(fixed_action(Key::Tab, Modifiers::SHIFT), None);
+        assert_eq!(recording_system_conflict(Key::Tab, Modifiers::SHIFT), Some(FixedAction::InGameOverlay));
+
+        let ctx = Context::default();
+        let mut draft = Draft::new(scope, Which::Manual, base.clone(), 0);
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+
+        // System combinations during recording capture report explicit conflicts.
+        for (evt, expected) in [
+            (key(Key::F12, false, false, false), FixedAction::Screenshot),
+            (key(Key::B, true, true, false), FixedAction::ExitBigPicture),
+            (key(Key::Escape, true, false, false), FixedAction::ExitBigPicture),
+            (key(Key::Tab, true, false, false), FixedAction::InGameOverlay),
+        ] {
+            ctx.run_ui(egui::RawInput { events: vec![evt], ..Default::default() }, |ui| {
+                let ctx = ui.ctx();
+                if ctx.current_pass_index() != 0 { return; }
+                assert_eq!(take_draft_edge(ctx, &mut draft), DraftEdge::None);
+                assert_eq!(draft.reserved, Some(expected));
+                assert!(draft.conflict && !draft.invalid);
+                assert!(draft.replacement().is_none());
+            }).textures_delta.clear();
+        }
+
+        // Same key with different modifiers: Shift+R collides with Guide,
+        // while Ctrl+R, Alt+R, Shift+Ctrl+Alt+R, bare R, Shift+F12, and
+        // Ctrl+Shift+Esc are invalid (not falsely mapped to system/valid chords).
+        ctx.run_ui(egui::RawInput { events: vec![key(Key::R, true, false, false)], ..Default::default() }, |ui| {
+            let ctx = ui.ctx();
+            if ctx.current_pass_index() != 0 { return; }
+            assert_eq!(take_draft_edge(ctx, &mut draft), DraftEdge::None);
+            assert!(draft.conflict && draft.reserved.is_none() && !draft.invalid);
+            assert!(draft.replacement().is_none());
+        }).textures_delta.clear();
+
+        for invalid_evt in [
+            key(Key::R, false, true, false),
+            key(Key::R, false, false, true),
+            key(Key::R, true, true, true),
+            key(Key::R, false, false, false),
+            key(Key::F12, true, false, false),
+            key(Key::Escape, true, true, false),
+            key(Key::B, false, true, false),
+        ] {
+            ctx.run_ui(egui::RawInput { events: vec![invalid_evt], ..Default::default() }, |ui| {
+                let ctx = ui.ctx();
+                if ctx.current_pass_index() != 0 { return; }
+                assert_eq!(take_draft_edge(ctx, &mut draft), DraftEdge::None);
+                assert!(draft.invalid && !draft.conflict && draft.reserved.is_none());
+                assert!(draft.replacement().is_none());
+            }).textures_delta.clear();
+        }
+
+        // Shift+Ctrl+R coexists cleanly with Guide = Shift+R because modifiers differ.
+        ctx.run_ui(egui::RawInput { events: vec![key(Key::R, true, true, false)], ..Default::default() }, |ui| {
+            let ctx = ui.ctx();
+            if ctx.current_pass_index() != 0 { return; }
+            assert_eq!(take_draft_edge(ctx, &mut draft), DraftEdge::None);
+            assert!(!draft.invalid && !draft.conflict && draft.reserved.is_none());
+            let committed = draft.replacement().unwrap();
+            let shift_ctrl = Modifiers { shift: true, ctrl: true, command: true, ..Modifiers::NONE };
+            assert_eq!(committed.matches(Key::R, Modifiers::SHIFT), Some(Press::Guide));
+            assert_eq!(committed.matches(Key::R, shift_ctrl), None);
+            assert_eq!(committed.matches_recording(Key::R, shift_ctrl), Some(Which::Manual));
+            assert_eq!(committed.matches_recording(Key::R, Modifiers::SHIFT), None);
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn m27a_recording_modal_fences_self_trigger_and_retires_held_chord_on_disconnect() {
+        let ctx = Context::default();
+        let owner = ScreenshotUiScope::synthetic(55, 2, Some(3));
+        let scope = EditScope { owner, visit: 9, opened: 10, viewport: ViewportId::ROOT };
+        let pair = MenuChords::default()
+            .replaced(Which::Manual, Chord::new(Key::R, true, true, false)).unwrap();
+        let shift_ctrl = Modifiers { shift: true, ctrl: true, command: true, ..Modifiers::NONE };
+        let rec_down = || runtime_key(Key::R, shift_ctrl, true);
+        let rec_up = || runtime_key(Key::R, shift_ctrl, false);
+
+        // Open capture on Manual while Manual is already bound to Shift+Ctrl+R.
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            if ctx.current_pass_index() != 0 { return; }
+            store_draft(ctx, Some(Draft::new(scope, Which::Manual, pair.clone(), ctx.cumulative_frame_nr())));
+        }).textures_delta.clear();
+
+        // While modal is open, pressing the already-bound recording chord is
+        // owned by capture and never triggers menu/screenshot/exit routes.
+        ctx.run_ui(egui::RawInput {
+            events: vec![Event::ModifiersChanged(shift_ctrl), rec_down()],
+            ..Default::default()
+        }, |ui| {
+            let ctx = ui.ctx();
+            if ctx.current_pass_index() != 0 { return; }
+            assert!(retain_draft(ctx, Some(scope)));
+            assert!(modal_fenced(ctx));
+            assert_eq!(take_scoped_press(ctx, None), None);
+            let mut active = draft(ctx).unwrap();
+            assert_eq!(take_draft_edge(ctx, &mut active), DraftEdge::None);
+            assert_eq!(active.replacement(), Some(pair.clone()));
+            store_draft(ctx, Some(active));
+        }).textures_delta.clear();
+
+        // Focus loss / disconnect closes the modal, drains the batch, and
+        // retires the held recording chord across return to ROOT until neutral.
+        ctx.run_ui(egui::RawInput {
+            events: vec![rec_down()],
+            focused: false,
+            ..Default::default()
+        }, |ui| {
+            let ctx = ui.ctx();
+            if ctx.current_pass_index() != 0 { return; }
+            assert!(!retain_draft(ctx, Some(scope)));
+            assert!(draft(ctx).is_none());
+            assert!(modal_fenced(ctx));
+            assert_eq!(take_scoped_press(ctx, Some((owner, &pair))), None);
+            assert!(!ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Key { .. }))));
+        }).textures_delta.clear();
+
+        // Regained focus without an explicit neutral modifier release keeps
+        // the held recording chord retired from ROOT events.
+        let (sent, remaining) = runtime_frame(&ctx, Some((owner, &pair)), vec![rec_down()], true, false);
+        assert_eq!(sent, None);
+        assert!(!remaining.iter().any(|e| matches!(e, Event::Key { key: Key::R, pressed: true, .. })));
+
+        // Explicit release + quiet frame clears the retired hold.
+        runtime_frame(&ctx, Some((owner, &pair)), vec![rec_up(), Event::ModifiersChanged(Modifiers::NONE)], true, false);
+        runtime_frame(&ctx, Some((owner, &pair)), vec![], true, false);
+        assert_eq!(runtime_frame(&ctx, Some((owner, &pair)), vec![
+            Event::ModifiersChanged(Modifiers::SHIFT), runtime_key(Key::Tab, Modifiers::SHIFT, true)
+        ], true, false).0, Some(Press::Guide));
     }
 }

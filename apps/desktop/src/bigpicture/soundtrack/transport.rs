@@ -628,16 +628,18 @@ impl Player {
         let seekable=self.get("seekable")?.as_bool()==Some(true);
         Ok(ClockValues::new(position,duration,seekable))
     }
-    fn seek(&mut self,target:u64)->io::Result<()> {
-        // Do not infer seekability from a file extension or successful play.
-        // Recheck the current private peer's seek window immediately before the RPC.
-        if self.events.end_current(ClockStamp::now())?||!self.clock_values()?.admits(target)
-            ||self.events.end_current(ClockStamp::now())?{return Ok(());}
-        self.events.playing_at=None;
-        // An accepted command is not a progress receipt. Poll the same peer;
-        // an unsupported seek simply leaves its real position unchanged.
-        self.rpc(json!(["seek",target as f64/1000.0,"absolute+exact"]))?;
-        Ok(())
+    fn seek(&mut self, target: u64, live: impl FnOnce(ClockValues) -> bool) -> io::Result<Option<u64>> {
+        // The property RPCs may take long enough to retire the current press.
+        // Recheck the exact actor ticket only after those reads, before seeking.
+        if self.events.end_current(ClockStamp::now())? { return Ok(None); }
+        let clock = self.clock_values()?;
+        let Some(origin) = clock.position_ms else { return Ok(None); };
+        if !clock.admits(target) || self.events.end_current(ClockStamp::now())? || !live(clock) {
+            return Ok(None);
+        }
+        self.events.playing_at = None;
+        // This reply authenticates the request, never its resulting position.
+        Ok(self.rpc(json!(["seek",target as f64/1000.0,"absolute+exact"]))?.map(|_| origin))
     }
 }
 fn milliseconds(value:&Value)->Option<u64>{
@@ -873,7 +875,22 @@ impl Playing {
                 }
                 Ok(this)
             }
-            Transport::Seek(target)=>{this.player.seek(target)?;Ok(this)},
+            Transport::Seek(target) => {
+                let token = this.token;
+                let grant = &this.grant;
+                let origin = this.player.seek(target, |clock| {
+                    s.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|a| {
+                        a.seek_preflight_current(token, grant, ticket, clock, ClockStamp::now())
+                    }))
+                })?;
+                if let Some(origin) = origin {
+                    let mut slot = s.lock().map_err(|_| denied())?;
+                    if let Some(a) = slot.as_mut() {
+                        a.note_seek_accepted(token, grant, ticket, origin);
+                    }
+                }
+                Ok(this)
+            }
             Transport::Stop => Err(denied()),
         }
     }
