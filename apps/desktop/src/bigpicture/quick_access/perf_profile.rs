@@ -4191,6 +4191,26 @@ impl Panel {
             || self.last_limited_fps.contains_key(&fps_scope_key(self.store.active_scope(app)))
     }
 
+    fn reset_profile_from_row(
+        &mut self, rows: &mut DrawerRows<'_>, app: Option<AppId>, running: Option<AppId>,
+    ) -> Option<(ProfileScope, QamProfileReset)> {
+        if !reset_profile_row(rows, self.can_reset_profile(app)) || !rows.active {
+            return None;
+        }
+        let scope = self.store.active_scope(app);
+        if super::is_steam_skin(rows.ui.ctx()) {
+            // Recheck the store target at consumption: a still-visible footer
+            // painted for Global must never reset a newly selected game.
+            let ctx = rows.ui.ctx();
+            let now = ctx.cumulative_frame_nr();
+            let matches = ctx.data(|d| d.get_temp::<super::QamPerfEditGate>(super::qam_perf_edit_key())
+                .is_some_and(|gate| gate.used_frame == Some(now) && gate.current.is_some_and(|f|
+                    f.number == now && f.profile.is_some_and(|(app, basic, _)| !basic && app == fps_scope_key(scope)))));
+            if !matches { return None; }
+        }
+        Some((scope, self.reset_profile(app, running)))
+    }
+
     fn reset_profile(&mut self, app: Option<AppId>, running: Option<AppId>) -> QamProfileReset {
         self.gpu_target_picker.clear();
         let key = fps_scope_key(self.store.active_scope(app));
@@ -6160,12 +6180,10 @@ impl Panel {
                 launcher_hud_row(rows, step, f, isolated);
             }
             let current_profile = self.store.active_profile(active_app);
-            if reset_profile_row(rows, self.can_reset_profile(active_app)) && rows.active
+            if let Some((before_scope, QamProfileReset { saved_changed: edited, cache_cleared, power_request: request })) =
+                self.reset_profile_from_row(rows, active_app, f.app.state.playing)
             {
-                let before_scope = self.store.active_scope(active_app);
                 let before_refresh = current_profile.refresh_target;
-                let QamProfileReset { saved_changed: edited, cache_cleared, power_request: request } =
-                    self.reset_profile(active_app, f.app.state.playing);
                 #[cfg(target_os = "linux")]
                 {
                     // A disk-only clear must not re-publish GPU/CPU tuning.
@@ -11522,6 +11540,123 @@ mod tests {
         drop(tx); // cancelled I/O must not masquerade as a successfully empty store
         p.poll_store_load();
         assert!(!p.store_ready());
+    }
+
+
+    #[test]
+    fn m29g_reset_profile_requires_settled_scope_whole_row_and_same_contact() {
+        use crate::bigpicture::{focus::{Focus, Place}, quick_access as qa, steam_skin_switch::ActiveSkin};
+        use egui::{Event, Modifiers, PointerButton, RawInput, Rect, TouchPhase};
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 260.0));
+        let item = qa_id("perf-profile-reset");
+        let mut panel = Panel::default();
+        let game = Some(41);
+        let other = Some(42);
+        for id in [41, 42] { panel.store.set_per_game_enabled(id, true); }
+        for (app, cap) in [(None, FpsLimit::Fps60), (game, FpsLimit::Fps40), (other, FpsLimit::Fps90)] {
+            panel.store.update_active(app, |p| p.fps_limit = cap);
+            panel.last_limited_fps.insert(app, cap);
+        }
+        #[derive(Clone, Copy)]
+        struct Frame { visit: u64, app: Option<AppId>, clip: Rect, settled: bool, bound: bool, basic: bool, stale_global: bool }
+        let global = Frame { visit: 1, app: None, clip: screen, settled: true, bound: true, basic: false, stale_global: false };
+        let local = Frame { app: game, ..global };
+        let next = Frame { visit: 2, ..local };
+        let mut focus = Focus::default();
+        let theme = ui::Theme::daylight();
+        let mut frame = |panel: &mut Panel, f: Frame, a: bool, repeat: bool, events: Vec<Event>| {
+            let before = panel.store.clone();
+            let memory = panel.last_limited_fps.clone();
+            let expected_scope = before.active_scope(f.app);
+            let mut state = (false, false, false); // dispatched, requested reveal, registered
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                focus.current = Some(item);
+                focus.begin(ui, None, a);
+                qa::begin_qam_perf_edits(ui.ctx(), egui::Id::new(("reset-fixture", f.visit)), screen,
+                    qa::QamPerfEditInput::from_pending(&qa::PendingInput { press: a, ..Default::default() },
+                        f.settled, Some(item), repeat));
+                if f.bound {
+                    let painted = if f.stale_global { ProfileScope::Global } else { panel.store.active_scope(f.app) };
+                    qa::qam_perf_edit_profile(ui.ctx(), painted, f.basic, false);
+                }
+                let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: f.clip,
+                    span: egui::Rangef::new(40.0, 500.0), y: 30.0, s: 1.0,
+                    active: true, place: Place::Page, open_style: true };
+                // Production row and mutation, no hardware worker or file-backed store.
+                let receipt = panel.reset_profile_from_row(&mut rows, f.app, None);
+                if let Some((scope, receipt)) = receipt {
+                    assert_eq!(scope, expected_scope);
+                    assert!(receipt.saved_changed && receipt.cache_cleared);
+                    assert_eq!(receipt.power_request, None);
+                    state.0 = true;
+                }
+                state.1 = qa::end_qam_perf_edits(ui.ctx()).is_some_and(|(id, _)| id == item);
+                state.2 = rows.focus.exists(item);
+            });
+            out.textures_delta.clear();
+            if state.0 {
+                assert_eq!(before.changed_scopes(&panel.store), vec![expected_scope]);
+            } else {
+                assert!(before.changed_scopes(&panel.store).is_empty());
+                assert_eq!(memory, panel.last_limited_fps);
+            }
+            state
+        };
+
+        let idle = (false, false, true);
+        let reveal = (false, true, true);
+        let accepted = (true, false, true);
+        let cut = |y| Rect::from_min_max(pos2(0.0, y), screen.max);
+        for (f, a, repeat, expected) in [
+            (global, false, false, idle),
+            (Frame { clip: cut(60.0), ..global }, true, false, reveal),
+            (Frame { clip: cut(90.0), ..global }, true, false, reveal),
+            (global, true, false, idle), // first whole row after reveal
+            (global, true, true, idle), // no fresh press
+            (Frame { stale_global: true, ..local }, true, false, idle), // painted Global, store is PerGame
+            (local, true, false, idle), // same rect, new target
+            (Frame { settled: false, ..local }, true, false, idle), // covered
+            (local, true, false, idle), // first uncovered paint
+            (next, true, false, idle), // new visit
+            (Frame { bound: false, ..next }, true, false, idle),
+            (Frame { bound: false, ..next }, true, false, idle),
+            (Frame { basic: true, ..next }, true, false, idle),
+            (Frame { basic: true, ..next }, true, false, idle),
+            (next, false, false, idle),
+            (next, true, false, accepted),
+        ] {
+            assert_eq!(frame(&mut panel, f, a, repeat, vec![]), expected);
+        }
+        assert_eq!(panel.last_limited_fps.get(&None), Some(&FpsLimit::Fps60));
+        assert_eq!(panel.last_limited_fps.get(&other), Some(&FpsLimit::Fps90));
+        assert!(!panel.can_reset_profile(game));
+        assert_eq!(frame(&mut panel, next, true, false, vec![]), (false, false, false));
+
+        let at = pos2(140.0, 54.0);
+        let edge = |finger, start| vec![
+            Event::Touch { device_id: egui::TouchDeviceId(7), id: egui::TouchId(finger),
+                phase: if start { TouchPhase::Start } else { TouchPhase::End }, pos: at, force: None },
+            Event::PointerMoved(at),
+            Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: start, modifiers: Modifiers::NONE },
+        ];
+        assert_eq!(frame(&mut panel, global, false, false, vec![]), idle);
+        assert_eq!(frame(&mut panel, global, false, false, edge(1, true)), idle);
+        assert_eq!(frame(&mut panel, global, false, false, edge(2, false)), idle, "another finger, same spot");
+        // Balance the synthetic native contacts before the next independent tap.
+        let cancel = Event::Touch { device_id: egui::TouchDeviceId(7), id: egui::TouchId(1),
+            phase: TouchPhase::Cancel, pos: at, force: None };
+        assert_eq!(frame(&mut panel, global, false, false, vec![cancel]), idle);
+        assert_eq!(frame(&mut panel, global, false, false, edge(3, true)), idle);
+        let foreign = Frame { app: other, ..global };
+        assert_eq!(frame(&mut panel, foreign, false, false, edge(3, false)), idle, "release on another profile");
+        assert_eq!(frame(&mut panel, foreign, false, false, edge(4, true)), idle);
+        assert_eq!(frame(&mut panel, foreign, false, false, edge(4, false)), accepted);
+        assert!(!panel.can_reset_profile(other));
+        assert_eq!(panel.last_limited_fps.get(&None), Some(&FpsLimit::Fps60));
     }
 
     #[test]

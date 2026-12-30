@@ -10048,6 +10048,7 @@ struct QamPerfEditFrame {
     // Painted mode and filter track, including the exact selected and admissible stops.
     profile_rails: [Option<(Id, Rect, Rect, usize, u8)>; 2],
     half_rate_proof: Option<Id>,
+    reset_contact: Option<super::RecordingContactDown>,
     boundary: Option<QamPerfBoundary>,
 }
 
@@ -10075,7 +10076,7 @@ fn begin_qam_perf_edits(ctx: &egui::Context, owner: Id, viewport: Rect, input: Q
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             color_output: None,
             color_rails: [None; 2], gpu_proof: None, gpu_rail: None, profile_rails: [None; 2],
-            half_rate_proof: None, boundary: None,
+            half_rate_proof: None, reset_contact: None, boundary: None,
         });
     });
 }
@@ -10108,6 +10109,7 @@ fn fence_qam_perf_boundary(rows: &mut DrawerRows<'_>, boundary: QamPerfBoundary)
         frame.gpu_rail = None;
         frame.profile_rails = [None; 2];
         frame.half_rate_proof = None;
+        frame.reset_contact = None;
         gate.reveal = None;
         true
     });
@@ -10161,6 +10163,7 @@ fn qam_perf_edit_profile(
                 frame.gpu_rail = None;
                 frame.profile_rails = [None; 2];
                 frame.half_rate_proof = None;
+                frame.reset_contact = None;
                 frame.profile = profile;
             }
         }
@@ -10291,7 +10294,10 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
     let clicked = hit.response.as_ref().is_some_and(|r| r.clicked());
     let primary = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
     let down = hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
-    let (number, capture_owner, field, stable, touch_enabled, wake, a, delta) = ctx.data_mut(|data| {
+    let reset = item == qa_id("perf-profile-reset");
+    let reset_surface = !reset || (rows.ui.is_visible() && super::handoff::focused(ctx));
+    let now = ctx.cumulative_frame_nr();
+    let (number, capture_owner, field, stable, touch_enabled, wake, a, delta, prior_contact) = ctx.data_mut(|data| {
         let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
         let frame = gate.current.as_mut()?;
         // The field paint intentionally bleeds past the pane by one scaled
@@ -10305,7 +10311,8 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
         let is_color = item == qa_id("display-color-preset");
         let is_gpu = is_gpu_perf_edit(item);
         let is_half_rate = is_half_rate_perf_edit(item);
-        let eligible = full && frame.input.eligible && !discard
+        let eligible = full && frame.input.eligible && !discard && reset_surface
+            && (!reset || (frame.number == now && frame.profile.is_some_and(|(_, basic, _)| !basic)))
             && (!is_half_rate || frame.half_rate_proof.is_some())
             && (!is_color || frame.color_revision.is_some())
             && (!is_gpu || frame.gpu_proof.as_ref().is_some_and(|proof|
@@ -10332,16 +10339,32 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
         let owner = if is_color { owner.with(frame.color_revision) } else { owner };
         let owner = if is_half_rate { owner.with(frame.half_rate_proof) } else { owner };
         Some((frame.number, owner, field, stable,
-            frame.input.touch, wake, a, delta))
+            frame.input.touch, wake, a, delta, gate.previous.as_ref().and_then(|f| f.reset_contact)))
     })?;
     if wake {
         ctx.request_repaint();
     }
     // Egui's clicked flag (or controller Focus) alone is not a touch proof:
     // the press, path and release must stay on the same settled scoped field.
-    let (touch, _) = primitives::visible_selection_pointer(
-        rows.ui, capture_owner, field, clip, stable && touch_enabled, primary, down,
-    );
+    let touch = if reset {
+        // A destructive footer must also retain the physical finger, not just
+        // its projected primary button (another finger may lift at the same spot).
+        let global_field = ctx.layer_transform_to_global(rows.ui.layer_id()).unwrap_or_default() * field;
+        let (held, released) = rows.ui.input(|i| super::recording_contact_edges(
+            &i.raw.events, global_field, prior_contact, stable && touch_enabled,
+        ));
+        ctx.data_mut(|data| {
+            let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+            if let Some(frame) = &mut gate.current {
+                frame.reset_contact = held.filter(|_| down);
+            }
+        });
+        primary && released
+    } else {
+        primitives::visible_selection_pointer(
+            rows.ui, capture_owner, field, clip, stable && touch_enabled, primary, down,
+        ).0
+    };
     if !stable || !(a || touch || delta != 0) {
         return Some(0);
     }
@@ -10774,7 +10797,7 @@ pub(super) fn qa_button(
         rows.s,
         &palette,
     );
-    if is_gpu_perf_edit(id) {
+    if is_gpu_perf_edit(id) || id == qa_id("perf-profile-reset") {
         return qam_perf_row_edit(rows, Step { item: None, delta: 0 }, id, rect, &hit)
             .is_some_and(|direction| direction > 1);
     }
