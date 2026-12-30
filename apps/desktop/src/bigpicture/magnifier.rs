@@ -55,37 +55,53 @@ pub(super) fn public_page(bp: &BigPicture, app: &SteamApp, ctx: &Context) -> Opt
 #[derive(Clone, Copy)]
 struct Lens {
     screen: Rect,
+    placement: Rect,
     target: Rect,
     transform: TSTransform,
 }
 
 impl Lens {
+    #[cfg(test)]
     fn new(screen: Rect, anchor: Pos2, zoom: f32) -> Option<Self> {
-        if !screen.is_finite() || !screen.is_positive() || !screen.size().is_finite()
+        Self::new_in(screen, screen, anchor, zoom)
+    }
+
+    fn new_in(screen: Rect, placement: Rect, anchor: Pos2, zoom: f32) -> Option<Self> {
+        if !placement.is_finite() || !placement.is_positive() || !screen.contains_rect(placement)
+            || !screen.is_finite() || !screen.is_positive() || !screen.size().is_finite()
             || !screen.contains(anchor) || !anchor.is_finite() || !(1.5..=3.0).contains(&zoom)
         {
             return None;
         }
         // Place the preview in the opposite half, leaving the actual focus
         // and pointer unobstructed. Near edges pan the source into the screen.
-        let size = vec2(screen.width() * 0.46, screen.height() * 0.32);
+        // The full viewport is still the source, including each physical
+        // panel edge. The destination must fit between the already reserved
+        // same-pass header/footer, including a stacked larger-text footer.
         let margin = screen.height() * 0.04;
-        let y = if anchor.y < screen.center().y {
-            screen.bottom() - margin - size.y * 0.5
+        let mut available = placement.shrink2(vec2(margin.min(screen.width() * 0.04), margin));
+        let bottom = anchor.y < screen.center().y;
+        if bottom {
+            available.min.y = available.min.y.max(screen.center().y + margin);
         } else {
-            screen.top() + margin + size.y * 0.5
-        };
-        let center = pos2(screen.center().x, y);
+            available.max.y = available.max.y.min(screen.center().y - margin);
+        }
+        if !available.is_finite() || !available.is_positive() { return None; }
+        let size = vec2((screen.width() * 0.46).min(available.width()),
+            (screen.height() * 0.32).min(available.height()));
+        let y = if bottom { available.bottom() - size.y * 0.5 }
+            else { available.top() + size.y * 0.5 };
+        let center = pos2(available.center().x, y);
         let target = Rect::from_center_size(center, size);
         // Clamp the complete source rectangle, not just the focus point,
         // into the live logical viewport (including its nonzero origin).
         let source_centers = screen.shrink2(size / (2.0 * zoom));
-        if !target.is_finite() || !target.is_positive() || !screen.contains_rect(target)
+        if !target.is_finite() || !target.is_positive() || !placement.contains_rect(target)
             || !source_centers.is_finite() || !source_centers.is_positive() { return None; }
         let source = source_centers.clamp(anchor);
         let transform = TSTransform::new(center.to_vec2() - source.to_vec2() * zoom, zoom);
         if !transform.is_valid() || !transform.translation.is_finite() { return None; }
-        Some(Self { screen, target, transform })
+        Some(Self { screen, placement, target, transform })
     }
 
     // Both the callback guard and replay use this very same scissor.
@@ -109,7 +125,7 @@ impl Lens {
         Some(inside.is_positive().then_some(inside))
     }
 
-    fn append(self, shapes: &mut Vec<ClippedShape>, ppp: f32) {
+    fn append(self, shapes: &mut Vec<ClippedShape>, ppp: f32) -> bool {
         fn replayable(shape: &Shape, transform: TSTransform, visible: bool) -> bool {
             match shape {
                 // Never copy or invoke a backend callback. Its viewport is
@@ -125,7 +141,7 @@ impl Lens {
         if !ppp.is_finite() || ppp <= 0.0 || shapes.is_empty()
             || !(self.screen.min.to_vec2()*ppp).is_finite() || !(self.screen.max.to_vec2()*ppp).is_finite()
         {
-            return;
+            return false;
         }
         // Preflight the whole frame before adding even the lens backdrop.
         // Unknown geometry or any potentially visible callback still denies
@@ -135,14 +151,14 @@ impl Lens {
             if !transform.is_valid() || !transform.translation.is_finite() { return None; }
             let clip = self.replay_clip(s.clip_rect, ppp)?;
             replayable(&s.shape, transform, clip.is_some()).then_some(clip)
-        }).collect::<Option<Vec<_>>>() else { return; };
+        }).collect::<Option<Vec<_>>>() else { return false; };
         // Scissor at the original physical pixel boundaries, then apply
         // the same transform to the scissor and the already snapped geometry.
         // Never select a foreground item in isolation: keep all occluders.
-        let inset = (self.target.left()-self.screen.left()).min(self.screen.right()-self.target.right())
-            .min(self.target.top()-self.screen.top()).min(self.screen.bottom()-self.target.bottom());
+        let inset = (self.target.left()-self.placement.left()).min(self.placement.right()-self.target.right())
+            .min(self.target.top()-self.placement.top()).min(self.placement.bottom()-self.target.bottom());
         let edge = (self.screen.height() * 0.003).max(1.0 / ppp).min(inset*0.5);
-        if !edge.is_finite() || edge <= 0.0 {return;}
+        if !edge.is_finite() || edge <= 0.0 {return false;}
         for (pad, color) in [(2.0 * edge, Color32::BLACK), (edge, Color32::WHITE), (0.0, Color32::BLACK)] {
             shapes.push(ClippedShape::new(self.screen, Shape::rect_filled(self.target.expand(pad), 0.0, color)));
         }
@@ -155,6 +171,7 @@ impl Lens {
                 transform_after_tessellation: self.transform * item.transform_after_tessellation,
             });
         }
+        true
     }
 }
 
@@ -162,6 +179,7 @@ impl Lens {
 struct Surface {
     page: PublicPage,
     screen: Rect,
+    placement: Rect,
     ppp: f32,
     zoom: f32,
     frame: u64,
@@ -212,7 +230,7 @@ impl LauncherLens {
     {
         if activity == PointerActivity::Retired || self.last_surface.is_some_and(|old|
             old.page != surface.page || old.screen != surface.screen
-            || old.ppp != surface.ppp || old.zoom != surface.zoom
+            || old.placement != surface.placement || old.ppp != surface.ppp || old.zoom != surface.zoom
             || (old.frame != surface.frame && old.frame.checked_add(1) != Some(surface.frame)))
         {
             self.using_pointer = false;
@@ -260,11 +278,16 @@ impl egui::plugin::Plugin for LauncherLens {
             self.using_pointer = false;
             return;
         }
-        offer.lens.append(&mut output.shapes, output.pixels_per_point);
+        if !offer.lens.append(&mut output.shapes, output.pixels_per_point) {
+            // An unprovable callback/clip is an obscured frame. Do not
+            // resurrect its cached hover when the normal page returns.
+            self.using_pointer = false;
+            self.retired_pointer_frame = Some(offer.frame);
+        }
     }
 }
 
-pub(super) fn present(ctx: &Context, screen: Rect, focus: &Focus, zoom: f32, page: PublicPage) {
+pub(super) fn present(ctx: &Context, screen: Rect, placement: Rect, focus: &Focus, zoom: f32, page: PublicPage) {
     let focused = focus.reader_visible_focus(ctx).and_then(|_| focus.focused())
         .map(|(rect, _)| rect.center()).filter(|&pos| pos.is_finite() && screen.contains(pos));
     // Existing edges only. A held button or old Focus::by_pointer cannot
@@ -272,12 +295,12 @@ pub(super) fn present(ctx: &Context, screen: Rect, focus: &Focus, zoom: f32, pag
     let (pointer, activity) = ctx.input(|i| (i.pointer.hover_pos(),
         pointer_activity(&i.events, i.pointer.primary_pressed() || i.pointer.delta() != egui::Vec2::ZERO)));
     let pointer = pointer.filter(|&pos| pos.is_finite() && screen.contains(pos));
-    let surface = Surface {page,screen,ppp:ctx.pixels_per_point(),zoom,frame:ctx.cumulative_frame_nr()};
+    let surface = Surface {page,screen,placement,ppp:ctx.pixels_per_point(),zoom,frame:ctx.cumulative_frame_nr()};
     let pass=ctx.cumulative_pass_nr();
     let plugin = ctx.plugin_or_default::<LauncherLens>();
     let mut plugin = plugin.lock();
     let anchor=plugin.anchor(surface,focused,pointer,activity,focus.last_dir.is_some());
-    plugin.pending = anchor.and_then(|pos| Lens::new(screen, pos, zoom))
+    plugin.pending = anchor.and_then(|pos| Lens::new_in(screen, placement, pos, zoom))
         .map(|lens|Offer{lens,frame:surface.frame,pass,ppp:surface.ppp});
 }
 
@@ -307,6 +330,80 @@ mod tests {
         }
         assert!(Lens::new(screen, screen.center(), f32::NAN).is_none());
         assert!(Lens::new(screen, pos2(-1.0, 10.0), 2.0).is_none());
+    }
+
+    #[test]
+    fn m28w_lens_target_and_border_stay_inside_same_pass_chrome_at_all_text_scales() {
+        for pct in [100, 125, 150] {
+            let text = f32::from(super::super::system::accessibility::clamp_ui_text_scale_pct(pct)) / 100.0;
+            for (size, ppp) in [(vec2(1353.5,761.5),1.42), (vec2(761.5,1353.5),1.25),
+                                (vec2(640.0,360.0),1.5)] {
+                let screen = Rect::from_min_size(pos2(23.37,31.63),size);
+                let placement = Rect::from_min_max(screen.min+vec2(0.0,40.0*text),
+                    screen.max-vec2(0.0,55.0*text));
+                for zoom in [1.5, 2.0, 3.0] {
+                    for anchor in [screen.min, screen.max, pos2(screen.right(),screen.top()),
+                        pos2(screen.left(),screen.bottom()), screen.center()] {
+                        let lens = Lens::new_in(screen, placement, anchor, zoom).unwrap();
+                        assert!(placement.contains_rect(lens.target));
+                        assert!(!lens.target.contains(anchor));
+                        assert!(lens.target.expand(0.03).contains(lens.transform*anchor));
+                        assert!(screen.expand(0.03).contains_rect(lens.transform.inverse()*lens.target));
+                        let base = ClippedShape::new(screen,Shape::rect_filled(screen,0.0,Color32::RED));
+                        let mut output = vec![base.clone()];
+                        assert!(lens.append(&mut output,ppp));
+                        assert_eq!(output[0],base);
+                        for border in &output[1..4] {
+                            assert!(matches!(&border.shape,Shape::Rect(rect) if placement.contains_rect(rect.rect)));
+                        }
+                    }
+                }
+                let covered = Rect::from_min_max(placement.min,placement.min);
+                assert!(Lens::new_in(screen,covered,screen.center(),2.0).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn m28w_lens_footer_reflow_and_obscured_output_retire_pointer_until_fresh_edge() {
+        let screen = viewport();
+        let mut plugin = LauncherLens::default();
+        let surface = Surface { page:fixture_page(),screen,placement:screen,ppp:1.0,zoom:2.0,frame:0 };
+        let focus = Some(screen.max-vec2(45.0,20.0));
+        let pointer = Some(screen.min+vec2(12.0,13.0));
+        assert_eq!(plugin.anchor(surface,focus,pointer,PointerActivity::Edge,false),pointer);
+        let reflow = Surface { placement:screen.shrink2(vec2(0.0,70.0)),frame:1,..surface };
+        assert_eq!(plugin.anchor(reflow,focus,pointer,PointerActivity::Edge,false),focus);
+        assert_eq!(plugin.anchor(reflow,focus,pointer,PointerActivity::Edge,false),focus);
+        let next = Surface {frame:2,..reflow};
+        assert_eq!(plugin.anchor(next,focus,pointer,PointerActivity::Steady,false),focus);
+        assert_eq!(plugin.anchor(Surface{frame:3,..next},focus,pointer,PointerActivity::Edge,false),pointer);
+        assert_eq!(plugin.anchor(Surface{frame:4,..next},focus,pointer,PointerActivity::Retired,false),focus);
+
+        use egui::plugin::Plugin;
+        let ctx = Context::default();
+        let mut output = ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()}, |ui| {
+            ui.painter().rect_filled(screen,0.0,Color32::BLACK);
+        });
+        output.textures_delta.clear();
+        output.shapes.push(ClippedShape::new(screen, Shape::Callback(egui::PaintCallback {
+            rect:screen, callback:std::sync::Arc::new(()),
+        })));
+        let count=output.shapes.len();
+        let frame=ctx.cumulative_frame_nr();
+        let restored=Surface{frame,ppp:output.pixels_per_point,..reflow};
+        plugin.last_surface=Some(restored);
+        plugin.using_pointer=true;
+        plugin.retired_pointer_frame=None;
+        plugin.pending=Lens::new_in(screen,restored.placement,pointer.unwrap(),2.0)
+            .map(|lens|Offer{lens,frame,pass:ctx.cumulative_pass_nr()-1,ppp:output.pixels_per_point});
+        plugin.output_hook(&ctx,&mut output);
+        assert_eq!(output.shapes.len(),count);
+        assert!(!plugin.using_pointer && plugin.pending.is_none());
+        assert_eq!(plugin.retired_pointer_frame,Some(frame));
+        assert_eq!(plugin.anchor(restored,focus,pointer,PointerActivity::Edge,false),focus);
+        assert_eq!(plugin.anchor(Surface{frame:frame+1,..restored},focus,pointer,PointerActivity::Steady,false),focus);
+        assert_eq!(plugin.anchor(Surface{frame:frame+2,..restored},focus,pointer,PointerActivity::Edge,false),pointer);
     }
 
     #[test]
@@ -348,7 +445,7 @@ mod tests {
         let page=fixture_page();
         let focus=Some(screen.max-vec2(4.0,4.0));
         let pointer=Some(screen.min+vec2(10.0,10.0));
-        let first=Surface{page,screen,ppp:1.25,zoom:2.0,frame:0};
+        let first=Surface{page,screen,placement:screen,ppp:1.25,zoom:2.0,frame:0};
         let mut lens=LauncherLens::default();
         assert_eq!(lens.anchor(first,focus,pointer,PointerActivity::Edge,false),pointer);
         assert_eq!(lens.anchor(Surface{frame:1,..first},focus,pointer,PointerActivity::Steady,false),pointer);
@@ -385,7 +482,7 @@ mod tests {
     fn m26b_lens_retires_touch_before_projected_pointer_and_restores_focus() {
         use egui::{Event, TouchDeviceId, TouchId, TouchPhase};
         let screen = viewport();
-        let first = Surface { page: fixture_page(), screen, ppp: 1.25, zoom: 2.0, frame: 0 };
+        let first = Surface { page: fixture_page(), screen, placement:screen, ppp: 1.25, zoom: 2.0, frame: 0 };
         let focus = Some(pos2(620.0, 340.0));
         let pointer = Some(pos2(23.0, 42.0));
         let touch = |phase| Event::Touch {
@@ -554,7 +651,7 @@ mod tests {
                 focus.last_dir = (!use_pointer).then_some(Dir::Down);
                 assert!(!focus.item(ui, id, row, screen, Place::Page).activated);
                 ui.painter().rect_filled(screen, 0.0, Color32::BLACK);
-                present(&ctx, screen, &focus, 1.5, fixture_page());
+                present(&ctx, screen, screen, &focus, 1.5, fixture_page());
             });
             // The headless fixture checks shapes without a texture backend.
             out.textures_delta.clear();
@@ -581,7 +678,7 @@ mod tests {
                 focus.current=Some(id);
                 assert!(!focus.item(ui,id,row,screen,Place::Page).activated);
                 ui.painter().rect_filled(screen,0.0,Color32::BLACK);
-                if let Some(page)=page {present(&ctx,screen,focus,1.5,page);}
+                if let Some(page)=page {present(&ctx,screen,screen,focus,1.5,page);}
             });
             out.textures_delta.clear();
             assert_eq!(focus.current,Some(id));
@@ -623,7 +720,7 @@ mod tests {
                 let hit = focus.item(ui, id, row, screen, Place::Page);
                 assert!(hit.focused && !hit.activated);
                 ui.painter().rect_filled(row, 0.0, Color32::RED);
-                if enabled { present(&ctx, screen, focus, 2.0, fixture_page()); }
+                if enabled { present(&ctx, screen, screen, focus, 2.0, fixture_page()); }
                 ui.painter().rect_filled(row, 0.0, Color32::BLUE);
             });
             // Discard texture updates, but keep the final shapes for tessellation.

@@ -14269,7 +14269,8 @@ impl BigPicture {
             let prefs = self.settings.ensure_accessibility_loaded();
             let zoom = system::accessibility::effective_magnifier_zoom(prefs);
             let focus = self.menu.as_ref().map_or(&self.focus, |menu| menu.focus());
-            magnifier::present(&ctx, screen, focus, zoom, scope);
+            // Same-pass page reserve keeps the lens and its border clear of launcher chrome.
+            magnifier::present(&ctx, screen, view, focus, zoom, scope);
         }
     }
 
