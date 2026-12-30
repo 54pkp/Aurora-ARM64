@@ -1,6 +1,29 @@
 //! Read-only evidence for the Odin 3 managed Deck target without a native
 //! SDL gamepad handle. Never a controller, calibration ticket or output lease.
 pub(super) mod game;
+#[cfg(any(test,all(target_os = "linux",target_arch = "aarch64")))]
+mod target_identity;
+
+/// Compare an already verified local SDL Deck proof with the active
+/// fallback reader's exact raw target, never with a name or ordinal. Its
+/// independent non-reused connection and proof generation must still match.
+/// This is only raw endpoint identity, not a same-owner action/guest grant.
+#[cfg(all(target_os = "linux",target_arch = "aarch64"))]
+pub(super) fn odin_gyro_matches_linux_target(
+    reader_generation:u64, proof:&crate::pads::deck_uhid_identity::DeckProof,
+    instance:u32,connection:u32,pad_generation:u32,
+)->bool {
+    managed::matches_linux_target(reader_generation,proof,instance,connection,pad_generation)
+}
+
+/// Separately compare the physical InputPlumber source with an already
+/// opened, independently FD-backed evdev binding. Source is not target.
+#[cfg(all(target_os = "linux",target_arch = "aarch64"))]
+pub(super) fn odin_gyro_matches_linux_source(
+    reader_generation:u64, candidate:&crate::pads::transport_origin::Binding,
+)->bool {
+    managed::matches_linux_source(reader_generation,candidate)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OdinGyroStatus {
@@ -103,7 +126,7 @@ pub fn odin_gyro_status() -> Option<OdinGyroStatus> {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-mod evidence {
+pub(super) mod evidence {
     use super::{
         OdinGyroCalibration as State, OdinGyroCalibrationAction as Action, OdinGyroSample,
         OdinGyroStatus,
@@ -609,7 +632,7 @@ mod evidence {
         }
     }
 
-    pub(super) fn matched_sources(paths: &str, pads: &str, buttons: &str) -> bool {
+    pub(in crate::pads) fn matched_sources(paths: &str, pads: &str, buttons: &str) -> bool {
         let mut fields = paths.split_ascii_whitespace();
         if fields.next() != Some("as") || fields.next() != Some("3") {
             return false;
@@ -632,11 +655,13 @@ pub(super) mod managed {
     use super::{
         OdinGyroSample, OdinGyroStatus,
         evidence::{HostEvents, Reports, game_status_receipt, matched_sources},
+        target_identity::{self,Topology},
     };
     use crate::pads::{
         GYRO_REPORT_MAX_AGE,
-        deck_uhid_identity::{DeckHidraw, DeckTarget, deck_target_with, numbered},
+        deck_uhid_identity::{DeckProof,DeckHidraw, DeckTarget, deck_target_with, numbered},
         platform::{inputplumber_read, named_platform_event, probe_deck_hidraw},
+        transport_origin::{Binding,EventEndpoint,event_endpoint},
     };
     use std::{
         fs::{self, File},
@@ -654,22 +679,76 @@ pub(super) mod managed {
     const RECHECK: Duration = Duration::from_millis(900);
     const LEASE: Duration = Duration::from_millis(1800);
     static DEMAND: Mutex<Option<Instant>> = Mutex::new(None);
-    static OBSERVED: Mutex<Option<(OdinGyroStatus, Instant, Option<u64>)>> = Mutex::new(None);
+    type VerifiedIdentity=Topology<DeckHidraw,EventEndpoint>;
+    struct Observed {
+        value: OdinGyroStatus,
+        expires: Instant,
+        generation: Option<u64>,
+        identity: Option<(Arc<VerifiedIdentity>,Instant)>,
+    }
+    static OBSERVED: Mutex<Option<Observed>> = Mutex::new(None);
 
     pub(super) fn status() -> Option<OdinGyroStatus> {
         *DEMAND.try_lock().ok()? = Some(Instant::now());
-        let (value, expires, _) = (*OBSERVED.try_lock().ok()?)?;
-        (Instant::now() < expires).then_some(value)
+        let observed=OBSERVED.try_lock().ok()?;
+        let observed=observed.as_ref()?;
+        (Instant::now() < observed.expires).then_some(observed.value)
     }
 
     pub(super) fn generation() -> Option<u64> {
-        let (value, expires, generation) = (*OBSERVED.lock().ok()?)?;
-        generation.filter(|_| value != OdinGyroStatus::Unavailable && Instant::now() < expires)
+        let observed=OBSERVED.lock().ok()?;
+        let observed=observed.as_ref()?;
+        observed.generation.filter(|_| observed.value != OdinGyroStatus::Unavailable
+            && Instant::now() < observed.expires)
     }
 
-    fn publish(value: Option<(OdinGyroStatus, Instant, Option<u64>)>) {
+    // No demand renewal or I/O. Identity and status are published under the
+    // same lock, so a retired generation cannot borrow the next reader's
+    // target or receive its source witness.
+    fn current_identity(observed:&Observed,generation:u64,now:Instant)->Option<&VerifiedIdentity> {
+        let (identity,checked)=observed.identity.as_ref()?;
+        (observed.value!=OdinGyroStatus::Unavailable
+            && target_identity::current(generation,observed.generation,*checked,observed.expires,now))
+            .then_some(identity.as_ref())
+    }
+
+    pub(super) fn matches_linux_target(generation:u64,proof:&DeckProof,
+        instance:u32,connection:u32,pad_generation:u32)->bool {
+        let now=Instant::now();
+        if instance==0||connection==0||pad_generation==0
+            ||proof.generation(instance,connection,now)!=Some(pad_generation) {
+            return false;
+        }
+        let Some(candidate)=proof.candidate() else{return false;};
+        let Ok(observed)=OBSERVED.try_lock() else{return false;};
+        let Some(observed)=observed.as_ref() else{return false;};
+        current_identity(observed,generation,now)
+            .is_some_and(|identity| identity.raw==candidate.raw)
+    }
+
+    pub(super) fn matches_linux_source(generation:u64,candidate:&Binding)->bool {
+        let Ok(observed)=OBSERVED.try_lock() else{return false;};
+        let Some(observed)=observed.as_ref() else{return false;};
+        let now=Instant::now();
+        current_identity(observed,generation,now)
+            .is_some_and(|identity|candidate.matches_open_endpoint(&identity.gamepad,now))
+    }
+
+    fn retire_identity(generation:u64) {
+        if let Ok(mut slot)=OBSERVED.lock()
+            && let Some(observed)=slot.as_mut()
+            && observed.generation==Some(generation)
+        {
+            observed.identity=None;
+        }
+    }
+
+    fn publish(value: Option<(OdinGyroStatus, Instant, Option<u64>)>,
+        identity:Option<(Arc<VerifiedIdentity>,Instant)>) {
         if let Ok(mut observed) = OBSERVED.lock() {
-            *observed = value;
+            *observed = value.map(|(value,expires,generation)|Observed{
+                value,expires,generation,identity,
+            });
         }
     }
 
@@ -698,7 +777,36 @@ pub(super) mod managed {
         found
     }
 
-    fn prove(target: DeckTarget) -> Option<(DeckHidraw, DeckTarget, bool)> {
+    // Retain only the exact target-list and deck object already read by the
+    // existing deck_target_with proof. Avoid a second full discovery pass.
+    struct TargetWitness { paths:String, object:String }
+
+    fn initial_target() -> Option<(DeckTarget,Option<TargetWitness>)> {
+        use std::cell::RefCell;
+        let paths=RefCell::new(None);
+        let object=RefCell::new(None);
+        let target=deck_target_with(|args|{
+            let value=inputplumber_read(args)?;
+            match args {
+                ["get-property",_, "/org/shadowblip/InputPlumber/CompositeDevice0",
+                    "org.shadowblip.Input.CompositeDevice","TargetDevices"]=>{
+                    *paths.borrow_mut()=Some(value.clone());
+                }
+                ["get-property",_,path,"org.shadowblip.Input.Target","DeviceType"]
+                    if value.trim()==r#"s "deck-uhid""#=>{
+                    *object.borrow_mut()=Some((*path).to_owned());
+                }
+                _=>{}
+            }
+            Some(value)
+        })?;
+        let witness=paths.into_inner().zip(object.into_inner())
+            .map(|(paths,object)|TargetWitness{paths,object});
+        Some((target,witness))
+    }
+
+    fn prove(target: DeckTarget,witness:Option<TargetWitness>,started:Instant)
+        -> Option<(DeckHidraw, DeckTarget, bool,Option<Arc<VerifiedIdentity>>)> {
         let raw = unique_raw()?;
         let property = |key| {
             inputplumber_read(&[
@@ -712,10 +820,43 @@ pub(super) mod managed {
         let node = |name| {
             named_platform_event(Path::new("/sys/class/input"), Path::new("/dev/input"), name)
         };
-        let buttons = node("gpio-keys-paddles")?.0;
-        let pad = node("AYN Odin3 Gamepad")?.0;
+        let (buttons,buttons_input) = node("gpio-keys-paddles")?;
+        let (pad,pad_input) = node("AYN Odin3 Gamepad")?;
+        let source_before=event_endpoint(&pad,&pad_input)
+            .zip(event_endpoint(&buttons,&buttons_input));
         let paths = property("SourceDevicePaths")?;
         let caps = property("Capabilities")?;
+        // Optional, stronger identity evidence within the existing proof
+        // worker. This never opens another input or changes the old gyro
+        // status route if the extra identity cannot be established.
+        let source_after=source_before.as_ref().and_then(|_|{
+            let witness=witness.as_ref()?;
+            // Each existing busctl query has a 300 ms timeout. Leave the
+            // original source/owner recheck budget intact; omit this optional
+            // binding rather than keep an identity past the reader lease.
+            let optional_read=|args:&[&str]|{
+                (started.elapsed()<Duration::from_millis(750))
+                    .then(||inputplumber_read(args)).flatten()
+            };
+            let optional_property=|key|optional_read(&[
+                "get-property",&target.owner,"/org/shadowblip/InputPlumber/CompositeDevice0",
+                "org.shadowblip.Input.CompositeDevice",key]);
+            let target_caps=optional_property("TargetCapabilities")?;
+            // Recheck the exact object and complete list already validated
+            // by the original unique deck proof (no object-name inference).
+            let same_target=optional_property("TargetDevices")?.trim()==witness.paths.trim()
+                && optional_read(&["get-property",&target.owner,&witness.object,
+                    "org.shadowblip.Input.Target","DeviceType"])?.trim()==r#"s "deck-uhid""#
+                && optional_property("Capabilities")?.trim()==caps.trim()
+                && optional_property("TargetCapabilities")?.trim()==target_caps.trim();
+            if node("AYN Odin3 Gamepad")? != (pad.clone(),pad_input.clone())
+                || node("gpio-keys-paddles")? != (buttons.clone(),buttons_input.clone()){
+                return None;
+            }
+            let gamepad=event_endpoint(&pad,&pad_input)?;
+            let paddles=event_endpoint(&buttons,&buttons_input)?;
+            Some((gamepad,paddles,target_caps,same_target))
+        });
         let has_gravity = caps
             .split_ascii_whitespace()
             .any(|p| p == "\"Accelerometer:Center\"");
@@ -735,11 +876,18 @@ pub(super) mod managed {
             ])?
             .trim()
                 != format!("s \"{}\"", target.owner)
-            || unique_raw()? != raw
         {
             return None;
         }
-        Some((raw, target, has_gravity))
+        let raw_after=unique_raw()?;
+        if raw_after!=raw{return None;}
+        let identity=source_before.zip(source_after).and_then(|((gamepad,paddles),
+            (after_pad,after_paddles,target_caps,same_target))|
+            target_identity::verified(
+                Topology{raw:raw.clone(),gamepad,paddles},
+                &Topology{raw:raw_after,gamepad:after_pad,paddles:after_paddles},
+                same_target,&caps,&target_caps)).map(Arc::new);
+        Some((raw, target, has_gravity,identity))
     }
 
     static TEST_REQUEST: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
@@ -884,6 +1032,7 @@ pub(super) mod managed {
         file: File,
         proven: Instant,
         has_gravity: bool,
+        identity: Option<Arc<VerifiedIdentity>>,
         reports: Reports,
         stream: Option<Arc<Mutex<Stream>>>,
         lane: super::game::Lane,
@@ -895,6 +1044,7 @@ pub(super) mod managed {
             target: DeckTarget,
             proven: Instant,
             has_gravity: bool,
+            identity: Option<Arc<VerifiedIdentity>>,
         ) -> Option<Self> {
             if proven.elapsed() >= LEASE || probe_deck_hidraw(&raw.device)? != raw {
                 return None;
@@ -922,6 +1072,7 @@ pub(super) mod managed {
                 file,
                 proven,
                 has_gravity,
+                identity,
                 stream: None,
                 lane: Default::default(),
                 reports: Reports::default(),
@@ -1047,6 +1198,9 @@ pub(super) mod managed {
 
     impl Drop for Reader {
         fn drop(&mut self) {
+            // Drop revokes only this generation's identity immediately,
+            // before the next normal tick can publish the replacement.
+            retire_identity(self.generation);
             super::game::roster(None, false);
             self.stop_test();
         }
@@ -1055,7 +1209,7 @@ pub(super) mod managed {
     enum Proof {
         Absent,
         Failed,
-        Verified(DeckHidraw, DeckTarget, bool),
+        Verified(DeckHidraw, DeckTarget, bool,Option<Arc<VerifiedIdentity>>),
     }
 
     #[derive(Default)]
@@ -1096,7 +1250,7 @@ pub(super) mod managed {
                     result => {
                         self.pending = None;
                         self.reader = match (result, self.checked) {
-                            (Ok(Proof::Verified(raw, target, has_gravity)), Some(at))
+                            (Ok(Proof::Verified(raw, target, has_gravity,identity)), Some(at))
                                 if at.elapsed() < LEASE =>
                             {
                                 self.identified = true;
@@ -1104,12 +1258,16 @@ pub(super) mod managed {
                                     && reader.raw == raw
                                     && reader.target == target
                                     && reader.has_gravity == has_gravity
+                                    // Source hotplug, loss or replacement of
+                                    // the stronger identity retires the old
+                                    // reader generation instead of rebasing it.
+                                    && reader.identity == identity
                                     && reader.current()
                                 {
                                     reader.proven = at;
                                     Some(reader)
                                 } else {
-                                    Reader::open(raw, target, at, has_gravity)
+                                    Reader::open(raw, target, at, has_gravity,identity)
                                 }
                             }
                             (Ok(Proof::Absent), _) => {
@@ -1125,15 +1283,16 @@ pub(super) mod managed {
                 }
             }
             if self.pending.is_none() && self.checked.is_none_or(|t| t.elapsed() >= RECHECK) {
-                self.checked = Some(Instant::now());
+                let started=Instant::now();
+                self.checked = Some(started);
                 let (tx, rx) = mpsc::channel();
                 if std::thread::Builder::new()
                     .name("odin-gyro-proof".into())
                     .spawn(move || {
-                        let proof = match deck_target_with(inputplumber_read) {
-                            Some(target) => {
-                                prove(target).map_or(Proof::Failed, |(raw, target, has_gravity)| {
-                                    Proof::Verified(raw, target, has_gravity)
+                        let proof = match initial_target() {
+                            Some((target,witness)) => {
+                                prove(target,witness,started).map_or(Proof::Failed, |(raw, target, has_gravity,identity)| {
+                                    Proof::Verified(raw, target, has_gravity,identity)
                                 })
                             }
                             None => Proof::Absent,
@@ -1168,6 +1327,8 @@ pub(super) mod managed {
                             )
                         })
                     }),
+                self.reader.as_ref().and_then(|reader|
+                    reader.identity.as_ref().map(|identity|(identity.clone(),reader.proven))),
             );
         }
 
@@ -1180,7 +1341,7 @@ pub(super) mod managed {
             self.reader = None;
             self.pending = None;
             self.checked = None;
-            publish(None);
+            publish(None,None);
         }
     }
 }
