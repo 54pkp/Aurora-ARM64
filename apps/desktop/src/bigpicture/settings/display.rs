@@ -379,7 +379,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     if !f.app.demo && !bp.in_game() && dock_profile::live_dock_session() {
         if let Some(mode) = current_mode.as_ref() {
             let key = Id::unique("display-live-output-snapshot");
-            ctx.data_mut(|d| d.get_temp_mut_or_default::<OutputCache>(key).observe_route(mode, Instant::now()));
+            ctx.data_mut(|d| d.get_temp_mut_or_default::<OutputCache>(key).observe_route(mode, Instant::now(), current_wake_epoch(), readback_after));
         }
         sample_outputs(f,ctx,None);
     }
@@ -644,6 +644,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     } else {
         (LauncherOutputScope::Unknown, true)
     };
+    let mode_scope = current_mode.as_ref().and_then(|mode| current_external_mode_scope(ctx, mode, f.app.demo));
     let dock_visible = launcher_scope == LauncherOutputScope::External && mode_visible
         && current_mode.as_ref().is_some_and(|mode| mode.connector == plan.connector_id)
         && matches!(&plan.mode_state, dock_profile::DockMode::Docked { connector_id }
@@ -655,9 +656,15 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         } else {
             plan.managed_image_connector().is_some()
         };
-        if let Some(value) = external_apply_notice(external, bp.settings.display_color_expanded,
-            &receipt.detail, image_route_confirmed(&plan, &receipt))
-        {
+        let notice = if steam_skin && !bp.in_game() && mode_scope.is_none() {
+            // A historic diagnostic may describe a successful apply on a
+            // different route. Do not present it as the current readback.
+            external.then(|| t!("External display scale not confirmed").to_owned())
+        } else {
+            external_apply_notice(external, bp.settings.display_color_expanded,
+                &receipt.detail, image_route_confirmed(&plan, &receipt))
+        };
+        if let Some(value) = notice {
             out.push(Row::Info { label: t!("External display apply status").into(), value });
         }
     }
@@ -673,9 +680,14 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     if let Some(mode) = current_mode {
         let editable = steam_skin && mode_visible && !f.app.demo && !f.app.exiting && listed_dropdown_root(bp)
             && crate::bigpicture::handoff::focused(ctx) && !display_mode_preview_pending(bp);
-        let saved_view = display_mode_saved_snapshot(bp,&mode);
+        let mut saved_view = display_mode_saved_snapshot(bp,&mode);
+        if !mode_visible || mode_scope.is_none() {
+            // A retained guardian result is not a current mode readout.
+            saved_view.current = None;
+            saved_view.automatic = false;
+        }
         out.splice(0..0, display_resolution_rows_scoped(
-            f.app.prefs.display_resolution, &saved_view, editable, cap_context));
+            f.app.prefs.display_resolution, &saved_view, editable && mode_scope.is_some(), cap_context, mode_scope));
     }
     if steam_skin {
         if !bp.in_game() {
@@ -1329,16 +1341,21 @@ fn physical_resolution_value(snap: &dock_profile::ModeSnapshot) -> String {
     if snap.automatic { format!("{} | {mode}",t!("Automatic")) } else { mode }
 }
 
-fn physical_mode_step(snap: &dock_profile::ModeSnapshot) -> StepAct {
+fn physical_mode_step(snap: &dock_profile::ModeSnapshot, mode_scope: Option<Id>) -> StepAct {
     let choices = exact_mode_choices(snap);
     let selected = if snap.automatic { Some(0).filter(|_| !choices.is_empty()) }
         else { choices.iter().position(|mode| *mode == snap.current) };
-    let entries = choices.iter().map(|target| (exact_mode_option_key(snap,*target),
+    let entries = choices.iter().map(|target| (format!("{}:{mode_scope:?}", exact_mode_option_key(snap,*target)),
         target.map(exact_output_mode_label).unwrap_or_else(|| t!("Automatic (preferred mode)").into())));
     let reviewed = snap.clone(); let captured = choices.clone();
     keyed_menu_step(entries, selected, move |bp, f, ctx, change| {
         let ChoiceChange::Pick(index) = change else { return; };
         if let Some(&target) = captured.get(index) {
+            let current = dock_profile::mode_snapshot();
+            if !same_external_mode_scope(ctx, &current, f.app.demo, mode_scope) {
+                f.actions.push(Action::Toast(t!("External display changed. Reopen resolution settings.").into()));
+                return;
+            }
             begin_display_mode_preview(bp, f, ctx, &reviewed, target);
         }
     })
@@ -1346,11 +1363,11 @@ fn physical_mode_step(snap: &dock_profile::ModeSnapshot) -> StepAct {
 
 pub(super) fn display_resolution_rows(prefs: crate::app::DisplayResolutionPrefs,
     snap: &dock_profile::ModeSnapshot, editable: bool) -> [Row; 3] {
-    display_resolution_rows_scoped(prefs,snap,editable,None)
+    display_resolution_rows_scoped(prefs,snap,editable,None,None)
 }
 
 fn display_resolution_rows_scoped(prefs: crate::app::DisplayResolutionPrefs,
-    snap: &dock_profile::ModeSnapshot, editable: bool, cap_context: Option<GameCapContext>) -> [Row; 3] {
+    snap: &dock_profile::ModeSnapshot, editable: bool, cap_context: Option<GameCapContext>, mode_scope: Option<Id>) -> [Row; 3] {
     let available = editable && managed_mode_ready(snap);
     let source = snap.clone();
     let note = if available { t!("Choose an advertised external mode and keep or restore it after preview.") }
@@ -1361,20 +1378,22 @@ fn display_resolution_rows_scoped(prefs: crate::app::DisplayResolutionPrefs,
         available, act(move |bp, f, ctx| {
             if !eligible_for_display_mode_action(bp, f, ctx) { return; }
             let current = dock_profile::mode_snapshot();
-            if !same_mode_selector_source(&source, &current) {
+            if !same_mode_selector_source(&source, &current)
+                || !same_external_mode_scope(ctx, &current, f.app.demo, mode_scope)
+            {
                 f.actions.push(Action::Toast(t!("External display changed. Reopen resolution settings.").into())); return;
             }
             if source.automatic {
                 // Turning Automatic off opens the same exact native selector;
                 // do not change the saved automatic flag until a real preview is kept.
                 let id = Id::unique(("bp-set-row", DISPLAY, "disp-resolution"));
-                let step = physical_mode_step(&current);
+                let step = physical_mode_step(&current, mode_scope);
                 route_listed_setting_row(bp, ctx, id, t!("Resolution"), &physical_resolution_value(&current), true, true, step);
             } else {
                 begin_display_mode_preview(bp, f, ctx, &source, None);
             }
         }));
-    let step = if available { physical_mode_step(snap) } else { step_act(|_,_,_,_| {}) };
+    let step = if available { physical_mode_step(snap, mode_scope) } else { step_act(|_,_,_,_| {}) };
     let mode = choice("disp-resolution", t!("Resolution"), note, physical_resolution_value(snap),
         !available, !available, step);
     [auto, mode, resolution_choice_with_context(prefs, true, Some(snap), cap_context)]
@@ -1452,9 +1471,8 @@ fn observed_external_mode(mode: &dock_profile::ModeSnapshot) -> bool {
 }
 
 /// Visibility proof only: no new settings backend, authorization, or writes.
-/// The existing output sampler yields only active outputs. Use its fresh
-/// observation if available; otherwise only a valid managed external mode
-/// is positive external evidence. Absence/ambiguity is not "internal only".
+/// A managed snapshot can outlive its output. It is never sufficient without
+/// a fresh, same-route output scan. Absence/ambiguity is not "internal only".
 #[cfg(any(test, target_os = "linux"))]
 fn classify_launcher_output(cache: Option<&OutputCache>, mode: Option<&dock_profile::ModeSnapshot>,
     now: Instant, wake: u64, readback_after: Option<Instant>) -> (LauncherOutputScope, bool) {
@@ -1464,12 +1482,8 @@ fn classify_launcher_output(cache: Option<&OutputCache>, mode: Option<&dock_prof
     {
         let mut external = cache.outputs.iter().filter(|out| dock_profile::is_external_connector_name(&out.id.0));
         if external.next().is_some() {
-            let matches_mode = native.is_some_and(|native| {
-                let mut matches = cache.outputs.iter().filter(|out| out.id.0 == native.connector);
-                matches.next().is_some_and(|out| native.current.is_some_and(|mode|
-                    out.mode == Some((mode.width, mode.height, mode.mhz))))
-                    && matches.next().is_none()
-            });
+            let matches_mode = native.is_some_and(|native|
+                cache.external_mode_scope(native, now, wake, readback_after).is_some());
             return (LauncherOutputScope::External, matches_mode);
         }
         let mut internal = cache.outputs.iter().filter(|out| out.id.0 == dock_profile::HANDHELD_CONNECTOR);
@@ -1480,15 +1494,14 @@ fn classify_launcher_output(cache: Option<&OutputCache>, mode: Option<&dock_prof
         }
         return (LauncherOutputScope::Unknown, false);
     }
-    if native.is_some() { (LauncherOutputScope::External, true) }
-    else { (LauncherOutputScope::Unknown, false) }
+    (LauncherOutputScope::Unknown, false)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum GameCapWitness {
     Internal { mode: (u32,u32,u32), rotation: &'static str, pixels: (u32,u32) },
     External { connector: String, generation: u64, mode: (u32,u32,u32),
-        rotation: &'static str, pixels: (u32,u32) },
+        route: Id, rotation: &'static str, pixels: (u32,u32) },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1545,8 +1558,9 @@ fn launcher_game_cap_context(cache: Option<&OutputCache>, mode: Option<&dock_pro
                     "90" | "270" => (current.height,current.width),
                     _ => return None,
                 };
+                let route = cache.external_mode_scope(snap, now, wake, after)?;
                 Some(GameCapWitness::External { connector:snap.connector.clone(),
-                    generation:snap.generation,mode:physical,rotation,pixels })
+                    generation:snap.generation,mode:physical,route,rotation,pixels })
             }
             _ => None,
         });
@@ -1565,6 +1579,26 @@ fn current_launcher_game_cap_context(ctx: &egui::Context, mode: Option<&dock_pro
     }
     let _ = (ctx,mode,demo);
     GameCapContext { scope:LauncherOutputScope::Unknown,wake,readback_after:None,witness:None }
+}
+
+fn current_external_mode_scope(ctx: &egui::Context, mode: &dock_profile::ModeSnapshot, demo: bool) -> Option<Id> {
+    #[cfg(target_os = "linux")]
+    if !demo && dock_profile::live_dock_session() {
+        let (request, after) = panel_change_snapshot();
+        if request.is_some() { return None; }
+        return ctx.data(|data| {
+            if data.get_temp::<bool>(Id::unique(IMAGE_POLICY_BUSY)) == Some(true) { return None; }
+            let cache = data.get_temp::<OutputCache>(Id::unique("display-live-output-snapshot"))?;
+            cache.external_mode_scope(mode, Instant::now(), current_wake_epoch(), after)
+        });
+    }
+    let _ = (ctx, mode, demo);
+    None
+}
+
+fn same_external_mode_scope(ctx: &egui::Context, mode: &dock_profile::ModeSnapshot,
+    demo: bool, reviewed: Option<Id>) -> bool {
+    reviewed.is_some() && current_external_mode_scope(ctx, mode, demo) == reviewed
 }
 
 fn current_launcher_output_scope(ctx: &egui::Context, mode: Option<&dock_profile::ModeSnapshot>, demo: bool)
@@ -3854,6 +3888,11 @@ pub(super) fn spawn_panel_refresh(f: &Frame, rate: panel_refresh::OdinRefreshRat
 #[derive(Clone, Default)]
 struct OutputCache {
     route: Option<(Id, Instant)>,
+    // The first confirmed scan binds the guardian generation to the actual
+    // compositor identity. Missing scans revoke availability, not that binding.
+    external_identity: Option<(u64, display_ergonomics::live_output::Identity)>,
+    external_verified: bool,
+    external_epoch: u64,
     pending: bool,
     at: Option<Instant>,
     began: Option<Instant>,
@@ -3878,17 +3917,64 @@ fn output_route_key(generation: u64, connector: &str, unavailable: bool, mode: O
 
 #[cfg(any(test, target_os = "linux"))]
 impl OutputCache {
-    fn observe_route(&mut self, mode: &dock_profile::ModeSnapshot, now: Instant) {
+    fn observe_route(&mut self, mode: &dock_profile::ModeSnapshot, now: Instant, wake: u64, after: Option<Instant>) {
         // Ignore countdown and detail text. A replacement can have exactly
         // the same connector and timing, but belongs to another generation.
         let route = output_route_key(mode.generation, &mode.connector,
             mode.phase == dock_profile::ModePhase::Unavailable,
             mode.current.map(|m| (m.width, m.height, m.mhz)));
-        if self.route.is_some_and(|(prior, _)| prior == route) { return; }
-        self.route = Some((route, now));
-        self.at = None;
-        self.outputs.clear();
-        self.confirmed_modes.clear();
+        if !self.route.is_some_and(|(prior, _)| prior == route) {
+            self.route = Some((route, now));
+            self.at = None;
+            self.outputs.clear();
+            self.confirmed_modes.clear();
+        }
+        if mode.generation != 0
+            && self.external_identity.as_ref().is_some_and(|(old, _)| *old != mode.generation)
+        {
+            self.external_identity = None;
+        }
+        let seen = self.last_completed_observation(now, wake, after)
+            .and_then(|_| self.exact_external_output(mode))
+            .map(|output| output.id.clone());
+        if let Some(identity) = seen.as_ref()
+            && self.external_identity.is_none()
+        {
+            self.external_identity = Some((mode.generation, identity.clone()));
+        }
+        let verified = seen.is_some_and(|id| self.external_identity.as_ref()
+            .is_some_and(|(generation, expected)| *generation == mode.generation && id == *expected));
+        if self.external_verified != verified {
+            self.external_verified = verified;
+            self.external_epoch = self.external_epoch.wrapping_add(1);
+        }
+    }
+
+    fn exact_external_output(&self, mode: &dock_profile::ModeSnapshot)
+        -> Option<&display_ergonomics::live_output::Output>
+    {
+        if !observed_external_mode(mode) { return None; }
+        let current = mode.current?;
+        let physical = Some((current.width, current.height, current.mhz));
+        let expected = output_route_key(mode.generation, &mode.connector, false, physical);
+        let (route, changed) = self.route?;
+        if route != expected || self.began? < changed { return None; }
+        let mut outputs = self.outputs.iter()
+            .filter(|output| dock_profile::is_external_connector_name(&output.id.0));
+        let output = outputs.next()?;
+        (outputs.next().is_none() && output.id.0 == mode.connector && output.mode == physical
+            && self.confirmed_modes.contains(&output.id)).then_some(output)
+    }
+
+    fn external_mode_scope(&self, mode: &dock_profile::ModeSnapshot, now: Instant,
+        wake: u64, after: Option<Instant>) -> Option<Id>
+    {
+        self.last_completed_observation(now, wake, after)?;
+        let output = self.exact_external_output(mode)?;
+        let (generation, id) = self.external_identity.as_ref()?;
+        (self.external_verified && *generation == mode.generation && id == &output.id)
+            .then(|| Id::new(("external-mode", self.external_epoch, wake, after, generation,
+                &id.0, &id.1, output.mode)))
     }
 
     fn panel_label(&self, now: Instant, wake: u64, after: Option<Instant>) -> Option<String> {
@@ -4208,8 +4294,12 @@ fn image_scale_row_state(plan: &dock_profile::ActiveOutputPlan, ctx: &egui::Cont
         || cache.as_ref().is_some_and(|cache| cache.pending);
     let receipt = dock_profile::dock_receipt();
     let paint = cache.as_ref().and_then(|cache| {
+        let now = Instant::now();
+        let wake = current_wake_epoch();
+        let mode = dock_profile::mode_snapshot();
+        cache.external_mode_scope(&mode, now, wake, readback_after)?;
         let (observation, observed, scale) =
-            verified_image_scale(plan, &receipt, cache, Instant::now(), current_wake_epoch(), readback_after, busy)?;
+            verified_image_scale(plan, &receipt, cache, now, wake, readback_after, busy)?;
         Some((ImageModeEdit { previous: plan.clone(), observed: observed.clone(),
             observation, readback_after, receipt }, scale))
     });
@@ -4289,13 +4379,13 @@ mod w43_image_scale_scope_tests {
     }
 
     fn fixture_cache(now: Instant, name: &str) -> OutputCache {
-        let outputs = display_ergonomics::live_output::parse(&serde_json::json!([{
-            "name": name, "active": true, "serial": "synthetic-display-123",
+        let (outputs, confirmed_modes) = display_ergonomics::live_output::settings_outputs(&serde_json::json!([{
+            "name": name, "active": true, "power": true, "serial": "synthetic-display-123",
             "current_mode": {"width":3840,"height":2160,"refresh":60000},
             "scale":2.0, "scale_filter":"nearest"
         }]));
         let route = Some((output_route_key(8, name, false, Some((3840, 2160, 60_000))), now));
-        OutputCache { route, at: Some(now), began: Some(now), wake_epoch: 12, outputs, ..Default::default() }
+        OutputCache { route, at: Some(now), began: Some(now), wake_epoch: 12, outputs, confirmed_modes, ..Default::default() }
     }
 
     fn fixture_receipt(plan: &ActiveOutputPlan) -> DockReceipt {
@@ -4316,11 +4406,12 @@ mod w43_image_scale_scope_tests {
         use LauncherOutputScope::*;
         let now = Instant::now();
         let internal = fixture_cache(now, "DSI-1");
-        let external = fixture_cache(now, "DP-1");
-        let snap = ModeSnapshot { generation: 7, connector: "DP-1".into(),
+        let mut external = fixture_cache(now, "DP-1");
+        let snap = ModeSnapshot { generation: 8, connector: "DP-1".into(),
             current: Some(OutputMode {width:3840,height:2160,mhz:60000}),
             modes: vec![OutputMode {width:3840,height:2160,mhz:60000}],
             automatic: true, ticket: None, phase: ModePhase::Idle, remaining_ms: 0, detail: String::new() };
+        external.observe_route(&snap, now, 12, None);
         assert_eq!(classify_launcher_output(Some(&internal),None,now,12,None), (InternalOnly,false));
         assert_eq!(classify_launcher_output(Some(&internal),Some(&snap),now,12,None), (Unknown,false));
         assert_eq!(classify_launcher_output(Some(&external),Some(&snap),now,12,None), (External,true));
@@ -4331,7 +4422,7 @@ mod w43_image_scale_scope_tests {
         assert_eq!(classify_launcher_output(Some(&old_mode),Some(&snap),now,12,None), (External,false));
         assert_eq!(classify_launcher_output(Some(&internal),None,now,13,None), (Unknown,false));
         assert_eq!(classify_launcher_output(Some(&internal),None,now + Duration::from_secs(7),12,None), (Unknown,false));
-        assert_eq!(classify_launcher_output(None,Some(&snap),now,12,None), (External,true));
+        assert_eq!(classify_launcher_output(None,Some(&snap),now,12,None), (Unknown,false));
         let mut duplicate = external.clone(); duplicate.outputs.extend(external.outputs.clone());
         assert_eq!(classify_launcher_output(Some(&duplicate),Some(&snap),now,12,None), (External,false));
     }
@@ -4407,7 +4498,16 @@ mod w43_image_scale_scope_tests {
         let native = OutputMode{width:3840,height:2160,mhz:60000};
         let snap = ModeSnapshot{generation:9,connector:"DP-1".into(),current:Some(native),
             modes:vec![native],automatic:true,ticket:None,phase:ModePhase::Idle,remaining_ms:0,detail:String::new()};
-        let external = cache(serde_json::json!([panel.clone(),ext.clone()]));
+        let mut external = OutputCache::default();
+        external.observe_route(&snap, now, 12, None);
+        let (outputs, confirmed_modes) = display_ergonomics::live_output::settings_outputs(
+            &serde_json::json!([panel.clone(),ext.clone()]));
+        external.at = Some(now);
+        external.began = Some(now);
+        external.wake_epoch = 12;
+        external.outputs = outputs;
+        external.confirmed_modes = confirmed_modes;
+        external.observe_route(&snap, now, 12, None);
         let dock = launcher_game_cap_context(Some(&external),Some(&snap),now,12,None,false);
         assert_eq!(dock.scope,External);
         assert_eq!(dock.pixels(),Some((3840,2160)));
@@ -4552,6 +4652,7 @@ fn queue_scoped_image_edit(
     let receipt = dock_profile::dock_receipt();
     let cache = ctx.data(|d| d.get_temp::<OutputCache>(Id::unique("display-live-output-snapshot")));
     if panel_change_snapshot() != (None, image.readback_after)
+        || current_external_mode_scope(ctx, &dock_profile::mode_snapshot(), f.app.demo).is_none()
         || !image.receipt.same_image_scope(&receipt)
         || cache.as_ref().and_then(|cache| verified_image_scale(
             &image.previous, &receipt, cache, Instant::now(), current_wake_epoch(), image.readback_after, false))
@@ -6364,12 +6465,12 @@ mod refresh_subtitle_tests {
         assert!(good.panel_label(now + Duration::from_secs(7),3,None).is_none());
         let mut route = unavailable_display_modes();
         let mut moving = OutputCache::default();
-        moving.observe_route(&route, now);
+        moving.observe_route(&route, now, 3, None);
         moving = OutputCache { route: moving.route, ..good.clone() };
-        moving.observe_route(&route, now + Duration::from_millis(1));
+        moving.observe_route(&route, now + Duration::from_millis(1), 3, None);
         assert!(moving.panel_label(now,3,None).is_some());
         route.generation += 1;
-        moving.observe_route(&route, now + Duration::from_millis(2));
+        moving.observe_route(&route, now + Duration::from_millis(2), 3, None);
         assert!(moving.panel_label(now,3,None).is_none());
         assert!(moving.outputs.is_empty());
         good.pending = true;
@@ -6423,8 +6524,9 @@ mod refresh_subtitle_tests {
         };
 
         let mut cache = OutputCache::default();
-        cache.observe_route(&guardian, now);
+        cache.observe_route(&guardian, now, wake, None);
         fill(&mut cache, json!([panel, old]), now);
+        cache.observe_route(&guardian, now, wake, None);
         let draw = |cache: &OutputCache, snap: &dock_profile::ModeSnapshot, at, profile| {
             dock_plan_summary(profile, Some((cache, snap)), at, wake, None)
         };
@@ -6435,7 +6537,7 @@ mod refresh_subtitle_tests {
         let mut replaced = guardian.clone();
         replaced.generation += 1;
         let replug = now + Duration::from_millis(1);
-        cache.observe_route(&replaced, replug);
+        cache.observe_route(&replaced, replug, wake, None);
         assert_eq!(draw(&cache, &replaced, replug, Some(&old_profile)), t!("Unknown"));
         let mut same_name = old;
         same_name["serial"] = json!("REPLACEMENT");
@@ -6444,12 +6546,13 @@ mod refresh_subtitle_tests {
         fill(&mut cache, json!([panel, stale]), replug);
         assert_eq!(draw(&cache, &replaced, replug, None), t!("Unknown"));
         fill(&mut cache, json!([same_name]), replug);
+        cache.observe_route(&replaced, replug, wake, None);
         let replacement = draw(&cache, &replaced, replug, None);
         assert!(replacement.contains("59.940 Hz") && !replacement.contains("old-dock-audio"));
 
         let returned = now + Duration::from_millis(2);
         let detached = unavailable_display_modes();
-        cache.observe_route(&detached, returned);
+        cache.observe_route(&detached, returned, wake, None);
         fill(&mut cache, json!([]), returned);
         assert_eq!(draw(&cache, &detached, returned, Some(&old_profile)), t!("Unknown"));
         fill(&mut cache, json!([panel]), returned);
@@ -6457,6 +6560,60 @@ mod refresh_subtitle_tests {
         assert!(internal.contains("DSI-1") && internal.contains("115.486 Hz"));
         assert!(!internal.contains("DP-1") && !internal.contains("old-dock-audio"));
         assert_eq!(draw(&cache, &detached, returned + Duration::from_secs(7), None), t!("Unknown"));
+    }
+
+    #[test]
+    fn m25g_external_rejoin_retires_cached_scope_until_current_scan_agrees() {
+        use display_ergonomics::live_output::settings_outputs;
+        use LauncherOutputScope::*;
+        use serde_json::json;
+        let start = Instant::now();
+        let timing = dock_profile::OutputMode { width:1920, height:1080, mhz:59_940 };
+        let mut native = dock_profile::ModeSnapshot { generation:9, connector:"DP-1".into(),
+            current:Some(timing), modes:vec![timing], automatic:false, ticket:None,
+            phase:dock_profile::ModePhase::Idle, remaining_ms:0, detail:String::new() };
+        let display = |serial| json!({"name":"DP-1", "model":"Same model", "serial":serial,
+            "active":true, "power":true, "current_mode":{"width":1920,"height":1080,"refresh":59940},
+            "modes":[{"width":1920,"height":1080,"refresh":59940}]});
+        let scan = |cache: &mut OutputCache, snap: &dock_profile::ModeSnapshot, raw, at, wake| {
+            (cache.outputs, cache.confirmed_modes) = settings_outputs(&raw);
+            cache.at = Some(at);
+            cache.began = Some(at);
+            cache.wake_epoch = wake;
+            cache.pending = false;
+            cache.observe_route(snap, at, wake, None);
+        };
+        let mut cache = OutputCache::default();
+        cache.observe_route(&native, start, 1, None);
+        assert_eq!(classify_launcher_output(Some(&cache),Some(&native),start,1,None),(Unknown,false));
+        scan(&mut cache,&native,json!([display("old")]),start,1);
+        let initial = cache.external_mode_scope(&native,start,1,None).unwrap();
+        assert_eq!(classify_launcher_output(Some(&cache),Some(&native),start,1,None),(External,true));
+
+        let wake_at = start + Duration::from_secs(1);
+        assert_eq!(classify_launcher_output(Some(&cache),Some(&native),wake_at,2,None),(Unknown,false));
+        assert!(cache.external_mode_scope(&native,wake_at,1,Some(wake_at)).is_none());
+        scan(&mut cache,&native,json!([]),wake_at,2);
+        assert_eq!(classify_launcher_output(Some(&cache),Some(&native),wake_at,2,None),(Unknown,false));
+        scan(&mut cache,&native,json!([display("old"),{"name":"DP-1","active":false}]),wake_at,2);
+        assert_eq!(classify_launcher_output(Some(&cache),Some(&native),wake_at,2,None),(External,false));
+        scan(&mut cache,&native,json!([display("old")]),wake_at,2);
+        let recovered = cache.external_mode_scope(&native,wake_at,2,None).unwrap();
+        assert_ne!(initial,recovered);
+        scan(&mut cache,&native,json!([]),wake_at,2);
+        scan(&mut cache,&native,json!([display("old")]),wake_at,2);
+        let after_empty = cache.external_mode_scope(&native,wake_at,2,None).unwrap();
+        assert_ne!(recovered,after_empty); // the same mode and wake do not revive an old menu
+        scan(&mut cache,&native,json!([display("different")]),wake_at,2);
+        assert_eq!(classify_launcher_output(Some(&cache),Some(&native),wake_at,2,None),(External,false));
+        native.generation += 1;
+        let replace_at = wake_at + Duration::from_millis(1);
+        cache.observe_route(&native, replace_at, 2, None);
+        assert!(cache.external_mode_scope(&native,replace_at,2,None).is_none());
+        scan(&mut cache,&native,json!([display("different")]),replace_at,2);
+        let replacement = cache.external_mode_scope(&native,replace_at,2,None).unwrap();
+        assert_ne!(after_empty,replacement);
+        assert_eq!(classify_launcher_output(Some(&cache),Some(&native),replace_at,2,None),(External,true));
     }
 
     #[test]
@@ -6468,7 +6625,7 @@ mod refresh_subtitle_tests {
             rotation:Some("normal"),vrr:Some(false),vrr_capable:true};
         let mode=(1920,1080,60000);
         let mut cache=OutputCache{route:None,pending:false,at:Some(start),began:Some(start),wake_epoch:1,
-            outputs:vec![output("A123",mode)],confirmed_modes:vec![],notice:None};
+            outputs:vec![output("A123",mode)],confirmed_modes:vec![],notice:None,..Default::default()};
         let first=cache.observation(start,1,None).unwrap();
         let old=OutputPropertyEdit{observation:first,id:id("A123"),mode,old:Property::Vrr(false),new:Property::Vrr(true)};
         assert!(cache.accepts(&old,start,1,None));
