@@ -297,6 +297,13 @@ fn phase_label(phase: CallPhase) -> &'static str {
     }
 }
 
+// Phase is distinct from the independent room/media and Settings receipts.
+fn presented_phase(phase: CallPhase, current_media: bool, current_settings: bool) -> &'static str {
+    if phase == CallPhase::InCall && (!current_media || !current_settings) {
+        t!("Not confirmed")
+    } else { phase_label(phase) }
+}
+
 // Focus identity remains the scoped Action, but a press witness belongs to the
 // phase and live-room presentation observed before activation. Reconnecting can
 // keep the scope and row rectangles unchanged while retiring the old UI context.
@@ -463,7 +470,6 @@ pub(super) fn paint(
         View::Call(scope) => {
             let (current, current_scope) = call(state)?;
             if current_scope != *scope { return None; }
-            qa_caption(rows, phase_label(current.phase));
             // Read the room lease once for both identity and media. The call
             // can outlive group membership; only its safety row IDs survive.
             let live_target = match scope.target {
@@ -472,11 +478,13 @@ pub(super) fn paint(
                 CallTarget::Friend(_) => true,
             };
             let owner = call_action_owner(owner, current.phase, live_target);
+            let party_call = matches!(scope.target, CallTarget::Room { .. });
+            let media = crate::bigpicture::screens::current_call_media(state, *scope, |_, _, _| live_target);
+            qa_caption(rows, presented_phase(current.phase, media.is_some(),
+                state.voice_settings.readback.session == Some(scope.session)));
             if live_target && let Some(name) = call_name(state, scope.target) {
                 qa_caption(rows, &name);
             }
-            let party_call = matches!(scope.target, CallTarget::Room { .. });
-            let media = crate::bigpicture::screens::current_call_media(state, *scope, |_, _, _| live_target);
             let mic = MicrophoneReadout::read(state, *scope, media.as_ref().map(|m| m.local_talking()))?;
             let party_media = media.as_ref().and_then(|_| crate::bigpicture::screens::qam_party_media(state, *scope));
             let mute = action_row(rows, gestures, owner, Action::Mute(*scope),
@@ -858,6 +866,25 @@ mod tests {
             });
             out.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn m28o_qam_group_phase_does_not_claim_live_media_after_lease_or_session_loss() {
+        let (mut state, scope) = party_fixture();
+        let phase = |state: &State, live: bool| {
+            let media = crate::bigpicture::screens::current_call_media(state, scope, |_, _, _| live);
+            presented_phase(state.voice.call.as_ref().unwrap().phase, media.is_some(),
+                state.voice_settings.readback.session == Some(scope.session))
+        };
+        assert_eq!(phase(&state, true), t!("In voice chat"));
+        assert_eq!(phase(&state, false), t!("Not confirmed"));
+        state.voice_settings.readback.session = None;
+        assert_eq!(phase(&state, true), t!("Not confirmed"));
+        state.voice.call.as_mut().unwrap().phase = CallPhase::Reconnecting;
+        assert_eq!(phase(&state, false), phase_label(CallPhase::Reconnecting));
+        state.voice.call.as_mut().unwrap().deaf = true;
+        assert_eq!(fallback_sound_caption(true, false), Some(t!("Sound off")));
+        assert!(matches!(Action::Leave(scope).resolve(&state), Some(Resolved::Leave(current)) if current == scope));
     }
 
     #[test]
