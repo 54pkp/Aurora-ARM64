@@ -6,6 +6,7 @@ use display_ergonomics::{NightControl, NightTint, NightWallTime};
 
 #[path = "reader.rs"]
 mod reader_panel;
+pub(in crate::bigpicture) use reader_panel::{apply_reader_view,reader_view_snapshot,reader_view_hint_allowed,layout_reader_view_hint,paint_reader_view_hint};
 mod color_editor;
 #[cfg(all(target_os="linux",target_arch="aarch64"))]
 mod internal_mode;

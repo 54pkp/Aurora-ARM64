@@ -5961,10 +5961,19 @@ mod row_renderer {
                         let show_note = note_geometry && !(gap7_screen && matches!(key.as_str(), "gap7-family-copies" | "lib-whats-new"));
                         let note_g = show_note.then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room, settings_text_rows(steam_skin, 3)));
                         let base_h = field_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some());
+                        let reader_hint=(steam_skin&&steam_launcher&&section==ACCESSIBILITY&&key=="disp-reader-enabled"
+                            &&enabled&&super::reader_view_hint_allowed(bp,f,child.ctx()))
+                            .then(||super::layout_reader_view_hint(&q,room,control_scale,field_note_font.clone())).flatten();
+                        let hint_h=reader_hint.as_ref().map_or(0.0,|hint|hint.height+5.0*control_scale);
                         let preview_h = if nickname_preview { (44.0 * row_scale).max(36.0 * control_scale) } else { 0.0 };
-                        let h = base_h + preview_h;
+                        let h = base_h + preview_h + hint_h;
                         let r = column.next(&mut y, h, row_gap);
-                        let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
+                        // The explanatory native glyph row has no independent
+                        // hit, and does not enlarge the original toggle action.
+                        let action_rect=if reader_hint.is_some(){
+                            Rect::from_min_max(r.min,pos2(r.right(),r.top()+base_h))
+                        }else{r};
+                        let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, action_rect, &label);
                         let toggle_row = if nickname_preview {
                             Rect::from_min_max(shown.min, pos2(shown.right(), (shown.top()+base_h).min(shown.bottom())))
                         } else { shown };
@@ -5973,6 +5982,11 @@ mod row_renderer {
                             label_g = layout_wrapped(&q, &label, field_label_font.clone(), label_col, room, label_rows);
                         }
                         if steam_skin {
+                            // Match the actual below-toggle card surface without
+                            // registering the explanatory strip as an action.
+                            if reader_hint.is_some(){
+                                steam_skin_settings::paint_settings_field_card(&q,r,hit.focused,row_scale);
+                            }
                             let geom = steam_skin_settings::settings_toggle_geometry(toggle_row, control_scale, note_geometry);
                             // A locked row stays static and retires any in-flight visual
                             // phase, without changing its existing action/permission gate.
@@ -6004,6 +6018,11 @@ mod row_renderer {
                             steam_skin_settings::paint_settings_toggle_text(
                                 &q, geom.label, label_g, note_g, (label_col, note_col), s,
                             );
+                            if let Some(hint)=reader_hint.as_ref(){
+                                let origin=pos2(geom.label.left(),action_rect.bottom()+3.0*control_scale);
+                                let clip=Rect::from_min_max(pos2(r.left(),action_rect.bottom()),r.max).intersect(row_clip).intersect(q.clip_rect());
+                                if clip.is_positive(){super::paint_reader_view_hint(&q.with_clip_rect(clip),origin,hint,control_scale,note_col);}
+                            }
                             if nickname_preview {
                                 let example = model::Persona {
                                     name: t!("Example friend").into(),
@@ -6093,7 +6112,7 @@ mod row_renderer {
                                 child.ctx().request_repaint();
                             }
                         } else {
-                            dispatch_body(&child, &mut picked, f.actions, id, &hit, r, primary, true,
+                            dispatch_body(&child, &mut picked, f.actions, id, &hit, action_rect, primary, true,
                                 (!enabled).then_some(note.as_str()), act);
                         }
                     }

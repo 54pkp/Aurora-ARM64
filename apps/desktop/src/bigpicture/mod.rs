@@ -5268,6 +5268,7 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let shortcuts = Vec::new();
     let force_quit_identity = menu::ForceQuitIdentity::current(app);
+    let reader_scope_before=focused.then(||app.bigpicture.reader_view_scope(ctx,app,false)).flatten();
     let bp = &mut app.bigpicture;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let drawer_owner = bp.odin.unbridged_pad_owner();
@@ -5339,6 +5340,10 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     bp.guard_launcher(ctx, visible, &app.state);
     let playing = bp.playback != Playback::Idle;
+    let reader_scope_before=reader_scope_before.filter(|_|!playing&&!drawer_handoff);
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    let reader_scope_before=reader_scope_before.filter(|_|shortcut_snapshot_available&&!unbridged);
+    input::retain_reader_view(ctx,reader_scope_before);
     // poll() runs even when ROOT is hidden. Stop playback/old preview without
     // waiting for a renderer, and retire the previous account/game scope.
     bp.startup_movie.check_login(ctx,app.state.steam_id,app.state.launch_epoch);
@@ -5380,6 +5385,13 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
         bp.queued.iter().any(horizontal) || bp.pointer_hint.as_ref().is_some_and(horizontal));
     let events: Vec<_> = rx.try_iter()
         .filter_map(|event| input::quicktest_current_event(ctx, event)).collect();
+    let (reader_count,reader_competing)=reader_view_batch(&events);
+    let reader_admitted=reader_count==1&&!reader_competing&&reader_scope_before.is_some()
+        &&bp.queued.is_empty()&&bp.pointer_hint.is_none()&&!reader_view_raw_conflict(ctx);
+    if reader_competing||reader_count>0&&!reader_admitted||reader_view_raw_conflict(ctx){
+        input::cancel_reader_view_pending(ctx);
+        if reader_count>0{input::publish_reader_view(ctx,None);}
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut replay_requests = Vec::new();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5517,6 +5529,14 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 }
                 app.overlay.request_screenshot();
             }
+            PadEvent::ReaderViewChord(ticket) => {
+                // This is a separate physical packet, not a SaveClip press.
+                // A rejected packet cannot enter any game/background route.
+                if reader_admitted&&!show_window&&focused&&!playing&&signed_in {
+                    let _=input::admit_reader_view(ctx,ticket);
+                    ctx.request_repaint();
+                }
+            }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             PadEvent::Replay(queued) => {
                 if playing && !replay_cover_edge && !settings::quick_chat_host::private_surface(bp,ctx)
@@ -5640,11 +5660,38 @@ fn background_drawer_press(playing: bool, focused: bool, drawer_owns_input: bool
         && matches!(press, Press::Guide | Press::QuickAccess | Press::ToggleOsk)
 }
 
+fn reader_view_batch(events:&[PadEvent])->(usize,bool){
+    let count=events.iter().filter(|e|matches!(e,PadEvent::ReaderViewChord(_))).count();
+    let competing=events.iter().any(|e|!matches!(e,PadEvent::ReaderViewChord(_))
+        &&(pad_event_counts_as_user_activity(e)||matches!(e,PadEvent::Connected(_))));
+    (count,competing)
+}
+#[cfg(test)]
+#[test]
+fn w52_reader_view_independent_root_batch_rejects_other_actions_and_native_drawer(){
+    let ticket=input::ReaderViewTicket::fixture();
+    assert_eq!(reader_view_batch(&[PadEvent::ReaderViewChord(ticket)]),(1,false));
+    assert_eq!(reader_view_batch(&[PadEvent::ReaderViewChord(ticket),PadEvent::ReaderViewChord(ticket)]),(2,false));
+    for event in [PadEvent::Press(Press::SaveClip),PadEvent::Press(Press::A),PadEvent::Press(Press::Guide),
+        PadEvent::GuideChordSheet(true),PadEvent::Connected(1)]{
+        assert_eq!(reader_view_batch(&[PadEvent::ReaderViewChord(ticket),event]),(1,true));
+    }
+    assert_eq!(unbridged_pad_route(true,false,&PadEvent::ReaderViewChord(ticket)),DrawerPadRoute::Discard);
+    assert_eq!(unbridged_pad_route(false,true,&PadEvent::ReaderViewChord(ticket)),DrawerPadRoute::Discard);
+    assert_eq!(unbridged_pad_route(false,false,&PadEvent::ReaderViewChord(ticket)),DrawerPadRoute::Root);
+}
+
+fn reader_view_raw_conflict(ctx:&egui::Context)->bool{
+    ctx.input(|i| i.modifiers.any()||i.pointer.any_down()||i.raw.events.iter().any(|event|matches!(event,
+        egui::Event::Key{pressed:true,..}|egui::Event::PointerButton{..}|egui::Event::Touch{..}
+        |egui::Event::MouseWheel{..}|egui::Event::Text(_)|egui::Event::Ime(_)|egui::Event::WindowFocused(false))))
+}
+
 fn pad_event_counts_as_user_activity(event: &PadEvent) -> bool {
     match event {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         PadEvent::Replay(_) | PadEvent::Screenshot(_) => true,
-        PadEvent::Press(_) | PadEvent::QamFpsMove(..) | PadEvent::OskHeldXPress
+        PadEvent::Press(_) | PadEvent::QamFpsMove(..) | PadEvent::OskHeldXPress | PadEvent::ReaderViewChord(_)
             | PadEvent::ForceQuitWitness(input::ForceQuitEvent::Prompt(_)) => true,
         PadEvent::ConfirmDown(true, _, _) => true,
         PadEvent::GuideChordSheet(true) => true,
@@ -9418,6 +9465,7 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         // successful full-frame owner. The saver does not own real power.
         app.bigpicture.startup_movie.leave(ui.ctx());
         dispatch_accessibility_reader(focus::reader::revoke_frame(ui.ctx()));
+        input::publish_reader_view(ui.ctx(),None);
         return;
     }
     let mut bp = std::mem::take(&mut app.bigpicture);
@@ -9468,6 +9516,8 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     #[cfg(all(target_os="linux",target_arch="aarch64"))]
     ui.ctx().data_mut(|d|d.remove::<(u64,u64)>(ambient_frame_key()));
     bp.frame(app, ui, actions);
+    // Covers/early returns cannot retain a previous page presentation.
+    input::retire_unpainted_reader_view(ui.ctx());
     client::voice::local_monitor::retain_scope(bp.local_mic_test_scope(app, ui.ctx()).as_ref());
     bp.observe_reader_privacy(ui.ctx(), app);
     // If a boundary changed while this pass was being built, discard its
@@ -10594,8 +10644,27 @@ impl BigPicture {
         })
     }
 
+    fn reader_view_scope(&self,ctx:&egui::Context,app:&SteamApp,painted:bool)->Option<input::ReaderViewScope>{
+        let scope=self.public_reader_scope(ctx,app,focus::reader::Layer::Page)?;
+        let login_generation=app.qam_identity_epochs().0;
+        if self.page()!=Page::Settings || !self.settings.is_section(settings::ACCESSIBILITY)
+            || self.deck_preview||self.in_game()||self.playback!=Playback::Idle
+            || app.state.playing.is_some()||app.state.launching.is_some()||app.overlay.is_visible()
+            || self.is_surface_pin_restricted(system::family_pin::RestrictedSurface::Settings)
+            || login_generation==0||input::quicktest_boundary_frame(ctx)
+        {return None;}
+        let before=settings::reader_view_snapshot(self,ctx)?;
+        let focus=if painted{self.focus.reader_visible_focus(ctx)?}else{self.focus.current?};
+        Some(input::ReaderViewScope{owner:scope.owner,login:scope.login,login_generation,visit:scope.visit,
+            wake:system::accessibility::reader::live_wake_epoch(),focus,before})
+    }
+
     fn frame(&mut self, app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         let ctx = ui.ctx().clone();
+        input::retain_reader_view(&ctx,self.reader_view_scope(&ctx,app,false));
+        if !self.queued.is_empty()||self.pointer_hint.is_some()||reader_view_raw_conflict(&ctx){
+            input::cancel_reader_view_pending(&ctx);
+        }
         self.chat_tab_restore_input = None;
         self.chat_tab_restore_open = None;
         self.frame_inner(app, ui, actions);
@@ -13345,6 +13414,17 @@ impl BigPicture {
                 public_focus.and_then(|focus|focus.reader_visible_focus(&ctx)))
         };
         dispatch_accessibility_reader(effect);
+        // Only this last actual ROOT Accessibility paint can renew the
+        // physical chord capability. Revalidate the same focused row,
+        // scope and confirmed setting before taking its one-use packet.
+        let reader_view=(speech_scope.is_some_and(|scope|scope.layer==SpeechLayer::Page)
+            &&same_visit&&content.is_visible()&&content.clip_rect().intersect(page_view).is_positive()
+            &&!ctx.will_discard()&&ctx.current_pass_index()==0)
+            .then(||self.reader_view_scope(&ctx,f.app,true)).flatten();
+        if let Some(ticket)=input::take_reader_view(&ctx,reader_view){
+            settings::apply_reader_view(ticket,self,&mut f,&ctx);
+        }
+        input::publish_reader_view(&ctx,reader_view.and_then(|_|self.reader_view_scope(&ctx,f.app,true)));
         if self.magnifier_active && let Some(scope)=lens_start
             && !speech_sensitive_at_start && !modal_covers_drawers && !osk_active
             && !view_layout_transition && !private_beta_fenced

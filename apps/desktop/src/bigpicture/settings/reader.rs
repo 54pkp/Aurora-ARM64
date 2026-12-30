@@ -1,6 +1,7 @@
 //! Reader preference controls and public, same-pass focus label data.
 //! This panel never speaks directly or consumes private/raw UI strings.
 use super::*;
+use crate::bigpicture::steam_skin::SpPalette;
 use crate::bigpicture::system::accessibility::{AccessibilityConfig, ReaderLanguage, ReaderSettings, reader};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -200,6 +201,82 @@ fn apply(scope:Scope,before:ReaderSettings,next:ReaderSettings,bp:&mut BigPictur
     }
     ctx.request_repaint();
 }
+/// The chord reads only this page's already confirmed, same-visit snapshot.
+/// A cached default/read failure or disabled private/QuickTest surface cannot
+/// grant a physical shortcut; the final ROOT page supplies the actual focus.
+pub(in crate::bigpicture) fn reader_view_snapshot(bp:&BigPicture,ctx:&egui::Context)->Option<ReaderSettings>{
+    let scope=Scope::capture(bp,ctx)?;
+    (!settings_dropdown_open(bp)&&bp.settings.input_test.is_none()&&read_known(ctx,scope))
+        .then(||bp.settings.accessibility_cfg.reader_settings())
+}
+
+pub(in crate::bigpicture) fn apply_reader_view(scope:crate::bigpicture::input::ReaderViewScope,
+    bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context){
+    let Some(panel_scope)=Scope::capture(bp,ctx) else{return;};
+    if reader_view_snapshot(bp,ctx)!=Some(scope.before)||!panel_scope.current(bp,f,ctx){return;}
+    let mut next=scope.before;next.enabled=!next.enabled;
+    // The existing setting transaction performs the exact disk CAS,
+    // confirmed readback, failure refresh and voice-ticket revocation.
+    apply(panel_scope,scope.before,next,bp,f,ctx);
+}
+
+pub(in crate::bigpicture) fn reader_view_hint_allowed(bp:&BigPicture,f:&Frame,ctx:&egui::Context)->bool{
+    // Visual availability uses the same authenticated public page and
+    // confirmed preference, not the transient first-pass action flag.
+    // The actual chord still requires the last genuine retained focus.
+    bp.public_reader_scope(ctx,f.app,crate::bigpicture::focus::reader::Layer::Page).is_some()
+        &&reader_view_snapshot(bp,ctx).is_some()&&f.app.qam_identity_epochs().0!=0&&!bp.deck_preview
+        &&!bp.in_game()&&bp.playback==crate::bigpicture::Playback::Idle&&f.app.state.playing.is_none()
+        &&f.app.state.launching.is_none()&&!f.app.overlay.is_visible()
+        &&bp.menu.is_none()&&bp.quick_access.is_none()
+}
+
+pub(in crate::bigpicture) struct ReaderViewHint {
+    keys:[Rect;2],plus:Rect,action:std::sync::Arc<egui::Galley>,
+    at:egui::Pos2,pub(in crate::bigpicture) height:f32,
+}
+
+// Same calibrated native Guide/View vector family as the existing recording
+// hint, but this label is explicitly limited to the Accessibility page.
+pub(in crate::bigpicture) fn layout_reader_view_hint(p:&egui::Painter,room:f32,s:f32,font:egui::FontId)->Option<ReaderViewHint>{
+    use crate::bigpicture::steam_ui::glyphs::{measure_glyph,SteamGlyph};
+    let family=paint::GlyphFamily::SteamDeck;
+    if !room.is_finite()||room<=0.0||!s.is_finite()||s<=0.0{return None;}
+    let measure=|h|[measure_glyph(p,SteamGlyph::XboxGuide,family,h,s),measure_glyph(p,SteamGlyph::View,family,h,s)];
+    let mut h=22.0*s;
+    let mut widths=measure(h);
+    let mut total=widths[0]+widths[1]+1.08*h;
+    if total>room{
+        h*=room/total;
+        widths=measure(h);
+        total=widths[0]+widths[1]+1.08*h;
+    }
+    if !total.is_finite()||total>room+0.01||h<2.0{return None;}
+    let gap=0.30*h;
+    let first=Rect::from_min_size(pos2(0.0,0.0),vec2(widths[0],h));
+    let plus=Rect::from_min_size(pos2(first.right()+gap,0.0),vec2(0.48*h,h));
+    let last=Rect::from_min_size(pos2(plus.right()+gap,0.0),vec2(widths[1],h));
+    let gap_text=8.0*s;
+    let inline=room-last.right()-gap_text>=140.0*s;
+    let x=if inline{last.right()+gap_text}else{0.0};
+    let action=p.layout(t!("Toggle screen reader on this page").into(),font,egui::Color32::PLACEHOLDER,(room-x).max(1.0));
+    let y=if inline{(h-action.size().y).max(0.0)*0.5}else{h+5.0*s};
+    Some(ReaderViewHint{keys:[first,last],plus,at:pos2(x,y),height:h.max(y+action.size().y),action})
+}
+pub(in crate::bigpicture) fn paint_reader_view_hint(p:&egui::Painter,origin:egui::Pos2,hint:&ReaderViewHint,s:f32,ink:egui::Color32){
+    use crate::bigpicture::steam_ui::glyphs::{GlyphStyle,SteamGlyph,paint_glyph,paint_home_deck_badge};
+    // The actual official Accessibility row uses the circular Steam badge
+    // rather than the rectangular STEAM text pill. Reuse the native vector.
+    paint_home_deck_badge(p,hint.keys[0].translate(origin.to_vec2()),SteamGlyph::XboxGuide,s);
+    paint_glyph(p,hint.keys[1].translate(origin.to_vec2()),SteamGlyph::View,paint::GlyphFamily::SteamDeck,GlyphStyle::FooterLight,s);
+    let plus=hint.plus.translate(origin.to_vec2());
+    let c=plus.center();let d=plus.width()*0.35;
+    let stroke=egui::Stroke::new(plus.width()*0.14,ink);
+    p.line_segment([c-vec2(d,0.0),c+vec2(d,0.0)],stroke);
+    p.line_segment([c-vec2(0.0,d),c+vec2(0.0,d)],stroke);
+    p.galley(origin+hint.at.to_vec2(),hint.action.clone(),ink);
+}
+
 fn slider_row(which:Slider,current:ReaderSettings,scope:Scope)->Row{
     let shown=which.get(current);
     // Dedicated 48 CSS Reader geometry shares the real pointer Pick and
@@ -403,6 +480,52 @@ fn publish_label_map(ctx:&egui::Context,labels:Vec<(Id,String)>){
 }
 #[cfg(test)]
 mod tests{
+    #[test]
+    fn w52_reader_view_toggle_same_snapshot_fake_cas_success_and_failure(){
+        let mut live=AccessibilityConfig::default();
+        for expected in [false,true]{
+            let before=live.reader_settings();assert_eq!(before.enabled,expected);
+            let mut next=before;next.enabled=!before.enabled;
+            let mut calls=0;
+            assert_eq!(save_with(&mut live,before,next,|old,desired|{
+                calls+=1;assert_eq!(old.reader_settings(),before);Ok(desired.clone())
+            }).unwrap(),next);
+            assert_eq!(calls,1);assert_eq!(live.reader_settings(),next);
+        }
+        let before=live.reader_settings();let mut next=before;next.enabled=!before.enabled;
+        assert!(save_with(&mut live,before,next,|_,_|Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
+        assert_eq!(live.reader_settings(),before);
+        assert!(save_with(&mut live,before,next,|old,_|Ok(old.clone())).is_err());
+        assert_eq!(live.reader_settings(),before);
+    }
+
+
+    #[test]
+    fn w52_reader_view_hint_actual_native_geometry_remains_below_original_toggle(){
+        let ctx=egui::Context::default();
+        for scale in [1.0,1.25,1.42,1.5]{
+            for room in [110.0,190.0,400.0]{
+                let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
+                    let hint=layout_reader_view_hint(ui.painter(),room,scale,egui::FontId::proportional(14.0*scale)).unwrap();
+                    let base=Rect::from_min_size(pos2(10.0,20.0),vec2(room,76.0*scale));
+                    let origin=pos2(base.left(),base.bottom()+3.0*scale);
+                    let hint_area=Rect::from_min_size(origin,vec2(room,hint.height));
+                    let keys=hint.keys.map(|key|key.translate(origin.to_vec2()));
+                    let plus=hint.plus.translate(origin.to_vec2());
+                    let label=Rect::from_min_size(origin+hint.at.to_vec2(),hint.action.size());
+                    assert!(keys.into_iter().all(|key|key.is_positive()&&hint_area.expand(0.05).contains_rect(key)&&!base.intersects(key)));
+                    assert!(keys[0].right()<plus.left()&&plus.right()<keys[1].left());
+                    assert!(!keys[0].intersects(label)&&!keys[1].intersects(label));
+                    assert!(hint_area.expand(0.05).contains_rect(label));
+                    paint_reader_view_hint(&ui.painter().with_clip_rect(hint_area),origin,&hint,scale,SpPalette::GREYNEUTRAL_12);
+                });
+                out.textures_delta.clear();
+                assert!(!out.shapes.is_empty());
+            }
+        }
+    }
+
+
     use super::*;
     #[test]
     fn w50_reader_sliders_bound_and_disable_without_modifying_other_fields(){
